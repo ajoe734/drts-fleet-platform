@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { authorizeBudget, callCost, cases, profile } from "./policy.mjs";
 
 // The initial Bookworm repair followed a build failure before job creation.
@@ -38,257 +39,295 @@ function hasNoSpendEvidence(jobs) {
   );
 }
 
-// The #2 artifact aged out on Dec 22. Its two API boot failures were
-// already repriced from the original receipt by #3 (b489f69a8). Require
-// that exact successor receipt as independent evidence of the prefix cost.
-// Restrict this recovery to the single authorized #23, with the exact total.
-const originalBranch = "codex/voice-e2e-live-provider-001-dev-4";
-function archivedBoot(run, jobs) {
-  return (
-    run.databaseId === 49445262508 &&
-    run.headSha === "02efbbe6df537bee06421b4052ecfeb580c511e8" &&
-    run.headBranch === originalBranch &&
-    run.conclusion === "failure" &&
-    jobs?.some(
-      (job) =>
-        job.id === 152204651679 &&
-        job.run_id === run.databaseId &&
-        job.name === JOB_NAME &&
-        job.conclusion === "failure" &&
-        job.steps?.some(
-          (s) => s.name === EXECUTE_STEP_NAME && s.conclusion === "failure",
-        ) &&
-        job.steps?.some(
-          (s) =>
-            s.name === "Run actions/upload-artifact@v4" &&
-            s.conclusion === "success",
-        ),
-    )
-  );
+// Artifacts expire after seven days, so the billed history can no longer be
+// downloaded in full. This is every run before the single authorized one, as
+// GitHub lists it. A row with a receipt pins the SHA-256 of the artifact's
+// original bytes and the cost recomputed from it. receipts/<id>.json.gz holds
+// a copy of those bytes, taken from a download made before expiry. A row
+// without one must still prove from GitHub's job data that no job was created.
+const authorized = Object.freeze({
+  number: 25,
+  branch: "claude2/voice-e2e-live-provider-001-dev-4",
+  micros: 3_383_529,
+});
+const pinnedRuns = Object.freeze([
+  {
+    number: 1,
+    id: 49442290474,
+    sha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+    owner: "codex",
+    conclusion: "failure",
+  },
+  {
+    number: 2,
+    id: 49445262508,
+    sha: "02efbbe6df537bee06421b4052ecfeb580c511e8",
+    owner: "codex",
+    conclusion: "failure",
+    micros: 0,
+    receipt: "bd92d74cc6628dee9092fe88ba84c4abd02099dc592c3cb398512a7a0468eace",
+  },
+  {
+    number: 3,
+    id: 49450363819,
+    sha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
+    owner: "codex",
+    conclusion: "failure",
+    micros: 0,
+    receipt: "f0ef8681faddf402a4b579c8096c3d513ae3b496e83cb613d43c4e8685f48f6b",
+  },
+  {
+    number: 4,
+    id: 49520633316,
+    sha: "5c47e8f1820e49e7547274d8a216127bde0d5339",
+    owner: "codex",
+    conclusion: "failure",
+    micros: 38229,
+    receipt: "51b1d9b79640f194c02a64cd47205aecfcf8fb07f7951e308603f5439869de49",
+  },
+  {
+    number: 5,
+    id: 49530499165,
+    sha: "cd53fc9c2362e7fab07ba340b0c69034ad4d7107",
+    owner: "codex",
+    conclusion: "failure",
+    micros: 122073,
+    receipt: "585d945267469001f11229e70436f489ace98a14e4fe2d71b9c5d1d6e1312d7b",
+  },
+  {
+    number: 6,
+    id: 49551311968,
+    sha: "67b48b43c60c03f5812c67f03bba98f2d043d86a",
+    owner: "codex",
+    conclusion: "failure",
+    micros: 102423,
+    receipt: "22eef742064d8c2adf858797e2f6ab225d22257be62a5f0233e1a77bb3508bdb",
+  },
+  {
+    number: 7,
+    id: 49679720491,
+    sha: "9c2105d95be7de2b7354b593637523bfb7a5fe31",
+    owner: "claude2",
+    conclusion: "skipped",
+  },
+  {
+    number: 8,
+    id: 49689432532,
+    sha: "7466417ce11ed12e8c9b0367bb2f4a77e3d192ef",
+    owner: "claude2",
+    conclusion: "failure",
+  },
+  {
+    number: 9,
+    id: 49696507468,
+    sha: "053cdf0dcbf49db2421197a5e8c5c5a38addbbcb",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 190506,
+    receipt: "af5be71b040e1d322f3a29e42d5a722aee718e5a5d43aa212580a248ba7209fa",
+  },
+  {
+    number: 10,
+    id: 49702843105,
+    sha: "6fc6ab5681eb58f2cc3506a1404560cf75c38357",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 102978,
+    receipt: "dafb74f13c1ab3c1cc6ec274f4c0a966de7192ac1b55202728daf8862fef59ed",
+  },
+  {
+    number: 11,
+    id: 49710422019,
+    sha: "7bbd712a1e77e495ab69d11aadb228c520fd7dde",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 0,
+    receipt: "1f039e638b80c759e261225dbdda5374f675640ca93d222ace7ad3e24daba4f6",
+  },
+  {
+    number: 12,
+    id: 49722688884,
+    sha: "2a7b4bbca0ad15878d4b4f65b69cba7800395831",
+    owner: "claude2",
+    conclusion: "failure",
+  },
+  {
+    number: 13,
+    id: 49733750833,
+    sha: "c634bfb8cf58e6b2c3ec5cc4e7c966e768b0f4d8",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 114900,
+    receipt: "bfd7e88c570eeb590d605ad5658571866e78bb3974867d5ce1b785b127a3c0c5",
+  },
+  {
+    number: 14,
+    id: 49765085017,
+    sha: "39f44bd0d9db2c0c88beed81f99dee2e31ae2d54",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 138108,
+    receipt: "a540062a5d2f01abbde621470614a333f5e76278f145441217aa3cb14a8d7340",
+  },
+  {
+    number: 15,
+    id: 49964927767,
+    sha: "4fc871a1e3c40bbefd21b188d0788f83d5dda277",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 315609,
+    receipt: "2b3e53468f283c10bda2d7f64560a1b0dd6dd1078a51e29bd1719a2b25ebf538",
+  },
+  {
+    number: 16,
+    id: 50703447576,
+    sha: "07228799f15c605a68862981656183f8dff386a5",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 366276,
+    receipt: "bbfaf20331b5d46ae7b56de07613ee74c6ba670cc027d843cad50f0459c07df7",
+  },
+  {
+    number: 17,
+    id: 50847171779,
+    sha: "880757c543003ab2b4d35d6915cb7c5d844bed62",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 318147,
+    receipt: "e3a61b0cc8b0f6c50f707e5b0071c2d7fbcc9999ad45122eb8ff77b1f2ee1fd6",
+  },
+  {
+    number: 18,
+    id: 50866879350,
+    sha: "7b7d9adfcff9ea150cf3a5af7351c287a0a2da37",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 701349,
+    receipt: "5871d75519942b88a1e0396be0cdd8d8e3d7fd85723c20632e485c5abe31ee5d",
+  },
+  {
+    number: 19,
+    id: 50871366696,
+    sha: "601fd472fa74ac903e1164136bf2a1aa2a59a10a",
+    owner: "claude2",
+    conclusion: "success",
+  },
+  {
+    number: 20,
+    id: 50886658598,
+    sha: "7312aed6c300a864dda5b02d6d1a8263ad03043b",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 96948,
+    receipt: "f6dad2e60b9c380d04fadd05af66c2d529d41656668ea806070bffafc81f370d",
+  },
+  {
+    number: 21,
+    id: 50956886303,
+    sha: "bbc92cd8c61131c1abff88b9d84bca4b520407c3",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 615141,
+    receipt: "83bab3bfc4b37089413502c2548f994a284a01e69eeffb5f4b446cf15c1ab9ca",
+  },
+  {
+    number: 22,
+    id: 51012295807,
+    sha: "017f2ad4b500960e8adcea369fbcb85dd9725cd4",
+    owner: "claude2",
+    conclusion: "failure",
+  },
+  {
+    number: 23,
+    id: 51017955639,
+    sha: "c1f6ae1aa3fee0907a7845fe73e2c77896b221a9",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 160842,
+    receipt: "60be2e530635287e256b1805034fe4b551d08e8a83430a757ed47e4c48ea77f1",
+  },
+  {
+    number: 24,
+    id: 51023730700,
+    sha: "d00ed871e3791dbdec2f53d1a9b159f02f36d818",
+    owner: "claude2",
+    conclusion: "success",
+  },
+]);
+
+function savedReceipt(run) {
+  try {
+    return gunzipSync(
+      readFileSync(
+        new URL(`receipts/${run.databaseId}.json.gz`, import.meta.url),
+      ),
+    );
+  } catch {
+    return null;
+  }
 }
 
-function verifiedSuccessor(run, receipt) {
-  return (
-    run.databaseId === 49450363819 &&
-    run.headSha === "b489f69a8e170be4912ff79276d69da479a2fa6a" &&
-    run.headBranch === originalBranch &&
-    run.conclusion === "failure" &&
-    receipt?.prior_micros === 0 &&
-    createHash("sha256").update(JSON.stringify(receipt)).digest("hex") ===
-      "38afab0b8ef37b5e5a588d9bf334db2928f22d89ee1138eeaa3adcdd2a1cb4e5"
-  );
+function priceCall(call, run, scenario) {
+  if (
+    call.scenario !== scenario ||
+    call.candidate_sha !== run.headSha ||
+    Object.entries(profile).some(([key, value]) => call[key] !== value)
+  )
+    throw Error("budget_call_invalid");
+  return callCost(call).cost_micros;
 }
 
-// #3's own artifact also aged out before run 22 checked history, taking
-// with it the live download verifiedSuccessor above depends on. Run
-// 49450363819 downloaded and archived the exact bytes before they expired,
-// at .local/voice-e2e-live-provider-001-dev-4/b489f69a8/20261215T0326Z/receipt.json
-// (sha256 38afab0b8ef37b5e5a588d9bf334db2928f22d89ee1138eeaa3adcdd2a1cb4e5,
-// the same pin verifiedSuccessor checks). Use this preserved copy only when
-// the live download is gone; it still has to pass verifiedSuccessor's own
-// sha256 check below, so a tampered or wrong substitute is rejected exactly
-// as it would be for a live download.
-const pinnedExpiredSuccessorReceipt = {
-  calls: [
-    {
-      api: [
-        { kind: "pbx_admission", status_code: 401 },
-        { kind: "other", status_code: 401 },
-        { kind: "other", status_code: 401 },
-      ],
-      api_sha_match: true,
-      bye: 200,
-      call_id: "85342168-4359-46e2-92a4-20dbc4b8659b@127.0.0.1",
-      candidate_sha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
-      channel_sha256:
-        "c9e1994a45f1c60052c772c2e42107b869d7dbfa83d7ee80feda769a34113c50",
-      collector_errors: 0,
-      connections: 0,
-      cost_micros: 0,
-      counts: {
-        assignments: 0,
-        consumed: 0,
-        dispatch: 0,
-        jobs: 0,
-        orders: 0,
-        receipts: 0,
-        tasks: 0,
-      },
-      diagnostics: { codes: [], issues: [] },
-      elapsed_ms: 31019,
-      failures: [
-        { route: "other", status: 401 },
-        { route: "recovery", status: 401 },
-        { route: "recovery", status: 401 },
-      ],
-      final_session: null,
-      forwarded: 0,
-      geo: "isolated_geocoding_fixture",
-      geo_micros: 0,
-      invite: 200,
-      media_path: "ari_loopback",
-      model: "gemini-live-2.5-flash-native-audio",
-      passed: false,
-      pricingSha256:
-        "57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b",
-      project: "drts-dev-devcc-20260825",
-      protocol: "v1beta1",
-      provider: "gemini_live",
-      region: "us-central1",
-      rx: {
-        audible: 0,
-        lost: false,
-        packets: 0,
-        rtp_sha256:
-          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        wav_sha256:
-          "4f8734c5e13ac599e168cf247a51c1dd0758537ce00bf16d7fed1a3d14d07041",
-      },
-      scenario: "B01",
-      schema: {
-        migrationCount: 146,
-        migrationSha256:
-          "648689e0376f4404d3fd26fbf469eb12e55e2fccdc663d56d259e78daecb332c",
-        postgis: "3.7.0",
-        postgres: "16.16 (Debian 16.16-1.pgdg12+1)",
-      },
-      session: null,
-      stage: "admission",
-      synthetic: true,
-      tools: [],
-      turns: [],
-      tx: {
-        audible: 0,
-        lost: false,
-        packets: 1238,
-        rtp_sha256:
-          "a90d30144ffd3b2e13f4367bb1b647a35ca51fecbf9db49892d9a63c56b0b092",
-        wav_sha256:
-          "f5d58260ef4b4315af9ca8c013a2e66cfa70db0beea2f99b478e4226c784008d",
-      },
-      usage: [],
-      usage_upper_micros: 0,
-    },
-    {
-      api: [
-        { kind: "pbx_admission", status_code: 401 },
-        { kind: "other", status_code: 401 },
-        { kind: "other", status_code: 401 },
-      ],
-      api_sha_match: true,
-      bye: 200,
-      call_id: "0610a261-043e-4665-9952-666b51890e6d@127.0.0.1",
-      candidate_sha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
-      channel_sha256:
-        "27ff74d821b65fc94ae85e3c91c9ed836322c62264282335c5a59a9b27a6fe7f",
-      collector_errors: 0,
-      connections: 0,
-      cost_micros: 0,
-      counts: {
-        assignments: 0,
-        consumed: 0,
-        dispatch: 0,
-        jobs: 0,
-        orders: 0,
-        receipts: 0,
-        tasks: 0,
-      },
-      diagnostics: { codes: [], issues: [] },
-      elapsed_ms: 31013,
-      failures: [
-        { route: "other", status: 401 },
-        { route: "recovery", status: 401 },
-        { route: "recovery", status: 401 },
-      ],
-      final_session: null,
-      forwarded: 0,
-      geo: "isolated_geocoding_fixture",
-      geo_micros: 0,
-      invite: 200,
-      media_path: "ari_loopback",
-      model: "gemini-live-2.5-flash-native-audio",
-      passed: false,
-      pricingSha256:
-        "57ba28ce3b64635e391a806e048fee68faca402ee55ff41c73290da031a2817b",
-      project: "drts-dev-devcc-20260825",
-      protocol: "v1beta1",
-      provider: "gemini_live",
-      region: "us-central1",
-      rx: {
-        audible: 0,
-        lost: false,
-        packets: 0,
-        rtp_sha256:
-          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        wav_sha256:
-          "4f8734c5e13ac599e168cf247a51c1dd0758537ce00bf16d7fed1a3d14d07041",
-      },
-      scenario: "B01-reject",
-      schema: {
-        migrationCount: 146,
-        migrationSha256:
-          "648689e0376f4404d3fd26fbf469eb12e55e2fccdc663d56d259e78daecb332c",
-        postgis: "3.7.0",
-        postgres: "16.16 (Debian 16.16-1.pgdg12+1)",
-      },
-      session: null,
-      stage: "admission",
-      synthetic: true,
-      tools: [],
-      turns: [],
-      tx: {
-        audible: 0,
-        lost: false,
-        packets: 1238,
-        rtp_sha256:
-          "c5d32e0539364dbf65d5127f61dcb8eaf7d70e7d088580e35c69cb937d9d5f09",
-        wav_sha256:
-          "f5d58260ef4b4315af9ca8c013a2e66cfa70db0beea2f99b478e4226c784008d",
-      },
-      usage: [],
-      usage_upper_micros: 0,
-    },
-  ],
-  candidate_sha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
-  cumulative_micros: 0,
-  passed: false,
-  prior_micros: 0,
-  run_id: "49450363819",
-  run_micros: 0,
-  sim_channel: "full_booking",
-  stage: "finished",
-};
-
-// Run #21 (50956886303, bbc92cd8c6) metered one real B01 call before the
-// VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222 present_confirmation retry
-// storm exhausted this task's own authorizeBudget gate; it never dialed
-// B01-reject. The generic per-call loop below always rejects a call with
-// budget_stop=true, so this pinned receipt is the only accepted evidence
-// for that one metered call rather than a bare recomputation.
-const authorizedRunId = 50956886303;
-const authorizedRunSha = "bbc92cd8c61131c1abff88b9d84bca4b520407c3";
-function verifiedBudgetStop(run, receipt) {
-  return (
-    run.databaseId === authorizedRunId &&
-    run.headSha === authorizedRunSha &&
-    run.headBranch === "claude2/voice-e2e-live-provider-001-dev-4" &&
-    run.conclusion === "failure" &&
-    receipt?.stage === "budget_stop" &&
-    receipt?.run_id === String(run.databaseId) &&
-    receipt?.candidate_sha === run.headSha &&
-    Array.isArray(receipt?.calls) &&
-    receipt.calls.length === 1 &&
-    receipt.calls[0]?.scenario === "B01" &&
-    receipt.calls[0]?.candidate_sha === run.headSha &&
-    receipt.calls[0]?.budget_stop === true &&
-    receipt?.prior_micros === 2_607_546 &&
-    receipt?.cumulative_micros === 3_222_687 &&
-    createHash("sha256").update(JSON.stringify(receipt)).digest("hex") ===
-      "4f6276c15ea28e3e8b4e63c83b203b1dbf5199fbf39d83bdb578646f096848c5"
-  );
+// A live artifact always decides. The saved copy is read only when GitHub no
+// longer has one, and either must match the same pinned bytes.
+function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
+  const pin = pinnedRuns[run.number - 1];
+  if (
+    run.number !== pin?.number ||
+    run.databaseId !== pin.id ||
+    run.headSha !== pin.sha ||
+    run.headBranch !== `${pin.owner}/${authorized.branch.split("/")[1]}` ||
+    run.conclusion !== pin.conclusion
+  )
+    throw Error("budget_history_invalid");
+  const live = receiptFor(run);
+  if (!pin.receipt) {
+    if (live != null || !hasNoSpendEvidence(jobsFor(run)))
+      throw Error("budget_receipt_invalid");
+    return 0;
+  }
+  const bytes = live ?? savedFor(run);
+  if (
+    bytes == null ||
+    createHash("sha256").update(bytes).digest("hex") !== pin.receipt
+  )
+    throw Error("budget_receipt_invalid");
+  // The bytes are the original. Recompute the cost anyway, and require each
+  // receipt that carries totals to continue from the runs before it.
+  const receipt = JSON.parse(bytes);
+  let cost = 0;
+  for (const [i, call] of receipt.calls.entries())
+    cost += priceCall(call, run, cases[i]);
+  if (
+    receipt.run_id !== String(run.databaseId) ||
+    receipt.candidate_sha !== run.headSha ||
+    cost !== pin.micros ||
+    (receipt.prior_micros !== undefined &&
+      (receipt.prior_micros !== spent ||
+        receipt.cumulative_micros !== spent + cost))
+  )
+    throw Error("budget_receipt_invalid");
+  return cost;
 }
 
-export function priorSpend(env, runs, receiptFor, jobsFor) {
+// receiptFor returns the exact bytes of a live receipt, or null when GitHub
+// no longer has one. It throws when it cannot tell.
+export function priorSpend(
+  env,
+  runs,
+  receiptFor,
+  jobsFor,
+  savedFor = savedReceipt,
+) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
   // literal match against the current branch, so a handoff to a new owner
@@ -304,9 +343,7 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     .sort((a, b) => a.number - b.number);
   if (history.length !== number - 1) throw Error("budget_history_missing");
   const authorizedRun =
-    number === 23 &&
-    env.GITHUB_HEAD_REF === "claude2/voice-e2e-live-provider-001-dev-4";
-  let verifyBoot = false;
+    number === authorized.number && env.GITHUB_HEAD_REF === authorized.branch;
   let spent = 0;
   for (const [index, run] of history.entries()) {
     if (
@@ -319,6 +356,10 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
       !/^[a-f0-9]{40}$/.test(run.headSha)
     )
       throw Error("budget_history_invalid");
+    if (authorizedRun) {
+      spent += pinnedCost(run, spent, { receiptFor, savedFor, jobsFor });
+      continue;
+    }
     if (
       run.number === 1 &&
       run.databaseId === buildFailure.id &&
@@ -326,35 +367,19 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
       run.conclusion === "failure"
     )
       continue;
-    let receipt = receiptFor(run);
-    // #3's own artifact aged out too; fall back to the preserved copy only
-    // when the live download is gone, never in place of a live receipt.
-    if (receipt == null && verifyBoot && run.number === 3)
-      receipt = pinnedExpiredSuccessorReceipt;
-    if (verifyBoot && run.number === 3 && !verifiedSuccessor(run, receipt))
-      throw Error("budget_receipt_invalid");
-    if (receipt == null) {
-      const jobs = jobsFor(run);
-      if (authorizedRun && run.number === 2) {
-        if (!archivedBoot(run, jobs)) throw Error("budget_receipt_invalid");
-        verifyBoot = true;
-        continue;
-      }
-      if (!hasNoSpendEvidence(jobs)) throw Error("budget_receipt_invalid");
+    const bytes = receiptFor(run);
+    if (bytes == null) {
+      if (!hasNoSpendEvidence(jobsFor(run)))
+        throw Error("budget_receipt_invalid");
       continue;
     }
+    const receipt = JSON.parse(bytes);
     if (
       receipt.sim_channel !== "full_booking" ||
       receipt.run_id !== String(run.databaseId) ||
       receipt.candidate_sha !== run.headSha
     )
       throw Error("budget_receipt_invalid");
-    if (authorizedRun && run.number === 21) {
-      if (!verifiedBudgetStop(run, receipt))
-        throw Error("budget_receipt_invalid");
-      spent += callCost(receipt.calls[0]).cost_micros;
-      continue;
-    }
     // run.mjs only creates a call once corpus() (stage "synthesis", with the
     // caller's own "caller_check" sub-stage) finishes without throwing. A
     // receipt stuck at either stage, with no calls yet and the budget gate's
@@ -380,72 +405,85 @@ export function priorSpend(env, runs, receiptFor, jobsFor) {
     )
       throw Error("budget_receipt_invalid");
     for (const [i, call] of receipt.calls.entries()) {
-      if (
-        call.scenario !== cases[i] ||
-        call.candidate_sha !== run.headSha ||
-        Object.entries(profile).some(([key, value]) => call[key] !== value) ||
-        call.budget_stop
-      )
-        throw Error("budget_call_invalid");
-      spent += callCost(call).cost_micros;
+      if (call.budget_stop) throw Error("budget_call_invalid");
+      spent += priceCall(call, run, cases[i]);
     }
   }
-  if (authorizedRun && spent !== 3_222_687)
+  if (authorizedRun && spent !== authorized.micros)
     throw Error("budget_history_invalid");
   return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
 }
 
+const runGh = (...args) =>
+  execFileSync("gh", args, {
+    encoding: "utf8",
+    timeout: 30000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+// Every request here is a read. A short outage must not use up the single
+// authorized run number, so try three times before failing closed.
+function attempt(read) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return read();
+    } catch (error) {
+      if (tries === 3) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, tries * 500);
+    }
+  }
+}
+
 // Run only on the hosted runner, before cloud auth. Never echo artifact data
 // or gh output to the public log. Download by exact run ID and head SHA.
-export function checkHistory(env) {
-  const gh = (...args) =>
-    execFileSync("gh", args, {
-      encoding: "utf8",
-      timeout: 30000,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  const runs = JSON.parse(
-    gh(
-      "run",
-      "list",
-      "--workflow",
-      "voice-full-booking-sim.yml",
-      "--limit",
-      env.GITHUB_RUN_NUMBER,
-      "--json",
-      "number,databaseId,attempt,status,event,headBranch,headSha,conclusion",
-    ),
-  );
-  const receiptFor = (run) => {
-    const dir = mkdtempSync(join(env.RUNNER_TEMP, "voice-cost-"));
-    try {
+export function checkHistory(env, gh = runGh) {
+  const actions = `repos/${env.GITHUB_REPOSITORY}/actions/runs`;
+  const runs = attempt(() =>
+    JSON.parse(
       gh(
         "run",
-        "download",
-        String(run.databaseId),
-        "--name",
-        `full-booking-${run.databaseId}-${run.headSha}`,
-        "--dir",
-        dir,
+        "list",
+        "--workflow",
+        "voice-full-booking-sim.yml",
+        "--limit",
+        env.GITHUB_RUN_NUMBER,
+        "--json",
+        "number,databaseId,attempt,status,event,headBranch,headSha,conclusion",
+      ),
+    ),
+  );
+  // Only GitHub's own artifact list can say that a receipt is gone. A failed
+  // request or download is not evidence of expiry.
+  const receiptFor = (run) =>
+    attempt(() => {
+      const { total_count, artifacts } = JSON.parse(
+        gh("api", `${actions}/${run.databaseId}/artifacts?per_page=100`),
       );
-      return JSON.parse(readFileSync(join(dir, "receipt.json"), "utf8"));
-    } catch {
-      return null;
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  };
-  const jobsFor = (run) => {
-    try {
-      return JSON.parse(
+      if (!Array.isArray(artifacts) || artifacts.length !== total_count)
+        throw Error("budget_receipt_invalid");
+      const name = `full-booking-${run.databaseId}-${run.headSha}`;
+      const live = artifacts.filter((a) => a.expired !== true);
+      if (!live.length) return null;
+      if (live.length !== 1 || live[0].name !== name)
+        throw Error("budget_receipt_invalid");
+      const dir = mkdtempSync(join(env.RUNNER_TEMP, "voice-cost-"));
+      try {
         gh(
-          "api",
-          `repos/${env.GITHUB_REPOSITORY}/actions/runs/${run.databaseId}/jobs`,
-        ),
-      ).jobs;
-    } catch {
-      return null;
-    }
-  };
+          "run",
+          "download",
+          String(run.databaseId),
+          "--name",
+          name,
+          "--dir",
+          dir,
+        );
+        return readFileSync(join(dir, "receipt.json"));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  const jobsFor = (run) =>
+    attempt(() => JSON.parse(gh("api", `${actions}/${run.databaseId}/jobs`)))
+      .jobs;
   return priorSpend(env, runs, receiptFor, jobsFor);
 }

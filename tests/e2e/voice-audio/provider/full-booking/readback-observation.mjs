@@ -1,16 +1,50 @@
 import { readbackClock } from "./readback-ipc.mjs";
 
+// Lists of small rows. Each keeps its latest entries and counts the rest in
+// dropped_rows, so a receipt with dropped_rows=0 lists every occurrence.
+const abortNames = ["none", "TimeoutError", "AbortError", "other"];
+const isFlag = (value) => value === 0 || value === 1;
+const rowLists = {
+  changes: {
+    limit: 20,
+    shape: {
+      code: (value) => Number.isSafeInteger(value) && value >= 0 && value <= 6,
+      ms: 0,
+      frames: 0,
+      provider_frames: 0,
+    },
+  },
+  turns: { limit: 200, shape: { ms: 0, interrupted: isFlag, output: isFlag } },
+  nudges: { limit: 40, shape: { ms: 0, output_ms: null } },
+  attempts: {
+    limit: 40,
+    shape: {
+      begin_ms: 0,
+      end_ms: null,
+      completed: isFlag,
+      abort: (value) => abortNames.includes(value),
+      abort_ms: null,
+    },
+  },
+};
+
 // Installed only in the single-call worker child. The worker emits this event
 // after the playback boundary and the API acknowledgement. Caller-side drain
 // and RTP evidence remain independent. Keep no arguments, audio or error text.
 function emptyStats() {
   return {
+    turns: [],
+    nudges: [],
+    attempts: [],
+    dropped_rows: 0,
     empty_turn_nudges: 0,
     confirmation_reasks: 0,
     confirmation_retry_limits: 0,
     starts: 0,
     start_ms: [],
     completed: 0,
+    interrupted: 0,
+    interrupted_ms: [],
     created: 0,
     cleared: 0,
     capacity_stops: 0,
@@ -56,19 +90,28 @@ function emptyStats() {
   };
 }
 
-// Only this fixed numeric schema can cross from worker IPC into a receipt.
+function addRow(stats, key, row) {
+  const rows = stats[key];
+  if (rows.length === rowLists[key].limit) {
+    rows.shift();
+    stats.dropped_rows++;
+  }
+  rows.push(row);
+  return row;
+}
+
+// Only this fixed schema can cross from worker IPC into a receipt. Every
+// value is a number except the abort name, which is one of abortNames.
 export function validReadbackStats(stats) {
   function matches(value, shape, key) {
     if (shape === null && value === null) return true;
-    if (key === "changes")
+    if (typeof shape === "function") return shape(value);
+    const list = rowLists[key];
+    if (list)
       return (
         Array.isArray(value) &&
-        value.length <= 20 &&
-        value.every(
-          (entry) =>
-            matches(entry, { code: 0, ms: 0, frames: 0, provider_frames: 0 }) &&
-            entry.code <= 6,
-        )
+        value.length <= list.limit &&
+        value.every((entry) => matches(entry, list.shape))
       );
     if (Array.isArray(shape))
       return (
@@ -94,17 +137,17 @@ export function validReadbackStats(stats) {
 
 // NativeVoiceCallRoute assigns completedReadback immediately before the
 // completion event. Observe the actual field there, and its only reset site.
-// No field setters, extra product calls, promise continuations or callback
-// substitutions. Only a synchronous audio_output can reserve or cancel.
+// No field setters, extra product calls or promise continuations. The only
+// substituted callback is the readback player, in watchPlayer below. Only a
+// synchronous audio_output can reserve or cancel.
 function observeOwnership({ route, echo, wrap, observation }) {
   const { stats, now } = observation;
   const routes = new WeakMap();
+  const attempts = new WeakMap();
   const references = new WeakMap();
   let output;
   function transition(code) {
-    const changes = stats.changes;
-    if (changes.length === 20) changes.shift();
-    changes.push({
+    addRow(stats, "changes", {
       code,
       ms: now(),
       frames: Math.floor(stats.follow_up_samples / 160),
@@ -112,9 +155,48 @@ function observeOwnership({ route, echo, wrap, observation }) {
     });
     observation.onChange?.();
   }
+  // The abort signal of a readback exists only as an argument to its player.
+  // Pass the same arguments, receiver and returned promise through. The
+  // listener is registered first, so it reads the reason before the player
+  // reacts. An abort after the readback has settled is not recorded.
+  function watchPlayer(target) {
+    const { options } = target;
+    const play = options?.playConfirmationReadback;
+    if (typeof play !== "function") return;
+    const session = target.duplexSession;
+    target.options = {
+      ...options,
+      playConfirmationReadback(...args) {
+        const attempt = addRow(stats, "attempts", {
+          begin_ms: now(),
+          end_ms: null,
+          completed: 0,
+          abort: "none",
+          abort_ms: null,
+        });
+        attempts.set(session, attempt);
+        const signal = args[1];
+        const aborted = () => {
+          if (attempt.end_ms !== null || attempt.abort_ms !== null) return;
+          const name = signal.reason?.name;
+          attempt.abort =
+            name === "TimeoutError" || name === "AbortError" ? name : "other";
+          attempt.abort_ms = now();
+          observation.onChange?.();
+        };
+        if (signal?.aborted) aborted();
+        else signal?.addEventListener("abort", aborted, { once: true });
+        observation.onChange?.();
+        return play.apply(options, args);
+      },
+    };
+  }
   wrap(route, "handleDuplexEvent", function (original, args) {
     const event = args[0];
-    if (event.kind === "tool_proposal") routes.set(this.duplexSession, this);
+    if (event.kind === "tool_proposal" && !routes.has(this.duplexSession)) {
+      routes.set(this.duplexSession, this);
+      watchPlayer(this);
+    }
     if (event.kind !== "audio_output" || !this.completedReadback)
       return original.apply(this, args);
     stats.follow_up_deltas++;
@@ -186,7 +268,14 @@ function observeOwnership({ route, echo, wrap, observation }) {
     }
     return result;
   });
-  return (session) => {
+  return (session, completed) => {
+    // Without an event the connection was retired and end_ms stays null.
+    const attempt = attempts.get(session);
+    if (attempt?.end_ms === null) {
+      attempt.end_ms = now();
+      attempt.completed = Number(completed);
+    }
+    if (!completed) return;
     const current = routes.get(session);
     if (
       !current?.completedReadback ||
@@ -212,10 +301,41 @@ export function observeReadback({
     typeof gemini.beginConfirmationInput === "function",
   );
   const active = () => completedAt !== undefined;
+  // State of the provider turn in progress on the main socket.
+  let interrupted = false;
+  let output = false;
+  let waiting;
   const observation = {
     active,
     stats,
     now,
+    // Output means audio or a tool call on the wire. Text and usage do not
+    // count. seq is the frame's arrival order, so a frame that arrived before
+    // a prompt but was decoded after it cannot count as its answer.
+    frame({ seq, at, produced, content }) {
+      if (produced) {
+        output = true;
+        if (waiting && seq > waiting.seq) {
+          waiting.row.output_ms = at;
+          waiting = undefined;
+          observation.onChange?.();
+        }
+      }
+      if (content?.interrupted === true) interrupted = true;
+      if (content?.turnComplete !== true) return;
+      addRow(stats, "turns", {
+        ms: at,
+        interrupted: Number(interrupted),
+        output: Number(output),
+      });
+      interrupted = output = false;
+      observation.onChange?.();
+    },
+    nudged(seq, at) {
+      stats.empty_turn_nudges++;
+      const row = addRow(stats, "nudges", { ms: at, output_ms: null });
+      waiting = { seq, row };
+    },
     respond(at) {
       if (stats.respond_ms === null || at < stats.respond_ms) {
         stats.respond_ms = at;
@@ -236,16 +356,22 @@ export function observeReadback({
     });
   }
 
-  const created =
+  const settled =
     typeof route.handleDuplexEvent === "function"
       ? observeOwnership({ route, echo, wrap, observation })
       : undefined;
   wrap(gemini, "appendApplicationEvent", function (original, args) {
-    if (args[0]?.event_type === "confirmation_readback_completed") {
+    const type = args[0]?.event_type;
+    if (type === "confirmation_readback_completed") {
       completedAt ??= performance.now();
       stats.completed++;
       stats.playback_ms ??= now();
-      created?.(this);
+      settled?.(this, true);
+      observation.onChange?.();
+    } else if (type === "confirmation_readback_interrupted") {
+      stats.interrupted++;
+      if (stats.interrupted_ms.length < 10) stats.interrupted_ms.push(now());
+      settled?.(this, false);
       observation.onChange?.();
     }
     return original.apply(this, args);

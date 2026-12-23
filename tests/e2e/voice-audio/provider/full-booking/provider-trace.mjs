@@ -111,7 +111,7 @@ function projectCall(call, contracts) {
 const digest = (id) =>
   typeof id === "string" && id ? hashOpaqueId(id) : undefined;
 
-function observeRecovery(data, readback) {
+function observeRecovery(data, readback, seq, at) {
   let content;
   try {
     content = JSON.parse(data).clientContent;
@@ -123,7 +123,7 @@ function observeRecovery(data, readback) {
   if (turn?.role !== "user" || turn.parts?.length !== 1) return;
   const text = turn.parts[0]?.text;
   if (typeof text !== "string") return;
-  if (text.startsWith("[EMPTY_TURN] ")) readback.stats.empty_turn_nudges++;
+  if (text.startsWith("[EMPTY_TURN] ")) readback.nudged(seq, at);
   else if (text.startsWith("[CONFIRMATION_ANSWER_DISCARDED] "))
     readback.stats.confirmation_reasks++;
   else if (text.startsWith("[CONFIRMATION_ANSWER_RETRY_LIMIT] "))
@@ -172,7 +172,8 @@ export function observeVertex(
       this.addEventListener("message", ({ data }) => {
         const seq = ++sequence;
         const counts = dialogue();
-        const arrival = readback?.active() ? readback.now() : null;
+        const at = readback ? readback.now() : null;
+        const arrival = readback?.active() ? at : null;
         enqueue(async () => {
           let frame;
           try {
@@ -194,18 +195,25 @@ export function observeVertex(
             // As before, unreadable inbound usage must stop billing.
             return stop();
           }
+          const content = frame.serverContent;
+          const parts = content?.modelTurn?.parts;
+          const audio =
+            Array.isArray(parts) &&
+            parts.some((part) =>
+              part?.inlineData?.mimeType?.startsWith?.("audio/"),
+            );
+          if (readback && socket === 1)
+            readback.frame({
+              seq,
+              at,
+              content,
+              produced: audio || !!frame.toolCall?.functionCalls?.length,
+            });
           if (counts) {
-            const content = frame.serverContent;
             if (content?.interrupted === true) counts.interrupted++;
             if (content?.turnComplete === true) counts.turn_complete++;
             if (frame.toolCall) counts.tool_call++;
             if (frame.goAway) counts.go_away++;
-            const parts = content?.modelTurn?.parts;
-            const audio =
-              Array.isArray(parts) &&
-              parts.some((part) =>
-                part?.inlineData?.mimeType?.startsWith?.("audio/"),
-              );
             if (audio) counts.audio++;
             // Snapshot transitions promptly. The periodic publisher samples
             // sustained audio without adding an IPC write per frame.
@@ -268,7 +276,7 @@ export function observeVertex(
           typeof data === "string" &&
           data.includes('"clientContent"')
         ) {
-          observeRecovery(data, readback);
+          observeRecovery(data, readback, sequence, sentAt);
         }
         const counts = dialogue();
         if (

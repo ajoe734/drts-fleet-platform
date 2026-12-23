@@ -7,7 +7,10 @@ import { publishReadback } from "./readback-ipc.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
 import echo from "../../../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts";
 import {
@@ -42,7 +45,7 @@ import {
   stopMicros,
   pardonLimit,
 } from "./policy.mjs";
-import { priorSpend } from "./prior-spend.mjs";
+import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
 import {
   README_PATH,
   needsIsolatedCall,
@@ -76,6 +79,18 @@ import {
   observeChild,
   projectLocationDiagnostics,
 } from "./runtime.mjs";
+
+// The gate reads receipt bytes. Synthetic histories below build objects.
+const priorSpend = (env, runs, receiptFor, jobsFor) =>
+  priceHistory(
+    env,
+    runs,
+    (run) => {
+      const receipt = receiptFor(run);
+      return receipt == null ? null : JSON.stringify(receipt);
+    },
+    jobsFor,
+  );
 
 const apiArgs = {
   run: { runId: "unit", connectionString: "isolated" },
@@ -644,15 +659,13 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
-test("the raised US$8 task cap authorizes run 22 at the exact approved cumulative spend and rejects beyond it", () => {
-  // 2,607,546 (through run 19) + 615,141 (run 21's single metered B01 call,
-  // stopped by the budget gate before VOICE-READBACK-REPRESENT-IDEMPOTENT-
-  // 20261222 fixed the present_confirmation retry storm) = 3,222,687, the
-  // user-approved 2026-12-22 cumulative spend. Both pending calls (2 *
-  // callLimitMicros = 1_500_000) must still fit under the new threshold
-  // (8_000_000 - 500_000 = 7_500_000), unchanged formula, raised cap.
-  assert.equal(authorizeBudget(22, 1, 3_222_687), 3_222_687);
-  assert.throws(() => authorizeBudget(22, 1, 6_000_001), /budget_exhausted/);
+test("the US$8 task cap admits both calls of run 25 at the verified cumulative spend and rejects beyond it", () => {
+  // 3,222,687 through run 21 plus 160,842 for run 23. Runs 22 and 24 never
+  // created a job. Both pending calls (2 * callLimitMicros = 1,500,000) must
+  // fit under 8,000,000 - 500,000.
+  assert.equal(authorizeBudget(25, 1, 3_383_529), 3_383_529);
+  assert.throws(() => authorizeBudget(25, 2, 3_383_529), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(25, 1, 6_000_001), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -1015,136 +1028,6 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
     assert.fail("jobsFor should only be consulted for runs without a receipt");
   };
   assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
-  // An expired artifact must not be replaced by generic zero spend
-  // evidence or an unverified successor with prior_micros set to zero.
-  // Run 21 (50956886303, bbc92cd8c6) metered one B01 call and hit this
-  // task's own US$8 budget gate before dialing B01-reject. Run 22
-  // (51012295807, 017f2ad4b) then failed closed at this very budget gate
-  // before job creation (its own create/execute steps are both skipped, so
-  // it is zero spend), which is why the pending run is 23, not 21 or 22.
-  const authorizedRun21 = {
-    ...base,
-    number: 21,
-    databaseId: 50956886303,
-    headSha: "bbc92cd8c61131c1abff88b9d84bca4b520407c3",
-    headBranch: claude2Branch,
-    conclusion: "failure",
-  };
-  const authorizedRun22 = {
-    ...base,
-    number: 22,
-    databaseId: 51012295807,
-    headSha: "017f2ad4b500960e8adcea369fbcb85dd9725cd4",
-    headBranch: claude2Branch,
-    conclusion: "failure",
-  };
-  const through22 = history.concat(
-    Array.from({ length: 12 }, (_, i) => ({
-      ...base,
-      number: i + 9,
-      databaseId: i + 9,
-      headSha: "c".repeat(40),
-      headBranch: claude2Branch,
-      conclusion: "skipped",
-    })),
-    [authorizedRun21, authorizedRun22],
-  );
-  const current = { ...env, GITHUB_RUN_NUMBER: "23" };
-  const bootJob = {
-    name: jobName,
-    id: 152204651679,
-    run_id: 49445262508,
-    conclusion: "failure",
-    steps: [
-      { name: executeStep, conclusion: "failure" },
-      { name: "Run actions/upload-artifact@v4", conclusion: "success" },
-    ],
-  };
-  const skipped = [{ name: jobName, conclusion: "skipped" }];
-  const missingBoot = (r) =>
-    r.number === 2
-      ? null
-      : r.number === 3
-        ? { ...receiptFor(r), prior_micros: 0 }
-        : receiptFor(r);
-  // Runs 21 and 22 have no receipt here (receiptFor only knows runs 2-6) and
-  // the default jobs() treats every run past 8 as whole-job-skipped, so both
-  // are wrongly priced as zero spend; the final cumulative check must still
-  // fail closed rather than silently accept the generic recomputation.
-  const jobs = (r) => (r.number <= 8 ? jobsFor(r) : skipped);
-  assert.throws(
-    () => priorSpend(current, through22, receiptFor, jobs),
-    /budget_history_invalid/,
-  );
-  for (const proof of [skipped, [bootJob]]) {
-    assert.throws(
-      () =>
-        priorSpend(current, through22, missingBoot, (r) =>
-          r.number === 2 ? proof : jobs(r),
-        ),
-      /budget_receipt_invalid/,
-    );
-  }
-  // #3's own artifact also aged out, so receiptFor returns null for it too
-  // once #2's archivedBoot evidence is accepted. prior-spend.mjs must fall
-  // back to its own preserved copy of the exact byte-identical artifact
-  // rather than failing closed on the missing download, but that pinned
-  // copy still only matches the one real run (49450363819, b489f69a8):
-  // a lookalike run at the same number with any field changed must still
-  // be rejected, the same as a lookalike receipt would be.
-  const missingBootAndSuccessor = (r) =>
-    r.number === 2 || r.number === 3 ? null : receiptFor(r);
-  const wrongSuccessorRun = through22.map((r) =>
-    r.number === 3 ? { ...r, headSha: "d".repeat(40) } : r,
-  );
-  assert.throws(
-    () =>
-      priorSpend(current, wrongSuccessorRun, missingBootAndSuccessor, (r) =>
-        r.number === 2 ? [bootJob] : jobs(r),
-      ),
-    /budget_receipt_invalid/,
-  );
-  // Run 21's pinned budget-stop receipt: every scalar field the gate checks
-  // matches the real receipt (run_id, candidate_sha, stage, prior/cumulative
-  // micros, the single B01 call with budget_stop=true), but it is not the
-  // byte-identical 69KB production receipt (33 usage samples), so the
-  // sha256 pin must still reject this lookalike rather than trust the
-  // scalar fields alone.
-  const lookalikeBudgetStop = {
-    sim_channel: "full_booking",
-    run_id: String(authorizedRun21.databaseId),
-    candidate_sha: authorizedRun21.headSha,
-    stage: "budget_stop",
-    prior_micros: 2_607_546,
-    cumulative_micros: 3_222_687,
-    run_micros: 615_141,
-    calls: [
-      {
-        ...profile,
-        scenario: "B01",
-        candidate_sha: authorizedRun21.headSha,
-        budget_stop: true,
-        connections: 1,
-        geo_micros: 0,
-        usage: [
-          {
-            socket: 1,
-            ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
-          },
-        ],
-      },
-    ],
-  };
-  assert.throws(
-    () =>
-      priorSpend(
-        current,
-        through22,
-        (r) => (r.number === 21 ? lookalikeBudgetStop : receiptFor(r)),
-        jobs,
-      ),
-    /budget_receipt_invalid/,
-  );
   // Run 7's job data alone no longer shows the whole-job skip.
   assert.throws(() =>
     priorSpend(env, history, receiptFor, (run) =>
@@ -1180,6 +1063,232 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       jobsFor,
     ),
   );
+});
+
+// Exactly what GitHub returned for runs 1 to 24, and the preserved receipts.
+const github = JSON.parse(
+  readFileSync(new URL("receipts/github-history.json", import.meta.url)),
+);
+const run25 = {
+  GITHUB_RUN_NUMBER: "25",
+  GITHUB_RUN_ATTEMPT: "1",
+  GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
+  GITHUB_REPOSITORY: "owner/repository",
+};
+const unbilled = [1, 7, 8, 12, 19, 22, 24];
+const receipted = github.runs
+  .map((run) => run.number)
+  .filter((number) => !unbilled.includes(number));
+const original = (run) =>
+  gunzipSync(
+    readFileSync(
+      new URL(`receipts/${run.databaseId}.json.gz`, import.meta.url),
+    ),
+  );
+const live = (run) => (unbilled.includes(run.number) ? null : original(run));
+const jobsOf = (run) => github.jobs[run.number] ?? null;
+const expired = () => null;
+const edit = (number, change) =>
+  github.runs.map((run) => (run.number === number ? change(run) : run));
+
+test("run 25 prices the real history at US$3.383529 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 24);
+  assert.equal(priceHistory(run25, github.runs, live, jobsOf), 3_383_529);
+  assert.equal(priceHistory(run25, github.runs, expired, jobsOf), 3_383_529);
+  // A live receipt decides alone. The preserved copy is not even read.
+  assert.equal(
+    priceHistory(run25, github.runs, live, jobsOf, () =>
+      assert.fail("a live receipt must not consult the copy"),
+    ),
+    3_383_529,
+  );
+  // Exactly the receipted runs need a copy once everything has expired.
+  const read = [];
+  priceHistory(run25, github.runs, expired, jobsOf, (run) => {
+    read.push(run.number);
+    return original(run);
+  });
+  assert.deepEqual(read, receipted);
+  // Any other run25 run or branch must bring its own evidence.
+  for (const [number, runs] of [
+    ["24", github.runs.slice(0, 23)],
+    ["26", [...github.runs, { ...github.runs[23], number: 25 }]],
+  ])
+    assert.throws(() =>
+      priceHistory(
+        { ...run25, GITHUB_RUN_NUMBER: number },
+        runs,
+        expired,
+        jobsOf,
+      ),
+    );
+  assert.throws(() =>
+    priceHistory(
+      {
+        ...run25,
+        GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
+      },
+      github.runs,
+      expired,
+      jobsOf,
+    ),
+  );
+});
+
+test("run 25 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+  const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
+    assert.throws(
+      () => priceHistory(run25, runs, receiptFor, jobs, savedFor),
+      /budget_(receipt|history)_invalid/,
+    );
+  for (const number of receipted) {
+    const at = (value, otherwise) => (run) =>
+      run.number === number ? value(run) : otherwise(run);
+    const reformatted = (run) => JSON.stringify(JSON.parse(original(run)));
+    const cheaper = (run) => {
+      const receipt = JSON.parse(original(run));
+      receipt.calls = receipt.calls.slice(1);
+      return JSON.stringify(receipt);
+    };
+    const swapped = () =>
+      original(github.runs[receipted.find((other) => other !== number) - 1]);
+    for (const altered of [reformatted, cheaper, swapped]) {
+      // An intact copy never rescues a live receipt that does not match.
+      reject(at(altered, live), original);
+      reject(expired, at(altered, original));
+    }
+    reject(expired, at(expired, original));
+    // Job data showing execution is never enough without the receipt.
+    reject(expired, at(expired, original), github.runs, () => [
+      { ...github.jobs[7][0] },
+    ]);
+  }
+  for (const number of unbilled) {
+    // A receipt that should not exist, or no proof that nothing was created.
+    reject(
+      (run) => (run.number === number ? original(github.runs[1]) : live(run)),
+      original,
+    );
+    for (const jobs of [
+      null,
+      [],
+      github.jobs[8].map((job) => ({
+        ...job,
+        steps: job.steps.map((step) => ({ ...step, conclusion: "success" })),
+      })),
+    ])
+      reject(expired, original, github.runs, (run) =>
+        run.number === number ? jobs : jobsOf(run),
+      );
+  }
+});
+
+test("run 25 rejects a history with any run missing, extra, repeated or different", () => {
+  const reject = (runs) =>
+    assert.throws(
+      () => priceHistory(run25, runs, expired, jobsOf),
+      /budget_history_(invalid|missing)/,
+    );
+  for (const { number } of github.runs) {
+    const without = github.runs.filter((run) => run.number !== number);
+    const run = github.runs[number - 1];
+    reject(without);
+    reject([...github.runs, run]);
+    reject([...without, github.runs[number % 24]]);
+    for (const change of [
+      { databaseId: run.databaseId + 1 },
+      { headSha: "d".repeat(40) },
+      { headBranch: "gemini2/voice-e2e-live-provider-001-dev-4" },
+      { headBranch: "claude2/other-task" },
+      { conclusion: "cancelled" },
+      { attempt: 2 },
+      { status: "in_progress" },
+      { event: "workflow_dispatch" },
+    ])
+      reject(edit(number, (value) => ({ ...value, ...change })));
+  }
+  reject([...github.runs, { ...github.runs[23], number: 0 }]);
+});
+
+test("the history gate treats an artifact as expired only when GitHub's own list says so", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "voice-history-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.mock.method(Atomics, "wait", () => "timed-out");
+  const env = { ...run25, RUNNER_TEMP: root };
+  const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
+  const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
+  const lively = new Set([15, 16, 17, 18, 20, 21, 23]);
+  const peer = ({ listed, artifacts, download, flaky } = {}) => {
+    const calls = [];
+    const failed = new Set();
+    const gh = (...args) => {
+      calls.push(args);
+      // The download directory differs on every attempt.
+      const key = args.slice(0, 3).join(" ");
+      if (flaky && !failed.has(key)) {
+        failed.add(key);
+        throw Error("synthetic outage");
+      }
+      if (args[0] === "run" && args[1] === "list")
+        return JSON.stringify(github.runs);
+      if (args[0] === "run" && args[1] === "download") {
+        const run = byId.get(Number(args[2]));
+        assert.equal(args[4], nameOf(run));
+        if (download) return download(run, args[6]);
+        writeFileSync(join(args[6], "receipt.json"), original(run));
+        return "";
+      }
+      assert.equal(args[0], "api");
+      const [, id, kind] =
+        /^repos\/owner\/repository\/actions\/runs\/(\d+)\/(artifacts|jobs)/.exec(
+          args[1],
+        );
+      const run = byId.get(Number(id));
+      if (kind === "jobs") return JSON.stringify({ jobs: jobsOf(run) });
+      const list =
+        artifacts?.(run) ??
+        ((listed ?? lively).has(run.number)
+          ? [{ name: nameOf(run), expired: false }]
+          : []);
+      return JSON.stringify({ total_count: list.length, artifacts: list });
+    };
+    return { gh, calls };
+  };
+  const downloads = ({ calls }) =>
+    calls.filter((args) => args[1] === "download").length;
+  const today = peer();
+  assert.equal(checkHistory(env, today.gh), 3_383_529);
+  assert.equal(downloads(today), 7);
+  const later = peer({ listed: new Set() });
+  assert.equal(checkHistory(env, later.gh), 3_383_529);
+  assert.equal(downloads(later), 0);
+  const flagged = peer({
+    artifacts: (run) =>
+      receipted.includes(run.number)
+        ? [{ name: nameOf(run), expired: true }]
+        : [],
+  });
+  assert.equal(checkHistory(env, flagged.gh), 3_383_529);
+  assert.equal(downloads(flagged), 0);
+  // One failure per request recovers. A lasting one is not expiry.
+  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 3_383_529);
+  const refuse = () => {
+    throw Error("synthetic outage");
+  };
+  for (const bad of [
+    { download: refuse },
+    { download: (_run, dir) => writeFileSync(join(dir, "receipt.json"), "{}") },
+    { download: () => "" },
+    { artifacts: refuse },
+    { artifacts: () => [{ name: "unexpected", expired: false }] },
+    {
+      artifacts: (run) => [
+        { name: nameOf(run), expired: false },
+        { name: nameOf(run), expired: false },
+      ],
+    },
+  ])
+    assert.throws(() => checkHistory(env, peer(bad).gh));
 });
 
 test("a receipt stuck at synthesis or caller_check before any call counts as zero spend only when calls are empty and the budget gate's own figures match history, otherwise it fails closed", () => {
@@ -2710,7 +2819,9 @@ test("readback measures the actual route and main socket only after completion",
     event_type: "confirmation_readback_interrupted",
   });
   assert.equal(readback.active(), false);
-  assert.equal(changes, 0);
+  assert.equal(changes, 1);
+  assert.equal(stats.interrupted, 1);
+  assert.equal(stats.interrupted_ms.length, 1);
   session.appendApplicationEvent({
     event_type: "confirmation_readback_completed",
     public_projection: { privateMarker },
@@ -3461,7 +3572,7 @@ test("receipt counts only successful main wire recovery sends, including before 
   assert.equal(stats.empty_turn_nudges, 0);
   t.mock.timers.tick(1);
   assert.equal(stats.empty_turn_nudges, 1);
-  assert.equal(changes, 1);
+  assert.equal(changes, 2); // The empty turn, then the prompt.
   assert(!readback.active());
   session.appendApplicationEvent({
     event_type: "confirmation_readback_completed",
@@ -3485,4 +3596,218 @@ test("receipt counts only successful main wire recovery sends, including before 
   assert.equal(stats.confirmation_retry_limits, 1);
   assert(validReadbackStats(stats));
   assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+});
+
+const audioFrame = (extra) => ({
+  serverContent: {
+    modelTurn: {
+      parts: [
+        { inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAAAAAA" } },
+      ],
+    },
+    ...extra,
+  },
+});
+
+test("every main turn boundary and empty-turn prompt keeps its time, interruption and later model output", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ms = 0;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const { normal, session, confirmation } = localVertex(
+    t,
+    diagnostics(contracts, readback).wrap,
+  );
+  const { stats } = readback;
+  session.enableEmptyTurnRecovery(() => true);
+  const at = async (time, value) => {
+    ms = time;
+    normal.frame(value);
+    await drain();
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  await at(100, audioFrame());
+  await at(200, boundary);
+  await at(300, audioFrame());
+  await at(310, { serverContent: { interrupted: true } });
+  await at(320, boundary);
+  // Text alone is not output. The caller heard nothing.
+  await at(400, {
+    serverContent: {
+      modelTurn: { parts: [{ text: privateMarker }] },
+      turnComplete: true,
+    },
+  });
+  ms = 3400;
+  t.mock.timers.tick(3000);
+  assert.deepEqual(stats.nudges, [{ ms: 3400, output_ms: null }]);
+  await at(3500, boundary);
+  ms = 6500;
+  t.mock.timers.tick(3000);
+  await at(6600, {
+    toolCall: { functionCalls: [locationCall("after", complete)] },
+  });
+  await at(6700, audioFrame({ turnComplete: true }));
+  // The isolated decision socket is not the conversation.
+  const child = await confirmation();
+  child.frame(audioFrame({ turnComplete: true }));
+  await drain();
+  assert.deepEqual(stats.turns, [
+    { ms: 200, interrupted: 0, output: 1 },
+    { ms: 320, interrupted: 1, output: 1 },
+    { ms: 400, interrupted: 0, output: 0 },
+    { ms: 3500, interrupted: 0, output: 0 },
+    { ms: 6700, interrupted: 0, output: 1 },
+  ]);
+  assert.deepEqual(stats.nudges, [
+    { ms: 3400, output_ms: null },
+    { ms: 6500, output_ms: 6600 },
+  ]);
+  assert.equal(stats.empty_turn_nudges, 2);
+  assert.equal(stats.dropped_rows, 0);
+  assert(validReadbackStats(stats));
+  assert.equal(formatSafeStructuredLog(stats), JSON.stringify(stats));
+  assert(!JSON.stringify(stats).includes(privateMarker));
+  for (const bad of [
+    { turns: [{ ms: 1, interrupted: 2, output: 0 }] },
+    { turns: [{ ms: 1, interrupted: 0, output: true }] },
+    { nudges: [{ ms: 1, output_ms: privateMarker }] },
+    { nudges: [{ ms: 1 }] },
+    { turns: Array(201).fill(stats.turns[0]) },
+  ])
+    assert(!validReadbackStats({ ...stats, ...bad }));
+});
+
+test("output that arrived before an empty-turn prompt never counts as its answer, and long lists report what they drop", () => {
+  const { stats, frame, nudged, restore } = observeRoute(() => 0);
+  try {
+    nudged(5, 50);
+    frame({ seq: 5, at: 49, produced: true });
+    assert.equal(stats.nudges[0].output_ms, null);
+    frame({ seq: 6, at: 51, produced: true });
+    frame({ seq: 7, at: 52, produced: true });
+    assert.equal(stats.nudges[0].output_ms, 51);
+    for (let i = 0; i < 203; i++)
+      frame({ seq: 8 + i, at: i, content: { turnComplete: true } });
+    assert.equal(stats.turns.length, 200);
+    assert.equal(stats.turns.at(-1).ms, 202);
+    assert.equal(stats.dropped_rows, 3);
+    assert(validReadbackStats(stats));
+  } finally {
+    restore();
+  }
+});
+
+// The production route, scheduler and Gemini session. Only presentation, the
+// player and the readback deadline are local.
+async function exerciseReadbackEnd(t, mode, observed) {
+  let ms = 10;
+  const readback = observed ? observeRoute(() => ms) : undefined;
+  const deadline = new AbortController();
+  const timeouts = t.mock.method(AbortSignal, "timeout", (delay) =>
+    delay > 30_000 ? deadline.signal : new AbortController().signal,
+  );
+  const events = [];
+  const seen = {};
+  const options = {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    playConfirmationReadback(result, signal, meta) {
+      seen.args = arguments.length;
+      seen.text = result.data.authoritative_readback;
+      return new Promise((resolve, reject) => {
+        seen.finish = (value) => {
+          if (value) meta.onArmed(1);
+          resolve(value);
+        };
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    },
+  };
+  const { normal, route, session } = localVertex(t, undefined, options);
+  const append = session.appendApplicationEvent;
+  session.appendApplicationEvent = function (event) {
+    events.push(event.event_type);
+    return append.call(this, event);
+  };
+  try {
+    normal.calls({
+      id: "present",
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+    ms = 20;
+    const expire = () =>
+      deadline.abort(new DOMException(privateMarker, "TimeoutError"));
+    if (mode === "timeout") expire();
+    else if (mode === "barge") route.handleBargeIn(true);
+    else if (mode === "disconnect") normal.close();
+    else if (mode === "declined") seen.finish(false);
+    else if (mode === "custom") deadline.abort(privateMarker);
+    else if (mode === "completed") seen.finish(true);
+    ms = 30;
+    await drain();
+    ms = 40;
+    if (mode === "completed") expire();
+    return {
+      events,
+      seen: { args: seen.args, text: seen.text },
+      completed: !!route.completedReadback,
+      ...(readback && { stats: readback.stats }),
+    };
+  } finally {
+    route.close();
+    readback?.restore();
+    timeouts.mock.restore();
+  }
+}
+
+test("each readback keeps why it ended: deadline, cancellation or neither, without changing the route", async (t) => {
+  const interruptedEvent = "confirmation_readback_interrupted";
+  for (const [mode, expected, event] of [
+    ["timeout", ["TimeoutError", 20, 30, 0], interruptedEvent],
+    ["barge", ["AbortError", 20, 30, 0], interruptedEvent],
+    ["custom", ["other", 20, 30, 0], interruptedEvent],
+    ["declined", ["none", null, 30, 0], interruptedEvent],
+    // A retired connection gets no event, so the end stays unknown.
+    ["disconnect", ["AbortError", 20, null, 0], undefined],
+    // The same deadline firing after a finished readback is not an abort.
+    ["completed", ["none", null, 30, 1], "confirmation_readback_completed"],
+  ]) {
+    const plain = await exerciseReadbackEnd(t, mode, false);
+    const { stats, ...actual } = await exerciseReadbackEnd(t, mode, true);
+    assert.deepEqual(actual, plain, mode);
+    assert.deepEqual(actual.events, event ? [event] : [], mode);
+    const [abort, abort_ms, end_ms, completed] = expected;
+    assert.deepEqual(
+      stats.attempts,
+      [{ begin_ms: 10, end_ms, completed, abort, abort_ms }],
+      mode,
+    );
+    const interrupted = event === interruptedEvent;
+    assert.equal(stats.interrupted, Number(interrupted), mode);
+    assert.deepEqual(stats.interrupted_ms, interrupted ? [30] : [], mode);
+    assert.equal(stats.completed, completed, mode);
+    assert(validReadbackStats(stats));
+    assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+    assert(
+      !validReadbackStats({
+        ...stats,
+        attempts: [{ ...stats.attempts[0], abort: privateMarker }],
+      }),
+    );
+  }
 });
