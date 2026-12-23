@@ -41,7 +41,7 @@ SIPp 保留給 signaling 與負載，baresip 保留作替代媒體 UA。
 - 停送不是掉包：RTP 序號連續，時間戳跳過的長度與實際經過時間相符。三個 UA 的規則不同，驗證器依 UA 判定：
   - SIPp 只在開始播放新檔時把時間戳對齊 20 ms 格點（`src/rtpstream.cpp` 的 `rtpstream_grid_timestamp`），因此只出現在切換處。
   - baresip 的 `tx_thread`（`src/audio.c`）在緩衝不足一個 frame 時只推進時間戳。音檔由 `modules/aufile/aufile_src.c` 的另一個執行緒供應，
-    兩邊各自每 4 ms 輪詢，所以任何 frame 都可能來不及，與換檔無關。目前 73 份擷取中有 5 份在片段中間停送。這是次數，不是發生率。
+    兩邊各自每 4 ms 輪詢，所以任何 frame 都可能來不及，與換檔無關。目前 127 份擷取中有 7 份在片段中間停送。這是次數，不是發生率。
   - PJSUA2 沒有音訊時送靜音，不停送。需要控制每個 frame 送出時間的測試應使用 PJSUA2，不可假設 baresip 的片段連續。
 - 丟包由 nftables 在 `lo` 出口丟棄序號最低 4 位元等於 5 的 RTP，雙向都丟，SIP 不受影響。它作用於 UA 之下，三者條件相同。
   延遲、抖動與亂序為 `not_run`，由 [`VOICE-E2E-RTP-001`](../rtp/README.md) 與 [`VOICE-E2E-FAULT-001`](../faults/README.md) 的模組負責。
@@ -92,6 +92,7 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py validate "$CO
 
 - 建立單一 UDP SIP dialog。只使用隔離 URI `sip:media-spike@127.0.0.1:15060`。
   等 INVITE final 200、ACK、audio active 後送 PCM。完成時由 caller 發 BYE 並核對 200。
+  掛斷前須先以 `setNoDev` 停止 null clock，否則 PJSUA2 可能在 RTCP BYE 之後再送一個 RTP 封包。
 - `caller.py` 在 null clock 上以 8 kHz、mono、PCM16LE、20 ms callback
   掛接通話。SIP leg 採 RTP/AVP PCMU，payload type 0，160 samples／160 bytes 每包。
   SDP 只提供一條音訊軌。PJSUA2 2.17 預設另提供即時文字軌，須設 `textCount = 0`。
@@ -307,39 +308,40 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/loss_report.py "$EVIDENCE" --candi
 
 ## 隔離實測與驗收
 
-環境為開發 VM 上 `run-isolated.sh` 啟動的隔離容器，不是 GitHub hosted runner。程式版本 `6344adf3ddb035d6c07c6a1f88a988a2e8909640`，
-之後的提交只改本頁與 `MAX_SEND_PAUSE_MS` 的註解。交審 SHA 另以同一指令重跑，結果見母卡 handoff。
+環境為開發 VM 上 `run-isolated.sh` 啟動的隔離容器，不是 GitHub hosted runner。程式版本 `203f4ef3db4c064a4b8866fba84fc76572b8bb21`，
+之後的提交只改本頁。交審 SHA 另以同一指令重跑，結果見母卡 handoff。
 證據目錄 `E` 為主工作樹的 `.local/voice-e2e-sip-ua-spike-001/`，權限 `0700`。原始擷取與 Call-ID 只留在該處，本頁只列計數與雜湊。
 
-固定 Asterisk 22.12.0 以 `timerfd` 啟動，`timing test` 為 1000 ms 內 50 ticks。`E/6344adf3d-1` 到 `-20` 每四次同時執行，次數事先固定，20 次全部退出 0：
+固定 Asterisk 22.12.0 以 `timerfd` 啟動，`timing test` 為 1000 ms 內 50 ticks。`E/203f4ef3d-1` 到 `-20` 每四次同時執行，次數事先固定，20 次全部退出 0：
 
 | 通話 | caller → PBX 封包 | PBX → caller 封包 | 重疊回程封包 | 停送合計 | 片段中間停送 | 其他 |
 | --- | --- | --- | --- | --- | --- | --- |
-| PJSUA2 baseline | 67 | 64–65 | 30 | 無 | 無 | 第二段在收到 30 個 frame 後送出（含靜音，其中至少三個是回程音） |
+| PJSUA2 baseline | 67–68 | 65 | 30 | 無 | 無 | 第二段在收到 30 個 frame 後送出（含靜音，其中至少三個是回程音） |
 | PJSUA2 no-return | 350–351 | 0 | — | 無 | 無 | caller 如預期逾時。PBX 收到第一段 30 個 frame，沒有收到第二段 |
-| SIPp | 60 | 68–69 | 29–30 | 0 或 20 ms | 無 | — |
-| baresip | 60 | 68–69 | 30 | 0 至 40 ms | 1 通（`-20`，packet 53） | — |
-| 丟包 PJSUA2 | 62–63 | 59–61 | — | 無 | 無 | 每方向缺 3–5 包，嚴格驗證器全部拒絕 |
-| 丟包 SIPp | 56 | 64–65 | — | 0 或 20 ms | 無 | 同上 |
-| 丟包 baresip | 56–57 | 63–66 | — | 20 至 60 ms | 1 通（`-13`，packet 31） | 同上 |
+| SIPp | 60 | 68–69 | 30 | 0 或 20 ms | 無 | — |
+| baresip | 60 | 67–70 | 30–31 | 20 或 40 ms | 1 通（`-13`，packet 48） | — |
+| 丟包 PJSUA2 | 62–63 | 60–61 | — | 無 | 無 | 每方向缺 3–5 包，嚴格驗證器全部拒絕 |
+| 丟包 SIPp | 56 | 63–65 | — | 0 或 20 ms | 無 | 同上 |
+| 丟包 baresip | 56–57 | 62–65 | — | 20 或 40 ms | 1 通（`-5`，packet 49） | 同上 |
 
 每通都有 INVITE、200、ACK、BYE、200。140 次擷取的 kernel drops 都是 0，四個無丟包模式結束後 PBX 都是 0 active channels。
 
-第 20 次的 SHA-256 如下，該次含片段中間停送。20 次的 `SHA256SUMS` 都已複核，各檔完整雜湊在其中。
+第 13 次的 SHA-256 如下，該次含片段中間停送。20 次的 `SHA256SUMS` 都已複核，各檔完整雜湊在其中。
 
 | 模式 | `sip-rtp.pcap` | `caller-rtp.wav`（去程） | `return-rtp.wav`（回程） |
 | --- | --- | --- | --- |
-| baseline | `c91f3644b4e1deaf37cdadcd0502f6d53542983c85882a7aa077da2937afd4d6` | `43f1e3afd5e4cd51851cfe895216be9fce9ea514b71e363b1a196805be9af68d` | `70cd711f5e1428746b3be2330987902dc317bcc52cdf3fa245a90a8b9db3f8d8` |
-| SIPp | `f6c5fd7558b61afb759acdaa8598d94ff99e79f6685ceed574c20560d3e4d5be` | `4ad7faa94e8269fe88c2e2afc6ba5141a661395a9ef40995474e0c8ca553f771` | `751bbdef718010f6258933bc46916938944f87d07459f79ccdb91250b8f26cfb` |
-| baresip | `c69ca33a5bf67dba1b5121c42f56f9590e7c9c0075fc80bcee9898e5c300a744` | `3405d53cc8de97cff5368883592da010b845869894b6df3c85d3f02191fc6e03` | `d7764b7fc0f7971182825c91cc210c6b64e0c873b101aaea14292d7d5ccce562` |
-| no-return | `235388199be23cbfd4183a4f0f75d45f2165b0220e11bbeb30b17d06172bd9a7` | — | — |
+| baseline | `679694aebf86f73ce377418eb0a86c0262ba93e7d2760d8b3694ecadbca25162` | `43f1e3afd5e4cd51851cfe895216be9fce9ea514b71e363b1a196805be9af68d` | `6b5b9ce7bf68e017095aa5ee1a6fb4e807f8422d0e23eee6530b9e5c350a83fc` |
+| SIPp | `e554815557696d8c29e97f44304e47703f74cc3d165d8ec26cffabb09e037ee8` | `4ad7faa94e8269fe88c2e2afc6ba5141a661395a9ef40995474e0c8ca553f771` | `751bbdef718010f6258933bc46916938944f87d07459f79ccdb91250b8f26cfb` |
+| baresip | `d3788b4578ee29842e984b52622a1e76b1a47c12a640310b5cf150d7f3158fad` | `970b97ba8069adf3d59dc12977a28cfd0cc5154f0fafec1c8221cdd42dde52a3` | `751bbdef718010f6258933bc46916938944f87d07459f79ccdb91250b8f26cfb` |
+| no-return | `690fb38c70c0a014ebd87975794f37b9b6552fd2734c65ebe2b4f0f4b3307699` | — | — |
 
 - 20 次共 60 通無丟包通話的 `pbx-ingress.wav` 都與 `caller-rtp.wav` 逐樣本相同，只差停送處補上的靜音：PBX 收到的就是 UA 經 RTP 送出的音訊。
   caller 音訊全由 UA 送出，沒有使用 PBX Playback。
 - 工具版本與執行檔雜湊在 `tool-versions.txt`。映像 ID 每次建置都會變，不可用來比對工具是否相同。
-- 較早版本的失敗執行：
-  - `E/011c09eec-1`、`E/72a3dec13-1`、`E/9a5896d7f-1`、`E/f21e69d71-1`、`E/cbfb1082a-1`、`-3` 與 `E/13cc1ee2e-1`：各對應下節一項缺陷。
-  - `E/review-claude2-fc679b370-1`：審查者的執行，對應下節最後一項。
+- 本輪較早版本的執行：`E/6344adf3d-1` 到 `-20` 全部通過，`E/244f6cb0c-1` 到 `-8` 有 1 次失敗（`-5`）。
+- 全部失敗的執行：
+  - `E/011c09eec-1`、`E/72a3dec13-1`、`E/9a5896d7f-1`、`E/f21e69d71-1`、`E/cbfb1082a-1`、`-3`、`E/13cc1ee2e-1`、
+    `E/review-claude2-fc679b370-1`（審查者執行）與 `E/244f6cb0c-5`：各對應下節一項缺陷。
   - `E/b32a4d402-6`：暫時 worktree 已不存在，沒有執行。
 
 ### 實測發現並修正的缺陷
@@ -351,9 +353,10 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/loss_report.py "$EVIDENCE" --candi
 | PJSUA2 物件比 `libDestroy` 活得久，且 callback 讀取已釋放的 `CallInfo` | baseline 以 134 中止（`E/011c09eec-1`） | `caller.py` 的 `onCallMediaState`、`run`；`CallerTests` | 通過 |
 | SDP 多一條即時文字軌 | no-return 收據以 `Invalid SDP audio profile` 拒絕（`E/72a3dec13-1`） | `caller.py` 的 `textCount = 0` | 通過 |
 | 擷取停止時遺失尾端封包，仍回報 0 drops | SIPp 報告以缺 BYE 失敗（`E/9a5896d7f-1`） | `run-hosted.sh` 的 `tcpdump` 參數 | 通過 |
-| 驗證器把切換處停送當成時間戳錯誤 | baresip（`E/f21e69d71-1`）與 SIPp（`E/cbfb1082a-1`、`-3`）的真實通話被拒 | `verify_capture.py` 的 `rtp_stream`、`validate_trace` | 當時只接受切換處，對 baresip 仍過窄，見最後一項 |
+| 驗證器把切換處停送當成時間戳錯誤 | baresip（`E/f21e69d71-1`）與 SIPp（`E/cbfb1082a-1`、`-3`）的真實通話被拒 | `verify_capture.py` 的 `rtp_stream`、`validate_trace` | 當時只接受切換處，對 baresip 仍過窄，見下方 F1 |
 | 對端刪除 bridge 後立刻核對，偶爾仍讀到 | 通話正常，清場核對失敗（`E/13cc1ee2e-1`）。Asterisk 先回覆 `DELETE`，再由另一個執行緒移除 bridge（`main/bridge.c` 的 `bridge_dissolve`） | `pbx_peer.py` 的 `remove`；`PeerCleanupTests` | 最多等 1 秒，仍存在即失敗 |
 | baresip 在片段中間停送，驗證器只容許切換處（Claude2 審查 `fc679b370` 的 F1） | 正常通話被拒：`E/review-claude2-fc679b370-1` 在 packet 19 停送。丟包報告沒有列出 `E/cbfb1082a-2`、`E/b32a4d402-2` 在 packet 43、48 的停送 | `verify_capture.py` 的 `may_pause`、`send_pauses`、`_tone_segments`，`loss_report.py`、`reconcile_ua_evidence.py`；`TraceTests`、`LossReportTests`、`ReconcileUAEvidenceTests`、`RunReportTests` | 依 UA 判定位置，逐次列出，合計上限 100 ms |
+| PJSUA2 掛斷時，偶爾在 RTCP BYE 之後再送一個 RTP 封包 | no-return 收據以 `RTP after RTCP BYE` 拒絕（`E/244f6cb0c-5`，晚 0.165 ms）。`pjsua_aud_stop_stream` 先送 RTCP BYE，之後才移除 conference port，其間 null clock 仍在送音 | `caller.py` 的 `hang_up`；`CallerTests` | 掛斷前以 `setNoDev` 停止 null clock，並等該執行緒結束 |
 
 bridge 清場一項由 `E/cleanup-probe.sh` 在真 PBX 上量測：兩個 channel 共用 bridge 時，745 次刪除中有 1 次在第一次讀取時仍存在，
 修正版在 24.9 ms 內確認移除。只有一個 channel 時，415 次都沒有出現。只讀一次的舊行為會使 `PeerCleanupTests` 失敗。
@@ -361,16 +364,20 @@ bridge 清場一項由 `E/cleanup-probe.sh` 在真 PBX 上量測：兩個 channe
 停送一項以真實 PCAP 對照兩版規則，指令是 `E/f1-fix/replay-captures.py`，新舊結果在同目錄的 `replay-*.txt`：
 
 - 修正前累積的 108 份擷取（不含 no-return）：舊版拒絕 3 份，新版拒絕 2 份。差別就是審查者那一通。其餘 2 份是上表的 134 中止與缺 BYE，兩版都拒絕。
-- 新的 120 份擷取（不含 no-return）：舊版會拒絕 `E/6344adf3d-20` 的 baresip，新版全部接受。
+- `E/6344adf3d-*` 與 `E/203f4ef3d-*` 共 240 份擷取（不含 no-return）：舊版拒絕 `6344adf3d-20` 與 `203f4ef3d-13` 的 baresip，新版全部接受。
 - `E/f1-fix/mutate-f1.py` 對停送規則做 22 種改動，包括換回舊版、放寬 SIPp 或 PJSUA2、取消上限、時間、掉包或收據核對，都使測試失敗。對照組通過。
   結果在 `E/f1-fix/mutations-6344adf3d.log`。
+
+掛斷一項以 `E/f1-fix/bye-race.py` 對照。它用本模組的 PJSUA2 設定反覆撥短通話，對端是最小 SIP 應答程式，不是 PBX。
+原順序的 1,428 通中有 6 通在 RTCP BYE 後還有 RTP，先停 null clock 的 1,242 通中為 0。
+修正前累積的 144 份 PJSUA2 擷取中有 1 份，修正後的 60 份為 0。舊的 `caller.py` 會使兩項 `CallerTests` 失敗。
 
 ### 母卡驗收對照
 
 | 驗收鍵 | 證據 | 結果與限制 |
 | --- | --- | --- |
 | `ua_selection_and_contract` | [UA 比較與選型](#ua-比較與選型)、[Driver 契約](#driver-契約)、`compare/comparison-results.json`、`reconciliation.json`、`loss-report.json` | 選定 PJSUA2 2.17，契約凍結。延遲、抖動、亂序，以及 SIPp 與 baresip 的動態插話為 `not_run` |
-| `hosted_sip_rtp_trace` | 上方實測表、`E/6344adf3d-*/SHA256SUMS` | 正、負控制都通過。環境為開發 VM 的隔離容器，依 `AGENTS.md` 2026-12-23 的指示執行。離線驗證器的 `hosted=not_run` 是固定欄位，只表示驗證器自己沒有啟動通話 |
+| `hosted_sip_rtp_trace` | 上方實測表、`E/203f4ef3d-*/SHA256SUMS` | 正、負控制都通過。環境為開發 VM 的隔離容器，依 `AGENTS.md` 2026-12-23 的指示執行。離線驗證器的 `hosted=not_run` 是固定欄位，只表示驗證器自己沒有啟動通話 |
 | `same_sha_review_ci_dev_merge` | 母卡 handoff 的候選 SHA 與 PR | 待 Claude2 同 SHA 獨審、CI 與合併 dev |
 
 離線回歸：`test_spike.py` 97 項增為 114 項，失敗 0、略過 0。`bash -n` 兩個腳本通過，收集檢查 130/130。
