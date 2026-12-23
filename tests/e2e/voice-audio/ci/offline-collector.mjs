@@ -25,6 +25,9 @@ import {
 
 const self = fileURLToPath(import.meta.url);
 const NODE_COLLECTORS = 4;
+// rtp/playback-cutoff.test.mjs starts itself again when this flag is missing,
+// and that second process would really run its cases during collection.
+const NODE_COLLECTOR = [process.execPath, "--experimental-transform-types"];
 
 /** A coded error that also carries local diagnostics for the summary. */
 export function reject(path, code, details) {
@@ -219,7 +222,7 @@ export async function collectOfflineTests({
   }
 
   const node = await mapLimited(nodeFiles, NODE_COLLECTORS, (file, index) =>
-    collect(`node-${index}`, file, [process.execPath, self, "node", file]),
+    collect(`node-${index}`, file, [...NODE_COLLECTOR, self, "node", file]),
   );
   const vitest = await collect("vitest", vitestFiles, [
     process.execPath,
