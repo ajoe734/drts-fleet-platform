@@ -1023,3 +1023,218 @@ class AntigravityFailureProvenanceTests(unittest.TestCase):
             self.assertEqual(retry_unknown_ev["kind"], "terminal")
             self.assertEqual(retry_unknown_ev["signal_source"], UNKNOWN_PROVENANCE)
             self.assertIs(retry_unknown_ev["provider_pause_authorized"], False)
+
+    def _reassignment_config(self, tmp: str, *, extra: dict | None = None) -> dict:
+        config = {
+            "paths": {"evidence_dir": str(Path(tmp) / "evidence")},
+            "agents": {
+                "gemini": {"provider": "gemini", "display_name": "Gemini"},
+                "codex": {"provider": "codex", "display_name": "Codex"},
+                "claude": {"provider": "claude", "display_name": "Claude"},
+            },
+            "chair_review": {"enabled": False},
+            "worker_reassignment": {
+                "enabled": True,
+                "reassign_on_terminal_failure": True,
+                "eligible_statuses": ["todo", "in_progress", "review"],
+                "owner_fallbacks": {"Gemini": ["Codex"]},
+                "reviewer_fallbacks": {"Gemini": ["Codex"]},
+            },
+        }
+        if extra:
+            config.update(extra)
+        return config
+
+    def test_normal_quota_pause_reassignment_persists_evidence_and_pause_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._reassignment_config(tmp)
+            task = {"id": "T1", "status": "in_progress", "owner": "Gemini", "reviewer": "Claude"}
+            worker = {
+                "provider": "gemini",
+                "agent_id": "gemini",
+                "pid": 1,
+                "run_id": "run-reassigned-quota",
+                "task_id": "T1",
+                "mode": "antigravity",
+                "queue_event_id": "evt-rq",
+                "request_snapshot": {
+                    "reason": "owned_in_progress_dispatch",
+                    "metadata": {"dispatch_role": "owner"},
+                },
+            }
+            signal = detect_failure_signal_in_lines([self.REAL_BARE_GROUP_QUOTA_LINE], mode="antigravity")
+            self.assertIsNotNone(signal)
+            state: dict = {}
+            before = datetime.now(timezone.utc).timestamp()
+            with (mock.patch.object(supervisor, "console_log"),
+                  mock.patch.object(supervisor, "terminate_worker_pid"),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "finalize_queue_event_record"),
+                  mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+                  mock.patch.object(
+                      supervisor,
+                      "first_viable_agent",
+                      side_effect=lambda _c, cand, **k: next(
+                          (x for x in cand if x not in k.get("exclude", set())), None
+                      ),
+                  ),
+                  mock.patch.object(
+                      supervisor, "persist_task_reassignment", return_value=True
+                  ) as persist_mock):
+                handled, changed = supervisor.handle_worker_failure_signal(
+                    config, state, {}, worker, signal, current_mode="execution", live=False,
+                )
+
+            self.assertEqual((handled, changed), (True, True))
+            self.assertEqual(worker["status"], "reassigned")
+            self.assertEqual(worker["reassigned_to"], "Codex")
+            persist_mock.assert_called_once()
+            self.assertEqual(persist_mock.call_args.kwargs["task_id"], "T1")
+            self.assertEqual(persist_mock.call_args.kwargs["new_owner"], "Codex")
+            self.assertEqual(persist_mock.call_args.kwargs["new_reviewer"], "Claude")
+
+            evidence_file = Path(tmp) / "evidence" / "run-reassigned-quota.json"
+            self.assertTrue(evidence_file.exists(), "reassigned quota pause must write evidence file")
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(evidence["kind"], "quota/terminal")
+            self.assertEqual(evidence["signal_source"], "group_quota_exhausted")
+            self.assertIs(evidence["provider_pause_authorized"], True)
+
+            self.assertEqual(worker["last_error_kind"], "quota/terminal")
+            self.assertEqual(worker["last_error_summary"], evidence["summary"])
+            self.assertTrue(worker["last_evidence_ref"])
+            self.assertTrue(worker["last_evidence_ref"].endswith("run-reassigned-quota.json"))
+
+            pause = state["provider_pauses"]["gemini"]
+            self.assertEqual(pause["kind"], "quota")
+            self.assertEqual(pause["resume_at_source"], "reset_seconds")
+            self.assertGreaterEqual(pause["resume_at"], before + 14400 - 2)
+            self.assertEqual(pause["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+            self.assertEqual(pause["signal_source"], "group_quota_exhausted")
+            self.assertIs(pause["provider_pause_authorized"], True)
+
+            active = supervisor.active_provider_pause_records(state)
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["worker_run_id"], "run-reassigned-quota")
+            self.assertEqual(active[0]["evidence_ref"], worker["last_evidence_ref"])
+
+            self.assertTrue(supervisor.is_agent_dispatch_paused(config, state, "gemini", provider_report={}))
+            self.assertFalse(supervisor.is_agent_dispatch_paused(config, state, "codex", provider_report={}))
+
+    def test_reassigned_auth_capacity_and_unauthorized_paths_correlate_evidence_and_pauses(self):
+        cases = [
+            (
+                "auth",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "error": "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+                }}),
+                None,
+                "auth",
+                "antigravity_stream_result_error",
+                True,
+                "auth",
+            ),
+            (
+                "capacity",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "error": "status: 429 RESOURCE_EXHAUSTED No capacity available",
+                }}),
+                {"worker_retry": {"enabled": False, "capacity_pause_seconds": 300}},
+                "capacity/429",
+                "antigravity_stream_result_error",
+                True,
+                "capacity",
+            ),
+            (
+                "unauthorized_citation",
+                json.dumps({"event": "result", "result": {
+                    "status": "ERROR",
+                    "response": self.REAL_BARE_GROUP_QUOTA_LINE,
+                }}),
+                None,
+                "terminal",
+                "antigravity_stream_result_error",
+                False,
+                None,
+            ),
+        ]
+        for (
+            name,
+            line,
+            extra_config,
+            expected_kind,
+            expected_source,
+            expected_auth,
+            expected_pause_kind,
+        ) in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                config = self._reassignment_config(tmp, extra=extra_config)
+                task = {"id": "T1", "status": "in_progress", "owner": "Gemini", "reviewer": "Claude"}
+                run_id = f"run-reassigned-{name}"
+                worker = {
+                    "provider": "gemini",
+                    "agent_id": "gemini",
+                    "pid": 1,
+                    "run_id": run_id,
+                    "task_id": "T1",
+                    "mode": "antigravity",
+                    "queue_event_id": f"evt-{name}",
+                    "request_snapshot": {
+                        "reason": "owned_in_progress_dispatch",
+                        "metadata": {"dispatch_role": "owner"},
+                    },
+                }
+                signal = detect_failure_signal_in_lines([line], mode="antigravity")
+                self.assertIsNotNone(signal)
+                state: dict = {}
+                before = datetime.now(timezone.utc).timestamp()
+                with (mock.patch.object(supervisor, "console_log"),
+                      mock.patch.object(supervisor, "terminate_worker_pid"),
+                      mock.patch.object(supervisor, "write_activity_log"),
+                      mock.patch.object(supervisor, "finalize_queue_event_record"),
+                      mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
+                      mock.patch.object(
+                          supervisor,
+                          "first_viable_agent",
+                          side_effect=lambda _c, cand, **k: next(
+                              (x for x in cand if x not in k.get("exclude", set())), None
+                          ),
+                      ),
+                      mock.patch.object(supervisor, "persist_task_reassignment", return_value=True)):
+                    handled, changed = supervisor.handle_worker_failure_signal(
+                        config, state, {}, worker, signal, current_mode="execution", live=False,
+                    )
+
+                self.assertEqual((handled, changed), (True, True))
+                self.assertEqual(worker["status"], "reassigned")
+                self.assertEqual(worker["reassigned_to"], "Codex")
+                self.assertEqual(worker["last_error_kind"], expected_kind)
+
+                evidence_file = Path(tmp) / "evidence" / f"{run_id}.json"
+                self.assertTrue(evidence_file.exists(), f"{name} reassignment must write evidence file")
+                evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
+                self.assertEqual(evidence["kind"], expected_kind)
+                self.assertEqual(evidence["worker_run_id"], run_id)
+                self.assertEqual(evidence["signal_source"], expected_source)
+                self.assertIs(evidence["provider_pause_authorized"], expected_auth)
+                self.assertEqual(worker["last_error_summary"], evidence["summary"])
+                self.assertTrue(worker["last_evidence_ref"])
+
+                if expected_pause_kind is None:
+                    self.assertEqual(state.get("provider_pauses", {}), {})
+                else:
+                    pause = state["provider_pauses"]["gemini"]
+                    self.assertEqual(pause["kind"], expected_pause_kind)
+                    if expected_pause_kind == "auth":
+                        self.assertIsNone(pause["resume_at"])
+                    else:
+                        self.assertEqual(pause["resume_at_source"], "reset_seconds")
+                        self.assertGreaterEqual(pause["resume_at"], before + 300 - 2)
+                    self.assertEqual(pause["worker_run_id"], run_id)
+                    self.assertEqual(pause["evidence_ref"], worker["last_evidence_ref"])
+                    self.assertEqual(pause["signal_source"], expected_source)
+                    self.assertIs(pause["provider_pause_authorized"], expected_auth)

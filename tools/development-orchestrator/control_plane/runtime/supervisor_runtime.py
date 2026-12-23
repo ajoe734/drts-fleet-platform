@@ -6024,9 +6024,23 @@ def handle_worker_failure_signal(
         authorized=authorized,
     )
     if reassigned_to:
+        failure_kind, failure_summary = _worker_failure_label_and_summary(failure, failure_reason)
+        evidence_ref = record_worker_evidence(
+            config,
+            worker,
+            failure_reason,
+            failure_kind=failure_kind,
+            failure_summary=failure_summary,
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
+        )
+        _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
         worker["status"] = "reassigned"
         worker["reassigned_to"] = reassigned_to
         worker["last_error"] = failure_reason
+        worker["last_error_kind"] = failure_kind
+        worker["last_error_summary"] = failure_summary
+        worker["last_evidence_ref"] = evidence_ref
         worker["last_event_at"] = utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
         return True, True
