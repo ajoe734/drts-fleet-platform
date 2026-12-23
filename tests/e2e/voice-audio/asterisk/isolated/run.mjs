@@ -493,6 +493,9 @@ async function runCall(
       },
       15_000,
     );
+    if (started.asterisk_id !== ENTITY_ID) {
+      throw new Error("Unexpected PBX entity ID");
+    }
     const queued = await readback.handoff({
       sessionId: row.sessionId,
       handoffId: row.handoffId,
@@ -630,16 +633,11 @@ async function runCall(
             },
             5000,
           );
-          const { system } = (
+          // The pinned module set has no res_ari_asterisk.so, although the
+          // Worker reads this resource to recover a carrier leg. See README.md.
+          facts.asteriskInfoStatus = (
             await ari({ method: "GET", path: "/asterisk/info" })
-          ).body;
-          facts.asterisk = {
-            version: system.version,
-            entityId: system.entity_id,
-          };
-          if (system.entity_id !== ENTITY_ID) {
-            throw new Error("Unexpected PBX entity ID");
-          }
+          ).status;
 
           const captureLog = `${directory}/capture.log`;
           const captureOutput = log(captureLog);
