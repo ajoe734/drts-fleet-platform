@@ -1,8 +1,10 @@
 """Offline evidence checks. Packet rows are synthetic fixtures, without SIP or RTP sockets."""
 
+import asyncio
 import contextlib
 import copy
 import dataclasses
+import http.server
 import io
 import json
 import os
@@ -12,7 +14,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -377,6 +381,61 @@ class CallerTests(unittest.TestCase):
         result, run_dir = self._run(returned=False)
         self.assertEqual((result.returncode, result.stderr), (1, "duplex media: timeout\n"))
         self.assertEqual({path.name for path in run_dir.iterdir()}, {"caller-first.wav", "caller-interrupt.wav"})
+
+
+class PeerCleanupTests(unittest.TestCase):
+    """Run the peer's removal against a local HTTP stand-in for ARI."""
+
+    BRIDGE = "bridges/synthetic"
+
+    def _remove(self, visible_reads, delete_status=204):
+        requests = []
+
+        class Ari(http.server.BaseHTTPRequestHandler):
+            def reply(self, status, body=b""):
+                requests.append(f"{self.command} {self.path}")
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_DELETE(self):
+                self.reply(delete_status)
+
+            def do_GET(self):
+                reads = sum(line.startswith("GET") for line in requests)
+                self.reply(*((200, b"{}") if reads < visible_reads else (404,)))
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Ari)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        # Only the peer's WebSocket client needs this package, and CI does not install it.
+        fakes = {name: types.ModuleType(name) for name in ("websockets", "websockets.asyncio", "websockets.asyncio.client")}
+        fakes["websockets.asyncio.client"].connect = None
+        with mock.patch.dict(sys.modules, fakes):
+            sys.modules.pop("pbx_peer", None)
+            import pbx_peer
+        with mock.patch.multiple(pbx_peer, HTTP_PORT=server.server_port, REMOVAL_SECONDS=0.2):
+            asyncio.run(pbx_peer.remove({}, self.BRIDGE))
+        return requests
+
+    def test_removal_waits_for_a_bridge_that_outlives_its_delete_response(self):
+        path = f"/ari/{self.BRIDGE}"
+        for visible_reads in (0, 1, 3):
+            with self.subTest(visible_reads=visible_reads):
+                self.assertEqual(self._remove(visible_reads), [f"DELETE {path}"] + [f"GET {path}"] * (visible_reads + 1))
+        # The resource may be gone before the peer deletes it.
+        self.assertEqual(len(self._remove(0, delete_status=404)), 2)
+
+    def test_a_resource_that_stays_or_cannot_be_deleted_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "was not removed"):
+            self._remove(10**6)
+        with self.assertRaisesRegex(ValueError, "ARI DELETE returned 500"):
+            self._remove(0, delete_status=500)
 
 
 class PackageTests(unittest.TestCase):
