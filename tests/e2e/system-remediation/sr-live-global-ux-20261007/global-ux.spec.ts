@@ -16,6 +16,7 @@ import { hash, translationKeysForCase, translationSourceAt } from "./inventory";
 import {
   expectedFormat,
   isolatedHeaders,
+  resolveCasePreflight,
   verifyIdentityReadback,
 } from "./guards";
 import {
@@ -89,7 +90,6 @@ for (const c of cases(inventory)) {
       checks: [],
       consoleErrors: 0,
     };
-    const recipe = plan.recipes[recipeKey(c)];
     let stage = "recipe-missing";
     let context: Awaited<ReturnType<typeof browser.newContext>> | undefined;
     try {
@@ -112,10 +112,12 @@ for (const c of cases(inventory)) {
             : "translation-source-adapter-missing";
         throw error;
       }
-      if (!recipe) throw new Error("missing reviewed fixture recipe");
-      const session = sessions.find(
-        (s) => s.app === c.screen.app && s.role === c.role,
-      )!;
+      const preflight = resolveCasePreflight(c, plan, sessions);
+      if (preflight.kind === "blocked") {
+        stage = preflight.reason;
+        throw new Error(preflight.reason);
+      }
+      const { recipe, session } = preflight;
       row.sessionKind = session.kind;
       const target = deployment.services.find(
         (s) => s.app === c.screen.app,

@@ -1176,7 +1176,9 @@ describe("SR-LIVE-GLOBAL-UX-ROLE-READBACK-COMPATIBILITY-20261026 identity readba
         };
       });
 
-      validateSessions(sessions, deployment, originalIdentityInventory);
+      expect(
+        validateSessions(sessions, deployment, originalIdentityInventory),
+      ).toEqual([]);
 
       for (const session of sessions) {
         const body =
@@ -1370,13 +1372,82 @@ describe("SR-LIVE-GLOBAL-UX-ROLE-READBACK-COMPATIBILITY-20261026 identity readba
         region: "us-central1",
         runtimeSha: head,
         observedAt: "2026-10-26T00:00:00.000Z",
-        services: [],
+        services: [
+          {
+            app: "platform-admin-web",
+            service: "drts-dev-platform-admin-web",
+            origin: "https://drts-dev-platform-admin-web.us-central1.run.app",
+            revisions: [],
+          },
+          {
+            app: "partner-booking-web",
+            service: "drts-dev-partner-booking-web",
+            origin: "https://drts-dev-partner-booking-web.us-central1.run.app",
+            revisions: [],
+          },
+        ],
       };
       expect(() => validateSessions([], deployment, manifest)).toThrow(
-        "partner-normal-ingress-identity-readback-adapter-missing",
+        "at least one authorized session required",
       );
-      // Negative fixture: Partner has no such local endpoint. An invented JSON
-      // body must not turn its real ingress identity into a 22nd reader PASS.
+      const nonPartnerSession: Session = {
+        app: "platform-admin-web",
+        role: "platform_admin",
+        kind: "authorized-isolation",
+        authorizationRef: "synthetic-partial-session-only",
+        subjectAlias: "synthetic-platform-admin",
+        sandboxOnly: true,
+        identity: {
+          path: "/control-plane-proxy/auth/session",
+          subjectPath: "data.identity.actor_id",
+          rolePath: "data.identity.actor_type",
+          expectedSubject: "actor-platform-admin",
+        },
+        storageState: {
+          cookies: [
+            {
+              name: "session_cookie",
+              value: "opaque",
+              domain: "drts-dev-platform-admin-web.us-central1.run.app",
+              path: "/",
+              expires: -1,
+              httpOnly: true,
+              secure: true,
+              sameSite: "Lax",
+            },
+          ],
+          origins: [],
+        },
+      };
+      const missingRoles = validateSessions(
+        [nonPartnerSession],
+        deployment,
+        manifest,
+      );
+      expect(missingRoles).toContainEqual({
+        app: "partner-booking-web",
+        role: "referral_passenger",
+      });
+      // Negative fixture: Partner has no such local endpoint. Providing a generic
+      // Partner session or invented JSON body must still fail closed.
+      const genericPartnerSession: Session = {
+        app: "partner-booking-web",
+        role: "referral_passenger",
+        kind: "authorized-isolation",
+        authorizationRef: "synthetic-partner-reader-negative",
+        subjectAlias: "synthetic-partner-reader-negative",
+        sandboxOnly: true,
+        identity: {
+          path: "/api/auth/session",
+          subjectPath: "data.identity.actor_id",
+          rolePath: "data.identity.roles",
+          expectedSubject: "synthetic-partner-reader-negative",
+        },
+        storageState: { cookies: [], origins: [] },
+      };
+      expect(() =>
+        validateSessions([genericPartnerSession], deployment, manifest),
+      ).toThrow("partner-normal-ingress-identity-readback-adapter-missing");
       expect(() =>
         verifyIdentityReadback(
           {
@@ -1515,9 +1586,7 @@ describe("Partner normal-ingress same-SSR identity reader adapter", () => {
         },
       ],
     };
-    expect(() =>
-      validateSessions([session], deployment, manifest),
-    ).not.toThrow();
+    expect(validateSessions([session], deployment, manifest)).toEqual([]);
     expect(session.storageState.cookies).toEqual([]);
     const generic = structuredClone(session);
     delete generic.identity.readerFamily;
