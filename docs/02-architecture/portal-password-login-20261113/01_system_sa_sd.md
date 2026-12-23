@@ -185,7 +185,7 @@ Enterprise dispatch 沿用租戶登入狀態的機制不變：兩個 host 各自
 
 - **單元測試**：Argon2id hash/verify、密碼政策（長度依是否有 MFA）、離線外洩清單比對、TOTP code 驗證（含時間窗/重放拒絕）、復原碼單次消耗、速率限制/鎖定狀態機、統一錯誤回應（不同失敗原因回同一個 code）。
 - **真 PG migration 整合測試**：沿用既有 `apps/api/tests/unit/*.pg.test.ts` 慣例（如 `tenant-google-invitation.pg.test.ts`），對新四張表做 constraint／unique／FK／rollback 測試；邀請接受的密碼分支要有並發一次性消耗測試（與 `acceptTenantOidcInvitation` 的並發測試同等要求）。
-- **hosted dev 實際走訪**（本 VM 禁止，需共享 dev 環境）：對四個入口各走一次「邀請 → 設定密碼 → TOTP 註冊 → 登入 → 登出 → 忘記密碼重設 → 用新密碼登入」。
+- **hosted dev 實際走訪**（由 worker 以無頭瀏覽器對共享 dev 環境執行）：對四個入口各走一次「邀請 → 設定密碼 → TOTP 註冊 → 登入 → 登出 → 忘記密碼重設 → 用新密碼登入」。
 - **資安負向測試**：帳號列舉（不同失敗原因回應要逐 byte 相同）、暴力破解（鎖定生效、IP rate limit 生效）、邀請/重設 token 重放（第二次使用必須拒絕）、MFA 繞過（偽造 `amr`/前端 boolean 必須被拒絕、未確認的 TOTP secret 不能登入）、跨 realm（tenant 密碼不能登入 agency）、跨租戶（tenant A 密碼不能存取 tenant B membership）。
 
 ## 12. 與 Google 登入並存的風險與遷移

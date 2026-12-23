@@ -36,7 +36,17 @@ the implementation owner saves progress, then uses
 `blocker <task-id> "<reason with evidence>" <waiting-for> --scope <path>`.
 The dispatcher resumes the original owner only after rechecking the one
 open request, unchanged task, dependencies, file and other live write
-scopes under the board lock. General blockers remain manual.
+scopes under the board lock.
+
+`ready_dispatcher.held_recheck` returns an old hold to its original owner
+for a fresh look when the chair has no route left, for example because the
+completed helper kept the parent blocked. The clock is the newest open
+blocker (`min_age_hours`, default 72) and the board resumes at most one task
+per `interval_minutes` (default 120). It skips tasks marked `external_gate`,
+release holds, helper tasks, merged candidates and paused owners, and grants
+no new authorization. Reserve `external_gate` for a physical device, a
+payment authorization or a person's own identity. Page acceptance is not an
+external gate.
 
 ## Claude permission MCP stdio
 
