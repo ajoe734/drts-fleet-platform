@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   probeUpstreamApiHealth,
   resolveProfileModelVersion,
@@ -61,6 +72,7 @@ test("probeUpstreamApiHealth falls back to metadata OIDC Bearer token on fronten
 
   const result = await probeUpstreamApiHealth({
     apiBaseUrl: API_BASE_URL,
+    audience: API_BASE_URL,
     expectedCandidateSha: CANDIDATE_SHA,
     requireExactMatch: true,
     fetchImpl,
@@ -73,6 +85,214 @@ test("probeUpstreamApiHealth falls back to metadata OIDC Bearer token on fronten
   assert.equal(calls[0].url, `${API_BASE_URL}/health`);
   assert.ok(calls[1].url.includes("metadata.google.internal"));
   assert.equal(calls[2].url, `${API_BASE_URL}/health`);
+});
+
+/** An IAM frontend: 403 without a token, the API's own answer with one. */
+function iamFrontend(calls) {
+  return async (url, init = {}) => {
+    const { hostname, pathname, searchParams } = new URL(url);
+    const authorization = new Headers(init.headers).get("authorization");
+    calls.push({ hostname, pathname, authorization });
+    if (hostname === "metadata.google.internal") {
+      calls.at(-1).audience = searchParams.get("audience");
+      return new Response("fake-oidc-token", { status: 200 });
+    }
+    return authorization
+      ? new Response("{}", {
+          status: 200,
+          headers: { "x-drts-candidate-sha": CANDIDATE_SHA },
+        })
+      : new Response("Forbidden", { status: 403 });
+  };
+}
+
+for (const apiBaseUrl of [`${API_BASE_URL}/api`, `${API_BASE_URL}/api/`]) {
+  test(`probeUpstreamApiHealth reads root /health for ${apiBaseUrl} and mints its token for the audience alone`, async () => {
+    const calls = [];
+    const result = await probeUpstreamApiHealth({
+      apiBaseUrl,
+      audience: API_BASE_URL,
+      expectedCandidateSha: CANDIDATE_SHA,
+      requireExactMatch: true,
+      fetchImpl: iamFrontend(calls),
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.http_status, 200);
+    assert.deepEqual(
+      calls.map((call) => call.pathname),
+      [
+        "/health",
+        "/computeMetadata/v1/instance/service-accounts/default/identity",
+        "/health",
+      ],
+    );
+    assert.equal(calls[1].audience, API_BASE_URL);
+    assert.equal(calls[2].authorization, "Bearer fake-oidc-token");
+  });
+}
+
+for (const audience of [undefined, ""]) {
+  test(`probeUpstreamApiHealth keeps the IAM rejection when the audience is ${JSON.stringify(audience)}`, async () => {
+    const calls = [];
+    const result = await probeUpstreamApiHealth({
+      apiBaseUrl: `${API_BASE_URL}/api`,
+      audience,
+      expectedCandidateSha: CANDIDATE_SHA,
+      requireExactMatch: true,
+      fetchImpl: iamFrontend(calls),
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reachable, true);
+    assert.equal(result.http_status, 403);
+    assert.deepEqual(
+      calls.map((call) => call.pathname),
+      ["/health"],
+    );
+  });
+}
+
+/**
+ * Runs the real job entrypoint offline. fetch and socket listening are doubled,
+ * and the worker is a script that records its API settings and exits.
+ */
+function runJobOffline({ audience, dryRun }) {
+  const dir = mkdtempSync(join(tmpdir(), "voice-d2-job-runner-"));
+  try {
+    const preload = join(dir, "preload.mjs");
+    const worker = join(dir, "worker.mjs");
+    const fetchLog = join(dir, "fetch.jsonl");
+    const workerEnv = join(dir, "worker-env.json");
+    writeFileSync(
+      preload,
+      `import { appendFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+net.Server.prototype.listen = function (...args) {
+  queueMicrotask(args.at(-1));
+  return this;
+};
+net.Server.prototype.address = () => ({ port: 4000 });
+http.Server.prototype.close = function (done) {
+  done?.();
+  return this;
+};
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(input);
+  const authorized = new Headers(init.headers).has("authorization");
+  appendFileSync(${JSON.stringify(fetchLog)}, JSON.stringify({ url: url.href, authorized }) + "\\n");
+  if (url.pathname.endsWith("/default/token"))
+    return Response.json({ access_token: "fake-access-token" });
+  if (url.pathname.endsWith("/default/identity"))
+    return new Response("fake-oidc-token");
+  if (url.origin === ${JSON.stringify(API_BASE_URL)})
+    return authorized
+      ? new Response("{}", { headers: { "x-drts-candidate-sha": "${CANDIDATE_SHA}" } })
+      : new Response("Forbidden", { status: 403 });
+  throw new Error("offline_network_disabled");
+};
+`,
+    );
+    // The job also starts the worker without API settings, to check that it
+    // refuses to run; that start records nothing.
+    writeFileSync(
+      worker,
+      `import { writeFileSync } from "node:fs";
+const { VOICE_API_BASE_URL, VOICE_API_WORKLOAD_AUDIENCE } = process.env;
+if (VOICE_API_BASE_URL)
+  writeFileSync(${JSON.stringify(workerEnv)}, JSON.stringify({ VOICE_API_BASE_URL, VOICE_API_WORKLOAD_AUDIENCE }));
+`,
+    );
+    const run = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(preload).href,
+        fileURLToPath(
+          new URL(
+            "../../../tools/voice-d2-live-provider/job-runner.mjs",
+            import.meta.url,
+          ),
+        ),
+      ],
+      {
+        encoding: "utf8",
+        timeout: 20_000,
+        killSignal: "SIGKILL",
+        env: {
+          PATH: process.env.PATH ?? "",
+          CANDIDATE_SHA,
+          CASES: "VA-A02",
+          DRY_RUN: String(dryRun),
+          D2_CANDIDATE_ROOT: join(dir, "absent"),
+          D2_WORKER_ENTRYPOINT: dryRun ? join(dir, "absent.mjs") : worker,
+          D2_COHORT_SCHEMA_PATH: fileURLToPath(
+            new URL(
+              "../../fixtures/voice-customer-service/cohort-report.schema.json",
+              import.meta.url,
+            ),
+          ),
+          D2_OUTPUT_DIR: join(dir, "out"),
+          VOICE_D2_SYNTHETIC_DNIS: "1001",
+          VOICE_API_BASE_URL: `${API_BASE_URL}/api`,
+          ...(audience === undefined
+            ? {}
+            : { VOICE_API_WORKLOAD_AUDIENCE: audience }),
+        },
+      },
+    );
+    assert.ifError(run.error);
+    const bundle = JSON.parse(run.stdout.trim().split("\n").at(-1));
+    assert.equal(bundle.d2_harness_channel, "sanitized_bundle");
+    return {
+      preflight: bundle.manifest.iam_preflight,
+      fetched: readFileSync(fetchLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+      workerEnv: existsSync(workerEnv)
+        ? JSON.parse(readFileSync(workerEnv, "utf8"))
+        : null,
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const identityAudiences = (fetched) =>
+  fetched
+    .map(({ url }) => new URL(url))
+    .filter((url) => url.pathname.endsWith("/default/identity"))
+    .map((url) => url.searchParams.get("audience"));
+
+test("the job probes health and starts its worker with VOICE_API_WORKLOAD_AUDIENCE, never the base URL", () => {
+  const { preflight, fetched, workerEnv } = runJobOffline({
+    audience: API_BASE_URL,
+    dryRun: false,
+  });
+  assert.equal(preflight.api_probe_ok, true);
+  assert.deepEqual(identityAudiences(fetched), [API_BASE_URL]);
+  assert.deepEqual(
+    fetched
+      .filter(({ url }) => url.startsWith(API_BASE_URL))
+      .map(({ url, authorized }) => [url, authorized]),
+    [
+      [`${API_BASE_URL}/health`, false],
+      [`${API_BASE_URL}/health`, true],
+    ],
+  );
+  assert.deepEqual(workerEnv, {
+    VOICE_API_BASE_URL: "http://127.0.0.1:4000/api",
+    VOICE_API_WORKLOAD_AUDIENCE: API_BASE_URL,
+  });
+});
+
+test("without VOICE_API_WORKLOAD_AUDIENCE the job reports the IAM rejection and asks for no token", () => {
+  const { preflight, fetched } = runJobOffline({ dryRun: true });
+  assert.equal(preflight.api_probe_ok, false);
+  assert.equal(preflight.api_health_http_status, 403);
+  assert.deepEqual(identityAudiences(fetched), []);
 });
 
 test("probeUpstreamApiHealth does not retry with OIDC on app-level 401 carrying x-drts-candidate-sha", async () => {
