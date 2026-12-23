@@ -829,7 +829,7 @@ timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 ```
 
 - 執行前必須先 commit。容器從該 commit 取出原始碼，PBX 套件須符合 #3866 的 SHA-256。
-- 九個情境分在三個容器同時執行，約 45 秒。容器只有 loopback（`--network none`）、唯讀、非 root。只有建立映像時會連網。
+- 九個情境分在三個容器同時執行，約 1 分鐘。容器只有 loopback（`--network none`）、唯讀、非 root。只有建立映像時會連網。
 - 證據目錄含合成語音、SIP Call-ID 與完整封包，只留在 `.local/`。`report.json` 只有雜湊與統計。ARI 密碼每次隨機產生，結束時檢查它沒有進入證據。
 
 | 檔案                                           | 用途                                                                                            |
@@ -871,11 +871,29 @@ timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 | `upstream-silent` | 一般          | 對端不發音                                    | `upstream_silent`，不量截止    |
 | `pbx-playback`    | 一般          | UA 只送靜音，由 PBX 播放 caller 錄音給 worker | `not_ua_rtp`，不量截止         |
 
-取樣率錯誤由 `scripted_caller.py` 在撥號前拒絕（22,050 Hz 語料）。單元測試另含 23 項正反例，包括換用別通紀錄、SSRC 不符、計數不符、內容遭改寫、擷取截斷與非 loopback 封包。這些合成封包只用來證明判讀規則，不算真 Asterisk 證據。
+取樣率錯誤由 `scripted_caller.py` 在撥號前拒絕（22,050 Hz 語料）。單元測試另含 25 項正反例，包括換用別通紀錄、SSRC 不符、計數不符、內容遭改寫、擷取截斷與非 loopback 封包。這些合成封包只用來證明判讀規則，不算真 Asterisk 證據。
 
 ### 結果
 
-<!-- results -->
+在開發 VM 的隔離容器，以提交 `6615b771f` 連跑三輪，每輪九個情境都符合預期。下表是第三輪。
+
+| 情境              | caller 來源  | 回程              | caller 收／失／重排／抖動 ms | assistant 收／失／重排／抖動 ms | 截止            |
+| ----------------- | ------------ | ----------------- | ---------------------------- | ------------------------------- | --------------- |
+| `barge-in`        | `ua_rtp`     | `heard`           | 457／0／0／0.52              | 122／0／0／0.09                 | `pass`，98 ms   |
+| `barge-in-paired` | `ua_rtp`     | `heard`           | 457／0／0／0.47              | 473／0／0／0.07                 | `pass`，127 ms  |
+| `no-flush`        | `ua_rtp`     | `heard`           | 457／0／0／0.49              | 260／0／0／0.05                 | `fail`，2813 ms |
+| `delay-jitter`    | `ua_rtp`     | `heard`           | 461／0／0／4.70              | 126／0／0／5.16                 | `pass`，148 ms  |
+| `loss`            | `ua_rtp`     | `heard`           | 430／28／0／0.52             | 443／30／0／0.60                | `blocked`       |
+| `reorder`         | `ua_rtp`     | `heard`           | 459／0／28／5.41             | 474／0／29／6.05                | `blocked`       |
+| `no-return`       | `ua_rtp`     | `no_return`       | 582／0／0／0.69              | 247／0／0／0.12                 | —               |
+| `upstream-silent` | `ua_rtp`     | `upstream_silent` | —                            | —                               | —               |
+| `pbx-playback`    | `not_ua_rtp` | `heard`           | —                            | —                               | —               |
+
+- `loss` 的遺失率是 caller 6.11%、assistant 6.34%。有分軌的情境削波樣本都是 0。
+- 三輪的截止時間：`barge-in` 98–137 ms、`barge-in-paired` 127–157 ms、`delay-jitter` 148–183 ms、`no-flush` 2813–2834 ms。
+- `delay-jitter` 離 200 ms 期限最近。截止時間大半是回音比對，因此機器更忙時可能超過期限而判為 `fail`。
+- 三輪 `SHA256SUMS` 的雜湊依序是 `417bc57e4fae8633d27f796ced2e54e9334c23cbf82d750ef16cc8e10d87d9c1`、`86a2b7cb101c7a7ad03f3ca77e502cc4b7c9224c3bec021da623c03262dd77cc`、`6ab7b096e5d83104e6a63951c9c82f1d69bc65ba25912c9554aada0afbad35a6`。原始檔在 `.local/voice-e2e-rtp-001/run-14` 至 `run-16`。
+- 離線測試：本目錄 21 個 `.test.mjs` 共 425 項通過、0 失敗、0 略過，另有 Vitest 6 項通過。`tests/e2e/voice-audio` 與 `tests/unit/voice-audio-report` 合計 112 檔，3616 項通過、0 失敗、14 項略過，略過的都在 `asterisk/runtime.test.mjs`。
 
 ### 缺口與處理
 
@@ -885,8 +903,8 @@ timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 | 截止量測把混音橋自己的靜音當成歸屬不明                 | `drts_paired` 會連續補靜音                                                                                                                            | 新增 `bridgeSilence` 歸屬，帶可聽內容者拒絕，見 [playback-cutoff.md](./playback-cutoff.md)                                  |
 | 證據格式無法表示停頓                                   | [validate.mjs](../evidence/validate.mjs) 以封包數推算末包 timestamp 與時長                                                                            | `buildTrackEvidence` 明確拒絕（`sender_pause_outside_evidence_contract`）。一般橋的通話要進 bundle，須由該格式的 owner 擴充 |
 | **產品缺陷**：worker 無法解析釘選 PBX 的 `MEDIA_START` | 22.12.0 多了 `channel_id`、`passthrough`、`unbuffered`。把實際問候傳入 `parseMediaStartFrame` 得到 `null`，`stasis-call-controller.ts` 便拒絕該媒體腿 | 不在本卡寫入範圍，已回報 Supervisor。測試對端自行解析，其餘指令沿用 worker                                                  |
-| 觀察：回音比對耗時                                     | 參考音 4 秒時，單幀比對在本 VM 約需 40–110 ms，是截止時間的主要部分。worker 只在確認回讀期間執行這項比對                                              | 不判定為缺陷，因為尚無標準。已回報 Supervisor                                                                               |
-| Asterisk 的 `rxploss` 落後                             | 只隨 RTCP 更新，`loss` 情境掛斷前讀到的值小於實際遺失數                                                                                               | 遺失數改用 UA 送出數減 PBX 收到數，並以 PCAP 缺號核對                                                                       |
+| 觀察：回音比對耗時                                     | 參考音 4 秒時，單幀比對在本 VM 約需 40–130 ms，是截止時間的主要部分。worker 只在確認回讀期間執行這項比對                                              | 不判定為缺陷，因為尚無標準。已回報 Supervisor                                                                               |
+| Asterisk 的 `rxploss` 落後                             | 只隨 RTCP 更新，`loss` 情境掛斷前讀到的值小於實際遺失數                                                                                               | 遺失數改用送出數減收到數，並以同一段封包的 PCAP 缺號核對                                                                    |
 
 ### 限制
 
