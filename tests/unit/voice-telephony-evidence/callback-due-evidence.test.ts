@@ -105,7 +105,20 @@ function fixture(dueAt: string | null = null, case_id = "VA-H10") {
     })),
     observed_effects: {
       dialogue_summary: "Synthetic C11 unit example only",
-      tool_calls_observed: [],
+      // Each case logs only what its own cases-86.json `expected_tools` names:
+      // VA-H11 starts from an armed proposal and has no present_confirmation.
+      tool_calls_observed:
+        case_id === "VA-H10"
+          ? [
+              "prepare_callback(callback_window=synthetic,pending_goal=synthetic)=ok",
+              "present_confirmation(proposal_ref=synthetic)=ok",
+              "respond_to_confirmation(proposal_ref=synthetic,decision=confirm)=ok",
+            ]
+          : [
+              "prepare_callback(callback_window=synthetic,pending_goal=synthetic)=ok",
+              "respond_to_confirmation(proposal_ref=synthetic,decision=confirm)=ok",
+              "get_handoff_status(handoff_ref=synthetic)=ok",
+            ],
       domain_receipts_verified: [
         "candidate_version=" + binding.candidate_sha,
         "callback_task_id=" + taskId,
