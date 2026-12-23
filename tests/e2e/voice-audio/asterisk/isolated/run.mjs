@@ -799,9 +799,13 @@ function expect(condition, problem) {
 }
 
 function judgeCall(mode, { result, facts }) {
-  const { capture, provider, receipt } = facts;
+  const { capture, mediaText, provider, receipt } = facts;
   const check = (condition, problem) =>
     expect(condition, `${mode}: ${problem}`);
+  check(
+    !(mediaText[0]?.from === "pbx" && mediaText[1]?.text === "HANGUP"),
+    "the Worker hung up on the PBX's media greeting",
+  );
   check(
     capture?.uaToPbx.callerToneFrames >= CALLER_TONE_FRAMES,
     "the caller's tone did not reach the PBX",

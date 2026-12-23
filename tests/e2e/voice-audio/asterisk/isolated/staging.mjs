@@ -3,7 +3,7 @@
 // the dialled number from the Stasis arguments, and it needs a non-zero entity ID,
 // which Asterisk cannot derive from a host with only loopback.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { applyConfig } from "../../sip-ua-preflight/apply-config.mjs";
 
 export const ENTITY_ID = "02:00:00:00:00:01";
@@ -21,6 +21,9 @@ export function prepareStaging(root, { dnis, noload = [] }) {
     throw new Error("Invalid module name");
   }
   applyConfig(root);
+  // An installed Asterisk has this directory, the package does not. Without it
+  // ARI answers a request for the stored recordings with an error, not a list.
+  mkdirSync(`${root}/spool/recording`, { mode: 0o700, recursive: true });
   const amend = (file, from, to) => {
     const path = `${root}/etc/${file}`;
     writeFileSync(path, amendTemplate(readFileSync(path, "utf8"), from, to));

@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -494,6 +495,8 @@ describe("prepareStaging", () => {
     );
     expect(read(root, "asterisk.conf")).toContain(`entityid=${ENTITY_ID}\n`);
     expect(read(root, "modules.conf")).not.toContain("noload=res_srtp.so");
+    // ARI lists stored recordings from here, and fails when it is missing.
+    expect(readdirSync(join(root, "spool/recording"))).toEqual([]);
   });
 
   test("leaves a named module out", () => {
