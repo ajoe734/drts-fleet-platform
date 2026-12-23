@@ -1,19 +1,22 @@
 /**
  * The chan_websocket wire protocol this worker speaks as the "remote app"
- * on an ARI ExternalMedia leg (Asterisk 22.6.0, pinned by
+ * on an ARI ExternalMedia leg (Asterisk 22.12.0, pinned by
  * infra/gcp/voice-pbx/lib/constants.ts `ASTERISK_PINNED_VERSION`). Every
- * constant/shape below is read directly from
- * https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_websocket.c
- * (fetched and inspected for this task; the file has no public "protocol
- * reference" doc of its own) -- not reverse-engineered or guessed.
+ * constant/shape below is read directly from `channels/chan_websocket.c`
+ * in that release's archive, whose checksum is pinned by
+ * infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-media.sha256
+ * (also at https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c;
+ * the file has no public "protocol reference" doc of its own) -- not
+ * reverse-engineered or guessed.
  *
- * Text frames are plain `key:value`-space-separated ASCII, never JSON:
- * `read_thread_handler` builds the greeting with
- * `ast_asprintf(&command, "%s connection_id:%s channel:%s format:%s
- * optimal_frame_size:%d ptime:%d", MEDIA_START, ...)` (chan_websocket.c
- * L846-854 in the pinned tag). `MEDIA_XON`/`MEDIA_XOFF` carry no fields at
- * all -- they are the bare literal strings, sent by Asterisk to tell THIS
- * worker to pause/resume sending its own binary (outbound TTS) frames when
+ * Text frames are plain ASCII, never JSON: this worker does not ask for
+ * the driver's JSON control-message format. `_create_event_MEDIA_START`
+ * (chan_websocket.c L229-L267) prints the greeting as space-separated
+ * `key:value` fields: `connection_id`, `channel`, `channel_id`, `format`,
+ * `optimal_frame_size`, `ptime`, `passthrough`, `unbuffered`.
+ * `MEDIA_XON`/`MEDIA_XOFF` carry no fields at all
+ * (`_create_event_nodata`, L201) -- they are the bare literal strings, sent
+ * by Asterisk to tell THIS worker to pause/resume sending its own binary (outbound TTS) frames when
  * Asterisk's own internal frame queue (bound by `QUEUE_LENGTH_XOFF_LEVEL`/
  * `QUEUE_LENGTH_XON_LEVEL`) fills/drains.
  */
@@ -66,26 +69,47 @@ export interface ParsedMediaStart {
   ptimeMs: number;
 }
 
-const MEDIA_START_PATTERN =
-  /^MEDIA_START connection_id:(\S+) channel:(\S+) format:(\S+) optimal_frame_size:(\d+) ptime:(\d+)$/;
+const MEDIA_START_FIELD = /^([a-z][a-z0-9_]*):(\S+)$/;
+const MEDIA_START_INTEGER = /^\d+$/;
 
 /**
- * Parses the exact `MEDIA_START` greeting chan_websocket sends once per
- * leg, right after the WebSocket handshake completes. Returns `null` for
- * anything that does not match the pinned wire format byte-for-byte --
- * this worker must never guess a partial/malformed greeting's meaning.
+ * Parses the `MEDIA_START` greeting chan_websocket sends once per leg,
+ * right after the WebSocket handshake completes. Fields are read by name,
+ * so their order does not matter and a field this worker does not use
+ * (`channel_id`, `passthrough`, `unbuffered`) cannot fail a call. Returns
+ * `null` when any field is malformed or repeated, or when one of the five
+ * required fields is missing -- this worker must never guess a
+ * partial/malformed greeting's meaning.
  */
 export function parseMediaStartFrame(text: string): ParsedMediaStart | null {
-  const match = MEDIA_START_PATTERN.exec(text.trim());
-  if (!match) return null;
-  const [, connectionId, channel, format, optimalFrameSize, ptimeMs] = match;
-  return {
-    connectionId: connectionId!,
-    channel: channel!,
-    format: format!,
-    optimalFrameSize: Number(optimalFrameSize),
-    ptimeMs: Number(ptimeMs),
+  const [event, ...tokens] = text.trim().split(" ");
+  if (event !== MEDIA_START) return null;
+  const fields = new Map<string, string>();
+  for (const token of tokens) {
+    const [, name, value] = MEDIA_START_FIELD.exec(token) ?? [];
+    if (!name || !value || fields.has(name)) return null;
+    fields.set(name, value);
+  }
+  const readInteger = (name: string): number | undefined => {
+    const value = fields.get(name);
+    if (!value || !MEDIA_START_INTEGER.test(value)) return undefined;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
   };
+  const connectionId = fields.get("connection_id");
+  const channel = fields.get("channel");
+  const format = fields.get("format");
+  const optimalFrameSize = readInteger("optimal_frame_size");
+  const ptimeMs = readInteger("ptime");
+  if (
+    !connectionId ||
+    !channel ||
+    !format ||
+    optimalFrameSize === undefined ||
+    ptimeMs === undefined
+  )
+    return null;
+  return { connectionId, channel, format, optimalFrameSize, ptimeMs };
 }
 
 export function isMediaXon(text: string): boolean {

@@ -486,7 +486,7 @@ describe("UV-PBX-004: carrier readiness and drain", () => {
       await vi.advanceTimersByTimeAsync(0);
       mediaSockets[0]!.fire(
         "message",
-        "MEDIA_START connection_id:conn-em-1 channel:WebSocket/conn-em-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-em-1 channel:WebSocket/conn-em-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       await vi.advanceTimersByTimeAsync(0);
       await gateway.activateAuthorizedRecording("session-live-1", "fixture-token-1");

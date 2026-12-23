@@ -559,7 +559,7 @@ it.each([
     args: ["100", "200"],
   });
   media.emit("message", {
-    data: "MEDIA_START connection_id:conn channel:WebSocket/conn/1 format:ulaw optimal_frame_size:160 ptime:20",
+    data: "MEDIA_START connection_id:conn channel:WebSocket/conn/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
   });
   media.emit("message", { data: Buffer.alloc(160, 0x11) });
   await ari.handleEvent({
