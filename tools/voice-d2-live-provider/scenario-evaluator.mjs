@@ -2,6 +2,7 @@ import { evaluateSameTurnResults } from "./same-turn-results.mjs";
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
+import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
 
 // Every call/connection/turn identity on both sides (native-provider-
 // observation.ts's `digest()` and api-observer-proxy.mjs's `hashOpaqueId`)
@@ -1625,6 +1626,74 @@ function sessionMediaNotConnectedReason(hasEvent, fixtureUnavailable = false) {
     : "no_hosted_evidence";
 }
 
+const OBSERVATIONS = new Set(["observed", "not_observed", "unknown"]);
+const ADMISSION_OUTCOMES = new Set([
+  "accepted",
+  "http_error",
+  "upstream_unreachable",
+  "candidate_version_mismatch",
+  "candidate_version_absent",
+  "no_response_observed",
+]);
+const CASE_FAILURE_CODES = new Set([
+  "media_ws_timeout",
+  "post_connect_exception",
+]);
+
+/**
+ * Report rows saying how far a call got when its media never connected. They
+ * explain `live_session_media_not_connected` and decide nothing: status,
+ * reason and the case's own subchecks are settled before these are added.
+ * Every value is re-checked against a fixed set here, so nothing but
+ * enumerations, booleans and an HTTP status can reach the report.
+ */
+function mediaAttachSubchecks(attach) {
+  const known = (value) => (OBSERVATIONS.has(value) ? value : "unknown");
+  const rows = MEDIA_ATTACH_STAGES.map((stage) => {
+    const observation = known(attach?.stages?.[stage]?.observation);
+    const row = {
+      name: `media_attach_stage_${stage}`,
+      passed: observation === "observed",
+      observation,
+      ...(attach?.stages?.[stage]?.after_case_end === true
+        ? { after_case_end: true }
+        : {}),
+    };
+    if (stage === "admission") {
+      const outcome = attach?.admission_outcome;
+      const statusCode = attach?.admission_status_code;
+      row.passed &&= outcome === "accepted";
+      if (ADMISSION_OUTCOMES.has(outcome)) row.outcome = outcome;
+      if (
+        Number.isInteger(statusCode) &&
+        statusCode >= 100 &&
+        statusCode <= 599
+      ) {
+        row.status_code = statusCode;
+      }
+    }
+    if (
+      stage === "media_websocket" &&
+      CASE_FAILURE_CODES.has(attach?.failure_code)
+    ) {
+      row.failure_code = attach.failure_code;
+    }
+    return row;
+  });
+  const unauthorized = known(attach?.ari_refusals?.unauthorized);
+  const unsupportedRoute = known(attach?.ari_refusals?.unsupported_route);
+  return [
+    ...rows,
+    {
+      name: "media_attach_no_ari_refusal_observed",
+      passed:
+        unauthorized === "not_observed" && unsupportedRoute === "not_observed",
+      unauthorized,
+      unsupported_route: unsupportedRoute,
+    },
+  ];
+}
+
 /**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
@@ -1661,6 +1730,7 @@ export function evaluateAllCases({
   staticInspection = {},
   negativeConfigCheck = null,
   fixtureStatus = {},
+  mediaAttachStages = {},
 }) {
   const selectedSet = new Set(selectedCases);
   const results = {};
@@ -2172,6 +2242,14 @@ export function evaluateAllCases({
         unverified_branches: unverifiedBranches,
       };
     }
+  }
+
+  for (const [caseId, result] of Object.entries(results)) {
+    if (result.reason !== "live_session_media_not_connected") continue;
+    result.subchecks = [
+      ...result.subchecks,
+      ...mediaAttachSubchecks(mediaAttachStages[caseId]),
+    ];
   }
 
   return results;
