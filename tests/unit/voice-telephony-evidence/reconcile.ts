@@ -1296,6 +1296,23 @@ function findDeniedRequestHandoffCall(toolCalls: string[]): string | null {
   );
 }
 
+/** True when the log holds a successful `request_handoff` call with complete
+ * arguments and the initiator the case expects. */
+function hasSuccessfulHandoffRequest(
+  toolCalls: string[],
+  hasExpectedInitiator: (entry: string) => boolean,
+): boolean {
+  return toolCalls.some((t) => {
+    const match = /^request_handoff\([^)]*\)=(.+)$/.exec(t);
+    return (
+      !!match &&
+      REQUEST_HANDOFF_SUCCESS_OUTCOMES.has(match[1]!) &&
+      requestHandoffArgsAreComplete(t) &&
+      hasExpectedInitiator(t)
+    );
+  });
+}
+
 /** The real `voiceOperationReceiptViewSchema.shape.state` enum
  * (packages/contracts/src/voice-agent-tools.ts) is `accepted | pending |
  * succeeded | rejected | failed | unknown`; there is no `cancelled` state.
@@ -1432,6 +1449,42 @@ function confirmedProposalViolations(
       `${cid} cannot report success without successful calls in the order ${steps.join(" -> ")}, all for the same latest proposal and answered with confirm; tool_calls_observed does not establish ${steps[done]}`,
     ),
   ];
+}
+
+/** VA-H06's `allowed_error_codes`: a cancel that lost the race to the takeover. */
+const CANCEL_LOST_OUTCOMES = new Set(["TOO_LATE_CONNECTING", "OWNER_CHANGED"]);
+
+/** VCS-TELEPHONY-001-DEV-4: whether the logged `cancel_handoff` results agree
+ * with the reported winner. VA-H06 has two sub-cases, so one record may cancel
+ * two attempts with opposite results. Results are therefore compared per
+ * `handoff_ref`, and a result that names none proves nothing. When the
+ * `attempt_and_lease_epoch` receipt names a logged ref, only that attempt
+ * counts; its format is not specified, so an unknown identifier is ignored. */
+function cancelCallsBackWinner(
+  toolCalls: readonly string[],
+  cancelWon: boolean,
+  attemptReceipt: string | null,
+): boolean {
+  const byRef = new Map<string, string[]>();
+  for (const entry of toolCalls) {
+    if (typeof entry !== "string") continue;
+    const { name, args, outcome } = parseToolCall(entry);
+    if (name !== "cancel_handoff" || outcome === null) continue;
+    const ref = toolCallArg(args, "handoff_ref");
+    if (ref === null) return false;
+    byRef.set(ref, [...(byRef.get(ref) ?? []), outcome]);
+  }
+  const receiptTokens = (attemptReceipt ?? "").split(/[^\w.-]+/);
+  const named = [...byRef.keys()].filter((ref) => receiptTokens.includes(ref));
+  return (named.length > 0 ? named : [...byRef.keys()]).some((ref) => {
+    const outcomes = byRef.get(ref)!;
+    // A stale lease epoch (OWNER_CHANGED) may be retried, so the last result
+    // decides. Once connecting, the attempt can no longer be withdrawn.
+    return cancelWon
+      ? CAS_SUCCESS_VALUES.has(outcomes.at(-1)!) && !outcomes.includes("TOO_LATE_CONNECTING")
+      : outcomes.some((o) => CANCEL_LOST_OUTCOMES.has(o)) &&
+          !outcomes.some((o) => CAS_SUCCESS_VALUES.has(o));
+  });
 }
 
 /** Per-case, per-key genuine-value allowlists for the generic
@@ -2453,17 +2506,10 @@ function validateCaseSpecificEffects(
       // down (which only ever reject the *other* case's own initiator, not
       // "neither") caught it, since they only ever looked for the forbidden
       // value, never positively required the case's own expected one.
-      const EXPECTED_HANDOFF_INITIATOR_CHECK: Partial<Record<string, (entry: string) => boolean>> = {
-        "VA-H01": isCustomerRequestHandoffCall,
-        "VA-H02": isAssistantJudgmentHandoffCall,
-      };
-      const hasGenuineHandoffCall = toolCalls.some((t) => {
-        const match = /^request_handoff\([^)]*\)=(.+)$/.exec(t);
-        if (!match || !REQUEST_HANDOFF_SUCCESS_OUTCOMES.has(match[1]!)) return false;
-        if (!requestHandoffArgsAreComplete(t)) return false;
-        const expectedInitiator = EXPECTED_HANDOFF_INITIATOR_CHECK[cid];
-        return expectedInitiator ? expectedInitiator(t) : true;
-      });
+      const hasGenuineHandoffCall = hasSuccessfulHandoffRequest(
+        toolCalls,
+        cid === "VA-H01" ? isCustomerRequestHandoffCall : isAssistantJudgmentHandoffCall,
+      );
       if (!hasGenuineHandoffCall) {
         violations.push(
           violation(
@@ -2739,6 +2785,27 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // The caller asks whether the order went through, so the receipt must
+      // actually have been read. A blocked change or cancellation is optional.
+      const readOperationStatus = toolCalls.some((t) => {
+        if (typeof t !== "string") return false;
+        const { name, args, outcome } = parseToolCall(t);
+        return (
+          name === "get_operation_status" &&
+          toolCallArg(args, "operation_ref") !== null &&
+          outcome !== null &&
+          TOOL_SUCCESS_OUTCOMES.has(outcome)
+        );
+      });
+      if (!readOperationStatus) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H04 must log a successful get_operation_status(operation_ref=...) call in tool_calls_observed; an allowed_vs_blocked_tool_trace receipt alone does not show that the order's status was read",
+          ),
+        );
+      }
       break;
     }
     case "VA-H05": {
@@ -2901,6 +2968,20 @@ function validateCaseSpecificEffects(
                 cid,
                 "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
                 `VA-H06 both_sides_final_outcome must report exactly one unique winner between cancel_handoff and takeover (never both succeeding, never neither); found ${outcome}`,
+              ),
+            );
+          } else if (
+            !cancelCallsBackWinner(
+              toolCalls,
+              cancelSucceeded,
+              fieldValue(pool, "attempt_and_lease_epoch"),
+            )
+          ) {
+            violations.push(
+              violation(
+                cid,
+                "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
+                `VA-H06 both_sides_final_outcome=${outcome} is not backed by tool_calls_observed; the same handoff_ref needs a cancel_handoff call that ${cancelSucceeded ? "succeeded" : "returned TOO_LATE_CONNECTING or OWNER_CHANGED and never succeeded"}`,
               ),
             );
           }
@@ -3136,6 +3217,16 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             "VA-H08 connected claim must not also carry an affirmed missing_activation_ack_log; that directly contradicts a genuine real_media_activation_ack",
+          ),
+        );
+      }
+      // The transfer starts with the caller asking for a person.
+      if (!hasSuccessfulHandoffRequest(toolCalls, isCustomerRequestHandoffCall)) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H08 must log a successful request_handoff(initiated_by=customer_request,reason_summary=...,customer_goal=...) call in tool_calls_observed; a missing, refused or incomplete call does not show that the caller's request started this handoff",
           ),
         );
       }
