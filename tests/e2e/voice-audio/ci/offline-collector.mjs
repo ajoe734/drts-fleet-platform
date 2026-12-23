@@ -1,0 +1,425 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { registerHooks } from "node:module";
+import { join, resolve } from "node:path";
+import * as nodeTest from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { EvidenceError, check } from "../evidence/format.mjs";
+import {
+  collectNodeTestIdentities,
+  collectPythonTestIdentities,
+  collectVitestTestIdentities,
+} from "./offline-results.mjs";
+
+// Pre-execution collection only. Every file is loaded in a process of its own
+// that never calls a case body, and none of those processes is reused by
+// run-offline.mjs to execute anything.
+
+const self = fileURLToPath(import.meta.url);
+const NODE_COLLECTORS = 4;
+
+/** A coded error that also carries local diagnostics for the summary. */
+export function reject(path, code, details) {
+  const error = new EvidenceError(path, code);
+  if (details !== undefined) error.details = details;
+  throw error;
+}
+
+// An allowlist, so a credential nobody has thought of yet is dropped as well.
+// HOME moves too: gcloud, npm and similar tools read credentials from there.
+const INHERITED = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+
+export function childEnvironment(scratch, source = process.env) {
+  const env = {};
+  for (const name of INHERITED)
+    if (source[name] !== undefined) env[name] = source[name];
+  const home = join(scratch, "home");
+  const tmp = join(scratch, "tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  return {
+    ...env,
+    HOME: home,
+    TMPDIR: tmp,
+    CI: "true",
+    NO_COLOR: "1",
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+}
+
+/**
+ * Run one process in its own group until it exits, the phase deadline passes
+ * or the caller aborts. Whatever is left of the group is killed in each case.
+ * The terminal state is returned rather than thrown, so partial evidence and
+ * the log can still be inspected.
+ */
+export function runBounded(argv, { cwd, env, deadline, signal, log }) {
+  return new Promise((settle) => {
+    const started = Date.now();
+    const output = openSync(log, "wx", 0o600);
+    const [command, ...args] = argv;
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      detached: true,
+      stdio: ["ignore", output, output],
+    });
+    closeSync(output);
+    let stopped = null;
+    const killGroup = () => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The whole group is already gone.
+      }
+    };
+    const stop = (reason) => {
+      stopped ??= reason;
+      killGroup();
+    };
+    const onAbort = () => stop("cancelled");
+    const timer = setTimeout(
+      () => stop("timeout"),
+      Math.max(0, deadline - started),
+    );
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    const finish = (exitCode, exitSignal, spawnError) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      killGroup();
+      settle({
+        argv,
+        exitCode,
+        signal: exitSignal,
+        stopped,
+        ...(spawnError && { spawnError: spawnError.code ?? "unknown" }),
+        durationMs: Date.now() - started,
+        log,
+      });
+    };
+    child.once("error", (error) => finish(null, null, error));
+    child.once("exit", (code, exitSignal) => finish(code, exitSignal));
+  });
+}
+
+export const succeeded = (run) => run.exitCode === 0 && run.stopped === null;
+
+/** Every process of one runner must have measured the same version. */
+export function agreedVersion(runner, measured) {
+  const versions = new Set(measured);
+  check(versions.size === 1, `runnerVersion.${runner}`, "version_mismatch");
+  return [...versions][0];
+}
+
+// Collection and execution must select the same files with the same config, so
+// both open Vitest here. Paths are matched exactly, never as filters.
+export async function openVitest(repo, files) {
+  const { createVitest, version } = await import("vitest/node");
+  const context = await createVitest("test", {
+    root: repo,
+    watch: false,
+    cache: false,
+    allowOnly: false,
+    reporters: ["default"],
+    include: files.map((file) => file.replace(/[\\*?[\]{}()!+@|]/gu, "\\$&")),
+  });
+  return { context, version };
+}
+
+/** Shared by collection and execution so both load exactly the same cases. */
+export const PYTHON_LOADER = `
+import importlib, json, os, platform, sys, unittest
+
+target, out = sys.argv[1:]
+directory, filename = os.path.split(os.path.abspath(target))
+sys.path.insert(0, directory)
+loader = unittest.TestLoader()
+suite = loader.loadTestsFromModule(
+    importlib.import_module(os.path.splitext(filename)[0])
+)
+if loader.errors:
+    sys.exit("\\n".join(loader.errors))
+`;
+
+const PYTHON_COLLECTOR = `${PYTHON_LOADER}
+def cases(tests):
+    for test in tests:
+        if isinstance(test, unittest.BaseTestSuite):
+            yield from cases(test)
+        else:
+            yield test.id()
+
+with open(out, "x") as stream:
+    json.dump(
+        dict(version=platform.python_version(), testIds=list(cases(suite))),
+        stream,
+    )
+`;
+
+async function mapLimited(items, limit, visit) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await visit(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+  return results;
+}
+
+/**
+ * Collect every selected file before anything executes. A file that cannot be
+ * loaded is reported by name. All of them are attempted first, so one broken
+ * module does not hide the next.
+ */
+export async function collectOfflineTests({
+  repo,
+  files,
+  directory,
+  env,
+  deadline,
+  signal,
+}) {
+  mkdirSync(directory, { recursive: true });
+  const bySuffix = (suffix) => files.filter((file) => file.endsWith(suffix));
+  const nodeFiles = bySuffix(".test.mjs");
+  const vitestFiles = bySuffix(".test.ts");
+  const pythonFiles = bySuffix(".py");
+  // The receipt contract maps all three runners and refuses an absent one.
+  // Say so before spending time on a list that cannot be encoded.
+  for (const [runner, selected] of Object.entries({
+    node: nodeFiles,
+    vitest: vitestFiles,
+    python: pythonFiles,
+  }))
+    check(selected.length > 0, `collection.${runner}`, "no_runner_files");
+  const failures = [];
+
+  async function collect(name, subject, argv) {
+    const out = join(directory, `${name}.json`);
+    const log = join(directory, `${name}.log`);
+    const options = { cwd: repo, env, deadline, signal, log };
+    const run = await runBounded([...argv, out], options);
+    if (succeeded(run) && existsSync(out))
+      return JSON.parse(readFileSync(out, "utf8"));
+    failures.push({ subject, ...run });
+    return undefined;
+  }
+
+  const node = await mapLimited(nodeFiles, NODE_COLLECTORS, (file, index) =>
+    collect(`node-${index}`, file, [process.execPath, self, "node", file]),
+  );
+  const vitest = await collect("vitest", vitestFiles, [
+    process.execPath,
+    self,
+    "vitest",
+    JSON.stringify(vitestFiles),
+  ]);
+  const python = await mapLimited(pythonFiles, 1, (file, index) =>
+    collect(`python-${index}`, file, [
+      "python3",
+      "-B",
+      "-c",
+      PYTHON_COLLECTOR,
+      file,
+    ]),
+  );
+
+  if (failures.length) {
+    const stopped = failures.find((run) => run.stopped)?.stopped;
+    reject("collection", stopped ?? "collection_failed", { failures });
+  }
+  const empty = [
+    ...nodeFiles.filter((_, index) => !node[index].children.length),
+    ...pythonFiles.filter((_, index) => !python[index].testIds.length),
+  ];
+  if (empty.length) reject("collection", "no_cases", { files: empty });
+
+  return {
+    tests: [
+      ...collectNodeTestIdentities(node, nodeFiles, { cwd: repo }),
+      ...vitest.tests,
+      ...pythonFiles.flatMap((file, index) =>
+        collectPythonTestIdentities(file, python[index].testIds),
+      ),
+    ],
+    pythonTestIds: new Map(
+      pythonFiles.map((file, index) => [file, python[index].testIds]),
+    ),
+    versions: {
+      node: agreedVersion(
+        "node",
+        node.map((row) => row.version),
+      ),
+      vitest: vitest.version,
+      python: agreedVersion(
+        "python",
+        python.map((row) => row.version),
+      ),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// Child side. `node:test` is replaced by a recorder for the imported file and
+// everything it loads. Suite bodies run, because they declare the cases. Case
+// bodies and hooks are never called.
+// ---------------------------------------------------------------------
+
+const RECORDER = "voice-offline-recorder:node-test";
+const RECORDER_KEY = Symbol.for("drts.voice-audio.offline-recorder");
+
+function createRecorder() {
+  const root = [];
+  const pending = [];
+  const parent = new AsyncLocalStorage();
+
+  // Same argument handling as Node 22's createSubtest and Test constructor.
+  function declaration(name, options, fn) {
+    if (typeof name === "function") fn = name;
+    else if (name !== null && typeof name === "object") {
+      fn = options;
+      options = name;
+    } else if (typeof options === "function") fn = options;
+    const label =
+      options !== null && typeof options === "object"
+        ? { name, ...options }.name
+        : name;
+    const body = typeof fn === "function" ? fn : undefined;
+    return {
+      name:
+        typeof label === "string" && label !== ""
+          ? label
+          : body?.name || "<anonymous>",
+      body,
+    };
+  }
+  const attach = (item) => (parent.getStore() ?? root).push(item);
+  const withModes = (declare) =>
+    Object.assign(declare, {
+      only: (...args) => declare(...args),
+      skip: (...args) => declare(...args),
+      todo: (...args) => declare(...args),
+    });
+
+  const test = withModes((...args) => {
+    attach({ type: "test", name: declaration(...args).name });
+    return Promise.resolve();
+  });
+  // A skipped suite is still opened. Node then reports nothing for its cases,
+  // so the plan lists them as missing instead of silently shrinking.
+  const suite = withModes((...args) => {
+    const { name, body } = declaration(...args);
+    const children = [];
+    attach({ type: "suite", name, children });
+    const context = { name, signal: new AbortController().signal };
+    const opened = parent.run(children, () => body?.(context));
+    pending.push(opened);
+    return Promise.resolve(opened).then(() => undefined);
+  });
+  const hook = () => {};
+  const overrides = {
+    test,
+    it: test,
+    describe: suite,
+    suite,
+    only: test.only,
+    skip: test.skip,
+    todo: test.todo,
+    before: hook,
+    after: hook,
+    beforeEach: hook,
+    afterEach: hook,
+    run: () => reject("collection", "run_during_collection"),
+  };
+  const api = { ...nodeTest, ...overrides };
+  delete api.default;
+  api.default = Object.assign(test, api);
+
+  return {
+    api,
+    async children() {
+      // Opening an async suite can add more suites, so drain by index.
+      for (let index = 0; index < pending.length; index += 1)
+        await pending[index];
+      return root;
+    },
+  };
+}
+
+async function collectNodeFile(file) {
+  const absolute = resolve(file);
+  const recorder = createRecorder();
+  globalThis[RECORDER_KEY] = recorder.api;
+  registerHooks({
+    resolve: (specifier, context, next) =>
+      specifier === "node:test"
+        ? { url: RECORDER, format: "module", shortCircuit: true }
+        : next(specifier, context),
+    load(url, context, next) {
+      if (url !== RECORDER) return next(url, context);
+      const names = Object.keys(nodeTest).filter((name) => name !== "default");
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: `const api = globalThis[Symbol.for(${JSON.stringify(RECORDER_KEY.description)})];
+export const { ${names.join(", ")} } = api;
+export default api.default;
+`,
+      };
+    },
+  });
+  await import(pathToFileURL(absolute).href);
+  return {
+    version: process.version,
+    file: absolute,
+    children: await recorder.children(),
+  };
+}
+
+async function collectVitestFiles(files) {
+  const { context, version } = await openVitest(process.cwd(), files);
+  const { testModules, unhandledErrors } = await context.collect();
+  const errors = [
+    ...unhandledErrors,
+    ...testModules.flatMap((module) => module.errors()),
+  ];
+  for (const error of errors) console.error(error);
+  check(errors.length === 0, "vitest", "collection_error");
+  const tests = collectVitestTestIdentities(testModules);
+  await context.close();
+  return { version, tests };
+}
+
+async function main([kind, subject, out]) {
+  const collected =
+    kind === "node"
+      ? await collectNodeFile(subject)
+      : await collectVitestFiles(JSON.parse(subject));
+  writeFileSync(out, JSON.stringify(collected), { flag: "wx" });
+}
+
+// Never await here. A collected file may import this module, and would then
+// wait for an evaluation that is itself waiting for that file.
+if (process.argv[1] && resolve(process.argv[1]) === self) {
+  main(process.argv.slice(2)).then(
+    // A module may leave handles open that its own hooks would have closed.
+    () => process.exit(0),
+    (error) => {
+      console.error(error);
+      process.exit(1);
+    },
+  );
+}
