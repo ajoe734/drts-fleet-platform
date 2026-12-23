@@ -98,6 +98,9 @@ function createAppModuleLoader(
       if (id === "@drts/ui-web") {
         return load(resolve(packagesRoot, "ui-web/src/index.tsx"));
       }
+      if (id === "@drts/contracts") {
+        return load(resolve(packagesRoot, "contracts/src/index.ts"));
+      }
       if (id === "@drts/ui-tokens") {
         return load(resolve(packagesRoot, "ui-tokens/src/index.ts"));
       }
@@ -114,7 +117,7 @@ function createAppModuleLoader(
         );
       }
       if (id.startsWith(".")) return load(resolve(dirname(file), id));
-      return realRequire(id);
+      return createRequire(file)(id);
     };
 
     new Function("require", "module", "exports", output)(
