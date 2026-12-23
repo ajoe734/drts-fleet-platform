@@ -235,7 +235,9 @@ function control() {
         tool_calls_observed: spec.reproducible_inputs.expected_tools.slice(),
         domain_receipts_verified: db ? ["test db"] : [],
         media_and_handoff_verified: phone ? "test timeline" : null,
-        negative_assertions_checked: spec.negative_cases.slice(),
+        negative_assertions_checked: spec.negative_cases.map(
+          (_, index) => `negative_${index + 1}=pass`,
+        ),
         discrepancies: [] as string[],
       },
       reviewer: {
@@ -939,4 +941,274 @@ it("does not score audio lacking a current consent receipt, including a human re
   expect(
     result.metrics.find((m) => m.metric === "understanding")?.missing,
   ).toBe(17);
+});
+
+it("rejects negative_1=fail on a passed VA-M01 record", () => {
+  const { row, report } = control();
+  row(m1).observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+    "negative_3=pass",
+  ];
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "observed_effects",
+  );
+});
+
+it.each([
+  ["missing key", m1, ["negative_1=pass", "negative_2=pass"]],
+  [
+    "duplicate pass",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate fail before pass",
+    m1,
+    [
+      "negative_1=fail",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate pass before fail",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_1=fail",
+    ],
+  ],
+  [
+    "duplicate replacing missing key",
+    m1,
+    ["negative_1=pass", "negative_1=pass", "negative_2=pass"],
+  ],
+  [
+    "unknown key negative_99",
+    m1,
+    ["negative_99=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "extra key negative_4",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_4=pass",
+    ],
+  ],
+  [
+    "prefixed unknown key",
+    m1,
+    ["VA-M01_negative_1=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "key with trailing space",
+    m1,
+    ["negative_1 =pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  ["empty value", m1, ["negative_1=", "negative_2=pass", "negative_3=pass"]],
+  ["blank entry", m1, ["   ", "negative_2=pass", "negative_3=pass"]],
+  ["empty key", m1, ["=pass", "negative_2=pass", "negative_3=pass"]],
+  ["bare text without equals", m1, ["negative"]],
+  [
+    "legacy negative_cases prose on VA-M01",
+    m1,
+    catalog.cases.find((c) => c.case_id === m1)!.negative_cases.slice(),
+  ],
+  [
+    "legacy negative_cases prose containing equals on VA-G01",
+    "VA-G01",
+    catalog.cases.find((c) => c.case_id === "VA-G01")!.negative_cases.slice(),
+  ],
+  [
+    "value true instead of pass",
+    m1,
+    ["negative_1=true", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "value failed instead of pass",
+    m1,
+    ["negative_1=failed", "negative_2=pass", "negative_3=pass"],
+  ],
+] as const)(
+  "rejects %s in passed %s negative_assertions_checked",
+  (_label, id, entries) => {
+    const { row, report } = control();
+    row(id).observed_effects.negative_assertions_checked = [...entries];
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(result.cases.find((item) => item.caseId === id)?.gaps).toContain(
+      "observed_effects",
+    );
+  },
+);
+
+it("accepts formal negative_assertions_checked regardless of entry order", () => {
+  const { row, report } = control();
+  row(m1).observed_effects.negative_assertions_checked = [
+    "negative_3=pass",
+    "negative_2=pass",
+    "negative_1=pass",
+  ];
+  expect(report()).toMatchObject({
+    denominator: 19,
+    passed: 19,
+    unresolved: 0,
+    complete: true,
+  });
+});
+
+it("preserves measurements on a failed record with honest fail negative assertions", () => {
+  const { row, receipt, report } = control();
+  const failedM1 = row(m1);
+  failedM1.status = "failed";
+  failedM1.reviewer.verdict = "rejected";
+  failedM1.observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+    "negative_3=pass",
+  ];
+  const failedG3 = row(g3);
+  failedG3.status = "failed";
+  failedG3.reviewer.verdict = "rejected";
+  failedG3.observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+  ];
+  receipt(g3, trace).measurements!.pickup_qualification = false;
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 17,
+    reported: { failed: 2 },
+    complete: false,
+  });
+  const m1Result = result.cases.find((item) => item.caseId === m1)!;
+  expect(m1Result.gaps).toContain("status:failed");
+  expect(m1Result.gaps).not.toContain("observed_effects");
+  expect(m1Result.measurements).toMatchObject({
+    understanding: true,
+    output: true,
+    location: true,
+    pickup_qualification: true,
+  });
+  const g3Result = result.cases.find((item) => item.caseId === g3)!;
+  expect(g3Result.gaps).toContain("status:failed");
+  expect(g3Result.gaps).not.toContain("observed_effects");
+  expect(g3Result.measurements).toMatchObject({
+    location: true,
+    pickup_qualification: false,
+  });
+  expect(result.metrics).toContainEqual({
+    metric: "pickup_qualification",
+    applicable: 13,
+    measured: 13,
+    passed: 12,
+    missing: 0,
+  });
+});
+
+it.each([
+  ["missing key", ["negative_1=fail"]],
+  ["duplicate key", ["negative_1=fail", "negative_1=pass", "negative_2=pass"]],
+  ["unknown key", ["negative_1=fail", "negative_99=pass"]],
+  ["invalid value failed", ["negative_1=failed", "negative_2=pass"]],
+  ["free text", ["negative"]],
+] as const)(
+  "clears measurements on a failed record with defective negative assertions (%s)",
+  (_label, entries) => {
+    const { row, report } = control();
+    const failed = row(g3);
+    failed.status = "failed";
+    failed.reviewer.verdict = "rejected";
+    failed.observed_effects.negative_assertions_checked = [...entries];
+    const result = report();
+    const entry = result.cases.find((item) => item.caseId === g3)!;
+    expect(result.denominator).toBe(19);
+    expect(entry.gaps).toContain("observed_effects");
+    expect(entry.measurements).toEqual({});
+  },
+);
+
+it("rejects reviewer.reviewed_at earlier than executed_at on VA-M01", () => {
+  const { row, report } = control();
+  row(m1).reviewer.reviewed_at = "2026-12-10T09:59:59Z";
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "reviewer",
+  );
+});
+
+it("rejects reviewer.reviewed_at earlier than executed_at across timezones", () => {
+  const { row, report } = control();
+  row(m1).executed_at = "2026-12-10T10:00:00Z";
+  row(m1).reviewer.reviewed_at = "2026-12-10T17:59:59+08:00";
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "reviewer",
+  );
+});
+
+it.each([
+  ["same timezone equal", "2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z"],
+  [
+    "UTC vs +08:00 same instant",
+    "2026-12-10T10:00:00Z",
+    "2026-12-10T18:00:00+08:00",
+  ],
+  [
+    "+08:00 vs -05:00 same instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T05:00:00-05:00",
+  ],
+  [
+    "+08:00 vs later UTC instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T10:00:01Z",
+  ],
+])("accepts reviewer timing (%s)", (_label, executedAt, reviewedAt) => {
+  const { row, report } = control();
+  row(m1).executed_at = executedAt;
+  row(m1).reviewer.reviewed_at = reviewedAt;
+  expect(report()).toMatchObject({
+    denominator: 19,
+    passed: 19,
+    unresolved: 0,
+    complete: true,
+  });
 });
