@@ -41,7 +41,9 @@ const registryServers = useRouteRegistry
   ? [
       routeApiServer,
       {
-        command: `cd apps/partner-booking-web && AUTH_MODE=test DRTS_API_URL=${apiOrigin} NEXT_PUBLIC_API_URL=/control-plane-proxy DRTS_NEXT_DIST_DIR=.next-registry pnpm exec next dev --webpack --hostname 127.0.0.1 --port 3307`,
+        // next dev rewrites manifests and chunks while it compiles each route,
+        // so a request can read a partial file. Finish the build before serving.
+        command: `cd apps/partner-booking-web && export AUTH_MODE=test DRTS_API_URL=${apiOrigin} NEXT_PUBLIC_API_URL=/control-plane-proxy DRTS_NEXT_DIST_DIR=.next-registry && pnpm exec next build --webpack && pnpm exec next start --hostname 127.0.0.1 --port 3307`,
         url: registryBaseURL,
         reuseExistingServer: false,
         timeout: 300_000,
