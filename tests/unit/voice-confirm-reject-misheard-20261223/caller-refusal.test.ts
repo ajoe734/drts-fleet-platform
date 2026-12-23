@@ -7,6 +7,7 @@ import {
   heard,
   judged,
   pass,
+  promptFrames,
   startCall,
   turnComplete,
   useVoiceTimers,
@@ -311,5 +312,63 @@ describe("a decision that cannot be used", () => {
     expect(call.spoken()).toEqual([REASK, "CONFIRMATION_RESULT"]);
     expect(call.texts().at(-1)).toContain("PROPOSAL_EXPIRED");
     expect(attested(calls)).toEqual([]);
+  });
+
+  describe("once the repeated question no longer fits the echo reference", () => {
+    // The reference holds 30 s: a 26 s summary leaves no room for a reask.
+    async function overflow() {
+      const { api, calls } = fakeApi();
+      call = startCall(api, {
+        prompt: promptFrames(1_300),
+        // The PBX reports the end of the playout, not of the hand-over.
+        beforeArm: () => pass(26_000),
+      });
+      await call.present();
+      await answer(call, "confirm", "要");
+      expect(call.spoken()).toEqual([REASK]);
+      const before = call.played.length;
+      call.speak(5_000);
+      await pass(5_000);
+      expect(call.played.length).toBeGreaterThan(before);
+      return calls;
+    }
+
+    it("still does not wait in silence", async () => {
+      const calls = await overflow();
+      await pass(8_000);
+      expect(call.spoken()).toEqual([REASK, LIMIT]);
+      call.speak(3_000);
+      await pass(11_000);
+      expect(call.spoken()).toEqual([
+        REASK,
+        LIMIT,
+        "CONFIRMATION_HANDOFF_REQUESTED",
+      ]);
+      expect(names(calls).at(-1)).toBe("request_handoff");
+      expect(decisions(calls)).toEqual(["unclear"]);
+      await pass(120_000);
+      expect(call.spoken()).toHaveLength(3);
+    });
+
+    it("leaves the call to the main dialogue once it replies", async () => {
+      const calls = await overflow();
+      say();
+      call.speak(2_000);
+      await pass(120_000);
+      expect(call.spoken()).toEqual([REASK]);
+      expect(names(calls)).not.toContain("request_handoff");
+    });
+
+    it("accepts a clear consent to a repeated summary", async () => {
+      const calls = await overflow();
+      await pass(8_000);
+      expect(call.spoken()).toEqual([REASK, LIMIT]);
+      await call.present();
+      await answer(call, "confirm", "好");
+      expect(decisions(calls)).toEqual(["unclear", "confirm"]);
+      expect(attested(calls)).toHaveLength(1);
+      await pass(120_000);
+      expect(names(calls)).not.toContain("request_handoff");
+    });
   });
 });

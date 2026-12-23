@@ -337,6 +337,27 @@ export function startCall(api: Api, options: CallOptions = {}) {
         toolCall: { functionCalls: [{ id: `m${++next}`, name, args }] },
       });
     },
+    /** One spoken turn of the main model, 24 kHz PCM as Gemini sends it. */
+    speak(ms: number) {
+      const pcm = Int16Array.from({ length: ms * 24 }, (_, i) =>
+        Math.round(6_000 * Math.sin((2 * Math.PI * 211 * i) / 24_000)),
+      );
+      main.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: Buffer.from(pcm.buffer).toString("base64"),
+                },
+              },
+            ],
+          },
+        },
+      });
+      main.message(turnComplete);
+    },
     async present(ref = proposalRef) {
       const count = texts().filter((text) =>
         text.includes("confirmation_readback_completed"),

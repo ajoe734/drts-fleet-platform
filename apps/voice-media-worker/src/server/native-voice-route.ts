@@ -364,9 +364,16 @@ interface AnswerLead {
 }
 
 interface ConfirmationWatch {
-  readonly readback: CompletedReadback;
+  readonly proposalRef: string;
+  /** Undefined once the repeated question outgrew the echo reference. The
+   * caller can then only answer the main dialogue. */
+  readonly readback: CompletedReadback | undefined;
   /** The main dialogue owns the next step. Any output from it suffices. */
   readonly relayed: boolean;
+  /** Without a readback: whether the last prompt was sent, and the response
+   * that speaks the current one. A later response is the dialogue going on. */
+  readonly limitReached: boolean;
+  responseId: string | undefined;
   idleSince: number;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -1464,8 +1471,9 @@ export class NativeVoiceCallRoute {
           }
           // A question or a second reply must be audible in full. Retire
           // confirmation evidence before sending even this first excess byte.
-          this.clearConfirmationReadback();
-        } else if (reservation === "invalid") this.clearConfirmationReadback();
+          this.releaseConfirmationReadback(event.responseId);
+        } else if (reservation === "invalid")
+          this.releaseConfirmationReadback(event.responseId);
         const release =
           typeof reservation === "function" ? reservation : undefined;
         this.activeItemId = event.itemId;
@@ -1473,7 +1481,13 @@ export class NativeVoiceCallRoute {
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
         this.modelAudioEnd =
           Math.max(Date.now(), this.modelAudioEnd) + durationMs;
-        if (this.confirmationWatch?.relayed) this.stopConfirmationWatch();
+        const watch = this.confirmationWatch;
+        if (watch && !watch.readback) watch.responseId ??= event.responseId;
+        if (
+          watch?.relayed ||
+          (watch?.responseId && watch.responseId !== event.responseId)
+        )
+          this.stopConfirmationWatch();
         const admitted = this.fence.writeEncoded(
           access,
           event.responseId,
@@ -1678,11 +1692,38 @@ export class NativeVoiceCallRoute {
   // Every repeated question is watched: a caller or model that stays silent
   // counts as one more failed answer. Nothing waits here without a deadline.
   private watchConfirmation(readback: CompletedReadback, relayed = false) {
-    this.stopConfirmationWatch();
-    if (!this.gemini || readback !== this.completedReadback) return;
-    const watch: ConfirmationWatch = {
+    this.startConfirmationWatch({
+      proposalRef: readback.proposalRef,
       readback,
       relayed,
+      limitReached: false,
+      responseId: undefined,
+    });
+  }
+
+  /** Retire the evidence for a response that no longer fits the reference.
+   * If that response repeats the question, keep waiting for the caller. */
+  private releaseConfirmationReadback(responseId: string): void {
+    const watch = this.confirmationWatch;
+    this.clearConfirmationReadback();
+    if (watch && !watch.relayed)
+      this.startConfirmationWatch({
+        proposalRef: watch.proposalRef,
+        readback: undefined,
+        relayed: false,
+        limitReached: false,
+        responseId,
+      });
+  }
+
+  private startConfirmationWatch(
+    target: Omit<ConfirmationWatch, "idleSince" | "timer">,
+  ): void {
+    this.stopConfirmationWatch();
+    const { proposalRef, readback, relayed, limitReached } = target;
+    if (!this.gemini || readback !== this.completedReadback) return;
+    const watch: ConfirmationWatch = {
+      ...target,
       idleSince: Date.now(),
       timer: undefined,
     };
@@ -1709,8 +1750,19 @@ export class NativeVoiceCallRoute {
         return;
       }
       this.stopConfirmationWatch();
-      if (relayed) this.handOverConfirmation(readback);
-      else this.retryConfirmation(readback);
+      if (readback && !relayed) this.retryConfirmation(readback);
+      else if (
+        readback ||
+        limitReached ||
+        !this.promptConfirmationAnswer(proposalRef, true)
+      )
+        this.handOverConfirmation(readback);
+      else
+        this.startConfirmationWatch({
+          ...target,
+          limitReached: true,
+          responseId: undefined,
+        });
     };
     watch.timer = setTimeout(check, CONFIRMATION_ANSWER_WAIT_MS);
   }
@@ -1757,7 +1809,7 @@ export class NativeVoiceCallRoute {
 
   /** The existing request_handoff path, once the caller could not be
    * understood. The model only announces the outcome the API reported. */
-  private handOverConfirmation(readback: CompletedReadback): void {
+  private handOverConfirmation(readback: CompletedReadback | undefined): void {
     if (
       readback !== this.completedReadback ||
       !this.dialogueActive ||
@@ -1816,26 +1868,34 @@ export class NativeVoiceCallRoute {
       !(Date.now() < notice.expiresAt)
     )
       return;
-    const eventRef = `evt_retry_${randomUUID().slice(0, 10)}`;
-    // Apply the same local proposal validity check as a new readback,
-    // including retired proposals and expired location bindings.
-    if (
-      this.recovery?.tasks.rejection(
-        {
-          name: "present_confirmation",
-          args: { proposal_ref: readback.proposalRef },
-        },
-        eventRef,
-      )
-    )
+    const limitReached = notice.sent === 2;
+    if (!this.promptConfirmationAnswer(readback.proposalRef, limitReached))
       return;
-    const limitReached = ++notice.sent === 3;
+    notice.sent++;
     notice.phase = limitReached ? "limit" : "reask";
     // Protect one oversized response per reask. Subsequent dialogue must
     // not stay muted if the caller never answers. After a judged answer
     // hearing the question matters more than keeping this readback armed.
     if (!limitReached && !readback.answerAttempted)
       readback.stoppedForCapacity = false;
+    this.watchConfirmation(readback);
+  }
+
+  /** Have the main dialogue ask again. False if the proposal is retired. */
+  private promptConfirmationAnswer(
+    proposalRef: string,
+    limitReached: boolean,
+  ): boolean {
+    const eventRef = `evt_retry_${randomUUID().slice(0, 10)}`;
+    // Apply the same local proposal validity check as a new readback,
+    // including retired proposals and expired location bindings.
+    if (
+      this.recovery?.tasks.rejection(
+        { name: "present_confirmation", args: { proposal_ref: proposalRef } },
+        eventRef,
+      )
+    )
+      return false;
     try {
       this.duplexSession.appendApplicationEvent?.({
         event_ref: eventRef,
@@ -1850,7 +1910,7 @@ export class NativeVoiceCallRoute {
     } catch {
       // Never replay a prompt on a replacement connection.
     }
-    this.watchConfirmation(readback);
+    return true;
   }
 
   private requestConfirmationDecision(): void {
@@ -2064,7 +2124,11 @@ export class NativeVoiceCallRoute {
     this.submittedToolCallIds.set(callId, {
       generation: providerConnectionGeneration,
     });
-    if (!isolatedDecision && this.confirmationWatch?.relayed)
+    if (
+      !isolatedDecision &&
+      this.confirmationWatch &&
+      (this.confirmationWatch.relayed || !this.confirmationWatch.readback)
+    )
       this.stopConfirmationWatch();
 
     // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217: Gemini's isolated
