@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { expect, test } from "vitest";
 
-test("runs all 67 offline Asterisk driver checks", { timeout: 30_000 }, () => {
+test("runs all 73 offline Asterisk driver checks", { timeout: 30_000 }, () => {
   // Keep the suite in the bounded process so a timeout leaves no test worker.
   const result = spawnSync(
     process.execPath,
@@ -25,17 +25,17 @@ test("runs all 67 offline Asterisk driver checks", { timeout: 30_000 }, () => {
   // Node can exit successfully with skipped or TODO tests. Require both the
   // individual TAP results and the complete plan and counters.
   expect(result.stdout.match(/^(?:not )?ok \d+ - /gm)).toEqual(
-    Array.from({ length: 67 }, (_, i) => `ok ${i + 1} - `),
+    Array.from({ length: 73 }, (_, i) => `ok ${i + 1} - `),
   );
   expect(
     result.stdout.match(
       /^(?:1\.\.|# (?:tests|suites|pass|fail|cancelled|skipped|todo) ).*$/gm,
     ),
   ).toEqual([
-    "1..67",
-    "# tests 67",
+    "1..73",
+    "# tests 73",
     "# suites 0",
-    "# pass 67",
+    "# pass 73",
     "# fail 0",
     "# cancelled 0",
     "# skipped 0",

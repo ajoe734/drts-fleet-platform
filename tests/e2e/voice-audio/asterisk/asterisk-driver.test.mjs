@@ -181,6 +181,19 @@ function syntheticPjsipTransports(
   return `\n${header}${sep}${body}\nObjects found: ${reportedCount}\n\n`;
 }
 
+// Verbatim child header lines emitted by Asterisk 22.12.0
+// `cli_endpoint_print_header` when `pjsip_cli.c:152` sets `context.recurse = 1`.
+const SYNTHETIC_ENDPOINT_CHILD_HEADERS = Object.freeze([
+  "    I/OAuth:  <AuthId/UserName...........................................................>",
+  "        Aor:  <Aor............................................>  <MaxContact>",
+  "      Contact:  <Aor/ContactUri..........................> <Hash....> <Status> <RTT(ms)..>",
+  "  Transport:  <TransportId........>  <Type>  <cos>  <tos>  <BindAddress..................>",
+  "   Identify:  <Identify/Endpoint.........................................................>",
+  "        Match:  <criteria.........................>",
+  "    Channel:  <ChannelId......................................>  <State.....>  <Time.....>",
+  "        Exten: <DialedExten...........>  CLCID: <ConnectedLineCID.......>",
+]);
+
 function syntheticPjsipEndpoint({
   id = "spike-endpoint",
   state = "Not in use",
@@ -188,15 +201,22 @@ function syntheticPjsipEndpoint({
   transport = "spike-transport",
   context = "sip-ua-spike",
   includeChildren = true,
+  childHeaders = SYNTHETIC_ENDPOINT_CHILD_HEADERS,
+  includeSeparator = true,
   extraParams = [],
 } = {}) {
-  const header =
-    " Endpoint:  <Endpoint/CID.....................................>  <State.....>  <Channels.>\n";
-  const sep = `${"=".repeat(90)}\n\n`;
+  const header = [
+    " Endpoint:  <Endpoint/CID.....................................>  <State.....>  <Channels.>",
+    ...childHeaders,
+  ]
+    .map((line) => `${line}\n`)
+    .join("");
+  const sep = includeSeparator ? `${"=".repeat(90)}\n\n` : "\n";
   const row = ` Endpoint:  ${id.padEnd(48, " ")}  ${state.padEnd(12, " ")}  ${channels}\n`;
   const children = includeChildren
-    ? `Transport:  ${transport.padEnd(21, " ")}     udp      0      0  127.0.0.1:15060\n` +
-      ` Identify:  spike-identify/${id}\n`
+    ? `  Transport:  ${transport.padEnd(21, " ")}     udp      0      0  127.0.0.1:15060\n` +
+      `   Identify:  spike-identify/${id}\n` +
+      `        Match: 127.0.0.1/32\n`
     : "";
   const params = [
     ["context", context],
@@ -470,6 +490,52 @@ test("spawn rejects invalid/non-isolated identity, invalid raw child, and reused
   );
 });
 
+test("spawn rejects reusing the same raw child across distinct driver instances (even after SIGTERM exit)", async () => {
+  const shared = new FakeProcess();
+  const ns1 = freshNamespace();
+  const { driver: driver1 } = makeHarness({
+    spawnProcessImpl: () => shared,
+  });
+  const started1 = await startRuntime({
+    isolation: isolation(ns1),
+    build: validBuild(ns1),
+    driver: driver1,
+    readyTimeoutMs: 10000,
+    stopTimeoutMs: 200,
+  });
+  assert.equal(started1.ok, true);
+  assert.equal(started1.status, "ready");
+  const stopped1 = await stopRuntime(ns1);
+  assert.equal(stopped1.status, "stopped");
+  assert.deepEqual(shared.calls, ["SIGTERM"]);
+
+  const driver2 = createAsteriskDriver({
+    stagingRoot: "/tmp/drts-synthetic-pbx-stage-2",
+    spawnProcess: () => shared,
+    runCommand: async (_bin, args) => syntheticCliResponses()[args.at(-1)],
+    clock: virtualClock(),
+  });
+  assert.throws(
+    () => driver2.spawn(isolation(freshNamespace())),
+    (err) =>
+      err instanceof EvidenceError &&
+      err.path === "asteriskDriver.rawChild" &&
+      err.code === "process_handle_reused",
+  );
+
+  const ns2 = freshNamespace();
+  const started2 = await startRuntime({
+    isolation: isolation(ns2),
+    build: validBuild(ns2),
+    driver: driver2,
+    readyTimeoutMs: 10000,
+    stopTimeoutMs: 200,
+  });
+  assert.equal(started2.ok, false);
+  assert.equal(started2.status, "failed");
+  assert.deepEqual(shared.calls, ["SIGTERM"]);
+});
+
 // ---------------------------------------------------------------------------
 // 3. Direct integration with startRuntime & runAsteriskLifecycle
 // ---------------------------------------------------------------------------
@@ -500,10 +566,16 @@ test("driver plugs directly into startRuntime, queries staging socket with -r be
       SYNTHETIC_CTL,
       "-x",
     ]);
-    assert.deepEqual(call.options, {
-      cwd: SYNTHETIC_STAGE_ROOT,
-      env: { LD_LIBRARY_PATH: SYNTHETIC_LIB_DIR },
+    assert.equal(call.options.cwd, SYNTHETIC_STAGE_ROOT);
+    assert.deepEqual(call.options.env, {
+      LD_LIBRARY_PATH: SYNTHETIC_LIB_DIR,
     });
+    assert.equal(
+      call.options.timeoutMs,
+      call.args[6] === "timing test" ? 5000 : 2000,
+    );
+    assert.ok(call.options.signal instanceof AbortSignal);
+    assert.equal(call.options.signal.aborted, false);
   }
   assert.deepEqual(
     commandCalls.map((c) => c.args[6]),
@@ -1051,6 +1123,101 @@ test("CLI command timeout via sleep, timedOut flag, or late clock return never r
   }
 });
 
+test("CLI command timeout passes timeoutMs and aborts AbortSignal while normal completion does not", async () => {
+  // (a) 5 timed-out probes abort all 5 CLI calls and leave 0 open clients
+  {
+    let openClients = 0;
+    let abortCount = 0;
+    const seen = [];
+    const { driver } = makeHarness({
+      driverOverrides: { commandTimeoutMs: 25 },
+      runCommandImpl: (_bin, _args, options) => {
+        openClients += 1;
+        seen.push(options);
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            openClients -= 1;
+            abortCount += 1;
+          },
+          { once: true },
+        );
+        return new Promise(() => {});
+      },
+    });
+    const child = driver.spawn(isolation(freshNamespace()));
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(await driver.probePreStart(child), undefined);
+    }
+    assert.equal(abortCount, 5);
+    assert.equal(openClients, 0);
+    assert.equal(seen.length, 5);
+    for (const options of seen) {
+      assert.equal(options.timeoutMs, 25);
+      assert.equal(options.signal.aborted, true);
+    }
+  }
+
+  // (b) timing test timeout aborts only timing test, not earlier completed commands
+  {
+    const seen = [];
+    const { driver } = makeHarness({
+      driverOverrides: { commandTimeoutMs: 25, timingTestTimeoutMs: 40 },
+      runCommandImpl: (_bin, args, options) => {
+        const cmd = args.at(-1);
+        seen.push({ cmd, options });
+        if (cmd === "timing test") {
+          return new Promise(() => {});
+        }
+        return Promise.resolve(syntheticCliResponses()[cmd]);
+      },
+    });
+    const child = driver.spawn(isolation(freshNamespace()));
+    assert.equal(await driver.probePreStart(child), undefined);
+    assert.equal(seen.length, 6);
+    for (const entry of seen.slice(0, 5)) {
+      assert.equal(entry.options.timeoutMs, 25);
+      assert.equal(entry.options.signal.aborted, false);
+    }
+    assert.equal(seen[5].cmd, "timing test");
+    assert.equal(seen[5].options.timeoutMs, 40);
+    assert.equal(seen[5].options.signal.aborted, true);
+  }
+
+  // (c) normal completion never aborts any signal
+  {
+    let abortCount = 0;
+    const seen = [];
+    const { driver } = makeHarness({
+      driverOverrides: { commandTimeoutMs: 25, timingTestTimeoutMs: 40 },
+      runCommandImpl: async (_bin, args, options) => {
+        const cmd = args.at(-1);
+        seen.push({ cmd, options });
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            abortCount += 1;
+          },
+          { once: true },
+        );
+        return syntheticCliResponses()[cmd];
+      },
+    });
+    const child = driver.spawn(isolation(freshNamespace()));
+    const record = await driver.probePreStart(child);
+    assert.ok(record);
+    assert.equal(abortCount, 0);
+    assert.equal(seen.length, 6);
+    for (const entry of seen.slice(0, 5)) {
+      assert.equal(entry.options.timeoutMs, 25);
+      assert.equal(entry.options.signal.aborted, false);
+    }
+    assert.equal(seen[5].cmd, "timing test");
+    assert.equal(seen[5].options.timeoutMs, 40);
+    assert.equal(seen[5].options.signal.aborted, false);
+  }
+});
+
 for (const [label, override] of [
   [
     "non-zero exitCode 1",
@@ -1195,8 +1362,55 @@ for (const [label, stdout] of [
   });
 }
 
+test("pjsip show endpoint accepts 1-line header and reduced child-header subset", async () => {
+  for (const childHeaders of [
+    [],
+    [
+      SYNTHETIC_ENDPOINT_CHILD_HEADERS[3],
+      SYNTHETIC_ENDPOINT_CHILD_HEADERS[4],
+      SYNTHETIC_ENDPOINT_CHILD_HEADERS[5],
+    ],
+  ]) {
+    const ns = freshNamespace();
+    const { driver } = makeHarness({
+      responses: syntheticCliResponses({
+        "pjsip show endpoint spike-endpoint": {
+          exitCode: 0,
+          stdout: syntheticPjsipEndpoint({ childHeaders }),
+          stderr: "",
+        },
+      }),
+    });
+    const record = await driver.probePreStart(driver.spawn(isolation(ns)));
+    assert.ok(record);
+    assert.equal(record.pjsip.endpointLoaded, true);
+  }
+});
+
 for (const [label, stdout] of [
   ["missing trailing double newline", syntheticPjsipEndpoint().slice(0, -1)],
+  [
+    "missing header separator ===",
+    syntheticPjsipEndpoint({ includeSeparator: false }),
+  ],
+  [
+    "unknown header line before ===",
+    syntheticPjsipEndpoint({
+      childHeaders: [
+        ...SYNTHETIC_ENDPOINT_CHILD_HEADERS,
+        "   Unknown:  <Mystery..........>",
+      ],
+    }),
+  ],
+  [
+    "duplicate child header before ===",
+    syntheticPjsipEndpoint({
+      childHeaders: [
+        SYNTHETIC_ENDPOINT_CHILD_HEADERS[3],
+        SYNTHETIC_ENDPOINT_CHILD_HEADERS[3],
+      ],
+    }),
+  ],
   [
     "cut before ParameterName table",
     syntheticPjsipEndpoint().split("ParameterName")[0],

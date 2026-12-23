@@ -39,6 +39,12 @@ const TIMING_INTERFACE_TO_MODULE = Object.freeze({
 
 const BINDABLE_TRANSPORT_TYPES = new Set(["udp", "tcp", "tls"]);
 
+// Module-level so a raw child process (including one already stopped via
+// SIGTERM) cannot be reused when a later round/staging creates a fresh driver
+// instance. `spawnedHandles` stays per-driver so handles from driver A remain
+// `unknown_process_handle` to driver B's `probePreStart`.
+const usedRawProcesses = new WeakSet();
+
 const fn = (value, path) =>
   check(typeof value === "function", path, "expected_function");
 
@@ -318,8 +324,25 @@ function parsePjsipTransports(stdout, expected) {
   return { transport: matched.id, transportBound: true };
 }
 
-// Sources: Asterisk 22.12.0 res/res_pjsip/pjsip_configuration.c:2106-2197 and
+// Sources: Asterisk 22.12.0 res/res_pjsip/pjsip_cli.c:152 (`context.recurse = 1`),
+// res/res_pjsip/pjsip_configuration.c:2106-2197 (`cli_endpoint_print_header`),
+// res/res_pjsip/config_auth.c:660-673 (`I/OAuth`),
+// res/res_pjsip/location.c:1095-1108, 1165-1189 (`Contact`, `Aor`),
+// res/res_pjsip/config_transport.c:1714-1727 (`Transport`),
+// res/res_pjsip_endpoint_identifier_ip.c:854-879 (`Identify`, `Match`),
+// channels/pjsip/cli_commands.c:247-269 (`Channel`, `Exten`), and
 // res/res_pjsip/pjsip_cli.c:36-83, 188-236.
+const PJSIP_ENDPOINT_CHILD_HEADER_PATTERNS = Object.freeze([
+  /^\s*I\/OAuth:\s+<AuthId\/UserName\.+>$/u,
+  /^\s*Aor:\s+<Aor\.+>\s+<MaxContact>$/u,
+  /^\s*Contact:\s+<Aor\/ContactUri\.+>\s+<Hash\.+>\s+<Status>\s+<RTT\(ms\)\.+>$/u,
+  /^\s*Transport:\s+<TransportId\.+>\s+<Type>\s+<cos>\s+<tos>\s+<BindAddress\.+>$/u,
+  /^\s*Identify:\s+<Identify\/Endpoint\.+>$/u,
+  /^\s*Match:\s+<criteria\.+>$/u,
+  /^\s*Channel:\s+<ChannelId\.+>\s+<State\.+>\s+<Time\.+>$/u,
+  /^\s*Exten:\s+<DialedExten\.+>\s+CLCID:\s+<ConnectedLineCID\.+>$/u,
+]);
+
 function parsePjsipEndpoint(stdout, expected) {
   if (!stdout.endsWith("\n\n")) return null;
   if (
@@ -338,11 +361,32 @@ function parsePjsipEndpoint(stdout, expected) {
   ) {
     return null;
   }
-  if (!/^={20,}$/u.test(nonEmpty[1])) return null;
+  const sepIndex = nonEmpty.findIndex(
+    (line, idx) => idx >= 1 && /^={20,}$/u.test(line),
+  );
+  if (sepIndex === -1 || sepIndex + 1 >= nonEmpty.length) return null;
 
+  let nextPatternIndex = 0;
+  for (let i = 1; i < sepIndex; i += 1) {
+    let matchedAt = -1;
+    for (
+      let j = nextPatternIndex;
+      j < PJSIP_ENDPOINT_CHILD_HEADER_PATTERNS.length;
+      j += 1
+    ) {
+      if (PJSIP_ENDPOINT_CHILD_HEADER_PATTERNS[j].test(nonEmpty[i])) {
+        matchedAt = j;
+        break;
+      }
+    }
+    if (matchedAt === -1) return null;
+    nextPatternIndex = matchedAt + 1;
+  }
+
+  const endpointRowIndex = sepIndex + 1;
   const endpointRowMatch =
     /^\s*Endpoint:\s+(\S+)\s+(.*?)\s+(\d+\s+of\s+(?:\d+|inf))$/u.exec(
-      nonEmpty[2],
+      nonEmpty[endpointRowIndex],
     );
   if (!endpointRowMatch) return null;
   const [, rawId, rawState] = endpointRowMatch;
@@ -353,7 +397,8 @@ function parsePjsipEndpoint(stdout, expected) {
 
   const paramHeaderIndex = nonEmpty.findIndex(
     (line, idx) =>
-      idx > 2 && /^\s*ParameterName\s+:\s+ParameterValue$/u.test(line),
+      idx > endpointRowIndex &&
+      /^\s*ParameterName\s+:\s+ParameterValue$/u.test(line),
   );
   if (paramHeaderIndex === -1 || paramHeaderIndex + 1 >= nonEmpty.length) {
     return null;
@@ -510,7 +555,6 @@ export function createAsteriskDriver(config) {
   const spec = deriveStagingSpec(stagingRoot);
   const spawnEnv = Object.freeze({ LD_LIBRARY_PATH: spec.libraryDir });
   const spawnedHandles = new WeakMap();
-  const usedRawProcesses = new WeakSet();
 
   async function runCli(cliCommand, timeoutMs) {
     // `-r` MUST precede `-s` per Asterisk 22.12.0 main/asterisk.c:3782-3789.
@@ -524,18 +568,33 @@ export function createAsteriskDriver(config) {
       cliCommand,
     ];
     const timerAbort = new AbortController();
+    const commandAbort = new AbortController();
     const expired = Symbol("expired");
     const began = clock.now();
     if (!Number.isFinite(began)) return { ok: false };
 
+    let commandSettled = false;
     let settled;
     try {
-      const commandPromise = Promise.resolve().then(() =>
-        runCommand(spec.daemonPath, args, {
-          cwd: spec.root,
-          env: { ...spawnEnv },
-        }),
-      );
+      const commandPromise = Promise.resolve()
+        .then(() =>
+          runCommand(spec.daemonPath, args, {
+            cwd: spec.root,
+            env: { ...spawnEnv },
+            timeoutMs,
+            signal: commandAbort.signal,
+          }),
+        )
+        .then(
+          (value) => {
+            commandSettled = true;
+            return value;
+          },
+          (error) => {
+            commandSettled = true;
+            throw error;
+          },
+        );
       commandPromise.catch(() => {});
 
       const timerPromise = Promise.resolve(
@@ -548,6 +607,9 @@ export function createAsteriskDriver(config) {
       return { ok: false };
     } finally {
       timerAbort.abort();
+      if (!commandSettled) {
+        commandAbort.abort();
+      }
     }
 
     const ended = clock.now();
