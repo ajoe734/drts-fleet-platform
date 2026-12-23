@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Run isolated-call.mjs against the pinned PBX in one container that has only loopback.
+# It reuses the tool image and PBX configuration of the UA selection spike.
+set -Eeuo pipefail
+export LC_ALL=C
+umask 077
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+scenario=tests/e2e/voice-audio/scenario
+
+if [[ ${1-} != --inside ]]; then
+  if [[ $# != 2 ]]; then
+    echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE" >&2
+    exit 2
+  fi
+  evidence=$1
+  package=$(realpath -e -- "$2")
+  head=$(git -C "$script_dir" rev-parse HEAD)
+  if [[ -n $(git -C "$script_dir" status --porcelain -- .) ]]; then
+    echo "Commit the candidate before running it." >&2
+    exit 2
+  fi
+  git_dir=$(git -C "$script_dir" rev-parse --path-format=absolute --git-common-dir)
+  mkdir -m 700 -- "$evidence"
+  evidence=$(realpath -- "$evidence")
+  image=drts-sip-ua-spike:local
+  docker build --quiet --tag "$image" - \
+    <"$script_dir/../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/image-id.txt"
+  # The timeout runs inside: when it ends, the container's init exits and takes every process along.
+  exec docker run --rm --init --network none --read-only \
+    --cap-drop ALL --cap-add NET_RAW --user "$(id -u):$(id -g)" \
+    --cpus 4 --memory 2g --pids-limit 512 \
+    --tmpfs "/work:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=1g" --tmpfs /tmp \
+    --env HOME=/work --env "VOICE_SPIKE_CANDIDATE_SHA=$head" \
+    --volume "$git_dir:/git:ro" --volume "$package:/drts-pbx.tar.gz:ro" \
+    --volume "$(realpath -- "$(command -v node)"):/usr/local/bin/node:ro" \
+    --volume "$evidence:/evidence" \
+    "$image" timeout -k 5s 180s bash -euo pipefail -c '
+      git init -q /work/src
+      cd /work/src
+      git sparse-checkout set tests/e2e/voice-audio tests/fixtures infra/gcp/voice-pbx/lib \
+        tools/voice-d2-live-provider
+      git fetch -q --depth 1 file:///git "$VOICE_SPIKE_CANDIDATE_SHA"
+      git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      exec "$1/run-isolated.sh" --inside
+    ' bash "$scenario"
+fi
+
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+cd -- "$script_dir/../../../.."
+evidence=/evidence
+stage=/work/pbx
+VOICE_SPIKE_ARI_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+export VOICE_SPIKE_ARI_PASSWORD
+
+if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then
+  echo "Expected a namespace with only loopback and no route." >&2
+  exit 1
+fi
+python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py "$evidence" \
+  --candidate-sha "$VOICE_SPIKE_CANDIDATE_SHA" --pbx-package /drts-pbx.tar.gz --preflight-package-only
+
+asterisk() {
+  LD_LIBRARY_PATH=$stage/opt/drts-pbx/lib timeout -k 2s "$1" \
+    "$stage/opt/drts-pbx/sbin/asterisk" -C "$stage/etc/asterisk.conf" "${@:2}"
+}
+mkdir -m 700 "$stage"
+tar -xzf /drts-pbx.tar.gz -C "$stage"
+node tests/e2e/voice-audio/sip-ua-preflight/apply-config.mjs "$stage" >"$evidence/pbx-config.json"
+asterisk 170s -f </dev/null >"$evidence/pbx-console.log" 2>&1 &
+pbx_pid=$!
+deadline=$((SECONDS + 20))
+until asterisk 5s -rx "core waitfullybooted" >"$evidence/pbx-boot.txt" 2>&1; do
+  if (( SECONDS >= deadline )) || ! kill -0 "$pbx_pid" 2>/dev/null; then
+    echo "The PBX did not finish booting." >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+asterisk 5s -rx "core show version" >"$evidence/pbx-version.txt"
+grep -q '^Asterisk 22\.12\.0 ' "$evidence/pbx-version.txt"
+
+timeout -k 5s 120s node "$scenario/isolated-call.mjs" "$evidence"
+
+asterisk 5s -rx "core show channels count" >"$evidence/pbx-after.txt"
+asterisk 5s -rx "bridge show all" >>"$evidence/pbx-after.txt"
+grep -q '^0 active channels' "$evidence/pbx-after.txt"
+asterisk 10s -rx "core stop now" >/dev/null 2>&1 || true
+wait "$pbx_pid"
+if [[ -n $(ss -Hnlutp) ]]; then
+  echo "Listening sockets remain after the PBX stopped." >&2
+  exit 1
+fi
+if grep -rqF -- "$VOICE_SPIKE_ARI_PASSWORD" "$evidence"; then
+  echo "The ARI credential reached the evidence directory." >&2
+  exit 1
+fi
+(cd "$evidence" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+echo "All isolated scenario calls passed for $VOICE_SPIKE_CANDIDATE_SHA"
