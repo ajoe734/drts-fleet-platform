@@ -1,7 +1,7 @@
 // Runs real calls through the pinned PBX inside run-isolated.sh's container:
 // PJSUA2 -> Asterisk -> formal Worker -> formal API and PostgreSQL. Only the
 // provider socket and Google's two identity URLs are stand-ins. Each call gets a
-// fresh PBX and Worker. Run with tsx (the database helpers are TypeScript).
+// fresh PBX and Worker.
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -13,13 +13,10 @@ import {
   readdirSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { VoicePolicyService } from "../../../../../apps/api/src/modules/voice-booking/voice-policy.service.ts";
-import { withVoiceAudioDatabase } from "../../api-db/postgres-run.ts";
-import { bindVoiceAudioReadback } from "../../api-db/readback.ts";
-import { seedVoiceAudioRun } from "../../api-db/run-fixture.ts";
 import { artifactRef, digestBytes } from "../../evidence/format.mjs";
 import { createCorrelationHasher } from "../../evidence/validate.mjs";
 import { createAriProbes } from "../ari-probes.mjs";
@@ -34,6 +31,16 @@ import { ENTITY_ID, prepareStaging } from "./staging.mjs";
 const run = promisify(execFile);
 const here = import.meta.dirname;
 const repo = `${here}/../../../../..`;
+// Scoped to this one call. See database.ts.
+const { require: requireTs } = createRequire(`${repo}/apps/api/package.json`)(
+  "tsx/cjs/api",
+);
+const {
+  VoicePolicyService,
+  bindVoiceAudioReadback,
+  seedVoiceAudioRun,
+  withVoiceAudioDatabase,
+} = requireTs("./database.ts", import.meta.filename);
 const ALL = ["refusal", "completed", "interrupted", "no-return"];
 const [evidence, work, pbxPackage, ...chosen] = process.argv.slice(2);
 const selected = chosen.length ? chosen : ALL;

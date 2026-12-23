@@ -96,8 +96,8 @@ docker run --rm --init --name drts-voice-asterisk --network none --read-only \
     status=0
     VOICE_AUDIO_HOSTED_PG=1 \
       VOICE_AUDIO_PG_CONTROL_URL=postgresql://postgres@127.0.0.1:5432/voice_audio_control \
-      apps/api/node_modules/.bin/tsx --tsconfig apps/api/tsconfig.seed.json \
-      "$1/run.mjs" /evidence /work /drts-pbx.tar.gz "${@:2}" || status=$?
+      TSX_TSCONFIG_PATH=apps/api/tsconfig.json \
+      node "$1/run.mjs" /evidence /work /drts-pbx.tar.gz "${@:2}" || status=$?
     pg_ctl --pgdata=/work/pg --mode=fast --wait stop >/dev/null
     if [[ -n $(ss -Hnlut) ]]; then
       echo "Listening sockets remain after PostgreSQL stopped." >&2
