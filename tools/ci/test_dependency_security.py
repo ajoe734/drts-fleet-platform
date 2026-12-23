@@ -170,6 +170,82 @@ class TestReviewedExceptionManifest(unittest.TestCase):
                     self.assertIn(message, output)
 
 
+class TestFailClosed(unittest.TestCase):
+    """Each rejection must come from its own check, not from a later one."""
+
+    EXCEPTION = {
+        'advisory_id': '123', 'module_name': 'expo', 'expires_at': '2099-01-01T00:00:00Z',
+        'versions': ['1.0.0'], 'paths': ['apps__driver-app>expo'],
+    }
+
+    def report(self, high=1, **changes):
+        """An otherwise acceptable audit report, so only the changed field can fail."""
+        advisories = {'123': {
+            'module_name': 'expo', 'severity': 'high', 'title': 'fixture',
+            'findings': [{'version': '1.0.0', 'paths': ['apps__driver-app>expo']}],
+        }} if high else {}
+        counts = {'info': 0, 'low': 0, 'moderate': 0, 'high': high, 'critical': 0}
+        return dict({'advisories': advisories, 'metadata': {'vulnerabilities': counts}}, **changes)
+
+    def run_main(self, stdout, returncode=1, exceptions=None):
+        # Only the pnpm subprocess and the manifest file read are mocked.
+        output = io.StringIO()
+        with patch.object(dependency_security.subprocess, 'run', return_value=MagicMock(
+                stdout=stdout if isinstance(stdout, str) else json.dumps(stdout),
+                stderr='', returncode=returncode)), \
+                patch('builtins.open', mock_open(read_data=json.dumps(
+                    [self.EXCEPTION] if exceptions is None else exceptions))), \
+                contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                dependency_security.main()
+        return result.exception.code, output.getvalue()
+
+    def assert_rejected(self, message, *args, **kwargs):
+        with self.subTest(message=message):
+            code, output = self.run_main(*args, **kwargs)
+            self.assertEqual(code, 1)
+            # Last line: the gate stopped at this check instead of falling through.
+            self.assertIn(message, output.strip().splitlines()[-1])
+
+    def test_unmodified_fixture_accepted(self):
+        self.assertEqual(self.run_main(self.report())[0], 0)
+        self.assertEqual(self.run_main(self.report(high=0), 0)[0], 0)
+
+    def test_audit_service_failure_rejected(self):
+        error = {'code': 'ERR_PNPM_AUDIT_BAD_RESPONSE', 'message': 'registry unavailable'}
+        for returncode, high in [(0, 0), (1, 1)]:
+            self.assert_rejected('returned an operational error',
+                                 self.report(high=high, error=error), returncode)
+        self.assert_rejected('unexpected exit code: 2', self.report(), 2)
+        # Unparsable output is reported as "Failed to parse", then the exit code.
+        self.assert_rejected('Exit code: 1', '', 1)
+
+    def test_malformed_audit_report_rejected(self):
+        self.assert_rejected('report: not an object', [])
+        self.assert_rejected('missing advisories and metadata', {})
+        self.assert_rejected('metadata is not an object', self.report(metadata=[]))
+        self.assert_rejected('advisories is not an object', self.report(advisories=[]))
+        self.assert_rejected('no advisories found to evaluate', self.report(advisories={}))
+        self.assert_rejected('metadata indicates no vulnerabilities', self.report(high=0))
+        self.assert_rejected('advisories are present', self.report(
+            high=0, advisories=self.report()['advisories']), 0)
+
+    def test_malformed_exception_rejected(self):
+        self.assert_rejected('must be an object', self.report(), exceptions=['123'])
+        for key in self.EXCEPTION:
+            exc = {k: v for k, v in self.EXCEPTION.items() if k != key}
+            self.assert_rejected(f"missing required keys {{'{key}'}}", self.report(), exceptions=[exc])
+        for changes, message in [
+                ({'versions': []}, 'versions must be a non-empty list'),
+                ({'versions': '1.0.0'}, 'versions must be a non-empty list'),
+                ({'paths': []}, 'paths must be a non-empty list'),
+                ({'paths': 'apps__driver-app>expo'}, 'paths must be a non-empty list'),
+                ({'expires_at': 'next year'}, 'Invalid expires_at format'),
+                ({'verified_patch': 'unknown-patch'}, 'Unsupported verified_patch condition')]:
+            self.assert_rejected(message, self.report(), exceptions=[dict(self.EXCEPTION, **changes)])
+        self.assert_rejected('Duplicate exception', self.report(), exceptions=[self.EXCEPTION] * 2)
+
+
 class TestDependencySecurity(unittest.TestCase):
     @patch('dependency_security.subprocess.run')
     @patch('dependency_security.Path')
