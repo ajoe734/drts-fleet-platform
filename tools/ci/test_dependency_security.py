@@ -114,11 +114,18 @@ class TestVerifiedDeepmergeMitigation(unittest.TestCase):
 class TestReviewedExceptionManifest(unittest.TestCase):
     """Run the real gate matching against every entry of the real manifest."""
 
+    # The manifest can be empty. This entry keeps every rejection below exercised.
+    FIXTURE = {
+        'advisory_id': '123', 'module_name': 'expo', 'expires_at': '2099-01-01T00:00:00Z',
+        'versions': ['1.0.0'], 'paths': ['apps__driver-app>expo'],
+    }
+
     def setUp(self):
         manifest = Path(__file__).resolve().parent / 'dependency-security-exceptions.json'
+        self.manifest = json.loads(manifest.read_text())
         # Pin expiry so these matching checks do not start failing with the calendar.
         self.exceptions = [dict(exc, expires_at='2099-01-01T00:00:00Z')
-                           for exc in json.loads(manifest.read_text())]
+                           for exc in self.manifest + [self.FIXTURE]]
         self.audit = {'advisories': {exc['advisory_id']: {
             'module_name': exc['module_name'], 'severity': 'high', 'title': 'fixture',
             'findings': [{'version': version, 'paths': list(exc['paths'])}
@@ -138,6 +145,24 @@ class TestReviewedExceptionManifest(unittest.TestCase):
 
     def test_exact_matches_accepted(self):
         self.assertEqual(self.run_main()[0], 0)
+
+    def test_empty_manifest_accepts_only_a_clean_audit(self):
+        self.assertEqual(self.run_main([], {'advisories': {}})[0], 0)
+        code, output = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertIn('No exception found', output)
+
+    def test_image_size_is_no_longer_excepted(self):
+        # Metro 0.83.8 dropped image-size, so its return must fail the gate.
+        for advisory in ('1239765', '1239766'):
+            with self.subTest(advisory=advisory):
+                code, output = self.run_main(self.manifest, {'advisories': {advisory: {
+                    'module_name': 'image-size', 'severity': 'high', 'title': 'fixture',
+                    'findings': [{'version': '1.2.1', 'paths': [
+                        'apps__driver-app>expo>@expo/metro>metro>image-size']}],
+                }}})
+                self.assertEqual(code, 1)
+                self.assertIn(f'ID: {advisory} (image-size)', output)
 
     def test_unlisted_advisory_rejected(self):
         for exc in self.exceptions:
