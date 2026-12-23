@@ -25,13 +25,13 @@
 
 「舊版」是 `5fed50e43` 的三個 worker 原始碼檔，搭配本目錄同一份測試。
 
-| 驗收項                   | 修改位置                                                                                                            | 舊版 → 修正版                                                                                                                                                  | 測試                                                                |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| (1) 起音與輕音節         | `native-voice-route.ts`：`assessCallerLevel`、`collectAnswerLead`、`handleInboundAudio`                             | reject 音檔 85 個封包，舊版從 572 RMS 開始，前面的 102、240 遺失，中段 100–370 RMS 全變靜音；修正版送出 52 個封包，兩者都保留                                  | `answer-audio.test.ts`                                              |
-| (1) 不依賴模型的保護     | `native-confirmation-wiring.ts`：`isExplicitConsent`；`gemini-live-duplex-session.ts`：`confirmationTranscript`     | 舊版原樣轉送 `confirm`；修正版只有在獨立的輸入轉錄全句都是同意用語時才送 `confirm`，否則改送 `unclear`                                                         | `spoken-consent.test.ts`、`caller-refusal.test.ts`、PostgreSQL 套件 |
-| (2) 佐證                 | `gemini-live-duplex-session.ts`：`finishIsolatedTurn`                                                               | 舊版：真 API 回 `CONFIRMATION_SOURCE_AMBIGUOUS`、`refs=[]`、沒有佐證；修正版：`ok`，回電 1 筆、確認 1 筆                                                       | `api-evidence.postgres.test.ts`                                     |
-| (2) 每一欄的負向測試     | 無（API 未改）                                                                                                      | 來源缺少／多筆／不符、佐證缺少、回音、播放序號前後、世代前後、通話、確認編號、回應、工具呼叫、請求編號、inputEpoch、武裝時的 epoch：全部仍拒絕、不寫入，並重問 | `api-evidence.postgres.test.ts`                                     |
-| (3) 有限次重問，再轉人工 | `native-voice-route.ts`：`finishIsolatedDecision`、`retryConfirmation`、`watchConfirmation`、`handOverConfirmation` | 舊版 0 次重問；修正版重問 2 次、最後提示 1 次，再呼叫既有的 `request_handoff` 並告知來電者結果。每次無聲等待上限 8 秒                                          | `caller-refusal.test.ts`、PostgreSQL 套件                           |
+| 驗收項                   | 修改位置                                                                                                            | 舊版 → 修正版                                                                                                                                                                              | 測試                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| (1) 起音與輕音節         | `native-voice-route.ts`：`assessCallerLevel`、`collectAnswerLead`、`handleInboundAudio`                             | reject 音檔 85 個封包，舊版從 572 RMS 開始，前面的 102、240 遺失，中段 100–370 RMS 全變靜音；修正版送出 52 個封包，兩者都保留                                                              | `answer-audio.test.ts`                                              |
+| (1) 不依賴模型的保護     | `native-confirmation-wiring.ts`：`isExplicitConsent`；`gemini-live-duplex-session.ts`：`confirmationTranscript`     | 舊版原樣轉送 `confirm`；修正版只有在獨立的輸入轉錄全句都是同意用語時才送 `confirm`，否則改送 `unclear`                                                                                     | `spoken-consent.test.ts`、`caller-refusal.test.ts`、PostgreSQL 套件 |
+| (2) 佐證                 | `gemini-live-duplex-session.ts`：`finishIsolatedTurn`                                                               | 舊版：真 API 回 `CONFIRMATION_SOURCE_AMBIGUOUS`、`refs=[]`、沒有佐證；修正版：`ok`，回電 1 筆、確認 1 筆                                                                                   | `api-evidence.postgres.test.ts`                                     |
+| (2) 每一欄的負向測試     | 無（API 未改）                                                                                                      | 來源缺少／多筆／不符、佐證缺少、回音、播放序號前後、世代前後、通話、確認編號、回應、工具呼叫、請求編號、inputEpoch、武裝時的 epoch：全部仍拒絕、不寫入，並重問                             | `api-evidence.postgres.test.ts`                                     |
+| (3) 有限次重問，再轉人工 | `native-voice-route.ts`：`finishIsolatedDecision`、`retryConfirmation`、`watchConfirmation`、`handOverConfirmation` | 舊版 0 次重問；修正版重問 2 次、最後提示 1 次，再呼叫既有的 `request_handoff` 並告知來電者結果。每次無聲等待上限 8 秒。回音參考上限 30 秒，26 秒覆誦後的重問會超出；此時仍照樣提示並轉人工 | `caller-refusal.test.ts`、PostgreSQL 套件                           |
 
 ### 「不要被切成要」的假設
 
@@ -63,13 +63,25 @@
 
 | 命令                                                                                                                                                | 通過 | 失敗 | 略過 |
 | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---: | ---: | ---: |
-| `npx vitest run tests/unit/voice-confirm-reject-misheard-20261223/{answer-audio,caller-refusal}.test.ts`，舊版原始碼                                |    5 |   48 |    1 |
-| 同上，修正版                                                                                                                                        |   53 |    0 |    1 |
+| `npx vitest run tests/unit/voice-confirm-reject-misheard-20261223/{answer-audio,caller-refusal}.test.ts`，舊版原始碼                                |    5 |   51 |    1 |
+| 同上，修正版                                                                                                                                        |   56 |    0 |    1 |
 | `spoken-consent.test.ts`，修正版                                                                                                                    |   54 |    0 |    0 |
 | `UV_BOOKING_TEST_DATABASE_URL=… npx vitest run …/api-evidence.postgres.test.ts`，修正版                                                             |   31 |    0 |    0 |
 | 同上，舊版原始碼（同意一次、拒絕一次兩案）                                                                                                          |    0 |    2 |   29 |
 | 變異檢查：保留其他修正，但讓 `isExplicitConsent` 永遠回傳 `true`，六種拒絕                                                                          |    0 |    6 |   25 |
 | `UV_BOOKING_TEST_DATABASE_URL=… npx vitest run tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts`，修正版 |   98 |    0 |    0 |
+
+全部 `tests/unit/voice*`（175 個檔案，分 6 片）：5,979 項通過、99 項略過、2 項 todo、8 項失敗，都在下列 5 個既有檔案。它們的
+provider 替身沒有送出輸入轉錄，其中 `confirmation-providers.test.ts` 一案把「回合結束即撤銷
+判斷」（本次的缺陷）寫成預期行為：
+
+- `voice-r03-confirm-utterance-evidence-20261210/confirmation-providers.test.ts`
+- `voice-confirmation-readback-wiring-20261209/main-confirmation-readback-wiring.test.ts`
+- `voice-live-turn-stall-20261222/turn-stall.test.ts`
+- `voice-readback-completion-20261222/readback-completion.test.ts`
+- `voice-no-audio-readback-stall-20261222/no-audio-readback-stall.test.ts`
+
+這 5 個檔案不在本卡原本的寫入範圍，已提出申請。修改後的副本 60 項全過。
 
 略過的 1 項是本機音檔擷取，需要 `VOICE_CONFIRM_CORPUS`。CI 沒有替 `tests/unit` 提供
 PostgreSQL，所以 `api-evidence.postgres.test.ts` 在 CI 會略過，結果以本機執行為準。
