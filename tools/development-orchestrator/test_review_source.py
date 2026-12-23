@@ -165,3 +165,60 @@ class ReviewSourceTests(unittest.TestCase):
         self.assertTrue(check(self.task, "Claude2", "reviewer", root=self.root, reopening=True))
         self.task["human_hold"] = True
         self.assertFalse(check(self.task, "Claude2", "reviewer", root=self.root, reopening=True))
+
+    def accepted(self, merge_sha, **changes):
+        """The submission after its assigned reviewer approved it and asked to see it again."""
+        task = {**self.task, "status": "acceptance", "merge_sha": merge_sha, "ci_status": "success",
+                "reviewed_sha": self.task["candidate_sha"], "ci_sha": self.task["candidate_sha"], **changes}
+        task["candidate_review_handoff"] = {**self.task["candidate_review_handoff"], "reviewer": task["reviewer"]}
+        task["acceptance_review_request"] = dict(
+            {k: task[k] for k in ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "reviewer")},
+            task_id="T", request_id="r1", state="pending", requested_by="Supervisor",
+            requested_at="2026-12-21T00:00:00Z", reason="Check evidence", evidence_ref="run")
+        return task
+
+    def merge(self, parent="refs/remotes/origin/dev"):
+        """Merge the submission so that origin/dev contains it."""
+        sha = self.git("commit-tree", "HEAD^{tree}", "-p", parent, "-p", self.task["candidate_sha"], "-m", "merge")
+        self.git("update-ref", "refs/remotes/origin/dev", sha)
+        self.assertEqual(self.git("rev-list", f"origin/dev..{self.task['candidate_sha']}"), "")
+        return sha
+
+    def returns_to_signer(self, task):
+        return review_source.task_is_dispatch_eligible_for_agent(task, task["reviewer"], root=self.root)
+
+    def test_merged_source_is_counted_from_the_trunk_it_joined(self):
+        self.cfg["agents"]["gemini"] = dict(display_name="Gemini")
+        sha = self.merge()
+        # Codex2 owned this task before, so only a complete recount clears it.
+        self.assertTrue(self.returns_to_signer(self.accepted(sha, reviewer="Codex2")))
+        self.assertTrue(self.returns_to_signer(self.accepted(sha, reviewer="Gemini")))
+        # Claude wrote a commit; the record of owners alone would not show it.
+        self.assertFalse(self.returns_to_signer(self.accepted(sha, reviewer="Claude", previous_owners=[])))
+        # The recount speaks for the signer alone. Another former owner stays
+        # out, listed and independent or not.
+        self.task["eligible_agents"]["reviewer"].append("Codex2")
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(
+            self.accepted(sha, reviewer="Gemini"), "Codex2", root=self.root))
+
+    def test_squash_merge_is_counted_the_same_way(self):
+        sha = self.git("commit-tree", "HEAD^{tree}", "-p", "refs/remotes/origin/dev", "-m", "squash")
+        self.git("update-ref", "refs/remotes/origin/dev", sha)
+        self.assertTrue(self.returns_to_signer(self.accepted(sha, reviewer="Codex2")))
+        self.assertFalse(self.returns_to_signer(self.accepted(sha, reviewer="Claude", previous_owners=[])))
+
+    def test_inconclusive_recount_keeps_the_signature_except_for_former_owners(self):
+        self.cfg["agents"]["gemini"] = dict(display_name="Gemini")
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        trunk = self.git("commit-tree", tree, "-m", "trunk work\n\nLLM-Agent: Gemini")
+        candidate = self.git("commit-tree", tree, "-p", trunk, "-m", "change\n\nLLM-Agent: Codex")
+        self.task["candidate_sha"] = self.task["candidate_review_handoff"]["candidate_sha"] = candidate
+        # A shallow clone cuts the trunk loose from the candidate's history, so
+        # the range also lists trunk work by people who never touched the task.
+        cut = self.git("commit-tree", tree, "-m", "shallow boundary")
+        disconnected = self.git("commit-tree", tree, "-p", cut, "-m", "squash")
+        self.assertIn(trunk, self.git("rev-list", f"{disconnected}^1..{candidate}"))
+        for name, merge_sha in (("disconnected", disconnected), ("fast-forward", candidate), ("missing", "a" * 40)):
+            with self.subTest(name):
+                self.assertTrue(self.returns_to_signer(self.accepted(merge_sha, reviewer="Gemini")))
+                self.assertFalse(self.returns_to_signer(self.accepted(merge_sha, reviewer="Codex2")))
