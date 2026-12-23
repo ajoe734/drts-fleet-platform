@@ -354,7 +354,7 @@ export interface PortalSession {
   }>;
   requestPasswordReset(email: string): Promise<number>;
   confirmPasswordReset(url: string, newPassword: string): Promise<number>;
-  /** Must hide inputs, images and addresses. */
+  /** Must hide inputs, images, addresses and the records of a signed-in page. */
   saveRedactedScreenshot(path: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -576,7 +576,11 @@ function field(value: unknown, ...keys: string[]): unknown {
 /** Test accounts get no real end date; the product's own rules are unchanged. */
 const AGENCY_TEST_ACCESS_VALID_TO = "2099-12-31T15:59:59Z";
 const TENANT_MEMBER_NAME = "Password journey tenant member";
-const TENANT_MEMBER_ROLE = "tenant_admin";
+/**
+ * Read-only. The product refuses to disable a tenant's last administrator, so
+ * an administrator could stay behind in a tenant that has no other one.
+ */
+const TENANT_MEMBER_ROLE = "tenant_viewer";
 
 function invitationRequest(
   owner: AccountOwner,
@@ -1496,6 +1500,12 @@ export function createPlaywrightPortalBrowser(options: {
 }
 
 const PAGE_TIMEOUT_MS = 60_000;
+const SIGNED_OUT_PAGES = [
+  "/login",
+  "/invite",
+  "/forgot-password",
+  "/reset-password",
+];
 
 /** A click before React owns the control is lost (see the CI spec). */
 async function waitForHydrated(control: Locator) {
@@ -1743,14 +1753,16 @@ function playwrightSession(
     },
 
     async saveRedactedScreenshot(path) {
+      // The page after a sign-in shows shared-dev orders, trips and drivers.
+      // Keep its frame, which is what proves the sign-in, and hide the rest.
+      const records = page.locator("main");
+      const signedIn = !SIGNED_OUT_PAGES.includes(new URL(page.url()).pathname);
+      if (signedIn) await records.first().waitFor({ timeout: PAGE_TIMEOUT_MS });
       await page.screenshot({
         path,
         mask: [
           page.locator("input, textarea, img, svg, canvas, code, pre"),
-          // The page after a login lists shared-dev records.
-          page.locator(
-            "table, dl, main ul, main ol, [role='table'], [role='grid']",
-          ),
+          ...(signedIn ? [records] : []),
           page.getByText(/[^\s@]+@[^\s@]+/),
         ],
       });

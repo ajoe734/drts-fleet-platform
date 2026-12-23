@@ -392,7 +392,7 @@ function createOfflineWorld() {
                 user_id: member.id,
                 email: member.email,
                 display_name: member.displayName,
-                role_code: "tenant_admin",
+                role_code: "tenant_viewer",
                 status: member.status,
               })),
           });
@@ -1249,6 +1249,16 @@ describe("PWD-LOGIN-012-DEV-2: test accounts", () => {
       email: emailOf("agency"),
       roleCode: "agency_exporter",
       accessValidTo: "2099-12-31T15:59:59Z",
+    });
+  });
+
+  it("invites the tenant member as a read-only user", async () => {
+    const { world, options } = createOfflineWorld();
+    await runSharedDevPasswordJourney(options);
+    expect(invitationBody(world, "/api/tenant/users")).toEqual({
+      email: emailOf("tenant"),
+      displayName: "Password journey tenant member",
+      roleCode: "tenant_viewer",
     });
   });
 
