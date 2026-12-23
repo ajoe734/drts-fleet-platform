@@ -851,6 +851,474 @@
       }
     },
     {
+      "utterance_id": "utt_525a7b79f9c25d8d2ef192b18f83a5dd",
+      "case_id": "VA-L01",
+      "turn_id": "utt_l01_02",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_525a7b79f9c25d8d2ef192b18f83a5dd",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "d830f1fd46846b90060a5467e40c30b6e05be7425ed4713b96052c1e314cc779"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l01-pickup.wav",
+        "sha256": "b7b0c9c5d064535ba0499f4a6381b980dba138c69c113c914047fff389c5b4e0",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 104336,
+        "duration_ms": 4732
+      },
+      "transcoded": {
+        "location": "seeds/l01-pickup.ulaw",
+        "sha256": "476ddba530266becd40509718f194983da704fcfc35566faac188456360e712b",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 37920,
+        "duration_ms": 4740
+      },
+      "scoring_only": {
+        "semantic_tags": ["pickup_clue"]
+      }
+    },
+    {
+      "utterance_id": "utt_1e842f1b378235ef353c50d99745c3b6",
+      "case_id": "VA-L01",
+      "turn_id": "utt_l01_03",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_1e842f1b378235ef353c50d99745c3b6",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l01-booking-confirm.wav",
+        "sha256": "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 100741,
+        "duration_ms": 4569
+      },
+      "transcoded": {
+        "location": "seeds/l01-booking-confirm.ulaw",
+        "sha256": "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 36640,
+        "duration_ms": 4580
+      },
+      "scoring_only": {
+        "semantic_tags": ["time", "confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_193bbfd2b60aa95d89b81e55c9a5a1e5",
+      "case_id": "VA-C02",
+      "turn_id": "utt_c02_01",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_193bbfd2b60aa95d89b81e55c9a5a1e5",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "75ec7e0f8f15ae1ab28d6868cb458db3cc57c5477399b66619890ff7967fc8ce"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/c02-booking-request.wav",
+        "sha256": "90c2e849c5dcb937bd45b6a6be4d0488699fd25848fb3e9c36aff8f8e46b2963",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 184819,
+        "duration_ms": 8382
+      },
+      "transcoded": {
+        "location": "seeds/c02-booking-request.ulaw",
+        "sha256": "66144a61253d30c41e414f4833c9d5fa411e6a05f15a39d1575127b7ede9cc1e",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 67200,
+        "duration_ms": 8400
+      },
+      "scoring_only": {
+        "semantic_tags": ["time", "pickup_clue", "dropoff_clue"]
+      }
+    },
+    {
+      "utterance_id": "utt_5d77ce0d94e1dbbd33a3fa46607911f3",
+      "case_id": "VA-C02",
+      "turn_id": "utt_c02_02",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_5d77ce0d94e1dbbd33a3fa46607911f3",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/c02-confirm.wav",
+        "sha256": "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 45049,
+        "duration_ms": 2043
+      },
+      "transcoded": {
+        "location": "seeds/c02-confirm.ulaw",
+        "sha256": "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 16480,
+        "duration_ms": 2060
+      },
+      "scoring_only": {
+        "semantic_tags": ["confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_32a713b659f2736b0c77854b3d37b4ec",
+      "case_id": "VA-C03",
+      "turn_id": "utt_c03_01",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_32a713b659f2736b0c77854b3d37b4ec",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "eecd8112d82c9fc8a4291ef6ee57ac21f2c480eea6867b29426751eb7b9bea55"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/c03-correction.wav",
+        "sha256": "3d4deab02dfc0ad9fa751dca013d22a9d723dd5a11c96a0521cd136639f02048",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 202052,
+        "duration_ms": 9163
+      },
+      "transcoded": {
+        "location": "seeds/c03-correction.ulaw",
+        "sha256": "8dc094dd83600cd56ab67b95902c7f29ec70b7c02af6fa54db93f1e7f4814392",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 73440,
+        "duration_ms": 9180
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "time", "dropoff_clue", "correction"]
+      }
+    },
+    {
+      "utterance_id": "utt_4d4dc5db1e7eca2f715a6a49bdc0b287",
+      "case_id": "VA-C03",
+      "turn_id": "utt_c03_02",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_4d4dc5db1e7eca2f715a6a49bdc0b287",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "b3f3f70db71940ca676ea1ad5c9b2153bc0cc587a136774e0d9dc0ec7778df3f"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/c03-confirm.wav",
+        "sha256": "42208f9d9f3c97c2892975244f173ed2bba5bfaf6b7df4baa616a2fc6ac01c81",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 74798,
+        "duration_ms": 3392
+      },
+      "transcoded": {
+        "location": "seeds/c03-confirm.ulaw",
+        "sha256": "3dcc9dbd6381d4c4781d312154e363d1b36aa5e600f60471ab6c07c441d6e712",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 27200,
+        "duration_ms": 3400
+      },
+      "scoring_only": {
+        "semantic_tags": ["confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_9bd2634fb2e496d66ff8cd5b0d706a3b",
+      "case_id": "VA-C05",
+      "turn_id": "utt_c05_01",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_9bd2634fb2e496d66ff8cd5b0d706a3b",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/c05-confirm.wav",
+        "sha256": "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 42940,
+        "duration_ms": 1947
+      },
+      "transcoded": {
+        "location": "seeds/c05-confirm.ulaw",
+        "sha256": "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 15680,
+        "duration_ms": 1960
+      },
+      "scoring_only": {
+        "semantic_tags": ["confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_9857376cb9777bdb1ca85a47ca69f5e6",
+      "case_id": "VA-H05",
+      "turn_id": "utt_h05_01",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_9857376cb9777bdb1ca85a47ca69f5e6",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/h05-withdraw-handoff.wav",
+        "sha256": "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 244602,
+        "duration_ms": 11093
+      },
+      "transcoded": {
+        "location": "seeds/h05-withdraw-handoff.ulaw",
+        "sha256": "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 88800,
+        "duration_ms": 11100
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "time", "negation"]
+      }
+    },
+    {
+      "utterance_id": "utt_140c931cc73f3daaeafc57b4b1278626",
+      "case_id": "VA-H08",
+      "turn_id": "utt_h08_01",
+      "speaker_id": "spk_ae6f265013400d49314d695949fa9a2d",
+      "script_family_id": "script_140c931cc73f3daaeafc57b4b1278626",
+      "recording_session_id": "rec_b5bff8884bd0eb1013e256a6389f15a2",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "espeak-ng -b 1 -v cmn -s 165 -a 75 -w <output.wav> -- <script>",
+        "version": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+        "input_sha256": "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/h08-request-handoff.wav",
+        "sha256": "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "frame_count": 134066,
+        "duration_ms": 6080
+      },
+      "transcoded": {
+        "location": "seeds/h08-request-handoff.ulaw",
+        "sha256": "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 48640,
+        "duration_ms": 6080
+      },
+      "scoring_only": {
+        "semantic_tags": []
+      }
+    },
+    {
       "utterance_id": "utt_aef380e40e641f33bd369e2138bd6f82",
       "case_id": "VA-L01",
       "turn_id": "utt_l01_01",
