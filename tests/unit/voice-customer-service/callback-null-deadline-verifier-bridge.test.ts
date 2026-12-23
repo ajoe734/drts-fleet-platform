@@ -83,7 +83,11 @@ function syntheticRecord(
     })),
     observed_effects: {
       dialogue_summary: "Synthetic offline callback bridge only",
-      tool_calls_observed: [],
+      tool_calls_observed: [
+        "prepare_callback(callback_window=synthetic,pending_goal=synthetic)=ok",
+        "present_confirmation(proposal_ref=synthetic)=ok",
+        "respond_to_confirmation(proposal_ref=synthetic,decision=confirm)=ok",
+      ],
       domain_receipts_verified: [
         `candidate_version=${binding.candidate_sha}`,
         `callback_task_id=${receipt.taskId}`,
