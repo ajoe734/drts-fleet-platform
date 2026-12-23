@@ -405,7 +405,7 @@ describe("prepare_booking after the model skipped mode=select", () => {
   it("keeps the stopping prohibition of an explicit select", async () => {
     const c = startCall();
     c.answers.pickup = [
-      place("P1", P1.location, { curbsideStopAllowed: false }),
+      place("P1", P1.location!, { curbsideStopAllowed: false }),
     ];
     const result = await c.book(
       candidateOf(await c.search("pickup")),

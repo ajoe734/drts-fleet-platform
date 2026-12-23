@@ -631,43 +631,42 @@ describe.skipIf(!connectionString)(
       });
     });
 
-    it("changing a booking still needs an explicit select, with the call to make", async () => {
-      const c = await h.startCall();
-      const { pickup, dropoff } = await searchBoth(c);
-      const booked = await c.book(
-        pickup.candidateRefs[0]!,
-        dropoff.candidateRefs[0]!,
-        {
-          timing: {
-            mode: "scheduled",
-            pickup_at: new Date(Date.now() + 6 * 3_600_000).toISOString(),
-            time_zone: "Asia/Taipei",
+    describe("does not complete a missed select for an existing order", () => {
+      /** An order confirmed on this call, then a new dropoff search. */
+      async function orderedThenSearched() {
+        const c = await h.startCall();
+        const { pickup, dropoff } = await searchBoth(c);
+        const booked = await c.book(
+          pickup.candidateRefs[0]!,
+          dropoff.candidateRefs[0]!,
+          {
+            timing: {
+              mode: "scheduled",
+              pickup_at: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+              time_zone: "Asia/Taipei",
+            },
           },
-        },
-      );
-      const shown = await c.present(String(booked.data.proposal_ref));
-      const done = await c.answer(
-        String(booked.data.proposal_ref),
-        String(shown.data.confirmation_id),
-        "confirm",
-      );
-      expect(done.outcome, JSON.stringify(done)).toBe("ok");
-      c.geo.answers.dropoff = [place("D2", { lat: 25.063, lng: 121.524 })];
-      const moved = await c.search("dropoff");
-      const before = await c.locationRows();
-      const changed = await c.tool({
-        name: "prepare_booking_change",
-        args: {
-          booking_ref: String(done.data.booking_ref),
-          changes: { dropoff_location_ref: moved.candidateRefs[0]! },
-        },
-      });
-      expect(changed).toMatchObject({
-        outcome: "rejected",
-        error_code: "LOCATION_AMBIGUOUS",
-      });
-      expect(await c.locationRows()).toEqual(before);
-      expect(stepFor(changed, "dropoff")).toMatchObject({
+        );
+        const shown = await c.present(String(booked.data.proposal_ref));
+        const done = await c.answer(
+          String(booked.data.proposal_ref),
+          String(shown.data.confirmation_id),
+          "confirm",
+        );
+        expect(done.outcome, JSON.stringify(done)).toBe("ok");
+        c.geo.answers.dropoff = [place("D2", { lat: 25.063, lng: 121.524 })];
+        const moved = await c.search("dropoff");
+        return {
+          c,
+          pickup,
+          moved,
+          bookingRef: String(done.data.booking_ref),
+        };
+      }
+
+      const nextSelect = (
+        moved: Awaited<ReturnType<Call["search"]>>,
+      ): object => ({
         status: "select_required",
         next_call: {
           args: {
@@ -675,6 +674,60 @@ describe.skipIf(!connectionString)(
             candidate_ref: moved.candidateRefs[0],
           },
         },
+      });
+
+      it("when it is being changed", async () => {
+        const { c, moved, bookingRef } = await orderedThenSearched();
+        const before = [await c.locationRows(), await c.counts()];
+        const changed = await c.tool({
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: bookingRef,
+            changes: { dropoff_location_ref: moved.candidateRefs[0]! },
+          },
+        });
+        expect(changed).toMatchObject({
+          outcome: "rejected",
+          error_code: "LOCATION_AMBIGUOUS",
+        });
+        expect([await c.locationRows(), await c.counts()]).toEqual(before);
+        expect(stepFor(changed, "dropoff")).toMatchObject(nextSelect(moved));
+      });
+
+      it("when it is being replaced by another vehicle", async () => {
+        const { c, pickup, moved, bookingRef } = await orderedThenSearched();
+        // The worker's bookkeeping has no entry for a replacement request,
+        // which is not part of this change. Ask the API directly.
+        const asked = await c.direct({
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: bookingRef,
+            changes: {
+              passenger_count: 6,
+              required_capabilities: ["wheelchair"],
+            },
+          },
+        });
+        const taskRef = String(asked.data.task_ref);
+        expect(taskRef, JSON.stringify(asked)).toMatch(/^task_rebook_/);
+        const before = [await c.locationRows(), await c.counts()];
+        const replaced = await c.direct({
+          name: "prepare_booking",
+          args: {
+            task_ref: taskRef,
+            pickup_location_ref: pickup.candidateRefs[0]!,
+            dropoff_location_ref: moved.candidateRefs[0]!,
+            timing: { mode: "on_demand" },
+            passenger_count: 6,
+            required_capabilities: ["wheelchair"],
+          },
+        });
+        expect(replaced).toMatchObject({
+          outcome: "rejected",
+          error_code: "LOCATION_AMBIGUOUS",
+        });
+        expect([await c.locationRows(), await c.counts()]).toEqual(before);
+        expect(stepFor(replaced, "dropoff")).toMatchObject(nextSelect(moved));
       });
     });
 
@@ -701,8 +754,12 @@ describe.skipIf(!connectionString)(
           String(first.data.location_ref),
         );
         expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
-        // A late repeat must not retire the proposal it has no effect on.
-        expect((await c.select(dropoff)).outcome).toBe("ok");
+        // Once the stop is part of a proposal, an old select is stale again.
+        // It must not retire that proposal either.
+        expect(await c.select(dropoff)).toMatchObject({
+          outcome: "rejected",
+          error_code: "ORDER_VERSION_CHANGED",
+        });
         const shown = await c.present(String(booked.data.proposal_ref));
         expect(shown.outcome, JSON.stringify(shown)).toBe("ok");
       });

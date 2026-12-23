@@ -442,10 +442,21 @@ export function createCallHarness() {
           [locationTaskRef],
         );
 
+    /** A call the API answers without the media worker's bookkeeping. */
+    const direct = (raw: {
+      name: VoiceAgentToolCall["name"];
+      args: Record<string, unknown>;
+    }) =>
+      execute(
+        voiceAgentToolCallSchema.parse(raw),
+        `call_${randomUUID().slice(0, 12)}`,
+      );
+
     return {
       ...seeded,
       geo,
       tool,
+      direct,
       resolve,
       search,
       select,

@@ -1235,6 +1235,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   // own version check. Return the selection it already made, and write nothing.
   // A candidate_ref is minted per candidate list: while it is still the
   // selected one, no refine, re-search or other choice has happened since.
+  // Once a proposal uses the selection, an old select stays rejected.
   private async repeatedSelection(
     input: Extract<ResolveLocationToolInput, { mode: "select" }>,
     { claims }: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
@@ -1262,6 +1263,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         : options.length > 1
     )
       return;
+    if (await this.isProposedStop(claims.voiceSessionId, row.locationRef!))
+      return;
     return {
       task_ref: row.taskRef,
       location_task_ref: row.locationTaskRef,
@@ -1277,6 +1280,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       expires_at: row.expiresAt,
       idempotent_replay: true,
     };
+  }
+
+  private async isProposedStop(sid: string, locationRef: string) {
+    const repo = this.booking!.repository;
+    return repo.withTransaction(async (tx) => {
+      for (const intent of await repo.listSessionIntents(sid, tx))
+        for (const version of await this.proposalVersions(tx, intent)) {
+          const proposal = await repo.findProposalByRef(
+            version.proposal_ref,
+            tx,
+          );
+          if (proposal?.locationEvidenceRefs.includes(locationRef)) return true;
+        }
+      return false;
+    });
   }
 
   /** The search this call last worked on for a stop. An older search for the
