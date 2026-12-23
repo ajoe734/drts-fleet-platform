@@ -103,8 +103,9 @@ function parseBody(body) {
  * @param ua `dial(callId)`, `play(media)` and `hangup()` of the selected UA.
  * @param selectTurn Judges which case turn the assistant audio asked for.
  * Without it only a readback bound by the formal API can release a reply.
- * @param readReceipt Reads the durable receipt of one operation. Without it
- * no receipt is recorded, even if a tool response claims success.
+ * @param readReceipt Reads the durable receipt of one operation and returns
+ * `{ operationRef, receiptId }`. It must be bounded: the Worker's reply waits
+ * for it. Without it no receipt is recorded, even if a response claims success.
  * @param handoff `{ queueId, ringTimeoutMs }` of this run's pinned setup.
  */
 export function createCallSource({
@@ -470,6 +471,7 @@ export function createCallSource({
       };
     if (name === "present_confirmation" && succeeded) {
       confirmation = {
+        confirmationId: data.confirmation_id,
         proposalRef: data.proposal_ref,
         proposalIdHash: hashId("proposal", data.proposal_ref),
         proposalVersion: data.proposal_version,
@@ -547,14 +549,20 @@ export function createCallSource({
       missing.add("durable_receipt");
       return;
     }
-    const receipt = await readReceipt({ sessionId: sessionId(), operationRef });
+    const { confirmationId, proposalRef, proposalIdHash, proposalVersion } =
+      confirmedOperations.get(operationRef) ?? {};
+    const receipt = await readReceipt({
+      sessionId: sessionId(),
+      operationRef,
+      confirmationId,
+      proposalRef,
+      data,
+    });
     if (!present(receipt?.receiptId) || receipt.operationRef !== operationRef) {
       missing.add("durable_receipt");
       return;
     }
     receipts.add(operationRef);
-    const { proposalIdHash, proposalVersion } =
-      confirmedOperations.get(operationRef) ?? {};
     during("receipt_committed", {
       operationIdHash: hashId("operation", operationRef),
       receiptIdHash: hashId("receipt", receipt.receiptId),

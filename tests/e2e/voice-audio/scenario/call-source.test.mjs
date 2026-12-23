@@ -75,6 +75,7 @@ function harness(caseId, options = {}) {
   const clock = testClock();
   const controller = new AbortController();
   const ua = { dialed: [], played: [], hangups: 0 };
+  const reads = [];
   const playbackIndex = testIndex(caseId);
   const line = createCallSource({
     caseId,
@@ -90,10 +91,11 @@ function harness(caseId, options = {}) {
     },
     selectTurn: ({ audio }) =>
       audio && { turnId: audio.prompts, reason: "test transcript" },
-    readReceipt: async ({ operationRef }) => ({
-      operationRef,
-      receiptId: `receipt-of-${operationRef}`,
-    }),
+    readReceipt: async (request) => {
+      reads.push(request);
+      const { operationRef } = request;
+      return { operationRef, receiptId: `receipt-of-${operationRef}` };
+    },
     handoff: { queueId: "queue-1", ringTimeoutMs: 20_000 },
     ...options.source,
   });
@@ -118,6 +120,7 @@ function harness(caseId, options = {}) {
   const h = {
     line,
     ua,
+    reads,
     clock,
     controller,
     done,
@@ -413,6 +416,15 @@ test("VA-B01 runs on observed frames only and its full recording verifies", asyn
   assert.equal(verify(events).passed, true);
   const [receipt] = h.seen("receipt_committed");
   assert.equal(receipt.receiptIdHash, "receipt#receipt-of-operation-p1");
+  assert.deepEqual(h.reads, [
+    {
+      sessionId: SESSION,
+      operationRef: "operation-p1",
+      confirmationId: "confirmation-p1-1",
+      proposalRef: "p1",
+      data: committed("p1"),
+    },
+  ]);
   const tools = h.seen("tool_call_completed");
   assert.ok(tools.every((tool) => tool.origin === "provider_wire"));
   // Without the durable record the same call no longer passes.

@@ -74,6 +74,8 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
 
 ## 接回原卡
 
+原卡已選定 PJSUA2，接線、實撥方式與尚缺條件見[通話觀測轉接](./call-source.md)。
+
 `VOICE-E2E-SCENARIO-001` 在選定 UA 後，由 COMPOSE 接上播放與事件來源。依實際 assistant 音訊、回讀結束和 caller leg 證據選分支，使用 `beginWait` 與 `applyEvent` 檢查時序，再由 evidence v2 驗證真實 artifacts。缺素材或觀測時保留缺口，不送文字、預期工具或成功紀錄。這裡沒有執行 UA、PBX、RTP、provider、DB 或瀏覽器，沒有產生 D2 通話證據。真實通話、完整語料與外部驗收保留在原卡。
 
 ---
@@ -101,7 +103,7 @@ timeout 60s node --import 'data:text/javascript,import {registerHooks} from "nod
    - `HANDOFF_ENDPOINTS`：`{ AGENT_SIMULATOR: "agent_simulator", ISOLATED_AGENT_UA: "isolated_agent_ua", CONSENTED_HUMAN_AGENT: "consented_human_agent" }`。
    - `VERIFICATION_REASONS`：固定 snake_case 失敗碼（涵蓋注入違規、工具缺漏/未關/越界失敗、未到確認階段 `stopped_before_confirmation_stage`、舊 proposal 未失效 `old_proposal_not_invalidated`、交接缺接聽/缺橋接 ACK/非隔離通道/租約未到期/未撤回，以及 `simulated_agent_cannot_count_as_human_service`）。
 2. **`detectForbiddenInjections({ events, commands, sideEffects })`**
-   - 必須在 `runTimeline` 之前檢查，攔截文字注入（`text_injected`、`textInjection`）、oracle/harness 工具注入（`oracle_tool_call`、`forcedByHarness`、`injected`）、偽造成功/同意注入（`synthetic_success`、`injected_confirmation`、`injectedConsent`）、`play` 指令夾帶非媒體鍵值（`expected_tools`、`text`、`toolName`、`forceSuccess` 等）以及預建訂單（`preExistingOrders > 0`、`prebuiltOrder`）。
+   - 必須在 `runTimeline` 之前檢查，攔截文字注入（`text_injected`、`textInjection`）、oracle/harness 工具注入（`oracle_tool_call`、`forcedByHarness`、`injected`）、偽造成功/同意注入（`synthetic_success`、`injected_confirmation`、`injectedConsent`）、`play` 指令夾帶非媒體鍵值（`expected_tools`、`text`、`toolName`、`forceSuccess` 等）以及預建訂單（`preExistingOrders > 0`、`prebuiltOrder`）。`hangup` 指令合法，但帶 `media` 或上述鍵值即違規。
 3. **`compareExpectedTools({ caseId, callIdHash, events, executionResult, fixtureRow, ... })`**
    - 只讀 `fixtureRow ?? fixtureFor(caseId)` 的 `expected_tools` 與 `allowed_error_codes`，在通話事後比對已接受的 `tool_call_started`／`tool_call_completed`：檢查覆蓋率（允許重複工具與與執行順序無關之集合比對）、意外工具、未關閉工具、`rejectedToolEvents`、缺失／未知 outcome 與未列入 `allowed_error_codes` 的失敗。合法結果為 `succeeded`、`committed`、`replayed`、有白名單錯誤碼的 `pending`／`failed`／`denied`；此處不宣稱 DB/API 成功。
 4. **`verifyConfirmationStopPoint({ mode, ... })` 與 `verifyC04StopPoints({ confirmCall, rejectCall })`**
