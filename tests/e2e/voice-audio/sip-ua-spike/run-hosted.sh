@@ -106,7 +106,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' TERM INT
 
-tcpdump -n -U -s 0 -i lo -w "$run_dir/sip-rtp.pcap" \
+# Without immediate mode, the kernel holds up to a second of packets that TERM discards, and
+# tcpdump does not count them as dropped. Immediate mode needs a larger buffer to survive bursts.
+tcpdump -n -U --immediate-mode -B 32768 -s 0 -i lo -w "$run_dir/sip-rtp.pcap" \
   'ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)' \
   >"$run_dir/capture.log" 2>&1 &
 capture_pid=$!
@@ -183,8 +185,12 @@ peer_status=0
 wait "$peer_pid" || peer_status=$?
 peer_pid=
 kill -TERM "$capture_pid"
-wait "$capture_pid"
+capture_status=0
+wait "$capture_pid" || capture_status=$?
 capture_pid=
+printf '%s\n' "caller_status=$caller_status" "peer_status=$peer_status" \
+  "capture_status=$capture_status" >"$run_dir/exit-status.txt"
+(( capture_status == 0 ))
 grep -q '^0 packets dropped by kernel' "$run_dir/capture.log"
 
 if [[ $mode == no-return ]]; then

@@ -548,8 +548,8 @@ def _validate_ua_capture(
     """Validate one UA's run report and SIP dialog/duplex RTP without writing any evidence files.
 
     SIPp's ``<pause>`` schedule and baresip's fixed-delay ``/ausrc`` switch the caller's
-    segment on a timer, not in response to the return leg, so this calls the shared
-    ``validate_trace`` with ``require_return_triggered=False``; the two-segment caller
+    segment on a timer, not in response to the return leg, so the shared ``validate_trace``
+    applies ``ua_key``'s own ordering and send pause rules; the two-segment caller
     ordering and the sustained duplex-overlap requirement still apply unchanged. Kept
     write-free so ``compare_results`` can validate both UAs' captures before either one's
     reconstructed WAV tracks are written to disk.
@@ -558,7 +558,7 @@ def _validate_ua_capture(
         ua_key, manifest_section, report,
         candidate_sha=candidate_sha, call_id_sha256=call_id_sha256, pcap_sha256=pcap_sha256,
     )
-    sent, received, trace = validate_trace(rows, call_id_sha256, require_return_triggered=False)
+    sent, received, trace = validate_trace(rows, call_id_sha256, ua=ua_key)
     return validated_report, sent, received, trace
 
 
