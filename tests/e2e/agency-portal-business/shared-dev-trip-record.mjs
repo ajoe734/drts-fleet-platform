@@ -128,6 +128,9 @@ const SECOND_FIXTURE_KEYS = [
   "secondaryFixture",
   "nullCollectedFixture",
 ];
+const FOREIGN_EXPORT_KEYS = ["agencyId", "jobId"];
+const isFixtureId = (value) =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(value);
 
 export function validateSingleFixture(fixture) {
   check(
@@ -140,11 +143,7 @@ export function validateSingleFixture(fixture) {
   );
   check(fixture.agencyId === AGENCY, "existing-fictional-agency-only");
   for (const key of ["recordId", "orderId", "tripId"])
-    check(
-      typeof fixture[key] === "string" &&
-        /^[A-Za-z0-9_-]{1,200}$/.test(fixture[key]),
-      "fixture-id",
-    );
+    check(isFixtureId(fixture[key]), "fixture-id");
   check(
     typeof fixture.serviceDate === "string" &&
       /^\d{4}-\d{2}-\d{2}$/.test(fixture.serviceDate) &&
@@ -163,9 +162,32 @@ export function validateSingleFixture(fixture) {
   };
 }
 
+// The declared agency only labels the input: the API answers every job the
+// exporter did not create with the same code, so it cannot confirm the owner.
+function validateForeignExportJob(job, ownAgencyId) {
+  check(
+    Boolean(job) &&
+      typeof job === "object" &&
+      !Array.isArray(job) &&
+      Object.keys(job).sort().join() === FOREIGN_EXPORT_KEYS.join(),
+    "foreign-export-fields",
+  );
+  for (const key of FOREIGN_EXPORT_KEYS)
+    check(isFixtureId(job[key]), "fixture-id");
+  check(job.agencyId !== ownAgencyId, "foreign-export-agency-must-differ");
+  assertNoSensitiveReceiptFields(job);
+  return { agencyId: job.agencyId, jobId: job.jobId };
+}
+
 export function parseFixtureInput(raw) {
-  const parsed = JSON.parse(raw);
+  let parsed = JSON.parse(raw);
   check(Boolean(parsed) && typeof parsed === "object", "fixture-fields");
+  let foreignInput = null;
+  if (!Array.isArray(parsed)) {
+    const { foreignExportJob = null, ...fixtures } = parsed;
+    foreignInput = foreignExportJob;
+    parsed = fixtures;
+  }
   let primary;
   let secondFixture = null;
   if (Array.isArray(parsed)) {
@@ -213,7 +235,18 @@ export function parseFixtureInput(raw) {
       "distinct-second-fixture-required",
     );
   }
-  return { fixture: primary, secondFixture };
+  return {
+    fixture: primary,
+    secondFixture,
+    ...(foreignInput === null
+      ? {}
+      : {
+          foreignExportJob: validateForeignExportJob(
+            foreignInput,
+            primary.agencyId,
+          ),
+        }),
+  };
 }
 
 export function validateFixture(raw) {
@@ -244,6 +277,9 @@ export function config(env = process.env) {
     runtimeSha: env.EXPECTED_RUNTIME_SHA,
     fixture: parsed.fixture,
     ...(parsed.secondFixture ? { secondFixture: parsed.secondFixture } : {}),
+    ...(parsed.foreignExportJob
+      ? { foreignExportJob: parsed.foreignExportJob }
+      : {}),
   };
 }
 
@@ -1718,6 +1754,80 @@ export async function exportRecord(
   });
 }
 
+export const NON_OWNED_EXPORT_CHECKS = Object.freeze([
+  {
+    label: "exporter:R11-non-owned-export-status-refusal",
+    action: "export_status",
+  },
+  {
+    label: "exporter:R11-non-owned-export-download-refusal",
+    action: "export_download",
+  },
+]);
+
+// One GET for an export job this exporter did not create. The API returns
+// MULTI_TAXI_EXPORT_JOB_NOT_FOUND alike for another agency's, a colleague's or a
+// platform job (and any other report type), and REPORT_JOB_NOT_FOUND when no
+// such job exists. A pass therefore proves only that a non-owned job was
+// refused; that it belongs to the declared agency needs a separate
+// platform-side readback.
+export async function probeNonOwnedExportRefusal(page, cfg, action) {
+  const foreign = cfg.foreignExportJob;
+  if (!foreign)
+    return { status: "pending", reason: "foreign-export-job-not-provided" };
+  const path = `/api/agency/trip-records/export-jobs/${encodeURIComponent(foreign.jobId)}`;
+  const refusal = await readApiResponse(
+    // No redirect: that would be a second request carrying the WIF header.
+    await page.request.get(
+      `${cfg.origin}${path}${action === "export_download" ? "/download" : ""}`,
+      { headers: cloudHeaders(), maxRedirects: 0 },
+    ),
+    404,
+    { forwardedToApi: cfg.apiRequestIdForwarded === true },
+  );
+  check(
+    refusal.errorEnvelopeFormat === "api-error-object",
+    "non-owned-export-api-error-code-required",
+  );
+  check(
+    refusal.errorCode !== "REPORT_JOB_NOT_FOUND",
+    "non-owned-export-job-does-not-exist",
+  );
+  check(
+    refusal.errorCode === "MULTI_TAXI_EXPORT_JOB_NOT_FOUND",
+    "non-owned-export-error-code-mismatch",
+  );
+  return {
+    claim: "non-owned-export-job-refused",
+    jobId: foreign.jobId,
+    httpStatus: refusal.status,
+    errorCode: refusal.errorCode,
+    foreignAgencyOwnership: {
+      status: "not-verified",
+      reason: "platform-side-readback-required",
+      declaredAgencyId: foreign.agencyId,
+    },
+    operations: [
+      {
+        operationKey: `exporter:${action}_denied`,
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action,
+        resourceType: "trip_record_export",
+        expectedOutcome: "denied",
+        expectedReasonCode: refusal.errorCode,
+        denialLayer: "service",
+        expectedResourceId: foreign.jobId,
+        expectedFilter: {},
+        httpStatus: refusal.status,
+        requestId: refusal.requestIdInfo.requestId,
+        requestIdProvenance: refusal.requestIdInfo.provenance,
+        observedAt: refusal.observedAt,
+      },
+    ],
+  };
+}
+
 export async function dailyDispatch(page, cfg, row) {
   const { expect } = await import("@playwright/test");
   const validTime = (value) => {
@@ -2107,6 +2217,15 @@ export async function main() {
             dailyDispatch(opened.page, secondCfg, secondRow),
           );
         }
+        if (role === "exporter") {
+          for (const { label, action } of NON_OWNED_EXPORT_CHECKS) {
+            const refusal = await record(label, () =>
+              probeNonOwnedExportRefusal(opened.page, cfg, action),
+            );
+            if (Array.isArray(refusal?.operations))
+              operations.push(...refusal.operations);
+          }
+        }
       } finally {
         await opened.context.close();
       }
@@ -2159,6 +2278,59 @@ export async function selfTest() {
     () => parseFixtureInput(JSON.stringify([fixture, fixture])),
     /distinct-second-fixture-required/,
   );
+  const foreignExportJob = { agencyId: "agency_other", jobId: "JOB-foreign" };
+  assert.deepEqual(
+    parseFixtureInput(JSON.stringify({ ...fixture, foreignExportJob })),
+    { fixture, secondFixture: null, foreignExportJob },
+  );
+  for (const [delta, reason] of [
+    [{ agencyId: AGENCY }, /foreign-export-agency-must-differ/],
+    [{ jobId: "../../escape" }, /fixture-id/],
+    [{ extra: "unexpected" }, /foreign-export-fields/],
+  ])
+    assert.throws(
+      () =>
+        parseFixtureInput(
+          JSON.stringify({
+            ...fixture,
+            foreignExportJob: { ...foreignExportJob, ...delta },
+          }),
+        ),
+      reason,
+    );
+  for (const action of ["export_status", "export_download"]) {
+    const probeRefusal = (status, envelope, job = foreignExportJob) =>
+      probeNonOwnedExportRefusal(
+        {
+          request: {
+            get: async () => ({
+              status: () => status,
+              json: async () => envelope,
+            }),
+          },
+        },
+        {
+          origin: "https://fixture.invalid",
+          fixture,
+          ...(job ? { foreignExportJob: job } : {}),
+        },
+        action,
+      );
+    const refused = { error: { code: "MULTI_TAXI_EXPORT_JOB_NOT_FOUND" } };
+    assert.equal(
+      (await probeRefusal(404, refused)).claim,
+      "non-owned-export-job-refused",
+    );
+    assert.equal((await probeRefusal(404, refused, null)).status, "pending");
+    for (const [status, envelope] of [
+      [404, { error: { code: "REPORT_JOB_NOT_FOUND" } }],
+      [404, {}],
+      [200, { data: {} }],
+      [403, refused],
+      [503, refused],
+    ])
+      await assert.rejects(() => probeRefusal(status, envelope));
+  }
   for (const delta of [
     { agencyId: "customer" },
     { recordId: "../../escape" },
@@ -2838,7 +3010,7 @@ export async function selfTest() {
     "native-browser-or-contract-check-failed",
   );
   console.log(
-    "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
+    "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination, null/zero and non-owned export refusal controls",
   );
 }
 
