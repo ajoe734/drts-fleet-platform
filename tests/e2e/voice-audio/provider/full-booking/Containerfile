@@ -43,13 +43,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip -q /tmp/model.zip -d /opt && mv /opt/vosk-model-small-cn-0.22 /opt/mandarin && \
     rm -rf /tmp/model.zip /var/lib/apt/lists/*
 # The archive includes the MyShell MIT notice. Keep it alongside the model.
+# Upstream replaces this release asset in place (last on 2026-12-22), so pin the
+# four files caller.py and the notice need instead of the archive around them.
 ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 opencc-python-reimplemented==0.1.7 && \
     curl --fail --location --proto-redir =https --retry 2 --max-time 240 -o /tmp/melo.tar.bz2 \
       https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2 && \
-    echo "e58351ed7149f290a54534538badd4077cdbe6fddc964b24d0bee870415d1514  /tmp/melo.tar.bz2" | sha256sum -c - && \
-    tar -xjf /tmp/melo.tar.bz2 -C /opt --no-same-owner && \
-    test -s /opt/vits-melo-tts-zh_en/LICENSE && rm /tmp/melo.tar.bz2
+    tar -xjf /tmp/melo.tar.bz2 -C /opt --no-same-owner vits-melo-tts-zh_en/LICENSE \
+      vits-melo-tts-zh_en/model.onnx vits-melo-tts-zh_en/tokens.txt vits-melo-tts-zh_en/lexicon.txt && \
+    printf '%s  /opt/vits-melo-tts-zh_en/%s\n' \
+      88a50e5a02bbc2a5c2f084dc19da751aa97b1690f5fda76cd8005c8634d1ca70 LICENSE \
+      bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d model.onnx \
+      d18664a7e12bd7ea1022ddaf951e534e136815016c5a809d6b64156bffb4369d tokens.txt \
+      7236884b02435ac5d10cf69b4be40a61b45aa676b5300f0e412f185748fee528 lexicon.txt | sha256sum -c - && \
+    rm /tmp/melo.tar.bz2
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /workspace
 COPY --from=build /workspace/ ./

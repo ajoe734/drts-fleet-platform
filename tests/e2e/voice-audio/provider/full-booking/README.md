@@ -89,7 +89,7 @@ Supervisor 指定的依賴 [#4006](https://github.com/ajoe734/drts-fleet-platfor
 
 #### 來電端辨識對照
 
-以 `e4aa7df73c2b993586815b40c8494175e78f2e75` 的 `caller.mjs`、`caller.py` 和 `listen.py` 實測。十句原始台詞與第四輪一致。舊版依照 `audio-synth.mjs` 的 cmn、速率 155、音量 95，直接以 eSpeak NG 1.51 和 FFmpeg 經管線產生 PCMU，再按舊版重新編碼。新版使用 [MyShell MeloTTS 中文模型](https://huggingface.co/myshell-ai/MeloTTS-Chinese) 及 [sherpa-onnx 轉換版](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html#vits-melo-tts-zh-en-chinese-english-1-speaker)。映像保留隨附的 MyShell MIT 授權及著作權聲明，與[上游授權](https://github.com/myshell-ai/MeloTTS/blob/main/LICENSE) 逐位元組相同。建置先核對模型封裝與 Vosk 下載檔的 SHA-256。每次合成前核對 ONNX 權重 `bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d`。
+以 `e4aa7df73c2b993586815b40c8494175e78f2e75` 的 `caller.mjs`、`caller.py` 和 `listen.py` 實測。十句原始台詞與第四輪一致。舊版依照 `audio-synth.mjs` 的 cmn、速率 155、音量 95，直接以 eSpeak NG 1.51 和 FFmpeg 經管線產生 PCMU，再按舊版重新編碼。新版使用 [MyShell MeloTTS 中文模型](https://huggingface.co/myshell-ai/MeloTTS-Chinese) 及 [sherpa-onnx 轉換版](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html#vits-melo-tts-zh-en-chinese-english-1-speaker)。映像保留隨附的 MyShell MIT 授權及著作權聲明，與[上游授權](https://github.com/myshell-ai/MeloTTS/blob/main/LICENSE) 逐位元組相同。建置核對來電端使用的四個 MeloTTS 檔案與 Vosk 下載檔的 SHA-256。每次合成前核對 ONNX 權重 `bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d`。
 
 | 觸發情境                                    | 變更和驗證                                                                                                                                                                                                                                                                                 | 限制                                                                                                                                                                          |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -486,12 +486,12 @@ Node 22.23.2，pnpm 10.33.0。命令、退出碼及結果見同目錄的 `*.cmd`
 
 #### 花費核對
 
-artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下載。`prior-spend.mjs` 改為只授權序號 25，逐一核對序號 1 至 24：
+artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下載。`prior-spend.mjs` 只授權一個序號（目前是 26），逐一核對之前的每個序號：
 
 - 每個 run 的編號、ID、SHA、分支與結論都要與固定表相符。多、少、重複或不同一律拒絕。
 - 17 份收據各固定原檔 SHA-256。線上仍有 artifact 時只用線上內容，雜湊不符就拒絕，不改用副本。只有 GitHub 的 artifact 清單顯示已不存在或過期，才讀 `receipts/<run id>.json.gz`，解壓後的位元組也要符合同一雜湊。查詢或下載失敗會重試兩次，仍失敗就拒絕，不當成過期。
 - 金額由收據的 token 數重算。序號 3 之後每份收據自己記載的前期累計，也必須等於前面各次的總和。
-- 序號 1、7、8、12、19、22、24 沒有收據，仍須由 GitHub job 資料證明沒有建立 Job。
+- 序號 1、7、8、12、19、22、24、25 沒有收據，仍須由 GitHub job 資料證明沒有建立 Job。
 
 | 序號 | 金額（微美元） | 序號 | 金額    | 序號 | 金額      |
 | ---- | -------------- | ---- | ------- | ---- | --------- |
@@ -505,6 +505,31 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 
 2026-12-23 以唯讀 `gh` 對真實歷史模擬序號 25：線上模式下載 7 份，全部過期模式下載 0 份，都得到 `prior_micros=3383529`。加上兩通預留的 1,500,000，仍在 7,500,000 門檻內，兩通都允許。
 
-`offline.mjs` 用 GitHub 當時回傳的 24 個 run 和 job 資料（`receipts/github-history.json`）重跑上述規則。另外植入 11 個缺陷，例如優先用副本、略過雜湊、把查詢失敗當過期、不記中止原因，每一個都有測試失敗。
+`offline.mjs` 用 GitHub 回傳的 25 個 run 和 job 資料（`receipts/github-history.json`）重跑上述規則。另外植入 11 個缺陷，例如優先用副本、略過雜湊、把查詢失敗當過期、不記中止原因，每一個都有測試失敗。
 
-序號 25 之後要再付費執行，必須把該次加入固定表並更新授權序號。原始輸出在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run25-prep-20261223/`。
+序號 26 之後要再付費執行，必須把該次加入固定表並更新授權序號。原始輸出在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run25-prep-20261223/`。
+
+### C04 序號 25 在映像建置失敗，沒有撥號（GitHub run 51403426450，候選 `bc3561dbf`）
+
+結論：兩通都沒有執行，費用為 0，累計仍是 US$3.383529。第 22 次付費執行尚未發生，本次不能用來判斷 #4320 和 #4339 是否修好上次的兩個失敗。
+
+- 預算關卡通過。該關卡只在歷史合計等於 3,383,529 時放行。
+- `Containerfile` 第 3 層下載 MeloTTS 封裝後 SHA-256 不符，建置中止。建立 Job、執行、收據三個步驟都是 `skipped`。
+- 上游在 2026-12-22T08:35Z 以同一檔名換掉這個 release 檔案。GitHub 的 asset 紀錄、runner 下載的位元組和本機重新下載一致，不是傳輸損壞。
+- 序號 21 在換檔前建置。序號 23 在換檔後，但這一層直接用了建置快取。序號 25 的快取未命中，才真正重新下載。
+
+新舊封裝逐檔比對：
+
+| 檔案                                                 | 結果                   | 來電端是否使用 |
+| ---------------------------------------------------- | ---------------------- | -------------- |
+| `model.onnx`、`tokens.txt`、`lexicon.txt`、`LICENSE` | 逐位元組相同           | 是             |
+| `dict/user.dict.utf8`                                | 49 變為 829,194 位元組 | 否             |
+| `dict/generate_user_dict.py`                         | 新增                   | 否             |
+| `model.int8.onnx`（133 位元組）                      | 移除                   | 否             |
+| 其餘檔案                                             | 逐位元組相同           | 否             |
+
+修正：映像只解出上面四個使用的檔案，並逐一核對固定的 SHA-256，不再核對外層封裝。上游再換封裝而這四個檔案不變時可以建置，任何一個改變或缺少就中止。`caller.mjs` 執行前仍另外核對權重。
+
+以正式的 `caller.py` 載入函式，分別用舊封裝全部檔案和新封裝的四個檔案合成 `phrases` 全部 12 句，原始取樣的 SHA-256 全部相同。
+
+`prior-spend.mjs` 把序號 25 列為沒有建立 Job 的執行，授權序號改為 26。證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/bc3561dbf/`。推送需先由 Supervisor 確認。

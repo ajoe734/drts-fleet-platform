@@ -240,6 +240,16 @@
       "headSha": "d00ed871e3791dbdec2f53d1a9b159f02f36d818",
       "number": 24,
       "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51403426450,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "bc3561dbfcdcd97eaca60837d3e6112968b09f90",
+      "number": 25,
+      "status": "completed"
     }
   ],
   "jobs": {
@@ -732,6 +742,100 @@
           {
             "name": "Post Run actions/setup-node@v4",
             "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ],
+    "25": [
+      {
+        "id": 158828502048,
+        "run_id": 51403426450,
+        "name": "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+        "conclusion": "failure",
+        "steps": [
+          {
+            "name": "Set up job",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/setup-node@v4",
+            "conclusion": "success"
+          },
+          {
+            "name": "Determine whether this push changes more than the README",
+            "conclusion": "success"
+          },
+          {
+            "name": "Check immutable head, approved target and cumulative budget before authentication",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run google-github-actions/setup-gcloud@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Configure dev artifact registry",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run docker/build-push-action@v5",
+            "conclusion": "failure"
+          },
+          {
+            "name": "Create a private one-task job from the image digest",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run both calls without retry",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Collect only the structured receipt, including on failure",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Remove this job",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Post Run docker/build-push-action@v5",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run google-github-actions/auth@v2",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run docker/setup-buildx-action@v3",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/setup-node@v4",
+            "conclusion": "skipped"
           },
           {
             "name": "Post Run actions/checkout@v4",
