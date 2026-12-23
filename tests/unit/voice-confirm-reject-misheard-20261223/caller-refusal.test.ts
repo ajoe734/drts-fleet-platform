@@ -1,3 +1,4 @@
+import type { VoiceToolExecutionResult } from "@drts/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   answer,
@@ -187,7 +188,9 @@ describe("a model that hears a refusal as consent", () => {
 });
 
 const refused =
-  (error_code: string): Parameters<typeof fakeApi>[0] =>
+  (
+    error_code: NonNullable<VoiceToolExecutionResult["error_code"]>,
+  ): Parameters<typeof fakeApi>[0] =>
   ({ toolCall }, result) =>
     toolCall.name === "respond_to_confirmation"
       ? Promise.resolve({
@@ -299,7 +302,7 @@ describe.each([3, 5, 10, 15])(
 );
 
 describe("a decision that cannot be used", () => {
-  it.each(["CONFIRMATION_SOURCE_AMBIGUOUS", "NEWER_INPUT_PENDING"])(
+  it.each(["CONFIRMATION_SOURCE_AMBIGUOUS", "NEWER_INPUT_PENDING"] as const)(
     "asks again a bounded number of times after %s, then transfers",
     async (code) => {
       const calls = await start(refused(code));
