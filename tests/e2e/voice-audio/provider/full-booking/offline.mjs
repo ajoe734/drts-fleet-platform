@@ -659,13 +659,12 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
-test("the US$8 task cap admits both calls of run 26 at the verified cumulative spend and rejects beyond it", () => {
-  // 3,222,687 through run 21 plus 160,842 for run 23. Runs 22, 24 and 25 never
-  // created a job. Both pending calls (2 * callLimitMicros = 1,500,000) must
-  // fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(26, 1, 3_383_529), 3_383_529);
-  assert.throws(() => authorizeBudget(26, 2, 3_383_529), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(26, 1, 6_000_001), /budget_exhausted/);
+test("the US$8 task cap admits both calls of run 27 at the verified cumulative spend and rejects beyond it", () => {
+  // 3,383,529 through run 25 plus 495,501 for run 26. Both pending calls
+  // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
+  assert.equal(authorizeBudget(27, 1, 3_879_030), 3_879_030);
+  assert.throws(() => authorizeBudget(27, 2, 3_879_030), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(27, 1, 6_000_001), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -1065,12 +1064,12 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   );
 });
 
-// Exactly what GitHub returned for runs 1 to 25, and the preserved receipts.
+// Exactly what GitHub returned for runs 1 to 26, and the preserved receipts.
 const github = JSON.parse(
   readFileSync(new URL("receipts/github-history.json", import.meta.url)),
 );
-const run26 = {
-  GITHUB_RUN_NUMBER: "26",
+const run27 = {
+  GITHUB_RUN_NUMBER: "27",
   GITHUB_RUN_ATTEMPT: "1",
   GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
   GITHUB_REPOSITORY: "owner/repository",
@@ -1091,32 +1090,32 @@ const expired = () => null;
 const edit = (number, change) =>
   github.runs.map((run) => (run.number === number ? change(run) : run));
 
-test("run 26 prices the real history at US$3.383529 whether its artifacts are live or all expired", () => {
-  assert.equal(github.runs.length, 25);
-  assert.equal(priceHistory(run26, github.runs, live, jobsOf), 3_383_529);
-  assert.equal(priceHistory(run26, github.runs, expired, jobsOf), 3_383_529);
+test("run 27 prices the real history at US$3.879030 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 26);
+  assert.equal(priceHistory(run27, github.runs, live, jobsOf), 3_879_030);
+  assert.equal(priceHistory(run27, github.runs, expired, jobsOf), 3_879_030);
   // A live receipt decides alone. The preserved copy is not even read.
   assert.equal(
-    priceHistory(run26, github.runs, live, jobsOf, () =>
+    priceHistory(run27, github.runs, live, jobsOf, () =>
       assert.fail("a live receipt must not consult the copy"),
     ),
-    3_383_529,
+    3_879_030,
   );
   // Exactly the receipted runs need a copy once everything has expired.
   const read = [];
-  priceHistory(run26, github.runs, expired, jobsOf, (run) => {
+  priceHistory(run27, github.runs, expired, jobsOf, (run) => {
     read.push(run.number);
     return original(run);
   });
   assert.deepEqual(read, receipted);
   // Any other run number or branch must bring its own evidence.
   for (const [number, runs] of [
-    ["25", github.runs.slice(0, 24)],
-    ["27", [...github.runs, { ...github.runs[24], number: 26 }]],
+    ["26", github.runs.slice(0, 25)],
+    ["28", [...github.runs, { ...github.runs[25], number: 27 }]],
   ])
     assert.throws(() =>
       priceHistory(
-        { ...run26, GITHUB_RUN_NUMBER: number },
+        { ...run27, GITHUB_RUN_NUMBER: number },
         runs,
         expired,
         jobsOf,
@@ -1125,7 +1124,7 @@ test("run 26 prices the real history at US$3.383529 whether its artifacts are li
   assert.throws(() =>
     priceHistory(
       {
-        ...run26,
+        ...run27,
         GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
       },
       github.runs,
@@ -1135,10 +1134,10 @@ test("run 26 prices the real history at US$3.383529 whether its artifacts are li
   );
 });
 
-test("run 26 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+test("run 27 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
   const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
     assert.throws(
-      () => priceHistory(run26, runs, receiptFor, jobs, savedFor),
+      () => priceHistory(run27, runs, receiptFor, jobs, savedFor),
       /budget_(receipt|history)_invalid/,
     );
   for (const number of receipted) {
@@ -1183,10 +1182,10 @@ test("run 26 rejects any altered, swapped, missing or unexpected receipt, live o
   }
 });
 
-test("run 26 rejects a history with any run missing, extra, repeated or different", () => {
+test("run 27 rejects a history with any run missing, extra, repeated or different", () => {
   const reject = (runs) =>
     assert.throws(
-      () => priceHistory(run26, runs, expired, jobsOf),
+      () => priceHistory(run27, runs, expired, jobsOf),
       /budget_history_(invalid|missing)/,
     );
   for (const { number } of github.runs) {
@@ -1194,7 +1193,7 @@ test("run 26 rejects a history with any run missing, extra, repeated or differen
     const run = github.runs[number - 1];
     reject(without);
     reject([...github.runs, run]);
-    reject([...without, github.runs[number % 25]]);
+    reject([...without, github.runs[number % 26]]);
     for (const change of [
       { databaseId: run.databaseId + 1 },
       { headSha: "d".repeat(40) },
@@ -1207,17 +1206,17 @@ test("run 26 rejects a history with any run missing, extra, repeated or differen
     ])
       reject(edit(number, (value) => ({ ...value, ...change })));
   }
-  reject([...github.runs, { ...github.runs[24], number: 0 }]);
+  reject([...github.runs, { ...github.runs[25], number: 0 }]);
 });
 
 test("the history gate treats an artifact as expired only when GitHub's own list says so", (t) => {
   const root = mkdtempSync(join(tmpdir(), "voice-history-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   t.mock.method(Atomics, "wait", () => "timed-out");
-  const env = { ...run26, RUNNER_TEMP: root };
+  const env = { ...run27, RUNNER_TEMP: root };
   const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
   const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
-  const lively = new Set([15, 16, 17, 18, 20, 21, 23]);
+  const lively = new Set([15, 16, 17, 18, 20, 21, 23, 26]);
   const peer = ({ listed, artifacts, download, flaky } = {}) => {
     const calls = [];
     const failed = new Set();
@@ -1257,10 +1256,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
   const downloads = ({ calls }) =>
     calls.filter((args) => args[1] === "download").length;
   const today = peer();
-  assert.equal(checkHistory(env, today.gh), 3_383_529);
-  assert.equal(downloads(today), 7);
+  assert.equal(checkHistory(env, today.gh), 3_879_030);
+  assert.equal(downloads(today), 8);
   const later = peer({ listed: new Set() });
-  assert.equal(checkHistory(env, later.gh), 3_383_529);
+  assert.equal(checkHistory(env, later.gh), 3_879_030);
   assert.equal(downloads(later), 0);
   const flagged = peer({
     artifacts: (run) =>
@@ -1268,10 +1267,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
         ? [{ name: nameOf(run), expired: true }]
         : [],
   });
-  assert.equal(checkHistory(env, flagged.gh), 3_383_529);
+  assert.equal(checkHistory(env, flagged.gh), 3_879_030);
   assert.equal(downloads(flagged), 0);
   // One failure per request recovers. A lasting one is not expiry.
-  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 3_383_529);
+  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 3_879_030);
   const refuse = () => {
     throw Error("synthetic outage");
   };
