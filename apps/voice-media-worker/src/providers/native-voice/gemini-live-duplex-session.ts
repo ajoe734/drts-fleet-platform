@@ -30,7 +30,7 @@ const EMPTY_TURN_PROMPT =
 // payload, caller text or a proposal identifier.
 const SPOKEN_EVENT_PROMPTS: Readonly<Record<string, string>> = {
   confirmation_answer_discarded:
-    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音請來電者再明確回答一次。不要呼叫 respond_to_confirmation。",
+    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音只問一個問題：是否同意剛才覆誦的內容。不得改問是否取消、更改或其他事項，也不要重述摘要。不要呼叫 respond_to_confirmation。",
   confirmation_answer_retry_limit:
     "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。",
   confirmation_handoff_requested:
@@ -105,6 +105,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private responseId: string | null = null;
   private mutedTurn = false;
   private emittedAudio = false;
+  private audioDone = false;
   private receivedToolCall = false;
   private canNudge: (() => boolean) | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -712,6 +713,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const parts = asObject(content?.modelTurn)?.parts;
       if (Array.isArray(parts)) this.receiveAudio(connection, parts);
       if (this.connection !== connection) return;
+      // turnComplete may wait for the assumed end of the playback.
+      if (content?.generationComplete === true) this.finishAudio();
+      if (this.connection !== connection) return;
       if (!this.mutedTurn) this.receiveUsage(asObject(message.usageMetadata));
       if (this.connection === connection && content?.turnComplete === true) {
         if (this.isolatedInstructions) this.finishIsolatedTurn();
@@ -918,6 +922,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
     const empty = !emittedAudio && !this.receivedToolCall;
+    this.finishAudio();
     const openedThisTurn = new Set(this.turnToolCallIds);
     this.resetTurn();
     for (const id of this.toolCalls.keys()) {
@@ -928,21 +933,28 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (empty && muted) this.nudgeHeld = true;
     else if (empty) this.scheduleEmptyTurnNudge();
     if (!responseId || muted) return;
-    if (emittedAudio)
-      this.emit({
-        kind: "audio_output_done",
-        responseId,
-        itemId: responseId,
-        outputIndex: 0,
-        contentIndex: 0,
-      });
     this.emit({ kind: "response_terminal", responseId, status: "completed" });
+  }
+
+  private finishAudio(): void {
+    const responseId = this.responseId;
+    if (!responseId || !this.emittedAudio || this.mutedTurn || this.audioDone)
+      return;
+    this.audioDone = true;
+    this.emit({
+      kind: "audio_output_done",
+      responseId,
+      itemId: responseId,
+      outputIndex: 0,
+      contentIndex: 0,
+    });
   }
 
   private resetTurn(): void {
     this.responseId = null;
     this.mutedTurn = false;
     this.emittedAudio = false;
+    this.audioDone = false;
     this.receivedToolCall = false;
     this.outputSum = 0;
     this.outputCount = 0;

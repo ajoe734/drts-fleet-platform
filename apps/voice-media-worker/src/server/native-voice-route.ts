@@ -281,6 +281,9 @@ const MIN_LINE_PACKETS = 25;
 const MAX_LEAD_PACKETS = 50;
 /** At most half a second after the last packet at VAD level. */
 const MAX_TAIL_PACKETS = 25;
+/** This much caller sound may be a word. The shortest refusal, a fast 不 that
+ * peaks at 100 RMS, still has five audible packets. Clicks are shorter. */
+const MIN_WORD_PACKETS = 5;
 
 /** RMS around the mean. A constant offset is not sound. */
 function audibleLevel(pcm: Int16Array): number {
@@ -371,6 +374,20 @@ interface AnswerLead {
   quietMs: number;
   /** Something audible could not be kept or told apart from our readback. */
   lost: boolean;
+  /** Audible packets since the last definite copy of our own output. */
+  heard: number;
+}
+
+/** The repeated question, as far as the caller can have heard it. */
+interface RepeatedQuestion {
+  /** Already speaking when the prompt was sent, so not the question. */
+  readonly previousResponseId: string | null;
+  responseId: string | undefined;
+  /** Packets handed to the carrier leg which it has not sent yet. */
+  queued: number;
+  startsAt: number;
+  endsAt: number;
+  completed: boolean;
 }
 
 interface ConfirmationWatch {
@@ -409,8 +426,9 @@ interface ConfirmationDecision {
   readonly readback: CompletedReadback;
   readonly cancel: AbortController;
   readonly signal: AbortSignal;
-  /** Part of the answer was lost, or it may answer another question. */
-  readonly uncertain: boolean;
+  /** Part of the answer was lost, it may answer another question, or the
+   * caller said something else around it which was never judged. */
+  uncertain: boolean;
   claimed: boolean;
   confirming: boolean;
 }
@@ -480,6 +498,13 @@ export class NativeVoiceCallRoute {
       }
     | undefined;
   private answerLead: AnswerLead | undefined;
+  // A refusal may be superseded, dropped, lowered or too quiet to judge. The
+  // caller's next 好 must not stand alone then. From this moment no answer
+  // confirms until the question has been repeated and heard in full.
+  private unjudgedSpeechAt: number | undefined;
+  /** Caller packets at VAD level that no answer is collecting. */
+  private strayPackets = 0;
+  private repeatedQuestion: RepeatedQuestion | undefined;
   // Packet levels this carrier leg returned while only our readback was
   // playing: line noise and any echo of the prompt.
   private idleLine: { levels: number[]; sorted: boolean } = {
@@ -538,6 +563,11 @@ export class NativeVoiceCallRoute {
     const history = this.options.playConfirmationReadback
       ? (this.recentOutput ??= new RecentCarrierAudio())
       : undefined;
+    const question =
+      responseId && this.repeatedQuestion?.responseId === responseId
+        ? this.repeatedQuestion
+        : undefined;
+    if (question) question.queued++;
     let settled = false;
     const transmitted = () => {
       if (settled) return;
@@ -562,6 +592,11 @@ export class NativeVoiceCallRoute {
         // stamp this exact chunk with (VOICE-ECHO-PLAYOUT-CLOCK-20261221).
         const sentAt = history.estimatePlayoutStart(chunk.length);
         this.outputEnd = sentAt + chunk.length / 8;
+        if (question) {
+          question.queued--;
+          question.startsAt = Math.min(question.startsAt, sentAt);
+          question.endsAt = this.outputEnd;
+        }
         history.recordSent(responseId, chunk, sentAt);
         if (
           this.echoReference &&
@@ -620,6 +655,9 @@ export class NativeVoiceCallRoute {
             this.recentOutput?.resetPlayoutClock();
             this.outputEnd = Math.min(this.outputEnd, performance.now());
           }
+          // Whatever was still to be played of it is gone.
+          if (!this.questionHeard(performance.now()))
+            this.repeatedQuestion = undefined;
           if (
             this.confirmationDecision &&
             this.completedReadback &&
@@ -791,7 +829,10 @@ export class NativeVoiceCallRoute {
       this.echoReference?.resetAnswer();
     const assessment = this.vad.assessPcm16(pcm);
     const lead = this.answerLead;
-    if (assessment.speechCandidate) this.answerLead = undefined;
+    if (assessment.speechCandidate) {
+      this.answerLead = undefined;
+      if (this.questionHeard(arrivedAt)) this.unjudgedSpeechAt = undefined;
+    }
     const turnGapMs = this.inputSilenceDurationMs();
     const startsUtterance = this.confirmationSilenceMs >= turnGapMs;
     // A decaying syllable can fall just below VAD one packet before the
@@ -860,7 +901,9 @@ export class NativeVoiceCallRoute {
             // After the last prompt the caller may be answering an offer to
             // transfer. That is never consent to the summary.
             const uncertain =
-              lead?.lost === true || readback.discardNotice?.phase === "limit";
+              lead?.lost === true ||
+              this.unjudgedSpeechAt !== undefined ||
+              readback.discardNotice?.phase === "limit";
             if (readback.discardNotice) readback.discardNotice.phase = "idle";
             const audio = new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES);
             let length = 0;
@@ -899,6 +942,8 @@ export class NativeVoiceCallRoute {
       }
     }
     const segment = this.callerSegment;
+    if (segment || this.confirmationSilenceMs >= turnGapMs)
+      this.strayPackets = 0;
     if (!segment) {
       if (!assessment.speechCandidate)
         this.collectAnswerLead(
@@ -908,6 +953,13 @@ export class NativeVoiceCallRoute {
           arrivedAt,
           frameDurationMs,
         );
+      else if (this.summaryPlayed(arrivedAt)) {
+        // Speech without a pause before it opens no judgment of its own.
+        this.strayPackets +=
+          (lead?.heard ?? 0) + (assessment.likelyEcho ? 0 : 1);
+        if (this.strayPackets >= MIN_WORD_PACKETS)
+          this.unjudgedSpeechAt = arrivedAt;
+      }
       if (this.confirmationSilenceMs >= turnGapMs) this.notifyDiscardedAnswer();
       return;
     }
@@ -967,6 +1019,23 @@ export class NativeVoiceCallRoute {
     }
   }
 
+  /** What is heard over the summary itself is no answer to it. */
+  private summaryPlayed(now: number): boolean {
+    return !!this.completedReadback || now >= this.outputEnd;
+  }
+
+  /** True once the question was repeated in full after the caller was last
+   * heard without a judgment. Only then does a consent answer it. */
+  private questionHeard(now: number): boolean {
+    const question = this.repeatedQuestion;
+    return (
+      question?.completed === true &&
+      !question.queued &&
+      now >= question.endsAt &&
+      !(this.unjudgedSpeechAt! > question.startsAt)
+    );
+  }
+
   private vadThreshold(): number {
     return this.options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD;
   }
@@ -1013,7 +1082,7 @@ export class NativeVoiceCallRoute {
   /** Keep the audible packets that lead into a VAD onset. A run which began
    * before arming, may be our echo, exceeds the bound or repeats our own
    * waveform is dropped, and a consent that follows it without a pause cannot
-   * be trusted. */
+   * be trusted. Neither can one that follows a whole quiet answer. */
   private collectAnswerLead(
     chunk: Uint8Array,
     pcm: Int16Array,
@@ -1024,7 +1093,7 @@ export class NativeVoiceCallRoute {
     const echo = this.echoReference;
     let lead = this.answerLead;
     if (callerAudible !== false) {
-      lead ??= { audio: [], quietMs: 0, lost: false };
+      lead ??= { audio: [], quietMs: 0, lost: false, heard: 0 };
       lead.quietMs = 0;
       if (
         !this.completedReadback ||
@@ -1035,22 +1104,29 @@ export class NativeVoiceCallRoute {
     } else if (lead) lead.quietMs += frameDurationMs;
     // After a full pause the next onset is an utterance of its own.
     if (!echo || !lead || lead.quietMs >= this.inputSilenceDurationMs()) {
+      if (echo && lead && lead.heard >= MIN_WORD_PACKETS)
+        this.unjudgedSpeechAt = arrivedAt;
       this.answerLead = undefined;
       return;
     }
     this.answerLead = lead;
     // Level and time already exclude the echo this line has shown. Also drop
-    // a definite copy of our own speech. Never spend a strict scan.
-    if (
-      !lead.lost &&
-      echo.checkAnswerPacket(
-        pcm,
-        callerAudible === true,
-        arrivedAt,
-        Infinity,
-      ) === true
-    )
-      lead.lost = true;
+    // a definite copy of our own speech. Never spend a strict scan. What is
+    // left was said by the caller, or cannot be told apart from it. While we
+    // speak ourselves, only the level can tell.
+    const counts =
+      arrivedAt >= this.outputEnd ||
+      (callerAudible !== undefined && !!this.completedReadback);
+    if (!lead.lost || (counts && lead.heard < MIN_WORD_PACKETS)) {
+      const audible = callerAudible !== false;
+      if (echo.checkAnswerPacket(pcm, audible, arrivedAt, Infinity) === true) {
+        lead.lost = true;
+        if (lead.heard < MIN_WORD_PACKETS) lead.heard = 0;
+      } else if (audible && counts) lead.heard++;
+    }
+    // 好 is still being judged, and this may be its 不要.
+    if (lead.heard >= MIN_WORD_PACKETS && this.confirmationDecision)
+      this.confirmationDecision.uncertain = true;
     if (lead.lost) lead.audio.length = 0;
     else
       lead.audio.push(
@@ -1515,6 +1591,9 @@ export class NativeVoiceCallRoute {
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
         this.modelAudioEnd =
           Math.max(Date.now(), this.modelAudioEnd) + durationMs;
+        const question = this.repeatedQuestion;
+        if (question && event.responseId !== question.previousResponseId)
+          question.responseId ??= event.responseId;
         const watch = this.confirmationWatch;
         if (watch && !watch.readback) watch.responseId ??= event.responseId;
         if (
@@ -1534,9 +1613,20 @@ export class NativeVoiceCallRoute {
             }
           },
         );
-        if (!admitted) release?.();
+        if (!admitted) {
+          release?.();
+          if (question?.responseId === event.responseId)
+            this.repeatedQuestion = undefined;
+        }
         return;
       }
+      case "audio_output_done":
+        if (
+          event.responseId === this.activeResponseId &&
+          event.responseId === this.repeatedQuestion?.responseId
+        )
+          this.repeatedQuestion.completed = true;
+        return;
       case "tool_proposal": {
         if (this.options.executeToolCall) {
           this.enqueueToolProposal(event);
@@ -1713,7 +1803,10 @@ export class NativeVoiceCallRoute {
       this.recentCallerUtteranceRefs.shift();
   }
 
-  private retireConfirmationInput(): void {
+  /** Whatever the caller said in it stays unjudged, unless the API settled it. */
+  private retireConfirmationInput(settled = false): void {
+    if (!settled && (this.callerSegment || this.confirmationDecision))
+      this.unjudgedSpeechAt = performance.now();
     if (this.callerSegment) this.echoReference?.resetAnswer();
     this.callerSegment?.cancel.abort();
     this.callerSegment?.audio.fill(0);
@@ -1882,6 +1975,8 @@ export class NativeVoiceCallRoute {
   private discardConfirmationAnswer(endOfAnswer: boolean): void {
     const notice = this.completedReadback?.discardNotice;
     if (notice) notice.phase = notice.sent < 3 ? "pending" : "limit";
+    const now = performance.now();
+    if (this.summaryPlayed(now)) this.unjudgedSpeechAt = now;
     this.retireConfirmationInput();
     if (endOfAnswer) this.notifyDiscardedAnswer();
   }
@@ -1907,6 +2002,18 @@ export class NativeVoiceCallRoute {
       return;
     notice.sent++;
     notice.phase = limitReached ? "limit" : "reask";
+    if (this.questionHeard(performance.now()))
+      this.unjudgedSpeechAt = undefined;
+    this.repeatedQuestion = limitReached
+      ? undefined
+      : {
+          previousResponseId: this.activeResponseId,
+          responseId: undefined,
+          queued: 0,
+          startsAt: Infinity,
+          endsAt: Infinity,
+          completed: false,
+        };
     // Protect one oversized response per reask. Subsequent dialogue must
     // not stay muted if the caller never answers. After a judged answer
     // hearing the question matters more than keeping this readback armed.
@@ -2355,10 +2462,13 @@ export class NativeVoiceCallRoute {
               ...(confirmationSignal ? { confirmationSignal } : {}),
               ...(this.gemini && decision
                 ? {
-                    confirmationTranscript: async () =>
-                      decision.uncertain
-                        ? undefined
-                        : this.gemini!.confirmationTranscript(callId),
+                    confirmationTranscript: async () => {
+                      if (decision.uncertain) return undefined;
+                      const heard =
+                        await this.gemini!.confirmationTranscript(callId);
+                      // The caller may have gone on quietly meanwhile.
+                      return decision.uncertain ? undefined : heard;
+                    },
                   }
                 : {}),
             }
@@ -2532,6 +2642,10 @@ export class NativeVoiceCallRoute {
         // later, still-live proposal would need.
         this.recentCallerUtteranceRefs.length = 0;
         this.clearConfirmationReadback();
+        // The summary asks anew. Only what follows it can answer it.
+        this.unjudgedSpeechAt = undefined;
+        this.repeatedQuestion = undefined;
+        this.strayPackets = 0;
         this.checkOutputEpoch();
         const history = (this.recentOutput ??= new RecentCarrierAudio());
         const reference = history.beginReadback();
@@ -2782,7 +2896,7 @@ export class NativeVoiceCallRoute {
       // cannot supply this outcome again, so the main dialogue still needs it.
       if (!retry && (live || accepted)) this.relayConfirmationResult(result);
     }
-    if (live) this.retireConfirmationInput();
+    if (live) this.retireConfirmationInput(settled);
     if (!readback || readback !== this.completedReadback) return;
     if (settled) {
       this.confirmationFailures = undefined;

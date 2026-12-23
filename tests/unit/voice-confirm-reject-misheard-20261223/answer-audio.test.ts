@@ -372,18 +372,21 @@ describe("audio of the answer that reaches the isolated judgment", () => {
           wait(delay);
           call.inbound(callerFrames([100, ...Array(14).fill(2_000)]));
           call.silence();
-          if (gain === 0.1 && !delay) {
-            // Loud echo again: no judgment, but the caller is asked again.
+          if (gain === 0.1) {
+            // Loud echo again. It was discarded like an answer, so whatever
+            // follows waits for the question that is asked once more.
             await settle();
             expect(decisions(calls)).toHaveLength(first);
             expect(call.spoken()).toEqual([
               "CONFIRMATION_ANSWER_DISCARDED",
               "CONFIRMATION_ANSWER_DISCARDED",
             ]);
-            return;
+            if (!delay) return;
           }
           await judge();
-          expect(decisions(calls).slice(first)).toEqual([decision]);
+          expect(decisions(calls).slice(first)).toEqual([
+            gain === 0.1 ? "unclear" : decision,
+          ]);
         },
       );
     },

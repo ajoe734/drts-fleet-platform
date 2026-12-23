@@ -372,8 +372,9 @@ export function startCall(api: Api, options: CallOptions = {}) {
         toolCall: { functionCalls: [{ id: `m${++next}`, name, args }] },
       });
     },
-    /** One spoken turn of the main model, 24 kHz PCM as Gemini sends it. */
-    speak(ms: number) {
+    /** One spoken turn of the main model, 24 kHz PCM as Gemini sends it.
+     * `end` may leave the turn open. */
+    speak(ms: number, end: object | null = turnComplete) {
       const pcm = Int16Array.from({ length: ms * 24 }, (_, i) =>
         Math.round(6_000 * Math.sin((2 * Math.PI * 211 * i) / 24_000)),
       );
@@ -391,7 +392,7 @@ export function startCall(api: Api, options: CallOptions = {}) {
           },
         },
       });
-      main.message(turnComplete);
+      if (end) main.message(end);
     },
     async present(ref = proposalRef) {
       const count = texts().filter((text) =>
@@ -443,6 +444,12 @@ export async function answer(
   wire.message(turnComplete);
   await pass(3_000);
   return wire;
+}
+
+/** The main model repeats the question, and the caller hears all of it. */
+export async function repeatQuestion(call: Call, ms = 1_000) {
+  call.speak(ms);
+  await pass(ms);
 }
 
 /** Advance the fake clock and complete the I/O it released. */

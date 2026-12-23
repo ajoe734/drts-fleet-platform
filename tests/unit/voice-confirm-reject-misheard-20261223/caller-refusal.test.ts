@@ -9,6 +9,8 @@ import {
   judged,
   pass,
   promptFrames,
+  repeatQuestion,
+  settle,
   startCall,
   turnComplete,
   useVoiceTimers,
@@ -221,6 +223,7 @@ describe("a model that hears a refusal as consent", () => {
   it("accepts a clear consent after being asked again", async () => {
     const calls = await start();
     await answer(call, "confirm", "要");
+    await repeatQuestion(call);
     await answer(call, "confirm", "好，照這樣");
     expect(decisions(calls)).toEqual(["unclear", "confirm"]);
     expect(attested(calls)).toHaveLength(1);
@@ -341,6 +344,296 @@ describe.each([3, 5, 10, 15])(
   },
 );
 
+// Review of a0129f5b5: 不要, a pause, then 好，謝謝 stored a callback, because
+// each part was judged on its own and the first one had no result.
+describe("a refusal without a result, then a consent", () => {
+  const level = (rms: number, packets: number) =>
+    callerFrames(Array(packets).fill(rms));
+  const refuse = (rms = 2_000, packets = 20) => {
+    call.inbound(level(rms, packets));
+    call.silence();
+  };
+  /** A real pause: its packets arrive one by one. The first 320 ms of it
+   * have already been delivered. */
+  async function pause(ms: number) {
+    for (let done = 320; done < ms; done += 20) {
+      call.silence(1);
+      await pass(20);
+    }
+  }
+  async function consent() {
+    say();
+    const wire = await call.judge();
+    wire.message(judged("confirm"));
+    wire.message(heard("好，謝謝", true));
+    wire.message(turnComplete);
+    await pass(3_000);
+  }
+  const states: Record<string, () => Promise<unknown>> = {
+    "is still being judged": async () => refuse(),
+    "is being judged as 不要": async () => {
+      refuse();
+      const wire = await call.judge();
+      wire.message(judged("confirm"));
+      wire.message(heard("不要"));
+      await settle();
+    },
+    "was lowered to unclear": async () => {
+      refuse();
+      const wire = await call.judge();
+      wire.message(judged("confirm"));
+      wire.message(heard("不要，先不用", true));
+      wire.message(turnComplete);
+      await pass(300);
+      expect(call.spoken()).toEqual([REASK]);
+    },
+    "took longer than 8 s": async () => {
+      refuse(2_000, 450);
+      expect(call.spoken()).toEqual([REASK]);
+    },
+    "lost its judgment": async () => {
+      refuse();
+      const wire = await call.judge();
+      wire.message(heard("不要", true));
+      wire.close();
+      await settle();
+      expect(call.spoken()).toEqual([REASK]);
+    },
+    "was never judged in time": async () => {
+      refuse();
+      await call.judge();
+      await pass(10_000);
+      expect(call.spoken()).toEqual([REASK]);
+    },
+    "stayed at 380 RMS": async () => refuse(380, 12),
+    "stayed at 250 RMS": async () => refuse(250, 12),
+    "stayed at 150 RMS": async () => refuse(150, 12),
+    // The shortest and quietest one measured: a fast 不. See README.md.
+    "was a single quiet 不": async () => refuse(100, 5),
+  };
+
+  describe.each(Object.keys(states))("that %s", (state) => {
+    it.each([320, 400, 600, 1_000, 2_000, 5_000])(
+      "never confirms after a pause of %i ms, until the question was repeated",
+      async (gap) => {
+        const calls = await start();
+        await states[state]!();
+        await pause(gap);
+        await consent();
+        expect(attested(calls)).toEqual([]);
+        expect(decisions(calls)).not.toContain("confirm");
+        expect(call.spoken().at(-1)).toBe(REASK);
+
+        await repeatQuestion(call);
+        await consent();
+        expect(attested(calls)).toHaveLength(1);
+        expect(decisions(calls).at(-1)).toBe("confirm");
+        await pass(120_000);
+        expect(decisions(calls).filter((d) => d === "confirm")).toHaveLength(1);
+        expect(names(calls)).not.toContain("request_handoff");
+      },
+    );
+  });
+
+  it("never confirms if the API did not take the refusal", async () => {
+    let failing = true;
+    const calls = await start(({ toolCall }) =>
+      toolCall.name === "respond_to_confirmation" && failing
+        ? Promise.reject(new Error("offline"))
+        : undefined,
+    );
+    await answer(call, "reject", "不要");
+    failing = false;
+    await consent();
+    expect(decisions(calls)).toEqual(["reject", "unclear"]);
+    expect(attested(calls)).toEqual([]);
+  });
+
+  it.each([
+    ["before the summary is armed", 2_000],
+    ["over its last words and beyond", 1_960],
+  ])("counts a quiet refusal %s", async (_name, played) => {
+    const { api, calls } = fakeApi();
+    call = startCall(api, {
+      async beforeArm(current) {
+        await vi.advanceTimersByTimeAsync(played);
+        for (const frame of level(250, 12)) {
+          current.inbound([frame]);
+          await vi.advanceTimersByTimeAsync(20);
+        }
+        current.silence();
+      },
+    });
+    await call.present();
+    await consent();
+    expect(decisions(calls)).toEqual(["unclear"]);
+  });
+
+  it("counts speech that began without a pause after a dropped answer", async () => {
+    const calls = await start();
+    call.inbound(level(2_000, 401));
+    expect(call.spoken()).toEqual([]);
+    call.silence(5);
+    call.inbound(level(2_000, 12));
+    call.silence();
+    expect(call.spoken()).toEqual([REASK]);
+    await consent();
+    expect(attested(calls)).toEqual([]);
+  });
+
+  it.each([
+    ["still being judged", 0],
+    ["waiting for its transcript", 1],
+  ])(
+    "does not confirm if 不要 follows quietly while 好 is %s",
+    async (_s, n) => {
+      const calls = await start();
+      say();
+      const wire = await call.judge();
+      if (n) wire.message(judged("confirm"));
+      await settle();
+      call.inbound(level(250, 12));
+      call.silence();
+      if (!n) wire.message(judged("confirm"));
+      wire.message(heard("好", true));
+      wire.message(turnComplete);
+      await pass(3_000);
+      expect(decisions(calls)).toEqual(["unclear"]);
+      expect(attested(calls)).toEqual([]);
+      expect(call.spoken()).toEqual([REASK]);
+    },
+  );
+
+  it("ends with a transfer if the caller never waits for the question", async () => {
+    const calls = await start();
+    refuse();
+    for (let i = 0; i < 4; i++) await consent();
+    expect(attested(calls)).toEqual([]);
+    expect(call.spoken()).toEqual([
+      REASK,
+      REASK,
+      LIMIT,
+      "CONFIRMATION_HANDOFF_REQUESTED",
+    ]);
+  });
+
+  describe("only counts a question that was heard in full", () => {
+    async function asked() {
+      const calls = await start();
+      await answer(call, "confirm", "不要");
+      expect(call.spoken()).toEqual([REASK]);
+      return calls;
+    }
+    it.each<[string, () => Promise<unknown>]>([
+      [
+        "still playing",
+        async () => {
+          call.speak(1_000);
+          await pass(900);
+        },
+      ],
+      [
+        "not finished by the model",
+        async () => {
+          call.speak(1_000, null);
+          await pass(1_000);
+        },
+      ],
+      [
+        "interrupted by the caller",
+        async () => {
+          call.speak(1_000);
+          await pass(500);
+          call.inbound(level(2_000, 2));
+          call.silence();
+          await pass(1_000);
+        },
+      ],
+      [
+        "followed by another quiet refusal",
+        async () => {
+          await repeatQuestion(call);
+          refuse(250, 12);
+        },
+      ],
+      [
+        "spoken over by a quiet refusal",
+        async () => {
+          call.speak(1_000);
+          await pass(500);
+          refuse(250, 12);
+          await pass(1_000);
+        },
+      ],
+    ])("not one %s", async (_name, act) => {
+      const calls = await asked();
+      await act();
+      await consent();
+      expect(attested(calls)).toEqual([]);
+      expect(decisions(calls)).not.toContain("confirm");
+    });
+
+    it("not a reply that was already being spoken when it was requested", async () => {
+      const calls = await start();
+      refuse();
+      const wire = await call.judge();
+      call.speak(500, null);
+      wire.message(judged("confirm"));
+      wire.message(heard("不要", true));
+      wire.message(turnComplete);
+      await pass(300);
+      expect(call.spoken()).toEqual([REASK]);
+      call.speak(500);
+      await pass(1_500);
+      await consent();
+      expect(attested(calls)).toEqual([]);
+      // The next turn is the question.
+      await repeatQuestion(call);
+      await consent();
+      expect(attested(calls)).toHaveLength(1);
+    });
+
+    it("but does not wait for a late end of the turn", async () => {
+      const calls = await asked();
+      call.speak(1_000, { serverContent: { generationComplete: true } });
+      await pass(1_000);
+      await consent();
+      expect(decisions(calls)).toEqual(["unclear", "confirm"]);
+      expect(attested(calls)).toHaveLength(1);
+    });
+
+    it("and keeps it while the model is asked to repeat it again", async () => {
+      const calls = await asked();
+      await repeatQuestion(call);
+      await pass(8_000);
+      expect(call.spoken()).toEqual([REASK, REASK]);
+      await consent();
+      expect(decisions(calls)).toEqual(["unclear", "confirm"]);
+    });
+  });
+
+  it.each([
+    ["a click below the VAD threshold", 390, 1],
+    ["a breath shorter than a syllable", 250, 4],
+    ["a murmur below 64 RMS", 50, 30],
+  ])("still confirms a consent after %s", async (_name, rms, packets) => {
+    const calls = await start();
+    call.inbound(level(rms, packets));
+    call.silence();
+    await consent();
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+  });
+
+  it("asks only for consent to the summary", async () => {
+    await start();
+    await answer(call, "confirm", "不要");
+    const prompt = call.texts().find((text) => text.startsWith(`[${REASK}]`));
+    expect(prompt).toContain("只問一個問題：是否同意剛才覆誦的內容");
+    expect(prompt).toContain("不得改問是否取消、更改");
+  });
+});
+
 describe("a decision that cannot be used", () => {
   it.each(["CONFIRMATION_SOURCE_AMBIGUOUS", "NEWER_INPUT_PENDING"] as const)(
     "asks again a bounded number of times after %s, then transfers",
@@ -403,6 +696,7 @@ describe("a decision that cannot be used", () => {
     await pass(kind === 2 ? 10_000 : 0);
     expect(call.spoken()).toEqual([REASK]);
     expect(decisions(calls)).toEqual([]);
+    await repeatQuestion(call);
     await answer(call, "confirm", "好");
     expect(decisions(calls)).toEqual(["confirm"]);
   });
