@@ -142,6 +142,8 @@ import {
 //      { caseId, playbackIndex, callIdHash, source, clock, timeoutMs, send, signal },
 //      { fixtureRow, confirmation, proposal, handoff },
 //    );
+//    案例走完須 execution.reason === "steps_complete" 且 verification.passed 為 true。
+//    只看後者會漏掉沒走到的步驟，見 call-source.md「案例走完的判定」。
 // 3. executeCase 於步驟完成或 sip_bye 即停訂閱，故此時尚無 teardown_complete，
 //    不能在上述入口要求 requireCleanTeardown: true。COMPOSE 另行持續收集真實
 //    confirmation_decided、receipt_committed、tool 與 teardown_complete 至完整錄製；

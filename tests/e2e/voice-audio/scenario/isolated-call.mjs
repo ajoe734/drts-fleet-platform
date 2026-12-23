@@ -581,7 +581,7 @@ for (const [{ name, seat, handoff }, state, reasons, sip, connected] of [
       handoff.reasons.join() === reasons.join() &&
       handoff.connected_on_seat_channel.join() === connected.join() &&
       sip.every((message) => seat.sip.includes(message)) &&
-      seat.exit_code === 0,
+      seat.exit.code === 0,
     `${name}: ${JSON.stringify({ seat, handoff })}`,
   );
 assert(

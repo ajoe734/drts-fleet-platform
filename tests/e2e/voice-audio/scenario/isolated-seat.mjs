@@ -42,11 +42,18 @@ function within(promise, ms, what) {
 function startSeat(clock) {
   const script = fileURLToPath(new URL("seat_ua.py", import.meta.url));
   const child = spawn("python3", ["-B", script], {
-    stdio: ["pipe", "pipe", "inherit"],
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
   const frames = [];
   const waiting = [];
-  const exited = new Promise((resolve) => child.on("close", resolve));
+  const exited = new Promise((resolve) =>
+    // PJLIB also logs there while it starts, so keep it for a failure only.
+    child.on("close", (code) =>
+      resolve({ code, ...(code !== 0 && { stderr }) }),
+    ),
+  );
   createInterface({ input: child.stdout }).on("line", (text) => {
     const { at_us: atUs, ...frame } = JSON.parse(text);
     frames.push({ ...frame, atMs: clock.fromMonotonicUs(atUs) });
@@ -143,7 +150,7 @@ function script(expectedOutcome, dial) {
       return {
         ...result,
         agent_channel_id: agentChannelId,
-        exit_code: await seat.close(),
+        exit: await seat.close(),
         frames: seat.frames,
       };
     },
