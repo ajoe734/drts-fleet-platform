@@ -2,6 +2,8 @@
 
 `VOICE-E2E-RTP-001-DEV` 是 `VOICE-E2E-RTP-001`（owner `Claude`、reviewer `Claude2`）下可獨立驗證的開發單。原卡保留原交付範圍與外部驗收；本卡只新增這三個檔案，不代行外部操作，不修改原卡、其候選或任何既有模組（包含 `tests/e2e/voice-audio/sip-ua-spike/` 的音調區段判定與正式媒體試驗入口）。完成後以候選 SHA 記回原卡，續由原卡接實際媒體來源重驗。
 
+真 Asterisk 的雙向擷取、判讀方式與結果見[隔離 PBX 實測](#voice-e2e-rtp-001-隔離-pbx-實測)。
+
 ## 範圍與依據
 
 依 `#3885` 唯讀核對：
@@ -38,7 +40,8 @@ const result = analyzeBidirectionalCall(packets, {
 - `direction` 必須逐字匹配角色，不轉型、不修剪。未匹配時拋出 `unknown_source_direction:<方向>`。例如 `roles: ["uplink", "downlink"]` 以 `result.tracks.uplink` 和 `result.tracks.downlink` 取回分軌。`result.roles` 保留傳入順序，交換順序後封包歸屬仍由方向決定。每軌都是 `tracks` 自有且可列舉的屬性，包含名稱為 `__proto__` 的角色。
 - 固定 PCMU 分軌只接受數值 PT 0、8 kHz、單聲道、20 ms 與 160 samples。可省略 `options.profile` 或明示 `{ profile: { payloadType: 0, packetizationMs: 20, samplesPerPacket: 160 } }`。共用內部驗證 `validateProfileContract` 統一執行所有檢查，不放行任何轉型或非有限值：PT 非 0 或型別錯誤（含字串 `"0"` 及明示 `undefined`）拋出 `unsupported_profile_override`；僅數值 `20` 與 `160` 可通過。拒絕其他分幀設定時，僅由 `matchesPacketizationRatioForErrorClassification` 依基準公式 `(packetizationMs * sampleRateHz) / 1000 === samplesPerPacket` 分類錯誤碼：不符合該公式者（如 `20/"160"`、`"20"/"160"`、`10/160`、`20/0`、`NaN/NaN`、BigInt、`undefined`、`null/160`、`true/160`、`{}/160`、`Object.create(null)/160`）拋出 `inconsistent_packetization_profile`；符合該公式但非契約 `20/160` 者（如 `10/80`、`40/320`、`0/0`、`-0/-0`、`-20/-160`、`5/40`、`0.125/1`、`"20"/160`、`"10"/80`、`null/0`、`false/0`、`""/0`、`true/8`、`Infinity/Infinity`、`-Infinity/-Infinity`）在直接呼叫 `validateTrackProfile`（含 [playback-cutoff.mjs](./playback-cutoff.mjs) 與經其轉交的 [interrupt-cutoff.mjs](./interrupt-cutoff.mjs)）時拋出 `unsupported_profile_override`，在 `track-analysis.mjs` 的 `mergeProfile`（供 `buildTrackWav`、`describeTrackWav`、`analyzeTrackPackets`、`reconstructTrackPcm` 與 `analyzeBidirectionalCall`）則維持拋出 `invalid_payload_sample_count`。上述入口均在計算幀數前拒絕無效設定。每包仍須明示 `payloadType: 0`，不符時拋出 `unexpected_payload_type`。
 - 每包 `payload` 必須是恰好 160 bytes 的 `Uint8Array` 或 Node.js `Buffer`，可用較大緩衝區中的 160-byte 視圖。`prepareTrack` 不再重複檢查 `profile.samplesPerPacket`，改由 `validateProfileContract`（經 `validateTrackProfile` 或 `mergeProfile`）統一拒絕，但保留去重前的逐包驗證：型別不符拋出 `invalid_payload_bytes`，原生視圖大小非 160 bytes 拋出 `invalid_payload_sample_count`。任一方向驗證失敗，整次呼叫拋錯，不回傳分軌 WAV。
-- 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。
+- 序號（16 位）與 timestamp（32 位）皆以回繞感知（wrap-aware）展開；展開後以「序號差 × 160 樣本」反推期望 timestamp 並逐包核對，任何不一致（外來或毀損封包）直接拒絕（`timestamp_inconsistent_with_sequence_at_arrival_index_*`）。唯一例外是發送端停頓：封包帶 `marker: true`，timestamp 向前跳，且跳幅與到達時間差相差不超過一包（160 samples）。
+- 發送端停頓不是遺失。`analysis.senderPauses` 列出每次停頓後首包的展開序號與停頓樣本數，`reconstruction.pausedSampleCount` 是合計。重建時補靜音，但不計入 `filledFrameCount`、遺失率與抖動。停頓後首包若遺失，擷取內就沒有 marker 可證明停頓，整段仍會拒絕。
 - `firstArrivalIndices(unwrapSequenceNumbers(track))` 接收單一方向按到達順序展開的序號，回傳 `Map<展開序號, 首次到達的陣列索引>`。鍵依首次到達順序排列。重建、擷取時窗及實收振幅共用這項選樣規則。
 - 統計以展開後序號去重計數：`receivedPacketCount` 僅計相異序號、`duplicatePacketCount` 計同序號重複到達、`reorderedPacketCount` 計到達時小於當時已知最大序號的「新」序號、`lostPacketCount = expectedPacketCount - receivedPacketCount`。三者互不誤記（見下方對照）。
 - `analyzeTrackPackets(packets).packetLossRate` 與 `analyzeBidirectionalCall(packets).tracks[role].analysis.packetLossRate` 回傳各方向的遺失比例 `lostPacketCount / expectedPacketCount`，保留原始數值，不乘 100 或四捨五入。分母為展開後的 `maxSequence - minSequence + 1`，含首尾，不推估擷取範圍外的遺失。空軌會被拒絕，單包或無遺失時比例為 0。例如收到 `65534, 65535, 1` 時缺少 `0`，比例為 `1 / 4`。補靜音或重複收包不改變比例，若擷取內稍後收到 `0`，比例回到 0。
@@ -69,11 +72,11 @@ timeout 30s node --test tests/e2e/voice-audio/rtp/track-analysis.test.mjs
 
 ## 未驗項與接回位置
 
-本卡僅做離線陣列分析與純函式單測，未啟動 UA、PBX、服務或容器，不含任何即時媒體來源。以下仍待原卡 `VOICE-E2E-RTP-001` 選定實際媒體來源（例如 SPIKE 的 PJSUA2/Asterisk 擷取）後，將真實封包餵入本模組重驗：
+DEV 卡只做離線陣列分析與純函式單測。當時列出的三項未驗內容，現由[隔離 PBX 實測](#voice-e2e-rtp-001-隔離-pbx-實測)補上：
 
-- 真實網路下的到達時間與抖動分布（本模組之抖動估計邏輯已可計算，但數值特性待真實擷取覆核）。
-- 真實 PBX/SIP UA 產生的封包是否滿足本模組對 timestamp-序號一致性的假設（本模組假設來源為固定 160 samples/包的 CBR PCMU，無靜音抑制；若來源有舒適噪音或可變封包大小需原卡另行評估）。
-- 與既有 `sip-rtp-ua.mjs`／`sip-ua-spike` 擷取管線的實際接線（本模組只接受陣列輸入，不含任何 I/O，接線方式由原卡決定）。
+- 真實到達時間與抖動已量測，並與 PBX、UA 自己的統計並列。
+- 「來源固定連續發送」的假設不成立。Asterisk 的一般橋在沒有聲音時不送 RTP，分析器已支援這種停頓。
+- `run-isolated.sh` 接上了擷取管線。共用入口仍由 `VOICE-E2E-COMPOSE-001` 接線。
 
 ## VOICE-E2E-RTP-001-DEV-6 分軌轉媒體證據
 
@@ -812,3 +815,81 @@ Gemini 已獨審通過 `4836be7ea7f24e922cf7bdb1b51daa922e7048a0`。[CI 單元�
 本輪證據在 `.local/VOICE-E2E-RTP-001-DEV-20/resync-4268/` 的 `ci-50751597818-job-156623642874.log`、`w7-before.json`、`w7-after.json`、`old-probe.log`、`old-tests.log`、`checks.sh`、各組日誌與 `results.log`。W7 單元測試使用模擬連線池，未驗實際 PostgreSQL。
 
 最終候選 SHA 見本卡 handoff，待 Gemini 重新獨審、同版完整 CI 與 dev 合併。合併後由 `VOICE-E2E-RTP-001` 在產生 `execution.observed.media` 前接回 `buildTrackEvidence`。本卡只驗離線合成資料，真實同連線收發、回程音訊及外部驗收由原卡核對。
+
+## VOICE-E2E-RTP-001 隔離 PBX 實測
+
+本節用釘選的 Asterisk 22.12.0 與選定的 PJSUA2 2.17 撥真實通話，再以上面的分析器判讀擷取檔。對端是固定腳本，不是模型，所以不計入 live D2 通過數。
+
+### 執行
+
+```bash
+tests/e2e/voice-audio/rtp/run-isolated.sh 新的私有證據目錄 drts-pbx.tar.gz [情境...]
+node tests/e2e/voice-audio/rtp/judge-saved.mjs 證據目錄   # 不需 PBX，重判已存的檔案
+timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
+```
+
+- 執行前必須先 commit。容器從該 commit 取出原始碼，PBX 套件須符合 #3866 的 SHA-256。
+- 九個情境分在三個容器同時執行，約 45 秒。容器只有 loopback（`--network none`）、唯讀、非 root。只有建立映像時會連網。
+- 證據目錄含合成語音、SIP Call-ID 與完整封包，只留在 `.local/`。`report.json` 只有雜湊與統計。ARI 密碼每次隨機產生，結束時檢查它沒有進入證據。
+
+| 檔案                                           | 用途                                                                                            |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| [scripted_caller.py](./scripted_caller.py)     | 沿用 SPIKE 的 UA 設定，按腳本逐幀送出 WAV、靜音或等待回音，記錄送出時間、收到的音訊與 RTCP 統計 |
+| [pbx-peer.mjs](./pbx-peer.mjs)                 | 在 PBX 另一端代替 worker：同樣的 ExternalMedia 指令、VAD、回音比對與插話後 `FLUSH_MEDIA`        |
+| [production-voice.mjs](./production-voice.mjs) | 直接載入 worker 的 TypeScript 原始碼，不複製一份                                                |
+| [pbx-scenarios.mjs](./pbx-scenarios.mjs)       | 情境、網路損傷規則與預期結果                                                                    |
+| [pbx-capture.mjs](./pbx-capture.mjs)           | 從 PCAP 取出唯一一通 SIP 對話與雙向 RTP                                                         |
+| [pbx-evaluate.mjs](./pbx-evaluate.mjs)         | 判讀一通電話，純函式                                                                            |
+| [judge-saved.mjs](./judge-saved.mjs)           | 讀檔判讀並核對預期，執行器與離線重判共用                                                        |
+
+### 判讀依據
+
+每通電話有四份各自產生的紀錄：PCAP、UA、PBX 的 ARI 統計、對端。互相矛盾就拋錯，不給結論。
+
+- **同一連線**：SIP Call-ID 在 PCAP、UA 與 ARI 三處相同。兩個 SSRC 與 PBX 回報的 `remote_ssrc`、`local_ssrc` 相同。
+- **封包計數**：PBX 的 `rxcount` 須等於擷取到的 caller 封包數。UA 的收包數須落在讀取前後的擷取數之間。PBX 計數只採用前後 0.5 ms 都沒有封包的那次讀取。
+- **轉碼**：每個 caller 封包解碼後，逐樣本等於語料 PCM。
+- **caller 來源**：worker 端聽到的每個非靜音幀都須來自 UA 的 RTP，否則為 `not_ua_rtp`。
+- **回程**：播放的每一幀內容都不同，因此能由 RTP 內容認出播放 ID、代次與幀序。UA 收到的音訊再逐樣本比對一次。
+  - `heard`：PBX 有發音，UA 也聽到。
+  - `no_return`：播放標記與 PCAP 都證明 PBX 有發音，UA 收到 0 包。
+  - `upstream_silent`：上游沒有發音，不能當作無回音的證據。
+- **截止**：只在 `ua_rtp` 且 `heard` 時量測，從插話首包到最後一個舊播放封包播完。量測器只收整數毫秒，因此所有到達時間一律向下取到同一個 1 ms 時鐘，再用原始微秒值核對結論。兩者不一致就拋出 `cutoff_verdict_depends_on_rounding`。
+- **期限 200 ms** 是第一次量測前定下的測試界限，不是服務標準。[評估協議](../../../../docs/04-uat/voice-customer-service-evaluation-protocol.md)尚未訂出該數值。
+
+### 情境
+
+| 情境              | 橋            | 操作                                          | 預期                           |
+| ----------------- | ------------- | --------------------------------------------- | ------------------------------ |
+| `barge-in`        | 一般          | 播放中先放低於 VAD 門檻的噪音，再插話         | 噪音不觸發，截止通過           |
+| `barge-in-paired` | `drts_paired` | 同上，並產生完整的 `buildTrackEvidence`       | 截止通過                       |
+| `no-flush`        | 一般          | 插話後不送 `FLUSH_MEDIA`                      | 截止 `fail`                    |
+| `delay-jitter`    | 一般          | 雙向 RTP 延遲 40 ± 8 ms                       | 量到該延遲，截止通過           |
+| `loss`            | `drts_paired` | 雙向丟棄序號 ≡ 5（mod 16）的封包              | 遺失數逐包相符，截止 `blocked` |
+| `reorder`         | `drts_paired` | 序號 ≡ 9（mod 16）的封包延後 50 ms            | 重排數相符，截止 `blocked`     |
+| `no-return`       | 一般          | 擷取之後才丟棄送往 UA 的 RTP                  | `no_return`，不量截止          |
+| `upstream-silent` | 一般          | 對端不發音                                    | `upstream_silent`，不量截止    |
+| `pbx-playback`    | 一般          | UA 只送靜音，由 PBX 播放 caller 錄音給 worker | `not_ua_rtp`，不量截止         |
+
+取樣率錯誤由 `scripted_caller.py` 在撥號前拒絕（22,050 Hz 語料）。單元測試另含 23 項正反例，包括換用別通紀錄、SSRC 不符、計數不符、內容遭改寫、擷取截斷與非 loopback 封包。這些合成封包只用來證明判讀規則，不算真 Asterisk 證據。
+
+### 結果
+
+<!-- results -->
+
+### 缺口與處理
+
+| 項目                                                   | 重現                                                                                                                                                  | 處理                                                                                                                        |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 分析器拒絕真 Asterisk 的回程                           | 一般橋停送後 timestamp 跳過實際經過時間，舊版拋出 `timestamp_inconsistent_with_sequence_*`                                                            | [sender-pause.test.mjs](./sender-pause.test.mjs) 在舊版 12 項中 5 項失敗，修正後全過                                        |
+| 截止量測把混音橋自己的靜音當成歸屬不明                 | `drts_paired` 會連續補靜音                                                                                                                            | 新增 `bridgeSilence` 歸屬，帶可聽內容者拒絕，見 [playback-cutoff.md](./playback-cutoff.md)                                  |
+| 證據格式無法表示停頓                                   | [validate.mjs](../evidence/validate.mjs) 以封包數推算末包 timestamp 與時長                                                                            | `buildTrackEvidence` 明確拒絕（`sender_pause_outside_evidence_contract`）。一般橋的通話要進 bundle，須由該格式的 owner 擴充 |
+| **產品缺陷**：worker 無法解析釘選 PBX 的 `MEDIA_START` | 22.12.0 多了 `channel_id`、`passthrough`、`unbuffered`。把實際問候傳入 `parseMediaStartFrame` 得到 `null`，`stasis-call-controller.ts` 便拒絕該媒體腿 | 不在本卡寫入範圍，已回報 Supervisor。測試對端自行解析，其餘指令沿用 worker                                                  |
+| 觀察：回音比對耗時                                     | 參考音 4 秒時，單幀比對在本 VM 約需 40–110 ms，是截止時間的主要部分。worker 只在確認回讀期間執行這項比對                                              | 不判定為缺陷，因為尚無標準。已回報 Supervisor                                                                               |
+| Asterisk 的 `rxploss` 落後                             | 只隨 RTCP 更新，`loss` 情境掛斷前讀到的值小於實際遺失數                                                                                               | 遺失數改用 UA 送出數減 PBX 收到數，並以 PCAP 缺號核對                                                                       |
+
+### 限制
+
+- 執行環境是開發 VM 上的隔離容器，不是 GitHub hosted runner，也不是 shared dev 或正式 PBX。
+- 對端沒有模型，也不經過 worker 的 `StasisCallController`。結果證明媒體路徑與量測方法，不證明正式 worker 能接通電話。
+- `buildTrackEvidence` 的抖動取自 PCAP。PBX 與 UA 用不同時鐘各自平滑，只並列於 `report.json`。

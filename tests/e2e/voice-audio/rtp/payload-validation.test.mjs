@@ -137,6 +137,7 @@ test("both byte types preserve wrap, reorder, duplicate, loss and jitter", () =>
     lostPacketCount: 1,
     packetLossRate: 1 / 5,
     jitterMs: 4.6923828125,
+    senderPauses: [],
   });
   const pcm = reconstructTrackPcm(packets);
   assert.deepEqual(reconstructTrackPcm(buffers), pcm);

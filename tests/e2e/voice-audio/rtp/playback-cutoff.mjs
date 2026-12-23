@@ -171,9 +171,28 @@ function requireValidPacketEnvelope(packets, selector, profile) {
 // `attribution` is an explicit per-packet tag supplied by the capture, never
 // inferred from `ssrc` -- a single assistant-leg SSRC carries every playback
 // generation in sequence, so the SSRC alone cannot distinguish them.
+//
+// `{ callIdHash, bridgeSilence: true }` states that the PBX bridge, not a
+// playback, produced the frame: a softmix bridge keeps sending silence while
+// nothing plays. The capture may say so only for a silent frame that cannot
+// belong to any playback. `null` still means the origin is unknown.
 function validateCalleeAttribution(attribution, selector) {
   if (attribution === null || attribution === undefined) return null;
   requireValue(typeof attribution === "object", "malformed_attribution");
+  if (attribution.bridgeSilence !== undefined) {
+    requireValue(
+      attribution.bridgeSilence === true &&
+        isValidIdHash(attribution.callIdHash) &&
+        attribution.playbackIdHash === undefined &&
+        attribution.playbackGeneration === undefined,
+      "malformed_attribution",
+    );
+    requireValue(
+      attribution.callIdHash === selector.callIdHash,
+      "cross_call_attribution_packet",
+    );
+    return attribution;
+  }
   requireValue(
     isValidIdHash(attribution.callIdHash) &&
       isValidIdHash(attribution.playbackIdHash) &&
@@ -192,7 +211,8 @@ function sameAttribution(a, b) {
   if (a === null || b === null) return false;
   return (
     a.playbackIdHash === b.playbackIdHash &&
-    a.playbackGeneration === b.playbackGeneration
+    a.playbackGeneration === b.playbackGeneration &&
+    a.bridgeSilence === b.bridgeSilence
   );
 }
 
@@ -336,8 +356,9 @@ function buildFirstArrivalIndexBySeq(packets, unwrappedSeq, onDuplicate) {
  * specific to this module:
  *
  * - every "callee" record carries `attribution`, either `null` (observed,
- *   but no playback identity could be attached to that frame) or
- *   `{ callIdHash, playbackIdHash, playbackGeneration }`.
+ *   but no playback identity could be attached to that frame),
+ *   `{ callIdHash, playbackIdHash, playbackGeneration }`, or
+ *   `{ callIdHash, bridgeSilence: true }` for silence the PBX bridge added.
  * - every "caller" record carries `speech`:
  *   `{ speechCandidate, likelyEcho, echoChecked }`, the same
  *   `VoiceVadEchoGate` evidence the production route itself computed for
@@ -411,12 +432,27 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
     "cross_direction_ssrc_reuse",
   );
 
+  for (const packet of calleePackets) {
+    const attribution = validateCalleeAttribution(packet.attribution, selector);
+    requireValue(
+      !attribution?.bridgeSilence || !isAudibleFrame(packet, profile),
+      "bridge_silence_contradicts_audible_payload",
+    );
+  }
+
   // --- callee ("playback") frames: dedup by unwrapped sequence, resolved
   // by first arrival, with attribution consistency enforced across any
   // later duplicate arrival of the same sequence. ---
   const calleeUnwrappedSeq = unwrapSequenceNumbers(calleePackets);
   const calleeBaseSeq = calleeUnwrappedSeq[0];
   const calleeBaseTimestamp = calleePackets[0].timestamp;
+  // Signed, because a reordered frame can precede the first arrival.
+  const pausedSamplesBetween = (from, to) =>
+    trackStats.callee.senderPauses.reduce((total, { sequence, samples }) => {
+      if (from < sequence && sequence <= to) return total + samples;
+      if (to < sequence && sequence <= from) return total - samples;
+      return total;
+    }, 0);
 
   const calleeFirstArrivalIndexBySeq = buildFirstArrivalIndexBySeq(
     calleePackets,
@@ -458,7 +494,7 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
         packet.attribution,
         selector,
       );
-      if (attribution) {
+      if (attribution && !attribution.bridgeSilence) {
         const { playbackIdHash, playbackGeneration } = attribution;
         const knownGeneration = generationByPlaybackId.get(playbackIdHash);
         requireValue(
@@ -469,7 +505,9 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
         generationByPlaybackId.set(playbackIdHash, playbackGeneration);
       }
       const mediaTimestampTicks =
-        calleeBaseTimestamp + (seq - calleeBaseSeq) * profile.samplesPerPacket;
+        calleeBaseTimestamp +
+        (seq - calleeBaseSeq) * profile.samplesPerPacket +
+        pausedSamplesBetween(calleeBaseSeq, seq);
       return {
         sequence: seq,
         arrivalMs: packet.arrivalMs,
@@ -495,7 +533,13 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
   // attempt (retry) within either selected generation.
   const otherPlaybackFrameCount = frames.filter(
     (frame) =>
-      frame.attribution !== null && !isOldFrame(frame) && !isNewFrame(frame),
+      frame.attribution !== null &&
+      !frame.attribution.bridgeSilence &&
+      !isOldFrame(frame) &&
+      !isNewFrame(frame),
+  ).length;
+  const bridgeSilenceFrameCount = frames.filter(
+    (frame) => frame.attribution?.bridgeSilence,
   ).length;
   const unattributedFrameCount = frames.filter(
     (frame) => frame.attribution === null,
@@ -926,6 +970,7 @@ export function measurePlaybackCutoff(packets, selector, options = {}) {
       newFrameCount: newFrames.length,
       otherPlaybackFrameCount,
       unattributedFrameCount,
+      bridgeSilenceFrameCount,
       callerAudibleFrameCount: callerFrames.filter(
         (frame) => frame.speech.speechCandidate,
       ).length,
