@@ -26,6 +26,7 @@ import { runAsteriskLifecycle } from "../lifecycle.mjs";
 import { PINS } from "../readiness.mjs";
 import { startRuntime } from "../runtime.mjs";
 import { startAriRelay } from "./ari-relay.mjs";
+import { readCapture } from "./capture.mjs";
 import { startIdentityServer } from "./google-identity.mjs";
 import { ENTITY_ID, prepareStaging } from "./staging.mjs";
 
@@ -221,6 +222,7 @@ async function startApi(connectionString, fixture, identityOrigin) {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         NODE_ENV: "test",
+        AUTH_MODE: "test",
         API_HOST: "127.0.0.1",
         API_PORT: String(PORTS.api),
         DATABASE_URL: connectionString,
@@ -271,6 +273,36 @@ async function startApi(connectionString, fixture, identityOrigin) {
     throw error;
   }
   return child;
+}
+
+/**
+ * AUTH_MODE=test relaxes parts of the login for people. The Worker's route must
+ * still refuse a missing token and one signed with a key Google never published.
+ */
+async function identityControl() {
+  const stranger = await startIdentityServer({ port: 0, email: EMAIL });
+  try {
+    const forged = await fetch(
+      `${stranger.origin}/identity?audience=${encodeURIComponent(api)}`,
+      { headers: { "metadata-flavor": "Google" } },
+    );
+    const statusWith = async (headers) =>
+      (
+        await fetch(`${api}/api/callcenter/voice/capabilities`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: "{}",
+        })
+      ).status;
+    return {
+      noToken: await statusWith({}),
+      forgedToken: await statusWith({
+        authorization: `Bearer ${await forged.text()}`,
+      }),
+    };
+  } finally {
+    await stranger.close();
+  }
 }
 
 function startWorker(directory, password, identityOrigin, reply) {
@@ -377,32 +409,37 @@ async function runCall(
     }
     await delay(300); // tcpdump reads the last packets before it is stopped.
     await stop(children.capture);
-    const captured = JSON.parse(
-      await text("python3", ["-B", `${here}/capture.py`, directory]),
-    );
-    if (captured.call_id !== ua.callId) {
+    const captured = readCapture(readFileSync(`${directory}/sip-rtp.pcap`));
+    if (captured.callId !== ua.callId) {
       throw new Error("UA and capture disagree on the Call-ID");
     }
-    const { call_id: callId, ...safe } = captured;
-    const withHashedSsrc = ({ ssrc, ...counters }) => ({
-      ...counters,
-      ssrc_hash: hashId("ssrc", ssrc ?? "none"),
-    });
+    const side = (name) => {
+      const { counters, ssrc, wav } = captured[name];
+      if (wav) writeFileSync(`${directory}/${name}.wav`, wav, { mode: 0o600 });
+      return {
+        ...counters,
+        ssrcHash: hashId("ssrc", String(ssrc ?? "none")),
+        wavSha256: wav && digestBytes(wav),
+      };
+    };
     facts.capture = {
-      ...safe,
-      ua_to_pbx: withHashedSsrc(safe.ua_to_pbx),
-      pbx_to_ua: withHashedSsrc(safe.pbx_to_ua),
+      inviteMs: captured.inviteMs - startedAtMs,
+      answeredMs: captured.answeredMs - startedAtMs,
+      endedMs: captured.endedMs - startedAtMs,
+      hangupCause: captured.hangupCause,
+      uaToPbx: side("uaToPbx"),
+      pbxToUa: side("pbxToUa"),
     };
     facts.trace = store(Buffer.from(JSON.stringify(facts.capture)));
     return {
       sip: {
-        callIdHash: hashId("call", callId),
+        callIdHash: hashId("call", captured.callId),
         source: "sip_ua",
-        inviteMs: captured.invite_epoch_ms - startedAtMs,
-        answeredMs: captured.answer_epoch_ms - startedAtMs,
-        answerStatus: captured.answer_status,
-        endedMs: captured.bye_epoch_ms - startedAtMs,
-        hangupCause: captured.hangup_cause,
+        inviteMs: facts.capture.inviteMs,
+        answeredMs: facts.capture.answeredMs,
+        answerStatus: 200, // readCall accepts no other answer.
+        endedMs: facts.capture.endedMs,
+        hangupCause: captured.hangupCause,
         trace: facts.trace,
       },
     };
@@ -542,18 +579,18 @@ async function runCall(
           const { callers, media } = resources();
           const side = (counters) => ({
             packets: counters.packets,
-            payloadBytes: counters.payload_bytes,
-            lostPackets: counters.lost,
-            jitterUs: counters.jitter_us,
-            ssrcHash: counters.ssrc_hash,
+            payloadBytes: counters.payloadBytes,
+            lostPackets: counters.lostPackets,
+            jitterUs: counters.jitterUs,
+            ssrcHash: counters.ssrcHash,
           });
           return {
             runNamespaceHash,
             callIdHash,
             channelIdHash: hashId("channel", callers[0]),
             externalMediaIdHash: hashId("channel", media[0]),
-            uaToPbx: side(facts.capture.ua_to_pbx),
-            pbxToUa: side(facts.capture.pbx_to_ua),
+            uaToPbx: side(facts.capture.uaToPbx),
+            pbxToUa: side(facts.capture.pbxToUa),
             trace: facts.trace,
           };
         },
@@ -762,7 +799,7 @@ function judgeCall(mode, { result, facts }) {
   const check = (condition, problem) =>
     expect(condition, `${mode}: ${problem}`);
   check(
-    capture?.ua_to_pbx.caller_tone_frames >= CALLER_TONE_FRAMES,
+    capture?.uaToPbx.callerToneFrames >= CALLER_TONE_FRAMES,
     "the caller's tone did not reach the PBX",
   );
   check(
@@ -787,7 +824,7 @@ function judgeCall(mode, { result, facts }) {
     `lifecycle ${result.status}: ${result.reason}`,
   );
   check(
-    capture?.pbx_to_ua.reply_tone_frames >= REPLY_FRAMES[mode],
+    capture?.pbxToUa.replyToneFrames >= REPLY_FRAMES[mode],
     "the reply did not reach the caller",
   );
 }
@@ -846,6 +883,11 @@ try {
 
     const server = await startApi(connectionString, fixture, identity.origin);
     try {
+      summary.identityControl = await identityControl();
+      expect(
+        Object.values(summary.identityControl).every((code) => code === 401),
+        "the API accepted an unproven Worker identity",
+      );
       const context = {
         database,
         fixture,

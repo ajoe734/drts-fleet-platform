@@ -2,7 +2,7 @@
 
 This directory implements the offline-verifiable Asterisk control and verification modules under `VOICE-E2E-ASTERISK-001` ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) §2/§4 A0, and continuation spec C05 in `ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`):
 
-- **Original card (`VOICE-E2E-ASTERISK-001`)** retains hosted real-PBX delivery and external acceptance. The offline dev cards leave the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules and workflows unchanged.
+- **Original card (`VOICE-E2E-ASTERISK-001`, [`isolated/`](./isolated/))** delivers the [real calls through the pinned PBX](#6-isolated-voice-e2e-asterisk-001). The offline dev cards leave the original card, its candidate, `sip-ua-spike/`, the `#3866` PBX release build, RTP modules, shared `evidence/` modules and workflows unchanged.
 - **`VOICE-E2E-ASTERISK-001-DEV` ([`readiness.mjs`](./readiness.mjs))**: Pure data judgment (`judgeReadiness` and phase checkers) for build, pre-start, in-call ARI/Stasis/Bridge/ExternalMedia, and post-hangup cleanup evidence.
 - **`VOICE-E2E-ASTERISK-001-DEV-2` ([`runtime.mjs`](./runtime.mjs), [`runtime.md`](./runtime.md))**: Controlled start/stop/cancel/inspect entry point for one isolated Asterisk process via an injected `driver`, wired directly to `checkBuild` and `checkPreStart`.
 - **`VOICE-E2E-ASTERISK-001-DEV-3` ([`lifecycle.mjs`](./lifecycle.mjs))**: UA-agnostic offline lifecycle coordinator (`runAsteriskLifecycle`) and cross-artifact evidence correlation verifier (`verifyLifecycleEvidence`), connecting `runtime.mjs` and `readiness.mjs` with injectable `ua` and `probes` adapters and verifying zero-orphan cleanup across both normal hangup and interrupted/abort paths.
@@ -18,8 +18,7 @@ This directory implements the offline-verifiable Asterisk control and verificati
 - **`VOICE-E2E-ASTERISK-001-DEV-13` ([`ari-probes.mjs`](./ari-probes.mjs))**: Turns raw ARI events and HTTP readbacks into the records the coordinator's probes return. See the [adapter contract](#4-ari-probesmjs-voice-e2e-asterisk-001-dev-13) and the [offline verification](#dev-13-ari-probe-adapter).
 - **`VOICE-E2E-ASTERISK-001-DEV-14` ([`asterisk-driver.mjs`](./asterisk-driver.mjs))**: Controlled isolated Asterisk driver implementing `runtime.md`'s `spawn(authorizedIdentity)` and `probePreStart(child)` contract via injected process, command and clock adapters, reusing `sip-ua-preflight/config.mjs` (`generateConfig`) and parsing CLI output against Asterisk 22.12.0 sources. See the [driver contract](#5-asterisk-drivermjs-voice-e2e-asterisk-001-dev-14) and the [offline verification](#dev-14-asterisk-driver).
 
-> **VM Offline Restriction & Non-Substitution Notice (`AGENTS.md` / C05):**
-> Per `AGENTS.md`, this VM must never start a SIP UA, Asterisk/PBX, PostgreSQL, product dev/preview/browser server, or Docker Compose infrastructure. All `*.test.mjs` files in this directory run offline using synthetic records or injected doubles. Offline unit tests and fake process doubles **do not substitute** for authorized isolated hosted real-call verification or `VOICE-E2E-ASTERISK-001` external acceptance.
+> **Where each check runs:** The `*.test.mjs` files run offline on synthetic records or injected doubles. They do not substitute for a real call. [`isolated/`](#6-isolated-voice-e2e-asterisk-001) places real calls through the pinned PBX in a container that has only loopback. `AGENTS.md` has allowed that on the development VM since 2026-12-23. Older sections below that say this VM must not start a PBX describe the rule of their time.
 
 ---
 
@@ -322,6 +321,36 @@ Pinned tag: [`asterisk/asterisk@22.12.0`](https://github.com/asterisk/asterisk/t
 2. **Real Asterisk 22.12.0 CLI transcripts.** All parser tests use synthetic outputs derived from tag `22.12.0` source code. Capture verbatim output from the `#3866` binary on the first hosted run to confirm no banner/ANSI/truncation or formatting divergence.
 3. **Live `res_timing_timerfd.so` `timing test`.** Real kernel timerfd ticks and latency remain unmeasured until the hosted run.
 4. **Parent-card live wiring.** `VOICE-E2E-ASTERISK-001` retains live call wiring (`spawnProcess`, `runCommand`, real clock, selected SIP UA after `VOICE-E2E-SIP-UA-SPIKE-001`, and `ari-probes.mjs`).
+
+### 6. `isolated/` (`VOICE-E2E-ASTERISK-001`)
+
+```bash
+tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh \
+  NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY \
+  [refusal|completed|interrupted|no-return ...]
+```
+
+[`run-isolated.sh`](./isolated/run-isolated.sh) refuses an uncommitted tree and any PBX package but the pinned one. It builds the API and the Worker of `HEAD` in `BUILD_DIRECTORY`, a private clone that later runs reuse, and then starts one container with `--network none`, a read-only root, no capability but `NET_RAW` and a time limit. Only the builds before it use the network. Without case names all four run. A run with fewer cases records `complete: false`.
+
+[`run.mjs`](./isolated/run.mjs) drives each call through the modules above without changing them: `runAsteriskLifecycle`, `createAsteriskDriver` and `createAriProbes`. Every call gets a fresh PBX and Worker. The API and the database last for the whole run.
+
+| Part | What runs |
+| --- | --- |
+| PBX | The pinned Asterisk 22.12.0 package, with the configuration that `sip-ua-preflight` generates. [`staging.mjs`](./isolated/staging.mjs) changes the Stasis arguments, the entity ID and, for `refusal`, one `noload` line |
+| Caller | PJSUA2, the UA that `sip-ua-spike` selected, sending a synthetic tone |
+| Worker, API, database | The candidate's own builds, and PostgreSQL 16 with every official migration |
+| Provider | [A stand-in](./isolated/provider-double.mjs) for the provider's WebSocket. It hears the tone, asks for a human agent through the Worker's tool path and answers with another tone |
+| Google identity | [A stand-in](./isolated/google-identity.mjs) for the metadata endpoint and the key set. The API still checks signature, issuer, audience and principal |
+| ARI events | [A relay](./isolated/ari-relay.mjs) that copies the Worker's own event stream to the probes, because an application has only one |
+
+| Case | Must happen |
+| --- | --- |
+| `refusal` | A wrong build version is refused before the binary starts. The real binary without `res_srtp.so` is refused and stopped, and no call is placed |
+| `completed` | The caller hears the reply and hangs up. The lifecycle passes with zero orphans, and the handoff in the database belongs to the same SIP Call-ID |
+| `interrupted` | The run is aborted while the reply plays. The same checks pass |
+| `no-return` | The provider never sends audio. The lifecycle must fail with `rtp_pbx_to_ua_empty` alone, and still clean up |
+
+After the last case the runner compares every listening socket and process with those before the first. It also searches the evidence for the credentials it made. The evidence directory holds packet captures and stays private. `summary.json` contains only hashes, counters and verdicts. It names neither the Call-ID nor an SSRC.
 
 ---
 

@@ -14,7 +14,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { generateConfig } from "../../sip-ua-preflight/config.mjs";
+import { buildSip200Ok } from "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs";
+import {
+  buildSipAck,
+  buildSipBye,
+  buildSipInvite,
+  encodeRtpPacket,
+  parseSipMessage,
+} from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { frameReader, startAriRelay } from "./ari-relay.mjs";
+import { CALLER_HZ, hangupCause, readCapture } from "./capture.mjs";
 import {
   redirectGoogleIdentity,
   startIdentityServer,
@@ -22,6 +31,7 @@ import {
 import {
   createProviderDouble,
   REPLY_FRAMES,
+  REPLY_HZ,
   tone,
 } from "./provider-double.mjs";
 import { amendTemplate, ENTITY_ID, prepareStaging } from "./staging.mjs";
@@ -279,6 +289,143 @@ describe("createProviderDouble", () => {
     const { events, stats } = await converse(true, silence(40));
     expect(events.map(({ type }) => type)).toEqual(["session.created"]);
     expect(stats).toMatchObject({ toolResults: [], replies: 0 });
+  });
+});
+
+describe("readCapture", () => {
+  const UA = 15061;
+  const PBX = 15060;
+  type Datagram = [atMs: number, from: number, to: number, payload: Buffer];
+
+  function pcap(datagrams: Datagram[]) {
+    const header = Buffer.alloc(24);
+    header.writeUInt32LE(0xa1b2c3d4, 0);
+    header.writeUInt32LE(1, 20);
+    const records = datagrams.map(([atMs, from, to, payload]) => {
+      const frame = Buffer.alloc(42);
+      frame.writeUInt16BE(0x0800, 12);
+      frame[14] = 0x45;
+      frame[23] = 17;
+      frame.writeUInt32BE(0x7f000001, 26);
+      frame.writeUInt32BE(0x7f000001, 30);
+      frame.writeUInt16BE(from, 34);
+      frame.writeUInt16BE(to, 36);
+      frame.writeUInt16BE(8 + payload.length, 38);
+      const record = Buffer.alloc(16);
+      record.writeUInt32LE(1000 + Math.floor(atMs / 1000), 0);
+      record.writeUInt32LE((atMs % 1000) * 1000, 4);
+      record.writeUInt32LE(frame.length + payload.length, 8);
+      record.writeUInt32LE(frame.length + payload.length, 12);
+      return Buffer.concat([record, frame, payload]);
+    });
+    return Buffer.concat([header, ...records]);
+  }
+
+  function call({ reply, reason = "" }: { reply: boolean; reason?: string }) {
+    const party = {
+      targetHost: "127.0.0.1",
+      targetPort: PBX,
+      localHost: "127.0.0.1",
+      localSipPort: UA,
+      localRtpPort: 16000,
+      fromUser: "synthetic-caller",
+      toUser: "media-spike",
+      callId: "synthetic-call",
+      branch: "z9hG4bK1",
+      tag: "a",
+      fromTag: "a",
+      toTag: "b",
+    };
+    const invite = buildSipInvite(party);
+    const answer = buildSip200Ok(parseSipMessage(invite), {
+      localHost: "127.0.0.1",
+      localSipPort: PBX,
+      localRtpPort: 16010,
+      toTag: "b",
+    });
+    const bye = buildSipBye(party).replace(
+      "Content-Length",
+      `${reason}Content-Length`,
+    );
+    const rtp = (ssrc: number, at: number, index: number, clip: Buffer) =>
+      encodeRtpPacket({
+        sequenceNumber: index,
+        // The PBX sends nothing while it has no audio, then marks the next packet.
+        timestamp: (index + (index >= 5 ? at : 0)) * FRAME,
+        ssrc,
+        payload: clip.subarray(index * FRAME, (index + 1) * FRAME),
+        marker: index === 5 && at > 0,
+      });
+    const FRAME = 160;
+    const datagrams: Datagram[] = [
+      [0, UA, PBX, Buffer.from(invite)],
+      [10, PBX, UA, Buffer.from(answer)],
+      [12, UA, PBX, Buffer.from(buildSipAck(party))],
+      [1000, UA, PBX, Buffer.from(bye)],
+      [
+        1001,
+        PBX,
+        UA,
+        Buffer.from(
+          `SIP/2.0 200 OK\r\nCall-ID: synthetic-call\r\nCSeq: 2 BYE\r\n\r\n`,
+        ),
+      ],
+    ];
+    for (let index = 0; index < 10; index += 1) {
+      const callerClip = tone(CALLER_HZ, 10);
+      datagrams.push([
+        20 + index * 20,
+        16000,
+        16010,
+        rtp(1, 0, index, callerClip),
+      ]);
+      if (!reply) continue;
+      const pause = index >= 5 ? 15 : 0;
+      datagrams.push([
+        25 + (index + pause) * 20,
+        16010,
+        16000,
+        rtp(2, 15, index, tone(REPLY_HZ, 10)),
+      ]);
+    }
+    return pcap(datagrams.sort((a, b) => a[0] - b[0]));
+  }
+
+  test("reads both directions, and a pause of the PBX is not loss", () => {
+    const { callId, inviteMs, answeredMs, endedMs, uaToPbx, pbxToUa } =
+      readCapture(call({ reply: true }));
+    expect(callId).toBe("synthetic-call");
+    expect([answeredMs - inviteMs, endedMs - inviteMs]).toEqual([10, 1000]);
+    const clean = { packets: 10, payloadBytes: 1600, lostPackets: 0 };
+    expect(uaToPbx.counters).toMatchObject({
+      ...clean,
+      pauses: 0,
+      callerToneFrames: 10,
+      replyToneFrames: 0,
+    });
+    expect(pbxToUa.counters).toMatchObject({
+      ...clean,
+      pauses: 1,
+      callerToneFrames: 0,
+      replyToneFrames: 10,
+    });
+    expect(uaToPbx.ssrc).not.toBe(pbxToUa.ssrc);
+    // The pause is silence in the track: 25 frames of 16-bit samples.
+    expect(pbxToUa.wav).toHaveLength(44 + 25 * 320);
+  });
+
+  test("a silent return leg has zero counters and no track", () => {
+    const { pbxToUa } = readCapture(call({ reply: false }));
+    expect(pbxToUa.counters).toMatchObject({ packets: 0, payloadBytes: 0 });
+    expect([pbxToUa.ssrc, pbxToUa.wav]).toEqual([undefined, undefined]);
+  });
+
+  test("takes the hangup cause from the BYE", () => {
+    const reason = 'Reason: Q.850;cause=31;text="Normal"\r\n';
+    expect(readCapture(call({ reply: true })).hangupCause).toBe(16);
+    expect(readCapture(call({ reply: true, reason })).hangupCause).toBe(31);
+    expect(hangupCause('SIP;cause=200, Q.850 ;text="x" ;cause=41')).toBe(41);
+    expect(hangupCause("SIP;cause=200")).toBe(16);
   });
 });
 
