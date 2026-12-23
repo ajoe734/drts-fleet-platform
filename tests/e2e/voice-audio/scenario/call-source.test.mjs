@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { createApiObserverCore } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { createCallSource } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
 import { compileCase, indexPlaybackAssets } from "./timeline.mjs";
-import { executeAndVerifyCase, verifyScenarioRun } from "./verification.mjs";
+import {
+  VERIFICATION_REASONS,
+  detectForbiddenInjections,
+  executeAndVerifyCase,
+  verifyScenarioRun,
+} from "./verification.mjs";
 
 // Offline only. The clock, UA, PBX, provider and API replies are stand-ins in
 // the wire format of the real ones. Nothing below proves a hosted call.
@@ -177,7 +183,7 @@ function harness(caseId, options = {}) {
       });
       await settle();
     },
-    async session() {
+    async session({ provider = true } = {}) {
       h.uaFrame("calling", { callId: CALL });
       h.step();
       const channel = { id: CARRIER, name: "PJSIP/trunk-00000001" };
@@ -195,7 +201,7 @@ function harness(caseId, options = {}) {
         { sessionId: SESSION, epoch: 1 },
       );
       h.step();
-      h.provider("provider_connected");
+      if (provider) h.provider("provider_connected");
       await settle();
     },
     async presented(ref, version = 1, ttlMs = 60_000) {
@@ -451,6 +457,13 @@ test("VA-C04 interrupts the heard readback at exactly 1150 ms, before it is arme
   assert.equal(h.ua.played[0].atMs - startedAtMs, 1150);
   assert.equal(execution.commands[0].media.turn_id, "utt_c04_01");
   assert.equal(h.seen("proposal_presented").length, 0);
+  // The readback was cut off. Its end is not a completed readback.
+  h.step(200);
+  h.uaFrame("speech_ended", { id: 1, audio: { sha256: "heard-1" } });
+  assert.equal(
+    h.line.source.currentPlayback(h.line.callIdHash).phase,
+    "cancelled",
+  );
 });
 
 test("a late, short or unpresented readback never releases the interruption", async () => {
@@ -465,6 +478,14 @@ test("a late, short or unpresented readback never releases the interruption", as
     short: async (h) => {
       await h.presented("p1");
       await h.heard(undefined, 1149);
+    },
+    // Speech that began before the proposal has no known readback start.
+    preamble: async (h) => {
+      h.uaFrame("speech_started", { id: 1 });
+      await settle();
+      h.step(300);
+      await h.presented("p1");
+      h.step(2000);
     },
     unpresented: async (h) => {
       h.uaFrame("speech_started", { id: 1 });
@@ -549,6 +570,10 @@ test("an expired or unarmed readback leaves the confirmation unsaid", async () =
   await unarmed.presented("p1");
   await unarmed.heard(undefined, 3200);
   await unarmed.armed("p1", 1, 1, false);
+  assert.equal(
+    unarmed.line.source.currentPlayback(unarmed.line.callIdHash).turnId,
+    "utt_b01_01",
+  );
   unarmed.step(5000);
   assert.equal((await unarmed.done).reason, "event_timeout");
   assert.equal(unarmed.ua.played.length, 1);
@@ -652,6 +677,13 @@ test("another call's channel or session cannot open or advance this case", async
   assert.equal(h.line.diagnostics().waitingFor, "bridge_join");
   assert.deepEqual(h.line.diagnostics().foreign, { ari: 1, voiceApi: 1 });
 
+  // Admission alone does not make the assistant's session ready.
+  const unconnected = harness("VA-B01");
+  await unconnected.session({ provider: false });
+  assert.equal(unconnected.line.diagnostics().waitingFor, "session_ready");
+  unconnected.controller.abort();
+  await unconnected.done;
+
   const wrong = harness("VA-B01");
   wrong.uaFrame("calling", { callId: "redialed" });
   assert.equal((await wrong.done).reason, "source_error");
@@ -692,7 +724,16 @@ test("VA-R09 really hangs up, then names the audit it cannot observe", async () 
     execution.commands.map(({ type }) => type),
     ["hangup"],
   );
-  assert.deepEqual(verification.injection?.violations ?? [], []);
+  const { FORBIDDEN_COMMAND_PAYLOAD } = VERIFICATION_REASONS;
+  assert.ok(!verification.reasons.includes(FORBIDDEN_COMMAND_PAYLOAD));
+  const [hangup] = execution.commands;
+  for (const extra of [{ media: {} }, { text: "bye" }, { type: "say" }])
+    assert.deepEqual(
+      detectForbiddenInjections({
+        commands: [{ ...hangup, ...extra }],
+      }).violations.map(({ code }) => code),
+      [FORBIDDEN_COMMAND_PAYLOAD],
+    );
 
   // Asking for a hangup is not a hangup.
   const silent = harness("VA-R09");
@@ -800,6 +841,8 @@ test("only the ACK of this call, attempt, lease chain and owner connects the sea
     channel: { id: "seat-channel", state: "Ringing" },
   });
   h.ari("ChannelStateChange", { channel: { id: "seat-channel", state: "Up" } });
+  h.step();
+  await h.ack({ session: { leaseEpoch: 1 } }); // Still the reserved lease.
   await h.takeover();
   const item = {
     handoffId: "handoff-1",
@@ -820,12 +863,30 @@ test("only the ACK of this call, attempt, lease chain and owner connects the sea
     result.rejections.map(({ code }) => code),
     [
       "handoff_not_connected",
+      "handoff_binding_mismatch",
       "unknown_handoff_attempt",
-      ...Array(3).fill("handoff_binding_mismatch"),
+      "handoff_binding_mismatch",
+      ...Array(2).fill("handoff_binding_mismatch"),
     ],
   );
   assert.equal(lastWait(result).status, "observed");
+  assert.equal(lastWait(result).endedAtMs, h.clock.now());
   assert.equal(result.gaps[0].event_ref, "evt_h08_two_way");
+});
+
+test("a reservation of another handoff is not this request", async () => {
+  const h = harness("VA-H08");
+  await h.session();
+  await h.heard("utt_h08_01");
+  await h.reserve();
+  await h.tool("request_handoff", {}, { handoff_ref: "handoff-1" });
+  await h.reserve({ handoffId: "handoff-0" });
+  assert.equal(h.seen("handoff_requested").length, 0);
+  await h.reserve();
+  await h.reserve(); // The Worker polls the same reservation again.
+  assert.equal(h.seen("handoff_requested").length, 1);
+  h.controller.abort();
+  await h.done;
 });
 
 test("a handoff without a pinned queue and ring limit stays unobserved", async () => {
@@ -941,6 +1002,44 @@ test("commands carry clips only, and a failed observation never alters the excha
   assert.equal(lost.seen("tool_call_completed")[0].outcome, "failed");
   lost.controller.abort();
   await lost.done;
+});
+
+test("the merged API observer carries the exchanges and keeps its own record", async () => {
+  const h = harness("VA-B01");
+  await h.session();
+  const observed = [];
+  const core = createApiObserverCore({
+    upstreamBaseUrl: "https://api.test",
+    expectedCandidateSha: "a".repeat(40),
+    requireExactShaMatch: false,
+    onObservation: (observation) => observed.push(observation),
+    fetchImpl: h.line.observeFetch(async () =>
+      Response.json({
+        data: { tool: "resolve_location", outcome: "needs_input", data: {} },
+      }),
+    ),
+  });
+  const reply = await core.handleRequest({
+    method: "POST",
+    url: `/api/callcenter/voice/sessions/${SESSION}/tool-executions`,
+    headers: { "content-type": "application/json" },
+    body: Buffer.from(
+      JSON.stringify({
+        toolCall: { name: "resolve_location", args: { text: "x" } },
+        trustedContext: { providerCallId: "wire-1" },
+      }),
+    ),
+  });
+  assert.equal(reply.statusCode, 200);
+  assert.equal(JSON.parse(reply.body).data.outcome, "needs_input");
+  assert.equal(observed.length, 1);
+  const [tool] = h.seen("tool_call_completed");
+  assert.deepEqual(
+    [tool.name, tool.outcome, tool.apiOutcome, tool.status],
+    ["resolve_location", "succeeded", "needs_input", 200],
+  );
+  h.controller.abort();
+  await h.done;
 });
 
 test("a replaced or malformed ARI stream stops the case", async () => {

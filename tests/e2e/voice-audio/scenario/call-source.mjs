@@ -596,6 +596,7 @@ export function createCallSource({
       agentId,
       bridgeAttempt: expectedBridgeAttempt,
       leaseEpoch,
+      reservedLeaseEpoch: leaseEpoch,
       attemptIdHash: hashId("handoff_attempt", key),
       leaseIdHash: hashId("lease", `${key}/${leaseEpoch}`),
     };
@@ -607,7 +608,7 @@ export function createCallSource({
   }
 
   // The lease changes hands during takeover and completion. The ACK belongs to
-  // this attempt only if its epoch is the last one that chain produced.
+  // this attempt only if the lease was rebound and the ACK carries its last epoch.
   function handoffProgress(handoffId, action, request, body) {
     if (action === "pbx-dial-failure") {
       dialFailures.push({ atMs: clock.now(), reason: request?.reason });
@@ -633,6 +634,7 @@ export function createCallSource({
     const bound =
       item.handoffId === handoffId &&
       item.bridgeAttempts === attempt.bridgeAttempt &&
+      attempt.leaseEpoch > attempt.reservedLeaseEpoch &&
       session?.leaseEpoch === attempt.leaseEpoch;
     during(
       "handoff_media_ack",
