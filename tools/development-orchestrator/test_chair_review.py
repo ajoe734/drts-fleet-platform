@@ -5765,6 +5765,15 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
             boards[kind] = board
         return boards
 
+    def test_superseded_helper_keeps_the_merged_acceptance_route(self) -> None:
+        for status, eligible in (("superseded", True), ("done", True), ("in_progress", False), ("blocked", False)):
+            with self.subTest(status=status):
+                board = json.loads(json.dumps(self.board))
+                board["tasks"].append({"id": "CLOSED-HELPER", "task_class": "unblock",
+                                       "helper_parent": self.task["id"], "status": status})
+                context = supervisor.merged_acceptance_resume_context(board, board["tasks"][0])
+                self.assertEqual(context is not None, eligible)
+
     def test_r3_stale_explicit_merged_resume_never_synthesizes_helper(self) -> None:
         explicit = self.chair_action()  # what the Chair saw: eligible, one open blocker
         self.assertIsNotNone(supervisor.merged_acceptance_resume_context(self.board, self.task))

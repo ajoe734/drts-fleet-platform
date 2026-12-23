@@ -14,7 +14,7 @@ import {
 const callIdHash = "call-a";
 
 // Deliberately not corpus evidence. Only these isolated adapter tests supply
-// stand-in clip identifiers for cases whose actual speech is missing.
+// stand-in clip identifiers, whether or not the corpus covers the case.
 function testIndex(caseId) {
   return indexPlaybackAssets(
     compileCase(caseId)
@@ -551,8 +551,8 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       d.closed();
     }
   }
-  assert.equal(blocked, 60);
-  assert.equal(missing, 107);
+  assert.equal(blocked, 53);
+  assert.equal(missing, 93);
 });
 
 test("C10 follow-up speech after a clarification still respects the original proposal expiry", async () => {
