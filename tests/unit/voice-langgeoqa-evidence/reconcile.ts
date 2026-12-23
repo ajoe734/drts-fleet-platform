@@ -112,6 +112,7 @@ interface EvidenceRecord {
   reviewer: {
     reviewer_id: string;
     review_role: string;
+    reviewed_at: string;
     verdict: string;
   } | null;
   blocker: { reason: string } | null;
@@ -378,8 +379,35 @@ function hasOutputScores(sheet: ArtifactReceipt | undefined) {
   );
 }
 
+function negativeAssertionKeys(spec: Spec) {
+  return spec.negative_cases.map((_, index) => `negative_${index + 1}`);
+}
+
+function checkNegativeAssertions(
+  entries: readonly string[],
+  expectedKeys: readonly string[],
+  allowFail: boolean,
+) {
+  const expected = new Set(expectedKeys);
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") return false;
+    const trimmed = entry.trim();
+    if (!trimmed) return false;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) return false;
+    const key = trimmed.slice(0, eq);
+    const value = trimmed.slice(eq + 1).trim();
+    if (!expected.has(key) || seen.has(key)) return false;
+    if (value !== "pass" && !(allowFail && value === "fail")) return false;
+    seen.add(key);
+  }
+  return seen.size === expected.size;
+}
+
 function checkExecution(
   expected: ReturnType<typeof obligations>,
+  expectedNegativeKeys: readonly string[],
   row: EvidenceRecord,
   frozen: FrozenCandidate,
   gaps: string[],
@@ -411,9 +439,14 @@ function checkExecution(
       : requiredEvaluator === "required_native_taiwanese_output_raters"
         ? "native_taiwanese_rater"
         : "human_domain_evaluator";
+  const executedAt = row.executed_at ? Date.parse(row.executed_at) : Number.NaN;
+  const reviewedAt = reviewer?.reviewed_at
+    ? Date.parse(reviewer.reviewed_at)
+    : Number.NaN;
   if (
     !nonblank(reviewer?.reviewer_id) ||
     reviewer?.review_role !== reviewerRole ||
+    !(reviewedAt >= executedAt) ||
     (row.status === "failed" && reviewer.verdict !== "rejected")
   )
     gaps.push("reviewer");
@@ -421,7 +454,11 @@ function checkExecution(
     !effects ||
     !nonblank(effects.dialogue_summary) ||
     !effects.tool_calls_observed.some(nonblank) ||
-    !effects.negative_assertions_checked.every(nonblank) ||
+    !checkNegativeAssertions(
+      effects.negative_assertions_checked,
+      expectedNegativeKeys,
+      row.status === "failed",
+    ) ||
     (db && !effects.domain_receipts_verified.some(nonblank)) ||
     (pstn && !nonblank(effects.media_and_handoff_verified))
   )
@@ -548,7 +585,13 @@ function checkCase(
       !gaps.length &&
       (row.status === "passed" || row.status === "failed")
     )
-      ({ source, measurements } = checkExecution(expected, row, frozen, gaps));
+      ({ source, measurements } = checkExecution(
+        expected,
+        negativeAssertionKeys(spec),
+        row,
+        frozen,
+        gaps,
+      ));
     if (row.status !== "passed") gaps.push(`status:${row.status}`);
     if (row.status === "passed" && row.full_service_still_unverified)
       gaps.push("still_unverified");

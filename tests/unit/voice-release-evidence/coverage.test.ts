@@ -1130,6 +1130,9 @@ function languageCases(...ids: string[]) {
   for (const row of input.ledger.records.filter((r) => r.status === "passed")) {
     const { case_id } = row;
     const spec = catalog.cases.find((c) => c.case_id === case_id)!;
+    row.observed_effects!.negative_assertions_checked = spec.negative_cases.map(
+      (_, i) => "negative_" + (i + 1) + "=pass",
+    );
     const product_ref = spec.reproducible_inputs.session_setup.product_scope;
     row.scope.product_ref = product_ref;
     const run_id = String(900 + input.deployments.length);
@@ -1274,6 +1277,18 @@ it("allows M06, G04 and G09 product scopes to coexist on one candidate", () => {
   )!.scope.product_ref = r.product_ref;
   expect(item(input, r.case_id, phone).gaps).toContain("scope");
   expect(item(input, "VA-G09", phone).verified).toBe(true);
+});
+
+it("rejects release coverage for a language case when a negative assertion fails", () => {
+  const input = languageCases("VA-M06");
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  const row = input.ledger.records.find((r) => r.case_id === "VA-M06")!;
+  row.observed_effects!.negative_assertions_checked[0] = "negative_1=fail";
+  const result = reconcileReleaseCoverage(input);
+  const entry = result.cases.find((c) => c.case_id === "VA-M06")!;
+  expect(entry.ownerGaps).toContain("observed_effects");
+  expect(entry.items.some((i) => i.verified)).toBe(false);
+  expect(result.verified).toBe(0);
 });
 
 it("matches separate scope readbacks from a shared deployment run without accepting duplicates", () => {
