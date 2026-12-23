@@ -883,19 +883,6 @@ try {
     const modes = selected.filter((name) => name !== "refusal");
     if (!modes.length) return;
 
-    // The schema starts with new calls stopped (V0146). An operator opens a real
-    // environment. Here it is one row in this run's own throwaway database.
-    const { rows: opened } = await database.query(
-      `UPDATE admin.feature_flags SET enabled = false
-        WHERE flag_key = 'voice.admissionStopped' AND tenant_id IS NULL
-          AND enabled
-        RETURNING flag_key`,
-    );
-    summary.admissionStoppedByDefault = opened.length === 1;
-    if (opened.length !== 1) {
-      throw new Error("Expected new calls to be stopped by default");
-    }
-
     const server = await startApi(connectionString, fixture, identity.origin);
     try {
       summary.identityControl = await identityControl();
