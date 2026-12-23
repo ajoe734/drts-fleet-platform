@@ -613,15 +613,18 @@ async function runCall(
             identityOrigin,
             mode !== "no-return",
           );
-          await Promise.race([
-            relay.connected,
-            once(children.worker, "exit").then(() => {
-              throw new Error("The Worker exited during startup");
-            }),
-            delay(20_000).then(() => {
-              throw new Error("The Worker did not subscribe to ARI");
-            }),
-          ]);
+          let subscribed = false;
+          void relay.connected.then(() => (subscribed = true));
+          await until(
+            "the Worker subscribes to ARI",
+            () => {
+              if (exited(children.worker)) {
+                throw new Error("The Worker exited during startup");
+              }
+              return subscribed;
+            },
+            20_000,
+          );
           facts.application = await until(
             "the Stasis application",
             async () => {
