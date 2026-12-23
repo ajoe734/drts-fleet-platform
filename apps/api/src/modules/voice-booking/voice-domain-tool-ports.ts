@@ -1199,8 +1199,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             next.expectedVersion !== undefined &&
             next.expectedVersion === rejectionVersion
           ) {
-            // recordRejection already advanced the version for this edit. The
-            // media worker only follows an edit that takes a single step.
+            // recordRejection already advanced the version for this edit. Take
+            // that step back in this transaction: the media worker only follows
+            // an edit that takes a single one.
             const { rowCount } = await tx.query(
               `UPDATE voice.location_task
                SET resolution_version = resolution_version - 1

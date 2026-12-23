@@ -7,6 +7,8 @@
  */
 import { describe, expect, it } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
+import { InMemoryVoiceLocationRevisionRepository } from "../../../apps/api/src/modules/geo/voice-location-revision.repository";
+import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
 import {
   P1,
   P2,
@@ -345,5 +347,47 @@ describe("while geo answers", () => {
     });
     expect(result.outcome).toBe("unavailable");
     expect([...c.rows]).toEqual(before);
+  });
+
+  it("a select the server makes never lifts a rejection", async () => {
+    const store = new InMemoryVoiceLocationRevisionRepository();
+    const service = new VoiceLocationService(startCall().provider);
+    const list = {
+      locationTaskRef: "loc_1",
+      voiceSessionId: "call-1",
+      taskRef: "task_1",
+      field: "pickup" as const,
+      resolutionState: "candidates",
+      currentClues: [],
+      rejectedCandidateRefs: ["cand_1", "place:stable-P1"],
+      candidates: [{ ...P1, candidate_ref: "cand_1", label: P1.displayName }],
+      selectedCandidateRef: null,
+      locationRef: null,
+      locationKind: null,
+      resolvedLocation: null,
+      pickupPlan: null,
+      operationalStatus: "not_checked",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    await store.upsertLocationTask(list);
+    const select = (version: number, completesMissedSelect: boolean) =>
+      service.executeConversationalResolve({
+        voiceSessionId: "call-1",
+        input: {
+          mode: "select",
+          field: "pickup",
+          location_task_ref: "loc_1",
+          expected_resolution_version: version,
+          candidate_ref: "cand_1",
+        },
+        store,
+        completesMissedSelect,
+      });
+    const rejections = async () =>
+      (await store.findLocationTaskByRef("loc_1"))!.rejectedCandidateRefs;
+    await select(1, true);
+    expect(await rejections()).toEqual(list.rejectedCandidateRefs);
+    await select(2, false);
+    expect(await rejections()).toEqual([]);
   });
 });

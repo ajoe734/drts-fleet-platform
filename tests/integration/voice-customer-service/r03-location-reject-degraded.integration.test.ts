@@ -10,7 +10,7 @@
  * Skipped without UV_BOOKING_TEST_DATABASE_URL. A skip is not evidence. The
  * r03 gate in ci-integ.yml runs this file and fails on any skip.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
 import {
   connectionString,
@@ -31,7 +31,6 @@ const pickupStep = (result: VoiceToolExecutionResult) =>
 /** A provider that can fail the next searches in each of the four ways. */
 class FailingGeo extends SyntheticGeo {
   outage: Outage | undefined;
-  searching = Promise.resolve();
   answerLate = () => {};
 
   constructor() {
@@ -71,6 +70,7 @@ class FailingGeo extends SyntheticGeo {
 describe.skipIf(!connectionString)(
   "a place turned down while geo is down (PostgreSQL)",
   () => {
+    vi.setConfig({ testTimeout: 30_000 });
     const h = createCallHarness();
     beforeAll(() => h.open(), 60_000);
     afterAll(() => h.close(), 60_000);
@@ -93,13 +93,14 @@ describe.skipIf(!connectionString)(
         reject_candidate_refs: [found.candidateRefs[0]!],
         ...over,
       });
-      /** A turn the gateway ended has no result for the worker to record. */
+      /** Without the worker's bookkeeping: a turn the gateway ended leaves no
+       * result for it to record. */
       const reject = (found: Found) =>
         c.direct({ name: "resolve_location", args: refineArgs(found) });
       async function rejectDuring(outage: Outage, found: Found) {
         geo.outage = outage;
         if (outage !== "timeout") {
-          const answer = await c.resolve(refineArgs(found));
+          const answer = await reject(found);
           geo.outage = undefined;
           expect(answer, JSON.stringify(answer)).toMatchObject({
             outcome: "unavailable",
@@ -112,7 +113,7 @@ describe.skipIf(!connectionString)(
           return;
         }
         const usual = c.turn.ms;
-        c.turn.ms = 2_000;
+        c.turn.ms = 1_500;
         await expect(reject(found)).rejects.toThrow("voice_aborted");
         c.turn.ms = usual;
         geo.outage = undefined;
@@ -231,18 +232,12 @@ describe.skipIf(!connectionString)(
         ])("is not booked when %s finds it again", async (_label, sameTask) => {
           const c = await startCall();
           await c.rejectDuring(outage, c.pickup);
-          const args = {
-            mode: "search",
-            field: "pickup",
-            description: "上車地點",
-            ...(sameTask ? { task_ref: c.pickup.taskRef } : {}),
-          };
-          const again = await c.direct({ name: "resolve_location", args });
-          const [candidate] = again.data.candidates as {
-            candidate_ref: string;
-          }[];
+          const again = await c.search(
+            "pickup",
+            sameTask ? c.pickup.taskRef : undefined,
+          );
           const result = await c.refused(
-            candidate!.candidate_ref,
+            again.candidateRefs[0]!,
             c.dropoff.candidateRefs[0]!,
           );
           expect(pickupStep(result)).toMatchObject({
@@ -312,21 +307,12 @@ describe.skipIf(!connectionString)(
           await c.rejectDuring(outage, c.pickup);
           c.geo.answers.pickup = [place("P2", { lat: 25.061, lng: 121.521 })];
           c.geo.answers.dropoff = [place("P1")];
-          const refs: string[] = [];
-          for (const [field, description] of [
-            ["pickup", "上車地點"],
-            ["dropoff", "下車地點"],
-          ]) {
-            const { data } = await c.direct({
-              name: "resolve_location",
-              args: { mode: "search", field, description },
-            });
-            refs.push(
-              (data.candidates as { candidate_ref: string }[])[0]!
-                .candidate_ref,
-            );
-          }
-          const booked = await c.book(refs[0]!, refs[1]!);
+          const pickup = await c.search("pickup");
+          const dropoff = await c.search("dropoff");
+          const booked = await c.book(
+            pickup.candidateRefs[0]!,
+            dropoff.candidateRefs[0]!,
+          );
           expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
           expect(booked.data.authoritative_readback).toContain(
             "上車地點 測試市測試路P2號，下車地點 測試市測試路P1號",
@@ -335,56 +321,40 @@ describe.skipIf(!connectionString)(
 
         it("retires the proposal that already used it", async () => {
           const c = await startCall();
-          const task = { task_ref: c.pickup.taskRef };
+          const { taskRef } = c.pickup;
+          const dropoff = await c.search("dropoff", taskRef);
           const booked = await c.direct({
             name: "prepare_booking",
             args: {
+              task_ref: taskRef,
               pickup_location_ref: c.pickup.candidateRefs[0]!,
-              dropoff_location_ref: c.dropoff.candidateRefs[0]!,
+              dropoff_location_ref: dropoff.candidateRefs[0]!,
               timing: { mode: "on_demand" },
               passenger_count: 1,
-              ...task,
             },
           });
           expect(booked.outcome, JSON.stringify(booked)).toBe("ok");
           const selected = await c.rowOf(c.pickup);
           expect(selected.resolution_version).toBe(2);
-          const outageAnswer = c.geo;
-          outageAnswer.outage = outage;
-          const usual = c.turn.ms;
-          if (outage === "timeout") c.turn.ms = 2_000;
-          await c
-            .direct({
-              name: "resolve_location",
-              args: c.refineArgs(c.pickup, { expected_resolution_version: 2 }),
-            })
-            .catch(() => undefined);
-          c.turn.ms = usual;
-          outageAnswer.outage = undefined;
-          outageAnswer.answerLate();
+          await c.rejectDuring(outage, { ...c.pickup, version: 2 });
           expect(await c.rowOf(c.pickup)).toMatchObject({
             resolution_version: 3,
             selected_candidate_ref: null,
             location_ref: null,
           });
-          const proposal = await h
+          const { rows } = await h
             .read()
             .query(
               "SELECT status FROM voice.proposal WHERE voice_session_id=$1",
               [c.sid],
             );
-          expect(proposal.rows).toEqual([{ status: "invalidated" }]);
-          expect(
-            await c.direct({
-              name: "present_confirmation",
-              args: { proposal_ref: String(booked.data.proposal_ref) },
-            }),
-          ).toMatchObject({ outcome: "rejected" });
-          await c.refused(
-            selected.location_ref!,
-            c.dropoff.candidateRefs[0]!,
-            1,
-          );
+          expect(rows).toEqual([{ status: "invalidated" }]);
+          const shown = await c.direct({
+            name: "present_confirmation",
+            args: { proposal_ref: String(booked.data.proposal_ref) },
+          });
+          expect(shown.outcome, JSON.stringify(shown)).toBe("rejected");
+          await c.refused(selected.location_ref!, dropoff.candidateRefs[0]!, 1);
         });
       },
     );

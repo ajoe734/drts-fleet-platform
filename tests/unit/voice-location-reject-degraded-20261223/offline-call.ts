@@ -437,6 +437,7 @@ export function startCall() {
     );
   };
   return {
+    provider,
     answers,
     geo,
     rows,
