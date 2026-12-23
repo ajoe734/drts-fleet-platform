@@ -317,6 +317,7 @@ export class VoiceHandoffQueueRepository {
          AND s.call_id = h.call_id AND s.resource_scope_id = h.resource_scope_id
        WHERE h.state IN ('queued', 'claimed', 'active') AND s.media_state = 'active'
          AND ((s.dialog_state = 'handoff_pending' AND s.control_owner IN ('coordinator', 'handoff'))
+           OR (s.dialog_state = 'handoff_wait' AND s.control_owner = 'ai')
            OR (s.dialog_state = 'human_controlled' AND s.control_owner = 'human' AND h.queue_status = 'connected'))
          AND h.summary #>> '{pbxCarrierRecovery,principalId}' = $1
          AND h.summary #>> '{pbxCarrierRecovery,proof,instance,entityId}' = $2

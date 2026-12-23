@@ -86,6 +86,21 @@ function isPbxOpeningEvent(
   );
 }
 
+/**
+ * `voice.session.media_state` starts at `connecting`. The first write that
+ * can only come from a call whose media is up marks it `active`, inside
+ * that write's own version-checked update. The caller must already have
+ * matched the session's lease. A closed session, and one whose media has
+ * ended or is reconnecting, is left alone.
+ */
+export function confirmedMediaPatch(
+  session: Pick<VoiceSessionRecord, "dialogState" | "mediaState">,
+): Pick<SessionControlPatch, "mediaState"> {
+  return session.mediaState === "connecting" && session.dialogState !== "closed"
+    ? { mediaState: "active" }
+    : {};
+}
+
 export type ControlCutoff = {
   mediaEpoch: number;
   controlSequence: number;
@@ -855,8 +870,11 @@ export class VoiceSessionService {
       }
     }
 
+    // Every applied control event is caller speech, a key press, playback or
+    // recording evidence from the attached leg, under the current lease.
     const patch: SessionControlPatch = {
       lastAppliedControlSequence: appliedThrough,
+      ...confirmedMediaPatch(session),
     };
     if (sawSpeechStart) {
       // SD §5.4: a newly-applied speech-start marks pendingInput and opens a

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { PbxAgentDialResult, PbxAnsweredAgentLeg, PbxPreparedAgentBridge } from "../handoff/pbx-agent-leg";
 
 import type { PbxPairedCapture } from "../recording/pbx-paired-pcm";
-import type { CompletePbxHandoffCommand, PbxCarrierRecoveryProof, PbxHandoffAttempt, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
+import type { CompletePbxHandoffCommand, GetSessionResult, PbxCarrierRecoveryProof, PbxHandoffAttempt, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
 
 import { AriHttpClient } from "./ari-http-client";
 import { AriEventStreamClient } from "./ari-event-stream";
@@ -115,6 +115,19 @@ function handoffBridgeProof(
     carrierChannelId: leg.carrierChannelId, agentChannelId: leg.agentChannelId,
     relayChannelId: prepared.relayChannelId, bridgeId: prepared.bridgeId, endpointName,
   };
+}
+
+/** The caller is waiting for a human, with the AI still answering, or a
+ * human is being connected. Same rule as `isWaitingOrPendingHandoffSession`
+ * in apps/api's `voice-handoff.service.ts`, which checks it again under the
+ * session lock before anything is closed. */
+function isWaitingOrPendingHandoffSession(
+  session: Pick<GetSessionResult["session"], "controlOwner" | "dialogState">,
+): boolean {
+  return session.dialogState === "handoff_wait"
+    ? session.controlOwner === "ai"
+    : session.dialogState === "handoff_pending" &&
+        (session.controlOwner === "coordinator" || session.controlOwner === "handoff");
 }
 
 /**
@@ -1112,8 +1125,7 @@ export class PbxGateway extends EventEmitter {
           if (recovery && !await this.isCurrentPbxCarrierRecovery(sessionId, recovery.observedInstance, signal)) return;
           if (!await this.controller.verifyHandoffChannelGone(evidence.carrierChannelId, signal)) continue;
           const { session } = await api.getSession(sessionId, signal);
-          const pending = session.dialogState === "handoff_pending" &&
-            (session.controlOwner === "coordinator" || session.controlOwner === "handoff");
+          const pending = isWaitingOrPendingHandoffSession(session);
           const human = recovery && session.dialogState === "human_controlled" && session.controlOwner === "human";
           if (session.voiceSessionId !== sessionId || session.mediaState !== "active" || (!pending && !human)) return;
           const capability = await api.issueCapability({
