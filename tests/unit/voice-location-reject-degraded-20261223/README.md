@@ -72,3 +72,43 @@ PR #4412 的 `withEarlierRejections` 在交易內沿用否決。本卡讓降級�
 | 不合法的 refine 不寫入                | refine 的前置核對           | 不寫入 → 不寫入                   | `records nothing for a refine that is not valid`                         |
 | 整次 refine 只前進一版，worker 仍追蹤 | `upsertLocationTask` 的退版 | 加一 → 加一                       | `advances the version once …`                                            |
 | 補做期間才否決                        | `selectsRejectedPlace`      | 建立提案 → 拒絕、0 筆提案         | `never chooses a place turned down while …`                              |
+
+### 執行結果
+
+環境：本 VM，未啟動資料庫，未呼叫供應商。舊版為 `8136dd566`（已含 PR #4412），修正版的正式程式為
+`013d7e952`，其後只改本文件。
+
+| 範圍                                              |  通過 | 失敗 |             略過 |
+| ------------------------------------------------- | ----: | ---: | ---------------: |
+| 本卡離線測試                                      |    55 |    0 |                0 |
+| 同一套離線測試在舊版                              |     9 |   46 |                0 |
+| 既有地點、語音與契約測試（262 個檔案中的 261 個） | 7,110 |    0 | 74，另 2 項 todo |
+| 本卡真 PostgreSQL 測試                            |     — |    — | 32，待 hosted CI |
+| API 型別、本卡測試型別、eslint、prettier          |  通過 |    0 |                — |
+
+- **舊版通過的 9 項**都是原本就正確的行為，例如否決上車不影響下車、供應商正常時只前進一版。
+- **高負載下有 3 項逾時或即時播放失敗**，單獨重跑全過，上表已計入。檔案為
+  `voice-gemini-confirmation-preempt-20261217/main-session-preempt`（同檔第一次單獨重跑又有另一項失敗，
+  第二次 102 項全過）、`ops-terminal-lifecycle-20261105/terminal-work-items`、
+  `voice-callback-http-workbench-20261018/callback-null-deadline`。三者都不引用本卡修改的程式。
+- **未完成的 1 個檔案**是 `system-remediation/sr-live-driver-001/evidence`：本機單獨執行 55 秒仍無結果。
+  它是司機端證據檢查，不引用本卡修改的程式，由 hosted CI 執行。
+- **突變檢查**：逐一改壞 15 項條件，每一項都有測試失敗；不改動時 55 項全過。
+
+```bash
+# 離線
+pnpm exec vitest run tests/unit/voice-location-reject-degraded-20261223
+# 真 PostgreSQL（ci-integ 的 *r03-* 關卡會執行，並要求實跑數大於 0、沒有略過）
+UV_BOOKING_TEST_DATABASE_URL=postgresql://… pnpm exec vitest run \
+  tests/integration/voice-customer-service/r03-location-reject-degraded.integration.test.ts
+```
+
+## 限制
+
+- **真 PostgreSQL 測試尚未實跑**。依工單要求，本 VM 不啟動資料庫，要等 hosted CI 執行 32 項才有證據。
+- 重連後的還原問題見上方 F3 一節。
+- 查詢途中該次呼叫逾時，否決會保留，但 worker 仍依既有規則處理沒有結果的呼叫，本卡沒有改。
+- 記錄否決時若通話狀態已變（來電者又開口、換手），寫入會被既有檢查擋下，與其他地點修改相同。
+- 降級時同一次 `refine` 帶的新線索不會保存，模型要在供應商恢復後重送。
+- 「同一地點」以供應商的地點識別碼判斷，沿用既有規則。
+- 沒有以真實模型重跑。
