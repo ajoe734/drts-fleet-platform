@@ -28,6 +28,7 @@ import {
   verifyCallbackContact,
 } from "../voice-r03-callback-recipient-20261210/verified-callback";
 import {
+  callerFrame,
   callerFrames,
   echoLine,
   echoTail,
@@ -36,6 +37,8 @@ import {
   judged,
   judgedAudio,
   promptFrames,
+  spokenFrames,
+  spokenPrompt,
   startCall,
   turnComplete,
   type Api,
@@ -538,6 +541,60 @@ describe.skipIf(!connectionString)(
           expect(await f.stored()).toEqual(confirmed);
         },
       );
+
+      // Review of 111728229: 300 ms of quiet recorded speech resembled the
+      // summary by chance, was dropped as our echo, and 好 stored a callback.
+      it.each([
+        ["r05-barge-in", 150, "b04-cancel", 0],
+        ["b02-reservation", 100, "h05-withdraw-handoff", 515],
+      ] as const)(
+        "stores nothing if our waveform check takes it for a copy: %s (%i packets), %s from packet %i",
+        async (summary, max, speech, from) => {
+          const prompt = spokenPrompt(summary, max);
+          const f = await start({
+            prompt,
+            beforeArm: () => wait(prompt.length * 20).then(() => undefined),
+          });
+          await wait(200);
+          for (const frame of spokenFrames(speech, from, 15, 250)) {
+            f.call.inbound([frame]);
+            await wait(18);
+          }
+          f.call.silence(20);
+          await wait(400);
+          expect(await f.answer("confirm", "好，謝謝")).toMatchObject({
+            outcome: "ok",
+            data: { decision_status: "unclear" },
+          });
+          expect(f.contexts.some((c) => c.confirmationUtterance)).toBe(false);
+          expect(f.call.spoken()).toEqual([REASK]);
+          expect(await f.stored()).toEqual(untouched);
+
+          await f.repeatQuestion();
+          expect((await f.answer("confirm", "好，謝謝")).outcome).toBe("ok");
+          expect(await f.stored()).toEqual(confirmed);
+        },
+      );
+    });
+
+    it("accepts the first consent although the line was noisy before the summary started", async () => {
+      const prompt = promptFrames(50);
+      const noise = (count: number) =>
+        Array.from({ length: count }, () => callerFrame(90, 611));
+      const f = await start({
+        prompt,
+        async playAudio(_input, _signal, onTransmitted) {
+          call!.inbound(noise(15));
+          for (const frame of prompt) onTransmitted?.(frame);
+          call!.inbound(noise(prompt.length));
+          await wait(prompt.length * 20);
+          return true;
+        },
+      });
+      f.call.inbound(noise(10));
+      const loud = Array(14).fill(2_000);
+      expect((await f.answer("confirm", "好", loud)).outcome).toBe("ok");
+      expect(await f.stored()).toEqual(confirmed);
     });
 
     const AMBIGUOUS = "CONFIRMATION_SOURCE_AMBIGUOUS";
