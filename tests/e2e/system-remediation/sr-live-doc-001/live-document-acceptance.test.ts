@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { validatePlacardArtifact } from "./placard-validator";
 import { fetchAndValidateReport } from "./report-validator";
 
 import {
@@ -1169,10 +1170,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         expect(placardOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
         // Verify version/public info with printable content using real PDF parser
-        const placardText = await extractPdfText(placardOutcome.bytes!);
-        expect(placardText).toContain(placard.versionCode);
-        expect(placardText).toContain(placard.publicInfoVersionId);
-        expect(placardText).toContain(placard.subjectId);
+        await validatePlacardArtifact(placard, placardOutcome.bytes!);
 
         // R5: Exercise same-version re-download (refresh)
         const refreshRes = await fetch(
@@ -1206,10 +1204,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         expect(sha256Hex(refreshOutcome.bytes!)).toBe(refreshedHash);
         expect(refreshOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
-        const refreshedText = await extractPdfText(refreshOutcome.bytes!);
-        expect(refreshedText).toContain(refreshedPlacard.versionCode);
-        expect(refreshedText).toContain(refreshedPlacard.publicInfoVersionId);
-        expect(refreshedText).toContain(refreshedPlacard.subjectId);
+        await validatePlacardArtifact(refreshedPlacard, refreshOutcome.bytes!);
       },
     );
   });
