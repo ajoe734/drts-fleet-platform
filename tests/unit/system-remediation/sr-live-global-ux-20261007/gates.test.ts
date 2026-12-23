@@ -497,7 +497,7 @@ describe("locale intent and source mapping", () => {
         "apps/api/src/modules/tenant-partner/tenant-partner.service.ts",
     });
     const plan = scaffoldPlan(manifest);
-    expect(Object.keys(plan.recipes)).toHaveLength(10);
+    expect(Object.keys(plan.recipes)).toHaveLength(34);
     expect(() => validatePlan(plan, manifest)).toThrow("missing/expired");
     validatePlan(
       {
@@ -741,7 +741,7 @@ describe("locale intent and source mapping", () => {
         expect(recipe.mask).toEqual([]);
       }
     }
-    expect(Object.keys(plan.recipes)).toHaveLength(10);
+    expect(Object.keys(plan.recipes)).toHaveLength(34);
     // Each screen-role pair needs eight UI states, two locales and three widths.
     const expectedRecipes = manifest.screens.reduce(
       (count, screen) => count + screen.roles.length * 8,
@@ -790,7 +790,227 @@ describe("locale intent and source mapping", () => {
       Object.keys(plan.recipes).filter((key) =>
         key.startsWith("enterprise-dispatch-web:"),
       ),
-    ).toHaveLength(4);
+    ).toHaveLength(28);
+  });
+
+  it("authors default recipes for all six static Enterprise gate pages while preserving auth-required and unapproved draft guards", () => {
+    const manifest = authoringInventory;
+    const plan = scaffoldPlan(manifest);
+    const roles = [
+      "tenant_admin",
+      "tenant_ops_admin",
+      "tenant_finance_admin",
+      "tenant_viewer",
+    ] as const;
+    const newGates = [
+      {
+        kind: "suspended",
+        route: "/suspended",
+        text: {
+          "zh-TW": "目前沒有使用權限",
+          "en-US": "Access is not available right now",
+        },
+      },
+      {
+        kind: "approval-pending",
+        route: "/approval-pending",
+        text: {
+          "zh-TW": "申請已送出，等待審批",
+          "en-US": "Request submitted, waiting for approval",
+        },
+      },
+      {
+        kind: "approval-rejected",
+        route: "/approval-rejected",
+        text: {
+          "zh-TW": "審批未通過",
+          "en-US": "Approval rejected",
+        },
+      },
+      {
+        kind: "quota-blocked",
+        route: "/quota-blocked",
+        text: {
+          "zh-TW": "額度或政策限制",
+          "en-US": "Quota or policy restriction",
+        },
+      },
+      {
+        kind: "no-supply",
+        route: "/no-supply",
+        text: {
+          "zh-TW": "目前無法派車",
+          "en-US": "No dispatch available right now",
+        },
+      },
+      {
+        kind: "degraded",
+        route: "/degraded",
+        text: {
+          "zh-TW": "服務暫時降級",
+          "en-US": "Service is temporarily degraded",
+        },
+      },
+    ] as const;
+    const allRoutes = ["/auth-required", ...newGates.map((g) => g.route)];
+    const enterpriseKeys = Object.keys(plan.recipes).filter((key) =>
+      key.startsWith("enterprise-dispatch-web:"),
+    );
+    expect(enterpriseKeys.sort()).toEqual(
+      allRoutes
+        .flatMap((route) =>
+          roles.map(
+            (role) => `enterprise-dispatch-web:${route}|${role}|default`,
+          ),
+        )
+        .sort(),
+    );
+    for (const role of roles) {
+      expect(
+        plan.recipes[`enterprise-dispatch-web:/auth-required|${role}|default`],
+      ).toEqual({
+        route: "/auth-required",
+        finalPath: "/auth-required",
+        ready: "h1",
+        expectedStatus: 200,
+        stateProof: {
+          selector: "h1",
+          text: {
+            "zh-TW": "需要重新登入",
+            "en-US": "Sign-in required again",
+          },
+          source: "apps/enterprise-dispatch-web/app/auth-required/page.tsx",
+        },
+        steps: { "zh-TW": [], "en-US": [] },
+        formats: { "zh-TW": [], "en-US": [] },
+        noFormatsReason:
+          "EnterpriseGatePage auth-required has instructions/actions, no date or money amount; verify against frozen source during review.",
+        mask: [],
+      });
+    }
+    for (const spec of newGates) {
+      for (const role of roles) {
+        const recipe =
+          plan.recipes[
+            `enterprise-dispatch-web:${spec.route}|${role}|default`
+          ]!;
+        expect(recipe).toMatchObject({
+          route: spec.route,
+          finalPath: spec.route,
+          ready: "h1",
+          expectedStatus: 200,
+          stateProof: {
+            selector: "h1",
+            text: spec.text,
+            source: `apps/enterprise-dispatch-web/app/${spec.kind}/page.tsx`,
+          },
+          steps: { "zh-TW": [], "en-US": [] },
+          formats: { "zh-TW": [], "en-US": [] },
+          mask: [],
+        });
+        expect(recipe.noFormatsReason).toMatch(/card body/i);
+        expect(recipe.noFormatsReason).toMatch(/EnterpriseShell/);
+        expect(recipe.noFormatsReason).toMatch(/timeZone/i);
+        expect(recipe.noFormatsReason).toMatch(/unverified/i);
+        expect(recipe.noFormatsReason).not.toMatch(
+          /whole page has no time|entire page has no time/i,
+        );
+      }
+    }
+    expect(Object.keys(plan.recipes)).toHaveLength(34);
+    expect(
+      JSON.parse(
+        readFileSync(
+          "tests/e2e/system-remediation/sr-live-global-ux-20261007/applicability.json",
+          "utf8",
+        ),
+      ),
+    ).toEqual([]);
+    expect(plan.approvalRef).toBe("");
+    expect(plan.expiresAt).toBe("1970-01-01T00:00:00Z");
+    expect(plan.sandboxOnly).toBe(true);
+    expect(() => validatePlan(plan, manifest)).toThrow("missing/expired");
+    validatePlan(
+      {
+        ...plan,
+        approvalRef: "unit-only-not-live-approval",
+        expiresAt: "2099-01-01T00:00:00Z",
+      },
+      manifest,
+    );
+  });
+
+  it("skips only the mismatched Enterprise gate screen on runtime SHA drift and preserves auth-required source checks", () => {
+    const head = realExecFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const manifest = authoringInventory;
+    const driftCases = [
+      {
+        skippedRoute: "/suspended",
+        file: "apps/enterprise-dispatch-web/app/suspended/page.tsx",
+        alter: (source: string) =>
+          source.replace('kind="suspended"', 'kind="degraded"'),
+      },
+      {
+        skippedRoute: "/quota-blocked",
+        file: "apps/enterprise-dispatch-web/lib/enterprise-route-config.ts",
+        alter: (source: string) =>
+          source.replace(
+            't("gate.quotaBlocked.title"',
+            't("gate.degraded.title"',
+          ),
+      },
+      {
+        skippedRoute: "/no-supply",
+        file: "apps/enterprise-dispatch-web/lib/translations.ts",
+        alter: (source: string) =>
+          source.replace(
+            '"gate.noSupply.title": "目前無法派車"',
+            '"gate.noSupply.title": "暫停派車"',
+          ),
+      },
+      {
+        skippedRoute: "/degraded",
+        file: "apps/enterprise-dispatch-web/lib/translations.ts",
+        alter: (source: string) =>
+          source.replace(
+            '"gate.degraded.title": "Service is temporarily degraded"',
+            '"gate.degraded.title": "Service degraded"',
+          ),
+      },
+    ] as const;
+
+    for (const drift of driftCases) {
+      alterSource(head, drift.file, drift.alter);
+      const plan = scaffoldPlan(manifest);
+      const keys = Object.keys(plan.recipes);
+      expect(
+        keys.filter((key) =>
+          key.startsWith(`enterprise-dispatch-web:${drift.skippedRoute}|`),
+        ),
+      ).toEqual([]);
+      expect(
+        keys.filter((key) => key.startsWith("enterprise-dispatch-web:")),
+      ).toHaveLength(24);
+      expect(
+        keys.filter((key) => key.startsWith("agency-portal-web:")),
+      ).toHaveLength(6);
+      expect(keys).toHaveLength(30);
+    }
+
+    alterSource(
+      head,
+      "apps/enterprise-dispatch-web/lib/translations.ts",
+      (source) =>
+        source.replace(
+          '"gate.authRequired.title": "需要重新登入"',
+          '"gate.authRequired.title": "請登入"',
+        ),
+    );
+    expect(() => scaffoldPlan(manifest)).toThrow(
+      "example source strings changed",
+    );
   });
 
   it("binds tenant role discovery to the requested catalog SHA and rejects Fleet/Agency roles", () => {
