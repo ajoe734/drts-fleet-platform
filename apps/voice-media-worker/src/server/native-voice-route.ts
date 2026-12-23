@@ -232,9 +232,10 @@ interface PendingNativeOutput {
 
 const DEFAULT_MAX_BUFFERED_AUDIO_MS = 10_000;
 export const MAX_NATIVE_READBACK_AUDIO_MS = 30_000;
-/** Covers synthesis, real-time playout of the longest readback and its API
- * acknowledgement. A tool call's own deadline is far shorter than playout. */
-const NATIVE_READBACK_DEADLINE_MS = 45_000;
+/** Covers synthesis (up to 15 s), real-time playout of the longest readback
+ * (30 s) and its API acknowledgement (10 s). A tool call's own deadline is far
+ * shorter than playout. */
+const NATIVE_READBACK_DEADLINE_MS = 55_000;
 /** Conservative default for 8-bit G.711 samples; real calibration is the
  * live-acceptance task's concern (UV-EXEC-027/028), not this wiring. */
 const DEFAULT_VAD_RMS_THRESHOLD = 400;

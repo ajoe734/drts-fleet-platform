@@ -833,8 +833,8 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertEqual(_git(workspace, "rev-parse", "--is-inside-work-tree").stdout.strip(), "true")
             self.assertEqual(_git(workspace, "branch", "--show-current").stdout.strip(), "")
             self.assertIn("isolated coordination worktree", request.message)
-            self.assertIn("must not start product development servers", request.message)
-            self.assertIn("pnpm exec playwright", request.message)
+            self.assertIn("verify pages yourself", request.message)
+            self.assertNotIn("must not start product development servers", request.message)
             self.assertEqual(request.metadata["workspace_root"], str(workspace))
 
     def test_provisions_node_modules_for_created_and_reused_coordination_worktrees(self) -> None:
@@ -1892,18 +1892,16 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertIn("isolated, detached review workspace", request.message)
             self.assertNotIn("canonical workspace; this is a report/evidence review", request.message)
 
-    def test_vm_restriction_notice_present_on_every_reviewer_workspace_branch(self) -> None:
+    def test_acceptance_notice_present_on_every_reviewer_workspace_branch(self) -> None:
         """ORCH-ORPHAN-PR-LAND-20260924 F2 regression.
 
-        The VM-runtime restriction (no `pnpm dev`/Playwright/Docker Compose
-        servers) was moved into `attach_workspace_metadata` for #2059, but
-        the #2114 rewrite of this function only threaded it into the
-        owner-isolated and coordination-isolated branches. Every
-        `is_reviewer` branch -- isolated detached, canonical fallback,
-        unresolvable pinned candidate, and the noncanonical-report canonical
-        branch -- silently dropped it, so a reviewer VM dispatch carried no
-        restriction at all. Assert it on every branch directly through the
-        production function, not just the two that already had coverage.
+        A notice added to `attach_workspace_metadata` once reached only the
+        owner-isolated and coordination-isolated branches, and every
+        `is_reviewer` branch silently dropped it. The notice now tells
+        workers to verify pages themselves (user instruction 2026-12-23,
+        which removed the VM restriction), and a reviewer who misses it would
+        send the task back for a person. Assert it on every branch directly
+        through the production function.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "repo"
@@ -1915,7 +1913,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             isolated.mkdir(parents=True)
 
             def notice_present(message: str) -> bool:
-                return "VM restriction" in message and "pnpm exec playwright" in message
+                return "verify pages yourself" in message and "VM restriction" not in message
 
             # isolated, detached review workspace
             r1 = supervisor.DeliveryRequest(
@@ -1926,7 +1924,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             supervisor.attach_workspace_metadata(
                 config, r1, isolated, "deadbeefcafe", "dev", "created_review_worktree",
             )
-            self.assertTrue(notice_present(r1.message), "isolated reviewer workspace missing VM restriction")
+            self.assertTrue(notice_present(r1.message), "isolated reviewer workspace missing acceptance notice")
 
             # canonical fallback (isolated review workspace could not be created)
             r2 = supervisor.DeliveryRequest(
@@ -1937,7 +1935,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             supervisor.attach_workspace_metadata(
                 config, r2, canonical_root, "deadbeefcafe", "dev", "fallback_canonical",
             )
-            self.assertTrue(notice_present(r2.message), "reviewer canonical fallback missing VM restriction")
+            self.assertTrue(notice_present(r2.message), "reviewer canonical fallback missing acceptance notice")
 
             # unresolvable pinned candidate
             r3 = supervisor.DeliveryRequest(
@@ -1948,7 +1946,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             supervisor.attach_workspace_metadata(
                 config, r3, canonical_root, "deadbeefcafe", "dev", "unresolvable_pinned_candidate",
             )
-            self.assertTrue(notice_present(r3.message), "unresolvable pinned candidate missing VM restriction")
+            self.assertTrue(notice_present(r3.message), "unresolvable pinned candidate missing acceptance notice")
 
             # noncanonical report/evidence review, no Git candidate to isolate
             r4 = supervisor.DeliveryRequest(
@@ -1962,7 +1960,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             supervisor.attach_workspace_metadata(
                 config, r4, canonical_root, None, None, "fallback_canonical",
             )
-            self.assertTrue(notice_present(r4.message), "report/evidence review missing VM restriction")
+            self.assertTrue(notice_present(r4.message), "report/evidence review missing acceptance notice")
 
 
 class RunOnceSupervisorStateTests(unittest.TestCase):
