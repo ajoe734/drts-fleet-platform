@@ -8,10 +8,12 @@ import {
 } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -38,6 +40,25 @@ export const FORBIDDEN_FORMAL_ACCEPTANCE_KEYS = Object.freeze([
   "role_scoped_artifact_download",
   "independent_signature_verification",
   "live_candidate_sha",
+]);
+
+export const TRACKED_NEXT_ENV_FILES = Object.freeze([
+  "apps/bank-console-web/next-env.d.ts",
+  "apps/tenant-console-web/next-env.d.ts",
+  "apps/platform-admin-web/next-env.d.ts",
+]);
+
+export const REQUIRED_COMPILED_ARTIFACTS = Object.freeze([
+  "apps/api/dist/main.js",
+  "packages/contracts/dist/index.js",
+  "packages/control-plane-auth/dist/index.js",
+]);
+
+export const WORKSPACE_APPS = Object.freeze([
+  "apps/api",
+  "apps/bank-console-web",
+  "apps/tenant-console-web",
+  "apps/platform-admin-web",
 ]);
 
 export const EXPECTED_LIVE_CASE_TITLES = Object.freeze([
@@ -102,6 +123,245 @@ export function assertLoopbackOrigin(rawOrigin, label = "origin") {
     );
   }
   return parsed.origin;
+}
+
+export function assertLoopbackDatabaseUrl(rawUrl, label = "DATABASE_URL") {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new Error(`${label} is required and cannot be empty.`);
+  }
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep > 0) {
+    const afterScheme = trimmed.slice(schemeSep + 3);
+    const authority = afterScheme.split(/[/?#]/, 1)[0] ?? "";
+    const atIndex = authority.lastIndexOf("@");
+    const hostPortSegment =
+      atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+    if (hostPortSegment.includes(",")) {
+      throw new Error(
+        `${label} must not use multi-host connection strings for local acceptance.`,
+      );
+    }
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${label} is not a valid URL.`);
+  }
+  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
+    throw new Error(
+      `${label} must use postgres:// or postgresql:// protocol for local acceptance, got ${parsed.protocol}`,
+    );
+  }
+
+  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(
+      `${label} must target a loopback host (127.0.0.1, localhost, ::1), got ${parsed.hostname || "<empty>"}`,
+    );
+  }
+
+  for (const paramName of ["host", "hostaddr"]) {
+    for (const rawParam of parsed.searchParams.getAll(paramName)) {
+      for (const candidate of rawParam.split(",")) {
+        const host = candidate.trim().toLowerCase();
+        if (host && !LOOPBACK_HOSTS.has(host)) {
+          throw new Error(
+            `${label} query parameter "${paramName}" must target a loopback host (127.0.0.1, localhost, ::1), got ${host}`,
+          );
+        }
+      }
+    }
+  }
+
+  return trimmed;
+}
+
+export function resolveDatabaseConfig({
+  databaseUrl = "",
+  noManageDb = false,
+} = {}) {
+  const trimmed = typeof databaseUrl === "string" ? databaseUrl.trim() : "";
+  if (noManageDb && !trimmed) {
+    throw new Error(
+      "--no-manage-db requires DATABASE_URL to be set to a loopback PostgreSQL URL.",
+    );
+  }
+  if (trimmed) {
+    assertLoopbackDatabaseUrl(trimmed, "DATABASE_URL");
+  }
+  return {
+    manageDb: !trimmed && !noManageDb,
+    externalDbUrl: trimmed,
+  };
+}
+
+export function resolveCandidateShaBinding({
+  envCandidateSha = "",
+  headSha,
+} = {}) {
+  if (!FULL_SHA_RE.test(headSha ?? "")) {
+    throw new Error(
+      `Invalid git HEAD SHA: "${headSha}" (expected 40-character lowercase hex).`,
+    );
+  }
+  const requested =
+    typeof envCandidateSha === "string" ? envCandidateSha.trim() : "";
+  if (requested) {
+    if (!FULL_SHA_RE.test(requested)) {
+      throw new Error(
+        `Invalid CANDIDATE_SHA: "${requested}" (expected 40-character lowercase hex matching git HEAD ${headSha}).`,
+      );
+    }
+    if (requested !== headSha) {
+      throw new Error(
+        `CANDIDATE_SHA mismatch: "${requested}" does not match git HEAD "${headSha}". Refusing to run with unbound SHA.`,
+      );
+    }
+  }
+  return headSha;
+}
+
+export function parseTrackedDirtyFiles(porcelainOutput = "") {
+  const files = String(porcelainOutput ?? "")
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0 && !line.startsWith("?? "))
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean);
+  return {
+    tracked_dirty: files.length > 0,
+    tracked_dirty_files: files,
+  };
+}
+
+export function getTrackedDirtyState(repoRoot = REPO_ROOT) {
+  const res = runCommandOrThrow(
+    "git",
+    ["status", "--porcelain=v1", "--untracked-files=no"],
+    { cwd: repoRoot, timeout: 10000 },
+  );
+  return parseTrackedDirtyFiles(res.stdout);
+}
+
+export function checkWorkspacePrerequisites(repoRoot = REPO_ROOT) {
+  const issues = [];
+
+  for (const relArtifact of REQUIRED_COMPILED_ARTIFACTS) {
+    const absArtifact = join(repoRoot, relArtifact);
+    if (!existsSync(absArtifact)) {
+      issues.push(`missing compiled artifact: ${relArtifact}`);
+    }
+  }
+
+  for (const app of WORKSPACE_APPS) {
+    const appPkgPath = join(repoRoot, app, "package.json");
+    if (!existsSync(appPkgPath)) {
+      issues.push(`${app}: missing package.json`);
+      continue;
+    }
+    let appPkg;
+    try {
+      appPkg = JSON.parse(readFileSync(appPkgPath, "utf8"));
+    } catch (err) {
+      issues.push(
+        `${app}: unreadable package.json (${err instanceof Error ? err.message : String(err)})`,
+      );
+      continue;
+    }
+    const deps = new Set(
+      Object.keys({
+        ...(appPkg.dependencies ?? {}),
+        ...(appPkg.devDependencies ?? {}),
+      }).filter((name) => name.startsWith("@drts/")),
+    );
+    if (app.endsWith("-web")) {
+      deps.add("next");
+    }
+
+    for (const dep of Array.from(deps).sort()) {
+      const depDir = join(repoRoot, app, "node_modules", dep);
+      const depPkgPath = join(depDir, "package.json");
+      if (!existsSync(depPkgPath)) {
+        let detail = "";
+        try {
+          if (lstatSync(depDir).isSymbolicLink()) {
+            detail = ` (dangling symlink -> ${readlinkSync(depDir)})`;
+          }
+        } catch {
+          // missing path, no symlink target to report
+        }
+        issues.push(`${app}: cannot resolve ${dep}${detail}`);
+        continue;
+      }
+      if (dep.startsWith("@drts/")) {
+        try {
+          const depPkg = JSON.parse(readFileSync(depPkgPath, "utf8"));
+          if (typeof depPkg.main === "string" && depPkg.main.trim()) {
+            const entryPath = join(depDir, depPkg.main);
+            if (!existsSync(entryPath)) {
+              issues.push(
+                `${app}: ${dep} missing compiled entry ${depPkg.main}`,
+              );
+            }
+          }
+        } catch (err) {
+          issues.push(
+            `${app}: unreadable ${dep}/package.json (${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new Error(
+      [
+        "Workspace preflight failed before starting any service:",
+        ...issues.map((item) => `- ${item}`),
+        "",
+        "See prerequisites in docs/04-uat/system-remediation-20260906/SR-LIVE-DOC-001.md:",
+        "1. Relink apps/{api,bank-console-web,tenant-console-web,platform-admin-web}/node_modules/@drts/* inside this isolated worktree (do not modify the canonical root).",
+        "2. Run: pnpm --filter @drts/contracts --filter @drts/control-plane-auth --filter @drts/api build",
+      ].join("\n"),
+    );
+  }
+
+  return { ok: true };
+}
+
+export function snapshotTrackedFiles(
+  repoRoot = REPO_ROOT,
+  relativePaths = TRACKED_NEXT_ENV_FILES,
+) {
+  return relativePaths.map((relativePath) => {
+    const absPath = join(repoRoot, relativePath);
+    if (existsSync(absPath)) {
+      return {
+        relativePath,
+        absPath,
+        existed: true,
+        bytes: readFileSync(absPath),
+      };
+    }
+    return { relativePath, absPath, existed: false, bytes: null };
+  });
+}
+
+export function restoreTrackedFiles(snapshot = []) {
+  const restored = [];
+  for (const entry of snapshot) {
+    if (!entry?.existed || !entry.bytes) {
+      continue;
+    }
+    const needsRestore =
+      !existsSync(entry.absPath) ||
+      !readFileSync(entry.absPath).equals(entry.bytes);
+    if (needsRestore) {
+      writeFileSync(entry.absPath, entry.bytes);
+      restored.push(entry.relativePath);
+    }
+  }
+  return restored;
 }
 
 export function validateLocalAcceptanceInputs(input = {}) {
@@ -327,6 +587,8 @@ export function buildLocalAcceptanceEvidence({
   exitCode = 1,
   secrets = [],
   notes = [],
+  gitState = { tracked_dirty: false, tracked_dirty_files: [] },
+  interruptedBySignal = null,
 }) {
   if (!FULL_SHA_RE.test(candidateSha ?? "")) {
     throw new Error(
@@ -345,8 +607,14 @@ export function buildLocalAcceptanceEvidence({
     recorded_at: new Date().toISOString(),
     candidate_sha: candidateSha,
     workflow_sha: workflowSha || candidateSha,
+    git_tracked_dirty: Boolean(gitState?.tracked_dirty),
+    git_tracked_dirty_files: Array.isArray(gitState?.tracked_dirty_files)
+      ? [...gitState.tracked_dirty_files]
+      : [],
+    interrupted_by_signal: interruptedBySignal,
     vitest_exit_code: exitCode,
-    overall_passed: exitCode === 0 && liveCases.allFivePassed,
+    overall_passed:
+      !interruptedBySignal && exitCode === 0 && liveCases.allFivePassed,
     services,
     synthetic_data: syntheticData,
     live_cases: liveCases,
@@ -414,15 +682,13 @@ function createSignedControlledDownloadPath({
   return `${host}/${encodeURIComponent(kind)}/${encodeURIComponent(subjectId)}?${searchParams.toString()}`;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     evidenceOut:
       process.env.SR_LIVE_DOC_LOCAL_EVIDENCE_PATH || DEFAULT_EVIDENCE_PATH,
     logOut: process.env.SR_LIVE_DOC_LOCAL_LOG_PATH || DEFAULT_LOG_PATH,
     runLabel: process.env.SR_LIVE_DOC_LOCAL_RUN_LABEL || "local-run",
     noManageDb: false,
-    ephemeralDb: true,
-    keepRunningOnFail: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -434,8 +700,6 @@ function parseCliArgs(argv) {
       opts.runLabel = argv[++i];
     } else if (arg === "--no-manage-db") {
       opts.noManageDb = true;
-    } else if (arg === "--no-ephemeral-db") {
-      opts.ephemeralDb = false;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -798,18 +1062,28 @@ function unwrapData(envelope) {
 
 async function runLocalStackAcceptance() {
   const opts = parseCliArgs(process.argv.slice(2));
-  const candidateSha = process.env.CANDIDATE_SHA?.trim() || getHeadSha();
+  const headSha = getHeadSha();
+  const candidateSha = resolveCandidateShaBinding({
+    envCandidateSha: process.env.CANDIDATE_SHA,
+    headSha,
+  });
   const workflowSha = process.env.WORKFLOW_SHA?.trim() || candidateSha;
-  if (!FULL_SHA_RE.test(candidateSha)) {
-    throw new Error(`Invalid CANDIDATE_SHA: "${candidateSha}"`);
+  if (!FULL_SHA_RE.test(workflowSha)) {
+    throw new Error(`Invalid WORKFLOW_SHA: "${workflowSha}"`);
   }
 
+  const dbConfig = resolveDatabaseConfig({
+    databaseUrl: process.env.DATABASE_URL,
+    noManageDb: opts.noManageDb,
+  });
+  const gitState = getTrackedDirtyState(REPO_ROOT);
+  checkWorkspacePrerequisites(REPO_ROOT);
+  const trackedSnapshot = snapshotTrackedFiles(
+    REPO_ROOT,
+    TRACKED_NEXT_ENV_FILES,
+  );
+
   const apiEntry = join(REPO_ROOT, "apps/api/dist/main.js");
-  if (!existsSync(apiEntry)) {
-    throw new Error(
-      `Missing compiled API entrypoint at ${apiEntry}. Run "pnpm --filter @drts/api build" first.`,
-    );
-  }
 
   const logs = [];
   const secrets = [];
@@ -824,8 +1098,7 @@ async function runLocalStackAcceptance() {
     process.env.POSTGRES_CONTAINER_NAME || "drts-postgres";
   const pgPort = Number(process.env.POSTGRES_PORT || 5432);
   const ephemeralDbName = `sr_live_doc_001_local_${runId}`;
-  const externalDbUrl = process.env.DATABASE_URL?.trim() || "";
-  const manageDb = !externalDbUrl && !opts.noManageDb;
+  const { manageDb, externalDbUrl } = dbConfig;
 
   let startedPostgres = false;
   let createdEphemeralDb = false;
@@ -837,64 +1110,151 @@ async function runLocalStackAcceptance() {
   const publicKeyPath = join(tmpDir, "local-bank-public-key.pem");
   const vitestReportPath = join(tmpDir, "vitest-live-report.json");
 
-  let cleaningUp = false;
-  const cleanup = async () => {
-    if (cleaningUp) return;
-    cleaningUp = true;
-    log(`[cleanup] Stopping ${children.length} local service process(es)...`);
-    await stopChildren(children);
-
-    if (manageDb && createdEphemeralDb) {
-      log(
-        `[cleanup] Dropping ephemeral DB ${ephemeralDbName} (preserving existing volumes)...`,
-      );
-      spawnSync(
-        "docker",
-        [
-          "exec",
-          pgContainerName,
-          "psql",
-          "-U",
-          "postgres",
-          "-d",
-          "postgres",
-          "-c",
-          `DROP DATABASE IF EXISTS "${ephemeralDbName}" WITH (FORCE);`,
-        ],
-        { encoding: "utf8", timeout: 15000 },
-      );
-    }
-
-    if (manageDb && startedPostgres) {
-      log(
-        "[cleanup] Stopping postgres container started by this run (volumes untouched)...",
-      );
-      spawnSync(
-        "docker",
-        ["compose", "-f", "docker-compose.dev.yml", "stop", "postgres"],
-        { cwd: REPO_ROOT, encoding: "utf8", timeout: 30000 },
-      );
-    }
-
-    rmSync(tmpDir, { recursive: true, force: true });
-    log("[cleanup] Removed temp directory and ephemeral key material.");
-  };
-
-  const onSignal = (signal) => {
-    log(`[signal] Received ${signal}; cleaning up...`);
-    cleanup().finally(() => process.exit(130));
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-
   const serviceStatus = {};
   const syntheticData = {};
   const notes = [
     "Environment is local_dev_vm (not shared dev or production).",
     "Local pass does NOT satisfy SR-LIVE-DOC-001 formal acceptance keys.",
   ];
+  if (gitState.tracked_dirty) {
+    notes.push(
+      `Warning: tracked files modified before run: ${gitState.tracked_dirty_files.join(", ")}`,
+    );
+  }
   let vitestReport = null;
   let vitestExitCode = 1;
+  let interruptedBySignal = null;
+  let outputsWritten = false;
+
+  const writeOutputsOnce = () => {
+    if (outputsWritten) return null;
+    outputsWritten = true;
+    const evidence = buildLocalAcceptanceEvidence({
+      candidateSha,
+      workflowSha,
+      runLabel: opts.runLabel,
+      services: serviceStatus,
+      syntheticData,
+      vitestReport,
+      exitCode: vitestExitCode,
+      secrets,
+      notes,
+      gitState,
+      interruptedBySignal,
+    });
+
+    mkdirSync(dirname(opts.evidenceOut), { recursive: true });
+    mkdirSync(dirname(opts.logOut), { recursive: true });
+    const evidenceText = JSON.stringify(evidence, null, 2) + "\n";
+    const logText = redactLocalAcceptanceText(logs.join(""), secrets);
+    writeFileSync(opts.evidenceOut, evidenceText, "utf8");
+    writeFileSync(opts.logOut, logText, "utf8");
+
+    const evidenceSha256 = sha256Hex(evidenceText);
+    const logSha256 = sha256Hex(logText);
+
+    process.stdout.write(
+      `\n=== SR-LIVE-DOC-001-DEV-3 Local Acceptance Summary (${opts.runLabel}) ===\n`,
+    );
+    process.stdout.write(`environment: ${evidence.environment}\n`);
+    process.stdout.write(`candidate_sha: ${evidence.candidate_sha}\n`);
+    process.stdout.write(`git_tracked_dirty: ${evidence.git_tracked_dirty}\n`);
+    if (evidence.interrupted_by_signal) {
+      process.stdout.write(
+        `interrupted_by_signal: ${evidence.interrupted_by_signal}\n`,
+      );
+    }
+    process.stdout.write(
+      `official_acceptance_satisfied: ${evidence.official_acceptance_satisfied}\n`,
+    );
+    process.stdout.write(
+      `live_cases: ${evidence.live_cases.passedCount}/${evidence.live_cases.totalCount} passed (failed=${evidence.live_cases.failedCount}, skipped=${evidence.live_cases.skippedCount}, missing=${evidence.live_cases.missingCount})\n`,
+    );
+    for (const c of evidence.live_cases.cases) {
+      process.stdout.write(`  - [${c.status}] ${c.title}\n`);
+    }
+    process.stdout.write(
+      `evidence: ${opts.evidenceOut} (sha256=${evidenceSha256})\n`,
+    );
+    process.stdout.write(`log:      ${opts.logOut} (sha256=${logSha256})\n`);
+    return evidence;
+  };
+
+  let cleaningUp = false;
+  let cleanupPromise = null;
+  const cleanup = () => {
+    if (cleaningUp) return cleanupPromise;
+    cleaningUp = true;
+    cleanupPromise = (async () => {
+      log(`[cleanup] Stopping ${children.length} local child process(es)...`);
+      await stopChildren(children);
+
+      const restoredFiles = restoreTrackedFiles(trackedSnapshot);
+      if (restoredFiles.length > 0) {
+        log(
+          `[cleanup] Restored tracked next-env files: ${restoredFiles.join(", ")}`,
+        );
+      }
+
+      if (manageDb && createdEphemeralDb) {
+        log(
+          `[cleanup] Dropping ephemeral DB ${ephemeralDbName} (preserving existing volumes)...`,
+        );
+        spawnSync(
+          "docker",
+          [
+            "exec",
+            pgContainerName,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            `DROP DATABASE IF EXISTS "${ephemeralDbName}" WITH (FORCE);`,
+          ],
+          { encoding: "utf8", timeout: 15000 },
+        );
+      }
+
+      if (manageDb && startedPostgres) {
+        log(
+          "[cleanup] Stopping postgres container started by this run (volumes untouched)...",
+        );
+        spawnSync(
+          "docker",
+          ["compose", "-f", "docker-compose.dev.yml", "stop", "postgres"],
+          { cwd: REPO_ROOT, encoding: "utf8", timeout: 30000 },
+        );
+      }
+
+      rmSync(tmpDir, { recursive: true, force: true });
+      log("[cleanup] Removed temp directory and ephemeral key material.");
+    })();
+    return cleanupPromise;
+  };
+
+  const onSignal = (signal) => {
+    if (interruptedBySignal) {
+      return;
+    }
+    interruptedBySignal = signal;
+    vitestExitCode = signal === "SIGTERM" ? 143 : 130;
+    notes.push(`Interrupted by signal ${signal}.`);
+    log(`[signal] Received ${signal}; cleaning up and writing evidence...`);
+    cleanup()
+      .catch((err) => {
+        log(
+          `[cleanup:error] ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        writeOutputsOnce();
+        process.exit(vitestExitCode);
+      });
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   try {
     log(
@@ -1500,8 +1860,32 @@ async function runLocalStackAcceptance() {
       signingSecret: controlledDownloadSecret,
     });
 
-    // 10. Create synthetic report job & wait until completed
-    log("[seed] Creating synthetic trip_summary CSV report job...");
+    // 10. Seed a synthetic incident and generate a non-empty incident_register CSV report job
+    log("[seed] Creating synthetic incident for non-empty incident_register report...");
+    const incidentRes = await fetchJsonOrThrow(
+      `${platformOrigin}/control-plane-proxy/incidents`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: `SR Live Doc Synthetic Incident ${runId}`,
+          description:
+            "Synthetic incident seeded for non-empty report acceptance",
+          category: "other",
+          severity: "low",
+          reportedBy: "pa-admin-001",
+        }),
+      },
+      "create synthetic incident",
+    );
+    const createdIncident = unwrapData(incidentRes.json);
+    const incidentId =
+      createdIncident?.incident_id ?? createdIncident?.incidentId;
+    if (!incidentId) {
+      throw new Error("Created synthetic incident missing incidentId");
+    }
+
+    log("[seed] Creating synthetic incident_register CSV report job...");
     const reportCreateRes = await fetchJsonOrThrow(
       `${platformOrigin}/control-plane-proxy/reports/jobs`,
       {
@@ -1511,7 +1895,7 @@ async function runLocalStackAcceptance() {
           "idempotency-key": `sr-live-doc-report-${runId}`,
         },
         body: JSON.stringify({
-          jobType: "trip_summary",
+          jobType: "incident_register",
           format: "csv",
         }),
       },
@@ -1524,7 +1908,7 @@ async function runLocalStackAcceptance() {
     }
 
     const reportDeadline = Date.now() + 30000;
-    let reportCompleted = false;
+    let completedReportDetail = null;
     while (Date.now() < reportDeadline) {
       const pollRes = await fetchJsonOrThrow(
         `${platformOrigin}/control-plane-proxy/reports/${encodeURIComponent(reportJobId)}`,
@@ -1533,7 +1917,7 @@ async function runLocalStackAcceptance() {
       );
       const jobDetail = unwrapData(pollRes.json);
       if (jobDetail?.status === "completed") {
-        reportCompleted = true;
+        completedReportDetail = jobDetail;
         break;
       }
       if (jobDetail?.status === "failed") {
@@ -1541,10 +1925,31 @@ async function runLocalStackAcceptance() {
       }
       await sleep(500);
     }
-    if (!reportCompleted) {
+    if (!completedReportDetail) {
       throw new Error(`Report job ${reportJobId} did not complete in time`);
     }
+    const reportRows = Array.isArray(completedReportDetail?.rows)
+      ? completedReportDetail.rows
+      : [];
+    if (reportRows.length === 0) {
+      throw new Error(
+        `Report job ${reportJobId} completed with 0 rows; refusing empty report.`,
+      );
+    }
     const reportPath = `/control-plane-proxy/reports/${reportJobId}/artifact`;
+    const probeArtifactRes = await fetch(`${platformOrigin}${reportPath}`);
+    const probeArtifactBytes = Buffer.from(
+      await probeArtifactRes.arrayBuffer(),
+    );
+    if (!probeArtifactRes.ok || probeArtifactBytes.length === 0) {
+      throw new Error(
+        `Report artifact probe failed (status=${probeArtifactRes.status}, bytes=${probeArtifactBytes.length})`,
+      );
+    }
+    const reportColumnCount = Object.keys(reportRows[0] ?? {}).length;
+    log(
+      `[seed] incident_register ready: job_id=${reportJobId} rows=${reportRows.length} columns=${reportColumnCount} bytes=${probeArtifactBytes.length}`,
+    );
 
     // 11. Verify bank statement period exists for acme (tenant-demo-001)
     const statementPeriod = "2026-03";
@@ -1562,7 +1967,13 @@ async function runLocalStackAcceptance() {
       placard_version_id: placardVersionId,
       placard_version_code: placardVersionCode,
       placard_manifest_hash: placardManifestHash,
+      incident_id: incidentId,
       report_job_id: reportJobId,
+      report_job_type: "incident_register",
+      report_format: "csv",
+      report_row_count: reportRows.length,
+      report_column_count: reportColumnCount,
+      report_artifact_bytes: probeArtifactBytes.length,
       report_path: reportPath,
     });
 
@@ -1589,31 +2000,74 @@ async function runLocalStackAcceptance() {
     };
     validateLocalAcceptanceInputs(liveEnv);
 
-    // 13. Run the existing unmodified live-document-acceptance.test.ts directly (no duplicated assertions)
+    // 13. Run the existing live-document-acceptance.test.ts directly (async so SIGINT/SIGTERM stay responsive)
     log(
       "[test] Running existing live-document-acceptance.test.ts against live local services...",
     );
-    const vitestRes = spawnSync(
-      "pnpm",
-      [
-        "exec",
-        "vitest",
-        "run",
-        LIVE_TEST_FILE,
-        "--maxWorkers=1",
-        "--testTimeout=30000",
-        "--reporter=default",
-        "--reporter=json",
-        `--outputFile.json=${vitestReportPath}`,
-      ],
-      {
-        cwd: REPO_ROOT,
-        env: { ...process.env, ...liveEnv, CI: "1" },
-        encoding: "utf8",
-        timeout: 180000,
-      },
-    );
-    vitestExitCode = vitestRes.status ?? 1;
+    const vitestRes = await new Promise((resolveVitest) => {
+      const vitestLogBuffer = [];
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const vitestProc = spawn(
+        "pnpm",
+        [
+          "exec",
+          "vitest",
+          "run",
+          LIVE_TEST_FILE,
+          "--maxWorkers=1",
+          "--testTimeout=30000",
+          "--reporter=default",
+          "--reporter=json",
+          `--outputFile.json=${vitestReportPath}`,
+        ],
+        {
+          cwd: REPO_ROOT,
+          env: { ...process.env, ...liveEnv, CI: "1" },
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      children.push({
+        name: "vitest",
+        proc: vitestProc,
+        logBuffer: vitestLogBuffer,
+      });
+      const timer = setTimeout(() => {
+        if (!settled) {
+          notes.push("Vitest execution timed out after 180000ms.");
+          killProcessGroup(vitestProc, "SIGTERM");
+        }
+      }, 180000);
+      vitestProc.stdout.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stdout += text;
+        vitestLogBuffer.push(text);
+        if (vitestLogBuffer.length > 200) vitestLogBuffer.shift();
+      });
+      vitestProc.stderr.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stderr += text;
+        vitestLogBuffer.push(text);
+        if (vitestLogBuffer.length > 200) vitestLogBuffer.shift();
+      });
+      vitestProc.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveVitest({ status: 1, stdout, stderr: `${stderr}\n${err.message}` });
+      });
+      vitestProc.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveVitest({ status: code ?? 1, stdout, stderr });
+      });
+    });
+    if (!interruptedBySignal) {
+      vitestExitCode = vitestRes.status ?? 1;
+    }
     logs.push(
       "[vitest:stdout]\n" +
         redactLocalAcceptanceText(vitestRes.stdout || "", secrets) +
@@ -1627,7 +2081,7 @@ async function runLocalStackAcceptance() {
 
     if (existsSync(vitestReportPath)) {
       vitestReport = JSON.parse(readFileSync(vitestReportPath, "utf8"));
-    } else {
+    } else if (!interruptedBySignal) {
       notes.push("Vitest did not emit JSON report file.");
     }
   } catch (err) {
@@ -1643,48 +2097,8 @@ async function runLocalStackAcceptance() {
     process.removeListener("SIGTERM", onSignal);
   }
 
-  const evidence = buildLocalAcceptanceEvidence({
-    candidateSha,
-    workflowSha,
-    runLabel: opts.runLabel,
-    services: serviceStatus,
-    syntheticData,
-    vitestReport,
-    exitCode: vitestExitCode,
-    secrets,
-    notes,
-  });
-
-  mkdirSync(dirname(opts.evidenceOut), { recursive: true });
-  mkdirSync(dirname(opts.logOut), { recursive: true });
-  const evidenceText = JSON.stringify(evidence, null, 2) + "\n";
-  const logText = redactLocalAcceptanceText(logs.join(""), secrets);
-  writeFileSync(opts.evidenceOut, evidenceText, "utf8");
-  writeFileSync(opts.logOut, logText, "utf8");
-
-  const evidenceSha256 = sha256Hex(evidenceText);
-  const logSha256 = sha256Hex(logText);
-
-  process.stdout.write(
-    `\n=== SR-LIVE-DOC-001-DEV-3 Local Acceptance Summary (${opts.runLabel}) ===\n`,
-  );
-  process.stdout.write(`environment: ${evidence.environment}\n`);
-  process.stdout.write(`candidate_sha: ${evidence.candidate_sha}\n`);
-  process.stdout.write(
-    `official_acceptance_satisfied: ${evidence.official_acceptance_satisfied}\n`,
-  );
-  process.stdout.write(
-    `live_cases: ${evidence.live_cases.passedCount}/${evidence.live_cases.totalCount} passed (failed=${evidence.live_cases.failedCount}, skipped=${evidence.live_cases.skippedCount}, missing=${evidence.live_cases.missingCount})\n`,
-  );
-  for (const c of evidence.live_cases.cases) {
-    process.stdout.write(`  - [${c.status}] ${c.title}\n`);
-  }
-  process.stdout.write(
-    `evidence: ${opts.evidenceOut} (sha256=${evidenceSha256})\n`,
-  );
-  process.stdout.write(`log:      ${opts.logOut} (sha256=${logSha256})\n`);
-
-  process.exitCode = evidence.overall_passed ? 0 : 1;
+  const evidence = writeOutputsOnce();
+  process.exitCode = evidence?.overall_passed ? 0 : vitestExitCode || 1;
 }
 
 const isMainModule = process.argv[1] && resolve(process.argv[1]) === __filename;

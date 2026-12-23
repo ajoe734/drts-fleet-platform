@@ -29,6 +29,7 @@ import { ControlledDownloadController } from "../../../../apps/api/src/modules/c
 import { createControlledDownloadMetadata } from "../../../../apps/api/src/common/controlled-download";
 
 import {
+  createDecodedReportFetch,
   downloadArtifact,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
@@ -1090,48 +1091,14 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         );
         const { data: placards } = await metadataRes.json();
 
-        // Report (normalize top-level snake_case envelope metadata keys only;
-        // leave `rows` untouched so any real column-name mismatch fails honestly).
-        const normalizeReportMetadataFetch: typeof fetch = async (
-          input,
-          init,
-        ) => {
-          const response = await fetch(input, init);
-          const urlStr = input.toString();
-          if (
-            response.status === 200 &&
-            !urlStr.includes("/artifact") &&
-            response.headers
-              .get("content-type")
-              ?.toLowerCase()
-              .includes("application/json")
-          ) {
-            const payload = await response.json();
-            const d = payload?.data;
-            if (d && typeof d === "object") {
-              payload.data = {
-                ...d,
-                jobId: d.jobId ?? d.job_id,
-                jobType: d.jobType ?? d.job_type,
-              };
-            }
-            const headers = new Headers(response.headers);
-            headers.delete("content-length");
-            headers.delete("content-encoding");
-            return new Response(JSON.stringify(payload), {
-              status: response.status,
-              statusText: response.statusText,
-              headers,
-            });
-          }
-          return response;
-        };
+        // Report: decode API snake_case wire format via the shared deepToCamelCase
+        // helper (mirroring packages/api-client/src/index.ts) and reject empty rows / 0 bytes.
         await fetchAndValidateReport(
           reportPath!,
           platformAdminOriginStrict,
           platformHeaders,
           process.env.CANDIDATE_SHA,
-          normalizeReportMetadataFetch,
+          createDecodedReportFetch(fetch, { requireNonEmpty: true }),
         );
 
         // R5: Prove actual expiry of the given placard path
