@@ -4,6 +4,24 @@
 import { main } from "../../../../../apps/voice-media-worker/dist/server.js";
 import { createProviderDouble } from "./provider-double.mjs";
 
+// The Worker turns a refused API call into a hangup without a word. Keep the
+// answer in this run's private log.
+const { fetch: send } = globalThis;
+globalThis.fetch = async (input, init) => {
+  const route = `${init?.method ?? "GET"} ${new URL(input?.url ?? input).pathname}`;
+  try {
+    const response = await send(input, init);
+    if (!response.ok) {
+      const body = await response.clone().text();
+      console.error(`[fetch] ${route} ${response.status} ${body}`);
+    }
+    return response;
+  } catch (error) {
+    console.error(`[fetch] ${route} ${error.name} ${error.cause?.code ?? ""}`);
+    throw error;
+  }
+};
+
 const provider = createProviderDouble({
   reply: process.env.VOICE_ISOLATED_PROVIDER_REPLY !== "false",
 });
