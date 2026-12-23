@@ -98,6 +98,32 @@ function object(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+type CatalogCase = (typeof catalog.cases)[number];
+
+function negativeAssertionKeys(spec: CatalogCase) {
+  return spec.negative_cases.map((_, index) => `negative_${index + 1}`);
+}
+
+function checkNegativeAssertions(
+  entries: readonly string[],
+  expectedKeys: readonly string[],
+) {
+  const expected = new Set(expectedKeys);
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") return false;
+    const trimmed = entry.trim();
+    if (!trimmed) return false;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) return false;
+    const key = trimmed.slice(0, eq);
+    const value = trimmed.slice(eq + 1).trim();
+    if (!expected.has(key) || seen.has(key) || value !== "pass") return false;
+    seen.add(key);
+  }
+  return seen.size === expected.size;
+}
+
 function sameMembers(left: string[], right: string[]) {
   return isDeepStrictEqual([...left].sort(), [...right].sort());
 }
@@ -330,10 +356,17 @@ export function reconcileReleaseEvidence(
       issues.push("reviewer");
     if (
       !effects?.dialogue_summary.trim() ||
-      !effects.media_and_handoff_verified?.trim() ||
-      !effects.negative_assertions_checked.every((item) => item.trim())
+      !effects.media_and_handoff_verified?.trim()
     )
       issues.push("observed_effects");
+    if (
+      !effects ||
+      !checkNegativeAssertions(
+        effects.negative_assertions_checked,
+        negativeAssertionKeys(spec),
+      )
+    )
+      issues.push("observed_effects.negative_assertions_checked");
     const [first, second] = readEvents(record, pins, store, refs, issues);
     if (case_id === "VA-A07") {
       if (!isDeepStrictEqual(refs, ["evt_a07_drain", "evt_a07_deploy"]))
