@@ -267,6 +267,27 @@ export async function probeUpstreamApiHealth({
   }
 }
 
+/**
+ * The worker's own API settings. Its calls go through the observer proxy under
+ * apps/api's global `api` prefix, which the proxy forwards unchanged; its
+ * token audience stays the real API origin.
+ */
+export function workerVoiceApiEnv(proxyBaseUrl, apiBaseUrl) {
+  return {
+    VOICE_API_BASE_URL: `${proxyBaseUrl}/api`,
+    VOICE_API_WORKLOAD_AUDIENCE: apiBaseUrl,
+  };
+}
+
+const MEDIA_WS_TIMEOUT = "media_ws_timeout";
+
+/** Fixed code for a failed case; the error itself is never kept. */
+export function caseFailureCode(error) {
+  return error?.message === MEDIA_WS_TIMEOUT
+    ? MEDIA_WS_TIMEOUT
+    : "post_connect_exception";
+}
+
 async function runJob() {
   const startedAtMs = Date.now();
   const executedAt = new Date(startedAtMs).toISOString();
@@ -359,6 +380,7 @@ async function runJob() {
     ari_ws_connected: false,
     exit_code: null,
     executed_synthetic_calls: 0,
+    case_failure_codes: {},
   };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
@@ -465,8 +487,10 @@ async function runJob() {
             NODE_ENV: "production",
             DRTS_ENV: "development",
             VOICE_MEDIA_PORT: String(workerPort),
-            VOICE_API_BASE_URL: apiProxy.baseUrl,
-            VOICE_API_WORKLOAD_AUDIENCE: process.env.VOICE_API_BASE_URL.trim(),
+            ...workerVoiceApiEnv(
+              apiProxy.baseUrl,
+              process.env.VOICE_API_BASE_URL.trim(),
+            ),
             VOICE_PBX_ARI_HTTP_BASE_URL: ariServer.httpBaseUrl,
             VOICE_PBX_ARI_WS_BASE_URL: ariServer.wsBaseUrl,
             VOICE_PBX_ARI_USERNAME: ariUser,
@@ -695,13 +719,15 @@ async function runJob() {
             const mediaConnected = new Promise((resolve, reject) => {
               const onConnected = ({ connectionId, sessionId }) => {
                 if (c07Fixture && !c07Fixture.acceptsMedia(sessionId)) return;
+                // A previous call's leg connecting late is not this case's.
+                if (bridge.isMediaOfAnotherCase(caseId, connectionId)) return;
                 clearTimeout(timer);
                 ariServer.core.off("media_ws_connected", onConnected);
                 resolve(connectionId);
               };
               const timer = setTimeout(() => {
                 ariServer.core.off("media_ws_connected", onConnected);
-                reject(new Error("media_ws_timeout"));
+                reject(new Error(MEDIA_WS_TIMEOUT));
               }, 15_000);
               ariServer.core.on("media_ws_connected", onConnected);
             });
@@ -772,8 +798,10 @@ async function runJob() {
                   ),
                 });
               }
-            } catch {
-              // Admission or media attach failed; recorded honestly via lack of events.
+            } catch (error) {
+              const code = caseFailureCode(error);
+              workerBoot.case_failure_codes[caseId] = code;
+              bridge.onCaseFailure({ caseId, code });
             } finally {
               ariServer.core.hangupSyntheticCall(channelId);
               await apiProxy.waitForIdle(2_000);
@@ -796,8 +824,13 @@ async function runJob() {
     }
   }
 
-  const { timeline, apiObservations, evaluationEvents, mediaAudioSummaries } =
-    bridge.getState();
+  const {
+    timeline,
+    apiObservations,
+    evaluationEvents,
+    mediaAudioSummaries,
+    mediaAttachStages,
+  } = bridge.getState();
 
   const evaluatedCases =
     inputs.dry_run || !budgetReservation.ok
@@ -821,6 +854,7 @@ async function runJob() {
           staticInspection,
           negativeConfigCheck,
           fixtureStatus,
+          mediaAttachStages,
         });
 
   const caseResults = buildCaseResultsReport({

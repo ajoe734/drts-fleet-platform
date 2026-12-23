@@ -38,6 +38,164 @@ const ALLOWLISTED_WIRE_TIMELINE_TYPES = new Set([
   "provider_disconnected",
 ]);
 
+/**
+ * The stages one inbound call passes before its media is connected, in the
+ * order the worker runs them: stasis-call-controller.ts's handleStasisStart
+ * admits the call, answers and bridges the carrier channel, then creates the
+ * ExternalMedia channel, whose connection id makes pbx-gateway.ts dial the
+ * media WebSocket.
+ */
+export const MEDIA_ATTACH_STAGES = Object.freeze([
+  "inbound_call",
+  "admission",
+  "bridge",
+  "external_media",
+  "media_websocket",
+]);
+
+function hashOrUndefined(id) {
+  return typeof id === "string" && id.length > 0 ? hashOpaqueId(id) : undefined;
+}
+
+/**
+ * Per-case record of which media-attach stages were seen. Ownership comes from
+ * the call's own ids (carrier channel -> admitted session -> bridge and media
+ * connection), never from which case is active when an observation arrives: a
+ * late one belongs to the call it names. One that names no known call marks
+ * the stage "unknown" for every call presented so far.
+ */
+function createMediaAttachTracker() {
+  const cases = new Map();
+  // null marks an id claimed by two cases, which can no longer name either.
+  const ownerByIdHash = new Map();
+
+  function ensure(caseId) {
+    let attach = cases.get(caseId);
+    if (!attach) {
+      attach = {
+        presented: false,
+        ended: false,
+        stages: Object.fromEntries(
+          MEDIA_ATTACH_STAGES.map((stage) => [
+            stage,
+            { observation: "not_observed", after_case_end: false },
+          ]),
+        ),
+        admission_outcome: null,
+        admission_status_code: null,
+        ari_refusals: {
+          unauthorized: "not_observed",
+          unsupported_route: "not_observed",
+        },
+        failure_code: null,
+      };
+      cases.set(caseId, attach);
+    }
+    return attach;
+  }
+
+  function bind(owner, ...idHashes) {
+    for (const idHash of idHashes) {
+      if (!idHash) continue;
+      const known = ownerByIdHash.get(idHash);
+      ownerByIdHash.set(
+        idHash,
+        known === undefined || known === owner ? owner : null,
+      );
+    }
+  }
+
+  function ownerOf(...idHashes) {
+    const owners = new Set(
+      idHashes
+        .filter((idHash) => idHash && ownerByIdHash.has(idHash))
+        .map((idHash) => ownerByIdHash.get(idHash)),
+    );
+    return owners.size === 1 ? [...owners][0] : null;
+  }
+
+  function presentedCases() {
+    return [...cases.values()].filter((attach) => attach.presented);
+  }
+
+  function markStage(stage, owner) {
+    if (!owner) {
+      for (const { stages } of presentedCases()) {
+        if (stages[stage].observation === "not_observed") {
+          stages[stage].observation = "unknown";
+        }
+      }
+      return;
+    }
+    const attach = ensure(owner);
+    if (attach.stages[stage].observation === "observed") return;
+    attach.stages[stage] = {
+      observation: "observed",
+      after_case_end: attach.ended,
+    };
+  }
+
+  return {
+    ensure,
+    ownerOf,
+
+    onAdmissionRequest(reqMeta) {
+      const owner = ownerOf(reqMeta.provider_call_sha256);
+      markStage("admission", owner);
+      if (owner) ensure(owner).admission_outcome ??= "no_response_observed";
+    },
+
+    onAdmissionResult(obs) {
+      const owner = ownerOf(obs.provider_call_sha256);
+      markStage("admission", owner);
+      if (!owner) return;
+      const attach = ensure(owner);
+      if (attach.admission_outcome === "accepted") return;
+      const accepted = obs.status_code >= 200 && obs.status_code < 300;
+      attach.admission_outcome =
+        obs.admission_failure ?? (accepted ? "accepted" : "http_error");
+      attach.admission_status_code =
+        obs.status_code ?? obs.upstream_status_code ?? null;
+      if (accepted) bind(owner, obs.admitted_session_sha256);
+    },
+
+    onAriObservation(obs, activeCaseId) {
+      const channel = hashOrUndefined(obs.channel_id);
+      const connection = hashOrUndefined(obs.connection_id);
+      if (obs.kind === "carrier_stasis_start") {
+        if (!activeCaseId) return;
+        bind(activeCaseId, channel);
+        ensure(activeCaseId).presented = true;
+        if (obs.delivered) markStage("inbound_call", activeCaseId);
+      } else if (obs.kind === "ari_bridge_add_channel") {
+        const bridge = hashOrUndefined(obs.bridge_id);
+        const owner = ownerOf(channel, bridge);
+        markStage("bridge", owner);
+        if (owner) bind(owner, bridge);
+      } else if (obs.kind === "ari_external_media_created") {
+        const owner = ownerOf(hashOrUndefined(obs.session_id));
+        markStage("external_media", owner);
+        if (owner) bind(owner, channel, connection);
+      } else if (obs.kind === "external_media_ws_connected") {
+        markStage("media_websocket", ownerOf(connection));
+      } else if (obs.kind === "ari_request_refused") {
+        const owner = ownerOf(hashOrUndefined(obs.resource_id));
+        if (owner) {
+          ensure(owner).ari_refusals[obs.category] = "observed";
+          return;
+        }
+        for (const { ari_refusals } of presentedCases()) {
+          if (ari_refusals[obs.category] === "not_observed") {
+            ari_refusals[obs.category] = "unknown";
+          }
+        }
+      }
+    },
+
+    getState: () => structuredClone(Object.fromEntries(cases)),
+  };
+}
+
 // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a): a genuine
 // PROPOSAL_EXPIRED rejection's own response body carries NO receipt
 // (voice-confirmation.service.ts returns `data: {}`), and the retry that
@@ -115,6 +273,9 @@ export function createLiveObservationBridge({
   // connection, never to whichever case merely happens to be active when
   // it arrives.
   const connectionCaseId = new Map();
+  // Kept apart from `timeline`: job-runner.mjs hands it to the evaluator
+  // through getState(), and it never reaches timeline.json.
+  const mediaAttach = createMediaAttachTracker();
   let activeCaseId = null;
   let workerStarted = false;
   let firstFormalSessionConnectionHash = null;
@@ -195,6 +356,7 @@ export function createLiveObservationBridge({
 
     beginCase(caseId) {
       activeCaseId = caseId;
+      mediaAttach.ensure(caseId);
       const state = ensureCase(caseId);
       if (workerStarted && !state.workerStartedEmitted) {
         state.workerStartedEmitted = true;
@@ -206,6 +368,7 @@ export function createLiveObservationBridge({
     },
 
     endCase(caseId) {
+      mediaAttach.ensure(caseId).ended = true;
       if (activeCaseId === caseId) {
         activeCaseId = null;
       }
@@ -229,7 +392,22 @@ export function createLiveObservationBridge({
       });
     },
 
+    /** True only when the leg provably belongs to a call of another case. */
+    isMediaOfAnotherCase(caseId, connectionId) {
+      const owner = mediaAttach.ownerOf(hashOrUndefined(connectionId));
+      return owner !== null && owner !== caseId;
+    },
+
+    onCaseFailure({ caseId, code }) {
+      const attach = mediaAttach.ensure(caseId);
+      attach.failure_code = code;
+      attach.ended = true;
+    },
+
     onApiRequest(reqMeta) {
+      if (reqMeta?.kind === "pbx_admission") {
+        mediaAttach.onAdmissionRequest(reqMeta);
+      }
       const targetCaseId = reqMeta?.case_id ?? activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
@@ -277,6 +455,7 @@ export function createLiveObservationBridge({
 
     onApiObservation(obs) {
       if (!obs || typeof obs !== "object") return;
+      if (obs.kind === "pbx_admission") mediaAttach.onAdmissionResult(obs);
       const targetCaseId = obs.case_id ?? activeCaseId;
       const taggedObs =
         targetCaseId && !obs.case_id ? { ...obs, case_id: targetCaseId } : obs;
@@ -747,6 +926,7 @@ export function createLiveObservationBridge({
 
     onAriObservation(ariObs) {
       if (!ariObs || typeof ariObs !== "object") return;
+      mediaAttach.onAriObservation(ariObs, activeCaseId);
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
@@ -837,6 +1017,7 @@ export function createLiveObservationBridge({
         apiObservations: [...apiObservations],
         evaluationEvents: [...evaluationEvents],
         mediaAudioSummaries: { ...mediaAudioSummaries },
+        mediaAttachStages: mediaAttach.getState(),
       };
     },
   };

@@ -23,7 +23,7 @@ JS
 - [`loadCaseMap()`](../case-map/case-map.mjs) 提供案例順序。`compileAllCases(index)` 核對 fixture SHA-256 和 [evidence v2 的 `fixtureSha256`](../evidence/format.mjs) 一致後，逐案呼叫 `compileCase(caseId, index)`，以 `fixtureFor(caseId)` 讀取 [canonical 86 案](../../../fixtures/voice-customer-service/cases-86.json)。
 - `compileCasePlan(row, index)` 只使用案號、`reproducible_inputs.turns_or_steps` 與已驗證的播放素材。事件步驟保留 `event_ref` 供原卡比對真實觀測。執行計畫不含腳本、工具參數或預期結果。事後評分端另從 fixture 取 `expected_tools`、`allowed_error_codes`、`expected_proposal_effects`。
 - [`validateCorpus()`](../../../fixtures/voice-audio-e2e/validate.mjs) 驗證來源與位元組。`indexPlaybackAssets(playbackAssets, partition)` 預設只用 `dev_tuning`，按案號及 `source_utterance_ref` 對應 `turn_id`。同輪依 `utterance_id` 排序選第一段語音，噪音另列 `overlays`，保留明訂的 `barge_in_offset_ms`。缺語音時列 `no_playback_asset_for_case_turn`，缺事件參照時列 `missing_event_ref`。不借用別案、跨分區或以噪音補語音。
-- 基準版有 207 步，其中 98 步有事件參照，109 步有語音參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 涵蓋 VA-L01 第一輪及其噪音、VA-R05 插話，共 2 個語音輪次。60 案共缺 107 段語音，包含 VA-L01 的其餘兩輪。26 案的 `readiness` 為 `ready`，其中 25 案僅需事件參照，1 案為 VA-R05。`ready` 只表示編譯輸入齊備，實際事件及案例驗收均須另取證。
+- 86 案共 207 步，其中 98 步有事件參照，109 步有語音參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 以合成語音涵蓋 25 個語音輪次，另有 VA-L01 第一輪的噪音。47 案共缺 84 段語音，包含 VA-B03 的 `utt_b03_03`。39 案的 `readiness` 為 `ready`，其中 25 案僅需事件參照，14 案語音齊備：VA-L01、VA-B01、VA-B02、VA-B04、VA-C02、VA-C03、VA-C04、VA-C05、VA-H05、VA-H08、VA-G01、VA-G04、VA-G05、VA-R05。`ready` 只表示編譯輸入齊備，實際事件及案例驗收均須另取證。
 
 ## 以觀測推進時間線
 

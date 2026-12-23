@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
+import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -308,3 +309,139 @@ describe("dependency gate effective installed patch verification", () => {
     });
   });
 });
+
+// `expo start` consumes metro-file-map's change events. An override that
+// changes their shape stops the dev server on the first edit, which bundling,
+// type checks and the other unit tests never exercise.
+describe.each(["driver-app", "passenger-app"])(
+  "%s installed Expo dev server file watching",
+  (app) => {
+    it("reports env and TypeScript changes with absolute paths", async () => {
+      const appRequire = createRequire(
+        path.resolve(__dirname, `../../apps/${app}/package.json`),
+      );
+      const expoRequire = createRequire(
+        appRequire.resolve("expo/package.json"),
+      );
+      const cliRequire = createRequire(
+        expoRequire.resolve("@expo/cli/package.json"),
+      );
+      const expoMetroRequire = createRequire(
+        cliRequire.resolve("@expo/metro/package.json"),
+      );
+      const metroRequire = createRequire(
+        expoMetroRequire.resolve("metro/package.json"),
+      );
+      const FileMap = metroRequire("metro-file-map").default;
+      const cliMetro = "./build/src/start/server/metro";
+      const {
+        observeAnyFileChanges,
+        observeFileChanges,
+        waitForMetroToObserveTypeScriptFile,
+      } = cliRequire(`${cliMetro}/waitForMetroToObserveTypeScriptFile`);
+      const { metroWatchTypeScriptFiles } = cliRequire(
+        `${cliMetro}/metroWatchTypeScriptFiles`,
+      );
+
+      const workspace = fs.realpathSync(
+        fs.mkdtempSync(path.join(tmpdir(), "expo-file-watching-")),
+      );
+      const projectRoot = path.join(workspace, "apps/mobile");
+      const shared = path.join(workspace, "packages/shared");
+      const edited = path.join(projectRoot, "edited.tsx");
+      const removed = path.join(projectRoot, "removed.tsx");
+      const added = path.join(shared, "added.ts");
+      const envFile = path.join(projectRoot, ".env.local");
+      fs.mkdirSync(projectRoot, { recursive: true });
+      fs.mkdirSync(shared, { recursive: true });
+      fs.writeFileSync(edited, "export {};\n");
+      fs.writeFileSync(removed, "export {};\n");
+
+      const fileMap = new FileMap({
+        cacheManagerFactory: () => ({
+          read: async () => null,
+          write: async () => {},
+          end: async () => {},
+        }),
+        extensions: ["ts", "tsx", "local"],
+        forceNodeFilesystemAPI: true,
+        healthCheck: { enabled: false },
+        maxWorkers: 1,
+        retainAllFiles: true,
+        rootDir: projectRoot,
+        roots: [workspace],
+        useWatchman: false,
+        watch: true,
+      });
+      // Relay real events so a listener that throws fails this assertion
+      // instead of surfacing as an uncaught timer error.
+      const watcher = new EventEmitter();
+      const errors: unknown[] = [];
+      fileMap.on("change", (event: unknown) => {
+        try {
+          watcher.emit("change", event);
+        } catch (error) {
+          errors.push(error);
+        }
+      });
+      const metro = {
+        getBundler: () => ({
+          getBundler: () => ({ getWatcher: () => watcher }),
+        }),
+      };
+      const runner = { metro, server: {} };
+      const typeScriptEvents: string[] = [];
+      const anyFiles: string[] = [];
+      const onEnv = vi.fn();
+      const onFirstTypeScriptFile = vi.fn();
+      metroWatchTypeScriptFiles({
+        ...runner,
+        projectRoot,
+        callback: (event: { type: string; filePath: string }) =>
+          typeScriptEvents.push(`${event.type} ${event.filePath}`),
+      });
+      observeFileChanges(runner, [envFile], onEnv);
+      observeAnyFileChanges(runner, (events: { filePath: string }[]) =>
+        anyFiles.push(...events.map((event) => event.filePath)),
+      );
+      waitForMetroToObserveTypeScriptFile(
+        projectRoot,
+        runner,
+        onFirstTypeScriptFile,
+      );
+
+      const step = async (change: () => void, file: string) => {
+        change();
+        await vi.waitFor(
+          () => {
+            expect(errors).toEqual([]);
+            expect(anyFiles).toContain(file);
+          },
+          { timeout: 5_000 },
+        );
+      };
+      try {
+        await fileMap.build();
+        await step(
+          () => fs.writeFileSync(edited, "export const edited = 1;\n"),
+          edited,
+        );
+        expect(onEnv).not.toHaveBeenCalled();
+        expect(onFirstTypeScriptFile).not.toHaveBeenCalled();
+        await step(() => fs.writeFileSync(envFile, "A=1\n"), envFile);
+        expect(onEnv).toHaveBeenCalled();
+        await step(() => fs.writeFileSync(added, "export {};\n"), added);
+        expect(onFirstTypeScriptFile).toHaveBeenCalledTimes(1);
+        await step(() => fs.rmSync(removed), removed);
+        expect([...new Set(typeScriptEvents)]).toEqual([
+          `change ${edited}`,
+          `add ${added}`,
+          `delete ${removed}`,
+        ]);
+      } finally {
+        await fileMap.end();
+        fs.rmSync(workspace, { recursive: true, force: true });
+      }
+    }, 30_000);
+  },
+);

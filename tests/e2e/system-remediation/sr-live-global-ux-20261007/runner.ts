@@ -11,10 +11,12 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { strict as assert, AssertionError } from "node:assert";
+import ts from "typescript";
 import {
   cases,
   manualChecks,
   recipeKey,
+  type CaseEvidence,
   type Deployment,
   type Inventory,
   type ManualEvidence,
@@ -35,6 +37,8 @@ import {
   validateSessions,
   validateApplicability,
   isolatedHeaders,
+  type MissingSessionRole,
+  type MissingSessionSummary,
 } from "./guards";
 
 export const output =
@@ -142,39 +146,364 @@ export function reviewedApplicability(
   validateApplicability(rules, inventory);
   return rules;
 }
+type EnterpriseGateSpec = {
+  kind:
+    | "auth-required"
+    | "suspended"
+    | "approval-pending"
+    | "approval-rejected"
+    | "quota-blocked"
+    | "no-supply"
+    | "degraded";
+  route: string;
+  titleKey: string;
+  text: { "zh-TW": string; "en-US": string };
+  noFormatsReason: string;
+  throwOnMismatch?: boolean;
+};
+
+const gateCardNoFormatsReason = (kind: string) =>
+  `EnterpriseGatePage ${kind} card body has instructions/actions with no date or money amount; outer EnterpriseShell health badge title renders a locale time without explicit timeZone and remains unverified.`;
+
+const ENTERPRISE_GATE_SPECS: readonly EnterpriseGateSpec[] = [
+  {
+    kind: "auth-required",
+    route: "/auth-required",
+    titleKey: "gate.authRequired.title",
+    text: { "zh-TW": "需要重新登入", "en-US": "Sign-in required again" },
+    noFormatsReason:
+      "EnterpriseGatePage auth-required has instructions/actions, no date or money amount; verify against frozen source during review.",
+    throwOnMismatch: true,
+  },
+  {
+    kind: "suspended",
+    route: "/suspended",
+    titleKey: "gate.suspended.title",
+    text: {
+      "zh-TW": "目前沒有使用權限",
+      "en-US": "Access is not available right now",
+    },
+    noFormatsReason: gateCardNoFormatsReason("suspended"),
+  },
+  {
+    kind: "approval-pending",
+    route: "/approval-pending",
+    titleKey: "gate.approvalPending.title",
+    text: {
+      "zh-TW": "申請已送出，等待審批",
+      "en-US": "Request submitted, waiting for approval",
+    },
+    noFormatsReason: gateCardNoFormatsReason("approval-pending"),
+  },
+  {
+    kind: "approval-rejected",
+    route: "/approval-rejected",
+    titleKey: "gate.approvalRejected.title",
+    text: { "zh-TW": "審批未通過", "en-US": "Approval rejected" },
+    noFormatsReason: gateCardNoFormatsReason("approval-rejected"),
+  },
+  {
+    kind: "quota-blocked",
+    route: "/quota-blocked",
+    titleKey: "gate.quotaBlocked.title",
+    text: {
+      "zh-TW": "額度或政策限制",
+      "en-US": "Quota or policy restriction",
+    },
+    noFormatsReason: gateCardNoFormatsReason("quota-blocked"),
+  },
+  {
+    kind: "no-supply",
+    route: "/no-supply",
+    titleKey: "gate.noSupply.title",
+    text: {
+      "zh-TW": "目前無法派車",
+      "en-US": "No dispatch available right now",
+    },
+    noFormatsReason: gateCardNoFormatsReason("no-supply"),
+  },
+  {
+    kind: "degraded",
+    route: "/degraded",
+    titleKey: "gate.degraded.title",
+    text: {
+      "zh-TW": "服務暫時降級",
+      "en-US": "Service is temporarily degraded",
+    },
+    noFormatsReason: gateCardNoFormatsReason("degraded"),
+  },
+];
+
+function unwrapExpression(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isParenthesizedExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function stringLiteralText(node: ts.Node | undefined): string | undefined {
+  if (!node) return undefined;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  return undefined;
+}
+
+function pageCallsEnterpriseGate(
+  pageSource: string,
+  expectedKind: string,
+): boolean {
+  const sourceFile = ts.createSourceFile(
+    "page.tsx",
+    pageSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let hasImport = false;
+  let callsExpectedKind = false;
+
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isImportDeclaration(node) &&
+      !node.importClause?.isTypeOnly &&
+      stringLiteralText(node.moduleSpecifier) ===
+        "@/components/enterprise-state-page" &&
+      node.importClause?.namedBindings &&
+      ts.isNamedImports(node.importClause.namedBindings)
+    ) {
+      for (const specifier of node.importClause.namedBindings.elements) {
+        if (
+          !specifier.isTypeOnly &&
+          specifier.name.text === "EnterpriseGatePage" &&
+          (!specifier.propertyName ||
+            specifier.propertyName.text === "EnterpriseGatePage")
+        ) {
+          hasImport = true;
+        }
+      }
+    }
+    if (
+      (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) &&
+      ts.isIdentifier(node.tagName) &&
+      node.tagName.text === "EnterpriseGatePage"
+    ) {
+      for (const attr of node.attributes.properties) {
+        if (
+          ts.isJsxAttribute(attr) &&
+          ts.isIdentifier(attr.name) &&
+          attr.name.text === "kind" &&
+          attr.initializer
+        ) {
+          const value = ts.isStringLiteral(attr.initializer)
+            ? attr.initializer.text
+            : ts.isJsxExpression(attr.initializer) &&
+                attr.initializer.expression
+              ? stringLiteralText(unwrapExpression(attr.initializer.expression))
+              : undefined;
+          if (value === expectedKind) {
+            callsExpectedKind = true;
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return hasImport && callsExpectedKind;
+}
+
+function enterpriseGateTitleKeys(
+  routeConfigSource: string,
+): Map<string, string> {
+  const titleKeys = new Map<string, string>();
+  const sourceFile = ts.createSourceFile(
+    "enterprise-route-config.ts",
+    routeConfigSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+
+  for (const statement of sourceFile.statements) {
+    if (
+      !ts.isFunctionDeclaration(statement) ||
+      statement.name?.text !== "getEnterpriseGate" ||
+      !statement.body
+    ) {
+      continue;
+    }
+    for (const inner of statement.body.statements) {
+      if (!ts.isSwitchStatement(inner)) continue;
+      for (const clause of inner.caseBlock.clauses) {
+        if (!ts.isCaseClause(clause)) continue;
+        const kind = stringLiteralText(unwrapExpression(clause.expression));
+        if (!kind) continue;
+        for (const stmt of clause.statements) {
+          if (!ts.isReturnStatement(stmt) || !stmt.expression) continue;
+          const expr = unwrapExpression(stmt.expression);
+          if (!ts.isObjectLiteralExpression(expr)) continue;
+          for (const prop of expr.properties) {
+            if (
+              ts.isPropertyAssignment(prop) &&
+              ((ts.isIdentifier(prop.name) && prop.name.text === "title") ||
+                stringLiteralText(prop.name) === "title")
+            ) {
+              const init = unwrapExpression(prop.initializer);
+              if (
+                ts.isCallExpression(init) &&
+                ts.isIdentifier(init.expression) &&
+                init.expression.text === "t" &&
+                init.arguments.length >= 1
+              ) {
+                const key = stringLiteralText(
+                  unwrapExpression(init.arguments[0]!),
+                );
+                if (key) titleKeys.set(kind, key);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return titleKeys;
+}
+
+function extractDictionaryStrings(
+  obj: ts.ObjectLiteralExpression,
+): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const key = ts.isIdentifier(prop.name)
+      ? prop.name.text
+      : stringLiteralText(prop.name);
+    const value = stringLiteralText(unwrapExpression(prop.initializer));
+    if (key && value !== undefined) {
+      entries.set(key, value);
+    }
+  }
+  return entries;
+}
+
+function enterpriseTranslationTitles(dictionarySource: string): {
+  en: Map<string, string>;
+  zh: Map<string, string>;
+} {
+  let en = new Map<string, string>();
+  let zh = new Map<string, string>();
+  const sourceFile = ts.createSourceFile(
+    "translations.ts",
+    dictionarySource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+
+  for (const statement of sourceFile.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const decl of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      if (decl.name.text !== "en" && decl.name.text !== "zh") continue;
+      const expr = unwrapExpression(decl.initializer);
+      if (!ts.isObjectLiteralExpression(expr)) continue;
+      if (decl.name.text === "en") en = extractDictionaryStrings(expr);
+      else zh = extractDictionaryStrings(expr);
+    }
+  }
+
+  return { en, zh };
+}
+
 export function scaffoldPlan(inventory: Inventory): Plan {
   const recipes: Plan["recipes"] = {};
-  const screen = inventory.screens.find(
-    (s) => s.id === "enterprise-dispatch-web:/auth-required",
+  const enterpriseGateMatches = ENTERPRISE_GATE_SPECS.map((spec) => ({
+    spec,
+    screen: inventory.screens.find(
+      (s) => s.id === `enterprise-dispatch-web:${spec.route}`,
+    ),
+  })).filter(
+    (
+      entry,
+    ): entry is {
+      spec: EnterpriseGateSpec;
+      screen: Inventory["screens"][number];
+    } => Boolean(entry.screen),
   );
-  if (screen) {
-    const dictionary = sourceAt(
-      inventory.runtimeSha,
-      "apps/enterprise-dispatch-web/lib/translations.ts",
+  if (enterpriseGateMatches.length) {
+    const hasAuthRequired = enterpriseGateMatches.some(
+      ({ spec }) => spec.throwOnMismatch,
     );
-    assert(
-      dictionary.includes(
-        '"gate.authRequired.title": "Sign-in required again"',
-      ) && dictionary.includes('"gate.authRequired.title": "需要重新登入"'),
-      "example source strings changed",
-    );
-    for (const role of screen.roles)
-      recipes[recipeKey({ screen, role, state: "default" })] = {
-        route: "/auth-required",
-        finalPath: "/auth-required",
-        ready: "h1",
-        expectedStatus: 200,
-        stateProof: {
-          selector: "h1",
-          text: { "zh-TW": "需要重新登入", "en-US": "Sign-in required again" },
-          source: screen.source,
-        },
-        steps: { "zh-TW": [], "en-US": [] },
-        formats: { "zh-TW": [], "en-US": [] },
-        noFormatsReason:
-          "EnterpriseGatePage auth-required has instructions/actions, no date or money amount; verify against frozen source during review.",
-        mask: [],
-      };
+    let dictionary = "";
+    try {
+      dictionary = sourceAt(
+        inventory.runtimeSha,
+        "apps/enterprise-dispatch-web/lib/translations.ts",
+      );
+    } catch (error) {
+      if (hasAuthRequired) throw error;
+    }
+    let routeConfig = "";
+    try {
+      routeConfig = sourceAt(
+        inventory.runtimeSha,
+        "apps/enterprise-dispatch-web/lib/enterprise-route-config.ts",
+      );
+    } catch {
+      // Missing route config leaves routeConfigTitleKeys empty so each gate fails closed.
+    }
+    const routeConfigTitleKeys = enterpriseGateTitleKeys(routeConfig);
+    const translationTitles = enterpriseTranslationTitles(dictionary);
+    for (const { spec, screen } of enterpriseGateMatches) {
+      const expectedSource = `apps/enterprise-dispatch-web/app/${spec.kind}/page.tsx`;
+      let pageSource = "";
+      try {
+        pageSource = sourceAt(inventory.runtimeSha, screen.source);
+      } catch {
+        // Missing page source fails the gate check below.
+      }
+      const sourcePathMatches = screen.source === expectedSource;
+      const pageMatches = pageCallsEnterpriseGate(pageSource, spec.kind);
+      const routeConfigMatches =
+        routeConfigTitleKeys.get(spec.kind) === spec.titleKey;
+      const translationsMatch =
+        translationTitles.en.get(spec.titleKey) === spec.text["en-US"] &&
+        translationTitles.zh.get(spec.titleKey) === spec.text["zh-TW"];
+      const matches =
+        sourcePathMatches &&
+        pageMatches &&
+        routeConfigMatches &&
+        translationsMatch;
+      if (spec.throwOnMismatch) {
+        assert(matches, "example source strings changed");
+      } else if (!matches) {
+        continue;
+      }
+      for (const role of screen.roles)
+        recipes[recipeKey({ screen, role, state: "default" })] = {
+          route: spec.route,
+          finalPath: spec.route,
+          ready: "h1",
+          expectedStatus: 200,
+          stateProof: {
+            selector: "h1",
+            text: { ...spec.text },
+            source: screen.source,
+          },
+          steps: { "zh-TW": [], "en-US": [] },
+          formats: { "zh-TW": [], "en-US": [] },
+          noFormatsReason: spec.noFormatsReason,
+          mask: [],
+        };
+    }
   }
   // Draft only the concrete public-page render paths below. Real role sessions,
   // review, deployment readback and manual evidence are still required by prepare/gate.
@@ -358,6 +687,83 @@ export function scaffoldPlan(inventory: Inventory): Plan {
     recipes,
   };
 }
+export function buildReadiness(
+  inventory: Inventory,
+  plan: Pick<Plan, "recipes">,
+  applicability: readonly Applicability[],
+  missingRoleSessions: readonly MissingSessionRole[],
+) {
+  const all = cases(inventory);
+  const naKeys = new Set(applicability.map((rule) => rule.key));
+  const applicable = all.filter((c) => !naKeys.has(recipeKey(c)));
+  const missingRecipes = [
+    ...new Set(
+      applicable.filter((c) => !plan.recipes[recipeKey(c)]).map(recipeKey),
+    ),
+  ];
+  const sortedMissing = [...missingRoleSessions].sort((a, b) =>
+    a.app !== b.app
+      ? a.app < b.app
+        ? -1
+        : 1
+      : a.role < b.role
+        ? -1
+        : a.role > b.role
+          ? 1
+          : 0,
+  );
+  const missingSessions: MissingSessionSummary[] = sortedMissing.map(
+    ({ app, role }) => ({
+      app,
+      role,
+      affectedCases: applicable.filter(
+        (c) => c.screen.app === app && c.role === role,
+      ).length,
+    }),
+  );
+  return {
+    status: "prepared" as const,
+    totalCases: all.length,
+    missingRecipes,
+    missingSessions,
+    missingSessionAffectedCases: missingSessions.reduce(
+      (sum, entry) => sum + entry.affectedCases,
+      0,
+    ),
+    manual: "pending" as const,
+    design: "unverified" as const,
+  };
+}
+
+export function buildCaseSummary(
+  inventory: Inventory,
+  rows: readonly CaseEvidence[],
+) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.status !== "blocked") continue;
+    const reason = row.reason?.trim() || "unknown";
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  const blockedByReason = Object.fromEntries(
+    [...counts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+  return {
+    expected: cases(inventory).length,
+    received: rows.length,
+    statuses: Object.fromEntries(
+      ["passed", "failed", "blocked", "skipped", "not_applicable"].map(
+        (status) => [
+          status,
+          rows.filter((row) => row.status === status).length,
+        ],
+      ),
+    ),
+    blockedByReason,
+    liveAcceptance: "pending-gate" as const,
+  };
+}
+
 async function prepare() {
   assert(
     process.env.GITHUB_ACTIONS === "true" &&
@@ -390,7 +796,7 @@ async function prepare() {
   const deployment = collectDeployment(inventory);
   writeJson(`${output}/deployment-before.json`, deployment);
   const sessions = readJson<Session[]>(required("GLOBAL_UX_SESSIONS"));
-  validateSessions(sessions, deployment, inventory);
+  const missingSessions = validateSessions(sessions, deployment, inventory);
   // Invoker credentials are origin-bound transport credentials, never application identities.
   const tokens: Record<string, string> = {};
   for (const service of deployment.services) {
@@ -427,29 +833,15 @@ async function prepare() {
     runtimeSha,
     origin: api,
   });
-  const all = cases(inventory);
   writeJson(`${output}/binding.json`, {
     harnessSha,
     runId: required("GITHUB_RUN_ID") + "/" + required("GITHUB_RUN_ATTEMPT"),
     planHash,
   });
-  writeJson(`${output}/readiness.json`, {
-    status: "prepared",
-    totalCases: all.length,
-    missingRecipes: [
-      ...new Set(
-        all
-          .filter(
-            (c) =>
-              !plan.recipes[recipeKey(c)] &&
-              !applicability.some((rule) => rule.key === recipeKey(c)),
-          )
-          .map(recipeKey),
-      ),
-    ],
-    manual: "pending",
-    design: "unverified",
-  });
+  writeJson(
+    `${output}/readiness.json`,
+    buildReadiness(inventory, plan, applicability, missingSessions),
+  );
 }
 
 function finish() {
@@ -472,19 +864,7 @@ function finish() {
     .map((f) =>
       readJson<Parameters<typeof gate>[1][number]>(`${output}/cases/${f}`),
     );
-  writeJson(`${output}/case-summary.json`, {
-    expected: cases(inventory).length,
-    received: rows.length,
-    statuses: Object.fromEntries(
-      ["passed", "failed", "blocked", "skipped", "not_applicable"].map(
-        (status) => [
-          status,
-          rows.filter((row) => row.status === status).length,
-        ],
-      ),
-    ),
-    liveAcceptance: "pending-gate",
-  });
+  writeJson(`${output}/case-summary.json`, buildCaseSummary(inventory, rows));
   const planFile = required("GLOBAL_UX_PLAN");
   assert.equal(
     hash(readFileSync(planFile)),

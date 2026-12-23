@@ -86,6 +86,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private receivedToolCall = false;
   private canNudge: (() => boolean) | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+  private nudgeHeld = false;
   private consecutiveNudges = 0;
   private previousInput: number | undefined;
   private outputSum = 0;
@@ -269,8 +270,24 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.canNudge = canNudge;
   }
 
-  cancelEmptyTurnNudge(): void {
+  // The provider can close an empty turn in a mid-sentence pause and then
+  // never answer the rest. Caller speech defers the prompt, it does not
+  // settle it. Only model output or another prompt does.
+  holdEmptyTurnNudge(): void {
     if (!this.nudgeTimer) return;
+    this.cancelEmptyTurnNudge();
+    this.nudgeHeld = true;
+  }
+
+  /** The caller's utterance has ended. Restart the full grace period. */
+  resumeEmptyTurnNudge(): void {
+    if (!this.nudgeHeld) return;
+    this.nudgeHeld = false;
+    this.scheduleEmptyTurnNudge();
+  }
+
+  private cancelEmptyTurnNudge(): void {
+    this.nudgeHeld = false;
     clearTimeout(this.nudgeTimer);
     this.nudgeTimer = undefined;
   }
@@ -780,7 +797,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
-    this.cancelEmptyTurnNudge();
+    this.holdEmptyTurnNudge();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
     for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
@@ -792,7 +809,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const responseId = this.responseId;
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
-    const empty = !muted && !emittedAudio && !this.receivedToolCall;
+    const empty = !emittedAudio && !this.receivedToolCall;
     const openedThisTurn = new Set(this.turnToolCallIds);
     this.resetTurn();
     for (const id of this.toolCalls.keys()) {
@@ -800,7 +817,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         this.toolCalls.set(id, null);
       }
     }
-    if (empty) this.scheduleEmptyTurnNudge();
+    if (empty && muted) this.nudgeHeld = true;
+    else if (empty) this.scheduleEmptyTurnNudge();
     if (!responseId || muted) return;
     if (emittedAudio)
       this.emit({

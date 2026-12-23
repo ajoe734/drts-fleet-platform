@@ -528,6 +528,43 @@ describe.skipIf(!connectionString)(
       const ref = await prepareChange(ports, session, orderId, changes);
       return confirm(ports, session, ref);
     }
+    // V15: the rejection only suggests a transfer. The operation is durably
+    // failed, and no handoff is opened on the caller's behalf.
+    async function expectProductHandoff(
+      session: Session,
+      proposalRef: string,
+      result: Awaited<ReturnType<typeof confirm>>,
+    ) {
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+      });
+      expect(result.suggested_next_actions).toContain("request_handoff");
+      const proposal = await repository.findProposalByRef(proposalRef);
+      expect(proposal).toBeTruthy();
+      expect(await repository.findIntentById(proposal!.intentId)).toMatchObject(
+        {
+          status: "failed",
+        },
+      );
+      const events = (
+        await repository.listApplicationEvents(session.voiceSessionId)
+      ).filter((event) => event.operationRef === proposal!.operationRef);
+      expect(events).toMatchObject([
+        {
+          eventType: `${proposal!.effect}_failed`,
+          publicProjection: {
+            error_code: "CAPABILITY_UNAVAILABLE",
+            receipt_status: "failed",
+          },
+        },
+      ]);
+      const handoffs = await pool.query(
+        "SELECT 1 FROM voice.handoff WHERE voice_session_id=$1",
+        [session.voiceSessionId],
+      );
+      expect(handoffs.rowCount).toBe(0);
+    }
     it("multi-fleet authorization rejects at confirmation with no order or receipt", async () => {
       const session = await normalSession();
       await pool.query(
@@ -539,9 +576,8 @@ describe.skipIf(!connectionString)(
       );
       const { ports } = makePorts();
       const ref = await prepare(ports, session);
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-      });
+      const result = await confirm(ports, session, ref);
+      await expectProductHandoff(session, ref, result);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it("scope version changed between prepare and confirm rejects stale qualification", async () => {
@@ -584,9 +620,8 @@ describe.skipIf(!connectionString)(
       const ref = await prepare(ports, session, {
         product_preference: "credit_card_airport_transfer",
       });
-      await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-        code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-      });
+      const result = await confirm(ports, session, ref);
+      await expectProductHandoff(session, ref, result);
       expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
     });
     it.each([{ active: false }, { timing: "reservation" as const }])(
@@ -598,9 +633,8 @@ describe.skipIf(!connectionString)(
         const product =
           products.getRuntimeServiceProductByType("taxi_realtime")!;
         products.updateServiceProduct(product.serviceProductId, patch);
-        await expect(confirm(ports, session, ref)).rejects.toMatchObject({
-          code: "VOICE_PRODUCT_HANDOFF_REQUIRED",
-        });
+        const result = await confirm(ports, session, ref);
+        await expectProductHandoff(session, ref, result);
         expect(await counts(session)).toMatchObject({ orders: 0, receipts: 0 });
       },
     );
@@ -850,6 +884,25 @@ describe.skipIf(!connectionString)(
         },
       };
     }
+
+    it("V15 change_booking suggests a handoff and keeps the order when its product needs an operator", async () => {
+      const session = await normalSession();
+      const { ports, products } = makePorts();
+      const id = await create(ports, session);
+      const ref = await prepareChange(ports, session, id, {
+        passenger_instructions: "請在北門等候",
+      });
+      const before = await readChangeOrder(session, id);
+      const baseline = await counts(session);
+      const product = products.getRuntimeServiceProductByType("taxi_realtime")!;
+      products.updateServiceProduct(product.serviceProductId, {
+        active: false,
+      });
+      const result = await confirm(ports, session, ref);
+      await expectProductHandoff(session, ref, result);
+      expect(await readChangeOrder(session, id)).toStrictEqual(before);
+      expect(await counts(session)).toEqual(baseline);
+    });
 
     describe.each(changesSchema.keyof().options)(
       "V17 change_booking / %s",

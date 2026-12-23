@@ -13,7 +13,8 @@ from comparison_results import (
 )
 from evidence_json import load_evidence
 from verify_capture import (
-    PINNED_PBX_PACKAGE, RECONSTRUCTED_TRACK_NAMES, REQUIRED_TIMING_MODULE, EvidenceError, require,
+    FRAME_MS, MAX_SEND_PAUSE_MS, PINNED_PBX_PACKAGE, RECONSTRUCTED_TRACK_NAMES, REQUIRED_TIMING_MODULE,
+    EvidenceError, may_pause, require,
 )
 
 
@@ -33,21 +34,40 @@ def _check_hashes(values, names, label):
         _digest(values[name], f"{label}.{name}")
 
 
+def _check_pauses(pauses, allowed, label):
+    require(isinstance(pauses, list), f"{label} must be a list")
+    last = 0
+    for pause in pauses:
+        _fields(pause, {"packet", "ms"}, label)
+        packet, length = pause["packet"], pause["ms"]
+        require(type(packet) is int and packet > last and packet in allowed, f"{label} has a pause at a wrong packet")
+        require(type(length) is int and length > 0 and length % FRAME_MS == 0, f"{label} has an invalid length")
+        last = packet
+    require(sum(pause["ms"] for pause in pauses) <= MAX_SEND_PAUSE_MS, f"{label} exceed {MAX_SEND_PAUSE_MS} ms")
+
+
 def _capture(record, name):
     """Read the identity bound to the dialog, common to both producer formats."""
     trace = record["trace"]
-    _fields(trace, {"call_id_sha256", "dialog", "caller_to_pbx", "pbx_to_caller",
+    _fields(trace, {"call_id_sha256", "dialog", "interrupt_packet", "caller_to_pbx", "pbx_to_caller",
                     "overlapping_return_packets"}, f"{name}.trace")
     require(trace["dialog"] == ["INVITE", "200", "ACK", "BYE", "200"], f"{name} dialog mismatch")
     overlap = trace["overlapping_return_packets"]
     require(type(overlap) is int and overlap >= MIN_MARKERS, f"{name} missing duplex overlap")
     for direction in ("caller_to_pbx", "pbx_to_caller"):
         stream = trace[direction]
-        _fields(stream, {"packets", "arrival_jitter_ms"}, f"{name}.{direction}")
+        _fields(stream, {"packets", "arrival_jitter_ms", "send_pauses"}, f"{name}.{direction}")
         packets, jitter = stream["packets"], stream["arrival_jitter_ms"]
         minimum = overlap if direction == "pbx_to_caller" else 2 * MIN_MARKERS
         require(type(packets) is int and packets >= minimum, f"{name} invalid {direction} packet count")
         require(type(jitter) in (int, float) and 0 <= jitter < math.inf, f"{name} invalid jitter")
+        allowed = ()
+        if direction == "caller_to_pbx":
+            switch = trace["interrupt_packet"]
+            require(type(switch) is int and MIN_MARKERS <= switch <= packets - MIN_MARKERS,
+                    f"{name} invalid interrupt_packet")
+            allowed = may_pause(name, switch, packets)
+        _check_pauses(stream["send_pauses"], allowed, f"{name}.{direction}.send_pauses")
     return {
         "call_id_sha256": _digest(trace["call_id_sha256"], f"{name}.trace.call_id_sha256"),
         "pcap_sha256": _digest(record["pcap_sha256"], f"{name}.pcap_sha256"),

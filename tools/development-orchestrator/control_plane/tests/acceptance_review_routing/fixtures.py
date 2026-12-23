@@ -47,3 +47,13 @@ def requested_task():
         "evidence_ref": "docs/04-uat/c123-failed-full900.md",
     }
     return task
+
+
+def outside_list_request():
+    """A pending request whose reviewer signed this candidate without being listed."""
+    task = requested_task()
+    task["eligible_agents"]["reviewer"] = ["Gemini"]
+    task["candidate_review_handoff"] = {key: task[key] for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    return task

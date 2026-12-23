@@ -252,6 +252,7 @@ import {
   withinOwnedDispatchRadius,
 } from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
+import { DriverProofPushDispatcher } from "./driver-proof-push.dispatcher";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
   OWNED_MOBILITY_TRIP_COMPLETED_EVENT,
@@ -377,6 +378,7 @@ type DriverTaskCompletionCommitResult = {
   quotaConsumption: TenantQuotaConsumptionCommitResult | null;
   outcome: "completed" | "proof_pending";
   errorToThrow: ApiRequestError | null;
+  proofPendingTransitionOccurredAt?: string | null;
   certificateEvent?: OwnedMobilityMultiTaxiTripCompletedEvent | null;
 };
 
@@ -741,6 +743,9 @@ export class OwnedMobilityService
     private readonly shifts?: ShiftAttendanceService,
     @Inject(forwardRef(() => ForwarderService))
     private readonly forwarder?: ForwarderService,
+    // Appended LAST: preserve all existing positional constructor consumers.
+    @Optional()
+    private readonly driverProofPushDispatcher?: DriverProofPushDispatcher,
   ) {
     this.forwarder?.registerOwnedTripReader(this);
   }
@@ -8603,24 +8608,11 @@ export class OwnedMobilityService
           const prepared = prepare(locked);
           // Write the order exactly once. The workflow upsert would otherwise
           // preserve the preview version and bypass the aggregate fence.
-          try {
-            prepared.order.aggregateVersion =
-              await repository.updateOrderWithCas(
-                tx,
-                prepared.order,
-                locked.aggregateVersion,
-              );
-          } catch (error) {
-            if (error instanceof OwnedOrderVersionConflictError) {
-              throw new ApiRequestError(
-                HttpStatus.CONFLICT,
-                "ORDER_VERSION_CHANGED",
-                "Order version changed before cancellation.",
-                { orderId },
-              );
-            }
-            throw error;
-          }
+          prepared.order.aggregateVersion = await repository.updateOrderWithCas(
+            tx,
+            prepared.order,
+            locked.aggregateVersion,
+          );
           await repository.persistOrderWorkflow(tx, {
             dispatchJobs: prepared.dispatchJobs,
             dispatchAssignments: prepared.assignment
@@ -8663,7 +8655,19 @@ export class OwnedMobilityService
             }
           }
           return { ...prepared, quotaRelease };
-        }, executor)
+        }, executor).catch((error) => {
+          // The locked load raises the same conflict when a dispatch or
+          // assignment is replaced while this call waits for the order row.
+          if (error instanceof OwnedOrderVersionConflictError) {
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "ORDER_VERSION_CHANGED",
+              "Order version changed before cancellation.",
+              { orderId },
+            );
+          }
+          throw error;
+        })
       : {
           ...prepare({
             order: this.requireOrder(orderId),
@@ -11896,6 +11900,13 @@ export class OwnedMobilityService
     const committed = result.committed;
     await this.applyCommittedDriverTaskCompletion(committed, requestId);
     this.triggerDriverCompletionOutboxDispatch();
+    if (committed.proofPendingTransitionOccurredAt) {
+      this.driverProofPushDispatcher?.dispatchProofRequired(
+        committed.task,
+        committed.proofPendingTransitionOccurredAt,
+        requestId,
+      );
+    }
     if (committed.errorToThrow) {
       throw committed.errorToThrow;
     }
@@ -11920,6 +11931,7 @@ export class OwnedMobilityService
     const dispatchJob = { ...params.bundle.dispatchJob };
     const assignment = { ...params.bundle.assignment };
     const task = this.cloneTask(params.bundle.task);
+    const previousTaskStatus = task.status;
     this.assertOwnedDriverTaskActionAllowed(task, "complete");
 
     // A terminal replay may return its prior result, but every new completion
@@ -12048,6 +12060,8 @@ export class OwnedMobilityService
           quotaConsumption: null,
           outcome: "proof_pending",
           errorToThrow: proofPendingError,
+          proofPendingTransitionOccurredAt:
+            previousTaskStatus === "on_trip" ? now : null,
         },
       };
     }

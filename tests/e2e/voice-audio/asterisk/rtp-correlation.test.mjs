@@ -119,11 +119,9 @@ function makeIds(tag) {
   };
 }
 
-function inCallRecord(runNamespaceHash, ids, overrides = {}) {
-  const { ari: ariOverrides, ...rest } = overrides;
+function observationRecord(runNamespaceHash, ids) {
   return {
     runNamespaceHash,
-    ...rest,
     ari: {
       callIdHash: ids.callIdHash,
       channelIdHash: ids.channelIdHash,
@@ -133,11 +131,24 @@ function inCallRecord(runNamespaceHash, ids, overrides = {}) {
       channelStartedMs: 100,
       bridgeJoinedMs: 140,
       externalMediaStartedMs: 180,
-      channelEndedMs: 2520,
-      timeline: artifact(`ari-${runNamespaceHash}`),
-      ...ariOverrides,
     },
   };
+}
+
+function channelEndRecord(runNamespaceHash, ids) {
+  return {
+    runNamespaceHash,
+    callIdHash: ids.callIdHash,
+    channelIdHash: ids.channelIdHash,
+    channelEndedMs: 2520,
+    timeline: artifact(`ari-${runNamespaceHash}`),
+  };
+}
+
+function inCallRecord(runNamespaceHash, ids) {
+  const { ari } = observationRecord(runNamespaceHash, ids);
+  const { channelEndedMs, timeline } = channelEndRecord(runNamespaceHash, ids);
+  return { runNamespaceHash, ari: { ...ari, channelEndedMs, timeline } };
 }
 
 function cleanCounters(overrides = {}) {
@@ -281,7 +292,7 @@ function createHarness(ns, overrides = {}) {
   const probes = {
     probeInCall: async () => {
       events.push("probes.probeInCall");
-      return inCallRecord(ns, ids);
+      return observationRecord(ns, ids);
     },
     probeRtpCounters: async () => {
       events.push("probes.probeRtpCounters");
@@ -300,6 +311,10 @@ function createHarness(ns, overrides = {}) {
     probePostHangup: async () => {
       events.push("probes.probePostHangup");
       return postHangupRecord(ns, ids);
+    },
+    probeChannelEnd: async () => {
+      events.push("probes.probeChannelEnd");
+      return channelEndRecord(ns, ids);
     },
     teardownCall: async ({ callOutcome }) => {
       events.push(`probes.teardownCall:${callOutcome}`);
@@ -770,6 +785,7 @@ test("normal completed lifecycle with distinct SSRCs, exact PCMU payloads, and p
     "probes.probeRtpCounters",
     "probes.probeHangup",
     "probes.probePostHangup",
+    "probes.probeChannelEnd",
   ]);
 });
 

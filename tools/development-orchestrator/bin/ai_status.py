@@ -46,8 +46,11 @@ from control_plane.domain.dispatch_policy import (
     pending_acceptance_review,
 )
 from control_plane.domain.unblock_resolution import (  # noqa: E402
+    HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    has_unfinished_unblock_helper,
+    held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -2083,6 +2086,16 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
                 or os.environ.get("TASK_SCOPE_BLOCKER") != open_blocker_fingerprint(state["blockers"], task_id)[0]):
             raise SystemExit("Scope request changed or no longer safe")
         task["write_scopes"].append(path)
+    elif resume_basis == HELD_RECHECK:
+        try:
+            min_age_hours = float(os.environ["TASK_HELD_MIN_AGE_HOURS"])
+        except (KeyError, ValueError):
+            raise SystemExit("Held recheck requires its minimum age") from None
+        if (resume_status != "in_progress" or os.environ.get("TASK_RESUME_HELPER_ID")
+                or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
+                or os.environ.get("TASK_HELD_BLOCKER") != open_blocker_fingerprint(state.get("blockers"), task_id)[0]
+                or not held_recheck_due(state, task, now=datetime.now(timezone.utc), min_age_hours=min_age_hours)):
+            raise SystemExit("Held task changed or is not due for a recheck")
     elif merged_acceptance:
         validate_merged_acceptance_resume(state, task)
     elif resume_basis:
@@ -2180,11 +2193,7 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         or not dependencies_satisfied(task, {str(row.get("id")): row for row in state.get("tasks", [])}, done_statuses)
     ):
         raise SystemExit("Dependencies changed or are no longer complete")
-    if any(
-        isinstance(row, dict) and row.get("task_class") == "unblock"
-        and row.get("helper_parent") == task_id and row.get("status") != "done"
-        for row in state.get("tasks", [])
-    ):
+    if has_unfinished_unblock_helper(state.get("tasks"), task_id):
         raise SystemExit("Merged acceptance resume cannot bypass an unfinished unblock helper")
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
     # Zero or one: with zero nothing is resolved and historical blockers stay

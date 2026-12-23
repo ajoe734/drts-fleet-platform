@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from uuid import uuid4
@@ -22,6 +23,7 @@ APP = "media-spike"
 HTTP_PORT = 18088
 WS_BASE = f"ws://127.0.0.1:{HTTP_PORT}"
 RETURN_AUDIO = pcm_to_ulaw(tone(RETURN_HZ)) * 80
+REMOVAL_SECONDS = 1
 
 
 def request(auth, method, path, *, allow_missing=False, **query):
@@ -39,6 +41,20 @@ def request(auth, method, path, *, allow_missing=False, **query):
         return json.loads(body) if body else None
     finally:
         connection.close()
+
+
+async def remove(auth, path):
+    """Delete one PBX resource and wait until it is gone.
+
+    Asterisk answers the DELETE of a bridge first. Its bridge manager thread removes the bridge
+    a moment later, so the resource may still be there right after the answer.
+    """
+    request(auth, "DELETE", path, allow_missing=True)
+    deadline = time.monotonic() + REMOVAL_SECONDS
+    while request(auth, "GET", path, allow_missing=True) is not None:
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{path} was not removed")
+        await asyncio.sleep(0.02)
 
 
 async def channel_event(events, kind, condition):
@@ -131,9 +147,7 @@ async def run(directory, suppress_return):
             errors = []
             for path in cleanup:
                 try:
-                    request(auth, "DELETE", path, allow_missing=True)
-                    if request(auth, "GET", path, allow_missing=True) is not None:
-                        errors.append(path.split("/")[0])
+                    await remove(auth, path)
                 except (OSError, ValueError, http.client.HTTPException):
                     errors.append(path.split("/")[0])
             if errors:

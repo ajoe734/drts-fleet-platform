@@ -169,7 +169,11 @@ describe("ui-route-e2e partner booking", () => {
     );
     expect(command(3307)).toContain("DRTS_API_URL=http://127.0.0.1:3611 ");
     expect(command(3307)).toContain("DRTS_NEXT_DIST_DIR=.next-registry ");
-    expect(command(3307)).toContain("--port 3307");
+    expect(command(3307)).not.toContain("next dev");
+    // NEXT_PUBLIC_API_URL is inlined by the build, so it must be exported first.
+    expect(command(3307)).toMatch(
+      /export .*NEXT_PUBLIC_API_URL=\/control-plane-proxy .*&& pnpm exec next build --webpack && pnpm exec next start --hostname 127\.0\.0\.1 --port 3307$/,
+    );
   });
 
   it("keeps localization off the default mock", async () => {

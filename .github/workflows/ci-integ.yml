@@ -1364,6 +1364,7 @@ jobs:
             --include "tests/security/**/*.test.ts" \
             --include "tests/load/**/*.test.ts" \
             --include "tests/e2e/**/*.test.ts" \
+            --include "tests/d2/**/*.test.ts" \
             --exclude tests/integration/unattended-voice-postgres.integration.test.ts \
             --exclude "tests/integration/system-remediation/sr-leave-be-001/**" \
             --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts \

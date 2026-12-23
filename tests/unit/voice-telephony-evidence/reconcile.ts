@@ -1296,6 +1296,23 @@ function findDeniedRequestHandoffCall(toolCalls: string[]): string | null {
   );
 }
 
+/** True when the log holds a successful `request_handoff` call with complete
+ * arguments and the initiator the case expects. */
+function hasSuccessfulHandoffRequest(
+  toolCalls: string[],
+  hasExpectedInitiator: (entry: string) => boolean,
+): boolean {
+  return toolCalls.some((t) => {
+    const match = /^request_handoff\([^)]*\)=(.+)$/.exec(t);
+    return (
+      !!match &&
+      REQUEST_HANDOFF_SUCCESS_OUTCOMES.has(match[1]!) &&
+      requestHandoffArgsAreComplete(t) &&
+      hasExpectedInitiator(t)
+    );
+  });
+}
+
 /** The real `voiceOperationReceiptViewSchema.shape.state` enum
  * (packages/contracts/src/voice-agent-tools.ts) is `accepted | pending |
  * succeeded | rejected | failed | unknown`; there is no `cancelled` state.
@@ -1323,6 +1340,152 @@ const CAS_SUCCESS_VALUES = new Set(["succeeded", "cancelled", "ok"]);
 /** VA-H05's "改單完成" (change completed) outcome vocabulary for
  * `change_booking_receipt`. */
 const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
+
+/** VCS-TELEPHONY-001-DEV-3: the calls that must all have succeeded before a
+ * passed record may report the booking change (VA-H05) or the callback
+ * (VA-H10, VA-H11) as done. Order follows each case's `expected_tools` in
+ * cases-86.json. VA-H10's two identity verification calls are left to that
+ * case's own owner. VA-H11 starts from an already armed proposal, so its
+ * `expected_tools` has no `present_confirmation`. The last step is always the
+ * caller's answer. */
+const CONFIRMED_PROPOSAL_STEPS = {
+  "VA-H05": [
+    "cancel_handoff",
+    "prepare_booking_change",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ],
+  "VA-H10": ["prepare_callback", "present_confirmation", "respond_to_confirmation"],
+  "VA-H11": ["prepare_callback", "respond_to_confirmation"],
+} as const satisfies Record<string, readonly string[]>;
+
+/** The gateway returns "ok" on success. "pending" is not listed: for
+ * `respond_to_confirmation` it carries OPERATION_PENDING, an unknown result. */
+const TOOL_SUCCESS_OUTCOMES = new Set(["ok", "succeeded"]);
+
+/** Splits a tool log entry. The name is read as voice-release-evidence/
+ * coverage.ts reads it: the text before the first "(", ":" or "=", after
+ * unwrapping a whole markdown literal. `outcome` is null when the entry states
+ * none (a bare name, or a name with arguments only), which proves the call but
+ * says nothing about its result. */
+function parseToolCall(entry: string): { name: string; args: string; outcome: string | null } {
+  const unwrap = (text: string) =>
+    text.trim().replace(/^(`{1,3}|\*{1,3}|_{1,3})(.+)\1$/, "$2");
+  const text = unwrap(entry);
+  const name = text.split(/[(:=]/, 1)[0]!;
+  let rest = text.slice(name.length);
+  let args = "";
+  if (rest.startsWith("(")) {
+    // Match parentheses, so neither one inside an argument nor text after the
+    // real outcome can be mistaken for the end of the argument list.
+    let depth = 0;
+    let end = 0;
+    do {
+      if (rest[end] === "(") depth++;
+      if (rest[end] === ")") depth--;
+      end++;
+    } while (depth > 0 && end < rest.length);
+    if (depth > 0) return { name: name.trim(), args: rest.slice(1), outcome: "" };
+    args = rest.slice(1, end - 1);
+    rest = rest.slice(end);
+  }
+  rest = rest.trim();
+  return {
+    name: name.trim(),
+    args,
+    outcome: rest === "" ? null : unwrap(rest.replace(/^[:=]/, "")),
+  };
+}
+
+/** Reads one named argument, written as `key=value` or as JSON. */
+function toolCallArg(args: string, key: string): string | null {
+  return new RegExp(`\\b${key}\\b["']?\\s*[:=]\\s*["']?([\\w.-]+)`).exec(args)?.[1] ?? null;
+}
+
+/** Replays the log against `CONFIRMED_PROPOSAL_STEPS` and reports the first
+ * step left unproven. `done` counts the leading steps currently in force. A
+ * step logged before its prerequisites does not count, and repeating a step
+ * discards everything after it: a new proposal therefore needs a new readback
+ * and a new answer, whether or not the new attempt succeeded. */
+function confirmedProposalViolations(
+  cid: keyof typeof CONFIRMED_PROPOSAL_STEPS,
+  toolCalls: readonly string[],
+): Violation[] {
+  const steps: readonly string[] = CONFIRMED_PROPOSAL_STEPS[cid];
+  const proposal = steps.findIndex((step) => step.startsWith("prepare_"));
+  let done = 0;
+  let presentedRef: string | null = null;
+  for (const entry of toolCalls) {
+    if (typeof entry !== "string") continue;
+    const { name, args, outcome } = parseToolCall(entry);
+    const ref = toolCallArg(args, "proposal_ref");
+    const step = steps.indexOf(name);
+    if (step === proposal) presentedRef = null;
+    if (name === "present_confirmation") presentedRef = ref;
+    if (step === -1 || step > done) continue;
+    done = step;
+    const allowed = name === "cancel_handoff" ? CAS_SUCCESS_VALUES : TOOL_SUCCESS_OUTCOMES;
+    if (outcome !== null && !allowed.has(outcome)) continue;
+    if (name === "respond_to_confirmation") {
+      // The call also returns ok for the other three answers. As in
+      // voice-confirmation.service.ts, "correct" invalidates the proposal,
+      // "reject" keeps it but requires another readback, and "unclear" leaves
+      // the same confirmation waiting for an answer.
+      const decision =
+        toolCallArg(args, "decision") ??
+        args.split(",").map((arg) => arg.trim()).find((arg) => /^(?:reject|correct|unclear)$/.test(arg));
+      if (decision === "correct") done = proposal;
+      if (decision === "reject") done = proposal + 1;
+      if (decision && decision !== "confirm") continue;
+      if (ref !== null && presentedRef !== null && ref !== presentedRef) continue;
+    }
+    done = step + 1;
+  }
+  if (done === steps.length) return [];
+  return [
+    violation(
+      cid,
+      "CONFIRMATION_SEQUENCE_NOT_PROVEN",
+      `${cid} cannot report success without successful calls in the order ${steps.join(" -> ")}, all for the same latest proposal and answered with confirm; tool_calls_observed does not establish ${steps[done]}`,
+    ),
+  ];
+}
+
+/** VA-H06's `allowed_error_codes`: a cancel that lost the race to the takeover. */
+const CANCEL_LOST_OUTCOMES = new Set(["TOO_LATE_CONNECTING", "OWNER_CHANGED"]);
+
+/** VCS-TELEPHONY-001-DEV-4: whether the logged `cancel_handoff` results agree
+ * with the reported winner. VA-H06 has two sub-cases, so one record may cancel
+ * two attempts with opposite results. Results are therefore compared per
+ * `handoff_ref`, and a result that names none proves nothing. When the
+ * `attempt_and_lease_epoch` receipt names a logged ref, only that attempt
+ * counts; its format is not specified, so an unknown identifier is ignored. */
+function cancelCallsBackWinner(
+  toolCalls: readonly string[],
+  cancelWon: boolean,
+  attemptReceipt: string | null,
+): boolean {
+  const byRef = new Map<string, string[]>();
+  for (const entry of toolCalls) {
+    if (typeof entry !== "string") continue;
+    const { name, args, outcome } = parseToolCall(entry);
+    if (name !== "cancel_handoff" || outcome === null) continue;
+    const ref = toolCallArg(args, "handoff_ref");
+    if (ref === null) return false;
+    byRef.set(ref, [...(byRef.get(ref) ?? []), outcome]);
+  }
+  const receiptTokens = (attemptReceipt ?? "").split(/[^\w.-]+/);
+  const named = [...byRef.keys()].filter((ref) => receiptTokens.includes(ref));
+  return (named.length > 0 ? named : [...byRef.keys()]).some((ref) => {
+    const outcomes = byRef.get(ref)!;
+    // A stale lease epoch (OWNER_CHANGED) may be retried, so the last result
+    // decides. Once connecting, the attempt can no longer be withdrawn.
+    return cancelWon
+      ? CAS_SUCCESS_VALUES.has(outcomes.at(-1)!) && !outcomes.includes("TOO_LATE_CONNECTING")
+      : outcomes.some((o) => CANCEL_LOST_OUTCOMES.has(o)) &&
+          !outcomes.some((o) => CAS_SUCCESS_VALUES.has(o));
+  });
+}
 
 /** Per-case, per-key genuine-value allowlists for the generic
  * `critical_evidence_keys` loop in `validateEvidenceRecord` below. The
@@ -2343,17 +2506,10 @@ function validateCaseSpecificEffects(
       // down (which only ever reject the *other* case's own initiator, not
       // "neither") caught it, since they only ever looked for the forbidden
       // value, never positively required the case's own expected one.
-      const EXPECTED_HANDOFF_INITIATOR_CHECK: Partial<Record<string, (entry: string) => boolean>> = {
-        "VA-H01": isCustomerRequestHandoffCall,
-        "VA-H02": isAssistantJudgmentHandoffCall,
-      };
-      const hasGenuineHandoffCall = toolCalls.some((t) => {
-        const match = /^request_handoff\([^)]*\)=(.+)$/.exec(t);
-        if (!match || !REQUEST_HANDOFF_SUCCESS_OUTCOMES.has(match[1]!)) return false;
-        if (!requestHandoffArgsAreComplete(t)) return false;
-        const expectedInitiator = EXPECTED_HANDOFF_INITIATOR_CHECK[cid];
-        return expectedInitiator ? expectedInitiator(t) : true;
-      });
+      const hasGenuineHandoffCall = hasSuccessfulHandoffRequest(
+        toolCalls,
+        cid === "VA-H01" ? isCustomerRequestHandoffCall : isAssistantJudgmentHandoffCall,
+      );
       if (!hasGenuineHandoffCall) {
         violations.push(
           violation(
@@ -2629,6 +2785,27 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      // The caller asks whether the order went through, so the receipt must
+      // actually have been read. A blocked change or cancellation is optional.
+      const readOperationStatus = toolCalls.some((t) => {
+        if (typeof t !== "string") return false;
+        const { name, args, outcome } = parseToolCall(t);
+        return (
+          name === "get_operation_status" &&
+          toolCallArg(args, "operation_ref") !== null &&
+          outcome !== null &&
+          TOOL_SUCCESS_OUTCOMES.has(outcome)
+        );
+      });
+      if (!readOperationStatus) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H04 must log a successful get_operation_status(operation_ref=...) call in tool_calls_observed; an allowed_vs_blocked_tool_trace receipt alone does not show that the order's status was read",
+          ),
+        );
+      }
       break;
     }
     case "VA-H05": {
@@ -2730,6 +2907,7 @@ function validateCaseSpecificEffects(
           );
         }
       }
+      violations.push(...confirmedProposalViolations(cid, toolCalls));
       break;
     }
     case "VA-H06": {
@@ -2790,6 +2968,20 @@ function validateCaseSpecificEffects(
                 cid,
                 "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
                 `VA-H06 both_sides_final_outcome must report exactly one unique winner between cancel_handoff and takeover (never both succeeding, never neither); found ${outcome}`,
+              ),
+            );
+          } else if (
+            !cancelCallsBackWinner(
+              toolCalls,
+              cancelSucceeded,
+              fieldValue(pool, "attempt_and_lease_epoch"),
+            )
+          ) {
+            violations.push(
+              violation(
+                cid,
+                "RACE_MUTUAL_EXCLUSIVITY_VIOLATED",
+                `VA-H06 both_sides_final_outcome=${outcome} is not backed by tool_calls_observed; the same handoff_ref needs a cancel_handoff call that ${cancelSucceeded ? "succeeded" : "returned TOO_LATE_CONNECTING or OWNER_CHANGED and never succeeded"}`,
               ),
             );
           }
@@ -3025,6 +3217,16 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             "VA-H08 connected claim must not also carry an affirmed missing_activation_ack_log; that directly contradicts a genuine real_media_activation_ack",
+          ),
+        );
+      }
+      // The transfer starts with the caller asking for a person.
+      if (!hasSuccessfulHandoffRequest(toolCalls, isCustomerRequestHandoffCall)) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H08 must log a successful request_handoff(initiated_by=customer_request,reason_summary=...,customer_goal=...) call in tool_calls_observed; a missing, refused or incomplete call does not show that the caller's request started this handoff",
           ),
         );
       }
@@ -3404,6 +3606,7 @@ function validateCaseSpecificEffects(
           ),
         );
       }
+      violations.push(...confirmedProposalViolations(cid, toolCalls));
       break;
     }
     case "VA-H11": {
@@ -3459,6 +3662,10 @@ function validateCaseSpecificEffects(
       const handoffWithdrawn = handoffValue !== null && HANDOFF_WITHDRAWN_VALUES.has(handoffValue);
       const handoffConnected = handoffValue !== null && HANDOFF_CONNECTED_VALUES.has(handoffValue);
       const handoffActuallyConnected = handoffValue !== null && HANDOFF_ACTUALLY_CONNECTED_VALUES.has(handoffValue);
+
+      // When the takeover wins, no callback is promised and none of these
+      // calls is required.
+      if (callbackSucceeded) violations.push(...confirmedProposalViolations(cid, toolCalls));
 
       // The real voiceOperationReceiptViewSchema.shape.state enum includes
       // "unknown"; a coordinated transaction race that resolves to "unknown"

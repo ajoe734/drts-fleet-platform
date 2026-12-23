@@ -368,3 +368,59 @@ case additionally checks Agency observations and missing-Agency refusal.
 All candidate tests, static checks and hosted CI remain to be executed on this
 follow-up. The previous local 149-case production-rail result and PR #3214
 non-unit job statuses do not substitute for the inventory regression suite.
+
+## Image contract mismatch category (2026-12-22)
+
+Task `PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123-DEV`; owner Claude2, independent
+reviewer Gemini2. Source-only development for the original task
+`PROD-INVENTORY-AUDIENCE-AND-AGENCY-20261123`, starting from `dev` at `ac8139e01`.
+The original task, its candidates and its external acceptance are unchanged.
+
+A `diagnosis=IMAGE_CONTRACT` record previously said only that some image was
+rejected. New `blocked` records with that diagnosis, and their `partial`
+companions, also carry `imageMismatch`. It names the **first** failing part, in
+this order:
+
+| `imageMismatch`  | First part which fails the contract                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TYPE`           | The value is not a string                                                                                          |
+| `REGISTRY_HOST`  | Host, including any scheme, port or empty value                                                                    |
+| `PROJECT`        | Registry project                                                                                                   |
+| `REPOSITORY`     | Repository for that project, or an otherwise valid reference over 1024 characters                                  |
+| `IMAGE_NAME`     | Image name outside the fixed roster, including a missing or nested name                                            |
+| `VERSION_FORMAT` | Anything other than exactly one `@sha256:` digest or 40-character commit tag, such as a floating tag or both forms |
+
+Later parts are not evaluated, so one category does not mean the rest is valid.
+For several containers or list entries it describes the first rejected one.
+
+**The category only locates the mismatch.** It does not establish whether the
+deployment or this collector's contract is at fault; that needs separate evidence
+about the actual reference. No rejected image, fragment, length or hash is output.
+A missing image is still `MISSING_REQUIRED_FIELDS`, and a valid image outside the
+selected registry is still `EXPECTED_IMAGE`; neither carries the field.
+
+`IMAGE_CONTRACT` in `collector.cjs` is the single definition: `imageMismatch`
+returns the category and `imageType` accepts exactly when there is none. The
+accepted set, existing `code`/`diagnosis` values, requests, selectors, IAM and
+workflow are unchanged. `serialize` rejects unlisted categories, a category on any
+record other than an `IMAGE_CONTRACT` rejection, and a partial record whose category
+differs from its blocked companion. The field is optional, so older reports without
+it still serialize.
+
+| Finding / acceptance                            | Source                                                           | Old → fixed result                                                                                                                                                        | Check                                                | Pending / limits                                                  |
+| ----------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------- |
+| Rejections are indistinguishable                | `imageMismatch`, `fail`, `validate`, `errorRecord`, `runFailure` | On `ac8139e01`, all 21 rejected references yield only `IMAGE_CONTRACT`; 23 new cases fail, exit 1. Fixed: every category on service and revision, plus job and image list | `observed.test.ts`, exit 0                           | Synthetic responses; the actual API and bank category is unknown  |
+| Accepted set unchanged                          | `IMAGE_CONTRACT`, `imageType`                                    | The original expression is kept in the test and agrees on every valid/near-miss segment combination and the 1024/1025 boundary                                            | Same suite; passes on old and fixed source           | None                                                              |
+| No raw content, no misplaced or forged category | `serialize`, private `failureImageMismatches`                    | Fixed serializer rejects unlisted, misplaced and inconsistent values; transport-supplied categories are ignored                                                           | Same suite                                           | None                                                              |
+| Whole directory                                 | Existing cases unmodified                                        | 352 passed, none skipped                                                                                                                                                  | Directory suite, scoped strict types, ESLint, exit 0 | Same-candidate review, hosted CI and merge are pending at handoff |
+
+Reproduce the old result by extracting `collector.cjs` and
+`production-release-rail/` from `ac8139e01` as in the earlier sections, then running
+`observed.test.ts` with `INVENTORY_COLLECTOR_UNDER_TEST`. In a worktree without the
+`yaml` package, `inventory.test.ts` needs `NODE_PATH` to point at an installed copy.
+
+Return point for the original task: after merge, the next inventory run which passes
+the existing human approval can use `imageMismatch` on `api` and `bank-console-web`
+to locate their rejection. Backend IDs, audiences, unique service mapping and Agency
+service acceptance still need protected production evidence and are not credited
+here. No inventory was dispatched and no production resource was contacted.

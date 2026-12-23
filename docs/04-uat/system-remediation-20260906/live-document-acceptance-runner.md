@@ -107,9 +107,37 @@ gh workflow run live-document-acceptance.yml \
 with `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (a legitimate, already-issued role
 session cookie) and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank
 signing public key -- never a private key) configured as repository secrets.
-The live-acceptance test (`it.runIf(...)`) only executes when
-`live_target_origin` is supplied; otherwise it is correctly reported as
-pending, not fabricated as passing.
+
+### Which cases may be skipped
+
+Five cases need a real deployment. They are the `it.runIf(...)` cases in the
+`Live storage/signing acceptance` block of
+`tests/e2e/system-remediation/sr-live-doc-001/live-document-acceptance.test.ts`:
+
+| Case                                                                                                            | Runs when                                                       |
+| :-------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------- |
+| `checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity` | `live_target_origin` is supplied                                |
+| `downloads a real bank statement and requires SIGNED status and candidate SHA match`                            | `live_target_origin` is supplied                                |
+| `rejects bank_ops_viewer from accessing bank statements with business denial and rejects forged sessions`       | `live_target_origin` is supplied                                |
+| `tenant invoice download/reissue via authorized metadata`                                                       | `live_api_origin` is supplied                                   |
+| `placard and report download via authorized metadata`                                                           | `live_api_origin` and `live_platform_admin_origin` are supplied |
+
+The workflow's gate step reads `test-report.json` and identifies each case by
+file and full case name:
+
+- **Without `live_target_origin`**, only these five may be `skipped`. Fewer
+  than five skips is fine, because `live_api_origin` alone runs some of them.
+- **With `live_target_origin`**, all five must pass.
+- **In both modes**, each of the five must appear exactly once, every other
+  case must pass, and at least one runner-validation case must pass in each of
+  the two suite directories. A missing report, `success` other than `true`, or
+  any other skip, todo or failure exits non-zero.
+
+Renaming, adding or removing a live case requires the same change to
+`LIVE_CASES` in the gate step.
+`tests/unit/system-remediation/sr-live-doc-001/live-document-gate.test.ts`
+takes the names from the suite and runs the gate step from the workflow file,
+so it fails if the two differ.
 
 ## Scope boundary
 
@@ -208,3 +236,49 @@ Following the independent review by Codex (REOPEN candidate `edd95d3e9cca078f64c
 - Verified base-to-candidate diff ensures no unrelated changes.
 - Unit tests (`live-document-runner.test.ts`): 37 passed.
 - Linter (`eslint` on runner files): 0 warnings/errors.
+
+### Update 2026-12-23: Gate by case name (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV)
+
+The gate used to allow up to 8 skips of any kind and required at least 27
+tests in total. The suite then had 81 tests, 5 of them live, so up to three
+unknown skips, or a live case that had disappeared, still passed. The gate now
+follows the rules in "Which cases may be skipped" above; the two counts are
+gone.
+
+Installed Vitest is 4.1.4. In its JSON report, `it.runIf(false)`, `it.skip`,
+`describe.skip` and `ctx.skip()` all have status `skipped`, and `it.todo` has
+status `todo`. None of them sets `success` to `false`, and a todo is not
+counted in `numPendingTests`.
+
+The same `live-document-gate.test.ts` was run against the workflow at
+`origin/dev` `10e80bbd5` (before) and against this change (after):
+
+| Acceptance item                                                       | Before                                                                              | After     |
+| :-------------------------------------------------------------------- | :---------------------------------------------------------------------------------- | :-------- |
+| No live target: one unknown skip on top of the five                   | exit 0                                                                              | exit 1    |
+| No live target: todo                                                  | exit 1                                                                              | exit 1    |
+| No live target: five live skips, or three with two live cases passing | exit 0                                                                              | exit 0    |
+| Live target: any one of the five missing, renamed or duplicated       | exit 0                                                                              | exit 1    |
+| Live target: any one of the five skipped                              | exit 1                                                                              | exit 1    |
+| Missing report, `success` false, or a failed case                     | exit 1                                                                              | exit 1    |
+| Whole file                                                            | 35 failed, 5 passed (21 accepted a bad report; the other 14 differ only in message) | 40 passed |
+
+The workflow's own harness command now reports 116 passed and 5 skipped (exit
+0), and the gate accepts that report without a live target and rejects it with
+one. To rerun the gate tests:
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/live-document-gate.test.ts
+```
+
+These are offline results from the development VM. The
+`live-document-acceptance` workflow was not triggered, and no live case ran.
+
+**Return to the original card.** This is offline evidence for the
+"exits non-zero when evidence is missing" item of
+`DOC-LIVE-RUNNER-UPGRADE-20261005`, to be recorded there with the merge SHA.
+It does not replace a live acceptance receipt. That card's candidate
+`992975969b8e32c402d9a776ee7b090c20724a82`, its four acceptance keys and its
+IAM checks are unchanged; the candidate has the same five case names. Claude2
+wrote this change, so a receipt produced with this gate must be checked by a
+qualified reviewer who did not take part in it.

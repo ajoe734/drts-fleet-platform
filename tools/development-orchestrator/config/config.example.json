@@ -436,6 +436,11 @@
     "acceptance_statuses": ["acceptance"],
     "owned_statuses": ["in_progress", "todo"],
     "dependency_done_statuses": ["done"],
+    "held_recheck": {
+      "enabled": true,
+      "min_age_hours": 72,
+      "interval_minutes": 120
+    },
     "helper_claim": {
       "enabled": true,
       "task_statuses": ["todo", "review", "acceptance"],

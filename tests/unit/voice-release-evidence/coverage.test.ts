@@ -155,7 +155,10 @@ function example(...ids: string[]) {
       tool_calls_observed: ["trace"],
       domain_receipts_verified: ["snapshot"],
       media_and_handoff_verified: "media",
-      negative_assertions_checked: ["negative"],
+      negative_assertions_checked:
+        spec.full_acceptance_owner === "VCS-JOURNEYQA-001"
+          ? spec.negative_cases.map((_, i) => "negative_" + (i + 1) + "=pass")
+          : ["negative"],
       discrepancies: [],
     };
     record.full_service_still_unverified = false;
@@ -968,11 +971,19 @@ function phoneCase(
 }
 
 function connectedCall() {
-  const fixture = phoneCase("VA-H08", "connected", [
-    "same_attempt_lease_rebind=same_attempt",
-    "db_human_owner=human",
-    "agent_ui_receipt_view=visible",
-  ]);
+  const fixture = phoneCase(
+    "VA-H08",
+    "connected",
+    [
+      "same_attempt_lease_rebind=same_attempt",
+      "db_human_owner=human",
+      "agent_ui_receipt_view=visible",
+    ],
+    [
+      "request_handoff(initiated_by=customer_request,reason_summary=x,customer_goal=y)=ok",
+      "get_handoff_status(handoff_ref=ho_h08)=ok",
+    ],
+  );
   fixture.row.artifacts.unshift(fixture.b);
   return fixture;
 }
@@ -1130,6 +1141,9 @@ function languageCases(...ids: string[]) {
   for (const row of input.ledger.records.filter((r) => r.status === "passed")) {
     const { case_id } = row;
     const spec = catalog.cases.find((c) => c.case_id === case_id)!;
+    row.observed_effects!.negative_assertions_checked = spec.negative_cases.map(
+      (_, i) => "negative_" + (i + 1) + "=pass",
+    );
     const product_ref = spec.reproducible_inputs.session_setup.product_scope;
     row.scope.product_ref = product_ref;
     const run_id = String(900 + input.deployments.length);
@@ -1274,6 +1288,41 @@ it("allows M06, G04 and G09 product scopes to coexist on one candidate", () => {
   )!.scope.product_ref = r.product_ref;
   expect(item(input, r.case_id, phone).gaps).toContain("scope");
   expect(item(input, "VA-G09", phone).verified).toBe(true);
+});
+
+it("rejects release coverage for a language case when a negative assertion fails", () => {
+  const input = languageCases("VA-M06");
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  const row = input.ledger.records.find((r) => r.case_id === "VA-M06")!;
+  row.observed_effects!.negative_assertions_checked[0] = "negative_1=fail";
+  const result = reconcileReleaseCoverage(input);
+  const entry = result.cases.find((c) => c.case_id === "VA-M06")!;
+  expect(entry.ownerGaps).toContain("observed_effects");
+  expect(entry.items.some((i) => i.verified)).toBe(false);
+  expect(result.verified).toBe(0);
+});
+
+it("rejects release coverage for a journey case when a negative assertion fails or review predates execution", () => {
+  const input = example("VA-L01");
+  expect(reconcileReleaseCoverage(input).verified).toBe(input.receipts.length);
+  const row = input.ledger.records.find((r) => r.case_id === "VA-L01")!;
+  row.observed_effects!.negative_assertions_checked[0] = "negative_1=fail";
+  const failedNeg = reconcileReleaseCoverage(input);
+  const negEntry = failedNeg.cases.find((c) => c.case_id === "VA-L01")!;
+  expect(negEntry.ownerGaps).toContain("observed_effects");
+  expect(negEntry.items.some((i) => i.verified)).toBe(false);
+  expect(failedNeg.verified).toBe(0);
+
+  const timedInput = example("VA-L01");
+  const timedRow = timedInput.ledger.records.find(
+    (r) => r.case_id === "VA-L01",
+  )!;
+  timedRow.reviewer!.reviewed_at = "2026-12-12T00:00:59Z";
+  const failedTiming = reconcileReleaseCoverage(timedInput);
+  const timingEntry = failedTiming.cases.find((c) => c.case_id === "VA-L01")!;
+  expect(timingEntry.ownerGaps).toContain("reviewer");
+  expect(timingEntry.items.some((i) => i.verified)).toBe(false);
+  expect(failedTiming.verified).toBe(0);
 });
 
 it("matches separate scope readbacks from a shared deployment run without accepting duplicates", () => {
@@ -2569,7 +2618,17 @@ it.each([
 ] as const)(
   "preserves the telephony owner's cancelled handoff for %s",
   (id, domain) => {
-    const { input, row, call } = phoneCase(id, "cancelled", [...domain]);
+    const { input, row, call } = phoneCase(
+      id,
+      "cancelled",
+      [...domain],
+      id === "VA-H06"
+        ? [
+            "cancel_handoff(handoff_ref=ho_h06)=ok",
+            "get_handoff_status(handoff_ref=ho_h06)=ok",
+          ]
+        : undefined,
+    );
     const effects = row.observed_effects!;
     effects.dialogue_summary = "handoff cancelled after CAS";
     Object.assign(call, {

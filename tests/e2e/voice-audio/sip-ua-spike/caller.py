@@ -34,9 +34,11 @@ class Call(pj.Call):
             self.ended = True
 
     def onCallMediaState(self, _event):
+        # info owns the media vector. SWIG does not keep a temporary CallInfo alive for it.
+        info = self.getInfo()
         self.audio_ready = any(
             media.type == pj.PJMEDIA_TYPE_AUDIO and media.status == pj.PJSUA_CALL_MEDIA_ACTIVE
-            for media in self.getInfo().media
+            for media in info.media
         )
 
 
@@ -135,6 +137,13 @@ def configure(endpoint):
     return transport_id
 
 
+def hang_up(endpoint, call):
+    # PJSUA2 sends the stream's RTCP BYE before it detaches the stream, so the null device's clock
+    # thread could still send one RTP packet after it. setNoDev waits until that thread has ended.
+    endpoint.audDevManager().setNoDev()
+    call.hangup(pj.CallOpParam())
+
+
 def run(directory):
     make_inputs(directory)
     endpoint = pj.Endpoint()
@@ -156,13 +165,14 @@ def run(directory):
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = 0
+        options.opt.textCount = 0
         call.makeCall(TARGET, options)
         answer_ms = wait(endpoint, lambda: call.answered and call.audio_ready, "answer and audio", 8, call)
         media = call.getAudioMedia(-1)
         port.startTransmit(media)
         media.startTransmit(port)
         media_ms = wait(endpoint, port.complete, "duplex media", 7, call, port)
-        call.hangup(pj.CallOpParam())
+        hang_up(endpoint, call)
         bye_ms = wait(endpoint, lambda: call.ended, "disconnect", 4)
         write_wav(directory / "ua-return.wav", b"".join(port.received))
         with (directory / "ua.json").open("x") as result:
@@ -174,10 +184,13 @@ def run(directory):
                 "bye_ms": bye_ms,
                 "interrupt_after_rx_frames": port.interrupt_after_rx_frames,
             }, result)
+    except Exception as error:
+        # The traceback's frames hold the call and port. A Call that outlives libDestroy aborts.
+        raise error.with_traceback(None)
     finally:
         try:
             if call is not None and call.isActive():
-                call.hangup(pj.CallOpParam())
+                hang_up(endpoint, call)
                 wait(endpoint, lambda: call.ended, "cleanup", 2)
         finally:
             media = port = call = account = None

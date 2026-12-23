@@ -8,8 +8,11 @@ import type {
   VoiceCapabilityTokenClaims,
 } from "@drts/contracts";
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { ComplaintService } from "../../../apps/api/src/modules/complaint/complaint.service";
+import { OwnedOrderVersionConflictError } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
+import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { applyVoiceBookingQualification } from "../../../apps/api/src/modules/owned-mobility/voice-booking-qualification";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
@@ -1016,6 +1019,210 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
     expect(cancelCommit.outcome).toBe("rejected");
     expect(cancelCommit.error_code).toBe("ORDER_VERSION_CHANGED");
     expect(h.orders.get(ORDER_ID)?.status).toBe("created");
+  });
+
+  type OrderMutation = "change_booking" | "cancel_booking";
+  type Harness = ReturnType<typeof makeHarness>;
+
+  async function prepareMutation(h: Harness, effect: OrderMutation) {
+    const prep = await h.ports.executeToolCall(
+      effect === "change_booking"
+        ? {
+            name: "prepare_booking_change",
+            args: { booking_ref: ORDER_ID, changes: { luggage_count: 2 } },
+          }
+        : {
+            name: "prepare_booking_cancellation",
+            args: { booking_ref: ORDER_ID, reason: "行程取消" },
+          },
+      h.ctx(`v18_prep_${effect}`),
+    );
+    expect(prep.outcome).toBe("ok");
+    return String(prep.data.proposal_ref);
+  }
+
+  function confirmMutation(h: Harness, proposalRef: string) {
+    return h.ports.executeToolCall(
+      {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: proposalRef, decision: "confirm" },
+      },
+      h.ctx(`v18_exec_${proposalRef}`),
+    );
+  }
+
+  /** The harness cancels blindly; run the caller's check on the locked row. */
+  function cancelLockedOrder(h: Harness) {
+    h.ownedMobility.cancelOwnedOrder.mockImplementation((async (
+      id: string,
+      _command: unknown,
+      _requestId: unknown,
+      options: {
+        verifyAggregatePrecondition: (order: OwnedOrderRecord) => void;
+      },
+    ) => {
+      const current = h.orders.get(id)!;
+      options.verifyAggregatePrecondition(current);
+      const next = { ...current, status: "cancelled" as const };
+      h.orders.set(id, next);
+      return next;
+    }) as never);
+  }
+
+  const closed = [
+    { status: "completed" },
+    { status: "cancelled" },
+    { status: "completed", aggregateVersion: 2 },
+    { status: "created", aggregateVersion: 2 },
+  ] as const;
+  const underway = [
+    { status: "enroute_pickup" },
+    { status: "enroute_pickup", aggregateVersion: 2 },
+    { status: "arrived_pickup" },
+    { status: "on_trip" },
+    { status: "proof_pending" },
+  ] as const;
+
+  it.each(
+    (["change_booking", "cancel_booking"] as const).flatMap((effect) =>
+      (["before the read", "before the lock"] as const).flatMap((moment) => [
+        ...closed.map((drift) => ({ effect, moment, drift, handoff: false })),
+        ...underway.map((drift) => ({ effect, moment, drift, handoff: true })),
+      ]),
+    ),
+  )(
+    "V18: $effect rejects an order that became $drift $moment, without side effects",
+    async ({ effect, moment, drift, handoff }) => {
+      // A reservation has no status gate of its own in cancelOwnedOrder.
+      const preview = makeOrder({ dispatchSemantics: "reservation" });
+      const h = makeHarness({
+        orders: [preview],
+        extraGrants: [bookingGrant()],
+      });
+      cancelLockedOrder(h);
+      const proposalRef = await prepareMutation(h, effect);
+      const drifted = { ...preview, ...drift };
+      h.orders.set(ORDER_ID, drifted);
+      if (moment === "before the lock") {
+        h.ownedMobility.getOrderForRead.mockResolvedValueOnce(preview);
+      }
+
+      const result = await confirmMutation(h, proposalRef);
+
+      expect(result).toMatchObject({
+        outcome: "rejected",
+        error_code: "ORDER_VERSION_CHANGED",
+      });
+      expect(result.suggested_next_actions).toEqual(
+        handoff ? ["request_handoff"] : undefined,
+      );
+      const write =
+        effect === "change_booking"
+          ? h.ownedMobility.commitVoiceOrderMutation
+          : h.ownedMobility.cancelOwnedOrder;
+      expect(write).toHaveBeenCalledTimes(moment === "before the lock" ? 1 : 0);
+      expect(h.orders.get(ORDER_ID)).toBe(drifted);
+      expect(h.links).toEqual([]);
+      expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
+      expect(h.events.map((event) => event.eventType)).not.toContain(
+        `${effect}_completed`,
+      );
+    },
+  );
+
+  it("V18: suggests an agent when the driver has already departed at the change preview", async () => {
+    const h = makeHarness({
+      orders: [makeOrder({ status: "enroute_pickup" })],
+      extraGrants: [bookingGrant()],
+    });
+    const prep = await h.ports.executeToolCall(
+      {
+        name: "prepare_booking_change",
+        args: { booking_ref: ORDER_ID, changes: { luggage_count: 2 } },
+      },
+      h.ctx("v18_prep_departed"),
+    );
+    expect(prep).toMatchObject({
+      outcome: "rejected",
+      error_code: "ORDER_VERSION_CHANGED",
+      suggested_next_actions: ["request_handoff"],
+    });
+    expect(h.proposals.size).toBe(0);
+  });
+
+  it("V18: still cancels a reservation whose journey was already under way in the preview", async () => {
+    const h = makeHarness({
+      orders: [
+        makeOrder({
+          status: "enroute_pickup",
+          dispatchSemantics: "reservation",
+        }),
+      ],
+      extraGrants: [bookingGrant()],
+    });
+    cancelLockedOrder(h);
+    const result = await confirmMutation(
+      h,
+      await prepareMutation(h, "cancel_booking"),
+    );
+    expect(result.outcome).toBe("ok");
+    expect(h.orders.get(ORDER_ID)?.status).toBe("cancelled");
+  });
+
+  it("V18: does not cancel a changed order from a proposal without a sealed version", async () => {
+    const h = makeHarness({ extraGrants: [bookingGrant()] });
+    const proposalRef = await prepareMutation(h, "cancel_booking");
+    const proposal = h.proposals.get(proposalRef)!;
+    const payload = { ...(proposal.payload as Record<string, unknown>) };
+    delete payload.expectedAggregateVersion;
+    Object.assign(proposal, {
+      payload,
+      payloadHash: computePayloadHash(payload),
+    });
+    h.orders.set(ORDER_ID, makeOrder({ aggregateVersion: 2 }));
+
+    const result = await confirmMutation(h, proposalRef);
+
+    expect(result).toMatchObject({
+      outcome: "rejected",
+      error_code: "ORDER_VERSION_CHANGED",
+    });
+    expect(h.ownedMobility.cancelOwnedOrder).not.toHaveBeenCalled();
+  });
+
+  it("V18: rejects a cancellation whose assignment was replaced while it waited for the order lock", async () => {
+    const h = makeHarness({ extraGrants: [bookingGrant()] });
+    const ownedMobilityRepository = {
+      isEnabled: () => true,
+      withTransaction: (work: (tx: unknown) => Promise<unknown>, tx: unknown) =>
+        work(tx),
+      loadOrderCancellationForUpdate: vi.fn(async () => {
+        throw new OwnedOrderVersionConflictError(ORDER_ID, 1);
+      }),
+      updateOrderWithCas: vi.fn(),
+      persistOrderWorkflow: vi.fn(),
+    };
+    const service: OwnedMobilityService = Object.assign(
+      Object.create(OwnedMobilityService.prototype),
+      { ownedMobilityRepository },
+    );
+    h.ownedMobility.cancelOwnedOrder.mockImplementation(
+      service.cancelOwnedOrder.bind(service) as never,
+    );
+    const proposalRef = await prepareMutation(h, "cancel_booking");
+
+    const result = await confirmMutation(h, proposalRef);
+
+    expect(result).toMatchObject({
+      outcome: "rejected",
+      error_code: "ORDER_VERSION_CHANGED",
+    });
+    expect(
+      ownedMobilityRepository.loadOrderCancellationForUpdate,
+    ).toHaveBeenCalledTimes(1);
+    expect(ownedMobilityRepository.updateOrderWithCas).not.toHaveBeenCalled();
+    expect(ownedMobilityRepository.persistOrderWorkflow).not.toHaveBeenCalled();
+    expect(h.links).toEqual([]);
   });
 
   it("F10: rejects unauthorized case_ref on append in both prepare and commit, and awaits ComplaintService persistence with captureAudit", async () => {

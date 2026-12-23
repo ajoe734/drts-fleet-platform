@@ -33,6 +33,32 @@ export interface BoundStatusUpdateInput {
   nowIso: string;
 }
 
+/**
+ * JSONB merge that records, as `_reauthEventVersion`, the `_rowVersion` of the
+ * write that first made re-auth required for a live driver, so exactly one write
+ * can announce it. 0 marks a requirement that began while the driver was offline
+ * and waits for the first live write. Column references read the row version the
+ * UPDATE has locked, which keeps this true for concurrent writers.
+ * `required` and `live` are SQL conditions describing the row after the write.
+ */
+function reauthEventSql(required: string, live: string) {
+  return `|| CASE
+             WHEN NOT (${required}) THEN '{}'::jsonb
+             WHEN ${live} AND (
+               NOT reauth_required OR record->>'_reauthEventVersion' = '0'
+             ) THEN jsonb_build_object(
+               '_reauthEventVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
+             )
+             WHEN NOT reauth_required
+               THEN jsonb_build_object('_reauthEventVersion', 0)
+             ELSE '{}'::jsonb
+           END`;
+}
+
+const TOKEN_REQUIRES_REAUTH_SQL = `reauth_required OR (
+               token_expires_at IS NOT NULL AND token_expires_at <= $4::timestamptz
+             )`;
+
 interface PresenceRow {
   driver_id: string;
   platform_code: string;
@@ -55,7 +81,35 @@ export class PlatformPresenceRepository {
     PresenceConcurrencyToken
   >();
 
+  private readonly reauthEventVersions = new WeakMap<
+    PlatformPresenceRecord,
+    number
+  >();
+
   constructor(@Optional() private readonly db?: DatabaseService) {}
+
+  /** Whether the write that returned `saved` began its re-auth requirement. */
+  startedReauthEvent(saved: PlatformPresenceRecord): boolean {
+    const version = this.reauthEventVersions.get(saved);
+    return (
+      version !== undefined && version === this.rowTokens.get(saved)?.rowVersion
+    );
+  }
+
+  /** Whether the requirement in `saved` is still the open one in `latest`. */
+  isSameReauthEvent(
+    saved: PlatformPresenceRecord,
+    latest: PlatformPresenceRecord,
+  ): boolean {
+    const version = this.reauthEventVersions.get(saved);
+    return (
+      version !== undefined &&
+      version === this.reauthEventVersions.get(latest) &&
+      saved.accountId === latest.accountId &&
+      this.rowTokens.get(saved)?.bindingEpoch ===
+        this.rowTokens.get(latest)?.bindingEpoch
+    );
+  }
 
   getConcurrencyToken(
     record: PlatformPresenceRecord,
@@ -249,7 +303,7 @@ export class PlatformPresenceRepository {
              'lastHeartbeatAt', $8::text,
              'updatedAt', $8::text,
              '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
-           )
+           ) ${reauthEventSql("$5::boolean", "true")}
          WHERE driver_id = $1
            AND platform_code = $2
            AND account_id = $3
@@ -299,7 +353,7 @@ export class PlatformPresenceRepository {
              'lastHeartbeatAt', $6::text,
              'updatedAt', $6::text,
              '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
-           )
+           ) ${reauthEventSql(TOKEN_REQUIRES_REAUTH_SQL, "true")}
          WHERE driver_id = $1
            AND platform_code = $2
            AND account_id = $3
@@ -345,7 +399,7 @@ export class PlatformPresenceRepository {
              'lastOfflineAt', $6::text,
              'updatedAt', $6::text,
              '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
-           )
+           ) ${reauthEventSql(TOKEN_REQUIRES_REAUTH_SQL, "false")}
          WHERE driver_id = $1
            AND platform_code = $2
            AND account_id = $3
@@ -392,7 +446,7 @@ export class PlatformPresenceRepository {
            'lastHeartbeatAt', $6::text,
            'updatedAt', $6::text,
            '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
-         )
+         ) ${reauthEventSql(TOKEN_REQUIRES_REAUTH_SQL, "true")}
        WHERE driver_id = $1
          AND platform_code = $2
          AND account_id = $3
@@ -449,7 +503,7 @@ export class PlatformPresenceRepository {
            'reauthRequired', (reauth_required OR $5),
            'updatedAt', $6::text,
            '_rowVersion', COALESCE((record->>'_rowVersion')::int, 0) + 1
-         )
+         ) ${reauthEventSql("reauth_required OR $5", "online_status <> 'offline'")}
        WHERE driver_id = $1
          AND platform_code = $2
          AND account_id = $3
@@ -663,6 +717,11 @@ export class PlatformPresenceRepository {
           : null;
 
     this.rowTokens.set(mapped, { bindingEpoch, rowVersion });
+    const reauthEventVersion = rawRecord?._reauthEventVersion;
+    // The marker outlives a renewed token, so it only counts while required.
+    if (mapped.reauthRequired && typeof reauthEventVersion === "number") {
+      this.reauthEventVersions.set(mapped, reauthEventVersion);
+    }
     return mapped;
   }
 }
