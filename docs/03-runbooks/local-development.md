@@ -4,12 +4,9 @@
 > per-project engineer development machine — one VM per project, running the
 > product's own servers and infra for that engineer/reviewer. It is not the
 > shared orchestrator-managed canonical-root machine that AI agents operate
-> on today. That machine is a different machine, governed by `AGENTS.md`'s
-> VM restriction: no product dev servers, no Docker Compose infrastructure,
-> no browser/E2E runners — only the orchestrator/control-plane process and
-> repository-level checks (typecheck, lint, unit tests) are allowed there.
-> Per `AGENTS.md`, older local-development documents — including this one —
-> do not override that restriction. The authoritative shared surface for
+> on today. Since the user instruction of 2026-12-23 recorded in `AGENTS.md`,
+> that machine may also run product dev servers, Docker Compose
+> infrastructure and browser/E2E runners. The authoritative shared surface for
 > review and acceptance today is the GCP Cloud Run dev deployment driven by
 > `.github/workflows/deploy-dev.yml` and the `DEV_GCP_*` repository
 > variables (see `docs/ops/branch-strategy.md`), not a literal SSH-reachable
