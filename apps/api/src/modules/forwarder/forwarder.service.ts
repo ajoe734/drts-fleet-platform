@@ -66,6 +66,7 @@ import {
   lockAndCheckOwnedTrip,
   lockDriverAcceptance,
 } from "../driver-settings/driver-acceptance-lock";
+import { ForwarderUrgentPushDispatcher } from "./forwarder-urgent-push.dispatcher";
 import { GRAB_TAIWAN_PLATFORM_CODE } from "./grab-taiwan.adapter";
 import { FORWARDER_SANDBOX_PLATFORM_CODE } from "./sandbox.fixtures";
 
@@ -84,6 +85,10 @@ const FORWARDER_SYNC_STATUS_MAP: Record<
   lost_race: "lost_race",
   cancelled_by_platform: "cancelled_by_platform",
 };
+
+const PLATFORM_OUTCOMES: ReadonlySet<unknown> = new Set(
+  Object.values(FORWARDER_SYNC_STATUS_MAP),
+);
 
 const DEFAULT_FORWARDED_ORDER_FINANCE_CONTEXT: ForwardedOrderFinanceContext = {
   fareAuthority: "external_platform",
@@ -219,6 +224,8 @@ export class ForwarderService implements OnModuleInit {
       getDriverPlatformPresenceForForwarder?: ForwarderPlatformPresenceProvider;
       getDriverPlatformPresenceSnapshotSync?: ForwarderPlatformPresenceSyncSnapshotProvider;
     },
+    @Optional()
+    private readonly urgentPushDispatcher?: ForwarderUrgentPushDispatcher,
   ) {}
 
   private ownedTripReader?: Pick<OwnedMobilityService, "hasOccupiedOwnedTask">;
@@ -964,8 +971,14 @@ export class ForwarderService implements OnModuleInit {
         return order.candidateDriverIds.includes(driverId);
       case "lost_race":
       case "cancelled_by_platform":
+        // A competing driver whose accept was sent also learns the outcome.
         return order.acceptedDriverId !== null
-          ? order.acceptedDriverId === driverId
+          ? order.acceptedDriverId === driverId ||
+              this.hasDispatchedAcceptRelayClaimForEpoch(
+                order,
+                driverId,
+                effectiveEpoch,
+              )
           : order.candidateDriverIds.includes(driverId);
       case "sync_failed":
         return (
@@ -4567,7 +4580,7 @@ export class ForwarderService implements OnModuleInit {
       executor,
       true,
     );
-    if (!row) return canonical;
+    if (!row) return { current: canonical, stored: canonical };
     const current = this.mergePersistedOrderState(
       this.cloneOrder(canonical),
       row,
@@ -4581,7 +4594,81 @@ export class ForwarderService implements OnModuleInit {
         );
       }
     }
-    return current;
+    // `current` may keep an unacknowledged local fallback; `stored` is the
+    // row this write replaces.
+    return { current, stored: this.cloneOrder(row) };
+  }
+
+  /**
+   * The platform result already recorded for this offer round, if any. A sync
+   * failure only masks it, so `markSyncFailed` keeps it in the error payload.
+   * `lastNativeStatus` cannot tell: a rolled-back sync leaves its native
+   * status on the sync-failed fallback too.
+   */
+  private recordedPlatformOutcome(
+    order: ForwardedOrderRecord | undefined,
+  ): ForwardedOrderStatus | null {
+    const outcome =
+      order?.status === "sync_failed"
+        ? order.lastSyncError?.payload?.recordedPlatformOutcome
+        : order?.status;
+    return PLATFORM_OUTCOMES.has(outcome)
+      ? (outcome as ForwardedOrderStatus)
+      : null;
+  }
+
+  /**
+   * Drivers to push when the stored order `previous` first becomes
+   * `nextStatus`. Selected from our own acceptance and sent claims, never from
+   * the platform's payload. Nobody is waiting any more once the round already
+   * ended, which also makes replays silent.
+   */
+  private selectTerminalPushDrivers(
+    previous: ForwardedOrderRecord,
+    nextStatus: ForwardedOrderStatus,
+  ): string[] {
+    const outcome = this.recordedPlatformOutcome(previous);
+    if (
+      (nextStatus !== "lost_race" && nextStatus !== "cancelled_by_platform") ||
+      outcome === "lost_race" ||
+      outcome === "cancelled_by_platform"
+    ) {
+      return [];
+    }
+    const accepted = previous.acceptedDriverId;
+    const drivers = new Set(
+      this.getDispatchedAcceptRelayClaimsForEpoch(
+        previous,
+        this.resolveRestoredOfferEpoch(previous),
+      ).map((claim) => claim.driverId),
+    );
+    if (outcome && accepted) {
+      // The platform awarded the trip: only the winner still has it to lose,
+      // and a lost race concerns only the others.
+      if (nextStatus === "cancelled_by_platform") return [accepted];
+      drivers.delete(accepted);
+    } else if (accepted) {
+      drivers.add(accepted);
+    }
+    return [...drivers];
+  }
+
+  private pushTerminalStatus(
+    order: ForwardedOrderRecord,
+    driverIds: readonly string[],
+    requestId?: string,
+  ) {
+    this.urgentPushDispatcher?.dispatchTerminalStatus({
+      order,
+      driverIds,
+      requestId,
+      toTaskView: (source, driverId) => {
+        const record = this.cloneOrder(source);
+        return this.isForwardedOrderVisibleToDriver(record, driverId)
+          ? this.mapForwardedOrderToView(record, undefined, driverId)
+          : null;
+      },
+    });
   }
 
   async syncNativeStatus(
@@ -4688,7 +4775,11 @@ export class ForwarderService implements OnModuleInit {
         restoredEpoch: number,
         attributedClaim: ForwardedOrderAcceptRelayClaim | null,
         attributedAcceptAuditId: string | null,
+        pushDriverIds: readonly string[],
       ) => {
+        // First, so a failed owned-task closure below cannot swallow it: the
+        // retry would see this status as already recorded.
+        this.pushTerminalStatus(committed, pushDriverIds, requestId);
         if (attributedClaim && attributedAcceptAuditId) {
           this.recordAcceptRequestId(
             committed.mirrorOrderId,
@@ -4765,11 +4856,11 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const effectiveCanonical = await this.lockNativeOrder(
+                const { current, stored } = await this.lockNativeOrder(
                   canonical,
                   executor,
                 );
-                const built = buildSyncDraft(effectiveCanonical);
+                const built = buildSyncDraft(current);
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
                 txPersistAttempted = true;
@@ -4780,7 +4871,13 @@ export class ForwarderService implements OnModuleInit {
                   },
                   executor,
                 );
-                return built;
+                return {
+                  ...built,
+                  pushDriverIds: this.selectTerminalPushDrivers(
+                    stored,
+                    nextStatus,
+                  ),
+                };
               },
             );
             if (txOutcome.executed) {
@@ -4791,6 +4888,7 @@ export class ForwarderService implements OnModuleInit {
                 txOutcome.value.restoredEpoch,
                 txOutcome.value.attributedClaim,
                 txOutcome.value.attributedAcceptAuditId,
+                txOutcome.value.pushDriverIds,
               );
             }
           } catch (error) {
@@ -4869,6 +4967,7 @@ export class ForwarderService implements OnModuleInit {
           built.restoredEpoch,
           built.attributedClaim,
           built.attributedAcceptAuditId,
+          this.selectTerminalPushDrivers(canonical, nextStatus),
         );
       }
 
@@ -4885,6 +4984,7 @@ export class ForwarderService implements OnModuleInit {
         finalBuilt.restoredEpoch,
         finalBuilt.attributedClaim,
         finalBuilt.attributedAcceptAuditId,
+        this.selectTerminalPushDrivers(fallbackCanonical, nextStatus),
       );
     });
   }
@@ -5002,7 +5102,11 @@ export class ForwarderService implements OnModuleInit {
         restoredEpoch: number,
         attributedClaim: ForwardedOrderAcceptRelayClaim | null,
         attributedAcceptAuditId: string | null,
+        pushDriverIds: readonly string[],
       ) => {
+        // First, so a failed owned-task closure below cannot swallow it: the
+        // retry would see this status as already recorded.
+        this.pushTerminalStatus(committed, pushDriverIds, requestId);
         if (attributedClaim && attributedAcceptAuditId) {
           this.recordAcceptRequestId(
             committed.mirrorOrderId,
@@ -5077,11 +5181,11 @@ export class ForwarderService implements OnModuleInit {
           try {
             const txOutcome = await this.forwarderRepository.withTransaction(
               async (executor) => {
-                const effectiveCanonical = await this.lockNativeOrder(
+                const { current, stored } = await this.lockNativeOrder(
                   canonical,
                   executor,
                 );
-                const built = buildReconciliationDraft(effectiveCanonical);
+                const built = buildReconciliationDraft(current);
                 this.clearStaleMirrorWriteAckUncertainty(built.draft);
                 txDraft = built.draft;
                 txPersistAttempted = true;
@@ -5092,7 +5196,13 @@ export class ForwarderService implements OnModuleInit {
                   },
                   executor,
                 );
-                return built;
+                return {
+                  ...built,
+                  pushDriverIds: this.selectTerminalPushDrivers(
+                    stored,
+                    nextStatus,
+                  ),
+                };
               },
             );
             if (txOutcome.executed) {
@@ -5103,6 +5213,7 @@ export class ForwarderService implements OnModuleInit {
                 txOutcome.value.restoredEpoch,
                 txOutcome.value.attributedClaim,
                 txOutcome.value.attributedAcceptAuditId,
+                txOutcome.value.pushDriverIds,
               );
             }
           } catch (error) {
@@ -5181,6 +5292,7 @@ export class ForwarderService implements OnModuleInit {
           built.restoredEpoch,
           built.attributedClaim,
           built.attributedAcceptAuditId,
+          this.selectTerminalPushDrivers(canonical, nextStatus),
         );
       }
 
@@ -5197,6 +5309,7 @@ export class ForwarderService implements OnModuleInit {
         finalBuilt.restoredEpoch,
         finalBuilt.attributedClaim,
         finalBuilt.attributedAcceptAuditId,
+        this.selectTerminalPushDrivers(fallbackCanonical, nextStatus),
       );
     });
   }
@@ -5436,13 +5549,24 @@ export class ForwarderService implements OnModuleInit {
     conflictBaseline?: ForwardedOrderRecord,
   ): Promise<{ order: ForwardedOrderRecord; persisted: boolean }> {
     const failedAt = this.nextMonotonicUpdatedAt(draft);
+    // The live entry, unlike `draft`, holds the last acknowledged status.
+    const recordedPlatformOutcome = this.recordedPlatformOutcome(
+      this.forwardedOrders.find(
+        (order) => order.mirrorOrderId === draft.mirrorOrderId,
+      ),
+    );
+    const payload = { ...(command.payload ?? {}) };
+    delete payload.recordedPlatformOutcome;
     let lastSyncError: ForwarderSyncErrorRecord = {
       code: command.errorCode,
       message: command.errorMessage,
       retryable: command.retryable,
       failedAt,
       nativeStatus: command.nativeStatus?.trim() || null,
-      payload: { ...(command.payload ?? {}) },
+      payload: {
+        ...payload,
+        ...(recordedPlatformOutcome ? { recordedPlatformOutcome } : {}),
+      },
     };
 
     const effectiveClaimEpoch = Math.max(
