@@ -183,8 +183,12 @@ peer_status=0
 wait "$peer_pid" || peer_status=$?
 peer_pid=
 kill -TERM "$capture_pid"
-wait "$capture_pid"
+capture_status=0
+wait "$capture_pid" || capture_status=$?
 capture_pid=
+printf '%s\n' "caller_status=$caller_status" "peer_status=$peer_status" \
+  "capture_status=$capture_status" >"$run_dir/exit-status.txt"
+(( capture_status == 0 ))
 grep -q '^0 packets dropped by kernel' "$run_dir/capture.log"
 
 if [[ $mode == no-return ]]; then

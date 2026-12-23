@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+# Tools for the isolated spike. Only this build uses the network; run-isolated.sh starts the
+# image with --network none. It contains no PBX: the controlled package is mounted read-only.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bzip2 ca-certificates cmake g++ libncurses-dev libpcap-dev libsndfile1-dev libssl-dev \
+    make pkg-config python3-dev python3-setuptools python3-wheel swig uuid-dev zlib1g-dev
+
+FROM build AS pjsua2
+# The same archive and digest as voice-pbx-release-build/inputs.lock.json.
+ADD --checksum=sha256:04b2eb1f0f01aa0ad1945b167171843448a51aa6b7c3e806496d434f13a112b7 \
+  https://raw.githubusercontent.com/asterisk/third-party/4d3b9cfdf9fe4f68d3674191707415faceec0ec6/pjproject/2.17/pjproject-2.17.tar.bz2 /src/
+RUN cd /src && tar xjf pjproject-2.17.tar.bz2 && cd pjproject-2.17 \
+  && ./configure CFLAGS=-fPIC CXXFLAGS=-fPIC --disable-sound --disable-video >/dev/null \
+  && make dep >/dev/null && make -j3 >/dev/null \
+  && make -C pjsip-apps/src/swig/python wheel >/dev/null \
+  && mkdir /out && cp pjsip-apps/src/swig/python/dist/*.whl /out/
+
+FROM build AS sipp
+ADD --checksum=sha256:a3e3993bf9369caaae1f5366507d429acb9669dcf678cfacfd01c907102f74c3 \
+  https://github.com/SIPp/sipp/releases/download/v3.8.0/sipp-3.8.0.tar.gz /src/
+RUN cd /src && tar xzf sipp-3.8.0.tar.gz && cd sipp-3.8.0 \
+  && cmake . -DUSE_PCAP=1 -DUSE_SSL=1 >/dev/null && make -j2 sipp >/dev/null
+
+FROM build AS baresip
+# Tags v4.14.0: libre 7e18b65d09696a1b0418888d82be2e44e2917af6,
+# baresip 96a5de241db5f6a57fab30e8b73f9f54bdf9be53.
+ADD --checksum=sha256:72b42ce3c9be7fa4ce785ffefea4e9bb5903094eb6eb786c87ee2d102603ede2 \
+  https://github.com/baresip/re/archive/refs/tags/v4.14.0.tar.gz /src/re.tar.gz
+ADD --checksum=sha256:1aa4d65fdd86eb9e58a710b919884d26a89e5bc6e765a6115f547ab9379451de \
+  https://github.com/baresip/baresip/archive/refs/tags/v4.14.0.tar.gz /src/baresip.tar.gz
+RUN cd /src && tar xzf re.tar.gz && tar xzf baresip.tar.gz \
+  && for name in re baresip; do \
+    cmake -S "$name-4.14.0" -B "$name-build" -DCMAKE_BUILD_TYPE=Release >/dev/null \
+    && cmake --build "$name-build" -j2 >/dev/null \
+    && cmake --install "$name-build" >/dev/null \
+    && DESTDIR=/out cmake --install "$name-build" >/dev/null || exit 1; \
+  done
+
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV DEBIAN_FRONTEND=noninteractive
+# The second package line is the PBX package's external library list from its drts-build.json.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git iproute2 libcap2-bin libncurses6 libpcap0.8t64 libsndfile1 python3 python3-pip tcpdump tshark \
+    libbsd0 libcrypt1 libedit2 libicu74 libjansson4 libmd0 libsqlite3-0 libssl3t64 libtinfo6 libuuid1 libxml2 zlib1g \
+  && setcap cap_net_raw+ep /usr/bin/tcpdump
+COPY --from=pjsua2 /out/ /wheels/
+COPY --from=sipp /src/sipp-3.8.0/sipp /usr/local/bin/
+COPY --from=baresip /out/usr/local/ /usr/local/
+ADD --checksum=sha256:f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f \
+  https://files.pythonhosted.org/packages/fa/a8/5b41e0da817d64113292ab1f8247140aac61cbf6cfd085d6a0fa77f4984f/websockets-15.0.1-py3-none-any.whl /wheels/
+RUN chmod a+r /wheels/* \
+  && pip install --no-index --no-deps --break-system-packages /wheels/*.whl && ldconfig
