@@ -833,11 +833,13 @@ test("VA-R09 really hangs up, then names the audit it cannot observe", async () 
   assert.equal(result.gaps[0].target.type, "sip_bye");
 });
 
-/** VA-R05 until the assistant can report its progress. */
+const PROGRESS = 9; // The UA's number for the progress speech.
+/** VA-R05 until the confirmed operation is pending and progress is reported. */
 async function accepted(options) {
   const h = harness("VA-R05", options);
   assert.equal(h.ua.snapshots, true);
   await h.session();
+  await h.readback("p1");
   await h.decide(
     "p1",
     "confirm",
@@ -845,33 +847,34 @@ async function accepted(options) {
     { result: { outcome: "pending" } },
   );
   h.step();
-  h.uaFrame("speech_started", { id: 1 });
+  h.uaFrame("speech_started", { id: PROGRESS });
   await settle();
   return h;
 }
 /** Another 500 ms of the same speech, and what it sounds like by now. */
 async function heardSoFar(h, prompts) {
   h.step(500);
-  const sha = `heard-1-${h.clock.now()}`;
-  h.uaFrame("speech_heard", { id: 1, audio: { sha256: sha, prompts } });
+  const audio = { sha256: `heard-until-${h.clock.now()}`, prompts };
+  h.uaFrame("speech_heard", { id: PROGRESS, audio });
   await settle();
-  return sha;
+  return audio.sha256;
 }
 
 test("VA-R05 interrupts the progress speech it recognised and waits for the durable receipt", async () => {
   const h = await accepted();
-  await heardSoFar(h); // Not enough of the sentence yet.
+  const tooShort = await heardSoFar(h); // Not enough of the sentence yet.
   assert.deepEqual(h.ua.played, []);
   const decisive = await heardSoFar(h, "utt_r05_01");
   assert.equal(h.ua.played.length, 1);
   await heardSoFar(h, "utt_r05_01");
   assert.equal(h.ua.played.length, 1);
+  const { turnChoices } = h.line.diagnostics();
   assert.deepEqual(
-    h.line
-      .diagnostics()
-      .turnChoices.map((item) => [item.phase, item.audioSha256, item.turnId]),
+    turnChoices
+      .filter(({ reason }) => reason !== "formal_readback")
+      .map((item) => [item.phase, item.audioSha256, item.turnId]),
     [
-      ["playing", "heard-1-" + (h.ua.played[0].atMs - 500), null],
+      ["playing", tooShort, null],
       ["playing", decisive, "utt_r05_01"],
     ],
   );
@@ -888,6 +891,7 @@ test("VA-R05 interrupts the progress speech it recognised and waits for the dura
   );
   const result = await h.done;
   assert.equal(result.reason, "steps_complete");
+  assert.deepEqual(result.rejections, []);
   const [receipt] = h.seen("receipt_committed");
   assert.equal(receipt.eventRef, "evt_r05_final");
   assert.equal(receipt.operationIdHash, "operation#operation-p1");
@@ -896,7 +900,10 @@ test("VA-R05 interrupts the progress speech it recognised and waits for the dura
 test("VA-R05 stays silent unless the assistant was recognised while speaking", async () => {
   const ended = (h, prompts) => {
     h.step(200);
-    h.uaFrame("speech_ended", { id: 1, audio: { sha256: "all", prompts } });
+    h.uaFrame("speech_ended", {
+      id: PROGRESS,
+      audio: { sha256: "all", prompts },
+    });
     return settle();
   };
   const verdict = Promise.withResolvers();
@@ -944,10 +951,7 @@ test("VA-R05 stays silent unless the assistant was recognised while speaking", a
       assert.deepEqual(judged, ["playing", "completed"]);
       // The late verdict is not taken for what the whole speech said.
       const { turnChoices } = h.line.diagnostics();
-      assert.deepEqual(
-        turnChoices.map(({ turnId }) => turnId),
-        [null],
-      );
+      assert.ok(turnChoices.every(({ turnId }) => turnId === null));
     }
     if (name === "never heard in part") assert.deepEqual(judged, ["completed"]);
   }

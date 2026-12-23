@@ -204,7 +204,8 @@ async function startCapture(file) {
   };
 }
 
-function firstLoudPackets(file) {
+/** When each side began to be loud again after at least 300 ms of quiet. */
+function speechOnTheWire(file) {
   const fields = ["frame.time_epoch", "udp.dstport", "rtp.payload"];
   const rows = execFileSync(
     "tshark",
@@ -220,15 +221,18 @@ function firstLoudPackets(file) {
     },
   );
   const packets = { caller: 0, assistant: 0 };
-  const first = {};
+  const starts = { caller: [], assistant: [] };
+  const last = {};
   for (const row of rows.trim().split("\n")) {
     const [at, port, payload = ""] = row.split("\t");
     const from = Number(port) === CALLER_RTP ? "assistant" : "caller";
     packets[from]++;
-    if (isLoud(Buffer.from(payload.replaceAll(":", ""), "hex")))
-      first[from] ??= Number(at) * 1000;
+    if (!isLoud(Buffer.from(payload.replaceAll(":", ""), "hex"))) continue;
+    const atMs = Number(at) * 1000;
+    if (!(atMs - last[from] < 300)) starts[from].push(atMs);
+    last[from] = atMs;
   }
-  return { packets, first };
+  return { packets, starts };
 }
 
 // ---- One call ---------------------------------------------------------------
@@ -239,12 +243,16 @@ async function call(name, caseId, script) {
   const stopCapture = await startCapture(join(directory, "call.pcap"));
   const clock = createRunClock();
   let line;
+  let peer;
   const ua = createUaCaller({
     directory,
     playbackAssets,
     assetRoot,
     clock,
-    onFrame: (frame) => line.observeUa(frame),
+    onFrame(frame) {
+      line.observeUa(frame);
+      if (frame.type === "speech_ended") script.heard?.(frame.id, peer, api);
+    },
   });
   line = createCallSource({
     caseId,
@@ -273,7 +281,7 @@ async function call(name, caseId, script) {
       body: JSON.stringify(body),
     });
   };
-  const peer = await createPeer(
+  peer = await createPeer(
     (message) => line.observeAri(message),
     () => script.callerSpoke?.(peer),
   );
@@ -307,7 +315,9 @@ async function call(name, caseId, script) {
     assert(exit.code === 0, `${name}: the UA failed: ${exit.stderr}`);
     await left;
     await stopCapture();
-    const { packets, first } = firstLoudPackets(join(directory, "call.pcap"));
+    const { packets, starts } = speechOnTheWire(join(directory, "call.pcap"));
+    const [answeredAt] = starts.caller;
+    const askedAt = starts.assistant.findLast((at) => at < answeredAt);
     const summary = {
       name,
       case_id: caseId,
@@ -325,8 +335,7 @@ async function call(name, caseId, script) {
       media_waits: result.mediaWaits,
       diagnostics: line.diagnostics(),
       rtp_packets: packets,
-      caller_after_assistant_ms:
-        Math.round((first.caller - first.assistant) * 10) / 10,
+      caller_after_assistant_ms: Math.round((answeredAt - askedAt) * 10) / 10,
     };
     writeFileSync(
       join(directory, "result.json"),
@@ -350,6 +359,22 @@ const tool = (api, name, args, result) =>
     },
     result,
   );
+const present = (api) =>
+  tool(
+    api,
+    "present_confirmation",
+    {},
+    {
+      outcome: "ok",
+      data: {
+        confirmation_id: "stand-in-confirmation",
+        readback_playback_id: "stand-in-readback",
+        proposal_ref: "stand-in-proposal",
+        proposal_version: 1,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    },
+  );
 const prompts = { utt_g01_01: 450, utt_g01_02: 700 };
 const calls = [
   await call("two-turns", "VA-G01", {
@@ -359,29 +384,27 @@ const calls = [
   }),
   await call("barge-in", "VA-C04", {
     async ready(peer, api) {
-      await tool(
-        api,
-        "present_confirmation",
-        {},
-        {
-          outcome: "ok",
-          data: {
-            confirmation_id: "stand-in-confirmation",
-            readback_playback_id: "stand-in-readback",
-            proposal_ref: "stand-in-proposal",
-            proposal_version: 1,
-            expires_at: new Date(Date.now() + 60_000).toISOString(),
-          },
-        },
-      );
+      await present(api);
       peer.say(450, 3200);
     },
   }),
-  // The caller must recognise the 450 Hz report before it ends. No receipt is
-  // made up for the last step, so this case has to stop there.
+  // A 700 Hz readback is heard and confirmed. The caller must then recognise the
+  // 450 Hz progress report before it ends. No receipt is made up for the last
+  // step, so this case has to stop there.
   await call("progress-interruption", "VA-R05", {
     prompts: { utt_r05_01: 450 },
     async ready(peer, api) {
+      await present(api);
+      peer.say(700, 900);
+    },
+    async heard(id, peer, api) {
+      if (id !== 1) return;
+      const playback = { playbackSequence: 1, playbackGeneration: 1 };
+      await api(
+        "sessions/stand-in/confirmations/stand-in-confirmation/readback-completed",
+        playback,
+        { armed: true, confirmationId: "stand-in-confirmation", ...playback },
+      );
       await tool(
         api,
         "respond_to_confirmation",
