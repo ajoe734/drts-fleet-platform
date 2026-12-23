@@ -231,7 +231,7 @@ JS
 
 ## 驗收與重跑
 
-[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等缺音檔的流程測試只供應識別用的測試素材，不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
+[執行測試](./execution.test.mjs)及程式的錨點為 `74323f71b788153e735498d3c8cb5666ff96937c`。最終候選 SHA 與 PR 記在本卡 handoff。單測以可推進的時鐘、來源和接收端取代外圍設備。C03、C04、C10、H08 等流程測試只供應識別用的測試素材（C04 已有合成語音，仍沿用識別素材），不產生音訊或業務證據。R05 使用真實 manifest 的語音雜湊，測試來源只提供外部觀測樣本，未補最終收據。
 
 | 驗收或發現               | 原始依據及舊版結果                                                  | 本版檢查與限制                                                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -277,7 +277,7 @@ done
 
 ## 86 案實際素材及空觀測執行結果
 
-[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有兩輪語音與一份噪音。60 案缺 107 段語音，包含 L01 其餘兩輪。其餘 26 案含 25 案純事件及 R05。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
+[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有 16 輪合成語音與一份噪音。53 案缺 93 段語音，包含 L01 其餘兩輪及 B03 的 `utt_b03_03`。其餘 33 案含 25 案純事件，以及語音齊備的 B01、B02、B04、C04、G01、G04、G05、R05。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
 
 ```sh
 timeout 30s node --input-type=module <<'JS'
@@ -306,91 +306,91 @@ for (const {case_id:caseId,steps,media_plan} of compileAllCases(playbackIndex)) 
 JS
 ```
 
-| 案號   | 步數 | 已有語音   | 缺少語音                                       | 停止原因         | 指令數 |
-| ------ | ---: | ---------- | ---------------------------------------------- | ---------------- | -----: |
-| VA-L01 |    4 | utt_l01_01 | utt_l01_02, utt_l01_03                         | missing_material |      0 |
-| VA-L02 |    3 | —          | utt_l02_01, utt_l02_02, utt_l02_03             | missing_material |      0 |
-| VA-L03 |    3 | —          | utt_l03_01, utt_l03_02                         | missing_material |      0 |
-| VA-L04 |    5 | —          | utt_l04_01, utt_l04_02, utt_l04_03             | missing_material |      0 |
-| VA-L05 |    4 | —          | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | missing_material |      0 |
-| VA-L06 |    3 | —          | utt_l06_01, utt_l06_02                         | missing_material |      0 |
-| VA-L07 |    1 | —          | utt_l07_01                                     | missing_material |      0 |
-| VA-L08 |    3 | —          | utt_l08_01, utt_l08_02                         | missing_material |      0 |
-| VA-L09 |    3 | —          | utt_l09_01, utt_l09_02, utt_l09_03             | missing_material |      0 |
-| VA-B01 |    3 | —          | utt_b01_01, utt_b01_02                         | missing_material |      0 |
-| VA-B02 |    3 | —          | utt_b02_01, utt_b02_02                         | missing_material |      0 |
-| VA-B03 |    4 | —          | utt_b03_01, utt_b03_02, utt_b03_03             | missing_material |      0 |
-| VA-B04 |    3 | —          | utt_b04_01, utt_b04_02                         | missing_material |      0 |
-| VA-B05 |    3 | —          | utt_b05_01, utt_b05_02, utt_b05_03             | missing_material |      0 |
-| VA-B06 |    2 | —          | utt_b06_01, utt_b06_02                         | missing_material |      0 |
-| VA-B07 |    3 | —          | utt_b07_01, utt_b07_02                         | missing_material |      0 |
-| VA-B08 |    3 | —          | utt_b08_01, utt_b08_02                         | missing_material |      0 |
-| VA-B09 |    3 | —          | utt_b09_01, utt_b09_02                         | missing_material |      0 |
-| VA-B10 |    3 | —          | utt_b10_01, utt_b10_02                         | missing_material |      0 |
-| VA-B11 |    4 | —          | utt_b11_01, utt_b11_02                         | missing_material |      0 |
-| VA-B12 |    1 | —          | utt_b12_01                                     | missing_material |      0 |
-| VA-C01 |    1 | —          | utt_c01_01                                     | missing_material |      0 |
-| VA-C02 |    3 | —          | utt_c02_01, utt_c02_02                         | missing_material |      0 |
-| VA-C03 |    4 | —          | utt_c03_01, utt_c03_02                         | missing_material |      0 |
-| VA-C04 |    2 | —          | utt_c04_01                                     | missing_material |      0 |
-| VA-C05 |    3 | —          | utt_c05_01                                     | missing_material |      0 |
-| VA-C06 |    2 | —          | utt_c06_01, utt_c06_02                         | missing_material |      0 |
-| VA-C07 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-C08 |    2 | —          | utt_c08_01                                     | missing_material |      0 |
-| VA-C09 |    4 | —          | utt_c09_01                                     | missing_material |      0 |
-| VA-C10 |    4 | —          | utt_c10_01, utt_c10_02, utt_c10_03             | missing_material |      0 |
-| VA-C11 |    3 | —          | utt_c11_01, utt_c11_02                         | missing_material |      0 |
-| VA-C12 |    3 | —          | utt_c12_01                                     | missing_material |      0 |
-| VA-H01 |    2 | —          | utt_h01_01, utt_h01_02                         | missing_material |      0 |
-| VA-H02 |    1 | —          | utt_h02_01                                     | missing_material |      0 |
-| VA-H03 |    1 | —          | utt_h03_01                                     | missing_material |      0 |
-| VA-H04 |    2 | —          | utt_h04_01, utt_h04_02                         | missing_material |      0 |
-| VA-H05 |    2 | —          | utt_h05_01                                     | missing_material |      0 |
-| VA-H06 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-H07 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-H08 |    3 | —          | utt_h08_01                                     | missing_material |      0 |
-| VA-H09 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-H10 |    4 | —          | utt_h10_01, utt_h10_02                         | missing_material |      0 |
-| VA-H11 |    1 | —          | —                                              | missing_event    |      0 |
-| VA-H12 |    2 | —          | utt_h12_01                                     | missing_material |      0 |
-| VA-M01 |    1 | —          | utt_m01_01                                     | missing_material |      0 |
-| VA-M02 |    3 | —          | utt_m02_01, utt_m02_02, utt_m02_03             | missing_material |      0 |
-| VA-M03 |    2 | —          | utt_m03_01, utt_m03_02                         | missing_material |      0 |
-| VA-M04 |    2 | —          | utt_m04_01, utt_m04_02                         | missing_material |      0 |
-| VA-M05 |    1 | —          | —                                              | missing_event    |      0 |
-| VA-M06 |    2 | —          | utt_m06_01                                     | missing_material |      0 |
-| VA-M07 |    3 | —          | utt_m07_01, utt_m07_02, utt_m07_03             | missing_material |      0 |
-| VA-M08 |    2 | —          | utt_m08_01, utt_m08_02                         | missing_material |      0 |
-| VA-G01 |    2 | —          | utt_g01_01, utt_g01_02                         | missing_material |      0 |
-| VA-G02 |    3 | —          | utt_g02_01, utt_g02_02                         | missing_material |      0 |
-| VA-G03 |    3 | —          | utt_g03_01                                     | missing_material |      0 |
-| VA-G04 |    2 | —          | utt_g04_01                                     | missing_material |      0 |
-| VA-G05 |    2 | —          | utt_g05_01, utt_g05_02                         | missing_material |      0 |
-| VA-G06 |    2 | —          | utt_g06_01                                     | missing_material |      0 |
-| VA-G07 |    1 | —          | utt_g07_01                                     | missing_material |      0 |
-| VA-G08 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-G09 |    2 | —          | utt_g09_01, utt_g09_02                         | missing_material |      0 |
-| VA-G10 |    1 | —          | utt_g10_01                                     | missing_material |      0 |
-| VA-G11 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-R01 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-R02 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-R03 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-R04 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-R05 |    3 | utt_r05_01 | —                                              | missing_event    |      0 |
-| VA-R06 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-R07 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-R08 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-R09 |    3 | —          | —                                              | missing_event    |      0 |
-| VA-A01 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-A02 |    1 | —          | —                                              | missing_event    |      0 |
-| VA-A03 |    1 | —          | —                                              | missing_event    |      0 |
-| VA-A04 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-A05 |    1 | —          | —                                              | missing_event    |      0 |
-| VA-A06 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-A07 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-A08 |    2 | —          | —                                              | missing_event    |      0 |
-| VA-S01 |    2 | —          | utt_s01_01                                     | missing_material |      0 |
-| VA-S02 |    2 | —          | utt_s02_01, utt_s02_02                         | missing_material |      0 |
-| VA-S03 |    2 | —          | utt_s03_01                                     | missing_material |      0 |
-| VA-S04 |    1 | —          | utt_s04_01                                     | missing_material |      0 |
-| VA-S05 |    3 | —          | —                                              | missing_event    |      0 |
+| 案號   | 步數 | 已有語音               | 缺少語音                                       | 停止原因         | 指令數 |
+| ------ | ---: | ---------------------- | ---------------------------------------------- | ---------------- | -----: |
+| VA-L01 |    4 | utt_l01_01             | utt_l01_02, utt_l01_03                         | missing_material |      0 |
+| VA-L02 |    3 | —                      | utt_l02_01, utt_l02_02, utt_l02_03             | missing_material |      0 |
+| VA-L03 |    3 | —                      | utt_l03_01, utt_l03_02                         | missing_material |      0 |
+| VA-L04 |    5 | —                      | utt_l04_01, utt_l04_02, utt_l04_03             | missing_material |      0 |
+| VA-L05 |    4 | —                      | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | missing_material |      0 |
+| VA-L06 |    3 | —                      | utt_l06_01, utt_l06_02                         | missing_material |      0 |
+| VA-L07 |    1 | —                      | utt_l07_01                                     | missing_material |      0 |
+| VA-L08 |    3 | —                      | utt_l08_01, utt_l08_02                         | missing_material |      0 |
+| VA-L09 |    3 | —                      | utt_l09_01, utt_l09_02, utt_l09_03             | missing_material |      0 |
+| VA-B01 |    3 | utt_b01_01, utt_b01_02 | —                                              | missing_event    |      0 |
+| VA-B02 |    3 | utt_b02_01, utt_b02_02 | —                                              | missing_event    |      0 |
+| VA-B03 |    4 | utt_b03_01, utt_b03_02 | utt_b03_03                                     | missing_material |      0 |
+| VA-B04 |    3 | utt_b04_01, utt_b04_02 | —                                              | missing_event    |      0 |
+| VA-B05 |    3 | —                      | utt_b05_01, utt_b05_02, utt_b05_03             | missing_material |      0 |
+| VA-B06 |    2 | —                      | utt_b06_01, utt_b06_02                         | missing_material |      0 |
+| VA-B07 |    3 | —                      | utt_b07_01, utt_b07_02                         | missing_material |      0 |
+| VA-B08 |    3 | —                      | utt_b08_01, utt_b08_02                         | missing_material |      0 |
+| VA-B09 |    3 | —                      | utt_b09_01, utt_b09_02                         | missing_material |      0 |
+| VA-B10 |    3 | —                      | utt_b10_01, utt_b10_02                         | missing_material |      0 |
+| VA-B11 |    4 | —                      | utt_b11_01, utt_b11_02                         | missing_material |      0 |
+| VA-B12 |    1 | —                      | utt_b12_01                                     | missing_material |      0 |
+| VA-C01 |    1 | —                      | utt_c01_01                                     | missing_material |      0 |
+| VA-C02 |    3 | —                      | utt_c02_01, utt_c02_02                         | missing_material |      0 |
+| VA-C03 |    4 | —                      | utt_c03_01, utt_c03_02                         | missing_material |      0 |
+| VA-C04 |    2 | utt_c04_01             | —                                              | missing_event    |      0 |
+| VA-C05 |    3 | —                      | utt_c05_01                                     | missing_material |      0 |
+| VA-C06 |    2 | —                      | utt_c06_01, utt_c06_02                         | missing_material |      0 |
+| VA-C07 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-C08 |    2 | —                      | utt_c08_01                                     | missing_material |      0 |
+| VA-C09 |    4 | —                      | utt_c09_01                                     | missing_material |      0 |
+| VA-C10 |    4 | —                      | utt_c10_01, utt_c10_02, utt_c10_03             | missing_material |      0 |
+| VA-C11 |    3 | —                      | utt_c11_01, utt_c11_02                         | missing_material |      0 |
+| VA-C12 |    3 | —                      | utt_c12_01                                     | missing_material |      0 |
+| VA-H01 |    2 | —                      | utt_h01_01, utt_h01_02                         | missing_material |      0 |
+| VA-H02 |    1 | —                      | utt_h02_01                                     | missing_material |      0 |
+| VA-H03 |    1 | —                      | utt_h03_01                                     | missing_material |      0 |
+| VA-H04 |    2 | —                      | utt_h04_01, utt_h04_02                         | missing_material |      0 |
+| VA-H05 |    2 | —                      | utt_h05_01                                     | missing_material |      0 |
+| VA-H06 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-H07 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-H08 |    3 | —                      | utt_h08_01                                     | missing_material |      0 |
+| VA-H09 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-H10 |    4 | —                      | utt_h10_01, utt_h10_02                         | missing_material |      0 |
+| VA-H11 |    1 | —                      | —                                              | missing_event    |      0 |
+| VA-H12 |    2 | —                      | utt_h12_01                                     | missing_material |      0 |
+| VA-M01 |    1 | —                      | utt_m01_01                                     | missing_material |      0 |
+| VA-M02 |    3 | —                      | utt_m02_01, utt_m02_02, utt_m02_03             | missing_material |      0 |
+| VA-M03 |    2 | —                      | utt_m03_01, utt_m03_02                         | missing_material |      0 |
+| VA-M04 |    2 | —                      | utt_m04_01, utt_m04_02                         | missing_material |      0 |
+| VA-M05 |    1 | —                      | —                                              | missing_event    |      0 |
+| VA-M06 |    2 | —                      | utt_m06_01                                     | missing_material |      0 |
+| VA-M07 |    3 | —                      | utt_m07_01, utt_m07_02, utt_m07_03             | missing_material |      0 |
+| VA-M08 |    2 | —                      | utt_m08_01, utt_m08_02                         | missing_material |      0 |
+| VA-G01 |    2 | utt_g01_01, utt_g01_02 | —                                              | missing_event    |      0 |
+| VA-G02 |    3 | —                      | utt_g02_01, utt_g02_02                         | missing_material |      0 |
+| VA-G03 |    3 | —                      | utt_g03_01                                     | missing_material |      0 |
+| VA-G04 |    2 | utt_g04_01             | —                                              | missing_event    |      0 |
+| VA-G05 |    2 | utt_g05_01, utt_g05_02 | —                                              | missing_event    |      0 |
+| VA-G06 |    2 | —                      | utt_g06_01                                     | missing_material |      0 |
+| VA-G07 |    1 | —                      | utt_g07_01                                     | missing_material |      0 |
+| VA-G08 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-G09 |    2 | —                      | utt_g09_01, utt_g09_02                         | missing_material |      0 |
+| VA-G10 |    1 | —                      | utt_g10_01                                     | missing_material |      0 |
+| VA-G11 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-R01 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-R02 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-R03 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-R04 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-R05 |    3 | utt_r05_01             | —                                              | missing_event    |      0 |
+| VA-R06 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-R07 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-R08 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-R09 |    3 | —                      | —                                              | missing_event    |      0 |
+| VA-A01 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-A02 |    1 | —                      | —                                              | missing_event    |      0 |
+| VA-A03 |    1 | —                      | —                                              | missing_event    |      0 |
+| VA-A04 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-A05 |    1 | —                      | —                                              | missing_event    |      0 |
+| VA-A06 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-A07 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-A08 |    2 | —                      | —                                              | missing_event    |      0 |
+| VA-S01 |    2 | —                      | utt_s01_01                                     | missing_material |      0 |
+| VA-S02 |    2 | —                      | utt_s02_01, utt_s02_02                         | missing_material |      0 |
+| VA-S03 |    2 | —                      | utt_s03_01                                     | missing_material |      0 |
+| VA-S04 |    1 | —                      | utt_s04_01                                     | missing_material |      0 |
+| VA-S05 |    3 | —                      | —                                              | missing_event    |      0 |
