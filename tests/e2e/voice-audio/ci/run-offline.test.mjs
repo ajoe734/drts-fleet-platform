@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { digestBytes, manifestSha256 } from "../evidence/format.mjs";
 import { childEnvironment } from "./offline-collector.mjs";
@@ -40,6 +41,7 @@ describe("outer", () => {
   describe("inner", () => { it("nested", () => ran("node nested")); });
   it("sibling", () => ran("node sibling"));
 });
+test("garbage collection is exposed", () => assert.equal(typeof gc, "function"));
 describe("late suite", async () => { await null; it("late", () => ran("node late")); });
 test({ name: "named by options" }, () => {});
 test(function namedByFunction() {});
@@ -78,7 +80,7 @@ const valid = {
   [vitestFile]: vitestSource,
   [pythonFile]: pythonSource,
 };
-const cases = 9;
+const cases = 10;
 
 let scratch;
 before(() => {
@@ -163,6 +165,21 @@ function start({ repo, sha }, changes) {
   return { child, out, finished };
 }
 const command = (source, changes) => start(source, changes).finished;
+const runnerOf = ({ summary }, name) =>
+  summary.runners.find(({ runner }) => runner === name);
+
+// A killed process can stay visible until init has reaped it.
+async function ended(pid) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      return error.code === "ESRCH";
+    }
+    await delay(50);
+  }
+  return false;
+}
 
 function refused(result, phase, message) {
   assert.equal(result.code, 1, result.output);
@@ -230,9 +247,9 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
       stopped,
     ]),
     [
-      ["node", 0, null],
-      ["vitest", 0, null],
       ["python", 0, null],
+      ["vitest", 0, null],
+      ["node", 0, null],
     ],
   );
 
@@ -453,31 +470,29 @@ describe("slow", { timeout: 100 }, () => {
   });
 
   test("a runner that exceeds its limit is killed with its children", async () => {
-    const result = await command(
-      sample({
-        [nodeFile]: `${nodeSource}
+    const source = sample({
+      [nodeFile]: `${nodeSource}
 test("hangs", async () => {
   appendFileSync("trace/pid", String(process.pid));
   await new Promise((settle) => setTimeout(settle, 60_000));
 });
 `,
-      }),
-      { "run-timeout-seconds": "4" },
-    );
-    assert.equal(result.code, 1, result.output);
-    assert.equal(result.summary.runners[0].stopped, "timeout");
-    // Node had already written events, so they are scored, not discarded.
-    scored(result, {
-      expected: cases + 1,
-      issues: result.summary.result.issues,
     });
-    assert.ok(result.summary.result.issues.includes("run_not_passed"));
-    assert.ok(result.summary.result.issues.includes("file_not_passed"));
-    const { repo } = JSON.parse(
-      readFileSync(join(result.out, "request.json"), "utf8"),
+    const result = await command(source, { "run-timeout-seconds": "4" });
+    assert.equal(result.code, 1, result.output);
+    assert.equal(runnerOf(result, "node").stopped, "timeout");
+    // Node had already written events, so they are scored, not discarded.
+    const { issues, missing, notPassed } = result.summary.result;
+    scored(result, { expected: cases + 1, issues });
+    assert.ok(issues.includes("run_not_passed"));
+    assert.ok(issues.includes("file_not_passed"));
+    assert.ok(
+      [...missing.tests, ...notPassed].some(
+        ({ namePath }) => namePath[0] === "hangs",
+      ),
     );
-    const pid = Number(readFileSync(join(repo, "trace/pid"), "utf8"));
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    const pid = Number(readFileSync(join(source.repo, "trace/pid"), "utf8"));
+    assert.equal(await ended(pid), true);
   });
 
   test("a test process that dies fails its file", async () => {
@@ -491,10 +506,24 @@ test("after", () => {});
 `,
       }),
     );
-    assert.equal(result.code, 1, result.output);
-    assert.equal(result.summary.offlinePassed, false);
-    assert.equal(result.summary.runners[0].exitCode, 1);
-    assert.ok(result.summary.failure ?? result.summary.result.notFound > 0);
+    // `dies` and `after` cannot have finished. Whether Node still delivers
+    // `before` depends on how much it had flushed.
+    const { expected, passed, missing, issues } = result.summary.result;
+    scored(result, { expected: cases + 3, failed: 0, issues });
+    assert.ok(passed <= cases + 1);
+    assert.deepEqual(
+      missing.tests
+        .map(({ namePath: [name] }) => name)
+        .filter((name) => name !== "before"),
+      ["after", "dies"],
+    );
+    assert.equal(expected, passed + missing.tests.length);
+    assert.deepEqual(issues, [
+      "file_not_passed",
+      "missing_test",
+      "run_not_passed",
+    ]);
+    assert.equal(runnerOf(result, "node").exitCode, 1);
   });
 
   test("a runner that dies without evidence leaves no receipt", async () => {
@@ -507,9 +536,11 @@ test("after", () => {});
       }),
     );
     refused(result, "execution", "execution.python: no_evidence");
-    assert.equal(result.summary.runners.at(-1).exitCode, 3);
+    assert.equal(runnerOf(result, "python").exitCode, 3);
     assert.equal(existsSync(join(result.out, "receipt.json")), false);
-    assert.ok(existsSync(join(result.out, "execution/node.ndjson")));
+    // The plan it failed against and the runner's log are both kept.
+    assert.ok(existsSync(join(result.out, "plan.json")));
+    assert.ok(existsSync(join(result.out, "execution/python-0.json.log")));
   });
 
   test("a run that edits its own sources", async () => {
@@ -533,12 +564,11 @@ test("hangs", async () => {
     });
     const { child, finished } = start(source);
     const pidFile = join(source.repo, "trace/pid");
-    while (!existsSync(pidFile) && child.exitCode === null)
-      await new Promise((settle) => setTimeout(settle, 50));
+    while (!existsSync(pidFile) && child.exitCode === null) await delay(50);
     child.kill("SIGTERM");
     const result = await finished;
     refused(result, "execution", "execution.node: cancelled");
-    assert.equal(result.summary.runners[0].stopped, "cancelled");
+    assert.equal(runnerOf(result, "node").stopped, "cancelled");
   });
 });
 
@@ -666,8 +696,9 @@ test("every input is explicit", () => {
 });
 
 test("child processes inherit only what is listed", () => {
-  const env = childEnvironment(join(scratch, "environment"), {
+  const env = childEnvironment("/empty", {
     PATH: "/bin",
+    TMPDIR: "/tmp",
     HOME: "/home/someone",
     OPENAI_API_KEY: "x",
     NODE_OPTIONS: "--import=x",
@@ -682,5 +713,5 @@ test("child processes inherit only what is listed", () => {
     "PYTHONDONTWRITEBYTECODE",
     "TMPDIR",
   ]);
-  assert.equal(env.HOME, join(scratch, "environment", "home"));
+  assert.equal(env.HOME, "/empty");
 });

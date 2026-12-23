@@ -249,7 +249,10 @@ async function executeNode(files, out) {
   const append = (row) => appendFileSync(evidence, `${JSON.stringify(row)}\n`);
   append({ version: process.version });
   let success = false;
-  for await (const event of run({ files })) {
+  // The Asterisk suite's documented command has this flag. Without it, its
+  // garbage-collection cases skip themselves.
+  const execArgv = ["--expose-gc"];
+  for await (const event of run({ files, execArgv })) {
     const row = plainEvent(event);
     append(row);
     if (row.type === "test:fail")
@@ -306,12 +309,15 @@ async function executeVitest(files, out) {
   return !errors.length && modules.every(({ state }) => state === "passed");
 }
 
+// One deadline covers all three, so the summary is written before a job limit
+// that allows for it. Node runs last: it has most of the files, and what it
+// wrote before being stopped can still be scored.
 async function executeOfflineTests({
   repo,
   files,
   directory,
   env,
-  timeoutMs,
+  deadline,
   signal,
   onRun,
 }) {
@@ -321,14 +327,13 @@ async function executeOfflineTests({
     const terminal = await runBounded([...argv, out], {
       cwd: repo,
       env,
+      deadline,
       signal,
       log: `${out}.log`,
-      deadline: Date.now() + timeoutMs,
     });
     onRun({ runner, ...terminal });
-    // Whatever a stopped runner managed to write is still evidence. Without
-    // any, there is nothing to put in a receipt.
     if (signal?.aborted) reject(`execution.${runner}`, "cancelled");
+    // Without any evidence there is nothing to put in a receipt.
     if (!existsSync(out))
       reject(`execution.${runner}`, terminal.stopped ?? "no_evidence");
     return { terminal, text: readFileSync(out, "utf8") };
@@ -339,6 +344,21 @@ async function executeOfflineTests({
     kind,
     JSON.stringify(list),
   ];
+
+  const python = [];
+  for (const file of files.filter((name) => name.endsWith(".py"))) {
+    const argv = ["python3", "-B", "-c", PYTHON_RUNNER, file];
+    const ran = await execute("python", `python-${python.length}.json`, argv);
+    python.push({ file, ...ran, ...JSON.parse(ran.text) });
+  }
+
+  const vitestFiles = files.filter((file) => file.endsWith(".test.ts"));
+  const vitest = await execute(
+    "vitest",
+    "vitest.json",
+    own("child-vitest", vitestFiles),
+  );
+  const { version, modules } = JSON.parse(vitest.text);
 
   const nodeFiles = files.filter((file) => file.endsWith(".test.mjs"));
   const node = await execute(
@@ -351,23 +371,6 @@ async function executeOfflineTests({
     .split("\n")
     .slice(0, -1)
     .map((line) => JSON.parse(line));
-
-  const vitest = await execute(
-    "vitest",
-    "vitest.json",
-    own(
-      "child-vitest",
-      files.filter((file) => file.endsWith(".test.ts")),
-    ),
-  );
-  const { version, modules } = JSON.parse(vitest.text);
-
-  const python = [];
-  for (const file of files.filter((name) => name.endsWith(".py"))) {
-    const argv = ["python3", "-B", "-c", PYTHON_RUNNER, file];
-    const ran = await execute("python", `python-${python.length}.json`, argv);
-    python.push({ file, ...ran, ...JSON.parse(ran.text) });
-  }
 
   return {
     status: [node, vitest, ...python].every((ran) => succeeded(ran.terminal))
@@ -439,7 +442,7 @@ export async function runOffline(request, { signal, argv = [] } = {}) {
   check(readdirSync(out).length === 0, "--out", "not_empty");
   saveJson(join(out, "request.json"), { ...request, argv });
   const summary = { candidateSha, offlinePassed: false, runners: [] };
-  const scratch = mkdtempSync(join(tmpdir(), "voice-offline-"));
+  const home = mkdtempSync(join(tmpdir(), "voice-offline-"));
   let phase = "preflight";
   try {
     commitSha(candidateSha, "candidateSha");
@@ -463,7 +466,7 @@ export async function runOffline(request, { signal, argv = [] } = {}) {
     summary.files = files.length;
 
     phase = "collection";
-    const env = childEnvironment(scratch);
+    const env = childEnvironment(home);
     const collected = await collectOfflineTests({
       repo: root,
       files,
@@ -505,7 +508,7 @@ export async function runOffline(request, { signal, argv = [] } = {}) {
       env,
       signal,
       directory: join(out, "execution"),
-      timeoutMs: request.runTimeoutMs,
+      deadline: Date.now() + request.runTimeoutMs,
       onRun: (terminal) => summary.runners.push(terminal),
     });
     summary.executionVersions = executed.versions;
@@ -548,7 +551,7 @@ export async function runOffline(request, { signal, argv = [] } = {}) {
     const { message, path, code, details } = error;
     summary.failure = { phase, message, path, code, details };
   } finally {
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
   }
   saveJson(join(out, "summary.json"), summary);
   return summary;

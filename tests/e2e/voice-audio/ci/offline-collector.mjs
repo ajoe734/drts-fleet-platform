@@ -39,20 +39,17 @@ export function reject(path, code, details) {
 
 // An allowlist, so a credential nobody has thought of yet is dropped as well.
 // HOME moves too: gcloud, npm and similar tools read credentials from there.
-const INHERITED = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
+// TMPDIR stays the caller's, because sip-ua-spike checks real path limits and a
+// deeper directory would fail cases that pass everywhere else.
+const INHERITED = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
 
-export function childEnvironment(scratch, source = process.env) {
+export function childEnvironment(home, source = process.env) {
   const env = {};
   for (const name of INHERITED)
     if (source[name] !== undefined) env[name] = source[name];
-  const home = join(scratch, "home");
-  const tmp = join(scratch, "tmp");
-  mkdirSync(home, { recursive: true });
-  mkdirSync(tmp, { recursive: true });
   return {
     ...env,
     HOME: home,
-    TMPDIR: tmp,
     CI: "true",
     NO_COLOR: "1",
     PYTHONDONTWRITEBYTECODE: "1",
