@@ -6,6 +6,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import { reserveRunBudget } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { createApiObserverCore } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import { AriLoopbackProtocolCore } from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import {
@@ -179,6 +181,37 @@ test("writeVerifiedArtifactBundle writes clean bundle and blocks any artifact fa
   }
 });
 
+// Exact shape of timeline.json from the real hosted run (50736618075,
+// artifact 17409744682): the one-time negative-config check fired from
+// bridge.onWorkerStarted (NOT a retry -- it fires once, immediately, from
+// onWorkerStarted, before the per-case loop even starts), then
+// worker_started -> session_closed ~15.2s later for every one of the 7
+// non-R01 cases including VA-R03, which genuinely started and closed in
+// the real run too (previously omitted here, which is what let the
+// evaluator's generic same-turn "no_hosted_evidence" go unnoticed -- see
+// the VA-R03 branch below).
+const HOSTED_SHAPE_EVENTS = [
+  {
+    case_id: "VA-A04",
+    event_type: "configuration_rejected",
+    elapsed_ms: 3289,
+  },
+  { case_id: "VA-R03", event_type: "worker_started", elapsed_ms: 3292 },
+  { case_id: "VA-R03", event_type: "session_closed", elapsed_ms: 18540 },
+  { case_id: "VA-R05", event_type: "worker_started", elapsed_ms: 18541 },
+  { case_id: "VA-R05", event_type: "session_closed", elapsed_ms: 33972 },
+  { case_id: "VA-R06", event_type: "worker_started", elapsed_ms: 33972 },
+  { case_id: "VA-R06", event_type: "session_closed", elapsed_ms: 49156 },
+  { case_id: "VA-A02", event_type: "worker_started", elapsed_ms: 49156 },
+  { case_id: "VA-A02", event_type: "session_closed", elapsed_ms: 64395 },
+  { case_id: "VA-A04", event_type: "worker_started", elapsed_ms: 64395 },
+  { case_id: "VA-A04", event_type: "session_closed", elapsed_ms: 79637 },
+  { case_id: "VA-A05", event_type: "worker_started", elapsed_ms: 79637 },
+  { case_id: "VA-A05", event_type: "session_closed", elapsed_ms: 94822 },
+  { case_id: "VA-A01", event_type: "worker_started", elapsed_ms: 94822 },
+  { case_id: "VA-A01", event_type: "session_closed", elapsed_ms: 109984 },
+];
+
 // VCS-INTEGRATION-001-DEV: reproduces the exact hosted D2 probe run
 // 50736618075 (artifact 17409744682; candidate
 // 06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d) -- the only one of the 3 cited
@@ -221,42 +254,11 @@ test("case-results report attributes a precise reason when worker_started fires 
   };
   const negativeConfigCheck = { ok: true, ready_status_code: 503 };
 
-  // Exact shape of timeline.json from the real hosted run (50736618075,
-  // artifact 17409744682): the one-time negative-config check fired from
-  // bridge.onWorkerStarted (NOT a retry -- it fires once, immediately, from
-  // onWorkerStarted, before the per-case loop even starts), then
-  // worker_started -> session_closed ~15.2s later for every one of the 7
-  // non-R01 cases including VA-R03, which genuinely started and closed in
-  // the real run too (previously omitted here, which is what let the
-  // evaluator's generic same-turn "no_hosted_evidence" go unnoticed -- see
-  // the VA-R03 branch below).
-  const hostedShapeEvents = [
-    {
-      case_id: "VA-A04",
-      event_type: "configuration_rejected",
-      elapsed_ms: 3289,
-    },
-    { case_id: "VA-R03", event_type: "worker_started", elapsed_ms: 3292 },
-    { case_id: "VA-R03", event_type: "session_closed", elapsed_ms: 18540 },
-    { case_id: "VA-R05", event_type: "worker_started", elapsed_ms: 18541 },
-    { case_id: "VA-R05", event_type: "session_closed", elapsed_ms: 33972 },
-    { case_id: "VA-R06", event_type: "worker_started", elapsed_ms: 33972 },
-    { case_id: "VA-R06", event_type: "session_closed", elapsed_ms: 49156 },
-    { case_id: "VA-A02", event_type: "worker_started", elapsed_ms: 49156 },
-    { case_id: "VA-A02", event_type: "session_closed", elapsed_ms: 64395 },
-    { case_id: "VA-A04", event_type: "worker_started", elapsed_ms: 64395 },
-    { case_id: "VA-A04", event_type: "session_closed", elapsed_ms: 79637 },
-    { case_id: "VA-A05", event_type: "worker_started", elapsed_ms: 79637 },
-    { case_id: "VA-A05", event_type: "session_closed", elapsed_ms: 94822 },
-    { case_id: "VA-A01", event_type: "worker_started", elapsed_ms: 94822 },
-    { case_id: "VA-A01", event_type: "session_closed", elapsed_ms: 109984 },
-  ];
-
   const evaluated = evaluateAllCases({
     selectedCases: SELECTED,
     dryRun: false,
     provider: "gemini_live",
-    events: hostedShapeEvents,
+    events: HOSTED_SHAPE_EVENTS,
     apiObservations: [],
     mediaAudioSummaries: {},
     staticInspection,
@@ -294,7 +296,8 @@ test("case-results report attributes a precise reason when worker_started fires 
     "VA-A05",
   ]) {
     assert.equal(byId[caseId].status, "not_run");
-    assert.equal(byId[caseId].reason, "live_session_media_not_connected");
+    // No admission record accompanies this timeline, so none is claimed.
+    assert.equal(byId[caseId].reason, "media_not_connected_admission_unknown");
   }
 
   // VA-R01 keeps its own, pre-existing protocol-boundary reason untouched.
@@ -335,7 +338,7 @@ test("case-results report attributes a precise reason when worker_started fires 
   // own negative-config check, fired exactly once -- never a retry) does not
   // get in the way of attributing VA-A04's own later media-leg gap.
   assert.equal(
-    hostedShapeEvents.filter(
+    HOSTED_SHAPE_EVENTS.filter(
       (e) =>
         e.case_id === "VA-A04" && e.event_type === "configuration_rejected",
     ).length,
@@ -365,9 +368,9 @@ test("case-results report attributes a precise reason when worker_started fires 
   // configuration_rejected marker, despite the same
   // negativeConfigCheck.ready_status_code:503 condition being present in
   // both of those runs' manifests), so every non-R01 case keeps the generic
-  // `no_hosted_evidence` reason with observed_events_count 0 -- the new
-  // `live_session_media_not_connected` reason must never be emitted without
-  // the third run's specific worker_started-then-no-session_opened evidence.
+  // `no_hosted_evidence` reason with observed_events_count 0 -- a
+  // media-not-connected reason must never be emitted without the third run's
+  // specific worker_started-then-no-session_opened evidence.
   const emptyTimelineAllCases = evaluateAllCases({
     selectedCases: SELECTED,
     dryRun: false,
@@ -467,11 +470,11 @@ test("case-results report attributes a precise reason when worker_started fires 
 // Before this fix, that produced the exact same `worker_started`-then-
 // nothing shape as a genuine media-connect timeout, so the previous
 // `sessionMediaNotConnectedReason(hasEvent)` (worker_started && !session_
-// opened) falsely reported "live_session_media_not_connected" for a call
-// that was never attempted at all. This reproduces that exact bridge
+// opened) falsely reported a media-not-connected reason for a call that was
+// never attempted at all. This reproduces that exact bridge
 // sequence (real `createLiveObservationBridge`, not a hand-built fixture)
 // and asserts the fix distinguishes it.
-test("case-results report attributes fixture_unavailable, never live_session_media_not_connected, for a call whose own caller-audio fixture was never ready", () => {
+test("case-results report attributes fixture_unavailable, never a media-not-connected reason, for a call whose own caller-audio fixture was never ready", () => {
   const staticInspection = {
     va_a01: { ok: true },
     va_a02: { ok: true },
@@ -527,6 +530,223 @@ test("case-results report attributes fixture_unavailable, never live_session_med
   for (const caseId of FIXTURE_UNAVAILABLE_CASES) {
     assert.equal(byId[caseId].status, "not_run");
     assert.equal(byId[caseId].reason, "fixture_unavailable");
-    assert.notEqual(byId[caseId].reason, "live_session_media_not_connected");
   }
+});
+
+const DNIS = "synthetic-dnis-001";
+const ANI = "0912345678";
+const SESSION = "session-synthetic-1";
+const TOKEN = "synthetic-call-authority-token";
+
+/** apps/api's error envelope (toApiErrorEnvelope), carrying what a receipt must not. */
+const refusal = (status, code) => ({
+  status,
+  body: {
+    error: {
+      code,
+      message: `refused ${DNIS} for ${ANI}`,
+      details: { dnis: DNIS, token: TOKEN },
+      retryable: false,
+    },
+  },
+});
+const admitted = {
+  status: 201,
+  body: { data: { session_id: SESSION, call_authority_token: TOKEN } },
+};
+
+const NEVER_ASKED = "never_asked";
+const NEVER_ANSWERED = "never_answered";
+const UNREACHABLE = "unreachable";
+
+/**
+ * Replays run 50736618075's seven calls through the real proxy, loopback ARI
+ * core and bridge on that run's own clock, giving each call its own admission
+ * answer, or one of the three ways of getting none.
+ */
+async function replayHostedRun(answers) {
+  let clock = 0;
+  const bridge = createLiveObservationBridge({
+    startedAtMs: 0,
+    now: () => clock,
+  });
+  const ari = new AriLoopbackProtocolCore({
+    ariUsername: "d2user",
+    ariPassword: "d2-loopback-credential",
+    stasisAppName: "drts-voice-d2",
+    carrierEndpointName: "drts-d2-trunk",
+  });
+  ari.on("observation", (row) => bridge.onAriObservation(row));
+  ari.eventListeners.add(() => {});
+  let answer;
+  const proxy = createApiObserverCore({
+    upstreamBaseUrl: "https://upstream.example.invalid",
+    expectedCandidateSha: SAMPLE_SHA,
+    onRequest: (row) => bridge.onApiRequest(row),
+    onObservation: (row) => bridge.onApiObservation(row),
+    fetchImpl: async () => {
+      if (answer === UNREACHABLE) throw new Error(`ECONNREFUSED ${ANI}`);
+      if (answer === NEVER_ANSWERED) return new Promise(() => {});
+      const { status, body, sha = SAMPLE_SHA } = answer;
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: sha ? { "x-drts-candidate-sha": sha } : {},
+      });
+    },
+  });
+  const selectedCases = ["VA-R01", ...Object.keys(answers)];
+  const negativeConfigCheck = { ok: true, ready_status_code: 503 };
+  clock = HOSTED_SHAPE_EVENTS[0].elapsed_ms;
+  bridge.onWorkerStarted({ selectedCases, negativeConfigCheck });
+
+  const workerReceived = {};
+  for (const [caseId, caseAnswer] of Object.entries(answers)) {
+    const [started, closed] = HOSTED_SHAPE_EVENTS.filter(
+      (event) =>
+        event.case_id === caseId &&
+        event.event_type !== "configuration_rejected",
+    );
+    clock = started.elapsed_ms;
+    bridge.beginCase(caseId);
+    proxy.setActiveCase(caseId);
+    const { channelId } = ari.triggerSyntheticInboundCall({
+      dnis: DNIS,
+      ani: ANI,
+    });
+    if (caseAnswer !== NEVER_ASKED) {
+      answer = caseAnswer;
+      const response = proxy.handleRequest({
+        method: "POST",
+        url: "/api/callcenter/voice/pbx/admissions",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({
+          providerAccountId: "drts-d2-trunk",
+          dnis: DNIS,
+          providerCallId: channelId,
+          assertedCallerPhone: ANI,
+        }),
+      });
+      if (caseAnswer !== NEVER_ANSWERED) {
+        workerReceived[caseId] = await response;
+      }
+    }
+    clock = closed.elapsed_ms;
+    bridge.onCaseFailure({ caseId, code: "media_ws_timeout" });
+    ari.hangupSyntheticCall(channelId);
+    proxy.setActiveCase(null);
+    bridge.onSessionClosed({ caseId });
+    bridge.endCase(caseId);
+  }
+
+  const state = bridge.getState();
+  const report = buildCaseResultsReport({
+    inputs: { candidate_sha: SAMPLE_SHA, cases: selectedCases, dry_run: false },
+    evaluatedCases: evaluateAllCases({
+      selectedCases,
+      dryRun: false,
+      provider: "gemini_live",
+      events: state.evaluationEvents,
+      apiObservations: state.apiObservations,
+      mediaAudioSummaries: state.mediaAudioSummaries,
+      staticInspection: {
+        va_a01: { ok: true },
+        va_a02: { ok: true },
+        va_a05: { ok: true, default_unverified_branches: [] },
+      },
+      negativeConfigCheck,
+      mediaAttachStages: state.mediaAttachStages,
+    }),
+    executed_at: "2026-12-21T05:40:33.666Z",
+  });
+  // What the real run recorded cannot tell these admissions apart.
+  assert.deepEqual(state.timeline, HOSTED_SHAPE_EVENTS);
+  assert.deepEqual(report.summary, { total: 8, pass: 0, fail: 0, not_run: 8 });
+  const published = JSON.stringify([report, state.apiObservations]);
+  for (const secret of [DNIS, ANI, SESSION, TOKEN, "refused", "d2-loopback"]) {
+    assert.equal(published.includes(secret), false, secret);
+  }
+  return {
+    workerReceived,
+    admissions: Object.fromEntries(
+      report.case_results
+        .filter((row) => row.case_id !== "VA-R01")
+        .map((row) => {
+          const { outcome, status_code, error_code } = row.subchecks.find(
+            (check) => check.name === "media_attach_stage_admission",
+          );
+          return [
+            row.case_id,
+            [row.reason, outcome, status_code, error_code].filter(Boolean),
+          ];
+        }),
+    ),
+  };
+}
+
+test("run 50736618075's timeline with each refused admission: case-results names the API's own error code", async () => {
+  const answers = {
+    "VA-R03": refusal(403, "VOICE_PBX_INVALID_ACTOR"),
+    "VA-R05": refusal(403, "VOICE_LINE_NOT_BOUND"),
+    "VA-R06": refusal(403, "VOICE_SCOPE_DENIED"),
+    "VA-A02": refusal(409, "VOICE_PBX_IDEMPOTENCY_KEY_MISMATCH"),
+    "VA-A04": refusal(409, "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED"),
+    // None of these is a code: free text, and a phone number in its place.
+    "VA-A05": refusal(403, `line ${DNIS} refused`),
+    "VA-A01": refusal(500, ANI),
+  };
+  const { admissions, workerReceived } = await replayHostedRun(answers);
+  const refused = (...detail) => [
+    "admission_http_error",
+    "http_error",
+    ...detail,
+  ];
+  assert.deepEqual(admissions, {
+    "VA-R03": refused(403, "VOICE_PBX_INVALID_ACTOR"),
+    "VA-R05": refused(403, "VOICE_LINE_NOT_BOUND"),
+    "VA-R06": refused(403, "VOICE_SCOPE_DENIED"),
+    "VA-A02": refused(409, "VOICE_PBX_IDEMPOTENCY_KEY_MISMATCH"),
+    "VA-A04": refused(409, "VOICE_PBX_ROUTE_PROFILE_NOT_PUBLISHED"),
+    "VA-A05": refused(403),
+    "VA-A01": refused(500),
+  });
+  // The worker still gets the refusal exactly as the API wrote it.
+  for (const [caseId, { status, body }] of Object.entries(answers)) {
+    assert.equal(workerReceived[caseId].statusCode, status);
+    assert.deepEqual(
+      workerReceived[caseId].body,
+      Buffer.from(JSON.stringify(body)),
+    );
+  }
+});
+
+test("run 50736618075's timeline with every other way to miss the media: each has its own reason", async () => {
+  const { admissions } = await replayHostedRun({
+    "VA-R03": NEVER_ASKED,
+    "VA-R05": NEVER_ANSWERED,
+    "VA-R06": UNREACHABLE,
+    "VA-A02": { ...refusal(403, "VOICE_SCOPE_DENIED"), sha: "b".repeat(40) },
+    "VA-A04": { ...refusal(403, "VOICE_SCOPE_DENIED"), sha: null },
+    "VA-A05": refusal(403, "VOICE_SCOPE_DENIED"),
+    "VA-A01": admitted,
+  });
+  // Another version's error code would describe that version, not this one.
+  assert.deepEqual(admissions, {
+    "VA-R03": ["admission_not_sent"],
+    "VA-R05": ["admission_no_response_observed", "no_response_observed"],
+    "VA-R06": ["admission_upstream_unreachable", "upstream_unreachable"],
+    "VA-A02": [
+      "admission_candidate_version_mismatch",
+      "candidate_version_mismatch",
+      403,
+    ],
+    "VA-A04": [
+      "admission_candidate_version_absent",
+      "candidate_version_absent",
+      403,
+    ],
+    "VA-A05": ["admission_http_error", "http_error", 403, "VOICE_SCOPE_DENIED"],
+    "VA-A01": ["admitted_media_not_connected", "accepted", 201],
+  });
+  const reasons = Object.values(admissions).map(([reason]) => reason);
+  assert.equal(new Set(reasons).size, reasons.length);
 });
