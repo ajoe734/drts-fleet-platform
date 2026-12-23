@@ -211,19 +211,19 @@ export default function AccountDeletionPage() {
           <li>{t("accountDeletionUnpaidStep1")}</li>
           <li>{t("accountDeletionUnpaidStep2")}</li>
         </ul>
+        <div style={{ marginTop: 12 }}>
+          <PlanLink href="/account/payment-methods">{t("payments")}</PlanLink>
+        </div>
         <p style={{ ...PLAN.muted, margin: "12px 0 8px", fontSize: 12.5 }}>
           {t("accountDeletionSupportHint")}
         </p>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <PlanLink href="/account/payment-methods">{t("payments")}</PlanLink>
-          <a
-            href={`tel:${PASSENGER_SUPPORT_PHONE}`}
-            style={{ ...PLAN.linkButton, gap: 6 }}
-          >
-            <P5Icon name="phone" size={15} />
-            <span>{supportCallLabel(PASSENGER_SUPPORT_PHONE)}</span>
-          </a>
-        </div>
+        <a
+          href={`tel:${PASSENGER_SUPPORT_PHONE}`}
+          style={{ ...PLAN.linkButton, gap: 6 }}
+        >
+          <P5Icon name="phone" size={15} />
+          <span>{supportCallLabel(PASSENGER_SUPPORT_PHONE)}</span>
+        </a>
       </P5Card>
 
       <div style={{ margin: "4px 14px 12px", textAlign: "center" }}>
