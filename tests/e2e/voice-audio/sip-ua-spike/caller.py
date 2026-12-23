@@ -158,6 +158,7 @@ def run(directory):
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = 0
+        options.opt.textCount = 0
         call.makeCall(TARGET, options)
         answer_ms = wait(endpoint, lambda: call.answered and call.audio_ready, "answer and audio", 8, call)
         media = call.getAudioMedia(-1)
