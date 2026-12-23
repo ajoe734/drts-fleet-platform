@@ -43,7 +43,12 @@ def _capture(record, name):
     require(type(overlap) is int and overlap >= MIN_MARKERS, f"{name} missing duplex overlap")
     for direction in ("caller_to_pbx", "pbx_to_caller"):
         stream = trace[direction]
-        _fields(stream, {"packets", "arrival_jitter_ms"}, f"{name}.{direction}")
+        may_pause = (name, direction) == ("baresip", "caller_to_pbx")
+        _fields(stream, {"packets", "arrival_jitter_ms"} | ({"switch_pause_ms"} if may_pause else set()),
+                f"{name}.{direction}")
+        if may_pause:
+            pause = stream["switch_pause_ms"]
+            require(type(pause) is int and pause >= 0 and pause % 20 == 0, "baresip invalid switch_pause_ms")
         packets, jitter = stream["packets"], stream["arrival_jitter_ms"]
         minimum = overlap if direction == "pbx_to_caller" else 2 * MIN_MARKERS
         require(type(packets) is int and packets >= minimum, f"{name} invalid {direction} packet count")

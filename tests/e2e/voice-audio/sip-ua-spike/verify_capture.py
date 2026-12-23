@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from audio import (
-    CALLER_FRAMES, FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RATE, RETURN_HZ, SAMPLES,
+    CALLER_FRAMES, FIRST_HZ, INTERRUPT_HZ, MIN_MARKERS, RATE, RETURN_HZ, SAMPLES, SILENCE,
     count_tone, file_sha256, read_wav, sha256, ulaw_to_pcm, verify_ingress, write_wav,
 )
 from evidence_json import JSON_ERRORS, EvidenceError, load_evidence, parse_evidence
@@ -293,13 +293,20 @@ def dialog(rows, expected_call_id):
     return (caller_port, pbx_port), float(ack["frame.time_relative"]), float(bye["frame.time_relative"])
 
 
-def rtp_stream(packets):
+def rtp_stream(packets, *, pause_at=None):
+    """Decode one gapless RTP stream.
+
+    Only the packet at index ``pause_at`` may follow a send pause. Its sequence number must still
+    be the next one, and the skipped timestamps must match the time that really passed. The
+    decoded track then gets the same length of silence.
+    """
     require(bool(packets), "missing directional RTP stream")
     require(len({row["rtp.ssrc"] for row in packets}) == 1, "unexpected RTP SSRC change")
     last = None
     pcm = bytearray()
     jitter = 0.0
-    for row in packets:
+    paused_frames = 0
+    for index, row in enumerate(packets):
         sequence = int(row["rtp.seq"])
         timestamp = int(row["rtp.timestamp"])
         arrival = float(row["frame.time_relative"])
@@ -308,12 +315,23 @@ def rtp_stream(packets):
         if last is not None:
             last_seq, last_ts, last_arrival = last
             require((sequence - last_seq) % 65536 == 1, "RTP loss, reorder or duplicate")
-            require((timestamp - last_ts) % 2**32 == SAMPLES, "RTP timestamp step differs from 20 ms")
-            difference = abs((arrival - last_arrival) * RATE - SAMPLES)
+            step = (timestamp - last_ts) % 2**32
+            elapsed = (arrival - last_arrival) * RATE
+            if index == pause_at and step != SAMPLES:
+                require(step > SAMPLES and step % SAMPLES == 0 and abs(elapsed - step) < SAMPLES,
+                        "RTP send pause does not match its packet times")
+                paused_frames = step // SAMPLES - 1
+                pcm += SILENCE * paused_frames
+            else:
+                require(step == SAMPLES, "RTP timestamp step differs from 20 ms")
+            difference = abs(elapsed - step)
             jitter += (difference - jitter) / 16
         pcm += ulaw_to_pcm(payload)
         last = sequence, timestamp, arrival
-    return bytes(pcm), {"packets": len(packets), "arrival_jitter_ms": round(jitter * 1000 / RATE, 3)}
+    summary = {"packets": len(packets), "arrival_jitter_ms": round(jitter * 1000 / RATE, 3)}
+    if pause_at is not None:
+        summary["switch_pause_ms"] = paused_frames * SAMPLES * 1000 // RATE
+    return bytes(pcm), summary
 
 
 def _tone_mask(packets, hz):
@@ -357,7 +375,7 @@ def _tone_segments(packets, hz):
     return segments
 
 
-def validate_trace(rows, call_id, *, require_return_triggered=True):
+def validate_trace(rows, call_id, *, require_return_triggered=True, allow_switch_pause=False):
     """Validate one UA's SIP dialog and duplex RTP.
 
     ``require_return_triggered`` gates the PJSUA2-only check that the return leg must start
@@ -367,6 +385,10 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
     callers comparing scheduled playback must pass ``require_return_triggered=False``; the
     two-segment caller ordering, the return leg starting no earlier than the caller's first
     segment, and the sustained duplex-overlap requirement always apply regardless of this flag.
+
+    ``allow_switch_pause`` is for baresip only. Its ``/ausrc`` switch loads the second file after
+    the first one ends. Until then its sender skips timestamps and sends nothing, so the first
+    interruption packet may follow a pause. The pause length is reported.
     """
     require(all(row["ip.src"] == row["ip.dst"] == "127.0.0.1" for row in rows),
             "trace escaped the loopback profile")
@@ -380,7 +402,10 @@ def validate_trace(rows, call_id, *, require_return_triggered=True):
                 incoming.append(row)
             else:
                 raise EvidenceError("unexpected RTP flow in call window")
-    sent, sent_summary = rtp_stream(outgoing)
+    switch = None
+    if allow_switch_pause:
+        switch = next((index for index, is_tone in enumerate(_tone_mask(outgoing, INTERRUPT_HZ)) if is_tone), 0)
+    sent, sent_summary = rtp_stream(outgoing, pause_at=switch)
     received, received_summary = rtp_stream(incoming)
     first = marker_times(outgoing, FIRST_HZ)
     interrupt = marker_times(outgoing, INTERRUPT_HZ)
