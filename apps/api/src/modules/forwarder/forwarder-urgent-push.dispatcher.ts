@@ -10,6 +10,13 @@ import { DriverPushService } from "../driver-profile/driver-push.service";
 import { deriveDriverOpsInstructions } from "../incident/driver-ops-instruction";
 import { ForwarderRepository } from "./forwarder.repository";
 
+/**
+ * Every write stamps the order at least 1 ms after the previous one, so writes
+ * within the same millisecond store it slightly ahead of the clock. A larger
+ * lead is not caused by that and stays for the push service to refuse.
+ */
+const MAX_MONOTONIC_LEAD_MS = 1_000;
+
 export interface ForwardedOrderTerminalPush {
   /** The order exactly as committed. */
   order: ForwardedOrderRecord;
@@ -61,7 +68,15 @@ export class ForwarderUrgentPushDispatcher {
       return;
 
     const { order, requestId } = push;
-    const instruction = this.deriveInstruction(driverId, order, push);
+    // Fixed once per send: the push service refuses a future instruction and
+    // requires the re-read one to carry the same effective time.
+    const effectiveAt = this.resolveEffectiveAt(order);
+    const instruction = this.deriveInstruction(
+      driverId,
+      order,
+      push,
+      effectiveAt,
+    );
     if (!instruction) return;
 
     await this.driverPushService.sendUrgentInstruction({
@@ -71,27 +86,41 @@ export class ForwarderUrgentPushDispatcher {
         const stored = await this.forwarderRepository.findOrderByMirrorId(
           order.mirrorOrderId,
         );
+        // Any later write replaces the version this push is about.
+        if (stored?.updatedAt !== order.updatedAt) return { instruction: null };
         return {
-          instruction: stored
-            ? this.deriveInstruction(query.driverId, stored, push)
-            : null,
+          instruction: this.deriveInstruction(
+            query.driverId,
+            stored,
+            push,
+            effectiveAt,
+          ),
         };
       },
       ...(requestId ? { requestId } : {}),
     });
   }
 
+  private resolveEffectiveAt(order: ForwardedOrderRecord): string {
+    const nowMs = Date.now();
+    const leadMs = Date.parse(order.updatedAt) - nowMs;
+    return leadMs > 0 && leadMs <= MAX_MONOTONIC_LEAD_MS
+      ? new Date(nowMs).toISOString()
+      : order.updatedAt;
+  }
+
   private deriveInstruction(
     driverId: string,
     order: ForwardedOrderRecord,
     push: ForwardedOrderTerminalPush,
+    effectiveAt: string,
   ): DriverOpsInstruction | null {
     const view = push.toTaskView(order, driverId);
     if (!view) return null;
     return (
       deriveDriverOpsInstructions({
         driverId,
-        tasks: [view],
+        tasks: [{ ...view, updatedAt: effectiveAt }],
         audience: "driver",
       }).find((instruction) => instruction.kind === push.order.status) ?? null
     );
