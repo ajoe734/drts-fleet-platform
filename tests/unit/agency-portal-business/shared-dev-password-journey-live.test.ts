@@ -435,7 +435,12 @@ describe("mailbox part", () => {
   it("stops a helper that does not answer in time", async () => {
     const started = Date.now();
     await expect(
-      askMailboxHelper({}, 400, python("import time; time.sleep(30)")),
+      askMailboxHelper(
+        {},
+        400,
+        // Its own child keeps the output open after the helper is killed.
+        python("import subprocess; subprocess.run(['sleep', '15'])"),
+      ),
     ).rejects.toMatchObject({ stage: "mailbox_helper_timeout" });
     expect(Date.now() - started).toBeLessThan(10_000);
   });
@@ -839,8 +844,8 @@ describe("commands", () => {
       events,
       deploy,
       loginStatus: (_portal: JourneyPortal, status: number) => status,
-      mailArrives: (_subject: string) => true,
-      onReset: (_portal: JourneyPortal) => undefined as void,
+      mailArrives: (() => true) as (subject: string) => boolean,
+      onReset: (() => undefined) as (portal: JourneyPortal) => void,
     };
 
     const invite = (portal: JourneyPortal) => {

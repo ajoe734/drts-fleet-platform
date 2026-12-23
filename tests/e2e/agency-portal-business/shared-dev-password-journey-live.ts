@@ -397,10 +397,10 @@ export function askMailboxHelper(
     const [program, ...args] = command;
     const child = spawn(program, args, { stdio: ["pipe", "pipe", "ignore"] });
     let output = "";
-    let expired = false;
     const timer = setTimeout(() => {
-      expired = true;
       child.kill("SIGKILL");
+      // Not left to "close": a gcloud it started can hold the pipe open.
+      reject(new MailboxHelperError("mailbox_helper_timeout"));
     }, timeoutMs);
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       output += chunk;
@@ -413,8 +413,6 @@ export function askMailboxHelper(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (expired)
-        return reject(new MailboxHelperError("mailbox_helper_timeout"));
       let answer: unknown;
       try {
         answer = JSON.parse(output);

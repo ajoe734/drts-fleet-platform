@@ -180,7 +180,7 @@ function createOfflineWorld() {
       deliver(email, "Reset your DRTS password", body);
     },
     /** Null lets the request through; tests refuse one here. */
-    refuseApi: (_path: string): number | null => null,
+    refuseApi: (() => null) as (path: string) => number | null,
     async waitForMail(request: {
       recipient: string;
       subject: string;

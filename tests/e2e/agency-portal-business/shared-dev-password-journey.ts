@@ -503,7 +503,7 @@ export interface JourneyReceipt {
     failure: JourneyFailureCode | null;
   };
   portals: PortalReceipt[];
-  /** All five services read once more at the end; null if nothing ran. */
+  /** Services read once more at the end; null after an earlier mismatch. */
   runtimeUnchanged: boolean | null;
   cleanup: CleanupReceipt[];
 }
