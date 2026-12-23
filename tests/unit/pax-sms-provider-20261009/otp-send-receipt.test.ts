@@ -388,7 +388,7 @@ describe("PassengerOtpService SMS send receipt logging", () => {
     const transport: TwilioHttpTransport = vi.fn(async (_url, init) => {
       const smbody = new URLSearchParams(init.body).get("smbody") ?? "";
       sentCode = extractOtpCode(smbody);
-      safeMsgId = sentCode === "089244" ? "9911223344" : "0892448417";
+      safeMsgId = "0892448417".includes(sentCode) ? "9911223344" : "0892448417";
       return {
         status: 200,
         text: async () =>
@@ -418,6 +418,9 @@ describe("PassengerOtpService SMS send receipt logging", () => {
       maskedTarget: "+886 912-***-678",
     });
 
+    expect(entries[0]!.payload).not.toHaveProperty("accountPoint");
+    expect(entries[0]!.payload).not.toHaveProperty("AccountPoint");
+
     const allLogs = logger.serializedAll();
     for (const forbidden of [
       sentCode,
@@ -427,12 +430,13 @@ describe("PassengerOtpService SMS send receipt logging", () => {
       VALID_MITAKE_USERNAME,
       VALID_MITAKE_PASSWORD,
       "AccountPoint",
-      "297",
+      "accountPoint",
       "智行叫車",
       "您的驗證碼",
     ]) {
       expect(allLogs).not.toContain(forbidden);
     }
+    expect(allLogs.split(record!.otpId).join("<otpId>")).not.toContain("297");
   });
 
   it.each([
@@ -569,6 +573,62 @@ describe("PassengerOtpService SMS send receipt logging", () => {
       }
     }
   });
+
+  it.each([
+    ["+886912345678", "+886912345678"],
+    ["886912345678", "886912345678"],
+    ["0912345678", "0912345678"],
+    ["X912345678", "X912345678"],
+    ["0912-345-678", "0912-345-678"],
+  ] as const)(
+    "omits messageSid when Mitake msgid embeds full phone variant %s",
+    async (_label, embeddedMsgId) => {
+      const logger = spyNestLogger();
+      let sentCode = "";
+      const transport: TwilioHttpTransport = vi.fn(async (_url, init) => {
+        const smbody = new URLSearchParams(init.body).get("smbody") ?? "";
+        sentCode = extractOtpCode(smbody);
+        return {
+          status: 200,
+          text: async () => `[1]\r\nmsgid=${embeddedMsgId}\r\nstatuscode=1\r\n`,
+        };
+      });
+
+      const sms = createSmsPortFromEnv(mitakeEnv(), transport, () =>
+        Date.now(),
+      );
+      const f = createFixture(sms);
+      const response = await f.request();
+      expect(response.success).toBe(true);
+
+      const entries = logger.receiptEntries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0]!.level).toBe("log");
+      expect(entries[0]!.payload).toEqual({
+        event: SMS_RECEIPT_EVENT,
+        otpId: [...f.store.records.values()][0]!.otpId,
+        purpose: "login",
+        status: "sent",
+        provider: "mitake",
+        deliveryStatus: "sent",
+        providerStatusCode: "1",
+        httpStatus: 200,
+        maskedTarget: "+886 912-***-678",
+      });
+      expect(entries[0]!.payload).not.toHaveProperty("messageSid");
+
+      const allLogs = logger.serializedAll();
+      for (const forbidden of [
+        embeddedMsgId,
+        "912345678",
+        TEST_PHONE,
+        TEST_PHONE_LOCAL,
+        sentCode,
+      ]) {
+        expect(allLogs).not.toContain(forbidden);
+      }
+    },
+  );
 
   it("logs failed/unknown receipt without raw exception text while preserving 503, invalidation, and cooldown", async () => {
     const logger = spyNestLogger();

@@ -66,9 +66,14 @@ function containsSensitiveOtpValue(
   if (target && value.includes(target)) return true;
   const digitsOnly = target.replace(/^\+/, "");
   if (digitsOnly && value.includes(digitsOnly)) return true;
-  if (target.startsWith("+8869") && target.length === 13) {
-    const localTaiwanMobile = `0${target.slice(4)}`;
-    if (value.includes(localTaiwanMobile)) return true;
+  if (/^\+8869[0-9]{8}$/.test(target)) {
+    const taiwanMobileNineDigits = target.slice(4);
+    if (
+      value.includes(taiwanMobileNineDigits) ||
+      value.replace(/[^0-9]/g, "").includes(taiwanMobileNineDigits)
+    ) {
+      return true;
+    }
   }
   return false;
 }
