@@ -40,7 +40,7 @@ export default async function LoginPage({
   const googleHref = `/api/auth/tenant/login?redirect_uri=${encodeURIComponent(redirectUri)}`;
 
   return (
-    <main
+    <div
       style={{
         minHeight: "100dvh",
         display: "grid",
@@ -53,7 +53,15 @@ export default async function LoginPage({
       }}
     >
       <div style={{ width: "min(480px, 100%)" }}>
-        <ECard t={th} title={t("login.title", undefined, locale)} sub={t("login.subtitle", undefined, locale)}>
+        <ECard
+          t={th}
+          title={
+            <h1 style={{ margin: 0, fontSize: "inherit", fontWeight: "inherit" }}>
+              {t("login.title", undefined, locale)}
+            </h1>
+          }
+          sub={t("login.subtitle", undefined, locale)}
+        >
           {params.error ? (
             <div role="alert" style={{ marginBottom: 16, color: th.danger, fontSize: 13 }}>
               {params.error}
@@ -80,6 +88,6 @@ export default async function LoginPage({
           </div>
         </ECard>
       </div>
-    </main>
+    </div>
   );
 }
