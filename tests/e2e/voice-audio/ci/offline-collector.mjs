@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
 import { registerHooks } from "node:module";
@@ -27,7 +28,7 @@ const self = fileURLToPath(import.meta.url);
 const NODE_COLLECTORS = 4;
 // rtp/playback-cutoff.test.mjs starts itself again when this flag is missing,
 // and that second process would really run its cases during collection.
-const NODE_COLLECTOR = [process.execPath, "--experimental-transform-types"];
+const TRANSFORM_TYPES = "--experimental-transform-types";
 
 /** A coded error that also carries local diagnostics for the summary. */
 export function reject(path, code, details) {
@@ -210,11 +211,11 @@ export async function collectOfflineTests({
     check(selected.length > 0, `collection.${runner}`, "no_runner_files");
   const failures = [];
 
-  async function collect(name, subject, argv) {
+  async function collect(name, subject, command) {
     const out = join(directory, `${name}.json`);
     const log = join(directory, `${name}.log`);
     const options = { cwd: repo, env, deadline, signal, log };
-    const run = await runBounded([...argv, out], options);
+    const run = await runBounded(command(out), options);
     if (succeeded(run) && existsSync(out))
       return JSON.parse(readFileSync(out, "utf8"));
     failures.push({ subject, ...run });
@@ -222,21 +223,32 @@ export async function collectOfflineTests({
   }
 
   const node = await mapLimited(nodeFiles, NODE_COLLECTORS, (file, index) =>
-    collect(`node-${index}`, file, [...NODE_COLLECTOR, self, "node", file]),
+    collect(`node-${index}`, file, (out) => {
+      const recorder = pathToFileURL(self);
+      recorder.searchParams.set("record", out);
+      const preload = ["--import", recorder.href];
+      return [
+        process.execPath,
+        TRANSFORM_TYPES,
+        ...preload,
+        resolve(repo, file),
+      ];
+    }),
   );
-  const vitest = await collect("vitest", vitestFiles, [
+  const vitest = await collect("vitest", vitestFiles, (out) => [
     process.execPath,
     self,
-    "vitest",
     JSON.stringify(vitestFiles),
+    out,
   ]);
   const python = await mapLimited(pythonFiles, 1, (file, index) =>
-    collect(`python-${index}`, file, [
+    collect(`python-${index}`, file, (out) => [
       "python3",
       "-B",
       "-c",
       PYTHON_COLLECTOR,
       file,
+      out,
     ]),
   );
 
@@ -276,7 +288,7 @@ export async function collectOfflineTests({
 }
 
 // ---------------------------------------------------------------------
-// Child side. `node:test` is replaced by a recorder for the imported file and
+// Child side. `node:test` is replaced by a recorder for the test file and
 // everything it loads. Suite bodies run, because they declare the cases. Case
 // bodies and hooks are never called.
 // ---------------------------------------------------------------------
@@ -362,34 +374,53 @@ function createRecorder() {
   };
 }
 
-async function collectNodeFile(file) {
-  const absolute = resolve(file);
+// Preloaded with `--import`, so the test file stays the main module exactly as
+// under `node --test`. capture-window-validation.test.mjs registers nothing
+// unless `import.meta.main` is true.
+function recordRegistrations(file, out) {
+  const main = pathToFileURL(realpathSync(file)).href;
   const recorder = createRecorder();
-  globalThis[RECORDER_KEY] = recorder.api;
+  const save = async () => {
+    const version = process.version;
+    const children = await recorder.children();
+    writeFileSync(out, JSON.stringify({ version, file, children }), {
+      flag: "wx",
+    });
+  };
+  // Called by the last statement of the file. One that exits early never gets
+  // here and leaves no output, which the controller treats as a failure. One
+  // that leaves handles open for a skipped hook to close still ends.
+  const loaded = () =>
+    save().then(
+      () => process.exit(0),
+      (error) => {
+        console.error(error);
+        process.exit(1);
+      },
+    );
+  globalThis[RECORDER_KEY] = { api: recorder.api, loaded };
+  const shared = `globalThis[Symbol.for(${JSON.stringify(RECORDER_KEY.description)})]`;
+  const names = Object.keys(nodeTest).filter((name) => name !== "default");
   registerHooks({
     resolve: (specifier, context, next) =>
       specifier === "node:test"
         ? { url: RECORDER, format: "module", shortCircuit: true }
         : next(specifier, context),
     load(url, context, next) {
-      if (url !== RECORDER) return next(url, context);
-      const names = Object.keys(nodeTest).filter((name) => name !== "default");
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `const api = globalThis[Symbol.for(${JSON.stringify(RECORDER_KEY.description)})];
-export const { ${names.join(", ")} } = api;
-export default api.default;
+      if (url === RECORDER)
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `export const { ${names.join(", ")} } = ${shared}.api;
+export default ${shared}.api.default;
 `,
-      };
+        };
+      const result = next(url, context);
+      if (url !== main) return result;
+      const source = Buffer.from(result.source).toString("utf8");
+      return { ...result, source: `${source}\n;${shared}.loaded();\n` };
     },
   });
-  await import(pathToFileURL(absolute).href);
-  return {
-    version: process.version,
-    file: absolute,
-    children: await recorder.children(),
-  };
 }
 
 async function collectVitestFiles(files) {
@@ -406,20 +437,16 @@ async function collectVitestFiles(files) {
   return { version, tests };
 }
 
-async function main([kind, subject, out]) {
-  const collected =
-    kind === "node"
-      ? await collectNodeFile(subject)
-      : await collectVitestFiles(JSON.parse(subject));
-  writeFileSync(out, JSON.stringify(collected), { flag: "wx" });
-}
-
-// Never await here. A collected file may import this module, and would then
-// wait for an evaluation that is itself waiting for that file.
-if (process.argv[1] && resolve(process.argv[1]) === self) {
-  main(process.argv.slice(2)).then(
-    // A module may leave handles open that its own hooks would have closed.
-    () => process.exit(0),
+const recordTo = new URL(import.meta.url).searchParams.get("record");
+if (recordTo) {
+  recordRegistrations(process.argv[1], recordTo);
+} else if (process.argv[1] && resolve(process.argv[1]) === self) {
+  const [files, out] = process.argv.slice(2);
+  collectVitestFiles(JSON.parse(files)).then(
+    (collected) => {
+      writeFileSync(out, JSON.stringify(collected), { flag: "wx" });
+      process.exit(0);
+    },
     (error) => {
       console.error(error);
       process.exit(1);
