@@ -260,6 +260,7 @@ import {
 import {
   TenantPartnerRepository,
   TenantMasterDirectoryOwnershipConflict,
+  TenantUserRoleStaleWriteError,
   mergeCanonicalTenantApiKeyRecord,
   type IdentityGovernanceChanges,
   type PersistTenantPartnerChanges,
@@ -5187,7 +5188,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
   async findTenantUserByOidcIdentity(proof: TenantOidcProof) {
     const user =
       await this.identityRepository?.findTenantUserByOidcSubject(proof);
-    if (user) return this.cacheAuthenticatedTenantUser(user);
+    if (user) return this.cacheStoredTenantUser(user);
     if (!this.identityRepository?.isEnabled()) {
       const bound = this.userRoles.filter((entry) => {
         const candidate = entry as OidcBoundTenantUser;
@@ -5229,10 +5230,10 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       tenantId,
       userId,
     );
-    return user ? this.cacheAuthenticatedTenantUser(user) : null;
+    return user ? this.cacheStoredTenantUser(user) : null;
   }
 
-  private cacheAuthenticatedTenantUser(user: TenantUserRoleRecord) {
+  private cacheStoredTenantUser(user: TenantUserRoleRecord) {
     const index = this.userRoles.findIndex(
       (entry) =>
         entry.userId === user.userId && entry.tenantId === user.tenantId,
@@ -5257,7 +5258,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         "TENANT_INVITATION_ACCEPTANCE_DENIED",
         "The invitation cannot be accepted.",
       );
-    this.cacheAuthenticatedTenantUser(accepted.user);
+    this.cacheStoredTenantUser(accepted.user);
     this.recordTenantAudit(
       {
         actorId: accepted.user.userId,
@@ -5325,7 +5326,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         "TENANT_INVITATION_ACCEPTANCE_DENIED",
         "The invitation cannot be accepted.",
       );
-    this.cacheAuthenticatedTenantUser(accepted.user);
+    this.cacheStoredTenantUser(accepted.user);
     this.recordTenantAudit(
       {
         actorId: accepted.user.userId,
@@ -5441,9 +5442,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         "An existing identity binding cannot be replaced.",
       );
     }
-    const previousUserRoles = this.userRoles.map((entry) =>
-      this.cloneUserRole(entry),
-    );
+    const previousUserRole = this.cloneUserRole(userRole);
 
     boundUser.oidcIssuer = issuer;
     boundUser.subjectId = trimmedSubject;
@@ -5451,13 +5450,11 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
 
     try {
       this.persistChanges(
-        {
-          userRoles: this.userRoles.map((entry) => this.cloneUserRole(entry)),
-        },
+        { userRoles: [this.cloneUserRole(userRole)] },
         `bind subject ${trimmedSubject} to user ${targetUser}`,
       );
     } catch {
-      this.userRoles = previousUserRoles;
+      this.cacheStoredTenantUser(previousUserRole);
       throw new ApiRequestError(
         500,
         "PERSISTENCE_FAILED",
@@ -8148,9 +8145,6 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
     }
 
     const securityActor = this.requireSecurityEventActor(identity, tenantId);
-    const previousUserRoles = this.userRoles.map((userRole) =>
-      this.cloneUserRole(userRole),
-    );
     const now = new Date().toISOString();
     const userRole: TenantUserRoleRecord = {
       userId: `tenant_user_${randomUUID()}`,
@@ -8170,9 +8164,10 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         userRoles: [this.cloneUserRole(userRole)],
       },
       context: "create_tenant_user",
+      // Only this user: others may have been refreshed from the database since.
       rollback: () => {
-        this.userRoles = previousUserRoles.map((entry) =>
-          this.cloneUserRole(entry),
+        this.userRoles = this.userRoles.filter(
+          (entry) => entry.userId !== userRole.userId,
         );
       },
       event: securityActor
@@ -8439,6 +8434,159 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
     this.assertSupportedTenantRoleCode(command.roleCode);
 
     const userRole = this.requireTenantUser(tenantId, userId);
+    // The same condition persistIdentityGovernanceMutation uses for its
+    // transaction. The app always wires both to one DatabaseService.
+    if (
+      this.tenantPartnerRepository?.isEnabled() &&
+      this.securityEventsService?.isEnabled()
+    ) {
+      return this.updateStoredTenantUserRole(
+        this.tenantPartnerRepository,
+        this.cloneUserRole(userRole),
+        command,
+        requestId,
+        identity,
+      );
+    }
+
+    this.assertTenantUserRoleUpdateAllowed({
+      userRole,
+      tenantUsers: this.userRoles,
+      command,
+      identity,
+    });
+    const before = this.cloneUserRole(userRole);
+    const securityActor = this.requireSecurityEventActor(identity, tenantId);
+    const previousUserRoles = this.userRoles.map((entry) =>
+      this.cloneUserRole(entry),
+    );
+    Object.assign(
+      userRole,
+      this.applyTenantRoleCommand(before, command, new Date().toISOString()),
+    );
+
+    const persisted = this.persistIdentityGovernanceMutation({
+      changes: {
+        userRoles: [this.cloneUserRole(userRole)],
+      },
+      context: "update_tenant_role",
+      rollback: () => {
+        this.userRoles = previousUserRoles.map((entry) =>
+          this.cloneUserRole(entry),
+        );
+      },
+      event: this.buildTenantUserRoleUpdatedEvent(
+        securityActor,
+        before,
+        userRole,
+        requestId,
+      ),
+    });
+
+    return this.afterPersistence(persisted, () =>
+      this.completeTenantUserRoleUpdate(
+        before,
+        userRole,
+        securityActor?.actorId,
+        requestId,
+      ),
+    );
+  }
+
+  /**
+   * With a database, `loaded` only says which version this instance last saw.
+   * Every check and the new record come from the rows locked in the transaction,
+   * and memory changes only once the outcome is known.
+   */
+  private async updateStoredTenantUserRole(
+    repository: TenantPartnerRepository,
+    loaded: TenantUserRoleRecord,
+    command: UpdateTenantRoleCommand,
+    requestId?: string,
+    identity?: IdentityContext | null,
+  ) {
+    const { tenantId, userId } = loaded;
+    const securityActor = this.requireSecurityEventActor(identity, tenantId);
+    const { before, after } = await this.commitIdentityGovernanceChange(
+      repository,
+      "update_tenant_role",
+      async (executor) => {
+        const { current, tenantUsers } = await repository
+          .lockTenantUserForRoleChange(executor, loaded)
+          .catch((error: unknown) => {
+            if (!(error instanceof TenantUserRoleStaleWriteError)) throw error;
+            // Still under the lock, so nothing newer can be overwritten here.
+            if (error.current) this.cacheStoredTenantUser(error.current);
+            else
+              this.userRoles = this.userRoles.filter(
+                (entry) =>
+                  entry.tenantId !== tenantId || entry.userId !== userId,
+              );
+            throw new ApiRequestError(
+              HttpStatus.CONFLICT,
+              "IAM_CONCURRENCY_CONFLICT",
+              "This user was changed elsewhere. Review the current role and status, then try again.",
+              { tenantId, userId },
+            );
+          });
+        this.assertTenantUserRoleUpdateAllowed({
+          userRole: current,
+          tenantUsers,
+          command,
+          identity,
+        });
+        // Always later than the version it replaces, even if another instance's
+        // clock is ahead: the identity mirror ignores older timestamps.
+        const replaced = Date.parse(current.updatedAt);
+        const updatedAt = new Date(
+          Math.max(Date.now(), Number.isNaN(replaced) ? 0 : replaced + 1),
+        ).toISOString();
+        const next = this.applyTenantRoleCommand(current, command, updatedAt);
+        return {
+          changes: { userRoles: [next] },
+          event: this.buildTenantUserRoleUpdatedEvent(
+            securityActor,
+            current,
+            next,
+            requestId,
+          ),
+          result: { before: current, after: next },
+        };
+      },
+    );
+    this.cacheStoredTenantUser(after);
+    return this.completeTenantUserRoleUpdate(
+      before,
+      after,
+      securityActor?.actorId,
+      requestId,
+    );
+  }
+
+  private applyTenantRoleCommand(
+    current: TenantUserRoleRecord,
+    command: UpdateTenantRoleCommand,
+    updatedAt: string,
+  ): TenantUserRoleRecord {
+    return {
+      ...current,
+      roleCode: command.roleCode.trim(),
+      status: command.status ?? current.status,
+      approvalNotificationOptOut:
+        command.approvalNotificationOptOut ??
+        current.approvalNotificationOptOut,
+      updatedAt,
+    };
+  }
+
+  private assertTenantUserRoleUpdateAllowed(params: {
+    userRole: TenantUserRoleRecord;
+    tenantUsers: readonly TenantUserRoleRecord[];
+    command: UpdateTenantRoleCommand;
+    identity: IdentityContext | null | undefined;
+  }) {
+    const { userRole, tenantUsers, command, identity } = params;
+    const { tenantId, userId } = userRole;
     const targetRoleCode = command.roleCode.trim();
     const targetStatus = command.status ?? userRole.status;
 
@@ -8513,6 +8661,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       this.assertTenantUserRoleChangeIsSafe({
         tenantId,
         userRole,
+        tenantUsers,
         nextRoleCode: targetRoleCode,
         nextStatus: targetStatus,
         identity,
@@ -8528,7 +8677,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       targetStatus === "active";
 
     if (isCurrentlyActiveAdmin && !willBeActiveAdmin) {
-      const activeAdminCount = this.userRoles.filter(
+      const activeAdminCount = tenantUsers.filter(
         (u) =>
           u.tenantId === tenantId &&
           (u.roleCode === "admin" || u.roleCode === "tenant_admin") &&
@@ -8544,109 +8693,99 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         );
       }
     }
+  }
 
-    const before = this.cloneUserRole(userRole);
-    const securityActor = this.requireSecurityEventActor(identity, tenantId);
-    const nextRoleCode = command.roleCode.trim();
-    const nextStatus = command.status ?? userRole.status;
-    const previousUserRoles = this.userRoles.map((entry) =>
-      this.cloneUserRole(entry),
+  private buildTenantUserRoleUpdatedEvent(
+    securityActor: ReturnType<
+      TenantPartnerService["requireSecurityEventActor"]
+    >,
+    before: TenantUserRoleRecord,
+    after: TenantUserRoleRecord,
+    requestId: string | undefined,
+  ): CreateSecurityEventInput | null {
+    if (!securityActor) return null;
+    return {
+      actorId: securityActor.actorId,
+      actorType: securityActor.actorType,
+      subjectId: after.email,
+      realm: securityActor.realm,
+      tenantId: after.tenantId,
+      partnerId: null,
+      eventType: "tenant_user.role_updated",
+      eventFamily: "role",
+      outcome: "success",
+      severity: "high",
+      targetType: "tenant_user_role",
+      targetId: after.userId,
+      sessionId: null,
+      tokenId: null,
+      authMethods: [securityActor.authMode],
+      sourceIp: null,
+      userAgent: null,
+      requestId: requestId ?? null,
+      traceId: null,
+      reasonCode: null,
+      approvalId: null,
+      beforeSummary: this.buildTenantUserAuditSummary(before),
+      afterSummary: this.buildTenantUserAuditSummary(after),
+      maskedContext: {
+        email: after.email,
+      },
+    };
+  }
+
+  /** Follow-up once the role change is stored: identity mirror, sessions, audit. */
+  private async completeTenantUserRoleUpdate(
+    before: TenantUserRoleRecord,
+    userRole: TenantUserRoleRecord,
+    actorId: string | undefined,
+    requestId: string | undefined,
+  ) {
+    const identitySnapshot = await this.syncIdentityTenantUserRole(
+      userRole,
+      "update_tenant_role",
     );
-    userRole.roleCode = nextRoleCode;
-    userRole.status = nextStatus;
-    userRole.approvalNotificationOptOut =
-      command.approvalNotificationOptOut ?? userRole.approvalNotificationOptOut;
-    userRole.updatedAt = new Date().toISOString();
-
-    const persisted = this.persistIdentityGovernanceMutation({
-      changes: {
-        userRoles: [this.cloneUserRole(userRole)],
-      },
-      context: "update_tenant_role",
-      rollback: () => {
-        this.userRoles = previousUserRoles.map((entry) =>
-          this.cloneUserRole(entry),
-        );
-      },
-      event: securityActor
-        ? {
-            actorId: securityActor.actorId,
-            actorType: securityActor.actorType,
-            subjectId: userRole.email,
-            realm: securityActor.realm,
-            tenantId,
-            partnerId: null,
-            eventType: "tenant_user.role_updated",
-            eventFamily: "role",
-            outcome: "success",
-            severity: "high",
-            targetType: "tenant_user_role",
-            targetId: userRole.userId,
-            sessionId: null,
-            tokenId: null,
-            authMethods: [securityActor.authMode],
-            sourceIp: null,
-            userAgent: null,
-            requestId: requestId ?? null,
-            traceId: null,
-            reasonCode: null,
-            approvalId: null,
-            beforeSummary: this.buildTenantUserAuditSummary(before),
-            afterSummary: this.buildTenantUserAuditSummary(userRole),
-            maskedContext: {
-              email: userRole.email,
-            },
-          }
-        : null,
-    });
-
-    return this.afterPersistence(persisted, async () => {
-      const identitySnapshot = await this.syncIdentityTenantUserRole(
+    if (
+      userRole.status !== "invited" &&
+      identitySnapshot?.invitation &&
+      !identitySnapshot.invitation.acceptedAt &&
+      !identitySnapshot.invitation.revokedAt
+    ) {
+      const revokedAt = new Date().toISOString();
+      await this.identityRepository?.upsertInvitationRecord({
+        ...identitySnapshot.invitation,
+        revokedAt,
+        updatedAt: revokedAt,
+      });
+    }
+    if (
+      before.roleCode !== userRole.roleCode ||
+      before.status !== userRole.status
+    ) {
+      await this.revokeTenantUserSessions(
         userRole,
-        "update_tenant_role",
+        identitySnapshot?.principal.principalId ?? null,
+        before.status !== "active" || userRole.status !== "active"
+          ? "TENANT_ACCOUNT_STATUS_CHANGED"
+          : "TENANT_ROLE_CHANGED",
+        actorId,
       );
-      if (
-        userRole.status !== "invited" &&
-        identitySnapshot?.invitation &&
-        !identitySnapshot.invitation.acceptedAt &&
-        !identitySnapshot.invitation.revokedAt
-      ) {
-        const revokedAt = new Date().toISOString();
-        await this.identityRepository?.upsertInvitationRecord({
-          ...identitySnapshot.invitation,
-          revokedAt,
-          updatedAt: revokedAt,
-        });
-      }
-      if (
-        before.roleCode !== userRole.roleCode ||
-        before.status !== userRole.status
-      ) {
-        await this.revokeTenantUserSessions(
-          userRole,
-          identitySnapshot?.principal.principalId ?? null,
-          before.status !== "active" || userRole.status !== "active"
-            ? "TENANT_ACCOUNT_STATUS_CHANGED"
-            : "TENANT_ROLE_CHANGED",
-          securityActor?.actorId,
-        );
-      }
-      this.recordTenantAudit(
-        {
-          actorId: null,
-          actorType: "tenant_admin",
-          tenantId,
-          moduleName: "tenant-partner",
-          actionName: "update_tenant_role",
-          resourceType: "tenant_user_role",
-          resourceId: userRole.userId,
-          newValuesSummary: this.buildTenantUserAuditSummary(userRole),
-        },
-        requestId,
-      );
+    }
+    this.recordTenantAudit(
+      {
+        actorId: null,
+        actorType: "tenant_admin",
+        tenantId: userRole.tenantId,
+        moduleName: "tenant-partner",
+        actionName: "update_tenant_role",
+        resourceType: "tenant_user_role",
+        resourceId: userRole.userId,
+        newValuesSummary: this.buildTenantUserAuditSummary(userRole),
+      },
+      requestId,
+    );
 
-      return this.cloneUserRole(userRole);
-    });
+    return this.cloneUserRole(userRole);
   }
 
   listApiKeys(tenantId: string, identity?: IdentityContext | null) {
@@ -12223,32 +12362,15 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       this.securityEventsService.isEnabled();
 
     if (canUseTransaction && this.tenantPartnerRepository) {
-      return this.tenantPartnerRepository
-        .withTransaction(async (executor) => {
-          await this.tenantPartnerRepository!.persistIdentityGovernanceChanges(
-            executor,
-            params.changes,
-          );
-          if (
-            params.context === "revoke_api_key" &&
-            params.changes.apiKeys?.[0]
-          ) {
-            const mergedKey = params.changes.apiKeys[0];
-            event.afterSummary = this.toApiKeyResponse(mergedKey);
-          }
-          await this.securityEventsService!.recordEventRequired(
-            event,
-            executor,
-          );
-        })
+      return this.commitIdentityGovernanceChange(
+        this.tenantPartnerRepository,
+        params.context,
+        async () => ({ changes: params.changes, event, result: undefined }),
+      )
         .then(() => {
           this.applyMergedApiKeysToCache(params.changes.apiKeys);
         })
         .catch((error) => {
-          this.tenantPartnerRepository?.reportPersistenceFailure(
-            error,
-            params.context,
-          );
           params.rollback();
           throw error;
         });
@@ -12263,6 +12385,43 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
         params.rollback();
         throw error;
       });
+  }
+
+  /**
+   * One transaction for an identity change and its security event. `decide` runs
+   * first in it, so a change that depends on stored rows can lock them there.
+   */
+  private async commitIdentityGovernanceChange<T>(
+    repository: TenantPartnerRepository,
+    context: string,
+    decide: (executor: TenantPartnerQueryExecutor) => Promise<{
+      changes: IdentityGovernanceChanges;
+      event: CreateSecurityEventInput | null;
+      result: T;
+    }>,
+  ): Promise<T> {
+    try {
+      return await repository.withTransaction(async (executor) => {
+        const { changes, event, result } = await decide(executor);
+        await repository.persistIdentityGovernanceChanges(executor, changes);
+        if (event) {
+          if (context === "revoke_api_key" && changes.apiKeys?.[0]) {
+            event.afterSummary = this.toApiKeyResponse(changes.apiKeys[0]);
+          }
+          await this.securityEventsService!.recordEventRequired(
+            event,
+            executor,
+          );
+        }
+        return result;
+      });
+    } catch (error) {
+      // A refused change is an answer to the caller, not a storage failure.
+      if (!(error instanceof ApiRequestError)) {
+        repository.reportPersistenceFailure(error, context);
+      }
+      throw error;
+    }
   }
 
   private cloneNotificationPreferences(
@@ -18011,11 +18170,19 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
   private assertTenantUserRoleChangeIsSafe(params: {
     tenantId: string;
     userRole: TenantUserRoleRecord;
+    tenantUsers: readonly TenantUserRoleRecord[];
     nextRoleCode: string;
     nextStatus: TenantUserRoleRecord["status"];
     identity: IdentityContext | null | undefined;
   }) {
-    const { tenantId, userRole, nextRoleCode, nextStatus, identity } = params;
+    const {
+      tenantId,
+      userRole,
+      tenantUsers,
+      nextRoleCode,
+      nextStatus,
+      identity,
+    } = params;
     if (
       identity?.actorId === userRole.userId &&
       (nextRoleCode !== userRole.roleCode || nextStatus !== userRole.status)
@@ -18037,7 +18204,7 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const activeReplacementCount = this.userRoles.filter(
+    const activeReplacementCount = tenantUsers.filter(
       (candidate) =>
         candidate.tenantId === tenantId &&
         candidate.userId !== userRole.userId &&

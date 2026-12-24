@@ -204,6 +204,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
         roleFamilies: ["tenant"],
         roles: ["tenant_admin"],
         scopes: ["tenant:read", "tenant:write"],
+        supportedExecutionModes: [],
       };
     }
 
