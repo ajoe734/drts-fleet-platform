@@ -21,7 +21,8 @@ fi
 docker build --quiet --tag "$image-walkthrough" --build-arg "BASE=$image" \
   --file "$here/Containerfile" "$here/.." >"$evidence/image-id.txt"
 
-# The paid job's own limits, arguments and spend figures.
+# The paid job's own limits, arguments and spend figures. Cloud Run keeps files
+# in memory too. On a busy disk the migrations alone can pass their 180 s limit.
 run_id=$(date +%s)
 name=voice-booking-walkthrough-$run_id
 trap 'docker rm --force --volumes "$name" >/dev/null 2>&1 || true' EXIT
@@ -29,16 +30,19 @@ status=0
 timeout --kill-after 10s 900s docker run --name "$name" --init \
   --network none --cpus 2 --memory 4g --pids-limit 1024 \
   --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /ram:mode=1777,size=2g --env TMPDIR=/ram \
   --env PROJECT=drts-dev-devcc-20260825 --env REGION=us-central1 \
   --env RUNTIME_SA=walkthrough@drts-dev-devcc-20260825.iam.gserviceaccount.com \
   --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=28 \
   --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-0}" \
+  --env "WALKTHROUGH_RECORDER=${WALKTHROUGH_RECORDER:-0}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \
   --env CLOUD_RUN_TASK_COUNT=1 --env CLOUD_RUN_TASK_INDEX=0 \
   "$image-walkthrough" >"$evidence/receipt.json" 2>"$evidence/stderr.log" ||
   status=$?
-docker cp --quiet "$name:/tmp/walkthrough/gemini.jsonl" "$evidence/" || true
-docker cp --quiet "$name:/tmp/walkthrough/stand-ins.log" "$evidence/" || true
-echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image exit=$status" |
+for file in gemini.jsonl dispatch.jsonl stand-ins.log; do
+  docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" || true
+done
+echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image recorder=${WALKTHROUGH_RECORDER:-0} exit=$status" |
   tee "$evidence/result.txt"
 exit "$status"

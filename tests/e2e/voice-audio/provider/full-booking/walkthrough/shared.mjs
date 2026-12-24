@@ -9,5 +9,7 @@ export const speech = {
 };
 export const speechFolder = "/tmp/walkthrough/speech";
 export const eventsFile = "/tmp/walkthrough/gemini.jsonl";
+export const recorderFile = "/tmp/walkthrough/recorder";
+export const dispatchFile = "/tmp/walkthrough/dispatch.jsonl";
 export const identityPort = 18090;
 export const identityOrigin = `http://127.0.0.1:${identityPort}`;
