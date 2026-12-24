@@ -13,7 +13,8 @@
 // a second scope/resource registry, and never changes `smoke-plan.mjs`,
 // `lifecycle.mjs`, `evidence/format.mjs`, `evidence/validate.mjs`, the
 // original card or its candidate. See resource-pins.md for the acquire/observe/
-// compare contract and how `run.mjs` is expected to wire this in.
+// compare contract, when each field is due (VOICE-E2E-COMPOSE-001-DEV-25) and
+// how `run.mjs` is expected to wire this in.
 
 import {
   commitSha,
@@ -54,6 +55,7 @@ export const FIELD_STATUSES = Object.freeze([
   "mismatch",
   "missing",
   "cross_run",
+  "not_due",
 ]);
 
 const NO_OBSERVATION = "no_observation";
@@ -107,6 +109,7 @@ function fieldResult(status) {
 const MATCH = fieldResult("match");
 const MISSING = fieldResult("missing");
 const MISMATCH = fieldResult("mismatch");
+const NOT_DUE = fieldResult("not_due");
 
 // Whether `value` is even a plausible actual observation for `name` --
 // reusing `format.mjs`'s own validators wherever one is exported, so this
@@ -158,6 +161,59 @@ function compareAudioProfile(approvedValue, observedValue) {
   return observedDigest === manifestSha256(approvedValue) ? MATCH : MISMATCH;
 }
 
+// Every pinned field, in the order in which the first problem is looked for.
+const COMPARISONS = {
+  runNamespaceHash: compareNamespace,
+  ...Object.fromEntries(
+    RESOURCE_PIN_FIELDS.map((name) => [
+      name,
+      (approved, observed) => compareScalar(name, approved, observed),
+    ]),
+  ),
+  pbxModuleManifest: comparePbxModuleManifest,
+  audioProfile: compareAudioProfile,
+};
+
+/** All 19 fields that `compareResourcePins` compares. */
+export const PINNED_FIELDS = Object.freeze(Object.keys(COMPARISONS));
+
+/**
+ * The fields due at each stage: those that `fieldStages` assigns to it or to an
+ * earlier one, so the last stage has all of them. `stageIds` is the acquisition
+ * order. Throws unless the table gives every pinned field, and nothing else,
+ * one of those stages.
+ */
+export function dueFieldsByStage(stageIds, fieldStages) {
+  if (
+    Object.keys(fieldStages).length !== PINNED_FIELDS.length ||
+    !PINNED_FIELDS.every((name) => stageIds.includes(fieldStages[name]))
+  ) {
+    throw new TypeError(
+      "every pinned field needs the stage at which it is due",
+    );
+  }
+  return Object.fromEntries(
+    stageIds.map((stageId, index) => [
+      stageId,
+      PINNED_FIELDS.filter(
+        (name) => stageIds.indexOf(fieldStages[name]) <= index,
+      ),
+    ]),
+  );
+}
+
+// Without `runNamespaceHash` nothing shows which run a resource belongs to.
+function requireDueFields(dueFields) {
+  if (
+    !dueFields.includes("runNamespaceHash") ||
+    !dueFields.every((name) => PINNED_FIELDS.includes(name))
+  ) {
+    throw new TypeError(
+      "dueFields must list pinned fields, including runNamespaceHash",
+    );
+  }
+}
+
 /**
  * Compares a frozen, already-validated `approvedScope` (the real
  * `run.scope` this module never redefines -- `../evidence/format.mjs`'s
@@ -177,12 +233,21 @@ function compareAudioProfile(approvedValue, observedValue) {
  * both are just an unequal frozen-vs-observed pair), or `cross_run` (only
  * for `runNamespaceHash`: the observed resource was read back from a
  * different execution's namespace). `result.reason` is fixed at the first
- * non-match field in a stable field order and is never replaced by a later
+ * rejected field in a stable field order and is never replaced by a later
  * field's own status. There is no path in this function that fills a
  * missing or invalid observed field from `approvedScope`.
+ *
+ * `dueFields` lists the fields that must be readable by now, all 19 unless
+ * given. Any other field may be absent, which is reported as `not_due`: neither
+ * a rejection nor a match. Once it has a value it is compared like the rest.
  */
-export function compareResourcePins(approvedScope, observedResources) {
+export function compareResourcePins(
+  approvedScope,
+  observedResources,
+  dueFields = PINNED_FIELDS,
+) {
   scopeShape(approvedScope, "approvedScope");
+  requireDueFields(dueFields);
 
   if (!plainObject(observedResources)) {
     return { consistent: false, reason: NO_OBSERVATION, fields: null };
@@ -190,43 +255,16 @@ export function compareResourcePins(approvedScope, observedResources) {
 
   const fields = {};
   let reason = null;
-  function record(name, result) {
-    fields[name] = result;
-    if (result.status !== "match" && reason === null) {
-      reason = `${name}_${result.status}`;
+  for (const [name, compare] of Object.entries(COMPARISONS)) {
+    const observed = observedResources[name];
+    if (observed === undefined && !dueFields.includes(name)) {
+      fields[name] = NOT_DUE;
+      continue;
     }
+    fields[name] = compare(approvedScope[name], observed);
+    const { status } = fields[name];
+    if (status !== "match") reason ??= `${name}_${status}`;
   }
-
-  record(
-    "runNamespaceHash",
-    compareNamespace(
-      approvedScope.runNamespaceHash,
-      observedResources.runNamespaceHash,
-    ),
-  );
-
-  for (const name of RESOURCE_PIN_FIELDS) {
-    record(
-      name,
-      compareScalar(name, approvedScope[name], observedResources[name]),
-    );
-  }
-
-  record(
-    "pbxModuleManifest",
-    comparePbxModuleManifest(
-      approvedScope.pbxModuleManifest,
-      observedResources.pbxModuleManifest,
-    ),
-  );
-
-  record(
-    "audioProfile",
-    compareAudioProfile(
-      approvedScope.audioProfile,
-      observedResources.audioProfile,
-    ),
-  );
 
   return {
     consistent: reason === null,
@@ -286,6 +324,8 @@ export class ResourcePinDriftError extends Error {
  * independent readback of what was actually acquired -- never a copy of
  * `approvedScope`. Each stage compares against its own deep snapshot of
  * the full scope at construction, even across both asynchronous steps.
+ * `dueFields` is as in `compareResourcePins` and is copied at construction too.
+ * It comes from whoever orders the stages, never from the resource's own code.
  *
  * On drift (including `observeResources` itself throwing, i.e. "no actual
  * observation was obtained"), the just-acquired resource is released once
@@ -310,6 +350,7 @@ export function createPinnedResourceStage({
   acquireResource,
   releaseResource,
   observeResources,
+  dueFields = PINNED_FIELDS,
 }) {
   if (typeof id !== "string" || id.length === 0) {
     throw new TypeError(
@@ -330,6 +371,8 @@ export function createPinnedResourceStage({
   scopeShape(approvedScope, "approvedScope");
   const scopeSnapshot = structuredClone(approvedScope);
   scopeShape(scopeSnapshot, "approvedScope");
+  requireDueFields(dueFields);
+  const dueSnapshot = [...dueFields];
 
   return {
     id,
@@ -339,7 +382,7 @@ export function createPinnedResourceStage({
       let verdict;
       try {
         const observed = await observeResources(resource, ctx);
-        verdict = compareResourcePins(scopeSnapshot, observed);
+        verdict = compareResourcePins(scopeSnapshot, observed, dueSnapshot);
       } catch (cause) {
         verdict = {
           consistent: false,
