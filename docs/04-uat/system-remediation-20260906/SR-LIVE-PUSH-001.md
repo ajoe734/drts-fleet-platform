@@ -317,34 +317,48 @@
 
 ### 11.2 對應規則與判定
 
-- **點擊對交接紀錄**：交接列沒有通知編號，改以「訂單（`navigationContext.orderId`）＋入口（`entry_slug`）＋住戶代號（`partner_user_ref`）＋`issued_at` 落在 `clickedAtUtc..openedAtUtc`」對應。零筆或多筆都回報 `handoff_not_uniquely_matched`（含窗外同訂單筆數），不取最近一筆。
+- **點擊對交接紀錄**：交接列沒有通知編號，改以「訂單（`navigationContext.orderId`）＋入口（`entry_slug`）＋住戶代號（`partner_user_ref`）＋`issued_at` 落在 `clickedAtUtc..openedAtUtc`」對應。零筆或多筆都回報 `handoff_not_uniquely_matched`（含窗外同訂單筆數），不取最近一筆。同一筆交接列被兩次以上點擊對到時，相關點擊全部回報 `handoff_not_uniquely_matched`（單次使用的交接不可能屬於兩次點擊），不輸出 `singleUse:true`。
 - **消耗不等於簽發**：`consumed_at` 只證明交接已消耗（`consume()` 只更新 `consumed_at IS NULL`）。`tenant-partner.service.ts` 在消耗後仍可能因入口停用、歸屬改變或身分連結撤銷而拒絕，故 `freshHttpOnlySessionIssued` 只取自擷取紀錄；缺少列 `missing[]`，為 `false` 回報 `session_not_issued`，`consumed_at` 為空回報 `handoff_not_consumed`。
 - **畫面對狀態**：`landedView` 取自資料列 `screen`，與擷取的點擊當時訂單狀態（`orderStatusAtClick`）核對，不符回報 `screen_status_mismatch`；採證時的目前訂單狀態不用於此判定。
-- **時鐘**：不修正任何時間。順序需為 `deviceReceivedAtUtc ≤ clickedAtUtc ≤ issued_at ≤ consumed_at ≤ expires_at`，且 `issued_at ≤ openedAtUtc`；否則回報 `timestamp_order_invalid`（或因落在窗外而無法對應）。
-- **與 B 層一致**：點擊以 `notificationId＋receiptId` 對到唯一 B 層投遞；V0104 路由列與交接列的訂單、入口、住戶代號、乘車參考、租戶、夥伴須與其一致，否則拒絕（`route_*_mismatch`、`handoff_*_mismatch`、`route_not_unique`、`layer_b_delivery_not_unique`）。
-- **機敏資料**：擷取或資料列若含交接權杖、雜湊、乘客識別碼、Cookie 或可登入網址的欄名／值樣式，回報 `forbidden_secret_material`（只列路徑，不回顯值）；輸出與錯誤訊息從不包含這些內容。
+- **時鐘**：不修正任何時間。順序需為 `deviceReceivedAtUtc ≤ clickedAtUtc ≤ issued_at ≤ consumed_at ≤ expires_at`，且 `consumed_at ≤ openedAtUtc`（正式流程先消耗交接才轉址開頁）；否則回報 `timestamp_order_invalid`（或因落在窗外而無法對應）。
+- **與 B 層一致**：點擊以 `notificationId＋receiptId` 對到唯一 B 層投遞；V0104 路由列與交接列的訂單、入口、住戶代號、乘車參考、租戶、夥伴須與其一致；交接列的 `tenant_id`、`partner_id` 為 `null` 也拒絕（正式 `consumeReferralEmbedHandoffArtifact` 會以 `OWNERSHIP_MISMATCH` 拒絕，不可能簽發工作階段）。不一致時拒絕（`route_*_mismatch`、`handoff_*_mismatch`、`route_not_unique`、`layer_b_delivery_not_unique`）。
+- **直通區塊只取已知欄位**：`authorization`、`deviceDeliveries[]`、`dedupeVerifications[]`、`negativeSecurity` 逐型別只複製 `evidence.ts` 型別宣告的欄位；未知欄位回報 `unknown_capture_field`（只列區塊路徑，不回顯欄名或欄值）。必填欄位缺少或為 `null` 逐欄列入 `missing[]`（例如 `layerC.negativeSecurity.logoutRevoked.httpStatus`）；型別不符回報 `click_capture_invalid`。
+- **機敏資料**：值樣式涵蓋 `artifact=`／`artifact%3D`、`notification-navigation?`（含百分號編碼）、`Set-Cookie`／`Cookie:`、正式 Cookie 名稱 `drts_referral_embed_session`／`drts_referral_embed_bearer`（及任何 `drts_*session|bearer`）、64 位十六進位雜湊、`passenger_<uuid>`、任何 `http(s)://` 網址；欄名含 artifact、cookie、token、passenger id、login URL 等亦拒絕。命中回報 `forbidden_secret_material`，路徑不回顯可疑欄名。`BEGIN` 失敗也只丟固定訊息。**限制**：以樣式辨識，原值放在合法字串欄位（例如把權杖原文寫進 `deviceObservationRef` 且不符上列樣式）無法只憑樣式辨識，仍須由擷取端遵守「不收集權杖」；本工具不保證辨識任意自訂格式的機敏字串。
 
 ### 11.3 欄位來源（與 `LAYER_C_FIELD_SOURCE_TABLE` 一致）
 
-| 證據欄位 | 來源 | 說明 |
-| --- | --- | --- |
-| `candidateSha`、`deployedSha` | 呼叫端出處 | 完整 SHA |
-| `orderId`、`entrySlug`、`partnerUserRef`、`landedView` | 資料列（V0067 `record.navigationContext`、`entry_slug`、`partner_user_ref`） | 與 B 層及 V0104 交叉核對 |
-| `rideRef` | 資料列（V0104 `ride_ref`） | 須等於 B 層投遞 |
-| `handoffTtlSeconds` | 資料列推導（`expires_at − issued_at`） | 非整數秒回報 `handoff_ttl_invalid` |
-| `singleUse` | 資料列推導（`consumed_at` 有值） | 僅表示已消耗 |
-| `notificationId`、`receiptId`、`deviceCode`、`appState`、`clickedAtUtc`、`openedAtUtc` | 擷取紀錄 | 資料庫不保存 |
-| `resolveEndpoint`、`resolveHttpStatus` | 擷取紀錄 | HTTP 不持久化 |
-| `freshHttpOnlySessionIssued`、`stalePayloadIgnored`、`handoffArtifactRedacted` | 擷取紀錄 | 不得由 `consumed_at` 推算 |
-| `latestOrderStatus` | 擷取紀錄（`orderStatusAtClick`） | 點擊當時狀態 |
-| `replayRejected.{getNavigationStatus, postSessionExchangeStatus}` | 擷取紀錄 | 重放 GET／POST 狀態 |
-| `authorization`、`deviceDeliveries[]`、`dedupeVerifications[]`（含夥伴重送 `partnerResendDispatches`）、`negativeSecurity` 七案 | 擷取紀錄（直通） | 缺哪一項逐項列入 `missing[]` |
+| 證據欄位                                                                                                                        | 來源                                                                         | 說明                               |
+| ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------- |
+| `candidateSha`、`deployedSha`                                                                                                   | 呼叫端出處                                                                   | 完整 SHA                           |
+| `orderId`、`entrySlug`、`partnerUserRef`、`landedView`                                                                          | 資料列（V0067 `record.navigationContext`、`entry_slug`、`partner_user_ref`） | 與 B 層及 V0104 交叉核對           |
+| `rideRef`                                                                                                                       | 資料列（V0104 `ride_ref`）                                                   | 須等於 B 層投遞                    |
+| `handoffTtlSeconds`                                                                                                             | 資料列推導（`expires_at − issued_at`）                                       | 非整數秒回報 `handoff_ttl_invalid` |
+| `singleUse`                                                                                                                     | 資料列推導（`consumed_at` 有值）                                             | 僅表示已消耗                       |
+| `notificationId`、`receiptId`、`deviceCode`、`appState`、`clickedAtUtc`、`openedAtUtc`                                          | 擷取紀錄                                                                     | 資料庫不保存                       |
+| `resolveEndpoint`、`resolveHttpStatus`                                                                                          | 擷取紀錄                                                                     | HTTP 不持久化                      |
+| `freshHttpOnlySessionIssued`、`stalePayloadIgnored`、`handoffArtifactRedacted`                                                  | 擷取紀錄                                                                     | 不得由 `consumed_at` 推算          |
+| `latestOrderStatus`                                                                                                             | 擷取紀錄（`orderStatusAtClick`）                                             | 點擊當時狀態                       |
+| `replayRejected.{getNavigationStatus, postSessionExchangeStatus}`                                                               | 擷取紀錄                                                                     | 重放 GET／POST 狀態                |
+| `authorization`、`deviceDeliveries[]`、`dedupeVerifications[]`（含夥伴重送 `partnerResendDispatches`）、`negativeSecurity` 七案 | 擷取紀錄（直通）                                                             | 缺哪一項逐項列入 `missing[]`       |
 
 ### 11.4 仍須由授權操作端提供、本工具不得代行的項目
 
 真實夥伴端點與裝置送達、裝置收件時間、點擊與開啟時間、resolve 的 HTTP 狀態、新工作階段簽發紀錄、重放 GET／POST 狀態、夥伴重送紀錄、七項負向安全案例，以及點擊當時的訂單狀態。以上任一缺少，C 層一律不得判為通過；原卡六項外部驗收維持待辦。
 
 ### 11.5 驗證與接回
+
+- 退修（候選 `830521409`，Claude2 獨審）R1–R5 逐項對照（`AI_COLLABORATION_GUIDE.md` §0.7）：
+
+| 項目            | 修改位置                                                                                       | 舊版重現 → 修正結果                                                                                                                                                                                            | 命令與結果                                                                           | 未驗項                                 |
+| --------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------- |
+| R1 機敏資料     | `layer-c-readback.ts` `FORBIDDEN_VALUE_RE`、`pickKnown`、`safeKey`、`readLayerCPersistentRows` | 正式 Cookie、64 位雜湊、`passenger_<uuid>`、百分號編碼連結、未知直通欄位皆 `ok:true` → 全部拒絕且不回顯；`BEGIN` 移入 `try`                                                                                    | `pnpm exec vitest run tests/unit/system-remediation/sr-live-push-001/`（見下方總數） | 樣式無法辨識的原值（見 11.2 限制）     |
+| R2 同列兩次點擊 | `rowUse` 記錄與迴圈後檢查                                                                      | 兩點擊共用一列皆 `singleUse:true` → 全部回報 `handoff_not_uniquely_matched`                                                                                                                                    | 同上                                                                                 | —                                      |
+| R3 時間與歸屬   | `consumedMs <= openedMs`；租戶／夥伴嚴格比對                                                   | `consumed_at` 晚於開啟、`tenant_id`／`partner_id` 為 `null` 通過 → 拒絕                                                                                                                                        | 同上                                                                                 | —                                      |
+| R4 空擷取       | `AUTHORIZATION_SPEC` 等欄位規格                                                                | `{}`、`null` 時 `missing` 為空 → 逐欄列入                                                                                                                                                                      | 同上                                                                                 | —                                      |
+| R5 測試缺口     | 測試檔新增 39 案                                                                               | 34 個拒絕條件無測試 → 補單次點擊缺收件、重放缺 GET／POST、缺單一負向案例、B 層不唯一、`clicked > opened`、`issued/consumed/expires` 順序、窗上界、租戶／夥伴／乘車參考不一致、`landedView`、非整數秒、SHA 無效 | 同上                                                                                 | 未重跑變異測試（審查探針在審查者本機） |
+| Prettier        | 三檔                                                                                           | 不通過 → `prettier --check` 三檔通過                                                                                                                                                                           | `npx prettier --check` exit 0                                                        | —                                      |
+
+環境：本 VM，base `d74407f3b`（含 `a61ea72228b7014b28bdbaf8ea4a8bb8a1c04b8e`），分支 `gemini/sr-live-push-001-dev-6`；合成資料，不代表 shared dev，未連真實 PostgreSQL（審查者另行讀回）。
 
 - 單元測試涵蓋：唯讀交易與無寫入語句、重用 B 層路由查詢、零筆／多筆／窗外對應、已消耗無簽發紀錄、訂單／入口／住戶代號不一致（各一案）、畫面與狀態不符、時鐘順序、缺件逐項列出、機敏資料拒絕與不回顯、欄位來源表完整，以及合成資料經 `evaluateSyntheticLivePushBundle` 為 `synthetic_valid` 且正式判定仍拒絕。
 - 接回：合併後以完整 SHA 回報 `SR-LIVE-PUSH-001`。
