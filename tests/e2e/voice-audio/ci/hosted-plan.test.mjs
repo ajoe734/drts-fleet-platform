@@ -438,7 +438,10 @@ test("the offline job runs the single entry for the selected candidate and keeps
   // The entry's own parser accepts the command the job would run.
   const request = parseRequest(argv, "/repo");
   assert.equal(request.candidateSha, candidateSha);
-  assert.deepEqual(request.missingModules, missingModules.split(","));
+  assert.deepEqual(
+    request.missingModules,
+    missingModules === "none" ? [] : missingModules.split(","),
+  );
   assert.deepEqual(request.sources, {
     workerSha: "/repo/apps/voice-media-worker",
     apiSha: "/repo/apps/api",
@@ -560,7 +563,7 @@ function checkMissingModules({ workflow, readme, exists, sources }) {
   const sample = readme.match(/^ *--missing-modules (\S+) \\$/mu)?.[1];
   if ([...listed].sort().join() !== [...tableMissing].sort().join())
     errors.push(`workflow ${listed} differs from README table ${tableMissing}`);
-  if (sample && sample !== listed.join(","))
+  if (sample && sample !== proposal)
     errors.push(`README sample ${sample} differs from workflow ${listed}`);
 
   const probes = delivered(exists, sources);
@@ -601,8 +604,39 @@ test("the workflow proposal, the README table and the tree agree on missing modu
   assert.deepEqual(checkMissingModules(actualInputs()), []);
 });
 
+// Fixed documents and tree for the cases below, so a correct delivery of a real
+// module does not change what they test.
+const ADAPTER = 'import { executeFault } from "./fault-execution.mjs";';
+function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
+  const value = missing.join(",") || "none";
+  const names = Object.keys(delivered(() => false, {}));
+  return {
+    workflow: `          MISSING_MODULES: ${value}\n`,
+    readme: [
+      `  --missing-modules ${value} \\`,
+      "### 缺件模組",
+      ...names.map((name) =>
+        missing.includes(name)
+          ? `| ${name} | 是 | x | y |`
+          : `| ${name} | 否 | x | 無 |`,
+      ),
+    ].join("\n"),
+    exists: (path) =>
+      !(missing.includes("COMPOSE") && path.endsWith("voice-audio-e2e.yml")),
+    sources: {
+      run: `stageFactories: {${missing.includes("COMPOSE") ? "" : " a: 1 "}},`,
+      faultCallers: missing.includes("FAULT") ? [] : [ADAPTER],
+    },
+  };
+}
+
+test("documents updated after a correct delivery pass", () => {
+  for (const missing of [["COMPOSE", "FAULT"], ["COMPOSE"], ["FAULT"], []])
+    assert.deepEqual(checkMissingModules(moduleInputs(missing)), []);
+});
+
 test("a proposal that differs from the README table fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.workflow = input.workflow.replace(
     /MISSING_MODULES: .+/u,
     "MISSING_MODULES: ASTERISK,COMPOSE,FAULT,RTP,SCENARIO",
@@ -613,7 +647,7 @@ test("a proposal that differs from the README table fails", () => {
 });
 
 test("a module whose files exist but is still listed missing fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   const exists = input.exists;
   input.exists = (path) => path.endsWith("voice-audio-e2e.yml") || exists(path);
   input.sources = { ...input.sources, run: "stageFactories: { a: 1 }" };
@@ -625,7 +659,7 @@ test("a module whose files exist but is still listed missing fails", () => {
 });
 
 test("a module whose files are absent but is not listed fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.exists = () => false;
   assert.ok(
     checkMissingModules(input).some((e) =>
@@ -635,7 +669,7 @@ test("a module whose files are absent but is not listed fails", () => {
 });
 
 test("clearing the list without a delivered module fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.workflow = input.workflow.replace(
     /MISSING_MODULES: .+/u,
     "MISSING_MODULES: none",
@@ -644,7 +678,7 @@ test("clearing the list without a delivered module fails", () => {
 });
 
 const fault = (extra) => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.sources = {
     ...input.sources,
     faultCallers: [...input.sources.faultCallers, extra],
@@ -669,7 +703,7 @@ test("a comment that only mentions executeFault is not delivery", () => {
 });
 
 test("a blank missing column fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.readme = input.readme.replace(
     /^(\| FAULT +\| 是 +\|.*\|)[^|]*\|$/mu,
     "$1  |",
@@ -680,7 +714,7 @@ test("a blank missing column fails", () => {
 });
 
 test("a module in both documents without a probe fails", () => {
-  const input = actualInputs();
+  const input = moduleInputs();
   input.workflow = input.workflow.replace(
     /MISSING_MODULES: .+/u,
     (m) => `${m},NEWMOD`,
