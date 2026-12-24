@@ -363,36 +363,44 @@ After the last case the runner compares every listening socket and process with 
 
 #### Results
 
-Run on the development VM on 2026-12-23. The card's acceptance is **not met**: the formal Worker cannot yet hold a call with the pinned PBX.
+Run on the development VM on 2026-12-24 at `170de259c`, with the 43-module package that `build-pbx.sh` made (SHA-256 `00c2794987bbcbc1e07f480330fa062d71f55c760c8db49d2861633195b0240c`). All cases pass.
 
-| Case                       | Product as it is (`2ef7bb0f8`)                                                                         | With one trial line in the Worker (diagnostic, not acceptance evidence)                                   |
-| -------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `refusal`                  | Pass. `build_rejected` without starting the binary, then `pre_start_rejected`                          | Pass                                                                                                      |
-| Identity control           | Pass. 401 and 401                                                                                      | Pass                                                                                                      |
-| `completed`                | **Fail.** Answered. The PBX got 251 packets, none lost. The Worker hung up on the PBX's media greeting | **Fail**, only on `orphanedOffers=1`. 132 packets up and 82 down, none lost                               |
-| `interrupted`              | **Fail**, same cause. 251 packets up                                                                   | **Fail**, only on `orphanedOffers=1`. 70 packets up and 22 down, none lost                                |
-| `no-return`                | **Fail**, same cause. 252 packets up                                                                   | **Fail**, only on `orphanedOffers=1`. RTP correlation fails with `rtp_pbx_to_ua_empty` alone, as intended |
-| Processes and sockets left | None                                                                                                   | None                                                                                                      |
+| Case                       | Result                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `refusal`                  | `build_rejected` without starting the binary, then `pre_start_rejected` for the missing module              |
+| Identity control           | 401 and 401                                                                                                 |
+| `completed`                | Lifecycle `pass`. 133 packets up and 82 down, none lost. 82 reply frames reached the caller                 |
+| `interrupted`              | Lifecycle `pass`. 71 packets up and 22 down, none lost. 22 reply frames reached the caller before the abort |
+| `no-return`                | RTP correlation fails with `rtp_pbx_to_ua_empty` alone, as intended. 301 packets up and 0 down, none lost   |
+| Processes and sockets left | None                                                                                                        |
 
-In the diagnostic run, UA, SIP and hangup correlation pass in all three calls, and RTP correlation passes in the first two. The handoff belongs to the same SIP Call-ID each time. Channels, bridges, ExternalMedia, provider sessions and recordings all return to zero. The trial line lives in a private clone and is not part of this branch.
+In each of the three calls:
+
+- The Worker accepts the 22.12.0 media greeting.
+- Channels, bridges, ExternalMedia, provider sessions, open handoffs, recordings and fixtures all count zero after the hangup.
+- The handoff belongs to the same SIP Call-ID. The caller hangs up while it is `queued`. It ends as `abandoned` with queue status `caller_dropped`, and the session as `closed` with media `ended`. The last change to the handoff came 59 to 108 ms after the BYE.
+- `GET /ari/asterisk/info` answers 200.
+- The caller's number does **not** arrive, see [defect 3](#product-defects-found). The run records this in `callerNumber` and does not fail on it.
 
 #### Product defects found
 
-None of these is in this card's write scope. The first two block its acceptance.
+The first run, on 2026-12-23 at `16321ba83`, failed in every call. None of the causes was in this card's write scope.
 
-| #   | Defect                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Evidence                                                                             |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| 1   | [`external-media-protocol.ts`](../../../../apps/voice-media-worker/src/pbx/external-media-protocol.ts) accepts only the `MEDIA_START` of Asterisk 22.6.0. The [pinned 22.12.0](https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c#L253-L263) adds `channel_id`, `passthrough` and `unbuffered`, so the Worker answers `HANGUP`                                                                                                                   | Measured in every call                                                               |
-| 2   | A caller who hangs up while waiting for an agent stays in the queue. The session is left at `handoff_wait`, `connecting`, owner `ai`. `closeEndedPendingHandoff` in [`pbx-gateway.ts`](../../../../apps/voice-media-worker/src/pbx/pbx-gateway.ts) needs `handoff_pending` and `active`, and no product code sets `media_state` to `active`. The [contract](../../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) says a hangup ends the queueing | State measured in every diagnostic call. The missing writer is from reading the code |
-| 3   | The PBX module list has no `func_callerid.so`, but the dialplan reads `CALLERID(num)`. The Worker never gets the caller's number                                                                                                                                                                                                                                                                                                                                          | The PBX logs `Function CALLERID not registered`                                      |
-| 4   | The module list has no `res_ari_asterisk.so`, so `GET /ari/asterisk/info` answers 404. The Worker's sweep for detached callers needs it and drops the error                                                                                                                                                                                                                                                                                                               | 404 measured. The effect is from reading the code                                    |
-| 5   | `deploy-dev.yml` gives the Worker an API address without `/api`. The same setting here made every admission 404 and every call end with SIP 603                                                                                                                                                                                                                                                                                                                           | Effect measured here, not on dev                                                     |
+| #   | Defect                                                                                                                                          | State                                                                                                                                                                                                                                       |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The Worker took only the `MEDIA_START` of Asterisk 22.6.0 and hung up on the pinned 22.12.0                                                     | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                               |
+| 2   | A caller who hung up while waiting for an agent stayed in the queue                                                                             | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                               |
+| 3   | The Worker does not get the caller's number                                                                                                     | **Open.** #4419 added `func_callerid.so` and it loads, but the number still does not arrive in any call. In the pinned source, `res_pjsip_caller_id.so` copies it from the INVITE, and the list in `constants.ts` does not have that module |
+| 4   | The module list had no `res_ari_asterisk.so`, so `GET /ari/asterisk/info` answered 404                                                          | Fixed by #4419. The 200 is confirmed in every call. In `no-return`, the longest call, the Worker's sweep also read it and registered the caller for recovery. Recovering a detached caller was not exercised                                |
+| 5   | `deploy-dev.yml` gives the Worker an API address without `/api`. The same setting here made every admission 404 and every call end with SIP 603 | Open. Effect measured here, not on dev                                                                                                                                                                                                      |
 
 #### Not shown
 
 - A real provider. The provider here is a stand-in, so nothing here speaks for C04.
 - PSTN, a carrier trunk, or the shared dev environment.
-- An agent answering the handoff. The receipt ends at `queued`.
+- An agent answering the handoff. Every caller here hangs up while it is queued.
+- A hangup before the Worker has written the handoff.
+- A read-back confirmation. No call here reaches one.
 
 ---
 
@@ -464,7 +472,7 @@ Feed the adapter a copy of the stream the Worker itself receives, for example fr
 
 #### Confirmed on the running PBX
 
-From the [diagnostic run](#results), in which calls get past the media greeting:
+From the [isolated run](#results):
 
 - `protocol_id` equals the Call-ID of the UA's INVITE byte for byte.
 - `cause` is 16 after an interrupted call too, on both the SIP and the ARI side. The offline doubles use 31.
@@ -933,13 +941,13 @@ Observed results on the `VOICE-E2E-ASTERISK-001-DEV-4` worktree state:
 
 ### `VOICE-E2E-ASTERISK-001`
 
-| Acceptance                     | State                                                                                                         | Basis                                               |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `pinned_runtime_and_ari`       | Start, readiness and refusal pass on the real binary. The in-call ARI check passes only in the diagnostic run | [`isolated/` results](#results), run at `2ef7bb0f8` |
-| `hosted_pbx_lifecycle`         | **Not met.** Blocked by [defects 1 and 2](#product-defects-found) in the product                              | Same run, and the diagnostic run                    |
-| `same_sha_review_ci_dev_merge` | Not started when this was written                                                                             | The pull request                                    |
+| Acceptance                     | State                                                                                                                                                                                                                  | Basis                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `pinned_runtime_and_ari`       | Met. Package digests, version, modules, PJSIP, dialplan and timer are checked on the real binary, and the ARI, bridge and ExternalMedia records come from real calls. A wrong version and a missing module are refused | [`isolated/` results](#results), run at `170de259c` |
+| `hosted_pbx_lifecycle`         | Met in the isolated container on the development VM. Normal and interrupted calls have audio both ways, the silent return leg is caught, and nothing is left behind                                                    | Same run                                            |
+| `same_sha_review_ci_dev_merge` | Not started when this was written                                                                                                                                                                                      | The pull request                                    |
 
-Rerun: `isolated/run-isolated.sh` for the calls, `npx vitest run tests/e2e/voice-audio/asterisk/isolated/isolated.test.ts` for the parts around them.
+Rerun: `isolated/build-pbx.sh` for the package, `isolated/run-isolated.sh` for the calls, `npx vitest run tests/e2e/voice-audio/asterisk/isolated/isolated.test.ts` for the parts around them.
 
 ### Offline cards
 
