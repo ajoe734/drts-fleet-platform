@@ -39,10 +39,9 @@ const questions = lines.filter(([, { answer }]) => answer);
 const synthesizer = callerProcess(python);
 const clips = {};
 // Only the caller's own synthesizer is understood well enough. The worker drops
-// an answer that it cannot tell from what it has played, and after a question
-// from about half of this synthesizer's other speakers it dropped the caller's
-// refusal. After this one it never did. What the real model's voice does to an
-// answer, only a real call can show. See the README.
+// an answer when it cannot rule out an echo of what it has played. That depends
+// on the voice that asked. This one is among the least affected, yet the walk's
+// refusals were still dropped. See the README.
 const asker = 52;
 for (const [name, { text }] of questions)
   clips[name] = await synthesizer.ask({
