@@ -279,6 +279,7 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
   const state = {
     deviceSequence: 0,
     unregisterSuccess: true,
+    deleteAccountStatus: 200,
     unexpected: [] as string[],
   };
   const calls: HttpCall[] = [];
@@ -347,6 +348,13 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
         return success({ deviceId: `sim-device-${++state.deviceSequence}` });
       if (call.method === "DELETE" && path.startsWith(`${DEVICES}/`))
         return success({ success: state.unregisterSuccess });
+      if (call.method === "DELETE" && path === "/api/passenger-app/me")
+        return state.deleteAccountStatus === 200
+          ? success({ success: true })
+          : response(
+              { error: { code: "pending_payment_block" } },
+              state.deleteAccountStatus,
+            );
       if (call.method === "POST" && path === "/api/passenger-app/auth/logout")
         return success({ success: true });
     }
@@ -1001,6 +1009,98 @@ describe("configured native notifications with actual bootstrap, owner clients a
       "推播裝置設定尚未完成，請重試。",
     );
     expect(f.posts()).toHaveLength(0);
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("clears local push registration after successful account deletion even if unregister failed so a new account registers after restart", async () => {
+    external.iosStatus = 1;
+    const f = httpBoundary();
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_A.drtsPassengerId,
+      appId: external.appId,
+    });
+
+    f.state.unregisterSuccess = false;
+    await press(tree, "account-open-delete");
+    await press(tree, "account-confirm-delete");
+
+    expect(
+      f.calls.some(
+        (call) =>
+          call.method === "DELETE" && call.path === "/api/passenger-app/me",
+      ),
+    ).toBe(true);
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(external.stored.has(SESSION_KEY)).toBe(false);
+    expect(external.stored.has(ACK_KEY)).toBe(false);
+    await unmount(tree);
+
+    // Cold restart with a brand new account B on the same device.
+    external.stored.set(SESSION_KEY, JSON.stringify(PAIR_B));
+    const restartedBoundary = httpBoundary();
+    vi.stubGlobal("fetch", restartedBoundary.fetch);
+    const { runtime: restartedRuntime } = createNativePassengerBootstrap(
+      readNativePassengerBootstrapConfig(),
+    );
+    let restartedTree!: Renderer;
+    await act(async () => {
+      restartedTree = create(
+        <NativePassengerApplication runtime={restartedRuntime} />,
+      ) as unknown as Renderer;
+      await flush();
+    });
+    mounted.push(restartedTree);
+    expect(restartedRuntime.getSnapshot().phase).toBe("active");
+    expect(restartedRuntime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    expect(restartedBoundary.posts()).toHaveLength(1);
+    expect(restartedBoundary.posts()[0]?.authorization).toBe(
+      `Bearer ${PAIR_B.accessToken}`,
+    );
+    expect(
+      JSON.parse(restartedBoundary.posts()[0]!.body!).previousDeviceId,
+    ).toBeUndefined();
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_B.drtsPassengerId,
+      appId: external.appId,
+    });
+    expect(restartedBoundary.state.unexpected).toEqual([]);
+  });
+
+  it("retains local push registration when account deletion fails after an unconfirmed unregister", async () => {
+    external.iosStatus = 1;
+    const f = httpBoundary();
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_A.drtsPassengerId,
+      appId: external.appId,
+    });
+
+    f.state.unregisterSuccess = false;
+    f.state.deleteAccountStatus = 409;
+    await press(tree, "account-open-delete");
+    await press(tree, "account-confirm-delete");
+
+    expect(
+      f.calls.some(
+        (call) =>
+          call.method === "DELETE" && call.path === "/api/passenger-app/me",
+      ),
+    ).toBe(true);
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(external.stored.has(SESSION_KEY)).toBe(true);
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_A.drtsPassengerId,
+      appId: external.appId,
+    });
     expect(f.state.unexpected).toEqual([]);
   });
 });

@@ -423,6 +423,26 @@ export class NativePassengerPushLifecycle {
   beforeAccountChange(): Promise<NativePassengerPushResult> {
     return this.beforeLogout();
   }
+  /**
+   * Clear the persisted local push registration after the server has confirmed
+   * account deletion (which revokes all active devices for that account in the
+   * same DB transaction). Only clears a record belonging to `expectedAccountId`
+   * when provided, leaving any foreign account's unconfirmed record untouched.
+   */
+  clearAfterAccountDeleted(expectedAccountId?: string | null): Promise<void> {
+    this.stop();
+    return this.serialize(async () => {
+      const registration = await this.options.store.read();
+      if (
+        registration &&
+        (!expectedAccountId || registration.accountId === expectedAccountId)
+      ) {
+        await this.options.store.clear();
+      }
+      this.token = undefined;
+      this.authorization = undefined;
+    });
+  }
   async openNotification(data: unknown): Promise<NativePassengerPushResult> {
     if (!this.options.enabled) return this.result({ status: "disabled" });
     if (!this.running) return this.result({ status: "stopped" });

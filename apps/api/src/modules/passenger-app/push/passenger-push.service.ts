@@ -8,6 +8,7 @@ import { ApiRequestError } from "../../../common/api-envelope";
 import type { RequestIdentity } from "../../../common/auth/auth.types";
 import { DatabaseService } from "../../../common/db/database.service";
 import { PassengerAccountService } from "../account/passenger-account.service";
+import { PassengerPushDeviceAccountDeletedError } from "../../passenger-push-devices/passenger-push-devices.repository";
 import { PassengerPushDevicesService } from "../../passenger-push-devices/passenger-push-devices.service";
 
 const fields: Record<string, keyof RegisterPushDeviceCommand> = {
@@ -92,10 +93,22 @@ export class PassengerPushService {
     const request = command(body);
     if (request.previousDeviceId)
       await this.ownDevice(account.drtsPassengerId, request.previousDeviceId);
-    const device = await this.devices.registerDevice({
-      ...request,
-      drtsPassengerId: account.drtsPassengerId,
-    });
+    let device;
+    try {
+      device = await this.devices.registerDevice({
+        ...request,
+        drtsPassengerId: account.drtsPassengerId,
+      });
+    } catch (error) {
+      if (error instanceof PassengerPushDeviceAccountDeletedError) {
+        throw new ApiRequestError(
+          401,
+          "unauthorized",
+          "An active passenger session is required.",
+        );
+      }
+      throw error;
+    }
     // Registry registration deliberately starts last_seen_at=NULL; this own API
     // call records an actual client sighting through the existing mutation.
     await this.devices.touchDevice(device.deviceId);
