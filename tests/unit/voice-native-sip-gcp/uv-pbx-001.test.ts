@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { BlockList } from "node:net";
 
 import { describe, expect, it } from "vitest";
 
@@ -31,6 +32,119 @@ function ipAuthModeConfig(): typeof validVoicePbxPilotConfig {
   delete config.secrets.sipDigestPassword;
   return config;
 }
+
+function rfc1918AriUdpSignalingConfig(): typeof validVoicePbxPilotConfig {
+  const config = cloneValidConfig();
+  config.ariBindAddress = "10.128.0.10";
+  config.websocketBindAddress = "10.128.0.10";
+  config.ariBindPort = 18088;
+  config.carrier.signalingTransport = "udp";
+  config.carrier.signalingPort = 5060;
+  config.carrier.nonTlsExceptionReason = "offline render test over plain UDP";
+  delete config.carrier.tls;
+  return config;
+}
+
+interface FirewallRule {
+  name: string;
+  fields: Record<string, string>;
+  allowed: Array<{ protocol: string; ports: string[] }>;
+}
+
+/**
+ * Reads the rendered firewall plan rule by rule. A line outside the known
+ * layout throws, so a rule written in another YAML style cannot skip the port
+ * checks below.
+ */
+function parseFirewallRules(plan: string): FirewallRule[] {
+  const rules: FirewallRule[] = [];
+  for (const line of plan.split("\n")) {
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    if (/^(rules:|network: "[^"]*"|\w+: (true|false))$/.test(line)) continue;
+    const name = /^ {2}- name: (\S+)$/.exec(line)?.[1];
+    if (name) {
+      rules.push({ name, fields: {}, allowed: [] });
+      continue;
+    }
+    const rule = rules.at(-1);
+    const field =
+      /^ {4}(direction|network|targetServiceAccounts|sourceRanges): (.+)$/.exec(
+        line,
+      );
+    if (rule && field) {
+      rule.fields[field[1]!] = field[2]!;
+      continue;
+    }
+    if (rule && line === "    allowed:") continue;
+    const protocol = /^ {6}- protocol: (\S+)$/.exec(line)?.[1];
+    if (rule && protocol) {
+      rule.allowed.push({ protocol, ports: [] });
+      continue;
+    }
+    const ports = /^ {8}ports: (\[.*\])$/.exec(line)?.[1];
+    const allowed = rule?.allowed.at(-1);
+    if (allowed && ports) {
+      allowed.ports.push(...(JSON.parse(ports) as string[]));
+      continue;
+    }
+    throw new Error(`unrecognised firewall plan line: ${line}`);
+  }
+  return rules;
+}
+
+/** A GCP "allowed" entry without ports opens every port of that protocol. */
+function opensPort(ports: string[], port: number): boolean {
+  if (ports.length === 0) return true;
+  return ports.some((spec) => {
+    const range = /^(\d+)(?:-(\d+))?$/.exec(spec);
+    if (!range) throw new Error(`unrecognised firewall port: ${spec}`);
+    const start = Number(range[1]);
+    return start <= port && port <= Number(range[2] ?? start);
+  });
+}
+
+interface AsteriskConfEntry {
+  section: string;
+  key: string;
+  value: string;
+}
+
+/**
+ * Reads a rendered Asterisk .conf file. Includes, section templates and block
+ * comments throw, because each can add or hide settings the checks would miss.
+ */
+function parseAsteriskConf(content: string): {
+  sections: string[];
+  entries: AsteriskConfEntry[];
+} {
+  const sections: string[] = [];
+  const entries: AsteriskConfEntry[] = [];
+  for (const line of content.split("\n")) {
+    if (/^\s*(;(?!--).*)?$/.test(line)) continue;
+    const name = /^\[([^\]]+)\]$/.exec(line)?.[1];
+    if (name) {
+      sections.push(name);
+      continue;
+    }
+    const section = sections.at(-1);
+    const entry = /^(\w+) *= *([^;]*)$/.exec(line);
+    if (!section || !entry)
+      throw new Error(`unrecognised Asterisk config line: ${line}`);
+    entries.push({
+      section,
+      key: entry[1]!.toLowerCase(),
+      value: entry[2]!.trim(),
+    });
+  }
+  return { sections, entries };
+}
+
+/** Built here, not from the validator's helpers, so a loosened validator is caught. */
+const LOCAL_OR_RFC1918 = new BlockList();
+LOCAL_OR_RFC1918.addAddress("127.0.0.1");
+LOCAL_OR_RFC1918.addSubnet("10.0.0.0", 8);
+LOCAL_OR_RFC1918.addSubnet("172.16.0.0", 12);
+LOCAL_OR_RFC1918.addSubnet("192.168.0.0", 16);
 
 describe("UV-PBX-001 fail-closed CIDR/address helpers", () => {
   it("rejects the IPv4 and IPv6 wildcard CIDRs", () => {
@@ -705,6 +819,117 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
 
   it("only allows the Carrier-validated PCMU/PCMA codec pair", () => {
     expect(ALLOWED_CODECS).toEqual(new Set(["ulaw", "alaw"]));
+  });
+});
+
+// res_ari_asterisk.so adds module and configuration endpoints to ARI, so the
+// credential, bind address and firewall that guard ARI are checked together.
+describe.each([
+  { label: "localhost ARI with TLS signalling", config: cloneValidConfig() },
+  {
+    label: "RFC1918 ARI with UDP signalling",
+    config: rfc1918AriUdpSignalingConfig(),
+  },
+])("UV-PBX-001 ARI exposure: $label", ({ config }) => {
+  function renderFile(name: string): string {
+    const result = renderVoicePbxPilot(config);
+    if (!result.ok) throw new Error(result.errors.join("\n"));
+    const content = result.files[name];
+    if (content === undefined) throw new Error(`expected rendered ${name}`);
+    return content;
+  }
+
+  it("opens only the SIP, RTP and IAP SSH ports in the firewall plan", () => {
+    const { carrier } = config;
+    expect(
+      parseFirewallRules(renderFile("firewall-rules.yaml")).map((rule) => ({
+        name: rule.name,
+        direction: rule.fields.direction,
+        sourceRanges: rule.fields.sourceRanges,
+        allowed: rule.allowed,
+      })),
+    ).toEqual([
+      {
+        name: "allow-carrier-sip-signaling",
+        direction: "INGRESS",
+        sourceRanges: JSON.stringify(carrier.signalingCidrs),
+        allowed: [
+          {
+            protocol: carrier.signalingTransport === "udp" ? "udp" : "tcp",
+            ports: [String(carrier.signalingPort)],
+          },
+        ],
+      },
+      {
+        name: "allow-carrier-rtp-media",
+        direction: "INGRESS",
+        sourceRanges: JSON.stringify(carrier.mediaCidrs),
+        allowed: [
+          {
+            protocol: "udp",
+            ports: [`${carrier.rtpPortRangeStart}-${carrier.rtpPortRangeEnd}`],
+          },
+        ],
+      },
+      {
+        name: "allow-iap-admin-ssh",
+        direction: "INGRESS",
+        sourceRanges: JSON.stringify([IAP_ADMIN_CIDR]),
+        allowed: [{ protocol: "tcp", ports: ["22"] }],
+      },
+    ]);
+  });
+
+  it("never opens the ARI port, alone or inside a port range", () => {
+    const rules = parseFirewallRules(renderFile("firewall-rules.yaml"));
+    expect(rules.length).toBeGreaterThan(0);
+    expect(
+      rules
+        .filter(({ allowed }) =>
+          allowed.some(({ ports }) => opensPort(ports, config.ariBindPort)),
+        )
+        .map(({ name }) => name),
+    ).toEqual([]);
+  });
+
+  it("defines a single ARI user whose password comes from Secret Manager", () => {
+    const { sections, entries } = parseAsteriskConf(renderFile("ari.conf"));
+    expect(sections).toEqual(["general", config.ariUsername]);
+    expect(entries.filter(({ key }) => key === "type")).toEqual([
+      { section: config.ariUsername, key: "type", value: "user" },
+    ]);
+    expect(entries.filter(({ key }) => key === "password")).toEqual([
+      {
+        section: config.ariUsername,
+        key: "password",
+        value: "${SECRET:ariPassword}",
+      },
+    ]);
+    expect(renderFile("secret-manager-plan.yaml")).toContain(
+      `\n  ariPassword: ${JSON.stringify(config.secrets.ariPassword)}\n`,
+    );
+  });
+
+  it("binds the ARI HTTP server to localhost or an RFC1918 address only", () => {
+    const { entries } = parseAsteriskConf(renderFile("http.conf"));
+    // Also matches tlsbindaddr, which would open a second listener.
+    const binds = entries.filter(({ key }) => key.endsWith("bindaddr"));
+    expect(
+      binds.filter(
+        ({ value }) => value !== "localhost" && !LOCAL_OR_RFC1918.check(value),
+      ),
+    ).toEqual([]);
+    expect(binds).toEqual([
+      { section: "general", key: "bindaddr", value: config.ariBindAddress },
+    ]);
+    // The firewall check above is only meaningful for the port ARI listens on.
+    expect(entries.filter(({ key }) => key === "bindport")).toEqual([
+      {
+        section: "general",
+        key: "bindport",
+        value: String(config.ariBindPort),
+      },
+    ]);
   });
 });
 
