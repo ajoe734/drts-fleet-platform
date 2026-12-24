@@ -108,6 +108,28 @@ with `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (a legitimate, already-issued role
 session cookie) and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank
 signing public key -- never a private key) configured as repository secrets.
 
+### Tenant session
+
+When `live_api_origin` is supplied, the workflow issues its own Tenant session.
+No Tenant cookie is stored as a secret. After the install it:
+
+1. Mints a Google ID token used only for this exchange. The API accepts each
+   Google assertion once, so the step refuses one that another step also holds.
+2. Sends it to `POST /api/auth/token` with the same headers as "Issue
+   deployment-machine Tenant acceptance session" in `deploy-dev.yml`, asking for
+   the registered `tenant_admin` (actor `...0901`, tenant `...0201`).
+3. Reads `GET /api/auth/session` and requires an active Tenant session with that
+   tenant, actor and role, and the `tenant:billing:read` scope.
+4. Passes the session to the test step as `SR_LIVE_DOC_TENANT_SESSION_TOKEN`.
+5. At the end, even after a failure, calls `POST /api/auth/logout` and requires
+   the API to answer 401 for that session.
+
+Any refusal, mismatch or unconfirmed revocation exits non-zero. The result,
+without the token, is uploaded as `tenant-session.json`. `run-status.json` has
+the outcome of both steps and is `passed` only if both succeeded or, without
+`live_api_origin`, both were skipped. `live_api_origin` must be the exact API
+origin registered as an audience for the service account.
+
 ### Which cases may be skipped
 
 Five cases need a real deployment. They are the `it.runIf(...)` cases in the
@@ -177,11 +199,10 @@ During the upgrade for DOC-LIVE-RUNNER-UPGRADE-20261005 against current candidat
 
 ### Pending Role Sessions
 
-The following specific missing role session cookies trigger a non-zero fail-closed exit and must not be synthesized. They are actively monitored by the regression test:
+The following missing role session cookies trigger a non-zero fail-closed exit and must not be synthesized. The Tenant session above does not replace any of them:
 
 - `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (bank export role)
 - `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (authenticated bank_ops_viewer)
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT` (tenant billing role)
 - `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (distinct tenant billing role)
 
 _Live evidence remains explicitly unverified until actual secrets are populated and dispatched in a genuine environment. Actual secret/session availability was not inspected or fabricated._
@@ -282,3 +303,87 @@ It does not replace a live acceptance receipt. That card's candidate
 IAM checks are unchanged; the candidate has the same five case names. Claude2
 wrote this change, so a receipt produced with this gate must be checked by a
 qualified reviewer who did not take part in it.
+
+### Update 2026-12-24: The runner issues its own Tenant session (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-3)
+
+At `origin/dev` `b1e557e63`, neither DEV-2 (`efc8718d`) nor SR-LIVE-DOC-001-DEV-3
+(`a4ea281e`) issued a Tenant session: the workflow still read a stored Tenant
+cookie. That secret reference and its reader are now gone, with no fallback. The
+flow is described in "Tenant session" above.
+
+| Acceptance item                                       | Evidence (offline, development VM)                                                                                                                                                                                                   |
+| :---------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fails without the static cookie, then works           | Before, the first live case listed four missing sessions, one of them the Tenant cookie (exit 1). Now the workflow's issue step obtains and checks a session, and that case lists only the other three (still exit 1).               |
+| Session, tenant and `tenant:billing:read` are checked | One case each for a wrong active flag, realm, tenant, actor, role and scope. `tenant_admin` has the scope in the product's role catalogue; no permission was added.                                                                  |
+| Refused, no token, wrong identity, reused assertion   | An ungranted actor gets `WORKLOAD_CI_TENANT_ACTOR_DENIED`. Four unusable token responses are rejected. A second exchange gets `WORKLOAD_ASSERTION_REPLAYED`; an assertion shared with another step is refused before any request.    |
+| Token stays out of logs and files                     | The only log line with the token is `::add-mask::`, which GitHub consumes. The status step now also redacts the test report, evidence record and session record; the case plants a token that only the redaction list can recognise. |
+| Session is revoked                                    | Revocation runs even when the check failed. An unconfirmed revocation, or a session still accepted afterwards, is recorded and exits 1.                                                                                              |
+| Three sessions stay missing                           | Bank export, `bank_ops_viewer` and cross-tenant are each still listed when a Tenant session is present.                                                                                                                              |
+| Offline mode is unchanged                             | The end-to-end file still has 15 passed and 5 skipped, and the other existing files have the same counts. `live-document-runner.test.ts` goes from 47 to 74 cases.                                                                   |
+
+The tests run the workflow's own step scripts against a loopback server that
+calls the real `AuthController`, Google verifier, auth guard and JWT service.
+The database, Google's public keys and Nest's routing are stood in for. Removing
+five of the safeguards on purpose (scope check, 401 readback, shared-assertion
+check, redaction entry, run-status check) made 8 of the 74 cases fail. The
+`live-document-acceptance` workflow was not triggered and no live case ran.
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/live-document-runner.test.ts
+```
+
+#### Local entry point
+
+`local-stack-acceptance.mjs` (SR-LIVE-DOC-001-DEV-3) runs the same five live cases
+against a local stack and signs its Tenant user in itself. It now passes that
+session as `SR_LIVE_DOC_TENANT_SESSION_TOKEN` too; nothing else in it changed. Its
+30 unit cases pass. **The five local cases were not run after this rename**: they
+need Docker and four services, which this card does not start. The earlier local
+results in `SR-LIVE-DOC-001.md` are for the old name.
+
+#### Read back from deploy-dev run 51300672200
+
+Read-only, attempt 1, commit `bc170a1471af90278e127ab177b41f68952c4ab1`. The run
+as a whole failed, later, in the passenger review orders and the quote-expiry
+acceptance.
+
+- **`Verify dev endpoints` succeeded** (`Dev health check`, job 158482966619,
+  09:56:10-09:56:50Z). Each console answered 2xx to an ID token of the deploy
+  service account.
+- **Private access is proven for platform-admin only.** The same run enforced no
+  public access on it and then reached it with that token. The bank console was
+  deployed with `--no-allow-unauthenticated`, but no step removes an older public
+  binding, so its 2xx does not show that it is private. The API and the tenant
+  console are deployed as public.
+- **The Tenant exchange succeeded** (`Issue deployment-machine Tenant acceptance
+session`, job 158484637800) for the same actor and tenant used here. That step
+  does not check `tenant:billing:read`; this runner does.
+- This does not show that a run of this workflow is accepted. Its page checks
+  also do not replace the platform-admin metadata case.
+
+Two facts for the original card's list of missing items: this deploy mounted the
+three bank signing secrets, and the repository already has a
+`SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` secret (dated 2026-10-10). Whether that public
+key matches the mounted private key was not checked.
+
+#### Bank roles through the shared dev demo login (for Claude2 to decide)
+
+Not implemented. `deploy-dev.yml` sets `BANK_CONSOLE_DEMO_LOGIN=true`, so
+`POST /api/auth/login` on the shared dev bank console signs a session for
+whichever bank and role the caller names, without checking an identity.
+
+| It can show                                                                                    | It cannot show                                                                            |
+| :--------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| The deployed console accepts its own signed cookie and rejects a forged one or a changed role  | That a real person was given `bank_finance` or `bank_ops_viewer`                          |
+| `bank_finance` can download a statement and `bank_ops_viewer` is refused by the deployed route | That the production sign-in, which needs a verified proxy identity, issues the right role |
+| The downloaded statement's signature, checked with an independently supplied public key        | That only an authorised person can obtain the export role on shared dev                   |
+
+It meets "role session" only if a self-chosen demo role is acceptable evidence.
+Until that is decided, both cookies stay on the missing list.
+
+#### Return to the original card
+
+`DOC-LIVE-RUNNER-UPGRADE-20261005` keeps its candidate
+`992975969b8e32c402d9a776ee7b090c20724a82`, its independent review and its four
+acceptance keys. After this merges it still needs the three role sessions, a
+confirmed signing public key, the document samples and one approved live run.

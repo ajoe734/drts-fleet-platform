@@ -1,8 +1,17 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 function isLoopbackHttpOrigin(audience: string): boolean {
   try {
     const parsed = new URL(audience);
@@ -505,3 +514,266 @@ export function createDecodedReportFetch(
     return response;
   };
 }
+
+/**
+ * The only Tenant identity this workflow's service account may ask for. It is
+ * the registered grant deploy-dev.yml uses in "Issue deployment-machine Tenant
+ * acceptance session".
+ */
+export const TENANT_ACCEPTANCE_IDENTITY = Object.freeze({
+  tenantId: "10000000-0000-0000-0000-000000000201",
+  actorId: "10000000-0000-0000-0000-000000000901",
+  role: "tenant_admin",
+  scope: "tenant:billing:read",
+});
+
+export const TENANT_SESSION_ENV_KEY = "SR_LIVE_DOC_TENANT_SESSION_TOKEN";
+
+// Sessions that have no issuing path here. They must be supplied, and the
+// Tenant session above never stands in for one of them.
+const SUPPLIED_SESSION_ENV_KEYS = [
+  "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+  "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+  "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+];
+
+const REQUIRED_LIVE_INPUT_ENV_KEYS = [
+  "SR_LIVE_DOC_LIVE_API_ORIGIN",
+  "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN",
+  "SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN",
+  "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH",
+  "SR_LIVE_DOC_LIVE_PLACARD_PATH",
+  "SR_LIVE_DOC_LIVE_REPORT_PATH",
+];
+
+/** Names, never values, of what a live run still needs. */
+export function listMissingLiveInputs(env: NodeJS.ProcessEnv): string[] {
+  return [
+    ...[...SUPPLIED_SESSION_ENV_KEYS, TENANT_SESSION_ENV_KEY].filter(
+      (key) => !env[key]?.includes("."),
+    ),
+    ...REQUIRED_LIVE_INPUT_ENV_KEYS.filter((key) => !env[key]),
+  ];
+}
+
+// Both credentials go into headers, and the session also goes into a workflow
+// command and GITHUB_OUTPUT, so neither may contain whitespace or a newline.
+const CREDENTIAL_PATTERN = /^[A-Za-z0-9._~+/=-]+$/;
+
+async function callAuthApi(
+  apiOrigin: string,
+  path: string,
+  init: RequestInit,
+  fetchImpl: FetchLike,
+): Promise<{ status: number; ok: boolean; body: any; reason: string }> {
+  const response = await fetchImpl(`${apiOrigin}${path}`, {
+    ...init,
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = (await response.json().catch(() => null)) as any;
+  // Report the status and the API's error code only. The rest of a response
+  // body is untrusted here and may repeat a credential.
+  const code = body?.error?.code;
+  const safeCode =
+    typeof code === "string" && /^[A-Z0-9_]{1,80}$/.test(code)
+      ? ` (${code})`
+      : "";
+  return {
+    status: response.status,
+    ok: response.ok,
+    body,
+    reason: `HTTP ${response.status}${safeCode}`,
+  };
+}
+
+/**
+ * Exchanges one Google assertion for one Tenant session. The API accepts an
+ * assertion once, so one that another step also holds is refused before use.
+ */
+export async function issueTenantSession(
+  apiOrigin: string,
+  assertion: string | undefined,
+  otherAssertions: readonly (string | undefined)[],
+  fetchImpl: FetchLike = fetch,
+): Promise<string> {
+  if (!assertion || !CREDENTIAL_PATTERN.test(assertion))
+    throw new Error("Tenant session exchange has no usable Google assertion.");
+  if (otherAssertions.includes(assertion))
+    throw new Error(
+      "Tenant session exchange was given a Google assertion that another step also uses.",
+    );
+
+  const { tenantId, actorId, role } = TENANT_ACCEPTANCE_IDENTITY;
+  const issued = await callAuthApi(
+    apiOrigin,
+    "/api/auth/token",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-drts-google-id-token": assertion,
+        "x-actor-type": role,
+        "x-actor-id": actorId,
+        "x-realm": "tenant",
+        "x-tenant-id": tenantId,
+      },
+      body: "{}",
+    },
+    fetchImpl,
+  );
+  if (!issued.ok)
+    throw new Error(`Tenant session exchange was refused: ${issued.reason}.`);
+  const token = issued.body?.token;
+  if (typeof token !== "string" || !CREDENTIAL_PATTERN.test(token))
+    throw new Error("Tenant session exchange returned no usable token.");
+  return token;
+}
+
+/** Reads the session back and requires the registered identity and scope. */
+export async function verifyTenantSession(
+  apiOrigin: string,
+  token: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<void> {
+  const session = await callAuthApi(
+    apiOrigin,
+    "/api/auth/session",
+    { headers: { authorization: `Bearer ${token}` } },
+    fetchImpl,
+  );
+  if (!session.ok)
+    throw new Error(`Tenant session could not be read: ${session.reason}.`);
+
+  const expected = TENANT_ACCEPTANCE_IDENTITY;
+  const identity = session.body?.data?.identity;
+  const mismatches = Object.entries({
+    active: session.body?.data?.active === true,
+    realm: identity?.realm === "tenant",
+    tenant_id: identity?.tenant_id === expected.tenantId,
+    actor_id: identity?.actor_id === expected.actorId,
+    [`role ${expected.role}`]:
+      Array.isArray(identity?.roles) && identity.roles.includes(expected.role),
+    [`scope ${expected.scope}`]:
+      Array.isArray(identity?.scopes) &&
+      identity.scopes.includes(expected.scope),
+  })
+    .filter(([, matches]) => !matches)
+    .map(([name]) => name);
+  if (mismatches.length > 0)
+    throw new Error(
+      `Tenant session does not match the registered identity: ${mismatches.join(", ")}.`,
+    );
+}
+
+/** Logs the session out, then requires the API to refuse it. */
+export async function revokeTenantSession(
+  apiOrigin: string,
+  token: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<void> {
+  const authorization = `Bearer ${token}`;
+  const logout = await callAuthApi(
+    apiOrigin,
+    "/api/auth/logout",
+    {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: "{}",
+    },
+    fetchImpl,
+  );
+  if (!logout.ok || logout.body?.data?.revoked !== true)
+    throw new Error(
+      `Tenant session revocation was not confirmed: ${logout.reason}.`,
+    );
+  const readback = await callAuthApi(
+    apiOrigin,
+    "/api/auth/session",
+    { headers: { authorization } },
+    fetchImpl,
+  );
+  if (readback.status !== 401)
+    throw new Error(
+      `Tenant session was not refused after revocation: ${readback.reason}.`,
+    );
+}
+
+/**
+ * Workflow entry point. `issue` publishes the session as the step output
+ * `token`; `revoke` ends it. Both record the result, without the token, in
+ * SR_LIVE_DOC_TENANT_SESSION_EVIDENCE.
+ */
+export async function runTenantSessionCommand(
+  command: string | undefined,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const evidencePath = env.SR_LIVE_DOC_TENANT_SESSION_EVIDENCE;
+  const outputPath = env.GITHUB_OUTPUT;
+  if (!evidencePath || !outputPath) {
+    console.error(
+      "SR_LIVE_DOC_TENANT_SESSION_EVIDENCE and GITHUB_OUTPUT are required.",
+    );
+    return 1;
+  }
+  const record: Record<string, unknown> = existsSync(evidencePath)
+    ? JSON.parse(readFileSync(evidencePath, "utf-8"))
+    : {
+        ...resolveRuntimeShaBinding(env),
+        ...TENANT_ACCEPTANCE_IDENTITY,
+        issued: false,
+        verified: false,
+        revoked: false,
+        errors: [],
+      };
+  let exitCode = 0;
+  try {
+    const apiOrigin = env.SR_LIVE_DOC_LIVE_API_ORIGIN ?? "";
+    if (!apiOrigin.startsWith("https://") && !isLoopbackHttpOrigin(apiOrigin))
+      throw new Error("SR_LIVE_DOC_LIVE_API_ORIGIN must be an https origin.");
+
+    if (command === "issue") {
+      const token = await issueTenantSession(
+        apiOrigin,
+        env.SR_LIVE_DOC_TENANT_SESSION_ASSERTION,
+        [
+          env.SR_LIVE_DOC_ID_TOKEN_TARGET,
+          env.SR_LIVE_DOC_ID_TOKEN_API,
+          env.SR_LIVE_DOC_ID_TOKEN_TENANT,
+          env.SR_LIVE_DOC_ID_TOKEN_PLATFORM,
+        ],
+      );
+      // Mask it before anything can print it, and publish it before checking
+      // it, so the revoke step also ends a session that fails the check.
+      console.log(`::add-mask::${token}`);
+      appendFileSync(outputPath, `token=${token}\n`);
+      record.issued = true;
+      await verifyTenantSession(apiOrigin, token);
+      record.verified = true;
+    } else if (command === "revoke") {
+      const token = env[TENANT_SESSION_ENV_KEY];
+      if (!token) throw new Error(`${TENANT_SESSION_ENV_KEY} is required.`);
+      await revokeTenantSession(apiOrigin, token);
+      record.revoked = true;
+    } else {
+      throw new Error("Expected the command issue or revoke.");
+    }
+    console.log(`Tenant session ${command}: done.`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown error";
+    (record.errors as string[]).push(message);
+    console.error(`::error::${message}`);
+    exitCode = 1;
+  }
+  mkdirSync(dirname(evidencePath), { recursive: true });
+  writeFileSync(evidencePath, JSON.stringify(record, null, 2) + "\n");
+  return exitCode;
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+)
+  void runTenantSessionCommand(process.argv[2], process.env).then((code) => {
+    process.exitCode = code;
+  });
