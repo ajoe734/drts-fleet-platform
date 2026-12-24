@@ -1,5 +1,9 @@
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import {
+  VOICE_AGENT_TOOL_NAMES,
+  voiceToolOutcomeSchema,
+} from "../../../packages/contracts/src/voice-agent-tools";
 import manifest from "../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
@@ -405,9 +409,130 @@ function checkNegativeAssertions(
   return seen.size === expected.size;
 }
 
+const validToolNames = new Set<string>(VOICE_AGENT_TOOL_NAMES);
+
+// Only tools explicitly written as optional branches in cases-86.json may be omitted:
+// - VA-G06: turns_or_steps[1] ("提重試／分享位置／人工協調"),
+//   expected_effects.dialogue_and_audio ("自然詢問附近可見路名／地標、可用位置分享或人工協助"),
+//   expected_effects.media_and_handoff ("不適用。").
+const optionalExpectedTools: Readonly<Record<string, readonly string[]>> = {
+  "VA-G06": ["request_handoff"],
+};
+
+function unwrapMarkdown(text: string): string {
+  return text
+    .trim()
+    .replace(/^(`{1,3}|\*{1,3}|_{1,3})(.+)\1$/, "$2")
+    .trim();
+}
+
+function parseToolCall(
+  entry: string,
+): { name: string; args: string; outcome: string } | null {
+  if (typeof entry !== "string") return null;
+  const text = unwrapMarkdown(entry);
+  if (!text) return null;
+  const name = text.split(/[(:=]/, 1)[0]!;
+  let rest = text.slice(name.length);
+  let args = "";
+  if (rest.startsWith("(")) {
+    let depth = 0;
+    let end = 0;
+    do {
+      if (rest[end] === "(") depth++;
+      if (rest[end] === ")") depth--;
+      end++;
+    } while (depth > 0 && end < rest.length);
+    if (depth > 0) return null;
+    args = rest.slice(1, end - 1);
+    rest = rest.slice(end);
+  }
+  rest = rest.trim();
+  if (!rest || (rest[0] !== "=" && rest[0] !== ":")) return null;
+  const trimmedName = name.trim();
+  const outcome = unwrapMarkdown(rest.slice(1));
+  if (!trimmedName || !outcome) return null;
+  return { name: trimmedName, args, outcome };
+}
+
+function qualifyingToolOutcomes(spec: Spec, tool: string): Set<string> {
+  const {
+    allowed_error_codes: allowedErrorCodes,
+    expected_proposal_effects: effects,
+  } = spec.reproducible_inputs;
+  if (tool === "resolve_location") {
+    if (effects.some((effect) => effect === "create_booking"))
+      return new Set(["ok"]);
+    if (spec.case_id === "VA-G06") {
+      return new Set(["needs_input", "unavailable", ...allowedErrorCodes]);
+    }
+    const qualifying = new Set<string>(["ok", ...allowedErrorCodes]);
+    if (allowedErrorCodes.some((code) => code === "LOCATION_AMBIGUOUS"))
+      qualifying.add("needs_input");
+    if (
+      allowedErrorCodes.some((code) =>
+        [
+          "PICKUP_NOT_SERVICEABLE",
+          "PROPOSAL_EXPIRED",
+          "RESOURCE_NOT_ACCESSIBLE",
+        ].includes(code),
+      )
+    )
+      qualifying.add("rejected");
+    return qualifying;
+  }
+  if (tool === "prepare_booking") {
+    if (spec.case_id === "VA-G11") {
+      return new Set([
+        "ok",
+        "needs_confirmation",
+        "needs_input",
+        "rejected",
+        ...allowedErrorCodes,
+      ]);
+    }
+    return new Set(["ok", "needs_confirmation"]);
+  }
+  if (tool === "prepare_booking_change" || tool === "present_confirmation")
+    return new Set(["ok", "needs_confirmation"]);
+  if (tool === "respond_to_confirmation" || tool === "request_handoff")
+    return new Set(["ok"]);
+  return new Set(["ok"]);
+}
+
+function checkToolCalls(spec: Spec, entries: readonly string[]): boolean {
+  const validCaseOutcomes = new Set<string>([
+    ...voiceToolOutcomeSchema.options,
+    ...spec.reproducible_inputs.allowed_error_codes,
+  ]);
+  const byTool = new Map<string, string[]>();
+  for (const entry of entries) {
+    const parsed = parseToolCall(entry);
+    if (
+      !parsed ||
+      !validToolNames.has(parsed.name) ||
+      !validCaseOutcomes.has(parsed.outcome)
+    )
+      return false;
+    const outcomes = byTool.get(parsed.name) ?? [];
+    outcomes.push(parsed.outcome);
+    byTool.set(parsed.name, outcomes);
+  }
+  const optional = new Set(optionalExpectedTools[spec.case_id] ?? []);
+  const requiredTools = spec.reproducible_inputs.expected_tools.filter(
+    (tool) => !optional.has(tool),
+  );
+  for (const tool of requiredTools) {
+    const outcomes = byTool.get(tool) ?? [];
+    const qualifying = qualifyingToolOutcomes(spec, tool);
+    if (!outcomes.some((outcome) => qualifying.has(outcome))) return false;
+  }
+  return true;
+}
+
 function checkExecution(
   expected: ReturnType<typeof obligations>,
-  expectedNegativeKeys: readonly string[],
+  spec: Spec,
   row: EvidenceRecord,
   frozen: FrozenCandidate,
   gaps: string[],
@@ -453,10 +578,11 @@ function checkExecution(
   if (
     !effects ||
     !nonblank(effects.dialogue_summary) ||
-    !effects.tool_calls_observed.some(nonblank) ||
+    (row.status === "passed" &&
+      !checkToolCalls(spec, effects.tool_calls_observed)) ||
     !checkNegativeAssertions(
       effects.negative_assertions_checked,
-      expectedNegativeKeys,
+      negativeAssertionKeys(spec),
       row.status === "failed",
     ) ||
     (db && !effects.domain_receipts_verified.some(nonblank)) ||
@@ -587,7 +713,7 @@ function checkCase(
     )
       ({ source, measurements } = checkExecution(
         expected,
-        negativeAssertionKeys(spec),
+        spec,
         row,
         frozen,
         gaps,
