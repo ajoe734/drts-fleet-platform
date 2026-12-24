@@ -544,7 +544,17 @@ const kinds = {
   marks: /[\p{P}\p{S}]/gu,
   spaces: /\s/gu,
 };
-const traditional = { 这: "這", 样: "樣", 没: "沒", 问: "問", 题: "題" };
+// Every character of the answers above and of the probe's that has two forms.
+const traditional = {
+  这: "這",
+  样: "樣",
+  没: "沒",
+  问: "問",
+  题: "題",
+  确: "確",
+  认: "認",
+  错: "錯",
+};
 export const lettersOf = (text) =>
   text
     .replace(/[^\p{L}\p{N}]/gu, "")

@@ -297,8 +297,15 @@ describe("the kind of text", { concurrency: true }, () => {
   });
 
   it("only the consents are ones the product accepts, and each is recognizable", async () => {
+    const simplified = {
+      confirm: "好，照这样",
+      named: "是的，确认，没错",
+      reject: "不要，先不用",
+    };
     for (const [branch, phrase] of Object.entries(probePhrases)) {
       assert.equal(consent.isExplicitConsent(phrase), branch !== "reject");
+      // A provider may write either form of the same words.
+      assert.equal(describeHeard(simplified[branch], phrase).distance, 0);
       assert(intelligible(branch, phrase));
       for (const other of Object.keys(probePhrases))
         if (other !== branch) assert(!intelligible(other, phrase));
