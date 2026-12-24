@@ -21,6 +21,10 @@ import {
   observeApproval,
 } from "./live-profiles";
 import {
+  ApprovalProfileError,
+  runSelfProvisionedApproval,
+} from "./approval-profile";
+import {
   redactObject,
   UatEvidenceRecorder,
   type UatEvidenceBundle,
@@ -449,10 +453,33 @@ export async function realPollDeliveryReceipt(
   }
   throw new Error("Delivery readback timed out without a terminal receipt");
 }
+export function resolveApprovalHandler(
+  config: MailRunnerConfig,
+  env: MailRunnerEnv,
+  recorder: UatEvidenceRecorder,
+  deps: {
+    observeApprovalFn?: typeof observeApproval;
+    runSelfProvisionedApprovalFn?: typeof runSelfProvisionedApproval;
+  } = {},
+): () => Promise<void> {
+  const existingRequestId = env.DRTS_LIVE_MAIL_APPROVAL_REQUEST_ID?.trim();
+  if (existingRequestId) {
+    const observeApprovalFn = deps.observeApprovalFn ?? observeApproval;
+    return () => observeApprovalFn(config, existingRequestId, recorder);
+  }
+  const runSelfProvisionedApprovalFn =
+    deps.runSelfProvisionedApprovalFn ?? runSelfProvisionedApproval;
+  return async () => {
+    await runSelfProvisionedApprovalFn(config, recorder);
+  };
+}
+
 export function mailExecutionErrorMessage(error: unknown): string {
   if (error instanceof MailRunnerInputError) return error.message;
   if (error instanceof MailboxObservationError)
     return new MailboxObservationError(error.stage).message;
+  if (error instanceof ApprovalProfileError)
+    return new ApprovalProfileError(error.stage).message;
   return "Live mail execution failed; see recorded HTTP status and pending prerequisites.";
 }
 
@@ -492,16 +519,7 @@ async function main(): Promise<void> {
       observeMailbox: observeInvitationMailbox,
       lifecycle: (issued) =>
         exerciseInvitationLifecycle(config, issued, recorder),
-      ...(process.env.DRTS_LIVE_MAIL_APPROVAL_REQUEST_ID?.trim()
-        ? {
-            approval: () =>
-              observeApproval(
-                config,
-                process.env.DRTS_LIVE_MAIL_APPROVAL_REQUEST_ID!.trim(),
-                recorder,
-              ),
-          }
-        : {}),
+      approval: resolveApprovalHandler(config, process.env, recorder),
       expiryVerified,
       retryVerified,
       ...(!retryDeliveryId

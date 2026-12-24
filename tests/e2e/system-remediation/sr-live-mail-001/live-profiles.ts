@@ -330,9 +330,12 @@ export async function verifyExpiredInvitation(
   return true;
 }
 
-/** Read-only approval profile: the actor grant does not permit impersonating
- * the dynamically invited +approve user. An authorized approver creates and
- * decides this request via the product; this profile verifies its actual mail.
+/** Verifies all three real approval notification emails for a decided request
+ * scoped to the task's +approve recipient. Used either directly when
+ * `approval_request_id` is supplied, or as the final verification step of
+ * `runSelfProvisionedApproval` (`approval-profile.ts`) after the +approve
+ * account (`tenant_ops_admin`) signs in via product password + TOTP and
+ * decides its own request.
  */
 export async function observeApproval(
   config: MailRunnerConfig,
