@@ -242,6 +242,17 @@ async function displayedPoint(picker: Locator) {
 }
 
 test.describe("tenant console booking map alignment", () => {
+  // `next dev` compiles a page on its first request, and that alone can outlast
+  // the redirect check after the first booking. Compile the page the redirect
+  // opens before the tests start.
+  test.beforeAll(async ({ request }) => {
+    const response = await request.get("/bookings/BK-123", {
+      headers: { cookie: "drts_tenant_session=mock-session-token" },
+    });
+    expect(response.ok()).toBe(true);
+    expect(response.url()).toMatch(/\/bookings\/BK-123$/);
+  });
+
   test.beforeEach(async ({ context }) => {
     await context.addCookies([
       {
