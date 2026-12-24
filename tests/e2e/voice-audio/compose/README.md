@@ -381,6 +381,176 @@ the driver must keep their own controlled diagnostics.
 
 ## Offline verification
 
+### `api_db` and `asterisk` stage factories (`VOICE-E2E-COMPOSE-001-DEV-23`)
+
+The starting `origin/dev` was `77a083fe93e312db5f02518e9098bd860a9a7789`,
+including both `b1e557e6325879c4837eafc663b1f54aa018f9c2` (`DEV-22`) and
+`7cee5ce5fc81bc3aaabd400e916ddab3374328b9` (`ASTERISK`). Neither
+`api-db-stage.mjs` nor `asterisk-stage.mjs` existed in `compose/` or open PRs.
+`VOICE-E2E-CI-001-DEV-23` (PR #4517) was still open during this round and was
+not touched. `run.mjs`, `api-db/`, `asterisk/`, `ci/`, and `.github/workflows/`
+are unchanged.
+
+#### Usage in `runHarness` / `run.mjs`
+
+```js
+import { createApiDbStageFactory } from "./api-db-stage.mjs";
+import { createAsteriskStageFactory } from "./asterisk-stage.mjs";
+
+const stageFactories = {
+  api_db: createApiDbStageFactory({
+    env, // optional plain object or ({ runId, candidateSha, profile }) => env
+    withDatabase, // api-db/postgres-run.ts withVoiceAudioDatabase
+    startApi, // ({ runId, candidateSha, profile, dbRunId, database, connectionString, schema, ctx }) => apiHandle
+    stopApi, // (apiHandle, { lateArrival }) => void | Promise<void>
+    observeResources, // (resource, ctx) => all pinned fields (migrationSha256 is overridden from dbRun.schema)
+    timeoutMs: 180_000, // optional; defaults to DEFAULT_API_DB_TIMEOUT_MS
+  }),
+  asterisk: createAsteriskStageFactory({
+    build, // plain object or ({ runId, candidateSha, profile, runNamespaceHash, resources }) => buildAttestation
+    driver, // driver object or factory returning { spawn, probePreStart, now?, sleep?, pollIntervalMs?, stopGraceMs? }
+    observeResources, // (resource, ctx) => all pinned fields (never copied from approvedScope)
+    timeoutMs: 30_000, // optional; defaults to DEFAULT_ASTERISK_TIMEOUT_MS
+    readyTimeoutMs, // optional; defaults to timeoutMs
+    stopTimeoutMs, // optional; passed through to runtime.startRuntime
+    // runtime defaults to { startRuntime, cancelRuntime, stopRuntime } from ../asterisk/runtime.mjs
+  }),
+  // worker and provider remain VOICE-E2E-COMPOSE-001 work.
+};
+```
+
+Both `create*StageFactory` and the returned factory are synchronous and start
+nothing when called. Neither retains `approvedScope` in closures: `api_db`
+always supplies `migrationSha256` from `dbRun.schema.migrationSha256` (so a
+spoofed readback cannot mask a missing or drifted schema), and `asterisk`
+retains only the validated `runNamespaceHash`. Errors thrown to `runLifecycle`
+are sanitized `ApiDbStageError` / `AsteriskStageError` instances with fixed
+codes and safe slug reasons only (never raw DB URLs, credentials, or tokens).
+`api_db` does not expose `connectionString` on the handed-out resource object;
+only `startApi` receives it. On release, `api_db` always stops the API first,
+ends the `withDatabase` callback, and awaits the outer promise before reporting
+success. `asterisk` rejects unless `startRuntime` resolves with
+`status === "ready"` and reports `release_failed` unless `stopRuntime` resolves
+with `status === "stopped"`.
+
+#### Loading `api-db/postgres-run.ts` from `run.mjs` (Node v22.23.2 probes)
+
+| Loader tried                                                                                                                      | Result on `77a083fe9`                                                                                                                                                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plain `node -e 'import("./tests/e2e/voice-audio/api-db/postgres-run.ts")'`                                                        | Failed: `ERR_UNSUPPORTED_DIR_IMPORT` on `apps/api/src/common/db`                                                                                                                                                                       |
+| `node --experimental-strip-types`                                                                                                 | Failed: same `ERR_UNSUPPORTED_DIR_IMPORT` on `apps/api/src/common/db`                                                                                                                                                                  |
+| Global `tsx` with `TSX_TSCONFIG_PATH=apps/api/tsconfig.json`                                                                      | Loaded `postgres-run.ts` as `{ default }`, but broke `asterisk/readiness.mjs`: `SyntaxError: The requested module '../../../../infra/gcp/voice-pbx/lib/constants.ts' does not provide an export named 'ASTERISK_PILOT_CUSTOM_MODULES'` |
+| Plain `node` + scoped `createRequire(resolve("apps/api/package.json"))("tsx/cjs/api").require(...)` (without `TSX_TSCONFIG_PATH`) | Failed in esbuild: `apps/api/src/common/db/database.service.ts:55:14: ERROR: Parameter decorators only work when experimental decorators are enabled`                                                                                  |
+| **Plain `node` + scoped `tsx/cjs/api` + `TSX_TSCONFIG_PATH=apps/api/tsconfig.json`**                                              | **Passed**: returned `['hostedControlUrl', 'withVoiceAudioDatabase']` (both `function`) and loaded `asterisk/readiness.mjs` (`checkBuild`, `checkPreStart`) in the same plain Node process                                             |
+
+When `VOICE-E2E-COMPOSE-001` wires `run.mjs`, run `run.mjs` on plain `node`
+with `TSX_TSCONFIG_PATH=apps/api/tsconfig.json` and load `postgres-run.ts`
+through the scoped `tsx/cjs/api` `require` (matching
+[`asterisk/isolated/run.mjs`](../asterisk/isolated/run.mjs#L37-L45) and
+[`asterisk/isolated/run-isolated.sh`](../asterisk/isolated/run-isolated.sh#L94)).
+Ensure `apps/api/node_modules` has intact `tsx`, `@nestjs/common`, and `pg`
+installs (in this worktree `node_modules/.bin/tsx` had a dangling symlink to
+another worktree, so the probe used the intact pnpm store paths via
+`NODE_PATH` without running `pnpm install`).
+
+#### `180 s` migration timeout vs. `run.mjs` `acquireMs`
+
+`api-db/postgres-run.ts:54` allows up to `180_000 ms` for `db-apply.sh` alone,
+while `run.mjs:28` sets `acquireMs: 180_000` for all four stages combined.
+Two manual-scheduler tests in [`api-db-stage.test.mjs`](./api-db-stage.test.mjs)
+confirm the collision:
+
+- A migration taking `180_000 ms` hits `stage_deadline_elapsed` on `api_db` and
+  cleans up the late arrival once (`late_released`).
+- A `170_000 ms` migration leaves only `10_000 ms` for `asterisk` (even with
+  `timeoutMs: 15_000`), timing out `asterisk` and unwinding `api_db`.
+
+Recommended `run.mjs` budget (not edited by this card) staying within
+`EXECUTION_ENVELOPE.taskTimeoutSeconds = 900`:
+
+- `acquireMs: 240_000` (e.g. `api_db: 195_000`, `asterisk: 25_000`,
+  `worker: 10_000`, `provider: 10_000`)
+- `callMs: 55_000` (10 × 55 s = 550 s)
+- `drainMs: 10_000`
+- `releaseMs: 20_000` (4 × 20 s = 80 s)
+- Worst case: `240 + 550 + 10 + 80 = 880 s <= 900 s`.
+
+#### `migrationSha256` algorithm evidence
+
+`api-db/postgres-run.ts:107` computes:
+
+```ts
+migrationSha256: sha256(JSON.stringify(rows));
+```
+
+over `SELECT version, file_name, checksum FROM admin.schema_migrations ORDER BY version`
+(compact JSON in query column order, no trailing newline).
+`evidence/format.mjs:206` validates `migrationSha256` only as a 64-hex `hash`,
+whereas `manifestSha256(rows)` (`evidence/format.mjs:194`) uses sorted object
+keys plus a trailing `\n`. For `[{ version: "V1", file_name: "V1__init.sql", checksum: "a".repeat(64) }]`,
+the two algorithms differ:
+
+- `sha256(JSON.stringify(rows))`: `72be75a6318f04513528d2113c7fc76c7caf056d257c25930a9a60d1a55a8448`
+- `manifestSha256(rows)`: `31690ae11c954ae0546aef17fe82cd68153290589e09b6f7934a6e08ed2abe68`
+
+Neither side was modified. `VOICE-E2E-COMPOSE-001` must freeze
+`approvedScope.migrationSha256` using `postgres-run.ts`'s
+`sha256(JSON.stringify(rows))` algorithm (matching `voice-audio-d1.json`).
+
+#### Offline verification results (`VOICE-E2E-COMPOSE-001-DEV-23`)
+
+Node v22.23.2, offline (both test files guard `globalThis.fetch` and
+`Socket.prototype.connect` and assert zero calls). Pull request CI does not run
+`compose/*.test.mjs` yet; `Claude2` should re-run these commands during
+independent review.
+
+```sh
+d=tests/e2e/voice-audio
+timeout 15s node --check "$d/compose/api-db-stage.mjs" "$d/compose/api-db-stage.test.mjs" "$d/compose/asterisk-stage.mjs" "$d/compose/asterisk-stage.test.mjs"
+timeout 60s node --test "$d/compose/api-db-stage.test.mjs"
+timeout 60s node --test "$d/compose/asterisk-stage.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+| Suite                                                     | Expected | Executed | Passed | Failed | Skipped | Cancelled | Exit |
+| --------------------------------------------------------- | -------: | -------: | -----: | -----: | ------: | --------: | ---: |
+| `compose/api-db-stage.test.mjs`                           |       18 |       18 |     18 |      0 |       0 |         0 |    0 |
+| `compose/asterisk-stage.test.mjs`                         |       14 |       14 |     14 |      0 |       0 |         0 |    0 |
+| `compose/*.test.mjs` (1,156 existing + 32 new)            |    1,188 |    1,188 |  1,188 |      0 |       0 |         0 |    0 |
+| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}` |       85 |       85 |     85 |      0 |       0 |         0 |    0 |
+
+| Acceptance                                                              | Source & verification                                                                                                                                                                                         | Status / remaining work                 |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Synchronous factories start nothing                                     | `createApiDbStageFactory`, `createAsteriskStageFactory` tests verify 0 callback invocations & sync option validation                                                                                          | Offline pass                            |
+| Formal `runHarness` wiring with real `api_db` + `asterisk`              | Both suites run formal `runHarness` with real `api-db-stage.mjs`, real `asterisk-stage.mjs`, and real `asterisk/runtime.mjs`; only `worker`, `provider`, `driveCall`, and low-level I/O doubles are synthetic | Offline pass                            |
+| `api_db` stops API before ending DB callback & awaiting outer promise   | Event-order assertions in happy path, `stopApi` failure, DB cleanup failure, and double-release tests                                                                                                         | Offline pass                            |
+| DB cleanup failure fails run and is never `released`                    | Direct cleanup failure and reverse-unwind cleanup failure tests assert `release_failed`                                                                                                                       | Offline pass                            |
+| `asterisk` rejects non-`ready` start and fails release on non-`stopped` | Real `build_rejected`, `pre_start_rejected`, `process_exited_before_ready`, `ready_timeout`, `process_authorization_mismatch`, `stop_timeout`, and injected non-`stopped` tests                               | Offline pass                            |
+| Duplicate `runNamespaceHash` rejected in same process                   | Negative test runs two `runHarness` calls with the same hash; run 2 rejects `namespace_already_used` with 0 `spawn` calls and unwinds `api_db`                                                                | Offline pass                            |
+| Cancel/timeout cleanup and single release                               | Pre-cancel, mid-migration cancel, mid-`startApi` cancel, `cancel_timeout`, post-ready cancel, 180 s/170 s+15 s timeouts, late arrival cleanup, and double `releaseResource` tests                             | Offline pass                            |
+| Complete readback, never copied from `approvedScope`                    | Missing/drifted `dbRun.schema.migrationSha256` (even when spoofed) and single-field omission of all 19 pinned fields + cross-run namespace                                                                    | Offline pass                            |
+| No DB URL/credentials in error output                                   | Redaction assertions across `result`, `formatReport(result)`, and `util.inspect(result, { depth: 8 })`                                                                                                        | Offline pass                            |
+| `run.mjs` wiring unchanged                                              | Child-process CLI test still exits 2 with `status: "blocked"`, `firstFailure.reason: "missing_stage"`                                                                                                         | Offline pass                            |
+| Independent review, CI, `dev` merge                                     | Draft PR targeting `dev`                                                                                                                                                                                      | Pending `Claude2` review, CI, and merge |
+
+#### Handback to `VOICE-E2E-COMPOSE-001`
+
+These offline results grant zero hosted or live acceptance credit.
+`VOICE-E2E-COMPOSE-001` still owns:
+
+1. Real readback sources for the remaining 18 pinned fields (all fields except
+   `api_db`'s `migrationSha256`, which `withVoiceAudioDatabase` measures):
+   `runNamespaceHash`, `candidateSha`, `apiImageDigest`, `workerImageDigest`,
+   `pbxPackageDigest`, `schemaVersion`, `fixtureSha256`, `dataSha256`,
+   `configSha256`, `corpusSha256`, `promptSha256`, `toolSchemaSha256`,
+   `provider`, `model`, `region`, `protocol`, `pbxModuleManifest`, and
+   `audioProfile`.
+2. Real `worker` and `provider` stage factories and `driveCall`.
+3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
+   budget above) and `.github/workflows/voice-audio-e2e.yml`.
+4. Hosted execution and external acceptance.
+
 ### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
 
 The starting `origin/dev` was `137ddad88dcf7b36e4a0444ca269d0971dc5ce21`. No
