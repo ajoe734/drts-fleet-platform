@@ -37,19 +37,32 @@ switched off completely, iOS gives the App no Keychain and it cannot sign in.
 
 Each needs both the screen (Maestro) and the request order (`checkScenario`) to pass.
 
-| Scenario                 | Screen                                                                 | Requests                                                                                                      |
-| ------------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `cold_start_signed_out`  | Return link starts the App: sign-in screen, no "Unmatched Route"       | No card list read                                                                                             |
-| `login_return`           | Sign-in link returns to the booking home, not the payment screen       | Code exchanged, account read                                                                                  |
-| `running_links`          | Payment and sign-in links leave the open home screen as it is          | No card list read after either link                                                                           |
-| `completed_without_card` | Return claims `completed`: still unconfirmed, no success message       | Browser opened, 3DS answered, formal page, tap, then a new list read with no new card; asked again, no change |
-| `completed`              | Payment screen shows the new card                                      | Same order; the new list read has one more card                                                               |
-| `cancelled_3ds`          | Still unconfirmed, can ask again                                       | Return page says `failed`; list read after the return and again on request                                    |
-| `closed_browser`         | Closed by hand: still unconfirmed, can ask again                       | 3DS never answered; list read after closing and again on request                                              |
-| `cold_start_signed_in`   | Link on the formal page in Safari starts the App; no "Unmatched Route" | Account and list read after the start; no second binding                                                      |
+| Scenario                 | Screen                                                           | Requests                                                                                                      |
+| ------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `cold_start_signed_out`  | Return link starts the App: sign-in screen, no "Unmatched Route" | No card list read                                                                                             |
+| `login_return`           | Sign-in link returns to the booking home, not the payment screen | Code exchanged, account read                                                                                  |
+| `running_links`          | Payment and sign-in links leave the open home screen as it is    | No card list read after either link                                                                           |
+| `completed_without_card` | Return claims `completed`: still unconfirmed, no success message | Browser opened, 3DS answered, formal page, tap, then a new list read with no new card; asked again, no change |
+| `completed`              | Payment screen shows the new card                                | Same order; the new list read has one more card                                                               |
+| `cancelled_3ds`          | Still unconfirmed, can ask again                                 | Return page says `failed`; list read after the return and again on request                                    |
+| `closed_browser`         | Closed by hand: still unconfirmed, can ask again                 | 3DS never answered; list read after closing and again on request                                              |
+| `cold_start_signed_in`   | App ended in 3DS; link in Safari starts it; no "Unmatched Route" | Its own binding and 3DS page, then account and list read after the start; no second binding                   |
 
 After `completed_without_card`, the server adds the card and the App must then show success, so the "no success" checks
 cannot pass just because the screen never shows it.
+
+Only the sign-in is shared: `login_return` signs in and the later scenarios stay signed in. Each 3DS scenario makes its
+own binding, so a failure in one does not carry over to the next.
+
+### Waiting for a web page
+
+While a web page loads, the flow asks `local-service.mjs` (`/wait/<page>`, up to 3 minutes) and does not read the
+screen. Afterwards it checks the screen as before; a page that never comes still fails.
+
+In run 51539028437 the card form's web view (WebKit's WebContent process) needed 68 and 70 seconds to start in two of
+four scenarios, and about 0.2 seconds in the others. Both long starts ended 3 to 6 seconds after Maestro had given up
+and stopped reading the screen. Two cases do not prove that reading the screen holds the start back, so the wait covers
+both: it leaves the screen alone, and it is long enough for a slow start. The page itself loaded normally each time.
 
 ### Which screen a cold start opens
 
@@ -80,7 +93,8 @@ Offline tests: `pnpm exec vitest run tests/unit/pax-native-ios-return-20261224`.
 ## Receipt
 
 The artifact `passenger-ios-return-<commit>` holds `receipt.json`, `requests.json` (every request in order, without
-codes, tokens or credentials), screenshots and Maestro's logs. The receipt names the tested commit, which is the pull
+codes, tokens or credentials), screenshots and Maestro's logs. The simulator's own log (up to 70 MB) is kept, compressed,
+only for a scenario that failed. The receipt names the tested commit, which is the pull
 request's own head and not GitHub's merge commit.
 
 ## Handing back to the parent task

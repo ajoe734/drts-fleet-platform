@@ -102,6 +102,23 @@ const isBind = (event) =>
   event.caller === "app" &&
   event.method === "POST" &&
   event.path === `${API}/payment-methods`;
+const isPage = (host) => (event) => event.host === host && event.status === 200;
+const isThreeDsPage = isPage(HOSTS.threeDs);
+const isLoginPage = isPage(HOSTS.login);
+const isReturnPage = (event) =>
+  isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
+
+/**
+ * Pages the flow waits for through `/wait/<name>` instead of on the screen. On
+ * the hosted Mac the web view's process twice took about 70 seconds to start,
+ * both times until a few seconds after Maestro had stopped reading the screen.
+ */
+const PAGES = Object.freeze({
+  login_page: isLoginPage,
+  card_form: isPage(HOSTS.cardSdk),
+  three_ds_page: isThreeDsPage,
+  return_page: isReturnPage,
+});
 
 function reader(events) {
   const problems = [];
@@ -159,7 +176,7 @@ function checkReturn(events, { returnStatus, newCards }) {
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    (event) => event.host === HOSTS.threeDs && event.status === 200,
+    isThreeDsPage,
   );
   const answer = read.need(
     "3DS form posted to the passenger web site",
@@ -173,11 +190,7 @@ function checkReturn(events, { returnStatus, newCards }) {
   const page = read.need(
     `formal return page with ecpay_3ds=${returnStatus}`,
     answer,
-    (event) =>
-      event.host === HOSTS.web &&
-      event.path === RETURN_PAGE_PATH &&
-      event.status === 200 &&
-      event.query?.ecpay_3ds === returnStatus,
+    (event) => isReturnPage(event) && event.query?.ecpay_3ds === returnStatus,
   );
   const tap = read.mark("return_tap");
   if (page && tap && tap.seq < page.seq)
@@ -235,7 +248,7 @@ function checkClosedBrowser(events) {
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    (event) => event.host === HOSTS.threeDs && event.status === 200,
+    isThreeDsPage,
   );
   const close = read.mark("close_browser");
   if (
@@ -267,7 +280,7 @@ function checkLoginReturn(events) {
   const page = read.need(
     "sign-in page opened in the browser",
     start,
-    (event) => event.host === HOSTS.login && event.status === 200,
+    isLoginPage,
   );
   const callback = read.need(
     "App exchanged the returned code",
@@ -310,18 +323,27 @@ function checkColdStartSignedOut(events) {
     read.problems.push("the payment list was read without a sign-in");
   return finish(read, { open, providers });
 }
+/** The binding is this scenario's own, so no other scenario can break it. */
 function checkColdStartSignedIn(events) {
   const read = reader(events);
+  const bind = read.need(
+    "card binding that asks for 3DS",
+    null,
+    (event) => isBind(event) && event.note?.result === "action_required",
+  );
+  const threeDs = read.need(
+    "3DS page opened in the payment browser",
+    bind,
+    isThreeDsPage,
+  );
   const page = read.need(
     "formal return page opened in Safari",
-    null,
-    (event) =>
-      event.host === HOSTS.web &&
-      event.path === RETURN_PAGE_PATH &&
-      event.status === 200 &&
-      event.query?.ecpay_3ds === "completed",
+    threeDs,
+    (event) => isReturnPage(event) && event.query?.ecpay_3ds === "completed",
   );
   const open = read.mark("cold_start");
+  if (page && open && open.seq < page.seq)
+    read.problems.push("the App was started before the return page loaded");
   const account = read.need(
     "App read the account after the cold start",
     open,
@@ -336,10 +358,12 @@ function checkColdStartSignedIn(events) {
     account,
     (event) => isList(event) && event.status === 200,
   );
-  if (events.some(isBind))
+  if (bind && list && list.note.cards !== bind.note.cards)
+    read.problems.push("the list changed without a finished 3DS");
+  if (events.filter(isBind).length > 1)
     read.problems.push("the App sent another card binding");
   const requery = checkRequery(read, list);
-  return finish(read, { page, open, account, list, requery });
+  return finish(read, { bind, threeDs, page, open, account, list, requery });
 }
 
 export function checkScenario(name, events) {
@@ -435,7 +459,12 @@ export const CARD_SDK_SCRIPT = `window.ECPay = {
   }
 };`;
 
-export function createLocalService({ webPort, now = () => new Date() } = {}) {
+export function createLocalService({
+  webPort,
+  now = () => new Date(),
+  // Below the 5 minutes after which Maestro gives up on a request.
+  pageWaitMs = 180_000,
+} = {}) {
   const events = [];
   let scenario = "setup";
   let cardAppears = false;
@@ -732,6 +761,18 @@ export function createLocalService({ webPort, now = () => new Date() } = {}) {
       const mark = { pathname: name, searchParams: new URLSearchParams() };
       record("flow", request, mark, "control").status = 200;
       return reply(200, { marked: name });
+    }
+    if (action === "wait" && PAGES[name]) {
+      const giveUpAt = Date.now() + pageWaitMs;
+      const look = () => {
+        if (response.destroyed) return;
+        const served = events.some(
+          (event) => event.scenario === scenario && PAGES[name](event),
+        );
+        if (served || Date.now() >= giveUpAt) reply(200, { served });
+        else setTimeout(look, 100);
+      };
+      return look();
     }
     if (action === "deliver-card") {
       addCard();

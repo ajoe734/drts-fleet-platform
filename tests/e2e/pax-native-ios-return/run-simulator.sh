@@ -249,8 +249,11 @@ run_scenario() { # name
     --debug-output "$OUT/maestro/$name" --flatten-debug-output \
     "$HERE/return-flow.yaml"); then
     result=passed
+    # The simulator's own log, up to 70 MB per scenario. Only a failure needs it.
+    find "$OUT/maestro/$name" -name device-simulator.log -delete || true
   else
     xcrun simctl io "$sim" screenshot "$OUT/screens/${name}_failed.png" || true
+    find "$OUT/maestro/$name" -name device-simulator.log -exec gzip {} + || true
   fi
   printf '%s\t%s\n' "$name" "$result" >> "$OUT/screen-results.tsv"
   echo "::endgroup::"
@@ -265,7 +268,8 @@ run_tests() {
   rm -f "$OUT/screen-results.tsv"
   mkdir -p "$OUT/screens" "$OUT/maestro"
 
-  # One failure must not hide the others: each scenario starts the App itself.
+  # One failure must not hide the others: each scenario starts the App itself,
+  # and each 3DS scenario makes its own binding. Only the sign-in is shared.
   local name
   for name in $(node "$SERVICE" scenarios); do run_scenario "$name"; done
   run_scenario observe_cold_login_link

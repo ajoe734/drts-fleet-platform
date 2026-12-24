@@ -70,7 +70,10 @@ interface LocalServiceModule {
   SCENARIOS: Record<string, { acceptance: string }>;
   OAUTH_CALLBACK_URI: string;
   CARD_SDK_SCRIPT: string;
-  createLocalService(options: { webPort: number }): LocalService;
+  createLocalService(options: {
+    webPort: number;
+    pageWaitMs?: number;
+  }): LocalService;
   checkScenario(name: string, events: RequestEvent[]): ScenarioResult;
   buildReceipt(input: {
     build: object;
@@ -341,7 +344,7 @@ async function runReturn(app: AppUnderTest, name: string) {
 beforeEach(async () => {
   servers = [];
   const webPort = await listen(passengerWeb);
-  service = createLocalService({ webPort });
+  service = createLocalService({ webPort, pageWaitMs: 300 });
   publicPort = await listen(service.handlePublic);
   controlPort = await listen(service.handleControl);
   vi.stubEnv(
@@ -538,6 +541,7 @@ describe("the request order decides, not the screen", () => {
     ).toEqual(["the payment list was read without a sign-in"]);
 
     await control("scenario/cold_start_signed_in");
+    await send(await app.bind());
     await send(
       `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`,
     );
@@ -549,10 +553,59 @@ describe("the request order decides, not the screen", () => {
     expect(checkScenario("cold_start_signed_in", service.events)).toMatchObject(
       { passed: true, problems: [] },
     );
+    // Without its own binding there is nothing unconfirmed to look at.
+    expect(
+      checkScenario(
+        "cold_start_signed_in",
+        service.events.filter((event) => event.method !== "POST"),
+      ).problems,
+    ).toEqual(["missing: card binding that asks for 3DS"]);
     await app.bind();
     expect(
       checkScenario("cold_start_signed_in", service.events).problems,
     ).toEqual(["the App sent another card binding"]);
+  });
+});
+
+describe("waiting for a page without reading the screen", () => {
+  const returnPage = `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`;
+
+  it("answers as soon as the page has been sent, not before", async () => {
+    await control("scenario/cold_start_signed_in");
+    let answered = false;
+    const waiting = control("wait/return_page").then((answer) => {
+      answered = true;
+      return answer;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(answered).toBe(false);
+    await send(returnPage);
+    expect(await waiting).toEqual({ served: true });
+  });
+
+  it("gives up in time, so the screen check can report the failure", async () => {
+    await control("scenario/completed");
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+  });
+
+  it("does not accept a page from the scenario before", async () => {
+    await control("scenario/completed");
+    await send(returnPage);
+    expect(await control("wait/return_page")).toEqual({ served: true });
+    await control("scenario/cancelled_3ds");
+    expect(await control("wait/return_page")).toEqual({ served: false });
+  });
+
+  it("recognises every page the App's own steps load", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/completed");
+    await app.signIn();
+    expect(await control("wait/login_page")).toEqual({ served: true });
+    await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
+    expect(await control("wait/card_form")).toEqual({ served: true });
+    await answer3ds(await app.bind(), "完成驗證");
+    expect(await control("wait/three_ds_page")).toEqual({ served: true });
+    expect(await control("wait/return_page")).toEqual({ served: true });
   });
 });
 
@@ -655,6 +708,15 @@ describe("the simulator flow and the checks describe the same steps", () => {
     );
     expect(wanted.length).toBeGreaterThan(5);
     for (const label of wanted) expect(flow).toContain(`'/mark/${label}'`);
+  });
+
+  it("waits only for pages the local service knows", async () => {
+    const pages = [...flow.matchAll(/'\/wait\/(\w+)'/g)].map((m) => m[1]!);
+    expect(new Set(pages)).toEqual(
+      new Set(["login_page", "card_form", "three_ds_page", "return_page"]),
+    );
+    // `control` expects 200; an unknown page would answer 404 at once.
+    for (const page of new Set(pages)) await control(`wait/${page}`);
   });
 
   it("opens the return address that the App declares", () => {

@@ -1,6 +1,8 @@
 # One scenario per run; run-simulator.sh passes SCENARIO and CONTROL.
 # What the server saw is judged by local-service.mjs, not here. A marker is sent
-# just before each step whose place in the request order matters.
+# just before each step whose place in the request order matters. `/wait/` returns
+# once the server has sent that page (or after 3 minutes): the screen is left
+# alone while a web view starts. The step after it still decides on the screen.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-ios-return
 ---
@@ -38,6 +40,7 @@ name: pax-native-ios-return
       - tapOn:
           id: auth-oauth-line
       - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
       - extendedWaitUntil:
           visible: 以測試帳號登入
           timeout: 60000
@@ -96,10 +99,10 @@ name: pax-native-ios-return
       - takeScreenshot: running_login_link
       - evalScript: ${http.get(CONTROL + '/mark/links_done')}
 
-# --- Shared by the four 3DS scenarios: bind a card and open the 3DS page -------
+# --- Every 3DS scenario makes its own binding and opens the 3DS page -----------
 - runFlow:
     when:
-      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser'].includes(SCENARIO)}
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in'].includes(SCENARIO)}
     commands:
       - launchApp
       - extendedWaitUntil:
@@ -132,6 +135,7 @@ name: pax-native-ios-return
                 timeout: 15000
       - tapOn:
           id: payment-add
+      - evalScript: ${http.get(CONTROL + '/wait/card_form')}
       - extendedWaitUntil:
           visible:
             id: payment-bind
@@ -147,6 +151,7 @@ name: pax-native-ios-return
       - tapOn:
           id: payment-verify
       - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/three_ds_page')}
       - extendedWaitUntil:
           visible: 完成驗證
           timeout: 60000
@@ -158,6 +163,7 @@ name: pax-native-ios-return
       true: ${['completed_without_card', 'completed', 'cancelled_3ds'].includes(SCENARIO)}
     commands:
       - tapOn: "${SCENARIO == 'cancelled_3ds' ? '取消驗證' : '完成驗證'}"
+      - evalScript: ${http.get(CONTROL + '/wait/return_page')}
       - extendedWaitUntil:
           visible: 返回 App 付款方式
           timeout: 60000
@@ -209,13 +215,14 @@ name: pax-native-ios-return
           id: payment-error
           text: 已取消驗證，付款結果尚未確認；可重新驗證或查詢。
 
-# --- A return link opens the App while signed in, with a binding unconfirmed ---
+# --- iOS ends the App during 3DS; the return link then starts it, signed in ----
 - runFlow:
     when:
       true: ${SCENARIO == 'cold_start_signed_in'}
     commands:
       - stopApp
       - openLink: https://ride.pax-ios.test/account/payment-methods?ecpay_3ds=completed
+      - evalScript: ${http.get(CONTROL + '/wait/return_page')}
       - extendedWaitUntil:
           visible: 返回 App 付款方式
           timeout: 90000
