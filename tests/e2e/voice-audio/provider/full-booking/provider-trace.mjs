@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
@@ -160,6 +161,17 @@ function promptOf(data) {
   const text = turn.parts[0]?.text;
   if (typeof text !== "string") return;
   return prompts.find(([prefix]) => text.startsWith(prefix));
+}
+
+// Everything the worker does to listen for a spoken recording consent runs in
+// this context, so its connection is never taken for the conversation.
+export function trackConsent(nativeRoute) {
+  const scope = new AsyncLocalStorage();
+  const listen = nativeRoute.createRecordingConsentConfirmationSlot;
+  if (typeof listen !== "function") throw Error("consent_unobservable");
+  nativeRoute.createRecordingConsentConfirmationSlot = (...args) =>
+    scope.run(true, () => listen(...args));
+  return () => scope.getStore() === true;
 }
 
 const frameOf = async (data) =>

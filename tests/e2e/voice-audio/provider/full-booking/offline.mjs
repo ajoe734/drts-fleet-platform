@@ -29,6 +29,7 @@ import {
   judgmentRows,
   observeVertex,
   providerDiagnostics,
+  trackConsent,
 } from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
@@ -47,6 +48,8 @@ import {
   maxRepeatedAnswers,
   stopMicros,
   pardonLimit,
+  maxConsentConnections,
+  unmeteredConsentMicros,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
 import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
@@ -114,6 +117,7 @@ const apiArgs = {
   report: { candidate_sha: "a".repeat(40) },
   principal: "unit-principal",
   audience: "https://voice-api.invalid/unit",
+  mediaKey: "unit-media-key",
 };
 
 test("isolated API passes both production startup validators with fresh keys", () => {
@@ -142,6 +146,9 @@ test("isolated API passes both production startup validators with fresh keys", (
     "google",
   );
   assert.ok(snapshots.resolveDialogueSnapshotEncryptionKey(env));
+  // Without both, the API would never ask the worker to finalize a recording.
+  assert.equal(env.VOICE_MEDIA_WORKER_BASE_URL, "http://127.0.0.1:13002");
+  assert.equal(env.VOICE_MEDIA_INTERNAL_KEY, apiArgs.mediaKey);
   const other = apiEnvironment(apiArgs);
   const keys = new Set();
   for (const name of [
@@ -815,6 +822,26 @@ test("measured usage covers every socket and Geo, including calls that fail", ()
       .cost_micros,
     1745 + 2 * unmeteredJudgmentMicros,
   );
+  // Its audio is never sent, so the consent connection may report nothing.
+  const consent = { connections: 1, usage: [] };
+  assert.equal(
+    callCost({ ...paid, consent }).cost_micros,
+    1745 + unmeteredConsentMicros,
+  );
+  assert.equal(
+    callCost({ ...paid, consent: { ...consent, usage: [sample] } }).cost_micros,
+    1745 + sample.micros,
+  );
+  for (const change of [
+    { connections: maxConsentConnections + 1 },
+    { connections: 0, usage: [sample] },
+    { connections: undefined },
+    { usage: undefined },
+    { usage: [{ ...sample, micros: 1 }] },
+  ])
+    assert.throws(() =>
+      callCost({ ...paid, consent: { ...consent, ...change } }),
+    );
   for (const change of [
     { usage: [second], ...judged(2) },
     { usage: [], ...judged(1, 2) },
@@ -1905,6 +1932,16 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     session: slot,
     line_binding: { ...slot, enabled: true },
     resource_scope: { ...slot, status: "active" },
+    phase1_service_products: {
+      record: { serviceProductId: "product", updatedAt: "2026-01-02" },
+    },
+    runtime_profile_service_product_policies: {
+      record: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        updatedAt: "2026-01-01",
+      },
+    },
     intent: {
       ...slot,
       current_draft_version: 1,
@@ -1920,7 +1957,7 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
     isEnabled: () => true,
     withTransaction: (read) => read(database),
     async query(sql) {
-      const row = rows[/FROM voice\.(\w+)/.exec(sql)?.[1]];
+      const row = rows[/FROM (?:voice|ops)\.(\w+)/.exec(sql)?.[1]];
       return { rows: row ? [structuredClone(row)] : [] };
     },
   };
@@ -1932,6 +1969,22 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
   };
   const pinned = await db.capturePresentation(run, waiting, pending.armed);
   assert.equal(pinned.armedAtInputEpoch, 0);
+  assert.deepEqual(pinned.catalog, {
+    runtimePolicyUpdatedAt: "2026-01-01",
+    serviceProductUpdatedAt: "2026-01-02",
+  });
+  for (const table of [
+    "phase1_service_products",
+    "runtime_profile_service_product_policies",
+  ]) {
+    const kept = rows[table];
+    delete rows[table];
+    await assert.rejects(
+      db.capturePresentation(run, waiting, pending.armed),
+      /unbound_catalog/,
+    );
+    rows[table] = kept;
+  }
   await assert.rejects(
     db.capturePresentation(
       run,
@@ -1960,6 +2013,12 @@ test("offered passes the original playback epoch and utterance to the D1 reader 
       fixture,
       { ...slot, order_id: "order", job_id: "job" },
       { ...presentation, ...change },
+      {
+        voiceSessionId: "session",
+        pbxCarrierLegId: "leg",
+        endedAt: now.toISOString(),
+        endMs: 1000,
+      },
     );
   await assert.rejects(read(), { code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
   await assert.rejects(
@@ -2030,6 +2089,13 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
         },
       ],
     },
+    recording: { verified: true },
+    settlement: {
+      recording: "completed",
+      dispatch: "completed",
+      order_bound: true,
+    },
+    consent: { connections: 1, usage: [] },
     collector_errors: 0,
     usage: [{}],
     tools: names.map((toolName) => ({ kind: "tool_call", toolName })),
@@ -2164,6 +2230,13 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     { bye: 0 },
     { rx: { audible: 0 } },
     { session: { session_sha256: "other" } },
+    { recording: undefined },
+    { recording: { verified: false } },
+    { settlement: undefined },
+    { settlement: { ...r.settlement, recording: "pending" } },
+    { settlement: { ...r.settlement, dispatch: "failed" } },
+    { settlement: { ...r.settlement, order_bound: false } },
+    { consent: { connections: 2, usage: [] } },
   ])
     assert.equal(verdict({ ...r, ...change }), false);
   const refusal = {
@@ -2177,9 +2250,19 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     turns: [{}, { branch: "reject", after_rx_packets: 6 }],
     rejection: true,
     booking: null,
+    settlement: { recording: "completed", dispatch: null, order_bound: null },
     counts: Object.fromEntries(Object.keys(counts).map((k) => [k, 0])),
   };
   assert.equal(verdict(refusal), true);
+  // A refused call is recorded and stored like any other.
+  assert.equal(verdict({ ...refusal, recording: { verified: false } }), false);
+  assert.equal(
+    verdict({
+      ...refusal,
+      settlement: { ...refusal.settlement, recording: "failed" },
+    }),
+    false,
+  );
   const mainRejection = {
     ...refusal,
     decision: { role: "dialogue", source_count: 0 },
@@ -2449,12 +2532,15 @@ function localVertex(t, wrap = (Socket) => Socket, overrides = {}) {
     },
     wrap(MemorySocket),
   );
-  const session = new gemini.GeminiLiveDuplexSession(factory, {
-    url: endpoint,
-    model: `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${profile.model}`,
-    headers: { Authorization: "Bearer synthetic" },
-    voice: "Aoede",
-  });
+  const newSession = () =>
+    new gemini.GeminiLiveDuplexSession(factory, {
+      url: endpoint,
+      model: `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${profile.model}`,
+      headers: { Authorization: "Bearer synthetic" },
+      voice: "Aoede",
+    });
+  overrides.beforeDialogue?.({ sockets, newSession });
+  const session = newSession();
   const report = {
     ...apiArgs.report,
     api: [],
@@ -2507,7 +2593,7 @@ function localVertex(t, wrap = (Socket) => Socket, overrides = {}) {
     ...overrides,
   });
   t.after(() => route.close());
-  const normal = sockets[0];
+  const normal = sockets.at(-1);
   normal.open();
   assert.ok(route.isConnected());
   return {
@@ -2524,7 +2610,7 @@ function localVertex(t, wrap = (Socket) => Socket, overrides = {}) {
         },
         t.signal,
       );
-      const child = sockets[1];
+      const child = sockets[sockets.indexOf(normal) + 1];
       child.open();
       await drain();
       return child;
@@ -3221,8 +3307,9 @@ test("readback preserves results, receiver and thrown objects, including optiona
   }
 });
 
-function observeRoute(now) {
+function observeRoute(now, consent) {
   return observeReadback({
+    consent,
     route: routes.NativeVoiceCallRoute.prototype,
     gemini: gemini.GeminiLiveDuplexSession.prototype,
     echo: echo.ConfirmationEchoReference.prototype,
@@ -3637,14 +3724,19 @@ function pacedLeg(t) {
 }
 const markerA = "aaaaaaaa-1111-4111-8111-111111111111";
 const markerB = "bbbbbbbb-1111-4111-8111-111111111111";
+// The Worker sends this pair after a summary. A lone STOP is refused.
+const mark = (frame, id) => {
+  frame("START_MEDIA_BUFFERING");
+  frame("STOP_MEDIA_BUFFERING " + id);
+};
 
 test("paced RTP waits for the UA to receive and play all 1250 packets, drains once per WS message", (t) => {
   const { rx, playback, packets, replies, frame, tick } = pacedLeg(t);
   const bytes = Buffer.alloc(200000, 55);
   frame(bytes);
-  frame("STOP_MEDIA_BUFFERING " + markerA);
+  mark(frame, markerA);
   frame(Buffer.alloc(80, 56));
-  frame("STOP_MEDIA_BUFFERING " + markerB);
+  mark(frame, markerB);
   tick(26000); // A local timer or send-based drain would be wrong here.
   assert.equal(rx.count, 0);
   assert.equal(packets.length, 1);
@@ -3680,10 +3772,10 @@ test("paced RTP waits for the UA to receive and play all 1250 packets, drains on
 test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an old packet in flight", (t) => {
   const { rx, playback, packets, replies, frame, tick, close } = pacedLeg(t);
   frame(Buffer.alloc(3200, 55));
-  frame("STOP_MEDIA_BUFFERING " + markerA);
+  mark(frame, markerA);
   frame("FLUSH_MEDIA");
   frame(Buffer.alloc(160, 56));
-  frame("STOP_MEDIA_BUFFERING " + markerB);
+  mark(frame, markerB);
   assert.equal(packets.length, 1);
   playback.receive(packets[0]);
   tick(20);
@@ -3696,7 +3788,7 @@ test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an 
   assert.deepEqual(rx.since(1), Buffer.alloc(160, 56));
   assert.equal(playback.stats.cancelled_messages, 1);
   frame(Buffer.alloc(320, 57));
-  frame("STOP_MEDIA_BUFFERING " + markerA);
+  mark(frame, markerA);
   playback.receive(packets[2]);
   close();
   tick(1000);
@@ -4361,6 +4453,117 @@ test("one judgment socket is allowed for each answer and no more", () => {
   assert.equal(messages.filter((msg) => msg === "stop").length, 1);
 });
 
+// The worker opens one connection for a spoken consent while the recording
+// notice waits for its key. It comes before the conversation and must not take
+// the dialogue's place, a judgment's place or a summary's first frame.
+test("the consent connection is counted, priced and stopped apart from the conversation", async (t) => {
+  const nativeRoute = {
+    createRecordingConsentConfirmationSlot:
+      routes.createRecordingConsentConfirmationSlot,
+  };
+  const consent = trackConsent(nativeRoute);
+  assert.throws(() => trackConsent({}), /consent_unobservable/);
+  const readback = observeRoute(() => 1, consent);
+  t.after(readback.restore);
+  const messages = [];
+  const wrap = (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      consent,
+      publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
+      stop: () => messages.push({ stop: true }),
+    });
+  const usageMetadata = { promptTokenCount: 100, totalTokenCount: 120 };
+  const sample = usageSample(usageMetadata);
+  const ask = (newSession) => {
+    const key = new AbortController();
+    const slot = nativeRoute.createRecordingConsentConfirmationSlot(
+      newSession,
+      {
+        sessionId: "unit",
+        noticeSourceEventId: "event",
+        noticeAudio: Buffer.alloc(1600, 0x10),
+      },
+      key.signal,
+    );
+    return { key, slot };
+  };
+  let listening;
+  let open;
+  const { normal, confirmation } = localVertex(t, wrap, {
+    beforeDialogue({ sockets, newSession }) {
+      open = newSession;
+      listening = ask(newSession);
+      const [socket] = sockets;
+      socket.open();
+      socket.frame({ usageMetadata });
+      // The caller's key ends it before the conversation begins.
+      listening.key.abort();
+      assert.equal(socket.readyState, 3);
+    },
+  });
+  assert.equal(await listening.slot.result, undefined);
+  assert.equal(readback.stats.starts, 0);
+  normal.frame({ usageMetadata });
+  const judgment = await confirmation();
+  judgment.frame({ usageMetadata });
+  await drain();
+  const live = { completed: 0 };
+  const report = { diagnostics: {}, usage: [], connections: 0, geo_micros: 0 };
+  const trace = [];
+  const receive = workerMessages({
+    live,
+    report,
+    trace,
+    judged: [],
+    abort: new AbortController(),
+    collector: { observe() {} },
+  });
+  messages.forEach(receive);
+  assert.deepEqual(report.consent, { connections: 1, usage: [sample] });
+  assert.equal(report.connections, 2);
+  assert.equal(live.ready, true);
+  assert.deepEqual(connectionCounts(trace), { dialogue: 1, confirmation: 1 });
+  assert.equal(callCost(report).cost_micros, 3 * sample.micros);
+  assert(!report.budget_stop);
+  // A second one was never planned for.
+  const again = ask(open);
+  t.after(() => again.key.abort());
+  assert.equal(messages.at(-2).stop, true);
+  messages.forEach(receive);
+  assert.equal(report.budget_stop, true);
+  assert.throws(() => callCost(report), /budget_unverified/);
+});
+
+test("spending on the consent connection stops the call like any other", async () => {
+  for (const frame of [
+    "unreadable",
+    { usageMetadata: { totalTokenCount: 5 } },
+    {
+      usageMetadata: {
+        promptTokenCount: 0,
+        totalTokenCount: Math.ceil(stopMicros / 12),
+      },
+    },
+  ]) {
+    const messages = [];
+    class Socket extends EventTarget {}
+    const Observed = observeVertex(Socket, {
+      endpoint,
+      contracts,
+      consent: () => true,
+      publish: (msg) => messages.push(msg),
+      stop: () => messages.push("stop"),
+    });
+    const data = typeof frame === "string" ? frame : JSON.stringify(frame);
+    new Observed(endpoint).dispatchEvent(new MessageEvent("message", { data }));
+    await drain();
+    assert.equal(messages.at(-1), "stop");
+  }
+});
+
 // The caller alone, with every event of the system given by the test. The
 // same phase runs against the production route in answer-probe.mjs.
 function scriptedCall(scenario, onAnswer, onRequest) {
@@ -4466,7 +4669,9 @@ function scriptedCall(scenario, onAnswer, onRequest) {
       base.confirmation_state = slot.state;
       base.active_confirmation_id = null;
       base.receipt_status = "succeeded";
-      base.work_status = "completed";
+      // Dispatch waits for the recording, which ends with the call.
+      base.work_status = "pending";
+      if (decision === "confirm") base.order_id = "order";
     },
   };
   const result = converse({
@@ -4500,7 +4705,6 @@ function scriptedCall(scenario, onAnswer, onRequest) {
         armedAtInputEpoch: 0,
         proposal: { proposalRef: s.proposal_ref },
       }),
-      offered: async () => ({ booked: true }),
     },
   });
   return { result, report, live, said };
@@ -4521,6 +4725,7 @@ test("the caller answers once, repeats the same words only after a heard re-ask,
       stall: report.stall_code,
       counts: [given, repeated, reasks, last_prompts, handoffs],
       report,
+      booking: live.booking,
     };
   };
   const reask = (system) => {
@@ -4531,7 +4736,18 @@ test("the caller answers once, repeats the same words only after a heard re-ask,
   assert.deepEqual(first.said, ["confirm"]);
   assert.deepEqual(first.counts, [1, 0, 0, 0, 0]);
   assert.equal(first.error, null);
-  assert.deepEqual(first.report.booking, { booked: true });
+  // Read back after the hangup, with what the caller had heard and answered.
+  assert.equal(first.report.booking, undefined);
+  assert.equal(first.booking.presented, "first");
+  assert.deepEqual(first.booking.presentation, {
+    playbackId: "playback-first",
+    playbackGeneration: 1,
+    playbackSequence: 1,
+    armedAtInputEpoch: 0,
+    proposal: { proposalRef: "proposal" },
+    principalId: undefined,
+    sourceUtteranceRefs: ["utterance"],
+  });
 
   const second = await outcome("B01", (n, system) =>
     n === 1 ? reask(system) : system.settle("confirm"),
@@ -4557,7 +4773,7 @@ test("the caller answers once, repeats the same words only after a heard re-ask,
   assert.deepEqual(exhausted.counts, [3, 2, 2, 1, 1]);
   assert.equal(exhausted.error, "handoff");
   assert.equal(exhausted.stall, "handoff_wait");
-  assert.equal(exhausted.report.booking, undefined);
+  assert.equal(exhausted.booking, undefined);
 
   const refused = await outcome("B01-reject", (n, system) =>
     n === 1 ? reask(system) : system.settle("reject"),
@@ -4738,7 +4954,7 @@ test("the caller waits for the end of the model's turn, not for a gap in playbac
     converse({
       run: {},
       fixture: {},
-      bridge: { ariServer: { core: {} } },
+      bridge: { ariServer: { core: { getMediaAudioSummary: () => null } } },
       clips: {
         get(name) {
           said.push(name);

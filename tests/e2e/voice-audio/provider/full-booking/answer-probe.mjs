@@ -231,7 +231,7 @@ async function call(scenario, { judge, ask, chat }) {
     }
     active.state = slot.confirmation_state = "consumed";
     slot.receipt_status = "succeeded";
-    slot.work_status = "completed";
+    slot.work_status = "pending";
     slot.order_id = "order";
     return ok({ effect: "create_booking", receipt_status: "succeeded" });
   };
@@ -311,14 +311,6 @@ async function call(scenario, { judge, ask, chat }) {
         playbackSequence: armed.sequence,
         armedAtInputEpoch: 0,
         proposal: { proposalRef: s.proposal_ref },
-      };
-    },
-    async offered(_run, _fixture, s, presentation) {
-      assert.equal(presentation.playbackId, s.readback_playback_id);
-      assert.equal(presentation.sourceUtteranceRefs.length, 1);
-      return {
-        confirmation_sha256: hashOpaqueId(s.confirmation_id),
-        proposal_sha256: hashOpaqueId(s.proposal_ref),
       };
     },
   };
@@ -470,6 +462,7 @@ async function call(scenario, { judge, ask, chat }) {
         };
         core.on("media_buffering_completed", finish);
         readbackSignal.addEventListener("abort", () => reject(Error("abort")));
+        leg("START_MEDIA_BUFFERING");
         leg("STOP_MEDIA_BUFFERING " + id);
       });
     }
@@ -538,6 +531,17 @@ async function call(scenario, { judge, ask, chat }) {
     for (let i = 0; i < 20; i++)
       await new Promise((resolve) => setImmediate(resolve));
   }
+  // settlement.mjs reads the booking back after the hangup.
+  if (live.booking) {
+    const { presented, presentation } = live.booking;
+    const shown = slots.get(presented);
+    assert.equal(presentation.playbackId, shown.readback_playback_id);
+    assert.equal(presentation.sourceUtteranceRefs.length, 1);
+    report.booking = {
+      confirmation_sha256: hashOpaqueId(presented),
+      proposal_sha256: hashOpaqueId(presentation.proposal.proposalRef),
+    };
+  }
   describeCall({ live, report, trace, judged });
   report.final_session = db.publicState(await store.readSlot());
   Object.assign(report, callCost(report));
@@ -574,6 +578,12 @@ function passes({ report, slot }) {
     rx: { audible: 1, packets: 1 },
     forwarded: 1,
     collector_errors: 0,
+    recording: { verified: true },
+    settlement: {
+      recording: "completed",
+      dispatch: booked ? "completed" : null,
+      order_bound: booked ? true : null,
+    },
     counts: Object.fromEntries(keys.map((key) => [key, booked])),
     session: { ...report.session, session_sha256 },
     tools: [...names, "present_confirmation", "respond_to_confirmation"].map(
