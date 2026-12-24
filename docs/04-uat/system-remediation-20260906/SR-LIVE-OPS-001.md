@@ -763,3 +763,178 @@ No `gcloud`, deployment, workflow dispatch, database, or browser was run.
 | `pnpm exec prettier --check docs/04-uat/system-remediation-20260906/SR-LIVE-OPS-001.md`                                | `0`       | Formatting verified before commit                                                                                                                                  |
 | `git diff --check`                                                                                                     | `0`       | No whitespace errors                                                                                                                                               |
 | `python3 tools/ci/git/check_commit_trailers.py --base origin/dev --head HEAD`                                          | `0`       | Verified after task commit before push                                                                                                                             |
+
+## Read-only Scheduler restart export workflow (SR-LIVE-OPS-001-DEV-3)
+
+Owner **Gemini2**, reviewer **Claude2**, parent task **SR-LIVE-OPS-001**.
+Branch `gemini2/sr-live-ops-001-dev-3`, `origin/dev` base SHA
+`70d08b13d84db03a95fff1b8ed2be704e88c6e91`. Checked repository history and PRs
+before starting: PR #4362 (`SR-LIVE-OPS-001-DEV-2`) delivered the offline
+assessor `assess_scheduler_restart.py` only; no Scheduler restart exporter or
+manual export workflow existed on `origin/dev`.
+
+Scoped files: `infra/gcp/dev/ops-drill/export_scheduler_restart.py`,
+`tests/unit/system-remediation/sr-live-ops-001/test_drill.py`,
+`.github/workflows/ci-integ.yml`, and this appended section. Historical lines
+above and `assess_scheduler_restart.py`, `validate_live_evidence.py`,
+`confirm-job-attempt.sh`, and `provision-dev-scheduler.sh` are unchanged.
+
+### Scope and read-only boundary
+
+- `export_scheduler_restart.py` enforces an internal read-only command allowlist:
+  - `gcloud scheduler jobs list` (`cloudscheduler.jobs.list`)
+  - `gcloud run revisions list` (`run.revisions.list`)
+  - `gcloud run revisions describe` (`run.revisions.get`, only when list output omits `imageDigest` or `DRTS_CANDIDATE_SHA`, or for an observed revision absent from the list)
+  - `gcloud logging read` (`logging.logEntries.list`)
+  - `gh run view` (`actions:read`)
+- No Cloud Scheduler job is triggered, no Cloud Run service is restarted or
+  deployed, no IAM policy or GitHub variable is modified, no restore drill is
+  executed, and this card performed **no live cloud read**.
+- Schedule definitions come strictly from actual `gcloud scheduler jobs list`
+  output. If reading fails or is denied, the script exits `1`, removes stale
+  output files, writes a sanitized `export-manifest.json` naming the denied
+  command and required/reported permission names (excluding service account
+  domains, emails, tokens, and raw stderr), and never substitutes hardcoded
+  defaults from `provision-dev-scheduler.sh`.
+- Any Scheduler job targeting `/api/internal/scheduled-tasks/*` or
+  `/internal/scheduled-tasks/*` whose state is not `ENABLED` (`PAUSED`,
+  `DISABLED`, `UPDATE_FAILED`, etc.) or whose `httpMethod` is not `POST` fails
+  closed (`exit 1`, removes stale data files, and emits `failure_code`
+  `scheduler_job_not_enabled` or `scheduler_job_not_post` with the sanitized
+  `job_id`, `state`, and `http_method` in `export-manifest.json` and stderr).
+  Unrelated paths continue to be ignored.
+- Cloud Run logs are queried with `httpRequest.requestMethod="POST"` and
+  `httpRequest.userAgent="Google-Cloud-Scheduler"` matching the discovered route
+  paths, re-filtered in memory on exact route path, `POST`, and `userAgent`,
+  and stripped of `requestUrl`, `userAgent`, headers, tokens, `remoteIp`,
+  `textPayload`, `debugInfo`, registry hostnames, account emails, and PII before
+  writing. **Security caveat:** `User-Agent` is caller-controlled and serves
+  only as a log noise filter (for example excluding manual `curl` POST probes),
+  **not** as authentication or caller-identity proof.
+- Empty results, query failures, permission denials, and query-limit truncation
+  (checked on raw record count **before** deduplication or route filtering) all
+  exit `1` with concrete `failure_code` values and remove stale data files.
+
+### Observation target and controlled-restart basis for Claude2 review
+
+- Initial target deployment run: **`50708287957`** (`Deploy — Dev`,
+  `headSha` **`06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d`**,
+  `Deploy services` job `156512787875`: `2026-12-21T03:54:14Z`–`2026-12-21T03:58:14Z`,
+  step `Deploy — api` started `2026-12-21T03:55:01Z`, followed by API
+  reconcile steps within the same deploy job).
+- In `deploy-dev.yml`, `drts-dev-api` is deployed with `--min-instances 1
+--max-instances 1`.
+- The exporter builds `restart-receipt.json` **only** from the actual completed
+  deployment run record and actual preceding/new Ready Cloud Run revisions
+  matching the deploy window and `DRTS_CANDIDATE_SHA`. Deploy job `steps` must
+  be present and non-empty with a successful `Deploy — api` step (no fallback to
+  job start time). `before_revision` must be a Ready revision created strictly
+  before `Deploy — api` `startedAt` (excluding interim secret-release
+  revisions from the same deploy). For retired revisions
+  (`Ready.reason == "Retired"`), `restarted_at` is read from
+  `ContainerHealthy.lastTransitionTime` instead of the overwritten retirement
+  timestamp on `Ready`; otherwise it is read from `Ready.lastTransitionTime`.
+  `restarted_at` must exist (no fallback to `creationTimestamp`) and fall within
+  `[after_revision.creationTimestamp, deploy_window_end]`; `export-manifest.json`
+  records `restarted_at_source` (`Ready` or `ContainerHealthy`). Missing deploy
+  record/steps, failed deploy run/job/step, SHA mismatch, missing before/after
+  revision, missing ready timestamp, or out-of-window ready timestamp exits `1`
+  without generating `restart-receipt.json`.
+- Receipt fields: `restart_type: "controlled_revision_restart"`,
+  `receipt_id: "deploy-run-<deploy_run_id>"` (for example
+  `deploy-run-50708287957`).
+- **Review basis:** whether deploy run `50708287957` qualifies as a
+  controlled revision restart (and whether any multi-revision reconcile sequence
+  inside `Deploy services` satisfies the restart continuity requirement) is
+  determined by **Claude2 independent review** after the live read-only export
+  artifact is collected.
+
+### `ci-integ.yml` workflow change and input-limit check
+
+- GitHub Actions `workflow_dispatch.inputs` allows up to **25** inputs.
+- Existing inputs: **16**. Added inputs: **2** (`readonly_scheduler_restart_export`
+  boolean default `false`, and `scheduler_deploy_run_id` string default `""`),
+  reusing existing `ref` and `expected_runtime_sha`. Total: **18 / 25**.
+- Added one manual-only job: `readonly-scheduler-restart-export`
+  (`if: github.event_name == 'workflow_dispatch' && inputs.readonly_scheduler_restart_export == true`,
+  `timeout-minutes: 10`, permissions `contents: read`, `actions: read`,
+  `id-token: write`).
+- It validates full immutable definition SHA (`inputs.ref == GITHUB_SHA`), full
+  expected deploy SHA, numeric deploy run ID, and dev project/region **before**
+  authenticating via `google-github-actions/auth@v2` using the existing
+  deploy WIF identity, then runs `export_scheduler_restart.py`, runs
+  `assess_scheduler_restart.py`, and uploads the sanitized
+  `.artifacts/dev-scheduler-restart-export/` directory (retention 30 days,
+  including sanitized failure manifests when export fails).
+- Never runs on `push` or `pull_request`; no existing job name, required check
+  (`ci-integ`), or static/E2E gate was altered.
+
+### Non-acceptance notice
+
+> **Offline fake-`gcloud` tests and a successful
+> `readonly-scheduler-restart-export` workflow run do NOT equal
+> `scheduled_job_restart_proof` passing** (or any of the five external
+> acceptance gates on `SR-LIVE-OPS-001`). Both the exporter manifest and the
+> assessor output emit `live_acceptance_status: "not_live_acceptance"`.
+
+### Handoff back to SR-LIVE-OPS-001
+
+After Claude2 review, CI, and merge to `dev`, record the merged full `dev` SHA
+and let `SR-LIVE-OPS-001` dispatch one live read-only run:
+
+```bash
+gh workflow run ci-integ.yml \
+  --ref dev \
+  -f ref=<MERGED_DEV_FULL_SHA> \
+  -f readonly_scheduler_restart_export=true \
+  -f expected_runtime_sha=06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d \
+  -f scheduler_deploy_run_id=50708287957
+```
+
+Then retrieve artifact `dev-scheduler-restart-export-50708287957-<run_id>` and
+submit it to **Claude2** for independent review of `scheduled_job_restart_proof`.
+If Cloud Logging uses the default 30-day retention period, logs from
+`2026-12-20`–`2026-12-21` expire around **`2027-01-19`**, so the live readback
+should be scheduled promptly after merge.
+
+### Verification ledger (AI_COLLABORATION_GUIDE.md §0.7)
+
+Offline synthetic data and fake external CLIs only; no live `gcloud`,
+workflow dispatch, job trigger, restart, deployment, database, or browser was
+executed.
+
+| Finding / acceptance item                                                                | Source / change                                                                                        | Old → new result                                                                                                                                                                                                                  | Command, exit code, and evidence                                                                                                     | Remaining / external gate                          |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
+| Exporter output feeds unchanged `assess_scheduler_restart.py`                            | `export_scheduler_restart.py`: `export_scheduler_restart`, `main`                                      | No exporter existed → all 5 exported JSON files feed `assess_files` directly (`restart_continuity_observed`, `candidate_bound`)                                                                                                   | `test_normal_export_feeds_assessor_read_only_and_covers_all_jobs_around_switch` (exit `0`); `describe` fallback test (exit `0`)      | Live read-only export on `SR-LIVE-OPS-001`         |
+| Receipt built only from actual deploy run + before/after revisions                       | `_read_deploy_run`, `_select_deploy_revisions`                                                         | Missing run/404, failed run/job/step, SHA mismatch, or missing before/after rev → exit `1`, no `restart-receipt.json` fabricated                                                                                                  | `test_missing_deploy_record_or_revisions_never_fabricate_receipt` (7 subtests, exit `0`)                                             | Claude2 review of live deploy run `50708287957`    |
+| Query failures, permission denial, empty results, and limit truncation fail closed       | `_run_readonly_gcloud`, `_run_readonly_gh`, `_read_schedules`, `_read_and_sanitize_*`                  | All negative paths exit `1` with concrete `failure_code`, denied command/permission names, and stale output cleanup                                                                                                               | `test_empty_results_*`, `test_permission_denied_*`, `test_query_limit_reached_*`, `test_command_failure_malformed_json_*` (exit `0`) | Verify real deploy SA IAM permissions on live run  |
+| Missed ticks and failed attempts preserved (never masked)                                | `_read_and_sanitize_scheduler_logs`                                                                    | Missed 5m reminder tick and `INTERNAL`/500 mail attempt export cleanly (`exit 0`) → assessor verdict `restart_degraded`                                                                                                           | `test_missed_tick_and_failed_attempt_preserve_evidence_for_degraded_verdict` (exit `0`)                                              | Live Scheduler logs around `2026-12-21T03:55Z`     |
+| Sanitized output omits URLs, headers, tokens, accounts, and PII                          | Allowlist projection + `sanitize_rpc_status` + `_extract_gcp_permissions` domain exclusion             | Fixed `iam.gserviceaccount.com` false-positive regex match found by test → zero forbidden strings in outputs/stdout/stderr                                                                                                        | `test_sanitized_outputs_strip_urls_headers_tokens_accounts_and_pii` & `test_permission_denied_*` (exit `0`)                          | Re-verify sanitized artifact after live run        |
+| `ci-integ.yml` adds one manual read-only job + 2 inputs (18/25), unchanged required jobs | `.github/workflows/ci-integ.yml`: `readonly-scheduler-restart-export`                                  | 16 inputs → 18 inputs (<= 25); manual-only `workflow_dispatch`; `push`/`PR` untouched; existing job & required check names intact                                                                                                 | `test_ci_integ_workflow_adds_only_manual_readonly_scheduler_export_job` (exit `0`); YAML + 4x `bash -n` + Prettier (exit `0`)        | Hosted CI + live dispatch after merge to `dev`     |
+| New tests in `test_drill.py`; existing 72 pass                                           | `tests/unit/system-remediation/sr-live-ops-001/test_drill.py`: `SchedulerRestartExportTest` (10 tests) | 72 → 82 tests passing (initial `68.404s`, final rerun `87.033s` under VM load)                                                                                                                                                    | `python3 -m unittest tests/unit/system-remediation/sr-live-ops-001/test_drill.py -v` (exit `0`, `82/82` in `87.033s`)                | Hosted CI on candidate SHA                         |
+| CI contract checks & coverage                                                            | Unchanged `tools/ci/` contracts                                                                        | All 130 tracked Python test files covered; 207 CI contract tests green                                                                                                                                                            | `python3 tools/ci/check_test_coverage.py` (exit `0`); `tools/ci/test_*.py` batch (exit `0`, `207/207`); `py_compile` (exit `0`)      | Full PR CI after handoff                           |
+| Local Vitest wrapper (`restore-drill.test.ts`, untouched, out of scope)                  | `restore-drill.test.ts` runs `test_drill.py` with a 90s `execFileSync` timeout                         | `1/2` passed (`pg` credentials); `1/2` hit `ETIMEDOUT` (`90.03s`) on shared VM load avg `12.97` (`RestoreDrillTest`=`96.62s`, `SchedulerRestartAssessmentTest`=`0.97s`, `SchedulerRestartExportTest`=`5.38s` load / `2.97s` idle) | `pnpm exec vitest run tests/unit/system-remediation/sr-live-ops-001/restore-drill.test.ts` (exit `1`, NOT claimed passed locally)    | Verify on hosted CI runner after handoff           |
+| Documentation states offline tests / workflow green != `scheduled_job_restart_proof`     | This section (`Non-acceptance notice`)                                                                 | Explicitly stated here and in `live_acceptance_status: "not_live_acceptance"`                                                                                                                                                     | Document review + `prettier --check` + `git diff --check`                                                                            | `scheduled_job_restart_proof` stays on parent card |
+
+### R1 rework verification ledger (Claude2 review of `a5446c353`)
+
+PR #4553 candidate `a5446c35319d56d828191718e0dd8197aed59a35` was reopened by
+Claude2 with findings `F1`–`F6`
+(`.local/sr-live-ops-001-dev-3-review-20261224/REVIEW-R1.md`). Compact local
+evidence logs (no large exports copied) are stored under
+`.local/sr-live-ops-001-dev-3/r1-rework-*.txt`. No live cloud read, workflow
+dispatch, job trigger, restart, deployment, or IAM/variable change was run.
+
+| Finding                                                                     | Source / change                                                                                                                                                                                                                     | Old `a5446c353` → fixed result                                                                                                                                                                                                                                                                                                                                          | Command, exit code, and evidence                                                                                                                        | Remaining / external gate                                       |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| F1 (blocking): retired `Ready.lastTransitionTime` gives retirement time     | `export_scheduler_restart.py`: `_parse_revision_object` (`ContainerHealthy` when `Ready.reason == "Retired"`), `_select_deploy_revisions` (`created_utc <= restarted_utc <= deploy_window_end_utc`), `manifest.restarted_at_source` | Retired real/synthetic target returned `exit 0` with retirement time (`10:22:55Z` / `02:20:07Z`) and `receipt_after_revision_missing_post_restart_traffic` → returns `01:09:25.190858Z` (`ContainerHealthy`) / `01:09:25.236904Z` (`Ready`), `corroborated`, `restart_continuity_observed`; out-of-window ready time exits `1` (`revision_ready_outside_deploy_window`) | `real.py` (exit `0`, both serving & retired cases); `test_f1_f3_retired_and_active_ready_timestamps_and_window_bounds` (exit `0`); `r1-rework-real.txt` | Live read-only export of run `50708287957` on `SR-LIVE-OPS-001` |
+| F2 (blocking): API logs did not filter `Google-Cloud-Scheduler`             | `export_scheduler_restart.py`: `SCHEDULER_USER_AGENT`, query & in-memory filter in `_read_and_sanitize_run_logs`; `userAgent` omitted from output                                                                                   | Single manual `curl/8.5.0` 401 POST on new revision produced `corroborated` / `restart_continuity_observed` → excluded in query & memory, `receipt_after_revision_not_observed`, `restart_not_established`; all-curl/missing-UA logs exit `1` (`empty_run_export`); caveat documented above                                                                             | `probe.py` P1 (exit `0`); `test_f2_manual_curl_post_excluded_from_run_corroboration` (exit `0`); `r1-rework-probe.txt`                                  | `User-Agent` is caller-controlled filter, not auth proof        |
+| F3 (blocking): fallback values for missing `steps` / `lastTransitionTime`   | `export_scheduler_restart.py`: `_read_deploy_run` (`missing_deploy_job_steps`), `_select_deploy_revisions` (`missing_revision_ready_timestamp`)                                                                                     | Empty/missing `steps` and missing `Ready.lastTransitionTime` exited `0` with synthesized timestamps → both exit `1` with named codes and no `restart-receipt.json`                                                                                                                                                                                                      | `probe.py` P2/P2b (exit `0`); `test_f1_f3_retired_and_active_ready_timestamps_and_window_bounds` (exit `0`)                                             | None                                                            |
+| F4 (blocking): non-ENABLED / non-POST scheduled-tasks jobs silently skipped | `export_scheduler_restart.py`: `_read_schedules` checks `route_path` before `state`/`httpMethod`; `ExportFailure.ineligible_scheduler_jobs`, manifest & stderr                                                                      | `PAUSED` / `DISABLED` / `UPDATE_FAILED` regulatory job exited `0` as `restart_continuity_observed` with no mention → exits `1` (`scheduler_job_not_enabled` / `scheduler_job_not_post`), reports sanitized `job_id`, `state`, `http_method`, removes stale files; unrelated paths ignored                                                                               | `probe.py` P4/P4b (exit `0`); `test_f4_ineligible_scheduled_task_jobs_fail_closed_with_job_and_state` (exit `0`)                                        | Verify live Scheduler job states during readback                |
+| F5 (should fix): interim old-SHA revision selected as `before_revision`     | `export_scheduler_restart.py`: `_select_deploy_revisions` requires `rev["created_utc"] < deploy_info["deploy_window_start_utc"]`                                                                                                    | Interim revision created at `03:55:08Z` (after `Deploy — api` `03:55:01Z`) was chosen as `before_revision` → skipped, `00210-aaa` selected (`corroborated`, `restart_continuity_observed`); absent pre-deploy revision exits `1`                                                                                                                                        | `probe.py` P5 (exit `0`); `test_f5_interim_old_sha_revision_during_deploy_not_selected_as_before_revision` (exit `0`)                                   | None                                                            |
+| F6 (should fix): missing negative tests for rejection guards                | `test_drill.py`: `test_f6_deploy_revision_timezone_and_gh_permission_rejection_guards`, in-process checks in `test_f2_*`, non-Ready skip cases                                                                                      | 9 mutations survived on `a5446c353` → all 22/22 `mut.py` mutations and all 9/9 new F1–F5 guard mutations `CAUGHT` (`0` survived)                                                                                                                                                                                                                                        | `mut.py` + `r1-rework-mut.txt` + `r1-rework-mut-recheck.txt` + `r1-rework-new-mut.txt` (exit `0`)                                                       | Hosted CI + Claude2 R2 review on new candidate SHA              |
+
+Unchanged from R1 review pass: `.github/workflows/ci-integ.yml` (still +2
+inputs, 18/25, single manual-only `readonly-scheduler-restart-export` job) and
+`assess_scheduler_restart.py` (zero modifications). Full offline suite expanded
+from `82` to `87` tests (`72` existing + `15` `SchedulerRestartExportTest`).
