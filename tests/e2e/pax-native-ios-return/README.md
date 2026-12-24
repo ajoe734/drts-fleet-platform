@@ -1,0 +1,90 @@
+# Payment return to the passenger App in an iPhone simulator
+
+Builds the real passenger App for an iPhone simulator, opens its payment browser, and checks where the App lands and
+whether it asks the server for the card list again.
+
+- Task: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5`
+- Parent: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`. The parent owns the ECPay Stage run and the phone check.
+
+**A pass proves neither a phone nor ECPay Stage.** The receipt always lists both as `unverified`.
+
+| File                | Purpose                                                                                       |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `run-simulator.sh`  | Certificate, host names, builds, simulator, scenarios, clean-up                               |
+| `local-service.mjs` | Sign-in, card list, binding session, simulated 3DS page, request log, checks, receipt         |
+| `return-flow.yaml`  | What the passenger taps and must see (Maestro)                                                |
+| Workflow            | `.github/workflows/passenger-ios-return-simulator.yml`, on pull requests that touch this path |
+| Offline tests       | `tests/unit/pax-native-ios-return-20261224/local-service.test.ts`                             |
+
+## What is real
+
+| Part                                                                | Here                                             |
+| ------------------------------------------------------------------- | ------------------------------------------------ |
+| Passenger App, its `app.config.ts`, plugins, `configured` mode      | real, Release build                              |
+| iOS payment browser (`ASWebAuthenticationSession`), Keychain, links | real, in the simulator                           |
+| 3DS return route and payment methods page of `passenger-app-web`    | real production build                            |
+| HTTPS check in the App and in iOS                                   | real; the simulator trusts a CA made for the run |
+| Passenger API, sign-in provider, ECPay card script, 3DS page        | simulated by `local-service.mjs`                 |
+
+The App always loads its card form from ECPay's and jQuery's own addresses. `run-simulator.sh` points those names, and
+every other ECPay host the product knows, at the runner itself, and stops before building the App if one resolves
+anywhere else. A request to a payment host that must stay unused fails the scenario.
+
+The build has no Apple certificate, team or profile. It carries only the simulator's ad-hoc signature: with signing
+switched off completely, iOS gives the App no Keychain and it cannot sign in.
+
+## Scenarios
+
+Each needs both the screen (Maestro) and the request order (`checkScenario`) to pass.
+
+| Scenario                 | Screen                                                                 | Requests                                                                                                      |
+| ------------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `cold_start_signed_out`  | Return link starts the App: sign-in screen, no "Unmatched Route"       | No card list read                                                                                             |
+| `login_return`           | Sign-in link returns to the booking home, not the payment screen       | Code exchanged, account read                                                                                  |
+| `running_links`          | Payment and sign-in links leave the open home screen as it is          | No card list read after either link                                                                           |
+| `completed_without_card` | Return claims `completed`: still unconfirmed, no success message       | Browser opened, 3DS answered, formal page, tap, then a new list read with no new card; asked again, no change |
+| `completed`              | Payment screen shows the new card                                      | Same order; the new list read has one more card                                                               |
+| `cancelled_3ds`          | Still unconfirmed, can ask again                                       | Return page says `failed`; list read after the return and again on request                                    |
+| `closed_browser`         | Closed by hand: still unconfirmed, can ask again                       | 3DS never answered; list read after closing and again on request                                              |
+| `cold_start_signed_in`   | Link on the formal page in Safari starts the App; no "Unmatched Route" | Account and list read after the start; no second binding                                                      |
+
+After `completed_without_card`, the server adds the card and the App must then show success, so the "no success" checks
+cannot pass just because the screen never shows it.
+
+### Which screen a cold start opens
+
+`+native-intent.ts` sends a cold start to `/`, the App's home route and its only page. What that page shows depends on
+the passenger: signed out it is the sign-in screen; signed in, `native-passenger-runtime.ts` reads the same link and
+opens payment methods, with the earlier binding still unconfirmed (added in DEV-2 of the parent). Both are checked.
+
+`observe_cold_login_link` is not a pass condition. It records whether a stale sign-in link that starts the App ends on
+"Unmatched Route" (`observations.coldLoginLinkShowsUnmatchedRoute`).
+
+## Running it
+
+Open a pull request that touches one of the workflow's paths. The job uses GitHub's standard `macos-15` runner, which is
+free only for a public repository, so it is skipped if this one becomes private. It uses no secret and no EAS build.
+
+On your own Mac with Xcode 16.4 and Java 17 (this edits `/etc/hosts`; `stop` restores it):
+
+```bash
+export PAX_IOS_RETURN_ALLOW_LOCAL=1
+pnpm install --frozen-lockfile
+for step in build-web start build-app test; do tests/e2e/pax-native-ios-return/run-simulator.sh "$step" || break; done
+tests/e2e/pax-native-ios-return/run-simulator.sh stop
+git restore apps/passenger-app && rm -rf apps/passenger-app/ios
+```
+
+Offline tests: `pnpm exec vitest run tests/unit/pax-native-ios-return-20261224`.
+
+## Receipt
+
+The artifact `passenger-ios-return-<commit>` holds `receipt.json`, `requests.json` (every request in order, without
+codes, tokens or credentials), screenshots and Maestro's logs. The receipt names the tested commit, which is the pull
+request's own head and not GitHub's merge commit.
+
+## Handing back to the parent task
+
+After this merges, report the full merge SHA and the run number to
+`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`. The parent still needs its ECPay Stage receipt and the check on a
+phone.
