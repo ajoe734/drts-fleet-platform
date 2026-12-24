@@ -357,7 +357,7 @@ function scenario() {
   };
   for (const stage of stages) f.env[pin(stage)] = pem(keys[stage].publicKey);
 
-  const checksum = sha("synthetic-recording-object");
+  const checksum = sha("synthetic-manifest");
   const common = (stage: Stage, point: string) => ({
     ...structuredClone(batch.binding),
     ...batch.calls[0]!,
@@ -599,6 +599,41 @@ describe.concurrent(
         await f.accepts();
       });
 
+      it.each([
+        ["another content", (k: string) => k.replace(/[^/]+$/, "x")],
+        [
+          "another content hash",
+          (k: string) => k.replace(/[^/]+$/, sha("another-manifest")),
+        ],
+        [
+          "another leg",
+          (k: string) => k.replace("/synthetic-leg/", "/synthetic-other-leg/"),
+        ],
+        ["fewer segments", (k: string) => k.replace("voice-recording/", "")],
+        [
+          "more segments",
+          (k: string) => k.replace("/manifest/", "/manifest/extra/"),
+        ],
+        ["another prefix", (k: string) => k.replace("voice-recording", "other")],
+        ["a space", (k: string) => k.replace("synthetic-brand", "synthetic brand")],
+        ["a dot segment", (k: string) => k.replace("synthetic-brand", "..")],
+      ])("refuses a key with %s", async (_, change) => {
+        const f = scenario();
+        const key = change(objectKey);
+        f.edit("recording_archive.manifestRef.objectKey", key);
+        f.edit("track_speech.measuredObject.objectKey", key);
+        await f.refuses("unverified", "unverified_chain");
+      });
+
+      it("accepts S3-style object versions with + and /", async () => {
+        const f = scenario();
+        f.edit(
+          "recording_archive.manifestRef.objectVersion recording_archive.readback.objectVersion track_speech.measuredObject.objectVersion",
+          "a+b/c=d".padEnd(500, "z"),
+        );
+        await f.accepts();
+      });
+
       it("refuses a key over 500 characters, another recording or a wrong shape", async () => {
         const f = scenario();
         const tooLong = objectKey.replace("synthetic-brand", "b".repeat(400));
@@ -827,6 +862,18 @@ describe.concurrent(
       ])("refuses %s", async (_, path, value) => {
         const f = await counterexample();
         f.edit(path, value);
+        await f.refuses("mismatch", "recording_gap", measuredAll);
+      });
+
+      it("refuses an analyzed range longer than coverage by over one frame", async () => {
+        const f = await counterexample();
+        f.edit("track_speech.analyzedEndMs", endMs + 21);
+        await f.refuses("mismatch", "recording_gap", measuredAll);
+      });
+
+      it("refuses a non-integer analyzed end", async () => {
+        const f = await counterexample();
+        f.edit("track_speech.analyzedEndMs", endMs + 0.5);
         await f.refuses("mismatch", "recording_gap", measuredAll);
       });
 

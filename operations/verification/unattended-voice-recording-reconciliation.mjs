@@ -26,7 +26,12 @@
  *   checksum, byteLength} taken from the object store. Readback must equal
  *   the ref. objectKey is at most 500 characters (the manifest-ref contract)
  *   and is the production shape voice-recording/{brand}/{call}/{recordingId}/
- *   {leg}/manifest/{checksum}; its recording segment must equal recordingId.
+ *   {leg}/manifest/{checksum}; its recording segment must equal
+ *   recordingId, its leg segment the signed carrierLegId (production records
+ *   only when scope.legId === carrierLegId) and its last segment ref.checksum
+ *   (the writer keys by the sha256 of the sealed bytes). The call id inside
+ *   the key has no corresponding signed field and cannot be checked.
+ *   objectVersion is 1-500 printable ASCII characters (the contract label).
  * carrier_end: {answeredAt, endedAt, closedEventId} from the carrier record.
  * Offset 0 is recording start, not answer. Coverage must start at 0 and
  *   recordingStartedAt + endMs must equal the signed coverage endedAt exactly
@@ -107,7 +112,7 @@ const fields = (object, names) =>
   Object.keys(object).length === names.length &&
   names.every((name) => Object.hasOwn(object, name));
 // Production key: voice-recording/{brand}/{call}/{recordingId}/{leg}/manifest/{checksum}.
-const manifestKey = (value, recordingId) => {
+const manifestKey = (value, { recordingId, carrierLegId }, checksum) => {
   if (typeof value !== "string" || value.length < 1 || value.length > 500)
     return false;
   const parts = value.split("/");
@@ -115,6 +120,8 @@ const manifestKey = (value, recordingId) => {
     parts.length === 7 &&
     parts[0] === "voice-recording" &&
     parts[3] === recordingId &&
+    parts[4] === carrierLegId &&
+    parts[6] === checksum &&
     parts[5] === "manifest" &&
     parts.every((p) => /^[\x21-\x7e]+$/.test(p) && p !== "." && p !== "..")
   );
@@ -426,8 +433,8 @@ function reconcile(context, output) {
       "byteLength",
       "durableAt",
     ]) &&
-      manifestKey(ref.objectKey, archive.recordingId) &&
-      opaque(ref.objectVersion) &&
+      manifestKey(ref.objectKey, archive, ref.checksum) &&
+      typeof ref.objectVersion === "string" && /^[\x21-\x7e]{1,500}$/.test(ref.objectVersion) &&
       hex(ref.checksum) &&
       integer(ref.byteLength) &&
       ref.byteLength > 0 &&
