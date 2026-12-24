@@ -84,10 +84,62 @@ const zhTW = {
   payments: "付款方式管理",
   history: "行程紀錄",
   changedSession: "登入狀態或聯絡手機已變更，請重新操作。",
+  accountDeletionPublicBadge: "公開資訊",
+  accountDeletionHeading: "刪除帳號說明與申請入口",
+  accountDeletionIntro:
+    "本頁說明「智行乘客」App 與乘客網頁的帳號刪除方式、實際清除與保留的資料範圍，以及有未結清款項時的處理方式。帳號刪除須由本人登入後於「我的帳號」操作，本頁不提供免登入直接刪除。",
+  accountDeletionAppStepsTitle: "在智行乘客 App 刪除帳號",
+  accountDeletionAppStep1: "開啟智行乘客 App 並登入您的帳號。",
+  accountDeletionAppStep2: "從預約首頁進入「我的帳號」。",
+  accountDeletionAppStep3:
+    "點選「刪除帳號」，閱讀說明後點選「確認刪除帳號」（亦可點選「保留帳號」取消）。",
+  accountDeletionWebStepsTitle: "在乘客網頁刪除帳號",
+  accountDeletionWebStep1:
+    "點選下方「前往登入」，以您原本綁定的登入方式完成登入。",
+  accountDeletionWebStep2:
+    "登入完成後系統會先導向叫車首頁；請接著前往「我的帳號」（/account），或回到本頁點選「前往我的帳號」。",
+  accountDeletionWebStep3:
+    "在「我的帳號」頁面最下方點選「刪除帳號」，閱讀說明後點選「確定刪除帳號」（亦可點選「取消」放棄操作）。",
+  accountDeletionActionsTitle: "線上申請入口與客服協助",
+  accountDeletionGoLogin: "前往登入",
+  accountDeletionGoAccount: "前往我的帳號",
+  accountDeletionSupportHint: "若無法登入帳號或需要人工協助，請致電客服專線：",
+  accountDeletionClearedTitle: "刪除後會立即清除或停用的資料",
+  accountDeletionClearedProfile:
+    "帳號個人資料與聯絡設定：清空顯示名稱、聯絡手機、已驗證手機與已驗證 Email，重設聯絡手機驗證狀態與聯絡同意，並將帳號狀態標記為已刪除。",
+  accountDeletionClearedLogins:
+    "所有登入方式綁定：刪除已綁定的手機、Email、Google、Facebook、LINE 等登入身分，刪除後無法再以原帳號登入。",
+  accountDeletionClearedSessions:
+    "登入工作階段與裝置資訊：撤銷所有登入工作階段，並清除工作階段內記錄的裝置瀏覽器資訊（User-Agent）。",
+  accountDeletionClearedAppLocal:
+    "App 端本機儲存（於 App 內刪除時）：清除裝置本機的工作階段與待完成綁卡暫存資料，並嘗試向伺服器註銷當前裝置推播（註銷成功時清除本機推播紀錄並將後端裝置狀態標記為停用；若推播註銷未確認，刪除帳號仍會繼續執行）。",
+  accountDeletionRetainedTitle: "刪除後仍會保留的資料",
+  accountDeletionRetainedAccount:
+    "匿名化帳號骨幹與同意版本：保留內部帳號識別碼、建立與刪除時間、曾同意的服務條款／隱私權政策／費用說明版本號，以及已撤銷的工作階段紀錄（不含裝置瀏覽器資訊）。",
+  accountDeletionRetainedTrips:
+    "行程、預約、派單與電子乘車證明：保留預約紀錄、車資試算快照、歷史訂單（含下單當下寫入訂單的乘客聯絡姓名與電話快照）、派單與通知關聯紀錄，以及電子乘車證明（含上下車地點、時間與車資）。",
+  accountDeletionRetainedPayments:
+    "付款與綁卡紀錄：保留付款與扣款紀錄；現行帳號刪除流程不會清除既有綁卡代幣紀錄，亦不會自動向金流商發起解除綁卡（如需先移除卡片，請於刪除帳號前在「付款方式管理」自行刪除）。",
+  accountDeletionRetainedComplaints:
+    "客訴、評價與系統稽核紀錄：保留過往客訴案件、行程評價、相關聯繫同意紀錄與系統稽核日誌。",
+  accountDeletionRetainedAuthPush:
+    "驗證與推播裝置歷史紀錄：保留 OTP 雜湊驗證紀錄、第三方授權交易紀錄，以及伺服器端推播裝置紀錄（含裝置推播 token；於多裝置登入或網頁版刪除時，其他裝置之推播紀錄不會於此流程自動清除）。",
+  accountDeletionRetentionPeriodNote:
+    "上述保留資料之實際保留期間與屆期清理方式尚未定案，將由發版方決定後另行公告於正式隱私權政策。",
+  accountDeletionUnpaidTitle: "有未結清款項或未完成行程時無法刪除",
+  accountDeletionUnpaidDetail:
+    "若帳號仍有尚未完成且未取消的行程，或已完成但尚未成功扣款／退款的行程，系統會拒絕刪除帳號並回滾操作（帳號與目前登入狀態均不會異動）。",
+  accountDeletionUnpaidStep1:
+    "如有尚未完成的預約或進行中行程，請先等待行程完成並完成扣款，或依現行取消方式取消行程。",
+  accountDeletionUnpaidStep2:
+    "如有扣款失敗或未結清款項，可先登入後至「付款方式管理」檢視卡片狀態，並致電客服專線協助確認與結清（更新卡片不會自動重新扣款既有的未付款行程）。款項結清後，即可重新執行刪除帳號。",
 } as const;
 export function t(key: keyof typeof zhTW) {
   return zhTW[key];
 }
 export function providerLabel(provider: string) {
   return zhTW[provider as keyof typeof zhTW] ?? provider;
+}
+export function supportCallLabel(phone: string) {
+  return `聯絡客服 ${phone}`;
 }

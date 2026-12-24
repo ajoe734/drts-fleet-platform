@@ -83,6 +83,7 @@ function createMediaAttachTracker() {
         ),
         admission_outcome: null,
         admission_status_code: null,
+        admission_error_code: null,
         ari_refusals: {
           unauthorized: "not_observed",
           unsupported_route: "not_observed",
@@ -156,6 +157,7 @@ function createMediaAttachTracker() {
         obs.admission_failure ?? (accepted ? "accepted" : "http_error");
       attach.admission_status_code =
         obs.status_code ?? obs.upstream_status_code ?? null;
+      attach.admission_error_code = obs.error_code ?? null;
       if (accepted) bind(owner, obs.admitted_session_sha256);
     },
 

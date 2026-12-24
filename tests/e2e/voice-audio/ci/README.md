@@ -15,18 +15,34 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
   --worker-source apps/voice-media-worker \
   --api-source apps/api \
   --schema-source infra/migrations \
-  --missing-modules ASTERISK,COMPOSE,FAULT,RTP,SCENARIO \
+  --missing-modules ASTERISK,COMPOSE,FAULT \
   --out "$RUNNER_TEMP/voice-audio-offline"
 ```
 
-| 參數                                                 | 用途                                                                                                     |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `--candidate`                                        | 完整的 PR head SHA，40 位小寫十六進位，不能全為零                                                        |
-| `--worker-source`、`--api-source`、`--schema-source` | 各元件的原始碼目錄，可以在不同 checkout。入口各自量測 HEAD，缺一個就停止，不以候選值代填                 |
-| `--missing-modules`                                  | 尚未交付的模組，以逗號分隔。沒有缺件時明寫 `none`，空值會被拒絕，避免未設定的變數被當成沒有缺件          |
-| `--out`                                              | 空目錄或尚未建立的目錄，須在 checkout 之外或已被 Git 忽略                                                |
-| `--repo`                                             | 候選 checkout，預設為目前目錄                                                                            |
-| `--collect-timeout-seconds`、`--run-timeout-seconds` | 收集與實跑兩個階段各自的總時限，預設 300 與 600 秒。兩者相加須小於工作本身的時限，逾時後才來得及寫出摘要 |
+| 參數                                                 | 用途                                                                                                         |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `--candidate`                                        | 完整的 PR head SHA，40 位小寫十六進位，不能全為零                                                            |
+| `--worker-source`、`--api-source`、`--schema-source` | 各元件的原始碼目錄，可以在不同 checkout。入口各自量測 HEAD，缺一個就停止，不以候選值代填                     |
+| `--missing-modules`                                  | [尚未交付的模組](#缺件模組)，以逗號分隔。沒有缺件時明寫 `none`，空值會被拒絕，避免未設定的變數被當成沒有缺件 |
+| `--out`                                              | 空目錄或尚未建立的目錄，須在 checkout 之外或已被 Git 忽略                                                    |
+| `--repo`                                             | 候選 checkout，預設為目前目錄                                                                                |
+| `--collect-timeout-seconds`、`--run-timeout-seconds` | 收集與實跑兩個階段各自的總時限，預設 300 與 600 秒。兩者相加須小於工作本身的時限，逾時後才來得及寫出摘要     |
+
+### 缺件模組
+
+以 `origin/dev` 的 `1dee64222ec22f4bd20dff490223db727e297e99` 核對。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案。
+
+| 模組     | 缺件 | dev 上的依據                                                                                                                                                                                                                                              | 尚缺                                                                                                                               |
+| -------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| ASTERISK | 是   | [asterisk/](../asterisk/README.md) 有就緒判讀、啟停、生命週期、ARI 探測與 driver，離線測試 14 檔                                                                                                                                                          | 原卡的隔離實撥程式 `asterisk/isolated/` 只在草稿 [#4409](https://github.com/ajoe734/drts-fleet-platform/pull/4409)                 |
+| COMPOSE  | 是   | [compose/](../compose/README.md) 有階段期限與清理、資源釘選與 smoke 計畫，離線測試 21 檔                                                                                                                                                                  | `tests/e2e/voice-audio/` 沒有唯一入口 `run.mjs`，`.github/workflows/` 沒有 `voice-audio-e2e.yml`                                   |
+| FAULT    | 是   | [faults/](../faults/README.md) 有排程、單次執行帳本、恢復判定與媒體證據核對，離線測試 10 檔                                                                                                                                                               | 沒有操作真實邊界的轉接，也沒有持久儲存。唯一的儲存實作 `createOfflineFaultStore` 只供離線單測，`executeFault` 在該目錄外沒有呼叫端 |
+| RTP      | 否   | 原卡 [#4400](https://github.com/ajoe734/drts-fleet-platform/pull/4400) 已合併為 `57af68074d760608d5ccbd6fa09bc41a2a646aa4`，含隔離實撥 [run-isolated.sh](../rtp/run-isolated.sh) 與判讀，離線測試 22 檔                                                   | 無。原卡已結案                                                                                                                     |
+| SCENARIO | 否   | 原卡 [#4396](https://github.com/ajoe734/drts-fleet-platform/pull/4396)、[#4422](https://github.com/ajoe734/drts-fleet-platform/pull/4422) 已合併為 `708f07b037ec96c3ae1783c0d15f9ab3396bc3b2`、`2b9a67c094c4ba13cd6568bb14adf892f280917f`，離線測試 11 檔 | 程式無缺件。原卡的交接驗收仍受產品缺陷阻擋，見[通話觀測轉接](../scenario/call-source.md#執行檢查)                                  |
+
+模組交付後，由接線者依同一標準移除名稱。[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 仍是五個模組的舊值，該檔不在 `VOICE-E2E-CI-001-DEV-22` 的寫入範圍，由原卡 `VOICE-E2E-CI-001` 接回時改用上表。
+
+### 執行步驟
 
 入口依序執行以下步驟，任一步失敗即以非零退出：
 
@@ -52,7 +68,7 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
 
 1. `discoverOfflineFiles` 取兩個根目錄下的 `*.test.mjs`、`*.test.ts` 與 `test_*.py`。排除專供 hosted 的 `*.hosted.test.*`。現有 `*.node.test.ts` 只包裝同名 `*.test.mjs`，計原始測試一次，缺原檔即拒絕。保留 [ci.yml](../../../../.github/workflows/ci.yml) 的 Python spike 專項與 isolated PostGIS D1 gate。後者的 `fixture.hosted.test.ts` 不能充當離線結果。
 2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 至少含一個非空字串。Node 和 Vitest 逐層保留 suite 至測試葉名。[Python](offline-results.md#python-unittest) 在計畫及報告中只接受單元素 `[TestCase.id()]`，完整保留空白和句點，例如 `["pkg.Sample.test_rate 1..5"]`。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
-3. `missingModules` 是呼叫端依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列。本基線保留 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
+3. `missingModules` 是呼叫端依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列，現況見[缺件模組](#缺件模組)。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
 4. `report` 必須含 `candidateSha`、`planSha256`、`status`、`files: [{ file, status }]`、`tests: [{ ...identity, status }]`。逐檔狀態取自實際套件或程序結束結果，保留所有回報列與重複項，缺席項不補值，不從逐案列推算檔案成功。執行器需先將 skip、todo、取消、程序失敗等分別映射為 `skipped`、`todo`、`cancelled`、`failed`，特別注意 Node 的 TAP `ok ... # SKIP`。只有執行、每個檔案及每案全為 `passed` 且一一對應才有 `offlinePassed: true`。未知欄位、格式錯誤、受損快照均拋錯。
 5. `expected` 固定取計畫長度。`executed` 只計唯一匹配的 `passed` 與 `failed`，另列 `passed`、`failed`、`skipped`、`todo`、`cancelled`。`missing` 分列 modules、files、tests，`issues` 回傳拒絕原因。重複項不給分，錯版本或錯雜湊整份不給分。即使逐案全過，漏檔或程序失敗仍拒絕。
 
@@ -77,7 +93,7 @@ timeout 20s pnpm exec prettier --check "$ci"
 | 漏檔、刪案、同數量重複替代、略過、取消、失敗、多案、錯 SHA、錯雜湊 | 對實跑結果逐項變更，`verifyOfflineReport` 九項均拒絕，分母保持 737。另驗空集合、縮小後重算摘要、檔案失敗及不合規欄位                                                             | `verdict.json` 的 mutations，以上 Node 單元 17/17、語法與格式檢查退出 0                   | 只核對規範化報告，採集與信任來源由 COMPOSE 控制 |
 | 接回與同版獨審                                                     | 此基線沒有既有 ci/discovery 入口。僅新增本模組、測試與說明，未改共用 CI                                                                                                          | 候選 SHA、PR 與重驗結果見原任務 handoff                                                   | Claude 獨審、必要 CI 與 dev 合併由既有流程追蹤  |
 
-合併後由原卡 `VOICE-E2E-CI-001` 接回正式選案、預算、授權、隱私、清理與 workflow 提案。[COMPOSE](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 保有唯一啟動及接線權。這裡不啟動測試、不登錄另一套案例，也不依賴尚未合併的 SCENARIO 介面。
+合併後由原卡 `VOICE-E2E-CI-001` 接回正式選案、預算、授權、隱私、清理與 workflow 提案。[COMPOSE](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 保有唯一啟動及接線權。這裡不啟動測試、不登錄另一套案例，也不依賴 SCENARIO 介面。
 
 ## VOICE-E2E-CI-001-DEV-9 選案修復
 
@@ -252,7 +268,7 @@ timeout 25s pnpm exec prettier --parser yaml --check "$ci/hosted-workflow.yml.ex
 | ---- | ----- | ----- | ----- | ---- | ---- | ---- | ---- | ------ |
 | 108  | 3,644 | 3,644 | 3,644 | 0    | 0    | 0    | 0    | 0      |
 
-應跑案例為 Node 3,144、Vitest 403、Python 97。計畫摘要 `5db2758c59b4f507e9ce76eb1b7135216fd1443ae8be870a1b095dc0859845ca`，收據摘要 `8ea834d6d6af5ea757641cc6bcf471ebec9d33f9f854b6df662792f1b0f37569`。缺件仍列 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。之後的提交在摘要加列計畫外案例的名稱、讓收集階段指出 Vitest 漏掉的檔名並補上漏檔負例、合併 `origin/dev` 的 `bc170a1471af90278e127ab177b41f68952c4ab1`，並補上本節。合併後清單增為 109 檔、3,959 案，增加的都是 Node 案例。最終候選另跑一次完整清單，結果見本卡 handoff，證據在工作樹 `.local/VOICE-E2E-CI-001-DEV-21/<短 SHA>/`。
+應跑案例為 Node 3,144、Vitest 403、Python 97。計畫摘要 `5db2758c59b4f507e9ce76eb1b7135216fd1443ae8be870a1b095dc0859845ca`，收據摘要 `8ea834d6d6af5ea757641cc6bcf471ebec9d33f9f854b6df662792f1b0f37569`。該次傳入的缺件是當時的五個模組，現況見[缺件模組](#缺件模組)。之後的提交在摘要加列計畫外案例的名稱、讓收集階段指出 Vitest 漏掉的檔名並補上漏檔負例、合併 `origin/dev` 的 `bc170a1471af90278e127ab177b41f68952c4ab1`，並補上本節。合併後清單增為 109 檔、3,959 案，增加的都是 Node 案例。最終候選另跑一次完整清單，結果見本卡 handoff，證據在工作樹 `.local/VOICE-E2E-CI-001-DEV-21/<短 SHA>/`。
 
 | 驗收項           | 依據與修改位置                                                                           | 驗證結果                                                                                                                                                                                                                                                      |
 | ---------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -269,4 +285,45 @@ timeout 25s pnpm exec prettier --parser yaml --check "$ci/hosted-workflow.yml.ex
 
 收集另有兩個既有檔案的特性須保留：[rtp/capture-window-validation.test.mjs](../rtp/capture-window-validation.test.mjs) 只在自己是主程式時登錄案例，[rtp/playback-cutoff.test.mjs](../rtp/playback-cutoff.test.mjs) 缺少 `--experimental-transform-types` 時會重新啟動自己並真的執行案例。因此收集器以 `--import` 預載登錄器，並直接帶上該旗標。
 
-未驗範圍：未執行 hosted 工作流，未啟動 SIP、PBX、資料庫或付費服務，結果不計入 D2。接回時，待 `VOICE-E2E-SCENARIO-001` 完成，由原卡以此入口對最終候選重跑，正式 workflow 接線由 COMPOSE 負責。Claude2 同版獨審、必要 CI 與 dev 合併由候選流程追蹤。
+未驗範圍：未執行 hosted 工作流，未啟動 SIP、PBX、資料庫或付費服務，結果不計入 D2。納入 SCENARIO 後的完整重跑見 [DEV-22](#voice-e2e-ci-001-dev-22-納入情境測試的完整離線回歸)，正式 workflow 接線由 COMPOSE 負責。Claude2 同版獨審、必要 CI 與 dev 合併由候選流程追蹤。
+
+## VOICE-E2E-CI-001-DEV-22 納入情境測試的完整離線回歸
+
+原卡 `VOICE-E2E-CI-001` 保留相依、交付及外部驗收，本卡未改原卡或其候選。基準為 fetch 後的 `origin/dev` `1dee64222ec22f4bd20dff490223db727e297e99`，以 `git merge-base --is-ancestor` 確認包含 `2b9a67c094c4ba13cd6568bb14adf892f280917f`（SCENARIO）與 `5b5f1109a0211bfc105d89c4706d4a7ab5d313c2`（DEV-21）。完整清單在基準上一次全過，因此本卡只更新本文，沒有修改入口、收集器或測試。
+
+在本 VM 重跑時，乾淨 checkout 須以鎖定的 worktree 建立。supervisor 的維護工作會移除閒置且未鎖定的 worktree。本輪第一次未鎖定，安裝途中 checkout 就被移除，鎖定後未再發生。用完請解鎖並移除。
+
+```sh
+sha=$(git rev-parse HEAD)
+git worktree add --lock --detach /tmp/voice-offline "$sha" && cd /tmp/voice-offline
+pnpm install --frozen-lockfile
+pnpm --filter '@drts/api^...' run build
+timeout 960s node tests/e2e/voice-audio/ci/run-offline.mjs \
+  --candidate "$sha" \
+  --worker-source apps/voice-media-worker \
+  --api-source apps/api \
+  --schema-source infra/migrations \
+  --missing-modules ASTERISK,COMPOSE,FAULT \
+  --out "$evidence/run"   # checkout 以外的新目錄
+```
+
+基準的結果如下，Node 22.23.2、Vitest 4.1.4、Python 3.12.3，退出碼 0，全程 5 分 32 秒。
+
+| 檔案 | 應跑  | 實跑  | 通過  | 失敗 | 略過 | todo | 取消 | 未發現 |
+| ---- | ----- | ----- | ----- | ---- | ---- | ---- | ---- | ------ |
+| 114  | 4,155 | 4,155 | 4,155 | 0    | 0    | 0    | 0    | 0      |
+
+應跑案例為 Node 3,638、Vitest 403、Python 114，其中 `scenario/` 11 檔 363 案。計畫摘要 `e654199dab8f185592ed207811545d6a5bec12a8547af2ad92344942316fb590`，收據摘要 `4b0fb2d4e0827c7d3583848326d9fc50c60bcd426d9c1944935803d5cfe44b7d`。提交本文會改變 SHA，因此最終候選另跑一次完整清單，數字與收據摘要見本卡 handoff。證據在主 repo 的 `.local/VOICE-E2E-CI-001-DEV-22/<短 SHA>/`。
+
+| 驗收項               | 核對方式                                                                                                             | 基準結果                                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 選案分母             | `denominator.mjs` 只用 `git ls-files` 的 glob 取得 121 檔，扣除 6 個 `*.node.test.ts` 包裝與 1 個 `*.hosted.test.ts` | 114 檔，與 `discoverOfflineFiles` 及 `plan.json` 逐檔相同                                                                              |
+| 五項 SHA 與收據      | `recheck.mjs` 讀取 `receipt.json` 原始位元組，再交 `verifyOfflineReceipt` 核對                                       | checkout、worker、api、schema 在 pins、收據、摘要三處都等於候選，`offlinePassed` 為 true                                               |
+| 漏一檔               | 從收據移除 `scenario/call-source.test.mjs`，重新編碼並計算摘要                                                       | 拒絕，`missing_file`、`missing_test`，應跑維持 4,155，未發現 32                                                                        |
+| 略過一案             | 將一案改為 `skipped`，重新編碼並計算摘要                                                                             | 拒絕，`test_not_passed`，略過 1、通過 4,154                                                                                            |
+| 更換候選 SHA         | 依序為收據只換候選、收據五項全換、控制端只換候選、控制端五項全換，另以前一個 commit 執行入口                         | 依序為整份 0 分、`checkout_mismatch`、`candidate_mismatch`、`digest_mismatch`。入口在收集前以 `checkoutSha: candidate_mismatch` 退出 1 |
+| 沿用舊摘要的改動收據 | 改動位元組但保留原摘要                                                                                               | 拋出 `artifact_digest_mismatch`                                                                                                        |
+| 既有 ci 測試         | `node --test tests/e2e/voice-audio/ci/*.test.mjs`                                                                    | 260/260，失敗、取消、略過、todo 各 0                                                                                                   |
+| 引用路徑             | `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`                             | 首個候選 `d544a0108` 有 2 件：缺件表把 COMPOSE 尚未交付的兩個檔案寫成完整路徑，被視為引用不存在的檔案。改為既有目錄加檔名後 0 件       |
+
+未驗範圍：只做限時離線檢查，未啟動 SIP、PBX、資料庫、服務、瀏覽器或 Docker，未執行 hosted 或付費呼叫，也未改 workflow。結果不計入 D2、真通話或 86 案通過數。合併後接回原卡 `VOICE-E2E-CI-001` 的 `offline_no_skip`。hosted 核准、預算與隱私仍由原卡等待具名回執。

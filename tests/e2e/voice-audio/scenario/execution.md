@@ -1,6 +1,6 @@
 # 案例步驟的事件驅動播放
 
-`VOICE-E2E-SCENARIO-001-DEV-2` 的初版基準為 `610d5af78d638c78b8a8c5f5c56624a199d32911`，重新交審時合入 `origin/dev` 的 `05fc69bf8541c03ffaa13dc705013565b9c9e3a7`。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。
+`VOICE-E2E-SCENARIO-001-DEV-2` 的初版基準為 `610d5af78d638c78b8a8c5f5c56624a199d32911`，重新交審時合入 `origin/dev` 的 `05fc69bf8541c03ffaa13dc705013565b9c9e3a7`。[時間線](./timeline.mjs) 和 `35df13f3c9291f1d93fbaf20f91bf37b23a61768` 相同。原卡 `VOICE-E2E-SCENARIO-001` 保留正式 UA 接線、受控 hosted 通話與交接驗收。本卡只處理行程內的案例步驟。實際 UA、PBX、Voice API 與 provider 的觀測由[通話觀測轉接](./call-source.md)接到這個介面。
 
 ## 原卡接回位置
 
@@ -26,7 +26,7 @@ const result = await executeCase({
 2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
 3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
 4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
-5. `send(command)` 是同步接收端，負責接收一次 `play`，失敗時拋錯。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
+5. `send(command)` 是同步接收端，接收 `play` 或 `hangup`，失敗時拋錯。`hangup` 只在案例的 `pstn_hangup` 步驟送出一次，不帶媒體，仍須觀測到 `sip_bye` 才算完成。`steps_complete` 表示最後一段已送出，不代表已播完。以下說明 `play`。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
 
 `send` 內同步呼叫 `playback()` 時，執行器仍立即讀取當下快照，沿用同通話、時間、播放識別及世代檢查。有效的 `cancelled` 使該識別永久失效，較新世代會阻擋其他識別的舊世代快照。這些通知不會改寫已結束的 `mediaWait`、重入發送或排入下一輪。
@@ -42,6 +42,7 @@ const result = await executeCase({
 | 完整回讀、更正、追問   | `proposal_presented` 必須有世代。直接回覆的快照要符合 `proposalIdHash`、`proposalVersion`、`playbackIdHash` 和世代。追問後的新播音仍受原提案、世代與期限約束。已決定或被取代的提案不可繼續。一般澄清用快照的 `eventRef` 對齊問題。    |
 | C04、R05 插話          | 只在 `playing` 且實測 `atMs > startedAtMs` 時交出。C04 按 `evt_c04_rb_start` 及明訂的 1150 ms 位置比對，不能等完整回讀。R05 沒有指定偏移，需先觀察 `tool_call_completed` 及 `operationIdHash`，插話後等同操作的 `receipt_committed`。 |
 | H08 交接               | `handoff_requested` 綁定 attempt 和租約期限。`handoff_connected` 僅表示接聽。由正式 reducer 核對同 attempt 的 `handoff_media_ack`、席位通道、lease、owner、順序與時限。無人接聽到期為 `no_answer`。有效 ACK 後仍缺雙向互聽證據。      |
+| R09 乘客掛斷           | 已受理的操作（帶 `operationIdHash` 的 `tool_call_completed`）後送 `hangup`，等 `evt_r09_hangup` 的 `sip_bye`，再停在尚無觀測的掛斷後稽核。其他時點的掛斷一律 `call_ended`。                                                           |
 | 未有正式觀測對應的步驟 | `unsupported_event_ref` 列出步號與參照，例如 H08 的 `evt_h08_two_way`。不推測探測、故障、人工或稽核結果。                                                                                                                             |
 
 回傳的 `reason` 說明停止位置。`steps_complete` 只表示步驟走完。`commands` 是發出的指令，`state.waits` 與 `mediaWaits` 保留起迄、到期與最後觀測。來源先結束時，尚未完成的正式等待維持 reducer 原值，`runTimeline([], state).gaps` 列出缺事件。`rejections` 保留同通話被拒的觀測。資料僅供行程內診斷，勿將原始觀測公開。介面違約或接收端例外（含 `send` 內先同步觸發終止回呼再拋錯）會使 Promise 拒絕，並照常清理訂閱、鬧鐘與中止監聽，呼叫端應保留失敗。

@@ -26,6 +26,28 @@ const EMPTY_TURN_GRACE_MS = 3_000;
 const EMPTY_TURN_PROMPT =
   "[EMPTY_TURN] 請依目前進度立即用語音回應來電者。這是系統提醒，不是來電者的答覆，不代表同意、拒絕或更正。不要呼叫 respond_to_confirmation。";
 
+// Fixed prompts that ask the model to speak now. They never carry an event
+// payload, caller text or a proposal identifier.
+const SPOKEN_EVENT_PROMPTS: Readonly<Record<string, string>> = {
+  confirmation_answer_discarded:
+    "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音只問一個問題：是否同意剛才覆誦的內容。不得改問是否取消、更改或其他事項，也不要重述摘要。不要呼叫 respond_to_confirmation。",
+  confirmation_answer_retry_limit:
+    "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。",
+  confirmation_handoff_requested:
+    "[CONFIRMATION_HANDOFF_REQUESTED] 多次無法取得明確答覆，系統已登記轉接真人。這筆需求尚未確認，不要說已完成。請立即用語音告知來電者正在等候真人協助。不要再呼叫 request_handoff 或 respond_to_confirmation。",
+  confirmation_handoff_unavailable:
+    "[CONFIRMATION_HANDOFF_UNAVAILABLE] 多次無法取得明確答覆，目前也無法轉接真人。這筆需求尚未確認，不要說已完成或已排隊。請立即用語音告知來電者，並詢問是否改約專人回電或稍後再撥。不要呼叫 respond_to_confirmation。",
+};
+
+// The transcription is sent independently of the tool call and the end of
+// the turn, and the provider may omit the mark at its end. Without that mark
+// a pause proves nothing: 好 may still be followed by 不要. Then use the whole
+// limit, and only a text which has not changed for the last part of it.
+const TRANSCRIPT_LIMIT_MS = 2_500;
+const TRANSCRIPT_PAUSE_MS = 800;
+const TRANSCRIPT_FINISHED_PAUSE_MS = 200;
+const MAX_TRANSCRIPT_CHARS = 500;
+
 type JsonObject = Record<string, unknown>;
 
 interface Connection {
@@ -83,6 +105,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private responseId: string | null = null;
   private mutedTurn = false;
   private emittedAudio = false;
+  private audioDone = false;
   private receivedToolCall = false;
   private canNudge: (() => boolean) | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -95,11 +118,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   // Continuous-stream tool IDs identify outputs, never the triggering input.
   private isolatedInstructions: string | undefined;
   private isolatedInputSent = false;
+  private isolatedTurnEnded = false;
+  // Only kept in memory for this one answer. Never log or forward it.
+  private isolatedTranscript = { text: "", finished: false };
+  private onIsolatedTranscript: (() => void) | undefined;
   private evaluation:
     | {
-        close: () => void;
+        close: (report?: boolean) => void;
         callId: string;
-        submit?: (result: VoiceToolExecutionResult) => void;
+        transcript: () => Promise<string | undefined>;
+        submit?: (result: VoiceToolExecutionResult, relay: boolean) => void;
       }
     | undefined;
 
@@ -320,9 +348,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     }, EMPTY_TURN_GRACE_MS);
   }
 
+  /** `onUnresolved` reports a judgment which ended without any decision,
+   * unless this connection itself is going away. */
   requestConfirmationDecision(
     input: NativeConfirmationInput,
     signal: AbortSignal,
+    onUnresolved?: () => void,
   ): void {
     signal.throwIfAborted();
     const parent = this.connection;
@@ -332,7 +363,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       !input.audio.length
     )
       throw new Error("Gemini confirmation input unavailable");
-    this.evaluation?.close();
+    this.evaluation?.close(false);
     // Reuse the configured endpoint, model, token refresh and PCM encoder.
     // No previous turns, session resumption, acoustic history or other tools.
     const child = new GeminiLiveDuplexSession((url, headers) => {
@@ -344,18 +375,26 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     child.isolatedInstructions = input.instructions;
     const callId = `confirmation_${input.requestId}`;
     const proposalCancel = new AbortController();
+    const active = AbortSignal.any([signal, proposalCancel.signal]);
     let submitted = false;
-    const close = () => {
-      if (this.evaluation?.close !== close) return;
+    const close = (report = true) => {
+      const evaluation = this.evaluation;
+      if (evaluation?.close !== close) return;
       this.evaluation = undefined;
       clearTimeout(deadline);
-      signal.removeEventListener("abort", close);
+      signal.removeEventListener("abort", expire);
       if (!submitted) proposalCancel.abort();
       child.terminate();
+      if (report && !evaluation.submit) onUnresolved?.();
     };
-    const deadline = setTimeout(close, 10_000);
-    signal.addEventListener("abort", close, { once: true });
-    this.evaluation = { callId, close };
+    const expire = () => close();
+    const deadline = setTimeout(expire, 10_000);
+    signal.addEventListener("abort", expire, { once: true });
+    this.evaluation = {
+      callId,
+      close,
+      transcript: () => child.awaitIsolatedTranscript(active),
+    };
     const current = () =>
       this.evaluation?.close === close &&
       this.connection === parent &&
@@ -385,30 +424,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const wireId = event.callId.slice(event.callId.indexOf(":") + 1);
       const isConfirmationCurrent = () =>
         current() && child.toolCalls.get(wireId) === "respond_to_confirmation";
-      evaluation.submit = (result) => {
+      evaluation.submit = (result, relay) => {
         try {
-          if (!isConfirmationCurrent()) return;
+          if (!isConfirmationCurrent())
+            throw new Error("Gemini Live tool call is no longer active");
           submitted = true;
           child.submitToolResult(event.callId, result);
-          // Only the isolated connection knows the function ID. Relay the
-          // actual result to the continuing call as context, never as a
-          // response to an unrelated function on that socket.
-          if (this.connection === parent)
-            this.send({
-              clientContent: {
-                turns: [
-                  {
-                    role: "user",
-                    parts: [
-                      {
-                        text: `[CONFIRMATION_RESULT] ${JSON.stringify(result)}`,
-                      },
-                    ],
-                  },
-                ],
-                turnComplete: true,
-              },
-            });
+          if (relay && this.connection === parent)
+            this.relayConfirmationResult(result);
         } finally {
           close();
         }
@@ -419,7 +442,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         responseId: `${input.requestId}:${event.responseId}`,
         confirmationRequestId: input.requestId,
         isConfirmationCurrent,
-        confirmationSignal: AbortSignal.any([signal, proposalCancel.signal]),
+        confirmationSignal: active,
       });
     });
     void child
@@ -431,7 +454,60 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         child.send({ realtimeInput: { activityEnd: {} } });
         child.isolatedInputSent = true;
       })
-      .catch(close);
+      .catch(expire);
+  }
+
+  /** What the caller was heard to say in the answer behind this decision,
+   * from the provider's input transcription rather than from the model that
+   * chose the tool arguments. Undefined if that cannot be established. */
+  async confirmationTranscript(callId: string): Promise<string | undefined> {
+    return callId === this.evaluation?.callId
+      ? this.evaluation.transcript()
+      : undefined;
+  }
+
+  private awaitIsolatedTranscript(
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      let pause: ReturnType<typeof setTimeout> | undefined;
+      const finish = (text?: string) => {
+        clearTimeout(pause);
+        clearTimeout(limit);
+        signal.removeEventListener("abort", abandon);
+        this.onIsolatedTranscript = undefined;
+        resolve(text);
+      };
+      const abandon = () => finish();
+      let settled: string | undefined;
+      const limit = setTimeout(() => finish(settled), TRANSCRIPT_LIMIT_MS);
+      const check = () => {
+        const { text, finished } = this.isolatedTranscript;
+        clearTimeout(pause);
+        settled = undefined;
+        if (text.trim())
+          pause = setTimeout(
+            () => {
+              settled = text;
+              if (finished) finish(text);
+            },
+            finished ? TRANSCRIPT_FINISHED_PAUSE_MS : TRANSCRIPT_PAUSE_MS,
+          );
+      };
+      if (signal.aborted) return abandon();
+      signal.addEventListener("abort", abandon, { once: true });
+      this.onIsolatedTranscript = check;
+      check();
+    });
+  }
+
+  /** Give the continuing call the actual result as context, never as a
+   * response to an unrelated function on that socket. */
+  relayConfirmationResult(result: VoiceToolExecutionResult): void {
+    this.sendClientText(
+      `[CONFIRMATION_RESULT] ${JSON.stringify(result)}`,
+      true,
+    );
   }
 
   cancelResponse(responseId = this.responseId): void {
@@ -461,9 +537,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
-  submitToolResult(callId: string, result: VoiceToolExecutionResult): void {
+  /** Only an isolated decision can be answered without telling the main
+   * dialogue, when the route asks the caller again instead. */
+  submitToolResult(
+    callId: string,
+    result: VoiceToolExecutionResult,
+    relay = true,
+  ): void {
     if (callId === this.evaluation?.callId) {
-      this.evaluation.submit?.(result);
+      this.evaluation.submit?.(result, relay);
       return;
     }
     this.sendToolResponse(callId, result as unknown as JsonObject);
@@ -471,14 +553,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   appendApplicationEvent(event: DurableApplicationEvent): void {
     if (!this.connection?.sessionReady) return;
-    // Only these fixed prompts request speech. Never echo an event payload,
-    // caller text or a proposal identifier into the recovery turn.
-    const prompt =
-      event.event_type === "confirmation_answer_discarded"
-        ? "[CONFIRMATION_ANSWER_DISCARDED] 沒有取得可用的答覆，不代表同意、拒絕或更正。請立即用語音請來電者再明確回答一次。不要呼叫 respond_to_confirmation。"
-        : event.event_type === "confirmation_answer_retry_limit"
-          ? "[CONFIRMATION_ANSWER_RETRY_LIMIT] 仍未取得可用的答覆，不代表同意、拒絕或更正。請呼叫 present_confirmation 由系統重新覆誦，或開口詢問來電者是否要轉真人。"
-          : undefined;
+    const prompt = Object.hasOwn(SPOKEN_EVENT_PROMPTS, event.event_type)
+      ? SPOKEN_EVENT_PROMPTS[event.event_type]
+      : undefined;
     if (prompt) this.cancelEmptyTurnNudge();
     this.sendClientText(
       prompt ??
@@ -550,6 +627,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                   realtimeInputConfig: {
                     automaticActivityDetection: { disabled: true },
                   },
+                  inputAudioTranscription: {},
                 }
               : {}),
             tools: [{ functionDeclarations }],
@@ -599,10 +677,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (
         this.isolatedInstructions &&
         ((!this.isolatedInputSent &&
-          (message.toolCall || message.serverContent)) ||
+          (message.toolCall ||
+            message.serverContent ||
+            message.inputTranscription)) ||
           message.toolCallCancellation ||
-          asObject(message.serverContent)?.interrupted ||
-          asObject(message.serverContent)?.turnComplete)
+          asObject(message.serverContent)?.interrupted)
       ) {
         this.disconnect("closed_by_provider");
         return;
@@ -622,6 +701,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       const content = asObject(message.serverContent);
+      if (this.isolatedInstructions)
+        this.receiveIsolatedTranscript(
+          asObject(content?.inputTranscription) ??
+            asObject(message.inputTranscription),
+        );
       if (content?.interrupted === true) this.muteCurrentTurn();
       const calls = asObject(message.toolCall)?.functionCalls;
       if (Array.isArray(calls))
@@ -629,12 +713,40 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const parts = asObject(content?.modelTurn)?.parts;
       if (Array.isArray(parts)) this.receiveAudio(connection, parts);
       if (this.connection !== connection) return;
+      // turnComplete may wait for the assumed end of the playback.
+      if (content?.generationComplete === true) this.finishAudio();
+      if (this.connection !== connection) return;
       if (!this.mutedTurn) this.receiveUsage(asObject(message.usageMetadata));
-      if (this.connection === connection && content?.turnComplete === true)
-        this.finishTurn();
+      if (this.connection === connection && content?.turnComplete === true) {
+        if (this.isolatedInstructions) this.finishIsolatedTurn();
+        else this.finishTurn();
+      }
     } catch {
       this.fail(connection, "Invalid Gemini Live message");
     }
+  }
+
+  // Gemini ends the turn within milliseconds of the function call, long
+  // before the API can answer it. That boundary completes the decision. It
+  // does not withdraw it. A turn without a call has nothing left to wait for.
+  private finishIsolatedTurn(): void {
+    if (!this.toolCalls.size || this.isolatedTurnEnded) {
+      this.disconnect("closed_by_provider");
+      return;
+    }
+    this.isolatedTurnEnded = true;
+  }
+
+  private receiveIsolatedTranscript(transcription: JsonObject | null): void {
+    if (!transcription) return;
+    const heard = this.isolatedTranscript;
+    if (typeof transcription.text === "string")
+      heard.text = (heard.text + transcription.text).slice(
+        0,
+        MAX_TRANSCRIPT_CHARS,
+      );
+    heard.finished = transcription.finished === true;
+    this.onIsolatedTranscript?.();
   }
 
   private startTurn(): string {
@@ -810,6 +922,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
     const empty = !emittedAudio && !this.receivedToolCall;
+    this.finishAudio();
     const openedThisTurn = new Set(this.turnToolCallIds);
     this.resetTurn();
     for (const id of this.toolCalls.keys()) {
@@ -820,21 +933,28 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (empty && muted) this.nudgeHeld = true;
     else if (empty) this.scheduleEmptyTurnNudge();
     if (!responseId || muted) return;
-    if (emittedAudio)
-      this.emit({
-        kind: "audio_output_done",
-        responseId,
-        itemId: responseId,
-        outputIndex: 0,
-        contentIndex: 0,
-      });
     this.emit({ kind: "response_terminal", responseId, status: "completed" });
+  }
+
+  private finishAudio(): void {
+    const responseId = this.responseId;
+    if (!responseId || !this.emittedAudio || this.mutedTurn || this.audioDone)
+      return;
+    this.audioDone = true;
+    this.emit({
+      kind: "audio_output_done",
+      responseId,
+      itemId: responseId,
+      outputIndex: 0,
+      contentIndex: 0,
+    });
   }
 
   private resetTurn(): void {
     this.responseId = null;
     this.mutedTurn = false;
     this.emittedAudio = false;
+    this.audioDone = false;
     this.receivedToolCall = false;
     this.outputSum = 0;
     this.outputCount = 0;
@@ -849,7 +969,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private disconnect(reason?: NativeVoiceEndedReason): void {
     this.cancelEmptyTurnNudge();
-    this.evaluation?.close();
+    this.evaluation?.close(false);
     const connection = this.connection;
     const oldResponse = this.responseId;
     const alreadyCancelled = this.mutedTurn;

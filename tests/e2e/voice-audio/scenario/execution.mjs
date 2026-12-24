@@ -9,9 +9,10 @@ import {
 
 // Only bind observations the timeline actually understands. A reference to a
 // fault, audit or human check is not permission to execute or simulate it.
-const eventTypes = new Map([
+export const eventTypes = new Map([
   ["authoritative_readback", "proposal_presented"],
   ["async_tool_result", "tool_call_completed"],
+  ["operation_accepted_event", "tool_call_completed"],
   ["durable_application_event", "receipt_committed"],
   ["pstn_hangup", "sip_bye"],
 ]);
@@ -63,7 +64,8 @@ function* instructions(steps) {
     if (!type) return { step, reason: "unsupported_event_ref" };
     const target = { type, eventRef };
     if (type === "receipt_committed") target.operationIdHash = operationIdHash;
-    const observed = yield { step, target };
+    // The caller really hangs up. Only the observed BYE completes the step.
+    const observed = yield { step, target, hangup: type === "sip_bye" };
     if (type === "proposal_presented") {
       if (!observed.playbackGeneration)
         return { step, reason: "missing_playback_generation" };
@@ -227,6 +229,25 @@ export async function executeCase({
       mediaWaits.push(pending.mediaWait);
     }
     disarm = clock.at(pending.deadlineMs, wake);
+    if (pending.hangup)
+      dispatch({
+        type: "hangup",
+        case_id: caseId,
+        callIdHash,
+        sessionIdHash: state.calls[callIdHash].sessionIdHash,
+        atMs: state.atMs,
+      });
+  }
+
+  function dispatch(command) {
+    commands.push(command);
+    sending = true;
+    try {
+      send(structuredClone(command));
+    } finally {
+      sending = false;
+    }
+    if (deferred) settle(deferred);
   }
 
   // Rejected events leave reducer time untouched. Always advance it from
@@ -271,7 +292,11 @@ export async function executeCase({
   }
 
   function afterAcceptedEvent(event) {
-    if (event.type === "sip_bye") return finish("call_ended");
+    const wait = state.waits.at(-1);
+    const observed = pending.target && wait.status === "observed";
+    // A hangup the case asked for leads to its next step. Any other BYE ends it.
+    if (event.type === "sip_bye" && !(pending.hangup && observed))
+      return finish("call_ended");
     if (event.type === "handoff_withdrawn") return finish("handoff_withdrawn");
     const { readback } = pending;
     if (
@@ -280,9 +305,7 @@ export async function executeCase({
         state.calls[callIdHash].proposals[readback.proposalIdHash].decided)
     )
       return finish("stale_generation");
-    const wait = state.waits.at(-1);
-    if (pending.target && wait.status === "observed")
-      advance(wait.lastObserved);
+    if (observed) advance(wait.lastObserved);
   }
 
   function playback() {
@@ -344,15 +367,8 @@ export async function executeCase({
     // Consume before invoking user code, including a re-entrant callback.
     retired.add(playbackIdHash);
     mediaWait.endedAtMs = state.atMs;
-    commands.push(command);
-    sending = true;
-    try {
-      send(structuredClone(command));
-    } finally {
-      sending = false;
-    }
-    if (deferred) settle(deferred);
-    else if (!stopped) advance();
+    dispatch(command);
+    if (!stopped) advance();
   }
 
   function guard(action) {

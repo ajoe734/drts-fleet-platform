@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
+import { AriHttpClient } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import {
   ALLOWED_CODECS,
   ASTERISK_PINNED_VERSION,
@@ -367,6 +371,71 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
       ]),
     );
     expect(new Set(modules).size).toBe(modules.length);
+  });
+
+  it("ships func_callerid.so whenever the rendered dialplan reads CALLERID", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+
+    // Without the module Asterisk substitutes an empty string, so the Worker
+    // receives a Stasis start without the caller number.
+    expect(result.files["extensions.conf"]).toContain("${CALLERID(num)}");
+    expect(ASTERISK_REQUIRED_MODULES).toContain("func_callerid.so");
+    expect(result.files["asterisk-build-manifest.yaml"]).toContain(
+      '"func_callerid.so"',
+    );
+  });
+
+  it("ships res_ari_asterisk.so because the Worker reads /asterisk/info", async () => {
+    const requests: string[] = [];
+    const client = new AriHttpClient({
+      baseUrl: "http://127.0.0.1:8088",
+      ariUsername: "synthetic",
+      ariPassword: "synthetic",
+      fetchImpl: async (input) => {
+        requests.push(new URL(String(input)).pathname);
+        return Response.json({
+          system: { entity_id: "02:00:00:00:00:01" },
+          status: { startup_time: "2026-12-23T00:00:00.000Z" },
+        });
+      },
+    });
+    await client.getInstanceIdentity(new AbortController().signal);
+    expect(requests).toEqual(["/ari/asterisk/info"]);
+
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    expect(ASTERISK_REQUIRED_MODULES).toContain("res_ari_asterisk.so");
+    expect(result.files["asterisk-build-manifest.yaml"]).toContain(
+      '"res_ari_asterisk.so"',
+    );
+  });
+
+  it("keeps the release build lock in step with every reviewed source file", () => {
+    const root = new URL("../../../", import.meta.url);
+    const lock = JSON.parse(
+      readFileSync(
+        new URL(
+          "operations/verification/voice-pbx-release-build/inputs.lock.json",
+          root,
+        ),
+        "utf8",
+      ),
+    ) as { sourceBytes: number; sourceFileSha256: Record<string, string> };
+    const files = Object.keys(lock.sourceFileSha256).map(
+      (path) => [path, readFileSync(new URL(path, root))] as const,
+    );
+    expect(
+      Object.fromEntries(
+        files.map(([path, bytes]) => [
+          path,
+          createHash("sha256").update(bytes).digest("hex"),
+        ]),
+      ),
+    ).toEqual(lock.sourceFileSha256);
+    expect(files.reduce((total, [, bytes]) => total + bytes.length, 0)).toBe(
+      lock.sourceBytes,
+    );
   });
 
   it("pins an Asterisk version that actually supports every required module (F5)", () => {

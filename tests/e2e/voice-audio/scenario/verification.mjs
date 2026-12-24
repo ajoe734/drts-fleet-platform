@@ -194,7 +194,11 @@ export function detectForbiddenInjections({
   for (const [index, command] of commands.entries()) {
     if (!command || typeof command !== "object") continue;
     const hasForbiddenKey =
-      command.type !== "play" ||
+      !(
+        command.type === "play" ||
+        // The caller may end the call, but not say anything while doing so.
+        (command.type === "hangup" && command.media === undefined)
+      ) ||
       FORBIDDEN_COMMAND_KEYS.some(
         (key) =>
           Object.hasOwn(command, key) ||

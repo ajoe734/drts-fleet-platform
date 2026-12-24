@@ -1292,8 +1292,8 @@ for (const [label, stdout] of [
   [
     "footer count mismatch",
     syntheticModuleShow(PINS.requiredModules).replace(
-      "41 modules loaded",
-      "40 modules loaded",
+      `${PINS.requiredModules.length} modules loaded`,
+      `${PINS.requiredModules.length - 1} modules loaded`,
     ),
   ],
   [

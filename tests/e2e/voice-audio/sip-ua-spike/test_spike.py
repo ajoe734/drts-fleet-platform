@@ -516,7 +516,6 @@ class PackageTests(unittest.TestCase):
         repo_lock = json.loads(INPUTS_LOCK_PATH.read_text(encoding="utf-8"))
         pinned_lock = PINNED_PBX_PACKAGE.lock
         for key in (
-            "sourceCommit",
             "sysrootProfileSha256",
             "hostPackages",
             "hostLibrarySha256",
@@ -526,8 +525,21 @@ class PackageTests(unittest.TestCase):
             "hostLinkAliases",
         ):
             self.assertEqual(pinned_lock[key], repo_lock[key], key)
-        for path, digest in pinned_lock["sourceFileSha256"].items():
-            self.assertEqual(repo_lock["sourceFileSha256"].get(path), digest, path)
+        # The pinned package stays the #3866 build. The repo lock has since moved to
+        # the module catalog that adds func_callerid.so and res_ari_asterisk.so, so
+        # only the source commit and that one file may differ until PBX is rebuilt.
+        # The historical values are literals: the repo lock no longer vouches for them.
+        constants = "infra/gcp/voice-pbx/lib/constants.ts"
+        self.assertEqual(pinned_lock["sourceCommit"], "6336b2b94982e5adbe4b02c24221d53a7b130d8c")
+        self.assertEqual(
+            pinned_lock["sourceFileSha256"][constants],
+            "c05cbc50ad1671f5fd80e65d33051b64c5b8f03e4c09b356c2539dd3fea2c74e",
+        )
+        self.assertEqual(
+            {path for path, digest in pinned_lock["sourceFileSha256"].items()
+             if repo_lock["sourceFileSha256"].get(path) != digest},
+            {constants},
+        )
 
     def test_valid_synthetic_package_passes_pinned_verification(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -837,6 +849,13 @@ class PackageTests(unittest.TestCase):
             lock_bad_host = copy.deepcopy(base_lock)
             lock_bad_host["hostPackages"]["gcc-13"] = "13.3.0-6ubuntu2~24.04.1"
 
+            # The #3866 archive cannot claim the current module catalog.
+            constants = "infra/gcp/voice-pbx/lib/constants.ts"
+            repo_lock = json.loads(INPUTS_LOCK_PATH.read_text(encoding="utf-8"))
+            lock_new_catalog = copy.deepcopy(base_lock)
+            lock_new_catalog["sourceFileSha256"][constants] = repo_lock["sourceFileSha256"][constants]
+            self.assertNotEqual(lock_new_catalog, base_lock)
+
             cases = [
                 ("asterisk_version", {"asteriskVersion": "22.6.0"}, "Asterisk version"),
                 ("pjproject_version", {"pjprojectVersion": "2.16"}, "pjproject version"),
@@ -849,6 +868,7 @@ class PackageTests(unittest.TestCase):
                 ("lock_pjproject", {"lock": lock_bad_pj}, "lock pjproject"),
                 ("lock_libsrtp", {"lock": lock_bad_srtp}, "lock libsrtp"),
                 ("lock_host_packages", {"lock": lock_bad_host}, "inputs.lock.json"),
+                ("lock_new_catalog", {"lock": lock_new_catalog}, "inputs.lock.json"),
             ]
             for label, overrides, message in cases:
                 with self.subTest(case=label):

@@ -1274,6 +1274,9 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         ],
       },
     });
+    gemini.emitMessage({
+      serverContent: { inputTranscription: { text: "好", finished: true } },
+    });
 
     await waitFor(() => {
       const confirmResponseMsg = gemini.sentMessages.find((msg) => {
