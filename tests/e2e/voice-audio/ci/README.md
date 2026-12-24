@@ -327,3 +327,23 @@ timeout 960s node tests/e2e/voice-audio/ci/run-offline.mjs \
 | 引用路徑             | `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`                             | 首個候選 `d544a0108` 有 2 件：缺件表把 COMPOSE 尚未交付的兩個檔案寫成完整路徑，被視為引用不存在的檔案。改為既有目錄加檔名後 0 件       |
 
 未驗範圍：只做限時離線檢查，未啟動 SIP、PBX、資料庫、服務、瀏覽器或 Docker，未執行 hosted 或付費呼叫，也未改 workflow。結果不計入 D2、真通話或 86 案通過數。合併後接回原卡 `VOICE-E2E-CI-001` 的 `offline_no_skip`。hosted 核准、預算與隱私仍由原卡等待具名回執。
+
+## VOICE-E2E-CI-001-DEV-24 以最新 dev 核對缺件名單
+
+原卡 `VOICE-E2E-CI-001` 保留交付與外部驗收，本卡未改原卡或其候選。基準為 fetch 後的 `origin/dev` `b19350095edb9ef0755ccff93f6f43f2ae291743`，`git merge-base --is-ancestor` 確認含 `23d2086e`、`b6099bd1`、`970bc77e`、`7cee5ce5`。
+
+修改前在基準執行 `hosted-plan.test.mjs`：23 案、22 過、1 敗。敗在 DEV-23 的缺件一致檢查：`FAULT: required files exist but still listed missing`（原始輸出 sha256 `f28254fd00e805f9663733489d297212b7e030641bb93b2e556ac7772d0efddd`）。
+
+| 模組     | 缺件 | dev 上的依據                                                                          |
+| -------- | ---- | ------------------------------------------------------------------------------------- |
+| ASTERISK | 否   | `asterisk/isolated/run.mjs`、`run-isolated.sh`（#4409）                               |
+| COMPOSE  | 是   | `run.mjs` 存在，但 `.github/workflows/voice-audio-e2e.yml` 不存在，`stageFactories` 仍空 |
+| FAULT    | 否   | `faults/fault-boundaries.mjs`（970bc77e）加 `fault-postgres-store.mjs`；不計 `createOfflineFaultStore` |
+| RTP      | 否   | `rtp/run-isolated.sh`                                                                 |
+| SCENARIO | 否   | `scenario/call-source.mjs`                                                            |
+
+名單由 `COMPOSE,FAULT` 改為 `COMPOSE`，README 命令範例、缺件表與 `hosted-workflow.yml.example` 的 `MISSING_MODULES` 一致。三處一致檢查沿用 DEV-23，其負例（名單不符即失敗）已在 `hosted-plan.test.mjs`，未另寫。修改後 23/23。
+
+完整離線清單在鎖定的乾淨 worktree 實跑（Node 22.23.2），退出碼 0：123 檔，應跑、實跑、通過皆 4,402，失敗、略過、todo、取消、未發現各 0。基準後第一版 `2b096716a`：計畫摘要 `cdcaadef83f97932fe4637cc3a7bcdea1697f837ae57e2e0db849c7735ea1ec0`，收據摘要 `14eeb1c83b9851a9a2ce82bdcbae8f24f13795a2cb355475f248829e2325e747`。提交本節會改變 SHA，最終候選另跑一次，數字見 handoff。證據在主 repo `.local/VOICE-E2E-CI-001-DEV-24/`。
+
+未驗範圍：只做離線檢查，未執行 hosted 或付費呼叫，未接正式 workflow，結果不計入 D2 或 86 案。
