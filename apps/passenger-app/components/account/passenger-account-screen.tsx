@@ -302,10 +302,11 @@ export function PassengerAccountScreen({
   }
   async function finishDeletion() {
     await session.clear();
-    if (!active.current) return;
-    setCleanupPending(false);
     const text = "帳號已刪除，本機登入資料已清除。" + sessionEndNotice.current;
-    setNotice(text);
+    if (active.current) {
+      setCleanupPending(false);
+      setNotice(text);
+    }
     await onSignedOut({ reason: "deleted", message: text });
   }
   async function removeAccount() {
