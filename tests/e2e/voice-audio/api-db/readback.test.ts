@@ -334,7 +334,13 @@ describe("hangup readback (offline PG row boundary)", () => {
       dialogState: "awaiting_dispatch",
       mediaState: "active",
     };
-    const recorderClose = {
+    const recorderClose: {
+      voiceSessionId: string;
+      pbxCarrierLegId: string;
+      recordingId: string;
+      endedAt: string;
+      endMs: number;
+    } = {
       voiceSessionId: session.voiceSessionId,
       pbxCarrierLegId: close.pbxCarrierLegId,
       recordingId: close.recordingId,
