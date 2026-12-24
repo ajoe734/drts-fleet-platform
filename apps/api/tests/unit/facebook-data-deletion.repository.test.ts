@@ -129,6 +129,19 @@ describe("Facebook deletion production repository boundary (PG stub only)", () =
       c.sql.includes("FROM passenger.booking_histories"),
     )!;
     expect(unpaidGuard.values).toEqual([f.id, "deletion"]);
+    const pushRevokeIndex = f.calls.findIndex((c) =>
+      c.sql.startsWith("UPDATE iam.phase1_passenger_push_devices"),
+    );
+    const guardIndex = f.calls.indexOf(unpaidGuard);
+    expect(pushRevokeIndex).toBeGreaterThan(guardIndex);
+    const pushRevoke = f.calls[pushRevokeIndex]!;
+    expect(pushRevoke.sql).toContain("status='revoked'");
+    expect(pushRevoke.sql).toContain("status_reason='account_deleted'");
+    expect(pushRevoke.sql).toContain(
+      "WHERE drts_passenger_id=$1 AND status='active'",
+    );
+    expect(pushRevoke.sql).not.toContain("token");
+    expect(pushRevoke.values).toEqual([f.id, expect.any(String)]);
     expect(
       f.calls
         .filter((c) => /^(INSERT|UPDATE|DELETE)/.test(c.sql))
@@ -143,6 +156,9 @@ describe("Facebook deletion production repository boundary (PG stub only)", () =
     expect(f.calls.at(-1)!.sql).toBe("ROLLBACK");
     expect(f.calls.some((c) => c.sql === "COMMIT")).toBe(false);
     expect(f.calls.some((c) => c.sql.includes("status='deleted'"))).toBe(false);
+    expect(
+      f.calls.some((c) => c.sql.includes("iam.phase1_passenger_push_devices")),
+    ).toBe(false);
     expect(f.client.release).toHaveBeenCalledOnce();
   });
   it("removes only the specified login when another method remains", async () => {
@@ -155,6 +171,9 @@ describe("Facebook deletion production repository boundary (PG stub only)", () =
     expect(remove.sql).toContain("identity_id=$2");
     expect(
       f.calls.some((c) => c.sql.startsWith("UPDATE passenger.accounts")),
+    ).toBe(false);
+    expect(
+      f.calls.some((c) => c.sql.includes("iam.phase1_passenger_push_devices")),
     ).toBe(false);
     expect(f.calls.at(-1)!.sql).toBe("COMMIT");
   });

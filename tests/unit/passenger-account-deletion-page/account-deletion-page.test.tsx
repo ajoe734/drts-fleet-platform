@@ -87,8 +87,12 @@ describe("AccountDeletionPage", () => {
     expect(text).toContain("不會自動向金流商發起解除綁卡");
     expect(text).toContain("客訴案件");
     expect(text).toContain("系統稽核日誌");
+    expect(text).toContain("所有活躍推播裝置標記為停用");
+    expect(text).toContain("本機推播裝置紀錄");
+    expect(text).toContain("刪除失敗時維持保留");
     expect(text).toContain("OTP 雜湊驗證紀錄");
-    expect(text).toContain("裝置推播 token");
+    expect(text).toContain("不刪除資料列亦不清除裝置推播 token");
+    expect(text).not.toContain("其他裝置之推播紀錄不會於此流程自動清除");
   });
 
   it("explains unpaid-payment and active-ride blocking plus remediation steps", () => {

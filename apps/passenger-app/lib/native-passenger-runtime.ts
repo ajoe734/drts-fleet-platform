@@ -916,10 +916,35 @@ export class NativePassengerRuntime {
       message,
     });
   }
+  private async clearDeletedAccountPushRegistration(
+    push: NativePassengerPushLifecycle | null,
+    expectedOwnerId: string | null,
+    expectedEpoch: number,
+  ): Promise<void> {
+    if (this.disposed || expectedEpoch !== this.epoch) return;
+    try {
+      if (push) {
+        await retryStorageOp(
+          () => push.clearAfterAccountDeleted(expectedOwnerId),
+          3,
+        );
+        return;
+      }
+      const ports = this.options.notifications;
+      if (!ports || ports.status !== "ready") return;
+      const existing = await retryStorageOp(() => ports.store.read(), 2);
+      if (this.disposed || expectedEpoch !== this.epoch || !existing) return;
+      if (expectedOwnerId && existing.accountId !== expectedOwnerId) return;
+      await retryStorageOp(() => ports.store.clear(), 3);
+    } catch {
+      // Best-effort cleanup must not block post-deletion sign-out transition.
+    }
+  }
   async signedOut(result: SignedOut, expectedVersion: number): Promise<void> {
     if (expectedVersion !== this.state.identityVersion || this.disposed) return;
     this.discardInitialRouteIntent();
-    this.push?.stop();
+    const push = this.push;
+    push?.stop();
     this.push = null;
     this.closeRide();
     const previousPassengerId = this.state.account?.drtsPassengerId ?? null;
@@ -927,6 +952,13 @@ export class NativePassengerRuntime {
     const cleanupEpoch = ++this.epoch;
     this.replaceClients();
     await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
+    if (result.reason === "deleted") {
+      await this.clearDeletedAccountPushRegistration(
+        push,
+        previousPassengerId,
+        cleanupEpoch,
+      );
+    }
     if (this.disposed || cleanupEpoch !== this.epoch) return;
     this.publish({
       phase: "signed_out",
