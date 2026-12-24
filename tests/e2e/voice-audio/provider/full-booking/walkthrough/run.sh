@@ -34,15 +34,16 @@ timeout --kill-after 10s 900s docker run --name "$name" --init \
   --env PROJECT=drts-dev-devcc-20260825 --env REGION=us-central1 \
   --env RUNTIME_SA=walkthrough@drts-dev-devcc-20260825.iam.gserviceaccount.com \
   --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=28 \
-  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-0}" \
-  --env "WALKTHROUGH_RECORDER=${WALKTHROUGH_RECORDER:-0}" \
+  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4023804}" \
+  --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \
   --env CLOUD_RUN_TASK_COUNT=1 --env CLOUD_RUN_TASK_INDEX=0 \
   "$image-walkthrough" >"$evidence/receipt.json" 2>"$evidence/stderr.log" ||
   status=$?
-for file in gemini.jsonl dispatch.jsonl refused.json database.dump stand-ins.log; do
+for file in gemini.jsonl dispatch.jsonl recording.jsonl refused.json refused.dump \
+  call-1.dump call-2.dump stand-ins.log; do
   docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" 2>/dev/null || true
 done
-echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image recorder=${WALKTHROUGH_RECORDER:-0} exit=$status" |
+echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image precise_times=${WALKTHROUGH_PRECISE_TIMES:-0} exit=$status" |
   tee "$evidence/result.txt"
 exit "$status"

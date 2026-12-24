@@ -1,6 +1,7 @@
-# The paid job's image with two preload files wrapped, and the readback wrapped
-# to keep the reason when it refuses a booking. Nothing else differs:
-# the same Worker, API, PostgreSQL, caller, checks and entry point.
+# The paid job's image with two preload files wrapped, the readback wrapped to
+# keep the reason when it refuses a booking, and the bucket wrapped for a run
+# that asks for finer times. Nothing else differs: the same Worker, API,
+# PostgreSQL, caller, recorder, checks and entry point.
 ARG BASE
 FROM ${BASE}
 USER root
@@ -8,7 +9,7 @@ USER root
 # change. run.sh refuses any other difference.
 COPY . tests/e2e/voice-audio/provider/full-booking/
 RUN cd tests/e2e/voice-audio/provider/full-booking && \
-    for name in provider-observation api-preload; do \
+    for name in provider-observation api-preload object-store; do \
       mv "$name.mjs" "$name.real.mjs" && cp "walkthrough/$name.mjs" "$name.mjs" || exit 1; \
     done && \
     mv database.ts database.real.ts && cp walkthrough/database.mjs database.ts

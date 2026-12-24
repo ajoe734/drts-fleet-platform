@@ -1,31 +1,35 @@
 // Installed over database.ts. When the harness rejects a booking it read back,
-// keep the reason and the synthetic database. Paid receipts never carry either.
-// The recorder stand-in's own work is named, as D1's booking probe does. Any
-// other recording work before the hangup still fails the readback.
+// or its recording never settles, keep the reason and the synthetic database.
+// Paid receipts never carry either.
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import * as real from "./database.real.ts";
-import { bookingFolder, recorderFile } from "./walkthrough/shared.mjs";
+import { bookingFolder } from "./walkthrough/shared.mjs";
 
 export * from "./database.real.ts";
+const keep = (run, name) =>
+  execFileSync("pg_dump", [
+    "--format=custom",
+    `--file=${bookingFolder}/${name}.dump`,
+    run.connectionString,
+  ]);
 export async function offered(run, ...rest) {
   try {
-    const { rows } = existsSync(recorderFile)
-      ? await run.database.query(
-          "SELECT work_id FROM voice.work_item WHERE work_type = 'finalize_recording'",
-        )
-      : { rows: [] };
-    return await real.offered(run, ...rest, rows[0]?.work_id);
+    return await real.offered(run, ...rest);
   } catch (error) {
     writeFileSync(
       `${bookingFolder}/refused.json`,
       JSON.stringify({ reason: error.message, rest }),
     );
-    execFileSync("pg_dump", [
-      "--format=custom",
-      `--file=${bookingFolder}/database.dump`,
-      run.connectionString,
-    ]);
+    keep(run, "refused");
     throw error;
   }
+}
+// The harness counts the effects of a call at its start and at its very end.
+const calls = [];
+export async function effects(run) {
+  const counts = await real.effects(run);
+  if (calls.includes(run)) keep(run, `call-${calls.length}`);
+  else calls.push(run);
+  return counts;
 }

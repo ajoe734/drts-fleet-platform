@@ -2,6 +2,7 @@
 // server are replaced first, so the paid run's own observer wraps them.
 import { redirectGoogleIdentity } from "../../asterisk/isolated/google-identity.mjs";
 import { withScriptedGemini } from "./walkthrough/gemini.mjs";
+import { observeRecording } from "./walkthrough/recording.mjs";
 import { identityOrigin } from "./walkthrough/shared.mjs";
 
 const accessToken =
@@ -13,3 +14,4 @@ globalThis.fetch = async (input, init) =>
     : upstream(input, init);
 globalThis.WebSocket = withScriptedGemini(globalThis.WebSocket);
 await import("./provider-observation.real.mjs");
+observeRecording();
