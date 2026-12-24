@@ -256,6 +256,42 @@ describe.skipIf(!connectionString)(
       expect(heard).toMatch(heardTime(saved.reservationWindowStart));
     });
 
+    it("keeps a negation whole, then cancels that order by its short code", async () => {
+      const c = await h.startCall();
+      const words = "不要停在全家門口那邊的中正路";
+      const pickup = await stop(c, "pickup", {
+        entrance_description: `${LONG.pickup}，${words}`,
+      });
+      const dropoff = await stop(c, "dropoff", { landmark: LONG.dropoff });
+      const booked = await present(c, await c.book(pickup.ref, dropoff.ref));
+      expect(booked.heard).toContain(`${PICKUP}（乘客描述：${words}）`);
+      expect(booked.heard).toContain("其他描述會交給司機。");
+      const made = await c.answer(booked.proposalRef, booked.id, "confirm");
+      expect(made.outcome, JSON.stringify(made)).toBe("ok");
+      const bookingRef = String(made.data.booking_ref);
+      expect((await order(c)).pickup.address).toBe(
+        `${PICKUP}（乘客描述：${LONG.pickup}，${words}）`,
+      );
+      expect((await order(c)).dropoff.address).toContain(LONG.dropoff);
+
+      const cancel = await c.tool({
+        name: "prepare_booking_cancellation",
+        args: { booking_ref: bookingRef },
+      });
+      expect(cancel.outcome, JSON.stringify(cancel)).toBe("ok");
+      const { heard, proposalRef, id } = await present(c, cancel);
+      const code = bookingRef.replace(/[^\da-z]/gi, "").slice(-8);
+      expect(heard).not.toContain(bookingRef);
+      expect(heard).toContain(
+        `取消訂單 ${code.toUpperCase().split("").join(" ")}：`,
+      );
+      const done = await c.answer(proposalRef, id, "confirm");
+      expect(done.outcome, JSON.stringify(done)).toBe("ok");
+      const saved = await order(c);
+      expect(saved.orderId).toBe(bookingRef);
+      expect(saved.status).toBe("cancelled");
+    });
+
     it("stores nothing for a trip it cannot read, then books the shorter one", async () => {
       const c = await h.startCall();
       const pickup = await stop(c, "pickup", {
