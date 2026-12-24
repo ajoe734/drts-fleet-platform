@@ -1,11 +1,14 @@
 // Offline unit and integration tests for VOICE-E2E-ASTERISK-001-DEV-14.
-// ALL CLI OUTPUTS BELOW ARE SYNTHETIC DATA modeled after Asterisk 22.12.0 source
-// files (cited in README.md). None of these tests starts Asterisk, a SIP UA,
+// CLI outputs built below are SYNTHETIC DATA modeled after Asterisk 22.12.0 source
+// files (cited in README.md). cli-output-22.12.0.json instead holds stdout of the
+// pinned package, recorded once in a loopback-only container (README.md, "Recorded
+// CLI output") and only replayed here. None of these tests starts Asterisk, a SIP UA,
 // Docker, or any network service, and none of these synthetic results counts as
 // `pinned_runtime_and_ari` or `hosted_pbx_lifecycle` evidence.
 
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   artifactRef,
@@ -1618,3 +1621,82 @@ for (const [label, stdout] of [
     assert.equal(record, undefined);
   });
 }
+
+// ---------------------------------------------------------------------------
+// Recorded stdout of the pinned package
+// ---------------------------------------------------------------------------
+
+const RECORDED_CLI = Object.fromEntries(
+  Object.entries(
+    JSON.parse(
+      readFileSync(new URL("cli-output-22.12.0.json", import.meta.url), "utf8"),
+    ),
+  ).map(([command, lines]) => [
+    command,
+    { exitCode: 0, stdout: lines.join("\n"), stderr: "" },
+  ]),
+);
+const NO_ETHERNET_NOTICE = `${RECORDED_CLI["core show version"].stdout.split("\n")[0]}\n`;
+
+async function startWith(responses) {
+  const ns = freshNamespace();
+  const { driver } = makeHarness({ responses });
+  const started = await startRuntime({
+    isolation: isolation(ns),
+    build: validBuild(ns),
+    driver,
+    readyTimeoutMs: 5000,
+    stopTimeoutMs: 200,
+  });
+  if (started.ok) {
+    assert.equal((await stopRuntime(ns)).ok, true);
+  }
+  return started;
+}
+
+test("recorded output of the pinned package passes the driver and checkPreStart", async () => {
+  const started = await startWith(syntheticCliResponses(RECORDED_CLI));
+  assert.equal(started.ok, true, JSON.stringify(started));
+});
+
+test("the no-Ethernet notice is accepted once and only as the first line", async () => {
+  const plain = syntheticCoreVersion();
+  for (const [stdout, ready] of [
+    [`${NO_ETHERNET_NOTICE}${plain}`, true],
+    [`${NO_ETHERNET_NOTICE}${NO_ETHERNET_NOTICE}${plain}`, false],
+    [`${plain}${NO_ETHERNET_NOTICE}`, false],
+    [`No ethernet interface found\n${plain}`, false],
+    [NO_ETHERNET_NOTICE, false],
+  ]) {
+    const started = await startWith(
+      syntheticCliResponses({
+        "core show version": { exitCode: 0, stdout, stderr: "" },
+      }),
+    );
+    assert.equal(started.ok, ready, JSON.stringify(stdout));
+  }
+});
+
+test("a built-in module that is missing, stopped or renamed is still rejected", async () => {
+  const recorded = RECORDED_CLI["module show"].stdout;
+  for (const stdout of [
+    recorded
+      .replace(/^udptl .*\n/mu, "")
+      .replace(/^\d+(?= modules loaded$)/mu, (count) => count - 1),
+    recorded.replace(/^(udptl .*)Running {4}/mu, "$1Not Running"),
+    recorded.replace(/^udptl {3}/mu, "udptl.so"),
+  ]) {
+    assert.notEqual(stdout, recorded);
+    const started = await startWith(
+      syntheticCliResponses({
+        "module show": { exitCode: 0, stdout, stderr: "" },
+      }),
+    );
+    assert.equal(started.ok, false);
+    assert.equal(started.reason, "pre_start_rejected");
+    assert.ok(
+      started.preStart.reasons.some((r) => r.includes("required module set")),
+      JSON.stringify(started.preStart),
+    );
+  }
+});
