@@ -2,15 +2,21 @@
 // container that run-isolated.sh starts. The compiled worker's own gateway,
 // ARI client, controller, media socket and readback player take each call, and
 // the meter is preloaded exactly as in production:
-//   node --require dist/diagnostics/line-level/register.js run.cjs ...
-const { spawn, spawnSync } = require("node:child_process");
-const { randomBytes } = require("node:crypto");
-const { mkdirSync, openSync, readFileSync, writeFileSync } = require("node:fs");
-const { join, resolve } = require("node:path");
-const { createInterface } = require("node:readline");
+//   node --require dist/diagnostics/line-level/register.js run.mjs ...
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
+
+import { generateConfig } from "../../../e2e/voice-audio/sip-ua-preflight/config.mjs";
 
 const [evidence, stage, dist, ...lines] = process.argv.slice(2);
-const root = resolve(__dirname, "../../../..");
+const here = import.meta.dirname;
+const root = resolve(here, "../../../..");
+// The compiled worker is CommonJS, and so is the preload that patches it.
+const require = createRequire(import.meta.url);
 const { PbxGateway } = require(join(dist, "pbx/pbx-gateway.js"));
 const { AriHttpClient } = require(join(dist, "pbx/ari-http-client.js"));
 const { muLawToPcm16 } = require(join(dist, "media/audio-codec.js"));
@@ -132,7 +138,7 @@ async function measure(ratio, delayMs, wav) {
   const log = openSync(join(evidence, `caller-${ratio}-${delayMs}.log`), "wx");
   const caller = spawn(
     "python3",
-    ["-B", join(__dirname, "echo_caller.py"), ratio, delayMs, "40"],
+    ["-B", join(here, "echo_caller.py"), ratio, delayMs, "40"],
     { stdio: ["ignore", "pipe", log] },
   );
   let exited;
@@ -182,9 +188,6 @@ async function measure(ratio, delayMs, wav) {
 (async () => {
   // The configuration of #4400. Its `applyConfig` also demands the modules
   // that #4419 added to the list later and this pinned package lacks.
-  const { generateConfig } = await import(
-    join(root, "tests/e2e/voice-audio/sip-ua-preflight/config.mjs")
-  );
   const { createDirectories, templates } = generateConfig(stage);
   for (const directory of createDirectories)
     mkdirSync(join(stage, directory), { mode: 0o700, recursive: true });

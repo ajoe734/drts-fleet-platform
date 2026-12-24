@@ -52,5 +52,5 @@ docker run --rm --init --network none --read-only --cap-drop ALL \
     mkdir -p /work/modules/@drts
     ln -s "$3/packages/contracts" /work/modules/@drts/contracts
     export NODE_PATH=/work/modules
-    exec node --require "$1/diagnostics/line-level/register.js" "$2/run.cjs" /evidence /work/pbx "$1" "${@:4}"
+    exec node --require "$1/diagnostics/line-level/register.js" "$2/run.mjs" /evidence /work/pbx "$1" "${@:4}"
   ' bash "$dist" "$here" "$root" "$@" 2>&1 | tee "$evidence/run.log"

@@ -65,7 +65,10 @@ const HYBRID = Array.from(
 
 /** Keeps the loudness every 10 ms and replaces the waveform, which is the
  * worst a mobile codec can do to the estimate. */
-function rebuilt(samples: Float64Array, next: () => number): Float64Array {
+export function rebuilt(
+  samples: Float64Array,
+  next: () => number,
+): Float64Array {
   const out = new Float64Array(samples.length);
   let low = 0;
   const noise = out.map(() => (low = 0.7 * low + gaussian(next)));
