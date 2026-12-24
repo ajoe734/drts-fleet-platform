@@ -222,7 +222,13 @@ function observeJudgment(
   const receive = (frame, at, unread) => {
     if (frame.setupComplete) row.ready_ms ??= at;
     if (frame.usageMetadata)
-      row.usage.push(usageSample(frame.usageMetadata, row.model));
+      try {
+        row.usage.push(usageSample(frame.usageMetadata, row.model));
+      } catch {
+        // Charged the upper bound. The rest of the frame still counts.
+        row.unreadable = true;
+      }
+    const reported = row.usage.length > 0 || row.unreadable;
     const heard =
       frame.serverContent?.inputTranscription ?? frame.inputTranscription;
     if (heard) {
@@ -257,8 +263,8 @@ function observeJudgment(
       }
     }
     if (frame.serverContent?.turnComplete === true) row.turn_complete_ms ??= at;
-    if (row.usage.length) metered.resolve();
-    if (row.turn_complete_ms !== null && row.finished && row.usage.length)
+    if (reported) metered.resolve();
+    if (row.turn_complete_ms !== null && row.finished && reported)
       complete.resolve();
   };
   class Judgment extends Socket {

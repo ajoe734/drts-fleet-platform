@@ -549,13 +549,20 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(many.after_decision.ms.length, 5);
   });
 
-  it("gives up waiting for the usage of an answer the worker left", async () => {
+  it("gives up waiting for the usage of an answer the worker left, and reads around a wrong one", async () => {
     const { result } = await probe(
       older((n) =>
-        n === 1 ? { ...said(1), usage: 0, next: [{ goAway: {} }] } : said(n),
+        n === 1
+          ? { ...said(1), usage: 0, next: [{ goAway: {} }] }
+          : { ...said(n), usage: n === 3 ? -1 : 174 },
       ),
     );
-    const [row, next] = rowsOf(result);
+    const [row, next, wrong] = rowsOf(result);
+    // The same frame ends the turn.
+    assert.equal(wrong.unreadable, true);
+    assert.equal(wrong.after_decision.turn_complete, 1);
+    assert.equal(wrong.api_decision, "confirm");
+    assert.equal(wrong.micros, unmeteredJudgmentMicros);
     assert.equal(row.micros, unmeteredJudgmentMicros);
     assert.equal(row.close_code, 1000);
     // Not for the whole time a judgment may take.
@@ -900,6 +907,16 @@ describe("spend and mode", { concurrency: true }, () => {
       one({ model: undefined }),
       one({ model: newerModel }),
       { groups: [{ ...first, model: newerModel }] },
+      // Even a whole group may not pass for the other model's.
+      {
+        groups: [
+          {
+            ...first,
+            model: newerModel,
+            judgments: [{ ...row, model: newerModel }],
+          },
+        ],
+      },
       { groups: [{ ...first, model: "toString" }] },
     ])
       assert.throws(() => probeCost(altered), /budget_unverified/);

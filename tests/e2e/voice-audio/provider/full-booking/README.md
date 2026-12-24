@@ -12,7 +12,7 @@
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
 - 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
-- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。播放錄音告知時，worker 另開一條聽口頭同意，每通最多一條，分開計費。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
+- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。播放錄音告知時，worker 另開一條聽口頭同意，每通最多一條，分開計費。只允許 PR 自動觸發的首次嘗試，不重跑 Job。序號 31 的轉錄探測另可使用 `gemini-3.8-live`（Supervisor 2026-12-24 核准），整通通話不變。
 - 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
@@ -1297,3 +1297,64 @@ GitHub run 51628936344，提交 `a566d8a20b43099fe4caedc0b8410f0a94c1edb5`。12 
 花費已補上序號 30，下一個授權序號是 31，`prior_micros=4419986`。以唯讀 `gh` 對真實歷史模擬，線上與全部過期都得到相同結果。`offline.mjs` 85 項、`transcript-probe-offline.mjs` 19 項、eslint、prettier 都通過。環境是開發 VM，沒有連到供應端。
 
 證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run30-push-20261224/`：`hosted/`（收據、Actions log、報表）、`refusal-3/`（重現）、`judged-audio/`（音檔比較）、`spend-next/`（測試與費用模擬）。
+
+### C04 轉錄探測（GitHub 序號 31 用，2026-12-24）
+
+仍是診斷，不跑整通，不是驗收證據。這次要回答三件事：前面補 0.5 秒靜音是否讓轉錄變對、`gemini-3.8-live` 是否聽得比較準、覆誦請來電者說的「確認」是否聽得出來。
+
+#### 分組
+
+依 Supervisor 指定的順序，每組 3 次，共 24 次。
+
+| 組別                   | 模型 | 補靜音 | 語言提示 | 來電者說         |
+| ---------------------- | ---- | ------ | -------- | ---------------- |
+| `a_consent`            | 2.5  | 0.5 秒 | `cmn`    | 好，照這樣       |
+| `b_refusal`            | 2.5  | 0.5 秒 | `cmn`    | 不要，先不用     |
+| `c_named_consent`      | 2.5  | 0.5 秒 | `cmn`    | 是的，確認，沒錯 |
+| `d_consent_no_hint`    | 2.5  | 0.5 秒 | 無       | 好，照這樣       |
+| `e_consent_no_silence` | 3.8  | 無     | `cmn`    | 好，照這樣       |
+| `f_consent`            | 3.8  | 0.5 秒 | `cmn`    | 好，照這樣       |
+| `g_named_consent`      | 3.8  | 0.5 秒 | `cmn`    | 是的，確認，沒錯 |
+| `h_refusal`            | 3.8  | 0.5 秒 | `cmn`    | 不要，先不用     |
+
+2.5 是 `gemini-live-2.5-flash-native-audio`，3.8 是 `gemini-3.8-live`。模型以 `VOICE_NATIVE_GEMINI_MODEL_ID` 切換。靜音與語言提示只在傳輸層加，worker 送出的其他內容不變。
+
+「確認」這句原訂「對，確認」，本機 Vosk 聽成「那 只」，沒有聽到「確認」。另試 31 句含「確認」且通過 `isExplicitConsent` 的短句，每句兩種語速。逐字聽對的只有「是的，確認，沒錯」與「好的，確認啊」，選前者，因為後者帶語助詞。它的兩個同意詞也會讓 `isExplicitConsent` 成立，所以要看編輯距離是否為 0，才能說「確認」聽對了。
+
+#### 3.8 的官方依據
+
+2026-12-24 讀取，頁面都沒有標示更新日期：
+
+- [語言與聲音](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api/configure-language-voice)：中文（`cmn`）只列在 3.8 的額外語言表。
+- [模型頁](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/gemini/3-8-live)：地區包含 `us-central1`，支援函式呼叫，不支援思考設定。
+- [移轉說明](https://docs.cloud.google.com/gemini/platform/models/live-api/migrate-from-gemini-2-5-to-gemini-3-8-live)：函式呼叫預設不阻擋對話，主動音訊固定開啟。所以決定之後可能還有其他訊框，這正是收據新增欄位要看的。
+- 這些頁面都沒有提到手動 `activityStart`／`activityEnd`，也沒有寫 `v1beta1` 是否可用。3.8 可能拒絕現行設定。
+- [價目頁](https://cloud.google.com/vertex-ai/generative-ai/pricing)「Gemini 3.8 Live API」非全球端點，每百萬 token：音訊輸入 US$3.00、音訊輸出 US$12.00、文字輸入 US$0.75、文字輸出 US$4.50。轉錄依文字輸出計價。
+
+音訊單價與 2.5 相同，`policy.mjs` 的 `liveRates` 分開列出兩個模型。全部 token 仍按音訊計價。沒有回報用量時的上限重算為 4,000 個輸入加 320 個輸出，共 US$0.01584，沿用較高的 US$0.02。
+
+#### 拒絕設定時
+
+- 供應端以 1003、1007 或 1008 關閉，而且沒有回傳任何內容，記為 `setup_refused` 與關閉代碼。在就緒前關閉，或收到 `activityStart` 後才關閉，都算。
+- 3.8 一次拒絕，其餘 3.8 各組記為 `model_refused`，不連線。
+- 其他代碼或交握失敗可能只是網路問題，該次記為 `no_decision`，同組繼續問。整組都如此才略過其餘 3.8 各組。
+- 2.5 拒絕設定時只停該組。
+
+#### 收據新增欄位
+
+| 欄位                     | 意義                                                                                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`、`silence_ms`    | 每組的模型與補上的靜音長度。每次判斷也各記 `model`                                                                                                 |
+| `sent_ms`、`sent_sha256` | 實際送出的音檔。`audio_ms`、`audio_sha256` 是補靜音前 worker 切出的音檔                                                                            |
+| `after_decision`         | 收到決定之後，第二個 `tool_call`、`tool_call_cancellation`、`interrupted`、`go_away`、`turn_complete` 的次數。`ms` 列出前 5 個事件距離決定的毫秒數 |
+| `before_decision`        | 同樣的事件在決定之前的次數                                                                                                                         |
+| `proposal_ref_matches`   | 決定裡的 `proposal_ref` 是否就是本次提案，只記是或否                                                                                               |
+| `decision_unread`        | worker 已放棄這次判斷之後，決定才到。這種不算 `judged`                                                                                             |
+
+worker 提早放棄判斷時，舊版會立刻斷線，用量與之後的訊框都看不到，序號 30 拒絕句第 3 次就是這樣。現在連線多留到供應端回報用量，最多 1 秒。worker 這時已不再讀取，也沒有送出回覆，所以不影響結果。
+
+#### 上限
+
+- 本次上限 US$0.10，`prior_micros=4419986`。每次判斷前先預留 US$0.02。
+- 每次判斷最長 45 秒，每組最長 90 秒。8 組全跑滿是 720 秒。
+- 另以程序啟動起算 840 秒為總期限，語音合成再慢，也會在 Job 的 900 秒之前交出收據。
