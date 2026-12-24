@@ -251,7 +251,8 @@ const en = {
   "bookingList.approvalState.approved": "approved",
   "bookingList.approvalState.rejected": "rejected",
   "bookingList.approvalState.blocked": "blocked by policy",
-  "bookingList.approvalState.cancelled_by_re_evaluation": "cancelled on re-evaluation",
+  "bookingList.approvalState.cancelled_by_re_evaluation":
+    "cancelled on re-evaluation",
   "bookingList.source.forwarded": "Forwarded authority",
   "bookingList.source.external": "Externally fulfilled",
   "bookingList.source.owned": "DRTS operated",
@@ -1124,9 +1125,12 @@ const en = {
   "users.mutation.validation.roleRequired": "Select a tenant role.",
   "users.mutation.validation.userRequired": "Target user is required.",
   "users.mutation.success.invite": "Invitation sent to {email}.",
-  "users.mutation.success.updateRole": "Role updated to {roleCode}. Active sessions for this user have been revoked.",
-  "users.mutation.success.suspend": "User {email} has been suspended and active sessions were revoked.",
-  "users.mutation.success.resendInvite": "Replacement invitation issued and queued for delivery.",
+  "users.mutation.success.updateRole":
+    "Role updated to {roleCode}. Active sessions for this user have been revoked.",
+  "users.mutation.success.suspend":
+    "User {email} has been suspended and active sessions were revoked.",
+  "users.mutation.success.resendInvite":
+    "Replacement invitation issued and queued for delivery.",
   "users.mutation.error.duplicateInvite":
     "A tenant user with this email already exists. Use Resend invite for pending invitations or update their existing account.",
   "users.mutation.error.lastAdminRequired":
@@ -4260,12 +4264,32 @@ const en = {
   "login.password.useAuthenticatorCode": "Authenticator app code",
   "login.password.useRecoveryCode": "Use a recovery code",
   "login.password.totpCodeLabel": "Authenticator code",
-  "login.password.totpCodeHint": "Enter the 6-digit code from your authenticator app.",
+  "login.password.totpCodeHint":
+    "Enter the 6-digit code from your authenticator app.",
   "login.password.recoveryCodeLabel": "Recovery code",
-  "login.password.recoveryCodeHint": "Enter one of the one-time recovery codes you saved during setup.",
+  "login.password.recoveryCodeHint":
+    "Enter one of the one-time recovery codes you saved during setup.",
   "login.password.busy": "Signing in...",
   "login.password.genericError":
     "The email or password is incorrect, or the account is not available. If your account uses two-factor authentication, enter your code above and try again.",
+
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed":
+    "The request could not be completed. Please try again later.",
+  "accountError.passwordPolicyViolation":
+    "This password does not meet the requirements. Use the minimum length shown below the field (128 characters at most) and avoid common or previously leaked passwords.",
+  "accountError.resetLinkInvalid":
+    "This reset link is invalid or has expired. Request a new one from the forgot-password page.",
+  "accountError.invitationDenied":
+    "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+  "accountError.passwordLoginUnavailable":
+    "Password sign-in and setup are currently unavailable. Please try again later.",
+  "accountError.totpConfirmationFailed":
+    "The verification code was not accepted. Enter the code your authenticator app shows now. If it still fails, start the setup again.",
+  "accountError.totpNotConfirmed":
+    "Two-factor authentication is not set up on this account yet. Finish the setup first.",
+  "accountError.mfaRequired":
+    "This action needs a recent sign-in with two-factor authentication. Sign out, sign in again with your verification code, then retry.",
 
   // ── set/reset password (PWD-LOGIN-009) ──
   "passwordSetup.newPasswordLabel": "New password",
@@ -4274,7 +4298,8 @@ const en = {
     "Use at least 15 characters, or at least 8 if two-factor authentication is enabled on this account.",
   "passwordSetup.save": "Save password",
   "passwordSetup.mismatch": "The two passwords you entered do not match.",
-  "passwordSetup.saved": "Your password has been saved. All existing sessions on this account have been signed out.",
+  "passwordSetup.saved":
+    "Your password has been saved. All existing sessions on this account have been signed out.",
   "passwordSetup.backToLogin": "Back to sign-in",
 
   "invite.title": "Activate your tenant account",
@@ -4282,7 +4307,8 @@ const en = {
     "Choose how you want to sign in: continue with your organization's Google/OIDC identity, or set a password for this account.",
   "invite.googleCta": "Continue with Google / OIDC",
   "invite.passwordSectionTitle": "Or set a password",
-  "invite.invalidLink": "This invitation link is missing or invalid. Ask your administrator to resend the invitation.",
+  "invite.invalidLink":
+    "This invitation link is missing or invalid. Ask your administrator to resend the invitation.",
 
   "forgotPassword.title": "Forgot your password",
   "forgotPassword.description":
@@ -4294,7 +4320,8 @@ const en = {
   "resetPassword.title": "Reset your password",
   "resetPassword.description":
     "Choose a new password. Signing in again will require it; all other sessions on this account will be signed out.",
-  "resetPassword.invalidLink": "This reset link is missing a token. Request a new one from the forgot-password page.",
+  "resetPassword.invalidLink":
+    "This reset link is missing a token. Request a new one from the forgot-password page.",
 
   // ── TOTP two-factor setup (PWD-LOGIN-009) ──
   "totp.enrollTitle": "Set up two-factor authentication",
@@ -4305,7 +4332,8 @@ const en = {
   "totp.manualSecretHint":
     "If you cannot scan a code, enter this key manually as a text/time-based (TOTP) account in your authenticator app.",
   "totp.otpauthUriLabel": "Setup link",
-  "totp.otpauthUriHint": "Some authenticator apps can add this account directly if you open or paste this link on the same device.",
+  "totp.otpauthUriHint":
+    "Some authenticator apps can add this account directly if you open or paste this link on the same device.",
   "totp.confirmCodeLabel": "Enter the 6-digit code from your app",
   "totp.confirm": "Confirm and enable",
   "totp.recoveryCodesTitle": "Save your recovery codes",
@@ -4313,7 +4341,8 @@ const en = {
     "These one-time recovery codes are shown only once. Save them somewhere safe; each can be used once if you lose access to your authenticator app.",
   "totp.copy": "Copy codes",
   "totp.copied": "Codes copied to clipboard.",
-  "totp.copyFailed": "Could not copy automatically. Please select and copy the codes manually.",
+  "totp.copyFailed":
+    "Could not copy automatically. Please select and copy the codes manually.",
   "totp.download": "Download codes",
   "totp.dismiss": "I have saved these codes",
 
@@ -5418,7 +5447,8 @@ const zh: Record<keyof typeof en, string> = {
   "users.mutation.validation.roleRequired": "請選擇租戶角色。",
   "users.mutation.validation.userRequired": "缺少目標使用者。",
   "users.mutation.success.invite": "已發送邀請給 {email}。",
-  "users.mutation.success.updateRole": "角色已更新為 {roleCode}，該使用者的既有連線已撤銷。",
+  "users.mutation.success.updateRole":
+    "角色已更新為 {roleCode}，該使用者的既有連線已撤銷。",
   "users.mutation.success.suspend": "已停用使用者 {email} 並撤銷其既有連線。",
   "users.mutation.success.resendInvite": "已重新產生邀請並排入寄送。",
   "users.mutation.error.duplicateInvite":
@@ -5427,29 +5457,22 @@ const zh: Record<keyof typeof en, string> = {
     "無法降級或停用最後一位啟用中的租戶管理員。請先指派另一位啟用中的租戶管理員。",
   "users.mutation.error.selfRoleChangeDenied":
     "無法變更自己的角色或帳號狀態，請由另一位租戶管理員執行此操作。",
-  "users.mutation.error.selfElevationForbidden":
-    "不允許自行提升角色權限。",
+  "users.mutation.error.selfElevationForbidden": "不允許自行提升角色權限。",
   "users.mutation.error.stepUpRequired":
     "此高權限使用者操作需要完成最新的二次驗證（Step-up）。",
-  "users.mutation.error.permissionDenied":
-    "您沒有管理租戶使用者的權限。",
-  "users.mutation.error.authRequired":
-    "登入工作階段已失效，請重新登入後再試。",
+  "users.mutation.error.permissionDenied": "您沒有管理租戶使用者的權限。",
+  "users.mutation.error.authRequired": "登入工作階段已失效，請重新登入後再試。",
   "users.mutation.error.invitationNotPending":
     "僅限待接受邀請狀態的使用者才能重送邀請。",
   "users.mutation.error.identityAuthorityUnavailable":
     "身分驗證服務暫時無法連線，目前無法寄送邀請。",
-  "users.mutation.error.userNotFound":
-    "找不到指定的租戶使用者。",
+  "users.mutation.error.userNotFound": "找不到指定的租戶使用者。",
   "users.mutation.error.roleUnsupported":
     "所選角色不受支援或不可指派給本租戶。",
-  "users.mutation.error.validationFailed":
-    "請確認輸入的使用者欄位後再試。",
-  "users.mutation.error.validationDetail":
-    "使用者管理輸入無效：{detail}",
+  "users.mutation.error.validationFailed": "請確認輸入的使用者欄位後再試。",
+  "users.mutation.error.validationDetail": "使用者管理輸入無效：{detail}",
   "users.mutation.error.actionFailedDetail": "{action}失敗：{detail}",
-  "users.mutation.error.generic":
-    "無法完成使用者管理操作，請稍後再試。",
+  "users.mutation.error.generic": "無法完成使用者管理操作，請稍後再試。",
   "users.modal.submitting": "送出中…",
   "users.modal.submit.invite": "發送邀請",
   "users.modal.submit.updateRole": "儲存角色",
@@ -8358,43 +8381,71 @@ const zh: Record<keyof typeof en, string> = {
   "login.password.totpCodeLabel": "驗證器驗證碼",
   "login.password.totpCodeHint": "請輸入驗證器 App 顯示的 6 位數驗證碼。",
   "login.password.recoveryCodeLabel": "復原碼",
-  "login.password.recoveryCodeHint": "請輸入您設定時保存的其中一組一次性復原碼。",
+  "login.password.recoveryCodeHint":
+    "請輸入您設定時保存的其中一組一次性復原碼。",
   "login.password.busy": "登入中…",
   "login.password.genericError":
     "電子郵件或密碼不正確，或此帳號目前無法使用。若此帳號已啟用兩步驟驗證，請在上方輸入驗證碼後再試一次。",
 
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed": "操作失敗，請稍後再試。",
+  "accountError.passwordPolicyViolation":
+    "密碼不符合規則。請使用欄位下方說明的最短長度（最多 128 個字元），並避免常見或曾外洩的密碼。",
+  "accountError.resetLinkInvalid":
+    "此重設連結無效或已過期，請從忘記密碼頁重新申請。",
+  "accountError.invitationDenied":
+    "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
+  "accountError.passwordLoginUnavailable":
+    "密碼登入與設定目前無法使用，請稍後再試。",
+  "accountError.totpConfirmationFailed":
+    "驗證碼未通過。請輸入驗證器 App 目前顯示的驗證碼；若仍失敗，請重新開始設定。",
+  "accountError.totpNotConfirmed":
+    "此帳號尚未完成兩步驟驗證設定，請先完成設定。",
+  "accountError.mfaRequired":
+    "此操作需要近期以兩步驟驗證登入。請先登出，再以驗證碼重新登入後重試。",
+
   // ── set/reset password (PWD-LOGIN-009) ──
   "passwordSetup.newPasswordLabel": "新密碼",
   "passwordSetup.confirmPasswordLabel": "確認新密碼",
-  "passwordSetup.passwordHint": "至少 15 個字元；若此帳號已啟用兩步驟驗證，則至少 8 個字元即可。",
+  "passwordSetup.passwordHint":
+    "至少 15 個字元；若此帳號已啟用兩步驟驗證，則至少 8 個字元即可。",
   "passwordSetup.save": "儲存密碼",
   "passwordSetup.mismatch": "您輸入的兩次密碼不一致。",
   "passwordSetup.saved": "密碼已儲存。此帳號所有既有登入 session 均已登出。",
   "passwordSetup.backToLogin": "回到登入頁",
 
   "invite.title": "啟用您的租戶帳號",
-  "invite.description": "請選擇登入方式：繼續使用貴組織的 Google / OIDC 身分，或為此帳號設定密碼。",
+  "invite.description":
+    "請選擇登入方式：繼續使用貴組織的 Google / OIDC 身分，或為此帳號設定密碼。",
   "invite.googleCta": "使用 Google / OIDC 繼續",
   "invite.passwordSectionTitle": "或設定密碼",
-  "invite.invalidLink": "此邀請連結缺少必要資訊或已失效，請請管理員重新發送邀請。",
+  "invite.invalidLink":
+    "此邀請連結缺少必要資訊或已失效，請請管理員重新發送邀請。",
 
   "forgotPassword.title": "忘記密碼",
-  "forgotPassword.description": "請輸入您帳號的電子郵件。若該帳號已設定密碼，我們會寄送重設連結。",
+  "forgotPassword.description":
+    "請輸入您帳號的電子郵件。若該帳號已設定密碼，我們會寄送重設連結。",
   "forgotPassword.requestReset": "寄送重設連結",
-  "forgotPassword.accepted": "若該電子郵件對應的帳號已設定密碼，重設連結已寄出，請查看您的收件匣。",
+  "forgotPassword.accepted":
+    "若該電子郵件對應的帳號已設定密碼，重設連結已寄出，請查看您的收件匣。",
 
   "resetPassword.title": "重設密碼",
-  "resetPassword.description": "請設定新密碼。重設後需以新密碼重新登入；此帳號其他所有 session 將被登出。",
-  "resetPassword.invalidLink": "此重設連結缺少驗證用的 token，請從忘記密碼頁重新申請。",
+  "resetPassword.description":
+    "請設定新密碼。重設後需以新密碼重新登入；此帳號其他所有 session 將被登出。",
+  "resetPassword.invalidLink":
+    "此重設連結缺少驗證用的 token，請從忘記密碼頁重新申請。",
 
   // ── TOTP two-factor setup (PWD-LOGIN-009) ──
   "totp.enrollTitle": "設定兩步驟驗證",
-  "totp.enrollDescription": "加入驗證器 App（例如 Google Authenticator 或 Authy），為登入加上一道額外驗證。",
+  "totp.enrollDescription":
+    "加入驗證器 App（例如 Google Authenticator 或 Authy），為登入加上一道額外驗證。",
   "totp.start": "開始設定",
   "totp.manualSecretLabel": "手動設定金鑰",
-  "totp.manualSecretHint": "若無法掃描，可在驗證器 App 中以文字／時間制（TOTP）帳號手動輸入此金鑰。",
+  "totp.manualSecretHint":
+    "若無法掃描，可在驗證器 App 中以文字／時間制（TOTP）帳號手動輸入此金鑰。",
   "totp.otpauthUriLabel": "設定連結",
-  "totp.otpauthUriHint": "部分驗證器 App 若在同一裝置開啟或貼上此連結，可直接新增此帳號。",
+  "totp.otpauthUriHint":
+    "部分驗證器 App 若在同一裝置開啟或貼上此連結，可直接新增此帳號。",
   "totp.confirmCodeLabel": "請輸入 App 顯示的 6 位數驗證碼",
   "totp.confirm": "確認並啟用",
   "totp.recoveryCodesTitle": "請保存您的復原碼",
@@ -8411,7 +8462,8 @@ const zh: Record<keyof typeof en, string> = {
   "accountSecurity.totpSectionTitle": "兩步驟驗證",
   "accountSecurity.totpCta": "設定兩步驟驗證",
   "accountSecurity.passwordSectionTitle": "密碼",
-  "accountSecurity.passwordSectionBody": "若要變更密碼，請至忘記密碼頁申請以電子郵件寄送重設連結。",
+  "accountSecurity.passwordSectionBody":
+    "若要變更密碼，請至忘記密碼頁申請以電子郵件寄送重設連結。",
   "accountSecurity.passwordCta": "申請密碼重設信",
   "accountSecurity.sessionsTitle": "已登入裝置",
   "accountSecurity.sessionsEmpty": "目前沒有找到任何有效 session。",
@@ -8449,7 +8501,8 @@ const zh: Record<keyof typeof en, string> = {
   "approvalRequestDetail.decisions.title": "決議紀錄",
   "approvalRequestDetail.decisions.empty": "尚無決議紀錄。",
   "approvalRequestDetail.actions.title": "可用動作",
-  "approvalRequestDetail.actions.none": "此簽核單目前狀態為 {status}，沒有可用動作。",
+  "approvalRequestDetail.actions.none":
+    "此簽核單目前狀態為 {status}，沒有可用動作。",
   "approvalRequestDetail.action.approve": "核准",
   "approvalRequestDetail.action.reject": "拒絕",
   "approvalRequestDetail.action.escalate": "升級",

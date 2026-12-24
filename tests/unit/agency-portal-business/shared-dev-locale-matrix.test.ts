@@ -1824,7 +1824,7 @@ describe("pathRouteStateReceipt and tripRecordDetailRouteStateReceipt", () => {
     ).toEqual(
       expect.arrayContaining([
         "audit-unavailable-503",
-        "forbidden-403-inactive-access",
+        "inactive-access-401-login-redirect",
       ]),
     );
   });
@@ -1917,38 +1917,72 @@ describe("tripExports route-state helpers (#11)", () => {
     });
   });
 
-  it("exportPreviewInvalidScope verifies API 400 AGENCY_QUERY_INVALID and raw alert text", async () => {
-    const { page } = createShellPageStub({
-      headings: {
-        "/trip-records/exports": {
-          zh: MATRIX_COPY.zh.tripExports,
-          en: MATRIX_COPY.en.tripExports,
-        },
-      },
-      previewButtonBehavior: () => ({
-        kind: "setAlert",
-        text: "month must use YYYY-MM.",
-        httpStatus: 400,
-        body: {
-          error: {
-            code: "AGENCY_QUERY_INVALID",
-            message: "month must use YYYY-MM.",
+  describe("exportPreviewInvalidScope", () => {
+    const API_MESSAGE = "month must use YYYY-MM.";
+    const exportPageShowing = (text: string) =>
+      createShellPageStub({
+        headings: {
+          "/trip-records/exports": {
+            zh: MATRIX_COPY.zh.tripExports,
+            en: MATRIX_COPY.en.tripExports,
           },
         },
-      }),
-    });
-    await expect(
-      exportPreviewInvalidScope(page, CFG, "zh", createExpectImpl()),
-    ).resolves.toEqual({
-      path: "/trip-records/exports",
-      locale: "zh",
-      routeState: "error",
-      status: "verified",
-      apiStatus: 400,
-      errorCode: "AGENCY_QUERY_INVALID",
-      visibleText: "month must use YYYY-MM.",
-      rawUnlocalizedMessage: true,
-    });
+        previewButtonBehavior: () => ({
+          kind: "setAlert",
+          text,
+          httpStatus: 400,
+          body: {
+            error: { code: "AGENCY_QUERY_INVALID", message: API_MESSAGE },
+          },
+        }),
+      }).page;
+
+    it.each(["zh", "en"] as const)(
+      "verifies the API 400 and the portal's own %s text",
+      async (locale) => {
+        // The text the export panel really shows for this answer.
+        const shown = errorMessage(
+          { code: "AGENCY_QUERY_INVALID", message: API_MESSAGE },
+          400,
+          locale,
+        );
+        await expect(
+          exportPreviewInvalidScope(
+            exportPageShowing(shown),
+            CFG,
+            locale,
+            createExpectImpl(),
+          ),
+        ).resolves.toEqual({
+          path: "/trip-records/exports",
+          locale,
+          routeState: "error",
+          status: "verified",
+          apiStatus: 400,
+          errorCode: "AGENCY_QUERY_INVALID",
+          visibleText: MATRIX_COPY[locale].queryInvalid,
+        });
+      },
+    );
+
+    it.each([
+      ["zh", "the API's English message", API_MESSAGE],
+      ["zh", "the English copy", MATRIX_COPY.en.queryInvalid],
+      ["en", "the API's English message", API_MESSAGE],
+      ["en", "the Chinese copy", MATRIX_COPY.zh.queryInvalid],
+    ] as const)(
+      "fails when the %s page shows %s",
+      async (locale, _what, shown) => {
+        await expect(
+          exportPreviewInvalidScope(
+            exportPageShowing(shown),
+            CFG,
+            locale,
+            createExpectImpl(),
+          ),
+        ).rejects.toThrow("expected alert text");
+      },
+    );
   });
 
   it("exportForbiddenForViewer verifies API 403 and localized forbidden alert in zh and en", async () => {
@@ -2025,7 +2059,7 @@ describe("tripExports route-state helpers (#11)", () => {
         url.searchParams.has("month")
           ? {
               kind: "setAlert",
-              text: "month must use YYYY-MM.",
+              text: MATRIX_COPY.en.queryInvalid,
               httpStatus: 400,
               body: {
                 error: {
@@ -2645,7 +2679,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             url.searchParams.has("month")
               ? {
                   kind: "setAlert",
-                  text: "month must use YYYY-MM.",
+                  text: MATRIX_COPY.en.queryInvalid,
                   httpStatus: 400,
                   body: { error: { code: "AGENCY_QUERY_INVALID" } },
                 }
@@ -3090,7 +3124,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
             url.searchParams.has("month")
               ? {
                   kind: "setAlert",
-                  text: "month must use YYYY-MM.",
+                  text: MATRIX_COPY.en.queryInvalid,
                   httpStatus: 400,
                   body: { error: { code: "AGENCY_QUERY_INVALID" } },
                 }
@@ -5077,7 +5111,7 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
                     } else if (
                       currentUrl.searchParams.get("month") === "2099-13"
                     ) {
-                      alertText = "month must use YYYY-MM.";
+                      alertText = MATRIX_COPY[activeLocale].queryInvalid;
                       emit(
                         "/api/agency/trip-records/export-jobs/preview",
                         "POST",
@@ -5601,7 +5635,7 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
                   } else if (
                     currentUrl.searchParams.get("month") === "2099-13"
                   ) {
-                    alertText = "month must use YYYY-MM.";
+                    alertText = MATRIX_COPY[activeLocale].queryInvalid;
                     emit(
                       "/api/agency/trip-records/export-jobs/preview",
                       "POST",

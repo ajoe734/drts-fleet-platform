@@ -515,7 +515,8 @@ const en: Dict = {
   "cases.reply.downloadReady":
     "Authorized download link issued (valid until {time})",
   "cases.reply.downloadFailed": "Authorization read-back failed: network error",
-  "cases.reply.downloadTooltip": "Authorized read-back (signature issued by the API)",
+  "cases.reply.downloadTooltip":
+    "Authorized read-back (signature issued by the API)",
   "cases.reply.downloadLabel": "Download",
   "cases.reply.attachmentStateDone": "Uploaded",
   "cases.reply.attachmentStateUploading": "Uploading",
@@ -526,7 +527,8 @@ const en: Dict = {
     "The case is closed; attachments are read-only, authorized read-back only — no further uploads or retries.",
   "cases.reply.attachmentsFooterNotice":
     "Attachment upload failures do not affect an already-sent reply and can be retried individually. Replies are deduplicated by idempotency key: resending the same operation keeps only the first entry — the UI does not judge duplicates itself.",
-  "cases.reply.attachmentConfirmInvalid": "Attachment confirmation read-back was invalid",
+  "cases.reply.attachmentConfirmInvalid":
+    "Attachment confirmation read-back was invalid",
   "cases.reply.attachmentUploadFailed": "Attachment upload failed",
   "cases.reply.submitFailedFallback": "Reply failed to send",
   "cases.reply.networkError": "Network error, unable to connect",
@@ -817,7 +819,8 @@ const en: Dict = {
   "case.timeline.actor.fleetManager": "Fleet manager",
   "case.timeline.event.fleet_reply": "Fleet reply",
   "case.timeline.event.comment": "Comment",
-  "case.timeline.event.settlement_dispute_created": "Settlement dispute created",
+  "case.timeline.event.settlement_dispute_created":
+    "Settlement dispute created",
   "case.timeline.event.incident_created": "Incident created",
   "case.timeline.event.status_changed": "Status changed",
   "case.timeline.event.incident_assigned": "Incident assigned",
@@ -826,10 +829,12 @@ const en: Dict = {
   "case.timeline.event.complaint_linked": "Complaint linked",
   "case.timeline.event.escalation_target_set": "Escalation recipient set",
   "case.timeline.event.severity_escalated": "Severity increased",
-  "case.timeline.event.dispatch_exception_handoff": "Dispatch exception handed off",
+  "case.timeline.event.dispatch_exception_handoff":
+    "Dispatch exception handed off",
   "case.timeline.event.service_recovery_action": "Service recovery action",
   "case.timeline.event.matching_suppression_activated": "Matching paused",
-  "case.timeline.event.matching_suppression_extended": "Matching pause extended",
+  "case.timeline.event.matching_suppression_extended":
+    "Matching pause extended",
   "case.timeline.event.matching_suppression_lifted": "Matching resumed",
   "case.timeline.body.settlement_dispute_created":
     "Fleet {fleetId} disputed statement {statementId} ({actorId}): {reason}",
@@ -934,6 +939,24 @@ const en: Dict = {
   "login.password.busy": "Signing in...",
   "login.password.genericError":
     "The email or password is incorrect, or the account is not available. If your account uses two-factor authentication, enter your code above and try again.",
+
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed":
+    "The request could not be completed. Please try again later.",
+  "accountError.passwordPolicyViolation":
+    "This password does not meet the requirements. Use the minimum length shown below the field (128 characters at most) and avoid common or previously leaked passwords.",
+  "accountError.resetLinkInvalid":
+    "This reset link is invalid or has expired. Request a new one from the forgot-password page.",
+  "accountError.invitationDenied":
+    "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+  "accountError.passwordLoginUnavailable":
+    "Password sign-in and setup are currently unavailable. Please try again later.",
+  "accountError.totpConfirmationFailed":
+    "The verification code was not accepted. Enter the code your authenticator app shows now. If it still fails, start the setup again.",
+  "accountError.totpNotConfirmed":
+    "Two-factor authentication is not set up on this account yet. Finish the setup first.",
+  "accountError.mfaRequired":
+    "This action needs a recent sign-in with two-factor authentication. Sign out, sign in again with your verification code, then retry.",
 
   "passwordSetup.newPasswordLabel": "New password",
   "passwordSetup.confirmPasswordLabel": "Confirm new password",
@@ -1412,7 +1435,8 @@ const zh: Dict = {
   "cases.errors.caseAttachmentUploadFailed.fix":
     "該筆附件可個別重試，不影響已送出的回覆文字",
   "cases.errors.caseAttachmentTooLarge.when": "附件超過大小限制",
-  "cases.errors.caseAttachmentTooLarge.fix": "請壓縮或分件上傳，限制由 API 回傳",
+  "cases.errors.caseAttachmentTooLarge.fix":
+    "請壓縮或分件上傳，限制由 API 回傳",
   "cases.accessStates.breadcrumb": "讀取狀態",
   "cases.accessStates.title": "附件 / 歷程 · 讀取狀態",
   "cases.accessStates.subtitle":
@@ -1536,7 +1560,8 @@ const zh: Dict = {
   "host.access.forbiddenTitle": "無車主授權",
   "host.access.forbiddenBody":
     "您目前的帳號無有效車主（individual_owner）授權，請聯繫平台確認合作狀態。",
-  "host.access.vehicleNotFoundCard": "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
+  "host.access.vehicleNotFoundCard":
+    "車輛不存在 · HOST_VEHICLE_NOT_FOUND (404)",
   "host.access.vehicleNotFoundTitle": "找不到此車輛",
   "host.access.vehicleNotFoundBody":
     "找不到此車輛，或該車輛不屬於您名下。為防止車輛 ID 探測，非本人車輛一律回傳 404，絕不回傳 403。",
@@ -1850,6 +1875,23 @@ const zh: Dict = {
   "login.password.busy": "登入中…",
   "login.password.genericError":
     "電子郵件或密碼不正確，或此帳號目前無法使用。若此帳號已啟用兩步驟驗證，請在上方輸入驗證碼後再試一次。",
+
+  // ── account form errors, by server error code ──
+  "accountError.operationFailed": "操作失敗，請稍後再試。",
+  "accountError.passwordPolicyViolation":
+    "密碼不符合規則。請使用欄位下方說明的最短長度（最多 128 個字元），並避免常見或曾外洩的密碼。",
+  "accountError.resetLinkInvalid":
+    "此重設連結無效或已過期，請從忘記密碼頁重新申請。",
+  "accountError.invitationDenied":
+    "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
+  "accountError.passwordLoginUnavailable":
+    "密碼登入與設定目前無法使用，請稍後再試。",
+  "accountError.totpConfirmationFailed":
+    "驗證碼未通過。請輸入驗證器 App 目前顯示的驗證碼；若仍失敗，請重新開始設定。",
+  "accountError.totpNotConfirmed":
+    "此帳號尚未完成兩步驟驗證設定，請先完成設定。",
+  "accountError.mfaRequired":
+    "此操作需要近期以兩步驟驗證登入。請先登出，再以驗證碼重新登入後重試。",
 
   "passwordSetup.newPasswordLabel": "新密碼",
   "passwordSetup.confirmPasswordLabel": "確認新密碼",
