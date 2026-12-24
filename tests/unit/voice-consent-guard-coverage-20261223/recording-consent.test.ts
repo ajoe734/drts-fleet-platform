@@ -323,7 +323,10 @@ describe.each(Object.keys(providers) as (keyof typeof providers)[])(
       silence(150);
       say();
       const levels = (await provider.judgment()).levels();
-      expect(levels.slice(16, 24).every((level) => level > 100)).toBe(true);
+      expect(levels.filter((level) => level > 100 && level < 400)).toHaveLength(
+        8,
+      );
+      expect(levels.length).toBeGreaterThan(180);
     });
 
     it("does not record consent if the slot opened in the middle of a sentence", async () => {
