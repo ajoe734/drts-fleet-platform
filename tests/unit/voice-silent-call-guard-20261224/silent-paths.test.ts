@@ -380,6 +380,67 @@ describe("the judgment of an answer", () => {
   );
 });
 
+describe("a prompt that the model ignores", () => {
+  it("CONFIRMATION_RESULT: the stored request is not announced", async () => {
+    const backend = fakeApi();
+    call = await startCall(backend.api);
+    await talk();
+    call.present();
+    await call.caller(3_000);
+    const wire = (await call.answer())!;
+    call.model = "mute";
+    const from = call.now;
+    call.judge(wire, "confirm", "好");
+    await call.caller(8_600);
+    call.speak(500);
+    expect(call.spoken()).toEqual(["CONFIRMATION_RESULT", "CALL_SILENT"]);
+    await call.caller(1_000);
+    expect(longest(from)).toBeLessThanOrEqual(LIMIT);
+    expect(backend.state.effects).toBe(1);
+  });
+
+  it("CONFIRMATION_ANSWER_DISCARDED: the question is not repeated", async () => {
+    const backend = fakeApi();
+    call = await startCall(backend.api);
+    await talk();
+    call.present();
+    await call.caller(3_000);
+    const wire = (await call.answer())!;
+    call.model = "mute";
+    const from = call.now;
+    call.judge(wire, "unclear", "我想一下");
+    await call.caller(40_000);
+    // Not a third time: the caller has heard neither of them.
+    expect(call.spoken()).toEqual([
+      "CONFIRMATION_ANSWER_DISCARDED",
+      "CONFIRMATION_ANSWER_DISCARDED",
+    ]);
+    expect(names(backend).at(-1)).toBe("request_handoff");
+    expect(call.syntheses.at(-1)!.text).toContain("專人協助");
+    expect(longest(from, from + 20_000)).toBeLessThanOrEqual(18_500);
+    expect(await call.answer()).toBeUndefined();
+    expect(backend.state.effects).toBe(0);
+  });
+
+  it("a queued transfer is not announced: the worker does it once", async () => {
+    const backend = fakeApi();
+    call = await startCall(backend.api);
+    await talk();
+    call.model = "mute";
+    const from = call.now;
+    call.tool("request_handoff", {
+      initiated_by: "customer_request",
+      reason_summary: "要求真人",
+      customer_goal: "真人接聽",
+    });
+    await call.caller(10_000);
+    expect(call.syntheses.map(({ text }) => text)).toEqual([
+      expect.stringContaining("專人協助"),
+    ]);
+    expect(longest(from, from + 9_500)).toBeLessThanOrEqual(LIMIT);
+  });
+});
+
 describe("an application event without a prompt of its own", () => {
   it("confirmation_readback_completed: the caller does not answer", async () => {
     call = await startCall(fakeApi().api);

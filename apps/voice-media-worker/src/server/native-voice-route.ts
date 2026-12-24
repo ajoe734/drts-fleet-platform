@@ -2225,6 +2225,7 @@ export class NativeVoiceCallRoute {
       )
     )
       return false;
+    this.silentPrompts++;
     this.promptModel(
       limitReached
         ? "confirmation_answer_retry_limit"
@@ -3362,7 +3363,8 @@ export class NativeVoiceCallRoute {
       this.suppressProviderAudioForReadback ||
       this.readbackRetry ||
       this.notice ||
-      this.confirmationWatch ||
+      // It repeats the question by itself, but not to a model that is mute.
+      (this.confirmationWatch && this.silentPrompts < MAX_SILENT_PROMPTS) ||
       (this.callerSegment && !this.callerSegment.signal.aborted) ||
       (this.confirmationDecision && !this.confirmationDecision.signal.aborted)
     )
@@ -3390,6 +3392,12 @@ export class NativeVoiceCallRoute {
       void this.speakNotice(NOTICES.hold);
       return;
     }
+    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
+      this.clearConfirmationReadback();
+      this.stopConfirmationWatch();
+      this.handOver("silence");
+      return;
+    }
     this.expireStaleReadback();
     const readback = this.completedReadback;
     if (readback?.discardNotice) {
@@ -3399,10 +3407,6 @@ export class NativeVoiceCallRoute {
     }
     // Whatever the model says next may be another question.
     if (readback) this.clearConfirmationReadback();
-    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
-      this.handOver("silence");
-      return;
-    }
     this.silentPrompts++;
     this.promptModel("call_silent");
   }

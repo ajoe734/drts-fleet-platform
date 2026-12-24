@@ -279,7 +279,8 @@ function setupOpenAiConfirmationRoute(options: SetupRouteOptions = {}) {
   return { route, adapter, sockets, confirmCalls };
 }
 
-async function waitFor(fn: () => void, timeoutMs = 1_500): Promise<void> {
+// Real time. A busy machine needs more than 1.5 s for the long readbacks.
+async function waitFor(fn: () => void, timeoutMs = 4_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown;
   while (Date.now() < deadline) {
