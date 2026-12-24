@@ -468,6 +468,7 @@ const LOSS = {
   schemaVersion: [
     ["empty ledger", (w) => (w.ledger = [])],
     ["malformed", (w) => w.ledger.push({ version: "latest" })],
+    ["another scheme", (w) => w.ledger.push({ version: "20261224" })],
   ],
   migrationSha256: [
     ["not measured", (w) => delete w.migrationSha256],
@@ -482,6 +483,7 @@ const LOSS = {
     ["no tables", (w) => (w.data = {})],
     ["an empty table", (w) => (w.data["core.tenants"] = [])],
     ["unknown run", (w) => (w.runId = "db-run")],
+    ["a run ID that is no UUID", (w) => (w.runId = "1a2b")],
   ],
   configSha256: [
     ["one component unread", (w) => delete w.settings.asterisk],
@@ -571,6 +573,51 @@ test("an approved scope, an unknown option or a non-function is refused", () => 
   ]) {
     assert.throws(() => createResourceReadback(readers), TypeError);
   }
+});
+
+test("each stage reads itself and the stages before it, each source once", async () => {
+  for (const [index, stage] of REQUIRED_STAGE_IDS.entries()) {
+    const world = makeWorld();
+    const calls = [];
+    const readers = Object.fromEntries(
+      Object.entries(readersOf(world)).map(([name, read]) => [
+        name,
+        (resource, info) => {
+          assert.equal(resource, resources.get(info.stage));
+          calls.push(`${name}:${info.stage}`);
+          return read(resource, info);
+        },
+      ]),
+    );
+    const resources = resourcesOf(world);
+    const observed = await createResourceReadback(readers)[stage](
+      resources.get(stage),
+      { resources },
+    );
+    const acquired = REQUIRED_STAGE_IDS.slice(0, index + 1);
+    assert.deepEqual(
+      Object.keys(observed).sort(),
+      PINNED_FIELDS.filter((name) =>
+        acquired.includes(FIELD_STAGES[name]),
+      ).sort(),
+    );
+    assert.equal(new Set(calls).size, calls.length);
+    for (const call of calls) {
+      assert.equal(acquired.includes(call.split(":")[1]), true, call);
+    }
+  }
+});
+
+test("a stage that hands over no resource supplies no field", async () => {
+  const world = makeWorld();
+  const readback = createResourceReadback(readersOf(world));
+  assert.deepEqual(await readback.api_db(undefined, {}), {});
+  assert.deepEqual(Object.keys(await readback.provider({}, {})).sort(), [
+    "model",
+    "protocol",
+    "provider",
+    "region",
+  ]);
 });
 
 // ---------------------------------------------------------------------------

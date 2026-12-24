@@ -21,7 +21,6 @@ import {
   shape,
   slug,
 } from "../evidence/format.mjs";
-import { REQUIRED_STAGE_IDS } from "./run-harness.mjs";
 
 /** Container label holding the run's namespace hash, set when it is created. */
 export const RUN_NAMESPACE_LABEL = "drts.voice-e2e.run-namespace-hash";
@@ -41,7 +40,10 @@ const READER_NAMES = Object.freeze([
 ]);
 
 const PBX_DAEMON = "opt/drts-pbx/sbin/asterisk";
-const CONFIGURED_STAGES = ["api_db", "asterisk", "worker"];
+// In acquisition order, as `REQUIRED_STAGE_IDS` in run-harness.mjs.
+const STAGES = ["api_db", "asterisk", "worker", "provider"];
+// The stages that run a process of their own.
+const PROCESS_STAGES = STAGES.slice(0, 3);
 
 const need = (condition) => check(condition, "readback", "unusable_source");
 const isText = (value) => typeof value === "string" && value.trim() !== "";
@@ -158,7 +160,7 @@ const SOURCES = {
     hash,
     async (run) =>
       only(
-        (await run.containers(CONFIGURED_STAGES)).map(
+        (await run.containers(PROCESS_STAGES)).map(
           ({ container }) => container.Config.Labels[RUN_NAMESPACE_LABEL],
         ),
       ),
@@ -240,7 +242,7 @@ const SOURCES = {
     async (run) => {
       const stable = withoutRunValues(run.resource("api_db").dbRunId);
       const settings = {};
-      for (const stage of CONFIGURED_STAGES) {
+      for (const stage of PROCESS_STAGES) {
         settings[stage] = stableSettings(
           await run.read("readSettings", stage),
           stable,
@@ -318,6 +320,7 @@ function openRun(readers, stages, resource, ctx) {
   const results = new Map();
   const run = {
     resource(stage) {
+      // A stage that is not acquired yet has nothing running to read.
       need(stages.includes(stage));
       const found = stage === current ? resource : ctx?.resources?.get?.(stage);
       need(found !== null && found !== undefined);
@@ -375,15 +378,14 @@ export function createResourceReadback(readers) {
   const injected = { ...readers };
 
   return Object.fromEntries(
-    REQUIRED_STAGE_IDS.map((stageId, index) => {
-      const stages = REQUIRED_STAGE_IDS.slice(0, index + 1);
+    STAGES.map((stageId, index) => {
+      const stages = STAGES.slice(0, index + 1);
       return [
         stageId,
         async function observeResources(resource, ctx) {
           const run = openRun(injected, stages, resource, ctx);
           const observed = {};
-          for (const [name, [first, format, read]] of Object.entries(SOURCES)) {
-            if (!stages.includes(first)) continue;
+          for (const [name, [, format, read]] of Object.entries(SOURCES)) {
             try {
               const value = await read(run);
               format(value, name);
