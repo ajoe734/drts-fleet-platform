@@ -118,6 +118,10 @@ export function blankJudgment(attempt) {
   return {
     attempt,
     result: "not_judged",
+    // How far it came before the judgment: "start", "dialogue" once the route
+    // opens the conversation, "summary" once that is asked for, and "answer"
+    // once the caller has heard all of it.
+    reached: "start",
     connected: false,
     unreadable: false,
     audio_ms: null,
@@ -232,12 +236,18 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
 // The conversation's own connection stays on this machine. It only asks for
 // the summary, as the model did, and says nothing.
 class Dialogue extends EventTarget {
-  readyState = 1;
+  readyState = 0;
   bufferedAmount = 0;
   ready = false;
-  constructor() {
-    super();
-    setImmediate(() => this.dispatchEvent(new Event("open")));
+  // Only once the route has its access token and connects. An earlier "open"
+  // would reach nobody, and the route would wait for one until it gives up.
+  connect() {
+    setImmediate(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      this.dispatchEvent(new Event("open"));
+    });
+    return this;
   }
   #frame(value) {
     if (this.readyState !== 1) return;
@@ -314,7 +324,10 @@ export async function judgeAnswer({
   let connections = 0;
   function Connection(url, options) {
     connections++;
-    if (connections === 1) return dialogue;
+    if (connections === 1) {
+      row.reached = "dialogue";
+      return dialogue.connect();
+    }
     if (connections > 2 || active.aborted) throw Error("judgment_limit");
     return new observer.Judgment(url, options);
   }
@@ -378,6 +391,7 @@ export async function judgeAnswer({
     },
     async markConfirmationReadbackCompleted(_id, _token, confirmation, played) {
       answering = true;
+      row.reached = "answer";
       return { armed: true, confirmationId: confirmation, ...played };
     },
   };
@@ -416,6 +430,7 @@ export async function judgeAnswer({
   const clock = setInterval(() => {
     if (dialogue.ready && !asked) {
       asked = true;
+      row.reached = "summary";
       dialogue.present(proposalRef);
     }
     const payload = (answering && answer.shift()) || silence;

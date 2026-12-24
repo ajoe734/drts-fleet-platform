@@ -748,12 +748,12 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
-test("the US$8 task cap admits both calls of run 29 at the verified cumulative spend and rejects beyond it", () => {
-  // 4,023,804 through run 27 plus 366,765 for run 28. Both pending calls
+test("the US$8 task cap admits both calls of run 30 at the verified cumulative spend and rejects beyond it", () => {
+  // 4,390,569 through run 28 and nothing for run 29. Both pending calls
   // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(29, 1, 4_390_569), 4_390_569);
-  assert.throws(() => authorizeBudget(29, 2, 4_390_569), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(29, 1, 6_000_001), /budget_exhausted/);
+  assert.equal(authorizeBudget(30, 1, 4_390_569), 4_390_569);
+  assert.throws(() => authorizeBudget(30, 2, 4_390_569), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(30, 1, 6_000_001), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -1192,12 +1192,12 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   );
 });
 
-// Exactly what GitHub returned for runs 1 to 28, and the preserved receipts.
+// Exactly what GitHub returned for runs 1 to 29, and the preserved receipts.
 const github = JSON.parse(
   readFileSync(new URL("receipts/github-history.json", import.meta.url)),
 );
-const run29 = {
-  GITHUB_RUN_NUMBER: "29",
+const run30 = {
+  GITHUB_RUN_NUMBER: "30",
   GITHUB_RUN_ATTEMPT: "1",
   GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
   GITHUB_REPOSITORY: "owner/repository",
@@ -1218,32 +1218,32 @@ const expired = () => null;
 const edit = (number, change) =>
   github.runs.map((run) => (run.number === number ? change(run) : run));
 
-test("run 29 prices the real history at US$4.390569 whether its artifacts are live or all expired", () => {
-  assert.equal(github.runs.length, 28);
-  assert.equal(priceHistory(run29, github.runs, live, jobsOf), 4_390_569);
-  assert.equal(priceHistory(run29, github.runs, expired, jobsOf), 4_390_569);
+test("run 30 prices the real history at US$4.390569 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 29);
+  assert.equal(priceHistory(run30, github.runs, live, jobsOf), 4_390_569);
+  assert.equal(priceHistory(run30, github.runs, expired, jobsOf), 4_390_569);
   // A live receipt decides alone. The preserved copy is not even read.
   assert.equal(
-    priceHistory(run29, github.runs, live, jobsOf, () =>
+    priceHistory(run30, github.runs, live, jobsOf, () =>
       assert.fail("a live receipt must not consult the copy"),
     ),
     4_390_569,
   );
   // Exactly the receipted runs need a copy once everything has expired.
   const read = [];
-  priceHistory(run29, github.runs, expired, jobsOf, (run) => {
+  priceHistory(run30, github.runs, expired, jobsOf, (run) => {
     read.push(run.number);
     return original(run);
   });
   assert.deepEqual(read, receipted);
   // Any other run number or branch must bring its own evidence.
   for (const [number, runs] of [
-    ["28", github.runs.slice(0, 27)],
-    ["30", [...github.runs, { ...github.runs[27], number: 29 }]],
+    ["29", github.runs.slice(0, 28)],
+    ["31", [...github.runs, { ...github.runs[28], number: 30 }]],
   ])
     assert.throws(() =>
       priceHistory(
-        { ...run29, GITHUB_RUN_NUMBER: number },
+        { ...run30, GITHUB_RUN_NUMBER: number },
         runs,
         expired,
         jobsOf,
@@ -1252,7 +1252,7 @@ test("run 29 prices the real history at US$4.390569 whether its artifacts are li
   assert.throws(() =>
     priceHistory(
       {
-        ...run29,
+        ...run30,
         GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
       },
       github.runs,
@@ -1262,10 +1262,10 @@ test("run 29 prices the real history at US$4.390569 whether its artifacts are li
   );
 });
 
-test("run 29 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+test("run 30 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
   const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
     assert.throws(
-      () => priceHistory(run29, runs, receiptFor, jobs, savedFor),
+      () => priceHistory(run30, runs, receiptFor, jobs, savedFor),
       /budget_(receipt|history)_invalid/,
     );
   for (const number of receipted) {
@@ -1310,10 +1310,10 @@ test("run 29 rejects any altered, swapped, missing or unexpected receipt, live o
   }
 });
 
-test("run 29 rejects a history with any run missing, extra, repeated or different", () => {
+test("run 30 rejects a history with any run missing, extra, repeated or different", () => {
   const reject = (runs) =>
     assert.throws(
-      () => priceHistory(run29, runs, expired, jobsOf),
+      () => priceHistory(run30, runs, expired, jobsOf),
       /budget_history_(invalid|missing)/,
     );
   for (const { number } of github.runs) {
@@ -1321,7 +1321,7 @@ test("run 29 rejects a history with any run missing, extra, repeated or differen
     const run = github.runs[number - 1];
     reject(without);
     reject([...github.runs, run]);
-    reject([...without, github.runs[number % 28]]);
+    reject([...without, github.runs[number % 29]]);
     for (const change of [
       { databaseId: run.databaseId + 1 },
       { headSha: "d".repeat(40) },
@@ -1341,7 +1341,7 @@ test("the history gate treats an artifact as expired only when GitHub's own list
   const root = mkdtempSync(join(tmpdir(), "voice-history-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   t.mock.method(Atomics, "wait", () => "timed-out");
-  const env = { ...run29, RUNNER_TEMP: root };
+  const env = { ...run30, RUNNER_TEMP: root };
   const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
   const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
   const lively = new Set([15, 16, 17, 18, 20, 21, 23, 26]);

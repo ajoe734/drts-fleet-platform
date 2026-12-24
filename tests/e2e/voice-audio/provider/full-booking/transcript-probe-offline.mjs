@@ -5,7 +5,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { describe, it } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import codec from "../../../../../apps/voice-media-worker/src/media/audio-codec.ts";
 import consent from "../../../../../apps/voice-media-worker/src/providers/native-voice/spoken-consent.ts";
@@ -69,10 +71,16 @@ const summaryAudio =
     ? readFileSync(`${folder}/summary.ulaw`)
     : tones(2, 173);
 const secret = "PRIVATE_WORDS_OF_THE_CALLER";
+// No access token comes at once. Run 29 opened its conversation before the
+// token was there, so not one of its judgments was ever asked for.
+const lateToken = { getAccessToken: () => sleep(20, "synthetic") };
 
 // The provider's side of every judgment. `reply(n, setup)` says what the nth
 // one does: a decision with its transcription parts, or a refused setup.
-async function probe(reply, { clips: spoken = clips, ...limits } = {}) {
+async function probe(
+  reply,
+  { clips: spoken = clips, tokenSource = lateToken, ...limits } = {},
+) {
   const wire = [];
   class Vertex extends EventTarget {
     readyState = 1;
@@ -166,7 +174,8 @@ async function probe(reply, { clips: spoken = clips, ...limits } = {}) {
       return encodeWavPcm16(ulawToPcm16Le(summaryAudio));
     },
     Socket: Vertex,
-    tokenSource: { getAccessToken: async () => "synthetic" },
+    // null leaves the token to the worker's own source, as in the paid job.
+    ...(tokenSource ? { tokenSource } : {}),
     limits: { ...probeLimits, judgments: 1, ...limits },
   });
   assert.equal(result.diagnostic, true);
@@ -552,6 +561,68 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(wire.length, 4);
   });
 
+  it("asks with the worker's own access token, fetched over HTTP", async () => {
+    const asked = [];
+    const metadata = createServer((req, res) => {
+      asked.push([req.headers["metadata-flavor"], req.url]);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ access_token: "synthetic", expires_in: 3600 }));
+    });
+    await new Promise((done) => metadata.listen(0, "127.0.0.1", done));
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (url, options) => {
+      const { origin, pathname } = new URL(url);
+      assert.equal(origin, "http://metadata.google.internal");
+      return fetch(
+        `http://127.0.0.1:${metadata.address().port}${pathname}`,
+        options,
+      );
+    };
+    try {
+      const { result, wire } = await probe((n) => said(n), {
+        tokenSource: null,
+      });
+      assert.equal(result.complete, true);
+      assert.equal(wire.length, 4);
+      for (const { judgments } of result.groups)
+        assert.deepEqual(
+          judgments.map(({ result, reached }) => [result, reached]),
+          [["judged", "answer"]],
+        );
+      // The conversation's token is still good for its judgment.
+      const token =
+        "/computeMetadata/v1/instance/service-accounts/default/token";
+      assert.deepEqual(asked, Array(4).fill(["Google", token]));
+    } finally {
+      globalThis.fetch = fetch;
+      metadata.close();
+    }
+  });
+
+  it("shows how far it came when no judgment was asked for", async () => {
+    const without = async (tokenSource) => {
+      const { result, wire } = await probe(said, {
+        tokenSource,
+        judgmentMs: 1_000,
+      });
+      assert.equal(wire.length, 0);
+      assert.equal(result.micros, 0);
+      assert.equal(result.complete, false);
+      return result.groups.map(({ judgments: [row] }) => {
+        assert.equal(row.result, "not_judged");
+        return row.reached;
+      });
+    };
+    const refused = {
+      getAccessToken: async () => {
+        throw Error(secret);
+      },
+    };
+    assert.deepEqual(await without(refused), Array(4).fill("start"));
+    // The summary alone takes longer than this judgment may.
+    assert.deepEqual(await without(lateToken), Array(4).fill("summary"));
+  });
+
   it("an answer the route does not take is no complete probe", async () => {
     // The summary's own voice comes back, which the worker takes for an echo.
     const kept = clips.get("agree");
@@ -561,6 +632,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     });
     assert.equal(clips.get("agree"), kept);
     assert.equal(result.groups[1].judgments[0].result, "not_judged");
+    assert.equal(result.groups[1].judgments[0].reached, "answer");
     assert.equal(result.groups[1].micros, 0);
     assert.equal(wire.length, 3);
     assert.equal(result.complete, false);
@@ -680,7 +752,7 @@ describe("spend and mode", { concurrency: true }, () => {
       micros: 100_000,
     });
     assert.equal(probeGroups.length, 4);
-    assert.equal(authorizeBudget(29, 1, 4_390_569), 4_390_569);
+    assert.equal(authorizeBudget(30, 1, 4_390_569), 4_390_569);
     // Even if every judgment is stuck, the job ends in time to report: its
     // 900 s also hold the caller's speech, at most 240 s in a paid run.
     const stuck = probeLimits.judgmentMs + 2_000;
