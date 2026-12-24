@@ -7,7 +7,13 @@ import {
   packetizeUlaw20ms,
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
-import { callerVoices, decisiveAnswers, maxTakes, phrases } from "./policy.mjs";
+import {
+  callerSpeed,
+  callerVoices,
+  decisiveAnswers,
+  maxTakes,
+  phrases,
+} from "./policy.mjs";
 import { lettersOf } from "./provider-trace.mjs";
 
 // Match unrestricted Vosk results after companding, never a supplied grammar.
@@ -151,7 +157,12 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
       for (takes[branch] = 0; !checks[branch] && takes[branch] < maxTakes; ) {
         takes[branch]++;
         summary.stage = "synthesis";
-        const said = { text: phrases[branch], speaker, edges: decides };
+        const said = {
+          text: phrases[branch],
+          speaker,
+          speed: callerSpeed(branch),
+          edges: decides,
+        };
         const bytes = Buffer.from(await say(said), "base64");
         if (
           bytes.length < 320 ||

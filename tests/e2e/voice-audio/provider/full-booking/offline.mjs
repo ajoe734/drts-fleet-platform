@@ -2461,8 +2461,8 @@ function clearCaller() {
   return {
     asked,
     cuts,
-    async say({ text, speaker, edges }) {
-      asked.push([text, speaker, edges]);
+    async say({ text, speaker, edges, speed }) {
+      asked.push([text, speaker, edges, speed]);
       return Buffer.alloc(321, 9 + asked.length).toString("base64");
     },
     async cut(frames, text) {
@@ -2496,6 +2496,7 @@ test("each voice says its own sentences, and answers are checked as the worker c
       phrases[branch],
       callerVoices[voice],
       ["confirm", "reject", "affirm"].includes(branch),
+      ["confirm", "reject", "affirm"].includes(branch) ? 1 : 0.8,
     ]),
   );
   let cut = 0;

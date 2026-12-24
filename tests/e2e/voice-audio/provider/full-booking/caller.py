@@ -21,14 +21,17 @@ def load_voice(expected):
     kokoro = onnx.OfflineTtsKokoroModelConfig(
         model=str(root / "model.onnx"), voices=str(root / "voices.bin"),
         tokens=str(root / "tokens.txt"), data_dir=str(root / "espeak-ng-data"),
-        lexicon=f"{root}/lexicon-us-en.txt,{root}/lexicon-zh.txt",
+        lexicon=",".join(map(str, (root / "lexicon-us-en.txt", root / "lexicon-zh.txt",
+                                   # Words whose first syllable changes its tone, which
+                                   # the model's own list says in the wrong one.
+                                   Path(__file__).with_name("caller-lexicon.txt")))),
     )
     model = onnx.OfflineTtsModelConfig(kokoro=kokoro, num_threads=2)
     return onnx.OfflineTts(onnx.OfflineTtsConfig(model=model))
 
 
-def render(voice, text, speaker, edges):
-    audio = voice.generate(text, sid=speaker, speed=1.0)
+def render(voice, text, speaker, speed, edges):
+    audio = voice.generate(text, sid=speaker, speed=speed)
     pcm = numpy.asarray(audio.samples, dtype="<f4")
     if not numpy.isfinite(pcm).all() or not 0 < len(pcm) <= audio.sample_rate * 20:
         raise ValueError("caller_audio")
@@ -50,4 +53,4 @@ if __name__ == "__main__":
     for line in sys.stdin:
         request = json.loads(line)
         print(json.dumps(render(tts, convert(request["text"]), request["speaker"],
-                                request["edges"])), flush=True)
+                                request["speed"], request["edges"])), flush=True)

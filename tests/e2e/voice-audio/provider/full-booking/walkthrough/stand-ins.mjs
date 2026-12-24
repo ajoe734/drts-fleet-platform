@@ -43,6 +43,7 @@ for (const [name, { text }] of questions)
   clips[name] = await synthesizer.ask({
     text,
     speaker: callerVoices.B,
+    speed: 1,
     edges: false,
   });
 synthesizer.stop();

@@ -282,6 +282,11 @@ export const callerVoices = Object.freeze({ A: 93, B: 46 });
 export const maxTakes = 3;
 // The answers a decision rests on. They have to be heard whole.
 export const decisiveAnswers = Object.freeze(["confirm", "reject", "affirm"]);
+// Vosk writes 中央六 for 中央路 when Kokoro speaks at its normal speed, whoever
+// speaks. Slower, it hears every address. The short answers stay as they were
+// checked and asked in run 32.
+export const callerSpeed = (branch) =>
+  decisiveAnswers.includes(branch) ? 1 : 0.8;
 // What each speaker says in a probe. The calls need every sentence from A.
 export const probeSpeech = Object.freeze({
   A: decisiveAnswers,
