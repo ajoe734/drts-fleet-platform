@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from github_job_reconciliation import reconcile_contradictory_action_checks
 from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
@@ -1231,84 +1232,15 @@ def _status_check_rollup_malformed(checks: Any) -> bool:
     return False
 
 
-def _job_row_rejection(repo: str, job_id: int, run: dict[str, Any]) -> str:
-    """Why GitHub's own job record does not prove `job_id` passed, or ""."""
-    if job_id < 0:
-        return "check_link_has_no_job_id"
-    try:
-        job = gh_json(["api", f"repos/{repo}/actions/jobs/{job_id}"])
-    except GitHubBusOffline:
-        raise
-    except GitHubBusError as exc:
-        return f"job_lookup_failed:{classify_candidate_read_error(exc)}"
-    if not isinstance(job, dict):
-        return "malformed_job_response"
-    if job.get("id") != job_id:
-        return "job_id_mismatch"
-    if job.get("run_id") != run["id"] or job.get("run_attempt") != run.get("run_attempt"):
-        return "job_run_mismatch"
-    if job.get("head_sha") != run["head_sha"]:
-        return "job_head_mismatch"
-    if str(job.get("conclusion") or "").upper() != "SUCCESS":
-        return "job_conclusion_not_success"
-    if str(job.get("status") or "").upper() != "COMPLETED":
-        # The job record repeats the row's contradiction, so it confirms nothing.
-        return "job_status_not_completed"
-    return ""
-
-
-def settle_contradictory_job_rows(
-    repo: str, observation: dict[str, Any], checks: list[Any], runs: list[dict[str, Any]],
-) -> None:
-    """Mark a check row COMPLETED once GitHub's job record proves it finished
-    (DEV-FIX-E470FC841BC83344).
-
-    GitHub can finish a workflow run successfully and still report one of its
-    rows as in flight with conclusion SUCCESS. The row alone proves nothing,
-    so its job is looked up once and must match on id, run, head and result.
-
-    `checks` and `runs` are what `latest_workflow_checks` retained, so rows of
-    superseded, foreign-head or foreign-branch runs never get here. The result
-    is stored in the row itself: `candidate_ci_status` and the recovery check
-    both read it, with no second rule. `jobRowChecks` keeps the reason for each.
-    """
-    passed_runs = {
-        run["id"]: run for run in runs
-        if str(run.get("status") or "").upper() == "COMPLETED"
-        and str(run.get("conclusion") or "").upper() == "SUCCESS"
-    }
-    rejections: dict[tuple[int, int], str] = {}
-    for check in checks:
-        if (
-            not isinstance(check, dict)
-            or _is_draft_checkpoint_check(check)
-            or str(check.get("status") or "").upper() not in IN_FLIGHT_WORKFLOW_STATUSES
-            or str(check.get("conclusion") or "").upper() != "SUCCESS"
-        ):
-            continue
-        run = passed_runs.get(action_run_id(check))
-        if run is None:
-            continue
-        job_id = _check_run_job_id(check)
-        key = (run["id"], job_id)
-        if key not in rejections:
-            rejections[key] = _job_row_rejection(repo, job_id, run)
-            observation.setdefault("jobRowChecks", []).append(
-                {"run_id": run["id"], "job_id": job_id, "result": rejections[key] or "verified"}
-            )
-        if not rejections[key]:
-            check["status"] = "COMPLETED"
-
-
 def note_job_row_checks(
     config: dict[str, Any], entry: dict[str, Any], task_id: Any, pr_number: int, observation: dict[str, Any],
 ) -> None:
-    """Log how contradictory rows were judged, once per distinct result.
+    """Log how contradictory check rows were judged, once per distinct result.
 
     GitHub can leave such a row unresolved for days, so logging every sync
     would only repeat the same line.
     """
-    results = observation.get("jobRowChecks")
+    results = observation.get("jobReconciliation")
     if not results:
         entry.pop("job_row_checks", None)
         return
@@ -1321,8 +1253,10 @@ def note_job_row_checks(
         {
             "type": "github_candidate_job_row_checked",
             "task_id": task_id,
-            "message": f"PR #{pr_number} has check rows in flight inside a finished run: " + "; ".join(
-                f"run {row['run_id']} job {row['job_id']} {row['result']}" for row in results
+            "message": f"PR #{pr_number} has check rows in flight with a passing conclusion: " + "; ".join(
+                f"run {row['run_id']} job {row['job_id']} {'settled' if row['verified'] else 'kept'}, {row['reason']}"
+                + (f" ({row['unmet_condition']})" if row.get("unmet_condition") else "")
+                for row in results
             ),
             "github_pr": pr_number,
         },
@@ -1472,11 +1406,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             # whichever unrelated read happened to hit `candidate_ci_status`
             # (DEV-FIX-1992273A4B060926 F1d).
             try:
-                retained_checks, latest_runs = latest_workflow_checks(data)
+                latest_workflow_checks(data)
             except (ValueError, TypeError):
                 data["workflowRunLookupFailed"] = True
             else:
-                settle_contradictory_job_rows(repo, data, retained_checks, latest_runs)
                 # Drop CheckRuns belonging to foreign branches (e.g. a sibling
                 # PR sharing the same head commit) once target-branch
                 # provenance is verified.
@@ -1511,7 +1444,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
-    return data
+    # The only place a row in flight with a SUCCESS conclusion can be settled:
+    # `candidate_ci_status` and the recovery check both read this result
+    # (DEV-FIX-E470FC841BC83344).
+    return reconcile_contradictory_action_checks(repo, data, gh_json_fn=gh_json)
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:

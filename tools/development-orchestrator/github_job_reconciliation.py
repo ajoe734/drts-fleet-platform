@@ -6,31 +6,35 @@ Origin card: ``VOICE-R03-F4-CANDIDATE-REFREEZE-20261211`` (subtask
 ``VOICE-R03-F4-CANDIDATE-REFREEZE-20261211-DEV-2``, PR #3743, run 49906392531,
 attempt 1, job 153807247182).
 
-Read-only contract:
-    Aligned with ``tools/development-orchestrator/github_bus.py`` in active
-    release ``6ba8b06cc7`` and latest ``dev`` (``0dbcf0602``). Preserves the
-    ``DEV-FIX-036F3F720DAF789A`` write boundary (this module does not modify
-    ``github_bus.py`` and does not import ``github_bus`` at module top level so
-    ``github_bus.py`` can import this module without circular imports).
-
-Pending Supervisor wiring location:
-    ``tools/development-orchestrator/github_bus.py`` inside
-    ``candidate_pr_observation(repo, number)``, immediately after
-    ``data["workflowRuns"]`` target-branch/head filtering and before
-    ``return data``. Delivering this module alone does not unblock F4 until
-    wiring, official sync, release rollout, and live #3743 integration checks
-    are completed.
+Wiring:
+    ``github_bus.candidate_pr_observation(repo, number)`` calls
+    ``reconcile_contradictory_action_checks`` right before returning, once
+    ``workflowRuns`` holds only same-head, target-branch runs
+    (DEV-FIX-E470FC841BC83344). Every reader of that observation therefore sees
+    the same result; there is no second rule elsewhere. This module does not
+    import ``github_bus`` at top level, which keeps that import acyclic.
 
 Policy:
     This module does not add credentials, background polling, or a second CI
-    classifier. It only reconciles a contradictory check row
-    (in-flight ``status`` paired with a successful ``conclusion``) to
+    classifier, and it only reads from GitHub. It reconciles a contradictory
+    check row (in-flight ``status`` paired with a successful ``conclusion``) to
     ``COMPLETED`` when authoritative read-only GitHub Actions endpoints agree
     on all seven identity dimensions (repo, candidate SHA, branch, workflow,
     run, attempt, job), completion status, conclusion, timestamps, and steps,
     with no supersession or sibling/source conflicts. Any mismatch, failure,
     cancellation, rerun, missing field, query error, or unresolved conflict
     leaves the check untouched and unconfirmed.
+
+Job records that stay ``in_progress``/``success``:
+    GitHub can leave the job record itself in the same contradiction for good
+    (PR #3743 job 153807247182, PR #4447 job 159101057588). Such a job counts
+    as finished only when all the checks above hold and, in addition, the
+    re-read run and the job both concluded ``success``, every step is completed
+    with ``success`` or ``skipped``, and the check is not one of
+    ``MANDATORY_SUCCESS_CHECK_NAMES``. It is reported under its own reason,
+    ``STUCK_JOB_STATUS_REASON``, with the job's original status. Otherwise the
+    row stays unconfirmed as ``UNRESOLVED_JOB_STATUS_REASON`` and
+    ``unmet_condition`` names what was missing.
 """
 
 from __future__ import annotations
@@ -74,6 +78,8 @@ REQUIRED_CI_CHECK_NAMES = frozenset(
     }
 )
 MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
+STUCK_JOB_STATUS_REASON = "stuck_job_status_with_completed_run_and_steps"
+UNRESOLVED_JOB_STATUS_REASON = "unresolved_job_status_conflict"
 
 
 def _mandatory_check_invalid_conclusion_reason(name: Any) -> str | None:
@@ -255,6 +261,23 @@ def _parse_iso_utc(value: Any) -> datetime | None:
         return parsed.astimezone(timezone.utc)
     except (OverflowError, ValueError, OSError):
         return None
+
+
+def _ends_before_start(
+    started: datetime | None, completed: datetime | None, status: Any, conclusion: Any
+) -> bool:
+    """True when a job that ran reports finishing before it started.
+
+    GitHub stamps a job that was skipped or cancelled before it got a runner
+    with a completion a few seconds ahead of its start. Nearly every real PR
+    has such rows, so their order says nothing about conflicting sources.
+    """
+    if started is None or completed is None or completed >= started:
+        return False
+    return not (
+        _norm_upper(status) == "COMPLETED"
+        and _norm_upper(conclusion) in {"SKIPPED", "CANCELLED"}
+    )
 
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
@@ -1117,10 +1140,8 @@ def _validate_run_observed_checks(
             chk_completed = _parse_iso_utc(chk_completed_raw)
             if chk_completed is None:
                 return "source_conflict_timestamp", set(), set()
-        if (
-            chk_started is not None
-            and chk_completed is not None
-            and chk_completed < chk_started
+        if _ends_before_start(
+            chk_started, chk_completed, chk.get("status"), chk.get("conclusion")
         ):
             return "source_conflict_timestamp", set(), set()
         for ts in (chk_started, chk_completed):
@@ -1170,15 +1191,16 @@ def _validate_run_observed_checks(
             return "source_conflict_sibling_check", set(), set()
         agg_started = next(iter(started_set), None)
         agg_completed = next(iter(completed_set), None)
-        if (
-            agg_started is not None
-            and agg_completed is not None
-            and agg_completed < agg_started
-        ):
-            return "source_conflict_timestamp", set(), set()
         rep_name = next(iter(names))
         rep_wf = next(iter(wf_names))
         rep_conclusion = next(iter(conclusions))
+        if _ends_before_start(
+            agg_started,
+            agg_completed,
+            "COMPLETED" if statuses == {"COMPLETED"} else "",
+            rep_conclusion,
+        ):
+            return "source_conflict_timestamp", set(), set()
         if len(statuses) > 1:
             inflight_indices = {
                 r[0] for r in rows if r[4] in IN_FLIGHT_WORKFLOW_STATUSES
@@ -1497,7 +1519,7 @@ def _has_later_rerun_conflict(
                 if c_completed is None:
                     return "source_conflict_timestamp"
                 other_check_timestamps.append(c_completed)
-            if c_started is not None and c_completed is not None and c_completed < c_started:
+            if _ends_before_start(c_started, c_completed, c.get("status"), c.get("conclusion")):
                 return "source_conflict_timestamp"
         latest_other_check_ts = max(other_check_timestamps) if other_check_timestamps else None
         other_run_completed = _norm_upper(other_run.get("status")) == "COMPLETED"
@@ -1981,7 +2003,22 @@ def _validate_observed_action_links_and_known_runs(
                 chk_status = _norm_upper(chk.get("status"))
                 chk_conclusion = _norm_upper(chk.get("conclusion"))
                 is_skipped = chk_status == "COMPLETED" and chk_conclusion == "SKIPPED"
-                if not is_skipped and chk_name not in DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES:
+                # Marking the PR ready cancels the draft run, so its jobs that
+                # were still waiting end up cancelled without any duration.
+                chk_started = _parse_iso_utc(chk.get("startedAt"))
+                chk_completed = _parse_iso_utc(chk.get("completedAt"))
+                cancelled_unstarted = (
+                    chk_status == "COMPLETED"
+                    and chk_conclusion == "CANCELLED"
+                    and chk_started is not None
+                    and chk_completed is not None
+                    and chk_completed <= chk_started
+                )
+                if (
+                    not is_skipped
+                    and not cancelled_unstarted
+                    and chk_name not in DRAFT_CHECKPOINT_ALLOWED_EXECUTED_CHECK_NAMES
+                ):
                     return "draft_checkpoint_run", {}
             continue
 
@@ -2045,10 +2082,8 @@ def _validate_observed_action_links_and_known_runs(
                         chk_completed = _parse_iso_utc(chk_completed_raw)
                         if chk_completed is None:
                             return "source_conflict_timestamp", {}
-                    if (
-                        chk_started is not None
-                        and chk_completed is not None
-                        and chk_completed < chk_started
+                    if _ends_before_start(
+                        chk_started, chk_completed, chk.get("status"), chk.get("conclusion")
                     ):
                         return "source_conflict_timestamp", {}
                     for ts in (chk_started, chk_completed):
@@ -2133,10 +2168,8 @@ def _validate_target_run_sibling_checks(
             chk_completed = _parse_iso_utc(chk_completed_raw)
             if chk_completed is None:
                 return "source_conflict_timestamp", set(), set()
-        if (
-            chk_started is not None
-            and chk_completed is not None
-            and chk_completed < chk_started
+        if _ends_before_start(
+            chk_started, chk_completed, check.get("status"), check.get("conclusion")
         ):
             return "source_conflict_timestamp", set(), set()
         row = (
@@ -2171,15 +2204,16 @@ def _validate_target_run_sibling_checks(
             return "source_conflict_sibling_check", set(), set()
         agg_started = next(iter(started_set), None)
         agg_completed = next(iter(completed_set), None)
-        if (
-            agg_started is not None
-            and agg_completed is not None
-            and agg_completed < agg_started
-        ):
-            return "source_conflict_timestamp", set(), set()
         rep_name = next(iter(names))
         rep_wf = next(iter(wf_names))
         rep_conclusion = next(iter(conclusions))
+        if _ends_before_start(
+            agg_started,
+            agg_completed,
+            "COMPLETED" if statuses == {"COMPLETED"} else "",
+            rep_conclusion,
+        ):
+            return "source_conflict_timestamp", set(), set()
         if len(statuses) > 1:
             inflight_indices = {r[0] for r in rows if r[3] in IN_FLIGHT_WORKFLOW_STATUSES}
             if (
@@ -2687,6 +2721,7 @@ def _validate_job_payload(
     run_attempt: int,
     job_id: int,
     expected_conclusion: str,
+    run_conclusion: str,
     check_started_raw: Any,
     check_completed_raw: Any,
     run_created_at: datetime | None = None,
@@ -2774,52 +2809,59 @@ def _validate_job_payload(
         return None, {}, "job_failed_or_cancelled"
     if job_status in IN_FLIGHT_WORKFLOW_STATUSES and not job_conclusion:
         return None, {}, "job_still_running"
-    if job_status in IN_FLIGHT_WORKFLOW_STATUSES and job_conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-        return None, {}, "unresolved_job_status_conflict"
-    if job_status != "COMPLETED":
+    stuck_status = job_status == "IN_PROGRESS" and job_conclusion == "SUCCESS"
+    rejected: dict[str, Any] = {"stuck_status": stuck_status}
+    if stuck_status:
+        if raw_job_name in MANDATORY_SUCCESS_CHECK_NAMES:
+            return None, rejected, "mandatory_check_name"
+        if run_conclusion != "SUCCESS":
+            return None, rejected, "run_conclusion_not_success"
+    elif job_status in IN_FLIGHT_WORKFLOW_STATUSES and job_conclusion in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
+        return None, {}, UNRESOLVED_JOB_STATUS_REASON
+    elif job_status != "COMPLETED":
         return None, {}, "job_not_completed"
     if job_conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-        return None, {}, "job_conclusion_unconfirmed"
+        return None, rejected, "job_conclusion_unconfirmed"
     mandatory_reason = _mandatory_check_invalid_conclusion_reason(raw_job_name)
     if mandatory_reason is not None and job_conclusion != "SUCCESS":
-        return None, {}, mandatory_reason
+        return None, rejected, mandatory_reason
     if job_conclusion != expected_conclusion:
-        return None, {}, "source_conflict_conclusion"
+        return None, rejected, "source_conflict_conclusion"
 
     started_at = _parse_iso_utc(job.get("started_at"))
     completed_at = _parse_iso_utc(job.get("completed_at"))
     if started_at is None or completed_at is None or completed_at < started_at:
-        return None, {}, "missing_or_invalid_job_timestamps"
+        return None, rejected, "missing_or_invalid_job_timestamps"
 
     job_created_at: datetime | None = None
     raw_created_at = job.get("created_at")
     if raw_created_at is not None:
         job_created_at = _parse_iso_utc(raw_created_at)
         if job_created_at is None:
-            return None, {}, "missing_or_invalid_job_timestamps"
+            return None, rejected, "missing_or_invalid_job_timestamps"
         if job_created_at > started_at or job_created_at > completed_at:
-            return None, {}, "source_conflict_timestamp"
+            return None, rejected, "source_conflict_timestamp"
         if run_created_at is not None and job_created_at < run_created_at:
-            return None, {}, "source_conflict_timestamp"
+            return None, rejected, "source_conflict_timestamp"
         if any(job_created_at > upd for upd in run_updated_ats):
-            return None, {}, "source_conflict_timestamp"
+            return None, rejected, "source_conflict_timestamp"
 
     if run_created_at is not None and started_at < run_created_at:
-        return None, {}, "source_conflict_timestamp"
+        return None, rejected, "source_conflict_timestamp"
     if run_started_at is not None and started_at < run_started_at:
-        return None, {}, "source_conflict_timestamp"
+        return None, rejected, "source_conflict_timestamp"
     if any(completed_at > upd for upd in run_updated_ats):
-        return None, {}, "source_conflict_timestamp"
+        return None, rejected, "source_conflict_timestamp"
 
     if check_started_raw not in (None, ""):
         check_started_at = _parse_iso_utc(check_started_raw)
         if check_started_at is None or check_started_at != started_at:
-            return None, {}, "source_conflict_timestamp"
+            return None, rejected, "source_conflict_timestamp"
 
     if check_completed_raw not in (None, ""):
         check_completed_at = _parse_iso_utc(check_completed_raw)
         if check_completed_at is None or check_completed_at != completed_at:
-            return None, {}, "source_conflict_timestamp"
+            return None, rejected, "source_conflict_timestamp"
 
     normalized_steps = _normalize_steps(
         job,
@@ -2828,7 +2870,9 @@ def _validate_job_payload(
         job_conclusion=job_conclusion,
     )
     if normalized_steps is None:
-        return None, {}, "source_conflict_steps"
+        return None, rejected, "source_conflict_steps"
+    if stuck_status and any(step[3] not in {"SUCCESS", "SKIPPED"} for step in normalized_steps):
+        return None, rejected, "source_conflict_steps"
 
     return (
         {
@@ -2847,6 +2891,7 @@ def _validate_job_payload(
             "steps": normalized_steps,
         },
         {
+            "stuck_status": stuck_status,
             "node_id": job_node_id,
             "created_at": job_created_at,
         },
@@ -3078,7 +3123,7 @@ def _validate_attempt_other_jobs(
             other_completed = _parse_iso_utc(other_completed_raw)
             if other_completed is None:
                 return "source_conflict_attempt_sibling_job"
-        if other_started is not None and other_completed is not None and other_completed < other_started:
+        if _ends_before_start(other_started, other_completed, other_status, other_conclusion):
             return "source_conflict_attempt_sibling_job"
         if other_conclusion != "SKIPPED" and (other_started is None or other_completed is None):
             return "source_conflict_attempt_sibling_job"
@@ -3106,7 +3151,7 @@ def _validate_attempt_other_jobs(
                 return "source_conflict_attempt_sibling_job"
             if other_started is not None and other_created > other_started:
                 return "source_conflict_attempt_sibling_job"
-            if other_completed is not None and other_created > other_completed:
+            if _ends_before_start(other_created, other_completed, other_status, other_conclusion):
                 return "source_conflict_attempt_sibling_job"
             if any(other_created > upd for upd in run_updated_ats):
                 return "source_conflict_attempt_sibling_job"
@@ -3264,10 +3309,11 @@ def reconcile_contradictory_action_checks(
     When one or more contradictory checks are evaluated, attaches
     ``result["jobReconciliation"]`` containing de-identified per-check audit
     entries. Only a check row whose authoritative live run, single job, and
-    run-attempt jobs list all agree on full 7-tuple identity, ``COMPLETED``
-    status, matching successful conclusion, timestamps, and steps (with no
-    supersession or sibling/source conflicts) has its ``status`` updated to
-    ``"COMPLETED"``.
+    run-attempt jobs list all agree on full 7-tuple identity, matching
+    successful conclusion, timestamps, and steps (with no supersession or
+    sibling/source conflicts) has its ``status`` updated to ``"COMPLETED"``.
+    The job must be ``COMPLETED`` too, or meet the stuck-status rule in the
+    module docstring.
     """
     result = copy.deepcopy(observation)
     if not _observation_preconditions_ok(repo, result):
@@ -3383,22 +3429,26 @@ def reconcile_contradictory_action_checks(
         run_id: int | None = url_parts[1] if url_parts else None
         job_id: int | None = url_parts[2] if url_parts else None
         run_attempt: int | None = None
+        # Set once a job record is itself in_progress/success. Whatever then
+        # keeps the row unconfirmed is reported as the unmet condition.
+        stuck_job = False
 
         def _reject(reason: str) -> None:
-            diagnostics.append(
-                _make_diagnostic(
-                    run_id=run_id,
-                    run_attempt=run_attempt,
-                    job_id=job_id,
-                    check_name=check_name,
-                    workflow_name=workflow_name,
-                    original_status=raw_status or check_status,
-                    reconciled_status=raw_status or check_status,
-                    conclusion=check_conclusion,
-                    verified=False,
-                    reason=reason,
-                )
+            diag = _make_diagnostic(
+                run_id=run_id,
+                run_attempt=run_attempt,
+                job_id=job_id,
+                check_name=check_name,
+                workflow_name=workflow_name,
+                original_status=raw_status or check_status,
+                reconciled_status=raw_status or check_status,
+                conclusion=check_conclusion,
+                verified=False,
+                reason=UNRESOLVED_JOB_STATUS_REASON if stuck_job else reason,
             )
+            if stuck_job:
+                diag["unmet_condition"] = reason
+            diagnostics.append(diag)
 
         if run_index_error is not None or runs_by_id is None:
             _reject(run_index_error or "invalid_workflow_run_metadata")
@@ -4026,12 +4076,14 @@ def reconcile_contradictory_action_checks(
             run_attempt=obs_run_attempt,
             job_id=job_id,
             expected_conclusion=check_conclusion,
+            run_conclusion=live_run_conclusion,
             check_started_raw=check.get("startedAt"),
             check_completed_raw=check.get("completedAt"),
             run_created_at=live_created_at,
             run_started_at=effective_run_started_at,
             run_updated_ats=run_updated_ats,
         )
+        stuck_job = bool(job_opt_meta.get("stuck_status"))
         if job_validation_err is not None or job_norm is None:
             _reject(job_validation_err or "malformed_job_payload")
             continue
@@ -4090,12 +4142,14 @@ def reconcile_contradictory_action_checks(
             run_attempt=obs_run_attempt,
             job_id=job_id,
             expected_conclusion=check_conclusion,
+            run_conclusion=live_run_conclusion,
             check_started_raw=check.get("startedAt"),
             check_completed_raw=check.get("completedAt"),
             run_created_at=live_created_at,
             run_started_at=effective_run_started_at,
             run_updated_ats=run_updated_ats,
         )
+        stuck_job = stuck_job or bool(attempt_job_opt_meta.get("stuck_status"))
         if attempt_job_err is not None or attempt_job_norm is None:
             _reject(attempt_job_err or "source_conflict_attempt_jobs")
             continue
@@ -4161,20 +4215,22 @@ def reconcile_contradictory_action_checks(
         tentatively_verified.add(idx)
         deferred_g1_deps[idx] = known_deferred_g1 | target_deferred_g1
         deferred_ts_deps[idx] = known_deferred_ts
-        diagnostics.append(
-            _make_diagnostic(
-                run_id=run_id,
-                run_attempt=obs_run_attempt,
-                job_id=job_id,
-                check_name=check_name,
-                workflow_name=workflow_name,
-                original_status=raw_status or check_status,
-                reconciled_status="COMPLETED",
-                conclusion=check_conclusion,
-                verified=True,
-                reason="authoritative_job_completed",
-            )
+        diag = _make_diagnostic(
+            run_id=run_id,
+            run_attempt=obs_run_attempt,
+            job_id=job_id,
+            check_name=check_name,
+            workflow_name=workflow_name,
+            original_status=raw_status or check_status,
+            reconciled_status="COMPLETED",
+            conclusion=check_conclusion,
+            verified=True,
+            reason="authoritative_job_completed",
         )
+        if stuck_job:
+            diag["reason"] = STUCK_JOB_STATUS_REASON
+            diag["job_status"] = job_norm["status"]
+        diagnostics.append(diag)
 
     def _revoke_tentative(target_idx: int, reason: str) -> None:
         if target_idx not in tentatively_verified:
