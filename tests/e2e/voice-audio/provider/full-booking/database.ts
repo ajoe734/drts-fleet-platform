@@ -190,6 +190,7 @@ export async function offered(
   fixture: VoiceAudioFixture,
   slot: Slot,
   presentation: Presentation,
+  recordingWorkId?: string,
 ) {
   const {
     voice_session_id,
@@ -221,6 +222,7 @@ export async function offered(
     orderId: order_id,
     initialDispatchJobId: job_id,
     expectOffer: true,
+    ...(recordingWorkId ? { recordingWorkId } : {}),
   });
   const [assignment] = snapshot.offers;
   const [task] = snapshot.driverTasks;

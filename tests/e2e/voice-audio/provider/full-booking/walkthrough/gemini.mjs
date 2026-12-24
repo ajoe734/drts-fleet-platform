@@ -121,13 +121,15 @@ class Judgment {
     if (input?.activityEnd) void this.decide();
   }
   async decide() {
-    const text = await transcribe(Buffer.concat(this.audio)).catch(() => "");
-    const decision = /不要|不用/.test(text)
+    const audio = Buffer.concat(this.audio);
+    const text = await transcribe(audio).catch(() => "");
+    // The offline recognizer can write 不 as 部.
+    const decision = /[不部][要用]/.test(text)
       ? "reject"
       : /照[這这][樣样]/.test(text)
         ? "confirm"
         : "unclear";
-    note({ judged: decision, heard: text });
+    note({ judged: decision, heard: text, ms: audio.length / 32 });
     this.socket.frame({
       serverContent: { inputTranscription: { text, finished: true } },
     });
