@@ -374,3 +374,113 @@
 
 - 單元測試涵蓋：唯讀交易與無寫入語句、重用 B 層路由查詢、零筆／多筆／窗外對應、已消耗無簽發紀錄、訂單／入口／住戶代號不一致（各一案）、畫面與狀態不符、時鐘順序、缺件逐項列出（含 >500 例欄位掃描）、機敏資料拒絕與不回顯（含 32 字元權杖路徑遮罩與序列化樣式）、契約可選身分欄位核對、欄位來源表完整，以及合成資料經 `evaluateSyntheticLivePushBundle` 為 `synthetic_valid` 且正式判定仍拒絕。
 - 接回：合併後以完整 SHA 回報 `SR-LIVE-PUSH-001`。
+
+---
+
+## 12. 推播收證執行入口（`SR-LIVE-PUSH-001-DEV-7`）
+
+> 原卡：`SR-LIVE-PUSH-001`（六項外部驗收全部維持待驗）。程式：`tests/e2e/system-remediation/sr-live-push-001/collect-live-push-evidence.ts`；測試：`tests/unit/system-remediation/sr-live-push-001/collect-live-push-evidence.test.ts`。base：`dev@f63c990ccbb435be91c497dc5f802df488ab391a`（含 DEV-5 `a61ea72228b7014b28bdbaf8ea4a8bb8a1c04b8e`、DEV-6 `714ab6317c8e962071c1208ddea8ea5d816b6421`）。未改 `evidence.ts`、`layer-b-readback.ts`、`layer-c-readback.ts`、`live-push.spec.ts`、產品程式或 workflow。
+
+這個指令把 §10、§11 的讀取與組裝函式接成一次操作，產生 `live-push.spec.ts` 可直接讀取的 JSON。**產生檔案不等於通過驗收**：它只搬運資料庫紀錄與授權方提供的紀錄，無法證明那些紀錄是真的。
+
+### 12.1 指令
+
+在 repo 根目錄執行。連線字串只從環境變數讀取，不接受放在參數裡；請由密鑰管理工具帶入，不要打在指令列上。
+
+```bash
+export DRTS_LIVE_PUSH_DATABASE_URL   # 只需 SELECT 權限的帳號，值不要寫進歷史紀錄
+export DRTS_LIVE_PUSH_CANDIDATE_SHA=<獨立取得的完整候選 SHA>
+
+node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-push-001/collect-live-push-evidence.ts \
+  --layers B,C \
+  --entry-slug <入口代號> \
+  --delivery-outbox-id <投遞 outbox_id> --delivery-outbox-id <另一筆> \
+  --expected-non-delivery-outbox-id <預期未投遞 outbox_id> \
+  --order-id <訂單> --order-id <另一筆> \
+  --authorization-file <授權資訊.json> \
+  --captures-file <擷取紀錄.json> \
+  --evidence-source live_authorized --is-synthetic false \
+  --base-sha <完整 SHA> --candidate-sha <完整 SHA> --deployed-sha <完整 SHA> \
+  --output <既有目錄>/<新檔名>.json
+```
+
+- 每個參數都必填，沒有預設值。確定沒有預期未投遞的紀錄時，改用 `--no-expected-non-delivery` 明說。
+- `--layers B` 只收 B 層，不需要裝置資料，也不查 C 層資料表。`--layers B,C` 用同一次 B 層結果組裝 C 層；B 層未通過就不讀 C 層。C 層失敗時不會留下 B 層檔案，需要 B 層檔請另以 `--layers B` 執行。
+- `--order-id` 必須涵蓋全部投遞訂單，且不能出現讀不到的訂單。這只核對操作者的輸入，不是證據判定規則。
+- `DRTS_LIVE_PUSH_CANDIDATE_SHA`（或 `CANDIDATE_SHA`）是正式判定用的獨立期望值。沒有設定時指令不會代填，結果為 `unverified`。
+- 資料庫帳號只需要 `admin`、`ops`、`mobility` 三個 schema 的 `USAGE`，以及 §10.1、§11.1 所列 9 張表的 `SELECT`。
+
+### 12.2 輸入檔格式
+
+兩個檔案的最外層都只能有 `layerB`、`layerC`，內容型別直接沿用既有程式，欄位來源見 §10.2、§11.3。
+
+| 檔案                   | `layerB`                                                        | `layerC`（`--layers B,C` 才使用）                                                          |
+| ---------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `--authorization-file` | `LayerBAuthorization`                                           | `LayerCAuthorization`                                                                      |
+| `--captures-file`      | `LayerBReadbackCaptures`（`deliveries` 的鍵為投遞 `outbox_id`） | `LayerCReadbackCaptures`，但不含 `authorization`（放在此處會被拒絕，避免兩份授權資訊並存） |
+
+沒有取得的欄位請直接省略，不要填推測值。省略的欄位會逐項列入 `missing`。
+
+### 12.3 輸出與退出碼
+
+標準輸出是一份 JSON：`stage`、`fileWritten`、`exitCode`、`missing[]`、`issues[]`、`sha256`、`verdicts[]`。只含固定代碼與欄位路徑；outbox 識別以輸入順序表示（例如 `layerB.deliveries[delivery#2]`），不印證據內容、連線設定或資料庫錯誤原文。
+
+| 退出碼   | 意義                                                | 是否留下證據檔                                         |
+| -------- | --------------------------------------------------- | ------------------------------------------------------ |
+| 0        | 已寫檔，且所選各層的正式判定都是 `verified`         | 是                                                     |
+| 1        | 非預期錯誤                                          | 否                                                     |
+| 2        | 參數、輸入檔或連線設定缺少或無效；尚未連線          | 否                                                     |
+| 3        | 證據缺件或不一致，見 `missing` 與 `issues`          | 否                                                     |
+| 4        | 資料庫連線或讀取失敗                                | 否                                                     |
+| 5        | 目標檔已存在、目錄不存在或寫入失敗                  | 否；只有 `temporary_file_not_removed` 時檔案已完整寫入 |
+| 6        | 已寫檔，但正式判定不是 `verified`；合成資料一律如此 | 是                                                     |
+| 130／143 | 收到 `SIGINT`／`SIGTERM`                            | 若存在即為完整檔案                                     |
+
+- 寫檔前先以 `evidence.ts` 既有的判定函式檢查一次；B 或 C 未通過就以退出碼 3 結束。寫檔後再用 `loadAndEvaluateLayerFromEnv` 讀回，結果列在 `verdicts`。
+- 先寫同目錄的暫存檔並核對內容，再以硬連結取得正式檔名，最後移除暫存檔。`rename` 會無聲覆寫剛出現的同名檔，硬連結則會失敗，所以不用 `rename`。目標檔案系統需支援硬連結。檔案權限為 `0600`。
+- 證據內容若含連線字串或 8 字元以上的連線密碼，以 `connection_secret_in_evidence` 拒絕寫檔。其他權杖與個資由既有判定的 `prohibited_pii_or_secret_detected` 攔截，辨識限制同 §11.2。
+
+產生後的正式驗收仍由 `live-push.spec.ts` 執行：只有 B 層時設定 `DRTS_LIVE_PUSH_LAYER_B_EVIDENCE_PATH`，兩層同檔時設定 `DRTS_LIVE_PUSH_EVIDENCE_PATH`。這支 spec 只讀檔；若沿用 repo 預設的 `playwright.config.ts`，會先建置並啟動多個產品服務，請改用不含 `webServer` 的設定檔。
+
+### 12.4 仍須由授權方提供的項目
+
+指令不會代行、也無法推算下列項目：
+
+1. 真實夥伴 HTTPS 測試端點與書面授權（`layerB` 授權資訊）。
+2. 真實夥伴測試裝置、測試住戶與 App 版本授權（`layerC` 授權資訊）。
+3. 資料庫不保存的 B 層紀錄：HTTP 狀態、HMAC 驗證結果、ACK 原文與大小、嘗試時間、各次嘗試明細、綁定契約測試與啟用紀錄（§10.3）。
+4. 資料庫不保存的 C 層紀錄：裝置收件、點擊與開啟時間、resolve 狀態、工作階段簽發、重放狀態、去重紀錄與七項負向安全案例（§11.4）。
+5. 指定共享環境的唯讀資料庫帳號，以及獨立取得的候選與部署 SHA。
+
+### 12.5 已知缺陷（既有函式，本卡不修改）
+
+擷取檔把 `deliveries[<id>].http`、`deliveries[<id>].ack` 或 `binding.activationTransition` 整塊寫成 `null` 時，`assembleLayerBEvidence` 丟出 `TypeError`，而不是列入 `missing[]`；同一區塊「省略」則正確逐欄列出。
+
+- 最小重現：取任一組可組裝的合成輸入，把第一筆投遞的 `http` 改為 `null` 後呼叫 `assembleLayerBEvidence`。結果分別是 `Cannot read properties of null (reading 'status')`（`layer-b-readback.ts:3515`）、`ack` 為 `(reading 'notification_id')`（`:3522`）、`activationTransition` 為 `(reading 'bindingId')`（`:2028`）。
+- 影響：不會誤判通過，只是少了缺件清單。本入口接住例外，回報 `layer_b_assembly_failed`（退出碼 3、不留檔）；看到這個代碼時，把 `null` 區塊刪除後重跑即可取得完整清單。
+- 建議修正邊界：上述三處將 `null` 視同未提供，另立工單處理。
+
+### 12.6 驗證與交付對照（`AI_COLLABORATION_GUIDE.md` §0.7）
+
+環境：本 VM，`Node 22`，base 如上。單元測試為替身連線與合成資料；PostgreSQL 為本機一次性容器（`postgis/postgis:16-3.4`，套用 `infra/migrations` 全部 150 檔），寫入的是合成資料。兩者都不是 shared dev，也不是真實端點或裝置證據。
+
+| 驗收項                                       | 修改位置                                                            | 結果                                                                                                                                                     | 未驗項                                   |
+| -------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| 單一指令產生 B 或 B 加 C，且正式入口可讀     | `runCollectCommand`、`collectLivePushEvidence`                      | 單元測試與本機 PostgreSQL 實跑皆寫出檔案，並由 `loadAndEvaluateLayerFromEnv` 讀回；`live-push.spec.ts` 亦可讀取                                          | 真實端點與裝置資料                       |
+| 不另寫查詢或判定規則                         | 同上，只呼叫既有讀取、組裝與判定函式                                | 替身連線只接受兩個讀回模組匯出的 SQL，其他敘述一律丟錯；本機 PostgreSQL 以只有 9 張表 `SELECT` 權限的帳號執行成功                                        | —                                        |
+| 缺件或不一致以非零退出並列出，不留檔         | `judgeBeforeWriting`、`compareDeclaredOrders`                       | B 缺件、跨表不一致、SHA 不同、C 缺件、交接無對應、夥伴不一致皆為退出碼 3 且輸出目錄為空                                                                  | —                                        |
+| 所有輸入明確提供、無預設值                   | `parseCommand`、`parseConnectionSettings`                           | 13 個參數逐一省略或留空皆為退出碼 2 且未連線；不會退回使用 `DATABASE_URL`；期望 SHA 未設定時不代填                                                       | —                                        |
+| 合成資料仍判為 `synthetic_evidence_not_live` | `verdicts`                                                          | B、C 兩層皆拒絕；`live-push.spec.ts` 讀同一檔為 2 failed                                                                                                 | —                                        |
+| 不洩漏連線字串、權杖、資料庫錯誤             | `createPathRedactor`、`verdictRecordPath`、`containsForbiddenValue` | 連線、B 查詢、C 查詢、`ROLLBACK`、關閉連線失敗，以及畸形輸入檔、未知參數、證據內含密碼或權杖皆有負向測試；本機 PostgreSQL 的密碼錯誤與連線被切斷亦無外洩 | 沒有上下文的權杖原值（§11.2 已載明限制） |
+| 拒絕覆寫、中斷不留半份檔案                   | `writeEvidenceFile`、`nodeEvidenceFileOps`                          | 已存在檔案、懸空符號連結、寫入期間出現同名檔、寫到一半失敗、短寫、無法建立、無法命名皆有測試；本機 PostgreSQL 讀取途中送 `SIGTERM` 為退出碼 143 且無檔案 | `SIGKILL` 或斷電可能留下 `.tmp` 暫存檔   |
+| 既有單元測試全過                             | —                                                                   | 4 檔 249 項通過，0 失敗，0 略過（既有 `evidence` 103、`layer-b` 12、`layer-c` 75，新增 59）                                                              | —                                        |
+
+本機檢查：
+
+- `vitest run tests/unit/system-remediation/sr-live-push-001`：4 檔 249 項通過，0 失敗，0 略過（既有 `evidence` 103、`layer-b` 12、`layer-c` 75，新增 59）。
+- 變更有效性：逐一移除入口的 22 項防線後重跑新增測試，22 項皆至少有一個測試失敗；未移除時全過。
+- 畸形輸入掃描：授權與擷取檔逐欄換成 `null`、錯誤型別或空值，共 2,247 例，僅 39 例寫檔（皆為替換後仍符合契約的值），另 9 例為 §12.5 的例外，沒有誤判。
+- 本機 PostgreSQL：合成 B 退出碼 6、合成 B 加 C 退出碼 6、改名後的假資料 B 加 C 退出碼 0（只用來走通「全部通過」路徑，**不是驗收證據**）、錯誤密碼 4、讀取中連線被切斷 4、讀取中 `SIGTERM` 143；輸出、錯誤輸出與證據檔皆查無密碼、帳號、Webhook 密鑰或乘客識別。
+- 型別檢查：沿用根層 `tsconfig.json` 編譯設定，只檢查 `sr-live-push-001` 的 10 個檔案及其相依，`tsc` 退出碼 0。完整的根層 `tsc -p tsconfig.json --noEmit` 在本機因記憶體不足中止（堆積上限 2 GB 與 3.3 GB 各一次，退出碼 134，無型別錯誤輸出），**本機未完成**，以交審後 hosted CI 的 typecheck 結果為準；`eslint --max-warnings=0` 兩個新檔通過；`prettier --check` 三個變更檔通過。
+
+接回：合併後以完整 SHA 與 §12.1 指令回報 `SR-LIVE-PUSH-001`，由 Claude2 在授權端點或裝置到位時使用。
