@@ -20,12 +20,13 @@ const keywords = {
   repeat: /完整.*[資资]料/,
   affirm: /[沒没][錯错]/,
   confirm: /照[這这][樣样]/,
+  agree: /同意.*[沒没][問问][題题]/,
   reject: /不要|不用/,
   pardon: /[沒没][聽听][清清]楚/,
 };
 export function intelligible(branch, value) {
   return (
-    Object.hasOwn(phrases, branch) &&
+    Object.hasOwn(keywords, branch) &&
     typeof value === "string" &&
     keywords[branch].test(value.replace(/\s+/gu, ""))
   );
@@ -94,16 +95,16 @@ export function startListening(signal, python = interpreter) {
   };
 }
 
-export async function checkClips(summary, synthesize, listen) {
+export async function checkClips(summary, synthesize, listen, texts = phrases) {
   const clips = new Map();
-  const branches = Object.keys(phrases);
+  const branches = Object.keys(texts);
   const checks = Object.fromEntries(branches.map((name) => [name, false]));
   summary.caller = {
     synthesizer: "sherpa-onnx-melo-tts-zh_en",
     model_sha256: modelSha,
     checks,
   };
-  const audio = await synthesize(phrases);
+  const audio = await synthesize(texts);
   summary.stage = "caller_check";
   for (const branch of branches) {
     const bytes = Buffer.from(audio[branch], "base64");
@@ -123,7 +124,7 @@ export async function checkClips(summary, synthesize, listen) {
   return clips;
 }
 
-export async function corpus(summary, python = interpreter) {
+export async function corpus(summary, texts, python = interpreter) {
   return checkClips(
     summary,
     async (texts) =>
@@ -137,5 +138,6 @@ export async function corpus(summary, python = interpreter) {
         ),
       ),
     (bytes) => recognize(bytes, undefined, python),
+    texts,
   );
 }

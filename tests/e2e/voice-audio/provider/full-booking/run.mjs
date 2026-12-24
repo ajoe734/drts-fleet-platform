@@ -10,17 +10,22 @@ import {
   authorizeBudget,
   callCost,
   cases,
+  probeCost,
+  probePhrases,
   profile,
+  runMode,
   stopMicros,
 } from "./policy.mjs";
 import { corpus } from "./caller.mjs";
 import { exercise } from "./runtime.mjs";
 import { writeNotice } from "./media.mjs";
 import { noticeDigit } from "./settlement.mjs";
+import { probeTranscription } from "./transcript-probe.mjs";
 
 const env = process.env;
 const summary = {
   sim_channel: "full_booking",
+  mode: runMode,
   candidate_sha: env.CANDIDATE_SHA,
   run_id: env.RUN_ID,
   passed: false,
@@ -51,6 +56,8 @@ async function main() {
   summary.run_micros = 0;
   summary.cumulative_micros = summary.prior_micros;
   summary.stage = "synthesis";
+  if (runMode === "transcription_probe") return probe();
+  if (runMode !== "full_booking") throw Error();
   const clips = await corpus(summary);
   const notice = await writeNotice(noticeFolder);
   summary.stage = "calls";
@@ -123,6 +130,20 @@ async function main() {
     summary.calls.length === cases.length &&
     summary.calls.every((call) => call.passed);
   summary.stage = "finished";
+}
+// Only the isolated judgments. It leaves `passed` false whatever it finds: the
+// job and its check then fail, since neither call was placed.
+async function probe() {
+  const clips = await corpus(summary, probePhrases);
+  summary.stage = "probe";
+  summary.probe = { groups: [] };
+  try {
+    await probeTranscription(summary.probe, { clips });
+    summary.stage = summary.probe.complete ? "finished" : "probe_stopped";
+  } finally {
+    summary.run_micros = probeCost(summary.probe);
+    summary.cumulative_micros = summary.prior_micros + summary.run_micros;
+  }
 }
 try {
   await main();

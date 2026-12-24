@@ -2,7 +2,7 @@
 
 初版基準為 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。2026-12-15 為重驗 #4006，已併入 `origin/dev` 的 `0f712b9ed5c8ae03e966f54e05e14f240fd1d413`。
 這是 B01 即時叫車及同一路程拒絕的兩通合成測試。候選 SHA 取 PR head，合併點另計。
-只有 [PR 工作流程](../../../../../.github/workflows/voice-full-booking-sim.yml) 會撥打付費通話。推送前先在本機執行 [`walkthrough/run.sh`](walkthrough/run.sh)，不連網、不花錢，走完同樣的兩通。
+只有 [PR 工作流程](../../../../../.github/workflows/voice-full-booking-sim.yml) 會撥打付費通話。`policy.mjs` 的 `runMode` 決定一次推送跑什麼：`full_booking` 是兩通叫車，`transcription_probe` 只做轉錄探測，不撥號，也不會通過檢查。推送前先在本機執行 [`walkthrough/run.sh`](walkthrough/run.sh)，不連網、不花錢，走完同樣的兩通。
 
 ## 驗收位置與邊界
 
@@ -1051,3 +1051,65 @@ worker 不只看模型的決定，還要求這次回答的獨立轉錄整句都�
 納入序號 28，授權序號改為 29，`prior_micros=4390569`。以唯讀 `gh` 對真實歷史模擬，線上與全部過期都得到相同結果，兩通都允許。本次費用中 US$0.306765 是實際用量。另外 US$0.060000 是三條沒有回報用量的連線（兩條聽口頭同意、一條未完成的判斷）各以 US$0.02 上界計算。
 
 證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run28-push-20261224/`：`hosted/`（原收據、job log 與雜湊）、`replay/`、`after/`。
+
+### C04 轉錄探測（GitHub 序號 29 用，2026-12-24）
+
+序號 28 的 B01 停在轉錄沒有通過同意白名單，但收據沒有內容可看。Supervisor 裁定先只問供應端「聽到什麼」，不重跑整通。這是診斷，不是驗收證據，也不證明能訂車或拒絕。
+
+#### 只跑探測
+
+- `runMode = "transcription_probe"` 時，`run.mjs` 合成語音後只呼叫 `transcript-probe.mjs`，不啟動 B01 或 B01-reject，也不建資料庫。
+- 收據標明 `mode=transcription_probe` 與 `probe.diagnostic=true`，`passed` 固定為 false。Job、`collect.py` 與工作流程最後一步「Require a full booking run」都會失敗，所以整通叫車的檢查不會顯示通過。只改 README 的推送也一樣。
+- `prior-spend.mjs` 認得這種收據，依每次判斷的用量重算費用。改成通過、改金額、加上通話或拿掉 `probe` 都會被拒絕。
+
+#### 與實際通話相同和不同的部分
+
+相同：來電者的音檔、μ-law 編碼與 20 毫秒封包、worker 的回答切段與取樣轉換、隔離判斷的設定與指示、工具執行器、`isExplicitConsent`、模型、專案與區域。來電者音檔與序號 28 逐位元組相同，覆誦文字也相同（67 字）。
+
+替身只有三個，都在本機：對話模型的連線（只要求覆誦，不連供應端）、語音 API、電話線路。每次判斷都先播完覆誦再回答，因為 worker 會用覆誦判斷回音。所以對供應端的連線只有判斷本身。
+
+| 組別               | 來電者說     | 轉錄設定                          | 次數 |
+| ------------------ | ------------ | --------------------------------- | ---- |
+| `consent`          | 原同意句     | 現行                              | 3    |
+| `other_consent`    | 同意，沒問題 | 現行                              | 3    |
+| `consent_language` | 原同意句     | 傳輸層加上 `languageCodes: [cmn]` | 3    |
+| `refusal`          | 原拒絕句     | 現行                              | 3    |
+
+`other_consent` 選這句，是因為本機 Vosk 能逐字聽對。另一句「可以，沒問題」會被聽成別的字，所以沒有用。
+
+#### 語言設定的官方依據
+
+2026-12-24 讀取，頁面沒有標示更新日期：
+
+- [Live API 參考](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/multimodal-live)的 `AudioTranscriptionConfig` 有 `language_codes[]`，是音訊語言的提示，省略時自動偵測。
+- [工作階段說明](https://docs.cloud.google.com/gemini/platform/models/live-api/start-manage-session)寫明語言提示能降低語言偵測錯誤，尤其是短句。這頁涵蓋本測試用的 `gemini-live-2.5-flash-native-audio`。
+- [語言與聲音](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api/configure-language-voice)的共用語言表有 24 種語言，**沒有中文**。中文（`cmn`）只列在較新的 `gemini-3.8-live`。
+
+因此欄位有文件支持，第三組保留，但這個模型可能拒絕 `cmn`。拒絕時記為 `setup_refused` 與關閉代碼，這組就停，其他組照跑。中文不在現用模型的語言表，也可能就是轉錄不穩的原因，這要由探測結果判斷。
+
+#### 上限
+
+- 最多 4 組，每組最多 3 次判斷、最長 240 秒，依序執行。
+- 每次判斷另限 45 秒。四組都用滿 240 秒會超過 Job 的 900 秒，收據就會遺失，費用也無從核對。
+- 每次判斷前先預留 US$0.02。已用加預留會超過 US$0.10 就停。供應端沒有回報用量或回覆讀不懂時，該次以 US$0.02 計。
+- 序號 28 的判斷每次 US$0.000834，照這個用量 12 次約 US$0.01。
+
+#### 收據欄位
+
+每次判斷只有下列固定欄位，沒有轉錄文字：
+
+| 欄位                                                   | 意義                                                                                                                              |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `result`                                               | `judged` 有決定；`no_decision` 沒有決定；`setup_refused` 設定被拒；`not_judged` worker 沒有送出判斷；`failed` 測試工具出錯        |
+| `chars`、`scripts`                                     | 字數，以及漢字、拉丁、假名、諺文、泰文、西里爾、阿拉伯、天城文與其他文字各幾個                                                    |
+| `tagged`、`question_or_ellipsis`                       | 是否含非語音標記、是否含問號或刪節號                                                                                              |
+| `distance`                                             | 去掉標記與標點、統一繁簡後，與來電者原句的編輯距離，0 是相同                                                                      |
+| `explicit_consent`                                     | 對這段轉錄呼叫產品 `isExplicitConsent` 的結果                                                                                     |
+| `decision`、`api_decision`                             | 模型的決定，與 worker 送到 API 的決定。前者 `confirm`、後者 `unclear` 就是序號 28 的情形                                          |
+| `transcript_used`                                      | worker 是否真的用到這段轉錄。false 表示 worker 認為這段聲音沒聽完整而不採用，這時降級與轉錄內容無關。沒有要求轉錄（非同意）時為空 |
+| `audio_ms`、`audio_sha256`                             | 實際送給供應端的回答長度與雜湊                                                                                                    |
+| `*_ms`、`close_code`、`heard_parts`、`usage`、`micros` | 各事件時間、關閉代碼、轉錄分段數、用量與費用                                                                                      |
+
+`probe.refusals_taken_as_consent` 是拒絕句被模型或 worker 當成同意的次數，應為 0，大於 0 要單獨回報。`probe.complete` 只表示每組都問完，不表示結果好壞。
+
+替身 API 收到非同意的決定時，會等這次判斷的轉錄與用量到齊，最多 2.5 秒。產品遇到同意才會等轉錄，不等的話拒絕句的轉錄與用量會漏收。這不改變決定。

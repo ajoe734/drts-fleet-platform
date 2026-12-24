@@ -47,5 +47,6 @@ if __name__ == "__main__":
     tts = load_voice(sys.argv[1])
     # Only convert character forms for the model's simplified lexicon.
     convert = OpenCC("t2s").convert
-    json.dump({branch: render(tts, convert(text), branch in ("confirm", "reject", "affirm"))
+    decisions = ("confirm", "agree", "reject", "affirm")
+    json.dump({branch: render(tts, convert(text), branch in decisions)
                for branch, text in phrases.items()}, sys.stdout)

@@ -16,6 +16,21 @@ export const profile = Object.freeze({
   media_path: "ari_loopback",
   pricingSha256,
 });
+// What the worker needs to reach exactly this model. The transcription probe
+// builds its session from the same settings.
+export const nativeVoiceEnvironment = Object.freeze({
+  VOICE_NATIVE_ROUTE_ENABLED: "true",
+  VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+  VOICE_NATIVE_PROVIDER: profile.provider,
+  VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+  VOICE_NATIVE_GEMINI_LOCATION: profile.region,
+  VOICE_NATIVE_GEMINI_MODEL_ID: profile.model,
+  VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+});
+// The committed choice of what a push runs. "transcription_probe" only asks
+// isolated judgments what they heard: no call, no booking, no database read,
+// and never a passed receipt. "full_booking" places both calls below.
+export const runMode = "transcription_probe";
 export const cases = Object.freeze(["B01", "B01-reject"]);
 export const maxCallMs = 235_000;
 export const maxTurns = 10;
@@ -155,6 +170,57 @@ export function callCost({
   return { usage_upper_micros: provider, cost_micros: cost };
 }
 
+// The probe's own limits (Supervisor, 2026-12-24). It stops before a judgment
+// that could take it past its cost limit. One summary and its answer take about
+// 22 s. The shorter limit for each keeps a stuck one from using up the job's
+// 900 s, which would lose the receipt and with it the proof of the cost.
+export const probeLimits = Object.freeze({
+  judgments: 3,
+  judgmentMs: 45_000,
+  groupMs: 240_000,
+  micros: 100_000,
+});
+
+// Charge every connection the probe opened. One that reported no usage, or
+// reported something unreadable, costs the same upper bound as in a call.
+export function judgmentMicros({ connected, unreadable, usage }) {
+  if (
+    typeof connected !== "boolean" ||
+    typeof unreadable !== "boolean" ||
+    !Array.isArray(usage) ||
+    (!connected && (usage.length > 0 || unreadable))
+  )
+    throw Error("budget_unverified");
+  let measured = 0;
+  for (const { input, output, total, micros } of usage) {
+    const sample = usageSample({
+      promptTokenCount: input,
+      responseTokenCount: output,
+      totalTokenCount: total,
+    });
+    if (sample.micros !== micros) throw Error("budget_unverified");
+    measured += micros;
+  }
+  const bounded = connected && (unreadable || !usage.length);
+  return measured + (bounded ? unmeteredJudgmentMicros : 0);
+}
+
+export function probeCost(probe) {
+  if (!Array.isArray(probe?.groups) || probe.groups.length > probeGroups.length)
+    throw Error("budget_unverified");
+  let cost = 0;
+  for (const [i, { group, judgments }] of probe.groups.entries()) {
+    if (
+      group !== probeGroups[i].group ||
+      !Array.isArray(judgments) ||
+      judgments.length > probeLimits.judgments
+    )
+      throw Error("budget_unverified");
+    for (const judgment of judgments) cost += judgmentMicros(judgment);
+  }
+  return cost;
+}
+
 export const phrases = Object.freeze({
   request: "你好，我現在要叫一台一般計程車，一個人搭。",
   pickup: "上車地點是桃園市中壢區中山路一百號。",
@@ -169,6 +235,26 @@ export const phrases = Object.freeze({
   reject: "不要，先不用",
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
 });
+
+// The probe says the caller's own two answers and one more plain consent. Vosk
+// hears every word of this one, but not the first word of the caller's consent.
+export const probePhrases = Object.freeze({
+  confirm: phrases.confirm,
+  agree: "同意，沒問題",
+  reject: phrases.reject,
+});
+
+// Vertex documents `languageCodes` as hints for the input transcription. The
+// only Chinese code in its Live API language table is "cmn", and it is listed
+// for a newer model, so this model may refuse it. See the README.
+export const probeGroups = Object.freeze(
+  [
+    { group: "consent", branch: "confirm", languageCodes: [] },
+    { group: "other_consent", branch: "agree", languageCodes: [] },
+    { group: "consent_language", branch: "confirm", languageCodes: ["cmn"] },
+    { group: "refusal", branch: "reject", languageCodes: [] },
+  ].map(Object.freeze),
+);
 
 // A real caller asks the driver's AI to repeat itself at most twice before
 // giving up; a third unmapped question still stalls as no_branch rather

@@ -143,3 +143,15 @@ jobs:
       - name: Remove this job
         if: always() && steps.create.outcome == 'success'
         run: gcloud run jobs delete "$JOB" --project "$PROJECT" --region "$REGION" --quiet
+      # policy.mjs selects what a push runs. The transcription probe places no
+      # call, so this check never passes for it, not even for a README push.
+      - name: Require a full booking run
+        if: always()
+        run: |
+          node --input-type=module -e '
+            const { runMode } = await import("./"+process.env.FOLDER+"/policy.mjs");
+            if (runMode !== "full_booking") {
+              console.error("Diagnostic run only. No call was placed.");
+              process.exitCode = 1;
+            }
+          '

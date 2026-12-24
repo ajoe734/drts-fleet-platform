@@ -15,7 +15,7 @@ import contracts from "../../../../../packages/contracts/src/voice-agent-tools.t
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
-import { profile, maxCallMs } from "./policy.mjs";
+import { profile, maxCallMs, nativeVoiceEnvironment } from "./policy.mjs";
 import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
 import {
@@ -751,13 +751,7 @@ export async function exercise({
       VOICE_PBX_RECORDING_NOTICE_DIR: notice.directory,
       VOICE_MEDIA_INTERNAL_KEY: mediaKey,
       ...objectStore.environment,
-      VOICE_NATIVE_ROUTE_ENABLED: "true",
-      VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
-      VOICE_NATIVE_PROVIDER: profile.provider,
-      VOICE_NATIVE_GEMINI_PROJECT: profile.project,
-      VOICE_NATIVE_GEMINI_LOCATION: profile.region,
-      VOICE_NATIVE_GEMINI_MODEL_ID: profile.model,
-      VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+      ...nativeVoiceEnvironment,
       VOICE_CONFIRMATION_READBACK_MODE: "tts_only",
       VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud_tts",
       VOICE_CONFIRMATION_TTS_URL: tts.endpoint,

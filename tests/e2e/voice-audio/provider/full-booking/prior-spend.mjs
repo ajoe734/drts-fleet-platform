@@ -3,7 +3,13 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { authorizeBudget, callCost, cases, profile } from "./policy.mjs";
+import {
+  authorizeBudget,
+  callCost,
+  cases,
+  probeCost,
+  profile,
+} from "./policy.mjs";
 
 // The initial Bookworm repair followed a build failure before job creation.
 // Every subsequent run must have a verifiable receipt, including failed calls,
@@ -311,6 +317,22 @@ function priceCall(call, run, scenario) {
   return callCost(call).cost_micros;
 }
 
+// A transcription probe places no call. Its cost is that of its judgments.
+function receiptCost(receipt, run) {
+  if (receipt.mode === "transcription_probe") {
+    if (receipt.calls.length !== 0 || receipt.passed !== false)
+      throw Error("budget_receipt_invalid");
+    const cost = probeCost(receipt.probe);
+    if (receipt.run_micros !== cost) throw Error("budget_receipt_invalid");
+    return cost;
+  }
+  if (receipt.probe !== undefined) throw Error("budget_receipt_invalid");
+  let cost = 0;
+  for (const [i, call] of receipt.calls.entries())
+    cost += priceCall(call, run, cases[i]);
+  return cost;
+}
+
 // A live artifact always decides. The saved copy is read only when GitHub no
 // longer has one, and either must match the same pinned bytes.
 function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
@@ -338,9 +360,7 @@ function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
   // The bytes are the original. Recompute the cost anyway, and require each
   // receipt that carries totals to continue from the runs before it.
   const receipt = JSON.parse(bytes);
-  let cost = 0;
-  for (const [i, call] of receipt.calls.entries())
-    cost += priceCall(call, run, cases[i]);
+  const cost = receiptCost(receipt, run);
   if (
     receipt.run_id !== String(run.databaseId) ||
     receipt.candidate_sha !== run.headSha ||
@@ -433,15 +453,14 @@ export function priorSpend(
       continue;
     }
     if (
-      receipt.stage !== "finished" ||
       !Array.isArray(receipt.calls) ||
-      receipt.calls.length !== cases.length
+      (receipt.mode !== "transcription_probe" &&
+        (receipt.stage !== "finished" || receipt.calls.length !== cases.length))
     )
       throw Error("budget_receipt_invalid");
-    for (const [i, call] of receipt.calls.entries()) {
-      if (call.budget_stop) throw Error("budget_call_invalid");
-      spent += priceCall(call, run, cases[i]);
-    }
+    if (receipt.calls.some((call) => call.budget_stop))
+      throw Error("budget_call_invalid");
+    spent += receiptCost(receipt, run);
   }
   if (authorizedRun && spent !== authorized.micros)
     throw Error("budget_history_invalid");

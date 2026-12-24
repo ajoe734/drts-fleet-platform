@@ -175,7 +175,7 @@ export function trackConsent(nativeRoute) {
   return () => scope.getStore() === true;
 }
 
-const frameOf = async (data) =>
+export const frameOf = async (data) =>
   JSON.parse(
     typeof data === "string"
       ? data
@@ -544,10 +544,11 @@ const kinds = {
   marks: /[\p{P}\p{S}]/gu,
   spaces: /\s/gu,
 };
-const lettersOf = (text) =>
+const traditional = { 这: "這", 样: "樣", 没: "沒", 问: "問", 题: "題" };
+export const lettersOf = (text) =>
   text
     .replace(/[^\p{L}\p{N}]/gu, "")
-    .replace(/[这样]/gu, (char) => (char === "这" ? "這" : "樣"));
+    .replace(/./gu, (char) => traditional[char] ?? char);
 export function transcriptShape(text) {
   const tags = text.match(tag)?.length ?? 0;
   const rest = text.replace(tag, "");

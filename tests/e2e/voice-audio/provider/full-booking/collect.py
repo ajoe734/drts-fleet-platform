@@ -32,6 +32,9 @@ if (report.get("candidate_sha") != env["CANDIDATE_SHA"]
         or report.get("run_id") != env["GITHUB_RUN_ID"]):
     sys.exit("Receipt identity mismatch")
 Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
+if report.get("mode") != "full_booking":
+    # It places no call, so it can never stand for a booking or a refusal.
+    sys.exit("Diagnostic transcription probe only, not an acceptance result. See sanitized receipt.")
 caller = report.get("caller", {})
 checks = caller.get("checks", {})
 branches = {"request", "pickup", "dropoff", "route", "party", "timing",
