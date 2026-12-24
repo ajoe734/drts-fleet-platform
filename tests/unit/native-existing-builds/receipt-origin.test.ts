@@ -126,7 +126,7 @@ describe("original lookup receipt", () => {
       status: 1,
       stdout: "",
       stderr:
-        "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written.\n",
+        "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written, no public index.\n",
       output: "receipt_written=true\n",
     });
   });
@@ -208,7 +208,7 @@ process.exitCode = 1;
       status: 1,
       stdout: "",
       stderr:
-        "Existing Driver EAS build lookup finished with status=blocked_unauthorized_awaiting_operator; sealed receipt written.\n",
+        "Existing Driver EAS build lookup finished with status=blocked_unauthorized_awaiting_operator; sealed receipt written, no public index.\n",
       output: "receipt_written=true\n",
     });
     const original = opened();
@@ -247,9 +247,10 @@ process.stdout.write(JSON.stringify({
       shas.map((sha) =>
         sha === receipt.checkedOutHeadSha
           ? {
-              status: 0,
+              status: 1,
               stdout: "",
-              stderr: "",
+              stderr:
+                "Existing Driver EAS build lookup finished with status=verified_terminal_with_build_error; sealed receipt written, no public index.\n",
               output: "receipt_written=true\n",
             }
           : rejected,

@@ -34,7 +34,10 @@ import {
   createPdfSignatureHeaders,
 } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
+  assertRejectedResponse,
+  buildDirectApiSessionHeaders,
   downloadArtifact,
+  extractReportJobId,
   issueTenantSession,
   listMissingLiveInputs,
   liveSigningGatePassed,
@@ -42,8 +45,11 @@ import {
   revokeTenantSession,
   runIndependentBankVerifier,
   sha256Hex,
+  tamperPlacardDownloadSignature,
+  tamperPlacardDownloadSubjectId,
   TENANT_ACCEPTANCE_IDENTITY,
   TENANT_SESSION_ENV_KEY,
+  verifyPlacardAndReportRejections,
   verifyTenantSession,
   type FetchLike,
 } from "../../../e2e/system-remediation/sr-live-doc-001/live-document-runner";
@@ -1584,3 +1590,644 @@ describe(
     });
   },
 );
+
+describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
+  const candidateSha = "d".repeat(40);
+  const apiOrigin = "https://api.example.invalid";
+  const tenantConsoleOrigin = "https://tenant.example.invalid";
+  const reportJobId = "JOB-REPORT-001";
+  const reportPath = `/control-plane-proxy/reports/${reportJobId}/artifact`;
+  const validPlacardUrl =
+    `${apiOrigin}/api/downloads/placard/placard-ver-001` +
+    "?signed_at=2026-12-24T00%3A00%3A00.000Z" +
+    "&expires_at=2026-12-24T00%3A15%3A00.000Z" +
+    "&key_id=phase1-controlled-download-key-v1" +
+    "&manifest_hash=" +
+    "1".repeat(64) +
+    "&sig=" +
+    "a".repeat(64) +
+    "&sig_v=1";
+  const tenantSession = "tenant-header.tenant-payload.tenant-sig";
+  const crossTenantSession = "cross-header.cross-payload.cross-sig";
+  const apiIdToken = "google-api-id-token";
+  const tenantIdToken = "google-tenant-id-token";
+
+  function makeJsonResponse(
+    status: number,
+    body: unknown,
+    sha: string | null = candidateSha,
+    extraHeaders: Record<string, string> = {},
+  ) {
+    const headers = new Headers({
+      "content-type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    });
+    if (sha !== null) {
+      headers.set("x-drts-candidate-sha", sha);
+    }
+    return new Response(JSON.stringify(body), { status, headers });
+  }
+
+  function makeDefaultMockFetch(
+    override?: (url: string, init?: RequestInit) => Response | undefined,
+  ) {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, headers });
+      const custom = override?.(url, init);
+      if (custom) {
+        return custom;
+      }
+      if (url.includes("/control-plane-proxy/tenant/reports/")) {
+        const cookie = headers.get("cookie") ?? "";
+        if (!cookie) {
+          return makeJsonResponse(401, { error: "AUTHENTICATION_REQUIRED" });
+        }
+        return makeJsonResponse(403, {
+          ok: false,
+          error: {
+            code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+            message:
+              "The requested report job is not available for this tenant scope.",
+          },
+        });
+      }
+      if (url.endsWith("/api/platform-admin/placards")) {
+        return makeJsonResponse(403, {
+          ok: false,
+          error: {
+            code: "AUTH_REALM_DENIED",
+            message: "Bootstrap identity realm is not allowed for this route.",
+          },
+        });
+      }
+      if (url.includes("/api/downloads/placard/")) {
+        return makeJsonResponse(403, {
+          ok: false,
+          error: {
+            code: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID",
+            message: "This link could not be verified.",
+          },
+        });
+      }
+      throw new Error(`Unexpected mock request: ${url}`);
+    }) as FetchLike;
+    return { fetchImpl, calls };
+  }
+
+  describe("extractReportJobId", () => {
+    it("extracts jobId from proxy and api report artifact paths", () => {
+      expect(
+        extractReportJobId("/control-plane-proxy/reports/JOB-1/artifact"),
+      ).toBe("JOB-1");
+      expect(extractReportJobId("/api/reports/JOB-2/artifact?x=1")).toBe(
+        "JOB-2",
+      );
+    });
+
+    it("throws on missing or invalid report artifact paths", () => {
+      expect(() => extractReportJobId("")).toThrow(/jobId/i);
+      expect(() => extractReportJobId("/control-plane-proxy/reports/")).toThrow(
+        /jobId/i,
+      );
+      expect(() =>
+        extractReportJobId("/control-plane-proxy/reports/JOB-1"),
+      ).toThrow(/jobId/i);
+    });
+  });
+
+  describe("buildDirectApiSessionHeaders", () => {
+    it("keeps tenant token in authorization and Google ID token in x-serverless-authorization", () => {
+      const headers = buildDirectApiSessionHeaders(tenantSession, apiIdToken);
+      expect(headers).toEqual({
+        authorization: `Bearer ${tenantSession}`,
+        "x-serverless-authorization": `Bearer ${apiIdToken}`,
+      });
+    });
+
+    it("omits x-serverless-authorization when apiIdToken is absent", () => {
+      expect(buildDirectApiSessionHeaders(tenantSession, null)).toEqual({
+        authorization: `Bearer ${tenantSession}`,
+      });
+      expect(buildDirectApiSessionHeaders(tenantSession, undefined)).toEqual({
+        authorization: `Bearer ${tenantSession}`,
+      });
+    });
+
+    it("throws when tenant session is missing or blank", () => {
+      expect(() => buildDirectApiSessionHeaders(undefined, apiIdToken)).toThrow(
+        TENANT_SESSION_ENV_KEY,
+      );
+      expect(() => buildDirectApiSessionHeaders("   ", apiIdToken)).toThrow(
+        TENANT_SESSION_ENV_KEY,
+      );
+    });
+  });
+
+  describe("tamperPlacardDownloadSubjectId", () => {
+    it("changes only the placard subjectId path segment and keeps all query parameters verbatim", () => {
+      const tampered = tamperPlacardDownloadSubjectId(validPlacardUrl);
+      const originalParsed = new URL(validPlacardUrl);
+      const tamperedParsed = new URL(tampered);
+
+      expect(tamperedParsed.origin).toBe(originalParsed.origin);
+      expect(tamperedParsed.pathname).toBe(
+        "/api/downloads/placard/placard-ver-001-other",
+      );
+      expect(tamperedParsed.search).toBe(originalParsed.search);
+    });
+
+    it("supports an explicit replacement subjectId and rejects invalid URLs or identical replacements", () => {
+      const tampered = tamperPlacardDownloadSubjectId(
+        validPlacardUrl,
+        "placard-ver-002",
+      );
+      expect(new URL(tampered).pathname).toBe(
+        "/api/downloads/placard/placard-ver-002",
+      );
+      expect(() =>
+        tamperPlacardDownloadSubjectId(
+          `${apiOrigin}/api/downloads/tenant-invoice/inv-1?sig=${"a".repeat(64)}`,
+        ),
+      ).toThrow(/placard/i);
+      expect(() =>
+        tamperPlacardDownloadSubjectId(validPlacardUrl, "placard-ver-001"),
+      ).toThrow(/different/i);
+    });
+  });
+
+  describe("tamperPlacardDownloadSignature", () => {
+    it("changes only the sig query parameter while keeping pathname and all other parameters identical", () => {
+      const tampered = tamperPlacardDownloadSignature(validPlacardUrl);
+      const originalParsed = new URL(validPlacardUrl);
+      const tamperedParsed = new URL(tampered);
+
+      expect(tamperedParsed.origin).toBe(originalParsed.origin);
+      expect(tamperedParsed.pathname).toBe(originalParsed.pathname);
+      expect(tamperedParsed.searchParams.get("sig")).not.toBe(
+        originalParsed.searchParams.get("sig"),
+      );
+      expect(tamperedParsed.searchParams.get("sig")!.length).toBe(
+        originalParsed.searchParams.get("sig")!.length,
+      );
+
+      for (const [key, value] of originalParsed.searchParams.entries()) {
+        if (key === "sig") continue;
+        expect(tamperedParsed.searchParams.get(key)).toBe(value);
+      }
+    });
+
+    it("throws when sig is missing or blank", () => {
+      expect(() =>
+        tamperPlacardDownloadSignature(
+          `${apiOrigin}/api/downloads/placard/placard-ver-001?sig_v=1`,
+        ),
+      ).toThrow(/sig/i);
+      expect(() =>
+        tamperPlacardDownloadSignature(
+          `${apiOrigin}/api/downloads/placard/placard-ver-001?sig=   `,
+        ),
+      ).toThrow(/sig/i);
+    });
+  });
+
+  describe("assertRejectedResponse", () => {
+    it("accepts a 403 API envelope with matching error code and candidate SHA", async () => {
+      const outcome = await assertRejectedResponse({
+        label: "tenant report denial",
+        url: `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`,
+        expectedStatus: 403,
+        expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+        expectedCandidateSha: candidateSha,
+        fetchImpl: fakeFetch(
+          makeJsonResponse(403, {
+            ok: false,
+            error: {
+              code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+              message: "denied",
+            },
+          }),
+        ),
+      });
+      expect(outcome.status).toBe(403);
+      expect(outcome.errorCode).toBe("REPORT_JOB_TENANT_SCOPE_FORBIDDEN");
+      expect(outcome.candidateSha).toBe(candidateSha);
+    });
+
+    it("accepts a 401 BFF response with flat error code and no file content", async () => {
+      const outcome = await assertRejectedResponse({
+        label: "unauthenticated report denial",
+        url: `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`,
+        expectedStatus: 401,
+        expectedCandidateSha: candidateSha,
+        fetchImpl: fakeFetch(
+          makeJsonResponse(401, { error: "AUTHENTICATION_REQUIRED" }),
+        ),
+      });
+      expect(outcome.status).toBe(401);
+      expect(outcome.errorCode).toBe("AUTHENTICATION_REQUIRED");
+    });
+
+    it("fails when the endpoint returns 200 even with matching candidate SHA", async () => {
+      await expect(
+        assertRejectedResponse({
+          label: "report 200 leak",
+          url: `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`,
+          expectedStatus: 403,
+          expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+          expectedCandidateSha: candidateSha,
+          fetchImpl: fakeFetch(
+            makeJsonResponse(200, { ok: true, data: { rows: [] } }),
+          ),
+        }),
+      ).rejects.toThrow(/expected status 403.*got 200/i);
+    });
+
+    it.each([
+      "FORBIDDEN",
+      "AUTH_SCOPE_DENIED",
+      "CONTROLLED_DOWNLOAD_EXPIRED",
+    ])("fails when error code mismatches (%s)", async (actualCode) => {
+      await expect(
+        assertRejectedResponse({
+          label: "wrong error code",
+          url: `${apiOrigin}/api/platform-admin/placards`,
+          expectedStatus: 403,
+          expectedErrorCode: "AUTH_REALM_DENIED",
+          expectedCandidateSha: candidateSha,
+          fetchImpl: fakeFetch(
+            makeJsonResponse(403, {
+              ok: false,
+              error: { code: actualCode, message: "denied" },
+            }),
+          ),
+        }),
+      ).rejects.toThrow(/AUTH_REALM_DENIED/);
+    });
+
+    it.each([
+      [
+        "CSV content-type",
+        () =>
+          new Response("id,title\n1,secret\n", {
+            status: 401,
+            headers: {
+              "content-type": "text/csv; charset=utf-8",
+              "x-drts-candidate-sha": candidateSha,
+            },
+          }),
+      ],
+      [
+        "PDF content-type",
+        () =>
+          new Response(Buffer.from("%PDF-1.4\nsecret"), {
+            status: 403,
+            headers: {
+              "content-type": "application/pdf",
+              "x-drts-candidate-sha": candidateSha,
+            },
+          }),
+      ],
+      [
+        "PDF magic disguised as JSON",
+        () =>
+          new Response(Buffer.from("%PDF-1.4\nsecret"), {
+            status: 401,
+            headers: {
+              "content-type": "application/json",
+              "x-drts-candidate-sha": candidateSha,
+            },
+          }),
+      ],
+      [
+        "ZIP/XLSX magic disguised as JSON",
+        () =>
+          new Response(Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]), {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-drts-candidate-sha": candidateSha,
+            },
+          }),
+      ],
+      [
+        "attachment content-disposition",
+        () =>
+          makeJsonResponse(
+            403,
+            {
+              ok: false,
+              error: { code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN" },
+            },
+            candidateSha,
+            { "content-disposition": 'attachment; filename="report.csv"' },
+          ),
+      ],
+      [
+        "JSON data payload",
+        () =>
+          makeJsonResponse(403, {
+            ok: false,
+            error: { code: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN" },
+            data: { rows: [{ id: 1 }] },
+          }),
+      ],
+      [
+        "JSON rows payload",
+        () =>
+          makeJsonResponse(401, {
+            error: "AUTHENTICATION_REQUIRED",
+            rows: [{ id: 1 }],
+          }),
+      ],
+      [
+        "JSON items payload",
+        () =>
+          makeJsonResponse(403, {
+            ok: false,
+            error: { code: "AUTH_REALM_DENIED" },
+            items: [{ placardVersionId: "p-1" }],
+          }),
+      ],
+      [
+        "JSON content payload",
+        () =>
+          makeJsonResponse(401, {
+            error: "AUTHENTICATION_REQUIRED",
+            content: "secret",
+          }),
+      ],
+      [
+        "JSON bytes payload",
+        () =>
+          makeJsonResponse(403, {
+            ok: false,
+            error: { code: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID" },
+            bytes: "JVBERi0xLjQ=",
+          }),
+      ],
+    ])("fails when file content is returned (%s)", async (_caseName, build) => {
+      const response = build();
+      await expect(
+        assertRejectedResponse({
+          label: "file leak check",
+          url: `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`,
+          expectedStatus: response.status,
+          ...(response.status === 403
+            ? { expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN" }
+            : {}),
+          expectedCandidateSha: candidateSha,
+          fetchImpl: fakeFetch(response),
+        }),
+      ).rejects.toThrow();
+    });
+
+    it("fails when x-drts-candidate-sha is missing or mismatched", async () => {
+      await expect(
+        assertRejectedResponse({
+          label: "missing sha",
+          url: `${apiOrigin}/api/platform-admin/placards`,
+          expectedStatus: 403,
+          expectedErrorCode: "AUTH_REALM_DENIED",
+          expectedCandidateSha: candidateSha,
+          fetchImpl: fakeFetch(
+            makeJsonResponse(
+              403,
+              { ok: false, error: { code: "AUTH_REALM_DENIED" } },
+              null,
+            ),
+          ),
+        }),
+      ).rejects.toThrow(/x-drts-candidate-sha/i);
+
+      await expect(
+        assertRejectedResponse({
+          label: "mismatched sha",
+          url: `${apiOrigin}/api/platform-admin/placards`,
+          expectedStatus: 403,
+          expectedErrorCode: "AUTH_REALM_DENIED",
+          expectedCandidateSha: candidateSha,
+          fetchImpl: fakeFetch(
+            makeJsonResponse(
+              403,
+              { ok: false, error: { code: "AUTH_REALM_DENIED" } },
+              "e".repeat(40),
+            ),
+          ),
+        }),
+      ).rejects.toThrow(/x-drts-candidate-sha/i);
+    });
+  });
+
+  describe("verifyPlacardAndReportRejections", () => {
+    it("executes all 6 rejection checks with exact URLs and separated headers", async () => {
+      const { fetchImpl, calls } = makeDefaultMockFetch();
+      const placardDownloadHeaders = {
+        authorization: `Bearer ${apiIdToken}`,
+      };
+
+      const results = await verifyPlacardAndReportRejections({
+        apiOrigin,
+        tenantConsoleOrigin,
+        reportPath,
+        validPlacardDownloadUrl: validPlacardUrl,
+        placardDownloadHeaders,
+        tenantSession,
+        crossTenantSession,
+        apiIdToken,
+        tenantIdToken,
+        candidateSha,
+        fetchImpl,
+      });
+
+      expect(Object.keys(results).sort()).toEqual([
+        "placardListTenantRealmDenied",
+        "placardTamperedSignature",
+        "placardTamperedSubjectId",
+        "reportCrossTenant",
+        "reportTenant",
+        "reportUnauthenticated",
+      ]);
+      expect(calls).toHaveLength(6);
+
+      const expectedReportUrl = `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`;
+      expect(calls[0]!.url).toBe(expectedReportUrl);
+      expect(calls[0]!.headers.get("cookie")).toBe(
+        `drts_tenant_session=${tenantSession}`,
+      );
+      expect(calls[0]!.headers.get("authorization")).toBe(
+        `Bearer ${tenantIdToken}`,
+      );
+
+      expect(calls[1]!.url).toBe(expectedReportUrl);
+      expect(calls[1]!.headers.get("cookie")).toBe(
+        `drts_tenant_session=${crossTenantSession}`,
+      );
+      expect(calls[1]!.headers.get("authorization")).toBe(
+        `Bearer ${tenantIdToken}`,
+      );
+
+      expect(calls[2]!.url).toBe(expectedReportUrl);
+      expect(calls[2]!.headers.get("cookie")).toBeNull();
+      expect(calls[2]!.headers.get("authorization")).toBe(
+        `Bearer ${tenantIdToken}`,
+      );
+
+      expect(calls[3]!.url).toBe(`${apiOrigin}/api/platform-admin/placards`);
+      expect(calls[3]!.headers.get("authorization")).toBe(
+        `Bearer ${tenantSession}`,
+      );
+      expect(calls[3]!.headers.get("x-serverless-authorization")).toBe(
+        `Bearer ${apiIdToken}`,
+      );
+
+      const originalPlacard = new URL(validPlacardUrl);
+      const tamperedSubject = new URL(calls[4]!.url);
+      expect(tamperedSubject.pathname).toBe(
+        "/api/downloads/placard/placard-ver-001-other",
+      );
+      expect(tamperedSubject.search).toBe(originalPlacard.search);
+      expect(calls[4]!.headers.get("authorization")).toBe(
+        `Bearer ${apiIdToken}`,
+      );
+
+      const tamperedSig = new URL(calls[5]!.url);
+      expect(tamperedSig.pathname).toBe(originalPlacard.pathname);
+      expect(tamperedSig.searchParams.get("sig")).not.toBe(
+        originalPlacard.searchParams.get("sig"),
+      );
+      expect(calls[5]!.headers.get("authorization")).toBe(
+        `Bearer ${apiIdToken}`,
+      );
+    });
+
+    it.each([
+      ["tenantSession", { tenantSession: undefined }, TENANT_SESSION_ENV_KEY],
+      ["blank tenantSession", { tenantSession: "  " }, TENANT_SESSION_ENV_KEY],
+      [
+        "crossTenantSession",
+        { crossTenantSession: undefined },
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+      ],
+      [
+        "tenantConsoleOrigin",
+        { tenantConsoleOrigin: "" },
+        "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN",
+      ],
+    ])("fails instead of skipping when %s is missing", async (_label, patch, expectedKey) => {
+      const { fetchImpl, calls } = makeDefaultMockFetch();
+      await expect(
+        verifyPlacardAndReportRejections({
+          apiOrigin,
+          tenantConsoleOrigin,
+          reportPath,
+          validPlacardDownloadUrl: validPlacardUrl,
+          placardDownloadHeaders: { authorization: `Bearer ${apiIdToken}` },
+          tenantSession,
+          crossTenantSession,
+          apiIdToken,
+          tenantIdToken,
+          candidateSha,
+          fetchImpl,
+          ...patch,
+        }),
+      ).rejects.toThrow(expectedKey);
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([
+      [
+        "tenant report returns 200",
+        (url: string, init?: RequestInit) =>
+          url.includes("/control-plane-proxy/tenant/reports/") &&
+          new Headers(init?.headers).get("cookie") ===
+            `drts_tenant_session=${tenantSession}`
+            ? new Response("col1,col2\n1,2\n", {
+                status: 200,
+                headers: {
+                  "content-type": "text/csv",
+                  "x-drts-candidate-sha": candidateSha,
+                },
+              })
+            : undefined,
+      ],
+      [
+        "cross-tenant report returns wrong error code",
+        (url: string, init?: RequestInit) =>
+          url.includes("/control-plane-proxy/tenant/reports/") &&
+          new Headers(init?.headers).get("cookie") ===
+            `drts_tenant_session=${crossTenantSession}`
+            ? makeJsonResponse(403, {
+                ok: false,
+                error: { code: "FORBIDDEN" },
+              })
+            : undefined,
+      ],
+      [
+        "unauthenticated report returns file content with 401",
+        (url: string, init?: RequestInit) =>
+          url.includes("/control-plane-proxy/tenant/reports/") &&
+          !new Headers(init?.headers).get("cookie")
+            ? new Response("secret,csv\n1,2\n", {
+                status: 401,
+                headers: {
+                  "content-type": "text/csv",
+                  "x-drts-candidate-sha": candidateSha,
+                },
+              })
+            : undefined,
+      ],
+      [
+        "direct placard list returns 200",
+        (url: string) =>
+          url.endsWith("/api/platform-admin/placards")
+            ? makeJsonResponse(200, { data: { items: [] } })
+            : undefined,
+      ],
+      [
+        "tampered subjectId returns wrong SHA",
+        (url: string) =>
+          url.includes("/placard-ver-001-other")
+            ? makeJsonResponse(
+                403,
+                {
+                  ok: false,
+                  error: { code: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID" },
+                },
+                "f".repeat(40),
+              )
+            : undefined,
+      ],
+      [
+        "tampered sig returns wrong error code",
+        (url: string) =>
+          url.includes("/api/downloads/placard/placard-ver-001?") &&
+          url !== validPlacardUrl
+            ? makeJsonResponse(403, {
+                ok: false,
+                error: { code: "CONTROLLED_DOWNLOAD_EXPIRED" },
+              })
+            : undefined,
+      ],
+    ])("fails when %s", async (_name, override) => {
+      const { fetchImpl } = makeDefaultMockFetch(override);
+      await expect(
+        verifyPlacardAndReportRejections({
+          apiOrigin,
+          tenantConsoleOrigin,
+          reportPath,
+          validPlacardDownloadUrl: validPlacardUrl,
+          placardDownloadHeaders: { authorization: `Bearer ${apiIdToken}` },
+          tenantSession,
+          crossTenantSession,
+          apiIdToken,
+          tenantIdToken,
+          candidateSha,
+          fetchImpl,
+        }),
+      ).rejects.toThrow();
+    });
+  });
+});

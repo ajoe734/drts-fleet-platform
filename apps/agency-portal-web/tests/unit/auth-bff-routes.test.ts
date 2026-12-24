@@ -244,15 +244,125 @@ describe("Agency auth BFF route handlers", () => {
     expect(cookies).not.toContain("drts_tenant_session");
   });
 
-  it("rejects a callback without the HttpOnly state cookie", async () => {
-    global.fetch = vi.fn();
-    const response = await authGet(
-      new NextRequest(`${ORIGIN}/api/auth/agency/callback?code=c&state=s`),
-      authContext("agency", "callback"),
-    );
-    expect(response.status).toBe(400);
-    expect(global.fetch).not.toHaveBeenCalled();
-  });
+  const liveState = () =>
+    encodeStateEnvelope({
+      stateToken: "state-token-7",
+      state: "state-7",
+      returnUrl: "/trip-records",
+    });
+  const upstreamDown = () => Promise.reject(new Error("connect ECONNREFUSED"));
+
+  it.each([
+    {
+      name: "the person cancelled at Google",
+      query:
+        "error=access_denied&error_description=Untrusted+text&state=state-7",
+      cookie: liveState,
+      expected: "AUTH_LOGIN_CANCELLED",
+    },
+    {
+      name: "the authorization code is missing",
+      query: "state=state-7",
+      cookie: liveState,
+      expected: "AUTH_LOGIN_FAILED",
+    },
+    {
+      name: "the state is missing",
+      query: "code=secret-code",
+      cookie: liveState,
+      expected: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "the state cookie is missing",
+      query: "code=secret-code&state=state-7",
+      cookie: () => null,
+      expected: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "the state cookie is damaged",
+      query: "code=secret-code&state=state-7",
+      cookie: () => `${liveState()}x`,
+      expected: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "the state cookie is older than ten minutes",
+      query: "code=secret-code&state=state-7",
+      cookie: () =>
+        encodeStateEnvelope({
+          stateToken: "state-token-7",
+          state: "state-7",
+          returnUrl: "/",
+          issuedAt: Date.now() - 11 * 60 * 1000,
+        }),
+      expected: "AUTH_STATE_EXPIRED",
+    },
+    {
+      name: "the state belongs to another sign-in",
+      query: "code=secret-code&state=attacker",
+      cookie: liveState,
+      expected: "AUTH_STATE_MISMATCH",
+    },
+    {
+      name: "the API cannot be reached",
+      query: "code=secret-code&state=state-7",
+      cookie: liveState,
+      upstream: upstreamDown,
+      expected: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "the API answers a gateway error without a code",
+      query: "code=secret-code&state=state-7",
+      cookie: liveState,
+      upstream: async () => new Response("Bad Gateway", { status: 502 }),
+      expected: "AUTH_CALLBACK_UNAVAILABLE",
+    },
+    {
+      name: "the API refuses the account",
+      query: "code=secret-code&state=state-7",
+      cookie: liveState,
+      upstream: async () =>
+        jsonResponse(
+          {
+            error: {
+              code: "AUTH_SESSION_EXCHANGE_DENIED",
+              message: "Untrusted text",
+            },
+          },
+          403,
+        ),
+      expected: "AUTH_SESSION_EXCHANGE_DENIED",
+    },
+  ])(
+    "returns a failed callback to the login page: $name",
+    async ({ query, cookie, upstream, expected }) => {
+      const fetchMock = vi.fn(upstream ?? upstreamDown);
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const envelope = cookie();
+
+      const response = await authGet(
+        new NextRequest(`${ORIGIN}/api/auth/agency/callback?${query}`, {
+          headers: envelope
+            ? { cookie: `${AGENCY_OIDC_STATE_COOKIE_NAME}=${envelope}` }
+            : {},
+        }),
+        authContext("agency", "callback"),
+      );
+
+      expect(response.status).toBe(307);
+      expect(await response.text()).toBe("");
+      // Only the error code travels: no code, state or upstream wording.
+      expect(response.headers.get("location")).toBe(
+        `${ORIGIN}/login?error=${expected}`,
+      );
+      // The code is only exchanged once the state has been accepted.
+      expect(fetchMock).toHaveBeenCalledTimes(upstream ? 1 : 0);
+      const cookies = setCookies(response);
+      expect(cookies).toMatch(new RegExp(`${AGENCY_OIDC_STATE_COOKIE_NAME}=;`));
+      expect(cookies).not.toContain(AGENCY_SESSION_COOKIE_NAME);
+      expect(cookies).not.toContain(AGENCY_CSRF_COOKIE_NAME);
+      expect(cookies).not.toContain(AGENCY_PROFILE_COOKIE_NAME);
+    },
+  );
 
   it("redirects to login on a state mismatch without exchanging the code", async () => {
     global.fetch = vi.fn();

@@ -10,6 +10,7 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
+import { isExplicitConsent } from "../providers/native-voice/spoken-consent";
 import {
   wavToMuLawCarrierFrames,
   type NativeBookingWavRenderer,
@@ -18,6 +19,8 @@ import type { ConfirmationTtsAdapter } from "./provider-composition";
 import type { VoiceSessionProviderFactory } from "./session-composer";
 import {
   MAX_NATIVE_READBACK_AUDIO_MS,
+  READBACK_STALLED,
+  untilAborted,
   type NativeConfirmationReadbackMeta,
   type NativeVoiceToolCallMeta,
 } from "./native-voice-route";
@@ -26,6 +29,8 @@ import {
   scopeForVoiceTool,
   type VoiceApiClient,
 } from "./voice-api-client";
+
+export { isExplicitConsent };
 
 export type NativeConfirmationReadbackAudioPlayer = (
   input: {
@@ -60,59 +65,6 @@ type NativeConfirmationWiringClient = Pick<
   | "markConfirmationReadbackCompleted"
 >;
 
-// Simplified forms the transcription may return for the words below.
-const TRADITIONAL: Readonly<Record<string, string>> = {
-  对: "對",
-  没: "沒",
-  错: "錯",
-  问: "問",
-  题: "題",
-  这: "這",
-  样: "樣",
-  确: "確",
-  认: "認",
-  订: "訂",
-  预: "預",
-  约: "約",
-  车: "車",
-  帮: "幫",
-  烦: "煩",
-  谢: "謝",
-  单: "單",
-  请: "請",
-  么: "麼",
-};
-// Words must not combine freely: 好 also means "very" (好麻煩), and 是 between
-// two equal words concedes a point before an objection (好是好). So 麻煩 needs
-// its object, and 是 or 行 without 的 only opens an answer or repeats itself.
-const PARTICLES = "(?:啊|喔|哦|呀|啦)*";
-const AGREEMENT = `(?:(?:好的|好|對的|對|是的|可以的|可以|沒錯|沒有錯|沒問題|沒有問題|正確|確認|確定|同意|就照這樣|照這樣|就這樣|ok|okay|yes)${PARTICLES})+`;
-const YES = `(?:是${PARTICLES}(?:,?是${PARTICLES})*|行${PARTICLES}(?:,?行${PARTICLES})*)`;
-const COURTESY = `(?:(?:麻煩你|麻煩您|拜託|謝謝你|謝謝您|謝謝|(?:麻煩|請)?幫我(?:預約|訂車|叫車|安排|送出|下單))${PARTICLES})`;
-const EXPLICIT_CONSENT = new RegExp(
-  `^(?:(?:嗯|恩|啊|喔|哦),?)*(?:${AGREEMENT}|${YES})${COURTESY}*(?:,(?:${AGREEMENT}${COURTESY}*|${COURTESY}+))*$`,
-  "u",
-);
-
-/** True only if everything the caller was heard to say is plain agreement.
- * An allowlist: a negation, correction, question, hedge, unknown word or
- * missing transcript is never consent. In particular 要 alone may be the end
- * of 不要, and 對了 changes the subject. */
-export function isExplicitConsent(transcript: string | undefined): boolean {
-  if (!transcript) return false;
-  const text = transcript
-    .normalize("NFKC")
-    .toLowerCase()
-    // A question or a trailing-off voice is no agreement.
-    .replace(/\?|\.{2,}/gu, "嗎")
-    .replace(/[\p{Z}\s]/gu, "")
-    // A pause separates statements: 是，沒錯 agrees, 是沒錯 only concedes.
-    .replace(/\p{P}+/gu, ",")
-    .replace(/^,|,$/gu, "")
-    .replace(/./gu, (char) => TRADITIONAL[char] ?? char);
-  return text.length <= 40 && EXPLICIT_CONSENT.test(text);
-}
-
 const DEFAULT_READBACK_UNAVAILABLE_MESSAGE =
   "Confirmation readback audio playback is not configured; transactional requests cannot be confirmed and require human agent assistance.";
 
@@ -136,12 +88,15 @@ export function createNativeToolCallExecutor(
     signal: AbortSignal,
     meta?: NativeVoiceToolCallMeta,
   ): Promise<VoiceToolExecutionResult> => {
-    // Started before the admission calls, so both waits overlap.
+    // Started before the admission calls, so both waits overlap. A provider
+    // without a transcript of this answer cannot confirm anything.
     const heard =
       toolCall.name === "respond_to_confirmation" &&
       toolCall.args.decision === "confirm" &&
       meta?.confirmationUtterance
-        ? meta.confirmationTranscript?.().catch(() => undefined)
+        ? Promise.resolve(meta.confirmationTranscript?.()).catch(
+            () => undefined,
+          )
         : undefined;
     const def = VOICE_AGENT_TOOL_REGISTRY[toolCall.name];
     if (
@@ -286,6 +241,18 @@ export function createNativeConfirmationReadbackPlayer(options: {
     meta?: NativeConfirmationReadbackMeta,
   ): Promise<boolean> => {
     if (signal.aborted || result.outcome !== "ok") return false;
+    if (meta?.notice !== undefined)
+      // A fixed sentence from the worker. It never arms a confirmation.
+      return options.playAudio(
+        {
+          sessionId,
+          confirmationId: "notice",
+          text: meta.notice,
+          result,
+        },
+        signal,
+        meta.onReadbackFrameTransmitted,
+      );
     const confirmationId =
       typeof result.data.confirmation_id === "string"
         ? result.data.confirmation_id.trim()
@@ -428,6 +395,15 @@ export function createRuntimeConfirmationWavRenderer(
   };
 }
 
+interface Rendering {
+  readonly text: string;
+  readonly wav: Promise<Uint8Array>;
+  readonly cancel: { abort(): void };
+  readonly expiry: ReturnType<typeof setTimeout>;
+}
+/** The synthesis itself may take 15 s. The text is dropped soon after. */
+const SLOW_RENDERING_KEPT_MS = 20_000;
+
 export function createPbxConfirmationReadbackAudioPlayer(
   pbxGateway: Pick<PbxGateway, "sendAudio"> &
     Partial<
@@ -440,10 +416,60 @@ export function createPbxConfirmationReadbackAudioPlayer(
     >,
   renderWav: NativeBookingWavRenderer,
 ): NativeConfirmationReadbackAudioPlayer {
+  // A synthesis slower than the caller can be left waiting. The retry asks
+  // again and takes whichever arrives first. Never kept for anything else.
+  const slow = new Map<string, Rendering>();
+  const takeSlow = (sessionId: string, text: string) => {
+    const kept = slow.get(sessionId);
+    if (!kept) return;
+    slow.delete(sessionId);
+    clearTimeout(kept.expiry);
+    if (kept.text === text) return kept;
+    kept.cancel.abort();
+    return;
+  };
+  const renderOnce = async (
+    sessionId: string,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> => {
+    const kept = takeSlow(sessionId, text);
+    const cancel = new AbortController();
+    const fresh = renderWav({ sessionId, text }, cancel.signal);
+    const wav = kept ? Promise.any([kept.wav, fresh]) : fresh;
+    // Also handled when nobody waits for it any more.
+    wav.catch(() => undefined);
+    try {
+      return await untilAborted(wav, signal);
+    } finally {
+      const cancelAll = () => {
+        cancel.abort();
+        kept?.cancel.abort();
+      };
+      if (signal.reason === READBACK_STALLED) {
+        const rendering: Rendering = {
+          text,
+          wav,
+          cancel: { abort: cancelAll },
+          expiry: setTimeout(() => {
+            if (slow.get(sessionId) === rendering) slow.delete(sessionId);
+            cancelAll();
+          }, SLOW_RENDERING_KEPT_MS),
+        };
+        slow.set(sessionId, rendering);
+      } else cancelAll();
+    }
+  };
+
   return async ({ sessionId, text }, signal, onTransmitted) => {
     if (!text.trim() || signal.aborted) return false;
-    const wav = await renderWav({ sessionId, text }, signal);
-    if (signal.aborted) return false;
+    let wav: Uint8Array;
+    try {
+      wav = await renderOnce(sessionId, text, signal);
+    } catch (error) {
+      if (signal.aborted) return false;
+      throw error;
+    }
     const frames = wavToMuLawCarrierFrames(wav);
     if (!frames || frames.length === 0) return false;
 

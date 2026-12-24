@@ -36,16 +36,39 @@ const lock = JSON.parse(
 );
 
 const REQUIRED_TIMING_MODULE = "res_timing_timerfd.so";
+// Compiled into the pinned Asterisk 22.12.0 binary, so no package file names
+// them, but `module show` lists them next to the loaded files. A module loaded
+// from a file always keeps its ".so" suffix (main/loader.c, load_dynamic_module).
+const BUILTIN_MODULES = Object.freeze([
+  "acl",
+  "ccss",
+  "cdr",
+  "cel",
+  "dnsmgr",
+  "dsp",
+  "enum",
+  "extconfig",
+  "features",
+  "http",
+  "indications",
+  "logger",
+  "manager",
+  "plc",
+  "sounds",
+  "udptl",
+]);
 const REQUIRED_MODULES = Object.freeze(
   [
     ...ASTERISK_REQUIRED_MODULES,
     ...ASTERISK_PILOT_CUSTOM_MODULES,
+    ...BUILTIN_MODULES,
     REQUIRED_TIMING_MODULE,
   ].sort(),
 );
 
-// The only fixed values this module cross-checks. Every one of them is
-// read, not re-derived, from a source some other already-merged module owns:
+// The only fixed values this module cross-checks. Except for the built-in module
+// names above, every one of them is read, not re-derived, from a source some
+// other already-merged module owns:
 // infra/gcp/voice-pbx/lib/constants.ts (config.mjs's own PBX module catalog)
 // and the #3866 build's inputs.lock.json. Archive bytes, manifest SHA-256 and
 // the res_timing_timerfd.so ELF digest stay exclusively verify_capture.py's

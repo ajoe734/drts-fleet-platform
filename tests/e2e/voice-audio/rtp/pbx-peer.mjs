@@ -56,8 +56,9 @@ const opened = (socket) =>
   });
 
 /**
- * Checks the greeting of the pinned Asterisk 22.12.0. The worker's own parser
- * accepts only the shorter 22.6.0 greeting and returns null for this one.
+ * Checks the greeting of the pinned Asterisk 22.12.0. This peer reads the fields
+ * itself, so it does not exercise the worker's own parser, which accepts only
+ * the 22.12.0 greeting.
  */
 function checkMediaStart(text, connectionId) {
   const [event, ...pairs] = text.trim().split(" ");

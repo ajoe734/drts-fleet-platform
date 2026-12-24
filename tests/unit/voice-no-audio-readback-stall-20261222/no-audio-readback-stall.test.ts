@@ -413,7 +413,10 @@ describe("empty turns around a long confirmation readback", () => {
 
     await caller(1_600);
     expect(readbacks()).toEqual(["completed"]);
-    expect(api.acks).toEqual([1]);
+    // After 8 s of silence the caller was asked to wait. The second attempt
+    // took over the first synthesis (VOICE-SILENT-CALL-GUARD-20261224).
+    expect(api.presents).toBe(2);
+    expect(api.acks).toEqual([2]);
     expect(nudges()).toBe(0);
     await confirmInIsolation(call);
   });
@@ -428,11 +431,13 @@ describe("empty turns around a long confirmation readback", () => {
     await caller(40_000);
     expect(readbacks()).toEqual([]);
     expect(nudges()).toBe(0);
-    await caller(4_000);
-    expect(readbacks()).toEqual(["interrupted"]);
+    // The marker is 8 s late, so the summary is already played once more.
+    expect(call.api.presents).toBe(2);
 
+    // A late marker of the first attempt completes nothing.
     carrier.releaseMarkers();
     expect(carrier.markers).toBe(1);
+    expectUnconfirmed(call);
     await bargeInWithEmptyTurn(call);
     await caller(4_000);
     expect(nudges()).toBe(1);

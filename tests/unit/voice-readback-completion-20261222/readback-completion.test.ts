@@ -272,7 +272,7 @@ async function startCall({
     executeToolCall: createNativeToolCallExecutor(client),
     playConfirmationReadback: async (session, result, signal, meta) => {
       signal.addEventListener("abort", () => {
-        playback.aborted ||= (signal.reason as Error).name;
+        playback.aborted ||= signal.reason?.name ?? String(signal.reason);
       });
       const completed = await play(session, result, signal, meta);
       playback.settled = completed;
@@ -399,7 +399,8 @@ describe("a readback that played to its end is reported as completed", () => {
       present(provider, "present-1");
       await caller(500);
       expect(api.confirmation).toBe("readback_playing");
-      expect(call.outboundFrames()).toBe(1_200);
+      // The PBX sends MEDIA_XOFF at 900 frames and drops audio at 1,000.
+      expect(call.outboundFrames()).toBeLessThan(900);
       present(provider, "present-2");
       await caller(20);
       expect(toolReplies(provider, "present-2")).toHaveLength(1);
@@ -456,11 +457,18 @@ describe("a readback that played to its end is reported as completed", () => {
     },
   );
 
+  // The caller is asked to wait after 8 s of silence. The second attempt then
+  // takes the synthesis of the first one (VOICE-SILENT-CALL-GUARD-20261224).
   it("covers the slowest synthesis the TTS adapter allows plus the longest readback", async () => {
     call = await startCall({ readbackSeconds: 30, synthesisMs: 14_900 });
     present(call.provider, "present-1");
     await call.caller(46_000);
-    expect(call.playback).toEqual({ settled: true, aborted: "" });
+    expect(call.playback).toEqual({
+      settled: true,
+      aborted: "confirmation_readback_stalled",
+    });
+    expect(call.api.presents).toBe(2);
+    expect(call.api.acks).toHaveLength(1);
     expect(call.markers()).toBe(1);
     expect(call.api.confirmation).toBe("awaiting_answer");
     expect(readbackEvents(call.provider)).toEqual(["completed"]);
@@ -495,20 +503,45 @@ const interruption = new Uint8Array(
 );
 
 describe("a readback that was cut short is never reported as completed", () => {
-  it.each(["barge-in", "PBX flush"] as const)("%s", async (reason) => {
+  it("barge-in", async () => {
     call = await startCall({ readbackSeconds: 24 });
-    const { api, caller, gateway, markers, playback, provider } = call;
+    const { api, caller, markers, playback, provider } = call;
     present(provider, "present-1");
     await caller(5_000);
-    if (reason === "barge-in") await caller(600, interruption);
-    else gateway.flush(SESSION);
-    await caller(30_000);
+    await caller(600, interruption);
+    // From 8 s on, nobody answering the caller is a silent call.
+    await caller(7_500);
     expect(call.textToPbx.at(-1)).toBe("FLUSH_MEDIA");
     expect(markers()).toBe(0);
     expect(playback.settled).toBe(false);
     expect(api.acks).toEqual([]);
     expect(api.confirmation).toBe("readback_playing");
     expect(readbackEvents(provider)).toEqual(["interrupted"]);
+    expect(api.presents).toBe(1);
+  });
+
+  // Not the caller's doing, so it is played once more, under a new
+  // confirmation (VOICE-SILENT-CALL-GUARD-20261224).
+  it("PBX flush", async () => {
+    call = await startCall({ readbackSeconds: 24 });
+    const { api, caller, gateway, markers, playback, provider } = call;
+    present(provider, "present-1");
+    await caller(5_000);
+    gateway.flush(SESSION);
+    await caller(1_000);
+    expect(api.presents).toBe(2);
+    await caller(22_000);
+    expect(markers()).toBe(0);
+    expect(playback.settled).toBe(false);
+    expect(api.acks).toEqual([]);
+    expect(api.confirmation).toBe("readback_playing");
+    expect(readbackEvents(provider)).toEqual([]);
+    await caller(2_500);
+    expect(markers()).toBe(1);
+    expect(api.acks.map(({ playbackSequence }) => playbackSequence)).toEqual([
+      2,
+    ]);
+    expect(readbackEvents(provider)).toEqual(["completed"]);
   });
 
   it("hangup", async () => {

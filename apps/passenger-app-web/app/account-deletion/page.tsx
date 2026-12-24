@@ -9,6 +9,7 @@ import {
 } from "../../components/booking/plan-screen";
 import { AuthAlert, P5, P5Card, P5Icon } from "../../components/auth/ui";
 import { supportCallLabel, t } from "../../lib/auth/translations";
+import { loginPath } from "../../lib/auth/return-path";
 
 const headingStyle: CSSProperties = {
   margin: 0,
@@ -128,7 +129,7 @@ export default function AccountDeletionPage() {
           }}
         >
           <a
-            href="/login"
+            href={loginPath("account")}
             style={{
               ...PLAN.linkButton,
               background: P5.brand,

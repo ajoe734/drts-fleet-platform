@@ -12,6 +12,9 @@ import {
   DRIVER_PUSH_CLOUD_DEADLINE_MS,
   DRIVER_PUSH_FCM_ENABLED_ENV,
   DRIVER_PUSH_PROVIDER,
+  DRIVER_TASK_OFFER_PUSH_EVENT,
+  DRIVER_TASK_OFFER_PUSH_KIND,
+  DRIVER_TASK_OFFER_PUSH_NOTIFICATION,
   DRIVER_URGENT_PUSH_EVENT_BY_KIND,
   DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY,
   isAllowedSeverityForUrgentKind,
@@ -215,6 +218,36 @@ export type UrgentInstructionEvaluation =
         | "instruction_not_yet_effective"
         | "instruction_expired";
     };
+
+/** Server-owned facts of one committed task offer (assignment). */
+export interface DriverTaskOfferSnapshot {
+  driverId: string;
+  taskId: string;
+  orderId: string;
+  assignmentId: string;
+  /** The assignment creation time; it keys the event id, never `Date.now()`. */
+  assignedAt: string;
+  acceptanceDeadline: string;
+}
+
+export interface SendDriverTaskOfferCommand extends DriverTaskOfferSnapshot {
+  /**
+   * Re-reads the persisted offer. Must return null unless the task is still
+   * awaiting acceptance for this driver and assignment.
+   */
+  resolveLatestOffer: (
+    signal?: AbortSignal,
+  ) => Promise<DriverTaskOfferSnapshot | null>;
+  onDeviceInvalidated?: (
+    event: DriverPushDeviceInvalidationEvent,
+  ) => Promise<void>;
+  requestId?: string;
+}
+
+export type UrgentRecheckOutcome =
+  | { status: "eligible"; snapshot: { presences?: readonly PlatformPresenceRecord[] | undefined } }
+  | { status: "expired" }
+  | { status: "ineligible" };
 
 // Only errors from trusted application validators cross the pre-credential
 // deadline boundary unchanged (preserving domain context and fence loss).
@@ -1012,6 +1045,51 @@ export class DriverPushService {
     }
 
     const { message: wireMessage } = evaluation;
+    return this.deliverToDevices({
+      driverId,
+      wireMessage,
+      platformCode: query.platformCode,
+      initialPresences: initialSnapshot.presences,
+      onDeviceInvalidated: command.onDeviceInvalidated,
+      requestId: command.requestId,
+      recheck: (signal) =>
+        this.recheckInstructionBeforeSend(
+          query,
+          expectedIdentity,
+          command,
+          wireMessage,
+          initialEventOccurredAtMs,
+          signal,
+        ),
+    });
+  }
+
+  /**
+   * Shared tail of every urgent send: device resolution, binding and token
+   * checks, credential-deadline fences, pre-send revalidation and invalid
+   * device handling. `recheck` is the caller-specific authoritative state
+   * check run again right before each post.
+   */
+  private async deliverToDevices(params: {
+    driverId: string;
+    wireMessage: DriverUrgentPushMessage;
+    platformCode: string | null;
+    initialPresences: readonly PlatformPresenceRecord[] | undefined;
+    onDeviceInvalidated:
+      | ((event: DriverPushDeviceInvalidationEvent) => Promise<void>)
+      | undefined;
+    requestId: string | undefined;
+    recheck: (signal: AbortSignal) => Promise<UrgentRecheckOutcome>;
+  }): Promise<DriverPushDeliveryResult> {
+    const {
+      driverId,
+      wireMessage,
+      platformCode,
+      initialPresences,
+      onDeviceInvalidated,
+      requestId,
+      recheck,
+    } = params;
     const profileService = this.driverProfileService!;
     const targetResolver = this.targetResolver!;
 
@@ -1150,8 +1228,8 @@ export class DriverPushService {
         wireMessage.data.kind === "reauth_required" &&
         !hasOnlinePresenceForReauth(
           driverId,
-          query.platformCode,
-          initialSnapshot.presences,
+          platformCode,
+          initialPresences,
           preTargetNowMs,
         )
       ) {
@@ -1183,14 +1261,7 @@ export class DriverPushService {
             async (signal) => {
               try {
                 const preSendInstructionCheck =
-                  await this.recheckInstructionBeforeSend(
-                    query,
-                    expectedIdentity,
-                    command,
-                    wireMessage,
-                    initialEventOccurredAtMs,
-                    signal,
-                  );
+                  await recheck(signal);
                 signal.throwIfAborted();
                 if (preSendInstructionCheck.status === "expired") {
                   return { kind: "expired" as const };
@@ -1240,7 +1311,7 @@ export class DriverPushService {
                   wireMessage.data.kind === "reauth_required" &&
                   !hasOnlinePresenceForReauth(
                     driverId,
-                    query.platformCode,
+                    platformCode,
                     preSendInstructionCheck.snapshot.presences,
                     preSendNowMs,
                   )
@@ -1322,14 +1393,7 @@ export class DriverPushService {
         wireMessage,
         { deviceId: target.deviceId, token: target.token },
         async (signal) => {
-          const instructionCheck = await this.recheckInstructionBeforeSend(
-            query,
-            expectedIdentity,
-            command,
-            wireMessage,
-            initialEventOccurredAtMs,
-            signal,
-          );
+          const instructionCheck = await recheck(signal);
           if (instructionCheck.status === "expired") {
             expiredDuringValidation = true;
             return false;
@@ -1369,7 +1433,7 @@ export class DriverPushService {
             wireMessage.data.kind === "reauth_required" &&
             !hasOnlinePresenceForReauth(
               driverId,
-              query.platformCode,
+              platformCode,
               instructionCheck.snapshot.presences,
               finalGuardNowMs,
             )
@@ -1410,7 +1474,7 @@ export class DriverPushService {
           errorCode: result.errorCode ?? "INVALID_ARGUMENT",
         };
         invalidatedDevices.push(event);
-        await command.onDeviceInvalidated?.(event);
+        await onDeviceInvalidated?.(event);
         await targetResolver.invalidateTarget?.(event);
       } else if (
         normalizedKind === "credential_rejected" ||
@@ -1504,8 +1568,139 @@ export class DriverPushService {
       };
     }
 
-    this.recordAudit(deliveryResult, command.requestId);
+    this.recordAudit(deliveryResult, requestId);
     return deliveryResult;
+  }
+
+  /**
+   * Sends the T0 `driver.task.offered.v1` push for one committed assignment.
+   * Reuses the urgent delivery tail (device authority, binding and token
+   * checks, pre-send revalidation, invalid-device handling). The payload holds
+   * identifiers and fixed copy only, and never outlives acceptanceDeadline.
+   */
+  async sendTaskOffer(
+    command: SendDriverTaskOfferCommand,
+  ): Promise<DriverPushDeliveryResult> {
+    const driverId = readNonBlankString(command?.driverId);
+    const taskId = readNonBlankString(command?.taskId);
+    const orderId = readNonBlankString(command?.orderId);
+    const assignmentId = readNonBlankString(command?.assignmentId);
+    const instructionId = assignmentId ? `task_offer:${assignmentId}` : null;
+    const reject = (
+      status: DriverPushDeliveryResult["status"],
+      reason: DriverPushDeliveryRejectionReason,
+    ) => {
+      const result = emptyDeliveryResult(
+        status,
+        reason,
+        driverId,
+        instructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    };
+
+    if (!this.isEnabled()) {
+      return reject("blocked", "configuration_blocked");
+    }
+    if (!driverId || !taskId || !orderId || !assignmentId) {
+      return reject("rejected", "instruction_not_eligible");
+    }
+    if (!this.hasDeviceAuthority()) {
+      return reject("blocked", "device_authority_unavailable");
+    }
+    if (typeof command.resolveLatestOffer !== "function") {
+      return reject("blocked", "instruction_authority_unavailable");
+    }
+    const assignedAtMs = parseIsoMs(command.assignedAt);
+    const deadlineMs = parseIsoMs(command.acceptanceDeadline);
+    if (assignedAtMs === null || deadlineMs === null) {
+      return reject("rejected", "instruction_not_eligible");
+    }
+    const nowMs = Date.now();
+    if (deadlineMs <= nowMs) {
+      return reject("rejected", "instruction_expired");
+    }
+
+    const expected: DriverTaskOfferSnapshot = {
+      driverId,
+      taskId,
+      orderId,
+      assignmentId,
+      assignedAt: new Date(assignedAtMs).toISOString(),
+      acceptanceDeadline: new Date(deadlineMs).toISOString(),
+    };
+    const matchesExpected = (
+      latest: DriverTaskOfferSnapshot | null | undefined,
+    ): boolean => {
+      if (!latest || typeof latest !== "object") return false;
+      return (
+        readNonBlankString(latest.driverId) === expected.driverId &&
+        readNonBlankString(latest.taskId) === expected.taskId &&
+        readNonBlankString(latest.orderId) === expected.orderId &&
+        readNonBlankString(latest.assignmentId) === expected.assignmentId &&
+        parseIsoMs(latest.assignedAt) === assignedAtMs &&
+        parseIsoMs(latest.acceptanceDeadline) === deadlineMs
+      );
+    };
+
+    const initial = await command.resolveLatestOffer();
+    if (!matchesExpected(initial)) {
+      return reject("rejected", "instruction_not_eligible");
+    }
+
+    const expiresAtMs = Math.min(
+      deadlineMs,
+      nowMs + MAX_URGENT_INSTRUCTION_TTL_SECONDS * 1000,
+    );
+    const eventId = `evt:${sha256Hex(
+      JSON.stringify([
+        taskId,
+        assignmentId,
+        expected.assignedAt,
+        DRIVER_TASK_OFFER_PUSH_EVENT,
+      ]),
+    ).slice(0, 32)}`;
+    const wireMessage: DriverUrgentPushMessage = {
+      notification: {
+        title: DRIVER_TASK_OFFER_PUSH_NOTIFICATION.title,
+        body: DRIVER_TASK_OFFER_PUSH_NOTIFICATION.body,
+      },
+      data: {
+        event_id: eventId,
+        resource_type: "driver_task",
+        resource_id: toSafeResourceId(taskId),
+        instruction_id: instructionId!,
+        event: DRIVER_TASK_OFFER_PUSH_EVENT,
+        kind: DRIVER_TASK_OFFER_PUSH_KIND,
+        severity: "critical",
+        effective_at: expected.assignedAt,
+        expires_at: new Date(expiresAtMs).toISOString(),
+        task_id: taskId,
+        order_id: orderId,
+      },
+    };
+
+    return this.deliverToDevices({
+      driverId,
+      wireMessage,
+      platformCode: null,
+      initialPresences: undefined,
+      onDeviceInvalidated: command.onDeviceInvalidated,
+      requestId: command.requestId,
+      recheck: async (signal) => {
+        signal.throwIfAborted();
+        if (!this.isEnabled()) return { status: "ineligible" };
+        if (Date.parse(wireMessage.data.expires_at) <= Date.now()) {
+          return { status: "expired" };
+        }
+        const latest = await command.resolveLatestOffer(signal);
+        signal.throwIfAborted();
+        if (!matchesExpected(latest)) return { status: "ineligible" };
+        if (deadlineMs <= Date.now()) return { status: "expired" };
+        return { status: "eligible", snapshot: {} };
+      },
+    });
   }
 
   private async recheckInstructionBeforeSend(

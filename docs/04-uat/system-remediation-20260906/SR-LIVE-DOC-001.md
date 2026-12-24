@@ -1,5 +1,40 @@
 # SR-LIVE-DOC-001 銀行對帳單下載與獨立驗簽
 
+## SR-LIVE-DOC-001-DEV-4 標章與報表角色／跨租戶／簽章拒絕檢查（2026-12-24）
+
+**本機開發機結果：在既有第五個現場案例 `placard and report download via authorized metadata` 內新增六項角色、跨租戶、未登入與連結竄改拒絕檢查（不新增或改名任何案例，不修改 `.github/workflows/live-document-acceptance.yml`、`apps/` 或 `packages/`）。** 所有判斷抽成 `tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts` 的共用函式並先補會失敗的單元測試。完整候選 SHA、乾淨工作樹 `local-stack-acceptance.mjs` 五案實跑證據（初版 `04-final-candidate-evidence.json`／`04-final-candidate.log`；typecheck 修正候選 `06-typecheck-fix-evidence.json`／`06-typecheck-fix.log`／`07-final-typecheck.log`／`08-final-tests.log`）與 sha256 記錄於 `/home/lupin/workspace/drts-fleet-platform/.local/sr-live-doc-001-dev-4/sha256sums.txt` 及本輪 PR #4476 handoff 摘要（避免跑後再修改文件使 `HEAD` 變動）。
+
+- **基準與與 `2b042c7f` 核對**：分支 `gemini2/sr-live-doc-001-dev-4`，起點 `origin/dev`（`b133e14154f1ead32a50f99950b8ec7ccf56103a`），已確認包含 `a4ea281e9caa989acb55697ba240926dd582711c`（SR-LIVE-DOC-001-DEV-3）與 `2b042c7fab916be237a190c987284b99e9da8aec`（DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-3）。`2b042c7f` 未加入標章與報表拒絕檢查，並已將舊環境變數 `SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT` 全面改為 `TENANT_SESSION_ENV_KEY`（`SR_LIVE_DOC_TENANT_SESSION_TOKEN`）；本卡第五案沿用 `TENANT_SESSION_ENV_KEY`，不重引舊變數名。
+- **本機平台後台 IAP 揭露**：`local-stack-acceptance.mjs` 啟動的本機 `platform-admin-web` 關閉 IAP（`CONTROL_PLANE_IAP_ENABLED=false`、`STRICT_IAP_MODE=false`），平台管理員身分由代理預設帶入，因此本機實跑**不能證明正式 IAP 登入**。
+- **原卡狀態不變**：原卡 [SR-LIVE-DOC-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-DOC-001.md) 的候選、Claude2 獨立審查與四項正式驗收鍵（`authorized_storage_and_signer`、`role_scoped_artifact_download`、`independent_signature_verification`、`live_candidate_sha`）皆維持待驗、未代填。本機結果（`environment: "local_dev_vm"`、`official_acceptance_satisfied: false`）**不等於**正式驗收。
+
+### 第五案新增六項拒絕檢查
+
+| 檢查項目 | 目標路徑與身分標頭 | 預期狀態與錯誤碼 | 額外嚴格斷言 |
+| --- | --- | --- | --- |
+| 報表（租戶工作階段） | `GET ${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${jobId}/artifact`（`cookie: drts_tenant_session=<TENANT_SESSION_ENV_KEY>`，部署環境另附 `authorization: Bearer <tenantIdToken>`） | `403` `REPORT_JOB_TENANT_SCOPE_FORBIDDEN` | 無附件標頭／二進位檔頭／檔案內容欄位、核對 `x-drts-candidate-sha` |
+| 報表（跨租戶工作階段） | 同上路徑（`cookie: drts_tenant_session=<SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT>`，部署環境另附 `authorization: Bearer <tenantIdToken>`） | `403` `REPORT_JOB_TENANT_SCOPE_FORBIDDEN` | 同上 |
+| 報表（未帶工作階段） | 同上路徑（不帶 `cookie`，部署環境僅附 `authorization: Bearer <tenantIdToken>`） | `401` `AUTHENTICATION_REQUIRED`（任一非空錯誤碼） | 無檔案內容、核對 `x-drts-candidate-sha` |
+| 標章清單（租戶直呼 API） | `GET ${apiOrigin}/api/platform-admin/placards`（`authorization: Bearer <tenantSession>`；部署環境 Google 身分權杖放 `x-serverless-authorization: Bearer <apiIdToken>`，互不覆蓋） | `403` `AUTH_REALM_DENIED` | 無檔案內容、核對 `x-drts-candidate-sha` |
+| 標章下載連結（只改 `subjectId`） | 沿用剛取得的有效連結，僅替換 `/placard/<subjectId>` 區段，保留所有查詢參數 | `403` `CONTROLLED_DOWNLOAD_SIGNATURE_INVALID` | 無檔案內容、核對 `x-drts-candidate-sha` |
+| 標章下載連結（只改 `sig`） | 沿用剛取得的有效連結，僅反轉 `sig` 最後一碼，保留路徑與其他參數；保留原有過期 `410` 檢查 | `403` `CONTROLLED_DOWNLOAD_SIGNATURE_INVALID` | 無檔案內容、核對 `x-drts-candidate-sha` |
+
+共用函式（`tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts`）：`extractReportJobId`、`requireLiveSessionValue`、`buildDirectApiSessionHeaders`、`tamperPlacardDownloadSubjectId`、`tamperPlacardDownloadSignature`、`assertRejectedResponse`、`verifyPlacardAndReportRejections`。任一必要工作階段、origin 或 `CANDIDATE_SHA` 缺漏時直接拋錯失敗，絕不略過。`local-stack-acceptance.mjs` 另將 `x-serverless-authorization` 納入 `SENSITIVE_KEY_RE` 去識別化，並在 `notes` 揭露本機關閉 IAP 限制。
+
+### §0.7 交付驗證對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 共用拒絕檢查函式（TDD 紅→綠） | `live-document-runner.ts`、`live-document-runner.test.ts` | 紅燈 `01-unit-red.log`：35 failed（未定義新函式；2 個 regex `.toThrow` 誤撞函式名 TypeError）、74 skipped → 綠燈 `02-unit-green.log`：6 檔 236 passed、5 skipped（離線未設 live env）、0 failed | `timeout 180s pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/live-document-acceptance.test.ts --maxWorkers=1 --testTimeout=20000`（exit 0） | 單元測試涵蓋 200、錯誤碼不符、CSV/PDF/ZIP 偽裝與 JSON 檔案欄位洩漏、缺／錯 SHA、缺工作階段失敗 |
+| 五案例名稱與工作流程契約不變 | `live-document-acceptance.test.ts`、`live-document-gate.test.ts` | 未改動任何案例名、`it.runIf(...)` 條件或 `.github/workflows/live-document-acceptance.yml` | `live-document-gate.test.ts` 40/40 passed；`local-stack-acceptance.test.ts` 30/30 passed；ESLint `--max-warnings=0`（exit 0） | Hosted CI 與 Gemini 獨審於單次 push handoff 後追蹤 |
+| 本機真實服務五案實跑 | `local-stack-acceptance.mjs`（含六項新拒絕檢查） | dry-run 初次因直接跑 `tsc` 漏 `postbuild` 缺 `common-passwords.txt` 未起 API；補跑 `postbuild` 後 dry-run（`03-dry-run-evidence.json`）：5/5 passed、0 failed、0 skipped、0 missing | 乾淨 commit 同 SHA 實跑見 `.local/sr-live-doc-001-dev-4/04-final-candidate-evidence.json`、`04-final-candidate.log` 與 `sha256sums.txt` | 本機 `platform-admin-web` 關閉 IAP，不等於正式 IAP 登入與正式驗收 |
+| 去識別與清理 | `local-stack-acceptance.mjs`、`local-stack-acceptance.test.ts` | 新增 `x-serverless-authorization` 鍵名去識別與 IAP 關閉揭露；結束後自動停 `drts-postgres` 並還原三個 `next-env.d.ts` | `docker ps` 無 `drts-postgres`；`git status --porcelain=v1 --untracked-files=no` 為空；`git diff --check origin/dev...HEAD`（exit 0） | 未修改主工作區 `node_modules` 或既有 Docker 卷 |
+| CI typecheck TS2379（`exactOptionalPropertyTypes`） | `live-document-runner.ts`（`AssertRejectedResponseOptions`）、`live-document-runner.test.ts`（`fails when file content is returned`） | `033ca5427783` 在 CI `typecheck`（run `51523949022` / job `159234972349`）因傳入 `expectedErrorCode: string \| undefined` 報 TS2379 → 修正後繼承根 `tsconfig.json`（含 `exactOptionalPropertyTypes: true`）之 `sr-live-doc-001` 範圍 `tsc --noEmit` 退出 0；全倉 `tsc -p tsconfig.json --noEmit`（4GB heap，205.75s）於 `sr-live-doc-001` 零錯誤（僅餘 34 筆本機未執行 `pnpm install` 導致缺 `apps/passenger-app-web/node_modules` 之既有環境錯誤）；同 SHA `local-stack-acceptance.mjs` 5/5 passed、0 failed、0 skipped | `.local/sr-live-doc-001-dev-4/06-typecheck-fix-evidence.json`、`06-typecheck-fix.log`、`07-final-typecheck.log`、`08-final-tests.log`、`sha256sums.txt` | Hosted CI 與 Gemini 獨審待新候選單次 push handoff 後核對；本機關閉 IAP 不代表正式驗收 |
+
+### 接回位置（原卡 SR-LIVE-DOC-001）
+
+- **合併後回報原卡 [SR-LIVE-DOC-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-DOC-001.md)**：記錄完整合併 SHA、五案通過／略過數及上述六項拒絕檢查（含 `x-serverless-authorization` 與 `authorization` 分離契約），供正式資源到位時直接沿用。原卡四項正式驗收鍵、候選與 Claude2 獨審維持不變。
+
 ## SR-LIVE-DOC-001-DEV-3 開發機真實服務五案例實跑（2026-12-23）
 
 **本機開發機結果：經 Claude2 獨立審查（`2b1c56bd`，`review.md` sha256 `56b49c7d0e5bf0b97cd4023bb06c112a3cbec734af36c211265022692d270d07`）退修 F1–F4 與輕微項目後，本輪已改為建立非空合成 `incident_register` CSV 報表（1 列、18 欄、非 0 位元組）並以 `deepToCamelCase` 解碼線上鍵名後完整核對欄位、順序、列數與值，同時補齊本機資料庫 loopback 保護、`CANDIDATE_SHA === HEAD` 綁定與髒狀態紀錄、啟動前相依性檢查、結束／中斷還原 `next-env.d.ts` 及中斷寫出證據。** 完整候選 SHA、乾淨工作樹實跑（`05-final-candidate-v2-evidence.json`／`05-final-candidate-v2-run.log`）、SIGTERM 中斷探測（`06-sigterm-probe-evidence.json`／`06-sigterm-probe-run.log`）與 sha256 記錄於 `/home/lupin/workspace/drts-fleet-platform/.local/sr-live-doc-001-dev-3/sha256sums.txt` 及本輪 PR #4406 handoff 摘要（避免跑後再修改文件使 HEAD 變動）。

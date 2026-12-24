@@ -37,6 +37,7 @@ import {
   runIndependentBankVerifier,
   sha256Hex,
   TENANT_SESSION_ENV_KEY,
+  verifyPlacardAndReportRejections,
 } from "./live-document-runner";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -1211,6 +1212,38 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         expect(refreshOutcome.candidateSha).toBe(process.env.CANDIDATE_SHA);
 
         await validatePlacardArtifact(refreshedPlacard, refreshOutcome.bytes!);
+
+        // SR-LIVE-DOC-001-DEV-4: verify role, cross-tenant, unauthenticated,
+        // and tampered controlled-download link rejections inside case 5.
+        expect(
+          tenantConsoleOrigin,
+          "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN required",
+        ).toBeTruthy();
+        const tenantSession = process.env[TENANT_SESSION_ENV_KEY];
+        const crossTenantSession =
+          process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT;
+        expect(
+          tenantSession?.trim(),
+          `${TENANT_SESSION_ENV_KEY} required`,
+        ).toBeTruthy();
+        expect(
+          crossTenantSession?.trim(),
+          "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT required",
+        ).toBeTruthy();
+
+        const tenantIdToken = await getGoogleIdToken(tenantConsoleOrigin!);
+        await verifyPlacardAndReportRejections({
+          apiOrigin: apiOrigin!,
+          tenantConsoleOrigin: tenantConsoleOrigin!,
+          reportPath: reportPath!,
+          validPlacardDownloadUrl: finalDownloadUrl,
+          placardDownloadHeaders: finalHeaders,
+          tenantSession,
+          crossTenantSession,
+          apiIdToken,
+          tenantIdToken,
+          candidateSha: process.env.CANDIDATE_SHA,
+        });
       },
     );
   });

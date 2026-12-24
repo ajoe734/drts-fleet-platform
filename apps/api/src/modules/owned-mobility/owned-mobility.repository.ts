@@ -704,6 +704,23 @@ export class OwnedMobilityRepository {
       : null;
   }
 
+  /** Plain MVCC read; unlike lockDispatchAssignmentForUpdate it takes no row lock. */
+  async findDispatchAssignmentForRead(
+    assignmentId: string,
+  ): Promise<DispatchAssignmentRecord | null> {
+    if (!this.isEnabled()) return null;
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record FROM ops.phase1_dispatch_assignments WHERE assignment_id = $1 LIMIT 1`,
+      [assignmentId],
+    );
+    return result.rows[0]
+      ? this.parseRecord<DispatchAssignmentRecord>(
+          result.rows[0].record,
+          "ops.phase1_dispatch_assignments",
+        )
+      : null;
+  }
+
   async listDispatchJobsForRead(
     window?: OpenOrRecentWindow,
     orderId?: string,

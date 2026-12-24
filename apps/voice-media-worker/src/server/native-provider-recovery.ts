@@ -1531,9 +1531,11 @@ export class NativeProviderRecovery {
     );
   }
 
-  // V0086 leaves the original media_state at connecting across both
-  // handoff CAS updates. Keep the initial admission separate from the
-  // latest session version. Observing active permanently rules out fallback.
+  // Admission saves media_state as connecting. The API changes it to active
+  // with the first control event it applies, or with the request for a
+  // human, so a first connection can drop and recover before that. A call
+  // that began waiting before #4418 stays connecting after the wait is
+  // cancelled. Observing active permanently rules out this fallback.
   private attachedAdmission(session: Session) {
     return (
       this.admittedLeg &&

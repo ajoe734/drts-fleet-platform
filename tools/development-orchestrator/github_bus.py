@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from github_job_reconciliation import reconcile_contradictory_action_checks
 from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
@@ -95,6 +96,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("ops_issue"),
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
+                entry.get("candidate_stall_observation"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -1231,6 +1233,129 @@ def _status_check_rollup_malformed(checks: Any) -> bool:
     return False
 
 
+def note_job_row_checks(
+    config: dict[str, Any], entry: dict[str, Any], task_id: Any, pr_number: int, observation: dict[str, Any],
+) -> None:
+    """Log how contradictory check rows were judged, once per distinct result.
+
+    GitHub can leave such a row unresolved for days, so logging every sync
+    would only repeat the same line.
+    """
+    results = observation.get("jobReconciliation")
+    if not results:
+        entry.pop("job_row_checks", None)
+        return
+    noted = {"head_sha": observation.get("headRefOid"), "results": results}
+    if entry.get("job_row_checks") == noted:
+        return
+    entry["job_row_checks"] = noted
+    write_activity_log(
+        config,
+        {
+            "type": "github_candidate_job_row_checked",
+            "task_id": task_id,
+            "message": f"PR #{pr_number} has check rows in flight with a passing conclusion: " + "; ".join(
+                f"run {row['run_id']} job {row['job_id']} {'settled' if row['verified'] else 'kept'}, {row['reason']}"
+                + (f" ({row['unmet_condition']})" if row.get("unmet_condition") else "")
+                for row in results
+            ),
+            "github_pr": pr_number,
+        },
+    )
+
+
+CANDIDATE_STALL_REASON_THRESHOLD = 2
+CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
+
+
+def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None:
+    """Return a structured, de-identified stall (code, detail) when CI remains
+    ``running`` for a non-ordinary reason rather than genuinely in-flight work.
+    """
+    unsettled = [
+        row for row in (observation.get("jobReconciliation") or [])
+        if isinstance(row, dict) and not row.get("verified")
+    ]
+    if unsettled:
+        parts = [
+            f"run {row.get('run_id')} job {row.get('job_id')} {row.get('reason')}"
+            + (f" ({row['unmet_condition']})" if row.get("unmet_condition") else "")
+            for row in unsettled
+        ]
+        return (
+            "unresolved_job_status:" + "|".join(parts),
+            "unresolved contradictory job status (" + "; ".join(parts) + ")",
+        )
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation)
+    except (ValueError, TypeError):
+        return None
+    check_names = {check.get("name") for check in checks if isinstance(check, dict)}
+    if DRAFT_CHECKPOINT_CHECK_NAME in check_names and FULL_CI_CHECK_NAME not in check_names:
+        draft_run_ids = _draft_checkpoint_run_ids(checks)
+        for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
+            if _is_draft_checkpoint_check(check) or action_run_id(check) in draft_run_ids:
+                continue
+            status = str(check.get("status") or "").upper()
+            conclusion = str(check.get("conclusion") or "").upper()
+            if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
+                return None
+        for run in workflow_runs:
+            if not isinstance(run, dict) or run.get("id") in draft_run_ids:
+                continue
+            status = str(run.get("status") or "").upper()
+            conclusion = str(run.get("conclusion") or "").upper()
+            if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
+                return None
+        return (
+            "draft_checkpoint_only",
+            "only draft checkpoint checks observed; awaiting full ci-integ",
+        )
+    return None
+
+
+def _record_candidate_stall_reason(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    code: str,
+    message: str,
+    pr_number: int | None = None,
+    threshold: int = CANDIDATE_STALL_REASON_THRESHOLD,
+) -> bool:
+    """Persist a de-identified observation stall reason onto the card once per
+    distinct stall condition via ``ai_status``'s ``note`` transaction.
+    """
+    if task.get("status") not in {"review", "integrating"}:
+        return False
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    if not candidate_sha or candidate_sha == "not_applicable":
+        return False
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    key = {"candidate_sha": candidate_sha, "pr": pr_number, "code": code}
+    previous = entry.get("candidate_stall_observation")
+    if (
+        isinstance(previous, dict)
+        and all(previous.get(field) == value for field, value in key.items())
+    ):
+        count = int(previous.get("count") or 0) + 1
+        noted = bool(previous.get("noted"))
+    else:
+        count = 1
+        noted = False
+    state = {**key, "count": count, "noted": noted}
+    entry["candidate_stall_observation"] = state
+    if noted or count < threshold:
+        return False
+    if str(task.get("next") or "").strip() == message:
+        state["noted"] = True
+        return False
+    run_ai_status(config, "note", str(task["id"]), message, actor="Supervisor")
+    state["noted"] = True
+    return True
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -1412,7 +1537,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
-    return data
+    # The only place a row in flight with a SUCCESS conclusion can be settled:
+    # `candidate_ci_status` and the recovery check both read this result
+    # (DEV-FIX-E470FC841BC83344).
+    return reconcile_contradictory_action_checks(repo, data, gh_json_fn=gh_json)
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
@@ -2337,13 +2465,26 @@ def reconcile_candidate_lifecycle(
                 # branch search once this round's failure clears
                 # (DEV-FIX-1992273A4B060926 F1).
                 task_bus_entry(bus_state, str(task["id"])).pop("review_pr", None)
+            error_code = classify_candidate_read_error(exc)
             write_activity_log(
                 config,
                 {
                     "type": "github_candidate_sync_deferred",
                     "task_id": task.get("id"),
-                    "message": f"Cannot verify candidate PR: {classify_candidate_read_error(exc)}",
+                    "message": f"Cannot verify candidate PR: {error_code}",
                 },
+            )
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code=f"sync_deferred:{error_code}",
+                message=(
+                    f"Candidate {candidate_sha[:12]} PR verification deferred ({error_code}); "
+                    "awaiting verifiable GitHub read."
+                ),
+                pr_number=None,
+                threshold=CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD,
             )
             continue
         head_sha = str(observation.get("headRefOid") or "").strip()
@@ -2442,6 +2583,17 @@ def reconcile_candidate_lifecycle(
                     },
                 )
                 changed = True
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="head_mismatch",
+                message=(
+                    f"PR #{number} head no longer matches handoff candidate "
+                    f"{candidate_sha[:12]}; awaiting a fresh handoff."
+                ),
+                pr_number=number,
+            )
             continue
         task_branch = str(task.get("candidate_branch") or "").strip()
         if task_branch and str(observation.get("headRefName") or "") != task_branch:
@@ -2485,6 +2637,17 @@ def reconcile_candidate_lifecycle(
                     "github_pr": number,
                 },
             )
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="branch_mismatch",
+                message=(
+                    f"PR #{number} branch no longer matches handoff candidate branch "
+                    f"{task_branch}; awaiting matching PR branch."
+                ),
+                pr_number=number,
+            )
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
         task_bus_entry(bus_state, str(task["id"])).pop("candidate_head_mismatch", None)
@@ -2522,6 +2685,17 @@ def reconcile_candidate_lifecycle(
                     "github_pr": number,
                 },
             )
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="pr_identity_unconfirmed",
+                message=(
+                    f"PR #{number} is not confirmed open for unbound candidate "
+                    f"{candidate_sha[:12]}; awaiting open PR verification."
+                ),
+                pr_number=number,
+            )
             continue
         # An ordinary (non-retry) pass over this same candidate head should
         # not manufacture a new transaction merely because some other
@@ -2557,7 +2731,20 @@ def reconcile_candidate_lifecycle(
             # and let the next round's fresh read confirm or refute them
             # (DEV-FIX-1992273A4B060926 F1d).
             note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="workflow_run_lookup_failed",
+                message=(
+                    f"PR #{number} CI workflow run lookup failed or returned unverifiable evidence "
+                    f"for candidate {candidate_sha[:12]}; awaiting verifiable CI."
+                ),
+                pr_number=number,
+            )
             continue
+        note_job_row_checks(
+            config, task_bus_entry(bus_state, str(task["id"])), task["id"], number, observation)
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         # Only an actually-MERGED PR with a well-formed commit oid is merge
@@ -2592,6 +2779,17 @@ def reconcile_candidate_lifecycle(
             # round -- lets the next round's fresh read confirm or refute
             # it instead (DEV-FIX-1992273A4B060926 F1-1).
             note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
+            _record_candidate_stall_reason(
+                config,
+                bus_state,
+                task,
+                code="workflow_run_lookup_failed",
+                message=(
+                    f"PR #{number} CI workflow run lookup failed or returned unverifiable evidence "
+                    f"for candidate {candidate_sha[:12]}; awaiting verifiable CI."
+                ),
+                pr_number=number,
+            )
             continue
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
@@ -2627,7 +2825,35 @@ def reconcile_candidate_lifecycle(
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha
+        running_stall = _running_stall_reason(observation) if ci_status == "running" else None
+        base_message = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
+        reconcile_message = (
+            f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}; "
+            f"CI remains running: {running_stall[1]}."
+            if running_stall
+            else base_message
+        )
         if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
+            entry = task_bus_entry(bus_state, str(task["id"]))
+            if running_stall:
+                _record_candidate_stall_reason(
+                    config,
+                    bus_state,
+                    task,
+                    code=running_stall[0],
+                    message=reconcile_message,
+                    pr_number=number,
+                    threshold=1,
+                )
+            else:
+                prev_stall = entry.pop("candidate_stall_observation", None)
+                if (
+                    isinstance(prev_stall, dict)
+                    and prev_stall.get("noted")
+                    and task.get("status") in {"review", "integrating"}
+                    and str(task.get("next") or "").strip() != base_message
+                ):
+                    run_ai_status(config, "note", str(task["id"]), base_message, actor="Supervisor")
             continue
         # Every GitHub read that could legitimately differ per candidate (a
         # wrong branch, a stale/mismatched SHA, an unverified PR identity) is
@@ -2644,11 +2870,21 @@ def reconcile_candidate_lifecycle(
             config,
             "reconcile-candidate",
             str(task["id"]),
-            f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}.",
+            reconcile_message,
             actor="Supervisor",
             extra_env=env,
         )
         entry = task_bus_entry(bus_state, str(task["id"]))
+        if running_stall:
+            entry["candidate_stall_observation"] = {
+                "candidate_sha": candidate_sha,
+                "pr": number,
+                "code": running_stall[0],
+                "count": 1,
+                "noted": True,
+            }
+        else:
+            entry.pop("candidate_stall_observation", None)
         entry["review_pr"] = {
             "number": number,
             "url": observation.get("url"),

@@ -17,6 +17,7 @@ import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import {
   chromium,
+  expect,
   test,
   type Browser,
   type BrowserContext,
@@ -40,10 +41,14 @@ import { startProductOrderStageContext } from "../pax-psp-sandbox/product-order-
 import {
   CANCELLED_CASE,
   COMPLETED_CASE,
+  RUN_FLAG,
+  SimulatedEcpay,
+  simulatedMerchant,
   ORDER_RESULT_PATH,
   assertCandidateCheckout,
   assertReturnPage,
   buildReceipt,
+  cancelStageThreeD,
   connectPassenger,
   forwardOrderResult,
   isLoopbackHost,
@@ -304,7 +309,7 @@ class PhoneBrowser {
       await this.screenshot(page, `${name}-3ds`);
       const completes = name === COMPLETED_CASE;
       if (completes) await completeStageThreeD(page, this.run.redactor);
-      else await page.getByText("取消", { exact: true }).first().click();
+      else await cancelStageThreeD(page);
       const captured = await waitForForm(completes ? 120_000 : 20_000);
       if (!captured) {
         // ECPay may bind the card without our seeing its BindCardID.
@@ -417,4 +422,68 @@ test("ECPay 3DS returns to the App's payment methods for the same passenger", as
   });
   writeReceipt(run.redactor, receipt);
   if (receipt.problems.length) throw new Error(receipt.problems.join("\n"));
+});
+
+test.describe("cancelling on the 3DS page, in headless Chromium", () => {
+  test.skip(process.env[RUN_FLAG] !== "rehearsal", "rehearsal only");
+  const ORDER_RESULT = "http://127.0.0.1:9/order-result";
+  const simulated = new SimulatedEcpay(simulatedMerchant());
+  simulated.pending = {
+    memberId: "M1",
+    tradeNo: "T1",
+    orderResultUrl: ORDER_RESULT,
+  };
+
+  /** Serves `html` and records the OrderResultURL form the page posts. */
+  async function withPage(
+    html: string,
+    body: (page: Page, posts: string[]) => Promise<void>,
+  ) {
+    const browser = await chromium.launch();
+    try {
+      const page = await (await browser.newContext()).newPage();
+      const posts: string[] = [];
+      await page.route("http://stage.test/**", (route) =>
+        route.fulfill({ contentType: "text/html; charset=utf-8", body: html }),
+      );
+      await page.route(ORDER_RESULT, (route) => {
+        posts.push(route.request().postData() ?? "");
+        return route.fulfill({ contentType: "text/html", body: "captured" });
+      });
+      await page.goto("http://stage.test/ThreeD/Verify");
+      await body(page, posts);
+    } finally {
+      await browser.close();
+    }
+  }
+
+  test("accepts the confirm dialog and sends the cancel form", async () => {
+    await withPage(simulated.threeDPage(), async (page, posts) => {
+      await expect(cancelStageThreeD(page)).resolves.toEqual({
+        dialogType: "confirm",
+      });
+      await expect.poll(() => posts.length).toBe(1);
+    });
+  });
+
+  test("fails, and sends nothing, when there is no cancel link", async () => {
+    await withPage("<a href='#'>取消</a>", async (page, posts) => {
+      await expect(cancelStageThreeD(page, 1_500)).rejects.toThrow(
+        "cancel_button_not_found",
+      );
+      expect(posts).toEqual([]);
+    });
+  });
+
+  test("fails when the link opens no confirm dialog", async () => {
+    await withPage(
+      "<a href='#' onclick=\"document.title='x'\">取消(Cancel)</a>",
+      async (page, posts) => {
+        await expect(cancelStageThreeD(page, 1_500)).rejects.toThrow(
+          "cancel_confirmation_not_accepted",
+        );
+        expect(posts).toEqual([]);
+      },
+    );
+  });
 });

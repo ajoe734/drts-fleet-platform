@@ -174,6 +174,8 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * func_callerid.so provides the CALLERID() function the inbound dialplan
  * passes to Stasis as the caller number. res_ari_asterisk.so serves
  * GET /ari/asterisk/info, which the Worker reads to identify the PBX instance.
+ * bridge_holding.so is the only bridge technology with the holding capability;
+ * ARI /channels/{id}/dial parks the agent channel there before sending INVITE.
  *
  * chan_websocket.so (the WebSocket *channel* driver the runbook's
  * chan_websocket configuration depends on) is only available starting
@@ -202,6 +204,7 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "chan_websocket.so",
   "res_rtp_asterisk.so",
   "chan_pjsip.so",
+  "bridge_holding.so",
   "bridge_simple.so",
   "bridge_softmix.so",
   "codec_alaw.so",
