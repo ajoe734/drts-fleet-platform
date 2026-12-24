@@ -228,7 +228,7 @@ await withVoiceAudioDatabase(process.env, async (run) => {
 | `finish` 逾時或回覆遺失            | 故障已執行，結果保留 `unknown`。重啟後讀回 claim，若 completion 已提交則一併讀回，不會重做。                    |
 | 錯誤訊息                           | 只留操作名稱與 SQLSTATE，不帶原始錯誤、識別值或連線字串。                                                       |
 
-**仍缺項目。** 本模組只保存紀錄。真實故障邊界、API-DB 的獨立觀測，以及在 `VOICE-E2E-COMPOSE-001` 唯一入口的接線都還沒有。`repeatable_faults` 與 `durable_reconciliation` 仍需同一通電話的實測。資料庫刪除後紀錄也隨之消失，需要保留的證據由接線端匯出。
+**仍缺項目。** 本模組只保存紀錄。故障邊界見[真實邊界轉接](#真實邊界轉接)。API-DB 的獨立觀測，以及在 `VOICE-E2E-COMPOSE-001` 唯一入口的接線都還沒有。`repeatable_faults` 與 `durable_reconciliation` 仍需同一通電話的實測。資料庫刪除後紀錄也隨之消失，需要保留的證據由接線端匯出。
 
 ### 回覆遺失與唯讀對帳
 
@@ -257,6 +257,52 @@ await withVoiceAudioDatabase(process.env, async (run) => {
 - 首次讀取、競爭插入或核對原紀錄仍未完成時，保留 `unknown`、`reconciliation_timeout`。只有取得執行權並核對原列才能認定本次未派送。競爭失敗者可在同帳本重播，查回勝方的實呼時間和收據。
 - 若已插入 `dispatch`，但實呼前取消或超過恢復期限，等 `finish` 確認才結算。寫回卡到截止時保留 `unknown`、`store_unconfirmed` 和 `timeout`。遲到的取消確認另記 `lateResult`，可再讀取持久取消紀錄。已證實取得執行權且逾期未派送者，確認後可記為 `ineligible`，清場逾時仍保留。
 - 已實呼且仍等邊界或寫回確認的紀錄保留 `unknown`、`cleanup_deadline_exceeded` 和 `timeout`。後到結果另存 `lateResult`。可用共享原儲存的新帳本重評準時取得的完整證據。原快照和收據只存受控儲存，公開診斷不得帶原始識別。
+
+### 真實邊界轉接
+
+[fault-boundaries.mjs](./fault-boundaries.mjs) 的 `createFaultBoundaries({ controls, clock })` 回傳九種故障的 `boundaries`，直接交給 `executeFault`。它只呼叫傳入的控制函式，不開連線、不送請求，也不重試。九種故障的控制函式須一次給齊，缺任何一個就拋出 `missing_fault_controls:<名稱>`。
+
+```js
+const clock = createRunClock();
+const boundaries = createFaultBoundaries({ controls, clock });
+executeFault(ledger, runIdHash, trigger, boundaries, clock.now);
+```
+
+`clock` 沿用 [createRunClock](../scenario/call-source.mjs) 的 `now()` 與 `at(deadlineMs, wake)`。排程、`executeFault` 和所有觀測時間都要用同一個時鐘。改用 PostgreSQL 儲存的 `store.now` 時，`at` 的期限也要換算到同一個原點。
+
+`controls.connection()` 須同步回傳目前連線的 `callIdHash`、`sessionIdHash`、`generation`、`connectionIdHash` 與 `workerIdHash`，取自獨立觀測，不可抄自排程。前三欄與觸發快照不符就不注入，工具類故障另外核對 `connectionIdHash`。核對與第一個動作在同一個 tick 內完成，中間不會換代。
+
+| 故障                  | 動作              | 觀測與必要欄位（另加 `atMs`）                                                                                                 | 目前的正式來源                                                                                                                           | 接線前尚缺                                                                                                    |
+| --------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `hangup`              | `hangup`          | `ended`：`callIdHash`                                                                                                         | [ua-caller.mjs](../scenario/ua-caller.mjs) 的 `hangup()`，觀測為 `ended`（BYE）或 `closed`                                               | 無。`closed` 沒有時間，由接線端在收到時以同一時鐘補上                                                         |
+| `barge_in`、`echo`    | `play`            | `started`：`callIdHash`、`sha256`，`atMs` 取 `startedAtMs`                                                                    | 同檔的 `play(media)` 與 `played`                                                                                                         | `played` 在音檔播完才送達，恢復期限須長於音檔。語料中沒有回音音檔，`play` 只接受已登錄的音檔                  |
+| `rtp_*`               | `apply`、`remove` | `affected`：`callIdHash`、`kind`、`direction`、`channelIdHash`、正整數 `affectedPackets`                                      | [run-pbx.mjs](../rtp/run-pbx.mjs) 的 `impair` 與 `restore`                                                                               | 沒有匯出，且不能直接沿用，見下                                                                                |
+| `provider_disconnect` | `close`           | `closed`：`callIdHash`、`sessionIdHash`、`generation`、`connectionIdHash`                                                     | [provider 觀測](../../../../apps/voice-media-worker/src/providers/native-voice/native-provider-observation.ts)的 `provider_disconnected` | 沒有從外部關閉指定代次連線的入口。觀測只有連線雜湊，通話與代次須另外關聯                                      |
+| `api_timeout`         | `hold`            | `expired`：`callIdHash`、`sessionIdHash`、`generation`、`toolCallIdHash`、`operationRef`、`receiptId`，`heldReplies` 必須為 1 | [API 觀測](../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs)的 `createApiObserverCore().handleRequest`                    | 現有代理只能對兩種情境固定延遲。須在 `handleRequest` 完成與回覆送出之間加上扣留點，決定注入前也不能先送出回覆 |
+| `worker_restart`      | `stop`、`start`   | `exited` 與 `ready`：各自的 `workerIdHash`                                                                                    | [隔離實撥](../asterisk/isolated/run.mjs)的 `startWorker` 與程序結束事件                                                                  | 沒有匯出。程序識別的雜湊由接線端產生                                                                          |
+
+每個控制函式都以 `(trigger, { claimId, signal })` 呼叫。`play` 另收到 `media`（即 `controls.barge_in.media` 或 `controls.echo.media`，格式同 `ua.play`），`stop` 另收到 `workerIdHash`，`remove` 只收到 `claimId`。
+
+- **先訂閱，再動作。** 觀測函式先被呼叫，回傳的 Promise 在動作之後實際看到效果時才 resolve。`expired` 是 Worker 等到放棄、仍沒有收到那一次回覆。
+- **動作的回覆只代表指令已被接受。** 回覆與觀測都到齊才算成功，缺一就是 `unknown`。只有確定什麼都沒做時，動作才可拋出 `FaultExecutionCancelled`。
+- **`signal` 在這次注入結束時中止。** 觀測須停止監聽或輪詢，`hold` 之後不得再扣住任何回覆。
+
+| 情況                                                                                                                   | 結果                                         |
+| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| 動作之前：連線不符或讀不到、無法訂閱觀測、已到恢復期限、回覆早已送出（`replyPending` 不是 `true`）、舊 Worker 沒有識別 | `FaultExecutionCancelled`，沒有注入          |
+| 第一個動作自己拋出 `FaultExecutionCancelled`                                                                           | `FaultExecutionCancelled`                    |
+| 動作拋出其他錯誤、沒有回覆、到恢復期限仍無觀測，或觀測的對象不符、時間早於動作或已到期                                 | `FaultExecutionUnknown`                      |
+| RTP 損傷的 `remove` 沒有在清場期限前回傳 `true`                                                                        | `FaultExecutionUnknown`，不論損傷本身的結果  |
+| 舊 Worker 已退出，但新 Worker 沒有就緒或識別相同                                                                       | `FaultExecutionUnknown`，由 COMPOSE 負責清場 |
+
+無法確認時一律用 `FaultExecutionUnknown`，不拋一般錯誤，因為帳本會把 `failed` 與 `cancelled` 的清場記為 `clean`。控制函式的原始錯誤與觀測內容可能帶有連線字串、帳密或原始通話識別，全部丟棄，只留 `<故障>_unconfirmed` 等固定代碼。成功時只回傳 `kind`、`atMs`、`affectedPackets`，以及 Worker 的兩個雜湊識別與就緒時間。
+
+**RTP 接線需要的介面。** `run-pbx.mjs` 的 `restore` 會執行 `nft flush ruleset` 並刪除整個 `lo` 的 root qdisc，連其他故障的規則也一起清掉。正式接線須在隔離容器內另外提供：
+
+- `apply` 以 `claimId` 命名自己的 nft table，並依 `direction` 與 `channelIdHash` 只選那一個方向的 UDP 埠。現有規則同時命中兩個方向。
+- `remove` 只刪除該 `claimId` 的規則，讀回確認已不存在才回傳 `true`。同一個 `claimId` 可重複呼叫，也可能在 `apply` 還沒回覆時就被呼叫。`apply` 逾時後才完成的話，會再移除一次。
+- `affected` 讀該 table 的計數器，累積到判定所需的封包數才 resolve，因為之後會立即移除損傷。命中數只證明規則生效，實際遺失、抖動與重排仍由 `mediaCapture` 判定。
+- 抖動與重排都要用 `lo` 的 root qdisc，現有寫法不能同時存在。兩者須錯開執行，或共用一個 qdisc 並分開 band。
 
 ## 正式讀回與判定範圍
 
@@ -1049,3 +1095,34 @@ timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults"/fault-postgres-sto
 ```
 
 合併後，由母卡 `VOICE-E2E-FAULT-001` 與 `VOICE-E2E-COMPOSE-001` 接到真實故障邊界。故障與觀測在本卡都是合成資料，不代表 `repeatable_faults` 或 `durable_reconciliation` 已通過。候選 SHA、`voice-audio-d1` 的執行編號、獨立審查與合併以交接紀錄為準。
+
+### VOICE-E2E-FAULT-001-DEV-13 真實邊界轉接
+
+起步基準為 `origin/dev` 的 `b706d4268da8e94aa46fcf9851116475c6583588`，包含 `01f0253deb1364fe44a67ac33adebcb77bf799e5`（DEV-12）與 `1c974efd53ea27c63125f00899b311b3d6254033`。當時本目錄與開放中的 PR 都沒有邊界轉接。介面見[真實邊界轉接](#真實邊界轉接)。
+
+[測試](./fault-boundaries.test.mjs)全部經由 `scheduleFaults` 與 `executeFault` 呼叫邊界。控制函式作用在模擬的通話上，時鐘由測試推進。掛斷與插話另接真的 `createUaCaller`，只替換它啟動的通話程序。`api_timeout` 另接真的 `createApiObserverCore`，只替換上游 API。
+
+| 驗收項             | 核對結果                                                                                                                                                    | 未驗範圍                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| 九種齊備、缺一即拒 | 九種都有邊界。逐一拿掉每個控制函式、音檔設定、`connection` 與時鐘方法，建立時就拋錯，沒有呼叫任何控制函式                                                   | 無                            |
+| 單次注入           | 九種各自以同帳本重播、執行中另開帳本、重建帳本與邊界，動作仍只有一次。以 DEV-12 的 `openFaultStore` 重開連線後，已完成與中途中斷的九種都不再注入            | 真資料庫沿用 `voice-audio-d1` |
+| 確認生效才成功     | 指令已送出但沒有觀測時維持 `pending`，到恢復期限轉為 `unknown`。對象不符、時間早於動作、在未來、剛好到期或非整數的觀測都不採納                              | 觀測為合成，未擾動真實通話    |
+| 取消與未知分開     | 第一個動作確認未執行為 `cancelled`。回覆遺失、一般錯誤為 `unknown`，即使效果已被觀測。觀測端或第二個動作拋出取消也是 `unknown`                              | 無                            |
+| 連線不符不注入     | 九種各試錯通話、錯 session、新舊代次、缺代次、沒有連線與讀取失敗，控制函式零呼叫。工具類另試錯 provider 連線                                                | 無                            |
+| RTP 損傷必移除     | 成功、失敗、取消與逾時後都已移除，別人的規則不受影響。移除回報失敗、拋錯或逾時時，結果都是 `unknown`，清場不記 `clean`。逾時後才完成的 `apply` 會再移除一次 | 真 nft 與 tc                  |
+| `worker_restart`   | 舊程序退出前不啟動新程序。退出的是別的程序、新識別相同或不是雜湊時，結果是 `unknown`。成功結果可通過 `assessExecutedRecovery`，新舊識別相同則不通過         | 真 Worker                     |
+| `api_timeout`      | 同一通話的三個請求中只扣住已提交收據的那一次，另兩次照常送達。上游只收到一次交易。回覆已送出時取消，不注入                                                  | Worker 的真實等待上限         |
+| 等待有上限         | 逐一讓每個控制函式永不回覆，恢復期限或清場期限一到就結束，沒有殘留計時。測試期間 `setTimeout` 與 `setInterval` 一被呼叫就拋錯                               | 無                            |
+| 不洩漏             | 錯誤與觀測夾帶連線字串、權杖與原始通話識別時，紀錄的狀態、原因、錯誤與結果都找不到                                                                          | 無                            |
+
+Node.js v22.23.2，於本 VM 執行。應跑 442、實跑 442、通過 442，失敗、取消、略過與 todo 均為 0，其中本測試 68、原有 374，原有測試檔沒有修改。逐一拿掉或改壞 50 處防護，測試每次都失敗。共用的 `node_modules` 當時連到已刪除的工作樹，因此在記憶體中的獨立副本離線安裝後執行，沒有在工作樹安裝。沒有啟動 SIP、PBX、資料庫、API、Docker 或付費服務。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-boundaries.test.mjs"
+timeout -k 5s 280s node --test --test-concurrency=5 --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults"/fault-boundaries{,.test}.mjs
+timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-boundaries{,.test}.mjs "$faults/README.md"
+```
+
+合併後交回 `VOICE-E2E-FAULT-001`，由原卡依上表補齊控制函式，並在 `VOICE-E2E-COMPOSE-001` 的唯一入口接線。原卡仍須在 `VOICE-E2E-SCENARIO-001` 完成後，於授權的隔離 hosted 環境實測，並以同一通電話的資料庫收據核對恢復。本卡的離線結果不能登錄任何驗收鍵。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
