@@ -101,6 +101,20 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
 
   describe("2. Tenant Bounded Certify, Reduce, and Remove Decisions", () => {
     it("allows valid certify, reduce, and remove decisions within tenant boundary", async () => {
+      for (const roleCode of ["tenant_ops_admin", "tenant_viewer"]) {
+        await identityRepo.ensureRoleBindingRecord({
+          roleBindingId: `mem_target_01:${roleCode}`,
+          sourceRef: `test_binding:${roleCode}`,
+          membershipId: "mem_target_01",
+          roleCode,
+          grantedByPrincipalId: null,
+          approvalId: null,
+          validFrom: "2026-01-01T00:00:00.000Z",
+          validTo: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
       const actor = {
         actorType: "user",
         actorId: "usr_reviewer_01",
@@ -121,7 +135,8 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
 
-      const item = items[0]!;
+      const item = items.find((i) => i.roleCode === "tenant_ops_admin")!;
+      const otherItem = items.find((i) => i.roleCode === "tenant_viewer")!;
 
       // Certify decision
       const certifyResult = await service.decideReviewItem(
@@ -145,7 +160,7 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         {
           reviewId: item.reviewId,
           decision: "reduce",
-          reducedRoleCode: "operator_viewer",
+          reducedRoleCode: "tenant_viewer",
           mutation: {
             reasonCode: "EXCESSIVE_PRIVILEGE_REDUCTION",
             expectedVersion: certifyResult.item.version,
@@ -154,21 +169,23 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
       expect(reduceResult.item.status).toBe("reduced");
-      expect(reduceResult.item.reducedRoleCode).toBe("operator_viewer");
+      expect(reduceResult.item.reducedRoleCode).toBe("tenant_viewer");
 
-      // Remove decision
-      const removeResult = await service.decideReviewItem(
-        item.reviewId,
-        {
-          reviewId: item.reviewId,
-          decision: "remove",
-          mutation: {
-            reasonCode: "ACCESS_REVOCATION",
-            expectedVersion: reduceResult.item.version,
+      // Remove decision. A reduced item is final: its role no longer exists.
+      const remove = (target: typeof item, expectedVersion: number) =>
+        service.decideReviewItem(
+          target.reviewId,
+          {
+            reviewId: target.reviewId,
+            decision: "remove",
+            mutation: { reasonCode: "ACCESS_REVOCATION", expectedVersion },
           },
-        },
-        actor as any,
-      );
+          actor as any,
+        );
+      await expect(
+        remove(item, reduceResult.item.version),
+      ).rejects.toMatchObject({ code: "ACCESS_REVIEW_ALREADY_REMEDIATED" });
+      const removeResult = await remove(otherItem, otherItem.version);
       expect(removeResult.item.status).toBe("removed");
       expect(removeResult.item.sessionRevoked).toBe(true);
     });
@@ -226,6 +243,22 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         realm: "platform",
       };
 
+      // Someone to revoke. The built-in administrator is alone in this fixture,
+      // so the sweep must leave that role in place.
+      await identityRepo.ensureMembershipRecord({
+        membershipId: "mem_target_01_platform",
+        sourceRef: "test_mem_target_01_platform",
+        principalId: "usr_target_01",
+        realm: "platform",
+        scopeRef: "platform:root",
+        tenantId: null,
+        partnerId: null,
+        status: "active",
+        invitedByPrincipalId: null,
+        invitationId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
       const pastDeadline = new Date(Date.now() - 3600000).toISOString(); // 1 hour ago
       const { campaign } = await service.createCampaign(
         {
@@ -248,8 +281,16 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
       expect(detail.campaign.status).toBe("overdue");
-      expect(detail.items[0]!.status).toBe("removed");
-      expect(detail.items[0]!.sessionRevoked).toBe(true);
+      const swept = detail.items.find(
+        (i) => i.targetPrincipalId === "usr_target_01",
+      )!;
+      expect(swept.status).toBe("removed");
+      expect(swept.sessionRevoked).toBe(true);
+      const lastAdmin = detail.items.find(
+        (i) => i.roleCode === "platform_admin",
+      )!;
+      expect(lastAdmin.status).toBe("overdue");
+      expect(lastAdmin.sessionRevoked).toBe(false);
 
       // Verify security event was recorded
       const events = await securityEventsService.listEvents(null, {});
@@ -295,7 +336,7 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         roleBindingId: "rb_target_01",
         sourceRef: `iap_role_binding:${targetPrincipalId}`,
         membershipId: "mem_target_01",
-        roleCode: "platform_admin",
+        roleCode: "viewer",
         grantedByPrincipalId: null,
         approvalId: null,
         validFrom: now,

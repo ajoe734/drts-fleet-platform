@@ -127,6 +127,20 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
 
   describe("2. Tenant Bounded Certify, Reduce, and Remove Decisions", () => {
     it("allows valid certify, reduce, and remove decisions within tenant boundary", async () => {
+      for (const roleCode of ["tenant_ops_admin", "tenant_viewer"]) {
+        await identityRepo.ensureRoleBindingRecord({
+          roleBindingId: `mem_target_01:${roleCode}`,
+          sourceRef: `test_binding:${roleCode}`,
+          membershipId: "mem_target_01",
+          roleCode,
+          grantedByPrincipalId: null,
+          approvalId: null,
+          validFrom: "2026-01-01T00:00:00.000Z",
+          validTo: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+      }
       const actor = {
         actorType: "user",
         actorId: "usr_reviewer_01",
@@ -147,7 +161,8 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
 
-      const item = items[0];
+      const item = items.find((i) => i.roleCode === "tenant_ops_admin")!;
+      const otherItem = items.find((i) => i.roleCode === "tenant_viewer")!;
 
       // Certify decision
       const certifyResult = await service.decideReviewItem(
@@ -171,7 +186,7 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         {
           reviewId: item.reviewId,
           decision: "reduce",
-          reducedRoleCode: "operator_viewer",
+          reducedRoleCode: "tenant_viewer",
           mutation: {
             reasonCode: "EXCESSIVE_PRIVILEGE_REDUCTION",
             expectedVersion: certifyResult.item.version,
@@ -180,21 +195,23 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
       expect(reduceResult.item.status).toBe("reduced");
-      expect(reduceResult.item.reducedRoleCode).toBe("operator_viewer");
+      expect(reduceResult.item.reducedRoleCode).toBe("tenant_viewer");
 
-      // Remove decision
-      const removeResult = await service.decideReviewItem(
-        item.reviewId,
-        {
-          reviewId: item.reviewId,
-          decision: "remove",
-          mutation: {
-            reasonCode: "ACCESS_REVOCATION",
-            expectedVersion: reduceResult.item.version,
+      // Remove decision. A reduced item is final: its role no longer exists.
+      const remove = (target: typeof item, expectedVersion: number) =>
+        service.decideReviewItem(
+          target.reviewId,
+          {
+            reviewId: target.reviewId,
+            decision: "remove",
+            mutation: { reasonCode: "ACCESS_REVOCATION", expectedVersion },
           },
-        },
-        actor as any,
-      );
+          actor as any,
+        );
+      await expect(
+        remove(item, reduceResult.item.version),
+      ).rejects.toMatchObject({ code: "ACCESS_REVIEW_ALREADY_REMEDIATED" });
+      const removeResult = await remove(otherItem, otherItem.version);
       expect(removeResult.item.status).toBe("removed");
       expect(removeResult.item.sessionRevoked).toBe(true);
     });
@@ -904,7 +921,7 @@ describe("Access review overdue sweep against real Postgres (session revocation)
     expect(DATABASE_URL).toBeTruthy();
     const { db, repo, events, service } = setup();
     const tenantId = `tenant_${runId}_a`;
-    const target = await seed(repo, "a", "tenant", "tenant_admin", tenantId);
+    const target = await seed(repo, "a", "tenant", "tenant_viewer", tenantId);
     const { sessionId } = await login(repo, target.principalId);
     const { campaign } = await overdueCampaign(db, repo, service, tenantId);
 
@@ -952,7 +969,7 @@ describe("Access review overdue sweep against real Postgres (session revocation)
     expect(DATABASE_URL).toBeTruthy();
     const { db, repo, service } = setup();
     const tenantId = `tenant_${runId}_c`;
-    const removed = await seed(repo, "c1", "tenant", "tenant_admin", tenantId);
+    const removed = await seed(repo, "c1", "tenant", "tenant_viewer", tenantId);
     const { campaign, items } = await overdueCampaign(
       db,
       repo,
@@ -986,7 +1003,7 @@ describe("Access review overdue sweep against real Postgres (session revocation)
     expect(DATABASE_URL).toBeTruthy();
     const { db, repo, service } = setup();
     const tenantId = `tenant_${runId}_n`;
-    const target = await seed(repo, "n", "tenant", "tenant_admin", tenantId);
+    const target = await seed(repo, "n", "tenant", "tenant_viewer", tenantId);
     const { items } = await overdueCampaign(db, repo, service, tenantId);
     await service.evaluateOverdueCampaigns();
     const reviewId = items.find(
@@ -1000,8 +1017,8 @@ describe("Access review overdue sweep against real Postgres (session revocation)
     expect(DATABASE_URL).toBeTruthy();
     const { db, repo, events, service } = setup();
     const tenantId = `tenant_${runId}_f`;
-    const good = await seed(repo, "fgood", "tenant", "tenant_admin", tenantId);
-    const bad = await seed(repo, "fbad", "tenant", "tenant_admin", tenantId);
+    const good = await seed(repo, "fgood", "tenant", "tenant_viewer", tenantId);
+    const bad = await seed(repo, "fbad", "tenant", "tenant_viewer", tenantId);
     const goodLogin = await login(repo, good.principalId);
     const badLogin = await login(repo, bad.principalId);
     const { items } = await overdueCampaign(db, repo, service, tenantId);
@@ -1046,7 +1063,8 @@ describe("Access review overdue sweep against real Postgres (session revocation)
         (e) =>
           e.eventType === "access_review.overdue_auto_revoke_failed" &&
           e.targetId === badItem.reviewId &&
-          e.outcome === "failure",
+          e.outcome === "failure" &&
+          e.reasonCode === "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE_FAILED",
       ),
     ).toBe(true);
   }, 30_000);
@@ -1055,7 +1073,7 @@ describe("Access review overdue sweep against real Postgres (session revocation)
     expect(DATABASE_URL).toBeTruthy();
     const { db, repo, service } = setup();
     const tenantId = `tenant_${runId}_r`;
-    const target = await seed(repo, "r", "tenant", "tenant_admin", tenantId);
+    const target = await seed(repo, "r", "tenant", "tenant_viewer", tenantId);
     await login(repo, target.principalId);
     const { items } = await overdueCampaign(db, repo, service, tenantId);
     const reviewId = items.find(

@@ -69,6 +69,22 @@ export function isAdminRole(roleCode: string): boolean {
   return ADMIN_ROLES.has(roleCode.trim().toLowerCase());
 }
 
+/** Advisory lock that serialises admin changes of one tenant or the platform. */
+export function governanceLockKey(tenantId: string | null): string {
+  return `tenant_governance_lock:${tenantId ?? "platform_global"}`;
+}
+
+export function lastAdminProtectionError(
+  details: Record<string, unknown>,
+): ApiRequestError {
+  return new ApiRequestError(
+    HttpStatus.CONFLICT,
+    "IAM_LAST_ADMIN_PROTECTION",
+    "Cannot remove or demote the last active admin for the organization/tenant.",
+    details,
+  );
+}
+
 export const GOVERNANCE_APPROVER_ROLES = new Set([
   "superadmin",
   "security_admin",
@@ -401,7 +417,7 @@ export class PrivilegedRoleGovernanceService {
         try {
           await client.query("BEGIN");
           await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-            `tenant_governance_lock:${lockKey}`,
+            governanceLockKey(tenantId),
           ]);
           const result = await fn(client);
           await client.query("COMMIT");
@@ -1375,12 +1391,11 @@ export class PrivilegedRoleGovernanceService {
           );
 
           if (remainingAdminUsers.size === 0) {
-            throw new ApiRequestError(
-              HttpStatus.CONFLICT,
-              "IAM_LAST_ADMIN_PROTECTION",
-              "Cannot remove or demote the last active admin for the organization/tenant.",
-              { tenantId, targetUserId, roleCode },
-            );
+            throw lastAdminProtectionError({
+              tenantId,
+              targetUserId,
+              roleCode,
+            });
           }
         }
       }
