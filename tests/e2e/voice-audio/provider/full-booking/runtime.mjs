@@ -25,6 +25,7 @@ import {
 } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { answerFor, converse, until, verdict } from "./conversation.mjs";
+import { startDriverApp } from "./driver-app.mjs";
 import { dial, readbackSpeech } from "./media.mjs";
 import { startObjectStore } from "./object-store.mjs";
 import { startRecorder } from "./recorder.mjs";
@@ -670,7 +671,7 @@ export async function exercise({
   const trace = [];
   const judged = [];
   const mediaKey = randomUUID();
-  let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock;
+  let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock, phone;
   let completed = false;
   try {
     report.stage = "api_boot";
@@ -697,6 +698,13 @@ export async function exercise({
     await healthy(api + "/api/health", signal, report.candidate_sha);
     if (Object.values(await effects(run)).some((n) => n !== 0))
       throw Error("dirty_fixture");
+    report.stage = "driver_app";
+    phone = await startDriverApp({
+      api,
+      fixture,
+      activationToken: await db.inviteDriver(run, fixture),
+      report,
+    });
     report.stage = "bridge";
     proxy = await startApiObserverProxy(ingressOptions(live, report));
     bridge = await startSipAriBridge(config);
@@ -848,6 +856,7 @@ export async function exercise({
           objectStore?.close(),
           tts?.close(),
           proxy?.close(),
+          phone?.stop(),
         ]);
       } finally {
         await closeChild(apiChild);

@@ -3,6 +3,7 @@ import { paceReturnAudio } from "./playback.mjs";
 
 import test from "node:test";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { publishReadback } from "./readback-ipc.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
@@ -71,6 +72,8 @@ import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
 import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
 import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
+import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
+import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
 import { checkClips, intelligible, startListening } from "./caller.mjs";
 import {
   answerWaitMs,
@@ -5250,6 +5253,122 @@ test("the caller waits for the end of the model's turn, not for a gap in playbac
   assert.deepEqual(heard, [[104], [154], [17, 200]]);
   assert.deepEqual(said, ["request", "pickup", "dropoff"]);
   assert.equal(report.stall_code, undefined);
+});
+
+test("the driver's phone signs in once and keeps the position fresh for as long as a call may last", async (t) => {
+  // The product's own rule, at the time run 28's pace reaches a booking.
+  const state = (ageMs) =>
+    eligibility.RuntimeEligibilityEvaluator.prototype.classifyLocationState({
+      evaluatedAt: new Date(ageMs).toISOString(),
+      currentLocation: {
+        accuracyM: 5,
+        recordedAt: new Date(0).toISOString(),
+      },
+    });
+  assert.equal(state(94_190), "stale");
+  assert.equal(state(2 * heartbeatMs + 5000), "fresh");
+
+  const fixture = {
+    driverId: "driver-" + privateMarker,
+    vehicleId: "vehicle-" + privateMarker,
+    pickup: { lat: 24.92, lng: 121.23 },
+  };
+  const requests = [];
+  let answer;
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const part of request) body += part;
+    const { url, headers } = request;
+    requests.push({ url, token: headers.authorization, ...JSON.parse(body) });
+    const { status = 200, data } = answer(requests.at(-1));
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(JSON.stringify({ data }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const session = { data: { accessToken: privateMarker } };
+  const start = (report, reply, login = session) => {
+    requests.length = 0;
+    answer = (request) =>
+      request.items ? reply(request.items[0], requests.length - 1) : login;
+    return startDriverApp({
+      api: "http://127.0.0.1:" + server.address().port,
+      fixture,
+      activationToken: "once",
+      report,
+      everyMs: 5,
+    });
+  };
+  const taken = ({ eventId }) => ({
+    data: { items: [{ eventId, currentLocationUpdated: true }] },
+  });
+
+  const report = {};
+  const phone = await start(report, (item, beat) =>
+    beat === 2 ? { status: 503 } : taken(item),
+  );
+  // The position is current before the call starts, not one interval later.
+  assert.deepEqual(report.driver_app, {
+    signed_in: true,
+    accepted: 1,
+    refused: 0,
+  });
+  // One failed report does not end the later ones.
+  await until(AbortSignal.timeout(5000), () => report.driver_app.accepted > 2);
+  await phone.stop();
+  const sent = requests.length;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(requests.length, sent);
+  const { accepted, refused } = report.driver_app;
+  assert.deepEqual([accepted + refused, refused], [sent - 1, 1]);
+  assert.ok(!JSON.stringify(report).includes(privateMarker));
+
+  const [login, ...beats] = requests;
+  assert.equal(login.url, "/api/auth/driver/device/register");
+  assert.equal(login.activationToken, "once");
+  assert.equal(login.token, undefined);
+  assert.deepEqual(
+    beats.map(({ items: [{ sequenceNo }] }) => sequenceNo),
+    beats.map((_, i) => i + 1),
+  );
+  for (const { url, token, items } of beats) {
+    assert.equal(url, "/api/driver/location-heartbeats/batch");
+    assert.equal(token, "Bearer " + privateMarker);
+    const [{ driverId, vehicleId, deviceId, lat, lng, workState }] = items;
+    assert.equal(deviceId, login.deviceId);
+    assert.deepEqual({ driverId, vehicleId, pickup: { lat, lng } }, fixture);
+    assert.equal(workState, "available");
+  }
+
+  // A phone that cannot report stops the call before anything is paid for.
+  const old = ({ eventId }) => ({
+    data: { items: [{ eventId, currentLocationUpdated: false }] },
+  });
+  const other = () => taken({ eventId: "other" });
+  for (const reply of [
+    () => ({ status: 403 }),
+    old,
+    other,
+    () => ({ data: {} }),
+  ]) {
+    const failed = {};
+    await assert.rejects(start(failed, reply), {
+      message: "driver_app_refused",
+    });
+    assert.deepEqual(failed.driver_app, {
+      signed_in: true,
+      accepted: 0,
+      refused: 1,
+    });
+  }
+  for (const login of [{ status: 403 }, { data: {} }]) {
+    const unknown = {};
+    await assert.rejects(start(unknown, taken, login), {
+      message: "driver_app_refused",
+    });
+    assert.equal(unknown.driver_app.signed_in, false);
+    assert.equal(requests.length, 1);
+  }
 });
 
 test("a failed job leaves its fixed code in the receipt, never other error text", () => {

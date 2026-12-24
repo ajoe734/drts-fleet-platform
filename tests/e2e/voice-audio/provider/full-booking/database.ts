@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import { JwtAuthService } from "../../../../../apps/api/src/common/auth/jwt-auth.service";
+import { AuditNotificationService } from "../../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { DriverDeviceSessionRepository } from "../../../../../apps/api/src/modules/auth/driver-device-session.repository";
+import { DriverDeviceSessionService } from "../../../../../apps/api/src/modules/auth/driver-device-session.service";
+import { DriverProfileService } from "../../../../../apps/api/src/modules/driver-profile/driver-profile.service";
 import { ServiceProductRepository } from "../../../../../apps/api/src/modules/service-product/service-product.repository";
 import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { bindVoiceAudioReadback } from "../../api-db/readback";
@@ -29,6 +34,20 @@ export async function effects({ database }: VoiceAudioDatabaseRun) {
     (SELECT count(*)::int FROM voice.confirmation WHERE state='consumed') consumed`);
   if (!rows[0]) throw Error("counts_unavailable");
   return rows[0];
+}
+
+// What an operator does once per driver: the one-time token with which the
+// driver's phone signs in to the API.
+export async function inviteDriver(
+  { database }: VoiceAudioDatabaseRun,
+  { driverId }: Pick<VoiceAudioFixture, "driverId">,
+) {
+  const { activationToken } = await new DriverDeviceSessionService(
+    new JwtAuthService(),
+    new DriverProfileService(new AuditNotificationService()),
+    new DriverDeviceSessionRepository(database),
+  ).issueRegistrationInvitation({ driverId });
+  return activationToken;
 }
 
 interface Slot {
