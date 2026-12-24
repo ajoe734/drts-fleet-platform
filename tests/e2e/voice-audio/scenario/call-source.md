@@ -111,16 +111,16 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 
 ### 缺陷與修正
 
-正式流程要實撥取得 `pbx-media-ack`，須先有下列修正合併。表中沒有 SHA 的列尚未合併，不得當作已修。
+正式流程要實撥取得 `pbx-media-ack`，須先有下列修正合併。表中沒有 SHA 的列尚未合併，不得當作已修。已合併不等於實撥通過：以新模組清單重建的 PBX 套件與隔離環境實撥仍缺。
 
 | 缺陷                                                                                                          | 修正                                                                                                                               | 合併 SHA                                   | 狀態                                                       |
 | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------- |
-| PBX 固定模組清單缺 `bridge_holding.so`，PBX 記錄 `Could not create class stasis`，Worker 把它當成 `no_answer` | [#4462](https://github.com/ajoe734/drts-fleet-platform/pull/4462)（`DEV-FIX-0F4CD98381F6E0FB`）。合併後須以新模組清單重建 PBX 套件 | 未合併                                     | 待合併，套件待重建                                         |
-| `setupBridge` 先等中繼的 `StasisStart` 才交出連線識別，但 Asterisk 22.12.0 要媒體連上才送                     | [#4459](https://github.com/ajoe734/drts-fleet-platform/pull/4459)（`DEV-FIX-C4D621091E97D3EF`）                                    | 未合併                                     | 待合併。含它時離線測試走到 `media_ack`，不含時停在席位橋接 |
+| PBX 固定模組清單缺 `bridge_holding.so`，PBX 記錄 `Could not create class stasis`，Worker 把它當成 `no_answer` | [#4462](https://github.com/ajoe734/drts-fleet-platform/pull/4462)（`DEV-FIX-0F4CD98381F6E0FB`）。合併後須以新模組清單重建 PBX 套件 | `c2ab0d7c7f4c3a3c7289b1ad0ed2f24e0f7cd4f3` | 已合併；PBX 套件尚未以新模組清單重建                       |
+| `setupBridge` 先等中繼的 `StasisStart` 才交出連線識別，但 Asterisk 22.12.0 要媒體連上才送                     | [#4459](https://github.com/ajoe734/drts-fleet-platform/pull/4459)（`DEV-FIX-C4D621091E97D3EF`）                                    | `e193891683518ffcf4942bb6402f8decdcd9c041` | 已合併。含它時離線測試走到 `media_ack`，不含時停在席位橋接 |
 | `external-media-protocol.ts` 不接受 22.12.0 的 `MEDIA_START`                                                  | `DEV-FIX-827AE0DC0283D26A`，[#4418](https://github.com/ajoe734/drts-fleet-platform/pull/4418)                                      | `8ae09aa83ddc2dcd81b2d3c6c86f70c801607e63` | 已合併                                                     |
 | 腳本沒有 `PbxGateway` 與 `PbxHandoffWorker`，席位轉接直接呼叫 `PbxAgentLegs`                                  | 本卡 `VOICE-E2E-SCENARIO-001-DEV-13`，`formal-handoff.test.mjs`                                                                    | 見本卡 handoff                             | 離線完成，待審查與合併                                     |
 
-離線測試以替身 PBX 重現這些順序，不是實撥。含 #4459 時全部通過。不含 #4459 時，正式 Worker 開了中繼通道卻等不到 `StasisStart`，8 秒後清理，停在 `seat_answered`，缺 `seat_bridge_prepared`，沒有 ACK。
+離線測試以替身 PBX 重現這些順序，不是實撥。含 #4459 時全部通過（併入最新 dev 後 12 項實跑，見本卡紀錄）。不含 #4459 時（未併入前實跑 12 項，6 項失敗），正式 Worker 開了中繼通道卻等不到 `StasisStart`，8 秒後清理，停在 `seat_answered`，缺 `seat_bridge_prepared`，沒有 ACK。
 
 ## 真實通話尚缺條件
 

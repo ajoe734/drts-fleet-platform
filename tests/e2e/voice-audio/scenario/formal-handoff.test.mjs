@@ -241,6 +241,7 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
   }
 
   return {
+    seatMode: seat,
     onSeatEnded(listener) {
       api.seatEnded = listener;
     },
@@ -326,8 +327,14 @@ async function run({
       seat = fakeSeat(seatClock);
       pbx.onSeatEnded(() => seat.end());
       // The seat rings once the PBX has dialed it, as a UA does on an INVITE.
+      // A seat that does not answer never gets the INVITE through: the PBX
+      // destroys the channel with cause 19, so its UA neither rings nor answers.
       const dialed = setInterval(() => {
-        if (pbx.timeline.includes("seat dialed") && !seat.seen("ringing")) {
+        if (
+          pbx.seatMode !== "no_answer" &&
+          pbx.timeline.includes("seat dialed") &&
+          !seat.seen("ringing")
+        ) {
           seat.ring();
           clearInterval(dialed);
         }
