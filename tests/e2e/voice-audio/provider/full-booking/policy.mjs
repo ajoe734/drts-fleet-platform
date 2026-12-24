@@ -16,6 +16,9 @@ export const profile = Object.freeze({
   media_path: "ari_loopback",
   pricingSha256,
 });
+// The transcription probe alone may also ask this model (Supervisor,
+// 2026-12-24). It is the one whose language table lists Mandarin.
+export const newerModel = "gemini-3.8-live";
 // What the worker needs to reach exactly this model. The transcription probe
 // builds its session from the same settings.
 export const nativeVoiceEnvironment = Object.freeze({
@@ -62,10 +65,23 @@ export function authorizeBudget(number, attempt, prior) {
   return spent;
 }
 
+// USD per million tokens of audio, the dearest kind both ways. For the newer
+// model: https://cloud.google.com/vertex-ai/generative-ai/pricing, "Gemini 3.8
+// Live API", non-global, read 2026-12-24. Its text costs 0.75 in and 4.50 out,
+// and transcriptions count as text output.
+export const liveRates = Object.freeze({
+  [profile.model]: Object.freeze({
+    input: rates.gemini_live_audio_input_usd_per_million_tokens,
+    output: rates.gemini_live_audio_output_usd_per_million_tokens,
+  }),
+  [newerModel]: Object.freeze({ input: 3, output: 12 }),
+});
+
 // Vertex can report responseTokenCount or candidatesTokenCount. Count
 // repeated prompt context every time and price all modalities as audio.
 // Charge unattributed tokens at the more expensive output rate.
-export function usageSample(metadata) {
+export function usageSample(metadata, model = profile.model) {
+  if (!Object.hasOwn(liveRates, model)) throw Error("pricing_invalid");
   const { promptTokenCount: input, totalTokenCount: total } = metadata;
   const output =
     metadata.responseTokenCount ??
@@ -77,10 +93,8 @@ export function usageSample(metadata) {
     input + output > total
   )
     throw Error("usage_invalid");
-  const micros = Math.ceil(
-    input * rates.gemini_live_audio_input_usd_per_million_tokens +
-      (total - input) * rates.gemini_live_audio_output_usd_per_million_tokens,
-  );
+  const rate = liveRates[model];
+  const micros = Math.ceil(input * rate.input + (total - input) * rate.output);
   if (!Number.isSafeInteger(micros) || micros <= 0)
     throw Error("pricing_invalid");
   return { input, output, total, micros };
@@ -92,6 +106,8 @@ export function usageSample(metadata) {
 // one tool and a summary of at most 500 characters, well under 4,000 tokens.
 // Its output is at most 10 s of audio, 320 tokens. At the audio rates above
 // that is below 16,000 micros. Run 26 measured 804.
+// The newer model has the same two rates and counts 25 tokens per second of
+// audio, so the bound holds for it too, with the probe's leading silence.
 export const unmeteredJudgmentMicros = 20_000;
 
 // The consent connection gets its instructions and tools, but no audio, so the
@@ -171,33 +187,46 @@ export function callCost({
 }
 
 // The probe's own limits (Supervisor, 2026-12-24). It stops before a judgment
-// that could take it past its cost limit. One summary and its answer take about
-// 22 s. The shorter limit for each keeps a stuck one from using up the job's
-// 900 s, which would lose the receipt and with it the proof of the cost.
+// that could take it past its cost limit. One summary and its answer took 19 s
+// in run 30, so a group can lose one judgment to its limit and still ask the
+// other two. All eight groups at their limit take 720 s. `endMs` counts from
+// the start of the process, so slow speech synthesis cannot push the probe past
+// the job's 900 s either. That would lose the receipt, the proof of the cost.
 export const probeLimits = Object.freeze({
   judgments: 3,
   judgmentMs: 45_000,
-  groupMs: 240_000,
+  groupMs: 90_000,
+  endMs: 840_000,
   micros: 100_000,
 });
 
 // Charge every connection the probe opened. One that reported no usage, or
 // reported something unreadable, costs the same upper bound as in a call.
-export function judgmentMicros({ connected, unreadable, usage }) {
+// Runs 29 and 30 name no model. Both asked only the call's own.
+export function judgmentMicros({
+  connected,
+  unreadable,
+  usage,
+  model = profile.model,
+}) {
   if (
     typeof connected !== "boolean" ||
     typeof unreadable !== "boolean" ||
     !Array.isArray(usage) ||
+    !Object.hasOwn(liveRates, model) ||
     (!connected && (usage.length > 0 || unreadable))
   )
     throw Error("budget_unverified");
   let measured = 0;
   for (const { input, output, total, micros } of usage) {
-    const sample = usageSample({
-      promptTokenCount: input,
-      responseTokenCount: output,
-      totalTokenCount: total,
-    });
+    const sample = usageSample(
+      {
+        promptTokenCount: input,
+        responseTokenCount: output,
+        totalTokenCount: total,
+      },
+      model,
+    );
     if (sample.micros !== micros) throw Error("budget_unverified");
     measured += micros;
   }
@@ -206,17 +235,24 @@ export function judgmentMicros({ connected, unreadable, usage }) {
 }
 
 export function probeCost(probe) {
-  if (!Array.isArray(probe?.groups) || probe.groups.length > probeGroups.length)
-    throw Error("budget_unverified");
+  // A receipt is priced by the groups its own run had, all in their order.
+  const plan =
+    Array.isArray(probe?.groups) &&
+    [probeGroups, earlierProbeGroups].find((groups) =>
+      probe.groups.every(
+        ({ group, model }, i) =>
+          group === groups[i]?.group && model === groups[i].model,
+      ),
+    );
+  if (!plan) throw Error("budget_unverified");
   let cost = 0;
-  for (const [i, { group, judgments }] of probe.groups.entries()) {
-    if (
-      group !== probeGroups[i].group ||
-      !Array.isArray(judgments) ||
-      judgments.length > probeLimits.judgments
-    )
+  for (const { model, judgments } of probe.groups) {
+    if (!Array.isArray(judgments) || judgments.length > probeLimits.judgments)
       throw Error("budget_unverified");
-    for (const judgment of judgments) cost += judgmentMicros(judgment);
+    for (const judgment of judgments) {
+      if (judgment.model !== model) throw Error("budget_unverified");
+      cost += judgmentMicros(judgment);
+    }
   }
   return cost;
 }
@@ -236,24 +272,44 @@ export const phrases = Object.freeze({
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
 });
 
-// The probe says the caller's own two answers and one more plain consent. Vosk
-// hears every word of this one, but not the first word of the caller's consent.
+// The probe says the caller's own two answers and one with 確認, the word the
+// summary asks for. Vosk does not hear 確認 in 對，確認, but it hears every word
+// of this one.
 export const probePhrases = Object.freeze({
   confirm: phrases.confirm,
-  agree: "同意，沒問題",
+  named: "是的，確認，沒錯",
   reject: phrases.reject,
 });
 
 // Vertex documents `languageCodes` as hints for the input transcription. The
-// only Chinese code in its Live API language table is "cmn", and it is listed
-// for a newer model, so this model may refuse it. See the README.
+// only Chinese code in its Live API language table is "cmn", listed for the
+// newer model alone, but run 30 showed that the call's own model takes it too.
+// The silence goes in front of the answer the worker cut. See the README.
 export const probeGroups = Object.freeze(
   [
-    { group: "consent", branch: "confirm", languageCodes: [] },
-    { group: "other_consent", branch: "agree", languageCodes: [] },
-    { group: "consent_language", branch: "confirm", languageCodes: ["cmn"] },
-    { group: "refusal", branch: "reject", languageCodes: [] },
-  ].map(Object.freeze),
+    ["a_consent", profile.model, 500, ["cmn"], "confirm"],
+    ["b_refusal", profile.model, 500, ["cmn"], "reject"],
+    ["c_named_consent", profile.model, 500, ["cmn"], "named"],
+    ["d_consent_no_hint", profile.model, 500, [], "confirm"],
+    ["e_consent_no_silence", newerModel, 0, ["cmn"], "confirm"],
+    ["f_consent", newerModel, 500, ["cmn"], "confirm"],
+    ["g_named_consent", newerModel, 500, ["cmn"], "named"],
+    ["h_refusal", newerModel, 500, ["cmn"], "reject"],
+  ].map(([group, model, silenceMs, languageCodes, branch]) =>
+    Object.freeze({
+      group,
+      model,
+      silenceMs,
+      languageCodes: Object.freeze(languageCodes),
+      branch,
+    }),
+  ),
+);
+// What runs 29 and 30 asked. Their receipts are still priced.
+const earlierProbeGroups = Object.freeze(
+  ["consent", "other_consent", "consent_language", "refusal"].map((group) =>
+    Object.freeze({ group }),
+  ),
 );
 
 // A real caller asks the driver's AI to repeat itself at most twice before

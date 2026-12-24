@@ -1,6 +1,6 @@
 // The transcription probe against the production route in real time. Only the
 // provider's socket is a stand-in. No network, model, database or cost.
-// VOICE_CLIPS may name a directory with the real confirm.ulaw, agree.ulaw,
+// VOICE_CLIPS may name a directory with the real confirm.ulaw, named.ulaw,
 // reject.ulaw and the summary.ulaw they answer.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -21,6 +21,8 @@ import { checkClips, intelligible } from "./caller.mjs";
 import {
   authorizeBudget,
   judgmentMicros,
+  liveRates,
+  newerModel,
   probeCost,
   probeGroups,
   probeLimits,
@@ -28,6 +30,7 @@ import {
   profile,
   runMode,
   unmeteredJudgmentMicros,
+  usageSample,
 } from "./policy.mjs";
 import { priorSpend } from "./prior-spend.mjs";
 import {
@@ -51,7 +54,7 @@ const tones = (seconds, pitch) =>
       }),
     ),
   );
-const pitches = { confirm: 311, agree: 367, reject: 419 };
+const pitches = { confirm: 311, named: 367, reject: 419 };
 const clips = new Map(
   Object.keys(probePhrases).map((branch) => [
     branch,
@@ -69,17 +72,23 @@ const clips = new Map(
 const summaryAudio =
   folder && existsSync(`${folder}/summary.ulaw`)
     ? readFileSync(`${folder}/summary.ulaw`)
-    : tones(2, 173);
+    : tones(1, 173);
 const secret = "PRIVATE_WORDS_OF_THE_CALLER";
 // No access token comes at once. Run 29 opened its conversation before the
 // token was there, so not one of its judgments was ever asked for.
 const lateToken = { getAccessToken: () => sleep(20, "synthetic") };
 
 // The provider's side of every judgment. `reply(n, setup)` says what the nth
-// one does: a decision with its transcription parts, or a refused setup.
+// one does: a decision with its transcription parts, frames that follow the
+// decision at once, or a refusal of the setup, the start or the handshake.
 async function probe(
   reply,
-  { clips: spoken = clips, tokenSource = lateToken, ...limits } = {},
+  {
+    clips: spoken = clips,
+    tokenSource = lateToken,
+    uptime = () => 0,
+    ...limits
+  } = {},
 ) {
   const wire = [];
   class Vertex extends EventTarget {
@@ -91,7 +100,12 @@ async function probe(
       this.judgment = { url: String(url), frames: [], closed: false };
       wire.push(this.judgment);
       this.n = wire.length;
-      setImmediate(() => this.dispatchEvent(new Event("open")));
+      const { unopened } = reply(this.n) ?? {};
+      if (unopened) this.readyState = 0;
+      // Node reports a refused handshake as an error, without any close.
+      setImmediate(() =>
+        this.dispatchEvent(new Event(unopened ? "error" : "open")),
+      );
     }
     frame(value) {
       if (this.readyState !== 1) return;
@@ -105,16 +119,15 @@ async function probe(
       const frame = JSON.parse(data);
       this.judgment.frames.push(frame);
       const answer = reply(this.n, frame.setup);
-      if (frame.setup && !answer.mute)
-        setImmediate(() =>
-          answer.refused
-            ? this.end(answer.refused)
-            : this.frame({ setupComplete: {} }),
-        );
+      const { refused, on = "setup" } = answer;
+      if (refused && (frame[on] ?? frame.realtimeInput?.[on]))
+        setImmediate(() => this.end(refused));
+      else if (frame.setup && !answer.mute)
+        setImmediate(() => this.frame({ setupComplete: {} }));
       if (frame.realtimeInput?.activityEnd && !answer.silent)
         setTimeout(() => this.answer(answer), 50);
     }
-    answer({ decision, parts = [], usage = 174, raw }) {
+    answer({ decision, parts = [], usage = 174, raw, ref, beside, next = [] }) {
       if (raw) this.frame(raw);
       for (const [i, text] of parts.entries())
         this.frame({
@@ -133,11 +146,13 @@ async function probe(
               {
                 id: "d",
                 name: "respond_to_confirmation",
-                args: { proposal_ref, decision },
+                args: { proposal_ref: ref ?? proposal_ref, decision },
               },
+              ...(beside ? [beside] : []),
             ],
           },
         });
+      for (const frame of next) this.frame(frame);
       this.frame({
         serverContent: { turnComplete: true },
         ...(usage
@@ -158,9 +173,11 @@ async function probe(
       this.end(code);
     }
     end(code) {
-      if (this.readyState === 3) return;
+      const { readyState } = this;
+      if (readyState === 3) return;
       this.readyState = 3;
       this.judgment.closed = true;
+      if (!readyState) return;
       const event = new Event("close");
       event.code = code;
       this.dispatchEvent(event);
@@ -176,6 +193,7 @@ async function probe(
     Socket: Vertex,
     // null leaves the token to the worker's own source, as in the paid job.
     ...(tokenSource ? { tokenSource } : {}),
+    uptime,
     limits: { ...probeLimits, judgments: 1, ...limits },
   });
   assert.equal(result.diagnostic, true);
@@ -200,6 +218,11 @@ const said = (n, judgments) => {
     parts: [...probePhrases[branch]],
   };
 };
+const rowsOf = ({ groups }) => groups.flatMap(({ judgments }) => judgments);
+// For what the model makes no difference to. The newer one is refused, so its
+// groups end with that single connection.
+const older = (reply) => (n, setup) =>
+  setup?.model.endsWith("/" + newerModel) ? { refused: 1007 } : reply(n);
 
 describe("the kind of text", { concurrency: true }, () => {
   it("counts scripts, tags and marks, measures the distance and asks the product", () => {
@@ -299,27 +322,47 @@ describe("the kind of text", { concurrency: true }, () => {
   });
 });
 
+const none = {
+  tool_call: 0,
+  tool_call_cancellation: 0,
+  interrupted: 0,
+  go_away: 0,
+  turn_complete: 0,
+};
+
 // In real time. More at once would make them wait for each other, and the
 // worker would then cut the answers differently.
 describe("judgments through the production route", { concurrency: 3 }, () => {
-  it("runs four groups of three in order and keeps only fixed fields", async () => {
-    const { result, wire } = await probe((n) => said(n, 3), { judgments: 3 });
+  it("runs all groups in order and keeps only fixed fields", async () => {
+    const { result, wire } = await probe((n) => said(n, 2), { judgments: 2 });
     assert.equal(result.complete, true);
     assert.equal(result.stopped, null);
     assert.equal(result.refusals_taken_as_consent, 0);
-    assert.equal(wire.length, 12);
+    assert.equal(wire.length, 16);
     assert.deepEqual(
-      result.groups.map(({ group, language_codes }) => [group, language_codes]),
-      probeGroups.map(({ group, languageCodes }) => [group, languageCodes]),
+      result.groups.map((entry) => [
+        entry.group,
+        entry.model,
+        entry.silence_ms,
+        entry.language_codes,
+      ]),
+      probeGroups.map((planned) => [
+        planned.group,
+        planned.model,
+        planned.silenceMs,
+        planned.languageCodes,
+      ]),
     );
-    const rows = result.groups.flatMap(({ judgments }) => judgments);
+    const rows = rowsOf(result);
     for (const [i, row] of rows.entries()) {
-      const { branch } = groupOf(i + 1, 3);
+      const { branch, model, silenceMs } = groupOf(i + 1, 2);
       const refusal = branch === "reject";
-      assert.equal(row.attempt, (i % 3) + 1);
+      assert.equal(row.attempt, (i % 2) + 1);
+      assert.equal(row.model, model);
       assert.equal(row.result, "judged");
       assert.equal(row.decision, refusal ? "reject" : "confirm");
       assert.equal(row.api_decision, row.decision);
+      assert.equal(row.proposal_ref_matches, true);
       // The product reads the text only for a consent.
       assert.equal(row.transcript_used, refusal ? null : true);
       assert.equal(row.explicit_consent, !refusal);
@@ -330,6 +373,14 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       assert.equal(row.micros, 834);
       assert.equal(row.close_code, 1000);
       assert.equal(row.closed_by_provider, false);
+      assert.equal(row.sent_ms, row.audio_ms + silenceMs);
+      const { ms, ...after } = row.after_decision;
+      assert.deepEqual(after, { ...none, turn_complete: 1 });
+      assert.deepEqual(
+        ms.map(([name, at]) => [name, at >= 0 && at < 100]),
+        [["turn_complete", true]],
+      );
+      assert.deepEqual(row.before_decision, none);
       const times = [
         row.opened_ms,
         row.ready_ms,
@@ -347,67 +398,85 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       // One after another, never two at a time.
       if (i) assert(row.opened_ms > rows[i - 1].closed_ms);
     }
-    assert.equal(result.micros, 12 * 834);
+    assert.equal(result.micros, 16 * 834);
   });
 
-  it("sends the caller's answer as the route cut it, and changes only the language", async () => {
+  it("sends the caller's answer as the route cut it, and changes only model, language and silence", async () => {
     const { result, wire } = await probe((n) => said(n));
-    const [plain, , hinted] = wire;
     const expected = `/ws/google.cloud.aiplatform.${profile.protocol}.LlmBidiService/BidiGenerateContent`;
-    for (const { url, frames } of wire) {
+    const setups = wire.map(({ url, frames }, i) => {
+      assert(url.startsWith(`wss://${profile.region}-aiplatform.`));
       assert(url.endsWith(expected));
       assert.deepEqual(
         frames.map((frame) => Object.keys(frame.realtimeInput ?? frame)[0]),
         ["setup", "activityStart", "audio", "activityEnd", "toolResponse"],
       );
+      const { model, inputAudioTranscription, ...rest } = structuredClone(
+        frames[0].setup,
+      );
+      const planned = probeGroups[i];
       assert.equal(
-        frames[0].setup.realtimeInputConfig.automaticActivityDetection.disabled,
+        model,
+        `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${planned.model}`,
+      );
+      assert.deepEqual(
+        inputAudioTranscription,
+        planned.languageCodes.length ? { languageCodes: ["cmn"] } : {},
+      );
+      assert.equal(
+        rest.realtimeInputConfig.automaticActivityDetection.disabled,
         true,
       );
-    }
-    const setupOf = ({ frames: [{ setup }] }) => {
-      const copy = structuredClone(setup);
       // Each summary has its own reference.
-      const [part] = copy.systemInstruction.parts;
+      const [part] = rest.systemInstruction.parts;
       assert(part.text.includes(JSON.stringify(spokenSummary)));
       part.text = part.text.replace(/prop_[0-9a-f]{12}/, "prop");
-      return copy;
-    };
-    const [before, after] = [setupOf(plain), setupOf(hinted)];
-    assert.deepEqual(before.inputAudioTranscription, {});
-    assert.deepEqual(after.inputAudioTranscription, {
-      languageCodes: ["cmn"],
+      return rest;
     });
-    after.inputAudioTranscription = {};
-    assert.deepEqual(after, before);
-    const audio = wire.map(({ frames }) => frames[2].realtimeInput.audio);
-    assert(audio.every(({ mimeType }) => mimeType === "audio/pcm;rate=16000"));
-    const rows = result.groups.map(({ judgments: [row] }) => row);
-    for (const [i, row] of rows.entries()) {
-      const bytes = Buffer.from(audio[i].data, "base64");
-      assert.equal(row.audio_ms, bytes.length / 32);
-      assert.equal(
-        row.audio_sha256,
-        createHash("sha256").update(bytes).digest("hex"),
+    for (const setup of setups) assert.deepEqual(setup, setups[0]);
+    const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    const rows = rowsOf(result);
+    const cuts = rows.map((row, i) => {
+      const { data, mimeType } = wire[i].frames[2].realtimeInput.audio;
+      assert.equal(mimeType, "audio/pcm;rate=16000");
+      const bytes = Buffer.from(data, "base64");
+      assert.deepEqual(
+        [row.sent_ms, row.sent_sha256],
+        [bytes.length / 32, sha(bytes)],
+      );
+      // Half a second of digital silence, then exactly what the route cut.
+      const ahead = probeGroups[i].silenceMs * 32;
+      assert(bytes.subarray(0, ahead).every((byte) => byte === 0));
+      const answer = bytes.subarray(ahead);
+      assert.deepEqual(
+        [row.audio_ms, row.audio_sha256],
+        [answer.length / 32, sha(answer)],
       );
       // The words are all there, without the silence around them.
       const clip = result.groups[i].clip_ms;
       assert(row.audio_ms > clip * 0.4 && row.audio_ms < clip, row.audio_ms);
-    }
-    assert.equal(rows[0].audio_sha256, rows[2].audio_sha256);
-    assert.equal(result.groups[0].clip_sha256, result.groups[2].clip_sha256);
-    assert.equal(new Set(rows.map((row) => row.audio_sha256)).size, 3);
+      return row.audio_sha256;
+    });
+    const [a, b, c, d, e, f, g, h] = cuts;
+    assert.deepEqual([d, e, f, g, h], [a, a, a, c, b]);
+    assert.equal(new Set(cuts).size, 3);
+    const sent = rows.map((row) => row.sent_sha256);
+    assert.equal(sent[4], a);
+    assert.equal(sent[5], sent[0]);
+    assert.notEqual(sent[0], a);
   });
 
   it("shows a consent the product lowered, and in which way its text was wrong", async () => {
-    const { result } = await probe((n) => ({
-      ...said(n),
-      parts: [["हो, जाओ ", "जेयां"], ["<noise>"], [secret], ["不要？"]][n - 1],
-    }));
-    const [first, second, third, last] = result.groups.map(
-      ({ judgments: [row] }) => row,
+    const { result } = await probe(
+      older((n) => ({
+        ...said(n),
+        parts: [["हो, जाओ ", "जेयां"], ["不要？"], ["<noise>"], [secret]][
+          n - 1
+        ],
+      })),
     );
-    for (const row of [first, second, third]) {
+    const [first, refusal, tagged, last] = rowsOf(result);
+    for (const row of [first, tagged, last]) {
       assert.equal(row.decision, "confirm");
       assert.equal(row.api_decision, "unclear");
       assert.equal(row.transcript_used, true);
@@ -415,12 +484,82 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     }
     assert(first.scripts.devanagari > 0 && first.scripts.han === 0);
     assert.equal(first.heard_parts, 2);
-    assert.equal(second.tagged, true);
-    assert.equal(second.distance, 5);
-    assert(third.scripts.latin > 0);
-    assert.equal(last.question_or_ellipsis, true);
-    assert.equal(last.api_decision, "reject");
+    assert.equal(tagged.tagged, true);
+    assert.equal(tagged.distance, 6);
+    assert(last.scripts.latin > 0);
+    assert.equal(refusal.question_or_ellipsis, true);
+    assert.equal(refusal.api_decision, "reject");
     assert.equal(result.refusals_taken_as_consent, 0);
+  });
+
+  it("shows what followed the decision when the worker gave it up, with its usage", async () => {
+    const call = (args) => ({ id: "2", name: "respond_to_confirmation", args });
+    const followed = [
+      [{ toolCall: { functionCalls: [call({ decision: "reject" })] } }],
+      [{ toolCallCancellation: { ids: ["d"] } }],
+      [{ serverContent: { interrupted: true } }],
+      [{ goAway: { timeLeft: "1s" } }],
+    ];
+    const { result, wire } = await probe(
+      older((n) => ({ ...said(n), next: followed[n - 1] })),
+    );
+    const names = Object.keys(none);
+    for (const [i, row] of rowsOf(result).slice(0, 4).entries()) {
+      assert.equal(row.result, "judged");
+      const { ms, ...counts } = row.after_decision;
+      assert.deepEqual(counts, { ...none, [names[i]]: 1, turn_complete: 1 });
+      assert.deepEqual(
+        ms.map(([name]) => name),
+        [names[i], "turn_complete"],
+      );
+      // The worker was gone, and still nothing had to be charged unseen.
+      assert.equal(row.closed_by_provider, false);
+      assert(row.closed_ms - row.decision_ms < 50);
+      assert.equal(row.micros, 834);
+      // Nothing was answered, so the provider began no further turn.
+      assert.equal(wire[i].frames.length, 4);
+    }
+  });
+
+  it("counts a second call beside the first, a wrong proposal and what came before", async () => {
+    const beside = { id: "2", name: "respond_to_confirmation", args: {} };
+    const { result } = await probe(
+      older(
+        (n) =>
+          [
+            { ...said(1), beside },
+            { ...said(2), ref: "prop_000000000000" },
+            { raw: { goAway: {} }, ...said(3) },
+            // More of them than there is room for.
+            {
+              ...said(4),
+              next: Array(7).fill({ serverContent: { interrupted: true } }),
+            },
+          ][n - 1],
+      ),
+    );
+    const [two, wrong, early, many] = rowsOf(result);
+    assert.equal(two.after_decision.tool_call, 1);
+    assert.deepEqual(two.after_decision.ms[0], ["tool_call", 0]);
+    assert.equal(two.proposal_ref_matches, true);
+    assert.equal(wrong.proposal_ref_matches, false);
+    assert.equal(wrong.after_decision.tool_call, 0);
+    assert.deepEqual(early.before_decision, { ...none, go_away: 1 });
+    assert.equal(many.after_decision.interrupted, 7);
+    assert.equal(many.after_decision.ms.length, 5);
+  });
+
+  it("gives up waiting for the usage of an answer the worker left", async () => {
+    const { result } = await probe(
+      older((n) =>
+        n === 1 ? { ...said(1), usage: 0, next: [{ goAway: {} }] } : said(n),
+      ),
+    );
+    const [row, next] = rowsOf(result);
+    assert.equal(row.micros, unmeteredJudgmentMicros);
+    assert.equal(row.close_code, 1000);
+    // Not for the whole time a judgment may take.
+    assert(next.opened_ms - row.closed_ms < 8_000);
   });
 
   it("tells an answer the route did not trust from a wrong transcription", async () => {
@@ -433,10 +572,10 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         ),
       ),
     );
-    const { result } = await probe((n) => said(n), {
+    const { result } = await probe(older(said), {
       clips: new Map([
         ...clips,
-        ["confirm", packetizeUlaw20ms(murmur).concat(clips.get("agree"))],
+        ["confirm", packetizeUlaw20ms(murmur).concat(clips.get("named"))],
       ]),
     });
     const [row] = result.groups[0].judgments;
@@ -451,58 +590,130 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       [["不要，先不用"], "unclear"],
       [["好，照這樣"], "confirm"],
     ]) {
-      const { result } = await probe((n) =>
-        n === 4 ? { decision: "confirm", parts } : said(n),
+      const { result } = await probe(
+        older((n) => (n === 2 ? { decision: "confirm", parts } : said(n))),
       );
-      assert.equal(result.groups[3].judgments[0].api_decision, api);
+      assert.equal(result.groups[1].judgments[0].api_decision, api);
       assert.equal(result.refusals_taken_as_consent, 1);
       assert.equal(result.complete, true);
     }
   });
 
   it("a refused language ends only its own group", async () => {
-    const { result, wire } = await probe(
-      (n, setup) => {
-        if (setup?.inputAudioTranscription.languageCodes)
-          return { refused: 1007 };
-        return said(n < 3 ? n : n - 1);
-      },
-      { judgments: 2 },
+    const { result, wire } = await probe((n) =>
+      n <= 3 ? { refused: 1007 } : said(n),
     );
-    const [, , language, refusal] = result.groups;
-    assert.equal(language.stopped, "setup_refused");
-    assert.equal(language.judgments.length, 1);
-    const [row] = language.judgments;
-    assert.equal(row.result, "setup_refused");
-    assert.equal(row.close_code, 1007);
-    assert.equal(row.ready_ms, null);
-    assert.equal(row.micros, unmeteredJudgmentMicros);
-    assert.equal(refusal.judgments.length, 2);
-    assert.equal(wire.length, 7);
+    for (const { stopped, judgments } of result.groups.slice(0, 3)) {
+      assert.equal(stopped, "setup_refused");
+      const [row] = judgments;
+      assert.equal(row.result, "setup_refused");
+      assert.equal(row.close_code, 1007);
+      assert.equal(row.ready_ms, null);
+      assert.equal(row.micros, unmeteredJudgmentMicros);
+    }
+    for (const { stopped, judgments } of result.groups.slice(3)) {
+      assert.equal(stopped, null);
+      assert.equal(judgments[0].result, "judged");
+    }
+    assert.equal(wire.length, 8);
     assert.equal(result.complete, true);
   });
 
-  it("a missing decision, transcription or usage is shown and charged the upper bound", async () => {
-    const { result } = await probe((n) =>
-      [
-        { parts: ["好"] },
-        { decision: "confirm" },
-        { ...said(n), usage: 0 },
-        { ...said(n), raw: "{not json" },
-      ].at(n - 1),
+  it("a refused newer model is asked once, for its setup or for the manual start", async () => {
+    await Promise.all(
+      ["setup", "activityStart"].map(async (on) => {
+        const { result, wire } = await probe((n) =>
+          n === 5 ? { refused: 1008, on } : said(n),
+        );
+        assert.equal(wire.length, 5);
+        const [first, ...others] = result.groups.slice(4);
+        assert.equal(first.stopped, "setup_refused");
+        const [row] = first.judgments;
+        assert.equal(row.result, "setup_refused");
+        assert.equal(row.close_code, 1008);
+        assert.equal(row.ready_ms === null, on === "setup");
+        for (const { model, stopped, judgments, micros } of others) {
+          assert.equal(model, newerModel);
+          assert.equal(stopped, "model_refused");
+          assert.deepEqual(judgments, []);
+          assert.equal(micros, 0);
+        }
+        assert.equal(result.complete, true);
+        assert.equal(result.micros, 4 * 834 + unmeteredJudgmentMicros);
+      }),
     );
-    const rows = result.groups.map(({ judgments: [row] }) => row);
+  });
+
+  it("without such a code the newer model is left after a whole group, not before", async () => {
+    // One lost connection, then answers as usual. A refusal for each group of
+    // the older model and for the seventh saves time here.
+    const { result, wire } = await probe(
+      (n) =>
+        n < 5 || n === 9
+          ? { refused: 1007 }
+          : n === 5
+            ? { refused: 1011 }
+            : said(n < 7 ? 5 : 6),
+      { judgments: 2, micros: 1_000_000 },
+    );
+    const [e, f, g, h] = result.groups.slice(4);
     assert.deepEqual(
-      rows.map(({ result, decision, api_decision }) => [
-        result,
-        decision,
-        api_decision,
+      [e, f].map(({ stopped, judgments }) => [
+        stopped,
+        judgments.map(({ result }) => result),
       ]),
+      [
+        [null, ["no_decision", "judged"]],
+        [null, ["judged", "judged"]],
+      ],
+    );
+    assert.equal(g.stopped, "setup_refused");
+    assert.equal(h.stopped, "model_refused");
+    assert.equal(wire.length, 9);
+    assert.equal(result.complete, true);
+  });
+
+  it("a handshake turned down in a whole group leaves the newer model", async () => {
+    const { result, wire } = await probe((n) =>
+      n > 4 ? { unopened: true } : said(n),
+    );
+    const [e, f, g, h] = result.groups.slice(4);
+    const [row] = e.judgments;
+    assert.equal(row.result, "no_decision");
+    assert.equal(row.closed_by_provider, true);
+    assert.equal(row.close_code, null);
+    assert(row.closed_ms - row.opened_ms < 1_000);
+    for (const { stopped } of [f, g, h]) assert.equal(stopped, "model_refused");
+    assert.equal(wire.length, 5);
+  });
+
+  it("a missing decision, transcription or usage is shown and charged the upper bound", async () => {
+    const { result } = await probe(
+      older(
+        (n) =>
+          [
+            { parts: ["好"] },
+            { decision: "confirm" },
+            { ...said(n), usage: 0 },
+            { ...said(n), raw: "{not json" },
+          ][n - 1],
+      ),
+    );
+    const rows = rowsOf(result);
+    assert.deepEqual(
+      rows
+        .slice(0, 4)
+        .map(({ result, decision, api_decision }) => [
+          result,
+          decision,
+          api_decision,
+        ]),
       [
         ["no_decision", null, null],
         ["judged", "confirm", "unclear"],
         ["judged", "confirm", "confirm"],
-        ["no_decision", null, null],
+        // The worker had left before this one came.
+        ["no_decision", "confirm", null],
       ],
     );
     assert.equal(rows[1].heard_parts, 0);
@@ -510,7 +721,9 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(rows[1].transcript_used, false);
     assert.equal(rows[2].micros, unmeteredJudgmentMicros);
     assert.equal(rows[3].unreadable, true);
-    assert.equal(rows[3].micros, unmeteredJudgmentMicros);
+    assert.equal(rows[3].decision_unread, true);
+    assert.equal(rows[3].micros, 834 + unmeteredJudgmentMicros);
+    assert(rows.slice(0, 3).every((row) => !row.decision_unread));
     // Every connection was made, so the probe itself is still complete.
     assert.equal(result.complete, true);
   });
@@ -527,23 +740,28 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(result.groups[1].stopped, "budget");
   });
 
-  it("a group past its time opens no further connection", async () => {
-    const { result, wire } = await probe(said, { groupMs: 1 });
-    assert.equal(wire.length, 0);
-    assert.equal(result.micros, 0);
-    assert.equal(result.complete, false);
-    for (const { stopped, judgments } of result.groups) {
-      assert.equal(stopped, "time");
-      assert.deepEqual(
-        judgments.map(({ result, micros }) => [result, micros]),
-        [["not_judged", 0]],
-      );
+  it("a group past its time opens no further connection, nor one past the job's", async () => {
+    for (const change of [{ groupMs: 1 }, { uptime: () => 900_000 }]) {
+      const { result, wire } = await probe(said, change);
+      assert.equal(wire.length, 0);
+      assert.equal(result.micros, 0);
+      assert.equal(result.complete, false);
+      assert.equal(result.groups.length, 8);
+      for (const { stopped, judgments } of result.groups) {
+        assert.equal(stopped, "time");
+        assert.deepEqual(
+          judgments.map(({ result, micros }) => [result, micros]),
+          [["not_judged", 0]],
+        );
+      }
     }
   });
 
   it("a judgment that never ends is given up, charged and followed by the next", async () => {
     const { result, wire } = await probe(
-      (n) => (n === 1 ? { silent: true } : n === 3 ? { mute: true } : said(n)),
+      older((n) =>
+        n === 1 ? { silent: true } : n === 3 ? { mute: true } : said(n),
+      ),
       // Without its own limit it would use up the group's time instead.
       { judgmentMs: 8_000, groupMs: 12_000 },
     );
@@ -558,7 +776,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(silent.judgments[0].ready_ms === null, false);
     assert.equal(mute.judgments[0].ready_ms, null);
     assert.equal(second.judgments[0].result, "judged");
-    assert.equal(wire.length, 4);
+    assert.equal(wire.length, 5);
   });
 
   it("asks with the worker's own access token, fetched over HTTP", async () => {
@@ -583,7 +801,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         tokenSource: null,
       });
       assert.equal(result.complete, true);
-      assert.equal(wire.length, 4);
+      assert.equal(wire.length, 8);
       for (const { judgments } of result.groups)
         assert.deepEqual(
           judgments.map(({ result, reached }) => [result, reached]),
@@ -592,7 +810,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       // The conversation's token is still good for its judgment.
       const token =
         "/computeMetadata/v1/instance/service-accounts/default/token";
-      assert.deepEqual(asked, Array(4).fill(["Google", token]));
+      assert.deepEqual(asked, Array(8).fill(["Google", token]));
     } finally {
       globalThis.fetch = fetch;
       metadata.close();
@@ -603,7 +821,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     const without = async (tokenSource) => {
       const { result, wire } = await probe(said, {
         tokenSource,
-        judgmentMs: 1_000,
+        judgmentMs: 700,
       });
       assert.equal(wire.length, 0);
       assert.equal(result.micros, 0);
@@ -618,23 +836,24 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         throw Error(secret);
       },
     };
-    assert.deepEqual(await without(refused), Array(4).fill("start"));
+    assert.deepEqual(await without(refused), Array(8).fill("start"));
     // The summary alone takes longer than this judgment may.
-    assert.deepEqual(await without(lateToken), Array(4).fill("summary"));
+    assert.deepEqual(await without(lateToken), Array(8).fill("summary"));
   });
 
   it("an answer the route does not take is no complete probe", async () => {
     // The summary's own voice comes back, which the worker takes for an echo.
-    const kept = clips.get("agree");
+    const kept = clips.get("named");
     const echoed = packetizeUlaw20ms(summaryAudio);
-    const { result, wire } = await probe((n) => said(n < 2 ? n : n + 1), {
-      clips: new Map([...clips, ["agree", echoed]]),
-    });
-    assert.equal(clips.get("agree"), kept);
-    assert.equal(result.groups[1].judgments[0].result, "not_judged");
-    assert.equal(result.groups[1].judgments[0].reached, "answer");
-    assert.equal(result.groups[1].micros, 0);
-    assert.equal(wire.length, 3);
+    const { result, wire } = await probe(
+      older((n) => said(n < 3 ? n : n + 1)),
+      { clips: new Map([...clips, ["named", echoed]]) },
+    );
+    assert.equal(clips.get("named"), kept);
+    assert.equal(result.groups[2].judgments[0].result, "not_judged");
+    assert.equal(result.groups[2].judgments[0].reached, "answer");
+    assert.equal(result.groups[2].micros, 0);
+    assert.equal(wire.length, 4);
     assert.equal(result.complete, false);
   });
 });
@@ -642,41 +861,79 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
 describe("spend and mode", { concurrency: true }, () => {
   const usage = [{ input: 174, output: 26, total: 200, micros: 834 }];
   const judged = { ...blankJudgment(1), connected: true, usage };
-  const groups = probeGroups.map(({ group }) => ({
+  const groups = probeGroups.map(({ group, model }) => ({
     group,
-    judgments: [judged],
+    model,
+    judgments: [{ ...judged, model }],
   }));
+  const saved = (id) =>
+    JSON.parse(
+      gunzipSync(
+        readFileSync(new URL(`receipts/${id}.json.gz`, import.meta.url)),
+      ),
+    );
 
   it("reprices every connection and refuses altered or additional ones", () => {
-    assert.equal(probeCost({ groups }), 4 * 834);
+    assert.equal(probeCost({ groups }), 8 * 834);
     assert.equal(probeCost({ groups: [] }), 0);
     assert.equal(judgmentMicros(blankJudgment(1)), 0);
     assert.equal(
       judgmentMicros({ ...judged, usage: [] }),
       unmeteredJudgmentMicros,
     );
+    const [first] = groups;
+    const [row] = first.judgments;
+    const one = (change) => ({
+      groups: [{ ...first, judgments: [{ ...row, ...change }] }],
+    });
+    assert.equal(probeCost(one({})), 834);
     for (const altered of [
       undefined,
       {},
       { groups: [...groups, groups[0]] },
       { groups: groups.toReversed() },
-      { groups: [{ ...groups[0], judgments: Array(4).fill(judged) }] },
-      {
-        groups: [
-          {
-            ...groups[0],
-            judgments: [{ ...judged, usage: [{ ...usage[0], micros: 1 }] }],
-          },
-        ],
-      },
-      {
-        groups: [
-          { ...groups[0], judgments: [{ ...judged, connected: false }] },
-        ],
-      },
-      { groups: [{ ...groups[0], judgments: [{ usage }] }] },
+      { groups: [{ ...first, judgments: Array(4).fill(row) }] },
+      one({ usage: [{ ...usage[0], micros: 1 }] }),
+      one({ connected: false }),
+      { groups: [{ ...first, judgments: [{ usage }] }] },
+      // Every group and every judgment has the model its price goes by.
+      one({ model: undefined }),
+      one({ model: newerModel }),
+      { groups: [{ ...first, model: newerModel }] },
+      { groups: [{ ...first, model: "toString" }] },
     ])
       assert.throws(() => probeCost(altered), /budget_unverified/);
+  });
+
+  it("prices the newer model at its own rates, and an unmetered judgment above both", () => {
+    // Vertex price list of 2026-12-24, USD per million tokens of audio.
+    assert.deepEqual(liveRates, {
+      "gemini-live-2.5-flash-native-audio": { input: 3, output: 12 },
+      "gemini-3.8-live": { input: 3, output: 12 },
+    });
+    const counted = { promptTokenCount: 174, totalTokenCount: 200 };
+    for (const [model, { input, output }] of Object.entries(liveRates)) {
+      assert.equal(
+        usageSample(counted, model).micros,
+        174 * input + 26 * output,
+      );
+      // At most 4,000 tokens in and ten seconds of audio out.
+      assert(4_000 * input + 320 * output <= unmeteredJudgmentMicros);
+    }
+    for (const model of ["gemini-3.8-live-preview", "toString", null])
+      assert.throws(() => usageSample(counted, model), /pricing_invalid/);
+  });
+
+  it("still prices the two earlier probes by their own groups", () => {
+    for (const [id, micros] of [
+      [51619135807, 0],
+      [51628936344, 29_417],
+    ]) {
+      const { probe } = saved(id);
+      assert.equal(probeCost(probe), micros);
+      probe.groups[1].group = probeGroups[1].group;
+      assert.throws(() => probeCost(probe), /budget_unverified/);
+    }
   });
 
   it("the next run counts a probe's cost, and never as a booking", () => {
@@ -691,7 +948,7 @@ describe("spend and mode", { concurrency: true }, () => {
       headSha: "a".repeat(40),
       conclusion: "failure",
     };
-    const cost = 4 * 834;
+    const cost = 8 * 834;
     const receipt = {
       sim_channel: "full_booking",
       mode: "transcription_probe",
@@ -728,11 +985,7 @@ describe("spend and mode", { concurrency: true }, () => {
     ])
       assert.throws(() => spent(change), /budget_/, JSON.stringify(change));
     // Nor can a booking's receipt carry a probe whose cost nobody would count.
-    const booked = JSON.parse(
-      gunzipSync(
-        readFileSync(new URL("receipts/51586795933.json.gz", import.meta.url)),
-      ),
-    );
+    const booked = saved(51586795933);
     booked.run_id = "7";
     booked.candidate_sha = run.headSha;
     for (const call of booked.calls) call.candidate_sha = run.headSha;
@@ -748,14 +1001,39 @@ describe("spend and mode", { concurrency: true }, () => {
     assert.deepEqual(probeLimits, {
       judgments: 3,
       judgmentMs: 45_000,
-      groupMs: 240_000,
+      groupMs: 90_000,
+      endMs: 840_000,
       micros: 100_000,
     });
-    assert.equal(probeGroups.length, 4);
+    // As the Supervisor listed them on 2026-12-24, in this order.
+    const [older, newer] = Object.keys(liveRates);
+    const yes = probePhrases.confirm;
+    const no = probePhrases.reject;
+    assert.deepEqual(
+      probeGroups.map(({ model, silenceMs, languageCodes, branch }) => [
+        model,
+        silenceMs,
+        languageCodes,
+        probePhrases[branch],
+      ]),
+      [
+        [older, 500, ["cmn"], yes],
+        [older, 500, ["cmn"], no],
+        [older, 500, ["cmn"], "是的，確認，沒錯"],
+        [older, 500, [], yes],
+        [newer, 0, ["cmn"], yes],
+        [newer, 500, ["cmn"], yes],
+        [newer, 500, ["cmn"], "是的，確認，沒錯"],
+        [newer, 500, ["cmn"], no],
+      ],
+    );
     assert.equal(authorizeBudget(31, 1, 4_419_986), 4_419_986);
-    // Even if every judgment is stuck, the job ends in time to report: its
-    // 900 s also hold the caller's speech, at most 240 s in a paid run.
-    const stuck = probeLimits.judgmentMs + 2_000;
-    assert(probeGroups.length * probeLimits.judgments * stuck < 600_000);
+    // Even with all groups at their limit the job ends in time to report. A
+    // connection may take 2 s more to close.
+    const { groupMs, endMs, judgmentMs } = probeLimits;
+    assert(probeGroups.length * (groupMs + 2_000) < 740_000);
+    assert(endMs + 2_000 < 900_000);
+    // One stuck judgment leaves time for the two others of its group.
+    assert(judgmentMs + 2 * 19_000 < groupMs);
   });
 });

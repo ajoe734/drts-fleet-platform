@@ -17,6 +17,7 @@ import { renderReadback } from "./media.mjs";
 import {
   judgmentMicros,
   nativeVoiceEnvironment,
+  newerModel,
   probeCost,
   probeGroups,
   probeLimits,
@@ -32,12 +33,12 @@ import { readbackClock } from "./readback-ipc.mjs";
 export const spokenSummary =
   "請確認本次即時叫車：上車地點 桃園市中壢區中山路100號，下車地點 桃園市中壢區中央路20號，乘客 1 位。如果資料正確請告訴我確認。";
 
-const target = Object.freeze({
+const targetOf = (modelId) => ({
   provider: "gemini_vertex",
   project: profile.project,
   location: profile.region,
   apiVersion: profile.protocol,
-  modelId: profile.model,
+  modelId,
 });
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -102,6 +103,22 @@ export function describeHeard(text, said) {
   };
 }
 
+// The worker's audio is 16-bit mono at 16 kHz: 32 bytes for a millisecond.
+const audioOf = ({ realtimeInput: { audio } }) => {
+  const bytes = Buffer.from(audio.data, "base64");
+  return [bytes.length / 32, sha256(bytes)];
+};
+
+function withSilence(data, silenceMs) {
+  const frame = JSON.parse(data);
+  const { audio } = frame.realtimeInput;
+  audio.data = Buffer.concat([
+    Buffer.alloc(silenceMs * 32),
+    Buffer.from(audio.data, "base64"),
+  ]).toString("base64");
+  return JSON.stringify(frame);
+}
+
 function withLanguage(data, languageCodes) {
   if (!languageCodes.length) return data;
   const frame = JSON.parse(data);
@@ -114,9 +131,44 @@ function withLanguage(data, languageCodes) {
   return JSON.stringify(frame);
 }
 
-export function blankJudgment(attempt) {
+// What the worker takes for the end of a judgment, or for its loss. Counted
+// before and after the decision, with the time since the decision.
+const eventsOf = ({ toolCall, toolCallCancellation, goAway, serverContent }) =>
+  Object.entries({
+    tool_call: toolCall,
+    tool_call_cancellation: toolCallCancellation,
+    interrupted: serverContent?.interrupted,
+    go_away: goAway,
+    turn_complete: serverContent?.turnComplete,
+  }).flatMap(([name, value]) => (value ? [name] : []));
+const noEvents = () => ({
+  tool_call: 0,
+  tool_call_cancellation: 0,
+  interrupted: 0,
+  go_away: 0,
+  turn_complete: 0,
+});
+// Enough for a receipt. The counts go on.
+const timesKept = 5;
+const lingerMs = 1_000;
+
+// Codes for a request the provider does not accept. Any other end, such as a
+// lost network, says nothing about the setting.
+const refusalCodes = [1003, 1007, 1008];
+
+// Never ready, or ended by the provider before anything came back for the
+// answer and its manual start and end.
+const unanswered = (row) =>
+  row.connected &&
+  (row.ready_ms === null || row.closed_by_provider === true) &&
+  row.decision === null &&
+  !row.heard_parts &&
+  !row.usage.length;
+
+export function blankJudgment(attempt, model) {
   return {
     attempt,
+    ...(model ? { model } : {}),
     result: "not_judged",
     // How far it came before the judgment: "start", "dialogue" once the route
     // opens the conversation, "summary" once that is asked for, and "answer"
@@ -124,8 +176,11 @@ export function blankJudgment(attempt) {
     reached: "start",
     connected: false,
     unreadable: false,
+    // The answer as the worker cut it, and as sent with the silence before it.
     audio_ms: null,
     audio_sha256: null,
+    sent_ms: null,
+    sent_sha256: null,
     opened_ms: null,
     ready_ms: null,
     audio_start_ms: null,
@@ -135,6 +190,11 @@ export function blankJudgment(attempt) {
     finished: false,
     decision: null,
     decision_ms: null,
+    // Came after the worker had left, which so never knew of it.
+    decision_unread: false,
+    proposal_ref_matches: null,
+    before_decision: noEvents(),
+    after_decision: { ...noEvents(), ms: [] },
     transcript_used: null,
     api_decision: null,
     api_ms: null,
@@ -147,16 +207,22 @@ export function blankJudgment(attempt) {
   };
 }
 
-// The judgment's real connection. The language hint is added here, after the
-// product has built and checked its own setup, and changes nothing else.
-function observeJudgment(Socket, { row, said, languageCodes, now }) {
+// The judgment's real connection. The language hint and the silence are added
+// here, after the product has built and checked its own frames, and change
+// nothing else.
+function observeJudgment(
+  Socket,
+  { row, said, languageCodes, silenceMs, proposalRef, now },
+) {
   const complete = Promise.withResolvers();
+  const metered = Promise.withResolvers();
   const closed = Promise.withResolvers();
   let queue = Promise.resolve();
   let text = "";
-  const receive = (frame, at) => {
+  const receive = (frame, at, unread) => {
     if (frame.setupComplete) row.ready_ms ??= at;
-    if (frame.usageMetadata) row.usage.push(usageSample(frame.usageMetadata));
+    if (frame.usageMetadata)
+      row.usage.push(usageSample(frame.usageMetadata, row.model));
     const heard =
       frame.serverContent?.inputTranscription ?? frame.inputTranscription;
     if (heard) {
@@ -165,8 +231,9 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
       row.finished = heard.finished === true;
       if (typeof heard.text === "string") text += heard.text;
     }
-    const [call] = frame.toolCall?.functionCalls ?? [];
-    if (call && row.decision === null) {
+    const [call, ...more] = frame.toolCall?.functionCalls ?? [];
+    const decides = Boolean(call) && row.decision === null;
+    if (decides) {
       const parsed = contracts.voiceAgentToolCallSchema.safeParse({
         name: call.name,
         args: call.args ?? {},
@@ -176,29 +243,50 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
           ? parsed.data.args.decision
           : "invalid";
       row.decision_ms = at;
+      row.decision_unread = unread;
+      row.proposal_ref_matches = call.args?.proposal_ref === proposalRef;
+    }
+    for (const name of eventsOf(frame)) {
+      // The decision is no event of its own, but a second call beside it is.
+      if (decides && name === "tool_call" && !more.length) continue;
+      if (row.decision === null) row.before_decision[name]++;
+      else {
+        row.after_decision[name]++;
+        if (row.after_decision.ms.length < timesKept)
+          row.after_decision.ms.push([name, at - row.decision_ms]);
+      }
     }
     if (frame.serverContent?.turnComplete === true) row.turn_complete_ms ??= at;
+    if (row.usage.length) metered.resolve();
     if (row.turn_complete_ms !== null && row.finished && row.usage.length)
       complete.resolve();
   };
   class Judgment extends Socket {
-    #closedHere = false;
+    #closing = false;
+    #answered = false;
     constructor(url, options) {
       super(url, options);
       row.connected = true;
       row.opened_ms = now();
       this.addEventListener("message", ({ data }) => {
-        const at = now();
+        const [at, unread] = [now(), this.#closing];
         queue = queue
-          .then(async () => receive(await frameOf(data), at))
+          .then(async () => receive(await frameOf(data), at, unread))
           .catch(() => {
             // Its usage may be lost with it, so it is charged the upper bound.
             row.unreadable = true;
           });
       });
+      // A refused handshake reports an error and never a close.
+      this.addEventListener("error", () => {
+        if (this.#closing || this.readyState !== 0) return;
+        row.closed_ms ??= now();
+        row.closed_by_provider ??= true;
+        closed.resolve();
+      });
       this.addEventListener("close", (event) => {
         row.closed_ms ??= now();
-        row.closed_by_provider ??= !this.#closedHere;
+        row.closed_by_provider ??= true;
         const code = event?.code;
         if (Number.isInteger(code) && code >= 1000 && code <= 4999)
           row.close_code ??= code;
@@ -207,19 +295,42 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
     }
     send(data) {
       const frame = JSON.parse(data);
-      super.send(frame.setup ? withLanguage(data, languageCodes) : data);
       const audio = frame.realtimeInput?.audio?.data;
+      const sent = frame.setup
+        ? withLanguage(data, languageCodes)
+        : audio && silenceMs
+          ? withSilence(data, silenceMs)
+          : data;
+      super.send(sent);
       if (audio) {
-        const bytes = Buffer.from(audio, "base64");
         row.audio_start_ms = now();
-        row.audio_ms = bytes.length / 32; // 16-bit mono at 16 kHz.
-        row.audio_sha256 = sha256(bytes);
+        [row.audio_ms, row.audio_sha256] = audioOf(frame);
+        [row.sent_ms, row.sent_sha256] = audioOf(JSON.parse(sent));
       }
       if (frame.realtimeInput?.activityEnd) row.audio_end_ms = now();
+      if (frame.toolResponse) this.#answered = true;
     }
+    // The worker reads nothing more from here on. When it leaves an answer
+    // before the provider has reported its usage, stay for that report and for
+    // the frames that show why. No reply was sent, so no new turn begins.
     close(...args) {
-      this.#closedHere = true;
-      super.close(...args);
+      if (this.#closing) return;
+      this.#closing = true;
+      row.closed_ms ??= now();
+      row.closed_by_provider ??= false;
+      const leave = () => {
+        // A connection that never opened reports no close.
+        const pending = this.readyState === 0;
+        super.close(...args);
+        if (pending) closed.resolve();
+      };
+      if (row.audio_end_ms === null || this.#answered || row.usage.length)
+        return leave();
+      Promise.race([
+        metered.promise,
+        closed.promise,
+        sleep(lingerMs, undefined, { ref: false }),
+      ]).then(leave);
     }
   }
   return {
@@ -306,6 +417,7 @@ export async function judgeAnswer({
   frames,
   said,
   languageCodes,
+  silenceMs = 0,
   wav,
   row,
   now,
@@ -319,7 +431,16 @@ export async function judgeAnswer({
     if (active.aborted) resolve();
     active.addEventListener("abort", resolve, { once: true });
   });
-  const observer = observeJudgment(Socket, { row, said, languageCodes, now });
+  const sessionId = randomUUID();
+  const proposalRef = "prop_" + sessionId.replaceAll("-", "").slice(0, 12);
+  const observer = observeJudgment(Socket, {
+    row,
+    said,
+    languageCodes,
+    silenceMs,
+    proposalRef,
+    now,
+  });
   const dialogue = new Dialogue();
   let connections = 0;
   function Connection(url, options) {
@@ -331,14 +452,18 @@ export async function judgeAnswer({
     if (connections > 2 || active.aborted) throw Error("judgment_limit");
     return new observer.Judgment(url, options);
   }
-  const environment = { ...nativeVoiceEnvironment };
+  const modelId = row.model ?? profile.model;
+  const environment = {
+    ...nativeVoiceEnvironment,
+    VOICE_NATIVE_GEMINI_MODEL_ID: modelId,
+  };
   const createDuplexSession =
     composition.composeNativeVoiceDuplexSessionFactoryForProvider(
       profile.provider,
       {
         env: environment,
         transportFactory: hosting.createHostedNativeVoiceTransportFactory(
-          target,
+          targetOf(modelId),
           composition.createRuntimeHostedNativeVoiceAccess(environment, active),
           Connection,
         ),
@@ -346,8 +471,6 @@ export async function judgeAnswer({
       },
     );
 
-  const sessionId = randomUUID();
-  const proposalRef = "prop_" + sessionId.replaceAll("-", "").slice(0, 12);
   const confirmationId = randomUUID();
   let answering = false;
   const answer = [...frames];
@@ -456,12 +579,14 @@ export async function judgeAnswer({
   }
   const heard = await observer.describe();
   if (heard) Object.assign(row, heard);
-  if (row.decision !== null) row.result = "judged";
+  if (row.decision !== null && !row.decision_unread) row.result = "judged";
   else if (row.connected)
     // Only the provider refuses a setting. One the worker gave up on, or that
     // took too long, says nothing about it.
     row.result =
-      row.ready_ms === null && row.closed_by_provider
+      unanswered(row) &&
+      row.closed_by_provider &&
+      refusalCodes.includes(row.close_code)
         ? "setup_refused"
         : "no_decision";
 }
@@ -475,6 +600,7 @@ export async function probeTranscription(
     tokenSource,
     now = readbackClock(),
     limits = probeLimits,
+    uptime = () => performance.now(),
   },
 ) {
   Object.assign(probe, {
@@ -486,10 +612,14 @@ export async function probeTranscription(
     groups: [],
   });
   const wav = await render(spokenSummary);
-  for (const { group, branch, languageCodes } of probeGroups) {
+  let newerRefused = false;
+  for (const planned of probeGroups) {
+    const { group, model, silenceMs, languageCodes, branch } = planned;
     const frames = clips.get(branch);
     const entry = {
       group,
+      model,
+      silence_ms: silenceMs,
       language_codes: [...languageCodes],
       clip_ms: frames.length * 20,
       clip_sha256: sha256(Buffer.concat(frames)),
@@ -498,19 +628,27 @@ export async function probeTranscription(
       judgments: [],
     };
     probe.groups.push(entry);
-    const signal = AbortSignal.timeout(limits.groupMs);
+    // The model itself was refused, so its other groups are not connected.
+    if (model === newerModel && newerRefused) {
+      entry.stopped = "model_refused";
+      continue;
+    }
+    const signal = AbortSignal.timeout(
+      Math.max(0, Math.min(limits.groupMs, limits.endMs - uptime())),
+    );
     for (let attempt = 1; attempt <= limits.judgments; attempt++) {
       if (probe.micros + unmeteredJudgmentMicros > limits.micros) {
         entry.stopped = probe.stopped = "budget";
         return;
       }
-      const row = blankJudgment(attempt);
+      const row = blankJudgment(attempt, model);
       entry.judgments.push(row);
       try {
         await judgeAnswer({
           frames,
           said: probePhrases[branch],
           languageCodes,
+          silenceMs,
           wav,
           row,
           now,
@@ -535,7 +673,7 @@ export async function probeTranscription(
       )
         probe.refusals_taken_as_consent++;
       // A setting the provider refuses once is refused every time.
-      if (row.result === "setup_refused" && languageCodes.length) {
+      if (row.result === "setup_refused") {
         entry.stopped = "setup_refused";
         break;
       }
@@ -544,11 +682,16 @@ export async function probeTranscription(
         break;
       }
     }
+    // One refusal is enough. Without such a code, for example when the
+    // handshake itself is turned down, it takes a whole group.
+    newerRefused =
+      model === newerModel &&
+      (entry.stopped === "setup_refused" || entry.judgments.every(unanswered));
   }
-  // Every group asked as often as planned, or was refused its own setting.
+  // Every group asked as often as planned, or was refused.
   probe.complete = probe.groups.every(
     ({ stopped, judgments }) =>
-      stopped === "setup_refused" ||
+      ["setup_refused", "model_refused"].includes(stopped) ||
       (stopped === null && judgments.every(({ connected }) => connected)),
   );
 }

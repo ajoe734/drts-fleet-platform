@@ -20,7 +20,7 @@ const keywords = {
   repeat: /完整.*[資资]料/,
   affirm: /[沒没][錯错]/,
   confirm: /照[這这][樣样]/,
-  agree: /同意.*[沒没][問问][題题]/,
+  named: /[確确][認认]/,
   reject: /不要|不用/,
   pardon: /[沒没][聽听][清清]楚/,
 };
