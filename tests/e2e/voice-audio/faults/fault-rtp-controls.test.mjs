@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -195,9 +196,6 @@ const COMMANDS = {
   "delete root":
     /^tc qdisc del dev lo root handle (?<handle>[0-9a-f]+:) prio$/u,
 };
-const CHANGES = Object.keys(COMMANDS).filter(
-  (name) => !/^list|^read/u.test(name),
-);
 
 /**
  * What nft and tc do to loopback, as seen with the real ones in the isolated
@@ -284,12 +282,14 @@ function fakeKernel(clock) {
   };
 
   kernel.run = async (file, args) => {
-    assert.ok(Array.isArray(args) && args.every((a) => typeof a === "string"));
     const text = [file, ...args].join(" ");
-    const [name, pattern] =
-      Object.entries(COMMANDS).find(([, known]) => known.test(text)) ??
-      assert.fail(`unexpected command: ${text}`);
+    const known = args.every((argument) => typeof argument === "string");
+    const [name, pattern] = (known &&
+      Object.entries(COMMANDS).find(([, known]) => known.test(text))) || [
+      `unexpected: ${text}`,
+    ];
     kernel.log.push(name);
+    if (!pattern) refuse(name);
     const normal = async () => {
       await new Promise((resolve) => clock.at(clock.now() + 1, resolve));
       const reply = effects[name](pattern.exec(text).groups ?? {});
@@ -311,7 +311,7 @@ function fakeKernel(clock) {
     const late = matched("ip");
     if (late) late.packets++;
     const { netem } = kernel;
-    const packet = { sequence, port, dueMs: clock.now() };
+    const packet = { sequence, port, sentMs: clock.now(), dueMs: clock.now() };
     if (netem && late?.priority === netem.parent.replace(":2", "0002")) {
       packet.dueMs += netem.delay + ((sequence % 3) - 1) * netem.spread;
       if (netem.ordered)
@@ -348,7 +348,7 @@ function rig(options = {}) {
 }
 
 const changes = ({ kernel }) =>
-  kernel.log.filter((name) => CHANGES.includes(name));
+  kernel.log.filter((name) => !/^list|^read/u.test(name));
 function assertNothingLeft({ clock, kernel }) {
   assert.deepEqual(
     kernel.tables.map(({ name }) => name),
@@ -356,6 +356,7 @@ function assertNothingLeft({ clock, kernel }) {
   );
   assert.equal(kernel.root, FREE_ROOT);
   assert.equal(clock.armed(), 0, "no timer is left armed");
+  assert.ok(!kernel.log.some((name) => name.startsWith("unexpected")));
 }
 
 /** What the receiver of one port got, against what was sent to it. */
@@ -415,6 +416,13 @@ if (!isolated) {
             assert.deepEqual(
               late.map((sequence) => sequence % 16),
               kind === "rtp_reorder" ? [9, 9, 9] : [],
+            );
+            const delays = call.kernel.received[port]
+              .map(({ sentMs, dueMs }) => dueMs - sentMs)
+              .filter((delay) => delay > 30); // Less while the queue empties.
+            assert.deepEqual(
+              [...new Set(delays)].sort(),
+              kind === "rtp_reorder" ? [50] : [32, 40, 48],
             );
           }
         }
@@ -593,9 +601,21 @@ if (!isolated) {
         );
         await call.clock.pass(10);
         await refused;
-        const removed = call.controls[kind].remove(trigger, { claimId: CLAIM });
+        // A refusal reserves nothing either.
+        call.kernel.root = FREE_ROOT;
+        const next = call.controls[kind].apply(trigger, {
+          claimId: OTHER_CLAIM,
+          signal,
+        });
         await call.clock.pass(10);
-        assert.equal(await removed, true);
+        await next;
+        const removed = [CLAIM, OTHER_CLAIM].map((claimId) =>
+          call.controls[kind].remove(trigger, { claimId }),
+        );
+        await call.clock.pass(100);
+        assert.deepEqual(await Promise.all(removed), [true, true]);
+        assertNothingLeft(call);
+        Object.assign(call.kernel, { root, log: [] });
 
         const record = call.inject(kind);
         await call.clock.pass(20);
@@ -611,6 +631,66 @@ if (!isolated) {
       }
   });
 
+  test("a claim's qdisc handle is its own, and never one that others get", async () => {
+    const { signal } = new AbortController();
+    const handles = new Set();
+    for (let i = 0; i < 64; i++) {
+      const call = rig();
+      const context = { claimId: randomUUID(), signal };
+      const { apply } = call.controls.rtp_reorder;
+      const applied = apply(schedule("rtp_reorder", 100), context);
+      await call.clock.pass(10);
+      await applied;
+      const major = parseInt(call.kernel.root.handle, 16);
+      // 1: is what people type. The kernel numbers its own from 8000: up.
+      assert.ok(major > 1 && major < 0x8000);
+      handles.add(major);
+    }
+    assert.ok(handles.size > 50);
+  });
+
+  test("a loss never takes a root qdisc away, not even one with its handle", async () => {
+    const { signal } = new AbortController();
+    const context = { claimId: CLAIM, signal };
+    const twin = rig();
+    const applying = twin.controls.rtp_jitter.apply(
+      schedule("rtp_jitter", 100),
+      context,
+    );
+    await twin.clock.pass(10);
+    await applying;
+    const call = rig();
+    const root = { ...twin.kernel.root };
+    call.kernel.root = root;
+    const { apply, remove } = call.controls.rtp_loss;
+    const trigger = schedule("rtp_loss", 100);
+    const done = apply(trigger, context).then(() => remove(trigger, context));
+    await call.clock.pass(50);
+    assert.equal(await done, true);
+    assert.equal(call.kernel.tables.length, 1);
+    assert.equal(call.kernel.root, root);
+  });
+
+  test("another process can remove a fault by its claim", async () => {
+    for (const kind of KINDS) {
+      const call = rig();
+      const trigger = schedule(kind, 100);
+      const { signal } = new AbortController();
+      const context = { claimId: CLAIM, signal };
+      const applied = call.controls[kind].apply(trigger, context);
+      await call.clock.pass(10);
+      await applied;
+      const { clock, kernel } = call;
+      const restarted = createRtpFaultControls({
+        ...{ clock, run: kernel.run, rtpPort },
+      });
+      const removed = restarted[kind].remove(trigger, context);
+      await clock.pass(300);
+      assert.equal(await removed, true);
+      assertNothingLeft(call);
+    }
+  });
+
   test("a root qdisc that appears after the check is not replaced either", async () => {
     for (const kind of DELAYING) {
       const call = rig();
@@ -619,16 +699,24 @@ if (!isolated) {
         call.kernel.root = root;
         return normal();
       };
+      const { signal } = new AbortController();
+      const refused = assert.rejects(
+        call.controls[kind].apply(schedule(kind, 100), {
+          claimId: CLAIM,
+          signal,
+        }),
+        new FaultExecutionCancelled("root_qdisc_in_use"),
+      );
+      await call.clock.pass(30);
+      await refused;
       const record = call.inject(kind);
+      call.kernel.root = FREE_ROOT; // Again it appears only after the check.
       await call.clock.pass(30);
       assert.equal(record.status, "cancelled");
       assert.equal(call.kernel.root, root);
       assert.equal(call.kernel.tables.length, 1);
-      assert.deepEqual(changes(call), [
-        "create table",
-        "add root",
-        "delete table",
-      ]);
+      const undone = ["create table", "add root", "delete table"];
+      assert.deepEqual(changes(call), [...undone, ...undone]);
       // Its own next fault may use the qdisc once it is free.
       Object.assign(call.kernel, { root: FREE_ROOT, on: {} });
       const next = call.inject(kind);
@@ -658,6 +746,51 @@ if (!isolated) {
       assert.equal(next.status, "succeeded");
       assertNothingLeft(call);
     }
+  });
+
+  test("the qdisc is reserved from before its first command until its removal", async () => {
+    for (const [first, second] of [DELAYING, DELAYING.toReversed()]) {
+      const call = rig();
+      const release = Promise.withResolvers();
+      call.kernel.on["create table"] = async (normal) => {
+        await release.promise;
+        return normal();
+      };
+      const running = call.inject(first);
+      await call.clock.pass(10);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const refused = call.inject(second);
+        await call.clock.pass(10);
+        assert.equal(refused.status, "cancelled");
+        assert.deepEqual(changes(call), ["create table"]);
+      }
+      release.resolve();
+      await call.clock.pass(1300);
+      assert.equal(running.status, "succeeded");
+      assertNothingLeft(call);
+    }
+  });
+
+  test("an apply does not start, or stops, once its signal has ended", async () => {
+    for (const kind of KINDS)
+      for (const started of [false, true]) {
+        const call = rig();
+        const ending = new AbortController();
+        call.kernel.on["create table"] = (normal) => {
+          ending.abort();
+          return normal();
+        };
+        if (!started) ending.abort();
+        const trigger = schedule(kind, 100);
+        const context = { claimId: CLAIM, signal: ending.signal };
+        const refused = call.controls[kind].apply(trigger, context).then(
+          () => assert.fail("applied"),
+          (error) => error instanceof FaultExecutionCancelled,
+        );
+        await call.clock.pass(20);
+        assert.equal(await refused, !started);
+        assert.deepEqual(changes(call), started ? ["create table"] : []);
+      }
   });
 
   const installing = (kind) =>
@@ -946,6 +1079,7 @@ if (!isolated) {
       const before = reads();
       ending.abort();
       await ended;
+      if (moment === "waiting") assert.equal(call.clock.armed(), 0);
       await call.clock.pass(100);
       assert.equal(reads(), before);
       assert.equal(call.clock.armed(), 0);
@@ -1213,6 +1347,7 @@ if (isolated) {
         measurements.push({
           ...{ kind, direction, port, affectedPackets },
           activeMs: atMs - record.dispatchedAtMs,
+          removalMs: record.settledAtMs - atMs,
           verdict,
           ports: measured,
         });

@@ -83,7 +83,7 @@ export function createRtpFaultControls({
     if (typeof claimId !== "string" || !UUID.test(claimId))
       throw new FaultExecutionCancelled("invalid_claim_id");
     if (!claims.has(claimId)) {
-      const claim = {
+      claims.set(claimId, {
         table: `fault_${claimId.replaceAll("-", "_")}`,
         major: qdiscMajor(claimId),
         applying: false,
@@ -91,11 +91,8 @@ export function createRtpFaultControls({
         rooted: false, // So was the one that adds the root qdisc.
         stopped: false,
         command: null,
-        removal: null,
         installed: Promise.withResolvers(),
-      };
-      claim.installed.promise.catch(() => {}); // Nobody may be observing.
-      claims.set(claimId, claim);
+      });
     }
     return claims.get(claimId);
   }
@@ -104,9 +101,7 @@ export function createRtpFaultControls({
     const list = JSON.parse(
       await run("tc", ["-s", "-j", "qdisc", "show", "dev", "lo"]),
     );
-    const root = list.find((qdisc) => qdisc.root === true);
-    if (!root) throw new Error("root_qdisc_unreadable");
-    return { list, root };
+    return { list, root: list.find((qdisc) => qdisc.root === true) };
   }
 
   /** The family of the claim's table, or undefined when there is no table. */
@@ -164,7 +159,6 @@ export function createRtpFaultControls({
         const { kind: present, handle } = (await readQdiscs()).root;
         if (present === "noqueue" || handle === `${major}:`) throw error;
         // Another process was faster. The kernel never replaces its qdisc.
-        claim.rooted = false;
         await removeClaim(claim);
         throw new FaultExecutionCancelled("root_qdisc_in_use");
       }
@@ -206,10 +200,11 @@ export function createRtpFaultControls({
     if (!(await isGone())) throw new Error("not_removed", { cause });
   }
 
-  async function clean(claim) {
+  async function removeClaim(claim) {
     const { table, major } = claim;
-    // A command that was already started can still take effect. No other one
-    // follows it, because the claim is stopped.
+    // No other command of the apply follows, but the one that was already
+    // started can still take effect.
+    claim.stopped = true;
     await Promise.allSettled([claim.command]);
     const family = await readTable(claim);
     if (family === "ip" || claim.rooted) {
@@ -232,14 +227,6 @@ export function createRtpFaultControls({
     return true;
   }
 
-  function removeClaim(claim) {
-    claim.stopped = true;
-    claim.removal ??= clean(claim).finally(() => {
-      claim.removal = null;
-    });
-    return claim.removal;
-  }
-
   function control(kind) {
     const required = requiredPackets[kind] ?? KINDS[kind].requiredPackets;
     return Object.freeze({
@@ -250,16 +237,13 @@ export function createRtpFaultControls({
         claim.applying = true;
         try {
           await install(kind, claim, trigger, signal);
-          claim.installed.resolve();
         } catch (error) {
-          claim.installed.reject(error);
-          if (claim.changed && !(error instanceof FaultExecutionCancelled))
-            throw error;
+          const refused = error instanceof FaultExecutionCancelled;
+          if (claim.changed && !refused) throw error;
           if (rootClaim === claim) rootClaim = null;
-          throw error instanceof FaultExecutionCancelled
-            ? error
-            : new FaultExecutionCancelled("not_applied");
+          throw refused ? error : new FaultExecutionCancelled("not_applied");
         }
+        claim.installed.resolve();
       },
 
       async affected({ callIdHash, direction, channelIdHash }, context) {
