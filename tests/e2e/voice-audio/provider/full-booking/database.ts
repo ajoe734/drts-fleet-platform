@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ServiceProductRepository } from "../../../../../apps/api/src/modules/service-product/service-product.repository";
 import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { bindVoiceAudioReadback } from "../../api-db/readback";
 import type { VoiceAudioDatabaseRun } from "../../api-db/postgres-run";
@@ -169,12 +170,21 @@ export async function capturePresentation(
     proposal.operationRef !== slot.operation_ref
   )
     throw Error("unbound_proposal");
+  // The proposal names no catalog revision. Pin both before the caller answers.
+  const { policy, record: product } = await new ServiceProductRepository(
+    run.database,
+  ).findRuntimeContext("ordinary_taxi", "taxi_realtime");
+  if (!policy || !product) throw Error("unbound_catalog");
   return {
     callId: slot.call_id,
     playbackId: slot.readback_playback_id,
     playbackGeneration: armed.generation,
     playbackSequence: armed.sequence,
     armedAtInputEpoch: slot.input_epoch,
+    catalog: {
+      runtimePolicyUpdatedAt: policy.updatedAt,
+      serviceProductUpdatedAt: product.updatedAt,
+    },
     proposal,
   };
 }
