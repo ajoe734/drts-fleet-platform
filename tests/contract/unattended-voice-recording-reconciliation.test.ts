@@ -8,11 +8,10 @@ import {
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 const root = resolve(__dirname, "../..");
 const verification = join(root, "operations/verification");
-const verifier = join(verification, "unattended-voice-eval.mjs");
 const cli = join(verification, "unattended-voice-recording-reconciliation.mjs");
 const sha = (bytes: Buffer | string) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -849,15 +848,15 @@ describe.concurrent(
       );
 
       it.each([
-        ["authority", "LIVE_AUTHORITY"],
-        ["executor", "HOSTED_EVIDENCE"],
-        ["carrierLedger", "CARRIER_LEDGER"],
-        ["providerLedger", "PROVIDER_LEDGER"],
-        ["trust", "SOURCE_TRUST_ROOT"],
-        ["carrier", null],
-        ["provider", null],
-        ["human", null],
-        ["gcp", null],
+        "authority",
+        "executor",
+        "carrierLedger",
+        "providerLedger",
+        "trust",
+        "carrier",
+        "provider",
+        "human",
+        "gcp",
       ] as const)(
         "refuses a recording signer that is the %s key",
         async (signer) => {
