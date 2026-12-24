@@ -113,13 +113,13 @@
 | (1) 不重複唸，司機內容完整         | `spokenNotes`、`sayStop`                              | 重複唸 → 只唸地址與新資訊                         | offline「does not repeat the address」；PG 第 1 項           | 無                         |
 | (1) 矛盾必須唸出                   | `SpokenNote.must`                                     | 未縮短時舊版也會唸；縮短時舊版無此行為 → 一律保留 | offline「what contradicts the address…」；PG 第 2 項         | 無法辨識的地標矛盾，見下節 |
 | (2) 上限與固定縮短                 | `estimateReadbackMs`、`fitReadback`                   | 無上限 → 24 種組合中 22 種放得下，2 種回報過長    | offline「holds for 24 combinations」                         | 正式語音實測               |
-| (2) 過長不建立確認                 | `savePreparedProposal`、`presentProposalConfirmation` | 照樣建立 → 不寫入                                 | offline「asks for a shorter…」；PG 第 4、5 項                | 跨產品換車，見下節         |
+| (2) 過長不建立確認                 | `savePreparedProposal`、`presentProposalConfirmation` | 照樣建立 → 不寫入                                 | offline「asks for a shorter…」；PG 第 5、6 項                | 跨產品換車，見下節         |
 | (3) 語速以文件與紀錄推估           | `SYLLABLE_MS`、`MAX_READBACK_MS`                      | 不適用                                            | 上一節                                                       | 正式語音實測（需付費）     |
 | 同路不同門牌、上下車同路、多項需求 | 同上                                                  | 同上                                              | offline `CONTRADICTIONS`、「one stop's address…」、24 種組合 | 無                         |
 | 改單與預約                         | `handlePrepareBookingChange`、`handlePrepareBooking`  | 改單不唸地址 → 唸新地址                           | offline「changing a booking」；PG 第 1、3 項                 | 無                         |
-| 覆誦、確認、訂單一致               | 以上全部                                              | PG 5 項全失敗 → 全過                              | `readback.postgres.test.ts`                                  | 無                         |
+| 覆誦、確認、訂單一致               | 以上全部                                              | PG 原 5 項全失敗 → 全過                           | `readback.postgres.test.ts`                                  | 無                         |
 
-舊版執行同一批 52 項：39 失敗、13 通過。其中 9 項只因舊版沒有 `estimateReadbackMs`
+第一輪時，舊版執行當時的 52 項：39 失敗、13 通過。其中 9 項只因舊版沒有 `estimateReadbackMs`
 而失敗，**不算行為重現**；其餘 30 項是舊版行為不符。
 
 PG 測試使用正式 migration、正式 repository 與工具流程，只替換地理供應商、電話媒體與派車
@@ -127,25 +127,27 @@ PG 測試使用正式 migration、正式 repository 與工具流程，只替換�
 
 ## 執行結果
 
-受測版本 `26e3991c339a1e2ef2708044848d99b9f4a5cf20`（之後只新增本 README），環境為開發
-VM，PostgreSQL 為本輪自建的暫存容器（postgis 16-3.4，已移除）。
+受測的產品程式版本為 `498de597e`，之後只新增測試與本 README。環境為開發 VM，PostgreSQL 為本輪
+自建的暫存容器（postgis 16-3.4，已移除）。
 
-| 檢查                                                           | 結果                         |
-| -------------------------------------------------------------- | ---------------------------- |
-| 本目錄：離線 47 項、真 PostgreSQL 5 項                         | 52 通過                      |
-| `tests/unit/voice-*`、`uv-exec*`、`audit-voice*`（不接資料庫） | 7,388 通過、2 逾時、170 略過 |
-| 上述 2 項逾時單獨重跑                                          | 通過                         |
-| 語音單元中需要 PostgreSQL 的檔案                               | 160 通過、15 略過            |
-| `tests/integration/voice-customer-service/**`（真 PostgreSQL） | 373 通過、3 失敗、4 略過     |
-| `apps/api` 與本目錄的 `tsc`；修改檔案的 eslint、prettier       | 通過                         |
-| root 全量 typecheck、同 SHA hosted CI                          | 本機未跑，由 CI 執行         |
+| 檢查                                                           | 結果                                  |
+| -------------------------------------------------------------- | ------------------------------------- |
+| 本目錄：離線 82 項、真 PostgreSQL 6 項                         | 88 通過                               |
+| `tests/unit/voice-*`、`uv-exec*`、`audit-voice*`（不接資料庫） | 7,852 通過、10 失敗、171 略過、2 todo |
+| 語音單元中另外 3 個需要 PostgreSQL 的檔案                      | 143 通過                              |
+| `tests/integration/voice-customer-service/**`（真 PostgreSQL） | 373 通過、3 失敗、4 略過              |
+| `tests/contract/**` 與地理相關單元測試                         | 765 通過、2 略過                      |
+| 修改檔案與本目錄的 `tsc`、eslint、prettier                     | 通過                                  |
+| root 全量 typecheck、同 SHA hosted CI                          | 本機未跑，由 CI 執行                  |
 
-- **3 項失敗與 4 項略過**：退款 VA-B09、VA-B10（2 項）與 `w7-r03-rebook` 都限定在 GitHub
-  環境執行，本機無法驗證。失敗訊息為
-  `Refund PostgreSQL probes require GitHub-hosted execution`。
-- **2 項逾時**：機器同時有其他工作，超過單項 5 秒上限。`callback-null-deadline.test.tsx`
-  是網頁畫面測試，不載入本卡修改的檔案；同機舊版 `6d8cacca4` 兩次都逾時，本候選另跑兩次
-  都通過。`main-confirmation-readback-wiring` 單獨重跑 9 項全過。
+- **單元測試 10 項失敗都與執行時間有關**，當時機器負載為 14 至 25（8 核心，另有其他工作）：
+  - `voice-dialogue-snapshot-persistence`、`no-audio-readback-stall` 各 1 項：重跑通過。
+  - `callback-null-deadline.test.tsx` 1 項：超過單項 5 秒上限，重跑仍逾時；上限放寬到 30 秒即通過。
+  - `main-session-preempt` 7 項：重跑兩次，每次失敗的項目不同（2 項、1 項），每一項都至少通過
+    一次，但**本機沒有一次全檔通過**。前一候選的審查也遇到同檔 7 項失敗。
+  - 後兩個檔案不載入 `apps/api`，與本卡修改無關；最終以同 SHA hosted CI 為準。
+- **整合測試 3 項失敗與 4 項略過**：退款 VA-B09、VA-B10 與 `w7-r03-rebook` 都限定在 GitHub 環境
+  執行，本機無法驗證。失敗訊息為 `Refund PostgreSQL probes require GitHub-hosted execution`。
 
 重跑方式：
 
@@ -159,6 +161,8 @@ UV_BOOKING_TEST_DATABASE_URL=postgresql://… \
 
 - **無法辨識的地標矛盾可能不唸**。道路、門牌、行政區的矛盾靠文字規則辨識。兩個不同的
   店名無法判斷，縮到最後一級時會省略，並說「其他描述會交給司機。」。
+- **沒有路名、門牌或行政區的否定句可能不唸**，例如「不要停在便利商店門口」。放不下時整句省略，
+  同樣說「其他描述會交給司機。」，不會只唸出後半句。
 - **建單完整措辭仍唸原始時間格式**。範圍外的 VA-B02 重播
   （`voice-w7-sip-replay-prep/replay.ts`）要求該格式；回撥時段同樣受
   `voice-customer-service/callback-null-deadline-verifier-bridge.test.ts` 限制。要全面
