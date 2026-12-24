@@ -90,6 +90,9 @@ export interface NativePbxAudioPort {
 export interface NativeVoiceToolCallMeta {
   readonly sourceUtteranceRefs: readonly string[];
   readonly confirmationUtterance?: NativeConfirmationUtterance;
+  /** Judged on Gemini's separate connection, which can end at any time. Such
+   * a confirm must never reach the API without `confirmationUtterance`. */
+  readonly isolatedConfirmation?: boolean;
   /** Rechecked after asynchronous session and capability lookups. */
   readonly isConfirmationCurrent?: (leaseEpoch: number) => boolean;
   /** What the caller was independently heard to say in exactly this answer.
@@ -2768,6 +2771,7 @@ export class NativeVoiceCallRoute {
         providerConnectionGeneration,
         isConnectionCurrent,
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
+        ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
         sourceUtteranceRefs: confirming
           ? evidence
             ? [evidence.sourceUtteranceRef]
