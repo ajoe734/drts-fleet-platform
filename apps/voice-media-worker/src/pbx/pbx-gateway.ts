@@ -575,7 +575,8 @@ export class PbxGateway extends EventEmitter {
     const carrierChannelId = this.controller.getHandoffCarrierChannel(sessionId);
     if (!carrierChannelId) return { status: "caller_ended" };
     if (!api?.reservePbxHandoff || signal.aborted || !authority.capabilityToken ||
-        !Number.isSafeInteger(authority.leaseEpoch) || authority.leaseEpoch < 1) return { status: "unavailable" };
+        // A caller who waits with the AI still has the lease of admission: 0.
+        !Number.isSafeInteger(authority.leaseEpoch) || authority.leaseEpoch < 0) return { status: "unavailable" };
 
     const recordOrigin = api.recordPbxDialOrigin;
     const agentChannelId = recordOrigin ? randomUUID() : undefined;
@@ -1145,7 +1146,15 @@ export class PbxGateway extends EventEmitter {
           const { session } = await api.getSession(sessionId, signal);
           const pending = isWaitingOrPendingHandoffSession(session);
           const human = recovery && session.dialogState === "human_controlled" && session.controlOwner === "human";
-          if (session.voiceSessionId !== sessionId || session.mediaState !== "active" || (!pending && !human)) return;
+          // No human was asked for yet, but that request may still be on its
+          // way. The API saves the hangup and settles the request itself.
+          const unqueued = !recovery && session.controlOwner === "ai" && session.conversationMode === "active" &&
+            session.dialogState !== "handoff_wait" && session.dialogState !== "closed";
+          // Only a call with attached media gets here without `recovery`, so
+          // `connecting` is a call that has written nothing since, or one
+          // that was already waiting before #4418.
+          const attached = session.mediaState === "active" || (!recovery && session.mediaState === "connecting");
+          if (session.voiceSessionId !== sessionId || !attached || (!pending && !human && !unqueued)) return;
           const capability = await api.issueCapability({
             voiceSessionId: sessionId, resourceScopeId: session.resourceScopeId,
             routeProfileVersion: session.routeProfileVersion, leaseEpoch: session.leaseEpoch, scopes: ["session_execute"],
@@ -1158,7 +1167,7 @@ export class PbxGateway extends EventEmitter {
               ...(recovery ? { recovery: recovery.proof, observedInstance: recovery.observedInstance } : {}),
             }, signal,
           );
-          if (result.sessionClosed) return;
+          if (result.sessionClosed || unqueued) return;
         } catch {
           // The current lease and exact carrier are checked again after any lost reply.
         }

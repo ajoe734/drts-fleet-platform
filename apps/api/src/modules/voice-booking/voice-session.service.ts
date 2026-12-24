@@ -101,6 +101,40 @@ export function confirmedMediaPatch(
     : {};
 }
 
+/** Marks the exact live inbound PBX leg ended. The caller holds the session
+ * row lock and has matched the leg to it. */
+export async function endInboundCarrierLeg(
+  session: Pick<
+    VoiceSessionRecord,
+    "voiceSessionId" | "providerAccountId" | "providerCallId"
+  >,
+  carrierLegId: string,
+  occurredAt: string,
+  executor: VoiceQueryExecutor,
+): Promise<void> {
+  const leg = await executor.query<{ leg_id: string }>(
+    `UPDATE voice.call_leg
+       SET ended_at = GREATEST(started_at, $5::timestamptz)
+     WHERE leg_id = $1 AND voice_session_id = $2 AND provider_account_id = $3
+       AND provider_leg_id = $4 AND leg_role = 'inbound_carrier' AND ended_at IS NULL
+     RETURNING leg_id`,
+    [
+      carrierLegId,
+      session.voiceSessionId,
+      session.providerAccountId,
+      session.providerCallId,
+      occurredAt,
+    ],
+  );
+  if (leg.rows[0]?.leg_id !== carrierLegId) {
+    throw new ApiRequestError(
+      409,
+      "VOICE_SESSION_NOT_OWNER",
+      "The exact inbound PBX carrier leg could not be closed.",
+    );
+  }
+}
+
 export type ControlCutoff = {
   mediaEpoch: number;
   controlSequence: number;
@@ -253,6 +287,8 @@ export interface CloseSessionWithFinalizeRecordingCommand {
   expectedSessionVersion: number;
   expectedLeaseEpoch?: number | undefined;
   pbxCarrierLegId?: string | undefined;
+  /** The hangup was handled first and already ended `pbxCarrierLegId`. */
+  pbxCarrierLegAlreadyEnded?: true | undefined;
   closeEvent?:
     | {
         source?: string | undefined;
@@ -1268,27 +1304,13 @@ export class VoiceSessionService {
             "VOICE_API_UNREACHABLE",
             "Closing a PBX leg requires durable storage.",
           );
-        const leg = await tx.query<{ leg_id: string }>(
-          `UPDATE voice.call_leg
-             SET ended_at = GREATEST(started_at, $5::timestamptz)
-           WHERE leg_id = $1 AND voice_session_id = $2 AND provider_account_id = $3
-             AND provider_leg_id = $4 AND leg_role = 'inbound_carrier' AND ended_at IS NULL
-           RETURNING leg_id`,
-          [
+        if (!command.pbxCarrierLegAlreadyEnded)
+          await endInboundCarrierLeg(
+            session,
             command.pbxCarrierLegId,
-            session.voiceSessionId,
-            session.providerAccountId,
-            session.providerCallId,
             occurredAt,
-          ],
-        );
-        if (leg.rows[0]?.leg_id !== command.pbxCarrierLegId) {
-          throw new ApiRequestError(
-            409,
-            "VOICE_SESSION_NOT_OWNER",
-            "The exact inbound PBX carrier leg could not be closed.",
+            tx,
           );
-        }
       }
 
       // 1. Insert session event
