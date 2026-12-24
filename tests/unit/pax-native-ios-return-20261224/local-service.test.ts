@@ -609,6 +609,103 @@ describe("waiting for a page without reading the screen", () => {
   });
 });
 
+describe("waiting for a cold start without reading the screen", () => {
+  /** `control`, plus whether the answer has arrived yet. */
+  function startWaiting() {
+    const state = { answered: false };
+    const answer = control("wait/cold_start").then((reply) => {
+      state.answered = true;
+      return reply;
+    });
+    return { state, answer };
+  }
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  it("answers once the App has sent a request, not before", async () => {
+    await control("scenario/cold_start_signed_out");
+    await control("mark/cold_start");
+    const { state, answer } = startWaiting();
+    await pause();
+    expect(state.answered).toBe(false);
+    await new AppUnderTest().auth.getProviders();
+    expect(await answer).toEqual({ served: true });
+  });
+
+  it("does not count what the App or a web page sent before the marker", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    await control("scenario/cold_start_signed_in");
+    await send(await app.bind());
+    await control("mark/cold_start");
+    // Safari may still load something after the marker; that is not the App.
+    await send(
+      `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`,
+    );
+    const { state, answer } = startWaiting();
+    await pause();
+    expect(state.answered).toBe(false);
+    await app.passenger.getAccount();
+    expect(await answer).toEqual({ served: true });
+  });
+
+  it("counts from the last marker and only in its own scenario", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/cold_start_signed_out");
+    await control("mark/cold_start");
+    await app.auth.getProviders();
+    expect(await control("wait/cold_start")).toEqual({ served: true });
+    await control("mark/cold_start");
+    expect(await control("wait/cold_start")).toEqual({ served: false });
+    await control("scenario/cold_start_signed_in");
+    await app.auth.getProviders();
+    expect(await control("wait/cold_start")).toEqual({ served: false });
+  });
+
+  it("reports an App that never starts, and the scenario still fails", async () => {
+    await control("scenario/cold_start_signed_out");
+    await control("mark/cold_start");
+    expect(await control("wait/cold_start")).toEqual({ served: false });
+    const scenario = buildReceipt({
+      build: {},
+      ui: { cold_start_signed_out: "failed" },
+      events: service.events,
+    }).scenarios[0];
+    expect(scenario).toMatchObject({
+      scenario: "cold_start_signed_out",
+      screen: "failed",
+      problems: ["missing: sign-in options read after the cold start"],
+      passed: false,
+    });
+  });
+
+  it("gives up after 3 minutes unless told otherwise", async () => {
+    vi.useFakeTimers();
+    try {
+      const { handleControl } = createLocalService({ webPort: 0 });
+      let reply = "";
+      const ask = (url: string) =>
+        handleControl(
+          { url, method: "GET", resume: () => {} } as any,
+          {
+            destroyed: false,
+            writeHead: () => {},
+            end: (body: string) => (reply = body),
+          } as any,
+        );
+      ask("/scenario/cold_start_signed_out");
+      ask("/mark/cold_start");
+      reply = "";
+      ask("/wait/cold_start");
+      await vi.advanceTimersByTimeAsync(179_000);
+      expect(reply).toBe("");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(JSON.parse(reply)).toEqual({ served: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("the receipt", () => {
   const build = { commit: "a".repeat(40) };
   const allScreens = Object.fromEntries(
@@ -710,13 +807,42 @@ describe("the simulator flow and the checks describe the same steps", () => {
     for (const label of wanted) expect(flow).toContain(`'/mark/${label}'`);
   });
 
-  it("waits only for pages the local service knows", async () => {
-    const pages = [...flow.matchAll(/'\/wait\/(\w+)'/g)].map((m) => m[1]!);
-    expect(new Set(pages)).toEqual(
-      new Set(["login_page", "card_form", "three_ds_page", "return_page"]),
+  it("waits only for what the local service knows", async () => {
+    const waits = [...flow.matchAll(/'\/wait\/(\w+)'/g)].map((m) => m[1]!);
+    expect(new Set(waits)).toEqual(
+      new Set([
+        "login_page",
+        "card_form",
+        "three_ds_page",
+        "return_page",
+        "cold_start",
+      ]),
     );
-    // `control` expects 200; an unknown page would answer 404 at once.
-    for (const page of new Set(pages)) await control(`wait/${page}`);
+    // `control` expects 200; an unknown name would answer 404 at once.
+    for (const name of new Set(waits)) await control(`wait/${name}`);
+  });
+
+  it("waits for each cold start after opening the link, then reads the screen", () => {
+    const starts = flow.split("'/mark/cold_start'").slice(1);
+    expect(starts).toHaveLength(2);
+    const [signedOut, signedIn] = starts.map((rest) =>
+      rest
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trim())
+        .join("\n"),
+    );
+    const open = "- tapOn:\ntext: Open\noptional: true\n";
+    const wait = "- evalScript: ${http.get(CONTROL + '/wait/cold_start')}\n";
+    const see = (id: string) =>
+      `- extendedWaitUntil:\nvisible:\nid: ${id}\ntimeout: 90000\n`;
+    const link = `- openLink: ${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed\n`;
+    const tap = "- tapOn: 返回 App 付款方式\n";
+    const steps = (first: string, id: string) => first + open + wait + see(id);
+    const outSteps = steps(link, "auth-oauth-line");
+    const inSteps = steps(tap, "native-passenger-application");
+    expect(signedOut!.slice(0, outSteps.length)).toBe(outSteps);
+    expect(signedIn!.slice(0, inSteps.length)).toBe(inSteps);
   });
 
   it("opens the return address that the App declares", () => {

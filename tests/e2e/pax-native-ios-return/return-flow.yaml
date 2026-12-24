@@ -1,8 +1,9 @@
 # One scenario per run; run-simulator.sh passes SCENARIO and CONTROL.
 # What the server saw is judged by local-service.mjs, not here. A marker is sent
 # just before each step whose place in the request order matters. `/wait/` returns
-# once the server has sent that page (or after 3 minutes): the screen is left
-# alone while a web view starts. The step after it still decides on the screen.
+# once the server has sent that page, or for `cold_start` once the App has sent a
+# request (or after 3 minutes): the screen is left alone while a web view or the
+# App starts. The step after it still decides on the screen.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-ios-return
 ---
@@ -17,6 +18,7 @@ name: pax-native-ios-return
       - tapOn:
           text: Open
           optional: true
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
       - extendedWaitUntil:
           visible:
             id: auth-oauth-line
@@ -232,6 +234,7 @@ name: pax-native-ios-return
       - tapOn:
           text: Open
           optional: true
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
       - extendedWaitUntil:
           visible:
             id: native-passenger-application
