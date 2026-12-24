@@ -977,7 +977,11 @@ describe("runSelfProvisionedApproval", () => {
 
   it.each([
     ["pwd_login_bad_role", "approver_login_password", [pwdToken]],
-    ["totp_login_missing_otp_amr", "approver_login_totp", [pwdToken, totpToken]],
+    [
+      "totp_login_missing_otp_amr",
+      "approver_login_totp",
+      [pwdToken, totpToken],
+    ],
     [
       "recovery_login_missing_otp_amr",
       "approver_totp_reset",
