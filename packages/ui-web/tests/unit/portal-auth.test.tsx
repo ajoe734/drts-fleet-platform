@@ -17,6 +17,10 @@ import {
   PortalTotpSetupPanel,
 } from "../../src/portal-auth";
 import type { PortalAuthMessages } from "../../src/portal-auth.types";
+import { buildPortalAuthMessages as buildAgencyMessages } from "../../../../apps/agency-portal-web/lib/portal-auth-messages";
+import { buildPortalAuthMessages as buildEnterpriseMessages } from "../../../../apps/enterprise-dispatch-web/lib/portal-auth-messages";
+import { buildPortalAuthMessages as buildFleetMessages } from "../../../../apps/fleet-partner-portal-web/lib/portal-auth-messages";
+import { buildPortalAuthMessages as buildTenantMessages } from "../../../../apps/tenant-console-web/lib/portal-auth-messages";
 
 const messages: PortalAuthMessages = {
   emailLabel: "Email",
@@ -46,7 +50,15 @@ const messages: PortalAuthMessages = {
   passwordMismatch: "Passwords do not match.",
   passwordSaved: "Your password has been saved.",
   busy: "Working...",
-  genericError: "Something went wrong. Please try again.",
+  genericError: "Wrong email or password.",
+  operationFailed: "The operation failed.",
+  passwordPolicyViolation: "The password breaks the rules.",
+  resetLinkInvalid: "The reset link is no longer valid.",
+  invitationDenied: "The invitation is no longer valid.",
+  passwordLoginUnavailable: "Password sign-in is unavailable.",
+  totpConfirmationFailed: "The code was not accepted.",
+  totpNotConfirmed: "Two-factor setup is not finished.",
+  mfaRequired: "A recent two-factor sign-in is needed.",
   backToLogin: "Back to login",
   totpEnrollTitle: "Set up two-factor authentication",
   totpEnrollDescription: "Use an authenticator app to generate codes.",
@@ -169,7 +181,9 @@ describe("PortalPasswordLoginForm", () => {
     fireEvent.change(passwordInput, { target: { value: "my-password" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
 
-    await screen.findByRole("alert");
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      messages.genericError,
+    );
     expect(passwordInput.value).toBe("my-password");
     expect(screen.getByLabelText("Authenticator code")).toBeTruthy();
   });
@@ -383,7 +397,9 @@ describe("PortalInvitationPasswordForm", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Save password" }));
 
-    await screen.findByRole("alert");
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      messages.invitationDenied,
+    );
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -496,7 +512,7 @@ describe("PortalAccountSecurityPanel", () => {
       screen.getByRole("button", { name: "Sign out this device" }),
     );
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "This session is not yours.",
+      messages.operationFailed,
     );
     expect(screen.queryByText(messages.sessionRevoked)).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -504,7 +520,13 @@ describe("PortalAccountSecurityPanel", () => {
     fireEvent.click(
       screen.getByRole("button", { name: messages.revokeAllSessions }),
     );
-    expect(await screen.findByText("Sign-out is unavailable.")).toBeTruthy();
+    // The click clears the first alert, so this one belongs to the 503.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      messages.operationFailed,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(window.location.reload).not.toHaveBeenCalled();
   });
 
   it("does not present an unreadable session list as an empty one", async () => {
@@ -525,7 +547,7 @@ describe("PortalAccountSecurityPanel", () => {
       />,
     );
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "Sessions are unavailable.",
+      messages.operationFailed,
     );
     expect(screen.queryByText(messages.sessionsEmpty)).toBeNull();
   });
@@ -606,7 +628,324 @@ describe("PortalAccountSecurityPanel", () => {
       screen.getByRole("button", { name: "Regenerate recovery codes" }),
     );
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "Trusted multi-factor authentication is required for this action.",
+      messages.mfaRequired,
     );
+  });
+});
+
+/**
+ * The ten places that report a failed call, driven with the four portals'
+ * real zh/en copy. Whatever the server writes in its English `message`, the
+ * page shows the portal's own text.
+ */
+const PORTALS = {
+  agency: buildAgencyMessages,
+  enterprise: buildEnterpriseMessages,
+  fleet: buildFleetMessages,
+  tenant: buildTenantMessages,
+};
+const SERVER_MESSAGE = "Raw English text written by the server.";
+const SESSION_LIST = [
+  { session_id: "s1", realm: "agency", is_current: true },
+  { session_id: "s2", realm: "agency", is_current: false },
+];
+
+type CallSite = {
+  /** Password sign-in keeps the credentials copy; everything else is neutral. */
+  fallback: "genericError" | "operationFailed";
+  /** Answers before the failing one, in call order. */
+  before: unknown[];
+  drive: (m: PortalAuthMessages) => void | Promise<void>;
+};
+
+function fill(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+function press(name: string) {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
+function submitInvitation(m: PortalAuthMessages) {
+  render(
+    <PortalInvitationPasswordForm
+      messages={m}
+      endpoint="/accept"
+      loginEndpoint="/login"
+      token="invite-token"
+      successHref="/"
+    />,
+  );
+  fill(m.emailLabel, "new@example.com");
+  fill(m.newPasswordLabel, "a-new-password-1");
+  fill(m.confirmPasswordLabel, "a-new-password-1");
+  press(m.savePassword);
+}
+
+function renderTotp(m: PortalAuthMessages) {
+  render(
+    <PortalTotpSetupPanel
+      messages={m}
+      enrollEndpoint="/enroll"
+      confirmEndpoint="/confirm"
+    />,
+  );
+  press(m.startTotpEnrollment);
+}
+
+function renderSecurity(m: PortalAuthMessages) {
+  render(
+    <PortalAccountSecurityPanel
+      messages={m}
+      sessionsEndpoint="/sessions"
+      sessionRevokeBase="/sessions"
+      logoutAllEndpoint="/logout-all"
+      totpSetupHref="/totp"
+      totpRegenerateRecoveryCodesEndpoint="/regenerate"
+    />,
+  );
+}
+
+const CALL_SITES: Record<string, CallSite> = {
+  "password sign-in": {
+    fallback: "genericError",
+    before: [],
+    drive: (m) => {
+      render(
+        <PortalPasswordLoginForm
+          messages={m}
+          endpoint="/login"
+          forgotPasswordHref="/forgot-password"
+          successHref="/"
+        />,
+      );
+      fill(m.emailLabel, "user@example.com");
+      fill(m.passwordLabel, "a-password");
+      press(m.signIn);
+    },
+  },
+  "sign-in after accepting an invitation": {
+    fallback: "genericError",
+    before: [{ accepted: true }],
+    drive: submitInvitation,
+  },
+  "accept an invitation": {
+    fallback: "operationFailed",
+    before: [],
+    drive: submitInvitation,
+  },
+  "reset a password": {
+    fallback: "operationFailed",
+    before: [],
+    drive: (m) => {
+      render(
+        <PortalResetPasswordForm
+          messages={m}
+          endpoint="/reset"
+          token="reset-token"
+          successHref="/login"
+        />,
+      );
+      fill(m.newPasswordLabel, "a-new-password-1");
+      fill(m.confirmPasswordLabel, "a-new-password-1");
+      press(m.savePassword);
+    },
+  },
+  "start TOTP setup": {
+    fallback: "operationFailed",
+    before: [],
+    drive: renderTotp,
+  },
+  "confirm TOTP setup": {
+    fallback: "operationFailed",
+    before: [{ otpauth_uri: "otpauth://totp/x", secret: "ABC" }],
+    drive: async (m) => {
+      renderTotp(m);
+      await screen.findByLabelText(m.confirmTotpCodeLabel);
+      fill(m.confirmTotpCodeLabel, "123456");
+      press(m.confirmTotp);
+    },
+  },
+  "read the session list": {
+    fallback: "operationFailed",
+    before: [],
+    drive: renderSecurity,
+  },
+  "sign out one device": {
+    fallback: "operationFailed",
+    before: [{ data: SESSION_LIST }],
+    drive: async (m) => {
+      renderSecurity(m);
+      fireEvent.click(
+        await screen.findByRole("button", { name: m.revokeSession }),
+      );
+    },
+  },
+  "sign out everywhere": {
+    fallback: "operationFailed",
+    before: [{ data: SESSION_LIST }],
+    drive: async (m) => {
+      renderSecurity(m);
+      await screen.findByRole("button", { name: m.revokeSession });
+      press(m.revokeAllSessions);
+    },
+  },
+  "regenerate recovery codes": {
+    fallback: "operationFailed",
+    before: [{ data: SESSION_LIST }],
+    drive: async (m) => {
+      renderSecurity(m);
+      await screen.findByRole("button", { name: m.revokeSession });
+      press(m.regenerateRecoveryCodes ?? m.recoveryCodesTitle);
+    },
+  },
+};
+
+async function alertAfter(
+  site: CallSite,
+  m: PortalAuthMessages,
+  failure: unknown,
+  status = 400,
+): Promise<string> {
+  const fetchMock = vi.mocked(fetch);
+  for (const body of site.before)
+    fetchMock.mockReturnValueOnce(jsonResponse(body));
+  fetchMock.mockReturnValueOnce(jsonResponse(failure, false, status));
+  await site.drive(m);
+  const text = (await screen.findByRole("alert")).textContent ?? "";
+  expect(fetchMock).toHaveBeenCalledTimes(site.before.length + 1);
+  return text;
+}
+
+const apiFailure = (code: string) => ({
+  error: { code, message: SERVER_MESSAGE },
+});
+/** The portals' own BFF puts the code directly in `error`. */
+const bffFailure = (code: string) => ({
+  error: code,
+  message: SERVER_MESSAGE,
+});
+
+const portalLocales = Object.entries(PORTALS).flatMap(([portal, build]) =>
+  (["zh", "en"] as const).map((locale) => ({
+    portal,
+    locale,
+    m: build(locale),
+  })),
+);
+
+describe("Server error text on the account forms", () => {
+  it("covers every place portal-auth.tsx reports a failed call", () => {
+    expect(Object.keys(CALL_SITES)).toHaveLength(10);
+    expect(
+      Object.values(CALL_SITES).filter((s) => s.fallback === "genericError"),
+    ).toHaveLength(2);
+  });
+
+  describe.each(portalLocales)("$portal portal in $locale", ({ locale, m }) => {
+    it.each(Object.entries(CALL_SITES))(
+      "%s: shows portal copy for an unknown failure in both response shapes",
+      async (_name, site) => {
+        for (const failure of [
+          apiFailure("SOMETHING_NEW"),
+          bffFailure("AUTH_SOMETHING_UNAVAILABLE"),
+          { message: SERVER_MESSAGE },
+          // Not an own code: must not reach Object.prototype.
+          apiFailure("constructor"),
+        ]) {
+          const text = await alertAfter(site, m, failure, 503);
+          expect(text).not.toContain(SERVER_MESSAGE);
+          expect(text).toBe(m[site.fallback]);
+          expect(/[\u4e00-\u9fff]/u.test(text)).toBe(locale === "zh");
+          cleanup();
+          vi.mocked(fetch).mockReset();
+        }
+      },
+    );
+
+    it.each([
+      [
+        "accept an invitation",
+        "PASSWORD_POLICY_VIOLATION",
+        "passwordPolicyViolation",
+      ],
+      [
+        "accept an invitation",
+        "TENANT_INVITATION_ACCEPTANCE_DENIED",
+        "invitationDenied",
+      ],
+      [
+        "accept an invitation",
+        "AGENCY_INVITATION_ACCEPTANCE_DENIED",
+        "invitationDenied",
+      ],
+      [
+        "accept an invitation",
+        "FLEET_STAFF_INVITATION_ACCEPTANCE_DENIED",
+        "invitationDenied",
+      ],
+      [
+        "accept an invitation",
+        "PASSWORD_LOGIN_UNAVAILABLE",
+        "passwordLoginUnavailable",
+      ],
+      [
+        "reset a password",
+        "PASSWORD_POLICY_VIOLATION",
+        "passwordPolicyViolation",
+      ],
+      ["reset a password", "PASSWORD_RESET_TOKEN_INVALID", "resetLinkInvalid"],
+      [
+        "password sign-in",
+        "PASSWORD_LOGIN_UNAVAILABLE",
+        "passwordLoginUnavailable",
+      ],
+      ["start TOTP setup", "MFA_REQUIRED", "mfaRequired"],
+      [
+        "confirm TOTP setup",
+        "TOTP_CONFIRMATION_FAILED",
+        "totpConfirmationFailed",
+      ],
+      ["regenerate recovery codes", "MFA_REQUIRED", "mfaRequired"],
+      ["regenerate recovery codes", "TOTP_NOT_CONFIRMED", "totpNotConfirmed"],
+    ] as const)("%s: %s has its own copy", async (name, code, key) => {
+      const text = await alertAfter(CALL_SITES[name]!, m, apiFailure(code));
+      expect(text).not.toContain(SERVER_MESSAGE);
+      expect(text).toBe(m[key]);
+      expect(text).not.toBe(m.genericError);
+      expect(text).not.toBe(m.operationFailed);
+      expect(/[\u4e00-\u9fff]/u.test(text)).toBe(locale === "zh");
+    });
+
+    it("password sign-in: reads the BFF's own unavailable code", async () => {
+      expect(
+        await alertAfter(
+          CALL_SITES["password sign-in"]!,
+          m,
+          bffFailure("AUTH_PASSWORD_LOGIN_UNAVAILABLE"),
+          503,
+        ),
+      ).toBe(m.passwordLoginUnavailable);
+    });
+
+    it("password sign-in: a wrong password and an unavailable account read the same", async () => {
+      const texts = [];
+      for (const message of [
+        "The email or password is incorrect.",
+        "The account is disabled.",
+      ]) {
+        texts.push(
+          await alertAfter(
+            CALL_SITES["password sign-in"]!,
+            m,
+            { error: { code: "AUTHENTICATION_FAILED", message } },
+            401,
+          ),
+        );
+        cleanup();
+        vi.mocked(fetch).mockReset();
+      }
+      expect(texts).toEqual([m.genericError, m.genericError]);
+    });
   });
 });

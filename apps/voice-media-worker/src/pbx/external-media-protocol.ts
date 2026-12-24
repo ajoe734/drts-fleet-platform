@@ -1,19 +1,34 @@
 /**
  * The chan_websocket wire protocol this worker speaks as the "remote app"
- * on an ARI ExternalMedia leg (Asterisk 22.6.0, pinned by
+ * on an ARI ExternalMedia leg (Asterisk 22.12.0, pinned by
  * infra/gcp/voice-pbx/lib/constants.ts `ASTERISK_PINNED_VERSION`). Every
- * constant/shape below is read directly from
- * https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_websocket.c
- * (fetched and inspected for this task; the file has no public "protocol
- * reference" doc of its own) -- not reverse-engineered or guessed.
+ * constant/shape below is read directly from `channels/chan_websocket.c`
+ * in that release's archive, whose checksum is pinned by
+ * infra/gcp/voice-pbx/asterisk-modules/asterisk-22.12.0-media.sha256
+ * (also at https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c;
+ * the file has no public "protocol reference" doc of its own) -- not
+ * reverse-engineered or guessed.
  *
- * Text frames are plain `key:value`-space-separated ASCII, never JSON:
- * `read_thread_handler` builds the greeting with
- * `ast_asprintf(&command, "%s connection_id:%s channel:%s format:%s
- * optimal_frame_size:%d ptime:%d", MEDIA_START, ...)` (chan_websocket.c
- * L846-854 in the pinned tag). `MEDIA_XON`/`MEDIA_XOFF` carry no fields at
- * all -- they are the bare literal strings, sent by Asterisk to tell THIS
- * worker to pause/resume sending its own binary (outbound TTS) frames when
+ * Text frames are plain ASCII, never JSON: this worker does not ask for
+ * the driver's JSON control-message format. `_create_event_MEDIA_START`
+ * (chan_websocket.c L229-L267) prints the greeting with one format string
+ * (L253-L263): `MEDIA_START`, then these eight `key:value` fields, always all
+ * of them, in this order, each after exactly one space, and nothing after the
+ * last one:
+ *
+ * 1. `connection_id` (L255): the UUID `websocket_new` generated (L1461)
+ * 2. `channel` (L256): the channel name, `WebSocket/INCOMING/<pointer>` (L1810)
+ * 3. `channel_id` (L257): the channel's unique id, the `id` ARI reports
+ * 4. `format` (L258): the native format name
+ * 5. `optimal_frame_size` (L259): `%d` bytes; 0 for a codec the driver cannot
+ *    re-frame (L1512-L1519)
+ * 6. `ptime` (L260): `%d` milliseconds, the codec's `default_ms`
+ * 7. `passthrough` (L261): `true` or `false`
+ * 8. `unbuffered` (L262): `true` or `false`
+ *
+ * `MEDIA_XON`/`MEDIA_XOFF` carry no fields at all
+ * (`_create_event_nodata`, L201) -- they are the bare literal strings, sent
+ * by Asterisk to tell THIS worker to pause/resume sending its own binary (outbound TTS) frames when
  * Asterisk's own internal frame queue (bound by `QUEUE_LENGTH_XOFF_LEVEL`/
  * `QUEUE_LENGTH_XON_LEVEL`) fills/drains.
  */
@@ -66,26 +81,28 @@ export interface ParsedMediaStart {
   ptimeMs: number;
 }
 
-const MEDIA_START_PATTERN =
-  /^MEDIA_START connection_id:(\S+) channel:(\S+) format:(\S+) optimal_frame_size:(\d+) ptime:(\d+)$/;
+/** The format string of `_create_event_MEDIA_START`, field by field (see the
+ * list at the top of this file). */
+const MEDIA_START_GREETING =
+  /^MEDIA_START connection_id:(\S+) channel:(\S+) channel_id:\S+ format:(\S+) optimal_frame_size:(0|[1-9]\d*) ptime:(0|[1-9]\d*) passthrough:(?:true|false) unbuffered:(?:true|false)$/;
 
 /**
- * Parses the exact `MEDIA_START` greeting chan_websocket sends once per
- * leg, right after the WebSocket handshake completes. Returns `null` for
- * anything that does not match the pinned wire format byte-for-byte --
- * this worker must never guess a partial/malformed greeting's meaning.
+ * Parses the `MEDIA_START` greeting chan_websocket sends once per leg,
+ * right after the WebSocket handshake completes. Accepts only what the
+ * pinned release prints: a missing, repeated, unknown or reordered field, a
+ * value of another form, or any other text before or after returns `null`.
+ * This worker must never guess a partial/malformed greeting's meaning, and a
+ * greeting of another shape means the PBX is not the pinned release.
  */
 export function parseMediaStartFrame(text: string): ParsedMediaStart | null {
-  const match = MEDIA_START_PATTERN.exec(text.trim());
-  if (!match) return null;
-  const [, connectionId, channel, format, optimalFrameSize, ptimeMs] = match;
-  return {
-    connectionId: connectionId!,
-    channel: channel!,
-    format: format!,
-    optimalFrameSize: Number(optimalFrameSize),
-    ptimeMs: Number(ptimeMs),
-  };
+  const [, connectionId, channel, format, frameSize, ptime] =
+    MEDIA_START_GREETING.exec(text) ?? [];
+  if (!connectionId || !channel || !format) return null;
+  const optimalFrameSize = Number(frameSize);
+  const ptimeMs = Number(ptime);
+  if (!Number.isSafeInteger(optimalFrameSize) || !Number.isSafeInteger(ptimeMs))
+    return null;
+  return { connectionId, channel, format, optimalFrameSize, ptimeMs };
 }
 
 export function isMediaXon(text: string): boolean {
@@ -105,10 +122,11 @@ export function isMediaXoff(text: string): boolean {
  * promise that any single binary WebSocket message this leg carries is
  * exactly one `ptimeMs` frame. A non-passthrough codec (ulaw/alaw both
  * are) lets Asterisk re-frame/re-time arbitrarily-sized inbound chunks via
- * its own `leftover_data` buffering (chan_websocket.c
- * `process_binary_message`), so this worker must never assume a received
- * binary frame's byte length lines up with `ptimeMs` -- only the codec's
- * own sample format (8-bit G.711) and `optimalFrameSize` give that.
+ * its own `leftover_data` buffering, though only between
+ * `START_MEDIA_BUFFERING` and `STOP_MEDIA_BUFFERING` (chan_websocket.c
+ * `process_binary_message`, L1043-L1137), so this worker must never assume a
+ * received binary frame's byte length lines up with `ptimeMs` -- only the
+ * codec's own sample format (8-bit G.711) and `optimalFrameSize` give that.
  */
 export function validateMediaStartAgainstCarrierContract(
   parsed: ParsedMediaStart,

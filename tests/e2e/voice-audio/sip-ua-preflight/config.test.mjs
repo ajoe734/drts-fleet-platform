@@ -67,15 +67,23 @@ test("replays a JSON plan against the private stage without creating any output"
     checked.templates["etc/modules.conf"],
     "[modules]\nautoload=yes\n",
   );
-  // Sorted non-directory archive members outside share/licenses in #3866.
   const paths = [
     ...plan.requiredFiles,
     ...Object.keys(plan.libraryLinks),
   ].sort();
-  assert.equal(paths.length, 49);
+  assert.equal(paths.length, 52);
+  // The #3866 archive predates these three modules. Every other path must still
+  // equal its sorted non-directory members outside share/licenses.
+  const added = [
+    "bridge_holding.so",
+    "func_callerid.so",
+    "res_ari_asterisk.so",
+  ].map((name) => `${moduleDir}/${name}`);
+  const original = paths.filter((path) => !added.includes(path));
+  assert.equal(original.length, 49);
   assert.equal(
     createHash("sha256")
-      .update(paths.join("\n") + "\n")
+      .update(original.join("\n") + "\n")
       .digest("hex"),
     "2c9e38e0ef60114623d79d89ac56312f538515def31da23044900c970a039d11",
   );
@@ -246,7 +254,7 @@ test("checks every actual module even when the plan still declares it", (t) => {
   const { root, parent, plan } = stage(t);
   const dir = join(root, moduleDir);
   const files = readdirSync(dir);
-  assert.equal(files.length, 41);
+  assert.equal(files.length, 44);
   for (const name of files) {
     const file = join(dir, name);
     const removed = join(parent, "removed");

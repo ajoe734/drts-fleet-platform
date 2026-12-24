@@ -7,6 +7,7 @@ import { VoiceSessionRepository } from "./voice-session.repository";
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import { readVoiceRecordingContext } from "./voice-recording-context";
 import {
+  compareVoiceCallbackTasks,
   verificationTargetSchema,
   type VoiceCallbackTaskView,
 } from "@drts/contracts";
@@ -52,7 +53,7 @@ export interface VoiceCallbackTaskRecord {
   consentSnapshotHash: string;
   reason: string;
   priority: CallbackPriority;
-  dueAt: string;
+  dueAt: string | null;
   scheduledAt: string | null;
   status: CallbackTaskStatus;
   ownerClaimLease: string | null;
@@ -590,6 +591,7 @@ export class VoiceCallbackService {
               task.voiceSessionId === input.voiceSessionId) &&
             (!input.status || task.status === input.status),
         )
+        .sort(compareVoiceCallbackTasks)
         .map((task) => this.cloneTask(task));
     }
     const result = await this.databaseService!.query<{ task_id: string }>(
@@ -1226,10 +1228,10 @@ export class VoiceCallbackService {
    */
   isSlaBreached(taskId: string): boolean {
     const task = this.tasks.get(taskId);
-    if (!task) return false;
+    if (!task || task.dueAt === null) return false;
     if (task.status === "completed" || task.status === "cancelled")
       return false;
-    return new Date().getTime() > new Date(task.dueAt).getTime();
+    return Date.now() > Date.parse(task.dueAt);
   }
 
   /**
@@ -1319,7 +1321,7 @@ export class VoiceCallbackService {
     if (!task.actionKey.startsWith(`${task.voiceSessionId}:pbx_callback:`))
       return;
     const startsAt = Date.parse(task.scheduledAt ?? "");
-    const endsAt = Date.parse(task.dueAt);
+    const endsAt = Date.parse(task.dueAt ?? "");
     if (
       !Number.isFinite(startsAt) ||
       !Number.isFinite(endsAt) ||
@@ -1478,7 +1480,7 @@ export class VoiceCallbackService {
       consentSnapshotHash: row.consent_snapshot_hash,
       reason: row.reason ?? "",
       priority: (row.priority as CallbackPriority | null) ?? "normal",
-      dueAt: toIso(row.due_at) ?? new Date(0).toISOString(),
+      dueAt: toIso(row.due_at),
       scheduledAt: toIso(row.scheduled_at),
       status: row.status,
       ownerClaimLease: row.owner_claim_lease,

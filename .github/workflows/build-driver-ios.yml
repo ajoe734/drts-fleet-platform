@@ -48,20 +48,10 @@ on:
         required: false
         default: false
         type: boolean
-      android_build_id:
-        description: Controlled Driver Android EAS build UUID for lookup-existing mode
-        required: false
-        default: cb4b7f81-90bd-481e-970a-fbb1009582c0
-        type: string
-      ios_build_id:
-        description: Controlled Driver iOS EAS build UUID for lookup-existing mode
-        required: false
-        default: 3f4d1b8b-9811-4d03-ab31-e7554de30bff
-        type: string
       expected_source_sha:
-        description: Expected 40-char git commit SHA for the existing builds in lookup-existing mode
+        description: Required for lookup-existing. The 40-char git commit SHA the existing builds were made from
         required: false
-        default: 0e722795dec202e960e504a8fa67526fc567ed0f
+        default: ""
         type: string
 
 permissions:
@@ -87,9 +77,6 @@ jobs:
       EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
       SUBMIT_TO_TESTFLIGHT: ${{ inputs.submit }}
       REFRESH_APPLE_SIGNING: ${{ inputs.refresh_apple_signing || false }}
-      LOOKUP_ANDROID_BUILD_ID: ${{ inputs.android_build_id || 'cb4b7f81-90bd-481e-970a-fbb1009582c0' }}
-      LOOKUP_IOS_BUILD_ID: ${{ inputs.ios_build_id || '3f4d1b8b-9811-4d03-ab31-e7554de30bff' }}
-      LOOKUP_EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha || '0e722795dec202e960e504a8fa67526fc567ed0f' }}
     defaults:
       run:
         working-directory: apps/driver-app
@@ -203,22 +190,48 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
+      # The logs and artifacts are public, and an internal build's id is enough to
+      # reach its page. Only the next two steps receive the ids, as masked secrets,
+      # and the receipt that names them is encrypted before it is written.
       - name: Guard read-only existing build lookup inputs
         if: ${{ inputs.mode == 'lookup-existing' }}
         working-directory: .
+        env:
+          LOOKUP_ANDROID_BUILD_ID: ${{ secrets.DRIVER_LOOKUP_ANDROID_BUILD_ID }}
+          LOOKUP_IOS_BUILD_ID: ${{ secrets.DRIVER_LOOKUP_IOS_BUILD_ID }}
+          LOOKUP_EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          LOOKUP_RECIPIENT_CERTIFICATE: ${{ vars.DRIVER_LOOKUP_RECIPIENT_CERTIFICATE }}
         run: node operations/verification/native-existing-builds/lookup.cjs guard
 
       - name: Read back existing Driver EAS builds and inspect signed artifacts
+        id: existing_build_lookup
         if: ${{ inputs.mode == 'lookup-existing' }}
         working-directory: .
+        env:
+          LOOKUP_ANDROID_BUILD_ID: ${{ secrets.DRIVER_LOOKUP_ANDROID_BUILD_ID }}
+          LOOKUP_IOS_BUILD_ID: ${{ secrets.DRIVER_LOOKUP_IOS_BUILD_ID }}
+          LOOKUP_EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
+          LOOKUP_RECIPIENT_CERTIFICATE: ${{ vars.DRIVER_LOOKUP_RECIPIENT_CERTIFICATE }}
         run: node operations/verification/native-existing-builds/lookup.cjs lookup
 
-      - name: Upload redacted existing Driver build receipt
-        if: ${{ always() && inputs.mode == 'lookup-existing' }}
+      - name: Upload sealed existing Driver build receipt
+        if: ${{ always() && inputs.mode == 'lookup-existing' && steps.existing_build_lookup.outputs.receipt_written == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: driver-eas-existing-builds-receipt-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/native-existing-builds/driver-existing-builds-receipt.json
+          path: .artifacts/native-existing-builds/driver-existing-builds-receipt.cms
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+      # Runs only after a successful lookup, which means this run wrote the index.
+      - name: Upload public existing Driver build index
+        if: ${{ inputs.mode == 'lookup-existing' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: driver-eas-existing-builds-index-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/native-existing-builds/driver-existing-builds-index.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
 

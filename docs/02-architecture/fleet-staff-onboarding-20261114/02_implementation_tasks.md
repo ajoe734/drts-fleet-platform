@@ -2,7 +2,7 @@
 
 Owner: Claude · Reviewer: Claude2 · 依據：[決策紀錄](../../01-decisions/SD-DP-20261114-001-fleet-staff-onboarding.md)、[SA/SD](01_system_sa_sd.md)
 
-依相依順序列出，Supervisor 可直接登記為個別任務。`required_acceptance` key 採 `<task-id 小寫>_ready` 格式；`test_commands` 為本機可執行的檢查（本 VM 不得啟動服務/瀏覽器/Docker/資料庫，涉及 PG/hosted 的項目已標註為 hosted-only）。
+依相依順序列出，Supervisor 可直接登記為個別任務。`required_acceptance` key 採 `<task-id 小寫>_ready` 格式；`test_commands` 為本機可執行的檢查（worker 可在本 VM 啟動服務/瀏覽器/Docker/資料庫；標註 hosted-only 的項目，其證據須來自共享 dev 或等效 hosted 環境）。
 
 ## 與 PWD-LOGIN-004/009/012 的相依與 write_scopes 協調（總覽）
 
@@ -94,15 +94,14 @@ Owner: Claude · Reviewer: Claude2 · 依據：[決策紀錄](../../01-decisions
   - `pnpm --filter @drts/fleet-partner-portal-web exec vitest run`
   - `pnpm --filter @drts/fleet-partner-portal-web typecheck`
 
-## FLEET-ONB-009：部署設定與 hosted dev 實機驗收證據（外部閘門）
+## FLEET-ONB-009：部署設定與 hosted dev 驗收證據（自動驗收）
 
 - 目的：新增 `FLEET_INVITATION_ACCEPT_URL_BASE` 環境變數到 `.github/workflows/deploy-dev.yml`（SA/SD §7）；在共享 dev 環境實際走一次「邀請→（Google 或密碼）接受→登入→撤銷/重寄」並產出證據，供後續 PWD-LOGIN-012 的車行段落使用。
 - write_scopes：`.github/workflows/deploy-dev.yml`、`docs/04-uat/fleet-staff-onboarding-20261114/` 或本任務的 `.local/` 證據目錄（僅文件/證據檔案，不改產品碼）。
 - depends_on：FLEET-ONB-001、FLEET-ONB-003、FLEET-ONB-004、FLEET-ONB-008
 - 驗收條件：`FLEET_INVITATION_ACCEPT_URL_BASE` 缺失時部署前失敗（仿既有 `AGENCY_INVITATION_ACCEPT_URL_BASE` 的全有或全無檢查）；dev 環境至少一組「邀請→接受→登入」完整走訪證據（截圖/trace + 部署 revision + commit SHA + CI 綠燈連結）。
 - required_acceptance：`fleet-onb-009_ready`
-- external_gate：`true`（需要可用的 hosted dev 環境，不是本機可自證的任務）
+- external_gate：`false`（由 worker 以無頭瀏覽器對 hosted dev 自動走訪；缺帳號或信箱時只就該項記錄 blocker）
 - test_commands：
-  - 本 VM 禁止執行：不得在本機啟動瀏覽器、Docker、playwright 或任何 preview/dev server 來模擬或替代此驗收。
-  - hosted-only（僅可在共享 dev 或等效 hosted 環境執行）：對 `fleet-partner-portal-web` 走一次「platform admin 核發邀請→受邀者接受（Google 或密碼）→登入車行入口→管理者撤銷/重寄」，收集截圖/trace、deploy-dev revision、commit SHA、FLEET-ONB-003/004/007/008 的 CI 綠燈 run 連結。
+  - 以無頭瀏覽器對共享 dev 或等效 hosted 環境執行：對 `fleet-partner-portal-web` 走一次「platform admin 核發邀請→受邀者接受（Google 或密碼）→登入車行入口→管理者撤銷/重寄」，收集截圖/trace、deploy-dev revision、commit SHA、FLEET-ONB-003/004/007/008 的 CI 綠燈 run 連結。
   - 證據存放：`docs/04-uat/fleet-staff-onboarding-20261114/` 或本任務 `.local/` 證據目錄；完成後才可記錄 `fleet-onb-009_ready`。

@@ -26,9 +26,16 @@ export default async function TotpSetupPage() {
   const locale = await getServerLocale();
 
   return (
-    <main style={{ padding: 24, background: th.bg, color: th.ink, minHeight: "100dvh", fontFamily: th.sans }}>
+    <div style={{ padding: 24, background: th.bg, color: th.ink, minHeight: "100dvh", fontFamily: th.sans }}>
       <div style={{ width: "min(520px, 100%)", margin: "0 auto" }}>
-        <ECard t={th} title={t("totp.enrollTitle", undefined, locale)}>
+        <ECard
+          t={th}
+          title={
+            <h1 style={{ margin: 0, fontSize: "inherit", fontWeight: "inherit" }}>
+              {t("totp.enrollTitle", undefined, locale)}
+            </h1>
+          }
+        >
           <PortalTotpSetupPanel
             messages={buildPortalAuthMessages(locale)}
             csrfToken={csrfToken}
@@ -42,6 +49,6 @@ export default async function TotpSetupPage() {
           </div>
         </ECard>
       </div>
-    </main>
+    </div>
   );
 }

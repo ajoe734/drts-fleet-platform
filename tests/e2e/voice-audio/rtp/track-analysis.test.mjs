@@ -40,7 +40,8 @@ function buildTrack({
     payloadType,
     sequenceNumber: (baseSeq + pos) % SEQ_MOD,
     timestamp: (baseTs + pos * 160) % TS_MOD,
-    arrivalMs: baseArrivalMs + arrivalIndex * spacingMs + arrivalJitterMs(arrivalIndex),
+    arrivalMs:
+      baseArrivalMs + arrivalIndex * spacingMs + arrivalJitterMs(arrivalIndex),
     payload: new Uint8Array(160).fill(payloadByte(pos)),
   }));
 }
@@ -57,7 +58,9 @@ test("baseline: clean 10-packet track has zero loss/duplicate/reorder/jitter and
     duplicatePacketCount: 0,
     reorderedPacketCount: 0,
     lostPacketCount: 0,
+    packetLossRate: 0,
     jitterMs: 0,
+    senderPauses: [],
   });
 
   const reconstruction = reconstructTrackPcm(packets);
@@ -76,9 +79,16 @@ test("baseline: clean 10-packet track has zero loss/duplicate/reorder/jitter and
 
   const expectedSample = ulawSampleToLinear16(0x3c);
   const expectedPcm = Buffer.alloc(1600 * 2);
-  for (let i = 0; i < 1600; i += 1) expectedPcm.writeInt16LE(expectedSample, i * 2);
-  assert.equal(description.sha256, createHash("sha256").update(expectedPcm).digest("hex"));
-  assert.equal(describeTrackWav(buildTrackWav(reconstruction)).sha256, description.sha256);
+  for (let i = 0; i < 1600; i += 1)
+    expectedPcm.writeInt16LE(expectedSample, i * 2);
+  assert.equal(
+    description.sha256,
+    createHash("sha256").update(expectedPcm).digest("hex"),
+  );
+  assert.equal(
+    describeTrackWav(buildTrackWav(reconstruction)).sha256,
+    description.sha256,
+  );
 });
 
 test("16-bit sequence number wraparound is unwrapped without false loss", () => {
@@ -138,6 +148,7 @@ test("a lost packet leaves a silence-filled gap that is never counted as receive
   assert.equal(analysis.expectedPacketCount, 6);
   assert.equal(analysis.receivedPacketCount, 5);
   assert.equal(analysis.lostPacketCount, 1);
+  assert.equal(analysis.packetLossRate, 1 / 6);
 
   const reconstruction = reconstructTrackPcm(packets);
   assert.equal(reconstruction.totalFrameCount, 6);
@@ -165,6 +176,7 @@ test("reorder, duplicate and loss are each counted independently in one capture"
   assert.equal(analysis.duplicatePacketCount, 1);
   assert.equal(analysis.reorderedPacketCount, 1);
   assert.equal(analysis.lostPacketCount, 1); // pos 3
+  assert.equal(analysis.packetLossRate, 1 / 5);
   // Unique arrivals at 0, 20, 40, 80 ms have absolute spacing errors
   // of 20, 40, 20 ms. The duplicate at 60 ms must not reset the clock.
   assert.equal(analysis.jitterMs, 4.6923828125);
@@ -205,7 +217,10 @@ test("rejects packets whose SSRC changes mid-track", () => {
 test("rejects a payload whose length does not match the declared PCMU profile", () => {
   const packets = buildTrack({ positions: [0] });
   packets[0].payload = new Uint8Array(80);
-  assert.throws(() => analyzeTrackPackets(packets), /invalid_payload_sample_count/);
+  assert.throws(
+    () => analyzeTrackPackets(packets),
+    /invalid_payload_sample_count/,
+  );
 });
 
 test("rejects a non-PCMU payload type", () => {
@@ -216,7 +231,10 @@ test("rejects a non-PCMU payload type", () => {
 test("rejects arrival times that are not non-decreasing", () => {
   const packets = buildTrack({ positions: [0, 1] });
   packets[1].arrivalMs = -1;
-  assert.throws(() => analyzeTrackPackets(packets), /arrival_times_must_be_non_decreasing/);
+  assert.throws(
+    () => analyzeTrackPackets(packets),
+    /arrival_times_must_be_non_decreasing/,
+  );
 });
 
 test("rejects a packet whose RTP timestamp is inconsistent with its sequence number", () => {
@@ -258,10 +276,14 @@ test("validateTrackProfile rejects a declared sample rate other than 8 kHz for P
     /unsupported_channel_count/,
   );
   assert.throws(
-    () => validateTrackProfile({ ...PCMU_TRACK_PROFILE, samplesPerPacket: 320 }),
+    () =>
+      validateTrackProfile({ ...PCMU_TRACK_PROFILE, samplesPerPacket: 320 }),
     /inconsistent_packetization_profile/,
   );
-  assert.deepEqual(validateTrackProfile(PCMU_TRACK_PROFILE), PCMU_TRACK_PROFILE);
+  assert.deepEqual(
+    validateTrackProfile(PCMU_TRACK_PROFILE),
+    PCMU_TRACK_PROFILE,
+  );
 });
 
 test("describeTrackWav reports mu-law saturation codes as clipped samples", () => {
@@ -279,14 +301,20 @@ test("describeTrackWav reports mu-law saturation codes as clipped samples", () =
 });
 
 test("an all-silence reconstructed track is reported fully silent", () => {
-  const packets = buildTrack({ positions: [0, 1, 2], payloadByte: () => PCMU_SILENCE_BYTE });
+  const packets = buildTrack({
+    positions: [0, 1, 2],
+    payloadByte: () => PCMU_SILENCE_BYTE,
+  });
   const wav = buildTrackWav(reconstructTrackPcm(packets));
   const description = describeTrackWav(wav);
   assert.equal(description.silentFrameCount, description.totalFrameCount);
 });
 
 test("describeTrackWav rejects a WAV that is not parseable", () => {
-  assert.throws(() => describeTrackWav(Buffer.from("not a wav")), /invalid_wav_header/);
+  assert.throws(
+    () => describeTrackWav(Buffer.from("not a wav")),
+    /invalid_wav_header/,
+  );
 });
 
 function cleanBidirectionalPackets() {
@@ -306,7 +334,9 @@ function cleanBidirectionalPackets() {
     positions: [0, 1, 2, 3, 4],
     payloadByte: () => 0x55,
   });
-  return [...caller, ...callee].sort((a, b) => a.arrivalMs - b.arrivalMs || (a.direction < b.direction ? -1 : 1));
+  return [...caller, ...callee].sort(
+    (a, b) => a.arrivalMs - b.arrivalMs || (a.direction < b.direction ? -1 : 1),
+  );
 }
 
 test("analyzeBidirectionalCall isolates two directions sharing an overlapping sequence/timestamp range", () => {
@@ -316,31 +346,49 @@ test("analyzeBidirectionalCall isolates two directions sharing an overlapping se
   assert.equal(result.tracks.callee.analysis.ssrc, 2222);
   assert.equal(result.tracks.caller.analysis.lostPacketCount, 0);
   assert.equal(result.tracks.callee.analysis.lostPacketCount, 0);
-  assert.notEqual(result.tracks.caller.description.sha256, result.tracks.callee.description.sha256);
+  assert.equal(result.tracks.caller.analysis.packetLossRate, 0);
+  assert.equal(result.tracks.callee.analysis.packetLossRate, 0);
+  assert.notEqual(
+    result.tracks.caller.description.sha256,
+    result.tracks.callee.description.sha256,
+  );
 });
 
 test("analyzeBidirectionalCall rejects a packet tagged with an unknown direction", () => {
   const packets = cleanBidirectionalPackets();
   packets[0] = { ...packets[0], direction: "echo" };
-  assert.throws(() => analyzeBidirectionalCall(packets), /unknown_source_direction:echo/);
+  assert.throws(
+    () => analyzeBidirectionalCall(packets),
+    /unknown_source_direction:echo/,
+  );
 });
 
 test("analyzeBidirectionalCall rejects a capture missing one expected direction", () => {
-  const packets = cleanBidirectionalPackets().filter((p) => p.direction === "caller");
+  const packets = cleanBidirectionalPackets().filter(
+    (p) => p.direction === "caller",
+  );
   assert.throws(() => analyzeBidirectionalCall(packets), /empty_track:callee/);
 });
 
 test("analyzeBidirectionalCall rejects mixed SSRC within one declared direction", () => {
   const packets = cleanBidirectionalPackets();
-  packets.find((p) => p.direction === "caller" && p.sequenceNumber === 1002).ssrc = 9999;
-  assert.throws(() => analyzeBidirectionalCall(packets), /mixed_ssrc_in_track:caller/);
+  packets.find(
+    (p) => p.direction === "caller" && p.sequenceNumber === 1002,
+  ).ssrc = 9999;
+  assert.throws(
+    () => analyzeBidirectionalCall(packets),
+    /mixed_ssrc_in_track:caller/,
+  );
 });
 
 test("analyzeBidirectionalCall rejects a shared SSRC across directions (PBX Playback impersonating the caller)", () => {
   const packets = cleanBidirectionalPackets().map((p) =>
     p.direction === "callee" ? { ...p, ssrc: 1111 } : p,
   );
-  assert.throws(() => analyzeBidirectionalCall(packets), /cross_direction_ssrc_reuse/);
+  assert.throws(
+    () => analyzeBidirectionalCall(packets),
+    /cross_direction_ssrc_reuse/,
+  );
 });
 
 test("analyzeBidirectionalCall rejects an empty-echo direction carrying no real audio", () => {
@@ -356,20 +404,28 @@ test("analyzeBidirectionalCall rejects an empty-echo direction carrying no real 
     positions: [0, 1, 2],
     payloadByte: () => PCMU_SILENCE_BYTE,
   });
-  const merged = [...caller, ...callee].sort((a, b) => a.arrivalMs - b.arrivalMs);
+  const merged = [...caller, ...callee].sort(
+    (a, b) => a.arrivalMs - b.arrivalMs,
+  );
   assert.throws(() => analyzeBidirectionalCall(merged), /empty_echo:callee/);
 });
 
 test("analyzeBidirectionalCall rejects a declared sample rate other than 8 kHz", () => {
   assert.throws(
-    () => analyzeBidirectionalCall(cleanBidirectionalPackets(), { profile: { sampleRateHz: 16000 } }),
+    () =>
+      analyzeBidirectionalCall(cleanBidirectionalPackets(), {
+        profile: { sampleRateHz: 16000 },
+      }),
     /unsupported_sample_rate_for_pcmu_payload_type/,
   );
 });
 
 test("analyzeBidirectionalCall rejects a malformed roles configuration and an empty capture", () => {
   assert.throws(
-    () => analyzeBidirectionalCall(cleanBidirectionalPackets(), { roles: ["caller", "caller"] }),
+    () =>
+      analyzeBidirectionalCall(cleanBidirectionalPackets(), {
+        roles: ["caller", "caller"],
+      }),
     /invalid_roles_configuration/,
   );
   assert.throws(() => analyzeBidirectionalCall([]), /empty_capture/);
@@ -378,5 +434,8 @@ test("analyzeBidirectionalCall rejects a malformed roles configuration and an em
 test("analyzeBidirectionalCall rejects non-monotonic arrival across the merged capture", () => {
   const packets = cleanBidirectionalPackets();
   packets[1] = { ...packets[1], arrivalMs: -1 };
-  assert.throws(() => analyzeBidirectionalCall(packets), /arrival_times_must_be_non_decreasing/);
+  assert.throws(
+    () => analyzeBidirectionalCall(packets),
+    /arrival_times_must_be_non_decreasing/,
+  );
 });

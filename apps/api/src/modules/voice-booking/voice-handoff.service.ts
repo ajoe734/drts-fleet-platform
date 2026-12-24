@@ -22,7 +22,11 @@ import {
   VoiceSessionRepository,
   type VoiceQueryExecutor,
 } from "./voice-session.repository";
-import { VoiceSessionService } from "./voice-session.service";
+import {
+  VoiceSessionService,
+  confirmedMediaPatch,
+  endInboundCarrierLeg,
+} from "./voice-session.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceContactService } from "./voice-contact.service";
 
@@ -240,7 +244,19 @@ type PbxHandoffSessionBinding = Omit<
   "handoffId" | "expectedBridgeAttempt" | "agentId" | "proof"
 >;
 
-function matchesActivePbxSession(
+function matchesPbxBinding(
+  session: VoiceSessionRecord,
+  binding: PbxHandoffSessionBinding,
+): boolean {
+  return (
+    binding.resourceScopeId === session.resourceScopeId &&
+    session.routeProfileVersion === binding.routeProfileVersion &&
+    session.providerCallId === binding.carrierChannelId &&
+    session.leaseEpoch === binding.leaseEpoch
+  );
+}
+
+function matchesPbxHandoffItem(
   session: VoiceSessionRecord | null,
   item: HandoffQueueItem,
   binding: PbxHandoffSessionBinding,
@@ -250,11 +266,36 @@ function matchesActivePbxSession(
     item.voiceSessionId === session.voiceSessionId &&
     item.callId === session.callId &&
     item.resourceScopeId === session.resourceScopeId &&
-    binding.resourceScopeId === session.resourceScopeId &&
-    session.routeProfileVersion === binding.routeProfileVersion &&
-    session.providerCallId === binding.carrierChannelId &&
-    session.mediaState === "active" &&
-    session.leaseEpoch === binding.leaseEpoch
+    matchesPbxBinding(session, binding)
+  );
+}
+
+function matchesActivePbxSession(
+  session: VoiceSessionRecord | null,
+  item: HandoffQueueItem,
+  binding: PbxHandoffSessionBinding,
+): session is VoiceSessionRecord {
+  return (
+    matchesPbxHandoffItem(session, item, binding) &&
+    session.mediaState === "active"
+  );
+}
+
+/** Closing after a confirmed hangup only. A call that began waiting before
+ * #4418 is still saved as `connecting`, but the PBX reports a hangup only
+ * for a call whose media was attached. The recovery scan is not included: it
+ * binds active calls only. */
+function matchesEndedPbxCaller(
+  session: VoiceSessionRecord | null,
+  item: HandoffQueueItem,
+  command: PbxHandoffSessionBinding & { recovery?: unknown },
+): session is VoiceSessionRecord {
+  return (
+    matchesPbxHandoffItem(session, item, command) &&
+    (session.mediaState === "active" ||
+      (session.mediaState === "connecting" &&
+        !command.recovery &&
+        isWaitingOrPendingHandoffSession(session)))
   );
 }
 
@@ -269,6 +310,16 @@ function isWaitingOrPendingHandoffSession(
     session.controlOwner === "ai" && session.dialogState === "handoff_wait";
   return isLegacyPending || isActiveWait;
 }
+
+type ClosePbxHandoffCarrierCommand = PbxHandoffSessionBinding & {
+  carrierLegId: string;
+  occurredAt: string;
+  recovery?: {
+    principalId: string;
+    proof: PbxCarrierRecoveryProof;
+    observedInstance: PbxInstanceIdentity;
+  };
+};
 
 export const PBX_DIAL_FAILURES = [
   "busy",
@@ -323,6 +374,29 @@ export async function findHandoffCarrierLeg(
     [session.voiceSessionId, session.providerAccountId, session.providerCallId],
   );
   return found.rows.length === 1 ? (found.rows[0]?.leg_id ?? null) : null;
+}
+
+/** The same leg once a hangup has ended it. */
+async function findEndedHandoffCarrierLeg(
+  session: VoiceSessionRecord,
+  executor: VoiceQueryExecutor,
+): Promise<{ carrierLegId: string; occurredAt: string } | null> {
+  const found = await executor.query<{
+    leg_id: string;
+    ended_at: Date | string;
+  }>(
+    `SELECT leg_id, ended_at FROM voice.call_leg
+     WHERE voice_session_id = $1 AND provider_account_id = $2 AND provider_leg_id = $3
+       AND leg_role = 'inbound_carrier' AND ended_at IS NOT NULL LIMIT 1`,
+    [session.voiceSessionId, session.providerAccountId, session.providerCallId],
+  );
+  const leg = found.rows[0];
+  return leg
+    ? {
+        carrierLegId: leg.leg_id,
+        occurredAt: new Date(leg.ended_at).toISOString(),
+      }
+    : null;
 }
 
 function handoffSummaryFields(summary: unknown): Record<string, unknown> {
@@ -625,6 +699,92 @@ export class VoiceHandoffService {
   }
 
   /**
+   * Queue the caller, unless they have already hung up. A hangup that is
+   * handled while this request is on its way finds no item to close, so it
+   * ends the carrier leg instead (`recordCarrierEnd`). Both sides hold the
+   * session row: either the hangup sees this item, or this sees the ended
+   * leg and drops the item before any operator can read it.
+   */
+  private async enqueueCaller<
+    T extends { session: VoiceSessionRecord; queueItem: HandoffQueueItem },
+  >(persist: (executor?: VoiceQueryExecutor) => Promise<T>): Promise<T> {
+    let reportClosed: (() => void) | undefined;
+    const queued = await this.withEnqueueTransaction(async (executor) => {
+      const result = await persist(executor);
+      const { session, queueItem } = result;
+      if (!executor || (await findHandoffCarrierLeg(session, executor)))
+        return result;
+      const ended = await findEndedHandoffCarrierLeg(session, executor);
+      if (!ended) return result;
+      await this.handoffQueueService.mutateItemWith(
+        queueItem.handoffId,
+        async (item) => {
+          reportClosed = await this.closeEndedCaller(
+            session,
+            { ...ended, legAlreadyEnded: true },
+            executor,
+          );
+          return {
+            result: undefined,
+            // As `finishCallDropWith` leaves an item whose caller hung up.
+            next: {
+              ...item,
+              status: "caller_dropped",
+              lastError: "caller_hangup:caller_hangup",
+            },
+          };
+        },
+        executor,
+      );
+      return result;
+    });
+    if (!reportClosed) return queued;
+    reportClosed();
+    throw new ApiRequestError(
+      404,
+      "VOICE_SESSION_NOT_FOUND",
+      "The caller hung up before the handoff was queued.",
+    );
+  }
+
+  /** Returns the metrics report to run once the transaction has committed. */
+  private async closeEndedCaller(
+    session: VoiceSessionRecord,
+    ended: {
+      carrierLegId: string;
+      occurredAt: string;
+      legAlreadyEnded?: true;
+    },
+    executor: VoiceQueryExecutor,
+  ): Promise<() => void> {
+    let report: () => void = () => undefined;
+    await this.sessionService.closeSessionWithFinalizeRecording(
+      {
+        voiceSessionId: session.voiceSessionId,
+        expectedSessionVersion: session.sessionVersion,
+        expectedLeaseEpoch: session.leaseEpoch,
+        pbxCarrierLegId: ended.carrierLegId,
+        pbxCarrierLegAlreadyEnded: ended.legAlreadyEnded,
+        closeEvent: {
+          occurredAt: ended.occurredAt,
+          source: "pbx_handoff",
+          payload: {
+            carrierChannelId: session.providerCallId,
+            carrierLegId: ended.carrierLegId,
+          },
+        },
+      },
+      {
+        executor,
+        afterCommit: (callback) => {
+          report = callback;
+        },
+      },
+    );
+    return report;
+  }
+
+  /**
    * SD §5.4 / §12.5: Atomically transition control from AI to Handoff Coordinator.
    */
   async initiateHandoff(
@@ -690,7 +850,7 @@ export class VoiceHandoffService {
     }
 
     const collected = await this.collectedFields(session.voiceSessionId);
-    const result = await this.withEnqueueTransaction((executor) =>
+    const result = await this.enqueueCaller((executor) =>
       this.transferToCoordinator(
         command,
         session,
@@ -747,6 +907,7 @@ export class VoiceHandoffService {
         leaseEpoch: nextLeaseEpoch,
         dialogState: "handoff_pending",
         pendingInput: false,
+        ...confirmedMediaPatch(session),
       },
       executor,
     );
@@ -962,6 +1123,10 @@ export class VoiceHandoffService {
             confirmationState: "invalidated",
             activeConfirmationId: null,
             invalidateConfirmationsForHandoffWait: true,
+            // The worker runs a call's tools only once its media leg is up
+            // and bridged, so this request also confirms the media. A call
+            // that has sent no control event yet has no earlier write.
+            ...confirmedMediaPatch(session),
           },
           executor,
         );
@@ -1012,8 +1177,7 @@ export class VoiceHandoffService {
       return { session: updatedSession, queueItem, created: true };
     };
 
-    const { session, queueItem, created } =
-      await this.withEnqueueTransaction(persist);
+    const { session, queueItem, created } = await this.enqueueCaller(persist);
     if (created && this.assistService) {
       await this.assistService
         .seedFromVoiceHandoff({
@@ -2478,9 +2642,7 @@ export class VoiceHandoffService {
         );
         if (
           !matchesActivePbxSession(session, item, command) ||
-          session.dialogState !== "handoff_pending" ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
+          !isWaitingOrPendingHandoffSession(session) ||
           (await findHandoffCarrierLeg(session, executor)) !==
             command.proof.carrierLegId
         ) {
@@ -2529,21 +2691,67 @@ export class VoiceHandoffService {
     };
   }
 
+  /**
+   * A hangup found no open handoff, but the request for one may still be on
+   * its way: save the end of the leg for `enqueueCaller` to read. The call
+   * itself is not closed here. Returns false when an item committed first.
+   */
+  private async recordCarrierEnd(
+    command: ClosePbxHandoffCarrierCommand,
+  ): Promise<boolean> {
+    if (command.recovery) return true;
+    return this.withEnqueueTransaction(async (executor) => {
+      if (!executor) return true;
+      const session = await this.sessionRepository.findSessionById(
+        command.voiceSessionId,
+        executor,
+        true,
+      );
+      if (!session || session.dialogState === "closed") return true;
+      if (
+        await this.handoffQueueService.findActiveForSession(
+          command.voiceSessionId,
+          executor,
+        )
+      )
+        return false;
+      if (
+        matchesPbxBinding(session, command) &&
+        session.controlOwner === "ai" &&
+        session.mediaState !== "ended"
+      ) {
+        const liveLegId = await findHandoffCarrierLeg(session, executor);
+        if (liveLegId === command.carrierLegId) {
+          await endInboundCarrierLeg(
+            session,
+            liveLegId,
+            command.occurredAt,
+            executor,
+          );
+          return true;
+        }
+        const ended = await findEndedHandoffCarrierLeg(session, executor);
+        if (!liveLegId && ended?.carrierLegId === command.carrierLegId)
+          return true;
+      }
+      throw new ApiRequestError(
+        409,
+        "VOICE_SESSION_NOT_OWNER",
+        "Carrier end does not match the call.",
+      );
+    });
+  }
+
   async closePbxHandoffCarrier(
-    command: PbxHandoffSessionBinding & {
-      carrierLegId: string;
-      occurredAt: string;
-      recovery?: {
-        principalId: string;
-        proof: PbxCarrierRecoveryProof;
-        observedInstance: PbxInstanceIdentity;
-      };
-    },
+    command: ClosePbxHandoffCarrierCommand,
   ): Promise<{ sessionClosed: boolean }> {
     const handoff = await this.handoffQueueService.findActiveForSession(
       command.voiceSessionId,
     );
-    if (!handoff) return { sessionClosed: false };
+    if (!handoff)
+      return (await this.recordCarrierEnd(command))
+        ? { sessionClosed: false }
+        : this.closePbxHandoffCarrier(command);
     let afterCommit: (() => void) | undefined;
     const result = await this.handoffQueueService.finishCallDropWith(
       handoff.handoffId,
@@ -2562,7 +2770,7 @@ export class VoiceHandoffService {
           true,
         );
         if (
-          !matchesActivePbxSession(session, item, command) ||
+          !matchesEndedPbxCaller(session, item, command) ||
           (await findHandoffCarrierLeg(session, executor)) !==
             command.carrierLegId
         ) {
@@ -2573,10 +2781,7 @@ export class VoiceHandoffService {
           );
         }
         const summary = handoffSummaryFields(item.summary);
-        const pending =
-          (session.controlOwner === "coordinator" ||
-            session.controlOwner === "handoff") &&
-          session.dialogState === "handoff_pending";
+        const pending = isWaitingOrPendingHandoffSession(session);
         const bridge = summary.pbxBridge as
           | Partial<PbxHandoffBridgeProof>
           | undefined;
@@ -2623,28 +2828,7 @@ export class VoiceHandoffService {
             );
           }
         }
-        await this.sessionService.closeSessionWithFinalizeRecording(
-          {
-            voiceSessionId: session.voiceSessionId,
-            expectedSessionVersion: session.sessionVersion,
-            expectedLeaseEpoch: session.leaseEpoch,
-            pbxCarrierLegId: command.carrierLegId,
-            closeEvent: {
-              occurredAt: command.occurredAt,
-              source: "pbx_handoff",
-              payload: {
-                carrierChannelId: command.carrierChannelId,
-                carrierLegId: command.carrierLegId,
-              },
-            },
-          },
-          {
-            executor,
-            afterCommit: (report) => {
-              afterCommit = report;
-            },
-          },
-        );
+        afterCommit = await this.closeEndedCaller(session, command, executor);
         return { result: { sessionClosed: true } };
       },
     );

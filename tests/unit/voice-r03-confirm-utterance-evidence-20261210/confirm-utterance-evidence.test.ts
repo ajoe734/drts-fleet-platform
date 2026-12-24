@@ -97,6 +97,7 @@ function createFakeDuplexSession() {
     requestConfirmationDecision: ({ requestId }) => {
       confirmations.push(requestId);
     },
+    confirmationTranscript: async () => "對",
     candidateId: "cand-r03-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,

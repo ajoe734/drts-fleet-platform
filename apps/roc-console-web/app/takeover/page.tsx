@@ -133,6 +133,7 @@ export default async function TakeoverPage() {
         </Pill>
       </div>
       <RocRefreshBanner
+        evidenceScope={data.evidenceScope}
         refresh={data.refresh}
         usingFallback={data.usingFallback}
         locale={locale}
@@ -167,7 +168,11 @@ export default async function TakeoverPage() {
             );
 
             return (
-              <Card theme={rocTheme} key={takeover.correlatedTakeoverCaseId} padding={0}>
+              <Card
+                theme={rocTheme}
+                key={takeover.correlatedTakeoverCaseId}
+                padding={0}
+              >
                 <div
                   style={{
                     display: "flex",
@@ -215,7 +220,9 @@ export default async function TakeoverPage() {
                       minWidth: 900,
                     }}
                   >
-                    <div style={{ borderRight: `1px solid ${rocTheme.border}` }}>
+                    <div
+                      style={{ borderRight: `1px solid ${rocTheme.border}` }}
+                    >
                       <ColumnHeader
                         title={t("takeover.column.tesla", locale)}
                         subtitle="tesla"
@@ -274,7 +281,9 @@ export default async function TakeoverPage() {
                       </div>
                     </div>
 
-                    <div style={{ borderRight: `1px solid ${rocTheme.border}` }}>
+                    <div
+                      style={{ borderRight: `1px solid ${rocTheme.border}` }}
+                    >
                       <ColumnHeader
                         title={t("takeover.column.safety", locale)}
                         subtitle="operator"
@@ -288,7 +297,10 @@ export default async function TakeoverPage() {
                           gap: 12,
                         }}
                       >
-                        <RocEvidenceTag source="operator_reported" locale={locale} />
+                        <RocEvidenceTag
+                          source="operator_reported"
+                          locale={locale}
+                        />
                         <div
                           style={{
                             display: "grid",
@@ -319,7 +331,8 @@ export default async function TakeoverPage() {
                           <RocField
                             label={t("takeover.field.correlation", locale)}
                             value={
-                              takeover.safetyOperatorTakeoverReport.correlationId
+                              takeover.safetyOperatorTakeoverReport
+                                .correlationId
                             }
                             mono
                           />
@@ -355,7 +368,10 @@ export default async function TakeoverPage() {
                             flexWrap: "wrap",
                           }}
                         >
-                          <RocEvidenceTag source="roc_assessed" locale={locale} />
+                          <RocEvidenceTag
+                            source="roc_assessed"
+                            locale={locale}
+                          />
                           <RocStatusPill tone={resolveTakeoverTone(status)}>
                             {t(`takeover.status.${status}`, locale)}
                           </RocStatusPill>
@@ -400,7 +416,9 @@ export default async function TakeoverPage() {
                         </div>
                         <RocField
                           label={t("takeover.field.outcome", locale)}
-                          value={takeover.rocTakeoverResponse?.outcomeNote ?? "—"}
+                          value={
+                            takeover.rocTakeoverResponse?.outcomeNote ?? "—"
+                          }
                         />
                         <div
                           style={{
@@ -435,7 +453,10 @@ export default async function TakeoverPage() {
                   }}
                 >
                   {relatedActions.length > 0 ? (
-                    <RocActionRail items={relatedActions} labels={actionLabels} />
+                    <RocActionRail
+                      items={relatedActions}
+                      labels={actionLabels}
+                    />
                   ) : null}
                   <div
                     style={{

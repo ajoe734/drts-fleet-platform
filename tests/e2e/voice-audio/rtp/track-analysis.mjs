@@ -33,27 +33,75 @@ function isUintInRange(value, max) {
   return Number.isInteger(value) && value >= 0 && value <= max;
 }
 
-/** Validates a declared capture profile against the fixed PCMU 8 kHz contract. */
-export function validateTrackProfile(profile) {
+function matchesPacketizationRatioForErrorClassification(
+  packetizationMs,
+  sampleRateHz,
+  samplesPerPacket,
+) {
+  if (typeof samplesPerPacket !== "number") return false;
+  if (
+    typeof packetizationMs === "bigint" ||
+    typeof packetizationMs === "symbol"
+  ) {
+    return false;
+  }
+  try {
+    return (packetizationMs * sampleRateHz) / 1000 === samplesPerPacket;
+  } catch {
+    return false;
+  }
+}
+
+function validateProfileContract(profile, nonCanonicalFramingError) {
+  const {
+    payloadType,
+    sampleRateHz,
+    channels,
+    packetizationMs,
+    samplesPerPacket,
+  } = profile;
   requireValue(
-    profile.payloadType === PCMU_TRACK_PROFILE.payloadType,
+    payloadType === PCMU_TRACK_PROFILE.payloadType,
     "unsupported_profile_override",
   );
   requireValue(
-    profile.sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
+    sampleRateHz === PCMU_TRACK_PROFILE.sampleRateHz,
     "unsupported_sample_rate_for_pcmu_payload_type",
   );
-  requireValue(profile.channels === 1, "unsupported_channel_count");
   requireValue(
-    (profile.packetizationMs * profile.sampleRateHz) / 1000 ===
-      profile.samplesPerPacket,
+    channels === PCMU_TRACK_PROFILE.channels,
+    "unsupported_channel_count",
+  );
+  // Strict accept path: only exact numeric 20 ms / 160 samples may pass.
+  if (
+    packetizationMs === PCMU_TRACK_PROFILE.packetizationMs &&
+    samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket
+  ) {
+    return profile;
+  }
+  // Rejection-only classification preserving baseline error codes without
+  // allowing coerced or non-finite values to be accepted.
+  requireValue(
+    matchesPacketizationRatioForErrorClassification(
+      packetizationMs,
+      sampleRateHz,
+      samplesPerPacket,
+    ),
     "inconsistent_packetization_profile",
   );
-  return profile;
+  throw new Error(nonCanonicalFramingError);
+}
+
+/** Validates a declared capture profile against the fixed PCMU 8 kHz / 20 ms contract. */
+export function validateTrackProfile(profile) {
+  return validateProfileContract(profile, "unsupported_profile_override");
 }
 
 function mergeProfile(options) {
-  return validateTrackProfile({ ...PCMU_TRACK_PROFILE, ...options?.profile });
+  return validateProfileContract(
+    { ...PCMU_TRACK_PROFILE, ...options?.profile },
+    "invalid_payload_sample_count",
+  );
 }
 
 // Circular distance from `reference` to `current` within a fixed-width
@@ -89,6 +137,15 @@ export function unwrapSequenceNumbers(packets) {
   });
 }
 
+/** Map each extended sequence to its first packet index, in arrival order. */
+export function firstArrivalIndices(unwrappedSeq) {
+  const indices = new Map();
+  unwrappedSeq.forEach((seq, index) => {
+    if (!indices.has(seq)) indices.set(seq, index);
+  });
+  return indices;
+}
+
 function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
   requireValue(Number.isFinite(arrivalMs), "invalid_arrival_time");
   if (previousMs !== null) {
@@ -105,14 +162,42 @@ function checkedArrivalTicks(arrivalMs, previousMs, sampleRateHz) {
   return ticks;
 }
 
+/**
+ * Finds where the sender stopped sending for a while. Asterisk sends nothing
+ * while a bridge has no audio for the caller. It then continues the sequence,
+ * sets the marker bit (RFC 3551 section 4.1) and moves the timestamp on by the
+ * time that passed, which need not be a whole number of frames.
+ *
+ * A pause directly precedes a marked packet, so it can be placed even if the
+ * packets before it are lost. The jump must match the arrival times to within
+ * one packet. Any other jump stays a timestamp error for the caller to reject.
+ */
+function findSenderPauses(packets, arrivalTicks, indexBySeq, frameSamples) {
+  const pauses = [];
+  if (!packets.some((packet) => packet.marker === true)) return pauses;
+  const received = [...indexBySeq].sort(([a], [b]) => a - b);
+  for (let i = 1; i < received.length; i += 1) {
+    const [sequence, index] = received[i];
+    if (packets[index].marker !== true) continue;
+    const [previousSequence, previousIndex] = received[i - 1];
+    const step =
+      (packets[index].timestamp -
+        packets[previousIndex].timestamp +
+        TIMESTAMP_MODULO) %
+      TIMESTAMP_MODULO;
+    const samples = step - (sequence - previousSequence) * frameSamples;
+    const elapsed = arrivalTicks[index] - arrivalTicks[previousIndex];
+    if (samples > 0 && Math.abs(elapsed - step) <= frameSamples) {
+      pauses.push({ sequence, samples });
+    }
+  }
+  return pauses;
+}
+
 // Shared validation, sequence/timestamp unwrap, and duplicate/reorder
 // classification for one single-SSRC, single-direction packet array.
 function prepareTrack(packets, profile) {
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_track");
-  requireValue(
-    profile.samplesPerPacket === PCMU_TRACK_PROFILE.samplesPerPacket,
-    "invalid_payload_sample_count",
-  );
 
   const ssrcSet = new Set();
   const arrivalTicks = [];
@@ -148,11 +233,27 @@ function prepareTrack(packets, profile) {
   requireValue(ssrcSet.size === 1, "mixed_ssrc_in_track");
 
   const unwrappedSeq = unwrapSequenceNumbers(packets);
+  const firstArrivalIndexBySeq = firstArrivalIndices(unwrappedSeq);
+  const senderPauses = findSenderPauses(
+    packets,
+    arrivalTicks,
+    firstArrivalIndexBySeq,
+    profile.samplesPerPacket,
+  );
+  const pausedSamplesBefore = (sequence) =>
+    senderPauses.reduce(
+      (total, pause) =>
+        pause.sequence <= sequence ? total + pause.samples : total,
+      0,
+    );
   const baseSeq = unwrappedSeq[0];
   const baseTimestamp = packets[0].timestamp;
+  const basePausedSamples = pausedSamplesBefore(baseSeq);
   const unwrappedTimestamps = packets.map((packet, index) => {
     const expectedDelta =
-      (unwrappedSeq[index] - baseSeq) * profile.samplesPerPacket;
+      (unwrappedSeq[index] - baseSeq) * profile.samplesPerPacket +
+      pausedSamplesBefore(unwrappedSeq[index]) -
+      basePausedSamples;
     const expectedRaw =
       (((baseTimestamp + expectedDelta) % TIMESTAMP_MODULO) +
         TIMESTAMP_MODULO) %
@@ -164,19 +265,17 @@ function prepareTrack(packets, profile) {
     return baseTimestamp + expectedDelta;
   });
 
-  const firstArrivalIndexBySeq = new Map();
-  let runningMaxUnique = -Infinity;
-  let duplicatePacketCount = 0;
+  // Match Map's normalization of a -0 key when tracking bounds directly.
+  let minSequence = Object.is(baseSeq, -0) ? 0 : baseSeq;
+  let maxSequence = minSequence;
+  const duplicatePacketCount =
+    unwrappedSeq.length - firstArrivalIndexBySeq.size;
   let reorderedPacketCount = 0;
-  unwrappedSeq.forEach((seq, index) => {
-    if (firstArrivalIndexBySeq.has(seq)) {
-      duplicatePacketCount += 1;
-      return;
-    }
-    firstArrivalIndexBySeq.set(seq, index);
-    if (seq < runningMaxUnique) reorderedPacketCount += 1;
-    else runningMaxUnique = seq;
-  });
+  for (const seq of firstArrivalIndexBySeq.keys()) {
+    if (seq < minSequence) minSequence = seq;
+    if (seq > maxSequence) maxSequence = seq;
+    else if (seq < maxSequence) reorderedPacketCount += 1;
+  }
 
   return {
     ssrc: [...ssrcSet][0],
@@ -185,27 +284,34 @@ function prepareTrack(packets, profile) {
     unwrappedSeq,
     unwrappedTimestamps,
     firstArrivalIndexBySeq,
+    senderPauses,
+    pausedSamplesBefore,
+    minSequence,
+    maxSequence,
     duplicatePacketCount,
     reorderedPacketCount,
   };
 }
 
 /**
- * Analyzes one single-SSRC directional packet array: loss, duplicate,
- * reorder and arrival-jitter counts, computed from sequence/timestamp
- * unwrapping rather than assumed strict contiguity.
+ * Analyzes loss, duplicates, reordering and jitter for one SSRC and direction.
+ * packetLossRate is the fraction of missing positions in the inclusive
+ * unwrapped sequence range. The range contains at least one received packet.
+ * senderPauses lists each time the sender skipped samples without sending, by
+ * the unwrapped sequence of the packet after it. A pause is not loss.
  */
 export function analyzeTrackPackets(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const { unwrappedSeq, unwrappedTimestamps, firstArrivalIndexBySeq } =
-    prepared;
-
-  const uniqueSequences = [...firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...uniqueSequences);
-  const maxSequence = Math.max(...uniqueSequences);
+  const {
+    unwrappedSeq,
+    unwrappedTimestamps,
+    firstArrivalIndexBySeq,
+    minSequence,
+    maxSequence,
+  } = prepared;
   const expectedPacketCount = maxSequence - minSequence + 1;
-  const receivedPacketCount = uniqueSequences.length;
+  const receivedPacketCount = firstArrivalIndexBySeq.size;
   const lostPacketCount = expectedPacketCount - receivedPacketCount;
 
   let jitterTicks = 0;
@@ -238,7 +344,9 @@ export function analyzeTrackPackets(packets, options = {}) {
     duplicatePacketCount: prepared.duplicatePacketCount,
     reorderedPacketCount: prepared.reorderedPacketCount,
     lostPacketCount,
+    packetLossRate: lostPacketCount / expectedPacketCount,
     jitterMs,
+    senderPauses: prepared.senderPauses,
   };
 }
 
@@ -247,24 +355,30 @@ export function analyzeTrackPackets(packets, options = {}) {
  * packet array. Lost frames are filled with PCMU silence and counted
  * separately in `filledFrameCount`; they are never added to
  * `receivedFrameCount`, so a filled gap can never be reported as received.
+ * Sender pauses are filled too and counted in `pausedSampleCount`. The frame
+ * counts exclude them.
  */
 export function reconstructTrackPcm(packets, options = {}) {
   const profile = mergeProfile(options);
   const prepared = prepareTrack(packets, profile);
-  const sequences = [...prepared.firstArrivalIndexBySeq.keys()];
-  const minSequence = Math.min(...sequences);
-  const maxSequence = Math.max(...sequences);
+  const {
+    firstArrivalIndexBySeq,
+    pausedSamplesBefore,
+    minSequence,
+    maxSequence,
+  } = prepared;
+  const pausedSampleCount = pausedSamplesBefore(maxSequence);
   const totalFrameCount = maxSequence - minSequence + 1;
+  const receivedFrameCount = firstArrivalIndexBySeq.size;
   const frameBytes = profile.samplesPerPacket;
 
-  const ulawBytes = new Uint8Array(totalFrameCount * frameBytes).fill(
-    PCMU_SILENCE_BYTE,
-  );
-  let receivedFrameCount = 0;
-  for (const [seq, arrivalIndex] of prepared.firstArrivalIndexBySeq) {
-    const frameOffset = (seq - minSequence) * frameBytes;
+  const ulawBytes = new Uint8Array(
+    totalFrameCount * frameBytes + pausedSampleCount,
+  ).fill(PCMU_SILENCE_BYTE);
+  for (const [seq, arrivalIndex] of firstArrivalIndexBySeq) {
+    const frameOffset =
+      (seq - minSequence) * frameBytes + pausedSamplesBefore(seq);
     ulawBytes.set(prepared.payloads[arrivalIndex], frameOffset);
-    receivedFrameCount += 1;
   }
 
   return {
@@ -274,6 +388,7 @@ export function reconstructTrackPcm(packets, options = {}) {
     totalFrameCount,
     receivedFrameCount,
     filledFrameCount: totalFrameCount - receivedFrameCount,
+    pausedSampleCount,
     ulawBytes,
   };
 }
@@ -348,14 +463,25 @@ export function isMulawClipByte(byte) {
  * `direction` label (default roles: "caller" and "callee"), `ssrc`,
  * `payloadType`, `sequenceNumber`, `timestamp`, `arrivalMs` and `payload`
  * (a 160-byte Uint8Array or Buffer, even on duplicates).
+ * An optional `marker` carries the RTP marker bit. Only a marked packet may
+ * follow a sender pause.
+ * Custom roles must be two distinct, nonblank strings matched verbatim.
+ * Each tracks[role].analysis includes its own packetLossRate.
  * No socket, UA or codec state is created here --
  * this operates purely on the packet array already captured elsewhere.
  */
 export function analyzeBidirectionalCall(packets, options = {}) {
   const profile = mergeProfile(options);
-  const roles = options.roles ?? ["caller", "callee"];
+  const configured = options.roles ?? ["caller", "callee"];
   requireValue(
-    Array.isArray(roles) && roles.length === 2 && roles[0] !== roles[1],
+    Array.isArray(configured) && configured.length === 2,
+    "invalid_roles_configuration",
+  );
+  // Use the same two labels for validation, Map lookup and output keys.
+  const roles = [configured[0], configured[1]];
+  requireValue(
+    roles.every((role) => typeof role === "string" && role.trim().length > 0) &&
+      new Set(roles).size === 2,
     "invalid_roles_configuration",
   );
   requireValue(Array.isArray(packets) && packets.length > 0, "empty_capture");
@@ -391,7 +517,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
     "cross_direction_ssrc_reuse",
   );
 
-  const tracks = {};
+  const tracks = new Map();
   for (const role of roles) {
     const rolePackets = byRole.get(role);
     const analysis = analyzeTrackPackets(rolePackets, { profile });
@@ -402,7 +528,7 @@ export function analyzeBidirectionalCall(packets, options = {}) {
       description.silentFrameCount < description.totalFrameCount,
       `empty_echo:${role}`,
     );
-    tracks[role] = {
+    tracks.set(role, {
       analysis,
       reconstruction: {
         minSequence: reconstruction.minSequence,
@@ -410,11 +536,13 @@ export function analyzeBidirectionalCall(packets, options = {}) {
         totalFrameCount: reconstruction.totalFrameCount,
         receivedFrameCount: reconstruction.receivedFrameCount,
         filledFrameCount: reconstruction.filledFrameCount,
+        pausedSampleCount: reconstruction.pausedSampleCount,
       },
       wavBytes,
       description,
-    };
+    });
   }
 
-  return { profile, roles, tracks };
+  // Define own enumerable properties even for labels such as "__proto__".
+  return { profile, roles, tracks: Object.fromEntries(tracks) };
 }

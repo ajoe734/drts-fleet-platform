@@ -3,13 +3,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { VoiceCapabilityTokenEnvelope } from "@drts/contracts";
+import type {
+  VoiceCapabilityTokenEnvelope,
+  VoiceVerificationMethod,
+} from "@drts/contracts";
 
 import {
   PbxAgentLegs,
   type PbxAgentDialResult,
   type PbxDurableAgentDial,
   type PbxAnsweredAgentLeg,
+  type PbxAgentRelayConnector,
   type PbxPreparedAgentBridge,
 } from "../handoff/pbx-agent-leg";
 
@@ -88,6 +92,14 @@ export interface PbxCallAdmission {
   /** Whether the published policy permits asking this caller for consent. */
   recordingEligible?: boolean;
   recordingNotice?: PbxRecordingNoticeAsset;
+  /** apps/api's `VoicePbxAdmissionService.admitCall` own live, re-derived
+   * identity-verification availability for this call right now (e.g.
+   * whether the passenger-app SMS adapter is actually configured) --
+   * threaded through unmodified so the native-voice duplex session this
+   * call's route eventually creates (`native-voice-route.ts`) never
+   * offers the model a verification method that cannot actually be
+   * delivered on this call (VOICE-AUTH-CHANNEL-PARITY-20261220). */
+  availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }
 
 /** Port to the real admission webhook
@@ -235,6 +247,9 @@ interface CallState {
   /** Eligibility for disclosure under the pinned route policy. */
   recordingEligible?: boolean;
   recordingNotice?: PbxRecordingNoticeAsset;
+  /** Mirrors `PbxCallAdmission.availableVerificationMethods` for the
+   * lifetime of this call, for `getAvailableVerificationMethods`. */
+  availableVerificationMethods?: readonly VoiceVerificationMethod[];
   bridgeId?: string;
   pairedRecordingBridge?: true;
   externalMediaChannelId?: string;
@@ -424,6 +439,24 @@ export class StasisCallController extends EventEmitter {
     return undefined;
   }
 
+  /** The live, re-derived identity-verification availability apps/api's
+   * admission resolved for this call (VOICE-AUTH-CHANNEL-PARITY-20261220)
+   * -- `undefined` until/unless admission actually set it, never a stale
+   * value from a different call that reused this session id, since each
+   * admission overwrites it unconditionally. Gated the same as
+   * `getHandoffCarrierChannel`: only once this call's media is actually
+   * attached, so a route created for an admitted-but-not-yet-attached (or
+   * already-ended) call is never handed a dangling prior call's value. */
+  getAvailableVerificationMethods(
+    sessionId: string,
+  ): readonly VoiceVerificationMethod[] | undefined {
+    const carrier = this.sessionIdToCall.get(sessionId);
+    if (carrier && this.calls.get(carrier)?.phase === "media_attached") {
+      return this.calls.get(carrier)?.availableVerificationMethods;
+    }
+    return undefined;
+  }
+
   getHandoffCarrierLeg(sessionId: string, carrierChannelId: string): string | undefined {
     if (this.getHandoffCarrierChannel(sessionId) !== carrierChannelId) return undefined;
     return this.calls.get(carrierChannelId)?.carrierLegId;
@@ -507,8 +540,12 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  prepareHumanHandoffBridge(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<PbxPreparedAgentBridge | undefined> {
-    return this.agentLegs.prepareBridge(leg, this.options.negotiatedFormat, signal);
+  prepareHumanHandoffBridge(
+    leg: PbxAnsweredAgentLeg,
+    signal: AbortSignal,
+    connectRelay: PbxAgentRelayConnector,
+  ): Promise<PbxPreparedAgentBridge | undefined> {
+    return this.agentLegs.prepareBridge(leg, this.options.negotiatedFormat, signal, connectRelay);
   }
 
   verifyPreparedHumanHandoffBridge(
@@ -713,6 +750,8 @@ export class StasisCallController extends EventEmitter {
     call.recordingEligible = admission.recordingEligible === true;
     if (admission.recordingNotice)
       call.recordingNotice = admission.recordingNotice;
+    if (admission.availableVerificationMethods !== undefined)
+      call.availableVerificationMethods = admission.availableVerificationMethods;
     call.phase = "bridging";
 
     try {

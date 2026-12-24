@@ -145,6 +145,47 @@ describe("VOICE-LLM-REDESIGN-20261207: deploy-dev voice-media-worker D2 wiring",
     );
   });
 
+  it("pins VOICE_API_BASE_URL with /api and keeps VOICE_API_WORKLOAD_AUDIENCE at the API service origin in deploy-dev.yml", () => {
+    const workflow = readFileSync(deployWorkflowPath, "utf8");
+    const stepMarker = "      - name: Deploy — voice-media-worker\n";
+    const stepStart = workflow.indexOf(stepMarker);
+    expect(stepStart).toBeGreaterThanOrEqual(0);
+    const afterStart = workflow.slice(stepStart + stepMarker.length);
+    const nextStepOffset = afterStart.search(/^ {6}- name: /m);
+    const stepBlock =
+      nextStepOffset >= 0 ? afterStart.slice(0, nextStepOffset) : afterStart;
+
+    const envVarLines = stepBlock.match(/^\s*env_vars="\^@\^.*"$/gm);
+    expect(envVarLines).toHaveLength(1);
+    const voiceApiEntries = envVarLines![0]!
+      .trim()
+      .slice('env_vars="^@^'.length, -1)
+      .split("@")
+      .filter((entry) => entry.startsWith("VOICE_API_"));
+    expect(voiceApiEntries).toEqual([
+      "VOICE_API_BASE_URL=${{ steps.api_url.outputs.url }}/api",
+      "VOICE_API_WORKLOAD_AUDIENCE=${{ steps.api_url.outputs.url }}",
+    ]);
+
+    expect(workflow.match(/VOICE_API_BASE_URL=/g)).toHaveLength(1);
+    expect(workflow.match(/VOICE_API_WORKLOAD_AUDIENCE=/g)).toHaveLength(1);
+
+    const runMarker = "        run: |\n";
+    const runStart = stepBlock.indexOf(runMarker);
+    expect(runStart).toBeGreaterThanOrEqual(0);
+    const script = stepBlock
+      .slice(runStart + runMarker.length)
+      .split("\n")
+      .map((line) => (line.startsWith("          ") ? line.slice(10) : line))
+      .join("\n")
+      .replaceAll(/\$\{\{[^}]+\}\}/g, "placeholder");
+    const syntax = spawnSync("bash", ["-n", "-c", script], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    expect(syntax.status, syntax.stderr).toBe(0);
+  });
+
   it("keeps runtime hosted native voice access fail-closed unless both route flags and credentials are set, and supports dual providers", () => {
     const controller = new AbortController();
     expect(

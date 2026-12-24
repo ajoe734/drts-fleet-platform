@@ -13,6 +13,27 @@ import { verifyArtifactBytes } from "../evidence/store.mjs";
 
 const job = "voice-audio-d1";
 const profile = "D1_real_db";
+const ZERO_SHA = "0".repeat(40);
+const revisionKeys = Object.freeze([
+  "candidateSha",
+  "checkoutSha",
+  "workerSha",
+  "apiSha",
+  "schemaSha",
+]);
+const sourceRevisionKeys = Object.freeze([
+  "prHeadSha",
+  "checkoutSha",
+  "workerSha",
+  "apiSha",
+  "schemaSha",
+]);
+const componentRevisions = {
+  checkoutSha: commitSha,
+  workerSha: commitSha,
+  apiSha: commitSha,
+  schemaSha: commitSha,
+};
 const identifier = (value, path) =>
   check(
     typeof value === "string" && /^[1-9][0-9]*$/u.test(value),
@@ -34,6 +55,7 @@ const version = (pattern) => (value, path) =>
 // Engine series follow the service image postgis/postgis:16-3.4 in ci.yml.
 const pins = shape({
   candidateSha: commitSha,
+  ...componentRevisions,
   ...attempt,
   artifactId: identifier,
   artifact: controlledArtifact,
@@ -67,7 +89,7 @@ const sourceRun = shape({
   event: oneOf("pull_request"),
   workflow: oneOf(".github/workflows/ci.yml"),
   prHeadSha: commitSha,
-  checkoutSha: commitSha,
+  ...componentRevisions,
   conclusion: oneOf("success"),
   jobs: list(sourceJob, 1, 1),
   artifacts: list(upload, 1, 1),
@@ -96,12 +118,24 @@ export function verifyPostgisReceipt(control, source) {
   try {
     pins(control, "control");
     sourceRun(source, "source");
-    const { candidateSha, workflowRunId, workflowRunAttempt, artifactId } =
-      control;
+    const {
+      candidateSha,
+      checkoutSha,
+      workerSha,
+      apiSha,
+      schemaSha,
+      workflowRunId,
+      workflowRunAttempt,
+      artifactId,
+    } = control;
     check(
-      candidateSha !== "0".repeat(40) &&
-        candidateSha === source.prHeadSha &&
-        candidateSha === source.checkoutSha,
+      candidateSha !== ZERO_SHA &&
+        revisionKeys.every((key) => control[key] === candidateSha),
+      "control",
+      "candidate_mismatch",
+    );
+    check(
+      sourceRevisionKeys.every((key) => source[key] === candidateSha),
       "source",
       "candidate_mismatch",
     );
@@ -134,6 +168,10 @@ export function verifyPostgisReceipt(control, source) {
       realDbPassed: true,
       passed: 1,
       candidateSha,
+      checkoutSha,
+      workerSha,
+      apiSha,
+      schemaSha,
       workflowRunId,
       workflowRunAttempt,
       artifactId,

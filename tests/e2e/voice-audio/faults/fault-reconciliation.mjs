@@ -209,7 +209,9 @@ export function reconcileFault(row, expected, nowMs, readback) {
     observed.fault.atMs < sent
   )
     return unknown("receipt_mismatch");
-  const assessment = assessRecovery(trigger, observed, nowMs, readback);
+  const assessment = assessRecovery(trigger, observed, nowMs, readback, {
+    dispatchedAtMs: sent,
+  });
   if (!assessment.ok) return unknown(assessment.reason);
   if (conflictingStop)
     return { ...unknown("completion_mismatch"), ...dispatchedAt(sent) };

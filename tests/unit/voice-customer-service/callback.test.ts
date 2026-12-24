@@ -181,7 +181,7 @@ describe("VCS-CALLBACK-001 VoiceDomainToolPorts schedule_callback effect: atomic
 
     const res = await confirm();
     expect(res.outcome).toBe("rejected");
-    expect(res.error_code).toBe("IDENTITY_REQUIRED");
+    expect(res.error_code).toBe("CAPABILITY_UNAVAILABLE");
     expect(h.tasks).toHaveLength(0);
   });
 
@@ -209,7 +209,7 @@ describe("VCS-CALLBACK-001 VoiceDomainToolPorts schedule_callback effect: atomic
 
     const res = await confirm();
     expect(res.outcome).toBe("rejected");
-    expect(res.error_code).toBe("IDENTITY_REQUIRED");
+    expect(res.error_code).toBe("CAPABILITY_UNAVAILABLE");
     expect(cancelSpy).not.toHaveBeenCalled();
     expect(h.tasks).toHaveLength(0);
   });

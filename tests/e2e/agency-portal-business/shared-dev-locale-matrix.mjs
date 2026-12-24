@@ -358,17 +358,20 @@ const AUDIT_UNAVAILABLE_503_PENDING = {
   reason: "cannot-disable-shared-audit-storage-on-live-dev",
   missingCondition:
     "isolated-audit-sink-outage-injection-without-mutating-shared-dev",
-  sourceRef: "apps/agency-portal-web/lib/format.ts:223-225",
+  sourceRef: "apps/agency-portal-web/lib/format.ts:226-228",
 };
 
-const FORBIDDEN_403_INACTIVE_PENDING = {
-  subcase: "forbidden-403-inactive-access",
+// A suspended or expired account never reaches the 403 in
+// agency-portal.service.ts: the API re-checks the account on every request and
+// answers 401 first, and the portal then returns to the login page.
+const INACTIVE_ACCESS_REDIRECT_PENDING = {
+  subcase: "inactive-access-401-login-redirect",
   status: "pending",
-  reason: "authorized-active-fixtures-cannot-trigger-inactive-membership-403",
+  reason: "authorized-active-fixtures-cannot-become-inactive-on-shared-dev",
   missingCondition:
-    "inactive-or-expired-agency-membership-fixture-without-mutating-accounts",
+    "isolated-inactive-or-expired-membership-run-showing-401-and-login-redirect",
   sourceRef:
-    "apps/api/src/modules/agency-access/agency-portal.service.ts:777-786; apps/agency-portal-web/lib/format.ts:222",
+    "apps/api/src/common/auth/jwt-auth.service.ts:1396-1492; apps/agency-portal-web/lib/session.server.ts:39-41",
 };
 
 // §3.2 per-path plan for all 11 routes, grounded in the real product pages and
@@ -387,7 +390,7 @@ export const ROUTE_STATE_PLAN = {
       missingCondition: "real-google-oidc-account-or-external-sim-manual-3-7",
       disallowedSubstitute: "direct-error-query-url-rendering",
       trackedBy: "matrix:real-oauth-invite-smtp-round-trip",
-      sourceRef: "apps/agency-portal-web/app/login/page.tsx:12-20,52-56",
+      sourceRef: "apps/agency-portal-web/app/login/page.tsx:12-26,58-62",
     },
   },
   invite: {
@@ -1146,10 +1149,10 @@ function buildPermissionWithBounceSubcase({
       locale,
       routeState: "permission",
       status: "pending",
-      reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
-      missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+      reason: INACTIVE_ACCESS_REDIRECT_PENDING.reason,
+      missingCondition: INACTIVE_ACCESS_REDIRECT_PENDING.missingCondition,
       verifiedSubcases: [subcase],
-      pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+      pendingSubcases: [INACTIVE_ACCESS_REDIRECT_PENDING],
     };
   }
   if (resolved.status === "pending") {
@@ -1158,10 +1161,10 @@ function buildPermissionWithBounceSubcase({
       locale,
       routeState: "permission",
       status: "pending",
-      reason: FORBIDDEN_403_INACTIVE_PENDING.reason,
-      missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+      reason: INACTIVE_ACCESS_REDIRECT_PENDING.reason,
+      missingCondition: INACTIVE_ACCESS_REDIRECT_PENDING.missingCondition,
       verifiedSubcases: [],
-      pendingSubcases: [subcase, FORBIDDEN_403_INACTIVE_PENDING],
+      pendingSubcases: [subcase, INACTIVE_ACCESS_REDIRECT_PENDING],
     };
   }
   return {
@@ -1170,12 +1173,12 @@ function buildPermissionWithBounceSubcase({
     routeState: "permission",
     status: resolved.status,
     reason: resolved.reason,
-    missingCondition: FORBIDDEN_403_INACTIVE_PENDING.missingCondition,
+    missingCondition: INACTIVE_ACCESS_REDIRECT_PENDING.missingCondition,
     verifiedSubcases: [],
     ...(resolved.status === "fail"
       ? { failedSubcases: [subcase] }
       : { unobservedSubcases: [subcase] }),
-    pendingSubcases: [FORBIDDEN_403_INACTIVE_PENDING],
+    pendingSubcases: [INACTIVE_ACCESS_REDIRECT_PENDING],
     sourceChecks: resolved.sourceChecks,
   };
 }
@@ -1396,9 +1399,9 @@ export async function exportPreviewZero(page, cfg, locale, expectImpl) {
 // §3.2 #11 tripExports "error": the preview endpoint reuses trip-records' own
 // month/date validation (toExportScope -> toRecordQuery), so an invalid month
 // is a real 400 AGENCY_QUERY_INVALID. trip-export-panel.tsx's fail() shows the
-// raw API error message for any non-403 status without localizing it (unlike
-// ErrorNotice's errorMessage()), so the same English text renders regardless
-// of locale. Only reachable by agency_exporter.
+// same localized text as ErrorNotice, so each locale is checked against its own
+// copy; the API's English message is a failure. Only reachable by
+// agency_exporter.
 export async function exportPreviewInvalidScope(page, cfg, locale, expectImpl) {
   const expect = expectImpl ?? (await import("@playwright/test")).expect;
   await visit(page, "/trip-records/exports?month=2099-13", cfg);
@@ -1420,7 +1423,7 @@ export async function exportPreviewInvalidScope(page, cfg, locale, expectImpl) {
     envelope.error?.code === "AGENCY_QUERY_INVALID",
     "export-preview-invalid-scope-code",
   );
-  await expect(pageAlerts(page)).toHaveText("month must use YYYY-MM.");
+  await expect(pageAlerts(page)).toHaveText(MATRIX_COPY[locale].queryInvalid);
   return {
     path: "/trip-records/exports",
     locale,
@@ -1428,8 +1431,7 @@ export async function exportPreviewInvalidScope(page, cfg, locale, expectImpl) {
     status: "verified",
     apiStatus: 400,
     errorCode: "AGENCY_QUERY_INVALID",
-    visibleText: "month must use YYYY-MM.",
-    rawUnlocalizedMessage: true,
+    visibleText: MATRIX_COPY[locale].queryInvalid,
   };
 }
 

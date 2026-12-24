@@ -244,7 +244,7 @@
             },
             "method": {
               "type": "string",
-              "enum": ["sms_otp", "voice_otp", "callback_otp", "agent_assisted"]
+              "enum": ["sms_otp"]
             },
             "target": {
               "type": "object",
@@ -294,25 +294,25 @@
       {
         "type": "function",
         "name": "list_bookings",
-        "description": "List bookings visible under the caller's current call-bound receipts or active identity grant.",
+        "description": "List authorized bookings by requested_at newest first, then booking_ref ascending. Filters intersect. If a hint does not identify one trip, ask for a time or place.",
         "parameters": {
           "type": "object",
           "properties": {
             "from": {
               "type": "string",
-              "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
+              "description": "YYYY-MM-DD (inclusive Asia/Taipei calendar day) or an instant (from inclusive, to exclusive). Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
             },
             "to": {
               "type": "string",
-              "description": "Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
+              "description": "YYYY-MM-DD (inclusive Asia/Taipei calendar day) or an instant (from inclusive, to exclusive). Valid YYYY-MM-DDTHH:mm with optional :ss and fractional seconds, then required offset Z, ±HH:mm or ±HHmm (e.g. 2026-12-17T09:20+08:00)."
             },
             "status": {
               "type": "string",
-              "description": "1-200 UTF-16 units after trimming."
+              "description": "1-200 UTF-16 units after trimming. Exact booking status, e.g. created, completed (已完成), cancelled (已取消)."
             },
             "hint": {
               "type": "string",
-              "description": "1-600 UTF-16 units after trimming."
+              "description": "1-600 UTF-16 units after trimming. One trip only. Use an exact booking_ref, pickup/dropoff address fragment or Taipei day (昨天, 今天, 明天, 後天, e.g. 明天那一趟)."
             }
           },
           "additionalProperties": false

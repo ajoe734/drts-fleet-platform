@@ -15,6 +15,11 @@ import {
   formatPlatformCodeLabel,
   getPlatformLabel,
 } from "@/lib/localized-labels";
+import {
+  OPS_JOB_ROLES,
+  type OpsJobRole,
+  type OpsJobRoleChange,
+} from "@drts/contracts";
 import type {
   PlatformAdminUserRecord,
   PlatformAdminUserRole,
@@ -72,6 +77,8 @@ type PendingAction =
       kind: "role";
       user: PlatformAdminUserRecord;
       roleCode: PlatformAdminUserRole;
+      jobRoles: OpsJobRole[];
+      jobRolesValidTo: string;
       reason: string;
     }
   | { kind: "suspend"; user: PlatformAdminUserRecord; reason: string }
@@ -131,6 +138,14 @@ const rowActionsStyle = {
   display: "flex",
   gap: 4,
   flexWrap: "wrap",
+} satisfies CSSProperties;
+
+const jobRoleOptionStyle = {
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  fontSize: 12.5,
+  color: theme.text,
 } satisfies CSSProperties;
 
 const disabledReasonStyle = {
@@ -236,6 +251,29 @@ function roleTone(role: PlatformAdminUserRole): CanvasTone {
     return "accent";
   }
   return "neutral";
+}
+
+function heldJobRoles(user: PlatformAdminUserRecord): OpsJobRole[] {
+  return (user.opsJobRoles ?? []).map((assignment) => assignment.roleCode);
+}
+
+function jobRoleChange(
+  user: PlatformAdminUserRecord,
+  selected: OpsJobRole[],
+  validTo: string,
+): OpsJobRoleChange | undefined {
+  const held = heldJobRoles(user);
+  const assign = selected.filter((role) => !held.includes(role));
+  const remove = held.filter((role) => !selected.includes(role));
+  if (assign.length === 0 && remove.length === 0) {
+    return undefined;
+  }
+  return {
+    assign,
+    remove,
+    validTo:
+      assign.length > 0 && validTo ? new Date(validTo).toISOString() : null,
+  };
 }
 
 function statusTone(status: PlatformAdminUserStatus): CanvasTone {
@@ -424,6 +462,7 @@ export default function UsersPage() {
       roleCode: PlatformAdminUserRole,
       status: PlatformAdminUserStatus,
       reason: string,
+      opsJobRoles?: OpsJobRoleChange,
     ) => {
       setUpdatingUserId(userId);
       setError(null);
@@ -432,6 +471,7 @@ export default function UsersPage() {
           roleCode,
           status,
           reason,
+          ...(opsJobRoles ? { opsJobRoles } : {}),
         });
         setPendingAction(null);
         await loadUsers();
@@ -455,6 +495,13 @@ export default function UsersPage() {
         pendingAction.roleCode,
         user.status,
         pendingAction.reason,
+        pendingAction.roleCode === "operator"
+          ? jobRoleChange(
+              user,
+              pendingAction.jobRoles,
+              pendingAction.jobRolesValidTo,
+            )
+          : undefined,
       );
     } else if (kind === "suspend") {
       await applyUpdate(
@@ -489,9 +536,19 @@ export default function UsersPage() {
       h: copy.colRole,
       w: 200,
       r: (row) => (
-        <CanvasPill theme={theme} tone={roleTone(row.roleCode)}>
-          {formatPlatformCodeLabel(locale, row.roleCode)}
-        </CanvasPill>
+        <div style={rowActionsStyle}>
+          <CanvasPill theme={theme} tone={roleTone(row.roleCode)}>
+            {formatPlatformCodeLabel(locale, row.roleCode)}
+          </CanvasPill>
+          {(row.opsJobRoles ?? []).map(({ roleCode, validTo }) => (
+            <CanvasPill key={roleCode} theme={theme} tone="neutral">
+              {t(`users.opsJobRole.${roleCode}`)}
+              {validTo
+                ? ` · ${t("users.opsJobRole.until", { date: formatDateTime(validTo) })}`
+                : ""}
+            </CanvasPill>
+          ))}
+        </div>
       ),
     },
     {
@@ -536,6 +593,8 @@ export default function UsersPage() {
                   kind: "role",
                   user: row,
                   roleCode: row.roleCode,
+                  jobRoles: heldJobRoles(row),
+                  jobRolesValidTo: "",
                   reason: "",
                 })
               }
@@ -762,10 +821,8 @@ export default function UsersPage() {
                   value={pendingAction.roleCode}
                   onChange={(event) =>
                     setPendingAction({
-                      kind: "role",
-                      user,
+                      ...pendingAction,
                       roleCode: event.target.value as PlatformAdminUserRole,
-                      reason: pendingAction.reason,
                     })
                   }
                   style={controlStyle(theme)}
@@ -777,6 +834,62 @@ export default function UsersPage() {
                   ))}
                 </select>
               </CanvasField>
+            ) : null}
+
+            {kind === "role" && user.canonicalRealm === "ops" ? (
+              pendingAction.roleCode === "operator" ? (
+                <>
+                  <CanvasField
+                    theme={theme}
+                    label={t("users.opsJobRole.title")}
+                    hint={t("users.opsJobRole.hint")}
+                  >
+                    <div style={{ display: "grid", gap: 6 }}>
+                      {OPS_JOB_ROLES.map((jobRole) => (
+                        <label key={jobRole} style={jobRoleOptionStyle}>
+                          <input
+                            type="checkbox"
+                            checked={pendingAction.jobRoles.includes(jobRole)}
+                            onChange={(event) =>
+                              setPendingAction({
+                                ...pendingAction,
+                                jobRoles: event.target.checked
+                                  ? [...pendingAction.jobRoles, jobRole]
+                                  : pendingAction.jobRoles.filter(
+                                      (role) => role !== jobRole,
+                                    ),
+                              })
+                            }
+                          />
+                          {t(`users.opsJobRole.${jobRole}`)}
+                        </label>
+                      ))}
+                    </div>
+                  </CanvasField>
+                  <CanvasField
+                    theme={theme}
+                    label={t("users.opsJobRole.validTo")}
+                    hint={t("users.opsJobRole.validToHint")}
+                  >
+                    <input
+                      type="datetime-local"
+                      aria-label={t("users.opsJobRole.validTo")}
+                      value={pendingAction.jobRolesValidTo}
+                      onChange={(event) =>
+                        setPendingAction({
+                          ...pendingAction,
+                          jobRolesValidTo: event.target.value,
+                        })
+                      }
+                      style={controlStyle(theme)}
+                    />
+                  </CanvasField>
+                </>
+              ) : heldJobRoles(user).length > 0 ? (
+                <p style={modalSubtitleStyle}>
+                  {t("users.opsJobRole.removedWithRole")}
+                </p>
+              ) : null
             ) : null}
 
             <CanvasField
@@ -792,12 +905,7 @@ export default function UsersPage() {
                 onChange={(event) =>
                   setPendingAction(
                     kind === "role"
-                      ? {
-                          kind: "role",
-                          user,
-                          roleCode: pendingAction.roleCode,
-                          reason: event.target.value,
-                        }
+                      ? { ...pendingAction, reason: event.target.value }
                       : kind === "suspend"
                         ? {
                             kind: "suspend",
@@ -934,7 +1042,11 @@ export default function UsersPage() {
             ) : rows.length === 0 ? (
               <div style={emptyStateStyle}>{copy.empty}</div>
             ) : (
-              <CanvasTable<UserRow> theme={theme} columns={columns} rows={rows} />
+              <CanvasTable<UserRow>
+                theme={theme}
+                columns={columns}
+                rows={rows}
+              />
             )}
           </CanvasCard>
         ) : activeTab === "role-approvals" ? (

@@ -5,7 +5,9 @@ import type {
   CanonicalAccountStatus,
   CanonicalIdentityMembershipRecord,
   CanonicalIdentityPrincipalRecord,
+  CanonicalIdentityRoleBindingRecord,
 } from "@drts/contracts";
+import { dropIneligibleOpsJobRoles, isOpsJobRole } from "@drts/contracts";
 import {
   extractIapJwtAssertion,
   resolveGoogleIapJwtVerificationKey,
@@ -55,6 +57,27 @@ export const DEFAULT_ROLE_SCOPES: Record<string, readonly string[]> = {
   ops_user: AUTH_SCOPE_PRESETS.ops_user,
 };
 
+/**
+ * Earliest end date among the job roles a session is about to carry, or null.
+ * An elapsed `validTo` does not change any binding timestamp, so the token
+ * version alone cannot retire the role: the session must end with it.
+ */
+export function earliestOpsJobRoleExpiry(
+  activeBindings: readonly CanonicalIdentityRoleBindingRecord[],
+  sessionRoles: readonly string[],
+): string | null {
+  return activeBindings.reduce<string | null>(
+    (earliest, { roleCode, validTo }) =>
+      validTo &&
+      isOpsJobRole(roleCode) &&
+      sessionRoles.includes(roleCode) &&
+      (!earliest || Date.parse(validTo) < Date.parse(earliest))
+        ? validTo
+        : earliest,
+    null,
+  );
+}
+
 export interface ResolveIapSubjectOptions {
   /** One exact audience, or a list from a comma-separated IAP_EXPECTED_AUDIENCE. */
   expectedAudience?: IapExpectedAudience;
@@ -70,6 +93,8 @@ export interface ResolvedIapWorkforceSubject {
   effectiveRoles: string[];
   effectiveScopes: string[];
   tokenVersion: number;
+  /** When the first time-limited Ops job role in `effectiveRoles` ends. */
+  opsJobRolesValidTo: string | null;
   /** Server-owned authentication evidence for the MFA / step-up policy. */
   authMethods: string[];
   assurance: "aal1" | "aal2" | "aal3";
@@ -331,6 +356,7 @@ export class IAPSubjectAdapter {
     interface MembershipAnalysis {
       membership: CanonicalIdentityMembershipRecord;
       roles: string[];
+      opsJobRolesValidTo: string | null;
       tokenVersionTimestamps: string[];
     }
 
@@ -357,8 +383,8 @@ export class IAPSubjectAdapter {
         return true;
       });
 
-      const allAssignedRoles = Array.from(
-        new Set(activeBindings.map((b) => b.roleCode)),
+      const allAssignedRoles = dropIneligibleOpsJobRoles(
+        Array.from(new Set(activeBindings.map((b) => b.roleCode))),
       );
       // Roles are scoped to the membership's realm: a role code that only
       // makes sense for the other realm (e.g. an ops-only `operator` role
@@ -374,7 +400,7 @@ export class IAPSubjectAdapter {
           );
         }
         if (m.realm === "ops") {
-          return r === "operator" || r === "ops_user";
+          return r === "operator" || r === "ops_user" || isOpsJobRole(r);
         }
         return true;
       });
@@ -382,6 +408,10 @@ export class IAPSubjectAdapter {
       membershipAnalyses.push({
         membership: m,
         roles: assignedRoles,
+        opsJobRolesValidTo: earliestOpsJobRoleExpiry(
+          activeBindings,
+          assignedRoles,
+        ),
         tokenVersionTimestamps: [
           m.updatedAt,
           ...bindings.map((b) => b.updatedAt),
@@ -508,6 +538,7 @@ export class IAPSubjectAdapter {
       effectiveRoles,
       effectiveScopes: Array.from(effectiveScopesSet),
       tokenVersion,
+      opsJobRolesValidTo: selectedAnalysis.opsJobRolesValidTo,
       authMethods,
       assurance,
       authTime,

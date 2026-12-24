@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -67,8 +67,11 @@ from control_plane.domain.failure_policy import (
 from control_plane.domain.resource_admission import decide as resource_admission_decision
 from control_plane.domain.lane_health import pause_matches_lane, quota_pool_key
 from control_plane.domain.unblock_resolution import (
+    HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    has_unfinished_unblock_helper,
+    held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -87,7 +90,6 @@ from control_plane.infra.review_source import task_is_dispatch_eligible_for_agen
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
-    _task_is_open,
     build_dispatch_event,
     current_dispatch_event_key,
     dispatch_reason_priority,
@@ -96,7 +98,6 @@ from control_plane.domain.task_records import (
     task_index_from_status,
     task_is_noncanonical_report,
     task_role_for_dispatch_reason,
-    workspace_baseline_cover_task_ids,
 )
 from control_plane.infra.agent_directory import (
     adapter_info_for_agent,
@@ -140,7 +141,12 @@ from control_plane.infra.worker_failure_detector import (
     detect_worker_failure_signal,
 )
 from control_plane.infra.worker_evidence import (
+    UNKNOWN_PROVENANCE,
     brief_reason_text,
+    format_worker_failure_summary,
+    normalize_signal_provenance,
+    read_record_provenance,
+    read_worker_evidence,
     record_worker_evidence,
     summarize_worker_failure,
 )
@@ -163,7 +169,6 @@ from control_plane.infra.worktree_maintenance import (
 from control_plane.projections.control_plane_summary import (
     refresh_control_plane_summary,
 )
-from control_plane.policies.optional_automation import OptionalAutomation
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
@@ -203,12 +208,14 @@ from common import (
     ROTATION_PRIMARY_SLOT,
     agent_config_for,
     antigravity_rotation_config,
+    antigravity_rotation_path,
     apply_worker_unit_env,
     background_process_pid,
     canonical_relpath,
     command_exists,
     config_path,
     record_rotation_cooldown,
+    select_rotation_model,
     display_name_for,
     ensure_task_brief,
     load_config,
@@ -226,6 +233,7 @@ from common import (
     task_board_cli_path,
     utc_now,
     write_activity_log,
+    write_json,
 )
 from github_bus import (
     GitHubBusError,
@@ -301,22 +309,6 @@ class SupervisorShutdown(BaseException):
 CHAIRMAN_JSON_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-decision-packet.example.json"
 CHAIRMAN_REPORT_TEMPLATE_PATH = THIS_DIR / "templates" / "chairman-review-report-template.md"
 PREMATURE_EXIT_REASON = "Worker exited before the task reached a terminal status."
-WORKSPACE_BASELINE_TASK_ID = "UI-BASELINE-001"
-WORKSPACE_BASELINE_HELPER_KIND = "workspace_baseline_repair"
-WORKSPACE_BASELINE_MARKERS = (
-    "workspace-baseline repair",
-    "workspace baseline repair",
-    "baseline repair task",
-    "shared workspace-baseline blocker",
-    "shared workspace baseline blocker",
-    "@drts/ui-tokens",
-    "@drts/contracts",
-    "module resolution",
-    "strict-ts",
-    "strict ts",
-    "isolated-worktree toolchain",
-    "worktree toolchain",
-)
 TASK_ID_MENTION_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+\b")
 
 
@@ -1500,11 +1492,12 @@ def attach_workspace_metadata(
         request.metadata["workspace_source"] = workspace_source
 
     mode = str(request.metadata.get("mode") or "").strip().lower()
-    vm_restriction_notice = (
-        "- VM restriction: supervisor/workers may run repository checks, but must not start product "
-        "development servers, preview/browser test servers, or Docker Compose infrastructure here. "
-        "Do not run `pnpm exec playwright`, `playwright test`, `pnpm dev`, or `docker compose`; "
-        "if a task requires a running environment, record the concrete blocker instead.\n"
+    acceptance_notice = (
+        "- Acceptance: verify pages yourself. You may start product servers, Docker Compose and "
+        "Playwright/headless Chromium on this VM, open the deployed shared dev site, or use the existing "
+        "hosted browser workflows. Record which environment and SHA the evidence came from, and stop what "
+        "you started. Hand a step to a person only for a physical device, a payment authorization or a "
+        "person's own identity, and state which automated check you tried first.\n"
     )
     is_reviewer = task_role_for_dispatch_reason(request.reason) == "reviewer"
     status_cli = task_board_cli_path()
@@ -1551,7 +1544,7 @@ def attach_workspace_metadata(
             "with no Git candidate to isolate).\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_source == "unresolvable_pinned_candidate":
         # The task locked a candidate_sha we could not resolve to any local
@@ -1568,7 +1561,7 @@ def attach_workspace_metadata(
             "candidate. Report `blocker`/`progress` and wait for the object to become available.\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root != canonical_root:
         # `branch` is actually the resolved candidate commit here (see
@@ -1583,7 +1576,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root == canonical_root:
         notice = (
@@ -1592,7 +1585,7 @@ def attach_workspace_metadata(
             "could not be created).\n"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif request.task_id and branch:
         if workspace_root == canonical_root:
@@ -1609,7 +1602,7 @@ def attach_workspace_metadata(
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             "- Do not `git switch` the canonical root for task code; use the assigned cwd/branch.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     elif mode == "coordination" and workspace_root != canonical_root:
         notice = (
@@ -1619,7 +1612,7 @@ def attach_workspace_metadata(
             "- Read/write machine truth through the absolute canonical paths above or `ORCH_STATUS_ROOT`; "
             "do not infer live status from this worktree's checked-out copy.\n"
             "- Do not edit product code from a coordination run.\n"
-            f"{vm_restriction_notice}"
+            f"{acceptance_notice}"
         )
     else:
         return
@@ -2694,6 +2687,10 @@ def _skip_stale_dispatch(
     )
 
 
+def _queue_worker_status(worker: dict[str, Any]) -> str:
+    return "manual_pending" if worker["status"] in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2718,7 +2715,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             None,
         )
         if active_worker:
-            desired_status = "manual_pending" if active_worker.get("status") in {"manual_pending", "waiting_approval", "suspended_approval"} else "started"
+            desired_status = _queue_worker_status(active_worker)
             if record.get("status") != desired_status or record.get("run_id") != active_worker.get("run_id"):
                 record["status"] = desired_status
                 record["run_id"] = active_worker.get("run_id") or event_id
@@ -2759,7 +2756,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             continue
         request = build_request(config, event)
         next_attempt = int(record.get("attempt_count", 0)) + 1
-        ok, outcome, delivery = start_worker_for_request(
+        ok, outcome, _ = start_worker_for_request(
             config,
             state,
             provider_report,
@@ -2784,12 +2781,9 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
 
-        worker_run_id = outcome or event_id
-        record["attempt_count"] = next_attempt
-        record["last_attempt_at"] = utc_now()
-        record["status"] = "manual_pending" if delivery and delivery.get("manual_confirmation_required") and not delivery.get("auto_delivered") else "started"
-        record["run_id"] = worker_run_id
-        record["processed_at"] = utc_now()
+        now = utc_now()
+        record.update(attempt_count=next_attempt, last_attempt_at=now, processed_at=now,
+                      run_id=outcome, status=_queue_worker_status(state["workers"][outcome]))
         record.pop("error", None)
         record.pop("blocked_reason", None)
         record.pop("next_retry_at", None)
@@ -3101,8 +3095,24 @@ def resolve_terminal_worker_reason(worker: dict[str, Any], reason: str) -> str:
     return detected or reason
 
 
-def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
-    return classify_domain_failure(config, worker, reason).as_mapping()
+def classify_worker_failure(
+    config: dict[str, Any], worker: dict[str, Any], reason: str | None, *, authorized: bool = True
+) -> dict[str, Any]:
+    # The bare `Model quota exhausted for <group> group` line (see its
+    # provenance in worker_failure_detector) is classified by the shared
+    # `classify_failure` itself now, gated on the same `authorized` flag this
+    # wrapper forwards, so every caller of either function agrees: a caller
+    # that recomputes a classification from `reason` text alone without
+    # threading the original signal's `provider_pause_authorized` must not
+    # silently upgrade an unauthorized citation of that text to quota_terminal.
+    return classify_domain_failure(config, worker, reason, authorized=authorized).as_mapping()
+
+
+def _worker_failure_label_and_summary(failure: dict[str, Any], reason: str) -> tuple[str, str]:
+    """Same formatting as `worker_evidence.summarize_worker_failure`, but from an
+    already-computed `failure` mapping instead of reclassifying `reason` with
+    `summarize_worker_failure`'s classification path."""
+    return format_worker_failure_summary(failure, reason)
 
 
 def infer_pause_resume_at(reason: str | None, *, paused_at: datetime | None = None) -> float | None:
@@ -3165,6 +3175,20 @@ def _hydrate_reason_hint_resume_at(state: dict[str, Any], agent_id: str, entry: 
     return hinted
 
 
+def _attach_run_evidence_ref_to_pauses(
+    state: dict[str, Any],
+    worker_run_id: str | None,
+    evidence_ref: str | None,
+) -> None:
+    run_id = str(worker_run_id or "").strip()
+    ref = str(evidence_ref or "").strip()
+    if not run_id or not ref:
+        return
+    for entry in (state.get("provider_pauses") or {}).values():
+        if isinstance(entry, dict) and entry.get("worker_run_id") == run_id and not entry.get("evidence_ref"):
+            entry["evidence_ref"] = ref
+
+
 def pause_provider(
     state: dict[str, Any],
     agent_id: str,
@@ -3173,7 +3197,11 @@ def pause_provider(
     kind: str,
     reset_seconds: int | None = None,
     identity: dict[str, Any] | None = None,
-) -> None:
+    worker_run_id: str | None = None,
+    evidence_ref: str | None = None,
+    signal_source: str | None = None,
+    provider_pause_authorized: bool | None = None,
+) -> str:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     resume_at = (
         datetime.now(timezone.utc).timestamp() + reset_seconds
@@ -3211,11 +3239,22 @@ def pause_provider(
         registry_key = normalized
     if resume_source:
         entry["resume_at_source"] = resume_source
+    run_id = str(worker_run_id or "").strip()
+    if run_id:
+        entry["worker_run_id"] = run_id
+    ev_ref = str(evidence_ref or "").strip()
+    if ev_ref:
+        entry["evidence_ref"] = ev_ref
+    if signal_source is not None or provider_pause_authorized is not None:
+        norm_source, norm_auth = normalize_signal_provenance(signal_source, provider_pause_authorized)
+        entry["signal_source"] = norm_source
+        entry["provider_pause_authorized"] = norm_auth
     provider_pause_registry(state)[registry_key] = entry
     console_log(
         f"{kind} pause: agent={normalized} reset_in={reset_seconds or 0}s reason={reason}",
         quiet=SUPERVISOR_LOG_QUIET,
     )
+    return registry_key
 
 
 def maybe_pause_provider_for_terminal_failure(
@@ -3223,19 +3262,31 @@ def maybe_pause_provider_for_terminal_failure(
     state: dict[str, Any],
     worker: dict[str, Any],
     reason: str,
+    *,
+    authorized: bool = True,
+    signal_source: str | None = None,
 ) -> None:
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
         return
+    provenance_kwargs: dict[str, Any] = {"worker_run_id": worker.get("run_id")}
+    if signal_source is not None:
+        norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+        provenance_kwargs["signal_source"] = norm_source
+        provenance_kwargs["provider_pause_authorized"] = norm_auth
     if failure.get("kind") == "quota_terminal":
         pause_provider(
             state, agent_id, reason, kind="quota",
             reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
             identity=worker.get("identity"),
+            **provenance_kwargs,
         )
     elif failure.get("kind") == "auth":
-        pause_provider(state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"))
+        pause_provider(
+            state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"),
+            **provenance_kwargs,
+        )
 
 
 def _antigravity_rotation_for_worker(config: dict[str, Any], worker: dict[str, Any]) -> dict[str, Any]:
@@ -3250,6 +3301,64 @@ def _antigravity_rotation_for_worker(config: dict[str, Any], worker: dict[str, A
     return antigravity_rotation_config(settings)
 
 
+def _record_rotation_cooldown_provenance(
+    config: dict[str, Any],
+    provider_key: str,
+    slot: str,
+    *,
+    worker: Mapping[str, Any],
+    evidence_ref: str | None,
+    signal_source: str | None,
+    provider_pause_authorized: bool | None,
+) -> None:
+    path = antigravity_rotation_path(config)
+    data = load_json(path, default={}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    entry = data.get(str(provider_key))
+    if not isinstance(entry, dict):
+        entry = {}
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, provider_pause_authorized)
+    prov: dict[str, Any] = {
+        "worker_run_id": str(worker.get("run_id") or "").strip() or UNKNOWN_PROVENANCE,
+        "queue_event_id": worker.get("queue_event_id"),
+        "task_id": worker.get("task_id"),
+        "signal_source": norm_source,
+        "provider_pause_authorized": norm_auth,
+        "recorded_at": utc_now(),
+    }
+    if evidence_ref:
+        prov["evidence_ref"] = str(evidence_ref).strip()
+    entry[f"{slot}_provenance"] = prov
+    data[str(provider_key)] = entry
+    write_json(path, data)
+
+
+def read_rotation_cooldown_provenance(
+    config: dict[str, Any],
+    provider_key: str,
+    slot: str,
+) -> dict[str, Any]:
+    """Read cooldown provenance without mutating or backfilling legacy entries."""
+    data = load_json(antigravity_rotation_path(config), default={}) or {}
+    entry = data.get(str(provider_key)) if isinstance(data, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    try:
+        until = float(entry.get(f"{slot}_until") or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    provenance = read_record_provenance(entry.get(f"{slot}_provenance"))
+    return {
+        "provider": str(provider_key),
+        "slot": slot,
+        "until": until,
+        "worker_run_id": provenance["worker_run_id"],
+        "evidence_ref": provenance["evidence_ref"],
+        "signal_source": provenance["signal_source"],
+        "provider_pause_authorized": provenance["provider_pause_authorized"],
+    }
+
+
 def maybe_rotate_antigravity_lane(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3259,6 +3368,7 @@ def maybe_rotate_antigravity_lane(
     reason: str,
     *,
     authorized: bool,
+    signal_source: str | None = None,
 ) -> bool:
     """Handle a quota/capacity failure on a rotation-enabled Antigravity lane by
     cooling the model the worker just used and re-dispatching on the SAME lane so
@@ -3311,7 +3421,13 @@ def maybe_rotate_antigravity_lane(
     other_until = float(cooldowns.get(f"{other}_until", 0) or 0)
 
     terminate_worker_pid(worker.get("pid"))
-    _failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
+    effective_failure = (
+        failure
+        if failure.get("label")
+        else {**classify_worker_failure(config, worker, reason, authorized=authorized), **failure}
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
 
     if other_until > now:
         # Both pools cooling — really pause the lane until the sooner pool frees
@@ -3320,7 +3436,36 @@ def maybe_rotate_antigravity_lane(
         # lane instead of stranding on the paused one.
         resume_at = min(slot_until, other_until)
         reset_seconds = max(1, int(resume_at - now))
-        pause_provider(state, agent_id, failure_summary, kind="quota", reset_seconds=reset_seconds)
+        pause_key = pause_provider(
+            state,
+            agent_id,
+            failure_summary,
+            kind="quota",
+            reset_seconds=reset_seconds,
+            worker_run_id=worker.get("run_id"),
+            signal_source=norm_source,
+            provider_pause_authorized=norm_auth,
+        )
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            reason,
+            authorized=norm_auth,
+            signal_source=norm_source,
+            failure=effective_failure,
+        )
+        evidence_ref = worker.get("last_evidence_ref")
+        _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
+        _record_rotation_cooldown_provenance(
+            config,
+            agent_id,
+            slot,
+            worker=worker,
+            evidence_ref=evidence_ref,
+            signal_source=norm_source,
+            provider_pause_authorized=norm_auth,
+        )
         write_activity_log(
             config,
             {
@@ -3332,21 +3477,43 @@ def maybe_rotate_antigravity_lane(
                     f"{reset_seconds}s ({failure_summary})."
                 ),
                 "worker_run_id": worker.get("run_id"),
+                "queue_event_id": worker.get("queue_event_id"),
+                "evidence_ref": evidence_ref,
+                "rotation_slot": slot,
+                "pause_scope": pause_key,
+                "signal_source": norm_source,
+                "provider_pause_authorized": norm_auth,
             },
         )
         console_log(
             f"antigravity rotation: {agent_id} both pools cooling; lane paused {reset_seconds}s",
             quiet=SUPERVISOR_LOG_QUIET,
         )
-        finalize_terminal_worker_outcome(config, state, worker, failure_summary)
         return True
 
     # The other pool is warm: retire this worker cleanly (no lane pause, no
     # failure-streak penalty, no reassignment away) and re-dispatch on the SAME
     # lane so the adapter selects the other model.
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
+    _record_rotation_cooldown_provenance(
+        config,
+        agent_id,
+        slot,
+        worker=worker,
+        evidence_ref=evidence_ref,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["last_error"] = failure_summary
-    worker["last_error_kind"] = _failure_kind
+    worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
     worker["last_evidence_ref"] = evidence_ref
     worker["status"] = "rotated"
@@ -3378,7 +3545,17 @@ def maybe_rotate_antigravity_lane(
     # Re-dispatch itself failed — fall back to a bounded capacity pause so the
     # lane does not spin on an immediate retry.
     reset_seconds = max(1, cooldown_seconds)
-    pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
+    pause_provider(
+        state,
+        agent_id,
+        failure_summary,
+        kind="capacity",
+        reset_seconds=reset_seconds,
+        worker_run_id=worker.get("run_id"),
+        evidence_ref=evidence_ref,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["status"] = "failed"
     worker["last_event_at"] = utc_now()
     finalize_queue_event_record(config, state, worker, "failed", failure_summary)
@@ -3537,6 +3714,12 @@ def is_agent_dispatch_paused(
     provider_info = provider_info_for_agent(config, report, normalized)
     if provider_info.get("auth_ready") is False:
         return True
+    rotation = _antigravity_rotation_for_worker(config, {"agent_id": normalized})
+    if rotation["enabled"]:
+        key = provider_report_key_for_agent(config, normalized)
+        _, _, cooling = select_rotation_model(config, key, rotation)
+        if cooling:
+            return True
     active_pools = None
     for entry in provider_pause_registry(state).values():
         if not isinstance(entry, dict):
@@ -3779,6 +3962,8 @@ def maybe_autopause_unhealthy_lane(
     state: dict[str, Any],
     worker: dict[str, Any],
     reason: str,
+    *,
+    authorized: bool = True,
 ) -> None:
     """Lane-level safety net, independent of allow_provider_pause: if a lane racks
     up enough terminal (non-transient) failures, across distinct tasks or in
@@ -3795,7 +3980,7 @@ def maybe_autopause_unhealthy_lane(
     if lane_has_recorded_pause(state, normalized):
         clear_lane_failure(state, normalized)
         return
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     if failure.get("transient"):
         return  # transient (retryable) failures don't count toward lane health
     if record_lane_terminal_failure(config, state, normalized, worker.get("task_id")):
@@ -3812,6 +3997,7 @@ def maybe_autopause_unhealthy_lane(
             ),
             kind="capacity",
             reset_seconds=int(settings.get("reset_seconds", 1800)),
+            worker_run_id=worker.get("run_id"),
         )
         clear_lane_failure(state, normalized)
 
@@ -3889,40 +4075,15 @@ def worker_assignment_role(config: dict[str, Any], worker: dict[str, Any], task:
     return None
 
 
-def workspace_baseline_repair_task(status: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(status, dict):
-        return None
-    candidates: list[dict[str, Any]] = []
-    for task in status.get("tasks", []) or []:
-        if not isinstance(task, dict):
-            continue
-        if not _task_is_open(task):
-            continue
-        task_id = str(task.get("id") or "").strip()
-        helper_kind = str(task.get("helper_kind") or "").strip()
-        if task_id != WORKSPACE_BASELINE_TASK_ID and helper_kind != WORKSPACE_BASELINE_HELPER_KIND:
-            continue
-        candidates.append(task)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: str(item.get("last_update") or item.get("id") or ""))
-    return candidates[-1]
-
-
 def repeated_failure_records(
     state: dict[str, Any],
     status: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    records = [
+    return [
         dict(record)
         for record in failure_streak_registry(state).values()
         if isinstance(record, dict) and record.get("awaiting_chair")
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if not covered_task_ids:
-        return records
-    return [record for record in records if str(record.get("task_id") or "").strip() not in covered_task_ids]
 
 
 def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3932,6 +4093,7 @@ def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]
         resume_at = entry.get("resume_at")
         if resume_at is not None and float(resume_at or 0) <= now_ts:
             continue
+        provenance = read_record_provenance(entry)
         records.append(
             {
                 "agent_id": entry.get("lane_id") or pause_key,
@@ -3940,6 +4102,10 @@ def active_provider_pause_records(state: dict[str, Any]) -> list[dict[str, Any]]
                 "reason": entry.get("reason") or "",
                 "paused_at": entry.get("paused_at"),
                 "resume_at": resume_at,
+                "worker_run_id": provenance["worker_run_id"],
+                "evidence_ref": provenance["evidence_ref"],
+                "signal_source": provenance["signal_source"],
+                "provider_pause_authorized": provenance["provider_pause_authorized"],
             }
         )
     return sorted(records, key=lambda item: str(item.get("paused_at") or ""), reverse=True)
@@ -3956,10 +4122,6 @@ def actionable_dispatch_pause_records(
         for item in state.get("dispatch_pauses", []) or []
         if isinstance(item, dict) and str(item.get("task_id") or "").strip()
     ]
-    baseline_task = workspace_baseline_repair_task(status)
-    covered_task_ids = workspace_baseline_cover_task_ids(baseline_task) if baseline_task else set()
-    if covered_task_ids:
-        records = [item for item in records if str(item.get("task_id") or "").strip() not in covered_task_ids]
     records.sort(key=lambda item: str(item.get("paused_at") or ""), reverse=True)
     return records[:limit]
 
@@ -4067,6 +4229,7 @@ def register_worker_failure_streak(
     reason: str,
     *,
     terminal: bool,
+    authorized: bool = True,
 ) -> dict[str, Any] | None:
     task_id = str(worker.get("task_id") or "").strip()
     if not task_id:
@@ -4081,7 +4244,7 @@ def register_worker_failure_streak(
     agent_name = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
     if not agent_name:
         return None
-    failure = classify_worker_failure(config, worker, reason)
+    failure = classify_worker_failure(config, worker, reason, authorized=authorized)
     kind = str(failure.get("kind") or "terminal")
     threshold = 1 if kind in {"auth", "quota_terminal"} else int(chair_review_settings(config).get("failure_streak_threshold", 2))
     registry = failure_streak_registry(state)
@@ -4751,6 +4914,7 @@ def maybe_reassign_task_after_worker_failure(
     terminal: bool = False,
     state: dict[str, Any] | None = None,
     provider_report: dict[str, Any] | None = None,
+    authorized: bool = True,
 ) -> str | None:
     settings = worker_reassignment_settings(config)
     if not settings.get("enabled", True):
@@ -4758,7 +4922,7 @@ def maybe_reassign_task_after_worker_failure(
 
     if chair_review_settings(config).get("enabled", True):
         if state is not None and terminal:
-            register_worker_failure_streak(config, state, worker, reason, terminal=True)
+            register_worker_failure_streak(config, state, worker, reason, terminal=True, authorized=authorized)
         return None
 
     attempt_number = int(worker.get("retry_count", 0)) + 1
@@ -4784,7 +4948,9 @@ def maybe_reassign_task_after_worker_failure(
     owned_statuses = {str(value).lower() for value in dispatch_settings.get("owned_statuses", ["in_progress", "todo", "backlog"])}
 
     failing_agent = display_name_for(config, str(worker.get("agent_id") or worker.get("provider") or ""))
-    failure_label, failure_summary = summarize_worker_failure(config, worker, reason)
+    failure_label, failure_summary = _worker_failure_label_and_summary(
+        classify_worker_failure(config, worker, reason, authorized=authorized), reason
+    )
     evidence_ref = str(worker.get("last_evidence_ref") or "").strip() or None
     owner = str(task.get("owner") or "")
     reviewer = str(task.get("reviewer") or "")
@@ -4891,12 +5057,14 @@ def maybe_reassign_task_after_worker_failure(
     return None
 
 
-def is_transient_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> bool:
+def is_transient_worker_failure(
+    config: dict[str, Any], worker: dict[str, Any], reason: str | None, *, authorized: bool = True
+) -> bool:
     if not reason:
         return False
     if not worker_retry_settings(config, worker.get("provider")).get("enabled", True):
         return False
-    return bool(classify_worker_failure(config, worker, reason).get("transient"))
+    return bool(classify_worker_failure(config, worker, reason, authorized=authorized).get("transient"))
 
 
 def retry_delay_seconds(config: dict[str, Any], worker: dict[str, Any]) -> float:
@@ -4959,11 +5127,27 @@ def maybe_trigger_retry_or_fallback(
     reason: str,
     *,
     allow_provider_pause: bool = True,
+    authorized: bool = False,
+    signal_source: str | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
     retry = worker_retry_settings(config, worker.get("provider"))
-    failure = classify_worker_failure(config, worker, reason)
-    failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+    effective_failure = (
+        failure
+        if (failure is not None and norm_source != UNKNOWN_PROVENANCE)
+        else classify_worker_failure(config, worker, reason, authorized=norm_auth)
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
@@ -4983,7 +5167,7 @@ def maybe_trigger_retry_or_fallback(
         return True, True
     if retry_count < max_attempts:
         schedule_worker_retry(config, worker, failure_summary)
-        if failure.get("kind") == "capacity":
+        if effective_failure.get("kind") == "capacity":
             hinted = infer_pause_resume_at(reason)
             current_retry_ts = datetime.fromisoformat(worker["next_retry_at"].replace("Z", "+00:00")).timestamp()
             target_ts = current_retry_ts
@@ -5025,14 +5209,24 @@ def maybe_trigger_retry_or_fallback(
         )
         return True, True
 
-    if failure.get("kind") == "capacity" and allow_provider_pause:
+    if effective_failure.get("kind") == "capacity" and allow_provider_pause and norm_auth:
         agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
         if agent_id:
             reset_seconds = int(
                 worker_retry_settings(config, worker.get("provider")).get("capacity_pause_seconds", 300)
             )
             if reset_seconds > 0:
-                pause_provider(state, agent_id, failure_summary, kind="capacity", reset_seconds=reset_seconds)
+                pause_provider(
+                    state,
+                    agent_id,
+                    failure_summary,
+                    kind="capacity",
+                    reset_seconds=reset_seconds,
+                    worker_run_id=worker.get("run_id"),
+                    evidence_ref=evidence_ref,
+                    signal_source=norm_source,
+                    provider_pause_authorized=norm_auth,
+                )
 
     if retry.get("fallback_mode") == "file_inbox":
         existing_fallback = existing_file_inbox_fallback_run_id(
@@ -5113,18 +5307,49 @@ def finalize_terminal_worker_outcome(
     reason: str,
     *,
     allow_provider_pause: bool = False,
+    authorized: bool = False,
+    signal_source: str | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> bool:
-    reason = resolve_terminal_worker_reason(worker, reason)
-    if allow_provider_pause:
-        maybe_pause_provider_for_terminal_failure(config, state, worker, reason)
+    if reason == PREMATURE_EXIT_REASON:
+        detected_signal = detect_worker_failure_signal(worker)
+        if detected_signal is not None:
+            reason = detected_signal.reason
+            signal_source = detected_signal.source
+            authorized = detected_signal.provider_pause_authorized
+            failure = None
+    norm_source, norm_auth = normalize_signal_provenance(signal_source, authorized)
+    if allow_provider_pause and norm_auth:
+        maybe_pause_provider_for_terminal_failure(
+            config,
+            state,
+            worker,
+            reason,
+            authorized=norm_auth,
+            signal_source=norm_source,
+        )
     # Lane-health safety net runs regardless of allow_provider_pause: an
     # unclassified/unauthorized terminal failure (e.g. codex's revoked-token 401
     # that surfaces only as a premature exit) still counts toward the lane's
     # distinct-task failure streak so a dead lane gets paused instead of staying a
     # zero-load magnet for re-dispatch.
-    maybe_autopause_unhealthy_lane(config, state, worker, reason)
-    failure_kind, failure_summary = summarize_worker_failure(config, worker, reason)
-    evidence_ref = record_worker_evidence(config, worker, reason)
+    maybe_autopause_unhealthy_lane(config, state, worker, reason, authorized=norm_auth)
+    effective_failure = (
+        failure
+        if (failure is not None and norm_source != UNKNOWN_PROVENANCE)
+        else classify_worker_failure(config, worker, reason, authorized=norm_auth)
+    )
+    failure_kind, failure_summary = _worker_failure_label_and_summary(effective_failure, reason)
+    evidence_ref = record_worker_evidence(
+        config,
+        worker,
+        reason,
+        failure_kind=failure_kind,
+        failure_summary=failure_summary,
+        signal_source=norm_source,
+        provider_pause_authorized=norm_auth,
+    )
+    _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
     worker["last_error"] = failure_summary
     worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
@@ -5652,15 +5877,34 @@ def handle_worker_failure_signal(
             note_startup_failure(metadata, failure_reason)
         reason = (f"{PREFLIGHT_PREFIX} CLI {metadata.get('codex_version', 'unknown')} "
                   f"{failure_reason} (model {metadata.get('codex_model') or 'default'})")
-        worker.update(status="interrupted", last_error_kind="codex_startup", last_error=reason,
-                      last_event_at=utc_now(), last_evidence_ref=record_worker_evidence(config, worker, reason))
+        worker.update(
+            status="interrupted",
+            last_error_kind="codex_startup",
+            last_error=reason,
+            last_event_at=utc_now(),
+            last_evidence_ref=record_worker_evidence(
+                config,
+                worker,
+                reason,
+                failure_kind="codex_startup",
+                failure_summary=reason,
+                signal_source=failure_signal.source,
+                provider_pause_authorized=failure_signal.provider_pause_authorized,
+            ),
+        )
         event_id = worker.get("queue_event_id")
         _return_codex_event_to_queue(config, state, event_id, reason)
         write_activity_log(config, {"type": "worker_dispatch_deferred", "provider": worker.get("provider"),
                                     "task_id": worker.get("task_id"), "worker_run_id": worker.get("run_id"),
                                     "queue_event_id": event_id, "message": reason})
         return True, True
-    failure = classify_worker_failure(config, worker, failure_reason)
+    signal_source, authorized = normalize_signal_provenance(
+        failure_signal.source,
+        failure_signal.provider_pause_authorized,
+    )
+    failure = classify_worker_failure(
+        config, worker, failure_reason, authorized=authorized
+    )
     if live and failure.get("kind") not in {"auth", "quota_terminal", "capacity"}:
         return False, False
 
@@ -5668,7 +5912,7 @@ def handle_worker_failure_signal(
     transient = "" if live else f" transient={'yes' if failure.get('transient') else 'no'}"
     console_log(
         f"{prefix}: provider={worker.get('provider')} task={worker.get('task_id')} "
-        f"kind={failure.get('label')}{transient} source={failure_signal.source} reason={failure_reason}",
+        f"kind={failure.get('label')}{transient} source={signal_source} reason={failure_reason}",
         quiet=SUPERVISOR_LOG_QUIET,
     )
     if maybe_rotate_antigravity_lane(
@@ -5678,14 +5922,14 @@ def handle_worker_failure_signal(
         worker,
         failure,
         failure_reason,
-        authorized=failure_signal.provider_pause_authorized,
+        authorized=authorized,
+        signal_source=signal_source,
     ):
         return True, True
 
     if live:
         terminate_worker_pid(worker.get("pid"))
 
-    authorized = failure_signal.provider_pause_authorized
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if failure.get("kind") == "quota_terminal" and authorized and agent_id:
         pause_provider(
@@ -5697,6 +5941,9 @@ def handle_worker_failure_signal(
             # textual hints retain the existing four-hour minimum.
             reset_seconds=None if infer_rejected_rate_limit_resume_at(failure_reason) is not None else 14400,
             identity=worker.get("identity"),
+            worker_run_id=worker.get("run_id"),
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
         )
     if failure.get("kind") == "auth" and authorized and agent_id:
         pause_provider(
@@ -5706,6 +5953,9 @@ def handle_worker_failure_signal(
             kind="auth",
             reset_seconds=None,
             identity=worker.get("identity"),
+            worker_run_id=worker.get("run_id"),
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
         )
     if failure.get("kind") == "capacity" and current_mode == "coordination":
         reset_seconds = int(
@@ -5718,11 +5968,22 @@ def handle_worker_failure_signal(
                 failure_reason,
                 kind="capacity",
                 reset_seconds=reset_seconds,
+                worker_run_id=worker.get("run_id"),
+                signal_source=signal_source,
+                provider_pause_authorized=authorized,
             )
-        finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            failure_reason,
+            authorized=authorized,
+            signal_source=signal_source,
+            failure=failure,
+        )
         return True, True
 
-    if is_transient_worker_failure(config, worker, failure_reason):
+    if is_transient_worker_failure(config, worker, failure_reason, authorized=authorized):
         handled, changed = maybe_trigger_retry_or_fallback(
             config,
             state,
@@ -5730,6 +5991,9 @@ def handle_worker_failure_signal(
             worker,
             failure_reason,
             allow_provider_pause=authorized,
+            authorized=authorized,
+            signal_source=signal_source,
+            failure=failure,
         )
         if handled:
             return True, changed
@@ -5739,7 +6003,16 @@ def handle_worker_failure_signal(
             worker_retry_settings(config, worker.get("provider")).get("capacity_pause_seconds", 300)
         )
         if reset_seconds > 0:
-            pause_provider(state, agent_id, failure_reason, kind="capacity", reset_seconds=reset_seconds)
+            pause_provider(
+                state,
+                agent_id,
+                failure_reason,
+                kind="capacity",
+                reset_seconds=reset_seconds,
+                worker_run_id=worker.get("run_id"),
+                signal_source=signal_source,
+                provider_pause_authorized=authorized,
+            )
 
     reassigned_to = maybe_reassign_task_after_worker_failure(
         config,
@@ -5748,16 +6021,39 @@ def handle_worker_failure_signal(
         terminal=True,
         state=state,
         provider_report=provider_report,
+        authorized=authorized,
     )
     if reassigned_to:
+        failure_kind, failure_summary = _worker_failure_label_and_summary(failure, failure_reason)
+        evidence_ref = record_worker_evidence(
+            config,
+            worker,
+            failure_reason,
+            failure_kind=failure_kind,
+            failure_summary=failure_summary,
+            signal_source=signal_source,
+            provider_pause_authorized=authorized,
+        )
+        _attach_run_evidence_ref_to_pauses(state, worker.get("run_id"), evidence_ref)
         worker["status"] = "reassigned"
         worker["reassigned_to"] = reassigned_to
         worker["last_error"] = failure_reason
+        worker["last_error_kind"] = failure_kind
+        worker["last_error_summary"] = failure_summary
+        worker["last_evidence_ref"] = evidence_ref
         worker["last_event_at"] = utc_now()
         finalize_queue_event_record(config, state, worker, "completed")
         return True, True
 
-    finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+    finalize_terminal_worker_outcome(
+        config,
+        state,
+        worker,
+        failure_reason,
+        authorized=authorized,
+        signal_source=signal_source,
+        failure=failure,
+    )
     return True, True
 
 
@@ -7318,56 +7614,6 @@ def reassignment_followup_task_records(
     ]
 
 
-def synthesize_reassignment_followup_task_actions(
-    config: dict[str, Any],
-    payload: dict[str, Any],
-    status: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict):
-        return []
-    action_index = chair_task_action_index(payload)
-    synthesized: list[dict[str, Any]] = []
-    followup_records = reassignment_followup_task_records(config, payload, status)
-    deferred = chair_reasoned_deferral_task_ids(config, payload, followup_records, status)
-    deferred |= set(stale_mixed_recovery_deferrals(config, payload, status))
-    for item in followup_records:
-        task_id = str(item.get("task_id") or "").strip()
-        action_name = str(item.get("action") or "").strip()
-        if not task_id or not action_name or action_name in action_index.get(task_id, set()):
-            continue
-        if has_explicit_parent_resume(payload, item) or task_id in deferred:
-            continue
-        if action_name == "create_unblock_task":
-            unblock_kind = str(item.get("kind") or "manual_unblock").strip() or "manual_unblock"
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "create_unblock_task",
-                    "unblock_kind": unblock_kind,
-                    "reason": (
-                        f"Chairman follow-up from reassignment_triage: {task_id} remains dependency-ready blocked; "
-                        f"materialize the {unblock_kind} unblock path now."
-                    ),
-                }
-            )
-        elif action_name == "resume_parent_task":
-            helper_task_id = str(item.get("helper_task_id") or "").strip()
-            synthesized.append(
-                {
-                    "task_id": task_id,
-                    "action": "resume_parent_task",
-                    "resume_status": "todo",
-                    "reason": (
-                        "Chairman follow-up from reassignment_triage: "
-                        f"{helper_task_id or 'a completed unblock child'} already resolved the blocker for {task_id}; "
-                        "resume the parent."
-                    ),
-                }
-            )
-        action_index.setdefault(task_id, set()).add(action_name)
-    return synthesized
-
-
 # The briefing lists at most this many pending approvals. approval_triage is
 # held to exactly the approvals it was shown (see chair_briefed_approval_ids);
 # the rest wait for the next round.
@@ -7433,7 +7679,7 @@ def _chair_review_summary_lines(
         covered = lanes_covered_by_pause(config, report, entry) if isinstance(entry, dict) else []
         affects_text = f" affects={','.join(covered)}" if covered else ""
         provider_lines.append(
-            f"- {item.get('agent_id')}: kind={item.get('kind')} paused_at={item.get('paused_at') or '-'}{resume_text}{affects_text} reason={brief_reason_text(item.get('reason'), max_length=180)}"
+            f"- {item.get('agent_id')}: kind={item.get('kind')} paused_at={item.get('paused_at') or '-'}{resume_text}{affects_text} run={item.get('worker_run_id')} source={item.get('signal_source')} reason={brief_reason_text(item.get('reason'), max_length=180)}"
         )
     if not provider_lines:
         provider_lines.append("- none")
@@ -7641,6 +7887,7 @@ def build_chair_review_message(
         "- blocked task 若是 branch/commit/worktree/push 污染，`unblock_kind=history_repair`；若是 product/contract/canonical 決策缺口，`unblock_kind=planning_decision`；其他才用 `manual_unblock`。\n"
         "- 若 Chair review reason 是 `reassignment_triage`，且 `blocked_by` / `recommended_focus` 已明確指出某個 dependency-ready blocked task 的 unblock route，請直接輸出對應 `task_actions` (`create_unblock_task` 或 `resume_parent_task`)，不要只留在 `recommended_focus`。\n"
         "- 若 Chair review reason 是 `blocked_task_triage`，對摘要中的 actionable blocked task 採取 `create_unblock_task` 或 `resume_parent_task`；`wait_for_parent_resolution` 只供追蹤剩餘阻塞，不能把舊證據當成新修復。\n"
+        "- 頁面驗收屬於可自動執行的工作：worker 可在本 VM 啟動開發伺服器、Docker Compose 與無頭瀏覽器，也可用已部署的 shared dev 或既有 hosted browser workflow。若 blocker 只剩「VM 不能架站／不能開瀏覽器」或「需要真人看頁面」，視為已解除，請走上述既有恢復路徑；只有實體裝置、付費授權或本人身分才交給真人，並須寫明已試過哪項自動驗收。\n"
         "- `provider_actions` 目前只允許 `pause` / `clear_pause`，只針對 exact lane 生效；暫停原因必須具體；不要重複 pause 已在 Provider lane pauses 列出的 lane，除非你要改變其狀態。\n"
         "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；上方 Pending approvals 列出的每一個 approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。未列出的 approval（超過列表上限或派發後才出現）由下一輪 `approval_triage` 處理。\n"
         "- `approval_actions` 必須使用 `decision` 欄位，不要用 `action`；格式是 `{\"approval_id\":\"...\",\"decision\":\"allow|deny\",\"reason\":\"...\"}`。\n"
@@ -8134,13 +8381,6 @@ def normalize_chair_review_payload_for_reason(
         # Approval triage must not mutate provider state, but a noisy chairman
         # response should not block safe approval decisions from being applied.
         normalized["provider_actions"] = []
-    if reason == "reassignment_triage" and config is not None:
-        task_actions = normalized.get("task_actions")
-        if not isinstance(task_actions, list):
-            task_actions = []
-        synthesized = synthesize_reassignment_followup_task_actions(config, normalized, status)
-        if synthesized:
-            normalized["task_actions"] = [*task_actions, *synthesized]
     return normalized
 
 
@@ -8632,219 +8872,6 @@ def unblock_task_acceptance(unblock_kind: str) -> list[str]:
     ]
 
 
-def chair_requested_workspace_baseline_repair(payload: dict[str, Any]) -> bool:
-    text_parts = [
-        str(payload.get("reason") or ""),
-        *[str(item or "") for item in (payload.get("blocked_by") or [])],
-        *[str(item or "") for item in (payload.get("recommended_focus") or [])],
-    ]
-    text = "\n".join(text_parts).lower()
-    return any(marker in text for marker in WORKSPACE_BASELINE_MARKERS)
-
-
-def create_chair_workspace_baseline_task(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    payload: dict[str, Any],
-    provider_report: dict[str, Any],
-    *,
-    preferred_owner: str | None = None,
-) -> bool:
-    if not chair_requested_workspace_baseline_repair(payload):
-        return False
-
-    status = load_status(config)
-    if workspace_baseline_repair_task(status) is not None:
-        return False
-
-    failure_records = repeated_failure_records(state)
-    covered_task_ids = sorted(
-        {
-            str(record.get("task_id") or "").strip()
-            for record in failure_records
-            if str(record.get("task_id") or "").strip()
-        }
-    )
-    if not covered_task_ids:
-        return False
-
-    owner = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        [preferred_owner or "", "Claude", "Codex", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude=set(),
-    )
-    if owner is None:
-        return False
-    reviewer = chair_unblock_agent(
-        config,
-        state,
-        provider_report,
-        ["Codex", "Claude", "Claude2", "Codex2", "Gemini2", "Gemini", "Copilot"],
-        exclude={owner},
-    )
-    if reviewer is None:
-        return False
-
-    metadata = {
-        "task_class": "execution",
-        "helper_kind": WORKSPACE_BASELINE_HELPER_KIND,
-        "auto_generated": True,
-        "mutates_canonical": True,
-        "auto_created_by": "chairman-reassignment-triage",
-        "covers_task_ids": covered_task_ids,
-    }
-    result = run_task_board_command(
-        config,
-        "assign",
-        [WORKSPACE_BASELINE_TASK_ID, owner, reviewer],
-        environ={
-            "AI_NAME": preferred_owner or owner,
-            "TASK_PHASE": "UI Completion Baseline Repair",
-            "TASK_TITLE": "Repair shared UI workspace baseline for isolated worktrees",
-            "TASK_SUMMARY_ZH": (
-                "修復共用 UI workspace baseline，處理 @drts/ui-tokens / @drts/contracts 模組解析、"
-                "packages/ui-web 既有 strict TS 錯誤，以及 isolated worktree 的 tsc/next/.next types 工具鏈缺口。"
-            ),
-            "TASK_ARTIFACTS": ",".join(
-                [
-                    "packages/ui-web/",
-                    "packages/ui-tokens/",
-                    "packages/contracts/",
-                    "apps/platform-admin-web/",
-                    "apps/tenant-console-web/",
-                ]
-            ),
-            "TASK_ACCEPTANCE": ",".join(
-                [
-                    "Fix @drts/ui-tokens and @drts/contracts module resolution for isolated worktrees",
-                    "Clear the pre existing packages/ui-web strict TypeScript failures blocking shared UI apps",
-                    "Restore isolated worktree toolchain readiness for pnpm exec tsc next and generated types",
-                    "Verify one representative platform admin and one tenant console build path no longer fail on the old baseline error",
-                ]
-            ),
-            "TASK_METADATA_JSON": json.dumps(metadata, ensure_ascii=False),
-        },
-    )
-    if not result.ok:
-        write_activity_log(
-            config,
-            {
-                "type": "chair_workspace_baseline_task_create_failed",
-                "task_id": WORKSPACE_BASELINE_TASK_ID,
-                "message": result.error,
-            },
-        )
-        return False
-
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is not None:
-        state.setdefault("watcher", {}).setdefault("task_snapshots", {})[
-            WORKSPACE_BASELINE_TASK_ID
-        ] = snapshot_task(task, config.get("schema", {}))
-        dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-        if dispatch_plan is not None:
-            target_agent, dispatch_reason = dispatch_plan
-            active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-            active_agent_counts = active_worker_agent_counts(state, active_statuses)
-            pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-            lane_id = normalize_agent_id(target_agent)
-            lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-            lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-            if lane_load < lane_capacity and not is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-                _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-                event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-                if event["key"] not in pending_event_keys and queue_delivery_event(config, event):
-                    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-
-    write_activity_log(
-        config,
-        {
-            "type": "chair_workspace_baseline_task_created",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "owner": owner,
-            "reviewer": reviewer,
-            "message": (
-                f"Chairman materialized {WORKSPACE_BASELINE_TASK_ID} and assigned it to {owner} "
-                f"with reviewer {reviewer} after converged reassignment triage."
-            ),
-        },
-    )
-    return True
-
-
-def materialize_workspace_baseline_task_from_last_decision(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    chair_state = state.get("chair_review")
-    if not isinstance(chair_state, dict):
-        return False
-    if str(chair_state.get("last_reason") or "") != "reassignment_triage":
-        return False
-    payload = chair_state.get("last_decision")
-    if not isinstance(payload, dict):
-        return False
-    preferred_owner = str(chair_state.get("last_reviewer") or "").strip() or None
-    return create_chair_workspace_baseline_task(
-        config,
-        state,
-        payload,
-        provider_report,
-        preferred_owner=preferred_owner,
-    )
-
-
-def ensure_workspace_baseline_task_dispatch(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-) -> bool:
-    status = load_status(config)
-    task_map = task_index_from_status(config, status)
-    task = task_map.get(WORKSPACE_BASELINE_TASK_ID)
-    if task is None or not _task_is_open(task):
-        return False
-    dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
-    if dispatch_plan is None:
-        return False
-    target_agent, dispatch_reason = dispatch_plan
-    if is_agent_dispatch_paused(config, state, target_agent, provider_report=provider_report):
-        return False
-    active_statuses = {str(value) for value in ready_dispatch_settings(config).get("active_worker_statuses", [])}
-    active_agent_counts = active_worker_agent_counts(state, active_statuses)
-    pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    lane_id = normalize_agent_id(target_agent)
-    lane_capacity = max_tasks_per_agent_for_lane(ready_dispatch_settings(config), lane_id)
-    lane_load = active_agent_counts.get(lane_id, 0) + pending_agent_counts.get(lane_id, 0)
-    if lane_load >= lane_capacity:
-        return False
-    _pending_agents, _pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
-    event = build_dispatch_event(task, target_agent, dispatch_reason, task_map)
-    if event["key"] in pending_event_keys:
-        return False
-    if not queue_delivery_event(config, event):
-        return False
-    state.setdefault("seen_event_keys", {})[event["key"]] = utc_now()
-    write_activity_log(
-        config,
-        {
-            "type": "workspace_baseline_dispatch_queued",
-            "task_id": WORKSPACE_BASELINE_TASK_ID,
-            "target_agent": target_agent,
-            "message": (
-                f"Queued dispatch for {WORKSPACE_BASELINE_TASK_ID} to {target_agent} "
-                f"after chairman materialized the shared baseline repair."
-            ),
-        },
-    )
-    return True
-
-
 def escalate_governance_recursion_for_human(
     config: dict[str, Any],
     state: dict[str, Any] | None,
@@ -9235,11 +9262,7 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     if acceptance_review_request_blocks_resume(task.get("acceptance_review_request"), identity):
         return None
     task_id = str(task.get("id") or "")
-    if any(
-        isinstance(row, dict) and row.get("task_class") == "unblock"
-        and row.get("helper_parent") == task_id and row.get("status") != "done"
-        for row in status.get("tasks", []) or []
-    ):
+    if has_unfinished_unblock_helper(status.get("tasks"), task_id):
         return None
     # Zero or one open blocker: a merged candidate whose runtime evidence has
     # landed may carry no open blocker at all. The exact fingerprint (the
@@ -9876,14 +9899,6 @@ def refresh_chair_review_state(
         changed = apply_chair_provider_actions(config, state, payload) or changed
         changed = apply_chair_reassignment_actions(config, state, payload, provider_report) or changed
         changed = apply_chair_task_actions(config, state, payload, provider_report) or changed
-        if str(active.get("reason") or "") == "reassignment_triage":
-            changed = create_chair_workspace_baseline_task(
-                config,
-                state,
-                payload,
-                provider_report,
-                preferred_owner=str(active.get("agent") or "").strip() or None,
-            ) or changed
         chair_state["last_review_at"] = now
         chair_state["last_reviewer"] = active.get("agent")
         chair_state["last_reason"] = active.get("reason")
@@ -9943,6 +9958,78 @@ def resume_approved_scopes(config: dict[str, Any], board: dict[str, Any], busy: 
             write_activity_log(config, {"type": "approved_scope_resumed", "task_id": task["id"], "path": path})
             return True  # Reload the committed board on the next tick.
     return False
+
+
+def held_recheck_settings(config: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(ready_dispatch_settings(config).get("held_recheck") or {})
+    settings.setdefault("enabled", True)
+    # How long a recorded hold stands before its owner looks again, and the
+    # minimum gap between two rechecks across the whole board.
+    settings.setdefault("min_age_hours", 72)
+    settings.setdefault("interval_minutes", 120)
+    return settings
+
+
+def resume_held_task_for_recheck(
+    config: dict[str, Any], state: dict[str, Any], board: dict[str, Any], busy: set[str],
+    provider_report: dict[str, Any] | None = None,
+) -> bool:
+    """Give the oldest hold with no remaining chair route one fresh look.
+
+    A task the chair can still act on (a new helper, a CI recovery or a merged
+    acceptance) stays with the chair. The owner either finishes the work or
+    records a current blocker, which restarts the clock.
+    """
+    settings = held_recheck_settings(config)
+    if not settings["enabled"]:
+        return False
+    now = datetime.now(timezone.utc)
+    # Kept in a section the saved runtime state retains; ready_dispatcher is not.
+    recovery = state.setdefault("deadlock_recovery", {})
+    last = parse_runtime_timestamp(recovery.get("held_recheck_at"))
+    if last is not None and (now - last).total_seconds() < float(settings["interval_minutes"]) * 60:
+        return False
+    min_age = float(settings["min_age_hours"])
+    task_map = task_index_from_status(config, board)
+    due = []
+    for record in dependency_ready_blocked_task_records(config, board, limit=None, include_held=True):
+        task, task_id = record["task"], record["task_id"]
+        if (task_id in busy or record["candidate_ci_recovery"] or record["merged_acceptance_resume"]
+                or not held_recheck_due(board, task, now=now, min_age_hours=min_age)):
+            continue
+        if record["action"] != "wait_for_parent_resolution" and not (
+            record["action"] == "create_unblock_task"
+            and chair_unblock_helper_reserved(board, task_map, task_id, record["kind"])
+        ):
+            continue
+        if is_agent_dispatch_paused(config, state, record["owner"], provider_report=provider_report):
+            continue
+        stamps = [str(row.get("created_at") or "") for row in open_task_blockers(board.get("blockers"), task_id)]
+        due.append((max(stamps, default=str(task.get("last_update") or "")), task_id, task))
+    if not due:
+        return False
+    _, task_id, task = min(due, key=lambda item: item[:2])
+    # One attempt per interval, successful or not, so a refused write cannot
+    # repeat on every tick.
+    recovery["held_recheck_at"] = utc_now()
+    fingerprint, _ = open_blocker_fingerprint(board.get("blockers"), task_id)
+    instruction = (
+        "Recheck this hold: confirm whether the recorded blocker still exists, using current merges, runs and "
+        "environments. If it is cleared, continue the task. Do every part that can be automated first. If a "
+        "blocker remains, record it again with what you tried. This recheck grants no new authorization. Previous hold: "
+    )
+    message = instruction + brief_reason_text(task.get("next"), max_length=2400)
+    result = run_task_board_command(
+        config, "resume-blocked", [task_id, "in_progress", message],
+        environ={"AI_NAME": "Supervisor", "TASK_RESUME_BASIS": HELD_RECHECK,
+                 "TASK_CLAIM_SNAPSHOT": claim_snapshot(task), "TASK_HELD_BLOCKER": fingerprint,
+                 "TASK_HELD_MIN_AGE_HOURS": str(min_age)},
+    )
+    write_activity_log(config, {
+        "type": "held_recheck_resumed" if result.ok else "held_recheck_failed", "task_id": task_id,
+        "message": "Owner asked to verify an old hold again." if result.ok else result.error,
+    })
+    return result.ok
 
 
 def offer_tooling_release(config, state, status, approvals):
@@ -10114,7 +10201,9 @@ def dispatch_ready_tasks(
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     claim_statuses = {str(v).lower() for v in helper_settings["task_statuses"]}
-    if resume_approved_scopes(config, status, occupied):
+    if resume_approved_scopes(config, status, occupied) or resume_held_task_for_recheck(
+        config, state, status, occupied, provider_report
+    ):
         reset_idle_clock(state)
         return True
     unlocks = immediate_unlock_counts(task_map, domain_policy.dependency_done_statuses)
@@ -10422,10 +10511,6 @@ def break_full_deadlock(
     })
     return True
 def supervisor_tick_ports() -> SupervisorTickPorts:
-    optional_automation = OptionalAutomation(
-        materialize_workspace_baseline_task=materialize_workspace_baseline_task_from_last_decision,
-        ensure_workspace_baseline_dispatch=ensure_workspace_baseline_task_dispatch,
-    )
     return SupervisorTickPorts(
         utc_now=utc_now,
         current_pid=os.getpid,
@@ -10455,7 +10540,6 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         prune_unmatched_provider_pauses=prune_unmatched_provider_pauses,
         prune_failure_streaks=prune_failure_streaks,
         refresh_chair_review_state=refresh_chair_review_state,
-        reconcile_optional_automation=optional_automation.reconcile,
         ensure_planning_baton_dispatch=ensure_planning_baton_dispatch,
         queue_chair_review=queue_chair_review,
         break_full_deadlock=break_full_deadlock,

@@ -38,6 +38,7 @@ import {
   FORWARDER_SANDBOX_PLATFORM_CODE,
   SandboxAdapter,
 } from "../forwarder/sandbox.adapter";
+import { DriverReauthPushDispatcher } from "./driver-reauth-push.dispatcher";
 import {
   PlatformPresenceRepository,
   type PresenceConcurrencyToken,
@@ -94,6 +95,8 @@ export class PlatformPresenceService implements OnModuleInit {
     @Optional()
     @Inject(PLATFORM_PRESENCE_SELF_SERVICE_CONFIG)
     private readonly selfServiceConfig?: PlatformPresenceSelfServiceConfig,
+    @Optional()
+    private readonly reauthPushDispatcher?: DriverReauthPushDispatcher,
   ) {
     this.registerForwarderPresenceProvider();
   }
@@ -440,10 +443,14 @@ export class PlatformPresenceService implements OnModuleInit {
       Date.now() + 72 * 60 * 60 * 1000,
     ).toISOString();
     if (this.dbEnabled()) {
-      return this.repo!.updateStatusWhileBound({
+      const saved = await this.repo!.updateStatusWhileBound({
         ...input,
         reauthCutoff,
       });
+      if (saved) {
+        this.reauthPushDispatcher?.dispatchIfStarted(saved, input.nowIso);
+      }
+      return saved;
     }
     const bucket = this.getMemoryBucket(input.driverId);
     const current = bucket.get(input.platformCode);
@@ -529,7 +536,7 @@ export class PlatformPresenceService implements OnModuleInit {
     reauthRequired: boolean;
   }): Promise<PlatformPresenceRecord | null> {
     if (this.dbEnabled()) {
-      return this.repo!.updateHeartbeatWhileBound({
+      const saved = await this.repo!.updateHeartbeatWhileBound({
         driverId: input.existing.driverId,
         platformCode: input.existing.platformCode,
         expectedAccountId: input.expectedAccountId,
@@ -537,6 +544,10 @@ export class PlatformPresenceService implements OnModuleInit {
         heartbeatAt: input.heartbeatAt,
         reauthRequired: input.reauthRequired,
       });
+      if (saved) {
+        this.reauthPushDispatcher?.dispatchIfStarted(saved, input.heartbeatAt);
+      }
+      return saved;
     }
     const bucket = this.getMemoryBucket(input.existing.driverId);
     const current = bucket.get(input.existing.platformCode);
@@ -609,6 +620,8 @@ export class PlatformPresenceService implements OnModuleInit {
     return record;
   }
 
+  // Whole-row overwrite for rows without an account. Rows with one must use the
+  // conditional mutations above, which also detect a new re-auth requirement.
   private async persistUnboundLegacyMutation(
     record: PlatformPresenceRecord,
   ): Promise<PlatformPresenceRecord> {
@@ -954,11 +967,11 @@ export class PlatformPresenceService implements OnModuleInit {
 
       const nowIso = isoNow();
       let saved: PlatformPresenceRecord | null;
-      if (requiresBinding) {
+      if (existingAccountId) {
         saved = await this.persistBoundStatusMutation({
           driverId,
           platformCode,
-          expectedAccountId: existingAccountId!,
+          expectedAccountId: existingAccountId,
           expectedToken: existingToken,
           status: "online",
           ...(providedTokenExpiresAt !== null
@@ -1341,11 +1354,11 @@ export class PlatformPresenceService implements OnModuleInit {
       });
 
       const nowIso = isoNow();
-      const saved = requiresBinding
+      const saved = existingAccountId
         ? await this.persistBoundStatusMutation({
             driverId,
             platformCode,
-            expectedAccountId: existingAccountId!,
+            expectedAccountId: existingAccountId,
             expectedToken: existingToken,
             status: "offline",
             ...(options?.enforceDriverSelfService
@@ -1418,11 +1431,11 @@ export class PlatformPresenceService implements OnModuleInit {
       });
 
       const nowIso = isoNow();
-      const saved = requiresBinding
+      const saved = existingAccountId
         ? await this.persistBoundStatusMutation({
             driverId,
             platformCode,
-            expectedAccountId: existingAccountId!,
+            expectedAccountId: existingAccountId,
             expectedToken: existingToken,
             status: "busy",
             nowIso,
@@ -1483,10 +1496,10 @@ export class PlatformPresenceService implements OnModuleInit {
       const nowIso = isoNow();
       const effectiveReauth = this.computeEffectiveReauthRequired(existing);
 
-      const saved = requiresBinding
+      const saved = existingAccountId
         ? await this.persistBoundHeartbeat({
             existing,
-            expectedAccountId: existingAccountId!,
+            expectedAccountId: existingAccountId,
             expectedToken: existingToken,
             heartbeatAt: nowIso,
             reauthRequired: effectiveReauth,
@@ -1886,6 +1899,17 @@ export class PlatformPresenceService implements OnModuleInit {
     }
 
     return { platformCode: records[0]!.platformCode, reason: "offline" };
+  }
+
+  // Used only at the synchronous no-DB acceptance transition. Never
+  // authorize from the fallback map when the shared store is enabled.
+  isDispatchAvailableInMemory(driverId: string): boolean {
+    return (
+      !this.dbEnabled() &&
+      !this.resolveDispatchBlockingPresenceFromRecords(
+        Array.from(this.memory.get(driverId)?.values() ?? []),
+      )
+    );
   }
 
   // Consulted by owned-fleet dispatch eligibility (listDispatchCandidates /

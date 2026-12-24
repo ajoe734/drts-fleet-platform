@@ -1,5 +1,7 @@
 # DRTS 全專案整合與驗收執行計畫
 
+> **2026-12-20 接續更新：** 本文件保留原基線與歷史證據；目前進度及已合併替代關係以[最新複核](../04-uat/project-progress-verification-20261220.md)為準。Supervisor沿原任務採納[接續指令與讀回要求](project-supervisor-continuation-20261220.md)，不要將以下歷史open/缺件重報為現況，也不要重建原任務。
+
 - 日期：2026-12-13，Asia/Taipei。
 - 撰寫與證據複核：ChatGPT。固定程式基線為 `a9fe501a14bc84e17fd06f0c7728892095e9c16d`；PR 候選與實際測試 checkout 另列。
 - 性質：依本次完整專案審查提出的執行規劃，不是已派工、已部署或完整驗收通過聲明。現行任務、owner、reviewer、write scopes 與 required acceptance 仍由原 Supervisor 看板管理。

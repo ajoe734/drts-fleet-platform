@@ -58,6 +58,7 @@ async function exercise(options: Options) {
   }[] = [];
   const closedContexts: string[] = [];
   const calls: string[] = [];
+  const handedOver: unknown[] = [];
   const pages = ["pax", "ops", "A", "B"].map((name) => ({
     name,
     currentURL: "about:blank",
@@ -136,7 +137,15 @@ async function exercise(options: Options) {
     OPS: "https://ops.invalid",
     DRIVER: "https://standalone.invalid",
     expect,
-    trackInterruptedRehearsal,
+    trackInterruptedRehearsal: (
+      ...args: Parameters<typeof trackInterruptedRehearsal>
+    ) => {
+      const finalize = trackInterruptedRehearsal(...args);
+      return (started: Parameters<typeof finalize>[0]) => {
+        handedOver.push(started);
+        return finalize(started);
+      };
+    },
     camel: (value: unknown) => value,
     createJourneyProgress: () => ({
       response: () => {},
@@ -182,6 +191,8 @@ async function exercise(options: Options) {
     images: attachments.filter((item) => item.contentType === "image/png"),
     closedContexts,
     calls,
+    handedOver,
+    pages,
   };
 }
 
@@ -210,6 +221,29 @@ it.each([
     expect(result.closedContexts).toEqual(
       scenario.role === "A" ? ["pax", "ops", "A"] : ["pax", "ops", "A", "B"],
     );
+  },
+);
+
+it.each([
+  { role: "A", page: 2, base: "https://standalone.invalid" },
+  { role: "B", page: 3, base: "https://passenger.invalid/review-driver" },
+] as const)(
+  "hands the $role trip's own Driver and Ops pages over while they are open",
+  async ({ role, page, base }) => {
+    const result = await exercise({ role, phase: "finish" });
+    expect(result.error).toBe(result.primary);
+    expect(result.handedOver).toHaveLength(1);
+    const started = result.handedOver[0] as {
+      ops: unknown;
+      drivers: { driverId: string; page: unknown; base: string }[];
+    };
+    expect(started.ops).toBe(result.pages[1]);
+    expect(started.drivers).toHaveLength(1);
+    expect(started.drivers[0]).toMatchObject({
+      driverId: "pax-review-driver-a",
+      base,
+    });
+    expect(started.drivers[0]?.page).toBe(result.pages[page]);
   },
 );
 

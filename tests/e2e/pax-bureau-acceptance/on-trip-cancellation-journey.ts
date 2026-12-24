@@ -522,7 +522,19 @@ export async function onTripCancellationRejectionJourney(
     await completedOrderAftercare(pax, ops, bookedOrderId, step, info);
     return bookedOrderId;
   } finally {
-    if (!handled) await finalizeInterrupted();
+    if (!handled)
+      await finalizeInterrupted({
+        ops,
+        drivers: [
+          {
+            driverId: "pax-review-driver-a",
+            page: previousDriver,
+            base: driverBase,
+          },
+          { driverId: "pax-review-driver-b", page: driver, base: driverBase },
+        ],
+        step,
+      });
     await info.attach("UC05-own-order-disposition", {
       body: JSON.stringify({
         orderId: orderId ?? null,
@@ -530,7 +542,7 @@ export async function onTripCancellationRejectionJourney(
         forcedCancellation: false,
         note: handled
           ? "Normal Driver completion after rejection evidence"
-          : "Original recovery records only this test's orders; on_trip/proof_pending remain preserved for normal handling",
+          : "This test still failed. interrupted-rehearsal-finalization records whether its own started trip was completed on the original Driver screen or is still unresolved",
       }),
       contentType: "application/json",
     });

@@ -203,7 +203,6 @@ const en = {
   "shell.topbarEyebrow": "External Consumer Plane",
   "shell.topbarDefaultNote":
     "Dedicated shell for rider-facing status and receipt surfaces.",
-  "shell.metaTopology": "Topology: apps/passenger-web",
   "shell.metaScope": "Scope: booking + trip + negative routes",
   "nav.home.label": "Booking Status Home",
   "nav.home.note":
@@ -1232,7 +1231,6 @@ const zh: Record<keyof typeof en, string> = {
     "基線路由來自 SYS-UI-003。訂單請求、進行中行程、取消、完成與具名負向流程路由則由 SYS-UI-004 具體化。",
   "shell.topbarEyebrow": "外部消費者層",
   "shell.topbarDefaultNote": "專供乘客查看狀態與收據的前台殼層。",
-  "shell.metaTopology": "拓樸：apps/passenger-web",
   "shell.metaScope": "範圍：訂單 + 行程 + 負向路由",
   "nav.home.label": "訂單狀態首頁",
   "nav.home.note": "當前行程姿態、ETA 框架與下一步行動的落地頁。",

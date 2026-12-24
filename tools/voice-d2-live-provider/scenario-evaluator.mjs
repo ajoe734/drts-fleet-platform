@@ -2,6 +2,8 @@ import { evaluateSameTurnResults } from "./same-turn-results.mjs";
 import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import { D2_CASE_IDS } from "./offline-contract.mjs";
+import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
+import { isSafeErrorCode } from "./api-observer-proxy.mjs";
 
 // Every call/connection/turn identity on both sides (native-provider-
 // observation.ts's `digest()` and api-observer-proxy.mjs's `hashOpaqueId`)
@@ -1589,6 +1591,136 @@ function evaluateArgumentDispatchBinding(
   ]);
 }
 
+// VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211: job-runner.mjs's own bounded
+// `media_ws_connected` wait (ari-loopback-leg.mjs) times out silently on a
+// genuine admission/media-attach failure -- the case still reaches
+// `worker_started` but never `session_opened`. That is a PROVABLE, narrower
+// failure than the generic catch-all: every later per-case subcheck below
+// (setup ack, tool dispatch, operation accepted, disconnect, receipts) can
+// only ever fire downstream of a real `session_opened`, so its absence after
+// a genuine `worker_started` already pins the gap to the media leg, without
+// inferring anything about a case whose worker never started at all. Never
+// changes `status` (still `not_run`) and never fabricates a passing check.
+//
+// VCS-INTEGRATION-001-DEV round 2 (Codex F1): `worker_started` alone is NOT
+// proof a call was attempted -- job-runner.mjs's per-case loop calls
+// `bridge.beginCase(caseId)` (which emits `worker_started`) BEFORE it has
+// fetched/synthesized caller audio; a missing TTS token or synthesis
+// failure takes the `fixtureStatus[caseId] = "fixture_unavailable"` +
+// `bridge.endCase(caseId)` + `continue` path WITHOUT ever calling
+// `ariServer.core.triggerSyntheticInboundCall()` or `bridge.onSessionClosed`
+// -- so that case never reaches the media leg at all. Only a case that also
+// reached `bridge.onSessionClosed` (the `finally` block AFTER the real
+// `triggerSyntheticInboundCall`/`mediaConnected` attempt) has genuine
+// evidence the media leg was actually attempted and timed out; a caller-
+// supplied `fixtureUnavailable` flag (from `fixtureStatus[caseId]`) is
+// checked first and takes precedence, since it is the harness's own direct
+// record of why the call was never attempted.
+//
+// Which media-not-connected reason applies is decided by the admission this
+// same call got (`attach`, live-observation-bridge.mjs's per-call record).
+function sessionMediaNotConnectedReason(hasEvent, fixtureUnavailable, attach) {
+  if (fixtureUnavailable) {
+    return "fixture_unavailable";
+  }
+  if (
+    !hasEvent("worker_started") ||
+    !hasEvent("session_closed") ||
+    hasEvent("session_opened")
+  ) {
+    return "no_hosted_evidence";
+  }
+  if (attach?.stages?.admission?.observation === "not_observed") {
+    return ADMISSION_NOT_SENT;
+  }
+  return (
+    ADMISSION_OUTCOME_REASONS.get(attach?.admission_outcome) ??
+    ADMISSION_UNKNOWN
+  );
+}
+
+const OBSERVATIONS = new Set(["observed", "not_observed", "unknown"]);
+const ADMISSION_NOT_SENT = "admission_not_sent";
+// An admission was seen that names no known call, or no record was kept.
+const ADMISSION_UNKNOWN = "media_not_connected_admission_unknown";
+const ADMISSION_OUTCOME_REASONS = new Map([
+  ["accepted", "admitted_media_not_connected"],
+  ["http_error", "admission_http_error"],
+  ["upstream_unreachable", "admission_upstream_unreachable"],
+  ["candidate_version_mismatch", "admission_candidate_version_mismatch"],
+  ["candidate_version_absent", "admission_candidate_version_absent"],
+  ["no_response_observed", "admission_no_response_observed"],
+]);
+const MEDIA_NOT_CONNECTED_REASONS = new Set([
+  ADMISSION_NOT_SENT,
+  ADMISSION_UNKNOWN,
+  ...ADMISSION_OUTCOME_REASONS.values(),
+]);
+const CASE_FAILURE_CODES = new Set([
+  "media_ws_timeout",
+  "post_connect_exception",
+]);
+
+/**
+ * Report rows saying how far a call got when its media never connected. They
+ * explain the MEDIA_NOT_CONNECTED_REASONS and decide nothing: status, reason
+ * and the case's own subchecks are settled before these are added. Every value
+ * is re-checked here, so nothing but enumerations, booleans, an HTTP status and
+ * an API error code of the safe form can reach the report.
+ */
+function mediaAttachSubchecks(attach) {
+  const known = (value) => (OBSERVATIONS.has(value) ? value : "unknown");
+  const rows = MEDIA_ATTACH_STAGES.map((stage) => {
+    const observation = known(attach?.stages?.[stage]?.observation);
+    const row = {
+      name: `media_attach_stage_${stage}`,
+      passed: observation === "observed",
+      observation,
+      ...(attach?.stages?.[stage]?.after_case_end === true
+        ? { after_case_end: true }
+        : {}),
+    };
+    if (stage === "admission") {
+      const outcome = attach?.admission_outcome;
+      const statusCode = attach?.admission_status_code;
+      row.passed &&= outcome === "accepted";
+      if (ADMISSION_OUTCOME_REASONS.has(outcome)) row.outcome = outcome;
+      if (
+        Number.isInteger(statusCode) &&
+        statusCode >= 100 &&
+        statusCode <= 599
+      ) {
+        row.status_code = statusCode;
+      }
+      if (
+        outcome === "http_error" &&
+        isSafeErrorCode(attach.admission_error_code)
+      ) {
+        row.error_code = attach.admission_error_code;
+      }
+    }
+    if (
+      stage === "media_websocket" &&
+      CASE_FAILURE_CODES.has(attach?.failure_code)
+    ) {
+      row.failure_code = attach.failure_code;
+    }
+    return row;
+  });
+  const unauthorized = known(attach?.ari_refusals?.unauthorized);
+  const unsupportedRoute = known(attach?.ari_refusals?.unsupported_route);
+  return [
+    ...rows,
+    {
+      name: "media_attach_no_ari_refusal_observed",
+      passed:
+        unauthorized === "not_observed" && unsupportedRoute === "not_observed",
+      unauthorized,
+      unsupported_route: unsupportedRoute,
+    },
+  ];
+}
+
 /**
  * Pure, deterministic evaluator for the 8 VCS-INTEGRATION-001 D2 cases.
  *
@@ -1625,6 +1757,7 @@ export function evaluateAllCases({
   staticInspection = {},
   negativeConfigCheck = null,
   fixtureStatus = {},
+  mediaAttachStages = {},
 }) {
   const selectedSet = new Set(selectedCases);
   const results = {};
@@ -1662,6 +1795,12 @@ export function evaluateAllCases({
 
     const caseEvents = events.filter((e) => e.case_id === caseId);
     const hasEvent = (type) => caseEvents.some((e) => e.event_type === type);
+    const mediaNotConnectedReason = () =>
+      sessionMediaNotConnectedReason(
+        hasEvent,
+        fixtureStatus[caseId] === "fixture_unavailable",
+        mediaAttachStages[caseId],
+      );
 
     if (PREPARED_CASE_IDS.includes(caseId)) {
       results[caseId] = evaluatePreparedCase(
@@ -1700,11 +1839,28 @@ export function evaluateAllCases({
     }
 
     if (caseId === "VA-R03") {
-      results[caseId] = evaluateSameTurnResults(
+      const sameTurnResult = evaluateSameTurnResults(
         caseEvents,
         apiObservations,
         expectedWireProviderFor(provider),
       );
+      // VCS-INTEGRATION-001-DEV round 2 (Codex F2): same-turn-results.mjs
+      // (out of this task's write scope) only ever returns the generic
+      // `no_hosted_evidence` `missing()` verdict when it has no same-turn
+      // evidence at all -- it has no visibility into whether the media leg
+      // itself connected. Refine ONLY that generic not_run verdict with the
+      // same precise worker_started/session_closed-without-session_opened
+      // attribution every other case gets; same-turn-results.mjs's own
+      // `pass`/`fail` (reverse-order/single-delivery) verdicts are never
+      // touched.
+      results[caseId] =
+        sameTurnResult.status === "not_run" &&
+        sameTurnResult.reason === "no_hosted_evidence"
+          ? {
+              ...sameTurnResult,
+              reason: mediaNotConnectedReason(),
+            }
+          : sameTurnResult;
       continue;
     }
 
@@ -1726,7 +1882,7 @@ export function evaluateAllCases({
       if (!accepted) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [{ name: "genuine_operation_accepted", passed: false }],
           evidence_refs: ["timeline.json#VA-R05"],
           observed_events_count: caseEvents.length,
@@ -1766,7 +1922,7 @@ export function evaluateAllCases({
       if (!disconnected) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [{ name: "provider_disconnect_observed", passed: false }],
           evidence_refs: ["timeline.json#VA-R06"],
           observed_events_count: caseEvents.length,
@@ -1928,7 +2084,7 @@ export function evaluateAllCases({
       if (!bootObserved) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "static_sole_entry_and_no_legacy_router",
@@ -1963,7 +2119,7 @@ export function evaluateAllCases({
       if (!setupAck) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "nineteen_tool_schema_and_catalog_matrix",
@@ -2008,7 +2164,7 @@ export function evaluateAllCases({
       if (!workerStarted || !toolExecuted) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [
             {
               name: "formal_main_started_without_test_factory",
@@ -2072,7 +2228,7 @@ export function evaluateAllCases({
       if (receipts.length === 0) {
         results[caseId] = {
           status: "not_run",
-          reason: "no_hosted_evidence",
+          reason: mediaNotConnectedReason(),
           subchecks: [
             { name: "static_abcde_formal_caller_matrix", passed: staticOk },
             {
@@ -2104,6 +2260,14 @@ export function evaluateAllCases({
         unverified_branches: unverifiedBranches,
       };
     }
+  }
+
+  for (const [caseId, result] of Object.entries(results)) {
+    if (!MEDIA_NOT_CONNECTED_REASONS.has(result.reason)) continue;
+    result.subchecks = [
+      ...result.subchecks,
+      ...mediaAttachSubchecks(mediaAttachStages[caseId]),
+    ];
   }
 
   return results;

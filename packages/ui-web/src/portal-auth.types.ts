@@ -31,7 +31,17 @@ export interface PortalAuthMessages {
   passwordMismatch: string;
   passwordSaved: string;
   busy: string;
+  /** Password sign-in only. Never says whether the account exists. */
   genericError: string;
+  /** Any other failed call whose error code has no copy of its own below. */
+  operationFailed: string;
+  passwordPolicyViolation: string;
+  resetLinkInvalid: string;
+  invitationDenied: string;
+  passwordLoginUnavailable: string;
+  totpConfirmationFailed: string;
+  totpNotConfirmed: string;
+  mfaRequired: string;
   backToLogin: string;
   totpEnrollTitle: string;
   totpEnrollDescription: string;

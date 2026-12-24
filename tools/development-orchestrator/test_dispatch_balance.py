@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -275,6 +276,83 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(self.board["tasks"][0]["status"], "blocked")
         self.assertEqual(self.board["blockers"][0]["status"], "open")
         self.assertNotIn(path, self.board["tasks"][0]["write_scopes"])
+
+    def held(self, name="HELD", age_hours=100, **kw):
+        """A parent its completed helper kept blocked: no chair route is left."""
+        stamp = (datetime.now(timezone.utc) - timedelta(hours=age_hours)).isoformat()
+        parent = task(name, status="blocked", waiting_for="Claude", next="Waiting for the shared site",
+                      candidate_sha="a"*40, **kw)
+        helper = task(name + "-UNBLOCK-MANUAL-UNBLOCK", status="done", task_class="unblock", helper_parent=name,
+                      helper_kind="manual_unblock", resolved_parent_status="blocked", resolved_parent_at=stamp)
+        self.board["blockers"].append({"task_id": name, "owner": "Codex", "waiting_for": "Claude",
+                                       "message": parent["next"], "status": "open", "created_at": stamp})
+        return parent, helper
+
+    def test_old_hold_returns_to_its_owner_with_the_previous_reason(self):
+        self.dispatch(*self.held())
+        row = self.board["tasks"][0]
+        self.assertEqual((row["status"], row["owner"], row["candidate_sha"]), ("in_progress", "Codex", "a"*40))
+        self.assertIn("Waiting for the shared site", row["next"])
+        self.assertNotIn("waiting_for", row)
+        self.assertEqual(self.board["blockers"][0]["status"], "resolved")
+        self.assertEqual(self.dispatch(), [("HELD", "Codex")])
+
+    def test_one_hold_is_rechecked_per_interval_oldest_first(self):
+        newer, older = self.held("NEWER", 80), self.held("OLDER", 200)
+        self.dispatch(*newer, *older)
+        self.dispatch()
+        status = {row["id"]: row["status"] for row in self.board["tasks"]}
+        self.assertEqual((status["OLDER"], status["NEWER"]), ("in_progress", "blocked"))
+        # The interval must survive the state being saved and read back.
+        from control_plane.infra.runtime_repo import migrate_state
+        saved = migrate_state(copy.deepcopy(self.state))
+        self.assertTrue(saved["deadlock_recovery"]["held_recheck_at"])
+        self.state["deadlock_recovery"] = saved["deadlock_recovery"]
+        self.state.pop("ready_dispatcher", None)
+        self.dispatch()
+        self.assertEqual({row["id"]: row["status"] for row in self.board["tasks"]}["NEWER"], "blocked")
+        self.state["deadlock_recovery"]["held_recheck_at"] = "2026-12-01T00:00:00Z"
+        self.dispatch()
+        self.assertEqual({row["id"]: row["status"] for row in self.board["tasks"]}["NEWER"], "in_progress")
+
+    def test_recheck_leaves_other_holds_alone(self):
+        for case in ("recent", "external", "release", "merged", "dependency", "paused", "running", "disabled",
+                     "chair_route"):
+            with self.subTest(case=case):
+                self.board["blockers"], self.state["workers"] = [], {}
+                self.state.pop("ready_dispatcher", None)
+                self.state.pop("deadlock_recovery", None)
+                self.state["provider_pauses"].pop("codex", None)
+                self.config["ready_dispatcher"].pop("held_recheck", None)
+                parent, helper = self.held(age_hours=10 if case == "recent" else 100)
+                rows = [parent, helper]
+                if case == "external": parent["external_gate"] = True
+                elif case == "release": parent.update(task_class="release", mutates_canonical=False)
+                elif case == "merged": parent["merge_sha"] = "b"*40
+                elif case == "dependency": parent["depends_on"] = ["NOT-DONE"]
+                elif case == "paused":
+                    self.state["provider_pauses"]["codex"] = {
+                        "lane_id": "codex", "scope": "lane", "kind": "quota", "resume_at": 4102444800.0}
+                elif case == "running": self.state["workers"] = {"HELD": worker("HELD", "Codex", "suspended_approval")}
+                elif case == "disabled": self.config["ready_dispatcher"]["held_recheck"] = {"enabled": False}
+                elif case == "chair_route": rows = [parent]
+                self.board["tasks"] = rows
+                before = copy.deepcopy(self.board)
+                self.dispatch()
+                self.assertEqual(self.board, before)
+
+    def test_board_refuses_a_recheck_when_the_blocker_changed(self):
+        rows = self.held()
+        original = self.command
+        def changed(*args, **kwargs):
+            self.board["blockers"][0]["message"] = "A different blocker"
+            return original(*args, **kwargs)
+        with patch.object(rt, "run_task_board_command", side_effect=changed) as writer:
+            self.assertEqual(self.dispatch(*rows), [])
+            self.assertEqual(self.dispatch(), [])
+        self.assertEqual(writer.call_count, 1)
+        self.assertEqual(self.board["tasks"][0]["status"], "blocked")
+        self.assertEqual(self.board["blockers"][0]["status"], "open")
 
     def test_scope_guards_reject_conflicts_and_changed_blockers(self):
         path=self.scope_request()

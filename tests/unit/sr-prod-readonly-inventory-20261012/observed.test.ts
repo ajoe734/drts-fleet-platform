@@ -881,3 +881,224 @@ describe("unknown transport and diagnostic consistency", () => {
     },
   );
 });
+
+describe("fixed image contract mismatch category", () => {
+  const HOST = "us-central1-docker.pkg.dev";
+  const PROD = `${HOST}/${c.TARGET.project}/drts`;
+  const SHARED = `${HOST}/drts-dev-devcc-20260825`;
+  const DIGEST = `@sha256:${"c".repeat(64)}`;
+  const TAG = `:${"a".repeat(40)}`;
+  const imageType = c.schemas.service.template.containers[0].image;
+  // The accepted set before categories existed; the contract must not drift.
+  const ORIGINAL =
+    /^us-central1-docker\.pkg\.dev\/(?:drts-prod-devcc-20260825\/[a-z0-9_-]+|drts-dev-devcc-20260825\/drts)\/(?:api|platform-admin-web|ops-console-web|fleet-partner-portal-web|tenant-console-web|bank-console-web|referral-embed-web|enterprise-dispatch-web|channel-partner-portal-web|passenger-app-web|agency-portal-web|migrate)(?:@sha256:[a-f0-9]{64}|:[a-f0-9]{40})$/;
+  const REJECTED: [string, string, unknown][] = [
+    ["number", "TYPE", 123],
+    ["null", "TYPE", null],
+    ["array", "TYPE", [`${PROD}/api${DIGEST}`]],
+    ["empty", "REGISTRY_HOST", ""],
+    ["other host", "REGISTRY_HOST", `leakhost.invalid/leak/leak/leak:leak`],
+    ["scheme", "REGISTRY_HOST", `https://${PROD}/api${DIGEST}`],
+    ["host suffix", "REGISTRY_HOST", `${HOST}.leak/x/drts/api${DIGEST}`],
+    ["host only", "PROJECT", HOST],
+    ["other project", "PROJECT", `${HOST}/leakproject/drts/api${DIGEST}`],
+    ["inherited key", "PROJECT", `${HOST}/constructor/drts/api${DIGEST}`],
+    ["shared repository", "REPOSITORY", `${SHARED}/leakrepo/api${DIGEST}`],
+    [
+      "repository spelling",
+      "REPOSITORY",
+      `${HOST}/${c.TARGET.project}/LEAK/api${DIGEST}`,
+    ],
+    [
+      "over-long repository",
+      "REPOSITORY",
+      `${HOST}/${c.TARGET.project}/${"r".repeat(1024)}/api${DIGEST}`,
+    ],
+    ["other name", "IMAGE_NAME", `${PROD}/leakname${DIGEST}`],
+    ["nested name", "IMAGE_NAME", `${PROD}/api/leakname${DIGEST}`],
+    ["name missing", "IMAGE_NAME", PROD],
+    ["floating tag", "VERSION_FORMAT", `${PROD}/api:leaktag`],
+    ["no version", "VERSION_FORMAT", `${PROD}/api`],
+    ["tag plus digest", "VERSION_FORMAT", `${PROD}/api${TAG}${DIGEST}`],
+    ["short digest", "VERSION_FORMAT", `${PROD}/api@sha256:abc`],
+    ["trailing newline", "VERSION_FORMAT", `${PROD}/api${DIGEST}\n`],
+  ];
+  it.each(REJECTED)(
+    "reports only the first mismatch for %s as %s on service and revision",
+    async (_label, imageMismatch, image) => {
+      for (const kind of ["service", "revision"]) {
+        const f = ownedNumeric();
+        const id = kind === "service" ? "api" : "api:prod-api-00001";
+        const body =
+          kind === "service"
+            ? service(f).template
+            : f.responses.get(
+                `/v2/projects/${c.TARGET.project}/locations/us-central1/services/prod-api/revisions/prod-api-00001`,
+              ).body;
+        body.containers[0].image = image;
+        const report = await c.collect(f.env, SHA, f.transport);
+        const expected = {
+          code: "MALFORMED_METADATA",
+          diagnosis: "IMAGE_CONTRACT",
+          imageMismatch,
+        };
+        expect(record(report, id)).toMatchObject({
+          status: "blocked",
+          ...expected,
+        });
+        expect(record(report, `${id}:partial`)).toMatchObject({
+          status: "partial",
+          ...expected,
+        });
+        const saved = c.serialize(report);
+        expect(saved).not.toMatch(/leak/i);
+        // Other records legitimately hold images; these two hold no fragment.
+        expect(
+          JSON.stringify([record(report, id), record(report, `${id}:partial`)]),
+        ).not.toMatch(/docker|pkg\.dev|sha256|drts\/|rrrr|aaaa|cccc/);
+      }
+    },
+  );
+  it("classifies migration job and registry list images without a partial job", async () => {
+    const f = ownedNumeric();
+    const job = f.plan.operations.find((o: any) => o.kind === "job");
+    f.responses.get(
+      new URL(job.url).pathname,
+    ).body.template.template.containers[0].image = `${PROD}/migrate:leaktag`;
+    listResponse(f, "images").body.dockerImages[0].uri =
+      `${PROD}/leakname${DIGEST}`;
+    const report = await c.collect(f.env, SHA, f.transport);
+    expect(record(report, "migration").imageMismatch).toBe("VERSION_FORMAT");
+    expect(record(report, "migration:partial")).toBeUndefined();
+    expect(record(report, "artifact-images").imageMismatch).toBe("IMAGE_NAME");
+    expect(c.serialize(report)).not.toContain("leak");
+  });
+  it("keeps the accepted and rejected image sets unchanged", () => {
+    const names = [
+      "api",
+      "platform-admin-web",
+      "ops-console-web",
+      "fleet-partner-portal-web",
+      "tenant-console-web",
+      "bank-console-web",
+      "referral-embed-web",
+      "enterprise-dispatch-web",
+      "channel-partner-portal-web",
+      "passenger-app-web",
+      "agency-portal-web",
+      "migrate",
+    ];
+    for (const name of names)
+      for (const root of [
+        PROD,
+        `${HOST}/${c.TARGET.project}/other_repo-1`,
+        `${SHARED}/drts`,
+      ])
+        for (const version of [DIGEST, TAG])
+          expect(imageType(`${root}/${name}${version}`)).toBe(true);
+    // Every combination of valid and near-miss segments agrees with the original.
+    let accepted = 0;
+    for (const host of [HOST, HOST.toUpperCase(), `x${HOST}`, ""])
+      for (const project of [
+        c.TARGET.project,
+        "drts-dev-devcc-20260825",
+        "toString",
+        "",
+      ])
+        for (const repository of ["drts", "other", "a:b", "a@b", "drts/x", ""])
+          for (const name of [...names, "apis", "ap", "API", "api/api", ""])
+            for (const version of [
+              DIGEST,
+              TAG,
+              TAG + DIGEST,
+              DIGEST + TAG,
+              ":latest",
+              `:${"A".repeat(40)}`,
+              `${DIGEST}\n`,
+              `${DIGEST}/`,
+              "",
+            ]) {
+              const image = `${host}/${project}/${repository}/${name}${version}`;
+              if (imageType(image)) accepted++;
+              if (imageType(image) !== ORIGINAL.test(image))
+                expect.fail(`contract drift: ${JSON.stringify(image)}`);
+            }
+    expect(accepted).toBe(names.length * 3 * 2);
+    for (const [, , image] of REJECTED) expect(imageType(image)).toBe(false);
+    // The 1024-character bound also stays exactly where it was.
+    const fill = (length: number) => {
+      const rest = `${HOST}/${c.TARGET.project}//api${DIGEST}`.length;
+      return `${HOST}/${c.TARGET.project}/${"r".repeat(length - rest)}/api${DIGEST}`;
+    };
+    expect(imageType(fill(1024))).toBe(true);
+    expect(imageType(fill(1025))).toBe(false);
+  });
+  it("omits the category from every other failure and ignores transport-supplied ones", async () => {
+    const f = ownedNumeric();
+    service(f).template.serviceAccount = SENTINEL;
+    const report = await c.collect(f.env, SHA, async (d: any) => {
+      if (new URL(d.url).pathname.endsWith("/services/prod-bank-console-web"))
+        throw Object.assign(Error(SENTINEL), {
+          code: "MALFORMED_METADATA",
+          diagnosis: "IMAGE_CONTRACT",
+          imageMismatch: "PROJECT",
+        });
+      return f.transport(d);
+    });
+    expect(record(report).diagnosis).toBe("RUNTIME_IDENTITY");
+    expect(record(report, "bank-console-web").diagnosis).toBe("UNKNOWN");
+    expect(report.records.some((r: any) => "imageMismatch" in r)).toBe(false);
+    expect(() => c.serialize(report)).not.toThrow();
+  });
+  it("serializer accepts an absent category and rejects unlisted, misplaced or inconsistent ones", async () => {
+    const f = ownedNumeric();
+    service(f).template.containers[0].image = `${PROD}/api:leaktag`;
+    const bank = f.plan.operations.find(
+      (o: any) => o.id === "bank-console-web",
+    );
+    f.responses.get(new URL(bank.url).pathname).body.template.serviceAccount =
+      SENTINEL;
+    const report = await c.collect(f.env, SHA, f.transport);
+    expect(() => c.serialize(report)).not.toThrow();
+    const older = structuredClone(report);
+    delete record(older).imageMismatch;
+    delete record(older, "api:partial").imageMismatch;
+    expect(() => c.serialize(older)).not.toThrow();
+    const mutations: ((changed: any) => void)[] = [
+      // Unlisted values, even when both companions agree.
+      ...[SENTINEL, `${PROD}/api:leaktag`, "", null, ["PROJECT"]].map(
+        (value) => (r: any) => {
+          record(r).imageMismatch = value;
+          record(r, "api:partial").imageMismatch = value;
+        },
+      ),
+      // Listed value on a record which is not an image contract rejection.
+      (r) => (record(r, "project").imageMismatch = "PROJECT"),
+      (r) => {
+        record(r, "bank-console-web").imageMismatch = "PROJECT";
+        record(r, "bank-console-web:partial").imageMismatch = "PROJECT";
+      },
+      (r) => {
+        r.records = r.records.filter((x: any) => x.id !== "api:partial");
+        record(r).code = "PERMISSION_DENIED";
+      },
+      (r) => {
+        r.records = r.records.filter((x: any) => x.id !== "api:partial");
+        delete record(r).diagnosis;
+      },
+      (r) => {
+        r.records = r.records.filter((x: any) => x.id !== "api:partial");
+        record(r).status = "unverified";
+      },
+      // Partial and blocked companions must agree.
+      (r) => (record(r).imageMismatch = "PROJECT"),
+      (r) => delete record(r).imageMismatch,
+      (r) => delete record(r, "api:partial").imageMismatch,
+    ];
+    for (const mutate of mutations) {
+      const changed = structuredClone(report);
+      mutate(changed);
+      expect(() => c.serialize(changed), String(mutate)).toThrow();
+    }
+  });
+});

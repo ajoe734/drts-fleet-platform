@@ -40,11 +40,6 @@
       "dispatch_memory_high_bytes": 2684354560,
       "dispatch_pressure_avg10": 60.0
     },
-    "optional_automation": {
-      "governance_automation": {
-        "enabled": true
-      }
-    },
     "worker_workspace_cleanup": {
       "enabled": true,
       "archive_dirty_worktrees": true,
@@ -441,6 +436,11 @@
     "acceptance_statuses": ["acceptance"],
     "owned_statuses": ["in_progress", "todo"],
     "dependency_done_statuses": ["done"],
+    "held_recheck": {
+      "enabled": true,
+      "min_age_hours": 72,
+      "interval_minutes": 120
+    },
     "helper_claim": {
       "enabled": true,
       "task_statuses": ["todo", "review", "acceptance"],

@@ -15,11 +15,11 @@ import {
   cloudHeaders,
   detailCell,
   openContext,
-  openRole,
   pageAlerts,
   probe,
   readApiResponse,
   readDetail,
+  recordNormalRoleLogin,
   switchLanguage,
   taipeiTime,
   visit,
@@ -537,11 +537,13 @@ export async function main() {
         "no real Google OIDC agency account or deliverable invite mailbox available to this probe",
     }));
     for (const role of ["viewer", "exporter"]) {
-      let opened;
-      await record(`${role}:locale-normal-ui-login`, async () => {
-        opened = await openRole(browser, role, cfg);
-        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
-        return { role, sessionBound: true };
+      const opened = await recordNormalRoleLogin({
+        browser,
+        role,
+        cfg,
+        record,
+        label: `${role}:locale-normal-ui-login`,
+        roleBindings,
       });
       if (!opened) continue;
       try {

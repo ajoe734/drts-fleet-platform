@@ -14,6 +14,7 @@ import type { ReactElement } from "react";
 import type { AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import LoginPage from "../../../apps/passenger-app-web/app/login/page";
 import AccountPage from "../../../apps/passenger-app-web/app/account/page";
+import AccountDeletionPage from "../../../apps/passenger-app-web/app/account-deletion/page";
 import CallbackPage from "../../../apps/passenger-app-web/app/auth/callback/[provider]/page";
 import { ConsentGate } from "../../../apps/passenger-app-web/components/auth/consent-gate";
 import { createFixture, origin } from "./fixture";
@@ -797,5 +798,364 @@ describe("F4/F6 additional component failure and session regressions", () => {
     expect(
       f.calls.filter((call) => call.path === "auth/otp/verify"),
     ).toHaveLength(1);
+  });
+});
+
+describe("post-login return destination", () => {
+  async function acceptConsent() {
+    await waitFor(() =>
+      expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByRole("checkbox"));
+    await waitFor(() =>
+      expect((button("繼續") as HTMLButtonElement).disabled).toBe(false),
+    );
+    click("繼續");
+  }
+
+  async function completeOtpLogin(provider: "phone" | "email") {
+    render(<LoginPage />);
+    await enterOtp(provider);
+    await finishOtp();
+    await acceptConsent();
+  }
+
+  it("navigates from /account-deletion login link back to /account after phone OTP and consent, revealing delete account entry", async () => {
+    render(<AccountDeletionPage />);
+    const href = screen
+      .getByRole("link", { name: "前往登入" })
+      .getAttribute("href");
+    expect(href).toBe("/login?returnTo=account");
+    const parsed = new URL(href!, origin);
+    navigation.query = parsed.searchParams;
+    cleanup();
+
+    await completeOtpLogin("phone");
+    await waitFor(() =>
+      expect(navigation.push).toHaveBeenCalledWith("/account"),
+    );
+
+    cleanup();
+    render(<AccountPage />);
+    expect(
+      await screen.findByRole("button", { name: "刪除帳號" }),
+    ).toBeTruthy();
+  });
+
+  it("returns to /account after email OTP login and consent when returnTo=account", async () => {
+    navigation.query = new URLSearchParams({ returnTo: "account" });
+    await completeOtpLogin("email");
+    await waitFor(() =>
+      expect(navigation.push).toHaveBeenCalledWith("/account"),
+    );
+
+    cleanup();
+    render(<AccountPage />);
+    expect(
+      await screen.findByRole("button", { name: "刪除帳號" }),
+    ).toBeTruthy();
+  });
+
+  it.each(["google", "facebook", "line"] as const)(
+    "%s OAuth login from /login?returnTo=account preserves redirectUri, returns to /account once, and clears stored target",
+    async (provider) => {
+      navigation.query = new URLSearchParams({ returnTo: "account" });
+      render(<LoginPage />);
+      await screen.findByText("歡迎使用智行叫車");
+      click(
+        provider === "line"
+          ? "LINE"
+          : provider === "google"
+            ? "Google"
+            : "Facebook",
+      );
+      await waitFor(() => expect(navigation.external).toHaveBeenCalledOnce());
+      const startCall = f.calls.find(
+        (call) => call.path === `auth/oauth/${provider}/start`,
+      )!;
+      expect(startCall.body).toEqual({
+        provider,
+        purpose: "login",
+        redirectUri: `${origin}/auth/callback/${provider}`,
+      });
+      expect(sessionStorage.getItem("pax.auth.return_to")).toBe("account");
+
+      const state = JSON.parse(f.jar.get("pax_oauth_txn")!).state as string;
+      cleanup();
+      navigation.provider = provider;
+      navigation.query = new URLSearchParams({ state, code: "provider-code" });
+      render(<CallbackPage />);
+      await screen.findByText("歡迎加入，請同意服務條款");
+      await acceptConsent();
+      await waitFor(() =>
+        expect(navigation.push).toHaveBeenCalledWith("/account"),
+      );
+      expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+      cleanup();
+      render(<AccountPage />);
+      expect(
+        await screen.findByRole("button", { name: "刪除帳號" }),
+      ).toBeTruthy();
+    },
+  );
+
+  it("returns already-consented OAuth login to /account once and clears stored target", async () => {
+    const account = await f.accounts.findOrCreateByIdentity(
+      "google",
+      "google-new",
+    );
+    const stored = f.accountStore.accounts.get(account.drtsPassengerId)!;
+    stored.termsVersion = "terms-2026";
+    stored.privacyVersion = "privacy-2026";
+
+    navigation.query = new URLSearchParams({ returnTo: "account" });
+    render(<LoginPage />);
+    await screen.findByText("歡迎使用智行叫車");
+    click("Google");
+    await waitFor(() => expect(navigation.external).toHaveBeenCalledOnce());
+    const state = JSON.parse(f.jar.get("pax_oauth_txn")!).state as string;
+
+    cleanup();
+    navigation.provider = "google";
+    navigation.query = new URLSearchParams({ state, code: "provider-code" });
+    render(<CallbackPage />);
+    await waitFor(() =>
+      expect(navigation.push).toHaveBeenCalledWith("/account"),
+    );
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+  });
+
+  it("redirects unauthenticated /account (401) to /login?returnTo=account and returns to /account after login", async () => {
+    render(<AccountPage />);
+    await waitFor(() =>
+      expect(navigation.push).toHaveBeenCalledWith("/login?returnTo=account"),
+    );
+
+    const loginHref = navigation.push.mock.calls.at(-1)![0] as string;
+    const parsed = new URL(loginHref, origin);
+    navigation.push.mockClear();
+    navigation.query = parsed.searchParams;
+    cleanup();
+
+    await completeOtpLogin("phone");
+    await waitFor(() =>
+      expect(navigation.push).toHaveBeenCalledWith("/account"),
+    );
+  });
+
+  it("keeps ordinary login returning to / even if stale returnTo exists in sessionStorage", async () => {
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    navigation.query = new URLSearchParams();
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+  });
+
+  it("logout redirects to /login without returnTo, clears stored target, and next login returns to /", async () => {
+    await signedIn();
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    click("登出");
+    await screen.findByText("確定要登出嗎？");
+    click("登出");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/login"));
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    navigation.push.mockClear();
+    navigation.query = new URLSearchParams();
+    cleanup();
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+  });
+
+  it("redirects logout 401 (cookies already cleared in another tab) to /login without returnTo and next login returns to /", async () => {
+    await signedIn();
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    f.jar.clear();
+    click("登出");
+    await screen.findByText("確定要登出嗎？");
+    click("登出");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalled());
+    expect(navigation.push.mock.calls.map((c) => c[0])).toEqual(["/login"]);
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    navigation.push.mockClear();
+    navigation.query = new URLSearchParams();
+    cleanup();
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+  });
+
+  it("keeps /account on a second consent accept submit in OAuth callback while clearing stored target on first consume", async () => {
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    const start = await f.client.oauthStart({
+      provider: "google",
+      purpose: "login",
+      redirectUri: `${origin}/auth/callback/google`,
+    });
+    navigation.provider = "google";
+    navigation.query = new URLSearchParams({
+      state: start.state,
+      code: "provider-code",
+    });
+    render(<CallbackPage />);
+    await screen.findByText("歡迎加入，請同意服務條款");
+    await acceptConsent();
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledTimes(1));
+    expect(navigation.push).toHaveBeenCalledWith("/account");
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    await waitFor(() =>
+      expect((button("繼續") as HTMLButtonElement).disabled).toBe(false),
+    );
+    click("繼續");
+    await waitFor(() =>
+      expect(
+        f.calls.filter((c) => c.path === "me" && c.method === "PATCH").length,
+      ).toBe(2),
+    );
+    await waitFor(() =>
+      expect((button("繼續") as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect([...new Set(navigation.push.mock.calls.map((c) => c[0]))]).toEqual([
+      "/account",
+    ]);
+  });
+
+  it.each([
+    "https://evil.example",
+    "//evil.example",
+    "%2Faccount",
+    "/account",
+    "unknown",
+    "__proto__",
+    "toString",
+    "javascript:alert(1)",
+  ])(
+    "rejects invalid returnTo=%s in both login query and stored OAuth target",
+    async (bad) => {
+      navigation.query = new URLSearchParams({ returnTo: bad });
+      await completeOtpLogin("phone");
+      await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+
+      cleanup();
+      navigation.push.mockClear();
+      await f.client.logout();
+      sessionStorage.setItem("pax.auth.return_to", bad);
+      const start = await f.client.oauthStart({
+        provider: "google",
+        purpose: "login",
+        redirectUri: `${origin}/auth/callback/google`,
+      });
+      navigation.provider = "google";
+      navigation.query = new URLSearchParams({
+        state: start.state,
+        code: "provider-code",
+      });
+      render(<CallbackPage />);
+      await screen.findByText("歡迎加入，請同意服務條款");
+      await acceptConsent();
+      await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+      expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+    },
+  );
+
+  it("clears stored return target on OAuth start failure so next login returns to /", async () => {
+    f.oauthError = "unavailable";
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    navigation.query = new URLSearchParams({ returnTo: "account" });
+    render(<LoginPage />);
+    await screen.findByText("歡迎使用智行叫車");
+    click("Google");
+    await screen.findByRole("alert");
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    f.oauthError = "";
+    cleanup();
+    navigation.query = new URLSearchParams();
+    render(<LoginPage />);
+    await screen.findByText("歡迎使用智行叫車");
+    click("Google");
+    await waitFor(() => expect(navigation.external).toHaveBeenCalledOnce());
+    const state = JSON.parse(f.jar.get("pax_oauth_txn")!).state as string;
+    cleanup();
+    navigation.provider = "google";
+    navigation.query = new URLSearchParams({ state, code: "provider-code" });
+    render(<CallbackPage />);
+    await screen.findByText("歡迎加入，請同意服務條款");
+    await acceptConsent();
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+  });
+
+  it.each(["access_denied", "invalid_grant"] as const)(
+    "clears stored return target on OAuth callback %s so next login returns to /",
+    async (failure) => {
+      sessionStorage.setItem("pax.auth.return_to", "account");
+      const start = await f.client.oauthStart({
+        provider: "google",
+        purpose: "login",
+        redirectUri: `${origin}/auth/callback/google`,
+      });
+      if (failure === "invalid_grant") f.oauthError = "invalid_grant";
+      navigation.provider = "google";
+      navigation.query = new URLSearchParams({
+        state: start.state,
+        ...(failure === "access_denied"
+          ? { error: "access_denied" }
+          : { code: "code" }),
+      });
+      render(<CallbackPage />);
+      await screen.findByRole("alert");
+      expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+      f.oauthError = "";
+      cleanup();
+      navigation.query = new URLSearchParams();
+      await completeOtpLogin("phone");
+      await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+    },
+  );
+
+  it("clears stored return target on consent refusal in OAuth callback and sends user to /login", async () => {
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    const start = await f.client.oauthStart({
+      provider: "google",
+      purpose: "login",
+      redirectUri: `${origin}/auth/callback/google`,
+    });
+    navigation.provider = "google";
+    navigation.query = new URLSearchParams({
+      state: start.state,
+      code: "provider-code",
+    });
+    render(<CallbackPage />);
+    await screen.findByText("歡迎加入，請同意服務條款");
+    click("不同意並登出");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/login"));
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    navigation.push.mockClear();
+    cleanup();
+    navigation.query = new URLSearchParams();
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+  });
+
+  it("clears stored return target on consent refusal in /login?returnTo=account", async () => {
+    navigation.query = new URLSearchParams({ returnTo: "account" });
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    render(<LoginPage />);
+    await enterOtp("phone");
+    await finishOtp();
+    click("不同意並登出");
+    await screen.findByText("歡迎使用智行叫車");
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    cleanup();
+    navigation.query = new URLSearchParams();
+    await completeOtpLogin("email");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
   });
 });

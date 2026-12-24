@@ -29,8 +29,20 @@ const PROJECT = "drts-dev-devcc-20260825";
 const REGION = "us-central1";
 // Existing fictional agency used by the authorized Nov 19 hosted probes.
 const AGENCY = "agency_1f1710fc6d5041e785f9ed529d2fcdd0";
+const TRUSTED_CHECK_CODE = Symbol("trustedCheckCode");
 export const check = (condition, code) => {
-  if (!condition) throw new Error(code);
+  if (!condition) {
+    const error = new Error(code);
+    if (typeof code === "string") {
+      Object.defineProperty(error, TRUSTED_CHECK_CODE, {
+        value: code,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    throw error;
+  }
 };
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -116,6 +128,9 @@ const SECOND_FIXTURE_KEYS = [
   "secondaryFixture",
   "nullCollectedFixture",
 ];
+const FOREIGN_EXPORT_KEYS = ["agencyId", "jobId"];
+const isFixtureId = (value) =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(value);
 
 export function validateSingleFixture(fixture) {
   check(
@@ -128,11 +143,7 @@ export function validateSingleFixture(fixture) {
   );
   check(fixture.agencyId === AGENCY, "existing-fictional-agency-only");
   for (const key of ["recordId", "orderId", "tripId"])
-    check(
-      typeof fixture[key] === "string" &&
-        /^[A-Za-z0-9_-]{1,200}$/.test(fixture[key]),
-      "fixture-id",
-    );
+    check(isFixtureId(fixture[key]), "fixture-id");
   check(
     typeof fixture.serviceDate === "string" &&
       /^\d{4}-\d{2}-\d{2}$/.test(fixture.serviceDate) &&
@@ -151,9 +162,32 @@ export function validateSingleFixture(fixture) {
   };
 }
 
+// The declared agency only labels the input: the API answers every job the
+// exporter did not create with the same code, so it cannot confirm the owner.
+function validateForeignExportJob(job, ownAgencyId) {
+  check(
+    Boolean(job) &&
+      typeof job === "object" &&
+      !Array.isArray(job) &&
+      Object.keys(job).sort().join() === FOREIGN_EXPORT_KEYS.join(),
+    "foreign-export-fields",
+  );
+  for (const key of FOREIGN_EXPORT_KEYS)
+    check(isFixtureId(job[key]), "fixture-id");
+  check(job.agencyId !== ownAgencyId, "foreign-export-agency-must-differ");
+  assertNoSensitiveReceiptFields(job);
+  return { agencyId: job.agencyId, jobId: job.jobId };
+}
+
 export function parseFixtureInput(raw) {
-  const parsed = JSON.parse(raw);
+  let parsed = JSON.parse(raw);
   check(Boolean(parsed) && typeof parsed === "object", "fixture-fields");
+  let foreignInput = null;
+  if (!Array.isArray(parsed)) {
+    const { foreignExportJob = null, ...fixtures } = parsed;
+    foreignInput = foreignExportJob;
+    parsed = fixtures;
+  }
   let primary;
   let secondFixture = null;
   if (Array.isArray(parsed)) {
@@ -201,7 +235,18 @@ export function parseFixtureInput(raw) {
       "distinct-second-fixture-required",
     );
   }
-  return { fixture: primary, secondFixture };
+  return {
+    fixture: primary,
+    secondFixture,
+    ...(foreignInput === null
+      ? {}
+      : {
+          foreignExportJob: validateForeignExportJob(
+            foreignInput,
+            primary.agencyId,
+          ),
+        }),
+  };
 }
 
 export function validateFixture(raw) {
@@ -232,6 +277,9 @@ export function config(env = process.env) {
     runtimeSha: env.EXPECTED_RUNTIME_SHA,
     fixture: parsed.fixture,
     ...(parsed.secondFixture ? { secondFixture: parsed.secondFixture } : {}),
+    ...(parsed.foreignExportJob
+      ? { foreignExportJob: parsed.foreignExportJob }
+      : {}),
   };
 }
 
@@ -402,10 +450,13 @@ export async function readApiResponse(
   };
 }
 
-export async function visit(page, path, cfg) {
+export async function visit(page, path, cfg, { onResponse } = {}) {
   const response = await page.goto(`${cfg.origin}${path}`, {
     waitUntil: "load",
   });
+  if (typeof onResponse === "function") {
+    onResponse(response);
+  }
   check(response?.status() === 200, "ui-http-200-required");
   check(
     response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
@@ -503,7 +554,306 @@ export async function switchLanguage(page, label, lang) {
   }
 }
 
+export const LOGIN_FAILURE_CLASSES = Object.freeze({
+  HTTP_401: "http-401",
+  HTTP_403: "http-403",
+  HTTP_429: "http-429",
+  HTTP_5XX: "http-5xx",
+  HTTP_4XX: "http-4xx",
+  HTTP_3XX: "http-3xx",
+  HTTP_NON_200: "http-non-200",
+  NO_HTTP_RESPONSE: "no-http-response",
+  CREDENTIALS_MISSING: "credentials-missing",
+  LOGIN_STEP_FAILED: "login-step-failed",
+});
+
+export const LOGIN_CHECK_CODES = Object.freeze({
+  UI_HTTP_200_REQUIRED: "ui-http-200-required",
+  SERVED_UI_SHA_MISMATCH: "served-ui-sha-mismatch",
+  UNEXPECTED_UI_REDIRECT: "unexpected-ui-redirect",
+  LANGUAGE_SWITCH_NOT_HANDLED: "language-switch-not-handled",
+  API_ENVELOPE_OBJECT_REQUIRED: "api-envelope-object-required",
+  API_DATA_ENVELOPE: "api-data-envelope",
+  ROLE_SESSION_AGENCY_BINDING: "role-session-agency-binding",
+  ROLE_SESSION_PERMISSIONS: "role-session-permissions",
+  SENSITIVE_FIELD_DETECTED_IN_RECEIPT: "sensitive-field-detected-in-receipt",
+});
+
+const VISIT_LOGIN_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.SERVED_UI_SHA_MISMATCH,
+  LOGIN_CHECK_CODES.UNEXPECTED_UI_REDIRECT,
+]);
+const SESSION_CHECK_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.API_ENVELOPE_OBJECT_REQUIRED,
+  LOGIN_CHECK_CODES.API_DATA_ENVELOPE,
+]);
+const SESSION_BINDING_200_CHECK_CODES = new Set([
+  LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING,
+  LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS,
+  LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+]);
+
+const ALLOWED_LOGIN_ROLES = new Set(["viewer", "exporter"]);
+const ALLOWED_LOGIN_STEPS = new Set([
+  "credentials",
+  "visit-login",
+  "switch-language",
+  "password-login",
+  "post-login-redirect",
+  "session-check",
+  "session-binding",
+  "open-role",
+]);
+const SAFE_REASON_RE = /^[a-zA-Z0-9-]{1,100}$/;
+
+export function normalizeHttpStatus(status) {
+  return typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+    ? status
+    : null;
+}
+
+function readResponseHttpStatus(response) {
+  if (!response || typeof response.status !== "function") return null;
+  try {
+    return normalizeHttpStatus(response.status());
+  } catch {
+    return null;
+  }
+}
+
+function extractTrustedCheckCode(error) {
+  if (!error || typeof error !== "object") return null;
+  const code = error[TRUSTED_CHECK_CODE];
+  return typeof code === "string" ? code : null;
+}
+
+function resolveTrustedStepCheckCode(step, httpStatus, checkCode) {
+  if (step === "visit-login") {
+    if (httpStatus === 200) {
+      return VISIT_LOGIN_200_CHECK_CODES.has(checkCode) ? checkCode : null;
+    }
+    return checkCode === LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED
+      ? checkCode
+      : null;
+  }
+  if (step === "switch-language") {
+    return httpStatus === null &&
+      checkCode === LOGIN_CHECK_CODES.LANGUAGE_SWITCH_NOT_HANDLED
+      ? checkCode
+      : null;
+  }
+  if (step === "session-check") {
+    return httpStatus === 200 && SESSION_CHECK_200_CHECK_CODES.has(checkCode)
+      ? checkCode
+      : null;
+  }
+  if (step === "session-binding") {
+    return httpStatus === 200 && SESSION_BINDING_200_CHECK_CODES.has(checkCode)
+      ? checkCode
+      : null;
+  }
+  return null;
+}
+
+function freezeLoginFailureReceipt(receipt, trustedCheckCode = null) {
+  if (trustedCheckCode) {
+    Object.defineProperty(receipt, TRUSTED_CHECK_CODE, {
+      value: trustedCheckCode,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  }
+  return Object.freeze(receipt);
+}
+
+export function classifyNormalPasswordLoginStatus(status) {
+  const httpStatus = normalizeHttpStatus(status);
+  if (httpStatus === 200) {
+    return {
+      ok: true,
+      httpStatus: 200,
+      hasHttpResponse: true,
+      failureClass: null,
+      reason: null,
+    };
+  }
+  if (httpStatus === null) {
+    return {
+      ok: false,
+      httpStatus: null,
+      hasHttpResponse: false,
+      failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+      reason: "normal-password-login-no-http-response",
+    };
+  }
+  let failureClass;
+  if (httpStatus === 401) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_401;
+  } else if (httpStatus === 403) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_403;
+  } else if (httpStatus === 429) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_429;
+  } else if (httpStatus >= 500 && httpStatus <= 599) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_5XX;
+  } else if (httpStatus >= 400 && httpStatus <= 499) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_4XX;
+  } else if (httpStatus >= 300 && httpStatus <= 399) {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_3XX;
+  } else {
+    failureClass = LOGIN_FAILURE_CLASSES.HTTP_NON_200;
+  }
+  return {
+    ok: false,
+    httpStatus,
+    hasHttpResponse: true,
+    failureClass,
+    reason: `normal-password-login-http-${httpStatus}`,
+  };
+}
+
+export function classifyNormalPasswordLoginResponse(response) {
+  return classifyNormalPasswordLoginStatus(readResponseHttpStatus(response));
+}
+
+export function buildDeidentifiedLoginFailureReceipt(input = {}) {
+  const safeInput = input && typeof input === "object" ? input : {};
+  const {
+    role,
+    step,
+    httpStatus = null,
+    failureClass = LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+    checkCode = null,
+  } = safeInput;
+  const rawCheckCode =
+    typeof safeInput[TRUSTED_CHECK_CODE] === "string"
+      ? safeInput[TRUSTED_CHECK_CODE]
+      : checkCode;
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
+  const safeStep = ALLOWED_LOGIN_STEPS.has(step) ? step : "open-role";
+  const rawHttpStatus = normalizeHttpStatus(httpStatus);
+
+  if (safeStep === "credentials") {
+    return freezeLoginFailureReceipt({
+      role: safeRole,
+      step: "credentials",
+      httpStatus: null,
+      hasHttpResponse: false,
+      failureClass: LOGIN_FAILURE_CLASSES.CREDENTIALS_MISSING,
+      reason: "existing-role-credentials-missing",
+    });
+  }
+
+  if (safeStep === "password-login") {
+    if (rawHttpStatus !== null && rawHttpStatus !== 200) {
+      const classified = classifyNormalPasswordLoginStatus(rawHttpStatus);
+      return freezeLoginFailureReceipt({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: classified.httpStatus,
+        hasHttpResponse: true,
+        failureClass: classified.failureClass,
+        reason: classified.reason,
+      });
+    }
+    if (
+      rawHttpStatus === null &&
+      failureClass === LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE
+    ) {
+      return freezeLoginFailureReceipt({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: null,
+        hasHttpResponse: false,
+        failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+        reason: "normal-password-login-no-http-response",
+      });
+    }
+    return freezeLoginFailureReceipt({
+      role: safeRole,
+      step: "password-login",
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: rawHttpStatus !== null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: "native-browser-or-contract-check-failed",
+    });
+  }
+
+  if (
+    safeStep === "visit-login" &&
+    rawHttpStatus !== null &&
+    rawHttpStatus !== 200
+  ) {
+    return freezeLoginFailureReceipt(
+      {
+        role: safeRole,
+        step: "visit-login",
+        httpStatus: rawHttpStatus,
+        hasHttpResponse: true,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+        reason: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+      },
+      LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+    );
+  }
+
+  if (
+    safeStep === "session-check" &&
+    rawHttpStatus !== null &&
+    rawHttpStatus !== 200
+  ) {
+    return freezeLoginFailureReceipt({
+      role: safeRole,
+      step: "session-check",
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: true,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: `http-${rawHttpStatus}-expected-200`,
+    });
+  }
+
+  const trustedCheckCode = resolveTrustedStepCheckCode(
+    safeStep,
+    rawHttpStatus,
+    rawCheckCode,
+  );
+  return freezeLoginFailureReceipt(
+    {
+      role: safeRole,
+      step: safeStep,
+      httpStatus: rawHttpStatus,
+      hasHttpResponse: rawHttpStatus !== null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: trustedCheckCode ?? "native-browser-or-contract-check-failed",
+    },
+    trustedCheckCode,
+  );
+}
+
+function createRoleLoginFailureError(details) {
+  const receipt = buildDeidentifiedLoginFailureReceipt(details);
+  const error = new Error(receipt.reason);
+  error.loginFailureReceipt = receipt;
+  return error;
+}
+
+export function extractSafeLoginFailureReceipt(error) {
+  if (
+    !error ||
+    typeof error !== "object" ||
+    !error.loginFailureReceipt ||
+    typeof error.loginFailureReceipt !== "object"
+  ) {
+    return null;
+  }
+  return buildDeidentifiedLoginFailureReceipt(error.loginFailureReceipt);
+}
+
 export async function openRole(browser, role, cfg) {
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
   const baseEmail = process.env.OPS_DEV_TEST_INVITEE_EMAIL?.trim();
   const password =
     process.env[
@@ -511,14 +861,32 @@ export async function openRole(browser, role, cfg) {
         ? "OPS_DEV_AGENCY_VIEWER_PASSWORD"
         : "OPS_DEV_AGENCY_EXPORTER_PASSWORD"
     ];
-  check(baseEmail && password, "existing-role-credentials-missing");
+  if (!(baseEmail && password)) {
+    throw createRoleLoginFailureError({
+      role: safeRole,
+      step: "credentials",
+      httpStatus: null,
+      failureClass: LOGIN_FAILURE_CLASSES.CREDENTIALS_MISSING,
+    });
+  }
   const email =
     role === "exporter" ? baseEmail.replace("@", "+exporter@") : baseEmail;
-  const context = await openContext(browser, cfg);
+  let context = null;
+  let step = "open-role";
+  let stepHttpStatus = null;
   try {
+    context = await openContext(browser, cfg);
+    step = "visit-login";
+    stepHttpStatus = null;
     const page = await context.newPage();
-    await visit(page, "/login", cfg);
+    await visit(page, "/login", cfg, {
+      onResponse: (response) => {
+        stepHttpStatus = readResponseHttpStatus(response);
+      },
+    });
     if ((await page.locator("html").getAttribute("lang")) !== "en") {
+      step = "switch-language";
+      stepHttpStatus = null;
       await switchLanguage(page, "切換語言至 English", "en");
       await page
         .getByRole("heading", {
@@ -527,23 +895,72 @@ export async function openRole(browser, role, cfg) {
         })
         .waitFor();
     }
+    step = "password-login";
+    stepHttpStatus = null;
     await page.locator('input[type="email"]').fill(email);
     await page.locator('input[type="password"]').fill(password);
-    const [login] = await Promise.all([
-      page.waitForResponse(
-        (res) =>
+    let observedLoginStatus = null;
+    const recordObservedLoginResponse = (res) => {
+      const status = readResponseHttpStatus(res);
+      if (status !== null) {
+        observedLoginStatus = status;
+        stepHttpStatus = status;
+      }
+    };
+    const responsePromise = page.waitForResponse((res) => {
+      try {
+        const matched =
           new URL(res.url()).pathname === "/api/auth/agency/password-login" &&
-          res.request().method() === "POST",
-      ),
-      page.locator('button[type="submit"]').click(),
-    ]);
-    check(login.status() === 200, "normal-password-login-failed");
+          res.request().method() === "POST";
+        if (matched) {
+          recordObservedLoginResponse(res);
+        }
+        return matched;
+      } catch {
+        return false;
+      }
+    });
+    responsePromise.then(recordObservedLoginResponse).catch(() => {});
+    let submitError = null;
+    try {
+      await Promise.all([
+        responsePromise,
+        page.locator('button[type="submit"]').click(),
+      ]);
+    } catch (error) {
+      submitError = error;
+    }
+    const loginOutcome = classifyNormalPasswordLoginStatus(observedLoginStatus);
+    if (!loginOutcome.ok) {
+      throw createRoleLoginFailureError({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: loginOutcome.httpStatus,
+        failureClass: loginOutcome.failureClass,
+      });
+    }
+    if (submitError) {
+      throw createRoleLoginFailureError({
+        role: safeRole,
+        step: "password-login",
+        httpStatus: loginOutcome.httpStatus,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      });
+    }
+    stepHttpStatus = 200;
+    step = "post-login-redirect";
     await page.waitForURL(`${cfg.origin}/`);
-    const session = await body(
-      await context.request.get(`${cfg.origin}/api/auth/session`, {
+    step = "session-check";
+    stepHttpStatus = null;
+    const sessionResponse = await context.request.get(
+      `${cfg.origin}/api/auth/session`,
+      {
         headers: cloudHeaders(),
-      }),
+      },
     );
+    stepHttpStatus = readResponseHttpStatus(sessionResponse);
+    const session = await body(sessionResponse);
+    step = "session-binding";
     check(
       session.active === true &&
         session.identity?.realm === "agency" &&
@@ -557,15 +974,71 @@ export async function openRole(browser, role, cfg) {
           !session.identity.roles.includes("agency_exporter")),
       "role-session-permissions",
     );
+    let roleBinding;
+    try {
+      roleBinding = extractDeidentifiedRoleBinding(role, session.identity);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT
+      ) {
+        check(false, LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT);
+      }
+      throw error;
+    }
     return {
       context,
       page,
-      roleBinding: extractDeidentifiedRoleBinding(role, session.identity),
+      roleBinding,
+      httpStatus: 200,
     };
   } catch (error) {
-    await context.close();
-    throw error;
+    const existingReceipt = extractSafeLoginFailureReceipt(error);
+    const trustedCheckCode = extractTrustedCheckCode(error);
+    const failureError = createRoleLoginFailureError(
+      existingReceipt ?? {
+        role: safeRole,
+        step,
+        httpStatus: stepHttpStatus,
+        failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+        checkCode: trustedCheckCode,
+      },
+    );
+    if (context && typeof context.close === "function") {
+      try {
+        await context.close();
+      } catch {
+        // Preserve the original login failure receipt when context cleanup fails.
+      }
+    }
+    throw failureError;
   }
+}
+
+export async function recordNormalRoleLogin({
+  browser,
+  role,
+  cfg,
+  record,
+  label,
+  roleBindings,
+}) {
+  const safeRole = ALLOWED_LOGIN_ROLES.has(role) ? role : "unknown";
+  let opened = null;
+  await record(label, async () => {
+    opened = await openRole(browser, role, cfg);
+    if (opened.roleBinding && roleBindings) {
+      roleBindings[role] = opened.roleBinding;
+    }
+    return {
+      role: safeRole,
+      step: "password-login",
+      httpStatus: normalizeHttpStatus(opened.httpStatus) ?? 200,
+      hasHttpResponse: true,
+      sessionBound: true,
+    };
+  });
+  return opened;
 }
 
 export const cloudHeaders = () =>
@@ -1281,6 +1754,80 @@ export async function exportRecord(
   });
 }
 
+export const NON_OWNED_EXPORT_CHECKS = Object.freeze([
+  {
+    label: "exporter:R11-non-owned-export-status-refusal",
+    action: "export_status",
+  },
+  {
+    label: "exporter:R11-non-owned-export-download-refusal",
+    action: "export_download",
+  },
+]);
+
+// One GET for an export job this exporter did not create. The API returns
+// MULTI_TAXI_EXPORT_JOB_NOT_FOUND alike for another agency's, a colleague's or a
+// platform job (and any other report type), and REPORT_JOB_NOT_FOUND when no
+// such job exists. A pass therefore proves only that a non-owned job was
+// refused; that it belongs to the declared agency needs a separate
+// platform-side readback.
+export async function probeNonOwnedExportRefusal(page, cfg, action) {
+  const foreign = cfg.foreignExportJob;
+  if (!foreign)
+    return { status: "pending", reason: "foreign-export-job-not-provided" };
+  const path = `/api/agency/trip-records/export-jobs/${encodeURIComponent(foreign.jobId)}`;
+  const refusal = await readApiResponse(
+    // No redirect: that would be a second request carrying the WIF header.
+    await page.request.get(
+      `${cfg.origin}${path}${action === "export_download" ? "/download" : ""}`,
+      { headers: cloudHeaders(), maxRedirects: 0 },
+    ),
+    404,
+    { forwardedToApi: cfg.apiRequestIdForwarded === true },
+  );
+  check(
+    refusal.errorEnvelopeFormat === "api-error-object",
+    "non-owned-export-api-error-code-required",
+  );
+  check(
+    refusal.errorCode !== "REPORT_JOB_NOT_FOUND",
+    "non-owned-export-job-does-not-exist",
+  );
+  check(
+    refusal.errorCode === "MULTI_TAXI_EXPORT_JOB_NOT_FOUND",
+    "non-owned-export-error-code-mismatch",
+  );
+  return {
+    claim: "non-owned-export-job-refused",
+    jobId: foreign.jobId,
+    httpStatus: refusal.status,
+    errorCode: refusal.errorCode,
+    foreignAgencyOwnership: {
+      status: "not-verified",
+      reason: "platform-side-readback-required",
+      declaredAgencyId: foreign.agencyId,
+    },
+    operations: [
+      {
+        operationKey: `exporter:${action}_denied`,
+        role: "exporter",
+        agencyId: cfg.fixture.agencyId,
+        action,
+        resourceType: "trip_record_export",
+        expectedOutcome: "denied",
+        expectedReasonCode: refusal.errorCode,
+        denialLayer: "service",
+        expectedResourceId: foreign.jobId,
+        expectedFilter: {},
+        httpStatus: refusal.status,
+        requestId: refusal.requestIdInfo.requestId,
+        requestIdProvenance: refusal.requestIdInfo.provenance,
+        observedAt: refusal.observedAt,
+      },
+    ],
+  };
+}
+
 export async function dailyDispatch(page, cfg, row) {
   const { expect } = await import("@playwright/test");
   const validTime = (value) => {
@@ -1511,10 +2058,28 @@ export async function probe(name, operation) {
       result.checks.push({ check: label, ...facts, status });
       return facts;
     } catch (error) {
+      const loginFailureReceipt = extractSafeLoginFailureReceipt(error);
+      if (loginFailureReceipt) {
+        const entry = {
+          check: label,
+          ...loginFailureReceipt,
+          status: "fail",
+        };
+        if (hasDisallowedReceiptLeaks(name, entry, { checkLabel: label })) {
+          result.checks.push({
+            check: label,
+            status: "fail",
+            reason: "sensitive-field-detected-in-receipt",
+          });
+        } else {
+          result.checks.push(entry);
+        }
+        return null;
+      }
       result.checks.push({
         check: label,
         status: "fail",
-        reason: /^[a-zA-Z0-9-]{1,100}$/.test(error.message ?? "")
+        reason: SAFE_REASON_RE.test(error.message ?? "")
           ? error.message
           : "native-browser-or-contract-check-failed",
       });
@@ -1575,11 +2140,13 @@ export async function main() {
     const roleBindings = {};
     const operations = [];
     for (const role of ["viewer", "exporter"]) {
-      let opened;
-      await record(`${role}:normal-ui-login`, async () => {
-        opened = await openRole(browser, role, cfg);
-        if (opened.roleBinding) roleBindings[role] = opened.roleBinding;
-        return { role, sessionBound: true };
+      const opened = await recordNormalRoleLogin({
+        browser,
+        role,
+        cfg,
+        record,
+        label: `${role}:normal-ui-login`,
+        roleBindings,
       });
       if (!opened) continue;
       try {
@@ -1650,6 +2217,15 @@ export async function main() {
             dailyDispatch(opened.page, secondCfg, secondRow),
           );
         }
+        if (role === "exporter") {
+          for (const { label, action } of NON_OWNED_EXPORT_CHECKS) {
+            const refusal = await record(label, () =>
+              probeNonOwnedExportRefusal(opened.page, cfg, action),
+            );
+            if (Array.isArray(refusal?.operations))
+              operations.push(...refusal.operations);
+          }
+        }
       } finally {
         await opened.context.close();
       }
@@ -1702,6 +2278,59 @@ export async function selfTest() {
     () => parseFixtureInput(JSON.stringify([fixture, fixture])),
     /distinct-second-fixture-required/,
   );
+  const foreignExportJob = { agencyId: "agency_other", jobId: "JOB-foreign" };
+  assert.deepEqual(
+    parseFixtureInput(JSON.stringify({ ...fixture, foreignExportJob })),
+    { fixture, secondFixture: null, foreignExportJob },
+  );
+  for (const [delta, reason] of [
+    [{ agencyId: AGENCY }, /foreign-export-agency-must-differ/],
+    [{ jobId: "../../escape" }, /fixture-id/],
+    [{ extra: "unexpected" }, /foreign-export-fields/],
+  ])
+    assert.throws(
+      () =>
+        parseFixtureInput(
+          JSON.stringify({
+            ...fixture,
+            foreignExportJob: { ...foreignExportJob, ...delta },
+          }),
+        ),
+      reason,
+    );
+  for (const action of ["export_status", "export_download"]) {
+    const probeRefusal = (status, envelope, job = foreignExportJob) =>
+      probeNonOwnedExportRefusal(
+        {
+          request: {
+            get: async () => ({
+              status: () => status,
+              json: async () => envelope,
+            }),
+          },
+        },
+        {
+          origin: "https://fixture.invalid",
+          fixture,
+          ...(job ? { foreignExportJob: job } : {}),
+        },
+        action,
+      );
+    const refused = { error: { code: "MULTI_TAXI_EXPORT_JOB_NOT_FOUND" } };
+    assert.equal(
+      (await probeRefusal(404, refused)).claim,
+      "non-owned-export-job-refused",
+    );
+    assert.equal((await probeRefusal(404, refused, null)).status, "pending");
+    for (const [status, envelope] of [
+      [404, { error: { code: "REPORT_JOB_NOT_FOUND" } }],
+      [404, {}],
+      [200, { data: {} }],
+      [403, refused],
+      [503, refused],
+    ])
+      await assert.rejects(() => probeRefusal(status, envelope));
+  }
   for (const delta of [
     { agencyId: "customer" },
     { recordId: "../../escape" },
@@ -2231,8 +2860,157 @@ export async function selfTest() {
     }).status,
     "fail",
   );
+  // Socket-free login failure classification & receipt sanitization controls.
+  assert.equal(normalizeHttpStatus(200), 200);
+  assert.equal(normalizeHttpStatus("401"), null);
+  assert.equal(normalizeHttpStatus(600), null);
+  assert.deepEqual(classifyNormalPasswordLoginStatus(200), {
+    ok: true,
+    httpStatus: 200,
+    hasHttpResponse: true,
+    failureClass: null,
+    reason: null,
+  });
+  for (const [status, failureClass] of [
+    [401, LOGIN_FAILURE_CLASSES.HTTP_401],
+    [403, LOGIN_FAILURE_CLASSES.HTTP_403],
+    [429, LOGIN_FAILURE_CLASSES.HTTP_429],
+    [502, LOGIN_FAILURE_CLASSES.HTTP_5XX],
+  ]) {
+    const classified = classifyNormalPasswordLoginResponse({
+      status: () => status,
+    });
+    assert.deepEqual(classified, {
+      ok: false,
+      httpStatus: status,
+      hasHttpResponse: true,
+      failureClass,
+      reason: `normal-password-login-http-${status}`,
+    });
+    assertNoSensitiveReceiptFields(
+      buildDeidentifiedLoginFailureReceipt({
+        role: "viewer",
+        step: "password-login",
+        httpStatus: classified.httpStatus,
+        failureClass: classified.failureClass,
+      }),
+    );
+  }
+  const missingResp = classifyNormalPasswordLoginResponse(null);
+  assert.deepEqual(missingResp, {
+    ok: false,
+    httpStatus: null,
+    hasHttpResponse: false,
+    failureClass: LOGIN_FAILURE_CLASSES.NO_HTTP_RESPONSE,
+    reason: "normal-password-login-no-http-response",
+  });
+  assertNoSensitiveReceiptFields(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "exporter",
+      step: "password-login",
+      httpStatus: missingResp.httpStatus,
+      failureClass: missingResp.failureClass,
+    }),
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "password-login",
+      httpStatus: 403,
+      failureClass: LOGIN_FAILURE_CLASSES.HTTP_403,
+      reason: "synth-viewer-secret-value",
+    }).reason,
+    "normal-password-login-http-403",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "password-login",
+      httpStatus: null,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: "synth-viewer-secret-value",
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  // Trusted fixed check codes for visit-login, session-check, and session-binding.
+  assert.deepEqual(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 503,
+      reason: "synth-viewer-secret-value",
+    }),
+    {
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 503,
+      hasHttpResponse: true,
+      failureClass: LOGIN_FAILURE_CLASSES.LOGIN_STEP_FAILED,
+      reason: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+    },
+  );
+  for (const [step, httpStatus, checkCode] of [
+    ["visit-login", 200, LOGIN_CHECK_CODES.SERVED_UI_SHA_MISMATCH],
+    ["visit-login", 200, LOGIN_CHECK_CODES.UNEXPECTED_UI_REDIRECT],
+    ["session-check", 200, LOGIN_CHECK_CODES.API_ENVELOPE_OBJECT_REQUIRED],
+    ["session-check", 200, LOGIN_CHECK_CODES.API_DATA_ENVELOPE],
+    ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_AGENCY_BINDING],
+    ["session-binding", 200, LOGIN_CHECK_CODES.ROLE_SESSION_PERMISSIONS],
+    [
+      "session-binding",
+      200,
+      LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    ],
+  ]) {
+    assert.equal(
+      buildDeidentifiedLoginFailureReceipt({
+        role: "viewer",
+        step,
+        httpStatus,
+        checkCode,
+        reason: "synth-viewer-secret-value",
+      }).reason,
+      checkCode,
+    );
+  }
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-binding",
+      httpStatus: 200,
+      reason: LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-check",
+      httpStatus: 200,
+      checkCode: LOGIN_CHECK_CODES.SENSITIVE_FIELD_DETECTED_IN_RECEIPT,
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "session-binding",
+      httpStatus: 200,
+      checkCode: "synth-viewer-secret-value",
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
+  assert.equal(
+    buildDeidentifiedLoginFailureReceipt({
+      role: "viewer",
+      step: "visit-login",
+      httpStatus: 200,
+      checkCode: LOGIN_CHECK_CODES.UI_HTTP_200_REQUIRED,
+    }).reason,
+    "native-browser-or-contract-check-failed",
+  );
   console.log(
-    "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination and null/zero controls",
+    "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination, null/zero and non-owned export refusal controls",
   );
 }
 

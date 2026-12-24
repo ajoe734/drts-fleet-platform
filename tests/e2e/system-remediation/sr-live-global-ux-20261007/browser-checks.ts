@@ -129,30 +129,64 @@ export async function measureKeyboard(page: Page) {
       };
     }),
   );
-  const tabbables = await page.evaluate(
-    () =>
-      [
-        ...document.querySelectorAll<HTMLElement>(
-          "a[href],button,input,select,textarea,[tabindex]",
-        ),
-      ].filter((el) => {
-        const r = el.getBoundingClientRect();
-        return (
-          el.tabIndex >= 0 &&
-          !el.matches(":disabled,[type=hidden]") &&
-          r.width > 0 &&
-          r.height > 0 &&
-          getComputedStyle(el).visibility !== "hidden"
-        );
-      }).length,
-  );
+  const tabbables = await page.evaluate(() => {
+    // Geometry cannot tell: Chromium keeps boxes for closed details content.
+    const inClosedDetails = (el: Element) => {
+      let details = el.parentElement?.closest("details");
+      while (details) {
+        const summary = details.querySelector(":scope > summary");
+        if (!details.open && !summary?.contains(el)) return true;
+        details = details.parentElement?.closest("details");
+      }
+      return false;
+    };
+    const focusable = [
+      ...document.querySelectorAll<HTMLElement>(
+        "a[href],button,input,select,textarea,details > summary:first-of-type,[tabindex]",
+      ),
+    ].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return (
+        el.tabIndex >= 0 &&
+        !el.matches(":disabled,[type=hidden]") &&
+        r.width > 0 &&
+        r.height > 0 &&
+        getComputedStyle(el).visibility !== "hidden" &&
+        !inClosedDetails(el)
+      );
+    });
+    const radios = focusable.filter(
+      (el): el is HTMLInputElement =>
+        el.matches("input[type=radio]") && (el as HTMLInputElement).name !== "",
+    );
+    // Tab enters a radio group once: on its checked radio, else on the first.
+    return focusable.filter((el) => {
+      const radio = radios.find((candidate) => candidate === el);
+      if (!radio) return true;
+      const group = radios.filter(
+        (other) => other.name === radio.name && other.form === radio.form,
+      );
+      return radio === (group.find((other) => other.checked) ?? group[0]);
+    }).length;
+  });
   expect(
     tabbables,
     "tab audit bound exceeded; split page into reviewed state recipes",
   ).toBeLessThanOrEqual(200);
-  await page.evaluate(() =>
-    (document.activeElement as HTMLElement | null)?.blur(),
-  );
+  await page.evaluate(() => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    const body = document.body;
+    if (!body) return;
+    const prevTabIndex = body.getAttribute("tabindex");
+    body.setAttribute("tabindex", "-1");
+    body.focus({ preventScroll: true });
+    body.blur();
+    if (prevTabIndex === null) {
+      body.removeAttribute("tabindex");
+    } else {
+      body.setAttribute("tabindex", prevTabIndex);
+    }
+  });
   const focus: Array<{
     tag: string;
     indicator: boolean;

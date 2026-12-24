@@ -313,6 +313,8 @@ export interface RealtimeErrorEvent {
     code?: string;
     message: string;
     param?: string | null;
+    /** The client event that caused the error, if any. */
+    event_id?: string | null;
   };
 }
 
@@ -374,10 +376,16 @@ export function toOpenAiRealtimeGaAudioFormat(
   }
 }
 
+export interface OpenAiRealtimeGaInputTranscription {
+  model: string;
+  /** Hints for `gpt-transcribe`. Older models only accept `language`. */
+  languages?: string[];
+}
+
 export interface OpenAiRealtimeGaSessionAudioInput {
   format: OpenAiRealtimeGaAudioFormat;
   turn_detection?: NativeVoiceTurnDetection | null;
-  transcription?: { model: string } | null;
+  transcription?: OpenAiRealtimeGaInputTranscription | null;
 }
 
 export interface OpenAiRealtimeGaSessionAudioOutput {

@@ -158,7 +158,6 @@ class DispatchSafetyTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "worker_process_tree_cpu_ticks", return_value={}))
         self.enterContext(mock.patch.object(runtime, "worker_unit_cpu_usage", return_value=None))
         self.enterContext(mock.patch.object(runtime, "reap_finished_children", return_value=0))
-        self.enterContext(mock.patch.object(runtime.OptionalAutomation, "reconcile", return_value=False))
         for name in ("maintain_disk_guard", "ensure_candidate_lifecycle_migration", "sync_github_bus",
                      "cleanup_inactive_worker_worktrees", "refresh_control_plane_summary", "_sd_notify",
                      "log_runtime_summary"):
@@ -436,7 +435,7 @@ class DispatchSafetyTests(unittest.TestCase):
         self.assertEqual([(item["approval_id"], item["decision"]) for item in approvals["history"]], [("A", "deny")])
 
     def _check_resolved_after_deferral(self, guard):
-        self.config["supervisor"]["disk_guard"] = {"enabled": True}
+        self._enable_disk_guard()
         self._chair_setup(secondary="old")
         state = self._chair_tick(0, approval=True)
         event_id = state["chair_review"]["active_review"]["queue_event_id"]

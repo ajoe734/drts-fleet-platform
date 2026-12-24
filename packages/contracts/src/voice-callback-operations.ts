@@ -135,7 +135,7 @@ export interface VoiceCallbackTaskView {
   }>;
   reason: string;
   priority: "normal" | "urgent" | "emergency";
-  dueAt: string;
+  dueAt: string | null;
   scheduledAt: string | null;
   status: VoiceCallbackStatus;
   assignedOperatorId: string | null;
@@ -150,6 +150,35 @@ export interface VoiceCallbackTaskView {
   createdAt: string;
   updatedAt: string;
   closedAt: string | null;
+}
+
+export function compareCallbackDeadlines(
+  left: string | null,
+  right: string | null,
+): number {
+  if (left === null) return right === null ? 0 : 1;
+  if (right === null) return -1;
+  return Date.parse(left) - Date.parse(right);
+}
+
+const callbackPriority = { emergency: 0, urgent: 1, normal: 2 };
+
+type VoiceCallbackSortKey = Pick<
+  VoiceCallbackTaskView,
+  "priority" | "dueAt" | "createdAt" | "taskId"
+>;
+
+// Match listTasksForRead's PostgreSQL order, including NULLS LAST per priority.
+export function compareVoiceCallbackTasks(
+  left: VoiceCallbackSortKey,
+  right: VoiceCallbackSortKey,
+): number {
+  return (
+    callbackPriority[left.priority] - callbackPriority[right.priority] ||
+    compareCallbackDeadlines(left.dueAt, right.dueAt) ||
+    Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
+    left.taskId.localeCompare(right.taskId)
+  );
 }
 
 export interface VoiceCallbackAttemptView {

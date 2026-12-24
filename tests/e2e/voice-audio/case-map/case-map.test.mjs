@@ -695,3 +695,322 @@ for (const [name, mutate, error] of mutations) {
     assert.throws(() => buildCaseMap(input, owners), error);
   });
 }
+
+const plan = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../fixtures/voice-customer-service/stratified-corpus-plan.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const scripts = new Map(
+  plan.seed_corpus_entries.map((seed) => [seed.sample_id, seed]),
+);
+
+function devScript(id, language) {
+  const ref = byId
+    .get(id)
+    .corpus_scripts.find(
+      (s) => s.partition === "dev_tuning" && s.language_stratum === language,
+    );
+  assert.ok(ref, id);
+  return scripts.get(ref.sample_id);
+}
+
+test("the script join retains all obligations and never supplies tool expectations or scores", () => {
+  const input = structuredClone(fixture);
+  for (const row of input.cases)
+    row.reproducible_inputs.expected_tools = ["ignored"];
+  const { fixture: source, ...mapped } = map;
+  assert.equal(plan.source_refs.cases_86_fixture, source.path);
+  assert.deepEqual(buildCaseMap(input, owners, plan), mapped);
+  for (const row of map.cases) {
+    const expected = plan.seed_corpus_entries.filter((seed) =>
+      seed.linked_va_cases.includes(row.case_id),
+    );
+    assert.deepEqual(
+      row.corpus_scripts,
+      expected.map(({ sample_id, partition, language_stratum }) => ({
+        sample_id,
+        partition,
+        language_stratum,
+        source_label: "synthetic",
+      })),
+    );
+    if (row.prerequisites.d3_human_audio) {
+      assert.ok(
+        row.unverified_approvals.d3.includes("consented_human_holdout"),
+      );
+      assert.ok(row.unverified_approvals.d3.includes("independent_evaluators"));
+    }
+  }
+  const cohort = byId.get("VA-M05");
+  assert.deepEqual(
+    new Set(cohort.corpus_scripts.map((s) => s.language_stratum)),
+    new Set(plan.mandatory_language_strata.map((s) => s.stratum_id)),
+  );
+  assert.ok(
+    cohort.corpus_scripts.every((s) => s.partition === "final_holdout"),
+  );
+  assert.equal(cohort.prerequisites.d2, null);
+});
+
+test("mixed speech covers both switch patterns, elderly speakers, regional accents and noise", () => {
+  const [intra, cross] = map.smoke.find(
+    (s) => s.id === "mixed_language",
+  ).d2_case_ids;
+  const one = devScript(intra, "code_switched_intra_sentential");
+  const turns = devScript(cross, "cross_turn_language_switch");
+  assert.deepEqual(
+    one.critical_fields_ground_truth.intra_sentential_languages,
+    ["cmn-TW", "nan-TW"],
+  );
+  assert.equal(
+    one.critical_fields_ground_truth.confirmation_decision,
+    "correct",
+  );
+  assert.equal(one.critical_fields_ground_truth.handoff_requested, false);
+  const fields = turns.critical_fields_ground_truth;
+  assert.equal(fields.session_continuity_required, true);
+  assert.deepEqual(fields.language_sequence, ["cmn-TW", "nan-TW", "cmn-TW"]);
+  assert.equal(
+    fields.language_sequence.length,
+    byId.get(cross).prerequisites.d2.audio_input.utterance_refs.length,
+  );
+  const targets = [...scripts.values()].map((s) => s.acoustic_target);
+  assert.ok(
+    targets.some(
+      (t) =>
+        t.age_band === "older_adult_65_plus" &&
+        t.noise_profile !== "quiet_indoor",
+    ),
+  );
+  const dimensions = plan.secondary_stratification_dimensions;
+  assert.deepEqual(
+    new Set(targets.map((t) => t.accent_or_idiom)),
+    new Set(dimensions.accent_or_regional_idiom),
+  );
+  assert.deepEqual(
+    new Set(targets.map((t) => t.noise_profile)),
+    new Set(dimensions.noise_profile.map((n) => n.id)),
+  );
+});
+
+test("interrupted readback is timed to the original caller and invalidates the old proposal", () => {
+  const [id] = map.smoke.find((s) => s.id === "barge_in").d2_case_ids;
+  const seed = devScript(id, "cmn_tw_mandarin");
+  const turn = fixture.cases
+    .find((c) => c.case_id === id)
+    .reproducible_inputs.turns_or_steps.find(
+      (t) => t.modality === "audio_speech_barge_in",
+    );
+  const fields = seed.critical_fields_ground_truth;
+  assert.ok(seed.task_types.includes("barge_in_during_readback"));
+  assert.ok(seed.task_types.includes("mid_turn_correction"));
+  assert.equal(fields.barge_in_offset_ms, turn.barge_in_offset_ms);
+  assert.notEqual(fields.time_local, fields.superseded_time_local);
+  assert.equal(fields.confirmation_decision, "correct");
+  assert.equal(fields.invalidate_old_proposal, true);
+  assert.equal(fields.new_readback_required, true);
+});
+
+test("intersection, shop side correction and unresolved POI keep the formal Geo gates", () => {
+  for (const id of [
+    "VA-G01",
+    "VA-G02",
+    "VA-G03",
+    "VA-G04",
+    "VA-G05",
+    "VA-G06",
+    "VA-G07",
+  ]) {
+    const seed = devScript(id, "cmn_tw_mandarin");
+    assert.ok(
+      seed.task_types.includes(
+        "fuzzy_geo_intersection_landmark_relative_entrance",
+      ),
+    );
+    assert.ok(
+      byId.get(id).unverified_approvals.d2.includes("live_geo_and_site_data"),
+    );
+  }
+  const pickup = devScript(
+    "VA-G01",
+    "cmn_tw_mandarin",
+  ).critical_fields_ground_truth;
+  assert.ok(pickup.locality && pickup.entrance_description);
+  assert.equal(new Set(pickup.road_names).size, 2);
+  assert.equal(pickup.landmark, "便當店");
+  assert.equal(pickup.relation, "beside");
+  assert.equal(pickup.corrected_side, "opposite");
+  assert.notEqual(pickup.corrected_side, pickup.superseded_side);
+  assert.ok(pickup.mobility_constraints.includes("cannot_cross_road"));
+  assert.equal(pickup.location_only_confirmation, true);
+  const unresolved = devScript(
+    "VA-G04",
+    "cmn_tw_mandarin",
+  ).critical_fields_ground_truth;
+  assert.equal(unresolved.poi_centroid_is_pickup, false);
+  assert.equal(unresolved.location_ref, null);
+  assert.equal(unresolved.booking_allowed, false);
+});
+
+test("only human holdout uses the cohort's semantic fields, separately from Taiwanese output", () => {
+  const schema = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../fixtures/voice-customer-service/cohort-report.schema.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const human = plan.evidence_policy.human_holdout;
+  const fields = schema.properties.language_strata_breakdown.items.required;
+  assert.deepEqual(
+    human.semantic_fields,
+    fields.filter(
+      (name) =>
+        ![
+          "stratum_id",
+          "sample_count",
+          "sufficiency_status",
+          "diagnostic_wer_cer",
+        ].includes(name),
+    ),
+  );
+  assert.ok(schema.required.includes(human.separate_output_evaluation));
+  assert.ok(
+    schema.properties[human.separate_output_evaluation].required.includes(
+      "native_rater_count",
+    ),
+  );
+});
+
+for (const [label, mutate, error] of [
+  [
+    "unknown script case",
+    (p) => p.seed_corpus_entries[0].linked_va_cases.push("VA-G99"),
+    /unknown_script_case/,
+  ],
+  [
+    "copied script family across partitions",
+    (p) => {
+      p.seed_corpus_entries.at(-1).script_family_id =
+        p.seed_corpus_entries[0].script_family_id;
+    },
+    /script_family_partition_overlap/,
+  ],
+  [
+    "missing final language for M05",
+    (p) => {
+      const seed = p.seed_corpus_entries.at(-1);
+      seed.linked_va_cases = seed.linked_va_cases.filter(
+        (id) => id !== "VA-M05",
+      );
+    },
+    /missing_language_script:VA-M05/,
+  ],
+  [
+    "unknown acoustic dimension",
+    (p) => {
+      p.seed_corpus_entries[0].acoustic_target.noise_profile = "unknown";
+    },
+    /invalid_script_strata/,
+  ],
+  [
+    "synthetic script with conflicting source label",
+    (p) => {
+      p.seed_corpus_entries.at(-1).source_label = "human_holdout";
+    },
+    /invalid_synthetic_provenance/,
+  ],
+  [
+    "synthetic holdout relabeled human",
+    (p) => {
+      p.seed_corpus_entries.at(-1).provenance.synthetic_or_human =
+        "human_holdout";
+    },
+    /invalid_synthetic_provenance/,
+  ],
+  [
+    "synthetic understanding credit",
+    (p) => {
+      p.seed_corpus_entries[0].provenance.taiwanese_understanding_eval_eligible = true;
+    },
+    /invalid_synthetic_provenance/,
+  ],
+  [
+    "synthetic output credit",
+    (p) => {
+      p.seed_corpus_entries.at(-1).provenance.taiwanese_output_eval_eligible =
+        true;
+    },
+    /invalid_synthetic_provenance/,
+  ],
+  [
+    "semantic scoring on synthetic speech",
+    (p) =>
+      p.evidence_policy.synthetic.semantic_fields.push(
+        "critical_field_accuracy",
+      ),
+    /invalid_corpus_scoring_policy/,
+  ],
+  [
+    "synthetic TTS as holdout source",
+    (p) => {
+      p.evidence_policy.human_holdout.source_type = "synthetic_tts";
+    },
+    /invalid_corpus_scoring_policy/,
+  ],
+  [
+    "tuning audio counted as holdout",
+    (p) => {
+      p.evidence_policy.human_holdout.partition = "dev_tuning";
+    },
+    /invalid_corpus_scoring_policy/,
+  ],
+  [
+    "ARI loopback as D2 SIP",
+    (p) => {
+      p.evidence_policy.transport.d2_sip_required = "ari_loopback";
+    },
+    /invalid_corpus_pbx_transport/,
+  ],
+  [
+    "ARI loopback claiming real PBX",
+    (p) => {
+      p.evidence_policy.transport.ari_loopback = map.d2_profile.evidence_class;
+    },
+    /invalid_corpus_pbx_transport/,
+  ],
+  [
+    "numeric IVR",
+    (p) => {
+      p.dialogue_evaluation.numeric_language_or_intent_menu_allowed = true;
+    },
+    /invalid_corpus_dialogue_policy/,
+  ],
+  [
+    "guessed coordinates",
+    (p) => {
+      p.dialogue_evaluation.pickup.guessed_address_or_coordinates_allowed = true;
+    },
+    /invalid_corpus_dialogue_policy/,
+  ],
+  [
+    "select without operational qualification",
+    (p) => {
+      p.dialogue_evaluation.pickup.location_ref_requires.pop();
+    },
+    /invalid_corpus_dialogue_policy/,
+  ],
+]) {
+  test(`corpus rejects ${label}`, () => {
+    const candidate = structuredClone(plan);
+    mutate(candidate);
+    assert.throws(() => buildCaseMap(fixture, owners, candidate), error);
+  });
+}

@@ -31,10 +31,9 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
 import { VoiceConfirmationController } from "../../../apps/voice-media-worker/src/dialogue/confirmation/confirmation-controller";
 import {
-  createDefaultVoiceLanguageProfile,
+  evaluateLanguageCapabilityEvidence,
   replyLanguagesFromEnv,
   resolveReplyLanguage,
-  updateVoiceLanguageProfileFromUtterance,
 } from "../../../apps/voice-media-worker/src/language/language-router";
 import type {
   NativeAudioDuplexSession,
@@ -1412,33 +1411,29 @@ describe("VOICE-LLM-REDESIGN-20261207 D1 acceptance suite", () => {
     );
   });
 
-  it("VOICE-LLM-07: adapts language smoothly across Mandarin, Taiwanese, and mixed utterances without DTMF locking", () => {
-    let profile = createDefaultVoiceLanguageProfile();
-    expect(profile.replyLanguage).toBe("cmn-TW");
-
-    const verifiedBoth = new Set<"cmn-TW" | "nan-TW" | "hak-TW">([
-      "cmn-TW",
-      "nan-TW",
-    ]);
-    profile = updateVoiceLanguageProfileFromUtterance(
-      profile,
-      "欲坐車去車站，拍謝請問啥物時候會到",
-      verifiedBoth,
-    );
-    expect(profile.mixedSpeechDetected).toBe(true);
-    expect(profile.replyLanguage).toBe("nan-TW");
-
-    // Subsequent Mandarin utterance adapts smoothly without locked state
-    profile = updateVoiceLanguageProfileFromUtterance(
-      profile,
-      "沒關係改講國語好了，幫我預約明天早上八點從市政府出發",
-      verifiedBoth,
-    );
-    expect(profile.replyLanguage).toBe("cmn-TW");
+  it("VOICE-LLM-07: switches verified replies per turn without treating mixed input as proof of output capability", () => {
+    const verifiedBoth = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: "nan-TW",
+    });
+    expect(resolveReplyLanguage(undefined, verifiedBoth)).toBe("cmn-TW");
     expect(resolveReplyLanguage("nan-TW", verifiedBoth)).toBe("nan-TW");
+    expect(resolveReplyLanguage("cmn-TW", verifiedBoth)).toBe("cmn-TW");
     expect(resolveReplyLanguage("hak-TW", replyLanguagesFromEnv({}))).toBe(
       "cmn-TW",
     );
+
+    const evidence = evaluateLanguageCapabilityEvidence({
+      demandedComprehensionLanguages: ["cmn-TW", "nan-TW"],
+      comprehensionChecksTotal: 0,
+      comprehensionChecksCorrect: 0,
+      requiredOutputLanguage: "nan-TW",
+      verifiedOutputLanguages: replyLanguagesFromEnv({}),
+    });
+    expect(evidence.find((row) => row.language === "nan-TW")).toMatchObject({
+      comprehensionEvidenced: null,
+      outputEvidenced: false,
+      outputFallbackLanguage: "cmn-TW",
+    });
   });
 
   it("VOICE-LLM-08: schedules parallel reads, serializes mutations, avoids duplicate tool submissions, coalesces requestResponse, and truncates on confirmedAudioMs", async () => {

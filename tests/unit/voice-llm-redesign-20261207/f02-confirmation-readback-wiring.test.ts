@@ -113,6 +113,7 @@ function createFakeDuplexSession() {
     requestConfirmationDecision: ({ requestId }) => {
       confirmations.push(requestId);
     },
+    confirmationTranscript: async () => "對",
     candidateId: "cand-f02-test",
     supportsInputTranscript: true,
     isConnected: () => true,
@@ -1071,30 +1072,28 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
       generation: 1,
     });
 
-    // F01 strict readiness: native route capable => ready even when legacy ASR/TTS is false
+    // A native call requires both the duplex session and confirmation playback.
     expect(
       computeVoiceRuntimeReadiness({
-        legacyCompositionCapable: false,
-        legacyNotCapableReason: "twm_unconfigured",
         nativeRouteEnabled: true,
         hasNativeDuplexSessionFactory: true,
         hasPbxGateway: true,
         hasVoiceApiClient: true,
+        hasConfirmationReadbackPlayer: true,
       }),
     ).toEqual({
       productionCapable: true,
       notCapableReason: undefined,
     });
 
-    // Native route enabled but missing factory/gateway => not ready with explicit native reason
+    // Playback alone cannot serve a call without the session factory.
     expect(
       computeVoiceRuntimeReadiness({
-        legacyCompositionCapable: false,
-        legacyNotCapableReason: "twm_unconfigured",
         nativeRouteEnabled: true,
         hasNativeDuplexSessionFactory: false,
         hasPbxGateway: true,
         hasVoiceApiClient: true,
+        hasConfirmationReadbackPlayer: true,
       }),
     ).toEqual({
       productionCapable: false,
@@ -1102,19 +1101,18 @@ describe("F02: natural confirmation readback completion & sourceUtteranceRefs wi
         "Native voice route is enabled, but required hosted native session factory, PBX gateway, or Voice API client is not configured.",
     });
 
-    // Neither legacy nor native enabled => preserves legacy reason
+    // Report a disabled route before diagnosing missing dependencies.
     expect(
       computeVoiceRuntimeReadiness({
-        legacyCompositionCapable: false,
-        legacyNotCapableReason: "twm_unconfigured",
         nativeRouteEnabled: false,
         hasNativeDuplexSessionFactory: false,
         hasPbxGateway: false,
         hasVoiceApiClient: false,
+        hasConfirmationReadbackPlayer: false,
       }),
     ).toEqual({
       productionCapable: false,
-      notCapableReason: "twm_unconfigured",
+      notCapableReason: "Native voice route is disabled.",
     });
   });
 });

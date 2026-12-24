@@ -87,6 +87,7 @@ function createFakeDuplexSession() {
     requestConfirmationDecision: (input) => {
       requests.push({ requestId: input.requestId, audio: input.audio.slice() });
     },
+    confirmationTranscript: async () => "好",
     submitToolResult: (callId, result) => {
       results.set(callId, result);
     },
@@ -313,6 +314,8 @@ it("records a trusted spoken refusal as granted:false", async () => {
 it("never records an ambiguous reply, and keeps listening for a later decisive one", async () => {
   const call = startOpening();
   await call.afterNoticePlayed();
+  // A pause first, so that nothing of the answer came before the slot opened.
+  silence(call);
   for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
   silence(call);
   const first = await call.waitForDecisionRequest();
@@ -377,6 +380,8 @@ it("records a non-zero startedAfterPlaybackSeq watermarked to the notice, even w
   // 0 instead of the notice's own persisted sequence.
   const call = startOpening(320);
   await call.afterNoticePlayed();
+  // A pause first, so that nothing of the answer came before the slot opened.
+  silence(call);
   for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
   silence(call);
   const request = await call.waitForDecisionRequest();
@@ -404,6 +409,8 @@ it("re-arms immediately -- not after the full decision timeout -- when the provi
   // old 10 s stall could not meet.
   const call = startOpening();
   await call.afterNoticePlayed();
+  // A pause first, so that nothing of the answer came before the slot opened.
+  silence(call);
   for (let i = 0; i < 4; i++) call.inbound(makeSpeechMuLawFrame());
   silence(call);
   const first = await call.waitForDecisionRequest();
@@ -416,11 +423,13 @@ it("re-arms immediately -- not after the full decision timeout -- when the provi
     return call.duplex.requests[1]!;
   });
   expect(second.requestId).not.toBe(first.requestId);
-  call.resolveDecision(second.requestId, "confirm");
+  // A refusal still decides. A consent no longer would: the first answer was
+  // never judged and may have been a refusal.
+  call.resolveDecision(second.requestId, "reject");
   await call.done;
   expect(call.commands).toMatchObject([
     { eventType: "recording_notice_delivered" },
-    { eventType: "recording_consent_received", payload: { granted: true } },
+    { eventType: "recording_consent_received", payload: { granted: false } },
   ]);
 });
 

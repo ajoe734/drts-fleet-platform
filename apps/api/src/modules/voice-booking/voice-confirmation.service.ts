@@ -23,8 +23,109 @@ import {
   VoiceBookingDraftService,
   type QualifyVoiceBookingCommand,
 } from "./voice-booking-draft.service";
+import type { SpokenStop } from "../geo/voice-location.service";
 import { assertAutonomousServiceArea } from "../service-area/autonomous-service-area";
+import {
+  canConfirmRebookStep,
+  unsubmittedReplacement,
+  abandonReplacement,
+  abandonedRebookMessage,
+  hasRebookAccess,
+} from "./voice-rebook-confirmation";
+import { isRebook, type RebookBinding } from "./voice-rebook-preflight";
 import { VoiceEvidenceService } from "./voice-evidence.service";
+
+const expiredRebookMessage =
+  "原單已取消。重訂方案已過期，新單未提交也未建立。請查詢兩筆操作，並轉人工協助另訂，須重新確認。";
+
+/**
+ * The media worker refuses confirmation audio over 30 s, and the caller then
+ * hears nothing. Plan for 26 s.
+ *
+ * No measured rate exists for the production voice. Google only documents
+ * speakingRate 1.0 as the voice's native speed. 230 ms per syllable is the
+ * slowest of the 170 readers in Coupé et al. 2019 (about 4.3 syllables/s,
+ * silent pauses excluded). Pauses are added on top, and a number counts as the
+ * longest way to read it.
+ */
+export const MAX_READBACK_MS = 26_000;
+const SYLLABLE_MS = 230;
+
+export function estimateReadbackMs(text: string) {
+  let syllables = 0;
+  let pauses = 0;
+  for (const [part] of text.matchAll(/\d+|[a-z]+|\s+|\S/giu)) {
+    if (/^\d/.test(part))
+      syllables += part.length * 2 - (part.length > 4 ? 0 : 1);
+    else if (/^[a-z]/i.test(part))
+      // A word, or letters read one by one.
+      syllables +=
+        part.length > 2 && /[a-z]/.test(part)
+          ? Math.ceil(part.length / 2)
+          : part.length;
+    else if (/^\s/.test(part)) pauses += 60;
+    else if (/[。？！；?!;…]/u.test(part)) pauses += 600;
+    else if (/[，、：（）／,:()/]/u.test(part)) pauses += 250;
+    else syllables += 1;
+  }
+  return syllables * SYLLABLE_MS + pauses;
+}
+
+/** The first `max` characters, never ending inside a number or a word. */
+function clip(text: string, max: number) {
+  let kept = "";
+  for (const [part] of text.matchAll(/\d+|[a-z]+|./gisu)) {
+    if (kept.length + part.length > max) break;
+    kept += part;
+  }
+  return kept && kept !== text ? `${kept}…` : kept;
+}
+
+export function sayStop({ address, notes }: SpokenStop) {
+  const heard = notes.map((note) => note.text).filter(Boolean);
+  return heard.length ? `${address}（乘客描述：${heard.join("、")}）` : address;
+}
+
+/**
+ * Words a readback so that it fits. The fixed phrases give way first, then the
+ * passenger's notes, longest first. A note is read whole or reduced to its
+ * `must`, never cut: the words left over could mean the opposite. Addresses,
+ * times, counts, needs and any detail that contradicts the address are always
+ * complete, so the result can still be too long: the caller must check it with
+ * estimateReadbackMs.
+ */
+export function fitReadback(
+  body: (say: (stop: SpokenStop) => string, brief: boolean) => string,
+  closing: { full: string; brief: string },
+) {
+  let text = "";
+  for (const max of [undefined, Infinity, 15, 8, 0]) {
+    const brief = max !== undefined;
+    let shortened = false;
+    const say = ({ address, notes }: SpokenStop) =>
+      sayStop({
+        address,
+        notes: notes.map((note) => {
+          if (note.text.length <= (max ?? Infinity)) return note;
+          shortened ||= note.must !== note.text;
+          return { ...note, text: note.must };
+        }),
+      });
+    const said = body(say, brief);
+    text = `${said}${shortened ? "其他描述會交給司機。" : ""}${brief ? closing.brief : closing.full}`;
+    if (estimateReadbackMs(text) <= MAX_READBACK_MS) break;
+  }
+  return text;
+}
+
+/** Free text cut to what fits after `wrap` adds the fixed phrases. */
+export function fitFreeText(text: string, wrap: (text: string) => string) {
+  for (let max = 120; max > 0; max -= 10) {
+    const spoken = wrap(clip(text, max));
+    if (estimateReadbackMs(spoken) <= MAX_READBACK_MS) return spoken;
+  }
+  return wrap(clip(text, 10));
+}
 
 export const VOICE_CONFIRMATION_ACCESS = Symbol("VOICE_CONFIRMATION_ACCESS");
 /** Authenticated coordinator capability, not model arguments. Implementations
@@ -801,6 +902,7 @@ export class VoiceConfirmationService {
     voiceSessionId: string;
     proposalRef: string;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
   }): Promise<
     | {
         ok: true;
@@ -808,7 +910,13 @@ export class VoiceConfirmationService {
         readbackPlaybackId: string;
         proposal: VoiceProposalRecord;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        expiry?: Record<string, unknown>;
+        unplayable?: true;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -859,11 +967,54 @@ export class VoiceConfirmationService {
         proposal.status === "consumed" ||
         Date.parse(proposal.expiresAt) <= Date.now()
       ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          "retire",
+        );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired or was superseded; re-prepare before confirming.",
+          ...(expiry ? { expiry } : {}),
+        };
+      }
+
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "無法核對換車方案、授權或原單取消結果，請先查詢訂單狀態。",
+        };
+      }
+
+      // Vehicle replacements read two long, separately specified summaries
+      // that this limit does not cover yet.
+      if (
+        !isRebook(proposal) &&
+        estimateReadbackMs(proposal.authoritativeReadback) > MAX_READBACK_MS
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
           message:
-            "Proposal expired or was superseded; re-prepare before confirming.",
+            "確認摘要太長，無法播放，尚未建立確認。請重新準備一次；仍然太長時請轉人工協助。",
+          unplayable: true,
         };
       }
 
@@ -930,6 +1081,9 @@ export class VoiceConfirmationService {
             proposalVersion: proposal.proposalVersion,
             effect: proposal.effect,
             readbackVersion: proposal.readbackVersion,
+            ...(isRebook(proposal)
+              ? { priorUtteranceRefs: input.trustedContext.sourceUtteranceRefs }
+              : {}),
             authoritativeReadback: proposal.authoritativeReadback,
           }),
           proposal.expiresAt,
@@ -1017,6 +1171,7 @@ export class VoiceConfirmationService {
     proposalRef: string;
     decision: VoiceConfirmationDecision;
     trustedContext: TrustedExecutionContext;
+    authorizedOrderIds?: string[];
     signal?: AbortSignal;
     onConfirmed?: (
       tx: VoiceQueryExecutor,
@@ -1029,11 +1184,18 @@ export class VoiceConfirmationService {
         status: "accepted" | "rejected" | "corrected" | "unclear";
         confirmationId: string;
         proposal: VoiceProposalRecord;
+        unsubmitted?: Record<string, unknown>;
         executionResult?: T;
         idempotentReplay?: boolean;
         recoveredReceipt?: VoiceOperationReceiptView;
       }
-    | { ok: false; errorCode: VoiceToolErrorCode; message: string }
+    | {
+        ok: false;
+        errorCode: VoiceToolErrorCode;
+        message: string;
+        failedReplacement?: VoiceProposalRecord;
+        expiry?: Record<string, unknown>;
+      }
   > {
     return this.repository.withTransaction(async (tx) => {
       await tx.query(
@@ -1079,6 +1241,16 @@ export class VoiceConfirmationService {
         };
       }
       if (
+        isRebook(proposal) &&
+        session.sessionVersion !== input.trustedContext.sessionVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "通話版本已變更，請先查詢換車操作結果。",
+        };
+      }
+      if (
         input.decision === "confirm" &&
         (proposal.status === "consumed" || proposal.status === "executed")
       ) {
@@ -1089,6 +1261,58 @@ export class VoiceConfirmationService {
             tx,
           );
         if (recoveredReceipt && input.onConfirmed) {
+          if (isRebook(proposal)) {
+            const binding = proposal.payload?.rebook as
+              | RebookBinding
+              | undefined;
+            if (
+              !binding ||
+              binding.callId !== session.callId ||
+              binding.lease !== session.leaseEpoch ||
+              binding.identityGrantRef !== proposal.identityGrantRef ||
+              !input.authorizedOrderIds?.includes(binding.bookingRef) ||
+              !(await hasRebookAccess(
+                this.repository,
+                tx,
+                session,
+                binding,
+                input.trustedContext,
+              )) ||
+              recoveredReceipt.operationRef !== proposal.operationRef ||
+              recoveredReceipt.taskRef !== proposal.taskRef ||
+              recoveredReceipt.effect !== proposal.effect
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+            if (
+              proposal.effect === "create_booking" &&
+              recoveredReceipt.state === "failed" &&
+              recoveredReceipt.resourceRef === null
+            ) {
+              return {
+                ok: false,
+                errorCode: "CAPABILITY_UNAVAILABLE",
+                message: "重訂失敗，請查詢兩筆操作結果。",
+                failedReplacement: proposal,
+              };
+            }
+            if (
+              recoveredReceipt.state !== "succeeded" ||
+              !recoveredReceipt.resourceRef ||
+              (proposal.effect === "cancel_booking") !==
+                (recoveredReceipt.resourceRef === binding.bookingRef)
+            ) {
+              return {
+                ok: false,
+                errorCode: "RESOURCE_NOT_ACCESSIBLE",
+                message: "無法核對本次換車操作收據。",
+              };
+            }
+          }
           const priorConfirmation = await tx.query<{
             confirmation_id: string;
           }>(
@@ -1137,16 +1361,33 @@ export class VoiceConfirmationService {
         );
         if (input.signal?.aborted) return revoked;
       }
-      if (Date.parse(proposal.expiresAt) <= Date.now()) {
-        await this.repository.updateProposalStatus(
-          proposal.proposalId,
-          "expired",
+      if (
+        Date.parse(proposal.expiresAt) <= Date.now() ||
+        (isRebook(proposal) && proposal.status === "invalidated")
+      ) {
+        const expiry = await unsubmittedReplacement(
+          this.repository,
           tx,
+          session,
+          proposal,
+          input,
+          "retire",
         );
+        if (!isRebook(proposal))
+          await this.repository.updateProposalStatus(
+            proposal.proposalId,
+            "expired",
+            tx,
+          );
         return {
           ok: false,
           errorCode: "PROPOSAL_EXPIRED",
-          message: "Proposal expired before confirmation.",
+          message: expiry
+            ? proposal.status === "invalidated"
+              ? abandonedRebookMessage
+              : expiredRebookMessage
+            : "Proposal expired before confirmation.",
+          ...(expiry ? { expiry } : {}),
         };
       }
 
@@ -1162,7 +1403,12 @@ export class VoiceConfirmationService {
         return {
           ok: false,
           errorCode: "CONFIRMATION_NOT_ARMED",
-          message: "This proposal is not the active confirmation target.",
+          message:
+            !active &&
+            proposal.status === "prepared" &&
+            Date.parse(proposal.expiresAt) > Date.now()
+              ? "The system has not played the official summary for this confirmation. If the caller wants to proceed, call present_confirmation with the same proposal_ref. Do not read the summary yourself, search for locations again, or prepare a new proposal."
+              : "This proposal is not the active confirmation target.",
         };
       }
 
@@ -1176,6 +1422,29 @@ export class VoiceConfirmationService {
       }
 
       if (input.decision === "reject" || input.decision === "correct") {
+        const endingReplacement =
+          proposal.effect === "create_booking" && isRebook(proposal);
+        if (endingReplacement) {
+          if (input.signal?.aborted || session.pendingInput) return revoked;
+          if (
+            active.state !== "awaiting_answer" ||
+            !(await canConfirmRebookStep(
+              this.repository,
+              tx,
+              session,
+              proposal,
+              input,
+              active,
+            ))
+          ) {
+            return {
+              ok: false,
+              errorCode: "CONFIRMATION_NOT_ARMED",
+              message: "無法核對換車授權、取消收據或本次更正回答。",
+            };
+          }
+          if (input.signal?.aborted) return revoked;
+        }
         await tx.query(
           `UPDATE voice.confirmation
            SET state = 'invalidated', decision = $2,
@@ -1189,7 +1458,9 @@ export class VoiceConfirmationService {
         );
         await this.repository.updateProposalStatus(
           proposal.proposalId,
-          input.decision === "correct" ? "invalidated" : "prepared",
+          endingReplacement || input.decision === "correct"
+            ? "invalidated"
+            : "prepared",
           tx,
         );
         await tx.query(
@@ -1203,6 +1474,17 @@ export class VoiceConfirmationService {
         return {
           ok: true,
           status: input.decision === "correct" ? "corrected" : "rejected",
+          ...(endingReplacement
+            ? {
+                unsubmitted: await abandonReplacement(
+                  this.repository,
+                  tx,
+                  proposal,
+                  input.trustedContext.executionRef,
+                  input.decision,
+                ),
+              }
+            : {}),
           confirmationId: active.confirmationId,
           proposal,
         };
@@ -1232,6 +1514,23 @@ export class VoiceConfirmationService {
             "Caller speech source reference is missing for confirmation.",
         };
       }
+      if (
+        !(await canConfirmRebookStep(
+          this.repository,
+          tx,
+          session,
+          proposal,
+          input,
+          active,
+        ))
+      ) {
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "缺少有效換車方案、授權或本次覆誦後的獨立確認。",
+        };
+      }
+
       if (
         session.pendingInput ||
         input.trustedContext.inputEpoch !== session.inputEpoch
@@ -1289,12 +1588,21 @@ export class VoiceConfirmationService {
          SET state = 'consumed',
              decision = 'confirm',
              source_utterance_refs = $2::jsonb,
+             evidence = evidence || $4::jsonb,
              confirmed_at = $3
          WHERE confirmation_id = $1`,
         [
           active.confirmationId,
           JSON.stringify(input.trustedContext.sourceUtteranceRefs),
           confirmedAt,
+          JSON.stringify(
+            isRebook(proposal)
+              ? {
+                  confirmationUtterance:
+                    input.trustedContext.confirmationUtterance,
+                }
+              : {},
+          ),
         ],
       );
       await this.repository.updateProposalStatus(

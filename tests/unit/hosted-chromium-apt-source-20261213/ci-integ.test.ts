@@ -250,9 +250,6 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: ui-route-e2e hos
     const route3Idx = runScript.indexOf(
       "pnpm exec playwright test -c playwright.partner-booking-surfaces.config.ts",
     );
-    const route4Idx = runScript.indexOf(
-      "pnpm exec playwright test -c playwright.concierge-map-booking.config.ts",
-    );
     const paxBuildIdx = runScript.indexOf(
       "pnpm --filter @drts/passenger-app-web... build",
     );
@@ -269,8 +266,10 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: ui-route-e2e hos
     expect(route1Idx).toBeGreaterThan(pwInstallIdx);
     expect(route2Idx).toBeGreaterThan(route1Idx);
     expect(route3Idx).toBeGreaterThan(route2Idx);
-    expect(route4Idx).toBeGreaterThan(route3Idx);
-    expect(paxBuildIdx).toBeGreaterThan(route4Idx);
+    expect(runScript).not.toContain(
+      "playwright.concierge-map-booking.config.ts",
+    );
+    expect(paxBuildIdx).toBeGreaterThan(route3Idx);
     expect(route5Idx).toBeGreaterThan(paxBuildIdx);
 
     const uploadStep = uiRouteJob.steps.find(
@@ -1185,7 +1184,6 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025-DEV: negative and err
         "pnpm exec playwright test -c playwright.deterministic-route-suite.config.ts",
         "pnpm exec playwright test -c playwright.tenant-map-booking.config.ts",
         "pnpm exec playwright test -c playwright.partner-booking-surfaces.config.ts",
-        "pnpm exec playwright test -c playwright.concierge-map-booking.config.ts",
         "pnpm --filter @drts/passenger-app-web... build",
         "pnpm exec playwright test -c playwright.passenger-demo.config.ts",
       ]);

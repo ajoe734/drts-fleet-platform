@@ -10,6 +10,7 @@ import {
   syncDriverLocationHeartbeat,
 } from "@/lib/driver-location-heartbeat";
 import { syncDriverIdentityBootstrap } from "@/lib/driver-identity-bootstrap";
+import { startDriverPushBootstrap } from "@/lib/driver-push-bootstrap";
 import { evaluateTrackingRecovery } from "@/lib/driver-tracking-recovery";
 import {
   allowUnprovisionedDriverRoute,
@@ -51,6 +52,11 @@ function DriverHeartbeatBootstrap() {
     initializeDriverLocationHeartbeat();
 
     let cancelled = false;
+    const driverPush = startDriverPushBootstrap({
+      onReportError: (event) => {
+        console.warn(event.message, event.statusCode ?? "");
+      },
+    });
 
     const syncWithActiveTrip = async () => {
       await syncDriverIdentityBootstrap({
@@ -73,6 +79,9 @@ function DriverHeartbeatBootstrap() {
         syncDriverLocationHeartbeat,
         evaluateTrackingRecovery,
       });
+      if (!cancelled) {
+        void driverPush.syncSession();
+      }
     };
 
     void syncWithActiveTrip();
@@ -90,6 +99,7 @@ function DriverHeartbeatBootstrap() {
       cancelled = true;
       subscription.remove();
       clearInterval(refreshInterval);
+      driverPush.dispose();
     };
   }, [router]);
 

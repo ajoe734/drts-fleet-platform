@@ -22,10 +22,11 @@
  *    those remain owned by `VCS-TELEPHONY-001` / `VCS-INTEGRATION-001`.
  */
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { OwnedOrderRecord } from "@drts/contracts";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import {
   buildW7BookingSnapshot,
@@ -1588,7 +1589,7 @@ describe.skipIf(!connectionString)(
           name: "begin_identity_verification",
           args: {
             purpose: "callback_contact",
-            method: "callback_otp",
+            method: "sms_otp",
             target: { kind: "claimed_contact", phone: sharedCallerPhone },
           },
         },
@@ -2075,9 +2076,7 @@ describe.skipIf(!connectionString)(
           effect: "create_booking",
           resourceRefs: [],
           payload,
-          payloadHash: createHash("sha256")
-            .update(JSON.stringify(payload))
-            .digest("hex"),
+          payloadHash: computePayloadHash(payload),
           resourceVersions: {},
           policyVersion: `scope-v${q.scopeVersion}`,
           locationEvidenceRefs,
@@ -2480,6 +2479,291 @@ describe.skipIf(!connectionString)(
         sessionStateAfter: sessionAfter.rows[0],
         tracking: tracking.rows[0],
         workTypes,
+      });
+    });
+
+    // DEV-FIX-2D75E0D230DB1B1A, for VCS-JOURNEYQA-001. The PBX's own check
+    // that the channel is gone runs in the gateway and is covered by
+    // `tests/unit/voice-handoff-wait-hangup-20261224`.
+    describe("a PBX caller hangs up before or while waiting for a human", () => {
+      const seedCaller = async (callerPhone: string) => {
+        const session = await h.seedSession({
+          callerPhone,
+          withCarrierLeg: true,
+        });
+        const leg = await h.pool.query<{ leg_id: string }>(
+          "SELECT leg_id FROM voice.call_leg WHERE voice_session_id = $1",
+          [session.voiceSessionId],
+        );
+        return {
+          session,
+          hangup: {
+            voiceSessionId: session.voiceSessionId,
+            resourceScopeId: session.scopeId,
+            routeProfileVersion: 1,
+            leaseEpoch: 1,
+            carrierChannelId: session.providerCallId,
+            carrierLegId: leg.rows[0]!.leg_id,
+            occurredAt: new Date(Date.now() + 1_000).toISOString(),
+          },
+          requestHuman: () =>
+            h.handoffService.enqueueWaitingHandoff({
+              voiceSessionId: session.voiceSessionId,
+              initiatedBy: "customer_request",
+              reasonSummary: "乘客要求真人",
+              customerGoal: "找真人客服",
+              expectedLeaseEpoch: 1,
+            }),
+        };
+      };
+      const saveAsConnecting = (voiceSessionId: string) =>
+        h.pool.query(
+          "UPDATE voice.session SET media_state = 'connecting' WHERE voice_session_id = $1",
+          [voiceSessionId],
+        );
+      const readBack = async (voiceSessionId: string) =>
+        (
+          await h.pool.query<Record<string, unknown>>(
+            `SELECT s.dialog_state, s.media_state, s.session_version,
+                    (SELECT leg.ended_at FROM voice.call_leg leg
+                       WHERE leg.voice_session_id = s.voice_session_id) AS leg_ended_at,
+                    (SELECT json_agg(json_build_array(ho.state, ho.queue_status))
+                       FROM voice.handoff ho WHERE ho.voice_session_id = s.voice_session_id) AS handoffs,
+                    (SELECT json_agg(json_build_array(e.source, e.leg_id, e.payload))
+                       FROM voice.session_event e WHERE e.voice_session_id = s.voice_session_id
+                         AND e.event_type = 'call.ended') AS close_events,
+                    (SELECT count(*)::int FROM voice.work_item w WHERE w.voice_session_id = s.voice_session_id
+                       AND w.work_type = 'finalize_recording') AS finalize_items
+             FROM voice.session s WHERE s.voice_session_id = $1`,
+            [voiceSessionId],
+          )
+        ).rows[0]!;
+      type Hangup = Awaited<ReturnType<typeof seedCaller>>["hangup"];
+      const expectClosed = async (hangup: Hangup) => {
+        const row = await readBack(hangup.voiceSessionId);
+        const { carrierChannelId, carrierLegId, occurredAt } = hangup;
+        expect(row).toMatchObject({
+          dialog_state: "closed",
+          media_state: "ended",
+          leg_ended_at: new Date(occurredAt),
+          handoffs: [["abandoned", "caller_dropped"]],
+          close_events: [
+            ["pbx_handoff", carrierLegId, { carrierChannelId, carrierLegId }],
+          ],
+          finalize_items: 1,
+        });
+        return row;
+      };
+
+      it("leaves the queue and closes once, and keeps the accepted order and callback", async () => {
+        const { session, hangup, requestHuman } =
+          await seedCaller("0900000401");
+        const { voiceSessionId } = session;
+        const consentRef = `consent-${voiceSessionId}`;
+        const contacts = await h.contactService.initializeContacts({
+          voiceSessionId,
+          callerPhone: session.callerPhone,
+          callbackRecipientRole: "custom",
+          customCallbackRecipient: { name: "聯絡人", phone: "0900000402" },
+          consentRef,
+        });
+        const callback = await h.callbackService.createCallbackDurable({
+          voiceSessionId,
+          resourceScopeId: session.scopeId,
+          contactRevisionNumber: contacts.latestRevisionNumber,
+          consentRef,
+        });
+        const booking = await h.prepareFormalBookingCommand(session);
+        const accepted = await booking.accept();
+        expect(accepted.status).toBe("pending");
+        // As admission saves the call. The request marks the media active.
+        await saveAsConnecting(voiceSessionId);
+        await requestHuman();
+        expect(await readBack(voiceSessionId)).toMatchObject({
+          dialog_state: "handoff_wait",
+          media_state: "active",
+          leg_ended_at: null,
+          handoffs: [["queued", "queued"]],
+          close_events: null,
+        });
+
+        const acceptedWork = async () =>
+          (
+            await h.pool.query<{ receipt: unknown; callback: unknown }>(
+              `SELECT (SELECT to_jsonb(r) FROM voice.command_receipt r WHERE r.command_id = $1) AS receipt,
+                      (SELECT to_jsonb(c) FROM voice.callback_task c WHERE c.task_id = $2) AS callback`,
+              [accepted.commandId, callback.task.taskId],
+            )
+          ).rows[0]!;
+        const before = await acceptedWork();
+        expect(before).toMatchObject({
+          receipt: { status: "pending" },
+          callback: { status: "pending" },
+        });
+
+        await expect(
+          h.handoffService.closePbxHandoffCarrier(hangup),
+        ).resolves.toEqual({ sessionClosed: true });
+        const closed = await expectClosed(hangup);
+        expect(await acceptedWork()).toEqual(before);
+
+        // The same hangup again changes nothing.
+        await expect(
+          h.handoffService.closePbxHandoffCarrier(hangup),
+        ).resolves.toEqual({ sessionClosed: false });
+        expect(await readBack(voiceSessionId)).toEqual(closed);
+
+        // The accepted order still completes after the call has ended.
+        const executed = await booking.runner.execute(accepted.commandId);
+        expect(executed.orderId).toBeTruthy();
+        expect(await acceptedWork()).toMatchObject({
+          receipt: { status: "succeeded", order_id: executed.orderId },
+          callback: { status: "pending" },
+        });
+      });
+
+      it("drops a tool call or a key press that commits after the hangup was handled", async () => {
+        for (const [phone, byKeyPress] of [
+          ["0900000403", false],
+          ["0900000404", true],
+        ] as const) {
+          const { session, hangup, requestHuman } = await seedCaller(phone);
+          const { voiceSessionId } = session;
+          await saveAsConnecting(voiceSessionId);
+          const before = await readBack(voiceSessionId);
+
+          await expect(
+            h.handoffService.closePbxHandoffCarrier(hangup),
+          ).resolves.toEqual({ sessionClosed: false });
+          // Nobody asked for a human yet: only the end of the leg is saved.
+          const recorded = {
+            ...before,
+            leg_ended_at: new Date(hangup.occurredAt),
+          };
+          expect(await readBack(voiceSessionId)).toEqual(recorded);
+          await h.handoffService.closePbxHandoffCarrier({
+            ...hangup,
+            occurredAt: new Date(Date.now() + 60_000).toISOString(),
+          });
+          expect(await readBack(voiceSessionId)).toEqual(recorded);
+
+          await expect(
+            byKeyPress
+              ? h.handoffService.initiateHandoff({
+                  voiceSessionId,
+                  expectedSessionVersion: Number(before.session_version),
+                  expectedLeaseEpoch: 1,
+                  reason: "customer_requested",
+                })
+              : requestHuman(),
+          ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_FOUND" });
+          await expectClosed(hangup);
+          expect(
+            (await h.handoffQueueService.listQueuedItems()).map(
+              (item) => item.voiceSessionId,
+            ),
+          ).not.toContain(voiceSessionId);
+        }
+      });
+
+      it.each([
+        ["hangup", "0900000405"],
+        ["request", "0900000406"],
+      ] as const)(
+        "closes the call when both wait for the session row and the %s gets it first",
+        async (first, phone) => {
+          const { session, hangup, requestHuman } = await seedCaller(phone);
+          const holder = await h.pool.connect();
+          const waiting = (count: number) =>
+            expect
+              .poll(
+                async () =>
+                  (
+                    await h.pool.query<{ waiting: number }>(
+                      `SELECT count(*)::int AS waiting FROM pg_stat_activity
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+                    )
+                  ).rows[0]?.waiting,
+                { interval: 20, timeout: 2_000 },
+              )
+              .toBe(count);
+          const start = {
+            hangup: () => h.handoffService.closePbxHandoffCarrier(hangup),
+            request: requestHuman,
+          };
+          const second = first === "hangup" ? "request" : "hangup";
+          const running = new Map<string, Promise<unknown>>();
+          const run = (side: "hangup" | "request") => {
+            const work: Promise<unknown> = start[side]();
+            work.catch(() => undefined);
+            running.set(side, work);
+          };
+          try {
+            await holder.query("BEGIN");
+            await holder.query(
+              "SELECT 1 FROM voice.session WHERE voice_session_id = $1 FOR UPDATE",
+              [session.voiceSessionId],
+            );
+            run(first);
+            await waiting(1);
+            run(second);
+            await waiting(2);
+          } finally {
+            await holder.query("ROLLBACK");
+            holder.release();
+          }
+          const [hungUp, requested] = await Promise.allSettled([
+            running.get("hangup"),
+            running.get("request"),
+          ]);
+          // Whoever commits second closes the call.
+          expect(hungUp).toEqual({
+            status: "fulfilled",
+            value: { sessionClosed: first === "request" },
+          });
+          if (first === "request") expect(requested.status).toBe("fulfilled");
+          else
+            expect(requested).toMatchObject({
+              status: "rejected",
+              reason: { code: "VOICE_SESSION_NOT_FOUND" },
+            });
+          await expectClosed(hangup);
+        },
+      );
+
+      it("refuses other legs, leases and scopes, and closes a wait saved as connecting before #4418", async () => {
+        const { session, hangup, requestHuman } =
+          await seedCaller("0900000407");
+        const { voiceSessionId } = session;
+        const refuseMismatches = async () => {
+          const before = await readBack(voiceSessionId);
+          for (const mismatch of [
+            { carrierLegId: randomUUID() },
+            { carrierChannelId: `${session.providerCallId}-other` },
+            { leaseEpoch: 0 },
+            { leaseEpoch: 2 },
+            { resourceScopeId: randomUUID() },
+            { routeProfileVersion: 2 },
+          ])
+            await expect(
+              h.handoffService.closePbxHandoffCarrier({
+                ...hangup,
+                ...mismatch,
+              }),
+              JSON.stringify(mismatch),
+            ).rejects.toMatchObject({ code: "VOICE_SESSION_NOT_OWNER" });
+          expect(await readBack(voiceSessionId)).toEqual(before);
+        };
+        await refuseMismatches();
+        await requestHuman();
+        await refuseMismatches();
+        await saveAsConnecting(voiceSessionId);
+        await refuseMismatches();
+
+        await expect(
+          h.handoffService.closePbxHandoffCarrier(hangup),
+        ).resolves.toEqual({ sessionClosed: true });
+        await expectClosed(hangup);
       });
     });
   },

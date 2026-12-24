@@ -15,6 +15,7 @@ import {
   type OtpProvider,
   type OtpPurpose,
 } from "../../lib/auth/otp-state";
+import { clearAuthReturnTarget, loginPath } from "../../lib/auth/return-path";
 import { t, providerLabel } from "../../lib/auth/translations";
 import {
   AuthScreen,
@@ -70,8 +71,9 @@ export default function AccountPage() {
         setError(authError(err));
         if (err instanceof PassengerApiError && err.status === 401) {
           clearOtpState();
+          clearAuthReturnTarget();
           setOtp(null);
-          router.push("/login");
+          router.push(loginPath("account"));
         }
       } finally {
         busy.current = false;
@@ -232,14 +234,25 @@ export default function AccountPage() {
           onClick={() =>
             run(async () => {
               if (screen === "logout") {
-                await client.logout();
+                try {
+                  await client.logout();
+                } catch (err) {
+                  if (
+                    !(err instanceof PassengerApiError && err.status === 401)
+                  ) {
+                    throw err;
+                  }
+                }
                 clearOtpState();
-                router.push("/login");
+                clearAuthReturnTarget();
+                setOtp(null);
+                router.push(loginPath());
               } else {
                 await checkSubject();
                 const result = await client.deleteAccount();
                 if (!result.success) throw new Error("Deletion failed");
                 clearOtpState();
+                clearAuthReturnTarget();
                 setAccount(null);
                 setScreen("deleted");
               }

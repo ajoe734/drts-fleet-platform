@@ -10,6 +10,49 @@ from typing import Any
 from .dispatch_policy import acceptance_review_snapshot
 
 
+HELD_RECHECK = "held_recheck"
+
+
+def held_recheck_due(
+    board: dict[str, Any], task: dict[str, Any], *, now: datetime, min_age_hours: float,
+) -> bool:
+    """A blocked task whose recorded hold is old enough to verify again.
+
+    A helper that kept its parent blocked reserves its stable ID, so no later
+    chair review can look at the same hold a second time. This is only a fresh
+    look by the original owner. It never covers an external gate, a release
+    hold, a helper task, or a merged candidate, which has its own acceptance
+    route. The clock is the newest open blocker, not last_update: notes and
+    reassignment move last_update without anyone checking the hold.
+    """
+    from .chair_policy import open_task_blockers
+
+    if (task.get("status") != "blocked" or task.get("external_gate") or task.get("merge_sha")
+            or task.get("helper_parent") or task.get("auto_generated")
+            or task.get("task_class") in ("unblock", "release")
+            or task.get("acceptance_review_request") is not None or not task.get("owner")):
+        return False
+    by_id = {row["id"]: row for row in board.get("tasks", []) if isinstance(row, dict) and row.get("id")}
+    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on") or []):
+        return False
+    rows = open_task_blockers(board.get("blockers"), task["id"])
+    if any(row.get("kind") == "scope" for row in rows):
+        return False
+    stamps = [_timestamp(row.get("created_at")) for row in rows] or [_timestamp(task.get("last_update"))]
+    if any(stamp is None for stamp in stamps):
+        return False
+    return (now - max(stamps)).total_seconds() >= min_age_hours * 3600
+
+
+def has_unfinished_unblock_helper(tasks: Any, parent_id: str) -> bool:
+    """A done or superseded helper has no work left that a parent must wait for."""
+    return any(
+        isinstance(row, dict) and row.get("task_class") == "unblock"
+        and row.get("helper_parent") == parent_id and row.get("status") not in ("done", "superseded")
+        for row in tasks or []
+    )
+
+
 def approved_scope_path(board: dict[str, Any], task: dict[str, Any], root: Path) -> str | None:
     """A single pre-authorized file, never a path extracted from worker prose."""
     from .chair_policy import open_task_blockers
