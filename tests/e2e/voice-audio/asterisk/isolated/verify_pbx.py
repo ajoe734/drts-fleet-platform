@@ -1,4 +1,4 @@
-"""Check the 43-module PBX package that build-pbx.sh makes, before a run may use it.
+"""Check the 44-module PBX package that build-pbx.sh makes, before a run may use it.
 
 The check itself is the spike's. Its own pin stays on the 41-module package that the spike's
 evidence came from.
@@ -17,10 +17,10 @@ from verify_capture import PINNED_PBX_PACKAGE, EvidenceError, _verify_package  #
 LOCK = ROOT / "operations/verification/voice-pbx-release-build/inputs.lock.json"
 PIN = replace(
     PINNED_PBX_PACKAGE,
-    archive_bytes=18_928_143,
-    archive_sha256="00c2794987bbcbc1e07f480330fa062d71f55c760c8db49d2861633195b0240c",
-    manifest_bytes=56_262,
-    manifest_sha256="0b2034533ec4cda76c10bf6512f581f2a65947ddf0719023ef9ddcd6e2701d35",
+    archive_bytes=19_053_204,
+    archive_sha256="892cda83bb14a84573144670d1795e823582e4ae4f3f58a99a8b3e2eb77bb4d9",
+    manifest_bytes=56_737,
+    manifest_sha256="fa246ee5ee93d46f921cc94fc87e87f07f50e7023fc2b07e0769badf534f69af",
     lock=json.loads(LOCK.read_text(encoding="utf-8")),
 )
 

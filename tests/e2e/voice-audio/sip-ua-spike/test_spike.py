@@ -528,7 +528,7 @@ class PackageTests(unittest.TestCase):
         # The pinned package stays the #3866 build. The repo lock has since moved to
         # the module catalog that adds func_callerid.so, res_ari_asterisk.so and
         # bridge_holding.so, so only the source commit and that one file may differ
-        # until PBX is rebuilt.
+        # until the spike itself moves to a rebuilt package.
         # The historical values are literals: the repo lock no longer vouches for them.
         constants = "infra/gcp/voice-pbx/lib/constants.ts"
         self.assertEqual(pinned_lock["sourceCommit"], "6336b2b94982e5adbe4b02c24221d53a7b130d8c")
