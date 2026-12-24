@@ -40,6 +40,8 @@ function emptyStats() {
     empty_turn_nudges: 0,
     confirmation_reasks: 0,
     confirmation_retry_limits: 0,
+    confirmation_handoffs: 0,
+    confirmation_handoffs_unavailable: 0,
     starts: 0,
     start_ms: [],
     completed: 0,

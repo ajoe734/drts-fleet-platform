@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { stopMicros, usageSample } from "./policy.mjs";
+import { maxConnections, stopMicros, usageSample } from "./policy.mjs";
 
 // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222's fixed, non-PII busy-gate
 // reply is a private module constant in native-voice-route.ts, so it cannot
@@ -111,7 +111,26 @@ function projectCall(call, contracts) {
 const digest = (id) =>
   typeof id === "string" && id ? hashOpaqueId(id) : undefined;
 
-function observeRecovery(data, readback, seq, at) {
+// Fixed prefixes of the worker's own messages that make the model speak. The
+// rest of the text never leaves this function.
+const prompts = [
+  ["[EMPTY_TURN] ", "nudge"],
+  ["[CONFIRMATION_ANSWER_DISCARDED] ", "reask", "confirmation_reasks"],
+  [
+    "[CONFIRMATION_ANSWER_RETRY_LIMIT] ",
+    "last_prompt",
+    "confirmation_retry_limits",
+  ],
+  ["[CONFIRMATION_HANDOFF_REQUESTED] ", "handoff", "confirmation_handoffs"],
+  [
+    "[CONFIRMATION_HANDOFF_UNAVAILABLE] ",
+    "handoff_unavailable",
+    "confirmation_handoffs_unavailable",
+  ],
+  ["[CONFIRMATION_RESULT] ", "result"],
+];
+
+function promptOf(data) {
   let content;
   try {
     content = JSON.parse(data).clientContent;
@@ -123,13 +142,7 @@ function observeRecovery(data, readback, seq, at) {
   if (turn?.role !== "user" || turn.parts?.length !== 1) return;
   const text = turn.parts[0]?.text;
   if (typeof text !== "string") return;
-  if (text.startsWith("[EMPTY_TURN] ")) readback.nudged(seq, at);
-  else if (text.startsWith("[CONFIRMATION_ANSWER_DISCARDED] "))
-    readback.stats.confirmation_reasks++;
-  else if (text.startsWith("[CONFIRMATION_ANSWER_RETRY_LIMIT] "))
-    readback.stats.confirmation_retry_limits++;
-  else return;
-  readback.onChange?.();
+  return prompts.find(([prefix]) => text.startsWith(prefix));
 }
 
 // One observation queue per socket. Stamp arrival before decoding. Only
@@ -140,12 +153,13 @@ export function observeVertex(
 ) {
   let connections = 0;
   let spend = 0;
+  let promptCount = 0;
   return class extends Socket {
     #sent;
     constructor(url, options) {
       const vertex = String(url) === endpoint;
       if (!vertex && !String(url).startsWith("ws://127.0.0.1:")) stop();
-      if (vertex && ++connections > 2) stop();
+      if (vertex && ++connections > maxConnections) stop();
       super(url, options);
       if (!vertex) return;
       const socket = connections;
@@ -169,6 +183,37 @@ export function observeVertex(
       };
       const trace = (seq, event) =>
         publish({ socket, trace: { seq, ...event } });
+      // The latest prompt, and the spoken turn that follows it. A turn which
+      // was already under way when the prompt left cannot be its answer.
+      let prompt;
+      let turn;
+      const followTurn = (seq, content, audio, called) => {
+        if (audio || called || content?.modelTurn) turn ??= { first: seq };
+        if (audio && !turn.audio) {
+          turn.audio = true;
+          if (prompt && turn.first > prompt.seq) {
+            turn.question = prompt.id;
+            publish({ socket, question: prompt.id });
+          }
+        }
+        if (content?.interrupted === true && turn) turn.interrupted = true;
+        if (content?.turnComplete !== true) return;
+        const heard = turn && !turn.interrupted ? turn.question : undefined;
+        turn = undefined;
+        publish({
+          socket,
+          complete: true,
+          ...(heard === undefined ? {} : { question: heard }),
+        });
+      };
+      // One isolated judgment: when its audio was sent and what came back.
+      // Transcriptions leave only their length and end mark.
+      let audioSent = false;
+      const judgment = (kind, ms, fields) =>
+        enqueue(() => {
+          if (role === "confirmation" && !incomplete)
+            publish({ socket, judgment: { kind, ms, ...fields } });
+        });
       this.addEventListener("message", ({ data }) => {
         const seq = ++sequence;
         const counts = dialogue();
@@ -226,9 +271,19 @@ export function observeVertex(
             )
               readback.onChange?.();
           }
-          if (frame.serverContent?.turnComplete)
-            publish({ socket, complete: true });
           const calls = frame.toolCall?.functionCalls;
+          if (socket === 1) followTurn(seq, content, audio, calls?.length > 0);
+          else if (content?.turnComplete) publish({ socket, complete: true });
+          if (role === "confirmation") {
+            const heard = content?.inputTranscription ?? frame.inputTranscription;
+            if (heard)
+              judgment("heard", at, {
+                chars:
+                  typeof heard.text === "string" ? [...heard.text].length : 0,
+                finished: heard.finished === true,
+              });
+            if (content?.turnComplete === true) judgment("turn_complete", at);
+          }
           if (
             arrival !== null &&
             Array.isArray(calls) &&
@@ -238,22 +293,23 @@ export function observeVertex(
           if (incomplete) return;
           if (Array.isArray(calls) && calls.length) {
             watchModel = true;
-            trace(seq, {
-              calls: calls.map((call) => ({
-                role,
-                wire: digest(call?.id),
-                // NativeVoiceCallRoute sees a generation-prefixed id. The
-                // isolated session instead uses a worker-generated request.
-                requestHash:
-                  socket === 1 &&
-                  role === "dialogue" &&
-                  typeof call?.id === "string" &&
-                  call.id
-                    ? hashOpaqueId("1:" + call.id)
-                    : undefined,
-                detail: projectCall(call, contracts),
-              })),
-            });
+            const proposed = calls.map((call) => ({
+              role,
+              wire: digest(call?.id),
+              // NativeVoiceCallRoute sees a generation-prefixed id. The
+              // isolated session instead uses a worker-generated request.
+              requestHash:
+                socket === 1 &&
+                role === "dialogue" &&
+                typeof call?.id === "string" &&
+                call.id
+                  ? hashOpaqueId("1:" + call.id)
+                  : undefined,
+              detail: projectCall(call, contracts),
+            }));
+            trace(seq, { calls: proposed });
+            for (const { detail } of proposed)
+              judgment("call", at, { decision: detail.decision ?? "none" });
           } else if (
             watchModel &&
             frame.serverContent?.modelTurn?.parts?.length
@@ -272,11 +328,27 @@ export function observeVertex(
         // timer, tool response, transcript or isolated decision request.
         if (
           socket === 1 &&
-          readback &&
           typeof data === "string" &&
           data.includes('"clientContent"')
         ) {
-          observeRecovery(data, readback, sequence, sentAt);
+          const [, kind, counter] = promptOf(data) ?? [];
+          if (kind === "nudge") readback?.nudged(sequence, sentAt);
+          else if (kind) {
+            if (readback && counter) readback.stats[counter]++;
+            // A nudge asks for the turn that is still missing. Any other
+            // prompt replaces what the model was asked to say.
+            prompt = { id: ++promptCount, seq: sequence };
+            publish({ socket, prompt: { id: prompt.id, kind, ms: sentAt } });
+          }
+          if (kind) readback?.onChange?.();
+        }
+        // A judgment socket sends its whole input at once.
+        if (socket > 1 && typeof data === "string") {
+          if (!audioSent && data.includes('"audio"')) {
+            audioSent = true;
+            judgment("audio_start", sentAt);
+          } else if (data.includes('"activityEnd"'))
+            judgment("audio_end", sentAt);
         }
         const counts = dialogue();
         if (
@@ -313,6 +385,7 @@ export function observeVertex(
                   ? "dialogue"
                   : "unknown";
             trace(seq, { setupRole: role });
+            judgment("opened", sentAt);
           }
           for (const item of frame.toolResponse?.functionResponses ?? []) {
             const tool = contracts.VOICE_AGENT_TOOL_NAMES.find(
@@ -353,6 +426,7 @@ export function observeVertex(
           readback.onChange?.();
         }
         const seq = sequence;
+        judgment("closed", readback ? readback.now() : null);
         enqueue(() => {
           if (!incomplete) trace(seq, { closed: true });
         });
@@ -383,6 +457,56 @@ export function connectionCounts(events) {
     dialogue: values.filter((role) => role === "dialogue").length,
     confirmation: values.filter((role) => role === "confirmation").length,
   };
+}
+
+const maxTranscriptRows = 40;
+
+// One row per isolated judgment. Every time counts from the same worker
+// launch as the caller's answers and the API requests. The worker holds one
+// judgment at a time, so the first isolated request after a tool call and
+// before the next judgment's call is the decision which reached the API.
+export function judgmentRows(events, requests) {
+  const rows = new Map();
+  for (const { socket, judgment } of events) {
+    if (!rows.has(socket))
+      rows.set(socket, {
+        socket,
+        opened_ms: null,
+        audio_start_ms: null,
+        audio_end_ms: null,
+        calls: [],
+        transcriptions: [],
+        transcriptions_dropped: 0,
+        turn_complete_ms: null,
+        closed_ms: null,
+        api: null,
+        lowered: null,
+      });
+    const row = rows.get(socket);
+    const { kind, ms, ...fields } = judgment;
+    if (kind === "call") row.calls.push({ ms, ...fields });
+    else if (kind !== "heard") row[kind + "_ms"] ??= ms;
+    else if (row.transcriptions.length < maxTranscriptRows)
+      row.transcriptions.push({ ms, ...fields });
+    else row.transcriptions_dropped++;
+  }
+  const list = [...rows.values()];
+  for (const [i, row] of list.entries()) {
+    const [call] = row.calls;
+    if (!call) continue;
+    const next = list.slice(i + 1).find((other) => other.calls.length);
+    const request = requests.find(
+      ({ role, ms }) =>
+        role === "confirmation" &&
+        ms >= call.ms &&
+        !(ms >= next?.calls[0].ms),
+    );
+    if (!request) continue;
+    const { ms, decision, outcome, error_code } = request;
+    row.api = { ms, decision, outcome, error_code };
+    row.lowered = call.decision === "confirm" && decision === "unclear";
+  }
+  return list;
 }
 
 // The keys above are private IPC joins only. They never enter diagnostics.

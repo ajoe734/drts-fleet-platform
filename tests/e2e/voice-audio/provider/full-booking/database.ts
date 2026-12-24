@@ -56,6 +56,7 @@ interface Slot {
   proposal_ref: string | null;
   operation_ref: string | null;
   proposal_status: string | null;
+  proposal_current: boolean | null;
   receipt_status: string | null;
   order_id: string | null;
   work_status: string | null;
@@ -84,6 +85,7 @@ export async function readSlot(
             p.payload#>>'{dropoffLocation,address,placeId}'='audio-dropoff' AND
             p.payload->>'passengerCount'='1') AS route_matches,
            p.intent_id,p.proposal_ref,p.operation_ref,p.status AS proposal_status,
+           p.expires_at > now() AS proposal_current,
            r.status AS receipt_status,r.order_id,w.status AS work_status,j.dispatch_job_id AS job_id
     FROM voice.session s
     JOIN crm.phase1_call_sessions crm ON crm.call_id=s.call_id

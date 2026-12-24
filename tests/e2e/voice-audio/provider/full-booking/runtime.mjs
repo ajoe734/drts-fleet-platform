@@ -18,7 +18,11 @@ import nativeEvents from "../native-tool-events.ts";
 import { profile, maxCallMs } from "./policy.mjs";
 import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
-import { connectionCounts, providerDiagnostics } from "./provider-trace.mjs";
+import {
+  connectionCounts,
+  judgmentRows,
+  providerDiagnostics,
+} from "./provider-trace.mjs";
 import db from "./database.ts";
 import { converse, until, verdict } from "./conversation.mjs";
 import { dial, readbackSpeech } from "./media.mjs";
@@ -201,7 +205,42 @@ export async function collectReadback(proc, diagnostics) {
 export function answerStartObserver(live, diagnostics, now) {
   diagnostics.answer_start_ms = null;
   return () => {
-    if (live.answer) diagnostics.answer_start_ms ??= now();
+    if (!live.answer) return;
+    const at = now();
+    diagnostics.answer_start_ms ??= at;
+    const { row } = live.answer;
+    if (!row) return;
+    row.start_ms ??= at;
+    row.end_ms = at;
+  };
+}
+
+// What the worker last asked the model to say to the caller, and whether the
+// model then said something in full. Playout is checked by the caller itself.
+export function followPrompts(live) {
+  live.prompts = [];
+  return ({ prompt, question, complete }) => {
+    if (prompt)
+      live.prompts.push({ ...prompt, spoken_from: null, spoken: false });
+    const latest = live.prompts.at(-1);
+    if (question === undefined || question !== latest?.id) return;
+    if (complete) latest.spoken = true;
+    else latest.spoken_from ??= live.received?.() ?? 0;
+  };
+}
+
+// Every answer the caller gave and every prompt that could cause another one.
+export function answerSummary({ answers = [], prompts = [] }) {
+  const count = (kind) => prompts.filter((p) => p.kind === kind).length;
+  return {
+    given: answers.length,
+    repeated: Math.max(0, answers.length - 1),
+    reasks: count("reask"),
+    last_prompts: count("last_prompt"),
+    handoffs: count("handoff"),
+    handoffs_unavailable: count("handoff_unavailable"),
+    answers,
+    prompts: prompts.map(({ kind, ms, spoken }) => ({ kind, ms, spoken })),
   };
 }
 
@@ -337,6 +376,27 @@ function observeAnswer(answer, body) {
   };
 }
 
+// The decision which actually reached the API. The worker may have lowered
+// the model's own. Keep fixed codes and counts, never a reference or text.
+function projectDecision(live, { toolCall, trustedContext: context } = {}) {
+  if (toolCall?.name !== "respond_to_confirmation") return;
+  const parsed = contracts.voiceAgentToolCallSchema.safeParse(toolCall);
+  return {
+    ms: live.now?.() ?? null,
+    role: String(context?.providerCallId).startsWith("confirmation_")
+      ? "confirmation"
+      : "dialogue",
+    decision: parsed.success ? parsed.data.args.decision : "invalid",
+    attested: context?.confirmationUtterance != null,
+    source_count: Array.isArray(context?.sourceUtteranceRefs)
+      ? context.sourceUtteranceRefs.length
+      : 0,
+    status: null,
+    outcome: null,
+    error_code: null,
+  };
+}
+
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
@@ -362,7 +422,11 @@ export function ingressOptions(live, report, upstream = fetch) {
           // Forward malformed bodies unchanged, with no evidence credit.
         }
       }
-      const answer = request && observeAnswer(live.answer, request);
+      const current = live.answer;
+      const answer = request && observeAnswer(current, request);
+      const decision = projectDecision(live, request);
+      if (decision)
+        (report.diagnostics.decisions ??= []).push(decision);
       const response = await upstream(
         api + "/api" + url.pathname + url.search,
         {
@@ -372,12 +436,27 @@ export function ingressOptions(live, report, upstream = fetch) {
       );
       if (isToolExecution) {
         const toolCall = request?.toolCall;
-        if (answer && response.ok && !live.decision) {
+        if (decision) {
           const body = await response
             .clone()
             .json()
             .catch(() => null);
-          if (body?.data?.outcome === "ok") live.decision = answer;
+          const outcome = contracts.voiceToolOutcomeSchema.safeParse(
+            body?.data?.outcome,
+          );
+          decision.status = response.status;
+          decision.outcome = outcome.success ? outcome.data : null;
+          decision.error_code =
+            errorCode(body?.data?.error_code ?? body?.error?.code) ?? null;
+          // A late reply about a summary that was since replaced is no
+          // decision about the current one.
+          if (
+            answer &&
+            response.ok &&
+            outcome.data === "ok" &&
+            live.answer?.armed === current.armed
+          )
+            live.decision ??= answer;
         }
         if (
           toolCall?.name === "resolve_location" ||
@@ -469,6 +548,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
   const live = { completed: 0, principalId: workerPrincipalId };
   const collector = createNativeToolEvidenceCollector();
   const trace = [];
+  const judged = [];
+  const onPrompt = followPrompts(live);
   let apiChild, media, bridge, proxy, tts, clock;
   let completed = false;
   try {
@@ -548,7 +629,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       throw Error("profile");
     report.stage = "worker_boot";
     env.READBACK_CLOCK_NS = String(process.hrtime.bigint());
-    const now = readbackClock(env.READBACK_CLOCK_NS);
+    const now = (live.now = readbackClock(env.READBACK_CLOCK_NS));
     const onClipSent = answerStartObserver(live, report.diagnostics, now);
     media = launch(
       "apps/voice-media-worker/dist/server.js",
@@ -562,6 +643,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     media.on("message", (msg) => {
       if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
       if (msg.trace) trace.push(msg);
+      if (msg.judgment) judged.push(msg);
+      if (msg.socket === 1) onPrompt(msg);
       if (msg.socket)
         report.connections = Math.max(report.connections, msg.socket);
       if (msg.event)
@@ -625,6 +708,11 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     report.tools = collector.events;
     report.diagnostics.connections_by_role = connectionCounts(trace);
     report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
+    report.diagnostics.judgments = judgmentRows(
+      judged,
+      report.diagnostics.decisions ?? [],
+    );
+    report.answers = answerSummary(live);
     report.collector_errors =
       collector.failures.length +
       Number(!!report.diagnostics.tool_trace_incomplete);
