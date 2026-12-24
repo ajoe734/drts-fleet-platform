@@ -111,6 +111,11 @@ function isRoleBindingEffective(
   return true;
 }
 
+// Campaign/API/DB realm is "operations" (V0073 CHECK); membership rows use "ops".
+function membershipRealmForCampaign(realm: string): string {
+  return realm === "operations" ? "ops" : realm;
+}
+
 @Injectable()
 export class AccessReviewService {
   private readonly logger = new Logger(AccessReviewService.name);
@@ -191,7 +196,6 @@ export class AccessReviewService {
     };
 
     // Auto-populate campaign items from existing principals / memberships
-    const principals = this.identityRepository.listPrincipals();
     const memberships = this.identityRepository.listMemberships();
     const roleBindings = this.identityRepository.listRoleBindings();
 
@@ -199,7 +203,7 @@ export class AccessReviewService {
 
     // Filter memberships/role bindings within scope
     const scopedMemberships = memberships.filter((m) => {
-      if (m.realm !== command.realm) {
+      if (m.realm !== membershipRealmForCampaign(command.realm)) {
         return false;
       }
       if (tenantId && m.tenantId !== tenantId) {
@@ -243,26 +247,9 @@ export class AccessReviewService {
           });
         }
       }
-    } else if (principals.length > 0) {
-      // Fallback to principals if no specific memberships match
-      for (const p of principals) {
-        const reviewId = `ar_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-        items.push({
-          reviewId,
-          campaignId,
-          targetPrincipalId: p.principalId,
-          membershipId: null,
-          roleBindingId: null,
-          tenantId: tenantId || null,
-          roleCode: "privileged_user",
-          status: "pending",
-          sessionRevoked: false,
-          version: 1,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
     }
+    // No in-scope memberships: zero items. Never fall back to listing every
+    // principal (that would reach accounts outside the campaign scope).
 
     if (!this.isEnabled()) {
       this.fallbackCampaigns.set(campaignId, campaign);
