@@ -162,6 +162,166 @@ const RELATION_QUERY_CUES: Record<string, string> = {
 
 const VERIFIABLE_RELATIONS = new Set(Object.keys(RELATION_QUERY_CUES));
 
+/** One passenger note as the caller hears it. `must` is the part that has to
+ * be read however little time is left: a mobility need, or a road, number or
+ * district that the selected address does not contain. */
+export interface SpokenNote {
+  text: string;
+  must: string;
+}
+
+/** What a confirmation says about one stop. The driver reads the unshortened
+ * text in `address.address` instead. */
+export interface SpokenStop {
+  address: string;
+  notes: SpokenNote[];
+}
+
+const NUMERAL = "零一二三四五六七八九";
+const NUMERAL_RUN = /[零〇一二兩三四五六七八九十百千]+/gu;
+const NUMERAL_CHARS = "\\d零〇一二兩三四五六七八九十百千";
+/** A road, a numbered part of an address, or a district. Not 馬路, 大樓, 超市
+ * or 社區. */
+const ADDRESS_PART = `(?:大道|(?<![馬鐵網])路|街|[${NUMERAL_CHARS}][段巷弄號樓](?:之[${NUMERAL_CHARS}]+)?|(?<![超夜菜都城市社園特])[市縣區鄉鎮])`;
+const ADDRESS_UNIT = new RegExp(ADDRESS_PART, "u");
+const NUMBER_FOLLOWS = new RegExp(`^之?[${NUMERAL_CHARS}]`, "u");
+// With up to 8 characters of lead-in, since a road name has no left edge.
+const ADDRESS_FRAGMENTS = new RegExp(
+  `[^，]{0,8}${ADDRESS_PART}(?:[^，]{0,6}?${ADDRESS_PART})*`,
+  "gu",
+);
+
+function arabic(run: string) {
+  const text = run.replace(/〇/g, "零").replace(/兩/g, "二");
+  if (!/[十百千]/.test(text))
+    return [...text].map((c) => NUMERAL.indexOf(c)).join("");
+  let total = 0;
+  let digit = 0;
+  for (const c of text) {
+    const unit = { 十: 10, 百: 100, 千: 1000 }[c];
+    if (unit) total += (digit || 1) * unit;
+    digit = unit ? 0 : NUMERAL.indexOf(c);
+  }
+  return String(total + digit);
+}
+
+/** Spelling the provider and the caller do not share: width, 臺/台, Chinese
+ * numerals, 100號之1/100-1號, spacing and punctuation. */
+function comparable(text: string) {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/臺/g, "台")
+    .replace(NUMERAL_RUN, arabic)
+    .replace(/號之(\d+)/g, "-$1號")
+    .replace(/(\d)之(\d)/g, "$1-$2")
+    .replace(/(\d)f(?![a-z])/g, "$1樓")
+    .replace(/[^\p{L}\p{N}-]/gu, "");
+}
+
+/** Whether `part` repeats something `whole` already says. Both must be
+ * comparable(). 中山路 is not in 新中山路 and 10號 is not in 100號, but the
+ * caller may leave out 市 or 區. */
+function covers(whole: string, part: string) {
+  if (!part) return true;
+  for (let start = 0; start < whole.length; start++) {
+    const before = whole[start - 1] ?? "";
+    if (
+      /\d/.test(part[0]!)
+        ? /[\d-]/.test(before)
+        : /[路街道]/u.test(part) && /[^市縣區鄉鎮里村鄰]/u.test(before)
+    )
+      continue;
+    let at = start;
+    const matched = [...part].every((c) => {
+      if (
+        at > start &&
+        whole[at] !== c &&
+        /[市縣區鄉鎮里村]/u.test(whole[at] ?? "")
+      )
+        at++;
+      return whole[at++] === c;
+    });
+    if (matched && !(/\d$/.test(part) && /[\d-]/.test(whole[at] ?? "")))
+      return true;
+  }
+  return false;
+}
+
+/** The part of a passenger's words that the address does not already say. The
+ * address is read right before it, so a repeated lead-in can go. Anything in
+ * the middle stays: 「不要停中山路」 must not become 「不要停」. */
+function newInformation(address: string, words: string) {
+  return words
+    .split(/[、，,。；;\n]+/u)
+    .map((clause) => {
+      const text = clause.trim();
+      if (covers(address, comparable(text))) return "";
+      for (let end = text.length - 1; end > 1; end--) {
+        const lead = text.slice(0, end);
+        const rest = text.slice(end).trimStart();
+        if (
+          !/[路街道段巷弄號樓]$/u.test(lead) ||
+          // 中山路口, 中山路200號, 100號之5 and 3號出口 are other places.
+          /^(?:[口邊段出入]|門(?![口前])|月台|航廈|館|櫃)/u.test(rest) ||
+          (NUMBER_FOLLOWS.test(rest) &&
+            !(/號$/u.test(lead) && rest[0] !== "之")) ||
+          !covers(address, comparable(lead))
+        )
+          continue;
+        return rest.replace(/^(?:(?:上|這邊|那邊|這裡|那裡)(?=的|$))?的?/u, "");
+      }
+      return text;
+    })
+    .filter(Boolean)
+    .join("，");
+}
+
+function spokenNotes(
+  address: string,
+  notes: {
+    relation: string | null;
+    entrance: string;
+    landmark: string;
+    roads: string[];
+    needs: string[];
+  },
+): SpokenNote[] {
+  const said = comparable(address);
+  const words = (label: string, value: string) => {
+    const text = newInformation(said, value);
+    return {
+      text: text && label + text,
+      must: (text.match(ADDRESS_FRAGMENTS) ?? []).join("…"),
+    };
+  };
+  const roads = notes.roads.filter(
+    (road) =>
+      !(ADDRESS_UNIT.test(road) ? [""] : ["路", "街", "大道"]).some((unit) =>
+        covers(said, comparable(road + unit)),
+      ),
+  );
+  const road = roads.length ? `道路：${roads.join("／")}` : "";
+  const list = [
+    { text: notes.relation ?? "", must: "" },
+    words("", notes.entrance),
+    words("地標：", notes.landmark),
+    { text: road, must: road },
+    ...[...new Set(notes.needs)].map((need) => ({ text: need, must: need })),
+  ].filter((note) => note.text);
+  // A road named again inside another note is heard there.
+  return list.filter(
+    (note) =>
+      note.text !== road ||
+      !roads.every((name) =>
+        list.some(
+          (other) =>
+            other !== note && covers(comparable(other.must), comparable(name)),
+        ),
+      ),
+  );
+}
+
 function buildUnresolvedConstraintQuestions(
   unresolvedConstraints: readonly string[],
 ): string[] {
@@ -1094,6 +1254,7 @@ export class VoiceLocationService {
       .filter(Boolean)
       .join("、");
     const address = { ...resolved.address };
+    let readback: SpokenStop | undefined;
     if (productKind === "ordinary_taxi") {
       const label = selectedPickupOption?.label;
       const point =
@@ -1113,6 +1274,35 @@ export class VoiceLocationService {
         address.addressName = `${address.addressName || candidate.label}${point}${note}`;
         address.address += point + note;
       }
+      const place =
+        resolved.address.address || resolved.address.normalizedAddress;
+      // The chosen point belongs to the pickup, even where the driver's text
+      // carries it as the passenger's own words.
+      const chosen =
+        point ||
+        (input.pickup_point_ref &&
+        typeof label === "string" &&
+        label === trimmedEntranceDesc
+          ? `（選定接送點：${label}）`
+          : "");
+      const spoken = place + chosen;
+      readback = {
+        address: spoken,
+        notes: spokenNotes(spoken, {
+          relation:
+            hasRelation && !(relation === "at_entrance" && trimmedEntranceDesc)
+              ? RELATION_QUERY_CUES[relation]!
+              : null,
+          entrance: trimmedEntranceDesc,
+          landmark: typeof landmark === "string" ? landmark.trim() : "",
+          roads: Array.isArray(roadNames)
+            ? roadNames.map((road) => String(road).trim())
+            : [],
+          needs: Array.isArray(mobilityConstraints)
+            ? mobilityConstraints.map((item) => String(item).trim())
+            : [],
+        }),
+      };
     }
 
     const locationRef = `locref_${randomUUID().slice(0, 12)}`;
@@ -1146,6 +1336,7 @@ export class VoiceLocationService {
               ? "passenger_statement"
               : null,
             passengerDescription,
+            readback,
             requiresDriverAssessment: true,
           }
         : {}),
