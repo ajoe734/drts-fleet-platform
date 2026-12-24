@@ -22,7 +22,10 @@ import {
   VoiceSessionRepository,
   type VoiceQueryExecutor,
 } from "./voice-session.repository";
-import { VoiceSessionService } from "./voice-session.service";
+import {
+  VoiceSessionService,
+  confirmedMediaPatch,
+} from "./voice-session.service";
 import { VoiceCallbackService } from "./voice-callback.service";
 import { VoiceContactService } from "./voice-contact.service";
 
@@ -747,6 +750,7 @@ export class VoiceHandoffService {
         leaseEpoch: nextLeaseEpoch,
         dialogState: "handoff_pending",
         pendingInput: false,
+        ...confirmedMediaPatch(session),
       },
       executor,
     );
@@ -962,6 +966,10 @@ export class VoiceHandoffService {
             confirmationState: "invalidated",
             activeConfirmationId: null,
             invalidateConfirmationsForHandoffWait: true,
+            // The worker runs a call's tools only once its media leg is up
+            // and bridged, so this request also confirms the media. A call
+            // that has sent no control event yet has no earlier write.
+            ...confirmedMediaPatch(session),
           },
           executor,
         );
@@ -2478,9 +2486,7 @@ export class VoiceHandoffService {
         );
         if (
           !matchesActivePbxSession(session, item, command) ||
-          session.dialogState !== "handoff_pending" ||
-          (session.controlOwner !== "coordinator" &&
-            session.controlOwner !== "handoff") ||
+          !isWaitingOrPendingHandoffSession(session) ||
           (await findHandoffCarrierLeg(session, executor)) !==
             command.proof.carrierLegId
         ) {
@@ -2573,10 +2579,7 @@ export class VoiceHandoffService {
           );
         }
         const summary = handoffSummaryFields(item.summary);
-        const pending =
-          (session.controlOwner === "coordinator" ||
-            session.controlOwner === "handoff") &&
-          session.dialogState === "handoff_pending";
+        const pending = isWaitingOrPendingHandoffSession(session);
         const bridge = summary.pbxBridge as
           | Partial<PbxHandoffBridgeProof>
           | undefined;
