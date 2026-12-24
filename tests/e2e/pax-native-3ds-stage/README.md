@@ -73,7 +73,8 @@ Run the rehearsal on the merge commit first. The Stage run needs its own approva
   same label and dialog. DEV-FIX-5936625E75329CCE made this change with no new Stage run. Offline cases use a stand-in Page. The three
   headless-Chromium cases against the simulated page live in `stage-return.acceptance.ts` and run only with
   `PAX_NATIVE_3DS_STAGE_RUN=rehearsal pnpm exec playwright test -c playwright.pax-native-3ds-stage.config.ts -g "cancelling on the 3DS page"`,
-  because the root vitest jobs install no browser.
+  because the root vitest jobs install no browser. The full PostgreSQL rehearsal passed on `bf37f7ab2` (303 failed, 0 cards, App not shown as success) on 2026-12-24. Four reruns on the later
+  commit stopped at `db-apply.sh`, which the shared harness limits to 180 s, while the machine's load average was about 20. The 3 Chromium cases passed there. Rerun the full rehearsal on the merge commit.
 - **Not yet known:** whether Stage accepts the `.invalid` notice address. If no form comes back within 20 seconds of a
   confirmed cancel, the check closes the browser, as a passenger would.
 - **Masking:** the receipt is withheld, and the run fails, if it holds a key, token, full card number, ECPay URL or
