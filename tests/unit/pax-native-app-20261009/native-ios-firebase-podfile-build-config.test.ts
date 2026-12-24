@@ -100,7 +100,7 @@ describe("Passenger iOS release Firebase Podfile module compilation config", () 
     expect(config.version).toBe("0.1.0");
     expect(config.plugins).toEqual([
       "expo-router",
-      "expo-secure-store",
+      ["expo-secure-store", { faceIDPermission: false }],
       ["expo-build-properties", { ios: { useFrameworks: "static" } }],
       "./plugins/with-passenger-firebase.cjs",
       "./plugins/with-passenger-ios-firebase-podfile.cjs",

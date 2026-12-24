@@ -91,7 +91,8 @@ export default function passengerAppConfig(): ExpoConfig {
     icon: "./assets/icon.png",
     plugins: [
       "expo-router",
-      "expo-secure-store",
+      // The app never asks for biometrics, so leave out the plugin's Face ID text.
+      ["expo-secure-store", { faceIDPermission: false }],
       ["expo-build-properties", { ios: { useFrameworks: "static" } }],
       "./plugins/with-passenger-firebase.cjs",
       "./plugins/with-passenger-ios-firebase-podfile.cjs",
