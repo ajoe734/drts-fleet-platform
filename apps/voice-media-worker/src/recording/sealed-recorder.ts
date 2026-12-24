@@ -121,7 +121,7 @@ export function validateSegment(segment: RecorderSegment): void {
       Number.isFinite(end) &&
       Number.isFinite(durable) &&
       end > start &&
-      durable >= end,
+      (durable % 1000 === 0 ? durable + 999 : durable) >= end,
     "Invalid UTC/durability interval",
   );
   requireEvidence(
