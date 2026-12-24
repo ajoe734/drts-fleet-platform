@@ -47,7 +47,7 @@ const MAX_QUEUED_AUDIO_FRAMES = 200;
  * Owns one call's outbound chan_websocket connection to Asterisk
  * (`connection_type: "server"`, per `StasisCallController`'s own doc --
  * this worker is the one dialing out once it learns the connection id ARI
- * handed back). Speaks the pinned Asterisk 22.6.0 plain-text/binary
+ * handed back). Speaks the pinned Asterisk 22.12.0 plain-text/binary
  * protocol (`./external-media-protocol.ts`) and respects the
  * `MEDIA_XOFF`/`MEDIA_XON` backpressure contract for every frame this
  * worker itself sends -- `StasisCallController.handleExternalMediaTextFrame`
@@ -327,8 +327,9 @@ export class ExternalMediaSocket {
     }
     const capture = this.playbackCapture;
     if (!capture) return;
-    // Asterisk 22.6.0 discards tails shorter than its frame size during
-    // ordinary sends, but still echoes a later STOP_MEDIA_BUFFERING marker.
+    // Unless media buffering is active, Asterisk 22.12.0 drops a tail shorter
+    // than its frame size and reports nothing (chan_websocket.c L1104-L1137),
+    // so no later marker can reveal the loss.
     if (
       !this.optimalFrameSize ||
       chunk.byteLength === 0 ||

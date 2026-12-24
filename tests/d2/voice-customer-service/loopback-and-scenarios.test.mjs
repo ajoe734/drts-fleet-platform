@@ -63,7 +63,7 @@ test("RFC 6455 loopback WebSocket accept key and frame codec handle masked and b
   assert.equal(decodedMasked.frames[0].payload.toString("utf8"), "FLUSH_MEDIA");
 });
 
-test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket protocol purely in memory", async (t) => {
+test("AriLoopbackProtocolCore implements Asterisk 22.12.0 ARI + chan_websocket protocol purely in memory", async (t) => {
   const core = new AriLoopbackProtocolCore({
     ariUsername: "d2user",
     ariPassword: "d2secretpassword",
@@ -146,9 +146,9 @@ test("AriLoopbackProtocolCore implements Asterisk 22.6.0 ARI + chan_websocket pr
   assert.ok(connId);
 
   const greeting = core.buildMediaStartGreeting(connId);
-  assert.match(
+  assert.equal(
     greeting,
-    /^MEDIA_START connection_id:\S+ channel:WebSocket\/\S+ format:ulaw optimal_frame_size:160 ptime:20$/,
+    `MEDIA_START connection_id:${connId} channel:${emRes.body.name} channel_id:${emRes.body.id} format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
   );
 
   // STOP_MEDIA_BUFFERING must NOT echo MEDIA_BUFFERING_COMPLETED synchronously:
