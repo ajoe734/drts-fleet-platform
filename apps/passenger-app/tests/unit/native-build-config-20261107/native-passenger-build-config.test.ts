@@ -164,6 +164,88 @@ describe("Passenger EAS connection check", () => {
     },
   );
 
+  // Both sides implement the rule separately because the build check runs before
+  // install. Every case goes through both, so they cannot drift apart unnoticed.
+  const API_URL = "EXPO_PUBLIC_PASSENGER_API_BASE_URL";
+  const CALLBACK = "drtspassenger://oauth/callback";
+  function checkBothSides(profile: string, apiBaseUrl: string) {
+    return {
+      build: checkConnection({
+        EAS_BUILD_PROFILE: profile,
+        EXPO_PUBLIC_PASSENGER_MODE: "configured",
+        [API_URL]: apiBaseUrl,
+        EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: CALLBACK,
+      }),
+      start: () =>
+        readNativePassengerBootstrapConfig({
+          mode: "configured",
+          apiBaseUrl,
+          callbackUri: CALLBACK,
+        }),
+    };
+  }
+
+  describe.each(["configured-preview", "production"])(
+    "%s API URL rule",
+    (profile) => {
+      it.each([
+        ["http", "http://leak-marker.example.invalid"],
+        ["another scheme", "ftp://leak-marker.example.invalid"],
+        ["no scheme", "leak-marker.example.invalid"],
+        ["scheme-relative", "//leak-marker.example.invalid"],
+        ["no slashes after the scheme", "https:leak-marker.example.invalid"],
+        ["one slash after the scheme", "https:/leak-marker.example.invalid"],
+        ["no host", "https:///leak-marker"],
+        ["unparseable text", "leak-marker is not a url"],
+        ["unparseable port", "https://leak-marker.example.invalid:99999"],
+        ["unparseable host", "https://leak-marker%zz.example.invalid"],
+        ["user and password", "https://user:pw@leak-marker.example.invalid"],
+        ["user only", "https://user@leak-marker.example.invalid"],
+        ["empty user", "https://@leak-marker.example.invalid"],
+        ["query", "https://leak-marker.example.invalid/v1?key=value"],
+        ["empty query", "https://leak-marker.example.invalid?"],
+        ["fragment", "https://leak-marker.example.invalid/v1#part"],
+        ["empty fragment", "https://leak-marker.example.invalid#"],
+        ["backslash after the host", "https://leak-marker.example.invalid\\v1"],
+        ["backslash in the path", "https://leak-marker.example.invalid/v1\\v2"],
+        ["space inside", "https://leak-marker.example.invalid/a b"],
+        ["line break inside", "https://leak-marker.example.\ninvalid"],
+      ])(
+        "rejects %s in the build check and at startup",
+        (_name, apiBaseUrl) => {
+          const { build, start } = checkBothSides(profile, apiBaseUrl);
+          expect(build.status).toBe(1);
+          expect(build.stderr).toContain(`${API_URL} must be an absolute`);
+          expect(build.stdout + build.stderr).not.toContain("leak-marker");
+          expect(start).toThrow(/^passenger_connection_unconfigured$/);
+        },
+      );
+
+      it.each([
+        ["origin", "https://api.example.invalid"],
+        ["trailing slash", "https://api.example.invalid/"],
+        ["surrounding spaces", "  https://api.example.invalid/ \t"],
+        ["port", "https://api.example.invalid:8443"],
+        ["path", "https://api.example.invalid/passenger/v1/"],
+        ["at sign in the path", "https://api.example.invalid/@passenger"],
+        ["uppercase scheme", "HTTPS://api.example.invalid"],
+        ["IPv6 host", "https://[2001:db8::1]:8443"],
+      ])(
+        "accepts %s in the build check and keeps it unchanged at startup",
+        (_name, apiBaseUrl) => {
+          const { build, start } = checkBothSides(profile, apiBaseUrl);
+          expect(build.stderr).toBe("");
+          expect(build.status).toBe(0);
+          expect(start()).toEqual({
+            mode: "configured",
+            baseUrl: apiBaseUrl.trim(),
+            callbackUri: CALLBACK,
+          });
+        },
+      );
+    },
+  );
+
   it.each(["preview", "preview-simulator"])(
     "keeps the %s demo build independent of the API and callback",
     (profile) => {
