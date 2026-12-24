@@ -4,6 +4,10 @@
  * `evaluateSrLiveFinanceEvidence`. All acceptance rules stay in `evidence.ts`;
  * this module only adds codes for unusable input.
  *
+ * A raw ECPay Stage receipt (`pax-psp-sandbox-evidence/v1`) is also accepted as
+ * the evidence file. `stage-receipt.ts` converts it first; the same evaluator
+ * then judges it.
+ *
  * Every value it returns is a fixed code, an acceptance key or a boolean. File
  * paths, SHAs, parser messages and evidence values are never returned.
  *
@@ -17,14 +21,22 @@ import { fileURLToPath } from "node:url";
 import {
   SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
   SR_LIVE_FINANCE_PARENT_TASK_ID,
+  SR_LIVE_FINANCE_PAYMENT_SCENARIOS,
   SR_LIVE_FINANCE_REQUIRED_ACCEPTANCE_KEYS,
   evaluateSrLiveFinanceEvidence,
   isValidFullSha,
   type GateEvaluation,
   type SrLiveFinanceEvaluationReport,
   type SrLiveFinanceEvidenceBundle,
+  type SrLiveFinancePaymentScenario,
   type SrLiveFinanceRequiredAcceptanceKey,
 } from "./evidence";
+import {
+  convertStageReceipt,
+  isStageReceipt,
+  type StageReceiptConversion,
+  type StageReceiptRefusalCode,
+} from "./stage-receipt";
 
 export type SrLiveFinanceInputCode =
   | "candidate_sha_not_provided"
@@ -34,7 +46,8 @@ export type SrLiveFinanceInputCode =
   | "evidence_file_not_found"
   | "evidence_file_unreadable"
   | "evidence_json_invalid"
-  | "evidence_evaluation_failed";
+  | "evidence_evaluation_failed"
+  | StageReceiptRefusalCode;
 
 export type SrLiveFinanceLoadState =
   | "missing_input"
@@ -42,6 +55,18 @@ export type SrLiveFinanceLoadState =
   | "offline_correlation_only"
   | "missing_evidence"
   | "live_accepted";
+
+/** One line per kind of evidence, so a gap is not hidden behind its gate. */
+export interface SrLiveFinanceItems {
+  scenarios: Record<
+    SrLiveFinancePaymentScenario,
+    { status: "missing" | "rejected" | "correlated_offline"; codes: string[] }
+  >;
+  issuerEligibility: SrLiveFinanceEvaluationReport["issuerClassification"]["category"];
+  paymentRecovery: SrLiveFinanceEvaluationReport["paymentRecoveryClassification"]["category"];
+  refund: SrLiveFinanceEvaluationReport["refundClassification"]["category"];
+  erpReconciliation: SrLiveFinanceEvaluationReport["erpClassification"]["category"];
+}
 
 export interface SrLiveFinanceLoadResult {
   state: SrLiveFinanceLoadState;
@@ -54,6 +79,7 @@ export interface SrLiveFinanceLoadResult {
     SrLiveFinanceRequiredAcceptanceKey,
     { status: GateEvaluation["status"]; codes: string[] }
   >;
+  items: SrLiveFinanceItems;
 }
 
 /** Exit code for "evaluated, not accepted"; any other non-zero code is a crash. */
@@ -163,19 +189,78 @@ function resolveState(
     : "missing_evidence";
 }
 
+function toGapCodes(fields: readonly string[]): string[] {
+  return fields.map((field) => `stage_receipt_field_missing:${field}`);
+}
+
+/** Where each evaluator field the Stage receipt lacks counts as a gap. */
+function stageFieldGaps(
+  stage: StageReceiptConversion | null,
+): Partial<Record<SrLiveFinanceRequiredAcceptanceKey, string[]>> {
+  return stage
+    ? {
+        payment_recovery_reconciliation: toGapCodes([
+          ...stage.missingScenarioFields,
+          ...stage.missingRefundFields,
+        ]),
+        live_candidate_sha: toGapCodes(stage.missingProvenanceFields),
+      }
+    : {};
+}
+
+function listItems(
+  report: SrLiveFinanceEvaluationReport,
+  successGaps: readonly string[],
+): SrLiveFinanceItems {
+  return {
+    scenarios: Object.fromEntries(
+      SR_LIVE_FINANCE_PAYMENT_SCENARIOS.map((scenario) => {
+        const { present, valid, rejectionCodes } =
+          report.scenarioResults[scenario];
+        return [
+          scenario,
+          present
+            ? {
+                status: valid ? "correlated_offline" : "rejected",
+                codes: [
+                  ...rejectionCodes,
+                  // A Stage receipt never fills any other scenario.
+                  ...(scenario === "success" ? successGaps : []),
+                ],
+              }
+            : { status: "missing", codes: [`missing_scenario:${scenario}`] },
+        ];
+      }),
+    ) as SrLiveFinanceItems["scenarios"],
+    issuerEligibility: report.issuerClassification.category,
+    paymentRecovery: report.paymentRecoveryClassification.category,
+    refund: report.refundClassification.category,
+    erpReconciliation: report.erpClassification.category,
+  };
+}
+
 export function loadAndEvaluateFinanceEvidenceFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): SrLiveFinanceLoadResult {
   const expected = readExpectedCandidateSha(env);
   const evidence = readSubmittedEvidence(env);
-  const inputCodes = [...evidence.codes, ...expected.codes];
+  const stage = isStageReceipt(evidence.value)
+    ? convertStageReceipt(evidence.value, expected.sha)
+    : null;
+  const stageRefused = stage !== null && stage.refusalCodes.length > 0;
+  const stageGaps = stageFieldGaps(stage);
+  const inputCodes: SrLiveFinanceInputCode[] = [
+    ...evidence.codes,
+    ...(stage?.refusalCodes ?? []),
+    ...expected.codes,
+  ];
   const options = { expectedCandidateSha: expected.sha };
 
   let report: SrLiveFinanceEvaluationReport;
   try {
     report = evaluateSrLiveFinanceEvidence(
       evidence.submitted
-        ? (evidence.value as SrLiveFinanceEvidenceBundle)
+        ? (stage?.bundle ?? (evidence.value as SrLiveFinanceEvidenceBundle))
         : emptyInventory(expected.sha),
       options,
     );
@@ -195,9 +280,14 @@ export function loadAndEvaluateFinanceEvidenceFromEnv(
       return [
         key,
         {
-          // Without a submission there is nothing to reject, only gaps.
-          status: evidence.submitted ? gate.status : "missing_evidence",
-          codes: [...inputCodes, ...gate.reasons],
+          // Without a submission there is nothing to reject, only gaps. A
+          // refused Stage receipt is rejected for every key.
+          status: !evidence.submitted
+            ? "missing_evidence"
+            : stageRefused
+              ? "rejected"
+              : gate.status,
+          codes: [...inputCodes, ...gate.reasons, ...(stageGaps[key] ?? [])],
         },
       ];
     }),
@@ -208,8 +298,12 @@ export function loadAndEvaluateFinanceEvidenceFromEnv(
     passed,
     inputCodes,
     rejectionCodes: evidence.submitted ? report.rejectionCodes : [],
-    missingEvidence: report.missingEvidence,
+    missingEvidence: [
+      ...report.missingEvidence,
+      ...Object.values(stageGaps).flat(),
+    ],
     gates,
+    items: listItems(report, toGapCodes(stage?.missingScenarioFields ?? [])),
   };
 }
 

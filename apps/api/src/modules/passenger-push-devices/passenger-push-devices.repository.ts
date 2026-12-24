@@ -95,6 +95,15 @@ export class PassengerPushDeviceOperationError extends Error {
   }
 }
 
+export class PassengerPushDeviceAccountDeletedError extends Error {
+  readonly code = "unauthorized" as const;
+
+  constructor() {
+    super("passenger_account_deleted");
+    this.name = "PassengerPushDeviceAccountDeletedError";
+  }
+}
+
 function toSafeOperationError(error: unknown): Error {
   const code =
     typeof error === "object" && error !== null && "code" in error
@@ -233,6 +242,24 @@ export class PassengerPushDevicesRepository {
         ["passenger-push-device-register"],
       );
 
+      // Serialize against account deletion (which locks passenger.accounts FOR
+      // UPDATE before anonymizing push devices) on the same leased client so
+      // registration cannot leave an active device behind after deletion.
+      // Only reject explicitly deleted accounts so legacy callers/tests without
+      // an account row continue to work.
+      const account = await client.query<{ status: string }>(
+        `
+          SELECT status
+          FROM passenger.accounts
+          WHERE drts_passenger_id = $1
+          FOR UPDATE
+        `,
+        [command.drtsPassengerId],
+      );
+      if (account.rows[0]?.status === "deleted") {
+        throw new PassengerPushDeviceAccountDeletedError();
+      }
+
       if (command.previousDeviceId) {
         await client.query(
           `
@@ -334,6 +361,9 @@ export class PassengerPushDevicesRepository {
       return this.mapDeviceRow(resultRow);
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
+      if (error instanceof PassengerPushDeviceAccountDeletedError) {
+        throw error;
+      }
       throw toSafeOperationError(error);
     } finally {
       client.release();

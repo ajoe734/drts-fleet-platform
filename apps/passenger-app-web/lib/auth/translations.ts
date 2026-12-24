@@ -112,7 +112,7 @@ const zhTW = {
   accountDeletionClearedSessions:
     "登入工作階段與裝置資訊：撤銷所有登入工作階段，並清除工作階段內記錄的裝置瀏覽器資訊（User-Agent）。",
   accountDeletionClearedAppLocal:
-    "App 端本機儲存（於 App 內刪除時）：清除裝置本機的工作階段與待完成綁卡暫存資料，並嘗試向伺服器註銷當前裝置推播（註銷成功時清除本機推播紀錄並將後端裝置狀態標記為停用；若推播註銷未確認，刪除帳號仍會繼續執行）。",
+    "推播裝置停用與 App 端本機儲存：帳號刪除時會於同一交易將該帳號於伺服器端的所有活躍推播裝置標記為停用（revoked，不刪除紀錄亦不清除原始推播 token）；於 App 內刪除成功後，會一併清除裝置本機的工作階段、待完成綁卡暫存資料與本機推播裝置紀錄（刪除失敗時維持保留）。",
   accountDeletionRetainedTitle: "刪除後仍會保留的資料",
   accountDeletionRetainedAccount:
     "匿名化帳號骨幹與同意版本：保留內部帳號識別碼、建立與刪除時間、曾同意的服務條款／隱私權政策／費用說明版本號，以及已撤銷的工作階段紀錄（不含裝置瀏覽器資訊）。",
@@ -123,7 +123,7 @@ const zhTW = {
   accountDeletionRetainedComplaints:
     "客訴、評價與系統稽核紀錄：保留過往客訴案件、行程評價、相關聯繫同意紀錄與系統稽核日誌。",
   accountDeletionRetainedAuthPush:
-    "驗證與推播裝置歷史紀錄：保留 OTP 雜湊驗證紀錄、第三方授權交易紀錄，以及伺服器端推播裝置紀錄（含裝置推播 token；於多裝置登入或網頁版刪除時，其他裝置之推播紀錄不會於此流程自動清除）。",
+    "驗證與推播裝置歷史紀錄：保留 OTP 雜湊驗證紀錄、第三方授權交易紀錄，以及伺服器端推播裝置歷史紀錄（帳號刪除時會將該帳號全部活躍裝置標記為停用，不刪除資料列亦不清除裝置推播 token）。",
   accountDeletionRetentionPeriodNote:
     "上述保留資料之實際保留期間與屆期清理方式尚未定案，將由發版方決定後另行公告於正式隱私權政策。",
   accountDeletionUnpaidTitle: "有未結清款項或未完成行程時無法刪除",

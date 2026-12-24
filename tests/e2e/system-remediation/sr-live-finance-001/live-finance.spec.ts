@@ -11,7 +11,8 @@ import type { SrLiveFinanceLoadResult } from "./load-evidence";
  * Acceptance entry for parent task SR-LIVE-FINANCE-001 (one case per required
  * acceptance key). Offline: it only reads a submitted evidence file.
  *
- *   DRTS_LIVE_FINANCE_EVIDENCE_PATH   de-identified evidence bundle (JSON)
+ *   DRTS_LIVE_FINANCE_EVIDENCE_PATH   de-identified evidence bundle, or one raw
+ *                                     ECPay Stage `evidence.json` (JSON)
  *   DRTS_LIVE_FINANCE_CANDIDATE_SHA   candidate SHA, supplied independently of
  *                                     the bundle (or CANDIDATE_SHA)
  *
@@ -78,6 +79,27 @@ function evaluateInChildProcess(): SrLiveFinanceLoadResult {
   return result;
 }
 
+/** Lists each kind of evidence, because one gate can cover several of them. */
+function describeItems(
+  key: SrLiveFinanceRequiredAcceptanceKey,
+  { items }: SrLiveFinanceLoadResult,
+): string[] {
+  if (key === "issuer_eligibility_receipts") {
+    return [`issuer eligibility: ${items.issuerEligibility}`];
+  }
+  if (key !== "payment_recovery_reconciliation") {
+    return [];
+  }
+  return [
+    ...Object.entries(items.scenarios).map(
+      ([scenario, { status }]) => `scenario ${scenario}: ${status}`,
+    ),
+    `payment recovery: ${items.paymentRecovery}`,
+    `refund: ${items.refund}`,
+    `ERP reconciliation: ${items.erpReconciliation}`,
+  ];
+}
+
 test.describe("SR-LIVE-FINANCE-001 live finance acceptance", () => {
   for (const key of REQUIRED_KEYS) {
     test(`${key}: accepts only a real receipt bound to the candidate SHA`, () => {
@@ -85,6 +107,7 @@ test.describe("SR-LIVE-FINANCE-001 live finance acceptance", () => {
       const gate = result.gates[key];
       const summary = [
         `${key}: ${gate.status} (state: ${result.state})`,
+        ...describeItems(key, result).map((item) => `  * ${item}`),
         ...gate.codes.map((code) => `  - ${code}`),
       ].join("\n");
 
