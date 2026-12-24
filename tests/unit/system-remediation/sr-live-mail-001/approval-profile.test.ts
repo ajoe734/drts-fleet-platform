@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { TenantPrincipalRef } from "@drts/contracts";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import { toApiSuccessEnvelope } from "../../../../apps/api/src/common/api-envelope";
 import { PasswordPolicyService } from "../../../../apps/api/src/common/auth/password-policy.service";
@@ -7,6 +8,7 @@ import {
   TotpCodeReplayedError,
   TotpService,
 } from "../../../../apps/api/src/modules/auth/totp.service";
+import { resolveApprovalApproverUserIds } from "../../../../apps/api/src/modules/tenant-partner/tenant-approval-workflow";
 import {
   APPROVER_DISPLAY_NAME,
   APPROVER_ROLE_CODE,
@@ -38,13 +40,20 @@ const approvalRequestId =
   "approval-request-00000000-0000-0000-0000-000000000101";
 const totpSecret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const recoveryCode0 = "ABCD-EFGH-JKLM-NPQR";
+const regenRecoveryCode0 = "MNOP-QRST-UVWX-2345";
+const regenRecoveryCode1 = "YZ23-4567-89AB-CDEF";
 const inviteDeliveryId = "00000000-0000-0000-0000-000000000201";
 const newReqDeliveryId = "00000000-0000-0000-0000-000000000202";
 const reminderDeliveryId = "00000000-0000-0000-0000-000000000203";
 const decisionDeliveryId = "00000000-0000-0000-0000-000000000204";
 const pwdToken = "approver-pwd-session-secret-token";
 const totpToken = "approver-totp-session-secret-token";
+const probeTotpToken = "approver-totp-probe-session-secret-token";
 const recoveryToken = "approver-recovery-session-secret-token";
+const requestCreatedAt = "2026-12-24T21:00:01.000Z";
+const newReqAuditCreatedAt = "2026-12-24T21:00:01.050Z";
+const reminderAuditCreatedAt = "2026-12-24T21:00:01.066Z";
+const decisionAuditCreatedAt = "2026-12-24T21:00:02.000Z";
 const adminCreateProof = "stepup_admin_create_secret";
 const adminRoleProof = "stepup_admin_role_secret";
 const approverApproveProof = "stepup_approver_approve_secret";
@@ -85,17 +94,48 @@ const sentReceipt = (id: string): DeliveryReceipt => ({
   readback: { delivery_id: id, status: "sent" },
 });
 
+interface ServerState {
+  totpConfirmedInServer: boolean;
+  activeRecoveryCodes: string[];
+  rules: Array<{
+    ruleId: string;
+    tenantId: string;
+    ruleName: string;
+    activeFlag: boolean;
+    timeoutHoursOverride: number;
+  }>;
+}
+
 interface MockHarnessOptions {
   existingApprover?: Record<string, unknown>;
+  serverState?: ServerState;
+  disableFails?: boolean;
   failAt?:
     | "approver_login_totp"
     | "approval_observe_approaching_timeout"
-    | "approval_decide";
+    | "approval_decide"
+    | "rule_create_response_lost"
+    | "rule_create_bad_timeout"
+    | "rule_disable"
+    | "totp_confirm_response_lost"
+    | "totp_confirm_uncommitted"
+    | "pwd_login_bad_role"
+    | "totp_login_missing_otp_amr"
+    | "recovery_login_missing_otp_amr";
+}
+
+function createServerState(): ServerState {
+  return {
+    totpConfirmedInServer: false,
+    activeRecoveryCodes: [],
+    rules: [],
+  };
 }
 
 function createHarness(options: MockHarnessOptions = {}) {
   let mockNowMs = Date.UTC(2026, 11, 24, 21, 0, 0);
   const confirmStep = Math.floor(mockNowMs / 1000 / 30);
+  const server = options.serverState ?? createServerState();
   const calls: Array<{
     method: string;
     path: string;
@@ -111,6 +151,7 @@ function createHarness(options: MockHarnessOptions = {}) {
   let ruleDisabled = false;
   let totpCleared = false;
   let decidedByAuth = "";
+  let regenerateCalled = false;
 
   const fetchSpy = vi
     .spyOn(globalThis, "fetch")
@@ -221,7 +262,15 @@ function createHarness(options: MockHarnessOptions = {}) {
       }
       if (method === "POST" && path === "auth/tenant/password-login") {
         if (body?.recoveryCode) {
-          expect(body.recoveryCode).toBe(recoveryCode0);
+          const presented = String(body.recoveryCode);
+          if (!server.activeRecoveryCodes.includes(presented)) {
+            return new Response('{"error":{"code":"AUTH_FAILED"}}', {
+              status: 401,
+              headers: { "x-drts-candidate-sha": sha },
+            });
+          }
+          server.totpConfirmedInServer = false;
+          server.activeRecoveryCodes = [];
           totpCleared = true;
           events.push("login_recovery");
           return wire({
@@ -235,7 +284,10 @@ function createHarness(options: MockHarnessOptions = {}) {
               actorId: approverUserId,
               realm: "tenant",
               tenantId,
-              amr: ["pwd", "otp"],
+              amr:
+                options.failAt === "recovery_login_missing_otp_amr"
+                  ? ["pwd"]
+                  : ["pwd", "otp"],
             },
           });
         }
@@ -247,12 +299,30 @@ function createHarness(options: MockHarnessOptions = {}) {
               headers: { "x-drts-candidate-sha": sha },
             });
           }
+          if (!server.totpConfirmedInServer) {
+            events.push("login_totp_unconfirmed_pwd");
+            return wire({
+              accessToken: probeTotpToken,
+              profile: {
+                id: approverUserId,
+                tenantId,
+                roleCode: APPROVER_ROLE_CODE,
+              },
+              identity: {
+                actorId: approverUserId,
+                realm: "tenant",
+                tenantId,
+                amr: ["pwd"],
+              },
+            });
+          }
           expect(body.totpCode).toBe(
             generateTotpCode(totpSecret, confirmStep + 1),
           );
-          events.push("login_totp");
+          const isProbe = options.failAt === "totp_confirm_response_lost";
+          events.push(isProbe ? "login_totp_probe" : "login_totp");
           return wire({
-            accessToken: totpToken,
+            accessToken: isProbe ? probeTotpToken : totpToken,
             profile: {
               id: approverUserId,
               tenantId,
@@ -262,8 +332,18 @@ function createHarness(options: MockHarnessOptions = {}) {
               actorId: approverUserId,
               realm: "tenant",
               tenantId,
-              amr: ["pwd", "otp"],
+              amr:
+                options.failAt === "totp_login_missing_otp_amr"
+                  ? ["pwd"]
+                  : ["pwd", "otp"],
             },
+          });
+        }
+        if (server.totpConfirmedInServer) {
+          events.push("login_password_rejected_mfa");
+          return new Response('{"error":{"code":"AUTH_FAILED"}}', {
+            status: 401,
+            headers: { "x-drts-candidate-sha": sha },
           });
         }
         capturedPassword = String(body?.password ?? "");
@@ -273,7 +353,10 @@ function createHarness(options: MockHarnessOptions = {}) {
           profile: {
             id: approverUserId,
             tenantId,
-            roleCode: APPROVER_ROLE_CODE,
+            roleCode:
+              options.failAt === "pwd_login_bad_role"
+                ? "tenant_viewer"
+                : APPROVER_ROLE_CODE,
           },
           identity: {
             actorId: approverUserId,
@@ -295,19 +378,57 @@ function createHarness(options: MockHarnessOptions = {}) {
         expect(auth).toBe(`Bearer ${pwdToken}`);
         expect(body?.code).toBe(generateTotpCode(totpSecret, confirmStep));
         events.push("totp_confirm");
+        if (options.failAt === "totp_confirm_uncommitted") {
+          throw new Error("network reset before confirm commit");
+        }
+        server.totpConfirmedInServer = true;
+        server.activeRecoveryCodes = [recoveryCode0, "WXYZ-2345-6789-ABCD"];
+        if (options.failAt === "totp_confirm_response_lost") {
+          throw new Error("response lost after confirm commit");
+        }
         return wire({
-          recoveryCodes: [recoveryCode0, "WXYZ-2345-6789-ABCD"],
+          recoveryCodes: [...server.activeRecoveryCodes],
+        });
+      }
+      if (
+        method === "POST" &&
+        path === "auth/tenant/mfa/totp/recovery-codes/regenerate"
+      ) {
+        expect(auth).toBe(`Bearer ${probeTotpToken}`);
+        expect(server.totpConfirmedInServer).toBe(true);
+        regenerateCalled = true;
+        server.activeRecoveryCodes = [regenRecoveryCode0, regenRecoveryCode1];
+        events.push("totp_recovery_regenerate");
+        return wire({
+          recoveryCodes: [...server.activeRecoveryCodes],
+        });
+      }
+      if (method === "GET" && path === "tenant/approval-rules") {
+        events.push("rule_list");
+        return wire({
+          items: server.rules.map((rule) => ({ ...rule })),
         });
       }
       if (method === "POST" && path === "tenant/approval-rules") {
         createdRuleBody = body;
         events.push("rule_create");
+        server.rules.push({
+          ruleId,
+          tenantId,
+          ruleName: String(body?.ruleName ?? ""),
+          activeFlag: true,
+          timeoutHoursOverride: 1,
+        });
+        if (options.failAt === "rule_create_response_lost") {
+          throw new Error("response lost after rule create");
+        }
         return wire(
           {
             ruleId,
             tenantId,
             activeFlag: true,
-            timeoutHoursOverride: 1,
+            timeoutHoursOverride:
+              options.failAt === "rule_create_bad_timeout" ? 24 : 1,
           },
           201,
         );
@@ -316,6 +437,15 @@ function createHarness(options: MockHarnessOptions = {}) {
         method === "POST" &&
         path === `tenant/approval-rules/${ruleId}/disable`
       ) {
+        if (options.failAt === "rule_disable" || options.disableFails) {
+          events.push("rule_disable_failed");
+          return new Response('{"error":{"code":"DISABLE_FAILED"}}', {
+            status: 500,
+            headers: { "x-drts-candidate-sha": sha },
+          });
+        }
+        const target = server.rules.find((rule) => rule.ruleId === ruleId);
+        if (target) target.activeFlag = false;
         ruleDisabled = true;
         events.push("rule_disable");
         return wire({ ruleId, tenantId, activeFlag: false });
@@ -326,11 +456,28 @@ function createHarness(options: MockHarnessOptions = {}) {
         return wire({ bookingId, orderId, status: "created" }, 201);
       }
       if (method === "GET" && path === `tenant/bookings/${bookingId}`) {
+        // Real DB-backed booking detail returns [] for approvalRequestIds.
         return wire({
           bookingId,
           orderId,
           tenantId,
-          approvalRequestIds: [approvalRequestId],
+          approvalRequestIds: [],
+        });
+      }
+      if (method === "GET" && path === "tenant/approval-requests") {
+        expect(url.searchParams.get("bookingId")).toBe(bookingId);
+        return wire({
+          items: [
+            {
+              approvalRequestId,
+              tenantId,
+              bookingId,
+              orderId,
+              status: "pending",
+              resolvedApproverUserIds: [approverUserId],
+              createdAt: requestCreatedAt,
+            },
+          ],
         });
       }
       if (
@@ -344,6 +491,8 @@ function createHarness(options: MockHarnessOptions = {}) {
           orderId,
           status: "pending",
           resolvedApproverUserIds: [approverUserId],
+          createdAt: requestCreatedAt,
+          timeoutAt: "2026-12-24T22:00:01.000Z",
         });
       }
       if (method === "GET" && path === "audit") {
@@ -353,6 +502,7 @@ function createHarness(options: MockHarnessOptions = {}) {
             tenantId,
             resourceId: approvalRequestId,
             actionName: "approval_notification.new_request",
+            createdAt: newReqAuditCreatedAt,
             newValuesSummary: {
               bookingId,
               orderId,
@@ -373,6 +523,7 @@ function createHarness(options: MockHarnessOptions = {}) {
             tenantId,
             resourceId: approvalRequestId,
             actionName: "approval_notification.approaching_timeout",
+            createdAt: reminderAuditCreatedAt,
             newValuesSummary: {
               bookingId,
               orderId,
@@ -390,6 +541,7 @@ function createHarness(options: MockHarnessOptions = {}) {
             tenantId,
             resourceId: approvalRequestId,
             actionName: "approval_notification.approved",
+            createdAt: decisionAuditCreatedAt,
             newValuesSummary: {
               bookingId,
               orderId,
@@ -458,6 +610,8 @@ function createHarness(options: MockHarnessOptions = {}) {
       ruleDisabled,
       totpCleared,
       decidedByAuth,
+      regenerateCalled,
+      server,
     }),
     options: {
       runId: "run-1",
@@ -482,8 +636,11 @@ function assertNoSecrets(serialized: string, password: string) {
     "otpauth://",
     recoveryCode0,
     "WXYZ-2345-6789-ABCD",
+    regenRecoveryCode0,
+    regenRecoveryCode1,
     pwdToken,
     totpToken,
+    probeTotpToken,
     recoveryToken,
     adminCreateProof,
     adminRoleProof,
@@ -593,7 +750,7 @@ describe("runSelfProvisionedApproval", () => {
     expect(state.createdRuleBody).toMatchObject({
       action: "require_approval",
       approvalMode: "any_of",
-      approvers: [{ kind: "user", userId: approverUserId }],
+      approvers: [{ kind: "tenant_user", userId: approverUserId }],
       timeoutHoursOverride: 1,
       conditions: [
         {
@@ -602,6 +759,39 @@ describe("runSelfProvisionedApproval", () => {
           value: "sr-live-mail-001-run-1",
         },
       ],
+    });
+    const directory = {
+      hasUser: (userId: string) => userId === approverUserId,
+      listUserIdsByRole: () => [],
+      getCostCenterOwnerUserId: () => null,
+    };
+    expect(
+      resolveApprovalApproverUserIds(
+        {
+          approvers: state.createdRuleBody!.approvers as TenantPrincipalRef[],
+          escalationTarget: null,
+          bookingCostCenterCode: null,
+        },
+        directory,
+      ),
+    ).toEqual({
+      resolvedApproverUserIds: [approverUserId],
+      fallbackRecords: [],
+      unresolvedDescriptors: [],
+    });
+    expect(
+      resolveApprovalApproverUserIds(
+        {
+          approvers: [{ kind: "user", userId: approverUserId }],
+          escalationTarget: null,
+          bookingCostCenterCode: null,
+        },
+        directory,
+      ),
+    ).toEqual({
+      resolvedApproverUserIds: [],
+      fallbackRecords: [],
+      unresolvedDescriptors: [{ kind: "user", userId: approverUserId }],
     });
     expect(state.decidedByAuth).toBe(`Bearer ${recoveryToken}`);
     expect(state.ruleDisabled).toBe(true);
@@ -614,7 +804,31 @@ describe("runSelfProvisionedApproval", () => {
       ),
     ).toBe(false);
 
-    const serialized = JSON.stringify(redactObject(rec.finalize("passed")));
+    const bundle = rec.finalize("passed");
+    expect(bundle.trackedResources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "approval_request",
+          id: approvalRequestId,
+          metadata: expect.objectContaining({
+            created_at: requestCreatedAt,
+          }),
+        }),
+        expect.objectContaining({
+          type: "approval_approaching_timeout_timing",
+          id: reminderDeliveryId,
+          metadata: expect.objectContaining({
+            approval_request_created_at: requestCreatedAt,
+            new_request_audit_created_at: newReqAuditCreatedAt,
+            approaching_timeout_audit_created_at: reminderAuditCreatedAt,
+          }),
+        }),
+      ]),
+    );
+    const serialized = JSON.stringify(redactObject(bundle));
+    expect(serialized).toContain(
+      "does not prove Cloud Scheduler triggered this sweep",
+    );
     assertNoSecrets(serialized, state.capturedPassword);
     assertNoSecrets(
       JSON.stringify(consoleSpy.mock.calls) +
@@ -736,5 +950,150 @@ describe("runSelfProvisionedApproval", () => {
     ).rejects.toBeInstanceOf(MailboxObservationError);
     expect(harness.getState().ruleDisabled).toBe(true);
     expect(harness.revokeSessionFn).toHaveBeenCalledWith(origin, recoveryToken);
+  });
+
+  it("looks up and disables an active rule by runId name when POST tenant/approval-rules loses its response", async () => {
+    const harness = createHarness({ failAt: "rule_create_response_lost" });
+    const rec = recorder();
+    await expect(
+      runSelfProvisionedApproval(config, rec, harness.options),
+    ).rejects.toMatchObject({ stage: "approval_rule_create" });
+    expect(harness.events).toContain("rule_list");
+    expect(harness.getState().ruleDisabled).toBe(true);
+    expect(harness.getState().server.rules[0]?.activeFlag).toBe(false);
+    const serialized = JSON.stringify(redactObject(rec.finalize("failed")));
+    expect(serialized).toContain("approval_rule_disabled");
+  });
+
+  it("disables the created rule immediately when rule_id is returned but response validation fails", async () => {
+    const harness = createHarness({ failAt: "rule_create_bad_timeout" });
+    const rec = recorder();
+    await expect(
+      runSelfProvisionedApproval(config, rec, harness.options),
+    ).rejects.toMatchObject({ stage: "approval_rule_create" });
+    expect(harness.events).not.toContain("rule_list");
+    expect(harness.getState().ruleDisabled).toBe(true);
+  });
+
+  it.each([
+    ["pwd_login_bad_role", "approver_login_password", [pwdToken]],
+    ["totp_login_missing_otp_amr", "approver_login_totp", [pwdToken, totpToken]],
+    [
+      "recovery_login_missing_otp_amr",
+      "approver_totp_reset",
+      [totpToken, recoveryToken],
+    ],
+  ] as const)(
+    "revokes issued session token even when response assertion fails (%s)",
+    async (failAt, expectedStage, expectedTokens) => {
+      const harness = createHarness({ failAt });
+      await expect(
+        runSelfProvisionedApproval(config, recorder(), harness.options),
+      ).rejects.toMatchObject({ stage: expectedStage });
+      for (const token of expectedTokens) {
+        expect(harness.revokeSessionFn).toHaveBeenCalledWith(origin, token);
+      }
+    },
+  );
+
+  it("recovers from a lost TOTP confirm response via regenerate + recovery code so the next run succeeds", async () => {
+    const serverState = createServerState();
+    const run1 = createHarness({
+      serverState,
+      failAt: "totp_confirm_response_lost",
+    });
+    const rec1 = recorder();
+    await expect(
+      runSelfProvisionedApproval(config, rec1, run1.options),
+    ).rejects.toMatchObject({ stage: "approver_totp_confirm" });
+
+    expect(run1.getState().regenerateCalled).toBe(true);
+    expect(run1.getState().totpCleared).toBe(true);
+    expect(serverState.totpConfirmedInServer).toBe(false);
+    expect(run1.revokeSessionFn).toHaveBeenCalledWith(origin, pwdToken);
+    expect(run1.revokeSessionFn).toHaveBeenCalledWith(origin, probeTotpToken);
+    expect(run1.revokeSessionFn).toHaveBeenCalledWith(origin, recoveryToken);
+    assertNoSecrets(
+      JSON.stringify(redactObject(rec1.finalize("failed"))),
+      run1.getState().capturedPassword,
+    );
+    vi.restoreAllMocks();
+
+    const run2 = createHarness({
+      serverState,
+      existingApprover: {
+        userId: approverUserId,
+        tenantId,
+        email: approverEmail,
+        displayName: APPROVER_DISPLAY_NAME,
+        roleCode: APPROVER_ROLE_CODE,
+        status: "active",
+      },
+    });
+    const id = await runSelfProvisionedApproval(
+      config,
+      recorder(),
+      run2.options,
+    );
+    expect(id).toBe(approvalRequestId);
+    expect(run2.getState().totpCleared).toBe(true);
+    expect(run2.getState().ruleDisabled).toBe(true);
+  });
+
+  it("does not regenerate recovery codes when TOTP confirm failed before committing on the server", async () => {
+    const serverState = createServerState();
+    const run1 = createHarness({
+      serverState,
+      failAt: "totp_confirm_uncommitted",
+    });
+    await expect(
+      runSelfProvisionedApproval(config, recorder(), run1.options),
+    ).rejects.toMatchObject({ stage: "approver_totp_confirm" });
+
+    expect(run1.getState().regenerateCalled).toBe(false);
+    expect(serverState.totpConfirmedInServer).toBe(false);
+    expect(run1.revokeSessionFn).toHaveBeenCalledWith(origin, pwdToken);
+    expect(run1.revokeSessionFn).toHaveBeenCalledWith(origin, probeTotpToken);
+    vi.restoreAllMocks();
+
+    const run2 = createHarness({
+      serverState,
+      existingApprover: {
+        userId: approverUserId,
+        tenantId,
+        email: approverEmail,
+        displayName: APPROVER_DISPLAY_NAME,
+        roleCode: APPROVER_ROLE_CODE,
+        status: "active",
+      },
+    });
+    await expect(
+      runSelfProvisionedApproval(config, recorder(), run2.options),
+    ).resolves.toBe(approvalRequestId);
+  });
+
+  it("records cleanup failure metadata when disabling the rule fails without primary error", async () => {
+    const harness = createHarness({ failAt: "rule_disable" });
+    const rec = recorder();
+    await expect(
+      runSelfProvisionedApproval(config, rec, harness.options),
+    ).rejects.toMatchObject({ stage: "approval_cleanup" });
+    const serialized = JSON.stringify(redactObject(rec.finalize("failed")));
+    expect(serialized).toContain("approval_cleanup_failed");
+    expect(serialized).toContain("rule_disable_failed");
+  });
+
+  it("records cleanup failure metadata while preserving primary approval_decide stage", async () => {
+    const harness = createHarness({
+      failAt: "approval_decide",
+      disableFails: true,
+    });
+    const rec = recorder();
+    await expect(
+      runSelfProvisionedApproval(config, rec, harness.options),
+    ).rejects.toMatchObject({ stage: "approval_decide" });
+    const serialized = JSON.stringify(redactObject(rec.finalize("failed")));
+    expect(serialized).toContain("approval_cleanup_failed");
+    expect(serialized).toContain("rule_disable_failed");
   });
 });

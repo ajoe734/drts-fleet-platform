@@ -10,10 +10,15 @@
  *    code via password-login so Postgres deletes the TOTP credential while
  *    yielding the `amr: ["pwd", "otp"]` session used for approval step-up.
  * 3. Creates a single task-owned approval rule (`timeoutHoursOverride: 1`)
- *    targeting only the +approve user, creates one synthetic booking matching
- *    that rule, waits for `new_request` and real Scheduler-triggered
- *    `approaching_timeout` audit + sent receipts, then approves from +approve's
- *    own session and waits for the decision notification receipt.
+ *    targeting only the +approve user (`kind: "tenant_user"`), creates one
+ *    synthetic booking matching that rule, waits for `new_request` and
+ *    `approaching_timeout` audit + sent receipts from the product's own
+ *    approval-timeout sweep (creation-time sweep at
+ *    `tenant-partner.service.ts:3940`, 60s in-process interval, or external
+ *    Cloud Scheduler — without mutating clocks or calling `/internal/*`;
+ *    audit timestamps do not prove Cloud Scheduler triggered the sweep), then
+ *    approves from +approve's own session and waits for the decision
+ *    notification receipt.
  * 4. Always disables the created rule, clears TOTP if left confirmed, and
  *    revokes every issued approver session in `finally` before delegating
  *    three-mail verification to the existing `observeApproval`.
@@ -261,7 +266,12 @@ function redactObservation(
   return safe;
 }
 
-function findAuditDeliveryId(
+interface AuditDeliveryMatch {
+  deliveryId: string;
+  auditCreatedAt: string;
+}
+
+function findAuditDeliveryMatch(
   items: Wire[],
   params: {
     tenantId: string;
@@ -271,7 +281,7 @@ function findAuditDeliveryId(
     templateKey: "new_request" | "approaching_timeout" | "approved";
     approverUserId: string;
   },
-): string | null {
+): AuditDeliveryMatch | null {
   const logs = items.filter(
     (log) =>
       log.tenant_id === params.tenantId &&
@@ -280,6 +290,11 @@ function findAuditDeliveryId(
   );
   if (logs.length === 0) return null;
   assert(logs.length === 1, "Ambiguous approval notification audit entries");
+  const auditCreatedAt = logs[0]!.created_at;
+  assert(
+    typeof auditCreatedAt === "string" && auditCreatedAt.length > 0,
+    "Missing approval notification audit timestamp",
+  );
   const summary = logs[0]!.new_values_summary as Wire | undefined;
   assert(
     summary &&
@@ -298,7 +313,10 @@ function findAuditDeliveryId(
       typeof recipients[0]!.delivery_id === "string",
     "Approval audit recipient mismatch",
   );
-  return recipients[0]!.delivery_id as string;
+  return {
+    deliveryId: recipients[0]!.delivery_id as string,
+    auditCreatedAt,
+  };
 }
 
 async function pollForAuditDelivery(
@@ -315,18 +333,18 @@ async function pollForAuditDelivery(
   intervalMs: number,
   nowMs: () => number,
   sleep: (ms: number) => Promise<void>,
-): Promise<string> {
+): Promise<AuditDeliveryMatch> {
   const deadline = nowMs() + waitMs;
   for (;;) {
     const audit = await apiCall(config, recorder, "audit", {
       token: config.roleSessionToken,
     });
     assert(Array.isArray(audit.items), "Missing actual approval audit");
-    const deliveryId = findAuditDeliveryId(audit.items as Wire[], {
+    const match = findAuditDeliveryMatch(audit.items as Wire[], {
       tenantId: config.tenantId,
       ...params,
     });
-    if (deliveryId) return deliveryId;
+    if (match) return match;
     const remaining = deadline - nowMs();
     if (remaining <= 0) {
       throw new Error(
@@ -374,16 +392,25 @@ export async function runSelfProvisionedApproval(
 
   const approverEmail = deriveApproverEmail(config.authorizedRecipient);
   const runMarker = `sr-live-mail-001-${runId}`;
+  const ruleName = `SR-LIVE-MAIL-001 live approval (${runId})`;
 
   let currentStage: ApprovalProfileStage = "approver_invite";
+  let ruleCreateAttempted = false;
   let createdRuleId: string | null = null;
   let approvalRequestId = "";
+  let totpConfirmAttempted = false;
+  let totpConfirmStep: number | null = null;
   let totpConfirmed = false;
   let totpCleared = false;
   let ephemeralPassword: string | null = null;
   let totpSecret: string | null = null;
   let recoveryCode: string | null = null;
   const activeApproverTokens = new Set<string>();
+  const trackApproverToken = (wire: Wire): void => {
+    if (typeof wire.access_token === "string" && wire.access_token.length > 0) {
+      activeApproverTokens.add(wire.access_token);
+    }
+  };
   let caughtError: unknown = null;
   let hasCaughtError = false;
   let cleanupFailed = false;
@@ -542,6 +569,7 @@ export async function runSelfProvisionedApproval(
         },
       },
     );
+    trackApproverToken(pwdLogin);
     const pwdProfile = pwdLogin.profile as Wire | undefined;
     const pwdIdentity = pwdLogin.identity as Wire | undefined;
     assert(
@@ -555,7 +583,6 @@ export async function runSelfProvisionedApproval(
       "Invalid +approve password-login session",
     );
     const passwordSessionToken = pwdLogin.access_token;
-    activeApproverTokens.add(passwordSessionToken);
 
     // 4. Enroll TOTP for the +approve principal.
     currentStage = "approver_totp_enroll";
@@ -580,6 +607,8 @@ export async function runSelfProvisionedApproval(
     // 5. Confirm TOTP at current step (offset 0).
     currentStage = "approver_totp_confirm";
     const confirmStep = Math.floor(nowMs() / 1000 / TOTP_STEP_SECONDS);
+    totpConfirmStep = confirmStep;
+    totpConfirmAttempted = true;
     const confirmCode = generateTotpCode(totpSecret, confirmStep);
     const confirmed = await apiCall(
       config,
@@ -591,6 +620,14 @@ export async function runSelfProvisionedApproval(
       },
     );
     const codes = confirmed.recovery_codes;
+    if (
+      Array.isArray(codes) &&
+      typeof codes[0] === "string" &&
+      codes[0].length > 0
+    ) {
+      totpConfirmed = true;
+      recoveryCode = codes[0];
+    }
     assert(
       Array.isArray(codes) &&
         codes.length > 0 &&
@@ -598,8 +635,6 @@ export async function runSelfProvisionedApproval(
         codes[0].length > 0,
       "Missing TOTP recovery codes",
     );
-    totpConfirmed = true;
-    recoveryCode = codes[0];
 
     // 6. Verify TOTP login at confirmStep + 1 (anti-replay requires strictly newer step).
     currentStage = "approver_login_totp";
@@ -617,6 +652,7 @@ export async function runSelfProvisionedApproval(
         },
       },
     );
+    trackApproverToken(totpLogin);
     const totpIdentity = totpLogin.identity as Wire | undefined;
     assert(
       typeof totpLogin.access_token === "string" &&
@@ -627,7 +663,6 @@ export async function runSelfProvisionedApproval(
       "Invalid +approve TOTP login session",
     );
     const totpSessionToken = totpLogin.access_token;
-    activeApproverTokens.add(totpSessionToken);
     totpSecret = null;
 
     await revokeSessionFn(config.apiOrigin, passwordSessionToken);
@@ -649,6 +684,7 @@ export async function runSelfProvisionedApproval(
         },
       },
     );
+    trackApproverToken(recoveryLogin);
     const recoveryIdentity = recoveryLogin.identity as Wire | undefined;
     assert(
       typeof recoveryLogin.access_token === "string" &&
@@ -661,17 +697,17 @@ export async function runSelfProvisionedApproval(
     totpCleared = true;
     recoveryCode = null;
     const approverSessionToken = recoveryLogin.access_token;
-    activeApproverTokens.add(approverSessionToken);
 
     await revokeSessionFn(config.apiOrigin, totpSessionToken);
     activeApproverTokens.delete(totpSessionToken);
 
     // 8. Create a single task-owned approval rule with 1h timeout override.
     currentStage = "approval_rule_create";
+    ruleCreateAttempted = true;
     const rule = await apiCall(config, recorder, "tenant/approval-rules", {
       token: config.roleSessionToken,
       body: {
-        ruleName: `SR-LIVE-MAIL-001 live approval (${runId})`,
+        ruleName,
         description:
           "Task-owned single-recipient approval rule for SR-LIVE-MAIL-001; disabled at teardown.",
         priority: 1,
@@ -685,10 +721,13 @@ export async function runSelfProvisionedApproval(
         ],
         action: "require_approval",
         approvalMode: "any_of",
-        approvers: [{ kind: "user", userId: approverUserId }],
+        approvers: [{ kind: "tenant_user", userId: approverUserId }],
         timeoutHoursOverride: 1,
       },
     });
+    if (typeof rule.rule_id === "string" && rule.rule_id.length > 0) {
+      createdRuleId = rule.rule_id;
+    }
     assert(
       typeof rule.rule_id === "string" &&
         rule.tenant_id === config.tenantId &&
@@ -696,8 +735,7 @@ export async function runSelfProvisionedApproval(
         rule.timeout_hours_override === 1,
       "Invalid created approval rule",
     );
-    createdRuleId = rule.rule_id;
-    recorder.recordResourceId("approval_rule", createdRuleId, {
+    recorder.recordResourceId("approval_rule", rule.rule_id, {
       run_marker: runMarker,
       timeout_hours_override: 1,
       approver_user_id: approverUserId,
@@ -744,20 +782,21 @@ export async function runSelfProvisionedApproval(
       run_marker: runMarker,
     });
 
-    const bookingDetail = await apiCall(
+    const listedRequests = await apiCall(
       config,
       recorder,
-      `tenant/bookings/${encodeURIComponent(bookingId)}`,
+      `tenant/approval-requests?bookingId=${encodeURIComponent(bookingId)}`,
       { token: config.roleSessionToken },
     );
-    const requestIds = bookingDetail.approval_request_ids;
+    const requestItems = listedRequests.items;
     assert(
-      Array.isArray(requestIds) &&
-        requestIds.length === 1 &&
-        typeof requestIds[0] === "string",
+      Array.isArray(requestItems) &&
+        requestItems.length === 1 &&
+        typeof (requestItems[0] as Wire | undefined)?.approval_request_id ===
+          "string",
       "Booking did not produce exactly one approval request",
     );
-    approvalRequestId = requestIds[0];
+    approvalRequestId = (requestItems[0] as Wire).approval_request_id as string;
 
     const requestRecord = await apiCall(
       config,
@@ -765,12 +804,15 @@ export async function runSelfProvisionedApproval(
       `tenant/approval-requests/${encodeURIComponent(approvalRequestId)}`,
       { token: config.roleSessionToken },
     );
+    const requestCreatedAt = requestRecord.created_at;
     const resolvedApprovers = requestRecord.resolved_approver_user_ids;
     assert(
       requestRecord.tenant_id === config.tenantId &&
         requestRecord.booking_id === bookingId &&
         requestRecord.order_id === orderId &&
         requestRecord.status === "pending" &&
+        typeof requestCreatedAt === "string" &&
+        requestCreatedAt.length > 0 &&
         Array.isArray(resolvedApprovers) &&
         resolvedApprovers.length === 1 &&
         resolvedApprovers[0] === approverUserId,
@@ -780,11 +822,15 @@ export async function runSelfProvisionedApproval(
       booking_id: bookingId,
       order_id: orderId,
       approver_user_id: approverUserId,
+      created_at: requestCreatedAt,
+      ...(typeof requestRecord.timeout_at === "string"
+        ? { timeout_at: requestRecord.timeout_at }
+        : {}),
     });
 
     // 10. Observe new_request audit and provider receipt.
     currentStage = "approval_observe_new_request";
-    const newRequestDeliveryId = await pollForAuditDelivery(
+    const newRequestMatch = await pollForAuditDelivery(
       config,
       recorder,
       {
@@ -803,12 +849,15 @@ export async function runSelfProvisionedApproval(
       config,
       recorder,
       pollDeliveryReceiptFn,
-      newRequestDeliveryId,
+      newRequestMatch.deliveryId,
     );
 
-    // 11. Wait for real Scheduler-triggered approaching_timeout (no clock edits, no /internal/*).
+    // 11. Wait for approaching_timeout from the product's own approval-timeout
+    //     sweep (creation-time sweep, 60s in-process interval, or external
+    //     scheduler; no clock edits, no /internal/*). Audit timing does not
+    //     prove Cloud Scheduler triggered this sweep.
     currentStage = "approval_observe_approaching_timeout";
-    const reminderDeliveryId = await pollForAuditDelivery(
+    const reminderMatch = await pollForAuditDelivery(
       config,
       recorder,
       {
@@ -823,11 +872,23 @@ export async function runSelfProvisionedApproval(
       nowMs,
       sleep,
     );
+    recorder.recordResourceId(
+      "approval_approaching_timeout_timing",
+      reminderMatch.deliveryId,
+      {
+        approval_request_id: approvalRequestId,
+        approval_request_created_at: requestCreatedAt,
+        new_request_audit_created_at: newRequestMatch.auditCreatedAt,
+        approaching_timeout_audit_created_at: reminderMatch.auditCreatedAt,
+        trigger_source_note:
+          "Observed from product approval-timeout sweep (creation-time sweep, 60s in-process interval, or external scheduler); audit timestamp alone does not prove Cloud Scheduler triggered this sweep.",
+      },
+    );
     await ensureSentReceipt(
       config,
       recorder,
       pollDeliveryReceiptFn,
-      reminderDeliveryId,
+      reminderMatch.deliveryId,
     );
 
     // 12. Decide from +approve's own session with a step-up proof, then observe decision receipt.
@@ -856,7 +917,7 @@ export async function runSelfProvisionedApproval(
       "Approval decision did not resolve request to approved",
     );
 
-    const decisionDeliveryId = await pollForAuditDelivery(
+    const decisionMatch = await pollForAuditDelivery(
       config,
       recorder,
       {
@@ -875,18 +936,52 @@ export async function runSelfProvisionedApproval(
       config,
       recorder,
       pollDeliveryReceiptFn,
-      decisionDeliveryId,
+      decisionMatch.deliveryId,
     );
   } catch (error) {
     hasCaughtError = true;
     caughtError = error;
   } finally {
+    const ruleIdsToDisable = new Set<string>();
     if (createdRuleId) {
+      ruleIdsToDisable.add(createdRuleId);
+    } else if (ruleCreateAttempted) {
+      try {
+        const listedRules = await apiCall(
+          config,
+          recorder,
+          "tenant/approval-rules",
+          { token: config.roleSessionToken },
+        );
+        assert(
+          Array.isArray(listedRules.items),
+          "Missing approval rule list during cleanup",
+        );
+        for (const item of listedRules.items as Wire[]) {
+          if (
+            item.tenant_id === config.tenantId &&
+            item.rule_name === ruleName &&
+            item.active_flag === true &&
+            typeof item.rule_id === "string" &&
+            item.rule_id.length > 0
+          ) {
+            ruleIdsToDisable.add(item.rule_id);
+          }
+        }
+      } catch {
+        cleanupFailed = true;
+        recorder.recordResourceId("approval_cleanup_failed", runId, {
+          reason: "rule_lookup_failed",
+        });
+      }
+    }
+
+    for (const ruleId of ruleIdsToDisable) {
       try {
         const disabled = await apiCall(
           config,
           recorder,
-          `tenant/approval-rules/${encodeURIComponent(createdRuleId)}/disable`,
+          `tenant/approval-rules/${encodeURIComponent(ruleId)}/disable`,
           {
             token: config.roleSessionToken,
             body: {},
@@ -896,9 +991,80 @@ export async function runSelfProvisionedApproval(
           disabled.active_flag === false,
           "Approval rule disable did not confirm inactive state",
         );
-        recorder.recordResourceId("approval_rule_disabled", createdRuleId);
+        recorder.recordResourceId("approval_rule_disabled", ruleId);
       } catch {
         cleanupFailed = true;
+        recorder.recordResourceId("approval_cleanup_failed", ruleId, {
+          reason: "rule_disable_failed",
+        });
+      }
+    }
+
+    if (
+      totpConfirmAttempted &&
+      !totpConfirmed &&
+      !totpCleared &&
+      totpSecret &&
+      ephemeralPassword &&
+      totpConfirmStep !== null
+    ) {
+      try {
+        const cleanupStep = Math.max(
+          totpConfirmStep + 1,
+          Math.floor(nowMs() / 1000 / TOTP_STEP_SECONDS),
+        );
+        const probeLogin = await apiCall(
+          config,
+          recorder,
+          "auth/tenant/password-login",
+          {
+            body: {
+              email: approverEmail,
+              password: ephemeralPassword,
+              tenantId: config.tenantId,
+              totpCode: generateTotpCode(totpSecret, cleanupStep),
+            },
+          },
+        );
+        trackApproverToken(probeLogin);
+        const probeIdentity = probeLogin.identity as Wire | undefined;
+        const probeAmr = Array.isArray(probeIdentity?.amr)
+          ? probeIdentity.amr
+          : [];
+        if (probeAmr.includes("otp")) {
+          assert(
+            typeof probeLogin.access_token === "string" &&
+              probeLogin.access_token.length > 0,
+            "Missing TOTP probe session token during cleanup",
+          );
+          const regenerated = await apiCall(
+            config,
+            recorder,
+            "auth/tenant/mfa/totp/recovery-codes/regenerate",
+            {
+              token: probeLogin.access_token,
+              body: {},
+            },
+          );
+          const regenCodes = regenerated.recovery_codes;
+          assert(
+            Array.isArray(regenCodes) &&
+              regenCodes.length > 0 &&
+              typeof regenCodes[0] === "string" &&
+              regenCodes[0].length > 0,
+            "Missing regenerated TOTP recovery codes during cleanup",
+          );
+          totpConfirmed = true;
+          recoveryCode = regenCodes[0];
+        } else {
+          // Server returned amr without "otp" (["pwd"]), proving confirm did not take effect.
+          totpCleared = true;
+        }
+      } catch {
+        cleanupFailed = true;
+        recorder.recordResourceId("approval_cleanup_failed", runId, {
+          reason: "totp_confirm_recovery_failed",
+        });
       }
     }
 
@@ -917,12 +1083,13 @@ export async function runSelfProvisionedApproval(
             },
           },
         );
-        if (typeof cleared.access_token === "string" && cleared.access_token) {
-          activeApproverTokens.add(cleared.access_token);
-        }
+        trackApproverToken(cleared);
         totpCleared = true;
       } catch {
         cleanupFailed = true;
+        recorder.recordResourceId("approval_cleanup_failed", runId, {
+          reason: "totp_clear_failed",
+        });
       }
     }
 
@@ -931,6 +1098,9 @@ export async function runSelfProvisionedApproval(
         await revokeSessionFn(config.apiOrigin, token);
       } catch {
         cleanupFailed = true;
+        recorder.recordResourceId("approval_cleanup_failed", runId, {
+          reason: "session_revoke_failed",
+        });
       } finally {
         activeApproverTokens.delete(token);
       }

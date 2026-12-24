@@ -60,7 +60,7 @@ describe("self-provisioned approval identity prerequisite", () => {
         ruleIds: [],
         status: "pending",
         approvalMode: "any_of",
-        approvers: [{ kind: "user", userId: approver }],
+        approvers: [{ kind: "tenant_user", userId: approver }],
         resolvedApproverUserIds: [approver],
         previousApprovers: [],
         decisions: [],
