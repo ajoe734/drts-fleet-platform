@@ -50,10 +50,12 @@ describe("overdue sweep (in-memory repository)", () => {
       updatedAt: PAST,
     } as never);
     await repo.ensureRoleBindingRecord({
-      roleBindingId: "m_t:tenant_admin",
+      roleBindingId: "m_t:tenant_viewer",
       sourceRef: "s_b_t",
       membershipId: "m_t",
-      roleCode: "tenant_admin",
+      // The tenant's only administrator would be kept; see
+      // access-review-remediation.pg.test.ts.
+      roleCode: "tenant_viewer",
       grantedByPrincipalId: null,
       approvalId: null,
       validFrom: PAST,

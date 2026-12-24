@@ -10,19 +10,66 @@ import {
 } from "@nestjs/common";
 
 import type { PoolClient } from "pg";
-import type {
-  AccessReviewCampaignRecord,
-  AccessReviewEvidenceRecord,
-  AccessReviewItemRecord,
-  CanonicalIdentityRoleBindingRecord,
-  CreateAccessReviewCampaignCommand,
-  IamAccessReviewDecisionCommand,
-  IdentityContext,
+import {
+  IAM_FLEET_ROLE_POLICY_DEFINITIONS,
+  IAM_TENANT_ROLE_POLICY_DEFINITIONS,
+  type AccessReviewCampaignRecord,
+  type AccessReviewDecisionErrorCode,
+  type AccessReviewEvidenceRecord,
+  type AccessReviewItemRecord,
+  type AccessReviewItemRemediation,
+  type CanonicalIdentityMembershipRecord,
+  type CanonicalIdentityRoleBindingRecord,
+  type CreateAccessReviewCampaignCommand,
+  type IamAccessReviewDecisionCommand,
+  type IdentityContext,
+  type TenantUserRoleRecord,
 } from "@drts/contracts";
 
+import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
+import { DEFAULT_ROLE_SCOPES } from "../auth/iap-subject.adapter";
 import { SecurityEventsService } from "../security-events/security-events.service";
 import { IdentityRepository } from "./identity.repository";
+import {
+  ADMIN_ROLES,
+  governanceLockKey,
+  lastAdminProtectionError,
+} from "./privileged-role-governance.service";
+
+/** A review decision about one tenant user. */
+export interface TenantRoleReviewChange {
+  tenantId: string;
+  userId: string;
+  /** The role put up for review, or null for a membership without a role. */
+  reviewedRoleCode: string | null;
+  /** The lower role to give, or null to take the access away. */
+  reducedRoleCode: string | null;
+  /** The person deciding, or null for the overdue sweep. */
+  reviewer: IdentityContext | null;
+}
+
+export interface TenantRoleReviewPlan {
+  before: Pick<TenantUserRoleRecord, "roleCode" | "status">;
+  next: TenantUserRoleRecord;
+  apply(): Promise<void>;
+  /** Runs once the review's transaction is committed. */
+  onCommitted(): void;
+}
+
+/**
+ * Owner of the tenant users. A tenant login takes its role from their table,
+ * not from iam.identity_role_bindings, so a review has to change that table in
+ * the same transaction. TenantPartnerModule registers it, because that module
+ * already depends on this one.
+ */
+export interface TenantRoleAuthority {
+  /** Locks and checks; nothing is written before `apply`. */
+  planAccessReviewChange(
+    change: TenantRoleReviewChange,
+    client?: PoolClient,
+  ): Promise<TenantRoleReviewPlan>;
+}
 
 export interface AccessReviewCampaignQuery {
   realm?: string | undefined;
@@ -117,6 +164,114 @@ function membershipRealmForCampaign(realm: string): string {
   return realm === "operations" ? "ops" : realm;
 }
 
+/**
+ * The roles a review may hand out in each realm, with the permissions a login
+ * gives them. `ops_observer` is left out on purpose: the workforce login does
+ * not accept it, so "reducing" to it would lock the account out.
+ */
+function assignableRoles(
+  membershipRealm: string,
+): ReadonlyArray<{ roleCode: string; scopes: readonly string[] }> {
+  const workforce = (roleCodes: readonly string[]) =>
+    roleCodes.map((roleCode) => ({
+      roleCode,
+      scopes: DEFAULT_ROLE_SCOPES[roleCode] ?? [],
+    }));
+  switch (membershipRealm) {
+    case "platform":
+      return workforce([
+        "superadmin",
+        "platform_admin",
+        "admin",
+        "security_admin",
+        "viewer",
+      ]);
+    case "ops":
+      return workforce(["ops_user", "operator"]);
+    case "tenant":
+      return IAM_TENANT_ROLE_POLICY_DEFINITIONS;
+    case "partner":
+      return IAM_FLEET_ROLE_POLICY_DEFINITIONS;
+    default:
+      return [];
+  }
+}
+
+/** Roles of the same realm whose permissions are a strict subset. */
+function reducibleRoleCodes(
+  membershipRealm: string,
+  roleCode: string,
+): string[] {
+  const roles = assignableRoles(membershipRealm);
+  const current = roles.find((role) => role.roleCode === roleCode);
+  if (!current) return [];
+  const held = new Set(current.scopes);
+  return roles
+    .filter(({ scopes }) => {
+      const lower = new Set(scopes);
+      return (
+        lower.size > 0 &&
+        lower.size < held.size &&
+        [...lower].every((scope) => held.has(scope))
+      );
+    })
+    .map((role) => role.roleCode);
+}
+
+/** `admin` is the older name of platform_admin and signs in with its scopes. */
+const PROTECTED_ADMIN_ROLE_CODES = [...ADMIN_ROLES, "admin"];
+
+// google-workload-identity.adapter.ts writes this prefix, and re-opens these
+// roles from the environment's registry on every authentication.
+const ENVIRONMENT_MANAGED_SOURCE_PREFIX = "google_workload_identity:";
+
+function isEnvironmentManaged(
+  membership: { sourceRef: string | null },
+  binding: { sourceRef: string | null } | undefined,
+): boolean {
+  return [membership, binding].some((entry) =>
+    entry?.sourceRef?.startsWith(ENVIRONMENT_MANAGED_SOURCE_PREFIX),
+  );
+}
+
+function hasEnded(
+  binding: CanonicalIdentityRoleBindingRecord,
+  nowMs: number,
+): boolean {
+  return Boolean(binding.validTo) && Date.parse(binding.validTo!) <= nowMs;
+}
+
+function decisionError(
+  status: number,
+  code: AccessReviewDecisionErrorCode,
+  message: string,
+  item: AccessReviewItemRecord,
+): ApiRequestError {
+  return new ApiRequestError(status, code, message, {
+    reviewId: item.reviewId,
+    roleCode: item.roleCode,
+  });
+}
+
+const roleChanged = (item: AccessReviewItemRecord) =>
+  decisionError(
+    409,
+    "ACCESS_REVIEW_ROLE_CHANGED",
+    "The account's role is no longer the one put up for review. Start a new review for its current role.",
+    item,
+  );
+
+type ReviewedRoleChange =
+  { kind: "remove" } | { kind: "reduce"; roleCode: string };
+
+interface RemediationOutcome {
+  changedAt: string;
+  /** What the change replaced, for the evidence: ids and codes, never PII. */
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  onCommitted: () => void;
+}
+
 @Injectable()
 export class AccessReviewService {
   private readonly logger = new Logger(AccessReviewService.name);
@@ -131,11 +286,17 @@ export class AccessReviewService {
     AccessReviewEvidenceRecord
   >();
 
+  private tenantRoleAuthority: TenantRoleAuthority | null = null;
+
   constructor(
     private readonly identityRepository: IdentityRepository,
     @Optional() private readonly databaseService?: DatabaseService,
     @Optional() private readonly securityEventsService?: SecurityEventsService,
   ) {}
+
+  registerTenantRoleAuthority(authority: TenantRoleAuthority): void {
+    this.tenantRoleAuthority = authority;
+  }
 
   private isEnabled(): boolean {
     return this.databaseService?.isEnabled() ?? false;
@@ -412,7 +573,10 @@ export class AccessReviewService {
       });
     }
 
-    return { campaign, items };
+    return {
+      campaign,
+      items: await this.withRemediation(items, campaign.realm),
+    };
   }
 
   async getCampaign(
@@ -441,50 +605,12 @@ export class AccessReviewService {
         );
         const row = campRes.rows[0];
         if (row) {
-          campaign = (row.record as AccessReviewCampaignRecord) || {
-            campaignId: row.campaign_id,
-            title: row.title,
-            realm: row.realm as any,
-            tenantId: row.tenant_id,
-            targetRoleFamily: row.target_role_family,
-            reviewerPrincipalId: row.reviewer_principal_id,
-            status: row.status as any,
-            deadlineAt: row.deadline_at,
-            overduePolicy: row.overdue_policy as any,
-            createdAt: row.created_at,
-            updatedAt: row.updated_at,
-          };
-
+          campaign = this.toCampaign(row);
           const itemsRes = await client.query<PersistedItemRow>(
-            `SELECT * FROM iam.access_review_items WHERE campaign_id = $1`,
+            `SELECT * FROM iam.access_review_items WHERE campaign_id = $1 ORDER BY created_at, review_id`,
             [campaignId],
           );
-          items = itemsRes.rows
-            .map((r) => {
-              if (!r) return null;
-              return (
-                (r.record as AccessReviewItemRecord) || {
-                  reviewId: r.review_id,
-                  campaignId: r.campaign_id,
-                  targetPrincipalId: r.target_principal_id,
-                  membershipId: r.membership_id,
-                  roleBindingId: r.role_binding_id,
-                  tenantId: r.tenant_id,
-                  roleCode: r.role_code,
-                  status: r.status as any,
-                  decision: r.decision as any,
-                  reducedRoleCode: r.reduced_role_code,
-                  decisionByPrincipalId: r.decision_by_principal_id,
-                  decidedAt: r.decided_at,
-                  remediatedAt: r.remediated_at,
-                  sessionRevoked: r.session_revoked,
-                  version: Number(r.version),
-                  createdAt: r.created_at,
-                  updatedAt: r.updated_at,
-                }
-              );
-            })
-            .filter((i): i is AccessReviewItemRecord => i !== null);
+          items = itemsRes.rows.map((itemRow) => this.toItem(itemRow));
         }
       } finally {
         client.release();
@@ -499,7 +625,135 @@ export class AccessReviewService {
 
     this.checkTenantBoundary(actor, campaign.tenantId);
 
-    return { campaign, items };
+    return {
+      campaign,
+      items: await this.withRemediation(items, campaign.realm),
+    };
+  }
+
+  private toCampaign(row: PersistedCampaignRow): AccessReviewCampaignRecord {
+    const record = (row.record as AccessReviewCampaignRecord) || {
+      campaignId: row.campaign_id,
+      title: row.title,
+      realm: row.realm as any,
+      tenantId: row.tenant_id,
+      targetRoleFamily: row.target_role_family,
+      reviewerPrincipalId: row.reviewer_principal_id,
+      status: row.status as any,
+      deadlineAt: row.deadline_at,
+      overduePolicy: row.overdue_policy as any,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+    // The columns decide what the sweep and the lists select. Records written
+    // before campaigns kept both in step still say "active".
+    return { ...record, status: row.status as any };
+  }
+
+  private toItem(row: PersistedItemRow): AccessReviewItemRecord {
+    const record = (row.record as AccessReviewItemRecord) || {
+      reviewId: row.review_id,
+      campaignId: row.campaign_id,
+      targetPrincipalId: row.target_principal_id,
+      membershipId: row.membership_id,
+      roleBindingId: row.role_binding_id,
+      tenantId: row.tenant_id,
+      roleCode: row.role_code,
+      decision: row.decision as any,
+      reducedRoleCode: row.reduced_role_code,
+      decisionByPrincipalId: row.decision_by_principal_id,
+      decidedAt: row.decided_at,
+      remediatedAt: row.remediated_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+    return {
+      ...record,
+      status: row.status as any,
+      sessionRevoked: row.session_revoked,
+      version: Number(row.version),
+    };
+  }
+
+  /** Adds what a reviewer can do with each item, from the current roles. */
+  private async withRemediation(
+    items: readonly AccessReviewItemRecord[],
+    campaignRealm: string,
+  ): Promise<AccessReviewItemRecord[]> {
+    const membershipRealm = membershipRealmForCampaign(campaignRealm);
+    const membershipIds = items.flatMap((item) => item.membershipId ?? []);
+    const bindingIds = items.flatMap((item) => item.roleBindingId ?? []);
+    const bindings = new Map<string, CanonicalIdentityRoleBindingRecord>();
+    const memberships = new Map<string, { sourceRef: string | null }>();
+    if (!this.isEnabled()) {
+      for (const binding of this.identityRepository.listRoleBindings())
+        bindings.set(binding.roleBindingId, binding);
+      for (const membership of this.identityRepository.listMemberships())
+        memberships.set(membership.membershipId, membership);
+    } else if (items.length > 0) {
+      const [bindingRows, membershipRows] = await Promise.all([
+        this.databaseService!.query<{
+          record: CanonicalIdentityRoleBindingRecord;
+        }>(
+          `SELECT record FROM iam.identity_role_bindings WHERE role_binding_id = ANY($1::text[])`,
+          [bindingIds],
+        ),
+        this.databaseService!.query<{
+          membership_id: string;
+          source_ref: string | null;
+        }>(
+          `SELECT membership_id, source_ref FROM iam.identity_memberships WHERE membership_id = ANY($1::text[])`,
+          [membershipIds],
+        ),
+      ]);
+      for (const { record } of bindingRows.rows)
+        bindings.set(record.roleBindingId, record);
+      for (const row of membershipRows.rows)
+        memberships.set(row.membership_id, { sourceRef: row.source_ref });
+    }
+
+    return items.map((item) => ({
+      ...item,
+      remediation: this.describeRemediation(
+        item,
+        membershipRealm,
+        memberships.get(item.membershipId ?? ""),
+        bindings.get(item.roleBindingId ?? ""),
+      ),
+    }));
+  }
+
+  private describeRemediation(
+    item: AccessReviewItemRecord,
+    membershipRealm: string,
+    membership: { sourceRef: string | null } | undefined,
+    binding: CanonicalIdentityRoleBindingRecord | undefined,
+  ): AccessReviewItemRemediation {
+    const blocked = (
+      reason: NonNullable<AccessReviewItemRemediation["reduceBlockedReason"]>,
+      canRemove = false,
+    ): AccessReviewItemRemediation => ({
+      removeBlockedReason: canRemove ? null : reason,
+      reducibleRoleCodes: [],
+      reduceBlockedReason: reason,
+    });
+    if (item.status === "removed" || item.status === "reduced")
+      return blocked("already_remediated");
+    if (!membership) return blocked("role_changed");
+    if (isEnvironmentManaged(membership, binding))
+      return blocked("environment_managed");
+    if (!item.roleBindingId) return blocked("no_role_binding", true);
+    if (!binding || binding.roleCode !== item.roleCode)
+      return blocked("role_changed");
+    if (hasEnded(binding, Date.now())) return blocked("role_ended", true);
+    const roleCodes = reducibleRoleCodes(membershipRealm, binding.roleCode);
+    return roleCodes.length > 0
+      ? {
+          removeBlockedReason: null,
+          reducibleRoleCodes: roleCodes,
+          reduceBlockedReason: null,
+        }
+      : blocked("no_lower_role", true);
   }
 
   async listCampaigns(
@@ -556,27 +810,16 @@ export class AccessReviewService {
         values,
       );
 
-      return res.rows.map(
-        (r) =>
-          (r.record as AccessReviewCampaignRecord) || {
-            campaignId: r.campaign_id,
-            title: r.title,
-            realm: r.realm as any,
-            tenantId: r.tenant_id,
-            targetRoleFamily: r.target_role_family,
-            reviewerPrincipalId: r.reviewer_principal_id,
-            status: r.status as any,
-            deadlineAt: r.deadline_at,
-            overduePolicy: r.overdue_policy as any,
-            createdAt: r.created_at,
-            updatedAt: r.updated_at,
-          },
-      );
+      return res.rows.map((row) => this.toCampaign(row));
     } finally {
       client.release();
     }
   }
 
+  /**
+   * Decides one item. The role change, the sign-out, the item and its evidence
+   * commit together or not at all.
+   */
   async decideReviewItem(
     reviewId: string,
     command: IamAccessReviewDecisionCommand,
@@ -585,262 +828,114 @@ export class AccessReviewService {
     item: AccessReviewItemRecord;
     evidence: AccessReviewEvidenceRecord;
   }> {
-    let item: AccessReviewItemRecord | null = null;
-    let campaign: AccessReviewCampaignRecord | null = null;
-
-    if (!this.isEnabled()) {
-      item = this.fallbackItems.get(reviewId) || null;
-      if (item) {
-        campaign = this.fallbackCampaigns.get(item.campaignId) || null;
-      }
-    } else {
-      const client = await this.databaseService!.connect();
-      try {
-        const itemRes = await client.query<PersistedItemRow>(
-          `SELECT * FROM iam.access_review_items WHERE review_id = $1`,
-          [reviewId],
-        );
-        const r = itemRes.rows[0];
-        if (r) {
-          item = (r.record as AccessReviewItemRecord) || {
-            reviewId: r.review_id,
-            campaignId: r.campaign_id,
-            targetPrincipalId: r.target_principal_id,
-            membershipId: r.membership_id,
-            roleBindingId: r.role_binding_id,
-            tenantId: r.tenant_id,
-            roleCode: r.role_code,
-            status: r.status as any,
-            decision: r.decision as any,
-            reducedRoleCode: r.reduced_role_code,
-            decisionByPrincipalId: r.decision_by_principal_id,
-            decidedAt: r.decided_at,
-            remediatedAt: r.remediated_at,
-            sessionRevoked: r.session_revoked,
-            version: Number(r.version),
-            createdAt: r.created_at,
-            updatedAt: r.updated_at,
-          };
-          const campRes = await client.query<PersistedCampaignRow>(
-            `SELECT * FROM iam.access_review_campaigns WHERE campaign_id = $1`,
-            [item.campaignId],
+    const { item, evidence, onCommitted } = await this.inTransaction(
+      async (client) => {
+        const loaded = await this.loadForDecision(reviewId, client);
+        if (!loaded) {
+          throw new NotFoundException(
+            `Access review item with id ${reviewId} not found.`,
           );
-          const cr = campRes.rows[0];
-          if (cr) {
-            campaign = (cr.record as AccessReviewCampaignRecord) || {
-              campaignId: cr.campaign_id,
-              title: cr.title,
-              realm: cr.realm as any,
-              tenantId: cr.tenant_id,
-              targetRoleFamily: cr.target_role_family,
-              reviewerPrincipalId: cr.reviewer_principal_id,
-              status: cr.status as any,
-              deadlineAt: cr.deadline_at,
-              overduePolicy: cr.overdue_policy as any,
-              createdAt: cr.created_at,
-              updatedAt: cr.updated_at,
-            };
-          }
         }
-      } finally {
-        client.release();
-      }
-    }
+        const { item, campaign } = loaded;
 
-    if (!item) {
-      throw new NotFoundException(
-        `Access review item with id ${reviewId} not found.`,
-      );
-    }
+        // Tenant Boundary check
+        this.checkTenantBoundary(actor, item.tenantId);
 
-    // Tenant Boundary check
-    this.checkTenantBoundary(actor, item.tenantId);
+        if (actor?.actorId !== campaign?.reviewerPrincipalId) {
+          throw new ForbiddenException(
+            "Only the campaign's assigned reviewer may certify or remediate an access review item.",
+          );
+        }
 
-    if (actor?.actorId !== campaign?.reviewerPrincipalId) {
-      throw new ForbiddenException(
-        "Only the campaign's assigned reviewer may certify or remediate an access review item.",
-      );
-    }
+        // Concurrency version check
+        if (command.mutation.expectedVersion !== item.version) {
+          throw new ConflictException(
+            `Concurrency conflict: item version is ${item.version}, expected ${command.mutation.expectedVersion}.`,
+          );
+        }
 
-    // Concurrency version check
-    if (command.mutation.expectedVersion !== item.version) {
-      throw new ConflictException(
-        `Concurrency conflict: item version is ${item.version}, expected ${command.mutation.expectedVersion}.`,
-      );
-    }
+        if (item.status === "removed" || item.status === "reduced") {
+          throw decisionError(
+            409,
+            "ACCESS_REVIEW_ALREADY_REMEDIATED",
+            `This item was already ${item.status}. Start a new review to change the account again.`,
+            item,
+          );
+        }
 
-    const beforeState: Record<string, unknown> = {
-      status: item.status,
-      decision: item.decision,
-      roleCode: item.roleCode,
-      sessionRevoked: item.sessionRevoked,
-    };
+        const change = this.parseRoleChange(item, command);
+        const actorId = actor?.actorId || "reviewer";
+        const outcome = change
+          ? await this.applyRoleChange(
+              {
+                item,
+                campaignRealm: campaign!.realm,
+                change,
+                reviewer: actor,
+                sessionRevokeReason: `ACCESS_REVIEW_REVOCATION:${command.mutation.reasonCode}`,
+              },
+              client,
+            )
+          : null;
+        const now = outcome?.changedAt ?? new Date().toISOString();
 
-    const now = new Date().toISOString();
-    const actorId = actor?.actorId || "reviewer";
-
-    let newStatus: AccessReviewItemRecord["status"] = "certified";
-    let sessionRevoked = false;
-    let reducedRoleCode: string | null = null;
-
-    const decisionKey = command.decision;
-
-    if (decisionKey === "certify") {
-      newStatus = "certified";
-    } else if (decisionKey === "reduce") {
-      newStatus = "reduced";
-      reducedRoleCode = command.reducedRoleCode || "viewer";
-    } else if (decisionKey === "remove" || decisionKey === "revoke") {
-      newStatus = "removed";
-      // Perform session revocation authority call
-      const revokedCount =
-        await this.identityRepository.revokeSessionsForPrincipal(
-          item.targetPrincipalId,
-          `ACCESS_REVIEW_REVOCATION:${command.mutation.reasonCode}`,
-          actorId,
-        );
-      sessionRevoked = true;
-      this.logger.log(
-        `Revoked ${revokedCount} active sessions for target principal ${item.targetPrincipalId} upon access review removal decision.`,
-      );
-    } else if (decisionKey === "defer") {
-      newStatus = "pending";
-    }
-
-    const updatedItem: AccessReviewItemRecord = {
-      ...item,
-      status: newStatus,
-      decision: decisionKey,
-      reducedRoleCode: reducedRoleCode || item.reducedRoleCode || null,
-      decisionByPrincipalId: actorId,
-      decidedAt: now,
-      remediatedAt:
-        (decisionKey === "remove" ||
-        decisionKey === "revoke" ||
-        decisionKey === "reduce"
-          ? now
-          : item.remediatedAt) ?? null,
-      sessionRevoked: item.sessionRevoked || sessionRevoked,
-      version: item.version + 1,
-      updatedAt: now,
-    };
-
-    const afterState: Record<string, unknown> = {
-      status: updatedItem.status,
-      decision: updatedItem.decision,
-      roleCode: updatedItem.roleCode,
-      reducedRoleCode: updatedItem.reducedRoleCode,
-      sessionRevoked: updatedItem.sessionRevoked,
-    };
-
-    const evidenceId = `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const evidence: AccessReviewEvidenceRecord = {
-      evidenceId,
-      campaignId: item.campaignId,
-      reviewId: item.reviewId,
-      actorPrincipalId: actorId,
-      targetPrincipalId: item.targetPrincipalId,
-      tenantId: item.tenantId ?? null,
-      decision: decisionKey,
-      beforeState,
-      afterState,
-      sessionRevoked: updatedItem.sessionRevoked,
-      reasonCode: command.mutation.reasonCode,
-      reasonText: command.mutation.note ?? null,
-      createdAt: now,
-    };
-
-    if (!this.isEnabled()) {
-      this.fallbackItems.set(reviewId, updatedItem);
-      this.fallbackEvidence.set(evidenceId, evidence);
-
-      // Check if all items in campaign completed
-      const campaignItems = Array.from(this.fallbackItems.values()).filter(
-        (i) => i.campaignId === item!.campaignId,
-      );
-      const allDone = campaignItems.every((i) => i.status !== "pending");
-      if (allDone && campaign) {
-        this.fallbackCampaigns.set(item.campaignId, {
-          ...campaign,
-          status: "completed",
+        const updatedItem: AccessReviewItemRecord = {
+          ...item,
+          status: change
+            ? change.kind === "reduce"
+              ? "reduced"
+              : "removed"
+            : command.decision === "defer"
+              ? "pending"
+              : "certified",
+          decision: command.decision,
+          reducedRoleCode:
+            change?.kind === "reduce"
+              ? change.roleCode
+              : (item.reducedRoleCode ?? null),
+          decisionByPrincipalId: actorId,
+          decidedAt: now,
+          remediatedAt: (change ? now : item.remediatedAt) ?? null,
+          sessionRevoked: item.sessionRevoked || change !== null,
+          version: item.version + 1,
           updatedAt: now,
-        });
-      }
-    } else {
-      const client = await this.databaseService!.connect();
-      try {
-        await client.query("BEGIN");
-        await client.query(
-          `
-            UPDATE iam.access_review_items
-            SET status = $2, decision = $3, reduced_role_code = $4,
-                decision_by_principal_id = $5, decided_at = $6, remediated_at = $7,
-                session_revoked = $8, version = $9, updated_at = $10, record = $11
-            WHERE review_id = $1
-          `,
-          [
-            updatedItem.reviewId,
-            updatedItem.status,
-            updatedItem.decision,
-            updatedItem.reducedRoleCode,
-            updatedItem.decisionByPrincipalId,
-            updatedItem.decidedAt,
-            updatedItem.remediatedAt,
-            updatedItem.sessionRevoked,
-            updatedItem.version,
-            updatedItem.updatedAt,
-            JSON.stringify(updatedItem),
-          ],
-        );
+        };
+        const evidence: AccessReviewEvidenceRecord = {
+          evidenceId: `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+          campaignId: item.campaignId,
+          reviewId: item.reviewId,
+          actorPrincipalId: actorId,
+          targetPrincipalId: item.targetPrincipalId,
+          tenantId: item.tenantId ?? null,
+          decision: command.decision,
+          beforeState: {
+            status: item.status,
+            decision: item.decision,
+            roleCode: item.roleCode,
+            sessionRevoked: item.sessionRevoked,
+            ...outcome?.before,
+          },
+          afterState: {
+            status: updatedItem.status,
+            decision: updatedItem.decision,
+            roleCode: updatedItem.roleCode,
+            reducedRoleCode: updatedItem.reducedRoleCode,
+            sessionRevoked: updatedItem.sessionRevoked,
+            ...outcome?.after,
+          },
+          sessionRevoked: updatedItem.sessionRevoked,
+          reasonCode: command.mutation.reasonCode,
+          reasonText: command.mutation.note ?? null,
+          createdAt: now,
+        };
+        await this.saveItem(updatedItem, client);
+        await this.saveEvidence(evidence, client);
+        await this.completeCampaignIfDecided(item.campaignId, now, client);
+        return { item: updatedItem, evidence, onCommitted: outcome?.onCommitted };
+      },
+    );
 
-        await client.query(
-          `
-            INSERT INTO iam.access_review_evidence (
-              evidence_id, campaign_id, review_id, actor_principal_id,
-              target_principal_id, tenant_id, decision, before_state,
-              after_state, session_revoked, reason_code, reason_text,
-              created_at, record
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-          `,
-          [
-            evidence.evidenceId,
-            evidence.campaignId,
-            evidence.reviewId,
-            evidence.actorPrincipalId,
-            evidence.targetPrincipalId,
-            evidence.tenantId,
-            evidence.decision,
-            JSON.stringify(evidence.beforeState),
-            JSON.stringify(evidence.afterState),
-            evidence.sessionRevoked,
-            evidence.reasonCode,
-            evidence.reasonText,
-            evidence.createdAt,
-            JSON.stringify(evidence),
-          ],
-        );
-
-        // Check if all items in campaign completed
-        const itemsRes = await client.query(
-          `SELECT status FROM iam.access_review_items WHERE campaign_id = $1 AND status = 'pending'`,
-          [item.campaignId],
-        );
-        if (itemsRes.rows.length === 0 && campaign) {
-          await client.query(
-            `UPDATE iam.access_review_campaigns SET status = 'completed', updated_at = $2 WHERE campaign_id = $1`,
-            [item.campaignId, now],
-          );
-        }
-
-        await client.query("COMMIT");
-      } catch (err) {
-        await client.query("ROLLBACK");
-        throw err;
-      } finally {
-        client.release();
-      }
-    }
-
+    onCommitted?.();
     if (this.securityEventsService) {
       this.securityEventsService.recordEvent({
         eventType: "access_review.decision_made",
@@ -867,7 +962,491 @@ export class AccessReviewService {
       });
     }
 
-    return { item: updatedItem, evidence };
+    return { item, evidence };
+  }
+
+  /** The role change a decision asks for; null when the role stays. */
+  private parseRoleChange(
+    item: AccessReviewItemRecord,
+    command: IamAccessReviewDecisionCommand,
+  ): ReviewedRoleChange | null {
+    switch (command.decision) {
+      case "certify":
+      case "defer":
+        return null;
+      case "remove":
+      case "revoke":
+        return { kind: "remove" };
+      case "reduce": {
+        const roleCode = command.reducedRoleCode?.trim();
+        if (!roleCode) {
+          throw decisionError(
+            400,
+            "ACCESS_REVIEW_REDUCED_ROLE_REQUIRED",
+            "Choose the lower role this account should have.",
+            item,
+          );
+        }
+        return { kind: "reduce", roleCode };
+      }
+      default:
+        throw decisionError(
+          400,
+          "ACCESS_REVIEW_DECISION_INVALID",
+          "The decision must be certify, reduce, remove, revoke or defer.",
+          item,
+        );
+    }
+  }
+
+  /**
+   * Takes the reviewed role away, or replaces it with a lower one, and signs
+   * the account out. Shared by reviewer decisions and the overdue sweep.
+   *
+   * Every refusal is thrown before the first write, so nothing is half done
+   * without a database either. With one, `client` is the caller's transaction.
+   * Locks: governance lock, tenant users, then the identity rows.
+   */
+  private async applyRoleChange(
+    input: {
+      item: AccessReviewItemRecord;
+      campaignRealm: string;
+      change: ReviewedRoleChange;
+      /** null for the overdue sweep. */
+      reviewer: IdentityContext | null;
+      sessionRevokeReason: string;
+    },
+    client: PoolClient | undefined,
+  ): Promise<RemediationOutcome> {
+    const { item, change, reviewer } = input;
+    const repository = this.identityRepository;
+    const tenantId = item.tenantId ?? null;
+    if (client) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        governanceLockKey(tenantId),
+      ]);
+    }
+
+    const membershipId = item.membershipId;
+    const listed = membershipId
+      ? await repository.findMembershipById(membershipId, client)
+      : null;
+    if (!membershipId || !listed) throw roleChanged(item);
+    const listedBinding = (
+      await repository.findRoleBindingsByMembershipId(membershipId, client)
+    ).find((binding) => binding.roleBindingId === item.roleBindingId);
+
+    if (isEnvironmentManaged(listed, listedBinding)) {
+      throw decisionError(
+        409,
+        "ACCESS_REVIEW_ENVIRONMENT_MANAGED",
+        "This service account's role is set in the deployment environment and would return at its next sign-in. Change WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS in the environment configuration instead.",
+        item,
+      );
+    }
+    if (
+      change.kind === "reduce" &&
+      !(
+        item.roleBindingId &&
+        reducibleRoleCodes(
+          membershipRealmForCampaign(input.campaignRealm),
+          item.roleCode,
+        ).includes(change.roleCode)
+      )
+    ) {
+      throw decisionError(
+        422,
+        "ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED",
+        "The new role must belong to the same realm and have strictly fewer permissions than the reviewed role.",
+        item,
+      );
+    }
+
+    const tenantPlan = await this.planTenantChange(
+      item,
+      change,
+      reviewer,
+      listed,
+      listedBinding,
+      client,
+    );
+
+    const account = await repository.lockAccountForRoleChange(
+      membershipId,
+      client,
+    );
+    if (!account) throw roleChanged(item);
+    // Read the clock only after the last wait for a lock. An earlier time would
+    // still see a role as valid that another decision ended while we waited.
+    const at = new Date().toISOString();
+    const nowMs = Date.parse(at);
+    const { membership, roleBindings } = account;
+    const binding = roleBindings.find(
+      (candidate) => candidate.roleBindingId === item.roleBindingId,
+    );
+    const alreadyEnded = binding ? hasEnded(binding, nowMs) : false;
+    if (
+      item.roleBindingId
+        ? !binding ||
+          binding.roleCode !== item.roleCode ||
+          (alreadyEnded && change.kind === "reduce")
+        : // The account got a role after it was listed without one. Nobody
+          // reviewed that role, so the membership may not be disabled over it.
+          roleBindings.some((candidate) =>
+            isRoleBindingEffective(candidate, nowMs),
+          )
+    ) {
+      throw roleChanged(item);
+    }
+
+    // A temporary grant of the same role would keep handing it out. Without a
+    // role under review the whole membership goes, and with it every grant.
+    const activeGrants = await repository.findActivePrivilegedGrantsForMembership(
+      membershipId,
+      nowMs,
+      client,
+    );
+    const lostGrants = binding
+      ? activeGrants.filter((grant) => grant.roleCode === binding.roleCode)
+      : activeGrants;
+    const losesAdminRole = [
+      ...(binding && !alreadyEnded ? [binding.roleCode] : []),
+      ...lostGrants.map((grant) => grant.roleCode),
+    ].some((roleCode) => PROTECTED_ADMIN_ROLE_CODES.includes(roleCode));
+    // The tenant plan already applied the tenant's own last-admin rule.
+    if (
+      losesAdminRole &&
+      !tenantPlan &&
+      ["platform", "tenant"].includes(membership.realm) &&
+      (await repository.countRemainingAdmins(
+        {
+          realm: membership.realm,
+          tenantId: membership.tenantId ?? null,
+          adminRoleCodes: PROTECTED_ADMIN_ROLE_CODES,
+          excludedRoleBindingId: binding?.roleBindingId ?? "",
+          excludedGrantIds: lostGrants.map((grant) => grant.grantId),
+          at,
+        },
+        client,
+      )) === 0
+    ) {
+      throw lastAdminProtectionError({
+        tenantId,
+        targetPrincipalId: item.targetPrincipalId,
+        roleCode: item.roleCode,
+      });
+    }
+
+    // --- writes start here ---
+    await tenantPlan?.apply();
+    if (tenantPlan && change.kind === "remove")
+      await repository.syncLegacyTenantUserRole(tenantPlan.next, client);
+    // The mirror copies the tenant user's timestamp; see endRoleBinding.
+    const notBefore = tenantPlan ? { notBefore: tenantPlan.next.updatedAt } : {};
+    const reviewerPrincipalId = reviewer?.actorId ?? null;
+
+    const roleSummary = (role: CanonicalIdentityRoleBindingRecord) => ({
+      roleBindingId: role.roleBindingId,
+      roleCode: role.roleCode,
+      validFrom: role.validFrom,
+      validTo: role.validTo,
+    });
+    const roleAfter: Record<string, unknown> = {};
+    if (!binding) {
+      await repository.disableMembership(
+        (await repository.findMembershipById(membershipId, client)) ??
+          membership,
+        { disabledAt: at, ...notBefore },
+        client,
+      );
+    } else if (change.kind === "reduce") {
+      const { ended, created } = await repository.replaceRoleBinding(
+        binding,
+        {
+          roleCode: change.roleCode,
+          grantedByPrincipalId: reviewerPrincipalId,
+          supersededSourceRef: `access_review_superseded:${item.reviewId}`,
+          changedAt: at,
+          ...notBefore,
+        },
+        client,
+      );
+      roleAfter.role = roleSummary(created);
+      roleAfter.endedRole = roleSummary(ended);
+    } else {
+      roleAfter.role = roleSummary(
+        alreadyEnded
+          ? binding
+          : await repository.endRoleBinding(
+              binding,
+              { endedAt: at, ...notBefore },
+              client,
+            ),
+      );
+      if (alreadyEnded) roleAfter.roleHadAlreadyEnded = true;
+    }
+    const endedGrants = binding ? lostGrants : [];
+    for (const grant of endedGrants)
+      await repository.savePrivilegedRoleGrant(
+        { ...grant, status: "removed", updatedAt: at },
+        client,
+      );
+    await repository.revokePendingInvitations(membershipId, at, client);
+
+    // Tenant sessions can carry either id of the same person.
+    const signedInAs = new Set([
+      item.targetPrincipalId,
+      ...(tenantPlan ? [tenantPlan.next.userId] : []),
+    ]);
+    let revokedSessions = 0;
+    for (const principalId of signedInAs)
+      revokedSessions += await repository.revokeSessionsForPrincipal(
+        principalId,
+        input.sessionRevokeReason,
+        // System source goes into the reason, evidence and security event;
+        // revoked_by_principal_id stays NULL (FK to principals).
+        reviewerPrincipalId,
+        client,
+      );
+    this.logger.log(
+      `Access review item ${item.reviewId}: ${change.kind} applied, ${revokedSessions} active session(s) revoked.`,
+    );
+
+    const membershipAfter = await repository.findMembershipById(
+      membershipId,
+      client,
+    );
+    const tenantUser = (
+      user: Pick<TenantUserRoleRecord, "roleCode" | "status">,
+    ) => ({ roleCode: user.roleCode, status: user.status });
+    return {
+      changedAt: at,
+      before: {
+        role: binding ? roleSummary(binding) : null,
+        membership: { membershipId, status: membership.status },
+        ...(tenantPlan ? { tenantUser: tenantUser(tenantPlan.before) } : {}),
+      },
+      after: {
+        role: null,
+        ...roleAfter,
+        membership: { membershipId, status: membershipAfter?.status },
+        ...(tenantPlan ? { tenantUser: tenantUser(tenantPlan.next) } : {}),
+        ...(endedGrants.length > 0
+          ? { endedGrantIds: endedGrants.map((grant) => grant.grantId) }
+          : {}),
+      },
+      onCommitted: () => tenantPlan?.onCommitted(),
+    };
+  }
+
+  /**
+   * A membership mirrored from a tenant user gives its role at sign-in from the
+   * tenant's own table. Returns null when the reviewed role is not that one.
+   */
+  private async planTenantChange(
+    item: AccessReviewItemRecord,
+    change: ReviewedRoleChange,
+    reviewer: IdentityContext | null,
+    membership: CanonicalIdentityMembershipRecord,
+    binding: CanonicalIdentityRoleBindingRecord | undefined,
+    client: PoolClient | undefined,
+  ): Promise<TenantRoleReviewPlan | null> {
+    const userId = /^tenant_user_role:(.+):membership$/.exec(
+      membership.sourceRef ?? "",
+    )?.[1];
+    if (
+      !userId ||
+      !membership.tenantId ||
+      (item.roleBindingId &&
+        binding?.sourceRef !== `tenant_user_role:${userId}:role_binding`)
+    )
+      return null;
+    if (!this.tenantRoleAuthority) {
+      throw decisionError(
+        503,
+        "ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE",
+        "The tenant's user records cannot be changed right now, so the role was left as it is.",
+        item,
+      );
+    }
+    return this.tenantRoleAuthority.planAccessReviewChange(
+      {
+        tenantId: membership.tenantId,
+        userId,
+        reviewedRoleCode: item.roleBindingId ? item.roleCode : null,
+        reducedRoleCode: change.kind === "reduce" ? change.roleCode : null,
+        reviewer,
+      },
+      client,
+    );
+  }
+
+  private async inTransaction<T>(
+    work: (client: PoolClient | undefined) => Promise<T>,
+  ): Promise<T> {
+    if (!this.isEnabled()) return work(undefined);
+    const client = await this.databaseService!.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await work(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Campaign first, then item: the order the overdue sweep locks them in. */
+  private async loadForDecision(
+    reviewId: string,
+    client: PoolClient | undefined,
+  ): Promise<{
+    item: AccessReviewItemRecord;
+    campaign: AccessReviewCampaignRecord | null;
+  } | null> {
+    if (!client) {
+      const item = this.fallbackItems.get(reviewId);
+      return item
+        ? {
+            item,
+            campaign: this.fallbackCampaigns.get(item.campaignId) ?? null,
+          }
+        : null;
+    }
+    const campaigns = await client.query<PersistedCampaignRow>(
+      `SELECT * FROM iam.access_review_campaigns
+        WHERE campaign_id = (SELECT campaign_id FROM iam.access_review_items WHERE review_id = $1)
+        FOR UPDATE`,
+      [reviewId],
+    );
+    const items = await client.query<PersistedItemRow>(
+      `SELECT * FROM iam.access_review_items WHERE review_id = $1 FOR UPDATE`,
+      [reviewId],
+    );
+    if (!items.rows[0]) return null;
+    return {
+      item: this.toItem(items.rows[0]),
+      campaign: campaigns.rows[0] ? this.toCampaign(campaigns.rows[0]) : null,
+    };
+  }
+
+  private async saveItem(
+    item: AccessReviewItemRecord,
+    client: PoolClient | undefined,
+  ): Promise<void> {
+    if (!client) {
+      this.fallbackItems.set(item.reviewId, item);
+      return;
+    }
+    await client.query(
+      `
+        UPDATE iam.access_review_items
+        SET status = $2, decision = $3, reduced_role_code = $4,
+            decision_by_principal_id = $5, decided_at = $6, remediated_at = $7,
+            session_revoked = $8, version = $9, updated_at = $10, record = $11
+        WHERE review_id = $1
+      `,
+      [
+        item.reviewId,
+        item.status,
+        item.decision ?? null,
+        item.reducedRoleCode ?? null,
+        item.decisionByPrincipalId ?? null,
+        item.decidedAt ?? null,
+        item.remediatedAt ?? null,
+        item.sessionRevoked,
+        item.version,
+        item.updatedAt,
+        JSON.stringify(item),
+      ],
+    );
+  }
+
+  private async saveEvidence(
+    evidence: AccessReviewEvidenceRecord,
+    client: PoolClient | undefined,
+  ): Promise<void> {
+    if (!client) {
+      this.fallbackEvidence.set(evidence.evidenceId, evidence);
+      return;
+    }
+    await client.query(
+      `
+        INSERT INTO iam.access_review_evidence (
+          evidence_id, campaign_id, review_id, actor_principal_id,
+          target_principal_id, tenant_id, decision, before_state,
+          after_state, session_revoked, reason_code, reason_text,
+          created_at, record
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+      `,
+      [
+        evidence.evidenceId,
+        evidence.campaignId,
+        evidence.reviewId,
+        evidence.actorPrincipalId,
+        evidence.targetPrincipalId,
+        evidence.tenantId,
+        evidence.decision,
+        JSON.stringify(evidence.beforeState),
+        JSON.stringify(evidence.afterState),
+        evidence.sessionRevoked,
+        evidence.reasonCode,
+        evidence.reasonText,
+        evidence.createdAt,
+        JSON.stringify(evidence),
+      ],
+    );
+  }
+
+  private async setCampaignStatus(
+    campaignId: string,
+    status: AccessReviewCampaignRecord["status"],
+    at: string,
+    client: PoolClient | undefined,
+  ): Promise<void> {
+    if (!client) {
+      const campaign = this.fallbackCampaigns.get(campaignId);
+      if (campaign)
+        this.fallbackCampaigns.set(campaignId, {
+          ...campaign,
+          status,
+          updatedAt: at,
+        });
+      return;
+    }
+    await client.query(
+      `UPDATE iam.access_review_campaigns
+          SET status = $2::text, updated_at = $3::timestamptz,
+              record = COALESCE(record, '{}'::jsonb)
+                || jsonb_build_object('status', $2::text, 'updatedAt', $3::text)
+        WHERE campaign_id = $1`,
+      [campaignId, status, at],
+    );
+  }
+
+  /** An overdue item still needs a decision, just like a pending one. */
+  private async completeCampaignIfDecided(
+    campaignId: string,
+    at: string,
+    client: PoolClient | undefined,
+  ): Promise<void> {
+    const open = client
+      ? (
+          await client.query(
+            `SELECT 1 FROM iam.access_review_items
+              WHERE campaign_id = $1 AND status IN ('pending', 'overdue') LIMIT 1`,
+            [campaignId],
+          )
+        ).rows.length > 0
+      : [...this.fallbackItems.values()].some(
+          (item) =>
+            item.campaignId === campaignId &&
+            (item.status === "pending" || item.status === "overdue"),
+        );
+    if (!open) await this.setCampaignStatus(campaignId, "completed", at, client);
   }
 
   async evaluateOverdueCampaigns(): Promise<{
@@ -875,192 +1454,45 @@ export class AccessReviewService {
     overdueItemCount: number;
     remediatedItemCount: number;
   }> {
-    const now = new Date();
-    const nowIso = now.toISOString();
+    const summary = {
+      overdueCampaignCount: 0,
+      overdueItemCount: 0,
+      remediatedItemCount: 0,
+    };
+    // Tenant copies in memory and security events follow the commit.
+    const afterCommit: Array<() => void> = [];
 
-    let overdueCampaignCount = 0;
-    let overdueItemCount = 0;
-    let remediatedItemCount = 0;
+    await this.inTransaction(async (client) => {
+      const at = new Date().toISOString();
+      for (const campaign of await this.lockOverdueCampaigns(at, client)) {
+        const { campaignId } = campaign;
+        summary.overdueCampaignCount++;
+        await this.setCampaignStatus(campaignId, "overdue", at, client);
 
-    if (!this.isEnabled()) {
-      for (const [campaignId, campaign] of this.fallbackCampaigns.entries()) {
-        if (
-          campaign.status === "active" &&
-          new Date(campaign.deadlineAt) < now
-        ) {
-          overdueCampaignCount++;
-          campaign.status = "overdue";
-          campaign.updatedAt = nowIso;
-          this.fallbackCampaigns.set(campaignId, campaign);
-
-          for (const [reviewId, item] of this.fallbackItems.entries()) {
-            if (item.campaignId === campaignId && item.status === "pending") {
-              overdueItemCount++;
-              item.status = "overdue";
-              item.updatedAt = nowIso;
-
-              if (campaign.overduePolicy === "auto_revoke") {
-                await this.identityRepository.revokeSessionsForPrincipal(
-                  item.targetPrincipalId,
-                  "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
-                  null,
-                );
-                item.sessionRevoked = true;
-                item.status = "removed";
-                item.decision = "remove";
-                item.remediatedAt = nowIso;
-                remediatedItemCount++;
-
-                const evidenceId = `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-                this.fallbackEvidence.set(evidenceId, {
-                  evidenceId,
-                  campaignId,
-                  reviewId,
-                  actorPrincipalId: "system_overdue_sweep",
-                  targetPrincipalId: item.targetPrincipalId,
-                  tenantId: item.tenantId ?? null,
-                  decision: "auto_revoke_overdue",
-                  beforeState: { status: "pending" },
-                  afterState: { status: "removed", sessionRevoked: true },
-                  sessionRevoked: true,
-                  reasonCode: "ACCESS_REVIEW_OVERDUE_POLICY",
-                  reasonText: "Campaign overdue auto-revoke policy enforced",
-                  createdAt: nowIso,
-                });
-              }
-
-              this.fallbackItems.set(reviewId, item);
-            }
-          }
-
-          if (this.securityEventsService) {
-            this.securityEventsService.recordEvent({
-              eventType: "access_review.overdue_alert",
-              eventFamily: "policy",
-              outcome: "success",
-              severity: "high",
-              actorId: "system_overdue_sweep",
-              actorType: "system",
-              realm: "platform",
-              tenantId: null,
-              partnerId: null,
-              targetType: "access_review_campaign",
-              targetId: campaignId,
-              subjectId: null,
-              sessionId: null,
-              tokenId: null,
-              authMethods: [],
-              sourceIp: null,
-              userAgent: null,
-              requestId: null,
-              traceId: null,
-              reasonCode: "CAMPAIGN_OVERDUE",
-              approvalId: null,
-            });
-          }
-        }
-      }
-      return { overdueCampaignCount, overdueItemCount, remediatedItemCount };
-    }
-
-    const client = await this.databaseService!.connect();
-    const deferredEvents: Array<() => void> = [];
-    try {
-      await client.query("BEGIN");
-
-      const overdueCamps = await client.query<PersistedCampaignRow>(
-        `
-          SELECT * FROM iam.access_review_campaigns
-          WHERE status = 'active' AND deadline_at < $1
-        `,
-        [nowIso],
-      );
-
-      for (const row of overdueCamps.rows) {
-        const campaignId = row.campaign_id;
-        overdueCampaignCount++;
-
-        await client.query(
-          `UPDATE iam.access_review_campaigns SET status = 'overdue', updated_at = $2 WHERE campaign_id = $1`,
-          [campaignId, nowIso],
-        );
-
-        const pendingItems = await client.query<PersistedItemRow>(
-          `SELECT * FROM iam.access_review_items WHERE campaign_id = $1 AND status = 'pending'`,
-          [campaignId],
-        );
-
-        for (const itemRow of pendingItems.rows) {
-          overdueItemCount++;
-          const reviewId = itemRow.review_id;
-          const targetPrincipalId = itemRow.target_principal_id;
-
-          if (row.overdue_policy !== "auto_revoke") {
-            await this.markItemOverdue(client, reviewId, nowIso);
+        for (const item of await this.lockPendingItems(campaignId, client)) {
+          summary.overdueItemCount++;
+          const markOverdue = () =>
+            this.saveItem(
+              {
+                ...item,
+                status: "overdue",
+                version: item.version + 1,
+                updatedAt: at,
+              },
+              client,
+            );
+          if (campaign.overduePolicy !== "auto_revoke") {
+            await markOverdue();
             continue;
           }
 
-          // Each item succeeds or fails on its own: a savepoint keeps one bad
-          // item from rolling back the others (or the campaign transition).
-          await client.query("SAVEPOINT overdue_item");
+          const { reviewId, targetPrincipalId } = item;
           try {
-            // System source goes into the reason, evidence and security
-            // event; revoked_by_principal_id stays NULL (FK to principals).
-            await this.identityRepository.revokeSessionsForPrincipal(
-              targetPrincipalId,
-              "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
-              null,
-              client,
+            const outcome = await this.withSavepoint(client, () =>
+              this.autoRevoke(item, campaign.realm, client),
             );
-
-            await this.markItemRemoved(client, reviewId, nowIso);
-
-            const evidenceId = `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-            const evidenceRec: AccessReviewEvidenceRecord = {
-              evidenceId,
-              campaignId,
-              reviewId,
-              actorPrincipalId: "system_overdue_sweep",
-              targetPrincipalId,
-              tenantId: itemRow.tenant_id,
-              decision: "auto_revoke_overdue",
-              beforeState: { status: "pending" },
-              afterState: { status: "removed", sessionRevoked: true },
-              sessionRevoked: true,
-              reasonCode: "ACCESS_REVIEW_OVERDUE_POLICY",
-              reasonText: "Campaign overdue auto-revoke policy enforced",
-              createdAt: nowIso,
-            };
-
-            await client.query(
-              `
-                INSERT INTO iam.access_review_evidence (
-                  evidence_id, campaign_id, review_id, actor_principal_id,
-                  target_principal_id, tenant_id, decision, before_state,
-                  after_state, session_revoked, reason_code, reason_text,
-                  created_at, record
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-              `,
-              [
-                evidenceRec.evidenceId,
-                evidenceRec.campaignId,
-                evidenceRec.reviewId,
-                evidenceRec.actorPrincipalId,
-                evidenceRec.targetPrincipalId,
-                evidenceRec.tenantId,
-                evidenceRec.decision,
-                JSON.stringify(evidenceRec.beforeState),
-                JSON.stringify(evidenceRec.afterState),
-                evidenceRec.sessionRevoked,
-                evidenceRec.reasonCode,
-                evidenceRec.reasonText,
-                evidenceRec.createdAt,
-                JSON.stringify(evidenceRec),
-              ],
-            );
-            await client.query("RELEASE SAVEPOINT overdue_item");
-            remediatedItemCount++;
-            deferredEvents.push(() =>
+            summary.remediatedItemCount++;
+            afterCommit.push(outcome.onCommitted, () =>
               this.recordOverdueSweepEvent({
                 eventType: "access_review.overdue_auto_revoke",
                 outcome: "success",
@@ -1068,20 +1500,18 @@ export class AccessReviewService {
                 targetType: "access_review_item",
                 targetId: reviewId,
                 subjectId: targetPrincipalId,
-                tenantId: itemRow.tenant_id ?? null,
+                tenantId: item.tenantId ?? null,
                 reasonCode: "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
               }),
             );
           } catch (err) {
-            await client.query("ROLLBACK TO SAVEPOINT overdue_item");
-            await client.query("RELEASE SAVEPOINT overdue_item");
             this.logger.error(
               `Overdue auto-revoke failed for review item ${reviewId}; item stays overdue: ${
                 err instanceof Error ? err.message : String(err)
               }`,
             );
-            await this.markItemOverdue(client, reviewId, nowIso);
-            deferredEvents.push(() =>
+            await markOverdue();
+            afterCommit.push(() =>
               this.recordOverdueSweepEvent({
                 eventType: "access_review.overdue_auto_revoke_failed",
                 outcome: "failure",
@@ -1089,14 +1519,19 @@ export class AccessReviewService {
                 targetType: "access_review_item",
                 targetId: reviewId,
                 subjectId: targetPrincipalId,
-                tenantId: itemRow.tenant_id ?? null,
-                reasonCode: "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE_FAILED",
+                tenantId: item.tenantId ?? null,
+                // A refusal says what to do next: last administrator, role set
+                // in the environment, or a role that changed since the listing.
+                reasonCode:
+                  err instanceof ApiRequestError
+                    ? err.code
+                    : "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE_FAILED",
               }),
             );
           }
         }
 
-        deferredEvents.push(() =>
+        afterCommit.push(() =>
           this.recordOverdueSweepEvent({
             eventType: "access_review.overdue_alert",
             outcome: "success",
@@ -1109,67 +1544,128 @@ export class AccessReviewService {
           }),
         );
       }
+    });
 
-      await client.query("COMMIT");
+    for (const run of afterCommit) run();
+    return summary;
+  }
+
+  /** Same change as a reviewer's "remove", recorded as the system's. */
+  private async autoRevoke(
+    item: AccessReviewItemRecord,
+    campaignRealm: string,
+    client: PoolClient | undefined,
+  ): Promise<RemediationOutcome> {
+    const outcome = await this.applyRoleChange(
+      {
+        item,
+        campaignRealm,
+        change: { kind: "remove" },
+        reviewer: null,
+        sessionRevokeReason: "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
+      },
+      client,
+    );
+    const at = outcome.changedAt;
+    await this.saveItem(
+      {
+        ...item,
+        status: "removed",
+        decision: "remove",
+        remediatedAt: at,
+        sessionRevoked: true,
+        version: item.version + 1,
+        updatedAt: at,
+      },
+      client,
+    );
+    await this.saveEvidence(
+      {
+        evidenceId: `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+        campaignId: item.campaignId,
+        reviewId: item.reviewId,
+        actorPrincipalId: "system_overdue_sweep",
+        targetPrincipalId: item.targetPrincipalId,
+        tenantId: item.tenantId ?? null,
+        decision: "auto_revoke_overdue",
+        beforeState: { status: item.status, ...outcome.before },
+        afterState: {
+          status: "removed",
+          sessionRevoked: true,
+          ...outcome.after,
+        },
+        sessionRevoked: true,
+        reasonCode: "ACCESS_REVIEW_OVERDUE_POLICY",
+        reasonText: "Campaign overdue auto-revoke policy enforced",
+        createdAt: at,
+      },
+      client,
+    );
+    return outcome;
+  }
+
+  /** Each item succeeds or fails on its own, without undoing the others. */
+  private async withSavepoint<T>(
+    client: PoolClient | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    if (!client) return work();
+    await client.query("SAVEPOINT overdue_item");
+    try {
+      const result = await work();
+      await client.query("RELEASE SAVEPOINT overdue_item");
+      return result;
     } catch (err) {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK TO SAVEPOINT overdue_item");
+      await client.query("RELEASE SAVEPOINT overdue_item");
       throw err;
-    } finally {
-      client.release();
     }
-
-    // Security events are emitted only after the sweep has committed.
-    for (const emit of deferredEvents) {
-      emit();
-    }
-    return { overdueCampaignCount, overdueItemCount, remediatedItemCount };
   }
 
-  private async markItemOverdue(
-    client: PoolClient,
-    reviewId: string,
-    nowIso: string,
-  ): Promise<void> {
-    await client.query(
+  // The locks make a decision taken during the sweep wait for it, and the
+  // sweep wait for a decision, so neither can overwrite the other.
+  private async lockOverdueCampaigns(
+    at: string,
+    client: PoolClient | undefined,
+  ): Promise<AccessReviewCampaignRecord[]> {
+    if (!client) {
+      return [...this.fallbackCampaigns.values()].filter(
+        (campaign) =>
+          campaign.status === "active" &&
+          Date.parse(campaign.deadlineAt) < Date.parse(at),
+      );
+    }
+    const result = await client.query<PersistedCampaignRow>(
       `
-        UPDATE iam.access_review_items
-        SET status = 'overdue',
-            version = version + 1,
-            updated_at = $2::timestamptz,
-            record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
-              'status', 'overdue',
-              'version', version + 1,
-              'updatedAt', $2::text
-            )
-        WHERE review_id = $1
+        SELECT * FROM iam.access_review_campaigns
+        WHERE status = 'active' AND deadline_at < $1
+        ORDER BY campaign_id
+        FOR UPDATE
       `,
-      [reviewId, nowIso],
+      [at],
     );
+    return result.rows.map((row) => this.toCampaign(row));
   }
 
-  private async markItemRemoved(
-    client: PoolClient,
-    reviewId: string,
-    nowIso: string,
-  ): Promise<void> {
-    await client.query(
+  private async lockPendingItems(
+    campaignId: string,
+    client: PoolClient | undefined,
+  ): Promise<AccessReviewItemRecord[]> {
+    if (!client) {
+      return [...this.fallbackItems.values()].filter(
+        (item) => item.campaignId === campaignId && item.status === "pending",
+      );
+    }
+    const result = await client.query<PersistedItemRow>(
       `
-        UPDATE iam.access_review_items
-        SET status = 'removed', decision = 'remove',
-            remediated_at = $2::timestamptz, session_revoked = true,
-            version = version + 1, updated_at = $2::timestamptz,
-            record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
-              'status', 'removed',
-              'decision', 'remove',
-              'remediatedAt', $2::text,
-              'sessionRevoked', true,
-              'version', version + 1,
-              'updatedAt', $2::text
-            )
-        WHERE review_id = $1
+        SELECT * FROM iam.access_review_items
+        WHERE campaign_id = $1 AND status = 'pending'
+        ORDER BY created_at, review_id
+        FOR UPDATE
       `,
-      [reviewId, nowIso],
+      [campaignId],
     );
+    return result.rows.map((row) => this.toItem(row));
   }
 
   private recordOverdueSweepEvent(input: {

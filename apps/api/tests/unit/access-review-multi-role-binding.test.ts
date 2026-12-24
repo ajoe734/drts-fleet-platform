@@ -222,6 +222,12 @@ describe("AccessReviewService multi-role bindings", () => {
         version: 1,
         createdAt: NOW,
         updatedAt: NOW,
+        // Not a tenant role, so there is nothing to reduce it to.
+        remediation: {
+          removeBlockedReason: null,
+          reducibleRoleCodes: [],
+          reduceBlockedReason: "no_lower_role",
+        },
       },
     ]);
   });
@@ -229,7 +235,7 @@ describe("AccessReviewService multi-role bindings", () => {
   it("decides each role separately and completes only after the last one", async () => {
     const { membershipId } = await seedMember("decided");
     await seedBinding(membershipId, "role_a");
-    await seedBinding(membershipId, "role_b");
+    await seedBinding(membershipId, "tenant_ops_admin");
     await seedBinding(membershipId, "role_c");
     const { campaign, items } = await createCampaign();
     expect(items).toHaveLength(3);
@@ -240,7 +246,7 @@ describe("AccessReviewService multi-role bindings", () => {
     ];
 
     await decide(a, "certify");
-    await decide(b, "reduce", "viewer");
+    await decide(b, "reduce", "tenant_viewer");
     const partial = await service.getCampaign(campaign.campaignId, reviewer);
     expect(partial.campaign.status).toBe("active");
     expect(partial.items.map((item) => item.status)).toEqual([
@@ -261,7 +267,7 @@ describe("AccessReviewService multi-role bindings", () => {
       ]),
     ).toEqual([
       ["role_a", "certified", null, false],
-      ["role_b", "reduced", "viewer", false],
+      ["tenant_ops_admin", "reduced", "tenant_viewer", true],
       ["role_c", "removed", null, true],
     ]);
   });

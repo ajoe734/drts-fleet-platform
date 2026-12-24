@@ -1767,7 +1767,16 @@ export class TenantPartnerRepository {
         this.persistTenantUserRolesWithExecutor(
           target,
           changes.userRoles ?? [],
-        ),
+        ).then((outdated) => {
+          // The rest of the change set is still valid, so only these are left
+          // out. The next read for a login refreshes the outdated copy.
+          if (outdated.length > 0)
+            this.logger.warn(
+              `Kept the newer stored tenant user for: ${outdated
+                .map((user) => user.userId)
+                .join(", ")}`,
+            );
+        }),
       );
     }
 
@@ -1799,7 +1808,7 @@ export class TenantPartnerRepository {
       );
     }
 
-    await Promise.all([
+    const [outdatedUsers] = await Promise.all([
       this.persistTenantUserRolesWithExecutor(
         executor,
         changes.userRoles ?? [],
@@ -1814,6 +1823,8 @@ export class TenantPartnerRepository {
         changes.webhookEndpoints ?? [],
       ),
     ]);
+    // The caller records this change as done in the same transaction.
+    if (outdatedUsers.length > 0) throw new TenantUserRoleStaleWriteError(null);
   }
 
   /**
@@ -1828,22 +1839,7 @@ export class TenantPartnerRepository {
     executor: TenantPartnerQueryExecutor,
     loaded: TenantUserRoleRecord,
   ) {
-    const result = await executor.query<JsonRecordRow>(
-      `
-        SELECT record
-        FROM admin.phase1_tenant_user_roles
-        WHERE tenant_id = $1
-        ORDER BY user_id
-        FOR UPDATE
-      `,
-      [loaded.tenantId],
-    );
-    const tenantUsers = result.rows.map((row) =>
-      this.parseRecord<TenantUserRoleRecord>(
-        row.record,
-        "admin.phase1_tenant_user_roles",
-      ),
-    );
+    const tenantUsers = await this.lockTenantUsers(executor, loaded.tenantId);
     const current =
       tenantUsers.find((user) => user.userId === loaded.userId) ?? null;
     // Compare the record's own text. Migrations write updatedAt with
@@ -1857,6 +1853,26 @@ export class TenantPartnerRepository {
       throw new TenantUserRoleStaleWriteError(current);
     }
     return { current, tenantUsers };
+  }
+
+  /** Every user of the tenant, locked until the caller's transaction ends. */
+  async lockTenantUsers(executor: TenantPartnerQueryExecutor, tenantId: string) {
+    const result = await executor.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM admin.phase1_tenant_user_roles
+        WHERE tenant_id = $1
+        ORDER BY user_id
+        FOR UPDATE
+      `,
+      [tenantId],
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<TenantUserRoleRecord>(
+        row.record,
+        "admin.phase1_tenant_user_roles",
+      ),
+    );
   }
 
   async withTransaction<T>(work: (executor: PoolClient) => Promise<T>) {
@@ -2362,11 +2378,16 @@ export class TenantPartnerRepository {
     );
   }
 
+  /**
+   * Writes users unless the stored row is newer, and returns the ones it left
+   * alone. An instance holds its users in memory, so without this check any
+   * write from an older copy would give back a role removed elsewhere.
+   */
   private async persistTenantUserRolesWithExecutor(
     executor: TenantPartnerQueryExecutor,
     userRoles: readonly TenantUserRoleRecord[],
-  ) {
-    await Promise.all(
+  ): Promise<TenantUserRoleRecord[]> {
+    const written = await Promise.all(
       userRoles.map((userRole) =>
         executor.query(
           `
@@ -2388,6 +2409,7 @@ export class TenantPartnerRepository {
               invited_at = EXCLUDED.invited_at,
               updated_at = EXCLUDED.updated_at,
               record = EXCLUDED.record
+            WHERE EXCLUDED.updated_at >= admin.phase1_tenant_user_roles.updated_at
           `,
           [
             userRole.userId,
@@ -2401,6 +2423,7 @@ export class TenantPartnerRepository {
         ),
       ),
     );
+    return userRoles.filter((_, index) => written[index]?.rowCount === 0);
   }
 
   private async persistTenantApiKeysWithExecutor(
