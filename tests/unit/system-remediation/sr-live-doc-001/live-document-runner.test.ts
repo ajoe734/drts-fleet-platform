@@ -1969,17 +1969,17 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
           }),
       ],
     ])("fails when file content is returned (%s)", async (_caseName, build) => {
+      const response = build();
       await expect(
         assertRejectedResponse({
           label: "file leak check",
           url: `${tenantConsoleOrigin}/control-plane-proxy/tenant/reports/${reportJobId}/artifact`,
-          expectedStatus: build().status,
-          expectedErrorCode:
-            build().status === 403
-              ? "REPORT_JOB_TENANT_SCOPE_FORBIDDEN"
-              : undefined,
+          expectedStatus: response.status,
+          ...(response.status === 403
+            ? { expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN" }
+            : {}),
           expectedCandidateSha: candidateSha,
-          fetchImpl: fakeFetch(build()),
+          fetchImpl: fakeFetch(response),
         }),
       ).rejects.toThrow();
     });

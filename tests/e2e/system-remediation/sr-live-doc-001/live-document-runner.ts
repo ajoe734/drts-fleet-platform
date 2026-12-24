@@ -788,8 +788,8 @@ export interface AssertRejectedResponseOptions {
   url: string;
   init?: RequestInit;
   expectedStatus: number;
-  expectedErrorCode?: string;
-  expectedCandidateSha?: string;
+  expectedErrorCode?: string | undefined;
+  expectedCandidateSha?: string | undefined;
   requireCandidateSha?: boolean;
   fetchImpl?: FetchLike;
 }
