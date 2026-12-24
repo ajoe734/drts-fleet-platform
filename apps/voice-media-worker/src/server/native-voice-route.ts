@@ -3691,6 +3691,9 @@ export function createRecordingConsentConfirmationSlot(
           instructions: recordingConsentInstructions(proposalRef),
         },
         requestSignal,
+        () => {
+          if (!settled) cancel.abort();
+        },
       );
     } catch {
       cancel.abort();
