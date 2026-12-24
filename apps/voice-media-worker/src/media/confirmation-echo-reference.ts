@@ -235,6 +235,59 @@ function excludesThreePaths(
   return false;
 }
 
+const PREDICTOR_ORDER = 10;
+const PREDICTOR_FLOOR = 1e-3;
+const WHITENED_PEAK = 0.2;
+const WHITENED_EVIDENCE = 0.7;
+const SILENT_SAMPLE = 16;
+
+interface WhitenedWindow {
+  filter: Float64Array;
+  samples: Float64Array;
+  mean: number;
+  start: number;
+  end: number;
+  energy: number;
+}
+
+// Whiten a packet window by its own linear predictor. An echo can be cut off
+// inside a packet, so leave out silence at either end. The steps where the
+// signal starts and stops stay in "samples" but do not count as energy: only
+// [start + PREDICTOR_ORDER, end) is compared.
+function whiten(input: Int16Array): WhitenedWindow {
+  const P = PREDICTOR_ORDER;
+  let start = 0;
+  let end = input.length;
+  while (start < end && Math.abs(input[start]!) <= SILENT_SAMPLE) start++;
+  while (end > start && Math.abs(input[end - 1]!) <= SILENT_SAMPLE) end--;
+  let mean = 0;
+  for (let i = start; i < end; i++) mean += input[i]! / (end - start);
+  const r = new Float64Array(P + 1);
+  for (let k = 0; k <= P; k++)
+    for (let i = start + k; i < end; i++)
+      r[k]! += (input[i]! - mean) * (input[i - k]! - mean);
+  let error = r[0]! * (1 + PREDICTOR_FLOOR);
+  // Levinson-Durbin recursion.
+  const filter = new Float64Array(P + 1);
+  filter[0] = 1;
+  for (let i = 1; i <= P; i++) {
+    let dot = filter[0]! * r[i]!;
+    for (let k = 1; k < i; k++) dot += filter[k]! * r[i - k]!;
+    const reflection = -dot / error;
+    const before = filter.slice();
+    for (let k = 1; k <= i; k++)
+      filter[k] = before[k]! + reflection * before[i - k]!;
+    error *= 1 - reflection * reflection;
+  }
+  const samples = new Float64Array(input.length + P);
+  for (let i = start; i < end; i++)
+    for (let k = 0; k <= P; k++)
+      samples[i + k]! += filter[k]! * (input[i]! - mean);
+  let energy = 0;
+  for (let i = start + P; i < end; i++) energy += samples[i]! ** 2;
+  return { filter, samples, mean, start, end, energy };
+}
+
 // Fix one path x. Remove its projection from y and every neighbouring
 // window, then solve for *both* remaining paths together. No threshold on
 // the fit of any pair is needed. For each separation slide the raw cross
@@ -253,6 +306,7 @@ function fitNeighbourhood(
     dots: Float64Array;
     cross: Float64Array;
   },
+  whitened?: WhitenedWindow,
 ): boolean | undefined {
   const n = input.length;
   let sx = 0,
@@ -299,14 +353,79 @@ function fitNeighbourhood(
     powers[j] = zz - (sz * sz) / n - (xz * xz) / xx;
     dots[j] = zy - (sz * sum) / n - (xz * xy) / xx;
   }
+  const head = whitened ? whitened.start + PREDICTOR_ORDER : 0;
+  const m = whitened ? whitened.end - head : 0;
+  const at = anchor - first;
+  const copies = new Float64Array(whitened ? size + m : 0);
+  const finePowers = new Float64Array(whitened ? size : 0);
+  const fineDots = new Float64Array(whitened ? size : 0);
+  const fineCross = new Float64Array(whitened ? size : 0);
+  if (whitened) {
+    const { filter, samples } = whitened;
+    for (let i = 0; i < copies.length; i++)
+      for (let k = 0; k <= PREDICTOR_ORDER; k++)
+        copies[i]! += filter[k]! * (pcm[first + head + i - k] ?? 0);
+    for (let j = 0; j < size; j++)
+      for (let i = 0; i < m; i++) {
+        const z = copies[j + i]!;
+        finePowers[j]! += z * z;
+        fineDots[j]! += z * samples[head + i]!;
+        fineCross[j]! += z * copies[at + i]!;
+      }
+  }
+  // Whether the fitted copies also make up the whitened window, either
+  // at their fitted gains or, behind a colouring path, at any gains.
+  const holds = (j: number, k: number, residual: number, mix: number) => {
+    if (!whitened) return true;
+    const det = powers[j]! * powers[k]! - residual * residual;
+    const gj =
+      det > 0
+        ? (dots[j]! * powers[k]! - dots[k]! * residual) / det
+        : powers[j]! > 0
+          ? dots[j]! / powers[j]!
+          : 0;
+    const gk =
+      det > 0 ? (dots[k]! * powers[j]! - dots[j]! * residual) / det : 0;
+    const ga = (xy - gj * cross[j]! - gk * cross[k]!) / xx;
+    const common = ga * fineDots[at]! + gj * fineDots[j]! + gk * fineDots[k]!;
+    const power =
+      ga * ga * finePowers[at]! +
+      gj * gj * finePowers[j]! +
+      gk * gk * finePowers[k]! +
+      2 * (ga * gj * fineCross[j]! + ga * gk * fineCross[k]! + gj * gk * mix);
+    const aa = finePowers[at]!;
+    if (!(power > 0 && aa > 0)) return false;
+    const cj = fineCross[j]! / aa,
+      ck = fineCross[k]! / aa;
+    const explained =
+      fineDots[at]! ** 2 / aa +
+      explainedEnergy(
+        finePowers[j]! - cj * fineCross[j]!,
+        fineDots[j]! - cj * fineDots[at]!,
+        finePowers[k]! - ck * fineCross[k]!,
+        fineDots[k]! - ck * fineDots[at]!,
+        mix - cj * fineCross[k]!,
+      );
+    return (
+      common / power + Math.sqrt(explained / whitened.energy) >=
+      WHITENED_EVIDENCE
+    );
+  };
   let ambiguous = false;
   for (let d = 1; d < size && d <= MAX_EXTENDED_REFLECTION_DELAY; d++) {
-    let mix = 0;
+    let mix = 0,
+      fineMix = 0;
     for (let i = first; i < first + n; i++) mix += pcm[i]! * pcm[i + d]!;
+    if (whitened)
+      for (let i = 0; i < m; i++) fineMix += copies[i]! * copies[i + d]!;
     for (let j = 0; j < size - d; j++) {
       if (j) {
         const i = first + j - 1;
         mix += pcm[i + n]! * pcm[i + n + d]! - pcm[i]! * pcm[i + d]!;
+        if (whitened)
+          fineMix +=
+            copies[j + m - 1]! * copies[j + m - 1 + d]! -
+            copies[j - 1]! * copies[j - 1 + d]!;
       }
       const k = j + d;
       if (first + j === anchor || first + k === anchor) continue;
@@ -315,8 +434,10 @@ function fitNeighbourhood(
       const fit =
         base +
         explainedEnergy(powers[j]!, dots[j]!, powers[k]!, dots[k]!, residual);
+      if (fit < AMBIGUOUS_SQUARED * variance) continue;
+      if (!holds(j, k, residual, fineMix)) continue;
       if (fit >= MATCH_SQUARED * variance) return true;
-      if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+      ambiguous = true;
     }
   }
   return ambiguous ? undefined : false;
@@ -502,11 +623,8 @@ interface PendingFit {
   left: number;
   dots: Float64Array;
   lagCost: number;
+  whitened: WhitenedWindow | undefined;
 }
-
-const PREDICTOR_ORDER = 10;
-const PREDICTOR_FLOOR = 1e-3;
-const WHITENED_PEAK = 0.18;
 
 class AnswerEchoScan {
   readonly #fits: PendingFit[] = [];
@@ -795,16 +913,30 @@ class AnswerEchoScan {
         cross[j] = raw;
       }
       previous = fit;
-      const result = fitNeighbourhood(
-        this.pcm,
-        input,
-        sum,
-        variance,
-        anchor,
-        left,
-        left + dots.length - 1,
-        { sum: this.#sum, power: this.#power, dots, cross },
-      );
+      const search = (whitened?: WhitenedWindow) =>
+        fitNeighbourhood(
+          this.pcm,
+          input,
+          sum,
+          variance,
+          anchor,
+          left,
+          left + dots.length - 1,
+          { sum: this.#sum, power: this.#power, dots, cross: cross! },
+          whitened,
+        );
+      let result = search();
+      if (result !== false && fit.whitened) {
+        const again =
+          2 * lagCost +
+          2 * n +
+          (PREDICTOR_ORDER + 1) * (dots.length + n) +
+          3 * dots.length * n;
+        // Out of budget. The fit stays queued, so the turn cannot qualify.
+        if (again > this.#remaining) break;
+        this.#remaining -= again;
+        result = search(fit.whitened);
+      }
       if (result !== false) return result;
       this.#fits.shift();
       dots.fill(0);
@@ -815,7 +947,7 @@ class AnswerEchoScan {
 
   #whitenedPeaks(
     input: Int16Array,
-    mean: number,
+    { filter, samples, mean, start, end, energy }: WhitenedWindow,
     first: number,
     last: number,
     total: (i: number) => number,
@@ -823,65 +955,43 @@ class AnswerEchoScan {
     const n = input.length;
     const P = PREDICTOR_ORDER;
     const size = last - first;
-    const peaks = new Uint8Array(size);
-    this.#remaining -= (P + 1) * (4 * n + 2 * size) + 2 * P * size;
-    if (this.#remaining < 0) return peaks;
-    const y = Float64Array.from(input, (sample) => sample - mean);
-    const r = new Float64Array(P + 1);
-    for (let k = 0; k <= P; k++)
-      for (let i = k; i < n; i++) r[k]! += y[i]! * y[i - k]!;
-    r[0]! *= 1 + PREDICTOR_FLOOR;
-    // Levinson-Durbin recursion.
-    const filter = new Float64Array(P + 1);
-    filter[0] = 1;
-    let error = r[0]!;
-    for (let i = 1; i <= P; i++) {
-      let dot = 0;
-      for (let k = 0; k < i; k++) dot += filter[k]! * r[i - k]!;
-      const reflection = -dot / error;
-      const before = filter.slice();
-      for (let k = 1; k <= i; k++)
-        filter[k] = before[k]! + reflection * before[i - k]!;
-      error *= 1 - reflection * reflection;
-    }
     const pcm = this.pcm;
     const sum = this.#sum;
-    // Over an unbounded range <filter*y, filter*x> would be a short
-    // symmetric filter of the raw dots. Take out both ends, where cutting
-    // y off leaves a transient far larger than the whitened signal.
+    // Over an unbounded range <filter*y, filter*x> is a short symmetric
+    // filter of the raw dots. Take out both ends, where cutting y off
+    // leaves a transient far larger than the whitened signal.
     const kernel = new Float64Array(P + 1);
     for (let m = 0; m <= P; m++)
       for (let k = 0; k + m <= P; k++)
         kernel[m]! += filter[k]! * filter[k + m]!;
-    const whitened = new Float64Array(n + P);
-    for (let i = 0; i < n; i++)
-      for (let k = 0; k <= P; k++) whitened[i + k]! += filter[k]! * y[i]!;
-    let energy = 0;
-    for (let i = P; i < n; i++) energy += whitened[i]! ** 2;
     const dots = new Float64Array(size + 2 * P);
     for (let i = 0; i < dots.length; i++) {
       const a = first - P + i;
-      if (a >= 0) dots[i] = total(a) - mean * (sum[a + n]! - sum[a]!);
-      else for (let t = -a; t < n; t++) dots[i]! += y[t]! * pcm[a + t]!;
+      if (a >= 0) dots[i] = total(a) - mean * (sum[a + end]! - sum[a + start]!);
+      else
+        for (let t = Math.max(-a, start); t < end; t++)
+          dots[i]! += (input[t]! - mean) * pcm[a + t]!;
     }
     const sent = new Float64Array(size + n + P);
     for (let i = 0; i < sent.length; i++)
       for (let k = 0; k <= P; k++)
         sent[i]! += filter[k]! * (pcm[first + i - k] ?? 0);
+    const peaks = new Uint8Array(size);
     let power = 0;
-    for (let i = P; i < n - 1; i++) power += sent[i]! ** 2;
+    for (let i = start + P; i < end - 1; i++) power += sent[i]! ** 2;
     for (let j = 0; j < size; j++) {
-      power += sent[j + n - 1]! ** 2;
+      power += sent[j + end - 1]! ** 2;
       let dot = kernel[0]! * dots[j + P]!;
       for (let m = 1; m <= P; m++)
         dot += kernel[m]! * (dots[j + P - m]! + dots[j + P + m]!);
       for (let k = 0; k < P; k++)
         dot -=
-          whitened[k]! * sent[j + k]! + whitened[n + k]! * sent[j + n + k]!;
+          samples[start + k]! * sent[j + start + k]! +
+          samples[end + k]! * sent[j + end + k]!;
       // Rolling sums over silence can leave a rounding remainder.
       if (power > 1 && dot * dot >= power * energy * WHITENED_PEAK ** 2)
         peaks[j] = 1;
-      power -= sent[j + P]! ** 2;
+      power -= sent[j + start + P]! ** 2;
     }
     return peaks;
   }
@@ -931,12 +1041,16 @@ class AnswerEchoScan {
           d2![i + 5 * FRAME]! +
           d1![i + 6 * FRAME]! +
           d0![i + 7 * FRAME]!;
-    // The predictor removes at most this window's own envelope.
-    const peaks =
-      frames === NEAR_FRAMES
-        ? this.#whitenedPeaks(input, mean, first, last, total)
-        : undefined;
-    if (this.#remaining < 0) return undefined;
+    let whitened: WhitenedWindow | undefined;
+    let peaks: Uint8Array | undefined;
+    if (frames === NEAR_FRAMES) {
+      const P = PREDICTOR_ORDER;
+      this.#remaining -=
+        (P + 1) * (4 * n + 2 * (last - first)) + (2 * P + 8) * (last - first);
+      if (this.#remaining < 0) return undefined;
+      whitened = whiten(input);
+      peaks = this.#whitenedPeaks(input, whitened, first, last, total);
+    }
     // Finish the direct scan even on overflow. Never retain total or its
     // rolling FFT buffers. The reference prefix sums remain valid until
     // extend invalidates the entire turn.
@@ -1005,6 +1119,7 @@ class AnswerEchoScan {
         left,
         dots: local,
         lagCost,
+        whitened,
       });
     }
     return overflow ? undefined : false;
