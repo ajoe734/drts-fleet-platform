@@ -9100,3 +9100,337 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.assertIn("head", card["next"].lower())
         self.assertNotIn(self.DRIFT_SHA, card["next"])
         self.assertEqual(len(self._note_logs("STALE-SUCCESS")), 1)
+
+
+class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
+    """DEV-FIX-E77F29CA509EF138: self-contained regression tests driving
+    ``reconcile_candidate_lifecycle`` directly with the de-identified PR #4447
+    observation shape (plus sibling queued / cancelled counterexamples).
+
+    Kept self-contained (without relying on ``SyncGitHubBusEntryPointTests.queue_api``)
+    so the exact same test class can be executed verbatim against both
+    pre-fix ``571f07c3~1`` (``3847b63fb098cea29447671916bdb0cb2b33ca17``) and
+    latest ``origin/dev``.
+    """
+
+    REPO = "example/repo"
+    PR_NUMBER = 5447
+    BRANCH = "owner/reviewed-green-candidate"
+    SHA = "e" * 40
+    STUCK_JOB_ID = 4001
+    CI_INTEG_JOB_ID = 4012
+    _DISPATCH_GUARD_ENV_VARS = (
+        "ORCH_DISPATCH_ROLE", "ORCH_RUN_ID", "ORCH_DISPATCH_TASK_ID", "ORCH_DISPATCH_AGENT",
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="github-bus-reconcile-4447-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.status_path = self.root / "ai-status.json"
+        self.log_path = self.root / "ai-activity-log.jsonl"
+        self.bus_state_path = self.root / "github-bus-state.json"
+        self.config = {
+            "paths": {
+                "status_file": str(self.status_path),
+                "activity_log": str(self.log_path),
+                "github_bus_state": str(self.bus_state_path),
+            },
+            "github_bus": {
+                "enabled": True,
+                "repo": self.REPO,
+                "default_branch": "dev",
+                "poll_interval_seconds": 0,
+                "candidate_reconcile_enabled": True,
+                "auto_merge": {"enabled": True},
+            },
+        }
+        state = _ai_status_defaults.default_state()
+        state.update({"tasks": [], "agents": [], "handoffs": [], "blockers": []})
+        self.status_path.write_text(json.dumps(state), encoding="utf-8")
+
+        self.merge_calls: list[list[str]] = []
+        self.view_scripts: dict[int, list[Any]] = {}
+        self.actions_scripts: dict[str, list[Any]] = {}
+        self.api_scripts: dict[str, list[Any]] = {}
+        self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
+        self.enterContext(
+            mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(True, "stub: not under test"))
+        )
+
+    def _gh_process(self, args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+        if args[0] == "pr" and args[1] == "view":
+            number = int(args[2])
+            script = self.view_scripts.get(number)
+            if not script:
+                raise AssertionError(f"unscripted `gh pr view` for #{number}: {args}")
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(script.pop(0)), "")
+        if args[0] == "pr" and args[1] == "merge":
+            self.merge_calls.append(list(args))
+            return subprocess.CompletedProcess(["gh", *args], 0, "null", "")
+        if args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
+            head = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
+            script = self.actions_scripts.get(head)
+            if not script:
+                raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(script.pop(0)), "")
+        if args[0] == "api" and self.api_scripts.get(args[1]):
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(self.api_scripts[args[1]].pop(0)), "")
+        raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
+
+    def _load_status(self) -> dict[str, Any]:
+        return json.loads(self.status_path.read_text(encoding="utf-8"))
+
+    def _write_task(self, task_id: str, **overrides: Any) -> None:
+        task = {
+            "id": task_id,
+            "title": task_id,
+            "phase": "test",
+            "summary_zh": task_id,
+            "owner": "Gemini2",
+            "reviewer": "Claude2",
+            "status": "integrating",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": "candidate under review",
+            "last_update": "2026-12-24T01:53:46Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH,
+            "pr_url": f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}",
+            "reviewed_sha": self.SHA,
+            "ci_sha": self.SHA,
+            "ci_status": "running",
+            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/7012/job/{self.CI_INTEG_JOB_ID}",
+        }
+        task.update(overrides)
+        state = self._load_status()
+        state["tasks"] = [task]
+        self.status_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def _read_task(self, task_id: str) -> dict[str, Any]:
+        return next(task for task in self._load_status()["tasks"] if task["id"] == task_id)
+
+    def _read_logs(self) -> list[dict[str, Any]]:
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _pr4447_deidentified(self, *, sibling_state: str = "success") -> dict[str, Any]:
+        """Minimal de-identified copy of PR #4447 at head 95fbf014:
+        - Two superseded cancelled runs (7001 CI, 7002 CI (integration trunk)).
+        - Latest CI run 7011 completed/success where "Spec source archive"
+          (job 4001) stayed status=IN_PROGRESS / conclusion=SUCCESS on both the
+          rollup and job endpoints while all 5 steps finished with success.
+        - Latest CI (integration trunk) run 7012 in the requested state:
+          "success" (normal PR #4447), "queued" (no check row yet), or
+          "cancelled" (terminal cancelled without follow-up).
+        """
+        head, branch, day = self.SHA, self.BRANCH, "2026-12-24T"
+        ci, trunk = ("CI", 101), ("CI (integration trunk)", 102)
+
+        def run(
+            run_id: int, workflow: tuple[str, int], created: str, updated: str,
+            conclusion: str | None, status: str = "completed",
+        ) -> dict[str, Any]:
+            return {
+                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
+                "run_attempt": 1, "head_branch": branch, "head_sha": head,
+                "pull_requests": [{"number": self.PR_NUMBER}],
+                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
+                "status": status, "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def row(
+            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
+            conclusion: str = "SUCCESS", status: str = "COMPLETED",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
+                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
+                "detailsUrl": f"{of['html_url']}/job/{job_id}",
+            }
+
+        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str]) -> dict[str, Any]:
+            return {
+                "id": int(check["detailsUrl"].rsplit("/", 1)[1]), "run_id": 7011, "run_attempt": 1,
+                "head_sha": head, "head_branch": branch, "workflow_name": check["workflowName"],
+                "name": check["name"], "html_url": check["detailsUrl"],
+                "status": check["status"].lower(), "conclusion": check["conclusion"].lower(),
+                "created_at": day + created, "started_at": check["startedAt"], "completed_at": check["completedAt"],
+                "steps": [
+                    {"number": number, "name": name, "status": "completed", "conclusion": "success",
+                     "started_at": day + started, "completed_at": day + completed}
+                    for number, name, started, completed in steps
+                ],
+            }
+
+        old_ci = run(7001, ci, "01:28:48Z", "01:32:45Z", "cancelled")
+        draft = run(7002, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
+        target = run(7011, ci, "01:32:07Z", "01:39:13Z", "success")
+        if sibling_state == "success":
+            integration = run(7012, trunk, "01:32:07Z", "01:50:29Z", "success")
+            integration_rows = [
+                row(integration, "readonly-check", 4011, "01:32:34Z", "01:32:24Z", "SKIPPED"),
+                row(integration, "ci-integ", self.CI_INTEG_JOB_ID, "01:50:26Z", "01:50:28Z"),
+            ]
+        elif sibling_state == "queued":
+            integration = run(7012, trunk, "01:32:07Z", "01:32:07Z", None, status="queued")
+            integration_rows = []
+        elif sibling_state == "cancelled":
+            integration = run(7012, trunk, "01:32:07Z", "01:35:00Z", "cancelled")
+            integration_rows = [
+                row(integration, "ci-integ", self.CI_INTEG_JOB_ID, "01:32:10Z", "01:35:00Z", "CANCELLED"),
+            ]
+        else:
+            raise ValueError(sibling_state)
+
+        stuck = row(target, "Spec source archive", self.STUCK_JOB_ID, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
+        skipped = row(target, "Dependency security", 4002, "01:32:45Z", "01:32:44Z", "SKIPPED")
+        smoke = row(target, "Smoke acceptance", 4003, "01:39:09Z", "01:39:12Z")
+        view = {
+            "url": f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}",
+            "state": "OPEN", "isDraft": False, "headRefName": branch, "headRefOid": head,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                row(old_ci, "Spec source archive", 3001, "01:30:38Z", "01:30:48Z"),
+                row(old_ci, "Smoke acceptance", 3002, "01:32:41Z", "01:32:44Z", "FAILURE"),
+                row(draft, "lint", 3003, "01:31:51Z", "01:31:51Z", "SKIPPED"),
+                row(draft, "e2e", 3004, "01:31:51Z", "01:32:08Z", "CANCELLED"),
+                row(draft, "ci-integ (draft checkpoint)", 3005, "01:32:21Z", "01:32:23Z"),
+                stuck, skipped, smoke,
+                *integration_rows,
+            ],
+        }
+        stuck_job = job(
+            stuck, "01:32:45Z",
+            (1, "Set up job", "01:32:52Z", "01:32:52Z"),
+            (2, "Run actions/checkout@v4", "01:32:52Z", "01:32:55Z"),
+            (3, "Verify archived source specs", "01:32:55Z", "01:32:55Z"),
+            (6, "Post Run actions/checkout@v4", "01:32:55Z", "01:32:55Z"),
+            (7, "Complete job", "01:32:55Z", "01:32:56Z"),
+        )
+        jobs = [
+            stuck_job,
+            job(skipped, "01:32:45Z"),
+            job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
+        ]
+        base = f"repos/{self.REPO}/actions"
+        return {
+            "view": view,
+            "runs": [{"workflow_runs": [target, integration, draft, old_ci]}],
+            "api": {
+                f"{base}/runs/7011": target,
+                f"{base}/jobs/{self.STUCK_JOB_ID}": stuck_job,
+                f"{base}/runs/7011/attempts/1/jobs?per_page=100": [{"total_count": len(jobs), "jobs": jobs}],
+            },
+        }
+
+    def _queue(self, payload: dict[str, Any], reads: int) -> None:
+        self.view_scripts.setdefault(self.PR_NUMBER, []).extend(copy.deepcopy(payload["view"]) for _ in range(reads))
+        self.actions_scripts.setdefault(self.SHA, []).extend(copy.deepcopy(payload["runs"]) for _ in range(reads))
+        for path, body in payload["api"].items():
+            self.api_scripts.setdefault(path, []).extend(copy.deepcopy(body) for _ in range(reads))
+
+    def _run_reconcile(self, bus_state: dict[str, Any], *, unverified: set[str] | None = None) -> bool:
+        saved = {name: os.environ.pop(name, None) for name in self._DISPATCH_GUARD_ENV_VARS}
+        try:
+            return github_bus.reconcile_candidate_lifecycle(
+                self.config, bus_state, self._load_status(), self.REPO, unverified_candidates=unverified,
+            )
+        finally:
+            for name, value in saved.items():
+                if value is not None:
+                    os.environ[name] = value
+
+    def _run_auto_merge(self, bus_state: dict[str, Any], *, unverified: set[str] | None = None) -> bool:
+        saved = {name: os.environ.pop(name, None) for name in self._DISPATCH_GUARD_ENV_VARS}
+        try:
+            return github_bus.request_candidate_auto_merge(
+                self.config, bus_state, self._load_status(), self.REPO, unverified_candidates=unverified,
+            )
+        finally:
+            for name, value in saved.items():
+                if value is not None:
+                    os.environ[name] = value
+
+    def test_minimal_pr4447_shape_reconcile_candidate_lifecycle_three_rounds_writes_once(self) -> None:
+        """Minimal PR #4447 observation through ``reconcile_candidate_lifecycle``:
+        before 571f07c3 this stays ``running`` (github_bus.py:1969 -> 1995);
+        after 571f07c3 round 1 writes ``success`` once and rounds 2 and 3
+        perform zero additional board writes or duplicate check logs."""
+        self._write_task("RECONCILE-4447")
+        payload = self._pr4447_deidentified(sibling_state="success")
+        ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/7012/job/{self.CI_INTEG_JOB_ID}"
+        bus_state: dict[str, Any] = {"tasks": {}}
+        self._queue(payload, 3)
+
+        with mock.patch.object(github_bus, "run_ai_status", wraps=github_bus.run_ai_status) as write:
+            changed_r1 = self._run_reconcile(bus_state)
+            after_r1 = self._read_task("RECONCILE-4447")
+            self.assertEqual(after_r1["ci_status"], "success")
+            self.assertTrue(changed_r1)
+            self.assertEqual(after_r1["ci_sha"], self.SHA)
+            self.assertEqual(after_r1["ci_run_url"], ci_integ_url)
+            self.assertEqual(write.call_count, 1)
+
+            changed_r2 = self._run_reconcile(bus_state)
+            self.assertFalse(changed_r2)
+            self.assertEqual(self._read_task("RECONCILE-4447"), after_r1)
+            self.assertEqual(write.call_count, 1)
+
+            changed_r3 = self._run_reconcile(bus_state)
+            self.assertFalse(changed_r3)
+            self.assertEqual(self._read_task("RECONCILE-4447"), after_r1)
+            self.assertEqual(write.call_count, 1)
+
+        job_logs = [row for row in self._read_logs() if row.get("type") == "github_candidate_job_row_checked"]
+        self.assertEqual(len(job_logs), 1)
+        self.assertFalse(any(self.view_scripts.values()))
+        self.assertFalse(any(self.actions_scripts.values()))
+        self.assertFalse(any(self.api_scripts.values()))
+
+    def test_reconcile_candidate_lifecycle_keeps_running_when_sibling_workflow_is_queued(self) -> None:
+        """Settling a stuck job in CI must never bypass a genuinely queued
+        sibling workflow run or trigger an early auto-merge."""
+        self._write_task("RECONCILE-4447-QUEUED")
+        payload = self._pr4447_deidentified(sibling_state="queued")
+        bus_state: dict[str, Any] = {"tasks": {}}
+        self._queue(payload, 2)
+
+        with mock.patch.object(github_bus, "run_ai_status", wraps=github_bus.run_ai_status) as write:
+            for _ in range(2):
+                unverified: set[str] = set()
+                self.assertFalse(self._run_reconcile(bus_state, unverified=unverified))
+                self.assertFalse(self._run_auto_merge(bus_state, unverified=unverified))
+                card = self._read_task("RECONCILE-4447-QUEUED")
+                self.assertEqual(card["status"], "integrating")
+                self.assertEqual(card["ci_status"], "running")
+            self.assertEqual(write.call_count, 0)
+        self.assertEqual(self.merge_calls, [])
+        self.assertFalse(any(self.view_scripts.values()))
+        self.assertFalse(any(self.actions_scripts.values()))
+        self.assertFalse(any(self.api_scripts.values()))
+
+    def test_reconcile_candidate_lifecycle_marks_failure_when_sibling_workflow_cancelled_without_followup(self) -> None:
+        """Settling a stuck job in CI must never mask a sibling workflow that
+        ended CANCELLED with no subsequent same-context run."""
+        self._write_task("RECONCILE-4447-CANCELLED")
+        payload = self._pr4447_deidentified(sibling_state="cancelled")
+        bus_state: dict[str, Any] = {"tasks": {}}
+        self._queue(payload, 1)
+
+        with mock.patch.object(github_bus, "run_ai_status", wraps=github_bus.run_ai_status) as write:
+            unverified: set[str] = set()
+            self.assertTrue(self._run_reconcile(bus_state, unverified=unverified))
+            self.assertFalse(self._run_auto_merge(bus_state, unverified=unverified))
+            self.assertEqual(write.call_count, 1)
+        card = self._read_task("RECONCILE-4447-CANCELLED")
+        self.assertEqual(card["ci_status"], "failure")
+        self.assertEqual(card["status"], "in_progress")
+        self.assertEqual(self.merge_calls, [])
+        self.assertFalse(any(self.view_scripts.values()))
+        self.assertFalse(any(self.actions_scripts.values()))
+        self.assertFalse(any(self.api_scripts.values()))
