@@ -233,6 +233,7 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
       const redacted = redactLocalAcceptanceEvidence(
         {
           cookie: "drts_tenant_session=secret.val",
+          "x-serverless-authorization": "Bearer cloud-run-id-token",
           nested: {
             password: "plain-password",
             privateKeyPem:
@@ -244,6 +245,7 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
       );
 
       expect(redacted.cookie).toBe("[REDACTED]");
+      expect(redacted["x-serverless-authorization"]).toBe("[REDACTED]");
       expect(redacted.nested.password).toBe("[REDACTED]");
       expect(redacted.nested.privateKeyPem).toBe("[REDACTED]");
       expect(redacted.nested.note).not.toContain("raw-token-999");

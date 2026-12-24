@@ -525,6 +525,37 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     );
   });
 
+  it("ships bridge_holding.so because the Worker dials agents through /channels/{id}/dial", async () => {
+    const requests: string[] = [];
+    const client = new AriHttpClient({
+      baseUrl: "http://127.0.0.1:8088",
+      ariUsername: "synthetic",
+      ariPassword: "synthetic",
+      fetchImpl: async (input, init) => {
+        requests.push(`${init?.method} ${new URL(String(input)).pathname}`);
+        return new Response(null, { status: 204 });
+      },
+    });
+    await client.dialHandoffChannel(
+      "agent-leg",
+      "caller-leg",
+      20,
+      new AbortController().signal,
+    );
+    expect(requests).toEqual(["POST /ari/channels/agent-leg/dial"]);
+
+    // Asterisk parks the unbridged agent channel in a "holding" bridge before
+    // ast_call (22.12.0 res/stasis/control.c:1711-1719). Without this module
+    // ARI still answers 204, but no INVITE is sent to the agent.
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+    const manifest = result.files["asterisk-build-manifest.yaml"] ?? "";
+    expect(
+      ASTERISK_REQUIRED_MODULES.filter((name) => name === "bridge_holding.so"),
+    ).toHaveLength(1);
+    expect(manifest.match(/"bridge_holding\.so"/g)).toHaveLength(1);
+  });
+
   it("keeps the release build lock in step with every reviewed source file", () => {
     const root = new URL("../../../", import.meta.url);
     const lock = JSON.parse(

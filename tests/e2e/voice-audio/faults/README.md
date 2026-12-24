@@ -164,7 +164,7 @@ const schedule = scheduleFaults(plan, events, nowMs);
 
 `VOICE-E2E-FAULT-001-DEV-4` 在 [executeFault](./fault-execution.mjs) 接入[持久對帳](./fault-reconciliation.mjs)。由母卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的唯一入口提供共享儲存、真實邊界和獨立觀測。程序重啟時必須使用相同的 run、時鐘原點和事件前綴重新排程，再走同一個 `executeFault`。不得從序列化資料自行製造觸發證明，也不得在找不到回覆時直接呼叫邊界。
 
-`createFaultExecutionLedger(sharedStore, readback)` 綁定一個儲存介面。無參數呼叫與手工建立的 `{ byKey: new Map() }` 均拒絕。離線單測明確傳入 `createOfflineFaultStore()`，每個案例各自隔離，案例內所有帳本都要傳入同一份儲存。這個 Map 只模擬交易與序列化邊界，沒有實作 PG 或跨主機持久性，禁止用於 hosted 執行。
+`createFaultExecutionLedger(sharedStore, readback)` 綁定一個儲存介面。無參數呼叫與手工建立的 `{ byKey: new Map() }` 均拒絕。離線單測明確傳入 `createOfflineFaultStore()`，每個案例各自隔離，案例內所有帳本都要傳入同一份儲存。這個 Map 只模擬交易與序列化邊界，沒有實作 PG 或跨主機持久性，禁止用於 hosted 執行。hosted 執行使用下文的 [PostgreSQL 儲存](#postgresql-儲存)。
 
 ### 取得執行權
 
@@ -183,6 +183,52 @@ const schedule = scheduleFaults(plan, events, nowMs);
 儲存可另提供同一單調時鐘的 `now()`，供沒有既有執行紀錄的取消方在讀回後取樣。`createOfflineFaultStore(() => callerClock.now())` 會提供此方法，並在實際寫入時記下提交時間。若介面只提供三個儲存操作，直接取消的決策時間只能驗證當時已發生的事情。提交時間比決策晚時，須由時鐘或後續重查核實。缺提交時間時，僅截止前已讀回的證據足以證明停止紀錄準時寫入。截止後才讀到且缺乏準時證據時，保留停止狀態與原時間，清場記 `timeout`。
 
 先讀原鍵。不存在才競爭插入，插入後還要讀回完整相同的紀錄，核對取消及恢復期限，才會呼叫一次 `boundaries[trigger.kind](triggerSnapshot, claim)`。讀到既有鍵或競爭失敗只能查回原紀錄。取得前中斷且確認沒有寫入時，新帳本仍能取得。取得後即使尚未實呼就中斷，也不得重新派送，這種情況可能一次都沒派送。未知狀態不能當作未執行。
+
+### PostgreSQL 儲存
+
+[fault-postgres-store.mjs](./fault-postgres-store.mjs) 把執行紀錄存進 [withVoiceAudioDatabase](../api-db/postgres-run.ts) 為每次執行建立的資料庫，並隨該資料庫一起刪除。資料表放在獨立的 `voice_audio_faults` schema，不進 `infra/migrations`，也不碰產品資料表。
+
+```js
+await withVoiceAudioDatabase(process.env, async (run) => {
+  await createFaultSchema(run); // 每個資料庫只做一次
+  const store = await openFaultStore(run, { timeoutMs: 5_000 });
+  const observer = await openFaultReceiptRecorder(run); // 交給獨立觀測端
+  try {
+    const ledger = createFaultExecutionLedger(store, readback);
+    await executeFault(ledger, runIdHash, trigger, boundaries, store.now)
+      .promise;
+  } finally {
+    // 連線沒關完，資料庫就無法刪除。
+    await Promise.all([store.close(), observer.close()]);
+  }
+});
+```
+
+| 函式                                     | 回傳與限制                                                                                                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createFaultSchema(run, options)`        | 建立資料表。schema 已存在就拋錯，不覆蓋也不重建。                                                                                                                                           |
+| `openFaultStore(run, options)`           | 執行端連線，提供 `read`、`claim`、`finish`、同步的 `now` 與 `close`。缺資料表時拋出 `fault_store_schema_missing`，不自動建立，以免重啟後拿到空的儲存而重做故障。                            |
+| `openFaultReceiptRecorder(run, options)` | 觀測端連線，只有 `record(receipt)` 與 `close`。收據寫入另一張表，每個派送 claim 只收一筆。key 或 `claimId` 不符、claim 是停止紀錄、已有收據時回傳 `false`。收據不可更換，觀測齊全後才寫入。 |
+
+三個函式都先以 `SELECT current_database()` 詢問伺服器，名稱須為 `voice_audio_` 加上本次 `runId` 的 32 位十六進位，否則拋出 `fault_store_database_mismatch`。
+
+- **決定勝方**：`claim` 是一句 `INSERT … ON CONFLICT DO NOTHING`，由唯一鍵決定，沒有先查再寫，也沒有租約或刪除。`finish` 是一句帶條件的 `UPDATE`，只接受相符的 `claimId`，已有 completion 就回傳 `false`。
+- **執行端不能產生收據**：`claim` 與 `finish` 只接受約定欄位，多出 `receipt` 等欄位時，送出前就拋錯。收據只從收據表讀回。這是介面上的區隔，沒有使用不同的資料庫帳號，因此接線端不可把 `openFaultReceiptRecorder` 交給執行端。
+- **欄位不變**：trigger、completion 與收據以 `json` 原文保存，RTP 封包的 `Uint8Array` 另以 base64 保存。讀回後若會與原值不同（例如 `undefined`、`NaN` 或 `Date`），寫入前就拋出 `fault_store_lossy_record`。
+
+**時鐘。** `executeFault` 與 `cancelFault` 會同步讀取 `now()`，所以不能每次詢問資料庫。`store.now()` 以最近一次資料庫回覆的時間，加上本機單調時鐘經過的時間，回傳 epoch 毫秒。回覆抵達時該時間已經過去，因此決策時間不會晚於提交時間。讀回任何紀錄後，`now()` 也不會早於該紀錄。呼叫端須以同一個 `store.now` 產生排程與觀測時間。換用從 0 起算的時鐘會得到 `commit_time_mismatch`。
+
+`committedAtMs` 由資料庫在寫入提交之後以第二句 SQL 記下，所以不會早於實際提交。停止類 claim 與 completion 帶此欄，派送 claim 不帶，資料表也以 `CHECK` 禁止。若程序在兩句之間中斷，讀回時改用當次讀取的資料庫時間當上限，截止後才讀到就是 `timeout`。
+
+| 失敗情況                           | 結果                                                                                                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| 連線、等待鎖或執行超過 `timeoutMs` | 本機與伺服器端都會中止該句，並丟棄該連線。拋出 `FaultExecutionUnknown`，紀錄為 `unknown`、`store_unconfirmed`。 |
+| `claim` 已提交但回覆遺失           | 不重試也不釋放。該鍵留在資料庫，任何帳本之後都只能讀回，不會派送。這個故障可能一次都沒執行。                    |
+| `claim` 沒有提交                   | 原帳本只能唯讀重查。確認沒有紀錄後，新帳本可以取得。                                                            |
+| `finish` 逾時或回覆遺失            | 故障已執行，結果保留 `unknown`。重啟後讀回 claim，若 completion 已提交則一併讀回，不會重做。                    |
+| 錯誤訊息                           | 只留操作名稱與 SQLSTATE，不帶原始錯誤、識別值或連線字串。                                                       |
+
+**仍缺項目。** 本模組只保存紀錄。真實故障邊界、API-DB 的獨立觀測，以及在 `VOICE-E2E-COMPOSE-001` 唯一入口的接線都還沒有。`repeatable_faults` 與 `durable_reconciliation` 仍需同一通電話的實測。資料庫刪除後紀錄也隨之消失，需要保留的證據由接線端匯出。
 
 ### 回覆遺失與唯讀對帳
 
@@ -975,3 +1021,31 @@ timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-scenario-source{,.t
 ```
 
 本卡由母卡 `VOICE-E2E-FAULT-001` 使用，並由 `VOICE-E2E-COMPOSE-001` 在唯一入口的 `executeCase` 與 `scheduleFaults` 之間接線。真實通話、故障注入、持久儲存與 hosted 故障實測仍屬母卡驗收，本次離線結果不能代替。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
+
+### VOICE-E2E-FAULT-001-DEV-12 PostgreSQL 故障儲存
+
+起步基準為 `origin/dev` 的 `ba7a22383d6b161228c659f475df983d1f5c3be2`。當時 `faults/` 與 `compose/` 都沒有持久儲存，也沒有相關 PR。介面見 [PostgreSQL 儲存](#postgresql-儲存)。
+
+[離線測試](./fault-postgres-store.test.mjs)只替換 `pg` 的連線，用來核對回覆、回覆遺失與時鐘的處理，不能證明 SQL、鎖定或原子性。這些由 [fixture.hosted.test.ts](../api-db/fixture.hosted.test.ts) 的 `verifyFaultStore` 在 `voice-audio-d1` 的真 PostgreSQL 上執行，結果寫入同一筆收據的 `faultStore`。
+
+| 驗收項           | 離線核對                                                                   | 真 PostgreSQL 核對（`voice-audio-d1`）                                                             |
+| ---------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 並行只有一方成功 | 不適用                                                                     | 九種故障各由兩個連線競爭。先鎖表，確認兩句寫入都在等待後才放行，共 9 次取得、9 次派送              |
+| 重啟後結果不變   | 九種正式排程結果經 JSON 存取後逐欄相等，新連線與新帳本不重做               | 關閉兩個連線後，用新連線、新帳本與重算的排程讀回，原紀錄與 `reconcileFault` 結果相同，派送次數不變 |
+| `finish` 一次    | 錯 `claimId`、錯 key、第二次寫入均為 `false`                               | 另加兩個連線同時寫入，只有一方成功                                                                 |
+| 資料庫時鐘       | 25 ms 決策，79 ms 提交可結清，80 ms 提交為逾時。沒有蓋章時以讀取時間為上限 | 停止紀錄的提交時間落在前後兩次資料庫時間之間，派送紀錄沒有該欄                                     |
+| 收據分開寫入     | 執行端夾帶收據時，送出前即拒絕。錯 `claimId`、重複與停止紀錄均不收         | 觀測端寫入前為 `receipt_pending`。寫入後，兩個新帳本都得到相同的成功結果，RTP 封包位元組不變       |
+| 只建在隔離資料庫 | 六種不符的名稱與五種無效 `runId` 均拒絕，沒有送出建表                      | 對控制資料庫建表遭拒且沒有留下 schema，另一個執行的資料庫也沒有                                    |
+| 失敗與逾時       | 讀取、取得、寫回各自失敗或提交後遺失回覆，均為 `unknown`，同一句不重送     | 取得已提交但回覆遺失時零派送。以列鎖卡住 `finish` 至逾時，紀錄為 `unknown`，之後不重做             |
+| 離線儲存用途不變 | `createOfflineFaultStore` 未修改，測試以外沒有呼叫端                       | 未使用                                                                                             |
+
+Node.js v22.23.2，於本 VM 的工作樹執行：本測試 17/17，faults 全套 374/374（原有 357），失敗、取消、略過及 todo 均為 0。逐一破壞 27 處實作，測試每次都失敗。根目錄完整型別檢查在本 VM 記憶體不足，沒有結果，改用只含 `api-db/*.ts` 及其引用檔的設定，退出 0，完整檢查由 CI 執行。本機沒有啟動 PostgreSQL 或任何服務。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-postgres-store.test.mjs"
+timeout -k 5s 280s node --test --test-concurrency=2 --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults"/fault-postgres-store{,.test}.mjs tests/e2e/voice-audio/api-db/fixture.hosted.test.ts
+```
+
+合併後，由母卡 `VOICE-E2E-FAULT-001` 與 `VOICE-E2E-COMPOSE-001` 接到真實故障邊界。故障與觀測在本卡都是合成資料，不代表 `repeatable_faults` 或 `durable_reconciliation` 已通過。候選 SHA、`voice-audio-d1` 的執行編號、獨立審查與合併以交接紀錄為準。

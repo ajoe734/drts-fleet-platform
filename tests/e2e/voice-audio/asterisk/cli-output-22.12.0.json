@@ -9,6 +9,7 @@
     "Module                         Description                              Use Count  Status      Support Level",
     "acl                            Named ACL system                         2          Running              core",
     "app_stasis.so                  Stasis dialplan application              0          Running              core",
+    "bridge_holding.so              Holding bridge module                    0          Running              core",
     "bridge_simple.so               Simple two channel bridging module       0          Running              core",
     "bridge_softmix.so              Multi-party software based channel mixin 0          Running              core",
     "ccss                           Call Completion Supplementary Services   1          Running              core",
@@ -66,7 +67,7 @@
     "res_websocket_client.so        WebSocket Client Support                 2          Running              core",
     "sounds                         Sounds Index                             1          Running              core",
     "udptl                          UDPTL                                    1          Running              core",
-    "59 modules loaded",
+    "60 modules loaded",
     ""
   ],
   "timing test": [
