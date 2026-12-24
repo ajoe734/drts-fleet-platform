@@ -19,8 +19,11 @@ export function redirectSystemPath({
 
   const callbackUri =
     process.env.EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI?.trim();
-  if (initial || !callbackUri) return path;
+  if (!callbackUri) return path;
 
   const callbackPath = callbackUri.split(/[?#]/, 1)[0];
-  return returnedPath === callbackPath ? "" : path;
+  // The login transaction ended with the app, so a cold start from this link
+  // cannot finish it. Open the normal home page where the user can sign in again.
+  if (returnedPath === callbackPath) return initial ? "/" : "";
+  return path;
 }
