@@ -141,7 +141,10 @@ import {
   encryptDialogueSnapshotContent,
   resolveDialogueSnapshotEncryptionKey,
 } from "./voice-dialogue-snapshot-crypto";
-import { readFinalizedCallRecording } from "./voice-recording-context";
+import {
+  readFinalizedCallRecording,
+  readVerifiedConfirmationCheckpoint,
+} from "./voice-recording-context";
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
@@ -6450,14 +6453,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         tx && typeof tx.query === "function"
           ? await readFinalizedCallRecording(tx, callId)
           : null;
+      const verifiedCheckpoint =
+        !finalizedRecording && tx && typeof tx.query === "function"
+          ? await readVerifiedConfirmationCheckpoint(tx, {
+              callId,
+              brandId,
+              voiceSessionId: sid,
+              confirmationId,
+            })
+          : null;
+      const recordingEvidence = finalizedRecording ?? verifiedCheckpoint;
       const boundRecording =
-        finalizedRecording &&
-        finalizedRecording.recordingId.trim().length > 0 &&
-        finalizedRecording.recordingEvidenceRef.trim().length > 0
+        recordingEvidence &&
+        recordingEvidence.recordingId.trim().length > 0 &&
+        recordingEvidence.recordingEvidenceRef.trim().length > 0
           ? {
-              recordingId: finalizedRecording.recordingId.trim(),
+              recordingId: recordingEvidence.recordingId.trim(),
               recordingEvidenceRef:
-                finalizedRecording.recordingEvidenceRef.trim(),
+                recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
       const confirmationMetadata = {
