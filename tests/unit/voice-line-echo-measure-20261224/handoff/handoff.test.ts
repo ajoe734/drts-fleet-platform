@@ -272,6 +272,10 @@ describe.skipIf(!HANDOFF_OUT)(
           for (let i = 0; i < question.length; i++) await step();
         }
         expect(accepted()).toBeLessThanOrEqual(1);
+        let outcome = prompts.at(-1);
+        if (!played) outcome = "summary never completed";
+        else if (accepted()) outcome = round === 1 ? "first" : "repeated";
+        expect(outcome).toBeTruthy();
         appendFileSync(
           HANDOFF_OUT!,
           `${JSON.stringify({
@@ -283,11 +287,7 @@ describe.skipIf(!HANDOFF_OUT)(
             tail: prompt
               .slice(-delay)
               .filter((frame) => rms(frame, true) * gain >= 64).length,
-            outcome: accepted()
-              ? round === 1
-                ? "first"
-                : "repeated"
-              : prompts.at(-1),
+            outcome,
           })}\n`,
         );
       },
