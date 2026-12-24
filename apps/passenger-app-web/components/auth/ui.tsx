@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import { P5Icon, P5Header, P5Card, P5Title } from "../p5-ui";
+import { P5Icon, P5Header, P5Card } from "../p5-ui";
 import {
   REALM_COLORS,
   STATUS_TONES,

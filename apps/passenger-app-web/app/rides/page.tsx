@@ -157,7 +157,7 @@ export default function RidesListPage() {
         }}
       >
         <P5Phone url="ride.smarttransport.tw/rides">
-          <P5Header status={<P5Title>行程紀錄</P5Title>} order="" />
+          <P5Header status={<P5Title>{t.RideHistory}</P5Title>} order="" />
           <div
             style={{
               padding: "32px 14px",

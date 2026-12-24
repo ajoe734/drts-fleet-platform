@@ -218,12 +218,12 @@ export function OtpFlow({
       title={
         <P5Title>
           {sent
-          ? t("codeTitle")
-          : purpose === "verify_contact_phone"
-            ? t("verifyPhone")
-            : provider === "phone"
-              ? t("phoneLogin")
-              : t("emailLogin")}
+            ? t("codeTitle")
+            : purpose === "verify_contact_phone"
+              ? t("verifyPhone")
+              : provider === "phone"
+                ? t("phoneLogin")
+                : t("emailLogin")}
         </P5Title>
       }
     >

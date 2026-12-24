@@ -993,7 +993,11 @@ export function BookingScreen({
   }
   const view = currentView();
   return (
-    <PlanScreen title={<P5Title>{view.title}</P5Title>} right={view.right} overlay={view.overlay}>
+    <PlanScreen
+      title={<P5Title>{view.title}</P5Title>}
+      right={view.right}
+      overlay={view.overlay}
+    >
       {view.body}
     </PlanScreen>
   );
