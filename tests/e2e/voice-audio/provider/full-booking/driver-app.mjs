@@ -36,11 +36,12 @@ export async function startDriverApp({
     if (!response.ok) throw Error("driver_app_refused");
     return (await response.json()).data;
   };
-  const { accessToken } = await post("/api/auth/driver/device/register", {
+  // The API answers in snake case.
+  const { access_token } = await post("/api/auth/driver/device/register", {
     activationToken,
     deviceId,
   });
-  if (!accessToken) throw Error("driver_app_refused");
+  if (!access_token) throw Error("driver_app_refused");
   row.signed_in = true;
   let sequenceNo = 0;
   const beat = async () => {
@@ -67,9 +68,9 @@ export async function startDriverApp({
             },
           ],
         },
-        accessToken,
+        access_token,
       );
-      if (items[0].eventId !== eventId || !items[0].currentLocationUpdated)
+      if (items[0].event_id !== eventId || !items[0].current_location_updated)
         throw Error("driver_app_refused");
       row.accepted++;
     } catch {

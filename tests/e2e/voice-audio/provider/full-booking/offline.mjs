@@ -73,6 +73,7 @@ import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
 import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
+import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
 import { checkClips, intelligible, startListening } from "./caller.mjs";
 import {
@@ -5282,7 +5283,8 @@ test("the driver's phone signs in once and keeps the position fresh for as long 
     requests.push({ url, token: headers.authorization, ...JSON.parse(body) });
     const { status = 200, data } = answer(requests.at(-1));
     response.writeHead(status, { "content-type": "application/json" });
-    response.end(JSON.stringify({ data }));
+    // The API's own conversion of every response body.
+    response.end(JSON.stringify(wire.deepToSnakeCase({ data })));
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
