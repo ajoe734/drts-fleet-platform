@@ -177,7 +177,7 @@ interface Return {
   packets: number;
   /** Extra delay in samples and gain of every path. */
   paths: readonly (readonly [delay: number, gain: number])[];
-  cut?: "front" | "back";
+  cut?: "front" | "back" | undefined;
   /** Milliseconds from playing a sample to hearing it. */
   lateBy: number;
   /** End of the returned part, in samples before the end of the readback. */
