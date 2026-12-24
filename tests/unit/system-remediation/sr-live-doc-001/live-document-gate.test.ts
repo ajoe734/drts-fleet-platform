@@ -29,6 +29,7 @@ type Step = {
   if?: string;
   run?: string;
   env?: Record<string, string>;
+  with?: Record<string, unknown>;
 };
 type Case = { file: string; fullName: string; status: string };
 
@@ -365,6 +366,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
       "live_bank_code",
       "live_statement_path",
       "bank_login_source",
+      "shared_dev_bank_check_origin",
     ]);
     // A step-level value would win over the one in GITHUB_ENV.
     for (const env of [jobs.acceptance.env, ...steps.map((step) => step.env)])
@@ -504,5 +506,294 @@ describe("SR-LIVE-DOC-001-DEV-5: bank login source in the workflow", () => {
       runGate(null, { liveTarget: true }),
       "no test report was produced",
     );
+  });
+});
+
+describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the workflow", () => {
+  const index = (id: string) =>
+    steps.findIndex((step) => step.id === id || step.name === id);
+
+  function runStepScript(
+    key: string,
+    env: Record<string, string>,
+    cwd?: string,
+  ) {
+    const step = steps[index(key)]!;
+    const root = cwd ?? mkdtempSync(path.join(tmpdir(), "bank-check-wf-"));
+    try {
+      const result = spawnSync("bash", ["-e", "-c", step.run!], {
+        cwd: root,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, ...env },
+        timeout: 10_000,
+      });
+      return {
+        status: result.status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        root,
+      };
+    } finally {
+      if (!cwd) rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("adds an optional shared_dev_bank_check_origin input and maps it to job env without adding bank cookie secrets", () => {
+    expect(
+      triggers.workflow_dispatch.inputs.shared_dev_bank_check_origin,
+    ).toMatchObject({
+      required: false,
+    });
+    expect(jobs.acceptance.env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin }}",
+    );
+    expect(jobs.acceptance.env.SR_LIVE_DOC_BANK_CHECK_EVIDENCE).toBe(
+      "${{ github.workspace }}/.artifacts/live-document-acceptance/shared-dev-bank-check.json",
+    );
+    expect(jobs.acceptance.env).not.toHaveProperty(
+      "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+    );
+    expect(jobs.acceptance.env).not.toHaveProperty(
+      "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+    );
+  });
+
+  it("rejects supplying both live_target_origin and shared_dev_bank_check_origin", () => {
+    const validate = steps[index("validate_inputs")];
+    expect(validate).toBeDefined();
+    expect(index("validate_inputs")).toBe(
+      index("Validate candidate_sha input") + 1,
+    );
+
+    const both = runStepScript("validate_inputs", {
+      SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "https://live.example.invalid",
+      SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "https://dev.example.invalid",
+    });
+    expect(both.status).toBe(1);
+    expect(both.stdout + both.stderr).toContain("mutually exclusive");
+
+    for (const env of [
+      {
+        SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "",
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+      },
+      {
+        SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "https://live.example.invalid",
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+      },
+      {
+        SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "",
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "https://dev.example.invalid",
+      },
+    ]) {
+      const ok = runStepScript("validate_inputs", env);
+      expect(ok.status).toBe(0);
+    }
+  });
+
+  it("mints a Google ID token and writes the public key for shared_dev_bank_check_origin", () => {
+    const authStep = steps[index("auth")]!;
+    expect(authStep.if).toContain(
+      "github.event.inputs.shared_dev_bank_check_origin != ''",
+    );
+
+    const sdkStep = steps[index("Set up Google Cloud SDK")]!;
+    expect(sdkStep.if).toContain(
+      "github.event.inputs.shared_dev_bank_check_origin != ''",
+    );
+
+    const mint = steps[index("id_token_bank_check")]!;
+    expect(mint).toBeDefined();
+    expect(mint.if).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin != '' }}",
+    );
+    expect(mint.with).toMatchObject({
+      token_format: "id_token",
+      id_token_audience:
+        "${{ github.event.inputs.shared_dev_bank_check_origin }}",
+      create_credentials_file: false,
+      export_environment_variables: false,
+    });
+
+    const inject = steps[index("Inject ID tokens into environment")]!;
+    expect(inject.if).toContain(
+      "github.event.inputs.shared_dev_bank_check_origin != ''",
+    );
+    expect(inject.run).toContain(
+      "SR_LIVE_DOC_ID_TOKEN_BANK_CHECK=${{ steps.id_token_bank_check.outputs.id_token }}",
+    );
+
+    const apiToken = steps[index("id_token_api")]!;
+    const platformToken = steps[index("id_token_platform")]!;
+    expect(apiToken.if).toContain(
+      "github.event.inputs.shared_dev_bank_check_origin == ''",
+    );
+    expect(platformToken.if).toContain(
+      "github.event.inputs.shared_dev_bank_check_origin == ''",
+    );
+
+    const pubKey = steps[
+      index("Write live public key from secret (only when live acceptance is requested)")
+    ]!;
+    expect(pubKey.if).toBe(
+      "${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' }}",
+    );
+    const missingKey = runStepScript("Write live public key from secret (only when live acceptance is requested)", {
+      LIVE_PUBLIC_KEY_PEM: "",
+      SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: path.join(tmpdir(), "never-written.pem"),
+    });
+    expect(missingKey.status).toBe(1);
+    expect(missingKey.stdout + missingKey.stderr).toContain(
+      "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM",
+    );
+  });
+
+  it("runs shared_dev_bank_check without triggering roundtrip or populating live session cookies", () => {
+    const bankCheck = steps[index("shared_dev_bank_check")]!;
+    expect(bankCheck).toBeDefined();
+    expect(bankCheck.if).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin != '' }}",
+    );
+    expect(bankCheck.run).toBe(
+      "./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs",
+    );
+    expect(JSON.stringify(bankCheck)).not.toContain(
+      "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+    );
+
+    const harness = steps[index("harness")]!;
+    expect(JSON.stringify(harness)).not.toContain(
+      "steps.shared_dev_bank_check",
+    );
+
+    const roundtrip = steps[index("shared_dev_roundtrip")]!;
+    expect(roundtrip.if).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' }}",
+    );
+
+    const status = steps[index("Record run status")]!;
+    expect(status.env?.SHARED_DEV_ROUNDTRIP_ENABLED).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' && 'true' || 'false' }}",
+    );
+    expect(status.env?.SHARED_DEV_BANK_CHECK_ENABLED).toBe(
+      "${{ github.event.inputs.shared_dev_bank_check_origin != '' && 'true' || 'false' }}",
+    );
+    expect(status.env?.SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE).toBe(
+      "${{ steps.shared_dev_bank_check.outputs.bank_finance }}",
+    );
+    expect(status.env?.SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER).toBe(
+      "${{ steps.shared_dev_bank_check.outputs.bank_ops_viewer }}",
+    );
+
+    const upload = steps[index("Upload shared-dev bank check receipt")]!;
+    expect(upload).toBeDefined();
+    expect(upload.if).toBe(
+      "${{ always() && github.event.inputs.shared_dev_bank_check_origin != '' }}",
+    );
+    expect(String(upload.with?.path ?? "")).toContain(
+      ".artifacts/live-document-acceptance/shared-dev-bank-check.json",
+    );
+  });
+
+  it("records mode=shared_dev_bank_check (never live_acceptance) and gates status on the bank check receipt", () => {
+    const recordBankStatus = (
+      outcomes: Record<string, string>,
+      receipt?: Record<string, unknown>,
+    ) => {
+      const root = mkdtempSync(path.join(tmpdir(), "bank-check-status-"));
+      try {
+        const dir = path.join(root, ".artifacts/live-document-acceptance");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, "test-report.json"), "{}");
+        if (receipt) {
+          writeFileSync(
+            path.join(dir, "shared-dev-bank-check.json"),
+            JSON.stringify(receipt),
+          );
+        }
+        const result = runStepScript(
+          "Record run status",
+          {
+            INSTALL_OUTCOME: "success",
+            HARNESS_OUTCOME: "success",
+            GATE_OUTCOME: "success",
+            TENANT_SESSION_OUTCOME: "skipped",
+            TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+            SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+            SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+            SHARED_DEV_BANK_CHECK_ENABLED: "true",
+            LIVE_TARGET_SUPPLIED: "false",
+            VALIDATE_INPUTS_OUTCOME: "success",
+            ...outcomes,
+          },
+          root,
+        );
+        expect(result.stderr).toBe("");
+        return JSON.parse(
+          readFileSync(path.join(dir, "run-status.json"), "utf8"),
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    expect(
+      recordBankStatus(
+        { SHARED_DEV_BANK_CHECK_OUTCOME: "success" },
+        { status: "passed" },
+      ),
+    ).toMatchObject({
+      mode: "shared_dev_bank_check",
+      status: "passed",
+      shared_dev_bank_check_enabled: true,
+      shared_dev_bank_check_outcome: "success",
+      shared_dev_bank_check_status: "passed",
+      shared_dev_bank_check_evidence_present: true,
+    });
+
+    expect(
+      recordBankStatus({ SHARED_DEV_BANK_CHECK_OUTCOME: "success" }),
+    ).toMatchObject({
+      mode: "shared_dev_bank_check",
+      status: "failed",
+      shared_dev_bank_check_evidence_present: false,
+    });
+
+    expect(
+      recordBankStatus(
+        { SHARED_DEV_BANK_CHECK_OUTCOME: "success" },
+        { status: "failed" },
+      ),
+    ).toMatchObject({
+      mode: "shared_dev_bank_check",
+      status: "failed",
+      shared_dev_bank_check_status: "failed",
+    });
+
+    expect(
+      recordBankStatus(
+        { SHARED_DEV_BANK_CHECK_OUTCOME: "failure" },
+        { status: "failed" },
+      ),
+    ).toMatchObject({
+      mode: "shared_dev_bank_check",
+      status: "failed",
+    });
+
+    expect(
+      recordBankStatus(
+        {
+          VALIDATE_INPUTS_OUTCOME: "failure",
+          INSTALL_OUTCOME: "skipped",
+          HARNESS_OUTCOME: "skipped",
+          GATE_OUTCOME: "skipped",
+          SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        },
+        undefined,
+      ),
+    ).toMatchObject({
+      mode: "shared_dev_bank_check",
+      status: "failed",
+    });
   });
 });
