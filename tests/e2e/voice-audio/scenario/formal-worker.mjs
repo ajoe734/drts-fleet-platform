@@ -2,10 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 
-// The Worker classes that dial an agent seat, loaded from their source. The
-// isolated container has no build output, and a copy could drift from the
-// candidate. Nothing is replaced: only `@drts/contracts` is narrowed to the one
-// module that holds the schema these classes use at run time.
+// The Worker code that admits a call, bridges it and transfers it to an agent
+// seat, loaded from its source. The isolated container has no build output, and
+// a copy could drift from the candidate. Nothing is replaced: only
+// `@drts/contracts` is narrowed to the one module that holds the schema this
+// code uses at run time.
 const root = new URL("../../../../", import.meta.url);
 const worker = new URL("apps/voice-media-worker/src/", root);
 const contracts = new URL("packages/contracts/src/", root);
@@ -37,8 +38,15 @@ registerHooks({
   },
 });
 
-export const { PbxAgentLegs } = await import(
-  new URL("handoff/pbx-agent-leg.ts", worker).href
+export const { PbxGateway } = await import(
+  new URL("pbx/pbx-gateway.ts", worker).href
+);
+// A function, not a class: it attaches the handoff loop to a PbxGateway.
+export const { attachPbxHandoffWorker } = await import(
+  new URL("handoff/pbx-handoff-worker.ts", worker).href
+);
+export const { createNativePbxWebSocketFactory } = await import(
+  new URL("pbx/pbx-websocket-transport.ts", worker).href
 );
 export const { AriHttpClient } = await import(
   new URL("pbx/ari-http-client.ts", worker).href

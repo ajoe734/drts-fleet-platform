@@ -4,8 +4,10 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
   AriHttpClient,
-  PbxAgentLegs,
+  PbxGateway,
   VoiceApiClient,
+  attachPbxHandoffWorker,
+  createNativePbxWebSocketFactory,
 } from "./formal-worker.mjs";
 
 // VA-H08 against a real isolated seat UA, as scripts for isolated-call.mjs.
@@ -13,12 +15,15 @@ import {
 // - `seatCall` dials the seat with one originate request. The formal gateway
 //   does not dial this way. It shows that the seat UA and the observation in
 //   call-source.mjs work, and nothing about the product's handoff.
-// - `formalHandoff` dials it as PbxGateway does: create the channel, record its
-//   origin, then /dial. It reports how far the Worker's own code got.
+// - `formalHandoff` runs the formal PbxGateway and attachPbxHandoffWorker. They
+//   admit the call, bridge it, and move the caller to the seat. The script only
+//   starts the seat UA, asks for the handoff as the caller would, and reports
+//   how far the Worker's own code got.
 //
-// The Voice API replies are stand-ins. There is none for `pbx-media-ack`: only
-// the formal Worker may report that ACK, and a made-up one would be an injected
-// success. A seat UA is never a human agent.
+// The Voice API replies are stand-ins. They answer what the Worker sends and
+// start nothing: there is no path in this file that makes a `pbx-media-ack`,
+// and a made-up one would be an injected success. A seat UA is never a human
+// agent.
 
 const HANDOFF = "stand-in-handoff";
 const SEAT = "seat"; // The endpoint that run-isolated.sh configures.
@@ -63,11 +68,11 @@ function startSeat(clock) {
   return {
     frames,
     seen: (type) => frames.some((frame) => frame.type === type),
-    async until(type) {
+    async until(type, ms = 10_000) {
       if (this.seen(type)) return;
       const { promise, resolve } = Promise.withResolvers();
       waiting.push({ type, resolve });
-      await within(promise, 10_000, `"${type}" from the seat UA`);
+      await within(promise, ms, `"${type}" from the seat UA`);
     },
     answer: () => child.stdin.write("answer\n"),
     close() {
@@ -110,7 +115,6 @@ function script(expectedOutcome, dial) {
       ringTimeoutMs: RING_SECONDS * 1000,
     },
     verify: { handoff: { expectedOutcome } },
-    observe: (event) => self.legs?.observe(event),
     async ready(peer, _api, context) {
       call = context;
       ari = new AriHttpClient({
@@ -133,7 +137,6 @@ function script(expectedOutcome, dial) {
         },
         { getToken: async () => TOKEN },
       );
-      self.legs = new PbxAgentLegs(ari, call.app);
       seat = startSeat(call.clock);
       await seat.until("listening");
       peer.say(450, 900);
@@ -187,7 +190,6 @@ function script(expectedOutcome, dial) {
       ari,
       api,
       reservation,
-      legs: self.legs,
     });
   }
   return self;
@@ -226,47 +228,567 @@ export const seatCall = (outcome) =>
     return { dial: "single_originate" };
   });
 
-export const formalHandoff = () =>
-  script("connected", async (line) => {
-    const { legs, call, seat, signal, reservation, agentChannelId } = line;
-    const reached = new Set();
-    const dialed = legs.dial(
-      call.sessionId,
-      call.carrierId,
-      reservation.endpointName,
-      () => true,
-      signal,
-      RING_SECONDS,
-      {
-        channelId: agentChannelId,
-        async recordOrigin(origin) {
-          const recorded = await line.recordOrigin(origin);
-          if (recorded) reached.add("origin_recorded");
-          return recorded;
+// ---- The formal handoff ------------------------------------------------------
+
+const CARRIER_ENDPOINT = "spike-endpoint"; // The caller's PJSIP endpoint.
+const AGENT = "stand-in-agent";
+const WORKER_RING_SECONDS = 20; // The Worker's own ring time for a seat.
+const CAPABILITY = /^Bearer stand-in-capability-(\d+)$/u;
+
+/** The real network edges. A test passes its own for the same three. */
+export const nativeBoundary = () => ({
+  fetch: (url, init) => fetch(url, init),
+  webSocket: createNativePbxWebSocketFactory(),
+  startSeat,
+});
+
+const refused = (status = 409) => ({
+  status,
+  reply: { error: { code: "VOICE_STAND_IN_REFUSED" } },
+});
+
+/**
+ * Voice API stand-in for what processHandoff, PbxGateway and the admission
+ * port send. It follows the session's lease epoch and refuses a request whose
+ * capability, attempt or proof does not fit, as the API would. It answers
+ * requests and starts none: `pbx-media-ack` is only ever a reply here.
+ */
+function standInVoiceApi(sessionId) {
+  const session = { owner: "ai", dialog: "ai_speaking", lease: 1, version: 4 };
+  const requests = [];
+  const failures = [];
+  const unexpected = [];
+  const state = {
+    requested: false,
+    reservation: null,
+    origin: null,
+    completion: null,
+    leased: false,
+  };
+  const sessionView = () => ({
+    voiceSessionId: sessionId,
+    controlOwner: session.owner,
+    dialogState: session.dialog,
+    mediaState: "active",
+    leaseEpoch: session.lease,
+    routeProfileVersion: 7,
+    resourceScopeId: "stand-in-scope",
+    sessionVersion: session.version,
+  });
+
+  function answer(method, path, headers, body) {
+    const seg = path.split("/").map(decodeURIComponent);
+    const lease = Number(
+      CAPABILITY.exec(headers.get("x-drts-voice-capability") ?? "")?.[1],
+    );
+    const current = lease === session.lease;
+    if (!/^Bearer \S+$/u.test(headers.get("authorization") ?? ""))
+      return ["unauthenticated", refused(401)];
+    if (method === "POST" && path === "pbx/admissions") {
+      return [
+        "admissions",
+        {
+          reply: {
+            sessionId,
+            callAuthorityToken: "stand-in-call-authority",
+            epoch: 1,
+            expiresIn: 60,
+            lineBindingId: "stand-in-line",
+            brandId: "stand-in-brand",
+            lineCapability: { token: "stand-in-line-capability" },
+            recordingEligible: false,
+            availableVerificationMethods: [],
+          },
         },
-      },
+      ];
+    }
+    if (method === "POST" && path === "capabilities") {
+      const scopes = body?.scopes?.join();
+      return [
+        "capabilities",
+        body?.voiceSessionId === sessionId &&
+        body.leaseEpoch === session.lease &&
+        scopes === "session_execute"
+          ? { reply: { token: `stand-in-capability-${session.lease}` } }
+          : refused(),
+      ];
+    }
+    if (seg[0] !== "sessions" || seg[1] !== sessionId) return [null, null];
+    if (method === "GET" && seg.length === 2)
+      return ["session", { reply: { session: sessionView() }, status: 200 }];
+    if (seg[2] === "pbx-handoff-reservation") {
+      const { reservation } = state;
+      if (!current || !state.requested || session.dialog !== "handoff_wait")
+        return ["pbx-handoff-reservation", refused()];
+      if (reservation || failures.length > 0)
+        return ["pbx-handoff-reservation", { reply: { reservation: null } }];
+      state.reservation = {
+        handoffId: HANDOFF,
+        voiceSessionId: sessionId,
+        carrierChannelId: body?.carrierChannelId,
+        agentChannelId: body?.agentChannelId,
+        agentId: AGENT,
+        endpointName: SEAT,
+        expectedBridgeAttempt: 1,
+        expectedSessionVersion: session.version,
+        leaseEpoch: session.lease,
+      };
+      return [
+        "pbx-handoff-reservation",
+        { reply: { reservation: state.reservation } },
+      ];
+    }
+    if (seg[2] === "pbx-handoff-recovery")
+      return [seg[2], current ? { reply: { binding: null } } : refused()];
+    if (seg[2] !== "handoffs" || seg[3] !== HANDOFF || !state.reservation)
+      return [null, null];
+    const { reservation } = state;
+    const action = seg.slice(4).join("/");
+    const proof = body?.proof;
+    const sameAttempt =
+      body?.agentId === reservation.agentId &&
+      body?.expectedBridgeAttempt === reservation.expectedBridgeAttempt;
+    if (action === "pbx-dial-origin") {
+      const fits =
+        current &&
+        sameAttempt &&
+        body.expectedSessionVersion === reservation.expectedSessionVersion &&
+        proof?.carrierChannelId === reservation.carrierChannelId &&
+        proof?.agentChannelId === reservation.agentChannelId &&
+        proof?.endpointName === SEAT;
+      if (fits) state.origin = proof;
+      return [action, fits ? { reply: { recorded: true } } : refused()];
+    }
+    if (action === "pbx-dial-failure") {
+      const fits = current && state.origin && body?.agentId === AGENT;
+      if (fits) failures.push(body.reason);
+      return [action, fits ? { reply: { status: "unanswered" } } : refused()];
+    }
+    if (action === "pbx-takeover") {
+      if (!current || body?.agentId !== AGENT || session.owner !== "ai")
+        return [action, refused()];
+      Object.assign(session, {
+        owner: "coordinator",
+        dialog: "handoff_pending",
+        lease: session.lease + 1,
+        version: session.version + 1,
+      });
+      return [
+        action,
+        {
+          reply: {
+            reboundLeaseEpoch: session.lease,
+            session: {
+              leaseEpoch: session.lease,
+              sessionVersion: session.version,
+            },
+            handoff: { bridgeAttempts: 1, reboundLeaseEpoch: session.lease },
+          },
+        },
+      ];
+    }
+    const bound =
+      current &&
+      state.origin &&
+      sameAttempt &&
+      proof?.carrierChannelId === reservation.carrierChannelId &&
+      proof?.agentChannelId === state.origin.agentChannelId &&
+      proof?.endpointName === SEAT &&
+      Boolean(proof?.relayChannelId) &&
+      Boolean(proof?.bridgeId);
+    if (action === "pbx-completion-prepare") {
+      const fits =
+        bound &&
+        session.owner === "coordinator" &&
+        body.expectedSessionVersion === session.version;
+      if (fits) state.leased = true;
+      return [action, fits ? { reply: { prepared: true } } : refused()];
+    }
+    if (action === "pbx-completion") {
+      const fits =
+        bound &&
+        state.leased &&
+        session.owner === "coordinator" &&
+        body.expectedSessionVersion === session.version;
+      if (!fits) return [action, refused()];
+      Object.assign(session, {
+        owner: "human",
+        dialog: "human_controlled",
+        lease: session.lease + 1,
+        version: session.version + 1,
+      });
+      state.completion = proof;
+      return [
+        action,
+        {
+          reply: { sessionVersion: session.version, leaseEpoch: session.lease },
+        },
+      ];
+    }
+    const owned =
+      current &&
+      session.owner === "human" &&
+      state.completion &&
+      body?.agentId === AGENT &&
+      body?.expectedBridgeAttempt === 1;
+    if (action === "pbx-owner/verify") {
+      const fits =
+        owned &&
+        body.carrierChannelId === reservation.carrierChannelId &&
+        JSON.stringify(proof) === JSON.stringify(state.completion);
+      return [
+        action,
+        fits ? { reply: { sessionVersion: session.version } } : refused(),
+      ];
+    }
+    if (action === "pbx-drop") {
+      // The caller hung up after the transfer. Only the owner reports it.
+      const fits =
+        owned &&
+        ["agent", "caller"].includes(body.leg) &&
+        JSON.stringify(proof) === JSON.stringify(state.completion);
+      return [
+        action,
+        fits
+          ? {
+              reply: {
+                redispatched: body.leg === "agent",
+                sessionClosed: body.leg === "caller",
+              },
+            }
+          : refused(),
+      ];
+    }
+    if (action === "pbx-media-ack") {
+      const fits =
+        current &&
+        session.owner === "human" &&
+        state.completion &&
+        Object.keys(body ?? {}).join() === "mediaAckVersion" &&
+        body.mediaAckVersion === 1;
+      return [
+        action,
+        fits
+          ? {
+              reply: {
+                session: {
+                  voiceSessionId: sessionId,
+                  leaseEpoch: session.lease,
+                  sessionVersion: session.version,
+                },
+                handoff: {
+                  handoffId: HANDOFF,
+                  handoffStatus: "connected",
+                  bridgeAttempts: 1,
+                  assignedAgentId: AGENT,
+                },
+              },
+            }
+          : refused(),
+      ];
+    }
+    return [null, null];
+  }
+
+  return {
+    session,
+    requests,
+    state,
+    failures,
+    unexpected,
+    /** The caller's own `request_handoff` tool result moved the session. */
+    handoffRequested() {
+      state.requested = true;
+      session.dialog = "handoff_wait";
+    },
+    handle(url, init) {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(url)).pathname.replace(
+        /^.*\/callcenter\/voice\//u,
+        "",
+      );
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const [action, result] = answer(
+        method,
+        path,
+        new Headers(init?.headers),
+        body,
+      );
+      if (!result) {
+        unexpected.push(`${method} ${path}`);
+        throw new Error(`No stand-in for ${method} ${path}`);
+      }
+      const status = result.status ?? 201;
+      requests.push({ action, method, path, status, body });
+      return { ...result, status };
+    },
+  };
+}
+
+/** A real PBX socket whose frames the observer sees before the Worker does. */
+function observedSocket(socket, onMessage, onOpen) {
+  return {
+    send: (data) => socket.send(data),
+    close: (code, reason) => socket.close(code, reason),
+    addEventListener(type, listener) {
+      socket.addEventListener(type, (event) => {
+        if (type === "open") onOpen?.();
+        if (type === "message" && typeof event.data === "string")
+          onMessage?.(event.data);
+        listener(event);
+      });
+    },
+  };
+}
+
+export function formalHandoff(boundary = nativeBoundary()) {
+  let call;
+  let seat;
+  let gateway;
+  let detachWorker;
+  let dialing;
+  const standIn = { api: null };
+  const ari = []; // Every request of the Worker's own ARI client.
+  const sockets = []; // Every WebSocket the Worker opened.
+  const events = []; // Raw ARI messages of the Worker's one event connection.
+  const gatewayErrors = [];
+
+  const answeredBy = (action) =>
+    standIn.api.requests.some(
+      (request) => request.action === action && request.status < 300,
     );
-    const rang = seat.until("ringing").then(
-      () => seat.answer(),
-      () => {}, // The seat was never called. The steps below say so.
-    );
-    const { status, leg } = await dialed;
-    if (line.accepted.some((request) => request.endsWith("/dial")))
+  const agentChannelId = () => standIn.api?.state.origin?.agentChannelId;
+  const created = () => {
+    const query = (path, name) =>
+      new URL(`http://x${path}`).searchParams.get(name);
+    return ari
+      .filter(
+        ({ method, path, status }) =>
+          method === "POST" &&
+          status < 300 &&
+          /\/ari\/(bridges|channels\/(create|externalMedia))/u.test(path),
+      )
+      .map(({ path }) =>
+        path.startsWith("/ari/bridges")
+          ? `bridge:${query(path, "bridgeId")}`
+          : `channel:${query(path, "channelId")}`,
+      )
+      .filter((resource) => !resource.endsWith(":null"));
+  };
+
+  function facts() {
+    const api = standIn.api;
+    const agent = agentChannelId();
+    const reached = new Set();
+    if (answeredBy("pbx-dial-origin")) reached.add("origin_recorded");
+    if (
+      ari.some(
+        ({ method, path, status }) =>
+          method === "POST" &&
+          status < 300 &&
+          path.split("?")[0] === `/ari/channels/${agent}/dial`,
+      )
+    )
       reached.add("dial_accepted");
     if (seat.seen("ringing")) reached.add("seat_rang");
-    if (leg) {
-      reached.add("seat_answered");
-      if (await legs.prepareBridge(leg, "ulaw", signal))
-        reached.add("seat_bridge_prepared");
-    }
-    await legs.cancelSession(call.sessionId);
-    if (seat.seen("ringing")) await rang;
-    // This driver has no PbxGateway, so it cannot reach the last step itself.
-    if (call.seen("handoff_media_ack")) reached.add("media_ack");
+    if (seat.seen("answered")) reached.add("seat_answered");
+    if (answeredBy("pbx-completion-prepare"))
+      reached.add("seat_bridge_prepared");
+    if (answeredBy("pbx-media-ack") && call.seen("handoff_media_ack"))
+      reached.add("media_ack");
     return {
       dial: "formal",
-      dial_status: status,
+      dial_status: reached.has("seat_answered")
+        ? "answered"
+        : (api.failures.at(-1) ?? null),
       reached: STEPS.filter((step) => reached.has(step)),
       missing: STEPS.find((step) => !reached.has(step)) ?? null,
+      agent_channel_id: agent ?? null,
+      ari_event_connections: sockets.filter(
+        (url) => new URL(url).pathname === "/ari/events",
+      ).length,
+      media_connections: sockets.filter((url) =>
+        new URL(url).pathname.startsWith("/media/"),
+      ).length,
+      unexpected_requests: api.unexpected,
+      gateway_errors: gatewayErrors,
     };
-  });
+  }
+
+  async function createPeer(options) {
+    const { app, ariConfig, wsBaseUrl, sessionId, clock } = options;
+    seat = boundary.startSeat(clock);
+    await seat.until("listening");
+    // The seat answers when it rings, as a person at a desk phone would.
+    seat.until("ringing", 60_000).then(
+      () => seat.answer(),
+      () => {}, // Never called. The steps say so.
+    );
+    standIn.api = standInVoiceApi(sessionId);
+    const api = new VoiceApiClient(
+      {
+        baseUrl: "http://voice-api.stand-in/api",
+        fetchImpl: (url, init) =>
+          options.voiceApi(url, { ...init, ...standIn.api.handle(url, init) }),
+      },
+      { getToken: async () => TOKEN },
+    );
+    const ariClient = new AriHttpClient({
+      ...ariConfig,
+      async fetchImpl(url, init) {
+        const response = await boundary.fetch(url, init);
+        ari.push({
+          method: init?.method ?? "GET",
+          path: `${new URL(String(url)).pathname}${new URL(String(url)).search}`,
+          status: response.status,
+        });
+        return response;
+      },
+    });
+    const admissionPort = {
+      async admitCall(admission) {
+        const result = await api.admitPbxCall(admission);
+        return {
+          sessionId: result.sessionId,
+          callAuthorityToken: result.callAuthorityToken,
+          lineCapability: result.lineCapability,
+          recordingEligible: result.recordingEligible === true,
+          availableVerificationMethods: result.availableVerificationMethods,
+        };
+      },
+    };
+
+    const opened = Promise.withResolvers();
+    const admitted = Promise.withResolvers();
+    const mediaReady = Promise.withResolvers();
+    const left = Promise.withResolvers();
+    let carrierId;
+    const connect = (url) => {
+      sockets.push(url);
+      const socket = boundary.webSocket(url);
+      if (!new URL(url).pathname.endsWith("/events")) return socket;
+      // The only event connection of this application name: the Worker's. The
+      // observer reads its raw messages instead of opening a second one.
+      return observedSocket(
+        socket,
+        (message) => {
+          events.push(message);
+          options.onEvent(message);
+          const event = JSON.parse(message);
+          if (event.type === "StasisEnd" && event.channel?.id === carrierId)
+            left.resolve();
+        },
+        () => opened.resolve(),
+      );
+    };
+    gateway = new PbxGateway(
+      {
+        stasisAppName: app,
+        carrierEndpointName: CARRIER_ENDPOINT,
+        negotiatedFormat: "ulaw",
+        handoffAgentEndpointName: SEAT,
+        ariHttpBaseUrl: ariConfig.baseUrl,
+        ariWsBaseUrl: wsBaseUrl,
+        ariUsername: ariConfig.ariUsername,
+        ariPassword: ariConfig.ariPassword,
+      },
+      ariClient,
+      admissionPort,
+      connect,
+      connect,
+      undefined,
+      api,
+    );
+    gateway.on("ari_stream.error", (error) =>
+      gatewayErrors.push(String(error)),
+    );
+    gateway.on("call.admitted", ({ channelId }) => {
+      carrierId = channelId;
+      admitted.resolve(channelId);
+    });
+    gateway.on("media.ready", () => mediaReady.resolve());
+    gateway.on("audio.inbound", ({ chunk }) => options.hear({ data: chunk }));
+    detachWorker = attachPbxHandoffWorker(gateway, api);
+    gateway.start();
+    await within(opened.promise, 10_000, "ARI event connection of the Worker");
+
+    return {
+      async answer() {
+        const channel = await within(admitted.promise, 20_000, "admitted call");
+        await within(mediaReady.promise, 10_000, "media of the Worker");
+        return { carrierId: channel, left: left.promise };
+      },
+      async say(hz, ms) {
+        await within(mediaReady.promise, 10_000, "media of the Worker");
+        gateway.sendAudio(sessionId, options.tone(hz, ms));
+      },
+      async release() {
+        detachWorker?.();
+        gateway.stop();
+      },
+    };
+  }
+
+  const self = {
+    prompts: { utt_h08_01: 450 },
+    handoff: {
+      queueId: "stand-in-queue",
+      ringTimeoutMs: WORKER_RING_SECONDS * 1000,
+    },
+    verify: { handoff: { expectedOutcome: "connected" } },
+    createPeer,
+    async ready(peer, _api, context) {
+      call = context;
+      await peer.say(450, 900);
+    },
+    callerSpoke() {
+      // What the caller's request does: the tool result moves the session. The
+      // Worker finds it on its next poll and does everything after that.
+      dialing ??= call
+        .tool("request_handoff", { handoff_ref: HANDOFF })
+        .then(() => standIn.api.handoffRequested());
+      dialing.catch(() => {}); // `finish` reports it.
+    },
+    /** After the case stopped. The Worker still owns every resource. */
+    async finish() {
+      await dialing;
+      return facts();
+    },
+    /** After the caller hung up: the Worker's cleanup, then the seat's end. */
+    async closed(seen) {
+      const deadline = AbortSignal.timeout(10_000);
+      const gone = () => {
+        const deleted = new Set(
+          ari
+            .filter(({ method, status }) => method === "DELETE" && status < 300)
+            .map(({ path }) => path.split("?")[0].split("/").at(-1)),
+        );
+        return created().every((resource) =>
+          deleted.has(resource.split(":")[1]),
+        );
+      };
+      while (!gone() && !deadline.aborted)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      if (seat.seen("ringing")) await seat.until("ended").catch(() => {});
+      const deleted = ari
+        .filter(({ method, status }) => method === "DELETE" && status < 300)
+        .map(({ path }) => path.split("?")[0].split("/").at(-1));
+      return {
+        ...seen,
+        cleanup: {
+          created: created(),
+          // The script has no ARI client: every request here is the Worker's.
+          deleted_by_worker: created().filter((resource) =>
+            deleted.includes(resource.split(":")[1]),
+          ),
+          left_behind: created().filter(
+            (resource) => !deleted.includes(resource.split(":")[1]),
+          ),
+        },
+        exit: await seat.close(),
+        frames: seat.frames,
+      };
+    },
+  };
+  return self;
+}

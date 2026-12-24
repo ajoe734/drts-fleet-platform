@@ -619,8 +619,32 @@ describe("actual native OAuth browser return and Expo Router event ownership", (
     expect(sdk.linking.getActionFromState(state!, sdk.linking.config)).toEqual(
       expect.objectContaining({ type: "NAVIGATE" }),
     );
+    // Cold start from the login callback: the login transaction died with the
+    // app, so Router must open the normal home page, not +not-found.
     external.initialURL = raw;
-    expect(await sdk.linking.getInitialURL()).toBe(raw);
+    const cold = await sdk.linking.getInitialURL();
+    expect(cold).toBe("/");
+    const coldState = sdk.linking.getStateFromPath(
+      sdk.extractPath([], cold as string),
+      sdk.linking.config,
+    );
+    expect(JSON.stringify(coldState)).not.toContain("+not-found");
+    expect(JSON.stringify(coldState)).toContain('"index"');
+    expect(external.stored).toBe("");
+    // Same behavior for the other supported callback value.
+    const oauthCallback = "drtspassenger://oauth/callback";
+    vi.stubEnv("EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI", oauthCallback);
+    external.initialURL = `${oauthCallback}?code=cold-code&state=cold-state`;
+    expect(await actualSdk().linking.getInitialURL()).toBe("/");
+    await emitURL(external.initialURL);
+    expect(seen.at(-1)).toBe(controls.at(-1));
+    // A different path under that configured value stays literal on cold start.
+    external.initialURL = `${oauthCallback}-other?code=x`;
+    expect(await actualSdk().linking.getInitialURL()).toBe(
+      external.initialURL,
+    );
+    vi.stubEnv("EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI", CALLBACK);
+    external.initialURL = raw;
     vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "demo");
     await emitURL(raw);
     expect(seen.at(-1)).toBe(raw);

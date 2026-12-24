@@ -84,6 +84,8 @@ function syntheticRecord(
     observed_effects: {
       dialogue_summary: "Synthetic offline callback bridge only",
       tool_calls_observed: [
+        "begin_identity_verification(purpose=callback_contact)=ok",
+        "complete_identity_verification(challenge_ref=synthetic)=ok",
         "prepare_callback(callback_window=synthetic,pending_goal=synthetic)=ok",
         "present_confirmation(proposal_ref=synthetic)=ok",
         "respond_to_confirmation(proposal_ref=synthetic,decision=confirm)=ok",
