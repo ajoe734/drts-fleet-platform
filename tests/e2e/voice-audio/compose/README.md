@@ -457,6 +457,14 @@ the driver must keep their own controlled diagnostics.
 
 ## Offline verification
 
+### Readback and staged comparison (`VOICE-E2E-COMPOSE-001-DEV-25`)
+
+Each pinned field is compared from the first stage that can read it, and all 19 are
+compared before a call. The rule is in
+[`resource-pins.md`](./resource-pins.md#when-each-field-is-due). The source of each
+field, the results and what is still missing are in
+[`resource-readback.md`](./resource-readback.md#verification).
+
 ### `worker` stage factory (`VOICE-E2E-COMPOSE-001-DEV-24`)
 
 The base was `origin/dev` at `83db0860580ae1c937caebb55ac47373b1af1e49`, which
