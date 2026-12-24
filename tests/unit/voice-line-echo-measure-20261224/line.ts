@@ -106,7 +106,7 @@ export function returned(
 ): Int16Array {
   const next = random(line.seed ?? 1);
   const length = played.length + tailMs * 8;
-  let echo = new Float64Array(length);
+  let echo: Float64Array = new Float64Array(length);
   const delay = line.delayMs * 8;
   for (let i = 0; i < length; i++) {
     const at = i * (1 + (line.driftPpm ?? 0) / 1e6) - delay;

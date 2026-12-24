@@ -64,7 +64,7 @@ function measure(one: Case) {
     return from[Math.floor(next() * from.length)]!;
   };
   const said: string[] = [];
-  let played = new Int16Array(0);
+  let played: Int16Array = new Int16Array(0);
   while (played.length < one.seconds * 8_000) {
     said.push(pick(said));
     played = speech(said);
