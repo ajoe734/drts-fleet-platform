@@ -40,8 +40,8 @@ timeout --kill-after 10s 900s docker run --name "$name" --init \
   --env CLOUD_RUN_TASK_COUNT=1 --env CLOUD_RUN_TASK_INDEX=0 \
   "$image-walkthrough" >"$evidence/receipt.json" 2>"$evidence/stderr.log" ||
   status=$?
-for file in gemini.jsonl dispatch.jsonl stand-ins.log; do
-  docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" || true
+for file in gemini.jsonl dispatch.jsonl refused.json database.dump stand-ins.log; do
+  docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" 2>/dev/null || true
 done
 echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image recorder=${WALKTHROUGH_RECORDER:-0} exit=$status" |
   tee "$evidence/result.txt"

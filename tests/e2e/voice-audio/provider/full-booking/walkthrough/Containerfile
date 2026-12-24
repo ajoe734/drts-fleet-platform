@@ -1,4 +1,5 @@
-# The paid job's image with two preload files wrapped. Nothing else differs:
+# The paid job's image with two preload files wrapped, and the readback wrapped
+# to keep the reason when it refuses a booking. Nothing else differs:
 # the same Worker, API, PostgreSQL, caller, checks and entry point.
 ARG BASE
 FROM ${BASE}
@@ -9,6 +10,7 @@ COPY . tests/e2e/voice-audio/provider/full-booking/
 RUN cd tests/e2e/voice-audio/provider/full-booking && \
     for name in provider-observation api-preload; do \
       mv "$name.mjs" "$name.real.mjs" && cp "walkthrough/$name.mjs" "$name.mjs" || exit 1; \
-    done
+    done && \
+    mv database.ts database.real.ts && cp walkthrough/database.mjs database.ts
 USER postgres
 ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/walkthrough/entry.sh"]
