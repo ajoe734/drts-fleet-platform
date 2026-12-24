@@ -469,3 +469,58 @@ existing reviewed, immutable-candidate `workflow_dispatch` path and deployment-w
 review, green CI, a merge or a completed checklist document does not substitute for observed live role,
 provider, inbox, download, idempotency, failure-readback and cleanup evidence. All four original
 `required_acceptance` keys remain mandatory; this correction records no new live acceptance credit.
+
+## 2026-12-24：信箱遮罩改在 Playwright 啟動前登記（SR-LIVE-INVOICE-MAIL-20261007-DEV）
+
+- 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
+- 基準：`origin/dev` `72f78fb581dfb9eabaeeb2887ebf7a0b425892e3`。重核時缺陷仍在，沒有其他提交修過。
+- 範圍：`mailbox_observer.py`、`live-invoice-mail-acceptance.yml`、新增的 `test_mailbox_observer.py` 與本文件。`sr-live-mail-001` 的檔案沒有改。
+- 做法比照真郵件版的 PR #3427。
+
+### 缺陷與修正
+
+**M1：信箱密碼會寫進公開日誌。** 舊版 `secret()` 在 Playwright 子程序裡把 `::add-mask::<值>` 印到 stderr。Playwright 的 `line` 報告會在轉印的內容前加上游標控制碼，Actions 只認行首的指令，所以沒有登記遮罩，反而印出原值。用假值在本機重現的輸出：
+
+```text
+::add-mask::FAKE-user@drts-unit.com
+^[[1A^[[2K::add-mask::FAKE-observer-pw-42
+^[[1A^[[2K::add-mask::FAKE-from@drts-unit.com
+```
+
+第一行剛好在行首，後面的密碼與寄件地址都不在行首。修正後讀信程式不再印任何遮罩指令，收件別名也不印。workflow 在雲端驗證與 `setup-gcloud` 之後、讀取收件白名單之前，由 shell 步驟登記帳號、密碼、寄件地址與 `+invoice` 別名。
+
+這個步驟比真郵件版多一項檢查：秘密值是空的或跨多行時直接停止，不印出內容。原因是多行值只有第一行會成為遮罩指令，其餘會照原樣印出。
+
+**M2：帳單下載連結的簽章也會寫進公開日誌。** 檢查同一流程時發現。`controlled-download.controller.ts` 的下載路由是 `@OpenRoute()`，連結本身就是憑證，預設 15 分鐘內不需登入即可下載。測試失敗時，Playwright 會在連線錯誤、元素定位錯誤與比對錯誤中印出完整連結。簽章要到測試執行時才知道，無法事先登記遮罩，所以改由 workflow 的 Playwright 步驟把輸出中的 `sig` 值換成 `REDACTED`，並保留 Playwright 的結束碼。
+
+同一流程的其他輸出：工作階段權杖與 step-up 參照由 `session-bootstrap.ts` 在 Playwright 之前以獨立步驟登記遮罩；`invoice-mailbox-adapter.ts` 只轉出固定的失敗階段名稱；spec 沒有直接輸出到主控台。
+
+### 驗收對照
+
+| 驗收項 | 位置 | 舊版 → 修正版 | 證據 |
+| --- | --- | --- | --- |
+| 舊版會印出原值，修正版不會 | `mailbox_observer.py` 的 `secret()`、`main()` | 舊版 3 項失敗，stderr 含假密碼；修正版 stdout 與 stderr 都沒有 | `ObserverOutputTest` |
+| 不再輸出遮罩指令與收件別名 | 同上 | 成功讀信與登入失敗兩種情境都沒有 `::` | `ObserverOutputTest` |
+| 遮罩步驟的時間與內容 | workflow 的 `Register mailbox secret masks before any test output` | 舊版沒有這個步驟；修正版登記的值剛好是四個 | `WorkflowMaskTest`，以假的 `gcloud` 執行步驟原文 |
+| 步驟被移除、排錯或漏值時測試失敗 | 同上 | 移除、移到驗證之前或 Playwright 之後、逐一拿掉三個秘密、別名改錯、拿掉百分號跳脫、可略過，都會被測出 | `WorkflowMaskTest` |
+| 下載簽章不進日誌 | workflow 的 `Run invitation and optional approval observations` | 舊版印出 `sig`；修正版五種寫法都換成 `REDACTED`，結束碼 0、1、3 都保留 | `PlaywrightOutputTest`，以假的 `pnpm` 執行步驟原文 |
+| 授權、部署版本、收件白名單、角色檢查不變 | `git diff 72f78fb58` | 只動上述檔案，這些檢查所在的步驟與程式沒有改 | 差異核對 |
+
+### 本機檢查
+
+環境是本 VM，程式版本 `99561208281c3ddfffdb08efe41a1d1fcc05edd0`；其後的提交只加本文件。全部使用假值，沒有呼叫 gcloud 或 IMAP，沒有寄信，也沒有觸發 `live-invoice-mail-acceptance`。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py'`（三個檔案分開平行跑） | 21 項通過（原有 13、新增 8），零略過 |
+| `pnpm exec vitest run tests/unit/system-remediation/sr-live-invoice-mail-20261007` | 42 項通過，零略過 |
+| `pnpm exec tsc -p tests/e2e/system-remediation/sr-live-invoice-mail-20261007/tsconfig.live.json --noEmit` | 通過 |
+| `tools/ci` 的 workflow 與測試涵蓋規則（5 個檔案） | 64 項通過 |
+| 新測試對舊版程式 | 失敗（7 項失敗、3 項錯誤），符合預期 |
+| 以真正的 Playwright `line` 報告跑修正版與 workflow 的過濾指令 | 輸出沒有任何假秘密值或 `::` 指令 |
+
+尚未驗證：GitHub 託管環境的實際遮罩效果，要等原卡取得授權後執行才看得到。
+
+### 接回位置
+
+合併後把完整 SHA 與測試結果回報 `SR-LIVE-INVOICE-MAIL-20261007`。該版部署到共享 dev 之前，不得執行帳單真郵件實測，因為 `candidate_sha` 必須等於已部署的版本。
