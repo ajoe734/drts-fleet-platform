@@ -286,6 +286,9 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         // a completion ack can never be delivered ahead of audio that was
         // enqueued before it. See `#advanceQueueOnce()` below.
         playbackQueue: [],
+        // `bulk_media_in_progress`: set by START_MEDIA_BUFFERING, cleared by
+        // STOP_MEDIA_BUFFERING and FLUSH_MEDIA.
+        mediaBuffering: false,
         drainTimer: null,
         closed: false,
       };
@@ -404,13 +407,16 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * (`channels/chan_websocket.c` at tag `22.12.0`, cited by line below) and
    * https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/ :
    *
-   * - NOT reproduced: 22.12.0 accepts `STOP_MEDIA_BUFFERING <id>` only after
-   *   `START_MEDIA_BUFFERING`. Otherwise it replies `ERROR channel_id:<id>
-   *   error_text:STOP_MEDIA_BUFFERING can't be called when media buffering
-   *   isn't active.` at once and queues no completion (L825-L828). 22.6.0 had
-   *   no such check. The worker sends STOP without START, and this simulation
-   *   still completes it, so a pass here does not prove that the pinned PBX
-   *   confirms playback.
+   * - `STOP_MEDIA_BUFFERING <id>` is accepted only after
+   *   `START_MEDIA_BUFFERING`. Otherwise the reply is an `ERROR` event, sent at
+   *   once, and no completion is queued (L825-L828). A second
+   *   `START_MEDIA_BUFFERING` is refused the same way (L799-L802).
+   *   `STOP_MEDIA_BUFFERING` and `FLUSH_MEDIA` both turn buffering off (L834,
+   *   L885).
+   * - NOT reproduced: the queue limit. The PBX ignores audio while 1,000
+   *   frames are waiting and sends MEDIA_XOFF at 900 (L144-L146, L686-L689,
+   *   L1028-L1032). This simulation queues everything, so a pass here does not
+   *   prove that a long readback reaches the caller whole.
    * - An accepted `STOP_MEDIA_BUFFERING <id>` does NOT reply immediately.
    *   Asterisk's `handle_command()` only appends a `MEDIA_BUFFERING_COMPLETED`
    *   control frame to the TAIL of the single `frame_queue` FIFO that also
@@ -450,7 +456,8 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * scope and are not modeled.
    *
    * Returns any text reply frame to send back SYNCHRONOUSLY (reserved for
-   * frame kinds that have no queued-playback dependency); `null` otherwise
+   * replies that have no queued-playback dependency, i.e. `ERROR`); `null`
+   * otherwise
    * -- `MEDIA_BUFFERING_COMPLETED` is instead delivered asynchronously via
    * `this.mediaSockets` / the `"media_buffering_completed"` event once it
    * reaches the head of `playbackQueue` (see `#advanceQueueOnce()`).
@@ -470,14 +477,32 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         // Discards queued audio AND any not-yet-delivered ack, matching
         // chan_websocket's full frame_queue wipe (see doc comment above).
         rec.playbackQueue = [];
+        rec.mediaBuffering = false;
         this.#record("external_media_flush", {
           connection_id: connectionId,
           flush_count: rec.flushCount,
         });
         return null;
       }
+      if (trimmed === "START_MEDIA_BUFFERING") {
+        if (rec.mediaBuffering) {
+          return this.#bufferingError(
+            rec,
+            "START_MEDIA_BUFFERING can't be called when media buffering is already active.",
+          );
+        }
+        rec.mediaBuffering = true;
+        return null;
+      }
       const stopMatch = STOP_MEDIA_BUFFERING_RE.exec(trimmed);
       if (stopMatch) {
+        if (!rec.mediaBuffering) {
+          return this.#bufferingError(
+            rec,
+            "STOP_MEDIA_BUFFERING can't be called when media buffering isn't active.",
+          );
+        }
+        rec.mediaBuffering = false;
         const markerId = stopMatch[1];
         rec.playbackQueue.push({
           kind: "ack",
@@ -556,6 +581,15 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     });
     this.#maybeStartDrain(rec, connectionId);
     return null;
+  }
+
+  /** The plain-text `ERROR` event of `_create_event_ERROR` (L402-L435). Both
+   * buffering messages end in a line feed (L800, L826). */
+  #bufferingError(rec, text) {
+    this.#record("external_media_buffering_refused", {
+      connection_id: rec.connectionId,
+    });
+    return `ERROR channel_id:${rec.id} error_text:${text}\n`;
   }
 
   /**

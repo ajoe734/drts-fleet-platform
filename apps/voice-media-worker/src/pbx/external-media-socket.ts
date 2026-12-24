@@ -7,6 +7,7 @@ import type {
 import {
   buildFlushMediaCommand,
   buildHangupCommand,
+  buildStartMediaBufferingCommand,
   buildStopMediaBufferingCommand,
 } from "./external-media-protocol";
 import type {
@@ -43,6 +44,26 @@ export interface ExternalMediaSocketCallbacks {
  * the newest, rather than growing without bound under sustained XOFF. */
 const MAX_QUEUED_AUDIO_FRAMES = 200;
 
+/** Most PBX frames a readback may leave unplayed. Asterisk 22.12.0 silently
+ * ignores audio once 1,000 frames wait in its queue and sends `MEDIA_XOFF` at
+ * 900 (chan_websocket.c L144-L146, L1028-L1032). The readback players hand over
+ * frame after frame without yielding to the event loop, so on its own that
+ * `MEDIA_XOFF` is read only after the whole readback was sent. */
+const MAX_UNPLAYED_READBACK_FRAMES = 500;
+
+/** A readback at that limit resumes in steps of this much audio. */
+const READBACK_REFILL_MS = 1_000;
+
+/** Both allowed carrier codecs are 8 kHz, 8-bit G.711. */
+const CARRIER_BYTES_PER_MS = 8;
+
+interface QueuedAudio {
+  chunk: Uint8Array;
+  sent: boolean;
+  onTransmitted?: () => void;
+  onDiscarded?: () => void;
+}
+
 /**
  * Owns one call's outbound chan_websocket connection to Asterisk
  * (`connection_type: "server"`, per `StasisCallController`'s own doc --
@@ -64,11 +85,7 @@ export class ExternalMediaSocket {
    * caller's confirmation the instant THAT exact frame actually reaches
    * the wire (UV-NATIVE-002 XOFF/XON sent-accounting) without any
    * chunk-identity bookkeeping of its own. */
-  private readonly queue: Array<{
-    chunk: Uint8Array;
-    onTransmitted?: () => void;
-    onDiscarded?: () => void;
-  }> = [];
+  private readonly queue: QueuedAudio[] = [];
   private closed = false;
   private optimalFrameSize: number | undefined;
   private playbackGeneration = 0;
@@ -77,6 +94,9 @@ export class ExternalMediaSocket {
     markerId: string;
     finish: (error?: Error) => void;
   };
+  /** Estimated time at which the PBX has played everything sent so far. */
+  private playedUntil = 0;
+  private readbackTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly connectionId: string,
@@ -149,6 +169,10 @@ export class ExternalMediaSocket {
         return;
       case "xoff":
         this.paused = true;
+        // The PBX sends this before it starts ignoring audio, and on the same
+        // connection as the playback marker. A readback confirmed without one
+        // therefore lost nothing; one that saw it cannot be proven whole.
+        if (this.playbackCapture) this.invalidatePlaybackBoundary();
         return;
       case "xon":
         this.paused = false;
@@ -171,11 +195,12 @@ export class ExternalMediaSocket {
   }
 
   /** Queues (rather than drops) outbound audio before this leg's own
-   * `MEDIA_START` handshake has confirmed it is ready, and while
-   * `MEDIA_XOFF` is asserted -- flushing in order once ready (and once
-   * `MEDIA_XON` arrives, if paused). Sending audio to Asterisk before it
-   * has told us this connection is attached to a real channel is
-   * meaningless at best; queuing (never dropping outright) is what
+   * `MEDIA_START` handshake has confirmed it is ready, while `MEDIA_XOFF`
+   * is asserted, and while a readback has `MAX_UNPLAYED_READBACK_FRAMES`
+   * unplayed -- flushing in order once ready (and once `MEDIA_XON` arrives,
+   * or enough has played). Sending audio to Asterisk before it has told us
+   * this connection is attached to a real channel is meaningless at best;
+   * queuing (never dropping outright) is what
    * tolerates a caller that starts producing audio before this leg's own
    * handshake has necessarily completed.
    *
@@ -204,21 +229,25 @@ export class ExternalMediaSocket {
       onDiscarded?.();
       return "queued";
     }
-    if (!this.ready || this.paused) {
-      this.queue.push({
-        chunk,
-        ...(onTransmitted ? { onTransmitted } : {}),
-        ...(onDiscarded ? { onDiscarded } : {}),
-      });
-      while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
-        const evicted = this.queue.shift();
-        this.invalidatePlaybackBoundary();
-        evicted?.onDiscarded?.();
+    const entry: QueuedAudio = {
+      chunk,
+      sent: false,
+      ...(onTransmitted ? { onTransmitted } : {}),
+      ...(onDiscarded ? { onDiscarded } : {}),
+    };
+    this.queue.push(entry);
+    this.flushQueue();
+    while (this.queue.length > MAX_QUEUED_AUDIO_FRAMES) {
+      this.invalidatePlaybackBoundary();
+      if (this.ready && !this.paused) {
+        // Only the readback limit held this audio. Giving up the readback
+        // proof lifts the limit, so nothing is dropped here because of it.
+        this.flushQueue();
+      } else {
+        this.queue.shift()?.onDiscarded?.();
       }
-      return "queued";
     }
-    this.transmitAudio(chunk);
-    onTransmitted?.();
+    if (!entry.sent) return "queued";
   }
 
   /**
@@ -245,6 +274,8 @@ export class ExternalMediaSocket {
       );
     }
     this.socket.send(buildFlushMediaCommand());
+    // The PBX drops its whole queue (chan_websocket.c L880-L888).
+    this.playedUntil = 0;
   }
 
   /** Capture before producing a controlled readback. Any audio loss or clear
@@ -300,6 +331,10 @@ export class ExternalMediaSocket {
       this.pendingBoundary = { markerId, finish };
       signal.addEventListener("abort", abort, { once: true });
       try {
+        // 22.12.0 answers STOP with `ERROR` unless buffering is on, and refuses
+        // a second START (chan_websocket.c L799-L802, L825-L828). Sent as a
+        // pair, they leave buffering off for the next readback.
+        this.socket.send(buildStartMediaBufferingCommand());
         this.socket.send(buildStopMediaBufferingCommand(markerId));
       } catch {
         finish(new Error("pbx_playback_boundary_send_failed"));
@@ -315,7 +350,31 @@ export class ExternalMediaSocket {
   private invalidatePlaybackBoundary(): void {
     this.playbackGeneration++;
     delete this.playbackCapture;
+    clearTimeout(this.readbackTimer);
+    delete this.readbackTimer;
     this.pendingBoundary?.finish(new Error("pbx_playback_boundary_invalidated"));
+  }
+
+  /** Whether a live readback must let the PBX play first. The estimate covers
+   * all audio on this leg, because speech sent before the readback may still be
+   * in the PBX queue. Audio outside a readback is never held here. */
+  private readbackMustWait(): boolean {
+    if (!this.playbackCapture || this.pendingBoundary || !this.optimalFrameSize)
+      return false;
+    const limitMs =
+      (MAX_UNPLAYED_READBACK_FRAMES * this.optimalFrameSize) /
+      CARRIER_BYTES_PER_MS;
+    const excessMs = this.playedUntil - performance.now() - limitMs;
+    if (excessMs < 0) return false;
+    this.readbackTimer ??= setTimeout(() => {
+      delete this.readbackTimer;
+      try {
+        this.flushQueue();
+      } catch {
+        this.close();
+      }
+    }, excessMs + READBACK_REFILL_MS);
+    return true;
   }
 
   private transmitAudio(chunk: Uint8Array): void {
@@ -325,6 +384,9 @@ export class ExternalMediaSocket {
       this.invalidatePlaybackBoundary();
       throw error;
     }
+    this.playedUntil =
+      Math.max(this.playedUntil, performance.now()) +
+      chunk.byteLength / CARRIER_BYTES_PER_MS;
     const capture = this.playbackCapture;
     if (!capture) return;
     // Unless media buffering is active, Asterisk 22.12.0 drops a tail shorter
@@ -342,10 +404,12 @@ export class ExternalMediaSocket {
   }
 
   private flushQueue(): void {
-    while (this.queue.length > 0 && this.ready && !this.paused) {
-      const entry = this.queue.shift();
-      if (!entry) continue;
+    while (this.ready && !this.paused) {
+      const entry = this.queue[0];
+      if (!entry || this.readbackMustWait()) return;
+      this.queue.shift();
       this.transmitAudio(entry.chunk);
+      entry.sent = true;
       entry.onTransmitted?.();
     }
   }

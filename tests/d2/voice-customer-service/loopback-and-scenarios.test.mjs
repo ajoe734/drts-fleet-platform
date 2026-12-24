@@ -166,10 +166,7 @@ test("AriLoopbackProtocolCore implements Asterisk 22.12.0 ARI + chan_websocket p
   );
 
   assert.equal(core.handleWorkerMediaFrame(connId, toneUlaw), null);
-  assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
-    null,
-  );
+  assert.equal(requestPlaybackMarker(core, connId, marker), null);
   assert.equal(completedMarkers.length, 0, "must not complete before draining");
 
   // One 160-byte/20ms ulaw frame is already queued ahead of the marker: one
@@ -212,6 +209,15 @@ function openSyntheticLegForTiming(core, sessionId) {
   });
   assert.equal(emRes.status, 200);
   return emRes.body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+}
+
+/** The two commands the worker sends to learn when its audio has played. */
+function requestPlaybackMarker(core, connId, marker) {
+  assert.equal(
+    core.handleWorkerMediaFrame(connId, "START_MEDIA_BUFFERING"),
+    null,
+  );
+  return core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
 }
 
 function newTimingCore() {
@@ -258,6 +264,44 @@ async function tickUntil(t, predicate, { stepMs = 20, maxMs = 30_000 } = {}) {
   return elapsed;
 }
 
+test("STOP_MEDIA_BUFFERING without START_MEDIA_BUFFERING is refused at once and never completes", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const core = newTimingCore();
+  const connId = openSyntheticLegForTiming(core, "sess-stop-only");
+  const marker = "12121212-1111-4111-8111-111111111111";
+  const stop = `STOP_MEDIA_BUFFERING ${marker}`;
+  const start = "START_MEDIA_BUFFERING";
+  const refused = (command, reason) => {
+    const reply = core.handleWorkerMediaFrame(connId, command);
+    assert.match(reply, /^ERROR channel_id:\S+ error_text:/);
+    assert.ok(reply.endsWith(`${reason}\n`), reply);
+  };
+  const notActive =
+    "STOP_MEDIA_BUFFERING can't be called when media buffering isn't active.";
+  const completed = [];
+  core.on("media_buffering_completed", (e) => completed.push(e.markerId));
+
+  core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(1));
+  refused(stop, notActive);
+
+  assert.equal(core.handleWorkerMediaFrame(connId, start), null);
+  refused(
+    start,
+    "START_MEDIA_BUFFERING can't be called when media buffering is already active.",
+  );
+  // A flush turns buffering off as well.
+  core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
+  refused(stop, notActive);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(completed, []);
+
+  // One START allows exactly one STOP.
+  assert.equal(requestPlaybackMarker(core, connId, marker), null);
+  refused(stop, notActive);
+  t.mock.timers.tick(20);
+  assert.deepEqual(completed, [marker]);
+});
+
 test("STOP_MEDIA_BUFFERING with zero preceding audio still waits at least one tick, never a synchronous reply", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const core = newTimingCore();
@@ -266,10 +310,7 @@ test("STOP_MEDIA_BUFFERING with zero preceding audio still waits at least one ti
   const completed = [];
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
-  assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
-    null,
-  );
+  assert.equal(requestPlaybackMarker(core, connId, marker), null);
   assert.equal(completed.length, 0, "must never reply synchronously");
 
   const elapsed = await tickUntil(t, () => completed.length > 0);
@@ -287,7 +328,7 @@ test("STOP_MEDIA_BUFFERING waits for ~2s of preceding queued audio to drain befo
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
 
   const elapsed = await tickUntil(t, () => completed.length > 0);
   assert.equal(completed.length, 1);
@@ -311,7 +352,7 @@ test("STOP_MEDIA_BUFFERING waits for ~25s of preceding queued audio to drain bef
   // here, before any of the 25s had "played".
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(25));
   assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    requestPlaybackMarker(core, connId, marker),
     null,
     "must never be the synchronous return value",
   );
@@ -338,7 +379,7 @@ test("two consecutive queued audio segments (2s + 3s) add up across messages bef
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(3));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
 
   const elapsed = await tickUntil(t, () => completed.length > 0, {
     stepMs: 20,
@@ -360,7 +401,7 @@ test("FLUSH_MEDIA mid-drain discards unplayed audio and any not-yet-delivered ma
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(10));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   // Let the drain arm and take one step into the still-unplayed 10s frame.
   t.mock.timers.tick(20);
   core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
@@ -381,7 +422,7 @@ test("closing the media connection stops any pending marker and leaves no drain 
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(5));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   t.mock.timers.tick(20);
 
   core.closeMediaConnection(connId);
@@ -423,7 +464,7 @@ test("externalPlaybackPacing: a marker queued directly behind one drained audio 
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(25));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   assert.equal(completed.length, 0, "must not fire before its audio drains");
 
   assert.equal(core.drainExternalPlaybackFrame(connId), true);
@@ -449,7 +490,7 @@ test("externalPlaybackPacing: two consecutive segments each notify once, in orde
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(2));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${markerA}`);
+  requestPlaybackMarker(core, connId, markerA);
   core.drainExternalPlaybackFrame(connId);
   assert.deepEqual(
     completed,
@@ -458,7 +499,7 @@ test("externalPlaybackPacing: two consecutive segments each notify once, in orde
   );
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(3));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${markerB}`);
+  requestPlaybackMarker(core, connId, markerB);
   core.drainExternalPlaybackFrame(connId);
   assert.deepEqual(completed, [markerA, markerB]);
   assert.deepEqual(sent, [
@@ -496,7 +537,7 @@ test("externalPlaybackPacing: a marker with nothing queued ahead waits for a fut
   assert.equal(completed.length, 0);
 
   assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
+    requestPlaybackMarker(core, connId, marker),
     null,
     "must never be the synchronous return value",
   );
@@ -527,10 +568,7 @@ test("externalPlaybackPacing: STOP_MEDIA_BUFFERING with zero audio ever sent sti
   const completed = [];
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
-  assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
-    null,
-  );
+  assert.equal(requestPlaybackMarker(core, connId, marker), null);
   assert.equal(
     completed.length,
     0,
@@ -558,7 +596,7 @@ test("externalPlaybackPacing: FLUSH_MEDIA sent in the same turn as a no-audio-ah
   assert.equal(core.drainExternalPlaybackFrame(connId), true);
   assert.equal(completed.length, 0);
 
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
   assert.deepEqual(
     sent,
@@ -588,7 +626,7 @@ test("externalPlaybackPacing: FLUSH_MEDIA sent in the same turn as a zero-audio 
   const completed = [];
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
   assert.deepEqual(sent, []);
 
@@ -609,10 +647,7 @@ test("externalPlaybackPacing: closing the connection in the same turn as a no-au
   const completed = [];
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
-  assert.equal(
-    core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`),
-    null,
-  );
+  assert.equal(requestPlaybackMarker(core, connId, marker), null);
   core.closeMediaConnection(connId);
   assert.deepEqual(
     sent,
@@ -638,7 +673,7 @@ test("externalPlaybackPacing: FLUSH_MEDIA discards unplayed audio and its pendin
   core.on("media_buffering_completed", (e) => completed.push(e.markerId));
 
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(10));
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   core.handleWorkerMediaFrame(connId, "FLUSH_MEDIA");
 
   assert.equal(core.drainExternalPlaybackFrame(connId), true);
@@ -661,7 +696,7 @@ test("externalPlaybackPacing: closing the connection stops any pending marker; n
   core.handleWorkerMediaFrame(connId, ulawFrameForSeconds(5));
   core.closeMediaConnection(connId);
 
-  core.handleWorkerMediaFrame(connId, `STOP_MEDIA_BUFFERING ${marker}`);
+  requestPlaybackMarker(core, connId, marker);
   assert.equal(
     core.drainExternalPlaybackFrame(connId),
     false,
