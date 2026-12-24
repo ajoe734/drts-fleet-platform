@@ -41,10 +41,10 @@ exactly as they already exist, as read dependencies.
 Two independent runner scripts, each pure/injectable for unit testing and
 only touching the network/subprocess when executed directly by the workflow:
 
-| File | Profile | What it does |
-| --- | --- | --- |
-| `tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts` | entry | Fail-closed input validation, then invokes the existing `verify-iam-staging-live.mjs` unmodified, then runs an additional positive/negative realm-role HTTP boundary check using a deployment-issued role session (never a fixture/demo persona), then verifies the deployed target's `x-drts-candidate-sha` response header matches the requested candidate SHA. |
-| `tests/e2e/system-remediation/sr-live-map-001/map-acceptance-runner.ts` | map | Fail-closed input validation (including an explicit `DRTS_LIVE_MAP_TEST_AUTHORIZED=true` gate so zero billed provider calls happen without explicit authorization), then invokes the existing `verify-google-map-provider-live.mjs` unmodified (live Geocoding, Routes, and Maps JS checks), then records exit status and total call latency. |
+| File                                                                        | Profile | What it does                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts` | entry   | Fail-closed input validation, then invokes the existing `verify-iam-staging-live.mjs` unmodified, then runs an additional positive/negative realm-role HTTP boundary check using a deployment-issued role session (never a fixture/demo persona), then verifies the deployed target's `x-drts-candidate-sha` response header matches the requested candidate SHA. |
+| `tests/e2e/system-remediation/sr-live-map-001/map-acceptance-runner.ts`     | map     | Fail-closed input validation (including an explicit `DRTS_LIVE_MAP_TEST_AUTHORIZED=true` gate so zero billed provider calls happen without explicit authorization), then invokes the existing `verify-google-map-provider-live.mjs` unmodified (live Geocoding, Routes, and Maps JS checks), then records exit status and total call latency.                     |
 
 Both scripts:
 
@@ -56,7 +56,7 @@ Both scripts:
   (`pnpm exec tsx <file>`). This is what makes the unit tests below able to
   run with zero network access.
 - Use `UatEvidenceRecorder` (`tests/e2e/system-remediation/shared/
-  evidence-recorder.ts`) to build a redacted evidence bundle (PII/secret
+evidence-recorder.ts`) to build a redacted evidence bundle (PII/secret
   redaction via the shared `redactPii`/`redactObject`, applied automatically
   by the recorder's own `recordHttpCall`/`recordConsole`/`recordError`
   methods) and write it to a JSON file that the workflow uploads as an
@@ -95,6 +95,23 @@ passing or falling back to a weaker check:
 
 - **Wrong/malformed candidate SHA** — rejected before any subprocess or
   network call (`DRTS_CANDIDATE_SHA` must match `^[0-9a-f]{40}$`).
+- **Unsafe / cross-origin routes (hardened by `SR-LIVE-ENTRY-001-DEV`)** —
+  entry profile: `DRTS_LIVE_ENTRY_POSITIVE_ROUTE`,
+  `DRTS_LIVE_ENTRY_NEGATIVE_ROUTE`, and `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` must
+  each be a non-empty single-slash same-origin path (starting with `/`, never
+  `//`, no backslashes `\`, no ASCII control characters), and their resolved
+  `URL` origin must match `DRTS_LIVE_ENTRY_API_ORIGIN` with empty username and
+  password. This is enforced in `validateEntryRunnerInputs`, re-checked at the
+  start of `runEntryAcceptance` before invoking dependencies, and re-checked
+  in `realCheckRoleBoundary` for all three URLs before sending any HTTP
+  request.
+- **Disallowed expected status codes (hardened by `SR-LIVE-ENTRY-001-DEV`)** —
+  entry profile: `DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS` accepts only `2xx`
+  (`200`–`299`); `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS` (unauthenticated
+  rejection) accepts only `401` or `403`;
+  `DRTS_LIVE_ENTRY_FORBIDDEN_EXPECTED_STATUS` (optional override; defaults to
+  `403` when omitted) accepts only `403`. Every other value fails closed in
+  `validateEntryRunnerInputs` and `runEntryAcceptance`.
 - **Wrong target** — any origin not present in the explicit
   `DRTS_LIVE_*_ALLOWED_TARGETS` allowlist is rejected, including origins that
   look like the verifiers' own historical staging defaults.
@@ -104,17 +121,29 @@ passing or falling back to a weaker check:
   not being exactly `"true"`, is rejected before any billed call is made.
 - **Wrong role** — entry profile: the supplied `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`
   must both appear in an explicit `DRTS_LIVE_ENTRY_AUTHORIZED_ROLES`
-  allowlist for the run *and* not match any known UAT fixture/demo persona
+  allowlist for the run _and_ not match any known UAT fixture/demo persona
   name or contain a fixture-like marker (`demo`, `fixture`, `mock`, `sample`,
   `sandbox`) — a fixture persona used in live mode is rejected even if
   someone adds it to the allowlist by mistake.
-- **Partial / skipped results** — both runners require every expected
-  section marker from the underlying verifier's own stdout to be present
-  (seven `verify-iam-staging-live.mjs` check sections; all three
-  `verify-google-map-provider-live.mjs` `*_SMOKE=PASS` markers). A verifier
-  subprocess that crashes partway through, or that the workflow accidentally
-  invokes with the wrong flags and produces fewer checks than expected, is
-  treated as a failure — not a partial pass and not a skip.
+- **Authenticated privilege-escalation boundary (hardened by `SR-LIVE-ENTRY-001-DEV`)** —
+  entry profile: reuses the existing `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN`
+  (no new secret) against `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` and requires HTTP
+  `403`. Any other status (including `200`, `204`, or `401`) fails the run.
+  Evidence records the unauthenticated rejection (`actorRole: "unauthenticated"`)
+  and authenticated forbidden rejection
+  (`actorRole: "<authorizedRole>:forbidden"`) as separate HTTP calls and
+  separate console lines, and redacts both `Bearer <token>` and bare token
+  occurrences from logs, errors, and serialized evidence JSON.
+- **Partial / skipped / zero-assertion results** — both runners require every
+  expected section marker from the underlying verifier's own stdout to be
+  present (seven `verify-iam-staging-live.mjs` check sections; all three
+  `verify-google-map-provider-live.mjs` `*_SMOKE=PASS` markers). In the entry
+  profile, `verify-iam-staging-live.mjs`'s completion summary must also report
+  at least one passed assertion (`passed >= 1`); `0 assertions passed, 0 failures.`
+  fails closed. A verifier subprocess that crashes partway through, or that
+  the workflow accidentally invokes with the wrong flags and produces fewer
+  checks than expected, is treated as a failure — not a partial pass and not a
+  skip.
 - **Checked-out vs. requested SHA drift** — if the workflow's own checkout
   step somehow resolved a different SHA than requested, `runEntryAcceptance`/
   `runMapAcceptance` independently re-check `WORKFLOW_SHA === candidateSha`
@@ -159,12 +188,41 @@ Required repository configuration before a real run can produce evidence
   `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`, `DRTS_LIVE_ENTRY_POSITIVE_ROUTE`,
   `DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS`,
   `DRTS_LIVE_ENTRY_NEGATIVE_ROUTE`, `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS`,
+  `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` (new in `SR-LIVE-ENTRY-001-DEV`; required
+  single-slash same-origin route that the configured role must receive HTTP
+  `403` on; missing value fails closed, never skipped),
   `DRTS_LIVE_MAP_TEST_AUTHORIZED`, `DRTS_LIVE_MAP_ALLOWED_TARGETS`,
   `DRTS_LIVE_MAP_TEST_ORIGIN`, `DRTS_LIVE_MAP_AUTHORIZED_ROUTE_LABELS`,
   `DRTS_LIVE_MAP_AUTHORIZED_ROUTE_LABEL`.
+- Optional override (no workflow env entry needed): `DRTS_LIVE_ENTRY_FORBIDDEN_EXPECTED_STATUS`
+  defaults to `403` when omitted and rejects any value other than `403`.
 - Secrets: `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN` (a real deployment-issued
-  session, not a UAT fixture), `GOOGLE_MAPS_GEOCODING_API_KEY`,
-  `GOOGLE_MAPS_ROUTES_API_KEY`, `GOOGLE_MAPS_BROWSER_KEY`.
+  session, not a UAT fixture; reused for both the positive check and the
+  authenticated forbidden-route check — no new secret added),
+  `GOOGLE_MAPS_GEOCODING_API_KEY`, `GOOGLE_MAPS_ROUTES_API_KEY`,
+  `GOOGLE_MAPS_BROWSER_KEY`.
+
+### Still required from operator before live `entry-acceptance` execution
+
+Completing `SR-LIVE-ENTRY-001-DEV` hardens the runner code and workflow wiring
+only; it does **not** mean `SR-LIVE-ENTRY-001` live entry acceptance passed.
+Before dispatching `entry-acceptance` on GitHub-hosted runners, an operator
+must still provide:
+
+1. Repository variable `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` (a real single-slash
+   same-origin API route for which `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE` lacks
+   permission and must receive HTTP `403`).
+2. Existing entry repository variables (`DRTS_LIVE_ENTRY_ALLOWED_TARGETS`,
+   `DRTS_LIVE_ENTRY_API_ORIGIN`, `DRTS_LIVE_ENTRY_TENANT_ORIGIN`,
+   `DRTS_LIVE_ENTRY_PLATFORM_ORIGIN`, `DRTS_LIVE_ENTRY_OPS_ORIGIN`,
+   `DRTS_LIVE_ENTRY_AUTHORIZED_ROLES`, `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`,
+   `DRTS_LIVE_ENTRY_POSITIVE_ROUTE`, `DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS`,
+   `DRTS_LIVE_ENTRY_NEGATIVE_ROUTE`, `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS`).
+3. Existing secret `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN` issued by the target
+   deployment (never a UAT fixture/demo persona).
+4. The parent card `SR-LIVE-ENTRY-001`'s four external evidence items and
+   Google login prerequisite remain pending; hand back the merged full SHA and
+   `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` to `SR-LIVE-ENTRY-001` after merge.
 
 ## 6. CI / merge status
 
@@ -173,3 +231,41 @@ Required repository configuration before a real run can produce evidence
 ## 7. Independent review
 
 `<filled in by the reviewer — do not self-approve>`
+
+## 8. `SR-LIVE-ENTRY-001-DEV` hardening & delivery evidence
+
+- Development task: `SR-LIVE-ENTRY-001-DEV` (owner: `Gemini2`, reviewer: `Claude2`)
+- Parent task (`development_for`): `SR-LIVE-ENTRY-001` (unchanged; external acceptance remains pending)
+- Base SHA (`origin/dev`): `3829383c02f4f1023f2882ae2811cceaff00f7ab`
+- New required repository variable: `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` (no new secret)
+- Untouched boundaries: `operations/verification/verify-iam-staging-live.mjs`, `jobs.map-acceptance` in `.github/workflows/live-entry-map-acceptance.yml`, live IAM/DNS/OAuth/env values, and no workflow dispatch.
+
+### 8.1 Old-vs-new counterexample comparison (`3829383c0` → hardened working tree)
+
+All checks ran locally on this VM with injected doubles only (`globalThis.fetch` mocked to throw inside `runEntryAcceptance`; `fetchMock` injected into `realCheckRoleBoundary`); zero deployed environments were contacted.
+
+| Counterexample                                                                                   | Old behavior at `3829383c0`                                                                                                                                             | New behavior (`SR-LIVE-ENTRY-001-DEV`)                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Positive/negative/forbidden route `https://attacker.example.com/steal`                           | `validateEntryRunnerInputs` did not throw; `new URL(route, origin)` resolved to `https://attacker.example.com/steal` (would send request + `Bearer` token cross-origin) | Rejected with `EntryRunnerInputError` in `validateEntryRunnerInputs`, `runEntryAcceptance`, and `realCheckRoleBoundary` before any request (`fetchMock` call count = 0) |
+| Double-slash route `//attacker.example.com/steal`                                                | `validateEntryRunnerInputs` did not throw; `new URL` resolved to `https://attacker.example.com/steal`                                                                   | Rejected with `EntryRunnerInputError` before any request (`fetchMock` call count = 0)                                                                                   |
+| Backslash routes `\\attacker.example.com/steal`, `/\attacker.example.com/steal`, `/ops\dispatch` | `validateEntryRunnerInputs` did not throw; `new URL` resolved `\\` and `/\` to `https://attacker.example.com/steal`                                                     | Rejected with `EntryRunnerInputError` before any request (`fetchMock` call count = 0)                                                                                   |
+| Control-character bypass `/\t/attacker.example.com/steal`                                        | `validateEntryRunnerInputs` did not throw; `new URL` resolved to `https://attacker.example.com/steal`                                                                   | Rejected with `EntryRunnerInputError` before any request                                                                                                                |
+| Non-2xx `DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS` (`302`, `404`, `500`)                         | `validateEntryRunnerInputs` accepted any integer `100..599`                                                                                                             | Rejected with `EntryRunnerInputError` (`/2xx HTTP status code/`)                                                                                                        |
+| Non-401/403 `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS` (`200`, `404`, `500`)                     | `validateEntryRunnerInputs` accepted any integer `100..599`                                                                                                             | Rejected with `EntryRunnerInputError` (`/401 or 403/`)                                                                                                                  |
+| Non-403 `DRTS_LIVE_ENTRY_FORBIDDEN_EXPECTED_STATUS` (`200`, `401`, `404`, `500`)                 | Variable did not exist; no forbidden-route validation                                                                                                                   | Optional override defaults to `403`; any other value rejected with `EntryRunnerInputError` (`/403/`)                                                                    |
+| Missing `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE`                                                        | `validateEntryRunnerInputs` did not throw                                                                                                                               | Rejected with `EntryRunnerInputError`                                                                                                                                   |
+| Verifier summary `0 assertions passed, 0 failures.`                                              | `runEntryAcceptance` returned `status: "passed"`                                                                                                                        | `runEntryAcceptance` returns `status: "failed"` (`0 passed assertion(s); at least 1 passing assertion is required`)                                                     |
+| Authenticated forbidden route returning HTTP `200` (also `204`, `401`)                           | Ignored by `runEntryAcceptance`; returned `status: "passed"`                                                                                                            | `runEntryAcceptance` returns `status: "failed"` (`forbidden-boundary request ... received HTTP 200, expected 403`)                                                      |
+
+### 8.2 Delivery verification matrix (`AI_COLLABORATION_GUIDE.md` §0.7)
+
+| Acceptance item                                                                  | Source file & symbol                                                                                                                                                                                            | Old reproduction → new result                                                                                                                                           | Verification command & exit code                                                                   | Unverified / external limit                                              |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Single-slash same-origin route validation for positive/negative/forbidden routes | `tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts` (`resolveSameOriginRouteUrl`, `requireSameOriginRoute`, `validateEntryRunnerInputs`, `runEntryAcceptance`, `realCheckRoleBoundary`) | `3829383c0`: WHATWG `node -e` probe resolved all 5 payloads to `https://attacker.example.com/steal`; red-phase Vitest exit 1 (7 failed) → new: rejected before any call | `pnpm exec vitest run tests/unit/system-remediation/sr-live-entry-001/` (exit 0, 32/32 passed)     | Live deployed route behavior awaits `SR-LIVE-ENTRY-001` external run     |
+| Absolute URL, double-slash, backslash rejected before sending any request        | Same + `tests/unit/system-remediation/sr-live-entry-001/entry-acceptance-runner.test.ts` (`realCheckRoleBoundary` suite)                                                                                        | `3829383c0`: accepted in `validateEntryRunnerInputs` → new: throws `EntryRunnerInputError`, `fetchMock` not called                                                      | Same Vitest command (exit 0)                                                                       | Same as above                                                            |
+| Expected status tightening (positive `2xx`, unauth `401`/`403`, forbidden `403`) | `parseHttpStatusCode`, `requirePositiveExpectedStatus`, `requireNegativeExpectedStatus`, `requireForbiddenExpectedStatus`, `assertExpectedStatusConfig`                                                         | `3829383c0`: accepted `302`/`404`/`500` positive and `200`/`404`/`500` negative → new: rejected                                                                         | Same Vitest command (exit 0)                                                                       | Same as above                                                            |
+| Zero passed assertions fails closed                                              | `runEntryAcceptance` (`VERIFIER_SUMMARY_PATTERN` check)                                                                                                                                                         | `3829383c0`: returned `passed` for `0 assertions passed, 0 failures.` → new: returns `failed`                                                                           | Same Vitest command (exit 0)                                                                       | Same as above                                                            |
+| Same role session forbidden route must return `403`; `2xx` fails overall         | `realCheckRoleBoundary`, `runEntryAcceptance`, `.github/workflows/live-entry-map-acceptance.yml` (`DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE`)                                                                            | `3829383c0`: no forbidden check, `forbiddenStatus: 200` returned `passed` → new: `200`/`204`/`401` all return `failed`                                                  | Same Vitest command (exit 0) + YAML parse check (exit 0)                                           | Operator must set `vars.DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` before live run |
+| Evidence separates unauthenticated vs forbidden rejection and leaks no raw token | `runEntryAcceptance`, `redactSessionToken`, `main`                                                                                                                                                              | New: `httpCalls` records `"unauthenticated"` and `"<role>:forbidden"` separately; console logs label each separately; raw token & `Bearer <token>` stripped             | Same Vitest command (exit 0)                                                                       | Real deployment evidence awaits `SR-LIVE-ENTRY-001`                      |
+| Existing tests pass & `map-acceptance` job unchanged                             | `.github/workflows/live-entry-map-acceptance.yml`, `tests/unit/system-remediation/sr-live-map-001/map-acceptance-runner.test.ts`                                                                                | Only 1 line added under `jobs.entry-acceptance.env`; `jobs.map-acceptance` untouched                                                                                    | `vitest` map runner + `evidence_gate_checks.py` + `eslint` + `typecheck:root` + `prettier --check` | Hosted CI runs after handoff                                             |
+| Independent `Claude2` review + CI before merge to `dev`                          | Draft PR on `gemini2/sr-live-entry-001-dev`                                                                                                                                                                     | Pending handoff                                                                                                                                                         | Pending post-handoff                                                                               | Claude2 review & hosted CI pending                                       |
