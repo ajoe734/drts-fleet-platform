@@ -9,6 +9,7 @@ import {
   Optional,
 } from "@nestjs/common";
 
+import type { PoolClient } from "pg";
 import type {
   AccessReviewCampaignRecord,
   AccessReviewEvidenceRecord,
@@ -902,7 +903,7 @@ export class AccessReviewService {
                 await this.identityRepository.revokeSessionsForPrincipal(
                   item.targetPrincipalId,
                   "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
-                  "system_overdue_sweep",
+                  null,
                 );
                 item.sessionRevoked = true;
                 item.status = "removed";
@@ -963,6 +964,7 @@ export class AccessReviewService {
     }
 
     const client = await this.databaseService!.connect();
+    const deferredEvents: Array<() => void> = [];
     try {
       await client.query("BEGIN");
 
@@ -993,23 +995,25 @@ export class AccessReviewService {
           const reviewId = itemRow.review_id;
           const targetPrincipalId = itemRow.target_principal_id;
 
-          if (row.overdue_policy === "auto_revoke") {
+          if (row.overdue_policy !== "auto_revoke") {
+            await this.markItemOverdue(client, reviewId, nowIso);
+            continue;
+          }
+
+          // Each item succeeds or fails on its own: a savepoint keeps one bad
+          // item from rolling back the others (or the campaign transition).
+          await client.query("SAVEPOINT overdue_item");
+          try {
+            // System source goes into the reason, evidence and security
+            // event; revoked_by_principal_id stays NULL (FK to principals).
             await this.identityRepository.revokeSessionsForPrincipal(
               targetPrincipalId,
               "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
-              "system_overdue_sweep",
+              null,
+              client,
             );
-            remediatedItemCount++;
 
-            await client.query(
-              `
-                UPDATE iam.access_review_items
-                SET status = 'removed', decision = 'remove', remediated_at = $2,
-                    session_revoked = true, updated_at = $2
-                WHERE review_id = $1
-              `,
-              [reviewId, nowIso],
-            );
+            await this.markItemRemoved(client, reviewId, nowIso);
 
             const evidenceId = `evd_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
             const evidenceRec: AccessReviewEvidenceRecord = {
@@ -1054,49 +1058,156 @@ export class AccessReviewService {
                 JSON.stringify(evidenceRec),
               ],
             );
-          } else {
-            await client.query(
-              `UPDATE iam.access_review_items SET status = 'overdue', updated_at = $2 WHERE review_id = $1`,
-              [reviewId, nowIso],
+            await client.query("RELEASE SAVEPOINT overdue_item");
+            remediatedItemCount++;
+            deferredEvents.push(() =>
+              this.recordOverdueSweepEvent({
+                eventType: "access_review.overdue_auto_revoke",
+                outcome: "success",
+                severity: "high",
+                targetType: "access_review_item",
+                targetId: reviewId,
+                subjectId: targetPrincipalId,
+                tenantId: itemRow.tenant_id ?? null,
+                reasonCode: "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
+              }),
+            );
+          } catch (err) {
+            await client.query("ROLLBACK TO SAVEPOINT overdue_item");
+            await client.query("RELEASE SAVEPOINT overdue_item");
+            this.logger.error(
+              `Overdue auto-revoke failed for review item ${reviewId}; item stays overdue: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            await this.markItemOverdue(client, reviewId, nowIso);
+            deferredEvents.push(() =>
+              this.recordOverdueSweepEvent({
+                eventType: "access_review.overdue_auto_revoke_failed",
+                outcome: "failure",
+                severity: "critical",
+                targetType: "access_review_item",
+                targetId: reviewId,
+                subjectId: targetPrincipalId,
+                tenantId: itemRow.tenant_id ?? null,
+                reasonCode: "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE_FAILED",
+              }),
             );
           }
         }
 
-        if (this.securityEventsService) {
-          this.securityEventsService.recordEvent({
+        deferredEvents.push(() =>
+          this.recordOverdueSweepEvent({
             eventType: "access_review.overdue_alert",
-            eventFamily: "policy",
             outcome: "success",
             severity: "high",
-            actorId: "system_overdue_sweep",
-            actorType: "system",
-            realm: "platform",
-            tenantId: null,
-            partnerId: null,
             targetType: "access_review_campaign",
             targetId: campaignId,
             subjectId: null,
-            sessionId: null,
-            tokenId: null,
-            authMethods: [],
-            sourceIp: null,
-            userAgent: null,
-            requestId: null,
-            traceId: null,
+            tenantId: null,
             reasonCode: "CAMPAIGN_OVERDUE",
-            approvalId: null,
-          });
-        }
+          }),
+        );
       }
 
       await client.query("COMMIT");
-      return { overdueCampaignCount, overdueItemCount, remediatedItemCount };
     } catch (err) {
       await client.query("ROLLBACK");
       throw err;
     } finally {
       client.release();
     }
+
+    // Security events are emitted only after the sweep has committed.
+    for (const emit of deferredEvents) {
+      emit();
+    }
+    return { overdueCampaignCount, overdueItemCount, remediatedItemCount };
+  }
+
+  private async markItemOverdue(
+    client: PoolClient,
+    reviewId: string,
+    nowIso: string,
+  ): Promise<void> {
+    await client.query(
+      `
+        UPDATE iam.access_review_items
+        SET status = 'overdue',
+            version = version + 1,
+            updated_at = $2::timestamptz,
+            record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+              'status', 'overdue',
+              'version', version + 1,
+              'updatedAt', $2::text
+            )
+        WHERE review_id = $1
+      `,
+      [reviewId, nowIso],
+    );
+  }
+
+  private async markItemRemoved(
+    client: PoolClient,
+    reviewId: string,
+    nowIso: string,
+  ): Promise<void> {
+    await client.query(
+      `
+        UPDATE iam.access_review_items
+        SET status = 'removed', decision = 'remove',
+            remediated_at = $2::timestamptz, session_revoked = true,
+            version = version + 1, updated_at = $2::timestamptz,
+            record = COALESCE(record, '{}'::jsonb) || jsonb_build_object(
+              'status', 'removed',
+              'decision', 'remove',
+              'remediatedAt', $2::text,
+              'sessionRevoked', true,
+              'version', version + 1,
+              'updatedAt', $2::text
+            )
+        WHERE review_id = $1
+      `,
+      [reviewId, nowIso],
+    );
+  }
+
+  private recordOverdueSweepEvent(input: {
+    eventType: string;
+    outcome: "success" | "failure";
+    severity: "high" | "critical";
+    targetType: string;
+    targetId: string;
+    subjectId: string | null;
+    tenantId: string | null;
+    reasonCode: string;
+  }): void {
+    if (!this.securityEventsService) {
+      return;
+    }
+    this.securityEventsService.recordEvent({
+      eventType: input.eventType,
+      eventFamily: "policy",
+      outcome: input.outcome,
+      severity: input.severity,
+      actorId: "system_overdue_sweep",
+      actorType: "system",
+      realm: "platform",
+      tenantId: input.tenantId,
+      partnerId: null,
+      targetType: input.targetType,
+      targetId: input.targetId,
+      subjectId: input.subjectId,
+      sessionId: null,
+      tokenId: null,
+      authMethods: [],
+      sourceIp: null,
+      userAgent: null,
+      requestId: null,
+      traceId: null,
+      reasonCode: input.reasonCode,
+      approvalId: null,
+    });
   }
 
   async listEvidence(
