@@ -39,6 +39,8 @@ import {
   TENANT_SESSION_ENV_KEY,
   verifyPlacardAndReportRejections,
 } from "./live-document-runner";
+// @ts-expect-error -- TS7016: no declaration file for live-document-samples.mjs
+import { resolveSignedLink } from "./live-document-samples.mjs";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
@@ -862,7 +864,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
 
         // 1. Expired link rejects with 410
         const expiredOutcome = await downloadArtifact(
-          `${apiOrigin}${expiredPath}`,
+          resolveSignedLink(expiredPath!, apiOrigin!),
           { headers: apiHeaders },
         );
         expect(expiredOutcome.status).toBe(410);

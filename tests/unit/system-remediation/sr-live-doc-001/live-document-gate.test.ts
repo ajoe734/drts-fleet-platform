@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -12,6 +13,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
+// @ts-expect-error -- TS7016: no declaration file for live-document-samples.mjs
+import { MAX_WAIT_MS } from "../../../e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs";
+
 // Use ESLint's declared YAML dependency without adding a workflow dependency
 // (same approach as ci-integ-voice-r03-gate.test.ts).
 const require = createRequire(import.meta.url);
@@ -21,6 +25,7 @@ const { load } = createRequire(require.resolve("eslint/package.json"))(
 
 type Step = {
   id?: string;
+  name?: string;
   if?: string;
   run?: string;
   env?: Record<string, string>;
@@ -28,12 +33,21 @@ type Step = {
 type Case = { file: string; fullName: string; status: string };
 
 const repoRoot = path.resolve(__dirname, "../../../..");
-const { jobs } = load(
+const { on: triggers, jobs } = load(
   readFileSync(
     path.join(repoRoot, ".github/workflows/live-document-acceptance.yml"),
     "utf8",
   ),
-) as { jobs: { acceptance: { steps: Step[] } } };
+) as {
+  on: { workflow_dispatch: { inputs: Record<string, unknown> } };
+  jobs: {
+    acceptance: {
+      "timeout-minutes": number;
+      env: Record<string, string>;
+      steps: Step[];
+    };
+  };
+};
 const steps = jobs.acceptance.steps;
 const gate = steps.find((step) => step.id === "gate")!;
 
@@ -315,4 +329,135 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV: live document acceptance gate", 
       });
     },
   );
+});
+
+describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workflow", () => {
+  const SAMPLE_KEYS = [
+    "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH",
+    "SR_LIVE_DOC_LIVE_PLACARD_PATH",
+    "SR_LIVE_DOC_LIVE_REPORT_PATH",
+  ];
+  const index = (id: string) => steps.findIndex((step) => step.id === id);
+
+  it("finds the samples with the tenant session, before the cases, only for a live target", () => {
+    const samples = steps[index("document_samples")]!;
+    expect(samples.if).toBe(
+      "${{ github.event.inputs.live_target_origin != '' }}",
+    );
+    expect(samples.env).toEqual({
+      SR_LIVE_DOC_TENANT_SESSION_TOKEN:
+        "${{ steps.tenant_session.outputs.token }}",
+    });
+    expect(samples.run).toBe(
+      "./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs",
+    );
+    expect(index("document_samples")).toBe(index("harness") - 1);
+    expect(index("tenant_session")).toBeLessThan(index("document_samples"));
+  });
+
+  it("has no manual document path left that could replace a sample", () => {
+    expect(Object.keys(triggers.workflow_dispatch.inputs)).toEqual([
+      "candidate_sha",
+      "live_target_origin",
+      "live_api_origin",
+      "live_tenant_console_origin",
+      "live_platform_admin_origin",
+      "live_bank_code",
+      "live_statement_path",
+    ]);
+    // A step-level value would win over the one in GITHUB_ENV.
+    for (const env of [jobs.acceptance.env, ...steps.map((step) => step.env)])
+      for (const key of SAMPLE_KEYS) expect(env ?? {}).not.toHaveProperty(key);
+  });
+
+  it("allows for the longest wait and ends before the Google ID tokens expire", () => {
+    const timeout = jobs.acceptance["timeout-minutes"];
+    expect(timeout).toBeGreaterThanOrEqual(20 + MAX_WAIT_MS / 60_000);
+    expect(timeout).toBeLessThan(60);
+  });
+
+  describe("run status", () => {
+    const query = (sig: string) =>
+      `?signed_at=2026-12-24T08%3A00%3A00.000Z&manifest_hash=ab&sig=${sig}&sig_v=1`;
+    const invoice = `/downloads/tenant-invoice/invoice-1${query("a1".repeat(32))}`;
+    const placard = `/downloads/placard/placard-1${query("b2".repeat(32))}`;
+    // Signed again during the run, so its value is in no environment variable.
+    const renewed = `/downloads/placard/placard-1${query("c3".repeat(32))}`;
+
+    /** Runs the workflow's own status step over files that contain links. */
+    function recordStatus(outcomes: Record<string, string>) {
+      const root = mkdtempSync(path.join(tmpdir(), "live-doc-status-"));
+      try {
+        const dir = path.join(root, ".artifacts/live-document-acceptance");
+        mkdirSync(dir, { recursive: true });
+        const leak = [invoice, placard, renewed]
+          .map((link) => `GET https://api.example.invalid/api${link} failed`)
+          .join("\n");
+        writeFileSync(path.join(dir, "execution-log.txt"), leak);
+        for (const name of [
+          "test-report.json",
+          "evidence-runner-record.json",
+          "shared-dev-artifact-roundtrip.json",
+          "tenant-session.json",
+        ])
+          writeFileSync(path.join(dir, name), JSON.stringify({ note: leak }));
+        const status = steps.find((step) => step.name === "Record run status")!;
+        const result = spawnSync("bash", ["-e", "-c", status.run!], {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            INSTALL_OUTCOME: "success",
+            GATE_OUTCOME: "success",
+            TENANT_SESSION_OUTCOME: "success",
+            TENANT_SESSION_REVOKE_OUTCOME: "success",
+            LIVE_TARGET_SUPPLIED: "true",
+            SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: invoice,
+            SR_LIVE_DOC_LIVE_PLACARD_PATH: placard,
+            ...outcomes,
+          },
+          timeout: 10_000,
+        });
+        expect(result.stderr).toBe("");
+        return Object.fromEntries(
+          readdirSync(dir).map((name) => [
+            name,
+            readFileSync(path.join(dir, name), "utf8"),
+          ]),
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    it("removes every signed link from the uploaded files", () => {
+      const files = recordStatus({
+        DOCUMENT_SAMPLES_OUTCOME: "success",
+        HARNESS_OUTCOME: "success",
+      });
+      expect(Object.keys(files)).toHaveLength(6);
+      for (const [name, content] of Object.entries(files)) {
+        expect(content, name).not.toMatch(/sig=[0-9a-f]/);
+        if (name === "run-status.json") continue;
+        expect(content, name).not.toContain("tenant-invoice");
+        expect(content, name).toContain("sig=[REDACTED]&sig_v=1 failed");
+      }
+      expect(JSON.parse(files["run-status.json"]!)).toMatchObject({
+        status: "passed",
+        document_samples_outcome: "success",
+      });
+    });
+
+    it("is failed when the samples could not be found", () => {
+      const files = recordStatus({
+        DOCUMENT_SAMPLES_OUTCOME: "failure",
+        HARNESS_OUTCOME: "skipped",
+        GATE_OUTCOME: "failure",
+      });
+      expect(JSON.parse(files["run-status.json"]!)).toMatchObject({
+        status: "failed",
+        document_samples_outcome: "failure",
+      });
+    });
+  });
 });

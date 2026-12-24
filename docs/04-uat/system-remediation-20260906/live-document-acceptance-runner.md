@@ -100,6 +100,9 @@ deployed target (once one exists), supply:
 gh workflow run live-document-acceptance.yml \
   -f candidate_sha=<40-char candidate SHA> \
   -f live_target_origin=https://<authorized bank-console origin> \
+  -f live_api_origin=https://<API origin> \
+  -f live_tenant_console_origin=https://<tenant console origin> \
+  -f live_platform_admin_origin=https://<platform admin origin> \
   -f live_bank_code=<authorized bank tenant code> \
   -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf
 ```
@@ -107,6 +110,7 @@ gh workflow run live-document-acceptance.yml \
 with `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (a legitimate, already-issued role
 session cookie) and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank
 signing public key -- never a private key) configured as repository secrets.
+The invoice, placard and report are not inputs. See "Document samples" below.
 
 ### Tenant session
 
@@ -130,6 +134,50 @@ the outcome of both steps and is `passed` only if both succeeded or, without
 `live_api_origin`, both were skipped. `live_api_origin` must be the exact API
 origin registered as an audience for the service account.
 
+### Document samples
+
+When `live_target_origin` is supplied, the step `document_samples`
+(`live-document-samples.mjs`) finds the invoice, placard and report for the live
+cases. It runs after the Tenant session is issued and before the test step. It:
+
+1. Reads each of three lists once, with the origins and headers the cases use:
+   the Tenant invoice list, the platform admin placard list and the platform
+   admin report list. The invoice list is read with the Tenant session above.
+2. Requires status 200 and `x-drts-candidate-sha` equal to `candidate_sha`. A
+   401, a 403, another status or another version ends the run, and the message
+   names the service.
+3. Takes the first invoice with a manifest hash and a link, the first placard
+   with a link, and the first completed report that has rows. A report made for
+   one tenant is not used, because the report case requires the Tenant session to
+   be refused. Every kind that is missing is listed.
+4. Keeps the links exactly as the product signed them and checks that each one
+   names its own record, manifest hash and expiry.
+5. Waits until 30 seconds after the later expiry. It waits at most 20 minutes in
+   total. A later or unreadable expiry ends the run before any waiting.
+6. Masks the values, then writes `SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH`,
+   `SR_LIVE_DOC_LIVE_PLACARD_PATH` and `SR_LIVE_DOC_LIVE_REPORT_PATH` to
+   `GITHUB_ENV`.
+
+Each failure exits non-zero before anything is written to `GITHUB_ENV`, and the
+test step does not run. The step reads no signing secret and sends only GET
+requests. The product itself renews a link that has expired when a list is read,
+as it does for any console user.
+
+`execution-log.txt` gets the ids, expiry times and errors, without links.
+`run-status.json` has the outcome as `document_samples_outcome`. The status step
+removes both links, and any other `sig=` value, from the uploaded files.
+
+**Time limits.** The job limit is 40 minutes: the previous 20 plus the longest
+wait. Past jobs without live cases took under two and a half minutes (runs
+45097641526 and 45124285777). The credentials outlast it, so nothing is issued
+again after the wait:
+
+| Credential                       | Valid for | Source                                                                                                                                          |
+| :------------------------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tenant session                   | 8 hours   | `issueToken` in `auth.controller.ts`; the 15-minute limit there is for `system` actors only                                                     |
+| Google ID tokens                 | 1 hour    | [Google Cloud documentation](https://docs.cloud.google.com/iam/docs/create-short-lived-credentials-direct); minted at the start of the same job |
+| Assertion for the Tenant session | One use   | Used before the wait                                                                                                                            |
+
 ### Which cases may be skipped
 
 Five cases need a real deployment. They are the `it.runIf(...)` cases in the
@@ -149,6 +197,8 @@ file and full case name:
 
 - **Without `live_target_origin`**, only these five may be `skipped`. Fewer
   than five skips is fine, because `live_api_origin` alone runs some of them.
+  Those cases then fail, because no samples are looked up without
+  `live_target_origin`.
 - **With `live_target_origin`**, all five must pass.
 - **In both modes**, each of the five must appear exactly once, every other
   case must pass, and at least one runner-validation case must pass in each of
@@ -387,3 +437,58 @@ Until that is decided, both cookies stay on the missing list.
 `992975969b8e32c402d9a776ee7b090c20724a82`, its independent review and its four
 acceptance keys. After this merges it still needs the three role sessions, a
 confirmed signing public key, the document samples and one approved live run.
+
+### Update 2026-12-24: The runner finds its own document samples (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4)
+
+**Gap check.** Base is `origin/dev` `9d16482a3193d938e666843fd082ff0f840ddf0b`,
+which contains `2b042c7f` (DEV-3) and `73fa8070` (SR-LIVE-DOC-001-DEV-4). There,
+the workflow took the invoice, placard and report only from manual inputs, and no
+file in the runner's directory looked them up. `local-stack-acceptance.mjs`
+creates its own documents and signs expired links with a local secret, so it
+cannot serve a shared deployment. It is unchanged.
+
+**How the lists renew links.** Both lists do the same thing: they return the
+stored link while it is valid and sign a new one only when they are read after it
+expired (`ensureTenantInvoiceArtifact`, `ensurePlacardArtifact`). An unpublished
+placard is reloaded from the database on each read, so after its first expiry it
+gets another link every time. The order of the two reads therefore does not
+matter, but each list is read once and not again until the cases run. Both
+services always sign relative links for 15 minutes; the runner uses the expiry in
+the response, not that number.
+
+**Inputs removed.** `live_expired_invoice_path`, `live_placard_path` and
+`live_report_path` are replaced by the samples. `live_invoice_path` and
+`live_cross_tenant_invoice_path` had no reader. The five case names and their
+assertions are unchanged. The invoice case now adds `/api` to a relative link, as
+it already did for the renewed link; the path from the local stack already has it.
+
+| Acceptance item                               | Evidence (offline, development VM)                                                                                                                                                                                                   |
+| :-------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real product links, used only after expiry    | The product's invoice and placard services sign the links. `ControlledDownloadController` serves each one a second before it expires and answers 410 `CONTROLLED_DOWNLOAD_EXPIRED` afterwards. The values written are the same text. |
+| Read once, read only                          | Three GET requests in total. Reading either list again after the expiry returns another link for the same file.                                                                                                                      |
+| Wait has a limit; unreadable expiry fails     | 25 minutes is refused without waiting. A clock that stands still stops at the limit. Four unreadable expiry values are refused.                                                                                                      |
+| Missing documents, 401, 403, wrong version    | One case per kind and per service. Each exits 1 with the kind or service in the message, waits for nothing and writes nothing.                                                                                                       |
+| No link, session or token in logs or evidence | Links and signatures appear only in `add-mask` commands. The workflow's own status step is run on files with three links, one of which is in no variable.                                                                            |
+| No `live_target_origin`                       | No request is sent, and the step is skipped in the workflow. The end-to-end file still has 15 passed and 5 skipped.                                                                                                                  |
+
+The tests run the script both in process and as the workflow's own command. The
+clock, the wait and the network between consoles and API are stood in for.
+Removing 34 safeguards from the script and 8 from the workflow, one at a time,
+made at least one case fail each time.
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+**Not shown here.** The workflow was not triggered, no live case ran, and the
+shared environment was not contacted, so it is not known whether it holds a
+usable invoice, placard and report today. The two lists report the version of
+their console only: the installed Next.js keeps the console's
+`x-drts-candidate-sha` over the API's. The API's own version is checked later, by
+the invoice and placard cases. The five local-stack cases were not run again.
+
+**Return to the original card.** After the merge, the Supervisor records the merge
+SHA on `DOC-LIVE-RUNNER-UPGRADE-20261005`, for use by `SR-LIVE-DOC-001`. Still
+missing there: the bank export, `bank_ops_viewer` and cross-tenant sessions, a
+confirmed bank public key and one approved live run. This card does not satisfy
+any live acceptance item.

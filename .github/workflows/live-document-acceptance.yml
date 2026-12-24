@@ -35,21 +35,6 @@ on:
       live_platform_admin_origin:
         description: "Optional: real deployed platform admin origin"
         required: false
-      live_invoice_path:
-        description: "Optional: authorized invoice download path"
-        required: false
-      live_expired_invoice_path:
-        description: "Optional: authorized expired invoice path"
-        required: false
-      live_cross_tenant_invoice_path:
-        description: "Optional: authorized cross tenant invoice path"
-        required: false
-      live_placard_path:
-        description: "Optional: authorized placard download path"
-        required: false
-      live_report_path:
-        description: "Optional: authorized report download path"
-        required: false
       live_bank_code:
         description: "Optional: authorized bank tenant code for live acceptance"
         required: false
@@ -91,7 +76,12 @@ env:
 jobs:
   acceptance:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 20 minutes for the work itself, plus the longest wait allowed for the
+    # sampled links to expire (MAX_WAIT_MS in live-document-samples.mjs, 20
+    # minutes). Keep the total under 60: the Google ID tokens minted at the
+    # start are valid for one hour and are used again after the wait. The Tenant
+    # session is valid for eight.
+    timeout-minutes: 40
     env:
       # Routed through env rather than interpolated directly into a `run:`
       # script: a workflow_dispatch input is attacker-controllable text, and
@@ -119,11 +109,6 @@ jobs:
       DEV_REMITTANCE_PROOF_GCS_BUCKET: ${{ vars.DEV_REMITTANCE_PROOF_GCS_BUCKET }}
       DEV_DOCUMENT_ARTIFACT_GCS_BUCKET: ${{ vars.DEV_DOCUMENT_ARTIFACT_GCS_BUCKET }}
       DEV_REMITTANCE_PROOF_SCANNER_URL: ${{ vars.DEV_REMITTANCE_PROOF_SCANNER_URL }}
-      SR_LIVE_DOC_LIVE_INVOICE_PATH: ${{ github.event.inputs.live_invoice_path }}
-      SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: ${{ github.event.inputs.live_expired_invoice_path }}
-      SR_LIVE_DOC_LIVE_CROSS_TENANT_INVOICE_PATH: ${{ github.event.inputs.live_cross_tenant_invoice_path }}
-      SR_LIVE_DOC_LIVE_PLACARD_PATH: ${{ github.event.inputs.live_placard_path }}
-      SR_LIVE_DOC_LIVE_REPORT_PATH: ${{ github.event.inputs.live_report_path }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN }}
@@ -297,6 +282,17 @@ jobs:
           SR_LIVE_DOC_TENANT_SESSION_ASSERTION: ${{ steps.id_token_tenant_session.outputs.id_token }}
         run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts issue
 
+      # Reads the product lists and waits until the links they signed expire,
+      # then sets the invoice, placard and report inputs of the live cases
+      # through GITHUB_ENV. Not piped into execution-log.txt, because it prints
+      # add-mask commands; it adds its own lines without links to that file.
+      - name: Find document samples and wait for their links to expire
+        id: document_samples
+        if: ${{ github.event.inputs.live_target_origin != '' }}
+        env:
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-samples.mjs
+
       - name: Run SR-LIVE-DOC-RUNNER-001 unit + e2e acceptance suite
         id: harness
         env:
@@ -419,6 +415,7 @@ jobs:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
           TENANT_SESSION_OUTCOME: ${{ steps.tenant_session.outcome }}
           TENANT_SESSION_REVOKE_OUTCOME: ${{ steps.tenant_session_revoke.outcome }}
+          DOCUMENT_SAMPLES_OUTCOME: ${{ steps.document_samples.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           HARNESS_OUTCOME: ${{ steps.harness.outcome }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
@@ -450,6 +447,8 @@ jobs:
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+              "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH",
+              "SR_LIVE_DOC_LIVE_PLACARD_PATH",
           ]
           secret_values = sorted(
               {
@@ -476,6 +475,8 @@ jobs:
                   content,
                   flags=re.IGNORECASE,
               )
+              # Links the product signs during the run are not in the list above.
+              content = re.sub(r"([?&]sig=)[0-9A-Fa-f]+", r"\1[REDACTED]", content)
               content = re.sub(
                   r"\b(?:regcode|drvreg|drvinv|drvrefresh)_[A-Za-z0-9_-]+\b",
                   "[REDACTED_REGISTRATION_CODE]",
@@ -569,6 +570,7 @@ jobs:
               "gate_outcome": gate_outcome,
               "tenant_session_outcome": tenant_session_outcome,
               "tenant_session_revoke_outcome": tenant_session_revoke_outcome,
+              "document_samples_outcome": os.environ.get("DOCUMENT_SAMPLES_OUTCOME", "unknown"),
               "shared_dev_roundtrip_enabled": roundtrip_enabled,
               "shared_dev_roundtrip_outcome": roundtrip_outcome,
               "shared_dev_roundtrip_status": roundtrip_recorded_status,
