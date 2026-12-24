@@ -2,13 +2,14 @@
  * The parts of the Android emulator check that can be judged without one.
  *
  * REAL: run-emulator.sh's own functions, the certificates it makes, the local
- * service answering over TLS, and the receipt. SIMULATED: `adb`, which only
- * says which address a name has. The hosted workflow covers the App itself.
+ * service answering over TLS, and the receipt. SIMULATED: `adb`, with the few
+ * commands of the Android image that are used here. The hosted workflow covers
+ * the App itself.
  *
  * The scenarios and request checks are tested with the iPhone ones, in
  * tests/unit/pax-native-ios-return-20261224.
  */
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -17,6 +18,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -25,7 +27,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { connect } from "node:tls";
 import { runInNewContext } from "node:vm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
 
 interface Event {
   seq: number;
@@ -61,15 +71,11 @@ const { HOSTS, REFUSED_HOSTS, SCENARIOS, buildReceipt } = (await import(
 const NAMES = [...Object.values(HOSTS), ...REFUSED_HOSTS];
 
 let work: string;
-let children: ChildProcess[];
+const temporary = () => mkdtempSync(path.join(tmpdir(), "pax-android-return-"));
 beforeEach(() => {
-  work = mkdtempSync(path.join(tmpdir(), "pax-android-return-"));
-  children = [];
+  work = temporary();
 });
-afterEach(() => {
-  for (const child of children) child.kill();
-  rmSync(work, { recursive: true, force: true });
-});
+afterEach(() => rmSync(work, { recursive: true, force: true }));
 
 function stub(name: string, body: string) {
   const bin = path.join(work, "bin");
@@ -78,7 +84,12 @@ function stub(name: string, body: string) {
   chmodSync(path.join(bin, name), 0o755);
 }
 /** Loads the script as the workflow does and calls its own functions. */
-function run(commands: string, env: Record<string, string> = {}, input = "") {
+function run(
+  commands: string,
+  env: Record<string, string> = {},
+  input = "",
+  directory = work,
+) {
   const result = spawnSync(
     "bash",
     ["-c", `source ${ANDROID}/run-emulator.sh\n${commands}`],
@@ -87,10 +98,10 @@ function run(commands: string, env: Record<string, string> = {}, input = "") {
       encoding: "utf8",
       input,
       env: {
-        PATH: `${path.join(work, "bin")}:${process.env.PATH}`,
-        HOME: work,
+        PATH: `${path.join(directory, "bin")}:${process.env.PATH}`,
+        HOME: directory,
         PAX_ANDROID_RETURN_ALLOW_LOCAL: "1",
-        PAX_ANDROID_WORK_DIR: work,
+        PAX_ANDROID_WORK_DIR: directory,
         ...env,
       },
     },
@@ -98,18 +109,84 @@ function run(commands: string, env: Record<string, string> = {}, input = "") {
   return { status: result.status, text: result.stdout + result.stderr };
 }
 
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+/** Makes certificates in a directory of their own and serves with them. */
+async function startService() {
+  const directory = temporary();
+  expect(run("make_certificates", {}, "", directory)).toMatchObject({
+    status: 0,
+  });
+  const tls = (file: string) => path.join(directory, "tls", file);
+  const port = await freePort();
+  const service = spawn(
+    process.execPath,
+    [`${IPHONE}/local-service.mjs`, "serve"],
+    {
+      cwd: ROOT,
+      env: {
+        PAX_IOS_TLS_PORT: String(port),
+        PAX_IOS_WEB_PORT: "9",
+        PAX_IOS_UPSTREAM_PORT: String(await freePort()),
+        PAX_IOS_CONTROL_PORT: String(await freePort()),
+        PAX_IOS_TLS_CERT: tls("app-server.pem"),
+        PAX_IOS_TLS_KEY: tls("app-server.key"),
+        PAX_IOS_TLS_BROWSER_CERT: tls("browser-server.pem"),
+        PAX_IOS_TLS_BROWSER_KEY: tls("browser-server.key"),
+      },
+    },
+  );
+  await new Promise((resolve) => service.stdout.once("data", resolve));
+  return { directory, port, service };
+}
+type Service = Awaited<ReturnType<typeof startService>>;
+function stopService({ directory, service }: Service) {
+  service.kill();
+  rmSync(directory, { recursive: true, force: true });
+}
+
+let own: Service;
+let another: Service;
+beforeAll(async () => {
+  [own, another] = await Promise.all([startService(), startService()]);
+});
+afterAll(() => [own, another].forEach(stopService));
+
 describe("nothing leaves the runner", () => {
+  const RELAY = `const s = require("net").connect(+process.argv[1], "127.0.0.1");
+process.stdin.pipe(s).pipe(process.stdout);`;
+  const asked = () => readFileSync(path.join(work, "asked"), "utf8").trim();
+
   beforeEach(() => {
     writeFileSync(path.join(work, "app-ca-name"), "0a1b2c3d.0\n");
+    symlinkSync(path.join(own.directory, "tls"), path.join(work, "tls"));
+    // Android 13's image has no curl, wget or openssl.
     stub(
       "adb",
-      `case "$*" in
-  *remote_ip*)
-    all="$*"; name="\${all##*https://}"; name="\${name%%/*}"
-    echo "$name" >> "${work}/asked"
-    if [[ "$name" == "\${SILENT:-}" ]]; then exit 7; fi
-    if [[ "$name" == "\${OUTSIDE:-}" ]]; then printf 203.0.113.9; else printf 10.0.2.2; fi ;;
+      `last="\${*: -1}"
+case "$last" in
   *zygote64*) exit "\${APPS_DO_NOT_SEE_IT:-0}" ;;
+  "ping "*)
+    name="\${last% 2>&1}"; name="\${name##* }"
+    address=10.0.2.2
+    if [[ "$name" == "\${OUTSIDE:-}" ]]; then address=203.0.113.9; fi
+    if [[ "$name" == "\${UNKNOWN:-}" ]]; then echo "ping: unknown host $name"; exit 2; fi
+    echo "PING $name ($address) 56(84) bytes of data."
+    exit 1 ;;
+  "nc "*" 443")
+    [[ "$*" == "shell -T "* ]] || exit 9
+    name="\${last% 443}"; name="\${name##* }"
+    echo "$name" >> "${work}/asked"
+    if [[ "$name" == "\${SILENT:-}" ]]; then exit 1; fi
+    port=${own.port}
+    if [[ "$name" == "\${ANOTHER:-}" ]]; then port=${another.port}; fi
+    exec node -e '${RELAY}' "$port" ;;
+  *) echo "/system/bin/sh: \${last%% *}: inaccessible or not found" >&2; exit 127 ;;
 esac`,
     );
     // Reached only if the App were about to be built.
@@ -120,8 +197,7 @@ esac`,
     const { status, text } = run("check_host_names");
     expect(text).toContain("Every host name answers from this runner.");
     expect(status).toBe(0);
-    const asked = readFileSync(path.join(work, "asked"), "utf8").trim();
-    expect(asked.split("\n")).toEqual(NAMES);
+    expect(asked().split("\n")).toEqual(NAMES);
   });
 
   it.each(NAMES)("does not build the App when %s is elsewhere", (name) => {
@@ -129,15 +205,28 @@ esac`,
     expect(status).not.toBe(0);
     expect(text).toContain(`${name} resolves to 203.0.113.9 instead`);
     expect(existsSync(path.join(work, "built"))).toBe(false);
+    // Nor is that machine, or any other, contacted.
+    expect(existsSync(path.join(work, "asked"))).toBe(false);
   });
 
-  it("does not build when a name is silent or apps do not get the files", () => {
-    const silent = run("build_app", { SILENT: HOSTS.cardSdk! });
-    expect(silent.status).not.toBe(0);
-    expect(silent.text).toContain(`${HOSTS.cardSdk} does not answer`);
-    const unseen = run("build_app", { APPS_DO_NOT_SEE_IT: "1" });
-    expect(unseen.status).not.toBe(0);
-    expect(unseen.text).toContain("do not get the host names");
+  it("does not build when a name is unknown or silent, or apps do not get the files", () => {
+    const refuses = (env: Record<string, string>, reason: string) => {
+      const { status, text } = run("build_app", env);
+      expect(status).not.toBe(0);
+      expect(text).toContain(reason);
+      expect(existsSync(path.join(work, "built"))).toBe(false);
+    };
+    const name = HOSTS.cardSdk!;
+    refuses({ UNKNOWN: name }, `${name} resolves to nothing instead`);
+    refuses({ SILENT: name }, `${name} does not answer over HTTPS`);
+    refuses({ APPS_DO_NOT_SEE_IT: "1" }, "do not get the host names");
+  });
+
+  it("does not build when a server without this run's certificate answers", () => {
+    const { status, text } = run("build_app", { ANOTHER: HOSTS.cardSdk! });
+    expect(status).not.toBe(0);
+    expect(text).toContain("unable to verify the first certificate");
+    expect(text).toContain(`${HOSTS.cardSdk} does not answer over HTTPS`);
     expect(existsSync(path.join(work, "built"))).toBe(false);
   });
 
@@ -149,13 +238,6 @@ esac`,
 });
 
 describe("the App and the browser trust different certificates", () => {
-  const freePort = () =>
-    new Promise<number>((resolve) => {
-      const server = createServer().listen(0, "127.0.0.1", () => {
-        const { port } = server.address() as AddressInfo;
-        server.close(() => resolve(port));
-      });
-    });
   /** Resolves to null when the certificate is trusted for that name. */
   const problem = (port: number, name: string, ca: string) =>
     new Promise<string | null>((resolve) => {
@@ -164,7 +246,7 @@ describe("the App and the browser trust different certificates", () => {
           host: "127.0.0.1",
           port,
           servername: name,
-          ca: readFileSync(path.join(work, "tls", ca)),
+          ca: readFileSync(path.join(own.directory, "tls", ca)),
         },
         () => {
           socket.destroy();
@@ -175,35 +257,13 @@ describe("the App and the browser trust different certificates", () => {
     });
 
   it("gives each name a certificate that only its reader trusts", async () => {
-    expect(run("make_certificates")).toMatchObject({ status: 0 });
+    const { directory, port } = own;
     // Nothing else can be issued with them.
     expect(
-      readdirSync(path.join(work, "tls")).filter((file) =>
+      readdirSync(path.join(directory, "tls")).filter((file) =>
         /-ca\.key/.test(file),
       ),
     ).toEqual([]);
-
-    const tls = (file: string) => path.join(work, "tls", file);
-    const port = await freePort();
-    const service = spawn(
-      process.execPath,
-      [`${IPHONE}/local-service.mjs`, "serve"],
-      {
-        cwd: ROOT,
-        env: {
-          PAX_IOS_TLS_PORT: String(port),
-          PAX_IOS_WEB_PORT: "9",
-          PAX_IOS_UPSTREAM_PORT: String(await freePort()),
-          PAX_IOS_CONTROL_PORT: String(await freePort()),
-          PAX_IOS_TLS_CERT: tls("app-server.pem"),
-          PAX_IOS_TLS_KEY: tls("app-server.key"),
-          PAX_IOS_TLS_BROWSER_CERT: tls("browser-server.pem"),
-          PAX_IOS_TLS_BROWSER_KEY: tls("browser-server.key"),
-        },
-      },
-    );
-    children.push(service);
-    await new Promise((resolve) => service.stdout.once("data", resolve));
 
     const inBrowser = [HOSTS.web, HOSTS.threeDs, HOSTS.login];
     for (const name of NAMES) {

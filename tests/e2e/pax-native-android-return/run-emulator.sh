@@ -200,7 +200,7 @@ trust_and_map() {
     for name in $(node "$SERVICE" hosts); do echo "$RUNNER_ADDRESS $name"; done
   } > "$WORK/hosts"
   adb push "$WORK/hosts" "$WORK/tls/app-ca.pem" "$WORK/tls/browser-ca.pem" \
-    "$WORK/tls/both-ca.pem" "$PHONE_FILES/"
+    "$PHONE_FILES/"
 
   adb shell "set -e
     store=/system/etc/security/cacerts
@@ -229,6 +229,41 @@ trust_and_map() {
     restorecon -R \$added"
 }
 
+# The image has no curl and no openssl. Its `nc` looks the name up and connects
+# in the emulator; the runner speaks HTTPS through that connection and accepts
+# only a certificate of this run, which no other machine has.
+answers_over_https() { # name
+  timeout 30 node - "$1" "$WORK/tls/both-ca.pem" <<'NODE'
+const { spawn } = require("node:child_process");
+const { readFileSync } = require("node:fs");
+const { Duplex } = require("node:stream");
+const tls = require("node:tls");
+
+const [name, ca] = process.argv.slice(2);
+const nc = spawn("adb", ["shell", "-T", `nc -w 10 ${name} 443`], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const finish = (problem) => {
+  if (problem) console.error(`${name}: ${problem}`);
+  nc.kill();
+  process.exit(problem ? 1 : 0);
+};
+const socket = tls.connect({
+  socket: Duplex.from({ readable: nc.stdout, writable: nc.stdin }),
+  servername: name,
+  ca: readFileSync(ca),
+});
+socket.on("error", (error) => finish(error.message));
+socket.on("close", () => finish("closed without an answer"));
+socket.on("secureConnect", () =>
+  socket.write(`GET / HTTP/1.1\r\nHost: ${name}\r\nConnection: close\r\n\r\n`),
+);
+socket.once("data", (data) =>
+  finish(String(data).startsWith("HTTP/1.1 ") ? "" : "did not answer in HTTP"),
+);
+NODE
+}
+
 # Stops everything when a name could still reach the real site. Asked inside the
 # emulator, because that is where the App and Chrome look the names up.
 check_host_names() {
@@ -243,11 +278,16 @@ check_host_names() {
   names="$(node "$SERVICE" hosts)"
   [[ -n "$names" ]] || fail "there is no host name to check" || return 1
   for name in $names; do
-    address="$(adb shell "curl --silent --output /dev/null --max-time 10 \
-      --cacert $PHONE_FILES/both-ca.pem --write-out '%{remote_ip}' https://$name/")" ||
-      fail "$name does not answer over HTTPS in the emulator" || return 1
+    # `ping` names the address first; whether it gets a reply does not matter.
+    address="$(adb shell "ping -c 1 -w 1 $name 2>&1" |
+      sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' || true)"
     [[ "$address" == "$RUNNER_ADDRESS" ]] ||
-      fail "$name resolves to $address instead of this runner" || return 1
+      fail "$name resolves to ${address:-nothing} instead of this runner" || return 1
+  done
+  # Connect only now that no name leads anywhere else.
+  for name in $names; do
+    answers_over_https "$name" ||
+      fail "$name does not answer over HTTPS in the emulator" || return 1
   done
   echo "Every host name answers from this runner."
 }

@@ -58,9 +58,11 @@ Maps settings.
 
 ### Names
 
-The emulator's own `/system/etc/hosts` points every name at `10.0.2.2`, which is the runner. `run-emulator.sh` asks for
-each name inside the emulator and stops if one answers from anywhere else. That happens before the App is built, at the
-start of `build-app`, and again before the scenarios. A request to a payment host that must stay unused fails the
+The emulator's own `/system/etc/hosts` points every name at `10.0.2.2`, which is the runner. `run-emulator.sh` looks up
+each name inside the emulator (`ping`) and stops, before connecting to any, if one leads anywhere else. Then every name
+must answer over HTTPS with a certificate of this run. The image has no `curl` or `openssl`, so its `nc` makes the
+connection by name and the runner speaks HTTPS through it. All of this happens before the App is built, at the start of
+`build-app`, and again before the scenarios. A request to a payment host that must stay unused fails the
 scenario.
 
 ### Certificates
