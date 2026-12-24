@@ -998,6 +998,7 @@ describe(
         const profiles = res.json.profiles as Array<Record<string, unknown>>;
         for (const p of profiles) {
           expect(p.booked_unanswered_inconsistencies).toBe(1);
+          expect(p.status).toBe("inconsistent");
         }
       },
     );
@@ -1522,9 +1523,12 @@ describe(
         const f = createFixture({
           loadMultiplier: 1,
           baselineN: 5,
-          buildCall: sequential
-            ? ({ index }) => sequentialTiming(index)
-            : undefined,
+          ...(sequential
+            ? {
+                buildCall: ({ index }: { index: number }) =>
+                  sequentialTiming(index),
+              }
+            : {}),
         });
         const data = structuredClone(f.carrierIntervals);
         for (const batch of data.batches) {
@@ -1586,9 +1590,12 @@ describe(
         const f = createFixture({
           loadMultiplier: 1,
           baselineN: 5,
-          buildCall: sequential
-            ? ({ index }) => sequentialTiming(index)
-            : undefined,
+          ...(sequential
+            ? {
+                buildCall: ({ index }: { index: number }) =>
+                  sequentialTiming(index),
+              }
+            : {}),
         });
         const plan = structuredClone(f.loadPlan);
         plan.baseline_concurrency_n = n;
@@ -1692,6 +1699,53 @@ describe(
         concurrency_verdict: "unverified",
         reason: "invalid_capture_window",
       });
+    });
+
+    it("reports separate lower and upper durations when precision is above zero", async () => {
+      const f = createFixture({
+        loadMultiplier: 1,
+        baselineN: 5,
+        buildCall: ({ index }) => concurrentTiming(index, 5, 100, 1000, 2000),
+      });
+      const res = await runCli(f.args, f.env);
+      expect(res.code).toBe(0);
+      const profiles = res.json.profiles as Array<Record<string, unknown>>;
+      for (const p of profiles) {
+        expect(p.max_declared_precision_ms).toBe(100);
+        expect(p.duration_at_target_lower_ms).toBe(800);
+        expect(p.duration_at_target_upper_ms).toBe(1200);
+      }
+    });
+
+    it.each(["--load-plan", "--carrier-intervals"])(
+      "hides the file path when %s cannot be read",
+      async (flag) => {
+        const f = createFixture({ loadMultiplier: 1, baselineN: 5 });
+        const res = await runCli(
+          f.withReplacedArg(flag, join(f.scratch, "missing.json")),
+          f.env,
+        );
+        expect(res.code).toBe(1);
+        assertNoLeak(res, f);
+        expect(res.json.reason).toBe("verification_failed");
+      },
+    );
+
+    it("refuses call timestamps without a time zone", async () => {
+      const f = createFixture({ loadMultiplier: 1, baselineN: 5 });
+      const data = structuredClone(f.carrierIntervals);
+      for (const batch of data.batches) {
+        for (const call of batch.calls) {
+          call.offered_at = call.offered_at.replace("Z", "");
+        }
+      }
+      const res = await runCli(
+        f.withReplacedArg("--carrier-intervals", f.resignIntervals(data)),
+        f.env,
+      );
+      expect(res.code).toBe(1);
+      assertNoLeak(res, f);
+      expect(res.json.reason).toBe("invalid_timestamp");
     });
 
     // Group E: Answer outcome enum (item 12)
