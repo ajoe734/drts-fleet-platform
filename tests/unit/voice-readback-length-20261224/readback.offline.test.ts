@@ -206,6 +206,20 @@ const WHOLE_CLAUSES = [
   "不要停在很多人排隊的中正路、中山路",
 ];
 
+/** The caller rejects the selected address itself, 中山路100號. The place comes
+ * first, so the start of the clause repeats what was just read. */
+const REJECTS_ADDRESS = [
+  "中山路不要停",
+  "中山路100號不要停",
+  "中壢區中山路不要停",
+  "中山路人太多不要停",
+  "中山路那邊不要停",
+  "中山路不對",
+  "中山路錯了",
+  "中山路無法停車",
+  "中山路禁止停車",
+];
+
 describe("a shortened note is never cut inside a clause", () => {
   /** Every parenthesis of the readback, in order: pickup, then dropoff. */
   const notesIn = (heard: string) =>
@@ -226,15 +240,25 @@ describe("a shortened note is never cut inside a clause", () => {
       return notesIn(heard);
     }
 
-    it.each(WHOLE_CLAUSES)("reads all of %s", async (words) => {
-      // Shortened because of the other stop, then because of its own length.
-      for (const entrance_description of [words, `${LONG.pickup}，${words}`])
-        expect(
-          await heardFor(
-            trip({ entrance_description }, { landmark: LONG.dropoff }),
-          ),
-        ).toEqual([words]);
+    it.each(REJECTS_ADDRESS)("reads all of %s when it fits", async (words) => {
+      const result = await prepare(trip({ entrance_description: words }));
+      const heard = String(result.data.authoritative_readback);
+      expect(notesIn(heard)).toEqual([words]);
+      expect(heard).not.toContain("其他描述會交給司機。");
     });
+
+    it.each([...WHOLE_CLAUSES, ...REJECTS_ADDRESS])(
+      "reads all of %s when shortened",
+      async (words) => {
+        // Shortened because of the other stop, then because of its own length.
+        for (const entrance_description of [words, `${LONG.pickup}，${words}`])
+          expect(
+            await heardFor(
+              trip({ entrance_description }, { landmark: LONG.dropoff }),
+            ),
+          ).toEqual([words]);
+      },
+    );
 
     it.each<[string, VoiceLocationClues, string]>([
       [
@@ -254,6 +278,28 @@ describe("a shortened note is never cut inside a clause", () => {
           road_names: ["中正路"],
         },
         "不要停在中正那邊、道路：中正路",
+      ],
+      // The place below is the selected address, which was just read.
+      [
+        "in the clause after the address",
+        { entrance_description: `${LONG.pickup}，中山路，不要停` },
+        "不要停",
+      ],
+      [
+        "when the road clue is the address",
+        {
+          entrance_description: `${LONG.pickup}，不要停那裡`,
+          road_names: ["中山路"],
+        },
+        "不要停那裡",
+      ],
+      [
+        "when the landmark is the address",
+        {
+          entrance_description: `${LONG.pickup}，不要停那裡`,
+          landmark: "中山路100號",
+        },
+        "不要停那裡",
       ],
     ])("keeps the negation %s", async (_name, clues, said) => {
       expect(await heardFor(trip(clues, { landmark: LONG.dropoff }))).toEqual([

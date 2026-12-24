@@ -163,8 +163,9 @@ const RELATION_QUERY_CUES: Record<string, string> = {
 const VERIFIABLE_RELATIONS = new Set(Object.keys(RELATION_QUERY_CUES));
 
 /** One passenger note as the caller hears it. `must` is the part that has to
- * be read however little time is left: a mobility need, or every clause with a
- * road, number or district that the selected address does not contain. */
+ * be read however little time is left: a mobility need, every clause with a
+ * road, number or district that the selected address does not contain, and
+ * every negation when the caller names a place, even the selected one. */
 export interface SpokenNote {
   text: string;
   must: string;
@@ -186,7 +187,7 @@ const ADDRESS_PART = `(?:大道|(?<![馬鐵網])路|街|[${NUMERAL_CHARS}][段�
 const ADDRESS_UNIT = new RegExp(ADDRESS_PART, "u");
 const NUMBER_FOLLOWS = new RegExp(`^之?[${NUMERAL_CHARS}]`, "u");
 /** Loose on purpose: a false match only reads more of the caller's words. */
-const NEGATION = /[不別勿沒非]|避開|除了/u;
+const NEGATION = /[不別勿沒非錯]|無法|禁止|避[開免]|除了/u;
 
 function arabic(run: string) {
   const text = run.replace(/〇/g, "零").replace(/兩/g, "二");
@@ -246,15 +247,16 @@ function covers(whole: string, part: string) {
 }
 
 /** The part of a passenger's words that the address does not already say. The
- * address is read right before it, so a repeated lead-in can go. Anything in
- * the middle stays: 「不要停中山路」 must not become 「不要停」. What a negation
- * lists stays with it: 「不要停在中正路、中山路」. */
+ * address is read right before it, so a repeated lead-in can go. A clause with
+ * a negation stays whole, because the place in it may be what the caller
+ * rejects: 「中山路人太多不要停」, 「不要停在中正路、中山路」. */
 function newInformation(address: string, words: string) {
   return words
     .split(NEGATION.test(words) ? /[，,。；;\n]+/u : /[、，,。；;\n]+/u)
     .map((clause) => {
       const text = clause.trim();
       if (covers(address, comparable(text))) return "";
+      if (NEGATION.test(text)) return text;
       for (let end = text.length - 1; end > 1; end--) {
         const lead = text.slice(0, end);
         const rest = text.slice(end).trimStart();
@@ -298,15 +300,18 @@ function spokenNotes(
   const entrance = newInformation(said, notes.entrance);
   const landmark = newInformation(said, notes.landmark);
   // Whole clauses only. Part of 「不要停在全家門口那邊的中正路」 says the
-  // opposite, and so does another place without the 「不要停」 next to it.
-  const elsewhere = !!road || ADDRESS_UNIT.test(`${entrance}，${landmark}`);
+  // opposite, and so does another place without the 「不要停」 next to it. A
+  // place counts even when it repeats the address: the caller rejects that one.
+  const namesPlace =
+    notes.roads.length > 0 ||
+    ADDRESS_UNIT.test(`${notes.entrance}，${notes.landmark}`);
   const words = (label: string, text: string) => ({
     text: text && label + text,
     must: text
       .split("，")
       .filter(
         (clause) =>
-          ADDRESS_UNIT.test(clause) || (elsewhere && NEGATION.test(clause)),
+          ADDRESS_UNIT.test(clause) || (namesPlace && NEGATION.test(clause)),
       )
       .join("，"),
   });

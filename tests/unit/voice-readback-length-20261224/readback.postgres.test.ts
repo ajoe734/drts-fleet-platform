@@ -262,9 +262,14 @@ describe.skipIf(!connectionString)(
       const pickup = await stop(c, "pickup", {
         entrance_description: `${LONG.pickup}，${words}`,
       });
-      const dropoff = await stop(c, "dropoff", { landmark: LONG.dropoff });
+      // Rejects the selected address, with the place first.
+      const rejects = "中央路不要停";
+      const dropoff = await stop(c, "dropoff", {
+        entrance_description: `${LONG.dropoff}，${rejects}`,
+      });
       const booked = await present(c, await c.book(pickup.ref, dropoff.ref));
       expect(booked.heard).toContain(`${PICKUP}（乘客描述：${words}）`);
+      expect(booked.heard).toContain(`${DROPOFF}（乘客描述：${rejects}）`);
       expect(booked.heard).toContain("其他描述會交給司機。");
       const made = await c.answer(booked.proposalRef, booked.id, "confirm");
       expect(made.outcome, JSON.stringify(made)).toBe("ok");
@@ -272,7 +277,9 @@ describe.skipIf(!connectionString)(
       expect((await order(c)).pickup.address).toBe(
         `${PICKUP}（乘客描述：${LONG.pickup}，${words}）`,
       );
-      expect((await order(c)).dropoff.address).toContain(LONG.dropoff);
+      expect((await order(c)).dropoff.address).toBe(
+        `${DROPOFF}（乘客描述：${LONG.dropoff}，${rejects}）`,
+      );
 
       const cancel = await c.tool({
         name: "prepare_booking_cancellation",
