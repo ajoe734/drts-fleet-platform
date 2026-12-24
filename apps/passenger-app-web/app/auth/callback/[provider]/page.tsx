@@ -2,6 +2,11 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useParams, useSearchParams } from "next/navigation";
 import { createAuthClient } from "../../../../lib/auth/client";
+import {
+  clearAuthReturnTarget,
+  consumeAuthReturnPath,
+  loginPath,
+} from "../../../../lib/auth/return-path";
 import { t } from "../../../../lib/auth/translations";
 import {
   AuthScreen,
@@ -30,7 +35,10 @@ function OAuthCallbackContent() {
     params.provider,
     search,
   );
-  const accepted = useCallback(() => router.push("/"), [router]);
+  const accepted = useCallback(
+    () => router.push(consumeAuthReturnPath()),
+    [router],
+  );
   useEffect(() => {
     if (processed.current) return;
     processed.current = true;
@@ -47,6 +55,7 @@ function OAuthCallbackContent() {
         provider !== "line") ||
       !state
     ) {
+      clearAuthReturnTarget();
       setError(t("oauthFailed"));
       setPending(false);
       return;
@@ -61,11 +70,14 @@ function OAuthCallbackContent() {
         ...(refusal ? { error: refusal } : {}),
       })
       .then((result) => {
-        if (result.result === "linked") router.push("/account");
-        else if (result.result === "logged_in") setConsent(true);
+        if (result.result === "linked") {
+          clearAuthReturnTarget();
+          router.push("/account");
+        } else if (result.result === "logged_in") setConsent(true);
         else throw new Error("Invalid callback result");
       })
       .catch((err) => {
+        clearAuthReturnTarget();
         const isConflict =
           err instanceof PassengerApiError && err.code === "conflict";
         setConflict(isConflict);
@@ -114,7 +126,10 @@ function OAuthCallbackContent() {
       <ConsentGate
         client={client}
         onAccepted={accepted}
-        onRefused={() => router.push("/login")}
+        onRefused={() => {
+          clearAuthReturnTarget();
+          router.push(loginPath());
+        }}
       />
     );
   return (
@@ -135,7 +150,7 @@ function OAuthCallbackContent() {
           </AuthAlert>
           <P5Btn
             kind="primary"
-            onClick={() => router.push(conflict ? "/account" : "/login")}
+            onClick={() => router.push(conflict ? "/account" : loginPath())}
           >
             {t("back")}
           </P5Btn>
