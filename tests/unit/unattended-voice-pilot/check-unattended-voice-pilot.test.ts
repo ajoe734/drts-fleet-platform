@@ -96,11 +96,11 @@ describe("UV-EXEC-029-PILOT-RUNNER: getApplicableAcs", () => {
 });
 
 describe("UV-EXEC-029-PILOT-RUNNER: runPilotAcceptanceGate", () => {
-  const tempDir = path.join(os.tmpdir(), "uv-exec-029-pilot-runner-tests");
+  let tempDir: string;
   let manifestPath: string;
 
   beforeEach(() => {
-    fs.mkdirSync(tempDir, { recursive: true });
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "uv-exec-029-pilot-runner-tests-"));
     manifestPath = path.join(tempDir, `manifest-${Date.now()}-${Math.random()}.json`);
     fs.writeFileSync(manifestPath, JSON.stringify(FIXTURE_MANIFEST), "utf-8");
   });
