@@ -354,9 +354,15 @@ name: pax-native-ios-return
       - tapOn: 以測試帳號登入
       - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
       - extendedWaitUntil:
-          visible: 返回智行乘客 App
+          visible: 授權登入
           timeout: 60000
+      # What the passenger sees first. The link is at the end of the page, so
+      # they may have to scroll to it.
       - takeScreenshot: google_manual_return_page
+      - scrollUntilVisible:
+          element: 返回智行乘客 App
+          centerElement: true
+          timeout: 60000
       - evalScript: ${http.get(CONTROL + '/mark/google_return_tap')}
       - tapOn: 返回智行乘客 App
 

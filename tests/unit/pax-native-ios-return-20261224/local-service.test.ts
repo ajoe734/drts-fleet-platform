@@ -1360,6 +1360,7 @@ describe("the simulator flow and the checks describe the same steps", () => {
     expect(blocks[0]).toContain(
       `'/mark/google_return_tap')}\n      - tapOn: ${link}\n`,
     );
+    expect(blocks[0]).toContain(`visible: ${authText("oauth")}\n`);
     // The App's own words for a sign-in that did not finish.
     const message = "第三方登入未完成，請重新嘗試。";
     expect(flow).toContain(`text: ${message}`);

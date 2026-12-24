@@ -75,7 +75,8 @@ two apart, each from its own scenario:
   too.
 - `google.returnByLink` (`google_manual_return`): when the script works, the browser closes at once and the link cannot
   be tapped. So in this scenario alone the local service adds one header, `Content-Security-Policy: script-src 'none'`,
-  to that page. The page and its link stay exactly as the production build sends them.
+  to that page. The page and its link stay exactly as the production build sends them. The link is at the end of the
+  page; `google_manual_return_page.png` shows the page before the flow scrolls to it.
 
 The simulated Google accepts only the registered HTTPS address and answers anything else with `redirect_uri_mismatch`,
 as Google does. The code is exchanged only with the state and transaction it was issued for, and only once.
