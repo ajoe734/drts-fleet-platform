@@ -50,6 +50,7 @@ function socketStandIn() {
 interface PbxBehaviour {
   /** When the relay channel enters Stasis. */
   relayStart?: "on_media_connect" | "before_ari_reply" | "manual";
+  relayStartChannel?: Partial<AriChannel>;
   relayGreeting?: Record<string, string> | "none";
   relayReply?: (relay: AriChannel) => unknown;
   relayReplyGate?: Promise<void>;
@@ -69,7 +70,7 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
 
   const event = (fields: Record<string, unknown>) =>
     ariEvents.receive(JSON.stringify({ application: APP, ...fields }));
-  const startRelay = (channel: Partial<AriChannel> = {}) => {
+  const startRelay = (channel = behaviour.relayStartChannel ?? {}) => {
     timeline.push("relay StasisStart");
     event({
       type: "StasisStart",
@@ -224,7 +225,8 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
   event({ type: "StasisStart", channel: CARRIER, args: ["fixture-did"] });
   await attached;
 
-  const dial = gateway.dialHumanHandoff(SESSION, AbortSignal.timeout(4_000));
+  // Only the 10 s lease ends an answered leg, so no case can pass by waiting.
+  const dial = gateway.dialHumanHandoff(SESSION, new AbortController().signal);
   await vi.waitFor(() => expect(agent).toBeDefined());
   event({
     type: "StasisStart",
@@ -289,6 +291,17 @@ afterEach(() => {
   for (const gateway of gateways.splice(0)) gateway.stop();
 });
 
+const hangUpAgent = (pbx: Pbx): void =>
+  pbx.event({
+    type: "ChannelDestroyed",
+    cause: 16,
+    channel: {
+      id: pbx.leg.agentChannelId,
+      name: "PJSIP/fixture-agent-00000002",
+      creationtime: "2026-05-01T12:00:01Z",
+    },
+  });
+
 const SILENT = { toAgent: [], toCaller: [] };
 
 /** The refused attempt leaves nothing behind, and the caller keeps their leg. */
@@ -316,7 +329,8 @@ async function expectRefused(pbx: Pbx, prepared: Prepared) {
 describe("agent relay media connects before its StasisStart", () => {
   it("bridges the agent when the PBX starts the relay only after its media connects", async () => {
     const pbx = await answeredHandoff();
-    const prepared = await pbx.prepare();
+    const preparing = new AbortController();
+    const prepared = await pbx.prepare(preparing.signal);
 
     expect(prepared).toMatchObject({
       relayChannelId: pbx.relayId(),
@@ -336,12 +350,20 @@ describe("agent relay media connects before its StasisStart", () => {
     await expect(pbx.activate(prepared!)).resolves.toEqual({
       sessionVersion: 2,
     });
+    preparing.abort(); // It bounds preparation, not the connected call.
     pbx.talk();
     expect(pbx.exchanged()).toEqual({
       toAgent: [CALLER_FRAME],
       toCaller: [AGENT_FRAME],
     });
     expect(pbx.deleted).toEqual([]);
+
+    hangUpAgent(pbx);
+    await vi.waitFor(() =>
+      expect(pbx.relaySocket()!.close).toHaveBeenCalledOnce(),
+    );
+    pbx.talk();
+    expect(pbx.exchanged().toCaller).toEqual([AGENT_FRAME]);
   });
 
   it("opens the relay media on the ARI reply and joins nobody until a late StasisStart", async () => {
@@ -393,10 +415,14 @@ describe("agent relay media connects before its StasisStart", () => {
     ["codec", { format: "alaw" }],
     ["frame size", { optimal_frame_size: "80" }],
   ])("refuses a relay greeting with the wrong %s", async (_, relayGreeting) => {
-    // The mismatch is seen before StasisStart, so nobody may be joined.
-    const pbx = await answeredHandoff({ relayStart: "manual", relayGreeting });
-    await expectRefused(pbx, await pbx.prepare());
-    expect(pbx.timeline).toContain("relay media connect");
+    // A valid StasisStart follows, so only the greeting can refuse the relay.
+    const pbx = await answeredHandoff({ relayGreeting });
+    const prepared = await pbx.prepare(new AbortController().signal);
+    expect(pbx.timeline.slice(-2)).toEqual([
+      "relay media connect",
+      "relay StasisStart",
+    ]);
+    await expectRefused(pbx, prepared);
     expect(pbx.joined()).toEqual([]);
     expect(pbx.deleted).not.toContain(`/channels/${CARRIER.id}`);
   });
@@ -412,13 +438,21 @@ describe("agent relay media connects before its StasisStart", () => {
     ["creation time", { creationtime: "2026-05-01T12:09:00Z" }],
   ])(
     "refuses a StasisStart whose channel %s differs from the ARI reply",
-    async (_, channel) => {
-      const pbx = await answeredHandoff({ relayStart: "manual" });
-      const preparation = pbx.prepare(AbortSignal.timeout(300));
-      await vi.waitFor(() => expect(pbx.relaySocket()).toBeDefined());
-      pbx.startRelay(channel);
-      await expectRefused(pbx, await preparation);
+    async (_, relayStartChannel) => {
+      const pbx = await answeredHandoff({ relayStartChannel });
+      await expectRefused(pbx, await pbx.prepare(AbortSignal.timeout(300)));
+      expect(pbx.timeline).toContain("relay media connect");
       expect(pbx.joined()).toEqual([]);
+
+      const early = await answeredHandoff({
+        relayStart: "before_ari_reply",
+        relayStartChannel,
+      });
+      await expectRefused(
+        early,
+        await early.prepare(new AbortController().signal),
+      );
+      expect(early.joined()).toEqual([]);
     },
   );
 
@@ -431,19 +465,7 @@ describe("agent relay media connects before its StasisStart", () => {
       "the caller's media drops",
       (pbx: Pbx): void => pbx.carrierSocket.disconnect(),
     ],
-    [
-      "the agent hangs up",
-      (pbx: Pbx): void =>
-        pbx.event({
-          type: "ChannelDestroyed",
-          cause: 16,
-          channel: {
-            id: pbx.leg.agentChannelId,
-            name: "PJSIP/fixture-agent-00000002",
-            creationtime: "2026-05-01T12:00:01Z",
-          },
-        }),
-    ],
+    ["the agent hangs up", hangUpAgent],
     [
       "the relay media drops",
       (pbx: Pbx): void => pbx.relaySocket()!.disconnect(),
