@@ -3,6 +3,7 @@ import {
   makeSpeechMuLawFrame,
   readbackPcm,
 } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import { answerTranscription } from "../voice-consent-guard-coverage-20261223/transcription-wire";
 import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import type { NativeVoiceTransportLike } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
@@ -78,8 +79,10 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
     // BEFORE `isConnected()` turns true at "session.created". Caller speech
     // fed in that gap must never be silently dropped.
     const socket = new Wire();
+    const transcription = new Wire();
+    const unused = [socket, transcription];
     const session = new OpenAiRealtimeDuplexSession(
-      () => socket,
+      () => unused.shift()!,
       "wss://fixture.invalid",
       "fixture",
     );
@@ -93,6 +96,8 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
       socket.open();
       expect(session.isConnected()).toBe(false);
 
+      // A pause first. Without one the answer may have begun unheard.
+      for (let i = 0; i < 15; i++) slot.feedAudio(silenceFrame());
       for (let i = 0; i < 4; i++) slot.feedAudio(makeSpeechMuLawFrame());
       for (let i = 0; i < 15; i++) slot.feedAudio(silenceFrame());
       expect(socket.sent.some((m) => m.type === "response.create")).toBe(
@@ -109,6 +114,7 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
         response: { metadata: { confirmation_request_id: string } };
       };
       expect(request).toBeDefined();
+      answerTranscription(transcription, "好");
       const requestId = request.response.metadata.confirmation_request_id;
 
       socket.message({
@@ -204,6 +210,7 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
       signal,
     );
     try {
+      for (let i = 0; i < 15; i++) slot.feedAudio(silenceFrame());
       for (let i = 0; i < 4; i++) slot.feedAudio(makeSpeechMuLawFrame());
       for (let i = 0; i < 15; i++) slot.feedAudio(silenceFrame());
 
@@ -217,6 +224,9 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
       });
 
       isolated.message({
+        serverContent: { inputTranscription: { text: "好", finished: true } },
+      });
+      isolated.message({
         toolCall: {
           functionCalls: [
             {
@@ -228,6 +238,7 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
         },
       });
 
+      const outcome = await slot.result;
       expect(
         isolated.sent.some(
           (m) =>
@@ -238,7 +249,6 @@ describe("R03 recording-consent slot over real provider wire doubles", () => {
       ).toBe(true);
       expect(isolated.closed).toBe(true);
 
-      const outcome = await slot.result;
       expect(outcome).toMatchObject({
         granted: true,
         utterance: { startedAfterPlaybackSeq: 9, echoFiltered: true },

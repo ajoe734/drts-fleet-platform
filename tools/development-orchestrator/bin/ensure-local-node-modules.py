@@ -126,37 +126,34 @@ def _external_node_modules_symlink_offenders(root: Path) -> list[str]:
 
 
 def _candidate_pnpm_symlinks(root: Path) -> list[Path]:
-    node_modules = root / "node_modules"
-    if not node_modules.exists():
-        return []
     candidates: list[Path] = []
-    for entry in node_modules.iterdir():
-        if entry.name == ".pnpm":
+    for node_modules in _workspace_node_modules_candidates(root):
+        if node_modules.is_symlink() or not node_modules.is_dir():
             continue
-        if entry.is_symlink():
-            candidates.append(entry)
-            continue
-        if entry.is_dir() and entry.name.startswith("@"):
-            for scoped_entry in entry.iterdir():
-                if scoped_entry.is_symlink():
-                    candidates.append(scoped_entry)
+        for entry in node_modules.iterdir():
+            if entry.name == ".pnpm":
+                continue
+            if entry.is_symlink():
+                candidates.append(entry)
+                continue
+            if entry.is_dir() and entry.name.startswith("@"):
+                for scoped_entry in entry.iterdir():
+                    if scoped_entry.is_symlink():
+                        candidates.append(scoped_entry)
     return candidates
 
 
-def _external_virtual_store_links(root: Path) -> list[str]:
+def _external_virtual_store_links(root: Path) -> dict[Path, Path]:
+    """Package links that lead to a store other than this root's own."""
     local_virtual_store = (root / "node_modules/.pnpm").resolve(strict=False)
-    offenders: list[str] = []
+    offenders: dict[Path, Path] = {}
     for candidate in _candidate_pnpm_symlinks(root):
         try:
             resolved = candidate.resolve(strict=False)
         except OSError:
             continue
-        if ".pnpm" not in resolved.parts:
-            continue
-        try:
-            resolved.relative_to(local_virtual_store)
-        except ValueError:
-            offenders.append(f"{candidate.relative_to(root)} -> {resolved}")
+        if ".pnpm" in resolved.parts and not _is_within(resolved, local_virtual_store):
+            offenders[candidate] = resolved
     return offenders
 
 
@@ -211,7 +208,9 @@ def check_node_modules_health(root: Path) -> HealthCheck:
             f"workspace root: {preview}{suffix}"
         )
 
-    external_links = _external_virtual_store_links(root)
+    external_links = [
+        f"{link.relative_to(root)} -> {resolved}" for link, resolved in _external_virtual_store_links(root).items()
+    ]
     if external_links:
         preview = "; ".join(external_links[:5])
         suffix = f" (+{len(external_links) - 5} more)" if len(external_links) > 5 else ""
@@ -253,6 +252,10 @@ def repair_node_modules(root: Path) -> int:
         check=False,
     )
     if result.returncode == 0:
+        # A task worktree starts with links into the canonical store. pnpm
+        # replaced those this checkout declares; the rest are not its packages.
+        for link in _external_virtual_store_links(root):
+            link.unlink()
         write_dependency_marker(root)
     return result.returncode
 

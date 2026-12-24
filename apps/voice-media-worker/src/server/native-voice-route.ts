@@ -24,6 +24,7 @@ import type {
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
+import { isExplicitConsent } from "../providers/native-voice/spoken-consent";
 import { isStrictVoiceMediaEnvironment } from "./environment";
 import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
@@ -93,7 +94,7 @@ export interface NativeVoiceToolCallMeta {
   readonly isConfirmationCurrent?: (leaseEpoch: number) => boolean;
   /** What the caller was independently heard to say in exactly this answer.
    * Resolves to undefined if that is unknown or part of the answer was lost.
-   * Omitted when the provider offers no separate transcription. */
+   * A decision without it can never confirm. */
   readonly confirmationTranscript?: () => Promise<string | undefined>;
   /** Aborted synchronously if a newer onset, handoff, replay, or disconnect supersedes this decision. */
   readonly confirmationSignal?: AbortSignal;
@@ -382,6 +383,10 @@ interface AnswerLead {
 
 /** The repeated question, as far as the caller can have heard it. */
 interface RepeatedQuestion {
+  /** Set if the provider names the response that answers the prompt. No other
+   * response can be the question then. */
+  readonly promptRef: string | undefined;
+  requested: boolean;
   /** Already speaking when the prompt was sent, so not the question. */
   readonly previousResponseId: string | null;
   responseId: string | undefined;
@@ -636,6 +641,10 @@ export class NativeVoiceCallRoute {
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
   private readonly gemini?: GeminiLiveDuplexSession;
+  // Both providers judge an answer apart from the dialogue and then tell the
+  // dialogue the outcome. An answer without one is asked for again, and in the
+  // end handed to a human agent.
+  private readonly repeatsQuestions: boolean;
   private dialogueActive = true;
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
@@ -883,10 +892,11 @@ export class NativeVoiceCallRoute {
     });
     this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
+    this.repeatsQuestions = !!this.duplexSession.relayConfirmationResult;
+    const mode = options.providerRecovery?.binding.conversationMode;
+    this.dialogueActive = mode === undefined || mode === "active";
     if (this.duplexSession instanceof GeminiLiveDuplexSession) {
       this.gemini = this.duplexSession;
-      const mode = options.providerRecovery?.binding.conversationMode;
-      this.dialogueActive = mode === undefined || mode === "active";
       this.gemini.enableEmptyTurnRecovery(
         () => this.canNudge(),
         () => {
@@ -1122,7 +1132,7 @@ export class NativeVoiceCallRoute {
             // transfer. That is never consent to the summary.
             const uncertain =
               lead?.lost === true ||
-              this.unjudgedSpeechAt !== undefined ||
+              (this.repeatsQuestions && this.unjudgedSpeechAt !== undefined) ||
               readback.discardNotice?.phase === "limit";
             if (readback.discardNotice) readback.discardNotice.phase = "idle";
             const audio = new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES);
@@ -1723,7 +1733,9 @@ export class NativeVoiceCallRoute {
         // handleInboundAudio's non-echo caller onset can supply evidence;
         // provider arrival time cannot prove onset after readback. Keep
         // transcript/turn correlation separate from confirmation evidence.
-        if (this.confirmationDecision) this.retireConfirmationInput();
+        if (this.confirmationDecision?.claimed) this.retireConfirmationInput();
+        else if (this.confirmationDecision)
+          this.discardConfirmationAnswer(false);
         this.beginProviderInputItem(event.itemId);
         return;
       case "input_speech_stopped":
@@ -1738,6 +1750,11 @@ export class NativeVoiceCallRoute {
       case "response_started":
         this.responseConnectionGeneration = this.providerGeneration();
         this.activeResponseId = event.responseId;
+        if (
+          event.promptRef &&
+          this.repeatedQuestion?.promptRef === event.promptRef
+        )
+          this.repeatedQuestion.responseId = event.responseId;
         this.confirmedSentAudioMs = 0;
         if (this.options.outputAuthority) {
           this.abortPendingNativeOutput();
@@ -1823,7 +1840,11 @@ export class NativeVoiceCallRoute {
         this.modelAudioEnd =
           Math.max(Date.now(), this.modelAudioEnd) + durationMs;
         const question = this.repeatedQuestion;
-        if (question && event.responseId !== question.previousResponseId)
+        if (
+          question &&
+          !question.promptRef &&
+          event.responseId !== question.previousResponseId
+        )
           question.responseId ??= event.responseId;
         const watch = this.confirmationWatch;
         if (watch && !watch.readback) watch.responseId ??= event.responseId;
@@ -1881,6 +1902,12 @@ export class NativeVoiceCallRoute {
         if (event.responseId === this.activeResponseId) {
           this.activeResponseId = null;
           this.activeItemId = null;
+          // Its audio may have ended early, although it is reported as done.
+          if (
+            event.status !== "completed" &&
+            this.repeatedQuestion?.responseId === event.responseId
+          )
+            this.repeatedQuestion = undefined;
           if (this.options.outputAuthority) {
             const pending = this.pendingNativeOutput;
             if (
@@ -1899,18 +1926,7 @@ export class NativeVoiceCallRoute {
           } else {
             this.fence.markCompleted(event.responseId);
           }
-          if (
-            this.responseTriggerPending &&
-            this.activeToolExecutions === 0 &&
-            !this.closed
-          ) {
-            this.responseTriggerPending = false;
-            try {
-              this.duplexSession.requestResponse();
-            } catch {
-              // Provider session may have closed in the interim.
-            }
-          }
+          this.requestPendingResponse();
         }
         return;
       case "cancelled":
@@ -1919,6 +1935,13 @@ export class NativeVoiceCallRoute {
           this.activeResponseId = null;
           this.activeItemId = null;
         }
+        // The question was waiting for this response to end.
+        if (
+          this.repeatedQuestion?.promptRef &&
+          !this.repeatedQuestion.requested &&
+          !this.callerSegment
+        )
+          this.requestPendingResponse();
         return;
       case "reconnected":
         // Do not discard the first response if session_ready ran first.
@@ -2081,7 +2104,7 @@ export class NativeVoiceCallRoute {
   ): void {
     this.stopConfirmationWatch();
     const { proposalRef, readback, relayed, limitReached } = target;
-    if (!this.gemini || readback !== this.completedReadback) return;
+    if (!this.repeatsQuestions || readback !== this.completedReadback) return;
     const watch: ConfirmationWatch = {
       ...target,
       idleSince: Date.now(),
@@ -2117,12 +2140,14 @@ export class NativeVoiceCallRoute {
         !this.promptConfirmationAnswer(proposalRef, true)
       )
         this.handOverConfirmation(readback);
-      else
+      else {
         this.startConfirmationWatch({
           ...target,
           limitReached: true,
           responseId: undefined,
         });
+        this.speakAfterPrompt();
+      }
     };
     watch.timer = setTimeout(check, CONFIRMATION_ANSWER_WAIT_MS);
   }
@@ -2135,7 +2160,7 @@ export class NativeVoiceCallRoute {
   /** The caller answered (or was asked again and did not), but nothing was
    * decided. Ask again within the budget, then involve a human agent. */
   private retryConfirmation(readback: CompletedReadback): void {
-    if (!this.gemini || readback !== this.completedReadback) return;
+    if (!this.repeatsQuestions || readback !== this.completedReadback) return;
     const { proposalRef, discardNotice: notice } = readback;
     if (this.confirmationFailures?.proposalRef !== proposalRef)
       this.confirmationFailures = { proposalRef, count: 0 };
@@ -2203,12 +2228,22 @@ export class NativeVoiceCallRoute {
   }
 
   private discardConfirmationAnswer(endOfAnswer: boolean): void {
-    const notice = this.completedReadback?.discardNotice;
-    if (notice) notice.phase = notice.sent < 3 ? "pending" : "limit";
+    const readback = this.completedReadback;
+    const notice = readback?.discardNotice;
+    if (notice && this.gemini)
+      notice.phase = notice.sent < 3 ? "pending" : "limit";
     const now = performance.now();
     if (this.summaryPlayed(now)) this.unjudgedSpeechAt = now;
     this.retireConfirmationInput();
-    if (endOfAnswer) this.notifyDiscardedAnswer();
+    if (this.gemini) {
+      if (endOfAnswer) this.notifyDiscardedAnswer();
+      return;
+    }
+    if (!readback) return;
+    // Realtime replies to the rest of the speech by itself. Speech which has
+    // ended may have done so while automatic responses were on hold.
+    if (endOfAnswer) this.retryConfirmation(readback);
+    else if (!this.confirmationWatch) this.watchConfirmation(readback);
   }
 
   // Silence is measured by the same carrier packets as a successful turn.
@@ -2228,8 +2263,11 @@ export class NativeVoiceCallRoute {
     )
       return;
     const limitReached = notice.sent === 2;
-    if (!this.promptConfirmationAnswer(readback.proposalRef, limitReached))
-      return;
+    const promptRef = this.promptConfirmationAnswer(
+      readback.proposalRef,
+      limitReached,
+    );
+    if (!promptRef) return;
     notice.sent++;
     notice.phase = limitReached ? "limit" : "reask";
     if (this.questionHeard(performance.now()))
@@ -2237,6 +2275,8 @@ export class NativeVoiceCallRoute {
     this.repeatedQuestion = limitReached
       ? undefined
       : {
+          promptRef: this.gemini ? undefined : promptRef,
+          requested: false,
           previousResponseId: this.activeResponseId,
           responseId: undefined,
           queued: 0,
@@ -2250,13 +2290,44 @@ export class NativeVoiceCallRoute {
     if (!limitReached && !readback.answerAttempted)
       readback.stoppedForCapacity = false;
     this.watchConfirmation(readback);
+    this.speakAfterPrompt();
   }
 
-  /** Have the main dialogue ask again. False if the proposal is retired. */
+  /** Gemini answers a prompt by itself. Realtime needs an explicit response,
+   * and has room for only one at a time. */
+  private speakAfterPrompt(): void {
+    if (this.gemini) return;
+    this.responseTriggerPending = true;
+    this.requestPendingResponse();
+  }
+
+  /** Centralized single `requestResponse()` trigger. A no-op until the tool
+   * batch has drained and the current response is over. */
+  private requestPendingResponse(): void {
+    if (
+      !this.responseTriggerPending ||
+      this.activeToolExecutions > 0 ||
+      this.activeResponseId ||
+      this.closed
+    )
+      return;
+    this.responseTriggerPending = false;
+    const question = this.repeatedQuestion;
+    try {
+      if (question?.promptRef && !question.requested) {
+        question.requested = true;
+        this.duplexSession.requestResponse(question.promptRef);
+      } else this.duplexSession.requestResponse();
+    } catch {
+      // Provider may trigger response automatically or session closed.
+    }
+  }
+
+  /** Have the main dialogue ask again. Undefined if the proposal is retired. */
   private promptConfirmationAnswer(
     proposalRef: string,
     limitReached: boolean,
-  ): boolean {
+  ): string | undefined {
     const eventRef = `evt_retry_${randomUUID().slice(0, 10)}`;
     // Apply the same local proposal validity check as a new readback,
     // including retired proposals and expired location bindings.
@@ -2266,14 +2337,14 @@ export class NativeVoiceCallRoute {
         eventRef,
       )
     )
-      return false;
+      return undefined;
     this.promptModel(
       limitReached
         ? "confirmation_answer_retry_limit"
         : "confirmation_answer_discarded",
       eventRef,
     );
-    return true;
+    return eventRef;
   }
 
   /** One of the fixed prompts that make the main model speak now. */
@@ -2334,11 +2405,9 @@ export class NativeVoiceCallRoute {
       ].join("\n"),
     };
     try {
-      if (this.gemini)
-        this.gemini.requestConfirmationDecision(input, signal, () =>
-          this.confirmationUnresolved(requestId),
-        );
-      else this.duplexSession.requestConfirmationDecision(input, signal);
+      this.duplexSession.requestConfirmationDecision(input, signal, () =>
+        this.confirmationUnresolved(requestId),
+      );
     } catch {
       this.retireConfirmationInput();
     } finally {
@@ -2358,12 +2427,14 @@ export class NativeVoiceCallRoute {
     if (event.proposal.name !== "respond_to_confirmation") return;
     // A main-session rejection/correction now owns the next response. The
     // preemptive wait reply bypasses this method. An isolated decision keeps
-    // the retry budget until its result is known.
+    // the retry budget until its result is known. So does a confirm without
+    // one, which the API refuses.
     if (
       this.completedReadback?.proposalRef ===
         event.proposal.args.proposal_ref &&
       !event.confirmationRequestId &&
-      event.proposal.args.decision !== "unclear"
+      event.proposal.args.decision !== "unclear" &&
+      event.proposal.args.decision !== "confirm"
     ) {
       delete this.completedReadback.discardNotice;
       this.stopConfirmationWatch();
@@ -2457,14 +2528,15 @@ export class NativeVoiceCallRoute {
     // and the next response can both arrive before a serialized write runs.
     const { callId, responseId } = event;
     const connection = this.toolConnection.signal;
-    // Gemini's isolated confirmation is bound by the worker request. Its
-    // response_started belongs to the separate decision socket.
-    const isolatedDecision =
-      this.duplexSession.candidateId === "gemini_live" &&
+    const requestedDecision =
       event.proposal.name === "respond_to_confirmation" &&
       !!event.confirmationRequestId &&
       event.confirmationRequestId === this.confirmationDecision?.requestId &&
       event.isConfirmationCurrent?.() === true;
+    // Gemini's isolated confirmation is bound by the worker request. Its
+    // response_started belongs to the separate decision socket.
+    const isolatedDecision =
+      this.duplexSession.candidateId === "gemini_live" && requestedDecision;
     const providerConnectionGeneration = this.providerGeneration();
     if (
       connection.aborted ||
@@ -2509,7 +2581,7 @@ export class NativeVoiceCallRoute {
       generation: providerConnectionGeneration,
     });
     if (
-      !isolatedDecision &&
+      !requestedDecision &&
       this.confirmationWatch &&
       (this.confirmationWatch.relayed || !this.confirmationWatch.readback)
     )
@@ -2553,11 +2625,12 @@ export class NativeVoiceCallRoute {
     // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: the DEV-4 spam pattern
     // (main connection re-calling present_confirmation for the same
     // proposal every ~0.8s) is specific to Gemini Live's isolated-decision
-    // wiring; scoping this gate to it keeps every other duplex provider
-    // (including OpenAI Realtime) byte-for-byte unchanged.
+    // wiring. Elsewhere it only bounds the replays which the last prompt of
+    // the retry budget invites.
     const duplicatePresentInstruction =
       !preemptsIsolatedConfirmation &&
-      this.duplexSession.candidateId === "gemini_live" &&
+      (this.duplexSession.candidateId === "gemini_live" ||
+        this.completedReadback?.discardNotice?.phase === "limit") &&
       event.proposal.name === "present_confirmation"
         ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
         : undefined;
@@ -2687,7 +2760,7 @@ export class NativeVoiceCallRoute {
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";
-          if (this.gemini && isConnectionCurrent())
+          if (isConnectionCurrent())
             this.dialogueActive =
               session.conversationMode === undefined ||
               session.conversationMode === "active";
@@ -2705,17 +2778,13 @@ export class NativeVoiceCallRoute {
               confirmationUtterance: evidence,
               isConfirmationCurrent,
               ...(confirmationSignal ? { confirmationSignal } : {}),
-              ...(this.gemini && decision
-                ? {
-                    confirmationTranscript: async () => {
-                      if (decision.uncertain) return undefined;
-                      const heard =
-                        await this.gemini!.confirmationTranscript(callId);
-                      // The caller may have gone on quietly meanwhile.
-                      return decision.uncertain ? undefined : heard;
-                    },
-                  }
-                : {}),
+              confirmationTranscript: async () => {
+                if (!decision || decision.uncertain) return undefined;
+                const heard =
+                  await this.duplexSession.confirmationTranscript?.(callId);
+                // The caller may have gone on quietly meanwhile.
+                return decision.uncertain ? undefined : heard;
+              },
             }
           : {}),
         playbackGeneration: this.fence.getGeneration(),
@@ -2830,7 +2899,7 @@ export class NativeVoiceCallRoute {
       // The AI can still own the PBX fence while a human is being dialled.
       // Only the API result (including a minimal request acknowledgement)
       // can change the dialogue mode observed at tool admission.
-      if (this.gemini && result.outcome === "ok") {
+      if (result.outcome === "ok") {
         const mode = result.data.conversation_mode;
         if (typeof mode === "string") this.dialogueActive = mode === "active";
         else if (event.proposal.name === "request_handoff")
@@ -2848,8 +2917,8 @@ export class NativeVoiceCallRoute {
         if (!requested) await this.withdrawUnplayed(executeFn);
         return;
       }
-      if (this.gemini && isolatedDecision) {
-        this.finishIsolatedDecision(
+      if (this.repeatsQuestions && requestedDecision) {
+        this.finishRequestedDecision(
           callId,
           judgedReadback,
           decision,
@@ -3046,7 +3115,7 @@ export class NativeVoiceCallRoute {
               answerAttempted: false,
             };
             if (
-              this.duplexSession.candidateId === "gemini_live" &&
+              this.repeatsQuestions &&
               typeof result.data.expires_at === "string" &&
               result.data.proposal_ref === event.proposal.args.proposal_ref
             ) {
@@ -3091,19 +3160,7 @@ export class NativeVoiceCallRoute {
         if (connection.aborted || !isConnectionCurrent()) return;
         this.toolsEndedAt = Date.now();
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
-        if (
-          this.activeToolExecutions === 0 &&
-          this.responseTriggerPending &&
-          !this.activeResponseId &&
-          !this.closed
-        ) {
-          this.responseTriggerPending = false;
-          try {
-            this.duplexSession.requestResponse();
-          } catch {
-            // Provider may trigger response automatically or session closed.
-          }
-        }
+        this.requestPendingResponse();
       });
 
     if (preemptsIsolatedConfirmation || duplicatePresentInstruction) {
@@ -3138,9 +3195,9 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  /** Gemini's judgment runs on its own socket. Its outcome must reach the
-   * main dialogue or the caller, or the call would wait in silence. */
-  private finishIsolatedDecision(
+  /** The outcome of a judgment must reach the main dialogue or the caller, or
+   * the call would wait in silence. Gemini's runs on its own socket. */
+  private finishRequestedDecision(
     callId: string,
     readback: CompletedReadback | undefined,
     decision: ConfirmationDecision | undefined,
@@ -3167,7 +3224,9 @@ export class NativeVoiceCallRoute {
         REASKABLE_CONFIRMATION_ERRORS.has(result.error_code ?? ""));
     if (!retry) this.promptedAt = Date.now();
     try {
-      this.gemini?.submitToolResult(callId, result, !retry);
+      if (this.gemini) this.gemini.submitToolResult(callId, result, !retry);
+      // The call is part of the main conversation there and needs its output.
+      else this.duplexSession.submitToolResult?.(callId, result);
     } catch {
       // The provider withdrew its socket during the API call. The caller
       // cannot supply this outcome again, so the main dialogue still needs it.
@@ -3180,14 +3239,18 @@ export class NativeVoiceCallRoute {
       delete readback.discardNotice;
       this.stopConfirmationWatch();
       if (accepted) this.clearConfirmationReadback();
-    } else if (live && retry) this.retryConfirmation(readback);
-    else if (live) this.watchConfirmation(readback, true);
+    } else if (retry) {
+      // The prompt, the transfer or the newer answer decides what is said.
+      this.responseTriggerPending = false;
+      if (live) this.retryConfirmation(readback);
+    } else if (live) this.watchConfirmation(readback, true);
   }
 
   private relayConfirmationResult(result: VoiceToolExecutionResult): void {
     this.promptedAt = Date.now();
     try {
-      this.gemini?.relayConfirmationResult(result);
+      this.duplexSession.relayConfirmationResult?.(result);
+      this.speakAfterPrompt();
     } catch {
       // The main connection is gone as well. Recovery owns the call.
     }
@@ -3925,6 +3988,8 @@ export function createPbxNativeAttachGate(
 // ---------------------------------------------------------------------------
 
 const RECORDING_CONSENT_DECISION_TIMEOUT_MS = 10_000;
+/** The whole answer window (`ANSWER_TIMEOUT_MS`, `pbx-recording-consent.ts`). */
+const MAX_RECORDING_CONSENT_AUDIO_BYTES = 12 * INBOUND_G711_SAMPLE_RATE_HZ;
 /** `ConfirmationEchoReference.recordSent` (`confirmation-echo-reference.ts`'s
  * own `FRAME`) strictly requires exactly 160-byte (20 ms @ 8 kHz G.711)
  * frames and self-disposes -- silently disabling echo filtering for the
@@ -3971,12 +4036,6 @@ export interface RecordingConsentDecision {
   readonly utterance: VoiceUtteranceEvidence;
 }
 
-interface RecordingConsentSegment {
-  audio: Uint8Array;
-  length: number;
-  speechEnd: number;
-}
-
 /**
  * A scope-limited decision channel for exactly one question -- "did the
  * caller consent to recording" -- mirroring `NativeVoiceCallRoute`'s own
@@ -3987,7 +4046,9 @@ interface RecordingConsentSegment {
  * than `respond_to_confirmation` is ever reachable on this session, and it
  * owns exactly one throwaway `NativeAudioDuplexSession` that this function
  * terminates the instant a decisive answer is reached or `signal` aborts --
- * never left open past this one decision (R03: "掛斷後零新連線"). The
+ * never left open past this one decision (R03: "掛斷後零新連線"). Consent
+ * needs more than the model's `confirm`: the whole answer, transcribed on its
+ * own, must be plain agreement. Anything else stays unrecorded. The
  * caller (`pbx-recording-consent.ts`) owns feeding inbound carrier audio via
  * `feedAudio`; this never subscribes to the PBX gateway itself.
  */
@@ -4054,8 +4115,22 @@ export function createRecordingConsentConfirmationSlot(
   const pendingAudio: Uint8Array[] = [];
   let inSpeech = false;
   let confirmationSilenceMs = Infinity;
-  let segment: RecordingConsentSegment | undefined;
+  // All that was heard since the last judgment, quiet packets included. A 不
+  // below the VAD threshold must reach the next one together with its 同意.
+  const unjudged = new Uint8Array(MAX_RECORDING_CONSENT_AUDIO_BYTES);
+  let unjudgedLength = 0;
+  /** Bytes since the onset of the answer being collected, if there is one. */
+  let answerLength: number | undefined;
   let dispatching = false;
+  // The notice cannot be repeated here. Once the caller may have said something
+  // that was not judged in full, or that only the model took for consent, no
+  // later 好 stands alone. A refusal and the keypad still count.
+  let consentBlocked = false;
+  let quietSinceOpenMs = 0;
+  let echoPackets = 0;
+  const quietLevels: number[] = [];
+  let audibleWhileJudged = MIN_AUDIBLE_LEVEL;
+  let heardWhileJudged = 0;
   let inputSequence = 0;
   let unsubscribeEvents: (() => void) | undefined;
   let resolveResult: (value: RecordingConsentDecision | undefined) => void;
@@ -4084,6 +4159,7 @@ export function createRecordingConsentConfirmationSlot(
     if (closed) return;
     closed = true;
     pendingAudio.length = 0;
+    unjudged.fill(0);
     unsubscribeSessionReady();
     unsubscribeEvents?.();
     try {
@@ -4107,11 +4183,16 @@ export function createRecordingConsentConfirmationSlot(
     },
   );
 
-  function dispatchDecision(finished: RecordingConsentSegment): void {
-    if (closed || finished.speechEnd === 0) {
-      dispatching = false;
-      return;
-    }
+  function dispatchDecision(): void {
+    const audio = unjudged.slice(0, unjudgedLength);
+    clearUnjudged();
+    dispatching = true;
+    heardWhileJudged = 0;
+    quietLevels.sort((a, b) => a - b);
+    audibleWhileJudged = Math.max(
+      MIN_AUDIBLE_LEVEL,
+      CALLER_OVER_ECHO * (quietLevels[quietLevels.length >> 1] ?? 0),
+    );
     const requestId = randomUUID();
     const cancel = new AbortController();
     const requestSignal = AbortSignal.any([
@@ -4150,40 +4231,54 @@ export function createRecordingConsentConfirmationSlot(
         )
           return;
         settled = true;
-        try {
-          // Must run while `requestSignal` (and so the provider's isolated
-          // evaluation, e.g. `GeminiLiveDuplexSession`'s child connection) is
-          // still active -- `cancel.abort()` synchronously tears that down,
-          // so it can only happen after the result is already sent.
-          duplexSession.submitToolResult?.(proposal.callId, {
-            tool: "respond_to_confirmation",
-            outcome: "ok",
-            data: {},
-            correlation_ref: proposal.callId,
-          });
-        } catch {
-          // Ignore if the transport already closed.
-        }
-        cancel.abort();
-        const decision = proposal.proposal.args.decision;
-        if (decision === "confirm" || decision === "reject") {
-          const utterance: VoiceUtteranceEvidence = {
-            evidenceRef: `rc_${requestId}`,
-            voiceSessionId: window.sessionId,
-            callerLegId: window.carrierLegId,
-            inputItemId: proposal.itemId,
-            providerResponseId: proposal.responseId,
-            providerCallId: proposal.callId,
-            inputSequence: ++inputSequence,
-            startedAfterPlaybackSeq: window.noticeSequence,
-            echoFiltered: true,
-            capturedAt: new Date().toISOString(),
-          };
-          closeSlot({ granted: decision === "confirm", utterance });
-        } else {
-          // unclear/correct: never decisive. Re-arm for another attempt.
-          dispatching = false;
-        }
+        const { decision } = proposal.proposal.args;
+        const finish = (heard?: string) => {
+          if (closed) return;
+          const granted =
+            decision === "confirm" &&
+            !consentBlocked &&
+            !requestSignal.aborted &&
+            isExplicitConsent(heard);
+          try {
+            // Must run while `requestSignal` (and so the provider's isolated
+            // evaluation, e.g. `GeminiLiveDuplexSession`'s child connection)
+            // is still active -- `cancel.abort()` synchronously tears that
+            // down, so it can only happen after the result is already sent.
+            duplexSession.submitToolResult?.(proposal.callId, {
+              tool: "respond_to_confirmation",
+              outcome: "ok",
+              data: {},
+              correlation_ref: proposal.callId,
+            });
+          } catch {
+            // Ignore if the transport already closed.
+          }
+          cancel.abort();
+          if (granted || decision === "reject") {
+            const utterance: VoiceUtteranceEvidence = {
+              evidenceRef: `rc_${requestId}`,
+              voiceSessionId: window.sessionId,
+              callerLegId: window.carrierLegId,
+              inputItemId: proposal.itemId,
+              providerResponseId: proposal.responseId,
+              providerCallId: proposal.callId,
+              inputSequence: ++inputSequence,
+              startedAfterPlaybackSeq: window.noticeSequence,
+              echoFiltered: true,
+              capturedAt: new Date().toISOString(),
+            };
+            closeSlot({ granted, utterance });
+          } else {
+            // unclear/correct: never decisive. Re-arm for another attempt.
+            if (decision === "confirm") consentBlocked = true;
+            dispatching = false;
+          }
+        };
+        const transcript = async () =>
+          duplexSession.confirmationTranscript?.(proposal.callId);
+        if (decision === "confirm" && !consentBlocked)
+          void transcript().then(finish, () => finish());
+        else finish();
       },
     );
     unsubscribeEvents = unsubscribe;
@@ -4191,7 +4286,10 @@ export function createRecordingConsentConfirmationSlot(
       "abort",
       () => {
         unsubscribe();
-        if (!settled) dispatching = false;
+        if (settled) return;
+        // Whatever the caller said, nothing judged it.
+        consentBlocked = true;
+        dispatching = false;
       },
       { once: true },
     );
@@ -4205,22 +4303,22 @@ export function createRecordingConsentConfirmationSlot(
       duplexSession.requestConfirmationDecision?.(
         {
           requestId,
-          audio: finished.audio.slice(0, finished.speechEnd),
+          audio,
           instructions: recordingConsentInstructions(proposalRef),
         },
         requestSignal,
+        () => {
+          if (!settled) cancel.abort();
+        },
       );
     } catch {
-      settled = true;
       cancel.abort();
-      dispatching = false;
-    } finally {
-      finished.audio.fill(0);
     }
   }
 
   function processChunk(chunk: Uint8Array): void {
-    const assessment = vad.assessPcm16(muLawToPcm16(chunk));
+    const pcm = muLawToPcm16(chunk);
+    const assessment = vad.assessPcm16(pcm);
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
     const turnGapMs =
@@ -4229,55 +4327,62 @@ export function createRecordingConsentConfirmationSlot(
     confirmationSilenceMs = assessment.speechCandidate
       ? 0
       : confirmationSilenceMs + frameDurationMs;
-    if (
-      assessment.speechCandidate &&
-      (assessment.likelyEcho || !assessment.echoChecked)
-    ) {
-      // Never trim an uncertain or reflected syllable into a decision.
-      segment = undefined;
-    }
-    if (assessment.speechCandidate && !assessment.likelyEcho) {
-      if (!inSpeech) {
-        inSpeech = true;
-        if (
-          startsUtterance &&
-          assessment.echoChecked &&
-          !segment &&
-          !dispatching &&
-          duplexSession.requestConfirmationDecision &&
-          duplexSession.isConnected()
-        ) {
-          segment = {
-            audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
-            length: 0,
-            speechEnd: 0,
-          };
-        }
-      }
+    const unchecked = assessment.speechCandidate && !assessment.echoChecked;
+    const echo = assessment.speechCandidate && assessment.likelyEcho;
+    // Never trim an uncertain or reflected syllable into a decision.
+    if (unchecked || (echo && answerLength !== undefined)) dropUnjudged();
+    // A short echo of the notice is no answer. A longer one may hide one.
+    if (echo && ++echoPackets >= MIN_WORD_PACKETS) consentBlocked = true;
+    if (assessment.speechCandidate && !echo) {
+      // Without a pause since the slot opened, the answer may have begun
+      // earlier. While another answer is judged, this one may take it back.
+      if (quietSinceOpenMs < turnGapMs || dispatching) consentBlocked = true;
+      quietSinceOpenMs = Infinity;
+      if (
+        !inSpeech &&
+        startsUtterance &&
+        !unchecked &&
+        answerLength === undefined &&
+        !dispatching &&
+        duplexSession.requestConfirmationDecision &&
+        duplexSession.isConnected()
+      )
+        answerLength = 0;
+      inSpeech = true;
     } else {
       inSpeech = false;
+      quietSinceOpenMs += frameDurationMs;
     }
-    if (!segment) return;
+    const level = audibleLevel(pcm);
+    if (dispatching) {
+      if (level >= audibleWhileJudged && ++heardWhileJudged >= MIN_WORD_PACKETS)
+        consentBlocked = true;
+    } else if (!assessment.speechCandidate) quietLevels.push(level);
+    if (unjudgedLength + chunk.length > unjudged.length) dropUnjudged();
+    if (echo || unchecked)
+      unjudged.fill(0xff, unjudgedLength, unjudgedLength + chunk.length);
+    else unjudged.set(chunk, unjudgedLength);
+    unjudgedLength += chunk.length;
+    if (answerLength === undefined) return;
+    answerLength += chunk.length;
     if (
       !duplexSession.isConnected() ||
-      segment.length + chunk.length > segment.audio.length
-    ) {
-      segment = undefined;
-      return;
-    }
-    if (assessment.speechCandidate) {
-      segment.audio.set(chunk, segment.length);
-      segment.speechEnd = segment.length + chunk.length;
-    } else {
-      segment.audio.fill(0xff, segment.length, segment.length + chunk.length);
-    }
-    segment.length += chunk.length;
-    if (confirmationSilenceMs >= turnGapMs) {
-      const finished = segment;
-      segment = undefined;
-      dispatching = true;
-      dispatchDecision(finished);
-    }
+      answerLength > MAX_CONFIRMATION_INPUT_BYTES
+    )
+      dropUnjudged();
+    else if (confirmationSilenceMs >= turnGapMs) dispatchDecision();
+  }
+
+  function clearUnjudged(): void {
+    unjudged.fill(0);
+    unjudgedLength = 0;
+    answerLength = undefined;
+  }
+
+  /** The caller may have said something that nothing will judge. */
+  function dropUnjudged(): void {
+    clearUnjudged();
+    consentBlocked = true;
   }
 
   function feedAudio(chunk: Uint8Array): void {
@@ -4291,6 +4396,7 @@ export function createRecordingConsentConfirmationSlot(
       pendingAudio.push(chunk);
       if (pendingAudio.length > MAX_PENDING_INBOUND_AUDIO_FRAMES) {
         pendingAudio.shift();
+        consentBlocked = true;
       }
       return;
     }

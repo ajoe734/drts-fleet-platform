@@ -14,6 +14,22 @@ import { VoiceLineScopeService } from "../../../../apps/api/src/modules/voice-bo
 import { VoicePbxAdmissionService } from "../../../../apps/api/src/modules/voice-booking/voice-pbx-admission.service";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../../apps/api/src/modules/voice-booking/voice-session.service";
+import {
+  cancelFault,
+  createFaultExecutionLedger,
+  executeFault,
+  // @ts-expect-error -- untyped harness module
+} from "../faults/fault-execution.mjs";
+// @ts-expect-error -- untyped harness module
+import { FAULT_KINDS, scheduleFaults } from "../faults/fault-policy.mjs";
+import {
+  createFaultSchema,
+  openFaultReceiptRecorder,
+  openFaultStore,
+  // @ts-expect-error -- untyped harness module
+} from "../faults/fault-postgres-store.mjs";
+// @ts-expect-error -- untyped harness module
+import { reconcileFault } from "../faults/fault-reconciliation.mjs";
 import { verifyBooking } from "./booking-probe";
 import {
   withVoiceAudioDatabase,
@@ -21,6 +37,10 @@ import {
 } from "./postgres-run";
 import { bindVoiceAudioReadback } from "./readback";
 import { seedVoiceAudioRun, type VoiceAudioFixture } from "./run-fixture";
+
+const { Pool } = createRequire(
+  new URL("../../../../apps/api/package.json", import.meta.url),
+)("pg") as typeof import("pg");
 
 // Opt in only on the approved hosted sidecar. Synthetic boundary events here
 // exercise the database lifecycle. They provide no SIP, live media or audio evidence.
@@ -36,6 +56,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
           const fixture = await seedVoiceAudioRun(primary);
           const primarySnapshot = await verifyFixture(primary, fixture);
           await verifyLookupFailureCleanup(primary);
+          const faultStore = await verifyFaultStore(primary);
 
           const stopPeer = new Error("Synthetic failure after peer checks");
           let peerName: string | undefined;
@@ -45,6 +66,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
               peerName = `voice_audio_${peer.runId.replaceAll("-", "")}`;
               const foreign = await seedVoiceAudioRun(peer);
               expect(peer.schema).toEqual(primary.schema);
+              expect(await hasFaultSchema(peer.connectionString)).toBe(false);
               for (const key of [
                 "tenantId",
                 "brandId",
@@ -90,6 +112,7 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
             failedPeerRemoved: true,
             lookupFailureRemoved: true,
             survivingRunUnchanged: true,
+            faultStore,
             ...handoff,
           };
         },
@@ -113,9 +136,6 @@ describe.skipIf(process.env.VOICE_AUDIO_HOSTED_PG !== "1")(
 );
 
 async function verifyLookupFailureCleanup(primary: VoiceAudioDatabaseRun) {
-  const { Pool } = createRequire(
-    new URL("../../../../apps/api/package.json", import.meta.url),
-  )("pg") as typeof import("pg");
   const fault = new Error("Synthetic first OID read failure");
   const original = Pool.prototype.query;
   // Send CREATE and every cleanup query to the sidecar. Interrupt only the
@@ -145,6 +165,525 @@ async function verifyLookupFailureCleanup(primary: VoiceAudioDatabaseRun) {
     [name],
   );
   expect(remaining.rows).toEqual([]);
+}
+
+async function hasFaultSchema(connectionString: string) {
+  const pool = new Pool({ connectionString, connectionTimeoutMillis: 5_000 });
+  try {
+    const { rows } = await pool.query<{ present: boolean }>(
+      "SELECT to_regnamespace('voice_audio_faults') IS NOT NULL AS present",
+    );
+    return rows[0]?.present;
+  } finally {
+    await pool.end();
+  }
+}
+
+// The fault store on PostgreSQL. The faults and the observation are synthetic:
+// this proves who may run a fault and what survives a new connection, not an
+// injected fault or a recovered call.
+async function verifyFaultStore(run: VoiceAudioDatabaseRun) {
+  const controlUrl = process.env.VOICE_AUDIO_PG_CONTROL_URL!;
+  await expect(
+    createFaultSchema({ runId: run.runId, connectionString: controlUrl }),
+  ).rejects.toThrow("fault_store_database_mismatch");
+  expect(await hasFaultSchema(controlUrl)).toBe(false);
+  await expect(openFaultStore(run)).rejects.toThrow(
+    "fault_store_schema_missing",
+  );
+  await createFaultSchema(run);
+  await expect(createFaultSchema(run)).rejects.toMatchObject({
+    message: "fault_store_create_unconfirmed",
+    code: "42P06",
+  });
+
+  const probe = new Pool({
+    connectionString: run.connectionString,
+    max: 2,
+    connectionTimeoutMillis: 5_000,
+    statement_timeout: 20_000,
+  });
+  const opened: { close(): Promise<void> }[] = [];
+  const open = async (options?: { timeoutMs: number }) => {
+    const store = await openFaultStore(run, options);
+    opened.push(store);
+    return store;
+  };
+  const databaseMs = async () => {
+    const { rows } = await probe.query<{ ms: string }>(
+      "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms",
+    );
+    return Number(rows[0]!.ms);
+  };
+  // Keep both writes waiting on the server until each connection has sent one.
+  // Without this the first could commit before the second is even sent.
+  const contend = async <T>(start: () => Promise<T>): Promise<T> => {
+    const gate = await probe.connect();
+    try {
+      await gate.query("BEGIN");
+      await gate.query(
+        "LOCK TABLE voice_audio_faults.executions IN SHARE MODE",
+      );
+      const writes = start();
+      writes.catch(() => {});
+      for (let tries = 0, waiting = 0; waiting < 2; tries++) {
+        if (tries === 200) throw new Error("Fault writes did not overlap");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const { rows } = await probe.query<{ waiting: number }>(
+          `SELECT count(DISTINCT l.pid)::int AS waiting
+             FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+            WHERE d.datname = current_database() AND NOT l.granted
+              AND l.relation = 'voice_audio_faults.executions'::regclass`,
+        );
+        waiting = rows[0]!.waiting;
+      }
+      await gate.query("ROLLBACK");
+      return await writes;
+    } finally {
+      gate.release(true);
+    }
+  };
+
+  try {
+    const [first, second] = await Promise.all([open(), open()]);
+    const baseMs = first.now() - 1_000;
+    const schedule = () => scheduleAllFaults(baseMs);
+    const calls: string[] = [];
+    const boundary = (snapshot: { kind: string }): unknown => {
+      calls.push(snapshot.kind);
+      return "ack";
+    };
+    const send = (
+      store: { now: () => number },
+      runIdHash: string,
+      trigger: { kind: string },
+      inject: unknown = boundary,
+      now = store.now,
+    ) =>
+      executeFault(
+        createFaultExecutionLedger(store),
+        runIdHash,
+        trigger,
+        { [trigger.kind]: inject },
+        now,
+      ).promise;
+
+    // Two connections race for every kind of fault. One of them runs it.
+    let granted = 0;
+    const counting = [first, second].map((store) => ({
+      ...store,
+      claim: async (claim: unknown) => {
+        const won = await store.claim(claim);
+        if (won) granted++;
+        return won;
+      },
+    }));
+    const settled = [];
+    for (const trigger of schedule()) {
+      const records = await contend(() =>
+        Promise.all(counting.map((store) => send(store, "race", trigger))),
+      );
+      const [winner, loser] = records[0].ok ? records : records.reverse();
+      expect(winner).toMatchObject({ status: "succeeded", ok: true });
+      expect(loser).toMatchObject({
+        key: winner.key,
+        status: "unknown",
+        reason: "receipt_pending",
+      });
+      const row = await first.read(winner.key);
+      expect(row.trigger).toStrictEqual({ ...trigger });
+      expect(row).not.toHaveProperty("committedAtMs");
+      expect(row.completion.claimId).toBe(row.claimId);
+      const nowMs = first.now();
+      const { key } = winner;
+      const verdict = reconcileFault(row, { key, trigger }, nowMs);
+      settled.push({ key, kind: trigger.kind, row, nowMs, verdict });
+    }
+    expect(granted).toBe(FAULT_KINDS.length);
+    expect([...calls].sort()).toEqual([...FAULT_KINDS].sort());
+
+    // A restart keeps nothing but the database: new connection, new ledger and
+    // a schedule computed again from the same plan and events.
+    await Promise.all([first.close(), second.close()]);
+    const restarted = await open();
+    const replayed = schedule();
+    for (const { key, kind, row, nowMs, verdict } of settled) {
+      const trigger = replayed.find(
+        (entry: { kind: string }) => entry.kind === kind,
+      );
+      const restored = await restarted.read(key);
+      expect(restored).toStrictEqual(row);
+      expect(reconcileFault(restored, { key, trigger }, nowMs)).toStrictEqual(
+        verdict,
+      );
+      expect(await send(restarted, "race", trigger)).toMatchObject({
+        key,
+        status: "unknown",
+        reason: "receipt_pending",
+        dispatchedAtMs: row.completion.dispatchedAtMs,
+      });
+    }
+    expect(calls).toHaveLength(FAULT_KINDS.length);
+    const [trigger] = replayed;
+
+    // A stop carries the database time of its commit.
+    const beforeMs = await databaseMs();
+    const stopped = cancelFault(
+      createFaultExecutionLedger(restarted),
+      "stop",
+      trigger,
+      restarted.now(),
+    );
+    await stopped.promise;
+    const afterMs = await databaseMs();
+    expect(stopped).toMatchObject({ status: "cancelled", cleanup: "clean" });
+    const stop = await restarted.read(stopped.key);
+    expect(stop.action).toBe("cancelled");
+    expect(stop.committedAtMs).toBeGreaterThanOrEqual(
+      Math.max(beforeMs, stop.atMs),
+    );
+    expect(stop.committedAtMs).toBeLessThanOrEqual(afterMs);
+    const other = await open();
+    expect(await send(other, "stop", trigger)).toMatchObject({
+      status: "cancelled",
+      cleanup: "clean",
+      settledAtMs: stop.atMs,
+    });
+
+    // Only the matching claim can be finished, and only once.
+    const claim = {
+      key: "finish",
+      claimId: randomUUID(),
+      trigger,
+      atMs: restarted.now(),
+      action: "dispatch",
+    };
+    const completion = {
+      claimId: claim.claimId,
+      status: "succeeded",
+      dispatchedAtMs: claim.atMs,
+      settledAtMs: claim.atMs,
+    };
+    expect(await restarted.claim(claim)).toBe(true);
+    expect(await other.claim({ ...claim, claimId: randomUUID() })).toBe(false);
+    expect(
+      await other.finish("finish", { ...completion, claimId: randomUUID() }),
+    ).toBe(false);
+    const finishes = await contend(() =>
+      Promise.all(
+        [restarted, other].map((store) => store.finish("finish", completion)),
+      ),
+    );
+    expect(finishes.sort()).toEqual([false, true]);
+    const finished = await other.read("finish");
+    expect(
+      await other.finish("finish", { ...completion, status: "failed" }),
+    ).toBe(false);
+    expect(await restarted.read("finish")).toStrictEqual(finished);
+
+    // The claim commits but its reply is lost: nobody may run that fault.
+    const lostReply = {
+      ...restarted,
+      claim: async (row: unknown) => {
+        await restarted.claim(row);
+        throw new Error("Synthetic lost claim reply");
+      },
+    };
+    expect(await send(lostReply, "lost", trigger)).toMatchObject({
+      status: "unknown",
+      reason: "store_unconfirmed",
+    });
+    expect(await send(other, "lost", trigger)).toMatchObject({
+      status: "unknown",
+      reason: "receipt_pending",
+    });
+    expect(calls).toHaveLength(FAULT_KINDS.length);
+
+    // PostgreSQL holds the completion past the timeout, after the fault ran.
+    const impatient = await open({ timeoutMs: 500 });
+    const blocker = await probe.connect();
+    let blocked: { key: string; claimId: string } | undefined;
+    try {
+      const timedOut = await send(
+        impatient,
+        "timeout",
+        trigger,
+        async (
+          snapshot: { kind: string },
+          grant: { key: string; claimId: string },
+        ) => {
+          blocked = grant;
+          await blocker.query("BEGIN");
+          await blocker.query(
+            "SELECT 1 FROM voice_audio_faults.executions WHERE execution_key = $1 FOR UPDATE",
+            [grant.key],
+          );
+          return boundary(snapshot);
+        },
+      );
+      expect(timedOut).toMatchObject({
+        status: "unknown",
+        ok: false,
+        reason: "store_unconfirmed",
+        error: { message: "fault_store_finish_unconfirmed" },
+      });
+    } finally {
+      blocker.release(true);
+    }
+    expect(await send(other, "timeout", trigger)).toMatchObject({
+      status: "unknown",
+      reason: "receipt_pending",
+    });
+    expect((await other.read(blocked!.key)).claimId).toBe(blocked!.claimId);
+    expect(calls).toHaveLength(FAULT_KINDS.length + 1);
+
+    // Only a receipt from the separate observer completes the reconciliation.
+    const loss = replayed.find(
+      (entry: { kind: string }) => entry.kind === "rtp_loss",
+    );
+    const sentAtMs = baseMs + 20;
+    const sent = await send(
+      restarted,
+      "receipt",
+      loss,
+      boundary,
+      () => sentAtMs,
+    );
+    const { claimId } = await restarted.read(sent.key);
+    const observed = observedPacketLoss(loss, baseMs);
+    const receipt = {
+      key: sent.key,
+      claimId,
+      trigger: loss,
+      status: "succeeded",
+      dispatchedAtMs: sentAtMs,
+      settledAtMs: sentAtMs,
+      booking: observed.before.booking,
+      observed,
+    };
+    expect(Object.keys(restarted).sort()).toEqual([
+      "claim",
+      "close",
+      "finish",
+      "now",
+      "read",
+    ]);
+    await expect(
+      restarted.finish(sent.key, { ...completion, claimId, receipt }),
+    ).rejects.toThrow("invalid_fault_completion");
+    expect(await send(other, "receipt", loss)).toMatchObject({
+      status: "unknown",
+      reason: "receipt_pending",
+    });
+    const observer = await openFaultReceiptRecorder(run);
+    opened.push(observer);
+    expect(await observer.record({ ...receipt, claimId: randomUUID() })).toBe(
+      false,
+    );
+    expect(await observer.record(receipt)).toBe(true);
+    expect(await observer.record(receipt)).toBe(false);
+    const verdicts = [];
+    const nowMs = other.now();
+    for (const store of [other, await open()]) {
+      const row = await store.read(sent.key);
+      expect(row.receipt).toStrictEqual(structuredClone(receipt));
+      expect(row.completion.claimId).toBe(claimId);
+      verdicts.push(
+        reconcileFault(
+          row,
+          { key: sent.key, trigger: loss },
+          Math.max(nowMs, row.completion.committedAtMs),
+        ),
+      );
+      expect(await send(store, "receipt", loss)).toMatchObject({
+        status: "succeeded",
+        ok: true,
+        cleanup: "clean",
+        dispatchedAtMs: sentAtMs,
+      });
+    }
+    expect(verdicts[0]).toMatchObject({ status: "succeeded", ok: true });
+    expect(verdicts[1]).toStrictEqual(verdicts[0]);
+    expect(calls).toHaveLength(FAULT_KINDS.length + 2);
+
+    return {
+      racedKinds: settled.length,
+      grantedClaims: granted,
+      restartUnchanged: true,
+      stopTimeFromDatabase: true,
+      singleFinish: true,
+      lostReplyNotRepeated: true,
+      timeoutNotRepeated: true,
+      receiptFromObserverOnly: true,
+      foreignDatabaseRefused: true,
+    };
+  } finally {
+    await Promise.all(opened.map((handle) => handle.close()));
+    await probe.end();
+  }
+}
+
+/** All nine kinds, triggered 20 ms after `baseMs`, by the formal scheduler. */
+function scheduleAllFaults(baseMs: number) {
+  const scope = {
+    callIdHash: "a".repeat(64),
+    sessionIdHash: "b".repeat(64),
+    generation: 3,
+    connectionIdHash: "c".repeat(64),
+    turnId: "turn",
+    playbackIdHash: "3".repeat(64),
+    providerTurnIdHash: "d".repeat(64),
+    apiTurnIdHash: "e".repeat(64),
+    itemIdHash: "1".repeat(64),
+    toolCallIdHash: "2".repeat(64),
+    taskRef: "語音任務",
+    operationRef: "operation",
+    receiptId: "receipt",
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    playbackGeneration: 7,
+  };
+  const tool = { ...scope, toolName: "respond_to_confirmation" };
+  const toolEvents = [
+    { ...scope, type: "argument_delta", sequence: 1 },
+    { ...tool, type: "arguments_complete", sequence: 2 },
+    { ...tool, type: "tool_dispatched" },
+    { ...tool, type: "tool_execution", statusCode: 201, outcome: "ok" },
+    { ...tool, type: "tool_result_sent", sequence: 3 },
+  ];
+  const atMs = baseMs + 20;
+  const event = { ...scope, atMs, channelIdHash: "4".repeat(64) };
+  const triggers = scheduleFaults(
+    {
+      ...scope,
+      seed: "hosted",
+      startedAtMs: baseMs + 10,
+      triggerTimeoutMs: 20,
+      recoveryTimeoutMs: 120_000,
+      cleanupTimeoutMs: 10_000,
+      faults: FAULT_KINDS,
+      handoff: null,
+    },
+    [
+      { ...event, eventId: "accepted", type: "operation_accepted", toolEvents },
+      { ...event, eventId: "committed", type: "receipt_committed", toolEvents },
+      { ...event, eventId: "playing", type: "assistant_audio_started" },
+      { ...event, eventId: "frame", type: "rtp_frame", direction: "caller" },
+    ],
+    atMs,
+  );
+  for (const trigger of triggers) expect(trigger.status).toBe("triggered");
+  return triggers;
+}
+
+/** One caller packet missing after the trigger, then audio again. */
+function observedPacketLoss(
+  trigger: {
+    callIdHash: string;
+    sessionIdHash: string;
+    generation: number;
+    channelIdHash: string;
+    triggerId: string;
+    operationRef: string;
+  },
+  baseMs: number,
+) {
+  const { callIdHash, sessionIdHash, generation, channelIdHash, triggerId } =
+    trigger;
+  const scope = { callIdHash, sessionIdHash, generation };
+  const packet = (direction: "caller" | "callee", index: number) => ({
+    ...scope,
+    channelIdHash,
+    direction,
+    source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
+    ssrc: direction === "caller" ? 1111 : 2222,
+    payloadType: 0,
+    sequenceNumber: 1000 + index,
+    timestamp: 500_000 + index * 160,
+    arrivalMs: baseMs + index * 20,
+    payload: new Uint8Array(160).fill(
+      (direction === "caller" ? 0x20 : 0xa0) + index,
+    ),
+  });
+  const booking = {
+    action: "create_owned_order",
+    intentId: "intent",
+    operationRef: trigger.operationRef,
+    confirmationId: "confirmation",
+    proposalVersion: 2,
+    draftVersion: 1,
+    receiptId: "receipt",
+    receiptVersion: 1,
+    orderId: "order",
+    orderVersion: 1,
+    dispatchWorkId: "dispatch",
+    qualificationSha256: "3".repeat(64),
+    requirementsSha256: "4".repeat(64),
+    callState: "awaiting_dispatch",
+    hangup: null,
+  };
+  return {
+    confirmation: {
+      ...scope,
+      confirmationId: booking.confirmationId,
+      proposalVersion: booking.proposalVersion,
+      decision: "confirm",
+      playbackGeneration: 7,
+      atMs: baseMs + 13,
+      expiresMs: baseMs + 19,
+    },
+    before: { ...scope, atMs: baseMs + 20, playbackGeneration: 7, booking },
+    fault: {
+      ...scope,
+      atMs: baseMs + 21,
+      triggerId,
+      type: "packet_loss",
+      direction: "caller",
+      lostPacketCount: 1,
+    },
+    recovery: {
+      ...scope,
+      type: "audio_resumed",
+      triggerId,
+      direction: "caller",
+      atMs: baseMs + 65,
+      echoAssessment: "checked_non_echo",
+      booking: structuredClone(booking),
+      commands: [
+        {
+          callIdHash,
+          commandId: booking.receiptId,
+          intentId: booking.intentId,
+          action: booking.action,
+          status: "succeeded",
+          orderId: booking.orderId,
+          resultVersion: booking.receiptVersion,
+        },
+      ],
+      durableCommitCount: 1,
+      unexpectedWrites: 0,
+      handoff: null,
+    },
+    cleanup: {
+      callIdHash,
+      atMs: baseMs + 71,
+      openChannels: 0,
+      openBridges: 0,
+      openExternalMedia: 0,
+      openProviderSessions: 0,
+      orphanedFixtures: 0,
+      orphanedOffers: 0,
+      orphanedRecordings: 0,
+    },
+    mediaCapture: {
+      ...scope,
+      channelIdHash,
+      packets: [0, 1, 2, 3].flatMap((index) => [
+        packet("callee", index),
+        ...(index === 2 ? [] : [packet("caller", index)]),
+      ]),
+    },
+  };
 }
 
 async function verifyFixture(

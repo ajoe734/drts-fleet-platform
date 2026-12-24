@@ -1932,3 +1932,151 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
 
             self.assertTrue(live.exists(), "reclamation removed a tree a worker is using")
             self.assertEqual(result["removed"], 0)
+
+
+class CanonicalLinksKeepWorktreesTests(unittest.TestCase):
+    """A worktree the canonical node_modules still links through is not removed.
+
+    On 2026-12-24 an install in one worktree repointed the canonical packages
+    into it. The sweep then removed the worktree, and vitest and tsc stopped
+    resolving for every worker that used the canonical install.
+    """
+
+    def _repo(self, tmpdir: str) -> tuple[Path, dict, Path, Path]:
+        root = Path(tmpdir).resolve() / "repo"
+        root.mkdir()
+        _git(root, "init", "--quiet", "--initial-branch=dev")
+        _git(root, "config", "user.email", "t@example.com")
+        _git(root, "config", "user.name", "t")
+        (root / ".gitignore").write_text("node_modules\n.artifacts\nai-*\n", encoding="utf-8")
+        for package in ("apps/web", "packages/lib"):
+            (root / package).mkdir(parents=True)
+            (root / package / "package.json").write_text("{}\n", encoding="utf-8")
+        _git(root, "add", ".")
+        _git(root, "commit", "--quiet", "-m", "seed")
+        store = root / "node_modules/.pnpm"
+        for package in ("tool", "lib"):
+            (store / package).mkdir(parents=True)
+        (root / "node_modules/tool").symlink_to(".pnpm/tool")
+        for package in ("apps/web", "packages/lib"):
+            (root / package / "node_modules/@scope").mkdir(parents=True)
+            (root / package / "node_modules/@scope/lib").symlink_to(store / "lib")
+        # Sorted before and after "linked", so a stopped sweep would show.
+        for name in ("a-idle", "linked", "z-idle"):
+            _git(root, "worktree", "add", "--quiet", "--detach", str(root / ".artifacts/worktrees/auto" / name), "dev")
+        config = {
+            "paths": {
+                "status_file": str(root / "ai-status.json"),
+                "activity_log": str(root / "ai-activity-log.jsonl"),
+            },
+            "branch_strategy": {"worker_worktrees": {"enabled": True}},
+            "supervisor": {
+                "worker_workspace_cleanup": {
+                    "archive_root": str(root.parent / "archive"), "worktree_retention_days": 0,
+                },
+            },
+        }
+        return root, config, store, root / ".artifacts/worktrees/auto/linked"
+
+    @staticmethod
+    def _relink(link: Path, target: Path) -> None:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
+        link.symlink_to(os.path.relpath(target, link.parent))
+
+    def test_a_worktree_canonical_links_pass_through_is_kept_and_the_rest_removed(self) -> None:
+        def through_its_own_link(root: Path, store: Path, linked: Path) -> None:
+            # The real shape: the worktree's node_modules led back to the
+            # canonical one, so these links still end inside the canonical store.
+            (linked / "node_modules").symlink_to(root / "node_modules")
+            self._relink(root / "node_modules/tool", linked / "node_modules/.pnpm/tool")
+            self.assertEqual((root / "node_modules/tool").resolve(), store / "tool")
+
+        def loop_through_it(root: Path, store: Path, linked: Path) -> None:
+            self._relink(root / "node_modules/tool", linked / "node_modules")
+            (linked / "node_modules").symlink_to("node_modules")
+
+        cases = {
+            "root package": ("node_modules/tool", "node_modules/.pnpm/tool"),
+            "scoped app package": ("apps/web/node_modules/@scope/lib", "node_modules/.pnpm/lib"),
+            "workspace package": ("packages/lib/node_modules/@scope/lib", "packages/lib"),
+            "whole node_modules": ("apps/web/node_modules", "apps/web/node_modules"),
+            "through its own link": through_its_own_link,
+            "loop": loop_through_it,
+        }
+        sweeps = {
+            "release": lambda config: worktree_maintenance.release_inactive_worker_worktrees(config, {}),
+            "prune": lambda config: worktree_maintenance.prune_stale_worker_worktrees(config, {}, None),
+        }
+        for (name, case), (sweep_name, sweep) in product(cases.items(), sweeps.items()):
+            with self.subTest(link=name, sweep=sweep_name), tempfile.TemporaryDirectory() as tmpdir:
+                root, config, store, linked = self._repo(tmpdir)
+                if callable(case):
+                    case(root, store, linked)
+                else:
+                    link, target = case
+                    # Dead or alive: nothing exists at some of these targets.
+                    self._relink(root / link, linked / target)
+
+                result = sweep(config)
+
+                self.assertEqual(sorted(path.name for path in linked.parent.iterdir()), ["linked"], result)
+                self.assertEqual((result["removed"], result["skipped"], result["failed"]), (2, 1, 0), result)
+                self.assertEqual(list(result["kept_for_canonical_links"]), [str(linked)])
+
+    def test_kept_worktree_is_reported_once_never_archived_and_released_after_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, config, store, linked = self._repo(tmpdir)
+            (linked / "work.txt").write_text("uncommitted\n", encoding="utf-8")
+            self._relink(root / "node_modules/tool", linked / "node_modules/.pnpm/tool")
+            state: dict = {}
+
+            def sweep() -> list[dict]:
+                state.get("maintenance", {}).get("worker_workspace_cleanup", {}).pop("last_attempt_at", None)
+                self.assertTrue(worktree_maintenance.cleanup_inactive_worker_worktrees(config, state))
+                log = root / "ai-activity-log.jsonl"
+                records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                return [record for record in records if record["type"] == "worker_workspace_kept_for_canonical_links"]
+
+            sweep()
+            kept = sweep()
+
+            self.assertEqual(len(kept), 1, "expected one report for both sweeps")
+            self.assertEqual(kept[0]["workspace"], str(linked))
+            self.assertIn("node_modules/tool", kept[0]["message"])
+            self.assertEqual((linked / "work.txt").read_text(encoding="utf-8"), "uncommitted\n")
+            self.assertFalse((root.parent / "archive").exists(), "each sweep would add another archive")
+
+            self._relink(root / "node_modules/tool", store / "tool")
+            sweep()
+
+            self.assertFalse(linked.exists())
+            self.assertNotIn("kept_for_canonical_links", state["maintenance"]["worker_workspace_cleanup"]["last_result"])
+
+    def test_direct_cleanup_applies_the_same_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, config, _, linked = self._repo(tmpdir)
+            self._relink(root / "node_modules/tool", linked / "node_modules/.pnpm/tool")
+            settings = worktree_maintenance.worktree_cleanup_settings(config)
+
+            result = worktree_maintenance._cleanup_registered_worktree(root, linked, settings)
+
+            self.assertFalse(result["removed"])
+            self.assertIn("node_modules/tool", result["warning"])
+            self.assertTrue(linked.exists())
+
+    def test_worktrees_that_only_link_to_the_canonical_checkout_are_still_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, config, store, linked = self._repo(tmpdir)
+            (linked / "node_modules").mkdir()
+            (linked / "node_modules/tool").symlink_to(store / "tool")
+            (linked.parent / "a-idle/node_modules").symlink_to(root / "node_modules")
+            # Shares the prefix of a worktree's name, but is not inside it.
+            self._relink(root / "node_modules/tool", linked.parent / "linked-gone/node_modules/.pnpm/tool")
+
+            result = worktree_maintenance.release_inactive_worker_worktrees(config, {})
+
+            self.assertEqual(result["removed"], 3, result)
+            self.assertTrue((store / "tool").is_dir())

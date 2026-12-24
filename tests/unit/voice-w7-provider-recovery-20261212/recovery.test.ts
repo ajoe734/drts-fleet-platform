@@ -6,6 +6,7 @@ import {
   verifyCallbackContact,
 } from "../voice-r03-callback-recipient-20261210/verified-callback";
 import { createCallbackFixture } from "../voice-r03-callback-recipient-20261210/callback-fixture";
+import { answerTranscription } from "../voice-consent-guard-coverage-20261223/transcription-wire";
 import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
@@ -3905,6 +3906,18 @@ async function queuedCallback(
         (frame) => frame.type === "response.create" && frame.response?.metadata,
       )?.response.metadata;
     expect(metadata).toBeDefined();
+    // The answer is transcribed on a connection of its own. It closes again
+    // and is no replacement of the call's connection.
+    const heard = f.wires.pop()!;
+    expect(heard).not.toBe(wire);
+    answerTranscription(
+      {
+        open: () => heard.emit("open", {}),
+        message: (event) => heard.message(event),
+      },
+      "對",
+    );
+    expect(heard.close).toHaveBeenCalledOnce();
     wire.frame({
       type: "response.created",
       response: { id: "answer", status: "in_progress", metadata },
