@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Script } from "node:vm";
-import type { Page } from "@playwright/test";
+import type { Dialog, Page } from "@playwright/test";
 import type { PassengerPaymentMethod } from "@drts/contracts";
 import type { ComponentType, ReactNode } from "react";
 import * as ts from "typescript";
@@ -920,6 +920,49 @@ export function writeReceipt(redactor: Redactor, receipt: Receipt): void {
 }
 
 // ---------------------------------------------------------------------------
+// Cancelling on the Stage 3DS page
+// ---------------------------------------------------------------------------
+
+/** The Stage page's cancel link, as recorded in the accepted cancel run. */
+export const STAGE_CANCEL_LABEL = /^\s*取消\s*\(Cancel\)\s*$/;
+
+/**
+ * Clicks the cancel link and accepts the browser's native confirm dialog.
+ * Playwright dismisses an unhandled dialog, which would cancel nothing, so
+ * the handler is registered before the click. Throws, rather than reporting a
+ * cancel, when the link is missing or the dialog was not accepted.
+ */
+export async function cancelStageThreeD(
+  page: Page,
+  timeoutMs = 10_000,
+): Promise<{ dialogType: string }> {
+  let dialogType: string | null = null;
+  let accepted = false;
+  const onDialog = async (dialog: Dialog) => {
+    dialogType = dialog.type();
+    await dialog.accept();
+    accepted = true;
+  };
+  page.on("dialog", onDialog);
+  try {
+    const cancel = page.getByText(STAGE_CANCEL_LABEL).first();
+    try {
+      await cancel.waitFor({ state: "visible", timeout: timeoutMs });
+    } catch {
+      throw new Error("cancel_button_not_found");
+    }
+    await cancel.click();
+    const deadline = Date.now() + timeoutMs;
+    while (!accepted && Date.now() < deadline) await page.waitForTimeout(100);
+    if (!accepted || dialogType !== "confirm")
+      throw new Error("cancel_confirmation_not_accepted");
+    return { dialogType };
+  } finally {
+    page.off("dialog", onDialog);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Simulated ECPay, for offline tests and rehearsals only
 // ---------------------------------------------------------------------------
 
@@ -1037,7 +1080,7 @@ export class SimulatedEcpay {
       this.resultData(outcome).replaceAll('"', "&quot;");
     return `<!doctype html><meta charset="utf-8"><title>3D</title>
       <a href="#" onclick="document.getElementById('otp').hidden=false">取得OTP服務密碼</a>
-      <a href="#" onclick="document.getElementById('cancel').submit()">取消</a>
+      <a href="#" onclick="if (confirm('確定要取消嗎？')) document.getElementById('cancel').submit(); return false;">取消(Cancel)</a>
       <form id="otp" hidden method="post" action="${this.pending!.orderResultUrl}">
         <input type="hidden" name="ResultData" value="${input("completed")}">
         <input type="text" aria-label="OTP"><button>送出</button></form>

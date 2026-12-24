@@ -44,6 +44,7 @@ import {
   assertCandidateCheckout,
   assertReturnPage,
   buildReceipt,
+  cancelStageThreeD,
   connectPassenger,
   forwardOrderResult,
   isLoopbackHost,
@@ -304,7 +305,7 @@ class PhoneBrowser {
       await this.screenshot(page, `${name}-3ds`);
       const completes = name === COMPLETED_CASE;
       if (completes) await completeStageThreeD(page, this.run.redactor);
-      else await page.getByText("取消", { exact: true }).first().click();
+      else await cancelStageThreeD(page);
       const captured = await waitForForm(completes ? 120_000 : 20_000);
       if (!captured) {
         // ECPay may bind the card without our seeing its BindCardID.

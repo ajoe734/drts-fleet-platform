@@ -66,8 +66,14 @@ Run the rehearsal on the merge commit first. The Stage run needs its own approva
   its form arrives, the card's ID is unknown: the receipt says `unseenCardPossible` and the run fails. Check that member
   at ECPay by hand. Do not interrupt a run, because clean-up comes last.
 - **One at a time:** `psp-sandbox-acceptance.yml` uses the same Stage merchant. Do not run both at once.
-- **Not yet known:** whether Stage accepts the `.invalid` notice address, and what its page does after a cancel. If no form
-  comes back within 20 seconds of a cancel, the check closes the browser, as a passenger would.
+- **Cancel:** the Stage page's link reads `取消(Cancel)` and opens a native browser confirm dialog (from the accepted
+  cancel run of PAX-PAYMENT-CORE-20261009, `cancel-run2`). The check registers its dialog handler before the click,
+  because Playwright dismisses an unhandled dialog and nothing would be cancelled. It fails with `cancel_button_not_found`
+  or `cancel_confirmation_not_accepted` rather than counting a cancel that did not happen. The simulated page uses the
+  same label and dialog. DEV-FIX-5936625E75329CCE made this change with no new Stage run; the PostgreSQL rehearsal was
+  not run on this machine.
+- **Not yet known:** whether Stage accepts the `.invalid` notice address. If no form comes back within 20 seconds of a
+  confirmed cancel, the check closes the browser, as a passenger would.
 - **Masking:** the receipt is withheld, and the run fails, if it holds a key, token, full card number, ECPay URL or
   BindCardID. Screenshots cover every input.
 
