@@ -357,13 +357,41 @@ tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh \
 | `interrupted` | The run is aborted while the reply plays. The same checks pass                                                                                   |
 | `no-return`   | The provider never sends audio. The lifecycle must fail with `rtp_pbx_to_ua_empty` alone, and still clean up                                     |
 
+In all three calls the caller's number must reach the Worker in the Stasis arguments and must be in the API's call record. Each is its own check, and a call without either one fails.
+
 Before the first call, the API must answer 401 to a request without a token and to one signed with a key that Google never published.
 
 After the last case the runner compares every listening socket and process with those before the first. It also searches the evidence for the credentials it made. The evidence directory holds packet captures and stays private. `summary.json` contains only hashes, counters and verdicts. It names neither the Call-ID nor an SSRC. In each case directory, `worker.log` lists the Worker's API and ARI requests with their status, and `facts.json` holds the control text of the call's media socket.
 
 #### Results
 
-The package was rebuilt when `bridge_holding.so` joined the module list. The 43-module record below stays as it was written.
+The package was rebuilt each time a module joined the list: `bridge_holding.so` for 44 modules, `res_pjsip_caller_id.so` for 45. The older records below stay as they were written.
+
+##### 45-module package
+
+Run for `DEV-FIX-B212534FDBDA69C5` on the development VM on 2026-12-24 at `12d868e6b`. `build-pbx.sh` made the package from source commit `d51047749`. It has 19,235,898 bytes and SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`. All cases pass.
+
+| Case                       | Result                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `refusal`                  | `build_rejected` without starting the binary, then `pre_start_rejected` for the missing module              |
+| Identity control           | 401 and 401                                                                                                 |
+| `completed`                | Lifecycle `pass`. 138 packets up and 82 down, none lost. 82 reply frames reached the caller                 |
+| `interrupted`              | Lifecycle `pass`. 76 packets up and 22 down, none lost. 22 reply frames reached the caller before the abort |
+| `no-return`                | RTP correlation fails with `rtp_pbx_to_ua_empty` alone, as intended. 304 packets up and 0 down, none lost   |
+| Caller's number            | `sentToWorker` and `storedByApi` are true in all three calls                                                |
+| Processes and sockets left | None                                                                                                        |
+
+- **Package.** Compared with the 44-module archive, it has one more file, `res_pjsip_caller_id.so`, and a different build manifest. Every other member is identical. Both builds gave the same archive.
+- **Old packages.** `verify_pbx.py` refuses the 43- and 44-module archives. Given the 44-module one, `run-isolated.sh` stops before it creates a directory.
+- **Calls.** The other points listed for the 43-module run hold for all three calls here. The last change to the handoff came 105 to 149 ms after the BYE.
+- **Number missing.** A diagnostic in a throwaway worktree changed what the runner saw. `completed` ran without `CALLERID(num)` in the dialplan, so both facts were false. In `interrupted` only `storedByApi` was forced to false, in `no-return` only `sentToWorker`. Each case failed on exactly those checks, and everything else in it still passed.
+- **Key missing.** A second diagnostic started the API without its key, see [the caller's number](#the-callers-number).
+
+The source commit and `12d868e6b` are on this card's branch only. After the squash merge, `git fetch origin refs/pull/<number of this card's PR>/head` brings them back.
+
+##### Recorded CLI output
+
+[`cli-output-22.12.0.json`](./cli-output-22.12.0.json) holds what the 45-module package printed in `completed` for `core show version`, `module show` and `timing test`. The other two calls printed the same. `module show` ends with `61 modules loaded`: the 45 in the package and 16 built in.
 
 ##### 44-module package
 
@@ -385,10 +413,6 @@ Run for `DEV-FIX-0F4CD98381F6E0FB` on the development VM on 2026-12-24 at `5e92e
 
 The source commit and `5e92e9d96` are on this card's branch only. After the squash merge, `git fetch origin refs/pull/4462/head` brings them back.
 
-##### Recorded CLI output
-
-[`cli-output-22.12.0.json`](./cli-output-22.12.0.json) holds what the 44-module package printed in `completed` for `core show version`, `module show` and `timing test`. The other two calls printed the same. `module show` ends with `60 modules loaded`: the 44 in the package and 16 built in.
-
 ##### 43-module package
 
 Run on the development VM on 2026-12-24 at `170de259c`, with the 43-module package that `build-pbx.sh` made (SHA-256 `00c2794987bbcbc1e07f480330fa062d71f55c760c8db49d2861633195b0240c`). All cases pass.
@@ -408,28 +432,25 @@ In each of the three calls:
 - Channels, bridges, ExternalMedia, provider sessions, open handoffs, recordings and fixtures all count zero after the hangup.
 - The handoff belongs to the same SIP Call-ID. The caller hangs up while it is `queued`. It ends as `abandoned` with queue status `caller_dropped`, and the session as `closed` with media `ended`. The last change to the handoff came 59 to 108 ms after the BYE.
 - `GET /ari/asterisk/info` answers 200.
-- The caller's number does **not** arrive, see [defect 3](#product-defects-found). The run records this in `callerNumber` and does not fail on it.
+- The caller's number did not arrive with this package, see [defect 3](#product-defects-found). The runner now fails a call without it.
 
 #### Product defects found
 
 The first run, on 2026-12-23 at `16321ba83`, failed in every call. None of the causes was in this card's write scope.
 
-| #   | Defect                                                                                                                                          | State                                                                                                                                                                                                                                                                                  |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | The Worker took only the `MEDIA_START` of Asterisk 22.6.0 and hung up on the pinned 22.12.0                                                     | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                                                                          |
-| 2   | A caller who hung up while waiting for an agent stayed in the queue                                                                             | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                                                                          |
-| 3   | The Worker does not get the caller's number                                                                                                     | **Open.** #4419 added `func_callerid.so` and it loads, but the number still does not arrive in any call. In the pinned source, `res_pjsip_caller_id.so` copies it from the INVITE, and the list in `constants.ts` does not have that module. See the [diagnostic](#the-callers-number) |
-| 4   | The module list had no `res_ari_asterisk.so`, so `GET /ari/asterisk/info` answered 404                                                          | Fixed by #4419. The 200 is confirmed in every call. In `no-return`, the longest call, the Worker's sweep also read it and registered the caller for recovery. Recovering a detached caller was not exercised                                                                           |
-| 5   | `deploy-dev.yml` gives the Worker an API address without `/api`. The same setting here made every admission 404 and every call end with SIP 603 | Open. Effect measured here, not on dev                                                                                                                                                                                                                                                 |
+| #   | Defect                                                                                                                                         | State                                                                                                                                                                                                                                                                                                                      |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The Worker took only the `MEDIA_START` of Asterisk 22.6.0 and hung up on the pinned 22.12.0                                                    | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                                                                                                              |
+| 2   | A caller who hung up while waiting for an agent stayed in the queue                                                                            | Fixed by #4418. Confirmed in every call above                                                                                                                                                                                                                                                                              |
+| 3   | The Worker does not get the caller's number                                                                                                    | Fixed. #4419 added `func_callerid.so`, which reads the number from the channel. `DEV-FIX-B212534FDBDA69C5` added `res_pjsip_caller_id.so`, which copies it there from the INVITE. Confirmed in every call of the [45-module package](#45-module-package). A deployment needs a key first, see [below](#the-callers-number) |
+| 4   | The module list had no `res_ari_asterisk.so`, so `GET /ari/asterisk/info` answered 404                                                         | Fixed by #4419. The 200 is confirmed in every call. In `no-return`, the longest call, the Worker's sweep also read it and registered the caller for recovery. Recovering a detached caller was not exercised                                                                                                               |
+| 5   | `deploy-dev.yml` gave the Worker an API address without `/api`. The same setting here made every admission 404 and every call end with SIP 603 | Fixed by #4456. `deploy-dev.yml` now ends `VOICE_API_BASE_URL` with `/api`. The effect was measured here only. The shared dev service was not checked                                                                                                                                                                      |
 
 ##### The caller's number
 
-A diagnostic on 2026-12-24 added `res_pjsip_caller_id.so` to the list in a private clone and rebuilt the package. This is not acceptance evidence. The `completed` case then showed two things:
+The number and the API's encryption key belong together. The runner sets `VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION` and `VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY` for the API. A diagnostic on 2026-12-24 left them out and ran `completed` with the 45-module package. The API answered 503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED` each of the 13 times the Worker read the session. The provider got no audio from the caller, no handoff was made and the case failed.
 
-- With the module alone, the number arrives and the call breaks. The API answers 503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED` when the Worker reads the session, so the provider never connects.
-- With `VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION` and `VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY` also set for the API, the number reaches the Worker and the API's call record, and the case passes.
-
-The runner now sets both variables. `deploy-dev.yml` sets neither, so a deployment needs the key before it gets the module. What the shared dev service has at run time was not checked.
+A deployment must therefore give the API its key before it gets this PBX package. The [PBX README](../../../../infra/gcp/voice-pbx/README.md) has the order. `deploy-dev.yml` sets neither variable. What the shared dev service has at run time was not checked.
 
 #### Not shown
 
