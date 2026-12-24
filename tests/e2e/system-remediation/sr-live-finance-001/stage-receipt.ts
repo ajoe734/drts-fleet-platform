@@ -15,6 +15,7 @@ import {
   SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
   SR_LIVE_FINANCE_PARENT_TASK_ID,
   type PaymentScenarioReceipt,
+  type RefundRecordEvidence,
   type SrLiveFinanceEvidenceBundle,
 } from "./evidence";
 
@@ -48,6 +49,8 @@ interface FieldMove {
   from: readonly string[];
   /** Receipt flag that must be `true` for the value to describe this field. */
   statedBy?: string;
+  /** When `true`, an explicitly recorded `null` is kept rather than reported missing. */
+  allowNull?: boolean;
 }
 
 const SAME_ORDER = "productOrder/sameOrderAndPaymentLinked";
@@ -65,7 +68,7 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
     from: ["productOrder/paymentMethodId"],
   },
   { to: "productOrder/cardLast4", from: [`${STEP_CARD}/card_last4`] },
-  { to: "productOrder/currency", from: [] },
+  { to: "productOrder/currency", from: ["productOrder/currency"] },
   { to: "productOrder/amountMinor", from: [`${STEP_CAPTURE}/amountMinor`] },
   { to: "productOrder/amountTwd", from: [`${STEP_CAPTURE}/amountTwd`] },
   {
@@ -98,7 +101,10 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
     to: "callbackDelivery/merchantMemberIdMatches",
     from: [`${STEP_3DS}/merchantMemberId_matches`],
   },
-  { to: "callbackDelivery/replayCount", from: [] },
+  {
+    to: "callbackDelivery/replayCount",
+    from: ["callbackDelivery/replayCount"],
+  },
   {
     to: "callbackDelivery/bindingCallbackReplayIdempotent",
     from: [`${STEP_CARD}/bindingCallbackReplayIdempotent`],
@@ -114,8 +120,12 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
 
   // The capture journal outcome is not a substitute for `status`: the product
   // derives it from the ledger decision and stores `pending` as `unknown`.
-  { to: "paymentOutcome/status", from: [] },
-  { to: "paymentOutcome/errorCode", from: [] },
+  { to: "paymentOutcome/status", from: ["paymentOutcome/status"] },
+  {
+    to: "paymentOutcome/errorCode",
+    from: ["paymentOutcome/errorCode"],
+    allowNull: true,
+  },
   {
     to: "paymentOutcome/providerCaptureRef_sha12",
     from: [`${STEP_CAPTURE}/providerCaptureRef_sha12`],
@@ -132,8 +142,15 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
     to: "paymentOutcome/attemptCount",
     from: [`${STEP_CAPTURE}/attemptCount`],
   },
-  { to: "paymentOutcome/readbackCount", from: [] },
-  { to: "paymentOutcome/nextOperation", from: [] },
+  {
+    to: "paymentOutcome/readbackCount",
+    from: ["paymentOutcome/readbackCount"],
+  },
+  {
+    to: "paymentOutcome/nextOperation",
+    from: ["paymentOutcome/nextOperation"],
+    allowNull: true,
+  },
 
   {
     to: "dualLedger/chargeRecord/orderId",
@@ -226,10 +243,64 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
 const CAPTURE_CALL_FIELDS = ["calls/08_capture_with_card_id/totalAmount"];
 
 /**
- * The evaluator accepts a refund record only with this key, which the recorder
- * never saves. The refund facts stay in the scenario's steps, calls and summary.
+ * Fields the evaluator needs for a separate refund record. The refund stays in
+ * `refundRecord` only and never substitutes for retry_capture, issuer or ERP.
  */
-const UNRECORDED_REFUND_FIELD = "refundRecord/refundIdempotencyKey";
+const REFUND_FIELDS: readonly FieldMove[] = [
+  { to: "candidateSha", from: ["candidateSha"] },
+  { to: "orderId", from: ["productOrder/orderId"] },
+  { to: "paymentId", from: ["productOrder/paymentId"] },
+  {
+    to: "controllerEndpoint",
+    from: [`${STEP_REFUND}/controllerEndpoint`, "refund/controllerEndpoint"],
+  },
+  {
+    to: "refundIdempotencyKey",
+    from: [
+      `${STEP_REFUND}/refundIdempotencyKey`,
+      "refund/refundIdempotencyKey",
+    ],
+  },
+  {
+    to: "controllerHttpStatus",
+    from: [
+      `${STEP_REFUND}/controllerHttpStatus`,
+      "refund/controllerHttpStatus",
+    ],
+    allowNull: true,
+  },
+  {
+    to: "refundReplayHttpStatus",
+    from: [`${STEP_REFUND}/refundReplayHttpStatus`],
+    allowNull: true,
+  },
+  {
+    to: "dbChargeStatusAfterRefund",
+    from: [`${STEP_REFUND}/dbChargeStatusAfterRefund`],
+    allowNull: true,
+  },
+  {
+    to: "dbBillingStatusAfterRefund",
+    from: [`${STEP_REFUND}/dbBillingStatusAfterRefund`],
+    allowNull: true,
+  },
+  {
+    to: "dbRefundJournalOutcome",
+    from: [`${STEP_REFUND}/dbRefundJournalOutcome`],
+    allowNull: true,
+  },
+  {
+    to: "providerRefundRef_sha12",
+    from: [`${STEP_REFUND}/providerRefundRef_sha12`],
+    allowNull: true,
+  },
+  {
+    to: "errorCode",
+    from: [`${STEP_REFUND}/errorCode`],
+    allowNull: true,
+  },
+  { to: "classification", from: ["refund/classification"] },
+];
 
 const PROVENANCE_FIELDS = [
   "candidateSha",
@@ -358,11 +429,11 @@ function buildSuccessScenario(receipt: JsonObject): {
   }
 
   const missingFields: string[] = [];
-  for (const { to, from, statedBy } of SUCCESS_FIELDS) {
+  for (const { to, from, statedBy, allowNull } of SUCCESS_FIELDS) {
     const stated = statedBy === undefined || read(receipt, statedBy) === true;
     const source = from.find((candidate) => didStepRun(receipt, candidate));
     const value = stated && source ? read(receipt, source) : undefined;
-    if (value === undefined || value === null) {
+    if (value === undefined || (!allowNull && value === null)) {
       missingFields.push(toDotted(to));
     } else {
       write(scenario, to, value);
@@ -375,6 +446,30 @@ function buildSuccessScenario(receipt: JsonObject): {
   );
   return {
     scenario: scenario as unknown as PaymentScenarioReceipt,
+    missingFields,
+  };
+}
+
+function buildRefundRecord(receipt: JsonObject): {
+  refundRecord: RefundRecordEvidence | null;
+  missingFields: string[];
+} {
+  const record: JsonObject = {};
+  const missingFields: string[] = [];
+  for (const { to, from, allowNull } of REFUND_FIELDS) {
+    const source = from.find((candidate) => didStepRun(receipt, candidate));
+    const value = source ? read(receipt, source) : undefined;
+    if (value === undefined || (!allowNull && value === null)) {
+      missingFields.push(`refundRecord.${toDotted(to)}`);
+    } else {
+      write(record, to, value);
+    }
+  }
+  return {
+    refundRecord:
+      missingFields.length === 0
+        ? (record as unknown as RefundRecordEvidence)
+        : null,
     missingFields,
   };
 }
@@ -407,6 +502,10 @@ export function convertStageReceipt(
     refusalCodes.length === 0 && recordsCapture
       ? buildSuccessScenario(receipt)
       : null;
+  const refund =
+    success && read(receipt, "acceptance/refund_recorded") === true
+      ? buildRefundRecord(receipt)
+      : null;
 
   const bundle = {
     schema: SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
@@ -420,7 +519,7 @@ export function convertStageReceipt(
     scenarios: success ? [success.scenario] : [],
     issuerEligibility: null,
     paymentRecovery: null,
-    refundRecord: null,
+    refundRecord: refund?.refundRecord ?? null,
     erpReconciliation: null,
     // Keeps the parts that are not moved inside the evaluator's leak scan.
     stageReceipt: receipt,
@@ -430,10 +529,7 @@ export function convertStageReceipt(
     bundle,
     refusalCodes,
     missingScenarioFields: success?.missingFields ?? [],
-    missingRefundFields:
-      success && read(receipt, "acceptance/refund_recorded") === true
-        ? [toDotted(UNRECORDED_REFUND_FIELD)]
-        : [],
+    missingRefundFields: refund?.missingFields ?? [],
     missingProvenanceFields,
   };
 }
