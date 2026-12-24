@@ -276,7 +276,7 @@ executeFault(ledger, runIdHash, trigger, boundaries, clock.now);
 | --------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `hangup`              | `hangup`          | `ended`：`callIdHash`                                                                                                         | [ua-caller.mjs](../scenario/ua-caller.mjs) 的 `hangup()`，觀測為 `ended`（BYE）或 `closed`                                               | 無。`closed` 沒有時間，由接線端在收到時以同一時鐘補上                                                         |
 | `barge_in`、`echo`    | `play`            | `started`：`callIdHash`、`sha256`，`atMs` 取 `startedAtMs`                                                                    | 同檔的 `play(media)` 與 `played`                                                                                                         | `played` 在音檔播完才送達，恢復期限須長於音檔。語料中沒有回音音檔，`play` 只接受已登錄的音檔                  |
-| `rtp_*`               | `apply`、`remove` | `affected`：`callIdHash`、`kind`、`direction`、`channelIdHash`、正整數 `affectedPackets`                                      | [run-pbx.mjs](../rtp/run-pbx.mjs) 的 `impair` 與 `restore`                                                                               | 沒有匯出，且不能直接沿用，見下                                                                                |
+| `rtp_*`               | `apply`、`remove` | `affected`：`callIdHash`、`kind`、`direction`、`channelIdHash`、正整數 `affectedPackets`                                      | [fault-rtp-controls.mjs](./fault-rtp-controls.mjs) 的 `createRtpFaultControls`                                                           | COMPOSE 提供埠號查詢函式 `rtpPort`，並在通話所在的網路命名空間執行指令，見下                                  |
 | `provider_disconnect` | `close`           | `closed`：`callIdHash`、`sessionIdHash`、`generation`、`connectionIdHash`                                                     | [provider 觀測](../../../../apps/voice-media-worker/src/providers/native-voice/native-provider-observation.ts)的 `provider_disconnected` | 沒有從外部關閉指定代次連線的入口。觀測只有連線雜湊，通話與代次須另外關聯                                      |
 | `api_timeout`         | `hold`            | `expired`：`callIdHash`、`sessionIdHash`、`generation`、`toolCallIdHash`、`operationRef`、`receiptId`，`heldReplies` 必須為 1 | [API 觀測](../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs)的 `createApiObserverCore().handleRequest`                    | 現有代理只能對兩種情境固定延遲。須在 `handleRequest` 完成與回覆送出之間加上扣留點，決定注入前也不能先送出回覆 |
 | `worker_restart`      | `stop`、`start`   | `exited` 與 `ready`：各自的 `workerIdHash`                                                                                    | [隔離實撥](../asterisk/isolated/run.mjs)的 `startWorker` 與程序結束事件                                                                  | 沒有匯出。程序識別的雜湊由接線端產生                                                                          |
@@ -297,12 +297,41 @@ executeFault(ledger, runIdHash, trigger, boundaries, clock.now);
 
 無法確認時一律用 `FaultExecutionUnknown`，不拋一般錯誤，因為帳本會把 `failed` 與 `cancelled` 的清場記為 `clean`。控制函式的原始錯誤與觀測內容可能帶有連線字串、帳密或原始通話識別，全部丟棄，只留 `<故障>_unconfirmed` 等固定代碼。成功時只回傳 `kind`、`atMs`、`affectedPackets`，以及 Worker 的兩個雜湊識別與就緒時間。
 
-**RTP 接線需要的介面。** `run-pbx.mjs` 的 `restore` 會執行 `nft flush ruleset` 並刪除整個 `lo` 的 root qdisc，連其他故障的規則也一起清掉。正式接線須在隔離容器內另外提供：
+### RTP 故障的控制函式
 
-- `apply` 以 `claimId` 命名自己的 nft table，並依 `direction` 與 `channelIdHash` 只選那一個方向的 UDP 埠。現有規則同時命中兩個方向。
-- `remove` 只刪除該 `claimId` 的規則，讀回確認已不存在才回傳 `true`。同一個 `claimId` 可重複呼叫，也可能在 `apply` 還沒回覆時就被呼叫。`apply` 逾時後才完成的話，會再移除一次。
-- `affected` 讀該 table 的計數器，累積到判定所需的封包數才 resolve，因為之後會立即移除損傷。命中數只證明規則生效，實際遺失、抖動與重排仍由 `mediaCapture` 判定。
-- 抖動與重排都要用 `lo` 的 root qdisc，現有寫法不能同時存在。兩者須錯開執行，或共用一個 qdisc 並分開 band。
+[fault-rtp-controls.mjs](./fault-rtp-controls.mjs) 的 `createRtpFaultControls` 提供三種 RTP 故障的 `apply`、`affected` 與 `remove`，展開後直接放進 `controls`。[run-pbx.mjs](../rtp/run-pbx.mjs) 的 `restore` 會清掉所有規則，不可用在這裡。
+
+```js
+const execute = promisify(execFile);
+const run = async (file, args) =>
+  (await execute(file, args, { timeout: 2000 })).stdout;
+const rtpPort = ({ direction, channelIdHash }) =>
+  ports.get(channelIdHash)?.[direction];
+const rtp = createRtpFaultControls({ clock, run, rtpPort });
+const boundaries = createFaultBoundaries({
+  controls: { ...others, ...rtp },
+  clock,
+});
+```
+
+COMPOSE 須提供的選項：
+
+| 選項                   | 要求                                                                                                                                                                                                          |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rtpPort`              | 收到 `{ direction, channelIdHash }`，回傳該方向封包的目的 UDP 埠，可為 Promise。`caller` 是 PBX 在 SDP 應答中的埠，`callee` 是 UA 在 SDP 提案中的埠。每個埠只能屬於一個通道的一個方向。不知道時不回傳，不可猜 |
+| `run`                  | 以 `(file, args)` 執行 `nft` 或 `tc`，不經 shell，回傳 stdout。失敗須拒絕。程序真正結束後才可 settle，所以要自帶逾時。須在通話所在的隔離網路命名空間執行，且有 `CAP_NET_ADMIN`                                |
+| `clock`                | 與 `createFaultBoundaries` 相同                                                                                                                                                                               |
+| `requiredPackets` 選填 | 各故障需命中的封包數，預設 `rtp_loss` 3、`rtp_jitter` 10、`rtp_reorder` 3                                                                                                                                     |
+
+- **範圍。** 每次注入有自己的 nft table，名稱是 `fault_` 加上 `claimId`（`-` 換成 `_`），只比對一個 UDP 目的埠。丟包每 16 包丟 1 包，重排每 16 包讓 1 包晚 50 ms，抖動讓每包晚 32 至 48 ms。
+- **拒絕。** `claimId` 或埠號格式不符、查不到埠、`claimId` 已用過、`lo` 的 root qdisc 已被占用，都以 `FaultExecutionCancelled` 拒絕，不留下任何改動。抖動與重排都要用 root qdisc，不能同時執行。丟包不需要，可與兩者並行。
+- **移除。** `remove` 先等 `apply` 已送出的指令結束，再刪除自己的項目，讀回確認後才回傳 `true`。讀不到或仍存在時拋錯，可以再呼叫。qdisc 以由 `claimId` 算出的 handle 識別，核心只會刪除 handle 相符的那一個。
+- **排空。** `affected` 數到的封包可能還在 netem 佇列裡，直接刪除 qdisc 會把它們變成遺失。`remove` 因此先取消延遲並等佇列清空，且不讓新封包超前。
+- **命中數只證明規則生效。** 實際遺失、抖動與重排仍由 `mediaCapture` 判定。
+
+以 20 ms 一包計，丟包與重排約需 0.9 秒才命中 3 包，抖動約需 0.25 秒。移除在實跑中最長 123 ms。`recoveryTimeoutMs` 與 `cleanupTimeoutMs` 須留有餘裕。
+
+**已知限制。** 裝上或刪除 root qdisc 時，核心會短暫丟棄 `lo` 上所有送出的封包，其他通道與 TCP 連線也包括在內。以每約 12 µs 一包的流量量測各 60 次，新增最長 0.02 ms，刪除中位數 0.4 ms、最長 3.7 ms。每次抖動或重排因此可能讓任一路另外遺失封包。丟包故障不換 qdisc，沒有這個問題。若原卡不能接受，須在通話開始前就裝好共用的 qdisc，這會改變「root qdisc 已被占用就拒絕」的規則。
 
 ## 正式讀回與判定範圍
 
@@ -1126,3 +1155,54 @@ timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-boundaries{,.test}.
 ```
 
 合併後交回 `VOICE-E2E-FAULT-001`，由原卡依上表補齊控制函式，並在 `VOICE-E2E-COMPOSE-001` 的唯一入口接線。原卡仍須在 `VOICE-E2E-SCENARIO-001` 完成後，於授權的隔離 hosted 環境實測，並以同一通電話的資料庫收據核對恢復。本卡的離線結果不能登錄任何驗收鍵。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
+
+### VOICE-E2E-FAULT-001-DEV-14 RTP 故障的控制函式
+
+起步基準為 `origin/dev` 的 `76c5d23ec020c37f448f1716a737cfa7f2ca0929`，包含 `970bc77e73183c6284a512f171100bbebb366b3f`（DEV-13）。當時沒有同範圍的 PR。介面見 [RTP 故障的控制函式](#rtp-故障的控制函式)。
+
+[離線測試](./fault-rtp-controls.test.mjs)以模擬的 `nft`、`tc` 與封包執行，注入都經由 `scheduleFaults` 與 `executeFault`。[run-rtp-controls-isolated.sh](./run-rtp-controls-isolated.sh) 在只有 loopback 的唯讀容器執行同檔的隔離案例，使用真的 `nft`、`tc` 與兩個通道、四路 RTP 格式的 UDP 封包。隔離案例只在該容器內登記，一般執行不會出現，也不計為略過。
+
+| 驗收項                     | 離線核對                                                                                                                                | 隔離實跑                                                                                                                    |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 只影響指定方向與通道       | 三種各試兩個方向。只有指定的埠受影響，table 名稱對應 `claimId`                                                                          | 18 次注入都只影響指定的埠。丟包共少 18 包，重排共晚到 18 包，抖動每次有 11 或 12 包延遲。其他三路共 3603 包，沒有遺失或重排 |
+| 移除只動自己的項目並讀回   | 兩個 `claimId` 並存時只刪一個。刪除失敗、謊報成功、讀回失敗、輸出截斷時都不回傳 `true`，恢復後可再移除。另一個程序也能依 `claimId` 移除 | 每次注入前後，全部規則與 qdisc 的文字相同，包含別人的兩個 table 與 `clsact`                                                 |
+| 重複移除與提早移除         | 在 `apply` 的每一道指令執行中移除，試過正常回覆、遺失回覆與沒有執行。`apply` 超過兩個期限才結束時也會清掉                               | 三次實跑共在 270 個時點移除，其中 205 次早於 `apply` 完成。每次再移除一遍，都沒有殘留                                       |
+| root qdisc 被占用          | 別人的 qdisc 即使 handle 與自己的相同也不動。檢查後才出現的也不取代。抖動與重排同時要求時，後到者沒有任何改動                           | 別人的 qdisc 在兩次拒絕與一次丟包前後文字相同。兩個獨立實例同時搶用 30 次，每次恰有一方被拒絕                               |
+| 命中足夠才完成、中止即停讀 | 差一包時維持 `pending`。沒有封包時到期限轉為 `unknown` 並移除。中止發生在規則建立前、等待中或讀取中，之後都不再讀取                     | 三種的命中數都達到預設值                                                                                                    |
+| 執行前拒絕                 | 12 種無效或失敗的埠號查詢與 10 種無效 `claimId` 都沒有執行 `apply` 的任何指令                                                           | 不適用                                                                                                                      |
+| 清理                       | 沒有殘留計時、table 或 qdisc                                                                                                            | 結束後規則、qdisc、程序、socket 與容器都已清掉，主機 `lo` 的 qdisc 不變                                                     |
+
+Node.js v22.23.2，於本 VM 執行。faults 全套應跑 475、實跑 475、通過 475，失敗、取消、略過與 todo 均為 0，其中本測試 33、原有 442，原有測試檔沒有修改。逐一破壞 66 處實作，測試每次都失敗。隔離實跑在 commit `1dddad6dac1ac01a5c1611b0fa86911022347349` 執行三次，每次 11 案，共 33 通過、0 失敗、0 略過。之後只修改本文件。環境為 nftables 1.0.9、iproute2 6.1.0、Linux 7.0.0-1021-gcp。真核心上另外破壞三處：不排空時抖動少 2 包，重排的最後一包變成遺失。不保持順序時抖動多出重排。同時命中兩個方向時六案全部失敗。
+
+原始輸出在主工作目錄的 `.local/voice-e2e-fault-001-dev-14/`：
+
+| 檔案                                   | sha256                                                             |
+| -------------------------------------- | ------------------------------------------------------------------ |
+| `run-1/run.log`                        | `d7a4f1b5c35acbf80d25a681591a93988563dffe95ef65cbfb1041cfbf323fca` |
+| `run-1/measurements.json`              | `3e5673e7de6a4b6e58ecdd490e948f9614789c775da0dbd8484d0f0586b71355` |
+| `run-2/run.log`                        | `896a01b643152ffe32f17ab141c315f1e4539600eed10994fc543ee406056755` |
+| `run-2/measurements.json`              | `385fc92d80f7d9bf75e91c913551a70eddf83132d06e4d3075c283ccda024373` |
+| `run-3/run.log`                        | `d17f70d78f71648fdc90c2c3032010f617ca3ca2954209335600990334fc1e9e` |
+| `run-3/measurements.json`              | `8a7acb7acdf34c05673965cbe24eb51410abb369f56aa73bd0fb0144c3df1106` |
+| `swap-window/output.txt`               | `7af14460c54a1617e50a2a637c81c11162541e69db7437ee8b24ad90370c8c7c` |
+| `jitter-judge/output.jsonl`            | `523f74460acfc402fd6274f0efe31f964fe443a0f6d74bec6ccbff5f37b59b34` |
+| `kernel-mutations/no-drain.log`        | `e6d43c8487710ec77fbeed798d594f670aaa000c0bd413895b3abf0864408713` |
+| `kernel-mutations/unordered-drain.log` | `9f5a6efb56c073c41aedbadf900a27806be23a44aab269c4c1448a5c36566666` |
+| `kernel-mutations/wrong-port.log`      | `a596289f78a2562e0dd2f0aa07fd20deabea7941aacfa0cc6f06e3de145c3ea1` |
+| `trial-1/run.log`                      | `91694038b8ce5d7a9bf056e8b0ba2d600c5e4bdb3763a9911da983fa8d9c1362` |
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-rtp-controls.test.mjs"
+timeout -k 5s 400s node --test --test-concurrency=4 --test-reporter=spec "$faults"/*.test.mjs
+"$faults/run-rtp-controls-isolated.sh" NEW_PRIVATE_EVIDENCE_DIRECTORY
+pnpm exec eslint --max-warnings=0 "$faults"
+pnpm exec prettier --check "$faults"/fault-rtp-controls{,.test}.mjs "$faults/README.md"
+```
+
+實跑另外發現兩件事，須由原卡處理：
+
+1. **抖動的正式判定無法用於真實封包。** [fault-media-evidence.mjs](./fault-media-evidence.mjs) 把超過 `1e-9` ms 的到達變化都算作抖動。封包只要有 1 µs 的自然變化，沒有注入時也會判為抖動成立，注入並恢復後則一律是 `missing_recovery_audio`。六次抖動實跑都是這個結果，丟包與重排的判定則全部通過。該檔不在本卡範圍，沒有修改。
+2. **換 root qdisc 會讓其他通道遺失封包。** 第一次試跑（`trial-1`）因此有一路少了 1 包。隔離測試現在只容許指令執行期間送出的封包遺失，並另外記錄。三次正式實跑都是 0 包。
+
+合併後交回 `VOICE-E2E-FAULT-001`，由 `VOICE-E2E-COMPOSE-001` 提供 `rtpPort` 與 `run` 並接線。這些封包不是通話，結果不能登錄 `repeatable_faults` 或 `durable_reconciliation`。兩者仍須以同一通電話實測，並核對資料庫收據。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
