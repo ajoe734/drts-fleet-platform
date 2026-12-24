@@ -500,6 +500,8 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       assert.equal(row.sent_sha256, null);
       assert.equal(row.api_decision, null);
       assert.equal(row.micros, unmeteredJudgmentMicros);
+      // At once, not when the worker's own 10 s for a judgment are over.
+      assert(row.closed_ms - row.opened_ms < 5_000);
     }
     assert.equal(result.complete, false);
   });
