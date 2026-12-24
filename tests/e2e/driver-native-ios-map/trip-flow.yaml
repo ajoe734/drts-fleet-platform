@@ -1,0 +1,207 @@
+# One scenario per run; run-simulator.sh passes SCENARIO, CONTROL, and BUILD_VARIANT.
+# Request order and marker evidence are judged by local-service.mjs, not here.
+appId: com.cctechsupport.drts.driver
+name: driver-native-ios-map
+---
+# --- 1. Formal device registration and opening the Trip screen ----------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'driver_register_and_open_trip'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible: 登記手機號碼
+          timeout: 90000
+      - scrollUntilVisible:
+          element: 登記手機號碼
+          timeout: 30000
+      - tapOn: 登記手機號碼
+      - inputText: "0900000123"
+      - scrollUntilVisible:
+          element: 裝置註冊碼
+          timeout: 30000
+      - tapOn: 裝置註冊碼
+      - inputText: "654321"
+      - hideKeyboard
+      - scrollUntilVisible:
+          element: 註冊此裝置
+          timeout: 30000
+      - tapOn: 註冊此裝置
+      - evalScript: ${http.get(CONTROL + '/wait/registered')}
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 60000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 行程地圖
+          timeout: 60000
+      - scrollUntilVisible:
+          element: 台北市信義區市府路 45 號（模擬上車點）
+          timeout: 30000
+      - takeScreenshot: driver_register_and_open_trip
+
+# --- 2. Map provider & pickup/dropoff markers with valid coordinates ----------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'trip_map_with_coordinates'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 停靠點地圖
+          timeout: 60000
+      - runFlow:
+          when:
+            true: ${BUILD_VARIANT == 'apple_map'}
+          commands:
+            - assertVisible: Apple 地圖
+            - assertNotVisible: Google 地圖
+      - runFlow:
+          when:
+            true: ${BUILD_VARIANT == 'google_map_test_key'}
+          commands:
+            - assertVisible: Google 地圖
+            - assertNotVisible: Apple 地圖
+      # Probe whether markers are directly readable from the accessibility tree.
+      - runFlow:
+          when:
+            visible: "1. 上車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_pickup_a11y')}
+      - runFlow:
+          when:
+            visible: "2. 下車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_dropoff_a11y')}
+      # Capture screenshot while the native MapView is fully visible in viewport.
+      - takeScreenshot: trip_map_with_coordinates
+      - scrollUntilVisible:
+          element: 台北市信義區市府路 45 號（模擬上車點）
+          timeout: 30000
+      - assertVisible: 25.033964, 121.564468
+      - assertVisible: 座標可導航
+      - assertVisible: 用 Google 導航到上車點
+      - assertVisible: 用 Apple 導航到上車點
+      - scrollUntilVisible:
+          element: 台北市中正區北平西路 3 號（模擬下車點）
+          timeout: 30000
+      - assertVisible: 25.047924, 121.517081
+      - assertVisible: 用 Google 導航到下車點
+      - assertVisible: 用 Apple 導航到下車點
+      # Scroll back so the post-scenario hierarchy dump captures MapView bounds.
+      - scrollUntilVisible:
+          element: 停靠點地圖
+          direction: UP
+          timeout: 30000
+
+# --- 3. Google navigation opens simulated www.google.com/maps/dir/ ------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'navigation_google_maps'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - scrollUntilVisible:
+          element: 用 Google 導航到上車點
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_google_nav')}
+      - tapOn: 用 Google 導航到上車點
+      - evalScript: ${http.get(CONTROL + '/wait/google_nav')}
+      - extendedWaitUntil:
+          visible: 25.033964,121.564468
+          timeout: 60000
+      - takeScreenshot: navigation_google_maps
+
+# --- 4. Apple navigation opens Apple Maps with dropoff coordinates ------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'navigation_apple_maps'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - scrollUntilVisible:
+          element: 用 Apple 導航到下車點
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
+      - tapOn: 用 Apple 導航到下車點
+      - tapOn:
+          text: Continue
+          optional: true
+      - tapOn:
+          text: Not Now
+          optional: true
+      - tapOn:
+          text: Allow While Using App
+          optional: true
+      - extendedWaitUntil:
+          notVisible: 行程地圖
+          timeout: 30000
+      - takeScreenshot: navigation_apple_maps
+
+# --- 5. Missing coordinates hide nav buttons and keep trip action working -----
+- runFlow:
+    when:
+      true: ${SCENARIO == 'trip_missing_coordinates_and_action'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 上下車點還沒有座標
+          timeout: 60000
+      - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Apple 地圖
+      - assertNotVisible: Google 地圖
+      - assertNotVisible: Google 導航
+      - assertNotVisible: Apple 導航
+      - scrollUntilVisible:
+          element: 新北市板橋區縣民大道二段 7 號（模擬缺座標上車點）
+          timeout: 30000
+      - assertVisible: 缺少座標
+      - assertVisible: 這個地點沒有座標，請聯絡派車台。
+      - scrollUntilVisible:
+          element: 新北市中和區中山路二段 291 號（模擬缺座標下車點）
+          timeout: 30000
+      - assertNotVisible: Google 導航
+      - assertNotVisible: Apple 導航
+      - evalScript: ${http.get(CONTROL + '/mark/tap_trip_action')}
+      - tapOn: 前往接送點
+      - extendedWaitUntil:
+          visible: 成功
+          timeout: 30000
+      - tapOn: OK|好|確定
+      - extendedWaitUntil:
+          visible: 抵達上車點
+          timeout: 30000
+      - takeScreenshot: trip_missing_coordinates_and_action
