@@ -28,7 +28,18 @@ type Row = Record<string, unknown> & {
   resolvedLocation: { address: Record<string, unknown> } | null;
 };
 
-export function startCall(stops: Stops) {
+export interface CallOptions {
+  orderId?: string;
+  /** Fields of the stored order, e.g. a known cancellation fee. */
+  order?: Record<string, unknown>;
+  /** A customer case that this call may add to. */
+  caseRef?: string;
+}
+
+export function startCall(
+  stops: Stops,
+  { orderId = ORDER_ID, order = {}, caseRef = "" }: CallOptions = {},
+) {
   const places = Object.values(stops).map((stop) => stop.place);
   const geo = {
     health: () => ({ status: "healthy", failClosed: false, mode: "external" }),
@@ -93,6 +104,7 @@ export function startCall(stops: Stops) {
         [...rows.values()].find((r) => r.pickupPlan?.pickupPointRef === ref),
       ),
     listActiveIdentityGrants: async () => [],
+    listCallResourceLinks: async () => [{ resourceRef: caseRef }],
     createOrGetTaskIntent: async (input: Record<string, unknown>) => ({
       intentId: "intent-1",
       status: "drafting",
@@ -115,9 +127,10 @@ export function startCall(stops: Stops) {
       locationService: new VoiceLocationService(geo),
       ownedMobility: {
         getOrderForRead: async () => ({
-          orderId: ORDER_ID,
+          orderId,
           status: "created",
           aggregateVersion: 1,
+          ...order,
         }),
       },
     } as never,
@@ -153,7 +166,7 @@ export function startCall(stops: Stops) {
         inputEpoch: 1,
         lastProcessedInputSequence: 1,
       },
-      authorizedOrderIds: [ORDER_ID],
+      authorizedOrderIds: [orderId],
       verifiedCallScope: null,
       signal: new AbortController().signal,
     });

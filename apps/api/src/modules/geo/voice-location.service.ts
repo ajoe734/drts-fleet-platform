@@ -163,8 +163,8 @@ const RELATION_QUERY_CUES: Record<string, string> = {
 const VERIFIABLE_RELATIONS = new Set(Object.keys(RELATION_QUERY_CUES));
 
 /** One passenger note as the caller hears it. `must` is the part that has to
- * be read however little time is left: a mobility need, or a road, number or
- * district that the selected address does not contain. */
+ * be read however little time is left: a mobility need, or every clause with a
+ * road, number or district that the selected address does not contain. */
 export interface SpokenNote {
   text: string;
   must: string;
@@ -185,11 +185,8 @@ const NUMERAL_CHARS = "\\d零〇一二兩三四五六七八九十百千";
 const ADDRESS_PART = `(?:大道|(?<![馬鐵網])路|街|[${NUMERAL_CHARS}][段巷弄號樓](?:之[${NUMERAL_CHARS}]+)?|(?<![超夜菜都城市社園特])[市縣區鄉鎮])`;
 const ADDRESS_UNIT = new RegExp(ADDRESS_PART, "u");
 const NUMBER_FOLLOWS = new RegExp(`^之?[${NUMERAL_CHARS}]`, "u");
-// With up to 8 characters of lead-in, since a road name has no left edge.
-const ADDRESS_FRAGMENTS = new RegExp(
-  `[^，]{0,8}${ADDRESS_PART}(?:[^，]{0,6}?${ADDRESS_PART})*`,
-  "gu",
-);
+/** Loose on purpose: a false match only reads more of the caller's words. */
+const NEGATION = /[不別勿沒非]|避開|除了/u;
 
 function arabic(run: string) {
   const text = run.replace(/〇/g, "零").replace(/兩/g, "二");
@@ -250,10 +247,11 @@ function covers(whole: string, part: string) {
 
 /** The part of a passenger's words that the address does not already say. The
  * address is read right before it, so a repeated lead-in can go. Anything in
- * the middle stays: 「不要停中山路」 must not become 「不要停」. */
+ * the middle stays: 「不要停中山路」 must not become 「不要停」. What a negation
+ * lists stays with it: 「不要停在中正路、中山路」. */
 function newInformation(address: string, words: string) {
   return words
-    .split(/[、，,。；;\n]+/u)
+    .split(NEGATION.test(words) ? /[，,。；;\n]+/u : /[、，,。；;\n]+/u)
     .map((clause) => {
       const text = clause.trim();
       if (covers(address, comparable(text))) return "";
@@ -288,13 +286,6 @@ function spokenNotes(
   },
 ): SpokenNote[] {
   const said = comparable(address);
-  const words = (label: string, value: string) => {
-    const text = newInformation(said, value);
-    return {
-      text: text && label + text,
-      must: (text.match(ADDRESS_FRAGMENTS) ?? []).join("…"),
-    };
-  };
   const newRoads = notes.roads.filter(
     (road) =>
       !(ADDRESS_UNIT.test(road) ? [""] : ["路", "街", "大道"]).some((unit) =>
@@ -304,10 +295,25 @@ function spokenNotes(
   // Two roads name a crossing. Reading only the one that the address lacks
   // would sound like a different road instead, so they are read together.
   const road = newRoads.length ? `道路：${notes.roads.join("／")}` : "";
+  const entrance = newInformation(said, notes.entrance);
+  const landmark = newInformation(said, notes.landmark);
+  // Whole clauses only. Part of 「不要停在全家門口那邊的中正路」 says the
+  // opposite, and so does another place without the 「不要停」 next to it.
+  const elsewhere = !!road || ADDRESS_UNIT.test(`${entrance}，${landmark}`);
+  const words = (label: string, text: string) => ({
+    text: text && label + text,
+    must: text
+      .split("，")
+      .filter(
+        (clause) =>
+          ADDRESS_UNIT.test(clause) || (elsewhere && NEGATION.test(clause)),
+      )
+      .join("，"),
+  });
   const list = [
     { text: notes.relation ?? "", must: "" },
-    words("", notes.entrance),
-    words("地標：", notes.landmark),
+    words("", entrance),
+    words("地標：", landmark),
     { text: road, must: road },
     ...[...new Set(notes.needs)].map((need) => ({ text: need, must: need })),
   ].filter((note) => note.text);

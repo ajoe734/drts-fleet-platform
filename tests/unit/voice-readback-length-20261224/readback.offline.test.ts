@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   voiceToolExecutionResultSchema,
   type VoiceLocationClues,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import {
   estimateReadbackMs,
@@ -193,6 +194,97 @@ describe("what contradicts the address is always read", () => {
   });
 });
 
+/** Clauses that mean something else once a part of them is missing. */
+const WHOLE_CLAUSES = [
+  "不要停在全家門口那邊的中正路",
+  "我不是在很多人排隊的中正路二百號",
+  "不要開進全家旁邊那條很窄的中正路",
+  "在捷運中壢站5號出口的手扶梯旁邊等",
+  "在很大間的家樂福對面的中正路口等車",
+  "不要停在全家門口、很多人排隊的中正路",
+  // The address is on 中山路, so this contradicts it too.
+  "不要停在很多人排隊的中正路、中山路",
+];
+
+describe("a shortened note is never cut inside a clause", () => {
+  /** Every parenthesis of the readback, in order: pickup, then dropoff. */
+  const notesIn = (heard: string) =>
+    [...heard.matchAll(/（乘客描述：([^）]*)）/gu)].map((match) => match[1]);
+
+  const paths: [string, (stops: Stops) => Promise<VoiceToolExecutionResult>][] =
+    [
+      ["booking", async (stops) => (await book(stops, SCHEDULED)).result],
+      ["change", (stops) => change(stops)],
+    ];
+  describe.each(paths)("%s", (_, prepare) => {
+    async function heardFor(stops: Stops) {
+      const result = await prepare(stops);
+      expect(result.outcome, JSON.stringify(result)).toBe("ok");
+      const heard = String(result.data.authoritative_readback);
+      expect(estimateReadbackMs(heard)).toBeLessThanOrEqual(MAX_READBACK_MS);
+      expect(heard).toContain("其他描述會交給司機。");
+      return notesIn(heard);
+    }
+
+    it.each(WHOLE_CLAUSES)("reads all of %s", async (words) => {
+      // Shortened because of the other stop, then because of its own length.
+      for (const entrance_description of [words, `${LONG.pickup}，${words}`])
+        expect(
+          await heardFor(
+            trip({ entrance_description }, { landmark: LONG.dropoff }),
+          ),
+        ).toEqual([words]);
+    });
+
+    it.each<[string, VoiceLocationClues, string]>([
+      [
+        "in the clause before",
+        { entrance_description: `不要停那裡，${LONG.pickup}，中正路` },
+        "不要停那裡，中正路",
+      ],
+      [
+        "in the clause after",
+        { entrance_description: `${LONG.pickup}，中正路那邊，不要停` },
+        "中正路那邊，不要停",
+      ],
+      [
+        "in another clue",
+        {
+          entrance_description: `${LONG.pickup}，不要停在中正那邊`,
+          road_names: ["中正路"],
+        },
+        "不要停在中正那邊、道路：中正路",
+      ],
+    ])("keeps the negation %s", async (_name, clues, said) => {
+      expect(await heardFor(trip(clues, { landmark: LONG.dropoff }))).toEqual([
+        said,
+      ]);
+    });
+
+    it("leaves out a clause that cannot be read whole", async () => {
+      expect(
+        await heardFor(
+          trip(
+            { entrance_description: "大樓旁邊的便利商店門口人太多了不要停" },
+            { landmark: LONG.dropoff },
+          ),
+        ),
+      ).toEqual([]);
+    });
+
+    it("asks for shorter words when a required clause is too long", async () => {
+      const result = await prepare(
+        trip({ entrance_description: `不要停在${LONG.pickup}的中正路` }),
+      );
+      expect(result).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "readback_too_long" },
+        suggested_next_actions: ["resolve_location", "request_handoff"],
+      });
+    });
+  });
+});
+
 describe("the readback fits, and never by leaving out a required detail", () => {
   const longer = {
     pickup: "桃園市大園區航站南路十五號第二航廈三樓出境大廳",
@@ -297,24 +389,82 @@ describe("the readback fits, and never by leaving out a required detail", () => 
   });
 });
 
-describe("changing a booking", () => {
-  async function change(stops: Stops, over: Record<string, unknown> = {}) {
-    const call = startCall(stops);
-    const pickup = await call.stop("pickup");
-    const dropoff = await call.stop("dropoff");
-    return call.tool({
-      name: "prepare_booking_change",
-      args: {
-        booking_ref: ORDER_ID,
-        changes: {
-          pickup_location_ref: pickup.ref,
-          dropoff_location_ref: dropoff.ref,
-          ...over,
-        },
-      },
-    });
-  }
+/** Order and case numbers that take the longest to read. The estimate counts
+ * a digit as up to two syllables, a letter as one. The first two are the
+ * order that the review of 06ac0fcd1 could not cancel, and the worst case. */
+const SLOWEST_UUID = "99999999-9999-4999-8999-999999999999";
+const SLOW_ORDERS = [
+  "voice-30476a24-968f-4c1e-aa19-648064232839",
+  `voice-${SLOWEST_UUID}`,
+  SLOWEST_UUID,
+];
 
+describe("a long order or case number never blocks a request", () => {
+  it.each(
+    SLOW_ORDERS.flatMap((orderId) =>
+      [undefined, 0, 99_999_999].map((fee) => [orderId, fee] as const),
+    ),
+  )("cancels %s with fee %s", async (orderId, fee) => {
+    const call = startCall(trip(), {
+      orderId,
+      order: { cancellationFeeMinor: fee },
+    });
+    const result = await call.tool({
+      name: "prepare_booking_cancellation",
+      args: { booking_ref: orderId },
+    });
+    expect(result.outcome, JSON.stringify(result)).toBe("ok");
+    const heard = String(result.data.authoritative_readback);
+    expect(estimateReadbackMs(heard)).toBeLessThanOrEqual(MAX_READBACK_MS);
+    const code = orderId.slice(-8).split("").join(" ");
+    expect(heard).toBe(
+      `請確認是否取消訂單 ${code}：${String(result.data.policy_note)}`,
+    );
+    // Only the spoken words are short. The order itself is still exact.
+    expect(result.data.booking_ref).toBe(orderId);
+    expect(call.proposals).toMatchObject([
+      { payload: { bookingRef: orderId }, resourceRefs: [orderId] },
+    ]);
+  });
+
+  it.each([`PAX-${SLOWEST_UUID}`, `C-20261224-FS-${SLOWEST_UUID}`])(
+    "adds to case %s",
+    async (caseRef) => {
+      const result = await startCall(trip(), { caseRef }).tool({
+        name: "prepare_customer_case",
+        args: {
+          mode: "append",
+          category: "general_inquiry",
+          case_ref: caseRef,
+          description: LONG.pickup,
+        },
+      });
+      expect(result.outcome, JSON.stringify(result)).toBe("ok");
+      expect(
+        estimateReadbackMs(String(result.data.authoritative_readback)),
+      ).toBeLessThanOrEqual(MAX_READBACK_MS);
+    },
+  );
+});
+
+async function change(stops: Stops, over: Record<string, unknown> = {}) {
+  const call = startCall(stops);
+  const pickup = await call.stop("pickup");
+  const dropoff = await call.stop("dropoff");
+  return call.tool({
+    name: "prepare_booking_change",
+    args: {
+      booking_ref: ORDER_ID,
+      changes: {
+        pickup_location_ref: pickup.ref,
+        dropoff_location_ref: dropoff.ref,
+        ...over,
+      },
+    },
+  });
+}
+
+describe("changing a booking", () => {
   it("reads both new addresses, the time and the short order code", async () => {
     const result = await change(
       trip({ road_names: ["中山路"] }, { road_names: ["中央路"] }),

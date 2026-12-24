@@ -88,9 +88,11 @@ export function sayStop({ address, notes }: SpokenStop) {
 
 /**
  * Words a readback so that it fits. The fixed phrases give way first, then the
- * passenger's notes. Addresses, times, counts, needs and any detail that
- * contradicts the address are always complete, so the result can still be too
- * long: the caller must check it with estimateReadbackMs.
+ * passenger's notes, longest first. A note is read whole or reduced to its
+ * `must`, never cut: the words left over could mean the opposite. Addresses,
+ * times, counts, needs and any detail that contradicts the address are always
+ * complete, so the result can still be too long: the caller must check it with
+ * estimateReadbackMs.
  */
 export function fitReadback(
   body: (say: (stop: SpokenStop) => string, brief: boolean) => string,
@@ -105,9 +107,8 @@ export function fitReadback(
         address,
         notes: notes.map((note) => {
           if (note.text.length <= (max ?? Infinity)) return note;
-          const text = note.must || clip(note.text, max!);
-          shortened ||= text !== note.text;
-          return { ...note, text };
+          shortened ||= note.must !== note.text;
+          return { ...note, text: note.must };
         }),
       });
     const said = body(say, brief);
@@ -1012,7 +1013,7 @@ export class VoiceConfirmationService {
           ok: false,
           errorCode: "CAPABILITY_UNAVAILABLE",
           message:
-            "確認摘要太長，無法播放，尚未建立確認。請來電者改用較短的描述後重新準備，或轉人工協助。",
+            "確認摘要太長，無法播放，尚未建立確認。請重新準備一次；仍然太長時請轉人工協助。",
           unplayable: true,
         };
       }

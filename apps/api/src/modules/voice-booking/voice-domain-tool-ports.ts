@@ -155,6 +155,23 @@ const prepareTaskKinds = {
   prepare_callback: "callback",
 } as const;
 
+const SHORTER_STOP = {
+  how: "改用較短的地點描述或說明",
+  next: "resolve_location",
+} as const;
+/** What the caller can shorten when a summary is too long to play. The other
+ * summaries have a fixed wording, or are cut to fit. */
+const READBACK_REMEDY: Partial<
+  Record<
+    keyof typeof prepareTaskKinds,
+    { how: string; next: VoiceToolExecutionResult["tool"] }
+  >
+> = {
+  prepare_booking: SHORTER_STOP,
+  prepare_booking_change: SHORTER_STOP,
+  prepare_callback: { how: "改用較短的回撥時段", next: "prepare_callback" },
+};
+
 type CallbackQueueRow = {
   handoff_id: string;
   call_id: string;
@@ -264,6 +281,11 @@ const NEED_LABELS: Record<string, string> = {
   wheelchair: "輪椅",
   child_seat: "兒童座椅",
 };
+
+/** Same code as in the booking SMS, read character by character. A full order
+ * id alone can take more than half of the time. */
+const spokenOrder = (orderId: string) =>
+  [...buildOrderShortCode(orderId)].join(" ");
 
 const sayNeeds = (needs: readonly string[], brief: boolean) =>
   needs.map((need) => (brief && NEED_LABELS[need]) || need).join("、");
@@ -2801,18 +2823,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       tool,
       JSON.stringify([generation, trusted.executionRef]),
     );
+    const shorten = READBACK_REMEDY[tool];
     // The caller would hear silence instead of this summary.
     if (estimateReadbackMs(details.authoritativeReadback) > MAX_READBACK_MS)
       return {
         tool,
         outcome: "needs_input",
         error_message:
-          "這份確認摘要太長，無法在一次覆誦內播完，尚未建立提案。請來電者改用較短的地點描述或說明，更新後再準備一次；無法縮短時請轉人工。",
+          "這份確認摘要太長，無法在一次覆誦內播完，尚未建立提案。" +
+          (shorten
+            ? `請來電者${shorten.how}，再準備一次；無法縮短時請轉人工。`
+            : "請轉人工協助。"),
         data: { reason: "readback_too_long" },
         suggested_next_actions: [
-          tool === "prepare_booking" || tool === "prepare_booking_change"
-            ? "resolve_location"
-            : tool,
+          ...(shorten ? [shorten.next] : []),
           "request_handoff",
         ],
         correlation_ref: trusted.executionRef,
@@ -5051,9 +5075,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     } = args.changes;
     const pickup = updatedPickup && spokenStop(updatedPickup, "新的上車點");
     const dropoff = updatedDropoff && spokenStop(updatedDropoff, "新的下車點");
-    // Same code as in the booking SMS, read character by character. A full
-    // order id alone would take a third of the time.
-    const code = [...buildOrderShortCode(args.booking_ref)].join(" ");
+    const code = spokenOrder(args.booking_ref);
     const authoritativeReadback = fitReadback(
       (say, brief) => {
         const label = (full: string, short: string) =>
@@ -5259,7 +5281,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_booking_cancellation",
       taskRef,
     );
-    const authoritativeReadback = `請確認是否取消訂單 ${args.booking_ref}：${evaluation.policyNote}`;
+    const authoritativeReadback = `請確認是否取消訂單 ${spokenOrder(args.booking_ref)}：${evaluation.policyNote}`;
     const payload = {
       bookingRef: args.booking_ref,
       reason: args.reason ?? "passenger_requested",
