@@ -17953,6 +17953,36 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(okActionRequired.offlineCorrelationPassed).toBe(true);
       expect(okActionRequired.liveAcceptancePassed).toBe(false);
     });
+
+    it("accepts either boolean operationKey_present on a completed or action_required bind and rejects any other type", () => {
+      for (const bind of [
+        {},
+        {
+          status: "action_required",
+          db_bind_journal_outcome: "action_required",
+          db_psp_tokens_count_before_3ds: 0,
+        },
+      ]) {
+        const evaluate = (operationKey_present: unknown) =>
+          evaluateSrLiveFinanceEvidence(
+            makeStep05Bundle({ ...bind, operationKey_present }),
+            { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+          );
+        for (const value of [true, false]) {
+          const rep = evaluate(value);
+          expect(rep.scenarioResults.success.rejectionCodes).toEqual([]);
+          expect(rep.offlineCorrelationPassed).toBe(true);
+          expect(rep.liveAcceptancePassed).toBe(false);
+        }
+        for (const value of [null, "false", "true", 0, 1]) {
+          const rep = evaluate(value);
+          expect(rep.scenarioResults.success.rejectionCodes).toEqual([
+            "pax_source_step_mismatch",
+          ]);
+          expect(rep.offlineCorrelationPassed).toBe(false);
+        }
+      }
+    });
   });
 
   describe("CO. Round-16 Finding 6 — Explicit null orderResultMethod / interceptedMethod on passed 06 and browser callback", () => {

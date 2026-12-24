@@ -687,10 +687,12 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: moving fields", () => {
     ).toContain("productOrder.amountMinor");
   });
 
-  // Reported to SR-LIVE-FINANCE-001: these values are invented here. They show
-  // that nothing else in the receipt blocks `success`, and that the evaluator
-  // also rejects `operationKey_present: false`, which every real receipt holds.
-  it("shows exactly what stops a real successful receipt from correlating", () => {
+  // The product's bind response carries no operation key, so every real receipt
+  // holds `operationKey_present: false`. The values filled in here are invented:
+  // they show that only the unrecorded fields keep `success` from correlating.
+  function completedBundle(
+    edit: (scenario: Json) => void = () => {},
+  ): SrLiveFinanceEvidenceBundle {
     const { bundle } = convertStageReceipt(buildStageReceipt(), CANDIDATE_SHA);
     const scenario = bundle.scenarios[0] as unknown as Json;
     scenario.productOrder.currency = "TWD";
@@ -702,7 +704,8 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: moving fields", () => {
       nextOperation: null,
     });
     scenario.calls[0].fields.totalAmount = "85";
-    const completed = {
+    edit(scenario);
+    return {
       ...bundle,
       refundRecord: {
         candidateSha: CANDIDATE_SHA,
@@ -713,22 +716,24 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: moving fields", () => {
         ...stepOutcome(scenario, "09_refund_attempt"),
       },
     } as unknown as SrLiveFinanceEvidenceBundle;
-    const evaluate = () =>
-      evaluateSrLiveFinanceEvidence(completed, {
-        expectedCandidateSha: CANDIDATE_SHA,
-      });
+  }
+  const evaluateCompleted = (edit?: (scenario: Json) => void) =>
+    evaluateSrLiveFinanceEvidence(completedBundle(edit), {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+  const bindStep = (scenario: Json): Json =>
+    scenario.steps.find((entry: Json) => entry.name === "05_create_bind_card");
 
-    expect(evaluate().scenarioResults.success.rejectionCodes).toEqual([
-      "pax_source_step_mismatch",
-    ]);
-    stepOutcome(scenario, "05_create_bind_card").operationKey_present = true;
-    const report = evaluate();
+  it("correlates a real successful receipt once the unrecorded fields are filled", () => {
+    const report = evaluateCompleted((scenario) =>
+      expect(bindStep(scenario).outcome.operationKey_present).toBe(false),
+    );
     expect(report.scenarioResults.success).toMatchObject({
       valid: true,
       rejectionCodes: [],
     });
 
-    // Even then the refund only counts as a refund.
+    // The refund still only counts as a refund.
     expect(report.refundClassification).toMatchObject({
       category: "stage_refund_receipt_recorded",
       canSubstituteForRetryCapture: false,
@@ -743,6 +748,70 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: moving fields", () => {
         "erp_reconciliation_receipt_missing",
       ]),
     );
+  });
+
+  it("still accepts a bind response that carries an operation key", () => {
+    const report = evaluateCompleted(
+      (scenario) => (bindStep(scenario).outcome.operationKey_present = true),
+    );
+    expect(report.scenarioResults.success).toMatchObject({
+      valid: true,
+      rejectionCodes: [],
+    });
+  });
+
+  it.each<[value: unknown]>([
+    [null],
+    ["false"],
+    ["true"],
+    [""],
+    [0],
+    [1],
+    [[]],
+    [{}],
+  ])("refuses the non-boolean operationKey_present %j", (value) => {
+    const report = evaluateCompleted(
+      (scenario) => (bindStep(scenario).outcome.operationKey_present = value),
+    );
+    expect(report.scenarioResults.success).toMatchObject({
+      valid: false,
+      rejectionCodes: ["pax_source_step_mismatch"],
+    });
+  });
+
+  it.each<[label: string, edit: (step: Json) => void, codes: string[]]>([
+    [
+      "that failed",
+      (step) => (step.status = "failed"),
+      ["pax_source_step_mismatch"],
+    ],
+    [
+      "sent to another endpoint",
+      (step) =>
+        (step.outcome.controllerEndpoint =
+          "POST /api/passenger-app/payment-methods/binding-session"),
+      ["pax_source_step_mismatch"],
+    ],
+    [
+      "answered with another HTTP status",
+      (step) => (step.outcome.httpStatus = 200),
+      ["pax_source_step_mismatch"],
+    ],
+    [
+      "sent to another 3DS host",
+      (step) => (step.outcome.threeDUrl_host = "cc.ecpay.com.tw"),
+      [
+        "production_or_non_isolated_environment_rejected",
+        "pax_environment_isolation_mismatch",
+      ],
+    ],
+  ])("still refuses a bind step %s", (_label, edit, codes) => {
+    const report = evaluateCompleted((scenario) => {
+      edit(bindStep(scenario));
+      expect(bindStep(scenario).outcome.operationKey_present).toBe(false);
+    });
+    expect(report.scenarioResults.success.valid).toBe(false);
+    expect(report.scenarioResults.success.rejectionCodes).toEqual(codes);
   });
 });
 

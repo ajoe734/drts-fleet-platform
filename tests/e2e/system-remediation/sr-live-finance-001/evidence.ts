@@ -3669,7 +3669,7 @@ function validatePaxReceiptSteps(
       if (
         Object.hasOwn(stepOutcome, "operationKey_present") &&
         stepOutcome.operationKey_present !== undefined &&
-        stepOutcome.operationKey_present !== true
+        typeof stepOutcome.operationKey_present !== "boolean"
       ) {
         rejectionCodes.push("pax_source_step_mismatch");
       }
