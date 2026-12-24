@@ -830,6 +830,7 @@ class AnswerEchoScan {
     for (const fit of this.#fits) {
       fit.input.fill(0);
       fit.dots.fill(0);
+      fit.whitened?.samples.fill(0);
     }
     this.#fits.length = 0;
     this.#speech = 0;
@@ -986,7 +987,10 @@ class AnswerEchoScan {
       if (result !== false) return result;
       this.#fits.shift();
       dots.fill(0);
-      if (this.#fits[0]?.input !== input) input.fill(0);
+      if (this.#fits[0]?.input !== input) {
+        input.fill(0);
+        fit.whitened?.samples.fill(0);
+      }
     }
     return false;
   }

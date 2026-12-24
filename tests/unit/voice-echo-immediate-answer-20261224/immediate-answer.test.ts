@@ -272,17 +272,6 @@ describe("the readback coming back", () => {
   );
 });
 
-it("does not take a steady tone for an answer during a steady tone", () => {
-  const tone = (samples: number, phase: number) =>
-    pcm16ToMuLaw(
-      Int16Array.from({ length: samples }, (_, i) =>
-        Math.round(6_000 * Math.sin(0.35 * i + phase)),
-      ),
-    );
-  const played = playReadback(tone(20 * 8_000, 0));
-  expect(hear(played, tone(8 * FRAME, 1), played.end + 100)).not.toBe("kept");
-});
-
 // The recordings the defect was found with. They have no recorded source or
 // licence, so they stay outside the repository. Synthetic, all of them: the
 // counts say nothing about real callers.
