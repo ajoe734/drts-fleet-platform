@@ -591,8 +591,9 @@ const actualInputs = () => ({
   exists: (path) => existsSync(join(repoRoot, path)),
   sources: {
     run: readRepo("tests/e2e/voice-audio/run.mjs"),
-    faultCallers: listSourceFiles(voiceDir)
-      .map((path) => readFileSync(path, "utf8")),
+    faultCallers: listSourceFiles(voiceDir).map((path) =>
+      readFileSync(path, "utf8"),
+    ),
   },
 });
 
@@ -606,7 +607,9 @@ test("a proposal that differs from the README table fails", () => {
     /MISSING_MODULES: .+/u,
     "MISSING_MODULES: ASTERISK,COMPOSE,FAULT,RTP,SCENARIO",
   );
-  assert.ok(checkMissingModules(input).some((e) => /differs from README/u.test(e)));
+  assert.ok(
+    checkMissingModules(input).some((e) => /differs from README/u.test(e)),
+  );
 });
 
 test("a module whose files exist but is still listed missing fails", () => {
@@ -625,13 +628,18 @@ test("a module whose files are absent but is not listed fails", () => {
   const input = actualInputs();
   input.exists = () => false;
   assert.ok(
-    checkMissingModules(input).some((e) => /ASTERISK: required files absent/u.test(e)),
+    checkMissingModules(input).some((e) =>
+      /ASTERISK: required files absent/u.test(e),
+    ),
   );
 });
 
 test("clearing the list without a delivered module fails", () => {
   const input = actualInputs();
-  input.workflow = input.workflow.replace(/MISSING_MODULES: .+/u, "MISSING_MODULES: none");
+  input.workflow = input.workflow.replace(
+    /MISSING_MODULES: .+/u,
+    "MISSING_MODULES: none",
+  );
   assert.ok(checkMissingModules(input).length > 0);
 });
 
@@ -682,6 +690,8 @@ test("a module in both documents without a probe fails", () => {
     "$1\n| NEWMOD   | 是   | x | y |",
   );
   assert.ok(
-    checkMissingModules(input).some((e) => /NEWMOD: no delivery probe/u.test(e)),
+    checkMissingModules(input).some((e) =>
+      /NEWMOD: no delivery probe/u.test(e),
+    ),
   );
 });
