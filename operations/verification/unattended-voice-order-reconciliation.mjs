@@ -24,6 +24,11 @@
  *   coordinate (with otherwise matching fields) is reported as unknown under
  *   coordinate_mismatch_unknown rather than inventing a threshold.
  *
+ * Known limitation (conservative fail-closed):
+ *   Manual customer-support redispatch restarts dispatch round numbering at 1
+ *   alongside an earlier job's round 1; when two dispatchResults tie at maxRound
+ *   this tool classifies the call as unknown/inconsistent rather than guessing.
+ *
  * stdout emits one de-identified JSON summary only. Exit 0 means offline
  * consistency across all verified candidates, scope checks, and isolation
  * checks. Exit 1 leaves the result unverified or inconsistent. This tool
@@ -1044,6 +1049,15 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
     call.driverTasks.every(belongsToOrder) &&
     call.dispatchResults.every(belongsToOrder) &&
     assignments.size === tasks.size &&
+    call.dispatchJobs.every(
+      (j) =>
+        j.status !== "assigned" ||
+        call.dispatchAssignments.some(
+          (a) =>
+            a.dispatchJobId === j.dispatchJobId &&
+            DISPATCHED_ASSIGNMENT_STATUSES.has(a.status),
+        ),
+    ) &&
     call.dispatchAssignments.every((a) => {
       const t = tasks.get(a.taskId);
       return (
