@@ -14,6 +14,7 @@ import {
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { requestProviderDisconnect } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
@@ -1783,319 +1784,279 @@ test("VA-R06 with no pre-disconnect completed mutating operation, old-operation-
   );
 });
 
-// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]:
-// `triggerTestHarnessFaultDisconnect` is the precondition-gated, single-fire
-// D1_contract_unit half of VA-R06's own `actor_or_layer: "test_harness_
-// fault"` / `modality: "ws_disconnect"` step. It must only ever fire once,
-// only for VA-R06, only once BOTH an isolated completed-receipted operation
-// and an isolated expired-proposal rejection have been genuinely observed,
-// and it must never pre-empt (or be pre-empted by) a genuine wire-level
-// provider_disconnected.
+// VCS-INTEGRATION-001-DEV-5: VA-R06 loses its real provider connection. The
+// bridge only names which one, job-runner.mjs asks the worker once, and
+// provider_disconnected exists only if the worker observed the close.
+const MAIN = "1".repeat(64);
+const JUDGE = "2".repeat(64);
+const REPLACEMENT = "3".repeat(64);
 
-test("triggerTestHarnessFaultDisconnect never fires for a case other than VA-R06", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  bridge.beginCase("VA-R05");
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R05",
-    sessionId: "sess-not-r06",
-    toolName: "prepare_booking",
-    callId: "1:call-not-r06-done",
-    generation: 1,
-    statusCode: 201,
-    responseData: {
-      tool: "prepare_booking",
-      outcome: "accepted",
-      data: { operation_id: "op-not-r06-done" },
-    },
-  });
-  const result = bridge.triggerTestHarnessFaultDisconnect("VA-R05");
-  assert.deepEqual(result, { triggered: false, reason: "unsupported_case" });
-  bridge.endCase("VA-R05");
-  const { timeline } = bridge.getState();
-  assert.equal(
-    caseHasEvent(timeline, "VA-R05", "provider_disconnected"),
-    false,
-  );
-});
-
-test("triggerTestHarnessFaultDisconnect never fires before VA-R06 has begun", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  const result = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(result, { triggered: false, reason: "case_not_started" });
-});
-
-test("triggerTestHarnessFaultDisconnect does not fire with only a completed receipt and no expired-proposal rejection yet", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  bridge.beginCase("VA-R06");
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-gate-only-receipt",
-    toolName: "prepare_booking",
-    callId: "1:call-r06-gate-only-receipt",
-    generation: 1,
-    statusCode: 201,
-    responseData: {
-      tool: "prepare_booking",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-gate-only-receipt" },
-    },
-  });
-  const result = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(result, {
-    triggered: false,
-    reason: "preconditions_not_met",
-  });
-  bridge.endCase("VA-R06");
-  const { timeline } = bridge.getState();
-  assert.equal(
-    caseHasEvent(timeline, "VA-R06", "provider_disconnected"),
-    false,
-  );
-});
-
-test("triggerTestHarnessFaultDisconnect does not fire with only an expired-proposal rejection and no completed receipt yet", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  bridge.beginCase("VA-R06");
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-gate-only-expired",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-gate-only-expired",
-    proposalRef: "prop-r06-gate-only-expired",
-    generation: 1,
-    statusCode: 409,
-    responseData: {
-      error_code: "PROPOSAL_EXPIRED",
-      outcome: "rejected",
-      data: {},
-    },
-  });
-  const result = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(result, {
-    triggered: false,
-    reason: "preconditions_not_met",
-  });
-  bridge.endCase("VA-R06");
-  const { timeline } = bridge.getState();
-  assert.equal(
-    caseHasEvent(timeline, "VA-R06", "provider_disconnected"),
-    false,
-  );
-});
-
-test("triggerTestHarnessFaultDisconnect fires exactly once once the isolated receipt+expired-proposal precondition is genuinely met", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  bridge.beginCase("VA-R06");
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-gate-fire",
-    toolName: "prepare_booking",
-    callId: "1:call-r06-gate-fire-done",
-    generation: 1,
-    statusCode: 201,
-    responseData: {
-      tool: "prepare_booking",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-gate-fire-done" },
-    },
-  });
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-gate-fire",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-gate-fire-expired",
-    proposalRef: "prop-r06-gate-fire-expired",
-    generation: 1,
-    statusCode: 409,
-    responseData: {
-      error_code: "PROPOSAL_EXPIRED",
-      outcome: "rejected",
-      data: {},
-    },
-  });
-
-  const first = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(first, {
-    triggered: true,
-    reason: "isolated_receipt_and_expired_proposal_precondition_met",
-  });
-
-  const second = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(second, { triggered: false, reason: "already_triggered" });
-
-  bridge.endCase("VA-R06");
-  const { timeline } = bridge.getState();
-  const disconnectRows = timeline.filter(
-    (e) => e.case_id === "VA-R06" && e.event_type === "provider_disconnected",
-  );
-  assert.equal(disconnectRows.length, 1);
-});
-
-test("triggerTestHarnessFaultDisconnect never fires after a genuine wire-level provider_disconnected already happened", () => {
-  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
-  bridge.beginCase("VA-R06");
+function wire(bridge, connection, eventType) {
   bridge.onProviderWireObservation({
-    provider: "openai",
-    connection_sha256: "1".repeat(64),
-    sequence: 1,
-    event_type: "provider_connected",
+    provider: "gemini_vertex",
+    connection_sha256: connection,
+    event_type: eventType,
+    ...(eventType === "provider_disconnected" ? { termination: "close" } : {}),
   });
-  bridge.onProviderWireObservation({
-    provider: "openai",
-    connection_sha256: "1".repeat(64),
-    sequence: 2,
-    event_type: "provider_disconnected",
-  });
+}
+
+let nextCall = 0;
+function toolResult(bridge, toolName, proposalRef, result, caseId = "VA-R06") {
   runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-genuine-first",
-    toolName: "prepare_booking",
-    callId: "1:call-r06-genuine-first-done",
-    generation: 1,
+    caseId,
+    sessionId: "sess-r06",
+    toolName,
+    callId: `1:call-${++nextCall}`,
+    proposalRef,
+    generation: result.generation ?? 1,
+    // The real controller answers 201 for a rejected tool call as well.
     statusCode: 201,
-    responseData: {
-      tool: "prepare_booking",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-genuine-first-done" },
-    },
+    responseData: { tool: toolName, outcome: "ok", data: {}, ...result },
   });
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-genuine-first",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-genuine-first-expired",
-    proposalRef: "prop-r06-genuine-first-expired",
-    generation: 1,
-    statusCode: 409,
-    responseData: {
-      error_code: "PROPOSAL_EXPIRED",
-      outcome: "rejected",
-      data: {},
-    },
-  });
+}
 
-  const result = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.deepEqual(result, { triggered: false, reason: "already_triggered" });
-
-  bridge.endCase("VA-R06");
-  const { timeline } = bridge.getState();
-  const disconnectRows = timeline.filter(
-    (e) => e.case_id === "VA-R06" && e.event_type === "provider_disconnected",
+const prepare = (bridge, job, caseId) =>
+  toolResult(
+    bridge,
+    "prepare_booking",
+    undefined,
+    { data: { operation_ref: `op-${job}`, proposal_ref: `prop-${job}` } },
+    caseId,
   );
-  // Exactly the genuine wire disconnect -- never doubled by the gate.
-  assert.equal(disconnectRows.length, 1);
-});
-
-test("VA-R06 reaches a genuine pass when triggerTestHarnessFaultDisconnect provides the disconnect and every recovery signal afterward is still genuinely observed, never fabricated", () => {
-  const bridge = createLiveObservationBridge({
-    startedAtMs: 1_000,
-    now: () => 2_000,
+const commit = (bridge, job, caseId) =>
+  toolResult(
+    bridge,
+    "respond_to_confirmation",
+    `prop-${job}`,
+    { data: { operation_ref: `op-${job}`, receipt_status: "succeeded" } },
+    caseId,
+  );
+const decline = (bridge, job) =>
+  toolResult(bridge, "respond_to_confirmation", `prop-${job}`, {
+    data: { decision_status: "unclear", confirmation_id: `conf-${job}` },
   });
+const expire = (bridge, job, caseId, toolName = "respond_to_confirmation") =>
+  toolResult(
+    bridge,
+    toolName,
+    `prop-${job}`,
+    { outcome: "rejected", error_code: "PROPOSAL_EXPIRED" },
+    caseId,
+  );
+
+function startR06() {
+  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
   bridge.beginCase("VA-R06");
-  bridge.onProviderWireObservation({
-    provider: "openai",
-    connection_sha256: "1".repeat(64),
-    sequence: 1,
-    event_type: "provider_connected",
-  });
+  wire(bridge, MAIN, "provider_connected");
+  return bridge;
+}
 
-  // Isolated job already completed with its own stable receipt, BEFORE the
-  // disconnect.
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-e2e-done",
-    toolName: "prepare_booking",
-    callId: "1:call-r06-e2e-done",
-    generation: 1,
-    statusCode: 201,
-    responseData: {
-      tool: "prepare_booking",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-e2e-done" },
-    },
-  });
+const lifecycleRows = (bridge) =>
+  bridge
+    .getState()
+    .evaluationEvents.map((e) => e.event_type)
+    .filter((type) => /^(provider_(dis)?connected|session_re)/.test(type));
 
-  // A second, isolated job's proposal has already expired while pending
-  // confirmation.
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-e2e-expired",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-e2e-expired",
-    proposalRef: "prop-r06-e2e-expired",
-    generation: 1,
-    statusCode: 409,
-    responseData: {
-      error_code: "PROPOSAL_EXPIRED",
-      outcome: "rejected",
-      data: {},
-    },
-  });
-
-  // The harness's own precondition-gated single-fire fault -- never a real
-  // socket, never a call into apps/voice-media-worker.
-  const trigger = bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-  assert.equal(trigger.triggered, true);
-
-  // Everything from here on is a GENUINELY observed event this method never
-  // synthesizes -- the formal product's own self-reconnect, snapshot
-  // restore, proposal revalidation, and stale-generation fencing.
-  bridge.onProviderWireObservation({
-    provider: "openai",
-    connection_sha256: "2".repeat(64),
-    sequence: 1,
-    event_type: "provider_connected",
-  });
-  bridge.onApiObservation({
-    case_id: "VA-R06",
-    kind: "dialogue_snapshot",
-    status_code: 200,
-    http_method: "GET",
-  });
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-e2e-expired",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-e2e-expired-retry",
-    proposalRef: "prop-r06-e2e-expired",
-    generation: 2,
-    statusCode: 200,
-    responseData: {
-      tool: "respond_to_confirmation",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-e2e-revalidated" },
-    },
-  });
-  runFormalToolExecution(bridge, {
-    caseId: "VA-R06",
-    sessionId: "sess-r06-e2e-stale",
-    toolName: "prepare_booking",
-    callId: "1:call-r06-e2e-stale",
-    generation: 1,
-    statusCode: 409,
-    responseData: {
-      error_code: "STALE_GENERATION",
-      outcome: "rejected",
-      data: { operation_id: "op-r06-e2e-stale" },
-    },
-  });
-
-  bridge.endCase("VA-R06");
+const r06Verdict = (bridge) => {
   const { apiObservations, evaluationEvents } = bridge.getState();
-  const result = evaluateAllCases({
+  return evaluateAllCases({
     selectedCases: ["VA-R06"],
     dryRun: false,
     provider: "gemini_live",
     events: evaluationEvents,
     apiObservations,
   })["VA-R06"];
+};
 
-  assert.equal(result.status, "pass");
-  assert.equal(
-    result.reason,
-    "verified_runtime_self_reconnect_snapshot_and_generation_fence",
-  );
-  for (const subcheck of result.subchecks) {
-    assert.equal(subcheck.passed, true, subcheck.name);
+test("VA-R06 names its open provider connection once, after one job committed and another proposal expired, and records nothing itself", () => {
+  for (const tool of ["respond_to_confirmation", "present_confirmation"]) {
+    const bridge = startR06();
+    prepare(bridge, "done");
+    commit(bridge, "done");
+    prepare(bridge, "late");
+    assert.equal(bridge.takeProviderDisconnectTarget(), null);
+    expire(bridge, "late", "VA-R06", tool);
+    assert.equal(bridge.takeProviderDisconnectTarget(), MAIN);
+
+    expire(bridge, "late");
+    assert.equal(bridge.takeProviderDisconnectTarget(), null);
+    assert.deepEqual(lifecycleRows(bridge), ["provider_connected"]);
+    assert.equal(r06Verdict(bridge).status, "not_run");
   }
+});
+
+for (const [name, steps] of Object.entries({
+  "only a committed job": (b) => (prepare(b, "a"), commit(b, "a")),
+  "only an expired proposal": (b) => (prepare(b, "a"), expire(b, "a")),
+  "a prepared job is not a committed one": (b) => (
+    prepare(b, "a"),
+    prepare(b, "b"),
+    expire(b, "b")
+  ),
+  "an unclear answer commits nothing": (b) => (
+    prepare(b, "a"),
+    decline(b, "a"),
+    expire(b, "b")
+  ),
+  "a repeated answer to the committed proposal": (b) => (
+    prepare(b, "a"),
+    commit(b, "a"),
+    expire(b, "a")
+  ),
+  "a prepare replay refused as expired": (b) => (
+    prepare(b, "a"),
+    commit(b, "a"),
+    expire(b, "b", "VA-R06", "prepare_booking_change")
+  ),
+  "the proposal expired before the job was committed": (b) => (
+    expire(b, "b"),
+    prepare(b, "a"),
+    commit(b, "a")
+  ),
+})) {
+  test(`VA-R06 names no provider connection: ${name}`, () => {
+    const bridge = startR06();
+    steps(bridge);
+    assert.equal(bridge.takeProviderDisconnectTarget(), null);
+    assert.deepEqual(lifecycleRows(bridge), ["provider_connected"]);
+  });
+}
+
+test("no provider connection is named for another case, before VA-R06 connects, or after it ends", () => {
+  const meet = (bridge, caseId) => {
+    prepare(bridge, "a", caseId);
+    commit(bridge, "a", caseId);
+    expire(bridge, "b", caseId);
+  };
+  const other = createLiveObservationBridge({ startedAtMs: 1_000 });
+  other.beginCase("VA-R05");
+  wire(other, MAIN, "provider_connected");
+  meet(other, "VA-R05");
+  assert.equal(other.takeProviderDisconnectTarget(), null);
+
+  // VA-R05's connection is still open. It is not VA-R06's to lose.
+  other.endCase("VA-R05");
+  other.beginCase("VA-R06");
+  meet(other, "VA-R06");
+  assert.equal(other.takeProviderDisconnectTarget(), null);
+
+  const ended = startR06();
+  meet(ended, "VA-R06");
+  ended.endCase("VA-R06");
+  assert.equal(ended.takeProviderDisconnectTarget(), null);
+});
+
+test("VA-R06 names no provider connection once the worker observed a disconnect", () => {
+  const bridge = startR06();
+  prepare(bridge, "a");
+  commit(bridge, "a");
+  wire(bridge, MAIN, "provider_disconnected");
+  wire(bridge, REPLACEMENT, "provider_connected");
+  expire(bridge, "b");
+  assert.equal(bridge.takeProviderDisconnectTarget(), null);
+});
+
+test("VA-R06 does not take a second connection opened to judge an answer for its conversation", () => {
+  const bridge = startR06();
+  prepare(bridge, "a");
+  wire(bridge, JUDGE, "provider_connected");
+  commit(bridge, "a");
+  wire(bridge, JUDGE, "provider_disconnected");
+  assert.deepEqual(lifecycleRows(bridge), ["provider_connected"]);
+  assert.equal(r06Verdict(bridge).status, "not_run");
+
+  // The expired answer is judged on a second connection as well, which is
+  // still open when the API refuses it.
+  const secondJudge = "4".repeat(64);
+  wire(bridge, secondJudge, "provider_connected");
+  expire(bridge, "b");
+  assert.equal(bridge.takeProviderDisconnectTarget(), MAIN);
+  wire(bridge, MAIN, "provider_disconnected");
+  wire(bridge, secondJudge, "provider_disconnected");
+  wire(bridge, REPLACEMENT, "provider_connected");
+  assert.deepEqual(lifecycleRows(bridge), [
+    "provider_connected",
+    "provider_disconnected",
+    "provider_connected",
+    "session_reconnected",
+  ]);
+});
+
+test("VA-R06 stays not_run when its connection closes only because the call was hung up", () => {
+  const bridge = startR06();
+  const core = new AriLoopbackProtocolCore({
+    ariUsername: "u",
+    ariPassword: "p",
+    stasisAppName: "app",
+    carrierEndpointName: "carrier",
+  });
+  core.on("observation", (obs) => bridge.onAriObservation(obs));
+  const { channelId } = core.triggerSyntheticInboundCall({
+    dnis: "synthetic",
+    ani: "synthetic",
+  });
+  core.hangupSyntheticCall(channelId);
+  wire(bridge, MAIN, "provider_disconnected");
+  assert.deepEqual(lifecycleRows(bridge), ["provider_connected"]);
+  assert.equal(r06Verdict(bridge).status, "not_run");
+
+  prepare(bridge, "a");
+  commit(bridge, "a");
+  expire(bridge, "b");
+  assert.equal(bridge.takeProviderDisconnectTarget(), null);
+});
+
+test("requestProviderDisconnect asks the worker once and keeps the unanswered request visible", () => {
+  const bridge = startR06();
+  const sent = [];
+  const worker = { send: (row, done) => void (sent.push(row), done()) };
+  const workerBoot = { provider_disconnect: "not_requested" };
+  const request = () =>
+    requestProviderDisconnect({ bridge, worker, workerBoot });
+
+  prepare(bridge, "a");
+  commit(bridge, "a");
+  request();
+  assert.deepEqual(sent, []);
+  assert.equal(workerBoot.provider_disconnect, "not_requested");
+
+  expire(bridge, "b");
+  request();
+  request();
+  assert.deepEqual(sent, [
+    { kind: "close_provider_connection", connection_sha256: MAIN },
+  ]);
+  assert.equal(workerBoot.provider_disconnect, "requested");
+});
+
+test("VA-R06 passes only on a disconnect and recovery the worker and API both showed", () => {
+  const bridge = startR06();
+  prepare(bridge, "a");
+  commit(bridge, "a");
+  expire(bridge, "b");
+  assert.equal(bridge.takeProviderDisconnectTarget(), MAIN);
+  wire(bridge, MAIN, "provider_disconnected");
+  assert.equal(r06Verdict(bridge).status, "fail");
+
+  wire(bridge, REPLACEMENT, "provider_connected");
+  bridge.onApiObservation({
+    case_id: "VA-R06",
+    kind: "dialogue_snapshot",
+    status_code: 200,
+    http_method: "GET",
+  });
+  toolResult(bridge, "respond_to_confirmation", "prop-b", {
+    generation: 2,
+    data: { operation_ref: "op-b" },
+  });
+  toolResult(bridge, "prepare_booking", undefined, {
+    outcome: "rejected",
+    error_code: "STALE_GENERATION",
+  });
+  const verdict = r06Verdict(bridge);
+  assert.equal(verdict.status, "pass");
+  assert.deepEqual(
+    verdict.subchecks.filter(({ passed }) => !passed),
+    [],
+  );
 });
