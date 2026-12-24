@@ -28,6 +28,7 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 type ShellSessionContext = {
+  signedIn: boolean;
   tenantName: string | null;
   tenantId: string | null;
   pendingBookingsCount: number | null;
@@ -88,6 +89,7 @@ async function loadTenantShellContext(): Promise<ShellSessionContext> {
   const session = await getTenantSession();
   if (!session) {
     return {
+      signedIn: false,
       tenantName: null,
       tenantId: null,
       pendingBookingsCount: null,
@@ -164,6 +166,7 @@ async function loadTenantShellContext(): Promise<ShellSessionContext> {
   }
 
   return {
+    signedIn: true,
     tenantName,
     tenantId: resolvedTenantId,
     pendingBookingsCount,
@@ -194,7 +197,9 @@ export default async function RootLayout({
             pendingBookingsCount={shellContext.pendingBookingsCount}
             enabledModules={shellContext.enabledModules}
           >
-            <PlatformNoticeBanner />
+            {/* Platform notices need a session; signed-out pages (login,
+                password reset, invitation) would only get a 401 from the proxy. */}
+            {shellContext.signedIn ? <PlatformNoticeBanner /> : null}
             {children}
           </TenantShell>
         </LanguageProvider>
