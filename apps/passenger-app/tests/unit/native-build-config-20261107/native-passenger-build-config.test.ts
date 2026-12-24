@@ -352,7 +352,8 @@ describe("Passenger EAS connection check", () => {
 
       it.each(LEGAL_ITEMS)("reports a missing or blank %s alone", (item) => {
         const name = LEGAL_PREFIXES[0] + item;
-        const { [name]: _removed, ...withoutItem } = LEGAL_ENVIRONMENT;
+        const withoutItem = { ...LEGAL_ENVIRONMENT };
+        delete withoutItem[name];
         const absent = checkLegalPolicy(profile, withoutItem);
         expectLegalProblem(profile, absent.build, "Missing", [name]);
         expect(absent.policy).toEqual({ configured: false });
@@ -477,12 +478,12 @@ describe("Passenger secure storage permission text", () => {
       plugin: entry as string | [string, unknown],
       projectRoot: appRoot,
     });
-    const { ios, android } = (
-      await compileModsAsync(registered, {
-        projectRoot: appRoot,
-        introspect: true,
-      })
-    )._internal?.modResults;
+    const compiled = await compileModsAsync(registered, {
+      projectRoot: appRoot,
+      introspect: true,
+    });
+    if (!compiled._internal) throw new Error("introspection gave no result");
+    const { ios, android } = compiled._internal.modResults;
     return {
       infoPlist: ios.infoPlist as Record<string, unknown>,
       application: android.manifest.manifest.application[0].$ as Record<

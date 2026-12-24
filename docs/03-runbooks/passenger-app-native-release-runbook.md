@@ -67,10 +67,30 @@ reuse an old Driver hostname or an example value as a passenger target:
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `EXPO_PUBLIC_PASSENGER_API_BASE_URL`                 | Intended direct passenger API base URL                                             |
 | `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI`           | Actual registered callback for the existing app scheme                             |
+| `EXPO_PUBLIC_PASSENGER_TERMS_URL`                    | HTTPS page with the terms of service that the app opens                            |
+| `EXPO_PUBLIC_PASSENGER_PRIVACY_URL`                  | HTTPS page with the privacy policy that the app opens                              |
+| `EXPO_PUBLIC_PASSENGER_TERMS_VERSION`                | Version of those terms, stored with each passenger's consent                       |
+| `EXPO_PUBLIC_PASSENGER_PRIVACY_VERSION`              | Version of that privacy policy, stored with each passenger's consent               |
 | `EXPO_PUBLIC_PASSENGER_NOTIFICATION_CONSENT_VERSION` | Actual existing consent version when enabling notifications                        |
 | `PASSENGER_GOOGLE_SERVICES_ANDROID_FILE`             | EAS file-variable path to the real Android Firebase services file, when configured |
 | `PASSENGER_GOOGLE_SERVICES_IOS_FILE`                 | EAS file-variable path to the real iOS Firebase services file, when configured     |
 | `GOOGLE_MAPS_ANDROID_KEY`                            | Real provisioned Android Maps key, when configured                                 |
+
+The two policy URLs and two versions are needed before a `production` build.
+The release owner decides all four; this runbook gives no values. Each setting
+is read from its `EXPO_PUBLIC_PASSENGER_` name, then the same name starting with
+`EXPO_PUBLIC_`, then `NEXT_PUBLIC_`. The first nonblank value is used even when
+it is invalid, so a wrong value is not replaced by a later name. Changing a
+version asks every signed-in passenger to agree again.
+
+| Profile                        | A policy setting is missing, or a URL is not a complete `https://` address |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| `production`                   | The build check fails and names the variables                              |
+| `configured-preview`           | The build check prints a warning with the same names and continues         |
+| `preview`, `preview-simulator` | Not checked; these demo builds do not need the settings                    |
+
+A configured app built without them shows a notice that the terms and privacy
+policy are not set up, and it cannot record consent.
 
 Public Expo values are embedded client configuration. They are not provider
 secrets. API/callback values must be available to EAS config resolution and the
@@ -82,10 +102,12 @@ Do not commit or print credential contents. The configured distribution profiles
 set the existing `PASSENGER_IOS_APS_ENVIRONMENT=production` for release signing;
 this is not an APNs credential or a promise of delivery.
 
-The Actions workflow checks the required API URL and callback in the selected
-EAS environment before queuing a configured build. The EAS pre-install hook
-checks the same inputs on the remote builder. A missing value fails packaging
-and the error identifies the variable name. Already installed packages with
+The Actions workflow checks the required API URL, callback and policy settings in
+the selected EAS environment before queuing a configured build. The EAS
+pre-install hook checks the same inputs on the remote builder. A missing API URL
+or callback, or an API URL that is not HTTPS, fails packaging for both configured
+profiles; the policy settings follow the table above. Messages identify the
+variable name and never print its value. Already installed packages with
 missing connection settings still show the unavailable screen. Absent service
 files leave the existing corresponding notification metadata unavailable. Missing
 optional providers do not become successful providers. The owner supplies real
