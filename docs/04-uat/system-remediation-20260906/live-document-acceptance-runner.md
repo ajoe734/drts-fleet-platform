@@ -332,6 +332,15 @@ check, redaction entry, run-status check) made 8 of the 74 cases fail. The
 pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/live-document-runner.test.ts
 ```
 
+#### Local entry point
+
+`local-stack-acceptance.mjs` (SR-LIVE-DOC-001-DEV-3) runs the same five live cases
+against a local stack and signs its Tenant user in itself. It now passes that
+session as `SR_LIVE_DOC_TENANT_SESSION_TOKEN` too; nothing else in it changed. Its
+30 unit cases pass. **The five local cases were not run after this rename**: they
+need Docker and four services, which this card does not start. The earlier local
+results in `SR-LIVE-DOC-001.md` are for the old name.
+
 #### Read back from deploy-dev run 51300672200
 
 Read-only, attempt 1, commit `bc170a1471af90278e127ab177b41f68952c4ab1`. The run
