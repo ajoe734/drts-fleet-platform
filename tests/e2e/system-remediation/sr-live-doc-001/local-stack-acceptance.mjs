@@ -95,7 +95,7 @@ const REQUIRED_PATH_OR_VALUE_ENV_KEYS = Object.freeze([
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SENSITIVE_KEY_RE =
-  /^(cookie|set-cookie|set_cookie|authorization|password|secret|private_?key|privateKeyPem|signing_?secret|invitation_?token|session_?cookie|access_?token|id_?token|token)$/i;
+  /^(cookie|set-cookie|set_cookie|authorization|x-serverless-authorization|password|secret|private_?key|privateKeyPem|signing_?secret|invitation_?token|session_?cookie|access_?token|id_?token|token)$/i;
 
 export function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
@@ -1115,6 +1115,7 @@ async function runLocalStackAcceptance() {
   const notes = [
     "Environment is local_dev_vm (not shared dev or production).",
     "Local pass does NOT satisfy SR-LIVE-DOC-001 formal acceptance keys.",
+    "Local platform-admin-web runs with CONTROL_PLANE_IAP_ENABLED=false (proxy injects default platform_admin identity); local pass cannot prove production IAP login.",
   ];
   if (gitState.tracked_dirty) {
     notes.push(

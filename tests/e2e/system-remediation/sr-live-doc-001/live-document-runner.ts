@@ -770,6 +770,429 @@ export async function runTenantSessionCommand(
   return exitCode;
 }
 
+export const CROSS_TENANT_SESSION_ENV_KEY =
+  "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT";
+export const TENANT_CONSOLE_ORIGIN_ENV_KEY =
+  "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN";
+
+export interface RejectedResponseOutcome {
+  status: number;
+  contentType: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  candidateSha: string | null;
+}
+
+export interface AssertRejectedResponseOptions {
+  label: string;
+  url: string;
+  init?: RequestInit;
+  expectedStatus: number;
+  expectedErrorCode?: string;
+  expectedCandidateSha?: string;
+  requireCandidateSha?: boolean;
+  fetchImpl?: FetchLike;
+}
+
+export interface VerifyPlacardAndReportRejectionsOptions {
+  apiOrigin: string;
+  tenantConsoleOrigin: string;
+  reportPath: string;
+  validPlacardDownloadUrl: string;
+  placardDownloadHeaders?: HeadersInit;
+  tenantSession: string | undefined;
+  crossTenantSession: string | undefined;
+  apiIdToken?: string | null;
+  tenantIdToken?: string | null;
+  candidateSha: string | undefined;
+  fetchImpl?: FetchLike;
+}
+
+export interface PlacardAndReportRejectionResults {
+  reportTenant: RejectedResponseOutcome;
+  reportCrossTenant: RejectedResponseOutcome;
+  reportUnauthenticated: RejectedResponseOutcome;
+  placardListTenantRealmDenied: RejectedResponseOutcome;
+  placardTamperedSubjectId: RejectedResponseOutcome;
+  placardTamperedSignature: RejectedResponseOutcome;
+}
+
+export function extractReportJobId(reportPath: string): string {
+  const match = reportPath.match(/\/reports\/([^/?#]+)\/artifact(?:[?#]|$)/);
+  const jobId = match?.[1]?.trim();
+  if (!jobId) {
+    throw new Error(
+      `Could not extract jobId from reportPath "${reportPath}".`,
+    );
+  }
+  return decodeURIComponent(jobId);
+}
+
+export function requireLiveSessionValue(
+  value: string | undefined,
+  envKey: string,
+): string {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    throw new Error(
+      `Missing required session ${envKey} (must fail, not skip).`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Builds headers for direct API calls carrying a Tenant bearer session.
+ * When Cloud Run requires a Google identity token, it goes strictly in
+ * `x-serverless-authorization` so it never overwrites `authorization`.
+ */
+export function buildDirectApiSessionHeaders(
+  sessionToken: string | undefined,
+  apiIdToken?: string | null,
+): Record<string, string> {
+  const token = requireLiveSessionValue(sessionToken, TENANT_SESSION_ENV_KEY);
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+  };
+  const trimmedIdToken = apiIdToken?.trim();
+  if (trimmedIdToken) {
+    headers["x-serverless-authorization"] = `Bearer ${trimmedIdToken}`;
+  }
+  return headers;
+}
+
+export function tamperPlacardDownloadSubjectId(
+  downloadUrl: string,
+  replacementSubjectId?: string,
+): string {
+  const parsed = new URL(downloadUrl);
+  const pattern = /(\/placard\/)([^/]+)(\/?)$/;
+  const match = parsed.pathname.match(pattern);
+  if (!match) {
+    throw new Error(
+      `Placard download URL does not contain /placard/<subjectId>: ${parsed.pathname}`,
+    );
+  }
+  const originalDecoded = decodeURIComponent(match[2]!);
+  const nextSubjectId =
+    replacementSubjectId?.trim() || `${originalDecoded}-other`;
+  if (nextSubjectId === originalDecoded) {
+    throw new Error(
+      `Replacement placard subjectId must be different from "${originalDecoded}".`,
+    );
+  }
+  parsed.pathname = parsed.pathname.replace(
+    pattern,
+    `$1${encodeURIComponent(nextSubjectId)}$3`,
+  );
+  return parsed.toString();
+}
+
+export function tamperPlacardDownloadSignature(downloadUrl: string): string {
+  const parsed = new URL(downloadUrl);
+  const sig = parsed.searchParams.get("sig");
+  if (!sig || !sig.trim()) {
+    throw new Error(
+      "Placard download URL is missing a non-empty sig query parameter.",
+    );
+  }
+  const tampered = sig.endsWith("0")
+    ? `${sig.slice(0, -1)}1`
+    : `${sig.slice(0, -1)}0`;
+  parsed.searchParams.set("sig", tampered);
+  return parsed.toString();
+}
+
+function hasBinaryFileMagic(bytes: Buffer): boolean {
+  if (
+    bytes.length >= 5 &&
+    bytes.subarray(0, 5).toString("ascii") === "%PDF-"
+  ) {
+    return true;
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verifies a negative/rejection HTTP response strictly:
+ * - exact expected HTTP status (fails on 200 or any other status)
+ * - no attachment header, no binary file magic, JSON error-only body (no file content)
+ * - exact expected error code (or non-empty error code when expectedErrorCode is omitted)
+ * - matching x-drts-candidate-sha (unless requireCandidateSha is explicitly false)
+ */
+export async function assertRejectedResponse(
+  options: AssertRejectedResponseOptions,
+): Promise<RejectedResponseOutcome> {
+  const {
+    label,
+    url,
+    init = {},
+    expectedStatus,
+    expectedErrorCode,
+    expectedCandidateSha,
+    requireCandidateSha = true,
+    fetchImpl = fetch,
+  } = options;
+
+  const response = await fetchImpl(url, init);
+  const contentType = response.headers.get("content-type");
+  const contentDisposition = response.headers.get("content-disposition") ?? "";
+  const candidateSha = response.headers.get("x-drts-candidate-sha");
+  const rawBytes = Buffer.from(await response.arrayBuffer());
+
+  if (response.status !== expectedStatus) {
+    throw new Error(
+      `${label}: expected status ${expectedStatus}, got ${response.status}.`,
+    );
+  }
+
+  if (/\battachment\b/i.test(contentDisposition)) {
+    throw new Error(
+      `${label}: rejection response unexpectedly included attachment content-disposition.`,
+    );
+  }
+
+  if (hasBinaryFileMagic(rawBytes)) {
+    throw new Error(
+      `${label}: rejection response unexpectedly returned binary file content.`,
+    );
+  }
+
+  const mediaType = contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/json" && !mediaType.endsWith("+json")) {
+    throw new Error(
+      `${label}: expected JSON error response without file content, got content-type "${contentType ?? ""}".`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBytes.toString("utf-8"));
+  } catch {
+    throw new Error(
+      `${label}: rejection response body was not valid JSON error payload.`,
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `${label}: rejection response body must be a JSON error object.`,
+    );
+  }
+
+  const body = parsed as Record<string, unknown>;
+  if (body.ok === true) {
+    throw new Error(
+      `${label}: rejection response unexpectedly reported ok=true.`,
+    );
+  }
+  for (const field of ["data", "rows", "items", "content", "bytes"] as const) {
+    if (body[field] !== undefined) {
+      throw new Error(
+        `${label}: rejection response unexpectedly included payload field "${field}".`,
+      );
+    }
+  }
+
+  const nestedError =
+    body.error && typeof body.error === "object" && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : null;
+  const nestedCode =
+    nestedError && typeof nestedError.code === "string"
+      ? nestedError.code
+      : null;
+  const flatCode =
+    typeof body.error === "string" && body.error.trim().length > 0
+      ? body.error.trim()
+      : null;
+  const errorCode = nestedCode ?? flatCode;
+  const errorMessage =
+    nestedError && typeof nestedError.message === "string"
+      ? nestedError.message
+      : null;
+
+  if (expectedErrorCode !== undefined) {
+    if (errorCode !== expectedErrorCode) {
+      throw new Error(
+        `${label}: expected error code "${expectedErrorCode}", got "${errorCode ?? "<missing>"}".`,
+      );
+    }
+  } else if (!errorCode) {
+    throw new Error(
+      `${label}: rejection response did not include an error code.`,
+    );
+  }
+
+  if (requireCandidateSha) {
+    const expectedSha = expectedCandidateSha?.trim();
+    if (!expectedSha) {
+      throw new Error(
+        `${label}: missing expected CANDIDATE_SHA for x-drts-candidate-sha verification.`,
+      );
+    }
+    if (candidateSha !== expectedSha) {
+      throw new Error(
+        `${label}: mismatch x-drts-candidate-sha (expected "${expectedSha}", got "${candidateSha ?? "<missing>"}").`,
+      );
+    }
+  }
+
+  return {
+    status: response.status,
+    contentType,
+    errorCode,
+    errorMessage,
+    candidateSha,
+  };
+}
+
+export async function verifyPlacardAndReportRejections(
+  options: VerifyPlacardAndReportRejectionsOptions,
+): Promise<PlacardAndReportRejectionResults> {
+  const {
+    apiOrigin,
+    tenantConsoleOrigin,
+    reportPath,
+    validPlacardDownloadUrl,
+    placardDownloadHeaders = {},
+    tenantSession,
+    crossTenantSession,
+    apiIdToken,
+    tenantIdToken,
+    candidateSha,
+    fetchImpl = fetch,
+  } = options;
+
+  const normalizedApiOrigin = apiOrigin?.trim().replace(/\/+$/, "");
+  if (!normalizedApiOrigin) {
+    throw new Error(
+      "Missing SR_LIVE_DOC_LIVE_API_ORIGIN (must fail, not skip).",
+    );
+  }
+  const normalizedTenantOrigin = tenantConsoleOrigin
+    ?.trim()
+    .replace(/\/+$/, "");
+  if (!normalizedTenantOrigin) {
+    throw new Error(
+      `Missing ${TENANT_CONSOLE_ORIGIN_ENV_KEY} (must fail, not skip).`,
+    );
+  }
+
+  const validTenantSession = requireLiveSessionValue(
+    tenantSession,
+    TENANT_SESSION_ENV_KEY,
+  );
+  const validCrossTenantSession = requireLiveSessionValue(
+    crossTenantSession,
+    CROSS_TENANT_SESSION_ENV_KEY,
+  );
+  const expectedSha = candidateSha?.trim();
+  if (!expectedSha) {
+    throw new Error("Missing CANDIDATE_SHA (must fail, not skip).");
+  }
+
+  const jobId = extractReportJobId(reportPath);
+  const tenantReportUrl = `${normalizedTenantOrigin}/control-plane-proxy/tenant/reports/${encodeURIComponent(jobId)}/artifact`;
+
+  const makeTenantBffHeaders = (cookieValue?: string) => {
+    const headers: Record<string, string> = {};
+    if (cookieValue) {
+      headers["cookie"] = `drts_tenant_session=${cookieValue}`;
+    }
+    const trimmedIdToken = tenantIdToken?.trim();
+    if (trimmedIdToken) {
+      headers["authorization"] = `Bearer ${trimmedIdToken}`;
+    }
+    return headers;
+  };
+
+  const reportTenant = await assertRejectedResponse({
+    label: "tenant report artifact rejection",
+    url: tenantReportUrl,
+    init: { headers: makeTenantBffHeaders(validTenantSession) },
+    expectedStatus: 403,
+    expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  const reportCrossTenant = await assertRejectedResponse({
+    label: "cross-tenant report artifact rejection",
+    url: tenantReportUrl,
+    init: { headers: makeTenantBffHeaders(validCrossTenantSession) },
+    expectedStatus: 403,
+    expectedErrorCode: "REPORT_JOB_TENANT_SCOPE_FORBIDDEN",
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  const reportUnauthenticated = await assertRejectedResponse({
+    label: "unauthenticated report artifact rejection",
+    url: tenantReportUrl,
+    init: { headers: makeTenantBffHeaders(undefined) },
+    expectedStatus: 401,
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  const placardListTenantRealmDenied = await assertRejectedResponse({
+    label: "tenant direct API platform-admin placards rejection",
+    url: `${normalizedApiOrigin}/api/platform-admin/placards`,
+    init: {
+      headers: buildDirectApiSessionHeaders(validTenantSession, apiIdToken),
+    },
+    expectedStatus: 403,
+    expectedErrorCode: "AUTH_REALM_DENIED",
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  const tamperedSubjectUrl = tamperPlacardDownloadSubjectId(
+    validPlacardDownloadUrl,
+  );
+  const placardTamperedSubjectId = await assertRejectedResponse({
+    label: "placard download tampered subjectId rejection",
+    url: tamperedSubjectUrl,
+    init: { headers: placardDownloadHeaders },
+    expectedStatus: 403,
+    expectedErrorCode: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID",
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  const tamperedSigUrl = tamperPlacardDownloadSignature(
+    validPlacardDownloadUrl,
+  );
+  const placardTamperedSignature = await assertRejectedResponse({
+    label: "placard download tampered sig rejection",
+    url: tamperedSigUrl,
+    init: { headers: placardDownloadHeaders },
+    expectedStatus: 403,
+    expectedErrorCode: "CONTROLLED_DOWNLOAD_SIGNATURE_INVALID",
+    expectedCandidateSha: expectedSha,
+    fetchImpl,
+  });
+
+  return {
+    reportTenant,
+    reportCrossTenant,
+    reportUnauthenticated,
+    placardListTenantRealmDenied,
+    placardTamperedSubjectId,
+    placardTamperedSignature,
+  };
+}
+
 if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
