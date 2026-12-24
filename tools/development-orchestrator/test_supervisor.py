@@ -1984,6 +1984,126 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             )
             self.assertTrue(notice_present(r4.message), "report/evidence review missing acceptance notice")
 
+    def test_node_dependency_preparation_notice_present_for_owner_and_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            config = self._repo_config(root)
+            canonical_root = root.resolve()
+            owner_wt = root / ".artifacts/worktrees/auto/gemini2-t1"
+            owner_wt.mkdir(parents=True)
+            reviewer_wt = root / ".artifacts/worktrees/auto/claude2-review"
+            reviewer_wt.mkdir(parents=True)
+            coord_wt = root / ".artifacts/worktrees/auto/gemini2-coord"
+            coord_wt.mkdir(parents=True)
+
+            cases = [
+                (
+                    "owner isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
+                        message="wake", task_id="T-1", reason="owned_in_progress_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    owner_wt, "gemini2/t-1", "dev", "created_worktree", str(owner_wt),
+                ),
+                (
+                    "reviewer isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-1", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    reviewer_wt, "deadbeefcafe", "dev", "created_review_worktree", str(reviewer_wt),
+                ),
+                (
+                    "reviewer canonical fallback",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-2", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    canonical_root, "deadbeefcafe", "dev", "fallback_canonical", "<worktree-path>",
+                ),
+                (
+                    "reviewer unresolvable",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-3", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    canonical_root, "deadbeefcafe", "dev", "unresolvable_pinned_candidate", "<worktree-path>",
+                ),
+                (
+                    "reviewer noncanonical report",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-4", reason="review_ready_dispatch",
+                        metadata={"mode": "execution", "task": {"task_class": "report", "mutates_canonical": False}},
+                    ),
+                    canonical_root, None, None, "fallback_canonical", "<worktree-path>",
+                ),
+                (
+                    "coordination isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
+                        message="wake", task_id=None, reason="coordination:audit",
+                        metadata={"mode": "coordination"},
+                    ),
+                    coord_wt, None, "dev", "created_coordination_worktree", str(coord_wt),
+                ),
+            ]
+            for label, req, ws, branch, base_branch, source, expected_root in cases:
+                with self.subTest(case=label):
+                    supervisor.attach_workspace_metadata(config, req, ws, branch, base_branch, source)
+                    msg = req.message
+                    self.assertIn(
+                        f"python3 tools/development-orchestrator/bin/ensure-local-node-modules.py repair --root {expected_root}",
+                        msg,
+                    )
+                    self.assertIn("docs-only or Python-only", msg)
+                    self.assertIn("df -h /", msg)
+                    self.assertIn("20G", msg)
+                    self.assertIn("20480M", msg)
+                    self.assertIn("Do NOT run `pnpm install` directly", msg)
+                    self.assertIn("packages/control-plane-auth", msg)
+                    self.assertIn("pnpm --filter @drts/control-plane-auth build", msg)
+
+    def test_workspace_provisioning_never_runs_pnpm_install_in_dispatch_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self._workspace_repo(tmpdir)
+            _git(root, "branch", "gemini2/t-no-install")
+            request = supervisor.DeliveryRequest(
+                agent_id="gemini2",
+                provider="gemini2",
+                delivery_mode="antigravity",
+                message="wake",
+                task_id="T-NO-INSTALL",
+                metadata={"mode": "execution"},
+            )
+            real_run = subprocess.run
+            commands: list[list[str]] = []
+
+            def spy_run(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)):
+                    commands.append([str(part) for part in cmd])
+                else:
+                    commands.append([str(cmd)])
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(subprocess, "run", side_effect=spy_run):
+                workspace, _, _, source = supervisor.ensure_execution_workspace(
+                    self._repo_config(root), request, supervisor.route_task("T-NO-INSTALL"),
+                )
+
+            self.assertEqual(source, "created_worktree")
+            self.assertTrue(workspace.is_dir())
+            for cmd in commands:
+                joined = " ".join(cmd)
+                self.assertNotIn("pnpm", joined)
+                self.assertNotIn("ensure-local-node-modules", joined)
+
 
 class RunOnceSupervisorStateTests(unittest.TestCase):
     def test_mode_occupancy_does_not_count_active_queue_event_as_pending(self) -> None:
