@@ -257,7 +257,7 @@ describe("recording consent transport -> attachment gate", () => {
         expect(
           gateway.controller.handleExternalMediaTextFrame(
             "conn-1",
-            "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+            "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
           ),
         ).toMatchObject({ kind: "media_start", sessionId: id });
         // Before the API grant, even the ordinary admission cannot start recording.

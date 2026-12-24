@@ -19,8 +19,8 @@ const plan = generateConfig(root);
 const checked = validateConfig(root, plan);
 ```
 
-1. runner 建立獨占的 `0700` 目錄，使用無符號連結的絕對路徑。路徑各段只用 ASCII 英數、點、底線及連字號，禁止空段、`.` 和 `..`。含 `/run/asterisk.ctl` 的全長須小於 108 bytes。將已核准的 #3866 套件解到其下，頂層只有 `opt`。原包、manifest、timerfd 與其餘 ELF 的來源及內容核對仍按固定套件預檢執行。
-2. `generateConfig(root)` 可重複產生可序列化的計畫。`requiredFiles` 為 daemon、manifest、3 個版本化函式庫與 41 個模組。`libraryLinks` 列出另外 3 個相對連結。模組沿用 [PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 的 38 個上游、2 個 DRTS 模組，加上 `res_timing_timerfd.so`。只允許這些模組在該次 staging 的目錄 autoload。
+1. runner 建立獨占的 `0700` 目錄，使用無符號連結的絕對路徑。路徑各段只用 ASCII 英數、點、底線及連字號，禁止空段、`.` 和 `..`。含 `/run/asterisk.ctl` 的全長須小於 108 bytes。將已核准的套件解到其下，頂層只有 `opt`。#3866 套件只有 41 個模組，[清單更新](#模組清單更新為-43-個)後會被第 3 步拒絕，須改用新清單重建的套件。原包、manifest、timerfd 與其餘 ELF 的來源及內容核對仍按固定套件預檢執行。
+2. `generateConfig(root)` 可重複產生可序列化的計畫。`requiredFiles` 為 daemon、manifest、3 個版本化函式庫與 43 個模組。`libraryLinks` 列出另外 3 個相對連結。模組沿用 [PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 的 40 個上游、2 個 DRTS 模組，加上 `res_timing_timerfd.so`。只允許這些模組在該次 staging 的目錄 autoload。
 3. `validateConfig(root, plan)` 在注入憑證前逐一比對完整計畫與模板文字，拒絕額外欄位、指令、重複段落或其他路徑。唯讀檢查目錄、檔案類型、非空、連結、daemon 執行位及實際模組集合。不讀檔案內容或環境變數，不驗 ELF 載入能力。失敗即拋錯並停止，檔案系統錯誤只對外記錄代碼。成功後只使用新回傳的 `checked`。
 4. 解包及第 1 步的來源核對完成後，runner 在獨占期間、啟動 PBX 之前執行下列入口，不再手動建立目錄或寫入設定。[`apply-config.mjs`](./apply-config.mjs) 自行產生計畫並重跑第 2、3 步，通過後才依 `checked` 以 `directoryMode` 建立 `createDirectories`，以 `fileMode` 獨占建立七份 `templates`（路徑都相對於 root）。不覆寫、不跟隨連結。主配置使用該次獨立的 run、log、spool、DB 等目錄。
 
@@ -70,7 +70,7 @@ timeout 25s pnpm exec prettier --check "$d"
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | 可重跑配置及清單           | `generateConfig` 的 JSON 往返及 #3866 路徑比對。舊 `643df4cac` 漏 `libasteriskssl.so`，清單 diff 退出 1。補齊後 46 檔與 3 連結皆吻合。另以 Python 3.12.3 唯讀比對 45 個內含 ELF 大小及雜湊，再依原包路徑、模式及連結以單位元組檔案建模，`validateConfig` 退出 0。 | 測試不載入 PBX。                        |
 | SIP、ARI、Stasis、RTP 隔離 | `config.test.mjs` 驗模板正例，變更位址、網段、埠、codec、路由、參數、回程設定及 RTP 界限皆拒絕。                                                                                                                                                                  | 實際綁定與通話留給 hosted。             |
-| 模組、目錄與一致性         | 逐一移除 41 個模組，測試多餘模組、空檔、硬連結、符號連結、目錄逸出與指令注入。`9a97df04c` 的 `node --test --test-name-pattern refuses` 兩例失敗（退出 1）。補查不可執行 daemon 與未列函式庫後兩例通過。                                                           | runner 維持獨占，負責寫入時的檔案保護。 |
+| 模組、目錄與一致性         | 逐一移除 43 個模組，測試多餘模組、空檔、硬連結、符號連結、目錄逸出與指令注入。`9a97df04c` 的 `node --test --test-name-pattern refuses` 兩例失敗（退出 1）。補查不可執行 daemon 與未列函式庫後兩例通過。                                                           | runner 維持獨占，負責寫入時的檔案保護。 |
 | 憑證介面                   | 測試核對 `runnerOnly`、`0600`、模板無密碼、拒絕合成注入且錯誤訊息不回顯。                                                                                                                                                                                         | 未接觸真實憑證。                        |
 | 測試收集                   | `1e5c2db4292ba04468a41a923f640b7b9d17e600` 套用 CI 排除條件後列出 1250 檔，voice-audio 5，本目錄 0。加入入口後分別為 1251、6、1。兩版列檔皆退出 0，以上命令要求配置入口正好一檔。                                                                                 | 檔數隨 checkout 改變。                  |
 | 離線執行                   | 兩個 Node 命令分別通過 14/14、192/192。根層 `test:unit` 單跑入口通過 1/1，合跑 5 個離線檔通過 337/337，均零跳過、退出 0。                                                                                                                                         | 未選取 hosted PG 測試。                 |
@@ -90,6 +90,28 @@ timeout 25s pnpm exec prettier --check "$d"
 依[執行計畫 A0](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)，
 `VOICE-E2E-ASTERISK-001` 保留啟停、readiness、timing test、通道、橋接、ExternalMedia 與清場。
 原 SPIKE 卡保留隔離 runner 上三個 UA 的比較、baseline、no-return、受控 trace／WAV 及 driver 契約。這些皆為 `not_run`，沒有 hosted 或 live D2 通過紀錄。
+
+## 模組清單更新為 43 個
+
+`DEV-FIX-2562AE74E71BC3CB` 從 `dev` 的 `e0c6161e3` 開始，修正原卡 `VOICE-E2E-ASTERISK-001` 回報的共用問題 `voice-pbx-required-module-catalog`。
+[PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 加入兩個上游模組，總數由 41 變為 43：
+
+- `func_callerid.so` 提供 dialplan 的 `CALLERID()`。缺少時，主叫號碼傳不到 Worker。
+- `res_ari_asterisk.so` 提供 `GET /ari/asterisk/info`，Worker 的 `getInstanceIdentity` 會呼叫。缺少時回 404。
+
+兩者都在固定的 Asterisk 22.12.0 原始碼內（原包 SHA-256 與鎖檔相符）。前者沒有 `.requires`，後者需要的 `res_ari`、`res_ari_model`、`res_stasis` 已在清單。
+
+| 驗收項              | 依據與修正前後結果                                                                                                                                                                                                                                                       | 待驗範圍                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
+| 清單與 manifest     | [`uv-pbx-001.test.ts`](../../../unit/voice-native-sip-gcp/uv-pbx-001.test.ts) 渲染 dialplan 與 manifest，並以正式 `AriHttpClient` 確認請求路徑為 `/ari/asterisk/info`。清單未改時兩個新案例失敗（104 通過、2 失敗，退出 1），改後全部通過。                              | 模組實際載入。                                     |
+| 建置來源鎖定        | [`inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) 的來源提交為 `f860737221b9fc3f267f709192d1ff8f60d201b8`，共 156,324 bytes。`export_source` 核對通過並取出 40 個上游模組。換回舊提交、舊雜湊或舊位元組數，三者都拒絕。 | 以新清單編譯。                                     |
+| 模組集合            | `config.test.mjs` 逐一移除 43 個模組或加入多餘模組都拒絕。扣除新增的兩個模組後，其餘 49 個路徑仍與 #3866 原包的清單雜湊相同。                                                                                                                                            | 新套件的檔案、大小與雜湊。                         |
+| 歷史套件與現行鎖檔  | [`test_spike.py`](../sip-ua-spike/test_spike.py) 把 #3866 套件的來源提交與 `constants.ts` 雜湊固定為原值，其餘欄位仍須與現行鎖檔相同。竄改歷史雜湊，或讓歷史套件冒用新清單的雜湊，都會失敗。`verify_capture.py` 未改。                                                   | 換用新套件後更新固定值。                           |
+| 主叫號碼與 ARI 端點 | 本機只跑離線測試，沒有編譯或啟動 PBX。                                                                                                                                                                                                                                   | 主叫號碼傳到 Worker、`/ari/asterisk/info` 回 200。 |
+
+來源提交在本卡分支上，dev 只接受 squash 合併，合併後 dev 的歷史不含該提交。需要時執行 `git fetch origin refs/pull/4419/head` 取回，GitHub 在分支刪除後仍保留這個 ref。本機沒有該提交時，`export_source` 改讀 `HEAD`，並以同一份雜湊與位元組數核對，不符即拒絕。
+
+接回位置是原卡 `VOICE-E2E-ASTERISK-001`。`readiness.mjs` 引用同一份清單與鎖檔，會拒絕舊的 41 模組建置，原卡須先以新清單重建 PBX，再於已授權的隔離環境驗證上表的待驗範圍。
 
 ## 寫入入口的離線核對
 

@@ -188,13 +188,11 @@ const observations = (report, caseId) =>
     (stage) => stageRow(report, caseId, stage).observation,
   );
 
-function assertStillNotRun(report, caseIds) {
-  for (const caseId of caseIds) {
+/** `reasonByCase` maps every expected case to its media-not-connected reason. */
+function assertStillNotRun(report, reasonByCase) {
+  for (const [caseId, reason] of Object.entries(reasonByCase)) {
     assert.equal(caseRow(report, caseId).status, "not_run");
-    assert.equal(
-      caseRow(report, caseId).reason,
-      "live_session_media_not_connected",
-    );
+    assert.equal(caseRow(report, caseId).reason, reason);
   }
   assert.equal(report.summary.pass, 0);
   assert.equal(report.summary.fail, 0);
@@ -213,7 +211,12 @@ for (const [reached, lastStage] of MEDIA_ATTACH_STAGES.slice(0, 4).entries()) {
       run.timeOut(caseId, channelId);
     }
     const report = run.report();
-    assertStillNotRun(report, SEVEN_CASES);
+    const reason =
+      reached >= 1 ? "admitted_media_not_connected" : "admission_not_sent";
+    assertStillNotRun(
+      report,
+      Object.fromEntries(SEVEN_CASES.map((caseId) => [caseId, reason])),
+    );
     for (const caseId of SEVEN_CASES) {
       assert.deepEqual(
         stageRows(report, caseId).map((row) => row.name),
@@ -235,7 +238,7 @@ test("a call the worker was not listening for is not reported as presented", () 
   const run = startRun({ workerListens: false });
   run.timeOut("VA-A02", run.begin("VA-A02"));
   const report = run.report();
-  assertStillNotRun(report, ["VA-A02"]);
+  assertStillNotRun(report, { "VA-A02": "admission_not_sent" });
   assert.deepEqual(
     observations(report, "VA-A02"),
     Array(5).fill("not_observed"),
@@ -247,16 +250,23 @@ test("each way admission can fail is reported as itself", async (t) => {
     [
       "HTTP 404",
       () => answer(404),
+      "admission_http_error",
       { outcome: "http_error", status_code: 404 },
     ],
     [
       "HTTP 403",
-      () => answer(403),
-      { outcome: "http_error", status_code: 403 },
+      () => answer(403, { error: { code: "VOICE_LINE_NOT_BOUND" } }),
+      "admission_http_error",
+      {
+        outcome: "http_error",
+        status_code: 403,
+        error_code: "VOICE_LINE_NOT_BOUND",
+      },
     ],
     [
       "no connection",
       () => Promise.reject(new Error("connect ECONNREFUSED 10.0.0.1:443")),
+      "admission_upstream_unreachable",
       { outcome: "upstream_unreachable" },
     ],
     [
@@ -264,20 +274,23 @@ test("each way admission can fail is reported as itself", async (t) => {
       () => ({
         arrayBuffer: () => Promise.reject(new Error("terminated")),
       }),
+      "admission_upstream_unreachable",
       { outcome: "upstream_unreachable" },
     ],
     [
       "another candidate version",
       () => answer(404, {}, "b".repeat(40)),
+      "admission_candidate_version_mismatch",
       { outcome: "candidate_version_mismatch", status_code: 404 },
     ],
     [
       "no version header",
       () => answer(404, {}, null),
+      "admission_candidate_version_absent",
       { outcome: "candidate_version_absent", status_code: 404 },
     ],
   ];
-  for (const [name, respond, expected] of failures) {
+  for (const [name, respond, reason, expected] of failures) {
     await t.test(name, async () => {
       const run = startRun({ selectedCases: ["VA-A02"] });
       run.upstream(respond);
@@ -285,7 +298,7 @@ test("each way admission can fail is reported as itself", async (t) => {
       await run.worker.admission(channelId);
       run.timeOut("VA-A02", channelId);
       const report = run.report();
-      assertStillNotRun(report, ["VA-A02"]);
+      assertStillNotRun(report, { "VA-A02": reason });
       assert.deepEqual(stageRow(report, "VA-A02", "admission"), {
         name: "media_attach_stage_admission",
         passed: false,
@@ -306,8 +319,10 @@ test("each way admission can fail is reported as itself", async (t) => {
     const channelId = run.begin("VA-A02");
     const pending = run.worker.admission(channelId);
     run.timeOut("VA-A02", channelId);
+    const report = run.report();
+    assertStillNotRun(report, { "VA-A02": "admission_no_response_observed" });
     assert.equal(
-      stageRow(run.report(), "VA-A02", "admission").outcome,
+      stageRow(report, "VA-A02", "admission").outcome,
       "no_response_observed",
     );
     release(answer(404));
@@ -352,7 +367,7 @@ test("a refused ARI request is reported by category, apart from admission", asyn
       assert.equal(refuse(run, channelId), status);
       run.timeOut("VA-A02", channelId);
       const report = run.report();
-      assertStillNotRun(report, ["VA-A02"]);
+      assertStillNotRun(report, { "VA-A02": "admitted_media_not_connected" });
       assert.equal(stageRow(report, "VA-A02", "admission").outcome, "accepted");
       assert.deepEqual(stageRows(report, "VA-A02").at(-1), {
         name: ARI_ROW,
@@ -387,7 +402,10 @@ test("an observation that arrives late belongs to the call it names", async () =
   run.timeOut("VA-A04", second);
 
   const report = run.report();
-  assertStillNotRun(report, ["VA-A02", "VA-A04"]);
+  assertStillNotRun(report, {
+    "VA-A02": "admitted_media_not_connected",
+    "VA-A04": "admission_not_sent",
+  });
   assert.deepEqual(observations(report, "VA-A04"), [
     "observed",
     ...Array(4).fill("not_observed"),
@@ -412,11 +430,18 @@ test("a response that arrives after its case ended still updates only that case"
   const pending = run.worker.admission(first);
   run.timeOut("VA-A02", first);
   const second = run.begin("VA-A04");
-  release(answer(404));
+  release(answer(403, { error: { code: "VOICE_SCOPE_DENIED" } }));
   await pending;
   run.timeOut("VA-A04", second);
   const report = run.report();
-  assert.equal(stageRow(report, "VA-A02", "admission").status_code, 404);
+  assertStillNotRun(report, {
+    "VA-A02": "admission_http_error",
+    "VA-A04": "admission_not_sent",
+  });
+  assert.equal(
+    stageRow(report, "VA-A02", "admission").error_code,
+    "VOICE_SCOPE_DENIED",
+  );
   assert.equal(
     stageRow(report, "VA-A04", "admission").observation,
     "not_observed",
@@ -439,7 +464,11 @@ test("an observation that names no known call makes the stage unknown, never obs
   run.timeOut("VA-A05", third);
 
   const report = run.report();
-  assertStillNotRun(report, ["VA-A02", "VA-A04", "VA-A05"]);
+  assertStillNotRun(report, {
+    "VA-A02": "admitted_media_not_connected",
+    "VA-A04": "media_not_connected_admission_unknown",
+    "VA-A05": "admission_not_sent",
+  });
   // Already seen for certain, so an unattributed one adds no doubt.
   assert.deepEqual(observations(report, "VA-A02"), [
     "observed",
@@ -478,7 +507,7 @@ test("an id claimed by two cases no longer names either", async () => {
   }
 });
 
-test("stage rows change no verdict and appear only for a call whose media never connected", async () => {
+test("stage rows change no status and appear only for a call whose media never connected", async () => {
   const run = startRun({ selectedCases: EIGHT_CASES });
   run.upstream(() => answer(404));
   for (const caseId of SEVEN_CASES) {
@@ -505,10 +534,12 @@ test("stage rows change no verdict and appear only for a call whose media never 
   });
   const untracked = run.report({ fixtureStatus, mediaAttachStages: undefined });
 
+  // The admission each call got picks its reason, and nothing else.
   const withoutStageRows = (report) => ({
     ...report,
     case_results: report.case_results.map((row) => ({
       ...row,
+      reason: undefined,
       subchecks: row.subchecks.filter(
         (check) => !check.name.startsWith("media_attach_"),
       ),
@@ -516,22 +547,26 @@ test("stage rows change no verdict and appear only for a call whose media never 
   });
   assert.deepEqual(withoutStageRows(allObserved), withoutStageRows(withStages));
   assert.deepEqual(withoutStageRows(untracked), withoutStageRows(withStages));
-  assert.deepEqual(
-    Object.fromEntries(
-      withStages.case_results.map((row) => [row.case_id, row.reason]),
-    ),
-    {
-      "VA-R01": "provider_protocol_has_no_arguments_delta",
-      "VA-R03": "live_session_media_not_connected",
-      "VA-R05": "live_session_media_not_connected",
-      "VA-R06": "live_session_media_not_connected",
-      "VA-A01": "live_session_media_not_connected",
-      "VA-A02": "no_hosted_evidence",
-      "VA-A04": "live_session_media_not_connected",
-      "VA-A05": "fixture_unavailable",
-    },
-  );
-  for (const report of [withStages, allObserved, untracked]) {
+  for (const [report, reason] of [
+    [withStages, "admission_http_error"],
+    [allObserved, "admitted_media_not_connected"],
+    [untracked, "media_not_connected_admission_unknown"],
+  ]) {
+    assert.deepEqual(
+      Object.fromEntries(
+        report.case_results.map((row) => [row.case_id, row.reason]),
+      ),
+      {
+        "VA-R01": "provider_protocol_has_no_arguments_delta",
+        "VA-R03": reason,
+        "VA-R05": reason,
+        "VA-R06": reason,
+        "VA-A01": reason,
+        "VA-A02": "no_hosted_evidence",
+        "VA-A04": reason,
+        "VA-A05": "fixture_unavailable",
+      },
+    );
     assert.deepEqual(report.summary, {
       total: 8,
       pass: 0,
@@ -541,7 +576,7 @@ test("stage rows change no verdict and appear only for a call whose media never 
     for (const row of report.case_results) {
       assert.equal(
         stageRows(report, row.case_id).length,
-        row.reason === "live_session_media_not_connected" ? 6 : 0,
+        row.reason === reason ? 6 : 0,
       );
     }
   }
@@ -594,6 +629,7 @@ test("the report carries no id, number, path, body or credential", async () => {
         ),
         admission_outcome: leak,
         admission_status_code: leak,
+        admission_error_code: leak,
         ari_refusals: { unauthorized: leak, unsupported_route: leak },
         failure_code: leak,
       },

@@ -359,7 +359,15 @@ describe("B01-reject: readback that never arms", () => {
           ],
         },
       });
-      await vi.advanceTimersByTimeAsync(0);
+      isolated.message({
+        serverContent: {
+          inputTranscription: {
+            text: decision === "confirm" ? "好" : "不要",
+            finished: true,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(300);
       expect(decisions).toEqual([decision]);
     },
   );

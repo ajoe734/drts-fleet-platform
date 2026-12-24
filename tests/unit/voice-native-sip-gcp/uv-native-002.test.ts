@@ -771,7 +771,7 @@ function buildMediaStartText(params: {
   optimalFrameSize: number;
   ptimeMs: number;
 }): string {
-  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs}`;
+  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} channel_id:1798052089.1 format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs} passthrough:false unbuffered:false`;
 }
 
 class FakePbxWebSocket implements PbxWebSocketLike {

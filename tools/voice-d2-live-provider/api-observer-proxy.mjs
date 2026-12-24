@@ -37,12 +37,28 @@ const ALLOWED_OUTCOMES = new Set([
   "error",
   "unknown",
 ]);
-const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
+// Starts with a letter, so a bare number (a phone, a PIN) is never a code.
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/** The only form in which an API error code may reach an observation. */
+export function isSafeErrorCode(value) {
+  return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value);
+}
 
 /** Hash of one id inside a JSON body; undefined when it is absent. */
 function hashIdFromBody(bodyText, readId) {
   try {
     return hashOpaqueId(readId(JSON.parse(bodyText)));
+  } catch {
+    return undefined;
+  }
+}
+
+/** `error.code` of apps/api's error envelope; undefined unless it is safe. */
+function errorCodeFromBody(bodyText) {
+  try {
+    const code = JSON.parse(bodyText).error.code;
+    return isSafeErrorCode(code) ? code : undefined;
   } catch {
     return undefined;
   }
@@ -54,8 +70,8 @@ function hashIdFromBody(bodyText, readId) {
  */
 export function classifyVoiceApiEndpoint(method, requestPathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
-  // apps/api serves these routes under its global `api` prefix. Only the
-  // classification ignores the prefix; the forwarded path keeps it.
+  // apps/api serves these routes under its global `api` prefix. A worker may
+  // send it or leave it to the proxy; both are classified alike.
   const pathname = String(requestPathname).replace(/^\/api(?=\/)/, "");
   if (
     normalizedMethod === "POST" &&
@@ -285,10 +301,7 @@ export function projectToolExecutionObservation({
 
     const rawErrorCode =
       payload?.error_code ?? payload?.errorCode ?? resJson?.error?.code ?? null;
-    if (
-      typeof rawErrorCode === "string" &&
-      SAFE_ERROR_CODE_RE.test(rawErrorCode)
-    ) {
+    if (isSafeErrorCode(rawErrorCode)) {
       errorCode = rawErrorCode;
     }
 
@@ -411,7 +424,8 @@ export function createApiObserverCore({
   onBeforeDelayedResponse = null,
   fetchImpl = fetch,
 }) {
-  const upstreamOrigin = new URL(upstreamBaseUrl);
+  const upstreamBase = new URL(upstreamBaseUrl);
+  const upstreamBasePath = upstreamBase.pathname.replace(/\/+$/, "");
   const observations = [];
   let shaMismatchDetected = false;
   let lastObservedApiSha = "absent_or_invalid";
@@ -447,10 +461,12 @@ export function createApiObserverCore({
 
     try {
       const urlObj = new URL(url ?? "/", "http://127.0.0.1");
-      const targetUrl = new URL(
-        `${urlObj.pathname}${urlObj.search}`,
-        upstreamOrigin,
-      );
+      // Keep the upstream's own path (apps/api's `/api`). A worker whose base
+      // URL already names it sends it itself, so it is never added twice.
+      const targetPath = urlObj.pathname.startsWith(`${upstreamBasePath}/`)
+        ? urlObj.pathname
+        : `${upstreamBasePath}${urlObj.pathname}`;
+      const targetUrl = new URL(`${targetPath}${urlObj.search}`, upstreamBase);
       const classification = classifyVoiceApiEndpoint(method, urlObj.pathname);
       const reqBody = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
       const reqBodyText = reqBody.toString("utf8");
@@ -563,15 +579,19 @@ export function createApiObserverCore({
         };
       }
 
-      const admittedSessionHash =
-        classification.kind === "pbx_admission" &&
-        upstreamRes.status >= 200 &&
-        upstreamRes.status < 300
-          ? hashIdFromBody(
-              resBytes.toString("utf8"),
-              (body) => body.data.sessionId ?? body.data.session_id,
-            )
-          : undefined;
+      let admittedSessionHash;
+      let admissionErrorCode;
+      if (classification.kind === "pbx_admission") {
+        const resBodyText = resBytes.toString("utf8");
+        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+          admittedSessionHash = hashIdFromBody(
+            resBodyText,
+            (body) => body.data.sessionId ?? body.data.session_id,
+          );
+        } else {
+          admissionErrorCode = errorCodeFromBody(resBodyText);
+        }
+      }
 
       const obs =
         classification.kind === "tool_execution"
@@ -603,6 +623,7 @@ export function createApiObserverCore({
               ...(admittedSessionHash
                 ? { admitted_session_sha256: admittedSessionHash }
                 : {}),
+              ...(admissionErrorCode ? { error_code: admissionErrorCode } : {}),
             };
 
       const fixture =

@@ -1,0 +1,813 @@
+import { createHash } from "node:crypto";
+import { eventTypes } from "./execution.mjs";
+import { compileCase } from "./timeline.mjs";
+
+// Turns what the selected UA, Asterisk, the formal Voice API and the Worker's
+// provider observer really reported about one call into the `source` and `send`
+// that executeCase already takes. Each input can only produce the event types
+// it can witness, and nothing here has a way to submit text, a tool result or
+// a business success. See call-source.md.
+
+const STAGES = [
+  "sip_invite",
+  "sip_answer",
+  "bridge_join",
+  "rtp_first_frame",
+  "session_ready",
+];
+const RTP_STAGE = STAGES.indexOf("rtp_first_frame");
+const VOICE_API = /^(?:\/api)?\/callcenter\/voice\/(.+)$/u;
+const present = (value) => typeof value === "string" && value !== "";
+const accepted = (status) => status >= 200 && status < 300;
+
+/**
+ * A run clock in whole milliseconds. Node's hrtime and Python's
+ * time.monotonic() both read CLOCK_MONOTONIC, so a UA on the same host can
+ * report the instant it heard something instead of the instant we read it.
+ */
+export function createRunClock() {
+  const origin = process.hrtime.bigint();
+  const now = () => Number((process.hrtime.bigint() - origin) / 1_000_000n);
+  return {
+    now,
+    at(deadline, wake) {
+      let timer;
+      // A Node timer can fire a fraction early. Never wake before the deadline.
+      const arm = () => {
+        const left = deadline - now();
+        if (left <= 0 && timer !== undefined) wake();
+        else timer = setTimeout(arm, Math.max(left, 0));
+      };
+      arm();
+      return () => clearTimeout(timer);
+    },
+    fromMonotonicUs: (us) => Math.floor((us - Number(origin / 1000n)) / 1000),
+  };
+}
+
+/** Which event or assistant playback each case reference stands for. */
+function references(steps) {
+  const events = new Map();
+  const prompts = new Map();
+  const readbackTurns = [];
+  const offsets = new Map();
+  const add = (type, ref) =>
+    events.set(type, [...(events.get(type) ?? []), ref]);
+  steps.forEach((step, index) => {
+    const next = steps[index + 1];
+    if (step.turn_id) {
+      if (step.modality === "audio_speech_barge_in")
+        offsets.set(step.turn_id, step.barge_in_offset_ms);
+      return;
+    }
+    const readback = step.modality === "authoritative_readback";
+    if (readback) readbackTurns.push(next?.turn_id ?? null);
+    if (
+      step.modality === "dialogue_clarification" ||
+      (readback && next?.modality === "audio_speech_barge_in")
+    )
+      prompts.set(next?.turn_id, step.event_ref);
+    else if (step.modality === "sip_answer_and_takeover")
+      add("handoff_media_ack", step.event_ref);
+    else if (eventTypes.has(step.modality))
+      add(eventTypes.get(step.modality), step.event_ref);
+  });
+  return { events, prompts, readbackTurns, offsets };
+}
+
+/** The verifier's outcome vocabulary for one formal tool response. */
+function toolOutcome(name, status, result) {
+  if (!accepted(status))
+    return [401, 403, 404].includes(status) ? "denied" : "failed";
+  const { outcome, data = {} } = result ?? {};
+  if (outcome === "needs_identity") return "denied";
+  if (["needs_input", "needs_confirmation", "pending"].includes(outcome))
+    return name === "resolve_location" && outcome === "needs_input"
+      ? "succeeded"
+      : "pending";
+  if (outcome !== "ok") return "failed";
+  if (name !== "respond_to_confirmation" || data.receipt_status !== "succeeded")
+    return "succeeded";
+  return data.idempotent_replay === true ? "replayed" : "committed";
+}
+
+function parseBody(body) {
+  try {
+    return JSON.parse(String(body));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * @param ua `dial(callId, { snapshots })`, `play(media)` and `hangup()` of the
+ * selected UA. With `snapshots` it also reports speech that is still going on.
+ * @param selectTurn Judges which case turn the assistant audio asked for.
+ * Without it only a readback bound by the formal API can release a reply.
+ * @param readReceipt Reads the durable receipt of one operation and returns
+ * `{ operationRef, receiptId }`. It must be bounded: the Worker's reply waits
+ * for it. Without it no receipt is recorded, even if a response claims success.
+ * @param handoff `{ queueId, ringTimeoutMs }` of this run's pinned setup.
+ */
+export function createCallSource({
+  caseId,
+  playbackIndex,
+  callId,
+  hashId,
+  clock,
+  ua,
+  selectTurn,
+  readReceipt,
+  handoff,
+  maxBargeInDelayMs = 20,
+  wallNow = Date.now,
+}) {
+  const refs = references(compileCase(caseId, playbackIndex).steps);
+  const callIdHash = hashId("call", callId);
+  const recording = [];
+  const turnChoices = [];
+  const missing = new Set();
+  const dialFailures = [];
+  const lateBargeIns = [];
+  const played = [];
+  const foreign = { ari: 0, voiceApi: 0 };
+  const unmatchedTools = [];
+  const rtp = {};
+
+  let observer;
+  let failure = null;
+
+  // An observation path that broke is not a silent gap. The case stops.
+  function fail(reason) {
+    failure ??= reason;
+    observer?.error();
+  }
+
+  // ---- events -------------------------------------------------------------
+
+  const usedRefs = new Map();
+  function emit(type, fields = {}, sourceAtMs) {
+    const used = usedRefs.get(type) ?? 0;
+    // Only an operation can satisfy an accepted-operation reference.
+    const eventRef =
+      type === "tool_call_completed" && !fields.operationIdHash
+        ? undefined
+        : refs.events.get(type)?.[used];
+    const event = Object.fromEntries(
+      Object.entries({
+        type,
+        callIdHash,
+        atMs: clock.now(),
+        sourceAtMs,
+        eventRef,
+        ...fields,
+      }).filter(([, value]) => value !== undefined),
+    );
+    recording.push(event);
+    const verdict = observer?.event(structuredClone(event));
+    if (verdict && eventRef) usedRefs.set(type, used + 1);
+  }
+
+  // The feeds are independent, so a stage can be seen before the one it
+  // depends on. Release it once every earlier stage is there. `atMs` is then
+  // the later of the two and `sourceAtMs` keeps the original time.
+  let stage = 0;
+  const heldStages = new Map();
+  const heldEvents = [];
+  function reach(type, fields, sourceAtMs) {
+    if (STAGES.indexOf(type) < stage || heldStages.has(type)) return;
+    heldStages.set(type, [type, fields, sourceAtMs]);
+    while (heldStages.has(STAGES[stage])) {
+      const next = heldStages.get(STAGES[stage]);
+      heldStages.delete(STAGES[stage++]);
+      emit(...next);
+    }
+    if (stage < STAGES.length) return;
+    for (const event of heldEvents.splice(0)) emit(...event);
+  }
+  function during(...event) {
+    if (stage < STAGES.length) heldEvents.push(event);
+    else emit(...event);
+  }
+
+  // ---- identity: SIP Call-ID -> caller channel -> admitted session --------
+
+  let callerChannelId;
+  let provider;
+  let providerSessionIdHash;
+  const wireCalls = new Map();
+  const admissions = new Map();
+  const sessionId = () => admissions.get(callerChannelId);
+  const sessionIdHash = () => hashId("session", sessionId());
+  function readyWhenBound() {
+    if (sessionId() && providerSessionIdHash)
+      reach("session_ready", {
+        sessionIdHash: sessionIdHash(),
+        providerSessionIdHash,
+      });
+  }
+
+  // ---- assistant playback, as heard by the caller -------------------------
+
+  let live = null;
+  let snapshot = null;
+  let generation = 1;
+  let confirmation = null;
+  let presentations = 0;
+  let cancelBargeIn;
+  // An interruption without a fixed offset depends on what is being said, so
+  // the assistant must be recognised while it is still speaking.
+  const judgesWhilePlaying = [...refs.offsets.values()].includes(null);
+
+  function publish(atMs = clock.now()) {
+    const { bound, phase, startedAtMs, turnId } = live;
+    snapshot = {
+      callIdHash,
+      atMs,
+      turnId,
+      phase,
+      startedAtMs,
+      playbackIdHash: bound?.playbackIdHash ?? live.playbackIdHash,
+      playbackGeneration: generation,
+      eventRef: refs.prompts.get(turnId),
+      ...(bound?.armed && {
+        proposalIdHash: bound.proposalIdHash,
+        proposalVersion: bound.proposalVersion,
+      }),
+    };
+    observer?.playback();
+  }
+
+  function choose(turnId, reason, audio) {
+    live.turnId = turnId;
+    turnChoices.push({
+      playbackIdHash: live.playbackIdHash,
+      phase: live.phase,
+      audioSha256: audio?.sha256 ?? null,
+      turnId,
+      reason,
+    });
+  }
+
+  // A readback is known from the API: it was presented, then heard, and only
+  // `readback-completed` arms it. Everything else needs a judgement of what
+  // the assistant said.
+  function bindReadback() {
+    // Speech that ended before the presentation cannot have been its readback.
+    if (live?.phase !== "playing" || live.bound) return;
+    if (!confirmation || confirmation.armed) return;
+    live.bound = confirmation;
+    choose(confirmation.turnId, "formal_readback");
+    const offset = refs.offsets.get(confirmation.turnId);
+    if (
+      !Number.isSafeInteger(offset) ||
+      live.startedAtMs < confirmation.presentedAtMs
+    )
+      return;
+    const heard = live;
+    const due = heard.startedAtMs + offset;
+    cancelBargeIn = clock.at(due, () => {
+      if (live !== heard || heard.phase !== "playing") return;
+      const delayMs = clock.now() - due;
+      // The assistant was still audible at `due`. Releasing the clip much
+      // later would be a different interruption than the case describes.
+      if (delayMs > maxBargeInDelayMs) lateBargeIns.push(delayMs);
+      else publish(due);
+    });
+  }
+
+  function judge(frame) {
+    if (!selectTurn) {
+      missing.add("turn_selection");
+      return;
+    }
+    const heard = live;
+    const { phase } = heard;
+    heard.judging = true;
+    Promise.resolve()
+      .then(() => selectTurn({ phase, audio: frame.audio }))
+      .then((choice) => {
+        heard.judging = false;
+        if (live !== heard || heard.phase !== phase || heard.bound) return;
+        choose(choice?.turnId ?? null, choice?.reason ?? null, frame.audio);
+        if (heard.turnId) publish();
+      })
+      .catch(() => fail("turn_selection_failed"));
+  }
+
+  function speechStarted(frame) {
+    cancelBargeIn?.();
+    live = {
+      phase: "playing",
+      startedAtMs: frame.atMs,
+      playbackIdHash: hashId("playback", `${callId}/${frame.id}`),
+      turnId: null,
+      bound: null,
+      judging: false,
+      interrupted: false,
+    };
+    bindReadback();
+  }
+
+  /** All that was heard so far of speech that is still going on. */
+  function speechHeard(frame) {
+    if (!judgesWhilePlaying || live?.phase !== "playing") return;
+    // While one snapshot is judged, the next ones repeat it and add to it.
+    if (!live.bound && !live.turnId && !live.judging) judge(frame);
+  }
+
+  function speechEnded(frame) {
+    if (!live) return;
+    cancelBargeIn?.();
+    live.phase = live.interrupted ? "cancelled" : "completed";
+    if (live.interrupted) return publish();
+    if (!live.bound) return judge(frame);
+    choose(live.turnId, "formal_readback", frame.audio);
+    if (live.bound.armed) publish();
+  }
+
+  // ---- feeds --------------------------------------------------------------
+
+  /** One frame of the selected UA. `atMs` is on the run clock. */
+  function observeUa(frame) {
+    switch (frame.type) {
+      case "calling":
+        if (frame.callId !== callId) return fail("ua_call_id_mismatch");
+        return reach("sip_invite", {}, frame.atMs);
+      case "answered":
+        return reach("sip_answer", { status: frame.status }, frame.atMs);
+      case "rtp": {
+        const { direction, atMs } = frame;
+        if (direction in rtp) return;
+        rtp[direction] = atMs;
+        if (stage === RTP_STAGE + 1)
+          return emit("rtp_first_frame", { direction }, atMs);
+        return reach("rtp_first_frame", { direction }, atMs);
+      }
+      case "speech_started":
+        return speechStarted(frame);
+      case "speech_heard":
+        return speechHeard(frame);
+      case "speech_ended":
+        return speechEnded(frame);
+      case "played":
+        played.push({
+          sha256: frame.sha256,
+          startedAtMs: frame.startedAtMs,
+          endedAtMs: frame.atMs,
+        });
+        return;
+      case "ended":
+        return emit("sip_bye", { status: frame.status }, frame.atMs);
+      case "closed":
+        return observer?.end();
+      default:
+        return fail("ua_unknown_frame");
+    }
+  }
+
+  /** One raw message of the ARI event WebSocket. */
+  function observeAri(message) {
+    const event = parseBody(message);
+    if (!present(event?.type)) return fail("ari_malformed_event");
+    const { type, channel, bridge } = event;
+    if (type === "ApplicationReplaced") return fail("ari_stream_replaced");
+    if (type === "StasisStart" && channel?.protocol_id === callId) {
+      callerChannelId ??= channel.id;
+      return readyWhenBound();
+    }
+    if (type === "ChannelEnteredBridge" && channel?.id === callerChannelId)
+      return reach("bridge_join", {
+        bridgeIdHash: hashId("bridge", bridge?.id),
+        callerChannelIdHash: hashId("channel", channel.id),
+      });
+    if (
+      type === "ChannelStateChange" &&
+      channel?.state === "Up" &&
+      attempt?.agentChannelId &&
+      channel.id === attempt.agentChannelId
+    )
+      return during("handoff_connected", attemptFields());
+    // ExternalMedia has no SIP dialog. Another one here is another call.
+    if (type === "StasisStart" && present(channel?.protocol_id)) foreign.ari++;
+  }
+
+  /** One NativeProviderObservation. It names no call, so run one per Worker. */
+  function observeProvider({ event_type: type, ...observation }) {
+    provider = observation.provider;
+    if (type === "provider_connected") {
+      providerSessionIdHash = observation.connection_sha256;
+      readyWhenBound();
+    } else if (type === "arguments_complete") {
+      wireCalls.set(observation.call_id_sha256, observation);
+    }
+  }
+
+  // Gemini's adapter sends `<connection generation>:<wire ID>`. The provider
+  // observation hashes the wire ID alone.
+  function wireCallOf(name, { providerCallId, providerConnectionGeneration }) {
+    const prefix =
+      provider === "gemini_vertex" ? `${providerConnectionGeneration}:` : "";
+    if (!providerCallId.startsWith(prefix)) return undefined;
+    const wireId = providerCallId.slice(prefix.length);
+    const call = wireCalls.get(
+      createHash("sha256").update(wireId).digest("hex"),
+    );
+    return call?.tool_name === name ? call : undefined;
+  }
+
+  // ---- formal Voice API ---------------------------------------------------
+
+  // The Worker sends camelCase bodies. Replies are read here before the Worker
+  // converts them, so their keys are the snake_case names the API puts on the wire.
+
+  const confirmations = new Map();
+  const confirmedOperations = new Map();
+  const receipts = new Set();
+  let requestedHandoffId;
+  let attempt;
+
+  const proposalFields = (item) =>
+    item && {
+      proposalIdHash: item.proposalIdHash,
+      proposalVersion: item.proposalVersion,
+      playbackIdHash: item.playbackIdHash,
+      playbackGeneration: item.playbackGeneration,
+    };
+  const attemptFields = (lease = attempt.leaseIdHash, agentId) => ({
+    attemptIdHash: attempt.attemptIdHash,
+    leaseIdHash: lease,
+    ownerIdHash: hashId("owner", agentId ?? attempt.agentId),
+    agentChannelIdHash: attempt.agentChannelId
+      ? hashId("channel", attempt.agentChannelId)
+      : undefined,
+  });
+
+  function toolStarted(exchange) {
+    const { toolCall = {}, trustedContext = {} } = exchange.body ?? {};
+    const { name, args = {} } = toolCall;
+    const { providerCallId } = trustedContext;
+    if (!present(name) || !present(providerCallId))
+      return fail("voice_api_malformed_tool_request");
+    const decision =
+      name === "respond_to_confirmation" ? args.decision : undefined;
+    const toolCallIdHash = hashId("tool_call", providerCallId);
+    const wireCall = wireCallOf(name, trustedContext);
+    if (!wireCall) unmatchedTools.push({ name, toolCallIdHash });
+    exchange.tool = {
+      name,
+      decision,
+      proposalRef: args.proposal_ref,
+      identity: {
+        toolCallIdHash,
+        requestIdHash: exchange.requestId
+          ? hashId("request", exchange.requestId)
+          : undefined,
+        workerSessionIdHash: sessionIdHash(),
+        // The connection that asked, which need not be the newest one.
+        providerSessionIdHash: wireCall?.connection_sha256,
+        source: "formal_api",
+        origin: wireCall && "provider_wire",
+      },
+    };
+    during("tool_call_started", {
+      ...exchange.tool.identity,
+      name,
+      confirmationDecision: decision,
+      proposalIdHash: present(args.proposal_ref)
+        ? hashId("proposal", args.proposal_ref)
+        : undefined,
+    });
+  }
+
+  async function toolCompleted(exchange, status, result) {
+    if (!exchange.tool) return;
+    const { name, decision, proposalRef, identity } = exchange.tool;
+    const outcome = toolOutcome(name, status, result);
+    const data = result?.data ?? {};
+    const succeeded = ["succeeded", "committed", "replayed"].includes(outcome);
+    const operationIdHash =
+      present(data.operation_ref) &&
+      !["prepare_booking", "get_operation_status"].includes(name) &&
+      ["committed", "replayed", "pending"].includes(outcome)
+        ? hashId("operation", data.operation_ref)
+        : undefined;
+    let extra = {};
+
+    if (name === "prepare_booking" && succeeded)
+      extra = {
+        preparedProposal: {
+          proposalIdHash: hashId("proposal", data.proposal_ref),
+          operationIdHash: hashId("operation", data.operation_ref),
+          effect: data.effect,
+          timingMode: data.timing_mode,
+        },
+      };
+    if (name === "present_confirmation" && succeeded) {
+      confirmation = {
+        confirmationId: data.confirmation_id,
+        proposalRef: data.proposal_ref,
+        proposalIdHash: hashId("proposal", data.proposal_ref),
+        proposalVersion: data.proposal_version,
+        playbackIdHash: hashId("playback", data.readback_playback_id),
+        presentedAtMs: clock.now(),
+        expiresMs:
+          clock.now() + Math.floor(Date.parse(data.expires_at) - wallNow()),
+        presentRequestIdHash: identity.requestIdHash,
+        turnId: refs.readbackTurns[presentations++] ?? null,
+        armed: false,
+      };
+      confirmations.set(data.confirmation_id, confirmation);
+      const { proposalIdHash, proposalVersion, playbackIdHash } = confirmation;
+      extra = {
+        presentedProposal: { proposalIdHash, proposalVersion, playbackIdHash },
+      };
+    }
+    if (name === "respond_to_confirmation") {
+      const answered = [...confirmations.values()].findLast(
+        (item) => item.proposalRef === proposalRef,
+      );
+      const decided =
+        ["confirm", "reject", "correct"].includes(decision) &&
+        outcome !== "replayed" &&
+        (succeeded || (outcome === "pending" && operationIdHash));
+      if (decided)
+        during("confirmation_decided", {
+          ...(proposalFields(answered) ?? {
+            proposalIdHash: hashId("proposal", String(proposalRef)),
+          }),
+          decision,
+          requestIdHash: identity.requestIdHash,
+          workerSessionIdHash: identity.workerSessionIdHash,
+        });
+      if (decided && decision === "confirm" && operationIdHash)
+        confirmedOperations.set(data.operation_ref, answered);
+      extra = { confirmationDecision: decision };
+    }
+    if (succeeded && outcome !== "replayed")
+      await receiptCommitted(name, data, identity.requestIdHash);
+    during("tool_call_completed", {
+      ...identity,
+      ...extra,
+      name,
+      outcome,
+      operationIdHash,
+      status: status ?? undefined,
+      apiOutcome: accepted(status) ? result?.outcome : undefined,
+      authorization: outcome === "denied" ? "denied" : "allowed",
+      errorCode: result?.error_code,
+    });
+    if (name === "present_confirmation" && succeeded) bindReadback();
+    if (name === "request_handoff" && succeeded)
+      requestedHandoffId = data.handoff_ref;
+    if (name === "cancel_handoff" && succeeded && attempt)
+      during("handoff_withdrawn", {
+        attemptIdHash: attempt.attemptIdHash,
+        reason: "cancel_handoff",
+      });
+  }
+
+  // A response that says "succeeded" is a claim. The receipt comes from the
+  // durable record, read before the Worker sees the response.
+  async function receiptCommitted(name, data, requestIdHash) {
+    const operationRef = data.operation_ref;
+    const terminal =
+      name === "get_operation_status" ? data.status : data.receipt_status;
+    if (
+      terminal !== "succeeded" ||
+      !present(operationRef) ||
+      receipts.has(operationRef)
+    )
+      return;
+    if (!readReceipt) {
+      missing.add("durable_receipt");
+      return;
+    }
+    const { confirmationId, proposalRef, proposalIdHash, proposalVersion } =
+      confirmedOperations.get(operationRef) ?? {};
+    const receipt = await readReceipt({
+      sessionId: sessionId(),
+      operationRef,
+      confirmationId,
+      proposalRef,
+      data,
+    });
+    if (!present(receipt?.receiptId) || receipt.operationRef !== operationRef) {
+      missing.add("durable_receipt");
+      return;
+    }
+    receipts.add(operationRef);
+    during("receipt_committed", {
+      operationIdHash: hashId("operation", operationRef),
+      receiptIdHash: hashId("receipt", receipt.receiptId),
+      proposalIdHash,
+      proposalVersion,
+      originatingRequestIdHash: requestIdHash,
+    });
+  }
+
+  function readbackCompleted(confirmationId, body) {
+    const item = confirmations.get(confirmationId);
+    if (!item || body?.armed !== true || item.armed) return;
+    item.armed = true;
+    item.playbackGeneration = generation = body.playback_generation;
+    during("proposal_presented", {
+      ...proposalFields(item),
+      expiresMs: item.expiresMs,
+      presentRequestIdHash: item.presentRequestIdHash,
+    });
+    if (live?.bound === item && live.phase === "completed") publish();
+  }
+
+  // The API responses carry neither the queue nor the ring limit. Both must
+  // come from the pinned setup. They are never guessed.
+  function handoffReserved({ reservation } = {}) {
+    if (!reservation || reservation.handoff_id !== requestedHandoffId) return;
+    const {
+      handoff_id: handoffId,
+      agent_id: agentId,
+      expected_bridge_attempt: bridgeAttempt,
+      lease_epoch: leaseEpoch,
+    } = reservation;
+    const key = `${handoffId}/${bridgeAttempt}`;
+    if (attempt?.key === key) return;
+    const queueId = handoff?.queueId;
+    const ringTimeoutMs = handoff?.ringTimeoutMs;
+    if (!present(queueId)) missing.add("handoff_queue");
+    if (!Number.isSafeInteger(ringTimeoutMs)) missing.add("handoff_deadline");
+    if (!present(queueId) || !Number.isSafeInteger(ringTimeoutMs)) return;
+    attempt = {
+      key,
+      handoffId,
+      agentId,
+      bridgeAttempt,
+      leaseEpoch,
+      reservedLeaseEpoch: leaseEpoch,
+      attemptIdHash: hashId("handoff_attempt", key),
+      leaseIdHash: hashId("lease", `${key}/${leaseEpoch}`),
+    };
+    during("handoff_requested", {
+      ...attemptFields(),
+      queueIdHash: hashId("queue", queueId),
+      // Lets the verifier tell the seat's channel from the caller's own.
+      callerChannelIdHash: hashId("channel", callerChannelId),
+      deadlineMs: clock.now() + ringTimeoutMs,
+    });
+  }
+
+  // The lease changes hands during takeover and completion. The ACK belongs to
+  // this attempt only if the lease was rebound and the ACK carries its last epoch.
+  function handoffProgress(handoffId, action, request, body) {
+    if (action === "pbx-dial-failure") {
+      dialFailures.push({ atMs: clock.now(), reason: request?.reason });
+      return;
+    }
+    const known = attempt?.handoffId === handoffId;
+    if (known && action === "pbx-dial-origin")
+      attempt.agentChannelId ??= request?.proof?.agentChannelId;
+    if (known && action === "pbx-takeover")
+      attempt.leaseEpoch = body?.rebound_lease_epoch;
+    if (known && action === "pbx-completion")
+      attempt.leaseEpoch = body?.lease_epoch;
+    if (action !== "pbx-media-ack") return;
+    const { session, handoff: item } = body ?? {};
+    if (item?.handoff_status !== "connected") return;
+    if (!known)
+      return during("handoff_media_ack", {
+        attemptIdHash: hashId(
+          "handoff_attempt",
+          `${handoffId}/${item.bridge_attempts}`,
+        ),
+      });
+    const bound =
+      item.handoff_id === handoffId &&
+      item.bridge_attempts === attempt.bridgeAttempt &&
+      attempt.leaseEpoch > attempt.reservedLeaseEpoch &&
+      session?.lease_epoch === attempt.leaseEpoch;
+    during(
+      "handoff_media_ack",
+      attemptFields(
+        bound
+          ? attempt.leaseIdHash
+          : hashId("lease", `${attempt.key}/unbound/${session?.lease_epoch}`),
+        String(item.assigned_agent_id),
+      ),
+    );
+  }
+
+  function describe(url, init) {
+    const [, route] = VOICE_API.exec(new URL(String(url)).pathname) ?? [];
+    if (!route || init.method !== "POST") return null;
+    const [scope, id, ...rest] = route.split("/").map(decodeURIComponent);
+    return {
+      scope,
+      id,
+      rest,
+      body: parseBody(init.body),
+      requestId: new Headers(init.headers).get("x-request-id"),
+    };
+  }
+
+  function requested(exchange) {
+    const { scope, id, rest } = exchange;
+    if (scope !== "sessions") return;
+    exchange.ours = id === sessionId();
+    if (!exchange.ours) foreign.voiceApi++;
+    else if (rest[0] === "tool-executions") toolStarted(exchange);
+  }
+
+  async function responded(exchange, status, envelope) {
+    const { scope, id, rest, body, ours } = exchange;
+    const result = envelope?.data;
+    if (scope === "pbx" && id === "admissions") {
+      if (!accepted(status) || !present(result?.session_id)) return;
+      admissions.set(body?.providerCallId, result.session_id);
+      return readyWhenBound();
+    }
+    if (!ours) return;
+    const [resource, resourceId, action] = rest;
+    if (resource === "tool-executions")
+      return toolCompleted(exchange, status, result);
+    if (!accepted(status)) return;
+    if (resource === "confirmations" && action === "readback-completed")
+      readbackCompleted(resourceId, result);
+    if (resource === "pbx-handoff-reservation") handoffReserved(result);
+    if (resource === "handoffs")
+      handoffProgress(resourceId, action, body, result);
+  }
+
+  /**
+   * Wraps the fetch that carries the Worker's Voice API traffic, for example
+   * `fetchImpl` of createApiObserverCore. The exchange passes through
+   * unchanged, whatever happens to the observation.
+   */
+  function observeFetch(fetchImpl) {
+    return async (url, init = {}) => {
+      const exchange = describe(url, init);
+      if (!exchange) return fetchImpl(url, init);
+      const observe = async (step) => {
+        try {
+          await step();
+        } catch {
+          fail("voice_api_observation_failed");
+        }
+      };
+      await observe(() => requested(exchange));
+      let response;
+      try {
+        response = await fetchImpl(url, init);
+      } catch (error) {
+        await observe(() => responded(exchange, null, null));
+        throw error;
+      }
+      await observe(async () =>
+        responded(
+          exchange,
+          response.status,
+          parseBody(await response.clone().text()),
+        ),
+      );
+      return response;
+    };
+  }
+
+  return {
+    callIdHash,
+    source: {
+      subscribe(callbacks) {
+        observer = callbacks;
+        ua.dial(callId, { snapshots: judgesWhilePlaying });
+        return () => {
+          observer = undefined;
+          cancelBargeIn?.();
+        };
+      },
+      currentPlayback: (id) => (id === callIdHash ? snapshot : null),
+    },
+    send(command) {
+      if (command.type === "hangup") return ua.hangup();
+      if (live?.phase === "playing") live.interrupted = true;
+      return ua.play(command.media);
+    },
+    observeUa,
+    observeAri,
+    observeProvider,
+    observeFetch,
+    /** Every event of the call, including those after the case stopped. */
+    recording: () => structuredClone(recording),
+    diagnostics: () =>
+      structuredClone({
+        failure,
+        missing: [...missing],
+        waitingFor: STAGES[stage] ?? null,
+        held: [...heldStages.keys(), ...heldEvents.map(([type]) => type)],
+        rtp,
+        turnChoices,
+        played,
+        lateBargeIns,
+        dialFailures,
+        foreign,
+        unmatchedTools,
+      }),
+  };
+}

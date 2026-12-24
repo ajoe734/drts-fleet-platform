@@ -266,7 +266,7 @@ async function opening(first: "media.ready" | "call.media_attached") {
     });
   const start = () =>
     media.receive(
-      `MEDIA_START connection_id:conn-1 channel:${external.name} format:ulaw optimal_frame_size:160 ptime:20`,
+      `MEDIA_START connection_id:conn-1 channel:${external.name} channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`,
     );
   if (first === "media.ready") {
     start();
