@@ -58,6 +58,10 @@ const BACKOFF_MS = [250, 500];
 const ATTEMPT_TIMEOUT_MS = 15_000;
 // As long as the route allows for a tool call.
 const SETTLE_TIMEOUT_MS = 10_000;
+// The prompt after a reconnect calls earlier confirmations void. This one is
+// stored, and nobody told the caller.
+const REPLACED_WAIT_INSTRUCTION =
+  "這筆專人回電已經登記，並已取代原本的真人等候，但確認當時的結果沒有送達。若還沒告知來電者，請立即用語音告知回電已登記，並依本結果說明編號。不要說還沒確認、已失效或仍在等候真人，也不要重新準備或再次確認同一筆需求。";
 
 function requireValid(condition: unknown): asserts condition {
   if (!condition) throw new Error("voice_provider_recovery_rejected");
@@ -1313,6 +1317,8 @@ export class NativeProviderRecovery {
         reply: "awaited" | "lost" | "checking";
       }
     | undefined;
+  /** The task settled that way, until a new connection is told of it. */
+  private settledRef: string | undefined;
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
@@ -1697,6 +1703,7 @@ export class NativeProviderRecovery {
       occurred_at: new Date().toISOString(),
       public_projection: publicProjection,
     });
+    this.settledRef = undefined;
     check();
     this.cancel();
     this.resume(generation, prepared);
@@ -1917,6 +1924,7 @@ export class NativeProviderRecovery {
     );
     requireValid(status === "succeeded" && validRef(resource_ref));
     this.endWait();
+    this.settledRef = task.taskRef;
     // Verifies the session again, now as one that no longer waits.
     await this.saveChange(task, signal, check);
   }
@@ -2196,6 +2204,9 @@ export class NativeProviderRecovery {
         status,
         resource_ref,
         revalidation_required: draft,
+        ...(task.taskRef === this.settledRef
+          ? { receipt_instruction: REPLACED_WAIT_INSTRUCTION }
+          : {}),
       };
     });
 

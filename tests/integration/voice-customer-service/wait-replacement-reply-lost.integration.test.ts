@@ -412,6 +412,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       status: "succeeded",
       resource_ref,
       revalidation_required: false,
+      receipt_instruction: expect.stringContaining("這筆專人回電已經登記"),
     });
 
     describe.concurrent("the dialogue goes on", () => {

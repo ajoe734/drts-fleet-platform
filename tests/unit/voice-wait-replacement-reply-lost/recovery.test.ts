@@ -403,6 +403,11 @@ const succeeded = (f: Awaited<ReturnType<typeof waiting>>) => ({
   resource_ref: f.callbackRef(),
   revalidation_required: false,
 });
+/** The first time after the reply was lost. */
+const registered = (f: Awaited<ReturnType<typeof waiting>>) => ({
+  ...succeeded(f),
+  receipt_instruction: expect.stringContaining("這筆專人回電已經登記"),
+});
 const savedCallback = (f: Awaited<ReturnType<typeof waiting>>) => ({
   taskRef: f.task,
   kind: "callback",
@@ -428,7 +433,7 @@ describe("the provider connection closes before the reply", () => {
       await f.reconnect();
       expect(f.line.route()!.isConnected()).toBe(true);
       expect(f.restored()).toHaveLength(task ? 2 : 1);
-      expect(f.restored()).toContainEqual(succeeded(f));
+      expect(f.restored()).toContainEqual(registered(f));
       expect(f.line.spoken()).toContain("CONNECTION_RESTORED");
       expect(f.state.writes).toHaveLength(1);
       expect(f.state.writes[0]!.tasks).toContainEqual(savedCallback(f));
@@ -454,7 +459,7 @@ describe("the provider connection closes before the reply", () => {
     f.state.storesAfter = 600;
     await f.agree("disconnected");
     await f.reconnect();
-    expect(f.restored()).toEqual([succeeded(f)]);
+    expect(f.restored()).toEqual([registered(f)]);
     f.expectStoredOnce();
   });
 
@@ -506,7 +511,7 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
       f.line.main.close();
       await f.line.caller(1_000);
       await f.reconnect();
-      expect(f.restored()).toEqual([succeeded(f)]);
+      expect(f.restored()).toEqual([registered(f)]);
       f.expectStoredOnce();
     });
 
@@ -592,7 +597,7 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
       f.line.main.close();
       await f.line.caller(1_000);
       await f.reconnect();
-      expect(f.restored()).toEqual([succeeded(f)]);
+      expect(f.restored()).toEqual([registered(f)]);
       f.expectStoredOnce();
     });
   },
