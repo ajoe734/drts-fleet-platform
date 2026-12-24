@@ -41,6 +41,14 @@ on:
       live_statement_path:
         description: "Optional: authorized statement download path for live acceptance (e.g. /artifacts/statements/<id>.pdf)"
         required: false
+      bank_login_source:
+        description: "Source of the bank_finance and bank_ops_viewer sessions: stored cookies, or the shared dev demo login of live_target_origin. The run never switches to the other one."
+        required: true
+        type: choice
+        options:
+          - stored_cookie
+          - shared_dev_demo_login
+        default: stored_cookie
   # Narrow push trigger, scoped to this task branch and these files only.
   # workflow_dispatch alone cannot be dispatched until this workflow file is
   # registered on the repo's default branch -- push has no such registration
@@ -97,6 +105,8 @@ jobs:
       SR_LIVE_DOC_SHARED_DEV_ROUNDTRIP_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
       SR_LIVE_DOC_EXECUTION_LOG_PATH: ${{ github.workspace }}/.artifacts/live-document-acceptance/execution-log.txt
       SR_LIVE_DOC_TENANT_SESSION_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/tenant-session.json
+      SR_LIVE_DOC_BANK_LOGIN_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/bank-login.json
+      SR_LIVE_DOC_BANK_LOGIN_SOURCE: ${{ github.event.inputs.bank_login_source }}
       SR_LIVE_DOC_LIVE_TARGET_ORIGIN: ${{ github.event.inputs.live_target_origin }}
       SR_LIVE_DOC_LIVE_API_ORIGIN: ${{ github.event.inputs.live_api_origin }}
       SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: ${{ github.event.inputs.live_tenant_console_origin }}
@@ -109,12 +119,10 @@ jobs:
       DEV_REMITTANCE_PROOF_GCS_BUCKET: ${{ vars.DEV_REMITTANCE_PROOF_GCS_BUCKET }}
       DEV_DOCUMENT_ARTIFACT_GCS_BUCKET: ${{ vars.DEV_DOCUMENT_ARTIFACT_GCS_BUCKET }}
       DEV_REMITTANCE_PROOF_SCANNER_URL: ${{ vars.DEV_REMITTANCE_PROOF_SCANNER_URL }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN }}
       SR_LIVE_DOC_LIVE_BANK_CODE: ${{ github.event.inputs.live_bank_code }}
       SR_LIVE_DOC_LIVE_STATEMENT_PATH: ${{ github.event.inputs.live_statement_path }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE }}
       SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: ${{ github.workspace }}/.artifacts/live-document-acceptance/live-public-key.pem
     steps:
       - name: Validate candidate_sha input
@@ -255,6 +263,14 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
 
+      # Records the chosen source. Only for the demo login does it sign in, once
+      # per role, before any Tenant session exists. A refusal ends the run, so no
+      # case runs. Not piped into execution-log.txt: it prints add-mask commands.
+      - name: Record the bank login source and sign in when it is the demo login
+        id: bank_login
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.bank_login_source == 'shared_dev_demo_login' }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts bank-login
+
       # The API accepts each Google assertion for one exchange only, and two
       # assertions minted in the same second for the same audience can be
       # identical. This one is therefore separate from id_token_api and is
@@ -297,6 +313,10 @@ jobs:
         id: harness
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          # A stored cookie is read only when it is the chosen source. Then the
+          # outputs of bank_login are empty, so neither source replaces the other.
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE || steps.bank_login.outputs.bank_finance }}
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
         run: |
           set -o pipefail
           pnpm exec vitest run \
@@ -413,6 +433,10 @@ jobs:
         if: always()
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          # The same two values as in the test step, to remove them from the files.
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE || steps.bank_login.outputs.bank_finance }}
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
+          BANK_LOGIN_OUTCOME: ${{ steps.bank_login.outcome }}
           TENANT_SESSION_OUTCOME: ${{ steps.tenant_session.outcome }}
           TENANT_SESSION_REVOKE_OUTCOME: ${{ steps.tenant_session_revoke.outcome }}
           DOCUMENT_SAMPLES_OUTCOME: ${{ steps.document_samples.outcome }}
@@ -433,10 +457,12 @@ jobs:
           exec_log_path = Path(".artifacts/live-document-acceptance/execution-log.txt")
           evidence_path = Path(".artifacts/live-document-acceptance/evidence-runner-record.json")
           tenant_session_path = Path(".artifacts/live-document-acceptance/tenant-session.json")
+          bank_login_path = Path(".artifacts/live-document-acceptance/bank-login.json")
           status_path = Path(".artifacts/live-document-acceptance/run-status.json")
           status_path.parent.mkdir(parents=True, exist_ok=True)
 
           import re
+          from urllib.parse import quote, unquote
           secret_env_keys = [
               "SR_LIVE_DOC_ID_TOKEN_TARGET",
               "SR_LIVE_DOC_ID_TOKEN_API",
@@ -450,15 +476,22 @@ jobs:
               "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH",
               "SR_LIVE_DOC_LIVE_PLACARD_PATH",
           ]
-          secret_values = sorted(
-              {
-                  os.environ.get(k, "").strip()
-                  for k in secret_env_keys
-                  if os.environ.get(k, "").strip()
-              },
-              key=len,
-              reverse=True,
-          )
+          secret_values = {
+              os.environ.get(k, "").strip()
+              for k in secret_env_keys
+              if os.environ.get(k, "").strip()
+          }
+          # A bank cookie may also appear decoded, URL-encoded, or as its
+          # signature alone.
+          for key in (
+              "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+              "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+          ):
+              cookie = unquote(os.environ.get(key, "").strip())
+              signature = cookie.rpartition(".")[2]
+              if re.fullmatch(r"[0-9a-f]{64}", signature):
+                  secret_values |= {cookie, quote(cookie, safe=""), signature}
+          secret_values = sorted(secret_values, key=len, reverse=True)
 
           def redact_artifact_text(content: str) -> str:
               for sec in secret_values:
@@ -505,7 +538,7 @@ jobs:
                   return {key: redact_json(item) for key, item in value.items()}
               return value
 
-          for artifact_file in [report_path, evidence_path, tenant_session_path]:
+          for artifact_file in [report_path, evidence_path, tenant_session_path, bank_login_path]:
               if artifact_file.exists():
                   raw = artifact_file.read_text(encoding="utf-8", errors="replace")
                   try:
@@ -568,6 +601,8 @@ jobs:
               "install_outcome": install_outcome,
               "harness_outcome": harness_outcome,
               "gate_outcome": gate_outcome,
+              "bank_login_source": os.environ.get("SR_LIVE_DOC_BANK_LOGIN_SOURCE") or None,
+              "bank_login_outcome": os.environ.get("BANK_LOGIN_OUTCOME", "unknown"),
               "tenant_session_outcome": tenant_session_outcome,
               "tenant_session_revoke_outcome": tenant_session_revoke_outcome,
               "document_samples_outcome": os.environ.get("DOCUMENT_SAMPLES_OUTCOME", "unknown"),
@@ -591,5 +626,6 @@ jobs:
             .artifacts/live-document-acceptance/evidence-runner-record.json
             .artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
             .artifacts/live-document-acceptance/tenant-session.json
+            .artifacts/live-document-acceptance/bank-login.json
             .artifacts/live-document-acceptance/run-status.json
           if-no-files-found: warn

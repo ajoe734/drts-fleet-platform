@@ -1,6 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+} from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -16,6 +29,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buffer, text } from "node:stream/consumers";
+import { NextRequest } from "next/server";
 
 import { getIamTenantRoleScopes } from "@drts/contracts";
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
@@ -34,7 +48,15 @@ import {
   createPdfSignatureHeaders,
 } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
+  BANK_CONSOLE_SESSION_COOKIE,
+  resolveServerSessionRole,
+  verifySessionRole,
+} from "../../../../apps/bank-console-web/lib/session";
+import {
   assertRejectedResponse,
+  BANK_LOGIN_ROLES,
+  BANK_LOGIN_SOURCES,
+  BANK_SESSION_COOKIE,
   buildDirectApiSessionHeaders,
   downloadArtifact,
   extractReportJobId,
@@ -58,6 +80,58 @@ const VERIFIER_SCRIPT_PATH = join(
   __dirname,
   "../sr-bank-003/verify_artifact.py",
 );
+
+const repoRoot = resolve(__dirname, "../../../..");
+
+// Same approach as live-document-gate.test.ts: read the workflow with
+// ESLint's own YAML dependency and run its steps as written.
+const requireHere = createRequire(import.meta.url);
+const { load } = createRequire(requireHere.resolve("eslint/package.json"))(
+  "js-yaml",
+) as { load: (source: string) => unknown };
+const workflowText = readFileSync(
+  join(repoRoot, ".github/workflows/live-document-acceptance.yml"),
+  "utf8",
+);
+const { acceptance } = (
+  load(workflowText) as {
+    jobs: {
+      acceptance: {
+        env: Record<string, string>;
+        steps: {
+          name?: string;
+          id?: string;
+          if?: string;
+          run?: string;
+          env?: Record<string, string>;
+          with?: Record<string, unknown>;
+        }[];
+      };
+    };
+  }
+).jobs;
+const stepIndex = (key: string) =>
+  acceptance.steps.findIndex((step) => step.id === key || step.name === key);
+const step = (key: string) => acceptance.steps[stepIndex(key)]!;
+
+/** Runs one workflow step's script with only the environment given here. */
+async function runWorkflowStep(
+  key: string,
+  env: Record<string, string>,
+  cwd = repoRoot,
+) {
+  const child = spawn("bash", ["-e", "-c", step(key).run!], {
+    cwd,
+    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env },
+    timeout: 60_000,
+  });
+  const [stdout, stderr, status] = await Promise.all([
+    text(child.stdout),
+    text(child.stderr),
+    new Promise<number | null>((done) => child.on("close", done)),
+  ]);
+  return { status, stdout, stderr };
+}
 
 function fakeFetch(response: Response): FetchLike {
   return (async () => response) as unknown as FetchLike;
@@ -297,6 +371,97 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
       signatureVerified: null,
     });
     expect(liveSigningGatePassed(unsigned)).toBe(false);
+  });
+
+  it("names the supplied key and the response's key ID only when the signature is not verified", () => {
+    const newKey = () => {
+      const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+      });
+      return {
+        privatePem: privateKey
+          .export({ type: "pkcs8", format: "pem" })
+          .toString(),
+        publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+        // What `openssl pkey -pubin -outform DER | sha256sum` prints.
+        fingerprint: createHash("sha256")
+          .update(publicKey.export({ type: "spki", format: "der" }))
+          .digest("hex"),
+      };
+    };
+    const signer = newKey();
+    const other = newKey();
+    const bytes = Buffer.from("%PDF-1.7\nOFFLINE STATEMENT\n%%EOF\n");
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_PRIVATE_KEY", signer.privatePem);
+    vi.stubEnv("BANK_ARTIFACT_SIGNING_KEY_ID", "offline-pdf");
+    const signed = new Headers(createPdfSignatureHeaders(bytes));
+    const pdfManifest = {
+      version: "1",
+      status: "SIGNED",
+      algorithm: signed.get("x-drts-pdf-signature-algorithm"),
+      keyId: signed.get("x-drts-pdf-signature-key-id"),
+      sha256: sha256Hex(bytes),
+      signature: signed.get("x-drts-pdf-signature"),
+    };
+    const altered = Buffer.from(bytes);
+    altered[10] = altered[10]! ^ 1;
+
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const verify = (
+      publicKeyPem: string | null,
+      artifactBytes = bytes,
+      manifest = pdfManifest,
+    ) => {
+      log.mockClear();
+      const outcome = runIndependentBankVerifier({
+        verifierScriptPath: VERIFIER_SCRIPT_PATH,
+        artifactBytes,
+        pdfManifest: manifest,
+        publicKeyPem,
+      });
+      const lines = log.mock.calls.map(([line]) => String(line));
+      return { outcome, line: lines.at(-1) };
+    };
+    const message = (key: string, keyId: string, matches: string) =>
+      `SR-BANK-003: signature not verified. Supplied public key SHA-256: ${key}. Response key ID: ${keyId}. Content matches its SHA-256: ${matches}.`;
+    try {
+      const verified = verify(signer.publicPem);
+      expect(liveSigningGatePassed(verified.outcome)).toBe(true);
+      expect(verified.line).toBeUndefined();
+      expect(verified.outcome).toMatchObject({
+        publicKeyFingerprint: signer.fingerprint,
+        responseKeyId: "offline-pdf",
+      });
+
+      // Wrong key: another fingerprint, and the content is intact.
+      expect(verify(other.publicPem).line).toBe(
+        message(other.fingerprint, "offline-pdf", "yes"),
+      );
+      // Altered content: the signer's fingerprint. If the hash was rewritten
+      // too, the fingerprint is what still rules out a wrong key.
+      expect(verify(signer.publicPem, altered).line).toBe(
+        message(signer.fingerprint, "offline-pdf", "no"),
+      );
+      expect(
+        verify(signer.publicPem, altered, {
+          ...pdfManifest,
+          sha256: sha256Hex(altered),
+        }).line,
+      ).toBe(message(signer.fingerprint, "offline-pdf", "yes"));
+      // An unusable key or key ID is named as such, never repeated.
+      for (const key of [null, "-----BEGIN PUBLIC KEY-----\nbad\n"])
+        expect(verify(key).line).toBe(
+          message("none or unreadable", "offline-pdf", "yes"),
+        );
+      expect(
+        verify(signer.publicPem, bytes, {
+          ...pdfManifest,
+          keyId: "bad id\n::error::forged",
+        }).line,
+      ).toBe(message(signer.fingerprint, "none or invalid", "not checked"));
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it.each([
@@ -988,42 +1153,8 @@ describe(
   "DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-3: tenant acceptance session",
   { timeout: 30_000 },
   () => {
-    const repoRoot = resolve(__dirname, "../../../..");
     const { tenantId, actorId, role, scope } = TENANT_ACCEPTANCE_IDENTITY;
     const candidateSha = "c".repeat(40);
-
-    // Same approach as live-document-gate.test.ts: read the workflow with
-    // ESLint's own YAML dependency and run its steps as written.
-    const requireHere = createRequire(import.meta.url);
-    const { load } = createRequire(requireHere.resolve("eslint/package.json"))(
-      "js-yaml",
-    ) as { load: (source: string) => unknown };
-    const workflowText = readFileSync(
-      join(repoRoot, ".github/workflows/live-document-acceptance.yml"),
-      "utf8",
-    );
-    const { acceptance } = (
-      load(workflowText) as {
-        jobs: {
-          acceptance: {
-            env: Record<string, string>;
-            steps: {
-              name?: string;
-              id?: string;
-              if?: string;
-              run?: string;
-              env?: Record<string, string>;
-              with?: Record<string, unknown>;
-            }[];
-          };
-        };
-      }
-    ).jobs;
-    const stepIndex = (key: string) =>
-      acceptance.steps.findIndex(
-        (step) => step.id === key || step.name === key,
-      );
-    const step = (key: string) => acceptance.steps[stepIndex(key)]!;
 
     const signingKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const keyId = "offline-google-key";
@@ -1206,17 +1337,10 @@ describe(
         readFileSync(join(evidenceDir(), "tenant-session.json"), "utf8"),
       );
 
-    /** Runs one workflow step's script with only the environment given here. */
-    async function runStep(
-      key: string,
-      env: Record<string, string>,
-      cwd = repoRoot,
-    ) {
-      const child = spawn("bash", ["-e", "-c", step(key).run!], {
-        cwd,
-        env: {
-          PATH: process.env.PATH!,
-          HOME: process.env.HOME!,
+    const runStep = (key: string, env: Record<string, string>, cwd?: string) =>
+      runWorkflowStep(
+        key,
+        {
           CANDIDATE_SHA: candidateSha,
           WORKFLOW_SHA: candidateSha,
           SR_LIVE_DOC_LIVE_API_ORIGIN: apiOrigin,
@@ -1227,15 +1351,8 @@ describe(
           GITHUB_OUTPUT: join(root, "output"),
           ...env,
         },
-        timeout: 60_000,
-      });
-      const [stdout, stderr, status] = await Promise.all([
-        text(child.stdout),
-        text(child.stderr),
-        new Promise<number | null>((done) => child.on("close", done)),
-      ]);
-      return { status, stdout, stderr };
-    }
+        cwd,
+      );
 
     const issueStep = (assertion: string, env: Record<string, string> = {}) =>
       runStep("tenant_session", {
@@ -1268,7 +1385,7 @@ describe(
         revoked: false,
         errors: [],
       });
-      // With it, a live run still lacks the three sessions nothing can issue.
+      // With it, a live run still lacks the other three sessions.
       expect(
         listMissingLiveInputs({
           [TENANT_SESSION_ENV_KEY]: token,
@@ -1463,6 +1580,7 @@ describe(
           "evidence-runner-record.json",
           "shared-dev-artifact-roundtrip.json",
           "tenant-session.json",
+          "bank-login.json",
         ])
           writeArtifact(name, JSON.stringify({ note: token }));
         writeArtifact(
@@ -1544,12 +1662,10 @@ describe(
 
     it("wires the session into the workflow without a stored tenant cookie", () => {
       expect(workflowText).not.toMatch(/SESSION_COOKIE_TENANT\b/);
-      for (const name of [
-        "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
-        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
-        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
-      ])
-        expect(acceptance.env[name]).toBe(`\${{ secrets.${name} }}`);
+      const crossTenant = "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT";
+      expect(acceptance.env[crossTenant]).toBe(
+        `\${{ secrets.${crossTenant} }}`,
+      );
 
       const mint = step("id_token_tenant_session");
       const session = step("tenant_session");
@@ -1845,27 +1961,26 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
       ).rejects.toThrow(/expected status 403.*got 200/i);
     });
 
-    it.each([
-      "FORBIDDEN",
-      "AUTH_SCOPE_DENIED",
-      "CONTROLLED_DOWNLOAD_EXPIRED",
-    ])("fails when error code mismatches (%s)", async (actualCode) => {
-      await expect(
-        assertRejectedResponse({
-          label: "wrong error code",
-          url: `${apiOrigin}/api/platform-admin/placards`,
-          expectedStatus: 403,
-          expectedErrorCode: "AUTH_REALM_DENIED",
-          expectedCandidateSha: candidateSha,
-          fetchImpl: fakeFetch(
-            makeJsonResponse(403, {
-              ok: false,
-              error: { code: actualCode, message: "denied" },
-            }),
-          ),
-        }),
-      ).rejects.toThrow(/AUTH_REALM_DENIED/);
-    });
+    it.each(["FORBIDDEN", "AUTH_SCOPE_DENIED", "CONTROLLED_DOWNLOAD_EXPIRED"])(
+      "fails when error code mismatches (%s)",
+      async (actualCode) => {
+        await expect(
+          assertRejectedResponse({
+            label: "wrong error code",
+            url: `${apiOrigin}/api/platform-admin/placards`,
+            expectedStatus: 403,
+            expectedErrorCode: "AUTH_REALM_DENIED",
+            expectedCandidateSha: candidateSha,
+            fetchImpl: fakeFetch(
+              makeJsonResponse(403, {
+                ok: false,
+                error: { code: actualCode, message: "denied" },
+              }),
+            ),
+          }),
+        ).rejects.toThrow(/AUTH_REALM_DENIED/);
+      },
+    );
 
     it.each([
       [
@@ -2116,26 +2231,29 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
         { tenantConsoleOrigin: "" },
         "SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN",
       ],
-    ])("fails instead of skipping when %s is missing", async (_label, patch, expectedKey) => {
-      const { fetchImpl, calls } = makeDefaultMockFetch();
-      await expect(
-        verifyPlacardAndReportRejections({
-          apiOrigin,
-          tenantConsoleOrigin,
-          reportPath,
-          validPlacardDownloadUrl: validPlacardUrl,
-          placardDownloadHeaders: { authorization: `Bearer ${apiIdToken}` },
-          tenantSession,
-          crossTenantSession,
-          apiIdToken,
-          tenantIdToken,
-          candidateSha,
-          fetchImpl,
-          ...patch,
-        }),
-      ).rejects.toThrow(expectedKey);
-      expect(calls).toHaveLength(0);
-    });
+    ])(
+      "fails instead of skipping when %s is missing",
+      async (_label, patch, expectedKey) => {
+        const { fetchImpl, calls } = makeDefaultMockFetch();
+        await expect(
+          verifyPlacardAndReportRejections({
+            apiOrigin,
+            tenantConsoleOrigin,
+            reportPath,
+            validPlacardDownloadUrl: validPlacardUrl,
+            placardDownloadHeaders: { authorization: `Bearer ${apiIdToken}` },
+            tenantSession,
+            crossTenantSession,
+            apiIdToken,
+            tenantIdToken,
+            candidateSha,
+            fetchImpl,
+            ...patch,
+          }),
+        ).rejects.toThrow(expectedKey);
+        expect(calls).toHaveLength(0);
+      },
+    );
 
     it.each([
       [
@@ -2231,3 +2349,457 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
     });
   });
 });
+
+describe(
+  "SR-LIVE-DOC-001-DEV-5: bank login source",
+  { timeout: 30_000 },
+  () => {
+    const candidateSha = "d".repeat(40);
+    const idToken = "offline-google.id-token.value";
+    const bankCode = "acme";
+    const roles = Object.keys(BANK_LOGIN_ROLES);
+
+    let bankLogin: (request: NextRequest) => Promise<Response>;
+    let root: string;
+    let server: Server;
+    let origin: string;
+    let requests: { route: string; authorization?: string; body: any }[];
+    // Changes a request before the console's login sees it, or its answer.
+    let rewrite: (body: any) => any;
+    let answer: (headers: Headers) => void;
+
+    // The route imports "@/lib/session". In this repo-root run "@" is the tenant
+    // console, so load the route with the bank console's own path settings.
+    beforeAll(async () => {
+      const bankConsole = join(repoRoot, "apps/bank-console-web");
+      vi.stubEnv("TSX_TSCONFIG_PATH", join(bankConsole, "tsconfig.json"));
+      const { require: requireTs } = await import("tsx/cjs/api");
+      bankLogin = requireTs(
+        join(bankConsole, "app/api/auth/login/route.ts"),
+        import.meta.url,
+      ).POST;
+      vi.unstubAllEnvs();
+    });
+
+    // The login route and its session signing are product code. Only Next's own
+    // server, and the version header it adds, are stood in for.
+    beforeEach(async () => {
+      root = mkdtempSync(join(tmpdir(), "bank-login-"));
+      requests = [];
+      rewrite = (body) => body;
+      answer = () => {};
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("DRTS_ENV", "development");
+      vi.stubEnv("BANK_CONSOLE_DEMO_LOGIN", "true");
+      vi.stubEnv("BANK_SESSION_SECRET", randomBytes(32).toString("hex"));
+      server = createServer((req, res) => {
+        void (async () => {
+          const body = JSON.parse((await text(req)) || "{}");
+          const { authorization } = req.headers;
+          requests.push({
+            route: `${req.method} ${req.url}`,
+            ...(authorization ? { authorization } : {}),
+            body,
+          });
+          const response = await bankLogin(
+            new NextRequest(`${origin}${req.url}`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(rewrite(body)),
+            }),
+          );
+          response.headers.set("x-drts-candidate-sha", candidateSha);
+          answer(response.headers);
+          res.writeHead(response.status, [
+            ...[...response.headers]
+              .filter(([name]) => name !== "set-cookie")
+              .flat(),
+            ...response.headers
+              .getSetCookie()
+              .flatMap((cookie) => ["set-cookie", cookie]),
+          ]);
+          res.end(Buffer.from(await response.arrayBuffer()));
+        })().catch((error: unknown) => {
+          res.writeHead(500).end(String(error));
+        });
+      });
+      await new Promise<void>((ready) =>
+        server.listen(0, "127.0.0.1", () => ready()),
+      );
+      origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise((closed) => server.close(closed));
+      rmSync(root, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    });
+
+    const evidenceDir = () => join(root, ".artifacts/live-document-acceptance");
+    const evidenceText = () =>
+      readFileSync(join(evidenceDir(), "bank-login.json"), "utf8");
+    const outputs = () =>
+      existsSync(join(root, "output"))
+        ? Object.fromEntries(
+            readFileSync(join(root, "output"), "utf8")
+              .trimEnd()
+              .split("\n")
+              .map((line) => line.split(/=(.*)/s).slice(0, 2)),
+          )
+        : {};
+    const signIn = (env: Record<string, string> = {}) =>
+      runWorkflowStep("bank_login", {
+        CANDIDATE_SHA: candidateSha,
+        WORKFLOW_SHA: candidateSha,
+        SR_LIVE_DOC_LIVE_TARGET_ORIGIN: origin,
+        SR_LIVE_DOC_LIVE_BANK_CODE: bankCode,
+        SR_LIVE_DOC_ID_TOKEN_TARGET: idToken,
+        SR_LIVE_DOC_BANK_LOGIN_SOURCE: "shared_dev_demo_login",
+        SR_LIVE_DOC_BANK_LOGIN_EVIDENCE: join(evidenceDir(), "bank-login.json"),
+        GITHUB_OUTPUT: join(root, "output"),
+        ...env,
+      });
+
+    /** The value a step's `env` gives a key, by GitHub's own operator rules. */
+    function resolveStepEnv(
+      stepKey: string,
+      name: string,
+      source: string,
+      secrets: Record<string, string>,
+      bankLoginOutputs: Record<string, string>,
+    ) {
+      const read: string[] = [];
+      const expression =
+        step(stepKey).env![name]!.match(/^\$\{\{ (.+) \}\}$/)![1]!;
+      const value = new Function(
+        "github",
+        "secrets",
+        "steps",
+        `return ${expression};`,
+      )(
+        { event: { inputs: { bank_login_source: source } } },
+        new Proxy(secrets, {
+          get: (target, key: string) => {
+            read.push(key);
+            return target[key] ?? "";
+          },
+        }),
+        { bank_login: { outputs: bankLoginOutputs } },
+      ) as string | undefined;
+      return { value: value ?? "", read };
+    }
+
+    it("signs in once per role through the console's own login", async () => {
+      const result = await signIn();
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(requests).toEqual(
+        roles.map((role) => ({
+          route: "POST /api/auth/login",
+          authorization: `Bearer ${idToken}`,
+          body: { bank: bankCode, role },
+        })),
+      );
+      // The console accepts what was published, and only bank_finance exports.
+      const published = outputs();
+      expect(Object.keys(published)).toEqual(roles);
+      for (const role of roles) {
+        const cookie = decodeURIComponent(published[role]!);
+        expect(verifySessionRole(cookie)).toEqual({ role, bankCode });
+        expect(
+          resolveServerSessionRole(cookie, null).isAuthorizedForExport,
+        ).toBe(role === "bank_finance");
+      }
+      expect(JSON.parse(evidenceText())).toEqual({
+        runtimeSha: candidateSha,
+        workflowSha: candidateSha,
+        source: "shared_dev_demo_login",
+        limitation: BANK_LOGIN_SOURCES.shared_dev_demo_login,
+        bankCode,
+        roles,
+        signedIn: roles,
+        errors: [],
+      });
+      expect(BANK_LOGIN_SOURCES.shared_dev_demo_login).toContain(
+        "does not prove that the production sign-in issues the right role",
+      );
+      expect(BANK_SESSION_COOKIE).toBe(BANK_CONSOLE_SESSION_COOKIE);
+      // The cross-tenant session is still missing, so the run still fails.
+      expect(
+        listMissingLiveInputs({
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE: published.bank_finance,
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER:
+            published.bank_ops_viewer,
+          [TENANT_SESSION_ENV_KEY]: "a.b.c",
+        }).filter((name) => name.includes("SESSION")),
+      ).toEqual(["SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT"]);
+    });
+
+    it("sends nothing to the login when stored cookies are chosen", async () => {
+      const result = await signIn({
+        SR_LIVE_DOC_BANK_LOGIN_SOURCE: "stored_cookie",
+      });
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(requests).toEqual([]);
+      expect(outputs()).toEqual({});
+      expect(JSON.parse(evidenceText())).toMatchObject({
+        source: "stored_cookie",
+        limitation: BANK_LOGIN_SOURCES.stored_cookie,
+        bankCode,
+        roles,
+        signedIn: [],
+        errors: [],
+      });
+    });
+
+    describe("ends the run and publishes neither session", () => {
+      const dropSession = (headers: Headers) => {
+        const kept = headers
+          .getSetCookie()
+          .filter((cookie) => !cookie.startsWith(BANK_CONSOLE_SESSION_COOKIE));
+        headers.delete("set-cookie");
+        for (const cookie of kept) headers.append("set-cookie", cookie);
+      };
+      const replaceSession = (value: string) => (headers: Headers) => {
+        dropSession(headers);
+        headers.append("set-cookie", `${BANK_CONSOLE_SESSION_COOKIE}=${value}`);
+      };
+
+      it.each<[string, () => void, string, number]>([
+        [
+          "the login is closed",
+          () => vi.stubEnv("BANK_CONSOLE_DEMO_LOGIN", "false"),
+          "for bank_finance was refused: HTTP 403 (FORBIDDEN)",
+          1,
+        ],
+        [
+          "no cookie comes back",
+          () => (answer = dropSession),
+          "for bank_finance returned no session cookie",
+          1,
+        ],
+        [
+          "the cookie is empty",
+          () => (answer = replaceSession("; Path=/")),
+          "for bank_finance returned no session cookie",
+          1,
+        ],
+        [
+          "the cookie is not a signed session",
+          () => (answer = replaceSession("bank_finance%3Aacme")),
+          "for bank_finance returned no usable session",
+          1,
+        ],
+        [
+          "the cookie cannot be decoded",
+          () => (answer = replaceSession("%E0%A4%A")),
+          "for bank_finance returned no usable session",
+          1,
+        ],
+        [
+          "the first session has another role",
+          () => (rewrite = (body) => ({ ...body, role: "bank_ops_viewer" })),
+          "for bank_finance returned a session for another role",
+          1,
+        ],
+        [
+          "the second session has another role",
+          () => (rewrite = (body) => ({ ...body, role: "bank_finance" })),
+          "for bank_ops_viewer returned a session for another role",
+          2,
+        ],
+        [
+          "the session has another bank",
+          () => (rewrite = (body) => ({ ...body, bank: "contoso" })),
+          "for bank_finance returned a session for another bank",
+          1,
+        ],
+        [
+          "another version answers",
+          () =>
+            (answer = (headers) =>
+              headers.set("x-drts-candidate-sha", "e".repeat(40))),
+          "for bank_finance was answered by another version",
+          1,
+        ],
+      ])("when %s", async (_name, arrange, message, sent) => {
+        arrange();
+        const result = await signIn();
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(message);
+        expect(requests).toHaveLength(sent);
+        expect(outputs()).toEqual({});
+        const record = JSON.parse(evidenceText());
+        expect(record.signedIn).toEqual(roles.slice(0, sent - 1));
+        expect(record.errors).toEqual([expect.stringContaining(message)]);
+        // Neither the log nor the record repeats a cookie or the ID token.
+        for (const content of [result.stderr, evidenceText()]) {
+          expect(content).not.toMatch(/[0-9a-f]{64}/);
+          expect(content).not.toContain(idToken);
+        }
+      });
+
+      it.each<[string, Record<string, string>, string]>([
+        [
+          "the source is not one of the two",
+          { SR_LIVE_DOC_BANK_LOGIN_SOURCE: "" },
+          "bank_login_source must be one of",
+        ],
+        [
+          "there is no live target",
+          { SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "" },
+          "SR_LIVE_DOC_LIVE_TARGET_ORIGIN must be an https origin",
+        ],
+        [
+          "the live target is not https",
+          { SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "http://bank.example.invalid" },
+          "SR_LIVE_DOC_LIVE_TARGET_ORIGIN must be an https origin",
+        ],
+        [
+          "there is no ID token",
+          { SR_LIVE_DOC_ID_TOKEN_TARGET: "" },
+          "no usable Google ID token",
+        ],
+        [
+          "there is no bank code",
+          { SR_LIVE_DOC_LIVE_BANK_CODE: "" },
+          "needs live_bank_code",
+        ],
+        [
+          "nothing listens at the live target",
+          { SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "http://127.0.0.1:1" },
+          "for bank_finance got no answer",
+        ],
+      ])("without a request when %s", async (_name, env, message) => {
+        const result = await signIn(env);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(message);
+        expect(requests).toEqual([]);
+        expect(outputs()).toEqual({});
+      });
+    });
+
+    it("keeps cookies and the ID token out of the log and every uploaded file", async () => {
+      const result = await signIn();
+      const published = outputs();
+      const forms = roles.flatMap((role) => {
+        const decoded = decodeURIComponent(published[role]!);
+        return [
+          encodeURIComponent(decoded),
+          decoded,
+          decoded.slice(decoded.lastIndexOf(".") + 1),
+        ];
+      });
+      expect(new Set(forms).size).toBe(6);
+
+      // GitHub consumes an add-mask line and turns %25 back into %.
+      const lines = result.stdout.split("\n");
+      const masked = lines
+        .filter((line) => line.startsWith("::add-mask::"))
+        .map((line) => line.slice(12).replaceAll("%25", "%"));
+      expect(new Set(masked)).toEqual(new Set(forms));
+      const log = lines.filter((line) => !line.startsWith("::add-mask::"));
+      for (const secret of [...forms, idToken]) {
+        expect(log.join("\n") + result.stderr).not.toContain(secret);
+        expect(evidenceText()).not.toContain(secret);
+      }
+
+      // Plant every form in every file, then run the workflow's status step.
+      const leak = [...forms, idToken].map((form) => `leak ${form} end`);
+      writeFileSync(join(evidenceDir(), "execution-log.txt"), leak.join("\n"));
+      for (const name of [
+        "bank-login.json",
+        "evidence-runner-record.json",
+        "shared-dev-artifact-roundtrip.json",
+        "tenant-session.json",
+        "test-report.json",
+      ])
+        writeFileSync(
+          join(evidenceDir(), name),
+          JSON.stringify({ failureMessages: leak }),
+        );
+      const statusEnv = Object.fromEntries(
+        Object.values(BANK_LOGIN_ROLES).map((name) => [
+          name,
+          resolveStepEnv(
+            "Record run status",
+            name,
+            "shared_dev_demo_login",
+            {},
+            published,
+          ).value,
+        ]),
+      );
+      const recorded = await runWorkflowStep(
+        "Record run status",
+        {
+          ...statusEnv,
+          SR_LIVE_DOC_ID_TOKEN_TARGET: idToken,
+          SR_LIVE_DOC_BANK_LOGIN_SOURCE: "shared_dev_demo_login",
+          BANK_LOGIN_OUTCOME: "success",
+        },
+        root,
+      );
+      expect(recorded.stderr).toBe("");
+      expect(recorded.status).toBe(0);
+      const uploaded = String(
+        step("Upload execution log, test report, evidence, and run status")
+          .with!.path,
+      )
+        .trim()
+        .split("\n")
+        .map((path) => path.trim().split("/").pop()!);
+      expect(readdirSync(evidenceDir()).sort()).toEqual([...uploaded].sort());
+      for (const name of uploaded) {
+        const content = readFileSync(join(evidenceDir(), name), "utf8");
+        for (const secret of [...forms, idToken])
+          expect(content, name).not.toContain(secret);
+        if (name !== "run-status.json")
+          expect(content.match(/leak \[REDACTED\] end/g), name).toHaveLength(7);
+      }
+      expect(
+        JSON.parse(
+          readFileSync(join(evidenceDir(), "run-status.json"), "utf8"),
+        ),
+      ).toMatchObject({
+        bank_login_source: "shared_dev_demo_login",
+        bank_login_outcome: "success",
+      });
+    });
+
+    it("gives the cases one source and never falls back to the other", () => {
+      const secrets = {
+        SR_LIVE_DOC_LIVE_SESSION_COOKIE: "stored-finance",
+        SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: "stored-viewer",
+      };
+      const signedIn = {
+        bank_finance: "demo-finance",
+        bank_ops_viewer: "demo-viewer",
+      };
+      for (const stepKey of ["harness", "Record run status"])
+        for (const [role, name] of Object.entries(BANK_LOGIN_ROLES)) {
+          const resolveFrom = (
+            source: string,
+            stored: Record<string, string>,
+            demo: Record<string, string>,
+          ) => resolveStepEnv(stepKey, name, source, stored, demo);
+          expect(resolveFrom("stored_cookie", secrets, {})).toEqual({
+            value: secrets[name],
+            read: [name],
+          });
+          expect(resolveFrom("stored_cookie", {}, {}).value).toBe("");
+          for (const demo of [signedIn, {} as Record<string, string>])
+            expect(resolveFrom("shared_dev_demo_login", secrets, demo)).toEqual(
+              { value: demo[role as keyof typeof demo] ?? "", read: [] },
+            );
+        }
+      // Those two steps are the only places that name either secret.
+      for (const name of Object.values(BANK_LOGIN_ROLES)) {
+        expect(workflowText.split(`secrets.${name} `)).toHaveLength(3);
+        expect(acceptance.env).not.toHaveProperty(name);
+      }
+    });
+  },
+);

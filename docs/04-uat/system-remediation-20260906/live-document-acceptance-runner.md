@@ -93,6 +93,8 @@ network) and uploads:
   bound to `candidate_sha`/`workflow_sha`
 - `run-status.json` -- `{candidate_sha, workflow_sha, mode, status, ...}`
 
+`bank_login_source` is then left at its default and has no effect.
+
 To additionally attempt live storage/signing acceptance against a real
 deployed target (once one exists), supply:
 
@@ -104,13 +106,62 @@ gh workflow run live-document-acceptance.yml \
   -f live_tenant_console_origin=https://<tenant console origin> \
   -f live_platform_admin_origin=https://<platform admin origin> \
   -f live_bank_code=<authorized bank tenant code> \
-  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf
+  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf \
+  -f bank_login_source=<stored_cookie or shared_dev_demo_login>
 ```
 
-with `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (a legitimate, already-issued role
-session cookie) and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank
-signing public key -- never a private key) configured as repository secrets.
-The invoice, placard and report are not inputs. See "Document samples" below.
+with `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank signing public key --
+never a private key) and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`
+configured as repository secrets. The invoice, placard and report are not inputs.
+See "Document samples" below.
+
+### Bank login source
+
+`bank_login_source` says where the `bank_finance` and `bank_ops_viewer` sessions
+come from. It is a required choice, and the run never switches to the other one:
+
+| Choice                    | What the run does                                                                                                                                                                     |
+| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stored_cookie` (default) | Uses the secrets `SR_LIVE_DOC_LIVE_SESSION_COOKIE` and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER`. Sends nothing to the login. A missing one is listed by the first live case. |
+| `shared_dev_demo_login`   | Signs in once per role at `POST /api/auth/login` of `live_target_origin`, with `live_bank_code`. Gives no step the two stored cookies.                                                |
+
+The step `bank_login` runs after the install and before the Tenant session is
+issued. For the demo login it sends the existing `SR_LIVE_DOC_ID_TOKEN_TARGET`
+and requires, for each role, status 303, `x-drts-candidate-sha` equal to
+`candidate_sha`, and a `drts_bank_console_session` cookie that names the
+requested role and bank. The console signs the cookie; the workflow has no
+signing secret. Any refusal or mismatch exits non-zero, publishes neither
+session, and no case runs.
+
+The cookie is masked as sent, decoded, and as its signature alone, and then
+passed to the test step only. The status step removes the same three forms and
+the ID token from every uploaded file. This matters more than for the Tenant
+session: a bank session has no expiry and cannot be revoked, so a leaked one
+stays valid until the console's session secret changes.
+
+`bank-login.json` records the source, what that source cannot prove, the bank
+code, the roles, the roles signed in and any error. `run-status.json` has
+`bank_login_source` and `bank_login_outcome`.
+
+### Reading a failed signature check
+
+When the verifier does not confirm a signature, the log (also in
+`execution-log.txt`, under the name of the case) has one line starting with
+`SR-BANK-003: signature not verified`. It gives the SHA-256 fingerprint of the
+public key the run was given, the key ID in the response, and whether the content
+matches its own SHA-256. Get the fingerprint of the public key that belongs to
+that key ID with:
+
+```sh
+openssl pkey -pubin -in <public key>.pem -outform DER | sha256sum
+```
+
+| Content matches | Fingerprints | Meaning                                                              |
+| :-------------- | :----------- | :------------------------------------------------------------------- |
+| `no`            | any          | The content was changed after its hash was set                       |
+| `yes`           | differ       | The run was given the wrong public key                               |
+| `yes`           | equal        | The signature was changed, or the content and its hash were together |
+| `not checked`   | any          | The verifier could not read the file or its signature headers        |
 
 ### Tenant session
 
@@ -249,13 +300,15 @@ During the upgrade for DOC-LIVE-RUNNER-UPGRADE-20261005 against current candidat
 
 ### Pending Role Sessions
 
-The following missing role session cookies trigger a non-zero fail-closed exit and must not be synthesized. The Tenant session above does not replace any of them:
+A run without any of these exits non-zero, and none of them may be made up. The Tenant session above replaces none of them:
 
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (bank export role)
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (authenticated bank_ops_viewer)
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (distinct tenant billing role)
+| Session                                                                       | Status on 2026-12-24                                                                                                          |
+| :---------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Missing.** The repository has no such secret, and no way to issue one was found. See "A second tenant on shared dev" below. |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                            |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                     |
 
-_Live evidence remains explicitly unverified until actual secrets are populated and dispatched in a genuine environment. Actual secret/session availability was not inspected or fabricated._
+Only the names of the repository's secrets were listed, never a value.
 
 ### Execution Evidence
 
@@ -418,8 +471,9 @@ key matches the mounted private key was not checked.
 
 #### Bank roles through the shared dev demo login (for Claude2 to decide)
 
-Not implemented. `deploy-dev.yml` sets `BANK_CONSOLE_DEMO_LOGIN=true`, so
-`POST /api/auth/login` on the shared dev bank console signs a session for
+Available since SR-LIVE-DOC-001-DEV-5 as `bank_login_source=shared_dev_demo_login`;
+see "Bank login source" above. `deploy-dev.yml` sets `BANK_CONSOLE_DEMO_LOGIN=true`,
+so `POST /api/auth/login` on the shared dev bank console signs a session for
 whichever bank and role the caller names, without checking an identity.
 
 | It can show                                                                                    | It cannot show                                                                            |
@@ -429,14 +483,15 @@ whichever bank and role the caller names, without checking an identity.
 | The downloaded statement's signature, checked with an independently supplied public key        | That only an authorised person can obtain the export role on shared dev                   |
 
 It meets "role session" only if a self-chosen demo role is acceptable evidence.
-Until that is decided, both cookies stay on the missing list.
+Claude2 decides that in the independent review of SR-LIVE-DOC-001. A run with this
+source passing its cases does not decide it.
 
 #### Return to the original card
 
 `DOC-LIVE-RUNNER-UPGRADE-20261005` keeps its candidate
 `992975969b8e32c402d9a776ee7b090c20724a82`, its independent review and its four
-acceptance keys. After this merges it still needs the three role sessions, a
-confirmed signing public key, the document samples and one approved live run.
+acceptance keys. What it still needs is listed under "Return to the original
+card" in the last update of this file.
 
 ### Update 2026-12-24: The runner finds its own document samples (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4)
 
@@ -488,7 +543,75 @@ their console only: the installed Next.js keeps the console's
 the invoice and placard cases. The five local-stack cases were not run again.
 
 **Return to the original card.** After the merge, the Supervisor records the merge
-SHA on `DOC-LIVE-RUNNER-UPGRADE-20261005`, for use by `SR-LIVE-DOC-001`. Still
-missing there: the bank export, `bank_ops_viewer` and cross-tenant sessions, a
-confirmed bank public key and one approved live run. This card does not satisfy
-any live acceptance item.
+SHA on `DOC-LIVE-RUNNER-UPGRADE-20261005`, for use by `SR-LIVE-DOC-001`. What is
+still missing there is listed in the next update. This card does not satisfy any
+live acceptance item.
+
+### Update 2026-12-24: The bank login source is chosen at dispatch (SR-LIVE-DOC-001-DEV-5)
+
+**Gap check.** Base is `origin/dev` `5b825772457af952966444ccd6e8f0d0adc8b8a8`,
+which contains `73fa8070` (SR-LIVE-DOC-001-DEV-4) and `79e61b74`
+(DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4). No branch, PR or commit there obtained
+the bank sessions. `local-stack-acceptance.mjs` signs in with a local proxy
+secret, so it cannot serve a shared deployment; it is unchanged.
+
+| Acceptance item                                      | Evidence (offline, development VM)                                                                                                                                                                                             |
+| :--------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Failure before the change                            | At the base, with every other input present, the first live case listed the `bank_finance`, `bank_ops_viewer` and cross-tenant sessions and exited 1 (`01-baseline-first-live-case.log`).                                      |
+| Chosen at dispatch, stored cookie by default         | `live-document-gate.test.ts` reads the input. The expressions that feed the two steps are evaluated for both choices: the demo login reads neither secret, and an empty value on one side stays empty.                         |
+| One login per role, no signing in the workflow       | Two requests in total, each with the ID token. The console's own functions accept both cookies: `bank_finance` may export, `bank_ops_viewer` may not.                                                                          |
+| Refused, no cookie, wrong role or bank               | Nine cases, among them 403 with the demo login closed. Each exits 1, publishes neither session and leaves the reason in `bank-login.json`. Six more end without a usable request, for example without a bank code or ID token. |
+| Source, roles, bank code and limitation are recorded | `bank-login.json` and `run-status.json`, for both choices.                                                                                                                                                                     |
+| Failed signature names both keys                     | A wrong key, altered content, altered content with a rewritten hash, a missing or unreadable key and an unusable key ID.                                                                                                       |
+| No cookie or ID token in logs or files               | All three forms of both cookies and the ID token are planted in every uploaded file; the workflow's own status step removes all of them.                                                                                       |
+| Cross-tenant stays missing                           | With both bank sessions present, the first live case still lists it and exits 1.                                                                                                                                               |
+| Five live cases unchanged                            | `live-document-acceptance.test.ts` and the gate step are not in the diff.                                                                                                                                                      |
+
+The tests run the workflow's own step scripts against a loopback server that calls
+the bank console's real login route and session functions. Next's own server is
+stood in for there, so the same step was also run once against the real console
+(`next dev --webpack`, demo login open) on this VM: both sessions were obtained,
+the cookies arrived URL-encoded, and the third live case passed with them. That
+console had no API behind it, so no statement was downloaded.
+
+Removing 22 safeguards one at a time, 16 from the runner and 6 from the workflow,
+made at least one case fail each time.
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+Result: 316 passed, 5 skipped (the five live cases), exit 0. Logs are in
+`.local/sr-live-doc-001-dev-5/` of the main checkout on the development VM.
+
+#### A second tenant on shared dev
+
+Read-only check on 2026-12-24. **No existing way to sign in as a second tenant was
+found.** Nothing was added.
+
+| Looked at                               | Found                                                                                                                                                          |
+| :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
+| Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. The variable for a second tenant in `live-invoice-mail-acceptance.yml` is not set. |
+| Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
+| Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
+
+Not checked: the shared dev database, and the deployed grants, which are a secret.
+A second tenant's member may therefore exist there without a trace in this
+repository. Getting this session needs a grant or a member in another tenant,
+which is a separate decision.
+
+#### Return to the original card
+
+The Supervisor records the full merge SHA on `SR-LIVE-DOC-001` and
+`DOC-LIVE-RUNNER-UPGRADE-20261005`. Their candidates, reviews and acceptance keys
+are unchanged, and this card records none of them as met. Still needed there:
+
+- a cross-tenant session; without it every live run fails;
+- Claude2's decision on the demo login as role evidence, or two stored cookies;
+- confirmation that the public key matches the deployed signing key;
+- a shared dev deployment that contains this change, because the workflow checks
+  out the same commit that is deployed (`1e57a54869ea6a17f5418d46a9ce986a2087b65e`
+  on 2026-12-24, which does not contain it);
+- one approved live run. The workflow was not triggered for this card.
