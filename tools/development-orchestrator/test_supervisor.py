@@ -4242,19 +4242,38 @@ class WorktreeNodeModulesProvisioningTests(unittest.TestCase):
         (self.root / "apps/web/node_modules").symlink_to(gone / "apps/web/node_modules")
         self.assertIn("apps/web/node_modules", self._provision()[-1]["message"])
 
+    def test_a_linked_launcher_is_reported_not_linked(self) -> None:
+        launcher = self.root / "node_modules/.bin/linked"
+        launcher.symlink_to("../tool/run.sh")
+        records = self._provision()
+        self.assertIn("node_modules/.bin/linked", records[0]["message"])
+        self.assertFalse(os.path.lexists(self.worktree / "node_modules/.bin/linked"))
+
+    def test_an_interrupted_preparation_is_recorded_and_does_not_stop_dispatch(self) -> None:
+        with mock.patch.object(supervisor.shutil, "copy2", side_effect=OSError(28, "No space left on device")):
+            records = self._provision()
+        self.assertEqual([record["type"] for record in records], ["worker_workspace_node_modules_incomplete"])
+        self.assertIn("No space left on device", records[0]["message"])
+
     def test_noop_on_canonical_root(self) -> None:
         before = _installed_state(self.root)
         self.assertEqual(self._provision(self.root), [])
         self.assertEqual(_installed_state(self.root), before)
 
     def test_does_not_touch_existing_node_modules(self) -> None:
-        # An own install, and the whole-directory link an older worktree still has.
+        # An own install, and the whole-directory link an older worktree still
+        # has. A dead one must not stop the rest from being prepared either.
         (self.worktree / "node_modules").mkdir()
-        (self.worktree / "apps/web/node_modules").symlink_to(self.root / "apps/web/node_modules")
-        self._provision()
-        self.assertEqual(list((self.worktree / "node_modules").iterdir()), [])
-        self.assertTrue((self.worktree / "apps/web/node_modules").is_symlink())
-        self.assertTrue((self.worktree / "packages/lib/node_modules/@scope/lib/index.js").is_file())
+        link = self.worktree / "apps/web/node_modules"
+        for target in (self.root / "apps/web/node_modules", self.root / "gone"):
+            with self.subTest(target=target.name):
+                link.unlink(missing_ok=True)
+                link.symlink_to(target)
+                shutil.rmtree(self.worktree / "packages/lib/node_modules", ignore_errors=True)
+                self.assertEqual(self._provision(), [])
+                self.assertEqual(list((self.worktree / "node_modules").iterdir()), [])
+                self.assertEqual(link.readlink(), target)
+                self.assertTrue((self.worktree / "packages/lib/node_modules/@scope/lib/index.js").is_file())
 
 
 class AntigravityModelRotationTests(unittest.TestCase):

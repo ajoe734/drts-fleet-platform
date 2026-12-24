@@ -1361,64 +1361,73 @@ def _provision_worktree_node_modules(
     in the worktree, no matter which lane runs it. Workspace packages are the
     worktree's own, as after an install. An existing node_modules is left alone.
 
-    Best-effort: a worktree with fewer packages is still delivered, but canonical
-    links that no longer lead to a package are recorded.
+    Best-effort: the worktree is delivered with whatever could be linked, and
+    what is missing is recorded instead of surfacing later as a missing module.
     """
-    unusable: list[str] = []
+    entry = None
     try:
-        repo_root, destination = repo_root.resolve(), destination.resolve()
-        if destination == repo_root:
-            return  # canonical fallback already has node_modules
-        store = (repo_root / "node_modules" / ".pnpm").resolve()
-        for source in node_modules_dirs(repo_root):
-            target = destination / source.relative_to(repo_root)
-            create = target.parent.is_dir() and not os.path.lexists(target)
-            try:
-                packages = node_modules_packages(source)
-            except OSError:
-                unusable.append(str(source.relative_to(repo_root)))
-                continue
-            if create:
-                target.mkdir()
-            for package in packages:
-                link = _worktree_package_link(package, repo_root, destination, store)
-                if link is None:
-                    unusable.append(str(package.relative_to(repo_root)))
-                elif create and link.is_dir():
-                    entry = target / package.relative_to(source)
-                    entry.parent.mkdir(exist_ok=True)
-                    entry.symlink_to(link)
-            if create and (source / ".bin").is_dir():
-                (target / ".bin").mkdir()
-                for tool in (source / ".bin").iterdir():
-                    # A copy, because an installer may write to an existing
-                    # tool in place. pnpm's launchers find their package
-                    # relative to themselves, so a copy runs the worktree's.
-                    if tool.is_file() and not tool.is_symlink():
-                        shutil.copy2(tool, target / ".bin" / tool.name)
-                    else:
-                        unusable.append(f"{tool.relative_to(repo_root)} (not a launcher file)")
+        unusable = _fill_worktree_node_modules(repo_root.resolve(), destination.resolve())
+        if unusable:
+            more = f" and {len(unusable) - 5} more" if len(unusable) > 5 else ""
+            entry = {
+                "type": "canonical_node_modules_links_broken",
+                "count": len(unusable),
+                "message": (
+                    f"{len(unusable)} canonical node_modules entries are dead or lead outside the canonical "
+                    f"checkout ({', '.join(unusable[:5])}{more}). New links in {destination.name} leave them "
+                    "out. The canonical node_modules needs a repair."
+                ),
+            }
     except Exception as exc:
-        unusable.append(f"provisioning stopped: {exc}")
-    if unusable:
-        more = f" and {len(unusable) - 5} more" if len(unusable) > 5 else ""
+        entry = {
+            "type": "worker_workspace_node_modules_incomplete",
+            "message": f"Could not finish node_modules in {destination.name}: {exc}",
+        }
+    if entry is not None:
         try:
             write_activity_log(
                 config,
-                {
-                    "type": "canonical_node_modules_links_broken",
-                    "task_id": request.task_id,
-                    "target_agent": display_name_for(config, request.agent_id),
-                    "message": (
-                        f"{len(unusable)} canonical node_modules entries are dead or lead outside the "
-                        f"canonical checkout ({', '.join(unusable[:5])}{more}). New links in "
-                        f"{destination.name} leave them out. The canonical node_modules needs a repair."
-                    ),
-                    "count": len(unusable),
-                },
+                {"task_id": request.task_id, "target_agent": display_name_for(config, request.agent_id), **entry},
             )
         except Exception:
             pass
+
+
+def _fill_worktree_node_modules(repo_root: Path, destination: Path) -> list[str]:
+    """Create what `destination` lacks; return the canonical entries it cannot use."""
+    if destination == repo_root:
+        return []  # canonical fallback already has node_modules
+    unusable: list[str] = []
+    store = (repo_root / "node_modules" / ".pnpm").resolve()
+    for source in node_modules_dirs(repo_root):
+        target = destination / source.relative_to(repo_root)
+        create = target.parent.is_dir() and not os.path.lexists(target)
+        try:
+            packages = node_modules_packages(source)
+        except OSError:
+            unusable.append(str(source.relative_to(repo_root)))
+            continue
+        if create:
+            target.mkdir()
+        for package in packages:
+            link = _worktree_package_link(package, repo_root, destination, store)
+            if link is None:
+                unusable.append(str(package.relative_to(repo_root)))
+            elif create and link.is_dir():
+                entry = target / package.relative_to(source)
+                entry.parent.mkdir(exist_ok=True)
+                entry.symlink_to(link)
+        if create and (source / ".bin").is_dir():
+            (target / ".bin").mkdir()
+            for tool in (source / ".bin").iterdir():
+                # A copy, because an installer may write to an existing tool in
+                # place. pnpm's launchers find their package relative to
+                # themselves, so a copy runs the worktree's.
+                if tool.is_file() and not tool.is_symlink():
+                    shutil.copy2(tool, target / ".bin" / tool.name)
+                else:
+                    unusable.append(f"{tool.relative_to(repo_root)} (not a launcher file)")
+    return unusable
 
 
 def _worktree_package_link(package: Path, repo_root: Path, destination: Path, store: Path) -> Path | None:
