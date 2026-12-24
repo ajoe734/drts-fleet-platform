@@ -2701,7 +2701,8 @@ export class IdentityRepository implements OnModuleInit {
         principal.principalId,
       );
       const membership = memberships.find(
-        (candidate) => candidate.realm === realm && candidate.status === "active",
+        (candidate) =>
+          candidate.realm === realm && candidate.status === "active",
       );
       if (membership) return { principal, membership };
     }
@@ -3233,10 +3234,20 @@ export class IdentityRepository implements OnModuleInit {
     }
   }
 
+  /**
+   * Revokes every active session (and refresh family) of a principal.
+   * When `callerClient` is given the statements run on the caller's
+   * transaction: no BEGIN/COMMIT/ROLLBACK and no release happen here, so the
+   * caller's rollback also restores the sessions. Without it the method opens
+   * and commits its own transaction.
+   * `revokedByPrincipalId` must be a real iam.identity_principals id or
+   * omitted (stored as NULL); system sources belong in `reason`.
+   */
   async revokeAllSessionsForPrincipal(
     principalId: string,
     reason: string,
-    revokedByPrincipalId?: string,
+    revokedByPrincipalId?: string | null,
+    callerClient?: PoolClient,
   ): Promise<number> {
     const revokedAt = new Date().toISOString();
 
@@ -3273,9 +3284,12 @@ export class IdentityRepository implements OnModuleInit {
       return count;
     }
 
-    const client = await this.databaseService!.connect();
+    const client = callerClient ?? (await this.databaseService!.connect());
+    const ownsTransaction = !callerClient;
     try {
-      await client.query("BEGIN");
+      if (ownsTransaction) {
+        await client.query("BEGIN");
+      }
       const result = await client.query<{ session_id: string }>(
         `
           UPDATE iam.identity_sessions
@@ -3317,25 +3331,33 @@ export class IdentityRepository implements OnModuleInit {
         );
       }
 
-      await client.query("COMMIT");
+      if (ownsTransaction) {
+        await client.query("COMMIT");
+      }
       return revokedSessionIds.length;
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (ownsTransaction) {
+        await client.query("ROLLBACK");
+      }
       throw error;
     } finally {
-      client.release();
+      if (ownsTransaction) {
+        client.release();
+      }
     }
   }
 
   async revokeSessionsForPrincipal(
     principalId: string,
     reason: string,
-    revokedByPrincipalId?: string,
+    revokedByPrincipalId?: string | null,
+    callerClient?: PoolClient,
   ): Promise<number> {
     return this.revokeAllSessionsForPrincipal(
       principalId,
       reason,
       revokedByPrincipalId,
+      callerClient,
     );
   }
 
@@ -6105,13 +6127,13 @@ export class IdentityRepository implements OnModuleInit {
       const entrySlug = parseFleetScopeRef(invitation?.scopeRef);
       return Boolean(
         invitation &&
-          entrySlug &&
-          invitation.realm === "partner" &&
-          !invitation.acceptedAt &&
-          !invitation.revokedAt &&
-          Date.parse(invitation.expiresAt) > nowMs &&
-          invitation.email.toLowerCase() === email &&
-          (!proof.entrySlug || proof.entrySlug === entrySlug),
+        entrySlug &&
+        invitation.realm === "partner" &&
+        !invitation.acceptedAt &&
+        !invitation.revokedAt &&
+        Date.parse(invitation.expiresAt) > nowMs &&
+        invitation.email.toLowerCase() === email &&
+        (!proof.entrySlug || proof.entrySlug === entrySlug),
       );
     };
     const validMembership = (
@@ -6120,19 +6142,19 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         membership &&
-          membership.realm === "partner" &&
-          membership.status === "invited" &&
-          membership.scopeRef === invitation.scopeRef &&
-          membership.membershipId === invitation.membershipId,
+        membership.realm === "partner" &&
+        membership.status === "invited" &&
+        membership.scopeRef === invitation.scopeRef &&
+        membership.membershipId === invitation.membershipId,
       );
     const validPrincipal = (
       principal: CanonicalIdentityPrincipalRecord | undefined | null,
     ) =>
       Boolean(
         principal &&
-          principal.status === "invited" &&
-          principal.issuer === FLEET_INVITATION_ISSUER &&
-          principal.email?.toLowerCase() === email,
+        principal.status === "invited" &&
+        principal.issuer === FLEET_INVITATION_ISSUER &&
+        principal.email?.toLowerCase() === email,
       );
     const hasActiveAccess = (
       entrySlug: string,
@@ -6143,7 +6165,8 @@ export class IdentityRepository implements OnModuleInit {
       bindings.some(
         (binding) =>
           binding.roleCode === invitation.roleCode &&
-          binding.sourceRef === buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
+          binding.sourceRef ===
+            buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
           Number.isFinite(Date.parse(binding.validFrom)) &&
           Date.parse(binding.validFrom) <= nowMs &&
           (!binding.validTo ||
@@ -6224,7 +6247,9 @@ export class IdentityRepository implements OnModuleInit {
           "iam.identity_role_bindings",
         ),
       );
-      if (!hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)) {
+      if (
+        !hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)
+      ) {
         await client.query("ROLLBACK");
         return null;
       }
@@ -6322,11 +6347,11 @@ export class IdentityRepository implements OnModuleInit {
       const entrySlug = parseFleetScopeRef(invitation?.scopeRef);
       return Boolean(
         invitation &&
-          entrySlug &&
-          invitation.realm === "partner" &&
-          !invitation.acceptedAt &&
-          !invitation.revokedAt &&
-          Date.parse(invitation.expiresAt) > nowMs,
+        entrySlug &&
+        invitation.realm === "partner" &&
+        !invitation.acceptedAt &&
+        !invitation.revokedAt &&
+        Date.parse(invitation.expiresAt) > nowMs,
       );
     };
     const validMembership = (
@@ -6335,10 +6360,10 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         membership &&
-          membership.realm === "partner" &&
-          membership.status === "invited" &&
-          membership.scopeRef === invitation.scopeRef &&
-          membership.membershipId === invitation.membershipId,
+        membership.realm === "partner" &&
+        membership.status === "invited" &&
+        membership.scopeRef === invitation.scopeRef &&
+        membership.membershipId === invitation.membershipId,
       );
     const validPrincipal = (
       principal: CanonicalIdentityPrincipalRecord | undefined | null,
@@ -6346,9 +6371,9 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         principal &&
-          principal.status === "invited" &&
-          principal.issuer === FLEET_INVITATION_ISSUER &&
-          principal.email?.toLowerCase() === invitation.email.toLowerCase(),
+        principal.status === "invited" &&
+        principal.issuer === FLEET_INVITATION_ISSUER &&
+        principal.email?.toLowerCase() === invitation.email.toLowerCase(),
       );
     const hasActiveAccess = (
       entrySlug: string,
@@ -6359,7 +6384,8 @@ export class IdentityRepository implements OnModuleInit {
       bindings.some(
         (binding) =>
           binding.roleCode === invitation.roleCode &&
-          binding.sourceRef === buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
+          binding.sourceRef ===
+            buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
           Number.isFinite(Date.parse(binding.validFrom)) &&
           Date.parse(binding.validFrom) <= nowMs &&
           (!binding.validTo ||
@@ -6440,7 +6466,9 @@ export class IdentityRepository implements OnModuleInit {
           "iam.identity_role_bindings",
         ),
       );
-      if (!hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)) {
+      if (
+        !hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)
+      ) {
         await client.query("ROLLBACK");
         return null;
       }
