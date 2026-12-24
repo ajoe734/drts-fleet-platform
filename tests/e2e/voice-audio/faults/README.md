@@ -1309,3 +1309,57 @@ pnpm exec prettier --check "$faults"/fault-rtp-controls{,.test}.mjs "$faults/REA
 2. **換 root qdisc 會讓其他通道遺失封包。** 第一次試跑（`trial-1`）因此有一路少了 1 包。隔離測試現在只容許指令執行期間送出的封包遺失，並另外記錄。三次正式實跑都是 0 包。
 
 合併後交回 `VOICE-E2E-FAULT-001`，由 `VOICE-E2E-COMPOSE-001` 提供 `rtpPort` 與 `run` 並接線。這些封包不是通話，結果不能登錄 `repeatable_faults` 或 `durable_reconciliation`。兩者仍須以同一通電話實測，並核對資料庫收據。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
+
+### VOICE-E2E-FAULT-001-DEV-15 API 逾時與 Worker 重啟的控制函式
+
+起步基準為 `origin/dev` 的 `72f78fb581dfb9eabaeeb2887ebf7a0b425892e3`，包含 `5b825772457af952966444ccd6e8f0d0adc8b8a8`（DEV-14）。當時兩種控制函式都不存在。介面見 [API 逾時的控制函式](#api-逾時的控制函式)與 [Worker 重啟的控制函式](#worker-重啟的控制函式)。
+
+[API 測試](./fault-api-controls.test.mjs)使用真的 loopback HTTP 與真的 `createApiObserverCore`，上游與呼叫端是替身。[Worker 測試](./fault-worker-controls.test.mjs)使用真的 Node 子程序，代替 Worker。注入都經由 `scheduleFaults`、`createFaultBoundaries` 與 `executeFault`。沒有啟動正式 Worker、API、PBX、資料庫、Docker 或供應商。
+
+| 驗收項                 | 核對結果                                                                                                                                                  | 未驗範圍            |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| 只扣相符的那一筆       | 工具呼叫、session、通話、代次、操作各換一個，都照常送達。非工具端點、其他工具、被拒的確認、沒有操作編號或查不到通話時也不扣。同一工具呼叫的第二筆照常送達 | 真實通話的識別關聯  |
+| 其他回覆不變           | 布置扣留期間，18 種請求的整串原始 HTTP 位元組與 `startApiObserverProxy` 相同，含 2xx、3xx、4xx、二進位內容、空內容與 HEAD                                 | 無                  |
+| 決定前不送出且有上限   | 等待 `decide` 時沒有送出，到上限就送出。決定不注入、`decide` 拋錯或排程被取消時立刻送出                                                                   | 真資料庫的決定耗時  |
+| `expired` 來自連線事件 | 呼叫端中止、自己的計時器到期、重設連線都算。代理自己關閉連線不算，維持 `pending` 到恢復期限轉為 `unknown`                                                 | 真實通話中的 Worker |
+| 中止後不再扣留         | 仍在等的呼叫端收到原始回覆。中止之後才到的相符回覆也直接送出                                                                                              | 無                  |
+| 重啟順序               | 舊程序收到 SIGTERM 但未退出時，結果維持 `pending`，沒有啟動新程序。直接呼叫 `start` 也拒絕                                                                | 真 Worker 的排空    |
+| 就緒與識別             | 新程序已執行但未就緒時維持 `pending`。檢查結果不是 `true`、超過期限或新舊識別相同，都不算成功                                                             | ARI 訂閱的實際檢查  |
+| 失敗不留程序           | 停止逾時、無法啟動、沒有執行檔、啟動中結束、檢查失敗與恢復期限到期，結果都是 `unknown`，子程序全部結束                                                    | 無                  |
+| 帳本結果               | 成功為 `succeeded`。連線或 Worker 不符、回覆已送出、派送前取消為 `cancelled`。逾時、停止或啟動失敗、呼叫端在扣留前已放棄為 `unknown`                      | 無                  |
+| 不洩漏                 | 帳本紀錄、錯誤、`decide` 的參數與標準輸出都沒有權杖、原始識別、請求內容或程序編號                                                                         | 無                  |
+| 沒有殘留               | 各案結束後沒有計時器，就緒檢查的 `signal` 已中止                                                                                                          | 無                  |
+
+Node.js v22.23.2，於本 VM 在 commit `ff39415049d2e204ddf535e61680fb9b486548d2` 執行，之後只修改本文件。新測試應跑 56、實跑 56、通過 56，其中 API 32、Worker 24，約 5 秒。faults 全套應跑 531、實跑 531、通過 531，失敗、取消、略過與 todo 均為 0，原有 475 案的測試檔沒有修改。兩個新測試檔在同時執行 6 個程序的負載下各重跑 20 次，全部通過。
+
+逐一破壞 82 處實作，其中 81 處測試失敗，包含每個比對欄位、先後順序與清理。剩下一處把扣留狀態的檢查換成「有 claim」，行為相同：注入結束後該觀測已經拒絕，之後的連線事件不會改變結果。
+
+另以正式的 `VoiceApiClient.executeToolCall` 搭配 10 秒期限連到 `listener`。用戶端在 10 003 ms 放棄並回報 `VOICE_API_UNREACHABLE`，`expired` 在 10 004 ms 觀測到，用戶端的錯誤不含回覆內容。這只載入用戶端類別，沒有啟動 Worker。
+
+原始輸出與可重跑的腳本在主工作目錄的 `.local/voice-e2e-fault-001-dev-15/`：
+
+| 檔案                          | sha256                                                             |
+| ----------------------------- | ------------------------------------------------------------------ |
+| `new-tests.log`               | `a44b15978e1890dfd5d9dd2df126f1d708264435b2ac6151cc14eb19e20b9dc7` |
+| `faults-all.log`              | `bcbe466f84f5e656327f901a1dfd4fd51d4da9231ffcf8c845666df3c55bce52` |
+| `loop-20x.txt`                | `2eca5c0a3251dab9fa36c77f0913e7e2c0890cb5b5ca6f0a6f8d58ffcb33c248` |
+| `mutations.txt`               | `9828776b76c03f3ce637a0066b461f07b5cc55c205d96e98ea695626a44006cf` |
+| `mutations.mjs`               | `0beca76c67745325f24c5246d8e128e32e6409660ed43d4734ba8ca4bec3b81f` |
+| `mutate.mjs`                  | `5de0eb7c218b6bf1c2bbbecc860d05cc1ff1a72dacc23afdb65ea8d3fb28b96a` |
+| `run-mutations.mjs`           | `cce89b1a9b902a186790bea5a95e67d43b076c4406824f4468b3b7cecbd03fdf` |
+| `voice-api-client-probe.json` | `f64c1f826162c723067b3b88c4a7156e4bc957aded266e47f62b2b820bcea34d` |
+| `client-probe.mjs`            | `7c3af03ab866b994fb13ed97972317447588702e7958939f2b6e42d3b59401ac` |
+| `close-probe.txt`             | `6508e6b78207a2423ac8f0acdf5aee5c270e5772aa246f3d2c7156df9bc1c0a6` |
+| `close-probe.mjs`             | `cc000aa295ff1684f6c127370eb4dcdf49d571127ee62a9ba03a80730422b621` |
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout 60s node --test "$faults"/fault-{api,worker}-controls.test.mjs
+timeout -k 5s 480s node --test --test-concurrency=4 "$faults"/*.test.mjs
+pnpm exec eslint --max-warnings=0 "$faults"
+pnpm exec prettier --check "$faults"/fault-{api,worker}-controls{,.test}.mjs "$faults/README.md"
+```
+
+目前沒有任何 workflow 執行 faults 的 `.mjs` 測試，因此 hosted CI 通過不代表這些測試跑過，須以上述命令核對。
+
+合併後交回 `VOICE-E2E-FAULT-001`，由 `VOICE-E2E-COMPOSE-001` 依上述兩節的選項與「接線前尚缺」接線。`provider_disconnect` 仍缺控制函式，由 `VCS-INTEGRATION-001-DEV-5` 處理。`repeatable_faults` 與 `durable_reconciliation` 仍須以同一通電話實測並核對資料庫收據，本卡的離線結果不能登錄。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
