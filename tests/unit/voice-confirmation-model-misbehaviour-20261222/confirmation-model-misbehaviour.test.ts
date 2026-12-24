@@ -243,6 +243,7 @@ function setupGeminiConfirmationRoute(options: SetupRouteOptions = {}) {
         proposal.name === "cancel_handoff"
       ) {
         const waiting = proposal.name === "request_handoff";
+        otherToolCalls.push({ name: proposal.name, callId });
         return {
           tool: proposal.name,
           outcome: "ok",
@@ -781,7 +782,7 @@ describe("VOICE-CONFIRM-MODEL-MISBEHAVIOUR-SWEEP-20261222", () => {
     const READBACK_FRAMES = 996;
     const REMAINING_BUDGET_S = 10;
 
-    it.each([2, 12, 30])(
+    it.each([2, 12, 17])(
       "%i s of continued model speech after the readback: capped at the shared 30 s budget, never creates an order, and the caller can still be asked",
       async (followUpSeconds) => {
         vi.useFakeTimers();
@@ -835,6 +836,68 @@ describe("VOICE-CONFIRM-MODEL-MISBEHAVIOUR-SWEEP-20261222", () => {
         }
       },
     );
+
+    // VOICE-SILENT-CALL-GUARD-20261224: nothing beyond the budget is played,
+    // so the caller hears silence from the 10th second on. The model is asked
+    // to repeat the question at 18 and 23 s. It ignores that here, although a
+    // real one would stop, and the call goes to a human instead.
+    it("30 s of continued model speech after the readback: capped as well, and handed over without an order", async () => {
+      vi.useFakeTimers();
+      let transmitted = 0;
+      const h = setupGeminiConfirmationRoute({
+        pbx: {
+          sendAudio: (_id, chunk, sent) => {
+            transmitted += chunk.length;
+            sent?.();
+          },
+          flush: () => undefined,
+        },
+        playConfirmationReadback: makeTimedBufferPlayer(
+          longReadbackBuffer(READBACK_FRAMES),
+          { starts: 0, aborts: 0, completions: 0 },
+        ),
+      });
+      try {
+        const primary = await prepareAndPresent(h);
+        await finishPlayback(primary, READBACK_FRAMES * FRAME_MS + 100);
+        await waitForCompleted(primary);
+        const cancel = vi.spyOn(h.adapter, "cancelResponse");
+        const speech = Buffer.concat(
+          Array.from({ length: 50 }, () => readbackToneFrame(0)),
+        );
+        const talk = async (seconds: number) => {
+          for (let i = 0; i < seconds; i++) {
+            sendGeminiAudio(primary, speech);
+            await vi.advanceTimersByTimeAsync(1_000);
+          }
+        };
+        const reasks = () => marker(primary, "[CONFIRMATION_ANSWER_DISCARDED]");
+        await talk(17);
+        expect(reasks()).toBe(0);
+        await talk(2);
+        expect(reasks()).toBe(1);
+        await talk(5);
+        expect(reasks()).toBe(2);
+        expect(h.otherToolCalls).toEqual([]);
+        await talk(6);
+        expect(h.otherToolCalls.map(({ name }) => name)).toEqual([
+          "request_handoff",
+        ]);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(transmitted).toBe(REMAINING_BUDGET_S * 8_000);
+
+        // The question is retired: a late answer cannot create an order.
+        primary.message({ serverContent: { turnComplete: true } });
+        await tick();
+        speakGenuineAnswer(h.route);
+        await tick();
+        expect(h.sockets).toHaveLength(1);
+        expect(orderRequests(h.confirmCalls)).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+        h.route.close();
+      }
+    });
   });
 
   describe("scenario 7: the caller's answer keeps getting discarded by the echo check", () => {

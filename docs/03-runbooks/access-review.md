@@ -38,6 +38,8 @@ Upon campaign creation, all active memberships and role bindings within the defi
 - Current review status (`pending`, `certified`, `reduced`, `removed`, `overdue`)
 - Optimistic concurrency version (`version`)
 
+The `operations` campaign realm matches memberships stored with realm `ops` (campaign, API and DB keep `operations`). Every effective role binding becomes its own item. When no active membership is in scope the campaign has zero items; it never falls back to listing all principals, so an overdue `auto_revoke` sweep affects no one.
+
 ---
 
 ## 3. Certification & Remediation Workflow

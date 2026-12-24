@@ -31,10 +31,12 @@ import { createControlledDownloadMetadata } from "../../../../apps/api/src/commo
 import {
   createDecodedReportFetch,
   downloadArtifact,
+  listMissingLiveInputs,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
   runIndependentBankVerifier,
   sha256Hex,
+  TENANT_SESSION_ENV_KEY,
 } from "./live-document-runner";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -676,36 +678,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
     it.runIf(Boolean(liveTargetOrigin))(
       "checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity",
       () => {
-        const missing: string[] = [];
-        const checkCookie = (val: string | undefined) =>
-          val && val.trim().length > 0 && val.includes(".");
-        if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE))
-          missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE");
-        if (
-          !checkCookie(
-            process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER,
-          )
-        )
-          missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER");
-        if (!checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT))
-          missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT");
-        if (
-          !checkCookie(process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT)
-        )
-          missing.push("SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT");
-
-        if (!process.env.SR_LIVE_DOC_LIVE_API_ORIGIN)
-          missing.push("SR_LIVE_DOC_LIVE_API_ORIGIN");
-        if (!process.env.SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN)
-          missing.push("SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN");
-        if (!process.env.SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN)
-          missing.push("SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN");
-        if (!process.env.SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH)
-          missing.push("SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH");
-        if (!process.env.SR_LIVE_DOC_LIVE_PLACARD_PATH)
-          missing.push("SR_LIVE_DOC_LIVE_PLACARD_PATH");
-        if (!process.env.SR_LIVE_DOC_LIVE_REPORT_PATH)
-          missing.push("SR_LIVE_DOC_LIVE_REPORT_PATH");
+        const missing = listMissingLiveInputs(process.env);
 
         if (missing.length > 0) {
           if (process.env.SR_LIVE_DOC_RUNNER_EVIDENCE) {
@@ -868,7 +841,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
       "tenant invoice download/reissue via authorized metadata",
       async () => {
         const expiredPath = process.env.SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH;
-        const tenantCookie = process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT;
+        const tenantSession = process.env[TENANT_SESSION_ENV_KEY];
         const crossTenantCookie =
           process.env.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT;
 
@@ -876,7 +849,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
           expiredPath,
           "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH required",
         ).toBeTruthy();
-        expect(tenantCookie).toBeTruthy();
+        expect(tenantSession).toBeTruthy();
         expect(crossTenantCookie).toBeTruthy();
 
         const { getGoogleIdToken, sha256Hex } =
@@ -918,7 +891,7 @@ describe("SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download + indep
         // 2. Fetch fresh metadata from BFF using authorized tenant cookie + WIF token
         const tenantIdToken = await getGoogleIdToken(tenantConsoleOrigin!);
         const tenantHeaders: Record<string, string> = {
-          cookie: `drts_tenant_session=${tenantCookie}`,
+          cookie: `drts_tenant_session=${tenantSession}`,
         };
         if (tenantIdToken)
           tenantHeaders["authorization"] = `Bearer ${tenantIdToken}`;

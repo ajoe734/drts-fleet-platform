@@ -224,6 +224,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Runs only after a successful lookup, which means this run wrote the index.
+      - name: Upload public existing Driver build index
+        if: ${{ inputs.mode == 'lookup-existing' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: driver-eas-existing-builds-index-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/native-existing-builds/driver-existing-builds-index.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Check Apple signing without changing it
         if: ${{ inputs.mode == 'apple-signing-check' }}
         working-directory: .

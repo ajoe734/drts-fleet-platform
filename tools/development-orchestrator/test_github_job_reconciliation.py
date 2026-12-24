@@ -20,7 +20,10 @@ if str(TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOL_ROOT))
 
 import github_bus  # noqa: E402
-from github_job_reconciliation import reconcile_contradictory_action_checks  # noqa: E402
+from github_job_reconciliation import (  # noqa: E402
+    MANDATORY_SUCCESS_CHECK_NAMES,
+    reconcile_contradictory_action_checks,
+)
 
 REPO = "example-org/example-repo"
 FOREIGN_REPO = "other-org/other-repo"
@@ -303,6 +306,16 @@ def _make_fake_gh_json(
     return fake, calls
 
 
+def _raw_candidate_observation() -> dict[str, Any]:
+    """`candidate_pr_observation` as it is before the wired reconciliation."""
+    with mock.patch.object(
+        github_bus,
+        "reconcile_contradictory_action_checks",
+        side_effect=lambda repo, observation, **_: observation,
+    ):
+        return github_bus.candidate_pr_observation(REPO, PR_NUMBER)
+
+
 class GitHubJobReconciliationTests(unittest.TestCase):
     def test_module_does_not_import_github_bus_at_top_level(self) -> None:
         source = (TOOL_ROOT / "github_job_reconciliation.py").read_text(encoding="utf-8")
@@ -339,7 +352,7 @@ class GitHubJobReconciliationTests(unittest.TestCase):
 
         with mock.patch.object(github_bus, "gh_json", side_effect=fake_bus_gh_json):
             for _ in range(3):
-                obs = github_bus.candidate_pr_observation(REPO, PR_NUMBER)
+                obs = _raw_candidate_observation()
                 contradictory = [
                     c for c in obs["statusCheckRollup"] if c["name"] == CONTRADICTORY_JOB_NAME
                 ]
@@ -657,32 +670,248 @@ class GitHubJobReconciliationTests(unittest.TestCase):
                 self.assertFalse(diag["verified"])
                 self.assertEqual(diag["reason"], expected_reason)
 
-    def test_exact_live_3743_unresolved_job_conflict_remains_pending(self) -> None:
+    def test_exact_live_3743_stuck_job_settles_on_completed_run_and_steps(self) -> None:
         """Models the real GitHub API state on PR #3743 job 153807247182:
         run is completed/success, all 5 steps are completed/success, completed_at
-        is populated, conclusion is success — yet the job status itself is STILL
-        in_progress. Must NOT pass on conclusion, steps, or overall run."""
+        is populated, conclusion is success, yet the job status itself is STILL
+        in_progress and never changes. Until DEV-FIX-E470FC841BC83344 this had to
+        stay pending; the run, both job endpoints, the timestamps and the steps
+        together now settle it, under a reason of its own."""
         obs = _make_observation()
         raw_snapshot = copy.deepcopy(obs)
-        unresolved_job = _make_job_payload(
-            status="in_progress",
-            conclusion="success",
-            completed_at=COMPLETED_AT,
-            steps=_completed_steps(),
-        )
-        fake_gh, calls = _make_fake_gh_json(
-            job=unresolved_job,
-            attempt_jobs=[{"total_count": 1, "jobs": [copy.deepcopy(unresolved_job)]}],
-        )
+        fake_gh, calls = _make_fake_gh_json(job=_make_job_payload(status="in_progress"))
 
         reconciled = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
         self.assertEqual(obs, raw_snapshot)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "running")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "success")
         diag = reconciled["jobReconciliation"][0]
-        self.assertFalse(diag["verified"])
-        self.assertEqual(diag["reconciled_status"], "IN_PROGRESS")
-        self.assertEqual(diag["reason"], "unresolved_job_status_conflict")
+        self.assertTrue(diag["verified"])
+        self.assertEqual(diag["original_status"], "IN_PROGRESS")
+        self.assertEqual(diag["job_status"], "IN_PROGRESS")
+        self.assertEqual(diag["reconciled_status"], "COMPLETED")
+        self.assertEqual(diag["reason"], "stuck_job_status_with_completed_run_and_steps")
+
+    def _assert_stuck_job(
+        self, expected_unmet: str | None, *, obs: dict[str, Any] | None = None, reason: str | None = None, **responses: Any
+    ) -> None:
+        """Reconcile a stuck job; `expected_unmet=None` means it settles."""
+        fake_gh, _ = _make_fake_gh_json(**{"job": _make_job_payload(status="in_progress"), **responses})
+        obs = _make_observation() if obs is None else obs
+        reconciled = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+        diag = reconciled["jobReconciliation"][0]
+        settled = expected_unmet is None and reason is None
+        self.assertEqual(diag["verified"], settled)
+        self.assertEqual(diag.get("unmet_condition"), expected_unmet)
+        self.assertEqual(
+            diag["reason"],
+            reason or ("stuck_job_status_with_completed_run_and_steps" if settled else "unresolved_job_status_conflict"),
+        )
+        self.assertEqual(reconciled["statusCheckRollup"][0]["status"], "COMPLETED" if settled else "IN_PROGRESS")
+        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "success" if settled else "running")
+
+    def test_stuck_job_stays_pending_when_any_condition_is_missing(self) -> None:
+        other_job = _make_job_payload(
+            job_id=OTHER_CI_JOB_ID, name=OTHER_CI_JOB_NAME,
+            started_at="2026-12-16T21:14:00Z", completed_at="2026-12-16T21:14:17Z",
+        )
+
+        def stuck(**updates: Any) -> dict[str, Any]:
+            return {**_make_job_payload(status="in_progress"), **updates}
+
+        def with_last_step(**updates: Any) -> dict[str, Any]:
+            steps = _completed_steps()
+            steps[-1].update(updates)
+            return stuck(steps=steps)
+
+        def listed(*jobs: dict[str, Any]) -> list[dict[str, Any]]:
+            return [{"total_count": len(jobs), "jobs": list(jobs)}]
+
+        skipped_steps = [dict(step, conclusion="skipped") for step in _completed_steps()]
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("no_completed_at", {"job": stuck(completed_at=None)}, "missing_or_invalid_job_timestamps"),
+            ("completed_before_start", {"job": stuck(completed_at="2026-12-16T21:13:58Z")},
+             "missing_or_invalid_job_timestamps"),
+            ("completed_after_the_run", {"job": stuck(completed_at="2026-12-16T21:15:04Z")}, "source_conflict_timestamp"),
+            ("differs_from_the_row", {"job": stuck(completed_at="2026-12-16T21:14:08Z")}, "source_conflict_timestamp"),
+            ("step_unfinished", {"job": with_last_step(status="in_progress", conclusion=None)}, "source_conflict_steps"),
+            ("step_failed", {"job": with_last_step(conclusion="failure")}, "source_conflict_steps"),
+            ("step_neutral", {"job": with_last_step(conclusion="neutral")}, "source_conflict_steps"),
+            ("no_steps", {"job": stuck(steps=[])}, "source_conflict_steps"),
+            ("only_skipped_steps", {"job": stuck(steps=skipped_steps)}, "source_conflict_steps"),
+            ("list_says_completed", {"attempt_jobs": listed(_make_job_payload(), other_job)},
+             "source_conflict_attempt_jobs"),
+            ("only_the_list_is_stuck", {"job": _make_job_payload(), "attempt_jobs": listed(stuck(), other_job)},
+             "source_conflict_attempt_jobs"),
+            ("list_has_other_steps", {"attempt_jobs": listed(stuck(steps=_completed_steps()[:-1]), other_job)},
+             "source_conflict_steps"),
+            ("missing_from_the_list", {"attempt_jobs": listed(other_job)}, "missing_job_in_attempt_jobs"),
+            ("list_lacks_another_row", {"attempt_jobs": listed(stuck())}, "missing_rollup_job_in_attempt_jobs"),
+            ("another_job_is_stuck_too", {"attempt_jobs": listed(stuck(), dict(other_job, status="in_progress"))},
+             "source_conflict_attempt_sibling_job"),
+            ("another_job_failed", {"attempt_jobs": listed(stuck(), dict(other_job, conclusion="failure"))},
+             "source_conflict_attempt_failure"),
+        ]
+        for label, responses, expected_unmet in cases:
+            with self.subTest(label):
+                self._assert_stuck_job(expected_unmet, **responses)
+
+        # Controls: the untouched stuck job settles, also with a skipped step.
+        self._assert_stuck_job(None)
+        self._assert_stuck_job(None, job=with_last_step(conclusion="skipped"))
+
+    def test_stuck_job_is_refused_before_its_status_is_considered(self) -> None:
+        """An unfinished or newer run, or a job of something else, is reported
+        as such; the stuck status never gets a say."""
+        def stuck(**updates: Any) -> dict[str, Any]:
+            return {**_make_job_payload(status="in_progress"), **updates}
+
+        def observed(**updates: Any) -> dict[str, Any]:
+            return _make_observation(ci_run=_make_run_payload(**updates))
+
+        rerun = _make_run_payload(
+            run_id=CI_RUN_ID + 1, status="in_progress", conclusion=None,
+            created_at="2026-12-16T21:14:30Z", updated_at="2026-12-16T21:15:30Z",
+        )
+        cases: list[tuple[str, dict[str, Any], str]] = [
+            ("run_unfinished", {"obs": observed(status="in_progress", conclusion=None)}, "run_not_completed_success"),
+            ("re_read_run_unfinished", {"live_run": _make_run_payload(status="in_progress", conclusion=None)},
+             "run_not_completed_success"),
+            ("re_read_run_is_a_newer_attempt", {"live_run": _make_run_payload(run_attempt=2)}, "identity_mismatch_attempt"),
+            ("newer_run", {"obs": _make_observation(extra_runs=[rerun])}, "run_superseded"),
+            ("job_id", {"job": stuck(id=CONTRADICTORY_JOB_ID + 1)}, "identity_mismatch_job"),
+            ("job_run", {"job": stuck(run_id=CI_RUN_ID + 1)}, "identity_mismatch_run"),
+            ("job_attempt", {"job": stuck(run_attempt=2)}, "identity_mismatch_attempt"),
+            ("job_head", {"job": stuck(head_sha=FOREIGN_SHA)}, "identity_mismatch_sha"),
+            ("job_branch", {"job": stuck(head_branch=FOREIGN_BRANCH)}, "identity_mismatch_branch"),
+            ("job_name", {"job": stuck(name="Something else")}, "identity_mismatch_name"),
+            ("job_without_conclusion", {"job": stuck(conclusion=None)}, "job_still_running"),
+            ("job_failed", {"job": stuck(conclusion="failure")}, "job_failed_or_cancelled"),
+            # Only in_progress/success was approved; other pairs stay unresolved.
+            ("job_queued", {"job": stuck(status="queued")}, "unresolved_job_status_conflict"),
+            ("job_skipped", {"job": stuck(conclusion="skipped")}, "unresolved_job_status_conflict"),
+        ]
+        for label, config, expected_reason in cases:
+            with self.subTest(label):
+                self._assert_stuck_job(None, reason=expected_reason, **config)
+
+    def test_stuck_job_needs_a_run_that_itself_concluded_success(self) -> None:
+        for conclusion in ("neutral", "skipped"):
+            with self.subTest(conclusion):
+                run = _make_run_payload(conclusion=conclusion)
+                self._assert_stuck_job("run_conclusion_not_success", obs=_make_observation(ci_run=run), live_run=run)
+
+    def test_stuck_mandatory_checks_stay_pending(self) -> None:
+        """The same job settles once GitHub reports it completed, so its name
+        is the only thing that keeps it pending here."""
+        self.assertEqual(
+            MANDATORY_SUCCESS_CHECK_NAMES,
+            {"ci-integ", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"},
+        )
+        integ_job = _make_job_payload(
+            run_id=INTEG_RUN_ID, job_id=INTEG_JOB_ID, name="ci-integ", workflow_name=INTEG_WORKFLOW_NAME,
+            started_at="2026-12-16T21:16:32Z", completed_at="2026-12-16T21:16:35Z",
+            steps=[{"number": 1, "name": "Aggregate", "status": "completed", "conclusion": "success"}],
+        )
+        integ_run = _make_observation()["workflowRuns"][1]
+        for name in sorted(MANDATORY_SUCCESS_CHECK_NAMES):
+            for job_status in ("in_progress", "completed"):
+                with self.subTest(name=name, job_status=job_status):
+                    obs = _make_observation()
+                    first, _, integ_row = obs["statusCheckRollup"]
+                    if name == "ci-integ":
+                        first["status"], integ_row["status"] = "COMPLETED", "IN_PROGRESS"
+                        fake_gh, _ = _make_fake_gh_json(
+                            live_run=integ_run, run_id=INTEG_RUN_ID, job_id=INTEG_JOB_ID,
+                            job=dict(integ_job, status=job_status),
+                            attempt_jobs=[{"total_count": 1, "jobs": [dict(integ_job, status=job_status)]}],
+                        )
+                    else:
+                        first["name"] = name
+                        fake_gh, _ = _make_fake_gh_json(job=_make_job_payload(name=name, status=job_status))
+                    reconciled = reconcile_contradictory_action_checks(REPO, obs, gh_json_fn=fake_gh)
+                    diag = reconciled["jobReconciliation"][0]
+                    if job_status == "completed":
+                        self.assertEqual(diag["reason"], "authoritative_job_completed")
+                        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "success")
+                    else:
+                        self.assertEqual(diag["reason"], "unresolved_job_status_conflict")
+                        self.assertEqual(diag["unmet_condition"], "mandatory_check_name")
+                        self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "running")
+
+    def test_jobs_that_never_ran_do_not_count_as_timestamp_conflicts(self) -> None:
+        """GitHub stamps a job skipped or cancelled before it got a runner with
+        a completion ahead of its start. Every recent PR of this repo has such
+        rows, in the target run, in the other workflow and in superseded runs."""
+        prefix = "2026-12-16T21:"
+        early, late = prefix + "14:20Z", prefix + "14:27Z"
+        old_run = _make_run_payload(
+            run_id=CI_RUN_ID - 1, conclusion="cancelled",
+            created_at=prefix + "13:00Z", updated_at=prefix + "13:50Z",
+        )
+        draft_run = _make_run_payload(
+            run_id=INTEG_RUN_ID - 100, workflow_id=INTEG_WORKFLOW_ID, name=INTEG_WORKFLOW_NAME, conclusion="cancelled",
+            created_at=prefix + "13:00Z", updated_at=prefix + "13:50Z",
+        )
+
+        def row(run: dict[str, Any], name: str, job_id: int, started: str, completed: str, conclusion: str) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "name": name, "workflowName": run["name"], "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": started, "completedAt": completed,
+                "detailsUrl": _make_job_url(REPO, run["id"], job_id),
+            }
+
+        ci_run, integ_run = _make_observation()["workflowRuns"]
+        draft_checkpoint = row(
+            draft_run, "ci-integ (draft checkpoint)", 703, prefix + "13:30Z", prefix + "13:31Z", "SUCCESS")
+
+        def reconcile(rows: list[dict[str, Any]], runs: list[dict[str, Any]], target_jobs: list[dict[str, Any]]) -> dict[str, Any]:
+            target = _make_job_payload(status="in_progress")
+            other = _make_job_payload(
+                job_id=OTHER_CI_JOB_ID, name=OTHER_CI_JOB_NAME,
+                started_at="2026-12-16T21:14:00Z", completed_at="2026-12-16T21:14:17Z",
+            )
+            jobs = [target, other, *target_jobs]
+            fake_gh, _ = _make_fake_gh_json(job=target, attempt_jobs=[{"total_count": len(jobs), "jobs": jobs}])
+            return reconcile_contradictory_action_checks(
+                REPO, _make_observation(extra_checks=rows, extra_runs=runs), gh_json_fn=fake_gh)
+
+        def target_job(conclusion: str, **updates: Any) -> dict[str, Any]:
+            return {
+                **_make_job_payload(
+                    job_id=700, name="Optional job", conclusion=conclusion, started_at=late, completed_at=early, steps=[]),
+                "created_at": late, **updates,
+            }
+
+        settles = [
+            ("target_run", [row(ci_run, "Optional job", 700, late, early, "SKIPPED")], [], [target_job("skipped")]),
+            ("other_workflow", [row(integ_run, "Optional job", 701, late, early, "SKIPPED")], [], []),
+            ("superseded_run",
+             [row(old_run, "Optional job", 702, prefix + "13:41Z", prefix + "13:40Z", "CANCELLED")], [old_run], []),
+            ("draft_run_cancelled_while_waiting",
+             [draft_checkpoint, row(draft_run, "lint", 704, prefix + "13:40Z", prefix + "13:40Z", "CANCELLED")],
+             [draft_run], []),
+        ]
+        for label, rows, runs, target_jobs in settles:
+            with self.subTest(label):
+                reconciled = reconcile(rows, runs, target_jobs)
+                self.assertTrue(reconciled["jobReconciliation"][0]["verified"], reconciled["jobReconciliation"])
+                self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "success")
+
+        refused = [
+            ("a_job_that_ran_ends_before_it_starts",
+             [row(integ_run, "Optional job", 701, late, early, "SUCCESS")], [], "source_conflict_timestamp"),
+            ("skipped_outside_its_run",
+             [row(integ_run, "Optional job", 701, late, prefix + "13:00Z", "SKIPPED")], [], "source_conflict_timestamp"),
+            ("draft_run_really_ran_lint",
+             [draft_checkpoint, row(draft_run, "lint", 704, prefix + "13:40Z", prefix + "13:41Z", "CANCELLED")],
+             [draft_run], "draft_checkpoint_run"),
+        ]
+        for label, rows, runs, expected_reason in refused:
+            with self.subTest(label):
+                reconciled = reconcile(rows, runs, [])
+                self.assertEqual(reconciled["jobReconciliation"][0]["reason"], expected_reason)
+                self.assertEqual(github_bus.candidate_ci_status(reconciled)[0], "running")
 
     def test_genuinely_running_and_source_conflicts_remain_unconfirmed(self) -> None:
         # Genuinely running job
@@ -1073,11 +1302,13 @@ class GitHubJobReconciliationTests(unittest.TestCase):
         rounds: list[tuple[dict[str, Any], dict[str, Any]]] = []
         with mock.patch.object(github_bus, "gh_json", side_effect=fake_bus_gh_json):
             for _ in range(4):
-                obs = github_bus.candidate_pr_observation(REPO, PR_NUMBER)
+                obs = _raw_candidate_observation()
                 raw = copy.deepcopy(obs)
                 rec = reconcile_contradictory_action_checks(REPO, obs)
                 self.assertEqual(obs, raw)
                 rounds.append((obs, rec))
+            # What the bus itself returns is this same result.
+            self.assertEqual(github_bus.candidate_pr_observation(REPO, PR_NUMBER), rec)
         return rounds
 
     def _assert_e2e_four_rounds(
@@ -3865,11 +4096,13 @@ class GitHubJobReconciliationTests(unittest.TestCase):
         rounds: list[tuple[dict[str, Any], dict[str, Any]]] = []
         with mock.patch.object(github_bus, "gh_json", side_effect=fake_bus_gh_json):
             for _ in range(4):
-                obs = github_bus.candidate_pr_observation(REPO, PR_NUMBER)
+                obs = _raw_candidate_observation()
                 raw = copy.deepcopy(obs)
                 rec = reconcile_contradictory_action_checks(REPO, obs)
                 self.assertEqual(obs, raw)
                 rounds.append((obs, rec))
+            # What the bus itself returns is this same result.
+            self.assertEqual(github_bus.candidate_pr_observation(REPO, PR_NUMBER), rec)
         return rounds
 
     def _assert_multi_round_outcome(

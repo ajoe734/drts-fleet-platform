@@ -15,6 +15,8 @@ import {
   StasisCallController,
   type PbxCallAdmission,
 } from "../../../apps/voice-media-worker/src/pbx/stasis-call-controller";
+// @ts-expect-error -- untyped harness module
+import { AriLoopbackProtocolCore } from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 
 /**
  * DEV-FIX-827AE0DC0283D26A, for VOICE-E2E-ASTERISK-001.
@@ -22,8 +24,10 @@ import {
  * The greeting is the one Asterisk 22.12.0 sent in that card's isolated
  * call (`.local/voice-e2e-asterisk-001/diagnostic-f487dcfc2-1/completed/
  * facts.json`, `mediaText[0]`), unedited. `_create_event_MEDIA_START` in
- * the pinned `channels/chan_websocket.c` (L229-L267) prints these eight
- * fields in this order.
+ * the pinned `channels/chan_websocket.c` (L253-L263) always prints these
+ * eight fields, in this order and nothing else, so the parser accepts no
+ * other shape (DEV-FIX-584B361ED60225F6). Every refused greeting below is
+ * this one with a single change.
  */
 const CONNECTION_ID = "c72171fb-8154-45af-9df5-a1d3d052667b";
 const CHANNEL = "WebSocket/INCOMING/0x79e0a8004150";
@@ -35,18 +39,23 @@ const EXPECTED = {
   optimalFrameSize: 160,
   ptimeMs: 20,
 };
-const REQUIRED = [
+const FIELDS = [
   "connection_id",
   "channel",
+  "channel_id",
   "format",
   "optimal_frame_size",
   "ptime",
+  "passthrough",
+  "unbuffered",
 ] as const;
 
 const fieldOf = (name: string) =>
   GREETING.split(" ").find((token) => token.startsWith(`${name}:`))!;
 const withField = (name: string, value: string) =>
   GREETING.replace(fieldOf(name), `${name}:${value}`);
+const without = (...names: string[]) =>
+  names.reduce((text, name) => text.replace(` ${fieldOf(name)}`, ""), GREETING);
 
 function mediaSocket() {
   const listeners = new Map<string, (event: PbxWebSocketEvent) => void>();
@@ -154,37 +163,104 @@ describe("MEDIA_START from the pinned Asterisk release", () => {
     expect(f.inbound).toHaveBeenCalledExactlyOnceWith("session-1", caller);
   });
 
-  it("reads fields by name, whatever their order and whichever extra fields the driver prints", () => {
-    const [event, ...fields] = GREETING.split(" ");
-    expect(
-      parseMediaStartFrame([event, ...fields.reverse()].join(" ")),
-    ).toEqual(EXPECTED);
-    expect(parseMediaStartFrame(`${GREETING} media_direction:both`)).toEqual(
-      EXPECTED,
-    );
+  it("reads both values the driver can print for passthrough and unbuffered", () => {
+    for (const name of ["passthrough", "unbuffered"]) {
+      expect(parseMediaStartFrame(withField(name, "true"))).toEqual(EXPECTED);
+    }
+  });
+
+  it("is what the local ARI simulation sends", () => {
+    const core = new AriLoopbackProtocolCore({
+      ariUsername: "user",
+      ariPassword: "password",
+      stasisAppName: "drts-voice",
+      carrierEndpointName: "carrier-trunk",
+    });
+    const { body } = core.handleAriHttpRequest({
+      method: "POST",
+      path: "/ari/channels/externalMedia",
+      query: { app: "drts-voice", format: "ulaw", data: "session-1" },
+      authHeader: `Basic ${Buffer.from("user:password").toString("base64")}`,
+    });
+    const connectionId = body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+    const greeting: string = core.buildMediaStartGreeting(connectionId);
+    expect(parseMediaStartFrame(greeting)).toEqual({
+      ...EXPECTED,
+      connectionId,
+      channel: body.name,
+    });
+    expect(greeting).toContain(` channel_id:${body.id} `);
   });
 });
 
 describe("MEDIA_START that must still be refused", () => {
   const malformed: [string, string][] = [
-    ...REQUIRED.flatMap((name): [string, string][] => [
-      [`missing ${name}`, GREETING.replace(` ${fieldOf(name)}`, "")],
-      [`repeated ${name}`, `${GREETING} ${fieldOf(name)}`],
-      [`empty ${name}`, withField(name, "")],
-    ]),
-    ["repeated extra field", `${GREETING} passthrough:false`],
-    ...["optimal_frame_size", "ptime"].flatMap((name) =>
-      ["-20", "+20", "20.0", "2e1", "0x14", "20ms", "NaN", "9".repeat(20)].map(
-        (value): [string, string] => [
-          `${name}:${value}`,
-          withField(name, value),
+    ...FIELDS.flatMap((name, index): [string, string][] => {
+      const field = fieldOf(name);
+      const next = FIELDS[index + 1];
+      return [
+        [`missing ${name}`, without(name)],
+        [`repeated ${name} at the end`, `${GREETING} ${field}`],
+        [
+          `repeated ${name} in place`,
+          GREETING.replace(field, `${field} ${field}`),
         ],
-      ),
+        [`empty ${name}`, withField(name, "")],
+        [
+          `unknown field before ${name}`,
+          GREETING.replace(field, `media_direction:both ${field}`),
+        ],
+        ...(next
+          ? ([
+              [
+                `${next} before ${name}`,
+                GREETING.replace(
+                  `${field} ${fieldOf(next)}`,
+                  `${fieldOf(next)} ${field}`,
+                ),
+              ],
+            ] as [string, string][])
+          : []),
+      ];
+    }),
+    [
+      "the Asterisk 22.6.0 greeting",
+      without("channel_id", "passthrough", "unbuffered"),
+    ],
+    [
+      "all fields in reverse order",
+      ["MEDIA_START", ...GREETING.split(" ").slice(1).reverse()].join(" "),
+    ],
+    ["unknown field at the end", `${GREETING} media_direction:both`],
+    ...["passthrough", "unbuffered"].flatMap((name) =>
+      ["maybe", "True", "1", "falsey"].map((value): [string, string] => [
+        `${name}:${value}`,
+        withField(name, value),
+      ]),
+    ),
+    ...["optimal_frame_size", "ptime"].flatMap((name) =>
+      [
+        "-20",
+        "+20",
+        "020",
+        "20.0",
+        "2e1",
+        "0x14",
+        "20ms",
+        "NaN",
+        "9".repeat(20),
+      ].map((value): [string, string] => [
+        `${name}:${value}`,
+        withField(name, value),
+      ]),
     ),
     ["a token without a name", `${GREETING} :false`],
     ["a token without a value separator", `${GREETING} unbuffered`],
     ["two spaces between fields", GREETING.replace(" format:", "  format:")],
     ["a line break between fields", GREETING.replace(" format:", "\nformat:")],
+    ["a space before the event", ` ${GREETING}`],
+    ["a space after the last field", `${GREETING} `],
+    ["a line break after the last field", `${GREETING}\n`],
     ["no fields", "MEDIA_START"],
     ["another event", GREETING.replace("MEDIA_START", "MEDIA_STARTED")],
     [

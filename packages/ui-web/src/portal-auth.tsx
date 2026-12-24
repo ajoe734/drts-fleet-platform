@@ -80,10 +80,36 @@ async function getJson(
   }
 }
 
-function errorMessage(data: JsonRecord | null, fallback: string): string {
-  const error = record(data?.error);
-  const text = error?.message ?? data?.message;
-  return typeof text === "string" && text.trim() ? text : fallback;
+/** Server error code -> which of the host's own texts explains it. */
+const ERROR_COPY = new Map<
+  string,
+  Exclude<keyof PortalAuthMessages, "regenerateRecoveryCodes">
+>([
+  ["PASSWORD_POLICY_VIOLATION", "passwordPolicyViolation"],
+  ["PASSWORD_RESET_TOKEN_INVALID", "resetLinkInvalid"],
+  ["TENANT_INVITATION_ACCEPTANCE_DENIED", "invitationDenied"],
+  ["AGENCY_INVITATION_ACCEPTANCE_DENIED", "invitationDenied"],
+  ["FLEET_STAFF_INVITATION_ACCEPTANCE_DENIED", "invitationDenied"],
+  ["PASSWORD_LOGIN_UNAVAILABLE", "passwordLoginUnavailable"],
+  ["AUTH_PASSWORD_LOGIN_UNAVAILABLE", "passwordLoginUnavailable"],
+  ["TOTP_CONFIRMATION_FAILED", "totpConfirmationFailed"],
+  ["TOTP_NOT_CONFIRMED", "totpNotConfirmed"],
+  ["MFA_REQUIRED", "mfaRequired"],
+]);
+
+/**
+ * Picks the host's localized text for a failed call. The server's `message`
+ * is English-only, so it is never shown. apps/api answers
+ * `{ error: { code } }`; the portals' own BFF answers `{ error: "CODE" }`.
+ */
+function errorMessage(
+  data: JsonRecord | null,
+  m: PortalAuthMessages,
+  fallback: string = m.operationFailed,
+): string {
+  const code = record(data?.error)?.code ?? data?.error;
+  const key = typeof code === "string" ? ERROR_COPY.get(code) : undefined;
+  return key ? m[key] : fallback;
 }
 
 /** Label + accessible description, wired with htmlFor/id/aria-describedby so
@@ -187,7 +213,7 @@ export function PortalPasswordLoginForm(props: PortalPasswordLoginFormProps) {
       return;
     }
     setVerificationOpen(true);
-    setError(errorMessage(result.data, m.genericError));
+    setError(errorMessage(result.data, m, m.genericError));
   }
 
   return (
@@ -378,7 +404,7 @@ export function PortalInvitationPasswordForm(
     });
     if (!accept.ok) {
       setBusy(false);
-      setError(errorMessage(accept.data, m.genericError));
+      setError(errorMessage(accept.data, m));
       return;
     }
     const login = await postJson(loginEndpoint, { email, password });
@@ -387,7 +413,7 @@ export function PortalInvitationPasswordForm(
       window.location.assign(successHref);
       return;
     }
-    setError(errorMessage(login.data, m.genericError));
+    setError(errorMessage(login.data, m, m.genericError));
   }
 
   return (
@@ -443,7 +469,7 @@ export function PortalResetPasswordForm(props: PortalResetPasswordFormProps) {
       setDone(true);
       return;
     }
-    setError(errorMessage(result.data, m.genericError));
+    setError(errorMessage(result.data, m));
   }
 
   if (done) {
@@ -549,7 +575,7 @@ export function PortalTotpSetupPanel(props: PortalTotpSetupPanelProps) {
       typeof otpauthUri !== "string" ||
       typeof secret !== "string"
     ) {
-      setError(errorMessage(result.data, m.genericError));
+      setError(errorMessage(result.data, m));
       return;
     }
     setEnrollment({ otpauthUri, secret });
@@ -564,7 +590,7 @@ export function PortalTotpSetupPanel(props: PortalTotpSetupPanelProps) {
     const payload = unwrapRecord(result.data);
     const codes = payload?.recovery_codes ?? payload?.recoveryCodes;
     if (!result.ok || !Array.isArray(codes)) {
-      setError(errorMessage(result.data, m.genericError));
+      setError(errorMessage(result.data, m));
       return;
     }
     setRecoveryCodes(
@@ -765,7 +791,7 @@ export function PortalAccountSecurityPanel(
     const result = await getJson(sessionsEndpoint);
     if (!result.ok) {
       // An unreadable list is not an empty one.
-      setSessionError(errorMessage(record(result.data), m.genericError));
+      setSessionError(errorMessage(record(result.data), m));
       return;
     }
     setSessions(readSessions(result.data));
@@ -784,7 +810,7 @@ export function PortalAccountSecurityPanel(
       csrfToken,
     );
     if (!result.ok) {
-      setSessionError(errorMessage(result.data, m.genericError));
+      setSessionError(errorMessage(result.data, m));
       return;
     }
     setStatus(m.sessionRevoked);
@@ -797,7 +823,7 @@ export function PortalAccountSecurityPanel(
     const result = await postJson(logoutAllEndpoint, {}, csrfToken);
     // 401 means this session is already gone; the reload returns to sign-in.
     if (!result.ok && result.status !== 401) {
-      setSessionError(errorMessage(result.data, m.genericError));
+      setSessionError(errorMessage(result.data, m));
       return;
     }
     window.location.reload();
@@ -818,7 +844,7 @@ export function PortalAccountSecurityPanel(
     const codes = payload?.recovery_codes ?? payload?.recoveryCodes;
     if (!result.ok || !Array.isArray(codes)) {
       setRecoveryCodes(null);
-      setRegenError(errorMessage(result.data, m.genericError));
+      setRegenError(errorMessage(result.data, m));
       return;
     }
     setRecoveryCodes(

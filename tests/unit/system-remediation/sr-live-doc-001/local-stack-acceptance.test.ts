@@ -55,7 +55,7 @@ const VALID_LIVE_ENV = {
   SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: "/tmp/local-bank-public-key.pem",
   SR_LIVE_DOC_LIVE_SESSION_COOKIE: "bank_finance:acme.sig1",
   SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: "bank_ops_viewer:acme.sig2",
-  SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT: "header.payload.sig3",
+  SR_LIVE_DOC_TENANT_SESSION_TOKEN: "header.payload.sig3",
   SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: "header.payload.sig4",
 };
 
@@ -113,7 +113,7 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
         validateLocalAcceptanceInputs({
           ...VALID_LIVE_ENV,
           SR_LIVE_DOC_LIVE_SESSION_COOKIE: "",
-          SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT: "nodotvalue",
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: "nodotvalue",
           SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: "",
           SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: "",
         }),
@@ -121,7 +121,7 @@ describe("SR-LIVE-DOC-001-DEV-3: local-stack-acceptance helpers", () => {
       expect(() =>
         validateLocalAcceptanceInputs({
           ...VALID_LIVE_ENV,
-          SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT: "nodotvalue",
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: "nodotvalue",
         }),
       ).toThrow(/must be a signed\/JWT session cookie/);
       expect(() =>
