@@ -1,3 +1,4 @@
+import { driverCredentialExpiryMs } from "../regulatory-registry/driver-credential-expiry";
 import type {
   AgencyComplaintCounts,
   AgencyComplaintMonthlyStatisticsView,
@@ -351,7 +352,27 @@ export function normalizeExpiryWindowDays(value: unknown): number | null {
 }
 
 /**
- * §4.5: expired (< now), expiring (now <= date <= now + window, inclusive,
+ * Driver credentials: the first invalid instant comes from
+ * driverCredentialExpiryMs (date-only values stay valid through their whole
+ * UTC day, the same cutoff dispatch uses). expired (expiry <= now), expiring
+ * (<= now + window, same bound as listExpiringDriverLicenses), valid,
+ * unavailable (missing or unparseable).
+ */
+export function computeDriverCredentialExpiryStatus(
+  value: string | null | undefined,
+  nowMs: number,
+  windowDays: number,
+): AgencyExpiryStatus {
+  if (!value) return "unavailable";
+  const expiryMs = driverCredentialExpiryMs(value);
+  if (!Number.isFinite(expiryMs)) return "unavailable";
+  if (expiryMs <= nowMs) return "expired";
+  if (expiryMs <= nowMs + windowDays * DAY_MS) return "expiring";
+  return "valid";
+}
+
+/**
+ * Exact-instant statuses (vehicle insurance endAt): expired (< now), expiring (now <= date <= now + window, inclusive,
  * same bounds as listExpiringDriverLicenses/listExpiringPolicies), valid
  * (> now + window), unavailable (missing or unparseable).
  */
@@ -412,20 +433,20 @@ export function projectAgencyDriverQualification(
     nameMasked: maskName(driver.name),
     licensesValid: driver.licensesValid,
     licenseExpiry: driver.licenseExpiry ?? null,
-    licenseExpiryStatus: computeExpiryStatus(
+    licenseExpiryStatus: computeDriverCredentialExpiryStatus(
       driver.licenseExpiry,
       nowMs,
       windowDays,
     ),
     professionalDriverLicenseExpiry:
       driver.professionalDriverLicenseExpiry ?? null,
-    professionalDriverLicenseExpiryStatus: computeExpiryStatus(
+    professionalDriverLicenseExpiryStatus: computeDriverCredentialExpiryStatus(
       driver.professionalDriverLicenseExpiry,
       nowMs,
       windowDays,
     ),
     taxiDriverRegistrationExpiry: driver.taxiDriverRegistrationExpiry ?? null,
-    taxiDriverRegistrationExpiryStatus: computeExpiryStatus(
+    taxiDriverRegistrationExpiryStatus: computeDriverCredentialExpiryStatus(
       driver.taxiDriverRegistrationExpiry,
       nowMs,
       windowDays,
