@@ -32,7 +32,7 @@ const envelope = (value: unknown, key: KeyObject) =>
   signJson(JSON.stringify(value), key);
 
 const durationMs = 40_000;
-const origin = Date.now() - durationMs - 100_000;
+const origin = Math.floor((Date.now() - durationMs - 100_000) / 1000) * 1000;
 const at = (ms: number) => new Date(origin + ms).toISOString();
 
 // Each scenario owns its directory, so the cases can run concurrently.
@@ -754,6 +754,116 @@ describe.concurrent(
         const f = await counterexample();
         f.edit("recording_archive.manifestRef.durableAt", at(endedMs - 1));
         await f.refuses("unverified", "unverified_chain");
+      });
+
+      describe("whole-second durableAt precision", () => {
+        const endedSecMs = Math.floor(endedMs / 1000) * 1000;
+        const setTiming = (
+          f: ReturnType<typeof scenario>,
+          endOffsetMs: number,
+          durableOffsetMs: number,
+        ) => {
+          const startedValue = at(answeredMs + endOffsetMs);
+          if (f.events.recording_archive.recordingStartedAt !== startedValue)
+            f.edit("recording_archive.recordingStartedAt", startedValue);
+          const endedValue = at(endedSecMs + endOffsetMs);
+          if (f.events.recording_archive.coverage.endedAt !== endedValue)
+            f.edit("recording_archive.coverage.endedAt", endedValue);
+          if (f.events.carrier_end.endedAt !== endedValue)
+            f.edit("carrier_end.endedAt", endedValue);
+          const durableValue = at(endedSecMs + durableOffsetMs);
+          if (f.events.recording_archive.manifestRef.durableAt !== durableValue)
+            f.edit("recording_archive.manifestRef.durableAt", durableValue);
+        };
+
+        it("accepts a whole-second durableAt in the same second as a millisecond endedAt without rewriting it", async () => {
+          const f = scenario();
+          setTiming(f, 300, 0);
+          expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+            /\.000Z$/,
+          );
+          expect(f.events.recording_archive.coverage.endedAt).toMatch(
+            /\.300Z$/,
+          );
+          await f.accepts();
+          const bundle = JSON.parse(
+            readFileSync(join(f.scratch, "observations"), "utf8"),
+          ) as { events: { stage: string; payload: string }[] };
+          const archiveItem = bundle.events.find(
+            (item) => item.stage === "recording_archive",
+          )!;
+          const archivePayload = JSON.parse(
+            Buffer.from(archiveItem.payload, "base64url").toString("utf8"),
+          ) as { manifestRef: { durableAt: string } };
+          expect(archivePayload.manifestRef.durableAt).toBe(at(endedSecMs));
+
+          // archivedAt >= durableAt still compares against the original whole-second durableAt.
+          f.edit("recording_archive.occurredAt", at(endedSecMs + 500));
+          f.edit("track_speech.occurredAt", at(endedSecMs + 600));
+          await f.accepts();
+          f.edit("recording_archive.occurredAt", at(endedSecMs - 1));
+          await f.refuses("unverified", "unverified_chain");
+        });
+
+        it.each([0, 1, 999])(
+          "accepts endedAt +%i ms with whole-second durableAt in the same second",
+          async (endOffsetMs) => {
+            const f = scenario();
+            setTiming(f, endOffsetMs, 0);
+            expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+              /\.000Z$/,
+            );
+            expect(await f.check()).toEqual({
+              exit: 0,
+              output: {
+                ...unverified,
+                status: "consistent",
+                reason: null,
+                recording_archive: "observed",
+                carrier_end: "observed",
+                track_speech: "observed",
+                inbound: "audible",
+                outbound: "audible",
+                unrecorded_before_recording_ms: endOffsetMs,
+              },
+            });
+          },
+        );
+
+        it.each([
+          [1000, 0],
+          [1001, 0],
+          [300, -1000],
+        ])(
+          "refuses endedAt +%i ms with whole-second durableAt +%i ms from an earlier second",
+          async (endOffsetMs, durableOffsetMs) => {
+            const f = scenario();
+            setTiming(f, endOffsetMs, durableOffsetMs);
+            expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+              /\.000Z$/,
+            );
+            await f.refuses("unverified", "unverified_chain");
+          },
+        );
+
+        it("keeps exact comparison when durableAt carries milliseconds", async () => {
+          const f = scenario();
+          setTiming(f, 300, 299);
+          expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+            /\.299Z$/,
+          );
+          await f.refuses("unverified", "unverified_chain");
+          setTiming(f, 300, 1);
+          expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+            /\.001Z$/,
+          );
+          await f.refuses("unverified", "unverified_chain");
+          setTiming(f, 300, 300);
+          expect(f.events.recording_archive.manifestRef.durableAt).toMatch(
+            /\.300Z$/,
+          );
+          await f.accepts();
+        });
       });
     });
 
