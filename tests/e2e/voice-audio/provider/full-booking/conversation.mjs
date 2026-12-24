@@ -7,7 +7,7 @@ import {
   maxRepeatedAnswers,
   nextTurn,
 } from "./policy.mjs";
-import { recognize } from "./caller.mjs";
+import { startListening } from "./caller.mjs";
 
 // Longer than any single step of the worker between two prompts: the 10 s
 // judgment, the 10 s API limit and the 8 s it waits for a silent caller.
@@ -48,6 +48,29 @@ const audible = (bytes) => {
   return false;
 };
 
+// Hears one turn of the model from its first packet. When the turn turns out
+// not to be over yet, everything since that packet is heard again.
+function hearTurn({ rx, from, listen, signal }) {
+  let ear, fed;
+  return {
+    follow() {
+      if (rx.count === (ear ? fed : from)) return;
+      if (!ear) {
+        ear = listen(signal);
+        fed = from;
+      }
+      ear.write(rx.since(fed));
+      fed = rx.count;
+    },
+    question() {
+      const { finish } = ear;
+      ear = undefined;
+      return finish();
+    },
+    stop: () => ear?.stop(),
+  };
+}
+
 // The system gave up and asked for a human, whether or not it could get one.
 const handedOver = (report) =>
   report.answers?.handoffs > 0 ||
@@ -66,7 +89,7 @@ export async function converse({
   queue,
   signal,
   store = db,
-  listen = recognize,
+  listen = startListening,
 }) {
   const { readSlot, capturePresentation, publicState } = store;
   let baseline = 0,
@@ -187,9 +210,12 @@ export async function converse({
       signal,
       AbortSignal.timeout(history.length ? 60000 : 25000),
     ]);
+    const hearing = hearTurn({ rx, from: baseline, listen, signal: turn });
     const branch = await until(turn, async () => {
       const s = await read();
       stopAtHandoff(s);
+      if (s?.confirmation_state === "absent" && history.length)
+        hearing.follow();
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
       else if (s?.confirmation_state === "readback_playing")
@@ -211,7 +237,8 @@ export async function converse({
         if (live.busy || live.completed <= completed || rx.count <= baseline)
           return;
         const count = rx.count;
-        question = await listen(rx.since(baseline), turn);
+        hearing.follow();
+        question = await hearing.question();
         if (
           (await read())?.session_version !== s.session_version ||
           live.busy ||
@@ -232,20 +259,22 @@ export async function converse({
       if (question != null && !next)
         throw Error(question.trim() ? "no_branch" : "asr_empty");
       return next;
-    }).catch((error) => {
-      if (
-        !report.budget_stop &&
-        (error.message === "handoff" ||
-          (history.length && report.stage === "model_response"))
-      )
-        report.stall_code = stallCode({
-          error,
-          session: report.session,
-          completed: live.completed - completed,
-          packets: rx.count - baseline,
-        });
-      throw error;
-    });
+    })
+      .catch((error) => {
+        if (
+          !report.budget_stop &&
+          (error.message === "handoff" ||
+            (history.length && report.stage === "model_response"))
+        )
+          report.stall_code = stallCode({
+            error,
+            session: report.session,
+            completed: live.completed - completed,
+            packets: rx.count - baseline,
+          });
+        throw error;
+      })
+      .finally(hearing.stop);
     await say(branch, "summary");
   }
 

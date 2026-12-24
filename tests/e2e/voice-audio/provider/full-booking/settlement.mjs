@@ -156,8 +156,10 @@ export async function settle({
   const row = (report.settlement = {
     recording: null,
     recording_attempts: null,
+    recording_error: null,
     dispatch: null,
     dispatch_attempts: null,
+    dispatch_error: null,
     order_bound: null,
     session_open: null,
     waited_ms: null,

@@ -7,7 +7,13 @@ import { publishReadback } from "./readback-ipc.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -63,7 +69,7 @@ import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
 import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
 import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
-import { checkClips, intelligible } from "./caller.mjs";
+import { checkClips, intelligible, startListening } from "./caller.mjs";
 import {
   answerWaitMs,
   converse,
@@ -4921,6 +4927,7 @@ test("the caller waits for the end of the model's turn, not for a gap in playbac
   const boundary = { serverContent: { turnComplete: true } };
   await deliver();
   const said = [];
+  // The packets each recognizer got, one entry for each time it was fed.
   const heard = [];
   const queue = [];
   const push = queue.push.bind(queue);
@@ -4943,7 +4950,8 @@ test("the caller waits for the end of the model's turn, not for a gap in playbac
       normal.frame(audioFrame());
       await deliver();
       hear(17);
-      await pause();
+      // It is recognized while the rest of the sentence is still to come.
+      while (heard.length < 3) await pause();
       hear(200);
       normal.frame(audioFrame());
       normal.frame(boundary);
@@ -4977,18 +4985,81 @@ test("the caller waits for the end of the model's turn, not for a gap in playbac
           session_version: 1,
         }),
       },
-      listen: async (bytes) => {
-        const packets = bytes.length / 160;
-        heard.push(packets);
-        if (packets < 100) return "";
-        return heard.length === 1 ? "請問上車地點" : "請問目的地";
+      listen() {
+        const fed = [];
+        const turn = heard.push(fed);
+        return {
+          write: (bytes) => fed.push(bytes.length / 160),
+          async finish() {
+            // The model goes on while its question is being recognized.
+            if (turn === 1) hear(50);
+            return ["請問目的地", "請問上車地點", "請問目的地"][turn - 1];
+          },
+          stop() {},
+        };
       },
     }),
     { name: "AbortError" },
   );
-  assert.deepEqual(heard, [104, 217]);
+  assert.deepEqual(heard, [[104], [154], [17, 200]]);
   assert.deepEqual(said, ["request", "pickup", "dropoff"]);
   assert.equal(report.stall_code, undefined);
+});
+
+test("a failed job leaves its fixed code in the receipt, never other error text", () => {
+  for (const [error, code] of [
+    [null, null],
+    ["unexpected_api_egress", "unexpected_api_egress"],
+    [
+      "voice_recording_worker_unavailable:503",
+      "voice_recording_worker_unavailable:503",
+    ],
+    [
+      "voice_recording_manifest_unverified: " + privateMarker,
+      "voice_recording_manifest_unverified",
+    ],
+    ["Api Request Error", "other"],
+    ["+886912345678", "other"],
+    ["order_0912345678 is unknown", "other"],
+    ["connect ECONNREFUSED 127.0.0.1:13002", "other"],
+  ])
+    assert.equal(db.failureCode(error), code);
+});
+
+test("a recognizer gets the audio as it arrives and reports only a result of its own", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "listen-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const command = (name, script) => {
+    const file = join(folder, name);
+    writeFileSync(file, "#!/bin/sh\n" + script, { mode: 0o700 });
+    return file;
+  };
+  const signal = AbortSignal.timeout(10_000);
+  const started = join(folder, "started");
+  const count = command(
+    "count",
+    `head -c 320 >/dev/null; : >"${started}"; wc -c`,
+  );
+  const ear = startListening(signal, count);
+  ear.write(Buffer.alloc(160));
+  await until(signal, () => existsSync(started));
+  ear.write(Buffer.alloc(320));
+  assert.equal(await ear.finish(), "640");
+  const failed = startListening(signal, command("fail", "exit 3"));
+  failed.write(Buffer.alloc(160));
+  await assert.rejects(failed.finish(), { message: "recognition" });
+  await assert.rejects(startListening(signal, folder + "/none").finish(), {
+    message: "recognition",
+  });
+  // The call or the turn ended, or the caller no longer needs the result.
+  const waits = command("wait", "exec sleep 60");
+  const turn = new AbortController();
+  const cut = startListening(turn.signal, waits).finish();
+  turn.abort();
+  await assert.rejects(cut, { message: "recognition" });
+  const unused = startListening(signal, waits);
+  unused.stop();
+  await assert.rejects(unused.finish(), { message: "recognition" });
 });
 
 test("the model holds the floor from its first frame until a turn leaves no tool result unanswered", async (t) => {

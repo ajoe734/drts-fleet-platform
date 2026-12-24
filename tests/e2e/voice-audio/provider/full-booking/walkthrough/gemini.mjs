@@ -2,9 +2,10 @@
 // hears the caller with the same offline recognizer as the harness, so what
 // it does depends on the audio that really arrived. It never sees which
 // scenario is running. It says nothing about how the real model behaves.
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
+import { pcm16LeToUlaw } from "../../../sip-to-llm-sim/audio-synth.mjs";
+import { startListening } from "../caller.mjs";
 import { eventsFile, speech, speechFolder } from "./shared.mjs";
 
 const RATE = 16_000;
@@ -12,7 +13,6 @@ const FRAME_BYTES = (RATE / 50) * 2;
 const LOUD = 400;
 const SPEECH_FRAMES = 5;
 const SILENCE_FRAMES = 40;
-const listener = new URL("../listen.py", import.meta.url).pathname;
 
 const note = (entry) =>
   appendFileSync(
@@ -20,21 +20,24 @@ const note = (entry) =>
     JSON.stringify({ at: Date.now(), ...entry }) + "\n",
   );
 
-// The Worker doubles the caller's 8 kHz. Every second sample is original.
-function transcribe(pcm) {
-  const samples = new Int16Array(pcm.length >> 2);
-  for (let i = 0; i < samples.length; i++)
-    samples[i] = pcm.readInt16LE(i * 4 + 2);
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      "/opt/asr/bin/python",
-      [listener],
-      { timeout: 8_000 },
-      (error, text) =>
-        error ? reject(error) : resolve(text.replace(/\s+/gu, "")),
-    );
-    child.stdin.end(Buffer.from(samples.buffer));
-  });
+// Hears the caller while the audio arrives, as the provider does.
+class Ear {
+  ms = 0;
+  constructor(signal) {
+    this.recognizer = startListening(signal);
+  }
+  // The Worker doubles the caller's 8 kHz. Every second sample is original.
+  write(pcm) {
+    this.ms += pcm.length / 32;
+    const samples = Buffer.alloc(pcm.length >> 1);
+    for (let at = 0; at < samples.length; at += 2)
+      pcm.copy(samples, at, at * 2 + 2, at * 2 + 4);
+    this.recognizer.write(pcm16LeToUlaw(samples));
+  }
+  async text() {
+    const text = await this.recognizer.finish().catch(() => "");
+    return text.replace(/\s+/gu, "");
+  }
 }
 
 const loud = (frame) => {
@@ -50,6 +53,7 @@ class ScriptedSocket extends EventTarget {
   static CLOSED = 3;
   readyState = 0;
   bufferedAmount = 0;
+  closed = new AbortController();
   constructor() {
     super();
     setImmediate(() => {
@@ -103,6 +107,7 @@ class ScriptedSocket extends EventTarget {
   close() {
     if (this.readyState === 3) return;
     this.readyState = 3;
+    this.closed.abort();
     this.role?.stop?.();
     setImmediate(() => this.dispatchEvent(new Event("close")));
   }
@@ -112,24 +117,23 @@ class ScriptedSocket extends EventTarget {
 class Judgment {
   constructor(socket, setup) {
     this.socket = socket;
-    this.audio = [];
+    this.ear = new Ear(socket.closed.signal);
     const [{ text }] = setup.systemInstruction.parts;
     this.proposal = JSON.parse(text.split("\n").at(-1)).proposal_ref;
   }
   receive({ realtimeInput: input }) {
-    if (input?.audio) this.audio.push(Buffer.from(input.audio.data, "base64"));
+    if (input?.audio) this.ear.write(Buffer.from(input.audio.data, "base64"));
     if (input?.activityEnd) void this.decide();
   }
   async decide() {
-    const audio = Buffer.concat(this.audio);
-    const text = await transcribe(audio).catch(() => "");
+    const text = await this.ear.text();
     // The offline recognizer can write 不 as 部.
     const decision = /[不部][要用]/.test(text)
       ? "reject"
       : /照[這这][樣样]/.test(text)
         ? "confirm"
         : "unclear";
-    note({ judged: decision, heard: text, ms: audio.length / 32 });
+    note({ judged: decision, heard: text, ms: this.ear.ms });
     this.socket.frame({
       serverContent: { inputTranscription: { text, finished: true } },
     });
@@ -186,26 +190,27 @@ class Dialogue {
       const active = loud(frame);
       this.speech = active ? this.speech + 1 : 0;
       this.silence = active ? 0 : this.silence + 1;
-      this.utterance.push(Buffer.from(frame));
+      if (this.speaking) this.ear.write(frame);
+      else this.utterance = [...this.utterance.slice(-24), Buffer.from(frame)];
       if (!this.speaking && this.speech === SPEECH_FRAMES) {
         this.speaking = true;
+        this.ear = new Ear(this.socket.closed.signal);
+        this.ear.write(Buffer.concat(this.utterance));
         if (this.playing) {
           this.stop();
           this.playing = undefined;
           this.socket.frame({ serverContent: { interrupted: true } });
           this.socket.end(0);
         }
-      } else if (!this.speaking) this.utterance = this.utterance.slice(-25);
-      else if (this.silence === SILENCE_FRAMES) {
+      } else if (this.speaking && this.silence === SILENCE_FRAMES) {
         this.speaking = false;
-        const heard = Buffer.concat(this.utterance);
         this.utterance = [];
-        void this.understand(heard);
+        void this.understand(this.ear);
       }
     }
   }
-  async understand(audio) {
-    const text = await transcribe(audio).catch(() => "");
+  async understand(ear) {
+    const text = await ear.text();
     note({ heard: text });
     // The answer to the summary belongs to its own connection.
     if (this.presented) return;

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   computeUlawRms,
@@ -60,6 +60,38 @@ export function recognize(bytes, signal, python = interpreter) {
     signal ? 12000 : 60000,
     signal,
   );
+}
+
+// Vosk needs up to a second of CPU for each second of speech. Hearing a turn
+// while it is played leaves only its last words to do when it ends. Otherwise
+// a long question takes so long that the worker's own reminder of a silent
+// line (8 s) comes first, and the caller has to start over with more audio.
+export function startListening(signal, python = interpreter) {
+  const child = spawn(
+    python,
+    [fileURLToPath(new URL("listen.py", import.meta.url))],
+    { stdio: ["pipe", "pipe", "ignore"], signal },
+  );
+  let text = "";
+  child.stdout.setEncoding("utf8").on("data", (part) => (text += part));
+  // The error is reported by finish(). Writing to a dead process is not one.
+  child.stdin.on("error", () => {});
+  const ended = new Promise((resolve, reject) => {
+    child.once("error", () => reject(Error("recognition")));
+    child.once("close", (code) =>
+      code === 0 ? resolve(text.trim()) : reject(Error("recognition")),
+    );
+  });
+  ended.catch(() => {});
+  return {
+    write: (ulaw) => child.stdin.write(ulawToPcm16Le(ulaw)),
+    async finish() {
+      const late = setTimeout(() => child.kill("SIGKILL"), 12_000);
+      child.stdin.end();
+      return ended.finally(() => clearTimeout(late));
+    },
+    stop: () => child.kill("SIGKILL"),
+  };
 }
 
 export async function checkClips(summary, synthesize, listen) {

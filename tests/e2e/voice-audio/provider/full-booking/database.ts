@@ -113,6 +113,16 @@ export async function readSlot(
 }
 
 // The two background jobs of a call that has ended, and what they left behind.
+// Why the last attempt at a job failed, as far as that is a fixed code. The
+// receipt is public, and any other error text could contain a value.
+export function failureCode(error: string | null) {
+  if (error === null) return null;
+  return (
+    /^[A-Za-z]+(?:_[A-Za-z]+)+(?::\d{3})?(?=$|[:\s])/.exec(error)?.[0] ??
+    "other"
+  );
+}
+
 export async function readSettlement(
   run: VoiceAudioDatabaseRun,
   voiceSessionId: string,
@@ -123,15 +133,19 @@ export async function readSettlement(
     evidence_ref: string | null;
     recording: string | null;
     recording_attempts: number | null;
+    recording_error: string | null;
     dispatch: string | null;
     dispatch_attempts: number | null;
+    dispatch_error: string | null;
     order_bound: boolean | null;
   }>(
     `
     SELECT l.leg_id, s.dialog_state <> 'closed' AS session_open,
            crm.record->>'recordingEvidenceRef' AS evidence_ref,
            f.status AS recording, f.attempt AS recording_attempts,
+           f.last_error AS recording_error,
            d.status AS dispatch, d.attempt AS dispatch_attempts,
+           d.last_error AS dispatch_error,
            o.record->>'recordingId' = crm.record->>'recordingId' AND
              o.record->>'recordingEvidenceRef' = crm.record->>'recordingEvidenceRef'
              AS order_bound
@@ -149,6 +163,8 @@ export async function readSettlement(
   const [row] = rows;
   if (!row || rows.length !== 1) throw Error("ambiguous_settlement");
   const { leg_id, evidence_ref, ...report } = row;
+  report.recording_error = failureCode(row.recording_error);
+  report.dispatch_error = failureCode(row.dispatch_error);
   return { legId: leg_id, evidenceRef: evidence_ref, report };
 }
 

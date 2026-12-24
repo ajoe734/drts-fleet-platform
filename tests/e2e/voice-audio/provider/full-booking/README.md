@@ -12,7 +12,7 @@
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
 - 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
-- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
+- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。播放錄音告知時，worker 另開一條聽口頭同意，每通最多一條，分開計費。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
 - 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
@@ -694,7 +694,7 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 
 - Vertex WebSocket 換成 `walkthrough/gemini.mjs`。它用 Vosk 辨識實際收到的來電者聲音，再依固定步驟呼叫工具，不知道正在跑哪一通。
 - Google 公鑰與 metadata token 換成本機身分服務。API 仍驗簽章、issuer、audience 與 principal。
-- `walkthrough/dispatch.mjs` 只記派單結果的固定代碼。設 `WALKTHROUGH_RECORDER=1` 時，在第一次派單被擋後補一份合成的錄音完成紀錄，用來看後面還有沒有別的問題。這種執行不能當成派單通過的證據。
+- `walkthrough/dispatch.mjs` 只記派單結果的固定代碼。下表第 3 至 5 次執行時，它還能在第一次派單被擋後補一份合成的錄音完成紀錄。這個功能已移除，錄音改由測試環境擷取，見下一節。
 - `walkthrough/database.mjs` 在讀回拒絕訂單時，保留原因與這個合成資料庫，之後不用重打電話就能重現。
 
 假模型與來電者是同一套合成器，只調高音高。重問後的回答在走查裡也常被丟，無法分辨是聲音太像還是下面第 2 個問題，所以重問由 `answer-probe.mjs` 驗。
@@ -711,7 +711,7 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 
 第 3 點與測試環境無關：來電者確認後再講半分鐘，或錄音晚一點完成，訂單就不會自動派出。補上合成錄音後，下一次重試就派出，也產生司機任務。
 
-本環境（`ari_loopback`）沒有錄音來源，所以就算產品修好，仍要先決定 B01 的錄音前置怎麼提供。
+這時的 `ari_loopback` 環境沒有錄音來源，下一節補上。
 
 #### 產品問題：太快的回答會被當成回音丟掉
 

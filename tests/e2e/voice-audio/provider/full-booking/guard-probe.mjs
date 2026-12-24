@@ -7,6 +7,7 @@ import test from "node:test";
 import controller from "../../../../../apps/api/src/modules/voice-booking/voice-booking.controller.ts";
 import auth from "../../../../../apps/api/src/common/auth/index.ts";
 import google from "../../../../../apps/api/src/modules/auth/google-workload-identity.adapter.ts";
+import recording from "../../../../../apps/api/src/modules/voice-booking/voice-media-recording.adapter.ts";
 import identity from "../../../../../apps/api/src/modules/identity/identity.repository.ts";
 import worker from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
 import { apiEnvironment, checkApiAuth, workloadAudience } from "./runtime.mjs";
@@ -304,4 +305,78 @@ test("full booking authorization through the production Nest guard", async (t) =
       assert.ok(entry.request.headers.authorization === "Bearer " + capability);
     });
   }
+});
+
+test("the API reaches its own worker for a recording, and nothing else there", async (t) => {
+  const originalEnv = process.env;
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  });
+  const base = apiEnvironment({
+    run,
+    principal,
+    audience,
+    fixture: { routeProfileVersion: 1 },
+    report: { candidate_sha: "a".repeat(40) },
+    mediaKey: "unit",
+  });
+  process.env = base;
+  const passed = [];
+  globalThis.fetch = async (url, { method, redirect }) => {
+    passed.push([String(url), method, redirect]);
+    return new Response(null, { status: 503 });
+  };
+  await import("./api-boundary.mjs?recording");
+  // The production adapters choose the address, the path and the method.
+  const scope = {
+    brandId: "unit",
+    callId: "unit",
+    recordingId: "unit",
+    legId: "unit",
+  };
+  const adapter = recording.createVoiceMediaRecordingAdapter(
+    {
+      resolveRecordingContinuationScope: async () => scope,
+      readRecordingContinuation: async () => [
+        { kind: "closure", eventKey: "closure", scope },
+      ],
+    },
+    {
+      resolve: async () => ({ sessionId: session, callAuthorityToken: "unit" }),
+    },
+  );
+  await assert.rejects(
+    adapter.finalizeRecording({ voiceSessionId: session, scope }),
+    { message: "voice_recording_worker_unavailable:503" },
+  );
+  await assert.rejects(
+    recording.createVoiceMediaEvidenceReader().readTrusted(
+      "unit",
+      {},
+      {
+        objectKey: "unit",
+        objectVersion: "unit",
+        checksum: "0".repeat(64),
+        byteLength: 1,
+        durableAt: new Date().toISOString(),
+      },
+    ),
+    { message: "voice_recording_checkpoint_unreadable" },
+  );
+  const worker = base.VOICE_MEDIA_WORKER_BASE_URL;
+  assert.deepEqual(passed.splice(0), [
+    [worker + "/recording/finalize", "POST", "error"],
+    [worker + "/recording/checkpoints/read", "POST", "error"],
+  ]);
+  for (const url of [
+    worker + "/drain",
+    worker + "/sessions",
+    worker + "/recording/finalize/other",
+    "http://127.0.0.1:1/recording/finalize",
+    "https://unit.invalid/recording/finalize",
+  ])
+    await assert.rejects(fetch(url, {}), { message: "unexpected_api_egress" });
+  assert.deepEqual(passed, []);
 });
