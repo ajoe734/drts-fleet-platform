@@ -153,27 +153,32 @@ PG 測試使用正式 migration、正式 repository 與工具流程，只替換�
 
 ## 執行結果
 
-受測的產品程式版本為 `498de597e`，之後只新增測試與本 README。環境為開發 VM，PostgreSQL 為本輪
-自建的暫存容器（postgis 16-3.4，已移除）。
+以下是第二輪退修的結果。受測的產品程式版本為 `9a3fde885`，之後只改一段註解與本 README，離線
+124 項在改完註解後再跑過一次。環境為開發 VM，PostgreSQL 為本輪自建的暫存容器（postgis
+16-3.4，已移除）。
 
-| 檢查                                                           | 結果                                  |
-| -------------------------------------------------------------- | ------------------------------------- |
-| 本目錄：離線 82 項、真 PostgreSQL 6 項                         | 88 通過                               |
-| `tests/unit/voice-*`、`uv-exec*`、`audit-voice*`（不接資料庫） | 7,852 通過、10 失敗、171 略過、2 todo |
-| 語音單元中另外 3 個需要 PostgreSQL 的檔案                      | 143 通過                              |
-| `tests/integration/voice-customer-service/**`（真 PostgreSQL） | 373 通過、3 失敗、4 略過              |
-| `tests/contract/**` 與地理相關單元測試                         | 765 通過、2 略過                      |
-| 修改檔案與本目錄的 `tsc`、eslint、prettier                     | 通過                                  |
-| root 全量 typecheck、同 SHA hosted CI                          | 本機未跑，由 CI 執行                  |
+| 檢查                                                                  | 結果                            |
+| --------------------------------------------------------------------- | ------------------------------- |
+| 本目錄：離線 124 項、真 PostgreSQL 6 項                               | 130 通過                        |
+| 載入 `voice-location.service.ts` 的語音單元測試與地理單元測試，135 檔 | 4,184 通過、63 略過、2 todo     |
+| 語音單元中另外 3 個需要 PostgreSQL 的檔案                             | 143 通過（其中 2 項重跑後通過） |
+| `tests/integration/voice-customer-service/**`（真 PostgreSQL）        | 378 通過、3 失敗、4 略過        |
+| `tests/contract/**`                                                   | 555 通過                        |
+| 修改檔案與本目錄的 `tsc`、eslint、prettier                            | 通過                            |
+| root 全量 typecheck、其餘單元測試、同 SHA hosted CI                   | 本機未跑，由 CI 執行            |
 
-- **單元測試 10 項失敗都與執行時間有關**，當時機器負載為 14 至 25（8 核心，另有其他工作）：
-  - `voice-dialogue-snapshot-persistence`、`no-audio-readback-stall` 各 1 項：重跑通過。
-  - `callback-null-deadline.test.tsx` 1 項：超過單項 5 秒上限，重跑仍逾時；上限放寬到 30 秒即通過。
-  - `main-session-preempt` 7 項：重跑兩次，每次失敗的項目不同（2 項、1 項），每一項都至少通過
-    一次，但**本機沒有一次全檔通過**。前一候選的審查也遇到同檔 7 項失敗。
-  - 後兩個檔案不載入 `apps/api`，與本卡修改無關；最終以同 SHA hosted CI 為準。
 - **整合測試 3 項失敗與 4 項略過**：退款 VA-B09、VA-B10 與 `w7-r03-rebook` 都限定在 GitHub 環境
   執行，本機無法驗證。失敗訊息為 `Refund PostgreSQL probes require GitHub-hosted execution`。
+- **重跑後通過的項目**，當時機器負載為 17 至 31（8 核心，另有其他工作）：
+  - `voice-confirm-reject-misheard-20261223/api-evidence.postgres.test.ts` 2 項：一項逾時，另一項
+    結果不符；單獨重跑全檔 50 項通過。
+  - `r03-handoff-enqueue-atomicity`、`w7-r03-handoff-pending-proof`：測試內執行整套遷移，本機的
+    `psql` 替代方式太慢，超過 180 秒。換成原生 `psql` 後，前者 12 項通過；後者再改用以同一支
+    `db-apply.sh` 預先遷移的資料庫，16 項通過。
+- `system-remediation/sr-live-driver-001/evidence.test.ts` 在本機跑超過 4 分鐘沒有結果，已中止。它
+  不載入本卡修改的檔案，由 CI 執行。
+- 第一輪（`498de597e`）跑過全部 `tests/unit/voice-*`、`uv-exec*`、`audit-voice*`：7,852 通過、10 項
+  因執行時間失敗，其中 `main-session-preempt` 7 項在本機沒有一次全檔通過。本輪沒有重跑這個範圍。
 
 重跑方式：
 

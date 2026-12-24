@@ -186,7 +186,8 @@ const NUMERAL_CHARS = "\\d零〇一二兩三四五六七八九十百千";
 const ADDRESS_PART = `(?:大道|(?<![馬鐵網])路|街|[${NUMERAL_CHARS}][段巷弄號樓](?:之[${NUMERAL_CHARS}]+)?|(?<![超夜菜都城市社園特])[市縣區鄉鎮])`;
 const ADDRESS_UNIT = new RegExp(ADDRESS_PART, "u");
 const NUMBER_FOLLOWS = new RegExp(`^之?[${NUMERAL_CHARS}]`, "u");
-/** Loose on purpose: a false match only reads more of the caller's words. */
+/** Loose on purpose: a false match reads more of the caller's words, or asks
+ * for shorter ones. A missed one could hide what the caller rejects. */
 const NEGATION = /[不別勿沒非錯]|無法|禁止|避[開免]|除了/u;
 
 function arabic(run: string) {
