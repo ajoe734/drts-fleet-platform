@@ -11,7 +11,7 @@ from tools.ci import verify_passenger_app_postgres_gate as gate
 # Independent fixture counts: never derive valid evidence from gate.EXPECTED.
 COUNTS = {
     "account-auth-fare-http.test.ts": 13,
-    "account-session.postgres.test.ts": 13,
+    "account-session.postgres.test.ts": 18,
     "booking-history.postgres.test.ts": 5,
     "fare-quote.postgres.test.ts": 15,
     "otp-oauth.postgres.test.ts": 22,
@@ -137,7 +137,7 @@ class PassengerAppGateTests(unittest.TestCase):
                 self.assertEqual(gate.main([str(path)]), 1)
             path.write_text(json.dumps(evidence()))
             self.assertEqual(gate.main([str(path)]), 0)
-            self.assertIn("native PG=117; HTTP=38; business=155; adapter=1; total=156", self.output.getvalue())
+            self.assertIn("native PG=122; HTTP=38; business=160; adapter=1; total=161", self.output.getvalue())
             report = evidence()
             report["testResults"][2]["assertionResults"][0]["status"] = "pending"
             path.write_text(json.dumps(report))
