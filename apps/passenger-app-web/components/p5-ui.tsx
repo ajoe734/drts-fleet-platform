@@ -140,7 +140,7 @@ export function P5Header({
   status,
   order,
 }: {
-  status: string;
+  status: ReactNode;
   order?: string;
 }) {
   return (
@@ -183,6 +183,24 @@ export function P5Header({
         {status}
       </div>
     </div>
+  );
+}
+
+/** Page-level h1 that keeps the surrounding header typography. */
+export function P5Title({ children }: { children: ReactNode }) {
+  return (
+    <h1
+      style={{
+        margin: 0,
+        font: "inherit",
+        fontSize: "inherit",
+        fontWeight: "inherit",
+        letterSpacing: "inherit",
+        color: "inherit",
+      }}
+    >
+      {children}
+    </h1>
   );
 }
 

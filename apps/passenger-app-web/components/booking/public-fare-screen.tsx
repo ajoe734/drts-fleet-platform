@@ -11,6 +11,7 @@ import {
   PlanScreen,
 } from "./plan-screen";
 import { AuthAlert, P5, P5Btn } from "../auth/ui";
+import { P5Title } from "../p5-ui";
 import { BOOK_T as T } from "../../lib/booking/translations";
 
 /**
@@ -41,7 +42,7 @@ export function PublicFareScreen({ kind }: { kind: "fees" | "fares" }) {
   const fees = kind === "fees";
   return (
     <PlanScreen
-      title={fees ? T.disclosure : T.publicFares}
+      title={<P5Title>{fees ? T.disclosure : T.publicFares}</P5Title>}
       right={T.publicInfo}
       url={`ride.smarttransport.tw${fees ? FEES_PATH : FARES_PATH}`}
     >
