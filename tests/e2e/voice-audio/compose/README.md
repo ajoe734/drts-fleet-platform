@@ -3,9 +3,9 @@
 `VOICE-E2E-COMPOSE-001-DEV-2` under `VOICE-E2E-COMPOSE-001`
 ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
 §4.2: "凍結介面與 profile，串唯一測試入口、readiness、資源隔離、teardown"). The
-original card keeps its own delivery, its single `run.mjs` entry point and
-external hosted acceptance; this card only adds an independently verifiable,
-offline-tested control module for the part of that job that is generic across
+original card keeps its own delivery and external hosted acceptance. The single
+[`run.mjs` entry point](#the-runmjs-entry-point) uses this module. `DEV-2` only
+added an independently verifiable, offline-tested control module for the part of that job that is generic across
 every cross-module resource COMPOSE will eventually acquire: a bounded
 per-stage deadline, a bounded overall deadline, reverse-order cleanup on
 partial failure, idempotent cancellation, and run-to-run isolation. It never
@@ -39,8 +39,8 @@ plan's own sense — is this module's only job: `lifecycle.mjs` takes an
 ordered list of **stages** (one per cross-module resource: a database, a PBX
 channel/bridge/ExternalMedia set, a provider session, ...) and runs their
 `acquire`/`release` functions under the deadline and cleanup contract below.
-It does not know what a database or a PBX channel is; `run.mjs` supplies that
-by wrapping the leaves above as stages.
+It does not know what a database or a PBX channel is. The
+[stage factories](#stage-factories) supply that by wrapping the leaves above.
 
 ## The contract
 
@@ -117,10 +117,10 @@ const result = await runLifecycle({
 `advance(ms)`; `setTimer`/`clearTimer` never touch a real timer. This is the
 only scheduler this module defines — tests drive every deadline and race
 explicitly, and this module never starts a service, Docker, SIP session or
-browser to produce one. A hosted `run.mjs` supplies its own scheduler
-implementing the same `now`/`setTimer`/`clearTimer` contract (e.g. a thin
-wrapper over real timers); `runLifecycle` never assumes which one it is
-given.
+browser to produce one. `run.mjs` uses `createMonotonicScheduler()` from
+[`run-harness.mjs`](./run-harness.mjs), which implements the same
+`now`/`setTimer`/`clearTimer` contract over real timers. `runLifecycle` never
+assumes which one it is given.
 
 `onStageSettled(report)` receives a private snapshot after each stage.
 The caller can record progress without changing the recorded stage outcome.
@@ -143,16 +143,15 @@ finish after the deadline.
   generically; the readiness judgment itself always comes from the
   already-merged module that owns it.
 - `api-db/postgres-run.ts`'s `withVoiceAudioDatabase` already shows the
-  single-resource acquire/cleanup shape (identity pin, verified teardown);
-  `run.mjs` is expected to wrap it (and the Asterisk channel/bridge/
-  ExternalMedia lifecycle, and the provider session) as one stage apiece,
-  rather than this module reimplementing any of them.
+  single-resource acquire/cleanup shape (identity pin, verified teardown).
+  Its stage factory wraps it, as the others wrap the Asterisk runtime, the
+  Worker and the provider session, so this module reimplements none of them.
 
 ## Required checks for the ten smoke steps
 
-At the selection stage of `VOICE-E2E-COMPOSE-001`, the parent `run.mjs` can
-call [`loadSmokePlan()`](./smoke-plan.mjs) or pass its existing case map to
-`buildSmokePlan(caseMap)`. Both return the ten steps in
+[`runHarness`](./run-harness.mjs) selects with
+[`loadSmokePlan()`](./smoke-plan.mjs), which is `buildSmokePlan(loadCaseMap())`.
+It returns the ten steps in
 [acceptance §4.2 order](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#42-再擴為既有-10-smoke).
 Steps, cases, support cases and variants all remain `not_run`. The parent
 task owns execution and hosted acceptance.
@@ -262,32 +261,164 @@ binding. Step 9 checks VA-R06 against its own D2 list, VA-R04 against its
 D1 support requirements and the API-timeout variant against its separate
 live execution and dispatch requirements.
 
-## How `VOICE-E2E-COMPOSE-001` wires this in
+## The `run.mjs` entry point
 
-Per the execution plan, COMPOSE's job is to "串唯一測試入口、readiness、資源隔離、
-teardown" behind the one `run.mjs` entry point. With this card merged,
-`run.mjs` is expected to:
+[`run.mjs`](../run.mjs) is the single entry point for the composed voice audio
+E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
+prints one JSON result on stdout.
 
-1. Build one `stage` per cross-module resource it needs for a run (API-DB via
-   `withVoiceAudioDatabase`-style acquire/release, the Asterisk/PBX
-   channel+bridge+ExternalMedia lifecycle gated on `judgeReadiness`, the
-   provider session, ...), each with its own bounded `timeoutMs`.
-2. Call `runLifecycle({ runId, stages, scheduler, overallTimeoutMs })` with a
-   real scheduler (wrapping real timers) and a bounded overall deadline for
-   the whole acquisition phase.
-3. On `status: "ready"`, drive the actual call through
-   [`scenario/timeline.mjs`](../scenario/timeline.mjs)'s `applyEvent`/
-   `runTimeline` using `result.resources`, then call `result.dispose()` for
-   normal teardown once the call's own `TEARDOWN_STEPS` have completed.
-4. On `status: "failed"` or `"cancelled"`, report `result.firstFailure`,
-   `result.cleanup` and `result.lateArrivals` as this run's evidence; no
-   further stage or call is attempted.
+**It cannot run a call yet.** The real stage factories and call driver belong
+to `VOICE-E2E-COMPOSE-001`. Until they are added to `wiring` in `run.mjs`,
+every otherwise valid request is refused with `missing_stage`. The command line
+has no option for supplying substitutes.
 
-Real resource acquisition, the real scheduler, and the hosted run itself
-remain `VOICE-E2E-COMPOSE-001`'s own delivery; this card hands off only the
-composition module and its interface.
+```sh
+node tests/e2e/voice-audio/run.mjs \
+  --candidate "$CANDIDATE_SHA" --profile D1_contract_unit \
+  --control control.json --scope approved-scope.json
+```
+
+`--candidate` and `--profile` are the request. The two files come from the
+controller and must never be copied from the request:
+
+- `control.json` is the control argument of
+  [`preflightHostedPlan`](../ci/hosted-plan.md): `event`, the locked
+  `candidateSha` and the measured `checkoutSha`.
+- `approved-scope.json` is the frozen `run.scope`
+  ([`scopeShape`](../evidence/format.mjs)) that every stage is
+  [pinned](./resource-pins.md) to.
+
+### Order of a run
+
+1. Select the ten steps with `loadSmokePlan()` and check the request with
+   `preflightHostedPlan`. Refuse any live run, a candidate mismatch, a missing
+   stage or an invalid stage. Nothing has been acquired at this point.
+2. Acquire `api_db`, `asterisk`, `worker` and `provider` in that order. Each is a
+   `createPinnedResourceStage` run by `runLifecycle`.
+3. Call the driver once per smoke step, in plan order. The first failure stops
+   the run. A `blocked` or `not_run` step does not.
+4. Release in reverse order in `finally`, then return the result.
+
+`preflightHostedPlan` always returns `liveAuthorized: false`, so its `ok` is no
+approval. `runHarness` refuses `D2_sip_audio_live_provider`, and also a scope
+that names live evidence or a live provider under an offline profile. The parent
+card replaces that refusal with the real authorization check.
+
+### Stage factories
+
+`stageFactories` has exactly one synchronous function per stage ID. A factory
+only describes its stage. It must not start anything, because all four run
+before the first acquisition.
+
+| Part                              | Contract                                                                                                                                                                                                                                      |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Factory input                     | `{ runId, candidateSha, profile, approvedScope }`. The scope is a private copy.                                                                                                                                                               |
+| Factory output                    | `{ timeoutMs, acquireResource, observeResources, releaseResource }`. `timeoutMs` is a positive integer covering both acquisition and readback.                                                                                                |
+| `acquireResource(ctx)`            | Returns the resource. `ctx` has `cancelled()`, `now()` and `resources`, a `Map` of the stages already acquired. If it rejects, it must first undo its own partial work, because there is no resource to release.                              |
+| `observeResources(resource, ctx)` | Returns every pinned field, read back from what is deployed and never copied from `approvedScope`. Each stage is compared with the whole scope, so each readback must be complete.                                                            |
+| `releaseResource(resource, info)` | Called at most once per acquired resource, and must verify its own teardown. `info.lateArrival` is true when acquisition finished after its deadline or a cancellation. After `releaseMs` it counts as `release_failed` and cleanup moves on. |
+
+`runLifecycle` never abandons a pending acquisition, so `acquireResource` must
+bound its own waits and watch `ctx.cancelled()`. If it never settles, the run
+cannot report. The process then exits with code 1 and no JSON once nothing else
+keeps it alive.
+
+| Stage      | Existing part to wrap                                                                                                                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `api_db`   | [`withVoiceAudioDatabase`](../api-db/postgres-run.ts). It takes a callback, so acquisition resolves inside that callback, and release ends the callback and awaits the outer promise. Stop the API before that.          |
+| `asterisk` | [`startRuntime` / `stopRuntime`](../asterisk/runtime.mjs), which already check the build and pre-start readiness. Both resolve with a `status` on failure, so the factory must reject unless it is `ready` or `stopped`. |
+| `worker`   | The production Worker `main()`, given its API and ARI endpoints from `ctx.resources`.                                                                                                                                    |
+| `provider` | The provider session, with [`checkPreflightAndWorkerProfile`](../provider/worker-profile.ts) once live runs are authorized.                                                                                              |
+
+### Call driver
+
+`driveCall({ runId, candidateSha, profile, step, resources, signal, now })` runs
+one smoke step and returns `{ status, reason? }`. `status` is `passed`, `failed`,
+`blocked` or `not_run`, and `reason` is a short code. Any other field is refused,
+so a driver cannot claim a live pass. State shared between steps, such as the
+step 2 booking receipt that step 3 reuses, stays in the driver. For scripted
+cases it can pass `signal` on to `executeAndVerifyCase` in
+[`scenario/verification.mjs`](../scenario/verification.mjs), and judge the finished
+record with [`judgeReadiness`](../asterisk/readiness.mjs).
+
+A rejection, an invalid result, the `callMs` deadline and a cancellation all fail
+the step. On the last two, `signal` aborts and the harness waits up to `drainMs`
+for the driver to hang up before it releases anything. `unsettledStepId` names a
+step that was still running after that, so its evidence cannot be trusted.
+
+### Deadlines and signals
+
+`timeouts` needs four positive integers in milliseconds: `acquireMs` for all
+acquisition, `callMs` per step, `drainMs` and `releaseMs` per resource. The
+defaults in `run.mjs` add up to at most 890 seconds, within the 900 seconds of
+`EXECUTION_ENVELOPE`. Late arrivals are not part of that sum.
+
+`createMonotonicScheduler()` returns whole milliseconds, because `runLifecycle`
+requires safe integers. It checks the clock on each delivery, since Node can fire
+a timer slightly early. A custom scheduler must not throw during a run.
+`runLifecycle` cannot unwind if its clock fails, so that case is reported as
+`lifecycle_rejected` with an empty `cleanup`.
+
+`SIGINT` and `SIGTERM` call `cancellation.cancel()`. The process exits only after
+cleanup, and repeated signals do not shorten it. A cancelled run never passes,
+even if all ten steps had already passed.
+
+### Result
+
+| Field                                        | Meaning                                                                                                                                 |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`                                     | `passed` (exit 0), `failed` (1), `blocked` (2) or `not_run` (3). `blocked` includes every refusal before acquisition.                   |
+| `candidateSha`, `profile`, `smokePlanSha256` | What was requested, or `null` for a malformed value. The digest equals the one from `preflightHostedPlan`.                              |
+| `liveAuthorized`, `livePasses`               | Always `false` and `0`. Injected resources can never earn a live pass.                                                                  |
+| `results`                                    | `{ id, reason }` lists under `passed`, `failed`, `blocked` and `not_run`. Together they always hold all ten steps.                      |
+| `firstFailure`                               | `{ phase, stageId, stepId, reason, error }` with phase `request`, `acquire`, `call` or `cleanup`. Later failures never replace it.      |
+| `stages`, `cleanup`, `lateArrivals`          | As reported by `runLifecycle`. `cleanup` lists releases in the order they ran. A drifted stage releases itself and is not in this list. |
+| `unsettledStepId`                            | The step still running when its resources were released, or `null`.                                                                     |
+
+The printed JSON gives an error's class and short codes only, since database, PBX
+and provider errors can contain credentials or caller data. Stage factories and
+the driver must keep their own controlled diagnostics.
 
 ## Offline verification
+
+### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
+
+The starting `origin/dev` was `137ddad88dcf7b36e4a0444ca269d0971dc5ce21`. No
+remote branch or open PR had a `run.mjs` or `run-harness.mjs`.
+[`run-harness.test.mjs`](./run-harness.test.mjs) simulates the four resources and
+the call. Selection, preflight, pins, lifecycle and real timers are the actual
+modules. The command line cases start `run.mjs` itself. The signal cases call
+its `main` in a child process, because only that can inject resources.
+
+| Acceptance                              | Source                                                   | Evidence at `49e09537b`                                                                                                         | Not verified here                       |
+| --------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| One entry point                         | `run.mjs` `main`, no resource option on the command line | Seven refused command lines and a start through a symlink print one JSON result and exit 2                                      | Real stages, driver and workflow        |
+| Existing decisions reused               | `refusal`, `buildStage`, `runHarness`                    | Digest equals the one from `preflightHostedPlan`. A drifted package is refused by the real pin stage                            | Real readback                           |
+| Real scheduler                          | `createMonotonicScheduler`                               | 200 concurrent 3 ms timers never fire early, cleared timers stay silent, a 25-day delay does not overflow                       | Timing on a hosted runner               |
+| Refusal before acquisition              | `refusal`, stage checks                                  | Each missing stage, three candidate mismatches, four live variants and invalid inputs: no acquisition, ten `blocked` steps      | Live authorization, owned by the parent |
+| Failure, timeout, cancellation, cleanup | `call`, `boundedRelease`, `finally`                      | First cause kept, each held resource released once in reverse. `SIGTERM` and `SIGINT` repeated during cleanup do not shorten it | Real teardown                           |
+| Separate results, no live credit        | `result`, `callResultShape`, `formatReport`              | Four statuses reported apart, a claimed `livePasses` is refused, credentials in errors are not printed                          | Hosted and live acceptance              |
+
+Node v22.23.2 on the development VM, offline. The new suite passed 62/62, all
+of COMPOSE 1,156/1,156 (1,094 before this card), and case map, hosted plan and
+discovery 85/85, each with exit 0 and zero skips. Before the implementation the
+new file failed to load. Each of 27 single faults put into a copy of
+`run.mjs` or `run-harness.mjs` then failed at least one test, while the unchanged
+copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI does not
+run any `compose/*.test.mjs` yet, because no workflow calls
+[`run-offline.mjs`](../ci/run-offline.mjs).
+
+```sh
+d=tests/e2e/voice-audio
+timeout 60s node --test "$d/compose/run-harness.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
+`wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
+ready, connects `voice-audio-e2e.yml` and runs the ten smoke steps. These
+offline results count toward neither hosted nor live acceptance.
 
 ### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
 
@@ -321,10 +452,9 @@ timeout 30s node --test "$d"/lifecycle*.test.mjs "$d"/resource-pin*.test.mjs
 timeout 30s node --test "$d"/*.test.mjs
 ```
 
-After PR #4263 merges, Codex2 on `VOICE-E2E-COMPOSE-001` picks up this check
-at the planned single `run.mjs` call to `runLifecycle` before the call timeline.
-The parent retains hosted acceptance and reports `firstFailure`, `cleanup`
-and `lateArrivals` on failure. No service or E2E run was used here.
+`runHarness` now reaches this check through its one `runLifecycle` call, before
+any smoke step, and reports `firstFailure`, `cleanup` and `lateArrivals`. The
+parent retains hosted acceptance. No service or E2E run was used here.
 
 #### W7 recheck after the first CI run
 

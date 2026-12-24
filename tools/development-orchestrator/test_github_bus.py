@@ -4123,6 +4123,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.review_scripts: dict[int, list[Any]] = {}
         self.ready_scripts: dict[int, list[Any]] = {}
         self.actions_scripts: dict[str, list[Any]] = {}
+        self.api_scripts: dict[str, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
         self.enterContext(
@@ -4197,6 +4198,10 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         )
         self.actions_scripts[head_sha] = list(payloads)
 
+    def queue_api(self, path: str, *payloads: Any) -> None:
+        self._assert_exhausted(self.api_scripts, path, "`gh api` for")
+        self.api_scripts[path] = list(payloads)
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
@@ -4248,6 +4253,8 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
             payload = script.pop(0)
             return self._respond(args, payload)
+        if args[0] == "api" and self.api_scripts.get(args[1]):
+            return self._respond(args, self.api_scripts[args[1]].pop(0))
         raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
 
     _DISPATCH_GUARD_ENV_VARS = (
@@ -6539,6 +6546,159 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.view_scripts, {3894: []})
         self.assertEqual(self.actions_scripts, {head: []})
 
+    PR4447_HEAD = "95fbf014d44f1eb7c96f0c3d6c2b6116bcb6417f"
+    PR4447_JOB = 159101057588
+
+    def _pr4447(self) -> dict[str, Any]:
+        """PR #4447 as GitHub reported it on 2026-12-24, reduced to the rows
+        that matter: the draft-stage runs it superseded, skipped jobs whose
+        completion is stamped before their start, and a finished run whose
+        "Spec source archive" job stayed in flight in every endpoint."""
+        head, branch, day = self.PR4447_HEAD, "gemini2/sr-accept-001-dev-11", "2026-12-24T"
+        ci, trunk = ("CI", 259608992), ("CI (integration trunk)", 278133575)
+
+        def run(run_id: int, workflow: tuple[str, int], created: str, updated: str, conclusion: str) -> dict[str, Any]:
+            return {
+                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
+                "run_attempt": 1, "head_branch": branch, "head_sha": head, "pull_requests": [{"number": 4447}],
+                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
+                "status": "completed", "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def row(
+            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
+            conclusion: str = "SUCCESS", status: str = "COMPLETED",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
+                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
+                "detailsUrl": f"{of['html_url']}/job/{job_id}",
+            }
+
+        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str]) -> dict[str, Any]:
+            return {
+                "id": int(check["detailsUrl"].rsplit("/", 1)[1]), "run_id": target["id"], "run_attempt": 1,
+                "head_sha": head, "head_branch": branch, "workflow_name": check["workflowName"],
+                "name": check["name"], "html_url": check["detailsUrl"], "status": check["status"].lower(),
+                "conclusion": check["conclusion"].lower(), "created_at": day + created,
+                "started_at": check["startedAt"], "completed_at": check["completedAt"],
+                "steps": [
+                    {"number": number, "name": name, "status": "completed", "conclusion": "success",
+                     "started_at": day + started, "completed_at": day + completed}
+                    for number, name, started, completed in steps
+                ],
+            }
+
+        old_ci = run(51482735655, ci, "01:28:48Z", "01:32:45Z", "cancelled")
+        draft = run(51482735698, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
+        target = run(51483250121, ci, "01:32:07Z", "01:39:13Z", "success")
+        integration = run(51483250185, trunk, "01:32:07Z", "01:50:29Z", "success")
+        stuck = row(target, "Spec source archive", self.PR4447_JOB, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
+        skipped = row(target, "Dependency security", 159101059085, "01:32:45Z", "01:32:44Z", "SKIPPED")
+        smoke = row(target, "Smoke acceptance", 159104180045, "01:39:09Z", "01:39:12Z")
+        view = {
+            "url": f"https://github.com/{self.REPO}/pull/4447", "state": "OPEN", "isDraft": False,
+            "headRefName": branch, "headRefOid": head, "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                row(old_ci, "Spec source archive", 159099065743, "01:30:38Z", "01:30:48Z"),
+                row(old_ci, "Smoke acceptance", 159100968863, "01:32:41Z", "01:32:44Z", "FAILURE"),
+                row(draft, "lint", 159100609904, "01:31:51Z", "01:31:51Z", "SKIPPED"),
+                row(draft, "e2e", 159100609009, "01:31:51Z", "01:32:08Z", "CANCELLED"),
+                row(draft, "ci-integ (draft checkpoint)", 159100753555, "01:32:21Z", "01:32:23Z"),
+                stuck, skipped, smoke,
+                row(integration, "readonly-admin-root-failure-readback", 159100968649, "01:32:34Z", "01:32:24Z",
+                    "SKIPPED"),
+                row(integration, "ci-integ", 159109722244, "01:50:26Z", "01:50:28Z"),
+            ],
+        }
+        stuck_job = job(
+            stuck, "01:32:45Z",
+            (1, "Set up job", "01:32:52Z", "01:32:52Z"),
+            (2, "Run actions/checkout@v4", "01:32:52Z", "01:32:55Z"),
+            (3, "Verify archived source specs", "01:32:55Z", "01:32:55Z"),
+            (6, "Post Run actions/checkout@v4", "01:32:55Z", "01:32:55Z"),
+            (7, "Complete job", "01:32:55Z", "01:32:56Z"),
+        )
+        jobs = [
+            stuck_job, job(skipped, "01:32:45Z"),
+            job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
+        ]
+        base = f"repos/{self.REPO}/actions"
+        return {
+            "view": view, "runs": [{"workflow_runs": [target, integration, draft, old_ci]}],
+            "api": {
+                f"{base}/runs/51483250121": target,
+                f"{base}/jobs/{self.PR4447_JOB}": stuck_job,
+                f"{base}/runs/51483250121/attempts/1/jobs?per_page=100": [{"total_count": len(jobs), "jobs": jobs}],
+            },
+        }
+
+    def _queue_pr4447(self, pr: dict[str, Any], reads: int) -> None:
+        self.queue_view(4447, *[pr["view"]] * reads)
+        self.queue_actions_runs(self.PR4447_HEAD, *[pr["runs"]] * reads)
+        for path, payload in pr["api"].items():
+            self.queue_api(path, *[payload] * reads)
+
+    def _write_pr4447_task(self) -> None:
+        self.write_tasks([{
+            "id": "PR-4447", "title": "PR-4447", "phase": "test", "summary_zh": "PR-4447",
+            "owner": "Gemini2", "reviewer": "Claude", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "candidate under review", "last_update": "2026-12-24T01:53:46Z",
+            "candidate_generation": "gen-1", "candidate_sha": self.PR4447_HEAD,
+            "candidate_branch": "gemini2/sr-accept-001-dev-11",
+            "pr_url": f"https://github.com/{self.REPO}/pull/4447", "reviewed_sha": self.PR4447_HEAD,
+        }])
+
+    def _job_row_logs(self) -> list[str]:
+        return [row["message"] for row in self.read_logs() if row["type"] == "github_candidate_job_row_checked"]
+
+    def test_two_rounds_settle_the_live_4447_row_with_one_write_and_one_merge(self) -> None:
+        """DEV-FIX-E470FC841BC83344: what GitHub really returned for #4447. The
+        job record repeats the contradiction, but its run, timestamps and steps
+        prove it finished: round one records success and asks for one merge,
+        round two writes nothing."""
+        self._write_pr4447_task()
+        pr = self._pr4447()
+        with mock.patch.object(github_bus, "run_ai_status", wraps=github_bus.run_ai_status) as write:
+            # Two reconciliation passes plus the auto-merge re-read.
+            self._queue_pr4447(pr, 3)
+            self.assertTrue(self.sync())
+            after_first = self.read_task("PR-4447")
+            self.assertEqual((after_first["ci_status"], after_first["ci_sha"]), ("success", self.PR4447_HEAD))
+            self.assertEqual(write.call_count, 1)
+
+            self._queue_pr4447(pr, 2)
+            self.assertFalse(self.sync())
+            self.assertEqual(write.call_count, 1)
+        self.assertEqual(self.read_task("PR-4447"), after_first)
+        self.assertEqual(self.merge_calls, [["pr", "merge", "4447", "--repo", self.REPO, "--auto", "--squash"]])
+        self.assertEqual(self._job_row_logs(), [
+            "PR #4447 has check rows in flight with a passing conclusion: run 51483250121 "
+            f"job {self.PR4447_JOB} settled, stuck_job_status_with_completed_run_and_steps",
+        ])
+        self.assertFalse(any(self.api_scripts.values()) or any(self.view_scripts.values()))
+
+    def test_two_rounds_keep_running_when_the_stuck_job_has_an_unfinished_step(self) -> None:
+        """DEV-FIX-E470FC841BC83344: the same reads with one step unfinished.
+        Nothing is settled or merged, and the reason is logged only once."""
+        self._write_pr4447_task()
+        pr = self._pr4447()
+        job_path = f"repos/{self.REPO}/actions/jobs/{self.PR4447_JOB}"
+        pr["api"][job_path]["steps"][-1].update(status="in_progress", conclusion=None)
+        # The unfinished step already decides, so the attempt's job list is never read.
+        del pr["api"][f"repos/{self.REPO}/actions/runs/51483250121/attempts/1/jobs?per_page=100"]
+        for expected_change in (True, False):
+            self._queue_pr4447(pr, 2)
+            self.assertEqual(self.sync(), expected_change)
+            self.assertEqual(self.read_task("PR-4447")["ci_status"], "running")
+        self.assertEqual(self.merge_calls, [])
+        self.assertEqual(self._job_row_logs(), [
+            "PR #4447 has check rows in flight with a passing conclusion: run 51483250121 "
+            f"job {self.PR4447_JOB} kept, unresolved_job_status_conflict (source_conflict_steps)",
+        ])
+
     def test_multi_round_sync_same_branch_failure_not_masked_by_foreign_success(self) -> None:
         """DEV-FIX-036F3F720DAF789A multi-round native sync regression: a
         same-branch failure following an in_progress round must never be masked
@@ -6926,6 +7086,127 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["statusCheckRollup"].append({"name": "external", "status": "COMPLETED",
             "conclusion": "FAILURE", "detailsUrl": "https://ci.example.invalid/check/1"})
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
+
+    def contradictory(self, *extra_checks, runs=None, **row):
+        """Raw reads for a finished run with one row still in flight."""
+        view = {"url": "https://github.com/example/repo/pull/1916", "state": "OPEN",
+                "headRefOid": self.HEAD, "headRefName": self.BRANCH,
+                "statusCheckRollup": [
+                    self.check(2, "Spec source archive", **{"status": "IN_PROGRESS", **row}), *extra_checks]}
+        return view, runs or [self.run_record(2, name="CI", run_attempt=1)]
+
+    def observe(self, view, runs, **failures):
+        """Run the real fetch; return the observation and the endpoints read to verify a job.
+
+        The job of the contradictory row is completed. `failures` replaces the
+        `run`, `job` or `jobs` response with an exception.
+        """
+        job = {"id": 20, "run_id": 2, "run_attempt": 1, "head_sha": self.HEAD, "head_branch": self.BRANCH,
+               "workflow_name": "CI", "name": "Spec source archive", "status": "completed", "conclusion": "success",
+               "html_url": "https://github.com/example/repo/actions/runs/2/job/20",
+               "started_at": "2026-09-10T14:02:01Z", "completed_at": "2026-09-10T14:02:09Z",
+               "steps": [{"number": 1, "name": "Set up job", "status": "completed", "conclusion": "success"}]}
+        responses = {
+            "repos/example/repo/actions/runs/2": ("run", runs[0]),
+            "repos/example/repo/actions/jobs/20": ("job", job),
+            "repos/example/repo/actions/runs/2/attempts/1/jobs?per_page=100":
+                ("jobs", [{"total_count": 1, "jobs": [job]}]),
+        }
+        queried = []
+
+        def gh(args):
+            if args[0] == "pr":
+                return copy.deepcopy(view)
+            if "/actions/runs?head_sha=" in args[1]:
+                return [{"workflow_runs": copy.deepcopy(runs)}]
+            name, payload = responses[args[1]]
+            queried.append(name)
+            if name in failures:
+                raise failures[name]
+            return copy.deepcopy(payload)
+
+        with mock.patch.object(github_bus, "gh_json", side_effect=gh):
+            return github_bus.candidate_pr_observation("example/repo", 1916), queried
+
+    def test_a_row_in_flight_inside_a_finished_run_is_not_success_by_itself(self):
+        """DEV-FIX-E470FC841BC83344 reproduction: without a job record the
+        official classifier keeps reporting running, however often it is read."""
+        view, runs = self.contradictory()
+        for _ in range(2):
+            raw = dict(copy.deepcopy(view), number=1916, workflowRuns=runs)
+            self.assertEqual(github_bus.candidate_ci_status(raw)[0], "running")
+            self.assertEqual(github_bus.candidate_ci_recovery_observation_succeeded(raw), (False, ""))
+
+    def test_a_verified_job_settles_the_row_for_status_and_recovery(self):
+        observation, queried = self.observe(*self.contradictory())
+        self.assertEqual(queried, ["run", "job", "jobs"])
+        self.assertEqual(observation["jobReconciliation"][0]["reason"], "authoritative_job_completed")
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
+        self.assertTrue(github_bus.candidate_ci_recovery_observation_succeeded(observation)[0])
+
+    def test_a_failed_job_lookup_keeps_the_row_running_and_names_the_reason(self):
+        for name in ("run", "job", "jobs"):
+            with self.subTest(name):
+                observation, queried = self.observe(
+                    *self.contradictory(), **{name: github_bus.GitHubBusError("HTTP 404: Not Found")})
+                self.assertEqual(queried[-1], name)
+                self.assertEqual(observation["jobReconciliation"][0]["reason"], "query_failed:GitHubBusError")
+                self.assertNotIn("workflowRunLookupFailed", observation)
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+                self.assertFalse(github_bus.candidate_ci_recovery_observation_succeeded(observation)[0])
+
+    def test_an_outage_during_the_job_lookup_reaches_the_offline_backoff(self):
+        for name in ("run", "job", "jobs"):
+            with self.subTest(name), self.assertRaises(github_bus.GitHubBusOffline):
+                self.observe(*self.contradictory(), **{name: github_bus.GitHubBusOffline("dial tcp")})
+
+    def test_a_settled_row_never_hides_another_workflow_that_failed_or_still_runs(self):
+        for state, run_state, expected in (
+            ({"conclusion": "FAILURE"}, {"conclusion": "failure"}, "failure"),
+            ({"status": "IN_PROGRESS", "conclusion": None}, {"status": "in_progress", "conclusion": None}, "running"),
+            ({}, {}, "success"),
+        ):
+            with self.subTest(expected):
+                view, runs = self.contradictory(self.check(3, "lint", workflowName="Lint", **state))
+                runs.append(self.run_record(3, name="Lint", workflow_id=8, run_attempt=1, **run_state))
+                observation, _ = self.observe(view, runs)
+                self.assertTrue(observation["jobReconciliation"][0]["verified"])
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], expected)
+
+    def test_other_shapes_are_classified_as_before_without_a_job_lookup(self):
+        failed = self.check(2, "unit", conclusion="FAILURE",
+                            detailsUrl="https://github.com/example/repo/actions/runs/2/job/28")
+
+        def run(run_id, **updates):
+            return self.run_record(run_id, name="CI", run_attempt=1, **updates)
+
+        cases = {
+            "run in progress": (self.contradictory(runs=[run(2, status="in_progress", conclusion=None)]), "running"),
+            "run failed": (self.contradictory(runs=[run(2, conclusion="failure")]), "failure"),
+            "row has no conclusion": (self.contradictory(conclusion=None), "running"),
+            "row failed": (self.contradictory(conclusion="FAILURE"), "failure"),
+            "row has no status": (self.contradictory(status=None), "running"),
+            "row has no job link": (
+                self.contradictory(detailsUrl="https://github.com/example/repo/actions/runs/2"), "running"),
+            "newer run of the same workflow": (
+                self.contradictory(runs=[run(2), run(3, status="queued", conclusion=None)]), "running"),
+            "row belongs to a superseded run": (
+                self.contradictory(self.check(3, "Smoke acceptance"), runs=[run(2), run(3)]), "success"),
+            "row belongs to another branch": (
+                self.contradictory(self.check(3, "Smoke acceptance"),
+                                   runs=[run(2, head_branch="claude/other"), run(3)]), "success"),
+            "failed row beside an ordinary finished one": (self.contradictory(failed, status="COMPLETED"), "failure"),
+        }
+        for label, (reads, expected) in cases.items():
+            with self.subTest(label):
+                observation, queried = self.observe(*reads)
+                with mock.patch.object(github_bus, "reconcile_contradictory_action_checks",
+                                       side_effect=lambda repo, observation, **_: observation):
+                    before, _ = self.observe(*reads)
+                self.assertEqual(queried, [])
+                observation.pop("jobReconciliation", None)
+                self.assertEqual(observation, before)
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], expected)
 
     def test_metadata_fetch_once_for_actions_and_uses_exact_head(self):
         observation = self.observation()

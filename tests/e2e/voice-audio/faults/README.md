@@ -109,6 +109,57 @@ const results = await Promise.all(
 
 所有等待都由呼叫端推進 `nowMs`。觸發區間為 `[startedAtMs, triggerDeadlineMs)`，恢復期限從 `triggeredAtMs` 加 `recoveryTimeoutMs`，清場上限再加 `cleanupTimeoutMs`（未觸發時從觸發期限算）。剛好到期已太遲。允許稍後重評已在期限內取得的觀測，不可把未來資料當作已發生。
 
+### 由情境播放取得插話與回音的觸發事件
+
+[fault-scenario-source.mjs](./fault-scenario-source.mjs) 的 `scenarioFaultEvents(plan, { playbacks, connections }, nowMs)` 把 [executeCase](../scenario/execution.mjs) 收到的播放觀測轉成 `assistant_audio_started`。它只轉換資料，不啟動計時器、連線或邊界。呼叫端隨時鐘推進重算，再把 `events` 交給 `scheduleFaults`。
+
+```js
+const playbacks = [];
+const recordedSource = {
+  ...source,
+  subscribe: (callbacks) =>
+    source.subscribe({
+      ...callbacks,
+      playback() {
+        playbacks.push({
+          receivedAtMs: clock.now(),
+          playback: structuredClone(source.currentPlayback(callIdHash)),
+        });
+        callbacks.playback();
+      },
+    }),
+};
+// executeCase({ ..., source: recordedSource, clock }) 執行期間，依同一時鐘重算：
+const nowMs = clock.now();
+const { events, refused, unsupported } = scenarioFaultEvents(
+  plan,
+  { playbacks, connections },
+  nowMs,
+);
+const schedule = scheduleFaults(plan, events, nowMs);
+```
+
+`connections` 依觀測順序列出語音連線，每筆為 `{ atMs, callIdHash, sessionIdHash, generation, channelIdHash }`。欄位全數取自下列觀測，不可抄自 `plan`。重連後追加一筆，不覆寫舊的。各來源與 RTP 捕獲須共用同一把 run key 的雜湊函式。
+
+| 欄位                          | 來源                                                                               |
+| ----------------------------- | ---------------------------------------------------------------------------------- |
+| `callIdHash`、`sessionIdHash` | [call-source.mjs](../scenario/call-source.mjs) `recording()` 的 `session_ready`    |
+| `channelIdHash`               | 同一紀錄的 `bridge_join.callerChannelIdHash`，即來電者通道                         |
+| `generation`                  | Voice API 請求的 `trustedContext.providerConnectionGeneration`，由 API 觀測取得    |
+| `atMs`                        | 上述觀測全部到齊的時間。只有在播放開始時或之前已到齊的連線，才能證明該次播放的歸屬 |
+
+- 事件的 `atMs` 是實際播放開始時間 `startedAtMs`，但要到 `receivedAtMs <= nowMs` 才會輸出。觸發期限當下或之後才送達的播放不輸出，已回報的 `timeout` 不會變回觸發。
+- 同一播放重送只有一筆事件。`eventId` 由通話、session、連線代次、通道與 `playbackIdHash` 產生，不含時間和播放代次，因此內容若變動，`scheduleFaults` 會視為衝突。
+- `completed` 與 `cancelled` 只結束該識別並推進播放代次，不算播放開始。
+- `refused` 以 `{ index, reason }` 指出未轉換的紀錄：`call_mismatch`、`missing_connection`、`session_mismatch`、`generation_mismatch`、`channel_mismatch`、`stale_playback_generation`、`playback_ended`、`trigger_deadline_passed`。
+- 以下情況會拋錯：欄位缺漏（`invalid_playback`、`invalid_connection`）、同識別內容不同或兩個播放同時開始（`conflicting_playback`）、送達／觀測／開始時間倒退（`clock_regression`）、同 session 的連線代次倒退（`generation_regression`）。
+- `unsupported` 以 `{ kind, reason }` 列出情境播放無法觸發的故障。`hangup`、`provider_disconnect`、`api_timeout`、`worker_restart` 為 `tool_correlation_required`，須依 [C06](#c06-工具事件的來源) 另接 provider 與 API 的完整關聯。三種 RTP 故障為 `rtp_frame_required`，須另接 `rtp_frame`。併入其他來源的事件時，須依 `atMs` 排序後再交給 `scheduleFaults`。
+
+接線時另須注意：
+
+- 正式來源只在判讀出進行中的語音，或到達固定插話位置時，才發布 `playing`。86 案中只有 VA-C04 與 VA-R05 有插話步驟，其他案例不會收到 `playing`，插話與回音探針會等到 `timeout`。
+- VA-C04 的 `playing` 在播放開始後 1150 ms 才送達。恢復期限仍從播放開始起算，`recoveryTimeoutMs` 須包含這段延遲。
+
 ## 單次執行與有界清理
 
 `VOICE-E2E-FAULT-001-DEV-4` 在 [executeFault](./fault-execution.mjs) 接入[持久對帳](./fault-reconciliation.mjs)。由母卡 `VOICE-E2E-FAULT-001` 在 `VOICE-E2E-COMPOSE-001` 的唯一入口提供共享儲存、真實邊界和獨立觀測。程序重啟時必須使用相同的 run、時鐘原點和事件前綴重新排程，再走同一個 `executeFault`。不得從序列化資料自行製造觸發證明，也不得在找不到回覆時直接呼叫邊界。
@@ -895,3 +946,32 @@ Gemini 已審的 `d84fbcd3a7b8052f2fd26f36c9574fb1354b3b6e` 在 [#4267 的 CI �
 `8c22c0eaf3a645b06a8523d3637b80109d6fd9da` 合併 `dev` 的 `bdc5955a34c36902631ab49f0a3843e17495b085`，保留原故障判定與測例。W7 故障測試 45/45、[改訂追蹤](../../../unit/voice-w7-rebook-followup-20261212/workflow.test.ts) 18/18、故障模組 346/346（含歸屬 12 項及重播關聯 16 項）、API-DB 332/332、建單與確認 17/17 均為限時離線測試，退出 0。主工作區同一證據目錄的 `ci-50742370592.md` 和 `post4268-8c22c0eaf3a6-*.log` 記錄前後版本、命令與結果。
 
 最終候選 SHA 以交接紀錄為準，待 Gemini 同版獨審與完整 CI 通過後合併 dev。母卡 `VOICE-E2E-FAULT-001` 於 `VOICE-E2E-COMPOSE-001` 的 `scheduleFaults → executeFault → assessExecutedRecovery` 及重啟後的 `reconcileFault` 接回，仍須提供獨立 API 觀測與持久命令關聯。未改母卡或其候選。真實通話、故障注入、重連、持久交易與清理留待母卡外部驗收。
+
+### VOICE-E2E-FAULT-001-DEV-11 情境播放觀測轉為觸發事件
+
+起步基準為 `origin/dev` 的 `6d8cacca458aa99857e47ab8cca0563a99c8b09d`，包含 `2b9a67c094c4ba13cd6568bb14adf892f280917f` 與 `0fc75eb8c84c3e86808427563a29272ef2c66260`。這兩個版本之後，本目錄外沒有任何程式產生 `assistant_audio_started`，也沒有等效的轉接模組。介面與接線見[由情境播放取得插話與回音的觸發事件](#由情境播放取得插話與回音的觸發事件)。
+
+[測試](./fault-scenario-source.test.mjs)使用正式 `executeCase`、`createCallSource` 與 `scheduleFaults`，只替換時鐘及 UA、ARI、provider、API 的觀測輸入。程式與測試版本為 `3e099e39c72aedb3ab9bf5fc43b80fc92eabdfae`。
+
+| 驗收項                       | 核對結果                                                                                                                                                                           | 未驗範圍                           |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 正確播放觸發兩種故障         | VA-C04 走完案例，五次通知只有兩次播放。兩個 seed 讓 `barge_in` 與 `echo` 各選不同播放，觸發時間、播放與通道識別均相符。改用正式通話來源時，觸發的就是 `executeCase` 插話的那次回讀 | 觀測為合成，沒有真實語音           |
+| 重複與結束的觀測             | 重複 `playing` 只有一筆事件。`completed`、`cancelled` 不觸發，結束後才到的 `playing` 也不觸發                                                                                      | 無                                 |
+| 獨立的連線識別               | 缺任一欄即拋錯。四個識別不符、沒有連線或連線晚於播放開始時，都沒有事件，排程維持 `waiting`。重連後的播放不會算到舊連線                                                             | 真實 API 觀測與通道由原卡接入      |
+| 跨通話、舊代、衝突與時間倒退 | 跨通話與舊代列入 `refused`。同識別的開始時間或代次不同、送達／觀測／開始時間倒退均拋錯。分次轉換出現的內容衝突由 `scheduleFaults` 以 `conflicting_event` 拒絕                      | 無                                 |
+| 重播一致且不提前             | 0 至 2050 ms 逐毫秒重算，完整紀錄與當時已送達的紀錄得到相同事件，觸發後結果不再改變。期限後才送達時維持 `timeout`                                                                  | 無                                 |
+| 不支援的故障                 | 九種故障同列時，七種回報 `unsupported`，只有 `barge_in` 與 `echo` 觸發                                                                                                             | 工具與 RTP 觸發來源由原卡接入      |
+| 離線回歸                     | 本測試 11/11、faults 357/357（原有 346）、scenario 363/363，失敗、取消、略過及 todo 均為 0，退出 0。逐一拿掉 19 項檢查，測試每次都失敗                                             | 未啟動 SIP、PBX、DB、Docker 或服務 |
+
+Node.js v22.23.2，於本 VM 的工作樹執行。紀錄在主工作區 `.local/voice-e2e-fault-001-dev-11/`。
+
+```sh
+faults=tests/e2e/voice-audio/faults
+timeout -k 5s 60s node --test --test-reporter=spec "$faults/fault-scenario-source.test.mjs"
+timeout -k 5s 280s node --test --test-concurrency=2 --test-reporter=spec "$faults"/*.test.mjs
+timeout -k 5s 280s node --test --test-concurrency=2 --test-reporter=spec tests/e2e/voice-audio/scenario/*.test.mjs
+timeout -k 5s 90s pnpm exec eslint --max-warnings=0 "$faults"/fault-scenario-source{,.test}.mjs
+timeout -k 5s 60s pnpm exec prettier --check "$faults"/fault-scenario-source{,.test}.mjs "$faults/README.md"
+```
+
+本卡由母卡 `VOICE-E2E-FAULT-001` 使用，並由 `VOICE-E2E-COMPOSE-001` 在唯一入口的 `executeCase` 與 `scheduleFaults` 之間接線。真實通話、故障注入、持久儲存與 hosted 故障實測仍屬母卡驗收，本次離線結果不能代替。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。

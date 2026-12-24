@@ -42,6 +42,14 @@ const say = () => {
   call.inbound(callerFrames(Array(14).fill(2_000)));
   call.silence();
 };
+/** The main model goes on speaking. If it stayed silent instead, the guard of
+ * VOICE-SILENT-CALL-GUARD-20261224 would rightly prompt it, then hand over. */
+async function converse(ms: number) {
+  for (let done = 0; done < ms; done += 5_000) {
+    call.speak(1_000);
+    await pass(5_000);
+  }
+}
 
 describe("an explicit consent", () => {
   const decision = judged("confirm");
@@ -78,9 +86,9 @@ describe("an explicit consent", () => {
     expect(wire.sent.at(-1)?.toolResponse.functionResponses).toHaveLength(1);
     expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
 
-    // Neither more speech nor a long silence repeats it or asks again.
+    // Neither more speech nor a long call repeats it or asks again.
     say();
-    await pass(120_000);
+    await converse(120_000);
     expect(decisions(calls)).toEqual(["confirm"]);
     expect(names(calls)).not.toContain("request_handoff");
     expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
@@ -113,7 +121,7 @@ describe("an explicit consent", () => {
     expect(decisions(calls)).toEqual(["confirm"]);
     wire.close();
     finish();
-    await pass(60_000);
+    await converse(60_000);
     expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
     expect(call.texts().at(-1)).toContain("receipt_status");
   });
@@ -216,7 +224,7 @@ describe("a model that hears a refusal as consent", () => {
     await answer(call, "reject", "不要");
     expect(decisions(calls)).toEqual(["unclear", "reject"]);
     expect(call.spoken()).toEqual([REASK, "CONFIRMATION_RESULT"]);
-    await pass(120_000);
+    await converse(120_000);
     expect(names(calls)).not.toContain("request_handoff");
   });
 
@@ -292,7 +300,7 @@ describe.each([3, 5, 10, 15])(
           1,
         );
         expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
-        await pass(120_000);
+        await converse(120_000);
         expect(decisions(calls)).toEqual(["confirm"]);
         expect(call.spoken()).toEqual(["CONFIRMATION_RESULT"]);
       },
@@ -428,7 +436,7 @@ describe("a refusal without a result, then a consent", () => {
         await consent();
         expect(attested(calls)).toHaveLength(1);
         expect(decisions(calls).at(-1)).toBe("confirm");
-        await pass(120_000);
+        await converse(120_000);
         expect(decisions(calls).filter((d) => d === "confirm")).toHaveLength(1);
         expect(names(calls)).not.toContain("request_handoff");
       },
@@ -658,11 +666,16 @@ describe("a decision that cannot be used", () => {
     const calls = await start();
     // Paid run 51408490862: a refusal judged as consent, then 33 s of silence.
     await answer(call, "confirm", "不要，先不用");
+    // The model repeats the question each time. If it did not, the caller
+    // would get a human sooner (VOICE-SILENT-CALL-GUARD-20261224).
     expect(call.spoken()).toEqual([REASK]);
+    await repeatQuestion(call);
     await pass(8_000);
     expect(call.spoken()).toEqual([REASK, REASK]);
+    await repeatQuestion(call);
     await pass(8_000);
     expect(call.spoken()).toEqual([REASK, REASK, LIMIT]);
+    await repeatQuestion(call);
     await pass(8_000);
     expect(call.spoken().at(-1)).toBe("CONFIRMATION_HANDOFF_REQUESTED");
     expect(names(calls).filter((name) => name === "request_handoff")).toEqual([
@@ -790,7 +803,7 @@ describe("a decision that cannot be used", () => {
       const calls = await overflow();
       say();
       call.speak(2_000);
-      await pass(120_000);
+      await converse(120_000);
       expect(call.spoken()).toEqual([REASK]);
       expect(names(calls)).not.toContain("request_handoff");
     });
@@ -803,7 +816,7 @@ describe("a decision that cannot be used", () => {
       await answer(call, "confirm", "好");
       expect(decisions(calls)).toEqual(["unclear", "confirm"]);
       expect(attested(calls)).toHaveLength(1);
-      await pass(120_000);
+      await converse(120_000);
       expect(names(calls)).not.toContain("request_handoff");
     });
   });

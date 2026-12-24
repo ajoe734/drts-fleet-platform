@@ -125,7 +125,8 @@ node operations/verification/native-existing-builds/receipt-cli.cjs export
 ```
 
 The command passes the original Buffer directly to
-[createPublicReceiptIndex](public-receipt-index.cjs). Only `pair_indexed`
+[createPublicReceiptIndex](public-receipt-index.cjs). The hosted lookup runs this
+same command and [uploads its index](#10-private-hosted-route). Only `pair_indexed`
 allows export. It creates the index exclusively with mode `0600`, refusing
 existing files, links and the original itself. Retain the index independently
 for [later verification](#6-controlled-pd-01-binding-check). Keep the
@@ -307,8 +308,9 @@ is the pinned EAS CLI version. The guard never runs EAS.
 On rejection or an unexpected exception the CLI exits 1 with empty stdout
 and one fixed `LOOKUP_FAILED` diagnostic on stderr. The separate `lookup`
 step validates the environment again. Both also require a usable recipient
-certificate. A blocked or incomplete lookup writes its sealed receipt, reports
-only the status and a fixed message on stderr, then exits 1. The receipt retains both build IDs, project identity, source and
+certificate. `lookup` exits 0 only after it exports the public index. Any other
+complete lookup writes its sealed receipt, reports only the status and a fixed
+message on stderr, then exits 1. The receipt retains both build IDs, project identity, source and
 checkout SHAs, and downstream bindings for §§5–6.
 
 ### Offline verification and handoff (§0.7)
@@ -391,7 +393,7 @@ and leaves the original candidate and historical evidence in place.
 Use a fresh, controlled workspace for each lookup. Keep earlier originals
 intact, including failed lookups. The CLI checks redaction, serializes the
 original UTF-8 bytes with the trailing newline exactly as `writeReceipt` does,
-and [encrypts them in memory](#10-private-hosted-route). It writes only the
+and [encrypts them in memory](#10-private-hosted-route). It writes the
 ciphertext to a staging directory beside the destination, flushes and closes
 the file, then compares the bytes. [publishFile](lookup.cjs) creates the final
 name with a hard link and removes the staging directory. The file has mode
@@ -402,13 +404,19 @@ The [workflow](../../../.github/workflows/build-driver-ios.yml) uses
 `steps.existing_build_lookup.outputs.receipt_written` to decide whether to
 upload. Only the CLI writes `receipt_written=true` to the step output after
 the encrypted file is complete. The EAS child receives no `GITHUB_OUTPUT` path.
-The upload targets one exact file under the hidden `.artifacts` directory.
+Each upload targets one exact file under the hidden `.artifacts` directory.
 
-| Lookup outcome                                                                                | Exit         | Upload                  |
-| --------------------------------------------------------------------------------------------- | ------------ | ----------------------- |
-| Verified signed pair or observed terminal build error                                         | 0            | Sealed original         |
-| Authorization denied or incomplete lookup with a complete receipt                             | 1            | Sealed failure original |
-| Guard rejection, skipped lookup, failed encryption, existing destination or interrupted write | 1 or skipped | None                    |
+After the ciphertext is complete, the CLI runs `receipt-cli.cjs export`. That
+command reads a file, so the original is held in a private temporary directory
+(`0700`, file `0600`) and removed before the step ends. The index upload runs
+only after the lookup step succeeds. An index left by another run makes the
+export fail, so it is neither replaced nor uploaded.
+
+| Lookup outcome                                                                                  | Exit         | Upload                           |
+| ----------------------------------------------------------------------------------------------- | ------------ | -------------------------------- |
+| Verified PD-01 pair                                                                             | 0            | Sealed original and public index |
+| Any other complete receipt: another pair, build error, denial, incomplete lookup, failed export | 1            | Sealed failure original          |
+| Guard rejection, skipped lookup, failed encryption, existing destination or interrupted write   | 1 or skipped | None                             |
 
 If the step output cannot be written, nothing is uploaded. Repeat the read-only lookup.
 A file at the expected path alone cannot authorize upload.
@@ -455,7 +463,8 @@ This change leaves the original candidate and external acceptance untouched.
 The repository's logs and artifacts are public, and an internal build's ID is
 enough to reach its page. The [workflow](../../../.github/workflows/build-driver-ios.yml)
 therefore takes the two IDs from Actions secrets, gives them only to the
-`lookup.cjs guard` and `lookup.cjs lookup` steps, and uploads only ciphertext.
+`lookup.cjs guard` and `lookup.cjs lookup` steps, and uploads only the encrypted
+original and, after a successful lookup, the [public index](#5-offline-public-index).
 There are no ID inputs and no built-in values. The 11/22 IDs that remain in
 `KNOWN_DRIVER_BUILDS` label historical builds and are never used as a default.
 
@@ -495,8 +504,8 @@ receipt sealed to it, including copies downloaded while the artifact was public.
 
 ### Decrypt and continue
 
-The artifact contains one file, `driver-existing-builds-receipt.cms`. It is
-DER CMS with AES-256-GCM content and an RSA-OAEP (SHA-256) wrapped key. In a
+The artifact `driver-eas-existing-builds-receipt-<run>-<attempt>` contains one
+file, `driver-existing-builds-receipt.cms`. It is DER CMS with AES-256-GCM content and an RSA-OAEP (SHA-256) wrapped key. In a
 controlled directory outside the checkout, export `PD01_SEALED_FILE` (that
 file), `PD01_RECIPIENT_KEY_FILE` (the private key) and `PD01_RECEIPT_FILE` (a
 **new** path for the original), then run this command with OpenSSL 3.0 or later.
@@ -520,12 +529,15 @@ original receipt.
 
 Continue with that same `PD01_RECEIPT_FILE`:
 
-1. Run [`receipt-cli.cjs export`](#5-offline-public-index) to create the public
-   index. Its `controlledReceiptSha256` is the SHA-256 of the decrypted file.
-   Retain the index. A failure receipt cannot be exported. Keep it private and
-   record the blocker.
-2. In a separate review, run [`receipt-cli.cjs verify`](#6-controlled-pd-01-binding-check)
-   with that index and the independent expectations.
+1. Download `driver-existing-builds-index.json` from the artifact
+   `driver-eas-existing-builds-index-<run>-<attempt>` of the same run and retain
+   it. Its `controlledReceiptSha256` is the SHA-256 of the decrypted file, and
+   [`receipt-cli.cjs export`](#5-offline-public-index) creates the same bytes from
+   that file. A failed run has no index. Keep its receipt private and record the
+   blocker.
+2. In a separate review, set `PD01_INDEX_FILE` to that index and run
+   [`receipt-cli.cjs verify`](#6-controlled-pd-01-binding-check) with the
+   independent expectations.
 
 Encryption proves nothing about who produced a file, because the certificate is
 public. Take the artifact from the reviewed run itself and let `verify` check
@@ -573,3 +585,44 @@ claims no official readback or signature acceptance. The
 [driver runbook](../../../docs/03-runbooks/driver-app-native-dev-runbook.md) still
 says the build ID is a workflow input. Correct that sentence once access is
 confirmed. Its advice to keep unauthenticated access to internal builds off stands.
+
+## 11. Hosted public index
+
+`NATIVE-SIGNED-BUILD-READBACK-20261123-DEV-7` started at `b1e557e63` for the
+original task `NATIVE-SIGNED-BUILD-READBACK-20261123`. That base contains DEV-6
+(`159919829`, #4366), which already covers most of this task. The only missing
+part was the public index, which the hosted run neither created nor uploaded.
+
+| Acceptance item                       | Where it is met                                                                                                                                                                      | Result                                                                                                                                                                                                                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No ID inputs or defaults              | DEV-6: workflow inputs and `guardConfig` in [lookup.cjs](lookup.cjs)                                                                                                                 | Unchanged                                                                                                                                                                                                                                                             |
+| Secrets reach two steps only          | DEV-6: `env` of the guard and lookup steps                                                                                                                                           | Unchanged                                                                                                                                                                                                                                                             |
+| Missing value stops before EAS        | DEV-6: `guardConfig` and `readRecipient` in [receipt-seal.cjs](receipt-seal.cjs)                                                                                                     | Unchanged. 0 EAS calls and one fixed message                                                                                                                                                                                                                          |
+| Exact bytes, wrong key and tampering  | DEV-6: `sealReceipt` and [route tests](../../../tests/unit/native-existing-builds/private-route.test.ts)                                                                             | Unchanged. No second sealing script was added, because `receipt-seal.cjs` already does what the planned `seal-receipt.cjs` would                                                                                                                                      |
+| Only the index and sealed receipt     | **DEV-7**: `exportPublicIndex` in [lookup.cjs](lookup.cjs) and a second upload step. [Index tests](../../../tests/unit/native-existing-builds/seal-receipt.test.ts) run the real CLI | All 7 new tests failed at the base and pass now. The hosted index equals `receipt-cli.cjs export` of the decrypted original, and `verify` accepts it                                                                                                                  |
+| Failed export                         | **DEV-7**: `main` in [lookup.cjs](lookup.cjs)                                                                                                                                        | Exit 1 with the sealed receipt and no index, for another artifact, a build error, an unfinished build, a denial and an existing index. A build error exited 0 before. `export` accepts only a finished PD-01 pair, so a build error can never have an index or exit 0 |
+| No synthetic ID in streams or uploads | Route and index tests                                                                                                                                                                | None in stdout, stderr, the index, the sealed file or any file left on disk                                                                                                                                                                                           |
+| Other modes                           | Structural YAML comparison with the base                                                                                                                                             | One added step, limited to `lookup-existing`. Inputs, permissions, job settings and every existing step are identical                                                                                                                                                 |
+
+The leak before DEV-6 was reproduced again with synthetic IDs. At `d14c71896`,
+which has the production files of `23d654b26`, 12 of the 13 route tests failed.
+Both IDs were in the job environment and the uploaded file was plaintext.
+
+EAS, the download and the inspector are simulated. The pinned artifacts are
+private, so the fixture sends the pinned number of bytes and reports the pinned
+digests. No secret, variable, EAS data or permission was read or changed, and the
+workflow was not run. GitHub's secret masking can be confirmed only in a hosted run.
+The canonical workspace keeps the logs under
+`.local/native-signed-build-readback-20261123-dev-7/`.
+
+```bash
+dir=operations/verification/native-existing-builds
+tests=tests/unit/native-existing-builds
+timeout 400s pnpm exec vitest run "$tests/" tests/unit/driver-native-build/ tests/unit/driver-native-production-order-api/ --maxWorkers=3
+timeout 120s pnpm exec tsc --noEmit --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes --target ES2022 --module preserve --moduleResolution bundler --types node --allowJs --checkJs "$dir/receipt-seal.cjs" "$tests"/*.test.ts
+timeout 90s pnpm exec eslint "$dir"/*.cjs "$tests"/*.test.ts --max-warnings=0
+```
+
+The original task resumes as described at the end of §10, with a full SHA that
+contains this change and one `lookup-existing` run. This work does not show that
+`actual_eas_builds_read_back_with_artifact_identity` has passed.

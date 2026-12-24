@@ -1078,6 +1078,32 @@ function writeReceipt(receipt, outputPath, env = {}) {
   publishFile(serializeReceipt(receipt, env), outputPath);
 }
 
+/**
+ * Create the public index with receipt-cli.cjs export, which reads the original
+ * from a file. That file is private and is removed before the step ends.
+ */
+function exportPublicIndex(original, indexPath) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "receipt-original-"));
+  try {
+    const receiptPath = path.join(dir, "receipt.json");
+    fs.writeFileSync(receiptPath, original, { flag: "wx", mode: 0o600 });
+    execFileSync(
+      process.execPath,
+      [path.join(__dirname, "receipt-cli.cjs"), "export"],
+      {
+        env: { PD01_RECEIPT_FILE: receiptPath, PD01_INDEX_FILE: indexPath },
+        stdio: "ignore",
+        timeout: 30_000,
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main(argv = process.argv.slice(2), env = process.env) {
   const command = argv[0] || "lookup";
   const outputPath = path.resolve(
@@ -1106,18 +1132,20 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     const { GITHUB_OUTPUT, ...lookupEnv } = env;
     const recipient = readRecipient(env.LOOKUP_RECIPIENT_CERTIFICATE);
     const receipt = await lookupExistingBuilds(lookupEnv);
-    // Later steps share this disk, so only the encrypted original is written.
+    // Later steps share this disk, so only the encrypted original stays on it.
     const original = serializeReceipt(receipt, lookupEnv);
     publishFile(sealReceipt(original, recipient), outputPath);
     if (GITHUB_OUTPUT) {
       fs.appendFileSync(GITHUB_OUTPUT, "receipt_written=true\n");
     }
-    if (
-      receipt.status !== "verified_finished_and_signed" &&
-      receipt.status !== "verified_terminal_with_build_error"
-    ) {
+    // Exit 0 means this run exported the index, so the workflow may upload it.
+    const indexPath = path.join(
+      path.dirname(outputPath),
+      "driver-existing-builds-index.json",
+    );
+    if (!exportPublicIndex(original, indexPath)) {
       process.stderr.write(
-        `Existing Driver EAS build lookup finished with status=${receipt.status}; sealed receipt written.\n`,
+        `Existing Driver EAS build lookup finished with status=${receipt.status}; sealed receipt written, no public index.\n`,
       );
       return 1;
     }

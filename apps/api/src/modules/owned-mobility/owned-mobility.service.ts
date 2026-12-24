@@ -216,6 +216,7 @@ import {
   type OwnedOrderActionContext,
   type PartnerBookingListScope,
 } from "./owned-mobility.repository";
+import { driverCredentialExpiryMs } from "../regulatory-registry/driver-credential-expiry";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import type { MatchingSuppressionScopeTarget } from "../incident/driver-ops-instruction";
 import { SandboxDispatchGateService } from "../sandbox-dispatch-gate/sandbox-dispatch-gate.service";
@@ -15902,11 +15903,15 @@ export class OwnedMobilityService
       this.regulatoryRegistryService.getDriverPublicRegistrationCredential(
         driverId,
       );
+    const credentialExpiryMs = driverCredentialExpiryMs(
+      credential?.effectiveUntil,
+    );
     if (
       !credential ||
       credential.status !== "verified_active" ||
       !credential.effectiveUntil ||
-      Date.parse(credential.effectiveUntil) <= Date.parse(now)
+      !Number.isFinite(credentialExpiryMs) ||
+      credentialExpiryMs <= Date.parse(now)
     ) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,

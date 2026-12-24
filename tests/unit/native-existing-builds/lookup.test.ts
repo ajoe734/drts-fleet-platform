@@ -658,7 +658,7 @@ describe("lookup.cjs CLI output", () => {
     expect(status).toBe(1);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written.\n",
+      "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written, no public index.\n",
     );
     const original = execFileSync(
       "openssl",
@@ -735,7 +735,8 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
     const uploads = steps.filter((step) =>
       step.includes("uses: actions/upload-artifact"),
     );
-    expect(uploads).toHaveLength(1);
+    // seal-receipt.test.ts covers the second upload, the public index.
+    expect(uploads).toHaveLength(2);
     expect(uploads[0]).toContain(
       "if: ${{ always() && inputs.mode == 'lookup-existing' && steps.existing_build_lookup.outputs.receipt_written == 'true' }}",
     );

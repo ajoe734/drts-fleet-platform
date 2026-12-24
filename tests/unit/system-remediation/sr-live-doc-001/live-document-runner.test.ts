@@ -1,23 +1,50 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { join } from "node:path";
-import { buffer } from "node:stream/consumers";
+import { spawn } from "node:child_process";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { buffer, text } from "node:stream/consumers";
 
 import { getIamTenantRoleScopes } from "@drts/contracts";
+import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
+import { BootstrapAuthGuard } from "../../../../apps/api/src/common/auth/bootstrap-auth.guard";
+import { JwtAuthService } from "../../../../apps/api/src/common/auth/jwt-auth.service";
 import { verifyControlledDownloadSignature } from "../../../../apps/api/src/common/controlled-download";
+import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
+import { AuthController } from "../../../../apps/api/src/modules/auth/auth.controller";
+import { GoogleWorkloadIdentityAdapter } from "../../../../apps/api/src/modules/auth/google-workload-identity.adapter";
 import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { IdentityRepository } from "../../../../apps/api/src/modules/identity/identity.repository";
 import {
   buildArtifactText,
   createPdfSignatureHeaders,
 } from "../../../../apps/bank-console-web/app/artifacts/artifact-crypto";
 import {
   downloadArtifact,
+  issueTenantSession,
+  listMissingLiveInputs,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
+  revokeTenantSession,
   runIndependentBankVerifier,
   sha256Hex,
+  TENANT_ACCEPTANCE_IDENTITY,
+  TENANT_SESSION_ENV_KEY,
+  verifyTenantSession,
   type FetchLike,
 } from "../../../e2e/system-remediation/sr-live-doc-001/live-document-runner";
 
@@ -949,3 +976,611 @@ describe("validateReportArtifact (R5-B adversarial regressions)", () => {
     });
   });
 });
+
+// Several cases start the workflow's steps as child processes.
+describe(
+  "DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-3: tenant acceptance session",
+  { timeout: 30_000 },
+  () => {
+    const repoRoot = resolve(__dirname, "../../../..");
+    const { tenantId, actorId, role, scope } = TENANT_ACCEPTANCE_IDENTITY;
+    const candidateSha = "c".repeat(40);
+
+    // Same approach as live-document-gate.test.ts: read the workflow with
+    // ESLint's own YAML dependency and run its steps as written.
+    const requireHere = createRequire(import.meta.url);
+    const { load } = createRequire(requireHere.resolve("eslint/package.json"))(
+      "js-yaml",
+    ) as { load: (source: string) => unknown };
+    const workflowText = readFileSync(
+      join(repoRoot, ".github/workflows/live-document-acceptance.yml"),
+      "utf8",
+    );
+    const { acceptance } = (
+      load(workflowText) as {
+        jobs: {
+          acceptance: {
+            env: Record<string, string>;
+            steps: {
+              name?: string;
+              id?: string;
+              if?: string;
+              run?: string;
+              env?: Record<string, string>;
+              with?: Record<string, unknown>;
+            }[];
+          };
+        };
+      }
+    ).jobs;
+    const stepIndex = (key: string) =>
+      acceptance.steps.findIndex(
+        (step) => step.id === key || step.name === key,
+      );
+    const step = (key: string) => acceptance.steps[stepIndex(key)]!;
+
+    const signingKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const keyId = "offline-google-key";
+    const serviceAccount = "offline-deployer@example.invalid";
+
+    let root: string;
+    let server: Server;
+    let apiOrigin: string;
+    let requests: string[];
+    let assertionCount: number;
+    // Rewrites one response after the product code produced it.
+    let tamper: (route: string, body: any) => any;
+
+    /** A Google-shaped ID token. Every call returns a different one. */
+    function mintAssertion(): string {
+      const now = Math.floor(Date.now() / 1000);
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString("base64url");
+      const unsigned = [
+        { alg: "RS256", kid: keyId, typ: "JWT" },
+        {
+          iss: "https://accounts.google.com",
+          sub: "100000000000000000001",
+          email: serviceAccount,
+          email_verified: true,
+          aud: apiOrigin,
+          iat: now + assertionCount++ - 60,
+          exp: now + 300,
+        },
+      ]
+        .map(encode)
+        .join(".");
+      const signature = sign(
+        "RSA-SHA256",
+        Buffer.from(unsigned),
+        signingKey.privateKey,
+      );
+      return `${unsigned}.${signature.toString("base64url")}`;
+    }
+
+    function registerPrincipal(actors: string[]) {
+      vi.stubEnv(
+        "WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS",
+        JSON.stringify([
+          {
+            serviceAccountEmail: serviceAccount,
+            principalId: "offline-deployer",
+            allowedTokenAudiences: [apiOrigin],
+            routeScopes: ["POST auth/token"],
+            ciTenantActorGrants: actors.map((grantedActor) => ({
+              tenantId,
+              actorType: role,
+              actorId: grantedActor,
+            })),
+          },
+        ]),
+      );
+    }
+
+    // The controller, Google verifier with its one-use ledger, JWT service, auth
+    // guard and wire casing are product code. Only these are stood in for: the
+    // database (in-memory repository plus the seeded 0901 row), Google's public
+    // keys, and Nest's HTTP routing.
+    beforeEach(async () => {
+      root = mkdtempSync(join(tmpdir(), "tenant-session-"));
+      requests = [];
+      assertionCount = 0;
+      tamper = (_route, body) => body;
+      vi.stubEnv("JWT_SECRET", "offline-jwt-secret");
+      vi.stubEnv("JWT_ISSUER", "offline-issuer");
+      vi.stubEnv("JWT_AUDIENCE", "offline-audience");
+      vi.stubEnv("AUTH_MODE", "explicit");
+      vi.stubEnv("DRTS_INTERNAL_KEY", undefined);
+      vi.stubEnv("WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED", "true");
+
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", (async (input: string, init?: RequestInit) =>
+        String(input).startsWith("https://www.googleapis.com/")
+          ? Response.json({
+              keys: [
+                {
+                  ...signingKey.publicKey.export({ format: "jwk" }),
+                  kid: keyId,
+                },
+              ],
+            })
+          : realFetch(input, init)) as FetchLike);
+
+      const seededUser = {
+        userId: actorId,
+        tenantId,
+        email: "admin@acme.example",
+        roleCode: role,
+        status: "active",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      };
+      const tenantUsers = {
+        findTenantUser: (tenant: string, user: string) =>
+          tenant === tenantId && user === actorId ? seededUser : null,
+        findTenantUserBySubject: () => null,
+      } as never;
+      const repository = new IdentityRepository();
+      const jwtAuth = new JwtAuthService(repository, tenantUsers);
+      const controller = new AuthController(
+        jwtAuth,
+        tenantUsers,
+        {} as never,
+        undefined,
+        undefined,
+        undefined,
+        repository,
+        undefined,
+        new GoogleWorkloadIdentityAdapter(repository),
+      );
+      const { Reflector } = createRequire(
+        join(repoRoot, "apps/api/package.json"),
+      )("@nestjs/core") as { Reflector: new () => never };
+      const guard = new BootstrapAuthGuard(new Reflector(), jwtAuth);
+
+      server = createServer((req, res) => {
+        void (async () => {
+          const route = `${req.method} ${req.url}`;
+          requests.push(route);
+          const body = JSON.parse((await text(req)) || "{}");
+          const request: any = {
+            headers: req.headers,
+            method: req.method,
+            originalUrl: req.url,
+            url: req.url,
+          };
+          let status = 200;
+          let result: unknown;
+          try {
+            if (route === "POST /api/auth/token") {
+              result = await controller.issueToken(request);
+            } else {
+              const isSession = route === "GET /api/auth/session";
+              const handler = isSession
+                ? controller.getAuthSession
+                : controller.logout;
+              await guard.canActivate({
+                switchToHttp: () => ({ getRequest: () => request }),
+                getHandler: () => handler,
+                getClass: () => AuthController,
+              } as never);
+              result = isSession
+                ? controller.getAuthSession(request.identity)
+                : await controller.logout(request.identity, body, request);
+            }
+          } catch (error) {
+            if (!(error instanceof ApiRequestError)) throw error;
+            status = error.getStatus();
+            result = error.getResponse();
+          }
+          const wire = tamper(route, deepToSnakeCase(result));
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(wire));
+        })().catch((error: unknown) => {
+          res.writeHead(500).end(String(error));
+        });
+      });
+      await new Promise<void>((ready) =>
+        server.listen(0, "127.0.0.1", () => ready()),
+      );
+      apiOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      registerPrincipal([actorId]);
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise((closed) => server.close(closed));
+      rmSync(root, { recursive: true, force: true });
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
+
+    const evidenceDir = () => join(root, ".artifacts/live-document-acceptance");
+    const evidence = () =>
+      JSON.parse(
+        readFileSync(join(evidenceDir(), "tenant-session.json"), "utf8"),
+      );
+
+    /** Runs one workflow step's script with only the environment given here. */
+    async function runStep(
+      key: string,
+      env: Record<string, string>,
+      cwd = repoRoot,
+    ) {
+      const child = spawn("bash", ["-e", "-c", step(key).run!], {
+        cwd,
+        env: {
+          PATH: process.env.PATH!,
+          HOME: process.env.HOME!,
+          CANDIDATE_SHA: candidateSha,
+          WORKFLOW_SHA: candidateSha,
+          SR_LIVE_DOC_LIVE_API_ORIGIN: apiOrigin,
+          SR_LIVE_DOC_TENANT_SESSION_EVIDENCE: join(
+            evidenceDir(),
+            "tenant-session.json",
+          ),
+          GITHUB_OUTPUT: join(root, "output"),
+          ...env,
+        },
+        timeout: 60_000,
+      });
+      const [stdout, stderr, status] = await Promise.all([
+        text(child.stdout),
+        text(child.stderr),
+        new Promise<number | null>((done) => child.on("close", done)),
+      ]);
+      return { status, stdout, stderr };
+    }
+
+    const issueStep = (assertion: string, env: Record<string, string> = {}) =>
+      runStep("tenant_session", {
+        SR_LIVE_DOC_TENANT_SESSION_ASSERTION: assertion,
+        ...env,
+      });
+    const revokeStep = (token: string) =>
+      runStep("tenant_session_revoke", { [TENANT_SESSION_ENV_KEY]: token });
+    const publishedToken = () =>
+      existsSync(join(root, "output"))
+        ? readFileSync(join(root, "output"), "utf8").match(/^token=(.+)$/m)?.[1]
+        : undefined;
+    const issue = (others: string[] = [], assertion = mintAssertion()) =>
+      issueTenantSession(apiOrigin, assertion, others);
+
+    it("issues, checks and revokes a session through the workflow steps", async () => {
+      const issued = await issueStep(mintAssertion(), {
+        SR_LIVE_DOC_ID_TOKEN_API: mintAssertion(),
+      });
+      expect(issued.stderr).toBe("");
+      expect(issued.status).toBe(0);
+      const token = publishedToken()!;
+      expect(token).toBeTruthy();
+      expect(evidence()).toEqual({
+        runtimeSha: candidateSha,
+        workflowSha: candidateSha,
+        ...TENANT_ACCEPTANCE_IDENTITY,
+        issued: true,
+        verified: true,
+        revoked: false,
+        errors: [],
+      });
+      // With it, a live run still lacks the three sessions nothing can issue.
+      expect(
+        listMissingLiveInputs({
+          [TENANT_SESSION_ENV_KEY]: token,
+          SR_LIVE_DOC_LIVE_API_ORIGIN: apiOrigin,
+          SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: apiOrigin,
+          SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: apiOrigin,
+          SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: "/invoice",
+          SR_LIVE_DOC_LIVE_PLACARD_PATH: "/placard",
+          SR_LIVE_DOC_LIVE_REPORT_PATH: "/report",
+        }),
+      ).toEqual([
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+      ]);
+
+      const revoked = await revokeStep(token);
+      expect(revoked.stderr).toBe("");
+      expect(revoked.status).toBe(0);
+      expect(evidence()).toMatchObject({ verified: true, revoked: true });
+      await expect(verifyTenantSession(apiOrigin, token)).rejects.toThrow(
+        "HTTP 401",
+      );
+    });
+
+    describe("refuses to continue", () => {
+      it("when the identity is not granted to this service account", async () => {
+        registerPrincipal(["10000000-0000-0000-0000-000000000902"]);
+        const result = await issueStep(mintAssertion());
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          "refused: HTTP 403 (WORKLOAD_CI_TENANT_ACTOR_DENIED)",
+        );
+        expect(publishedToken()).toBeUndefined();
+        expect(evidence()).toMatchObject({ issued: false, verified: false });
+      });
+
+      it.each([
+        ["no token", {}],
+        ["an empty token", { token: "" }],
+        ["a token that is not text", { token: 1 }],
+        ["a token with a second line", { token: "a.b.c\nforged=1" }],
+      ])("when the response has %s", async (_name, body) => {
+        tamper = () => body;
+        await expect(issue()).rejects.toThrow("returned no usable token");
+      });
+
+      it("when another step holds the same Google assertion", async () => {
+        const shared = mintAssertion();
+        const result = await issueStep(shared, {
+          SR_LIVE_DOC_ID_TOKEN_API: shared,
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("that another step also uses");
+        expect(requests).toEqual([]);
+      });
+
+      it("when the Google assertion was already exchanged", async () => {
+        const assertion = mintAssertion();
+        await issue([], assertion);
+        await expect(issue([], assertion)).rejects.toThrow(
+          "refused: HTTP 409 (WORKLOAD_ASSERTION_REPLAYED)",
+        );
+      });
+
+      it("when there is no Google assertion", async () => {
+        await expect(issue([], "")).rejects.toThrow(
+          "no usable Google assertion",
+        );
+        expect(requests).toEqual([]);
+      });
+
+      it("when the API origin is neither https nor loopback", async () => {
+        const result = await issueStep(mintAssertion(), {
+          SR_LIVE_DOC_LIVE_API_ORIGIN: "http://api.example.invalid",
+        });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("must be an https origin");
+      });
+
+      it.each<[string, (data: any) => void]>([
+        ["active", (data) => (data.active = false)],
+        ["realm", ({ identity }) => (identity.realm = "platform")],
+        [
+          "tenant_id",
+          ({ identity }) => (identity.tenant_id = "tenant-demo-001"),
+        ],
+        ["actor_id", ({ identity }) => (identity.actor_id = "someone-else")],
+        [
+          `role ${role}`,
+          ({ identity }) => (identity.roles = ["tenant_viewer"]),
+        ],
+        [
+          `scope ${scope}`,
+          ({ identity }) => (identity.scopes = ["tenant:read"]),
+        ],
+      ])("when the session has the wrong %s", async (name, change) => {
+        const token = await issue();
+        await expect(verifyTenantSession(apiOrigin, token)).resolves.toBe(
+          undefined,
+        );
+        tamper = (_route, body) => {
+          change(body.data);
+          return body;
+        };
+        await expect(verifyTenantSession(apiOrigin, token)).rejects.toThrow(
+          `does not match the registered identity: ${name}.`,
+        );
+      });
+    });
+
+    it("still ends a session that failed its check", async () => {
+      tamper = (route, body) => {
+        if (route === "GET /api/auth/session" && body.data)
+          body.data.identity.scopes = [];
+        return body;
+      };
+      const issued = await issueStep(mintAssertion());
+      expect(issued.status).toBe(1);
+      expect(issued.stderr).toContain(`identity: scope ${scope}.`);
+      const token = publishedToken()!;
+      expect((await revokeStep(token)).status).toBe(0);
+      expect(evidence()).toMatchObject({
+        issued: true,
+        verified: false,
+        revoked: true,
+      });
+    });
+
+    it("records a revocation the API does not confirm and exits non-zero", async () => {
+      const token = await issue();
+      tamper = (route, body) =>
+        route === "POST /api/auth/logout" ? { data: { revoked: false } } : body;
+      const result = await revokeStep(token);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("revocation was not confirmed: HTTP 200");
+      expect(evidence()).toMatchObject({
+        revoked: false,
+        errors: [expect.stringContaining("revocation was not confirmed")],
+      });
+    });
+
+    it("rejects a revoked session that the API still accepts", async () => {
+      const session = Response.json({ data: { active: true } });
+      const logout = Response.json({ data: { revoked: true } });
+      const fetchImpl = (async (url: string) =>
+        url.endsWith("/logout") ? logout : session) as FetchLike;
+      await expect(
+        revokeTenantSession(apiOrigin, "a.b.c", fetchImpl),
+      ).rejects.toThrow("not refused after revocation: HTTP 200");
+    });
+
+    describe("run status and artifacts", () => {
+      const recordStep = (env: Record<string, string>) =>
+        runStep(
+          "Record run status",
+          {
+            INSTALL_OUTCOME: "success",
+            HARNESS_OUTCOME: "success",
+            GATE_OUTCOME: "success",
+            SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+            ...env,
+          },
+          root,
+        );
+      const writeArtifact = (name: string, content: string) => {
+        mkdirSync(evidenceDir(), { recursive: true });
+        writeFileSync(join(evidenceDir(), name), content);
+      };
+
+      it("keeps the session out of the step logs and every uploaded file", async () => {
+        const assertion = mintAssertion();
+        const issued = await issueStep(assertion);
+        const issuedToken = publishedToken()!;
+        const revoked = await revokeStep(issuedToken);
+        // GitHub consumes the add-mask line. It is the only one with the token,
+        // and it comes first.
+        const log =
+          issued.stdout + issued.stderr + revoked.stdout + revoked.stderr;
+        expect(log.startsWith(`::add-mask::${issuedToken}\n`)).toBe(true);
+        expect(log.split(issuedToken)).toHaveLength(2);
+        expect(log).not.toContain(assertion);
+        expect(
+          readFileSync(join(evidenceDir(), "tenant-session.json"), "utf8"),
+        ).not.toContain(issuedToken);
+
+        // Not shaped like a JWT, so only the redaction list can remove it.
+        const token = "opaque-session.value_0123456789";
+        const leak = `cookie: drts_tenant_session=${token}\n::add-mask::${token}`;
+        writeArtifact("execution-log.txt", leak);
+        for (const name of [
+          "evidence-runner-record.json",
+          "shared-dev-artifact-roundtrip.json",
+          "tenant-session.json",
+        ])
+          writeArtifact(name, JSON.stringify({ note: token }));
+        writeArtifact(
+          "test-report.json",
+          JSON.stringify({ failureMessages: [leak], success: true }),
+        );
+        const result = await recordStep({
+          [TENANT_SESSION_ENV_KEY]: token,
+          TENANT_SESSION_OUTCOME: "success",
+          TENANT_SESSION_REVOKE_OUTCOME: "success",
+        });
+        expect(result.stderr).toBe("");
+        expect(result.status).toBe(0);
+
+        const uploaded = String(
+          step("Upload execution log, test report, evidence, and run status")
+            .with!.path,
+        )
+          .trim()
+          .split("\n")
+          .map((path) => path.trim().split("/").pop()!);
+        expect(readdirSync(evidenceDir()).sort()).toEqual([...uploaded].sort());
+        for (const name of uploaded)
+          expect(
+            readFileSync(join(evidenceDir(), name), "utf8"),
+            name,
+          ).not.toContain(token);
+        const report = JSON.parse(
+          readFileSync(join(evidenceDir(), "test-report.json"), "utf8"),
+        );
+        expect(report.success).toBe(true);
+      });
+
+      it.each([
+        ["skipped", "skipped", "passed"],
+        ["success", "success", "passed"],
+        ["success", "failure", "failed"],
+        ["success", "skipped", "failed"],
+        ["failure", "success", "failed"],
+      ])(
+        "session %s and revocation %s give run status %s",
+        async (session, revocation, expected) => {
+          writeArtifact("test-report.json", "{}");
+          await recordStep({
+            TENANT_SESSION_OUTCOME: session,
+            TENANT_SESSION_REVOKE_OUTCOME: revocation,
+          });
+          expect(
+            JSON.parse(
+              readFileSync(join(evidenceDir(), "run-status.json"), "utf8"),
+            ),
+          ).toMatchObject({
+            status: expected,
+            tenant_session_outcome: session,
+            tenant_session_revoke_outcome: revocation,
+          });
+        },
+      );
+    });
+
+    it("never substitutes the tenant session for a session it cannot issue", () => {
+      const supplied = {
+        SR_LIVE_DOC_LIVE_SESSION_COOKIE: "bank_finance:acme.sig",
+        SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: "viewer:acme.sig",
+        SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: "a.b.c",
+      };
+      const sessions = (env: NodeJS.ProcessEnv) =>
+        listMissingLiveInputs(env).filter((name) => name.includes("SESSION"));
+      expect(sessions(supplied)).toEqual([TENANT_SESSION_ENV_KEY]);
+      for (const absent of Object.keys(supplied))
+        expect(
+          sessions({
+            ...supplied,
+            [TENANT_SESSION_ENV_KEY]: "a.b.c",
+            [absent]: " ",
+          }),
+        ).toEqual([absent]);
+    });
+
+    it("wires the session into the workflow without a stored tenant cookie", () => {
+      expect(workflowText).not.toMatch(/SESSION_COOKIE_TENANT\b/);
+      for (const name of [
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+        "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
+      ])
+        expect(acceptance.env[name]).toBe(`\${{ secrets.${name} }}`);
+
+      const mint = step("id_token_tenant_session");
+      const session = step("tenant_session");
+      // Runner validation has no live_api_origin, so it never exchanges.
+      for (const { if: condition } of [mint, session])
+        expect(condition).toBe(
+          "${{ github.event.inputs.live_api_origin != '' }}",
+        );
+      expect(mint.with).toMatchObject({
+        token_format: "id_token",
+        id_token_audience: "${{ github.event.inputs.live_api_origin }}",
+        create_credentials_file: false,
+        export_environment_variables: false,
+      });
+      // The exchange assertion reaches the issue step and nothing else.
+      expect(
+        workflowText.match(/steps\.id_token_tenant_session\./g),
+      ).toHaveLength(1);
+      expect(session.env).toEqual({
+        SR_LIVE_DOC_TENANT_SESSION_ASSERTION:
+          "${{ steps.id_token_tenant_session.outputs.id_token }}",
+      });
+      expect(step("tenant_session_revoke").if).toBe(
+        "${{ always() && steps.tenant_session.outputs.token != '' }}",
+      );
+      const order = [
+        "id_token_api",
+        "install",
+        "id_token_tenant_session",
+        "tenant_session",
+        "harness",
+        "shared_dev_roundtrip",
+        "tenant_session_revoke",
+        "Record run status",
+      ].map(stepIndex);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(order[0]).toBeGreaterThan(-1);
+    });
+  },
+);

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   EBanner,
   EBtnContent,
@@ -32,16 +32,21 @@ function LinkBtn({
   variant = "default",
   block,
   size = "md",
+  style,
   children,
 }: {
   href: string;
   variant?: EBtnVariant;
   block?: boolean;
   size?: "md" | "sm";
+  style?: CSSProperties;
   children: ReactNode;
 }) {
   return (
-    <Link href={href} style={entBtnStyle(t, { variant, block, size })}>
+    <Link
+      href={href}
+      style={{ ...entBtnStyle(t, { variant, block, size }), ...style }}
+    >
       {children}
     </Link>
   );
@@ -128,7 +133,9 @@ export async function EnterpriseGatePage({
             />
           ))}
         </div>
-        <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
+        <div
+          style={{ marginTop: 16, display: "flex", flexWrap: "wrap", gap: 10 }}
+        >
           {gate.actions.map((action, i) => (
             <LinkBtn
               key={action.href + i}
@@ -140,7 +147,13 @@ export async function EnterpriseGatePage({
                     : "primary"
                   : "default"
               }
-              block
+              style={{
+                flex: "1 1 200px",
+                minWidth: 0,
+                maxWidth: "100%",
+                whiteSpace: "normal",
+                textAlign: "center",
+              }}
             >
               <EBtnContent>{action.label}</EBtnContent>
             </LinkBtn>
@@ -158,14 +171,14 @@ export async function EnterpriseGatePage({
             gap: 7,
           }}
         >
-          <EIcon name="phone" size={13} style={{ color: t.muted }} />
-          <span style={{ fontSize: 12, color: t.muted }}>
+          <EIcon name="phone" size={13} style={{ color: t.ink2 }} />
+          <span style={{ fontSize: 12, color: t.ink2 }}>
             {translate("state.supportLine", { phone: supportPhone }, locale)}
           </span>
         </div>
       </ECard>
       <div style={{ textAlign: "center", marginTop: 12 }}>
-        <span style={{ fontSize: 11, color: t.faint, fontFamily: t.mono }}>
+        <span style={{ fontSize: 11, color: t.ink2, fontFamily: t.mono }}>
           {GATE_ROUTE[kind]}
         </span>
       </div>

@@ -164,6 +164,91 @@ async function opsPrepareDiagnostic(response: {
   return `Ops prepare status=${status} code=${code} reason=${reason} trace=${trace}`;
 }
 
+// Public codes on the passenger BFF -> PassengerFare quote -> GeoService route
+// call chain. Anything else stays "unclassified".
+const PUBLIC_QUOTE_CODES = new Set([
+  "CSRF_CHECK_FAILED",
+  "PASSENGER_PROXY_PATH_NOT_ALLOWED",
+  "PASSENGER_AUTHORITY_UNAVAILABLE",
+  "REFRESH_FAILED",
+  "AUTH_REQUIRED",
+  "AUTH_REALM_DENIED",
+  "AUTH_SCOPE_DENIED",
+  "unauthorized",
+  "invalid_grant",
+  "validation_error",
+  "unavailable",
+  "VALIDATION_ERROR",
+  "INVALID_COORDINATE",
+  "GEO_PROVIDER_NOT_CONFIGURED",
+  "GEO_PROVIDER_UNAVAILABLE",
+  "GEO_PROVIDER_REJECTED",
+  "GEO_PROVIDER_INVALID_RESPONSE",
+  "GEO_ROUTE_INVALID_RESPONSE",
+  "INTERNAL_SERVER_ERROR",
+]);
+// The route provider's own HTTP status separates a refused key (401/403) from a
+// refused request (400/404); it is matched here, never copied through.
+const PUBLIC_PROVIDER_STATUSES = new Set([
+  400, 401, 403, 404, 408, 429, 500, 502, 503, 504,
+]);
+
+// Diagnostic only: the caller still requires HTTP 201 and never retries. Error
+// messages, coordinates and the rest of the body never leave this function.
+async function passengerQuoteDiagnostic(response: {
+  status(): number;
+  json(): Promise<unknown>;
+}): Promise<string> {
+  const status = response.status();
+  let code = "unclassified";
+  let reason = "unclassified";
+  let trace = "unavailable";
+  if (status !== 201) {
+    try {
+      const body = (await response.json()) as {
+        error?:
+          | string
+          | {
+              code?: unknown;
+              details?: { http_status?: unknown; httpStatus?: unknown } | null;
+              trace_id?: unknown;
+              traceId?: unknown;
+            }
+          | null;
+      } | null;
+      const error = body?.error;
+      if (!error) {
+        // A platform 502 has no API envelope; the provider's 502 always does.
+        reason = "non-api-envelope";
+      } else {
+        const fields = typeof error === "string" ? { code: error } : error;
+        if (
+          typeof fields.code === "string" &&
+          PUBLIC_QUOTE_CODES.has(fields.code)
+        )
+          code = fields.code;
+        const provider =
+          fields.details?.http_status ?? fields.details?.httpStatus;
+        if (
+          typeof provider === "number" &&
+          PUBLIC_PROVIDER_STATUSES.has(provider)
+        )
+          reason = `provider-http-${provider}`;
+        const candidateTrace = fields.trace_id ?? fields.traceId;
+        if (
+          typeof candidateTrace === "string" &&
+          PUBLIC_PREPARE_TRACE.test(candidateTrace)
+        )
+          trace = candidateTrace;
+      }
+    } catch {
+      // An empty or HTML body must not replace the original HTTP failure.
+      reason = "non-json";
+    }
+  }
+  return `Passenger quote status=${status} code=${code} reason=${reason} trace=${trace}`;
+}
+
 const requireApi = createRequire(
   resolve(__dirname, "../../apps/api/package.json"),
 );
@@ -763,7 +848,9 @@ test("a real fifteen-minute quote expires without booking, then requotes and can
       );
       await pax.getByRole("button", { name: "試算車資", exact: true }).click();
       const response = await requested;
-      expect(response.status()).toBe(201);
+      expect(response.status(), await passengerQuoteDiagnostic(response)).toBe(
+        201,
+      );
       const data = camel(await response.json()).data;
       expect(data.serviceAreaResult).toBe("serviceable");
       expect(data.fareSnapshotId).toMatch(/^[0-9a-f-]{36}$/);

@@ -15,6 +15,7 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as contracts from "@drts/contracts";
 import * as uiTokens from "@drts/ui-tokens";
+import * as agencyAuthConstants from "@drts/agency-auth/constants";
 import { AGENCY_LOCALE_COOKIE } from "@/lib/locale-config";
 import type { Locale } from "@/lib/translations";
 
@@ -61,6 +62,10 @@ function createClientLoader(mocks: Record<string, unknown>) {
     } else if (specifier === "@drts/ui-web") {
       targetPath = resolveSourceFile(
         path.resolve(APP_ROOT, "../../packages/ui-web/src/index.tsx"),
+      );
+    } else if (specifier === "@drts/ui-web/client") {
+      targetPath = resolveSourceFile(
+        path.resolve(APP_ROOT, "../../packages/ui-web/src/client.tsx"),
       );
     } else if (specifier.startsWith(".")) {
       targetPath = resolveSourceFile(path.resolve(fromDir, specifier));
@@ -553,6 +558,238 @@ describe("Agency portal client language switch and logout/CSRF preservation", ()
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(
       "This account lacks export permission (agency_exporter), or the requested data does not belong to this agency.",
+    );
+  });
+
+  describe("Login page error copy", () => {
+    let locale: Locale = "zh";
+    const { default: LoginPage } = createClientLoader({
+      "@drts/contracts": contracts,
+      "@drts/ui-tokens": uiTokens,
+      "@drts/agency-auth": {},
+      "@drts/agency-auth/agency-api": {},
+      "@drts/agency-auth/constants": agencyAuthConstants,
+      "next/link": { __esModule: true, default: "a" },
+      "next/headers": {
+        cookies: async () => ({ get: () => ({ value: locale }) }),
+      },
+      "next/navigation": {
+        useRouter: () => ({ refresh: refreshMock }),
+        redirect: () => {},
+      },
+    }).loadModule("@/app/login/page") as {
+      default: (props: {
+        searchParams: Promise<Record<string, string>>;
+      }) => Promise<React.ReactElement>;
+    };
+
+    // The codes auth-bff-routes.test.ts proves the Google callback sends.
+    it.each([
+      [
+        "AUTH_LOGIN_CANCELLED",
+        "您已取消 Google 登入。如要繼續，請重新登入。",
+        "Google sign-in was cancelled. Sign in again to continue.",
+      ],
+      [
+        "AUTH_STATE_EXPIRED",
+        "登入已逾時或登入狀態已遺失，請重新登入。",
+        "The sign-in expired or its state was lost. Please sign in again.",
+      ],
+      [
+        "AUTH_STATE_MISMATCH",
+        "登入狀態不符，請重新登入。",
+        "Authentication state mismatch. Please sign in again.",
+      ],
+      [
+        "AUTH_CALLBACK_UNAVAILABLE",
+        "登入服務暫時無法使用，請稍後再試。",
+        "The sign-in service is temporarily unavailable. Please try again later.",
+      ],
+      [
+        "AUTH_SESSION_EXCHANGE_DENIED",
+        "此 Google 帳號未綁定有效的機關帳號、存取期限已到期，或邀請已失效。",
+        "This Google account is not bound to an active agency membership, access has expired, or the invitation is no longer valid.",
+      ],
+      // Everything else, including text someone typed into the URL.
+      ...["AUTH_LOGIN_FAILED", "AUTH_SOMETHING_NEW", "constructor", "Hi!"].map(
+        (error) => [
+          error,
+          "登入失敗，請重新嘗試。",
+          "Sign-in failed. Please try again.",
+        ],
+      ),
+    ])("%s", async (error, zh, en) => {
+      for (const [next, text] of [
+        ["zh", zh],
+        ["en", en],
+      ] as const) {
+        locale = next;
+        render(
+          await LoginPage({
+            searchParams: Promise.resolve({
+              error: error!,
+              error_description: "Untrusted text",
+            }),
+          }),
+        );
+        expect(screen.getByRole("alert").textContent).toBe(text);
+        expect(document.body.textContent).not.toContain("Untrusted text");
+        cleanup();
+      }
+    });
+  });
+
+  describe("R11 TripExportPanel failures", () => {
+    const API_MESSAGE = "month must use YYYY-MM.";
+    const COPY = {
+      zh: {
+        preview: "預覽筆數",
+        purpose: "匯出目的（必填）",
+        create: "建立匯出",
+        refresh: "重新查詢狀態",
+        download: "取得下載連結",
+        month: "月份",
+        invalid: "查詢條件格式不正確：月份請用 YYYY-MM，日期請用 YYYY-MM-DD。",
+        unavailable: "存取紀錄服務暫時無法使用，基於稽核要求不提供資料。",
+        forbidden:
+          "此帳號沒有匯出權限（agency_exporter），或資料不屬於本機關。",
+        failed: (status: number) => `操作失敗（HTTP ${status}）`,
+      },
+      en: {
+        preview: "Preview Record Count",
+        purpose: "Export Purpose (Required)",
+        create: "Create Export Job",
+        refresh: "Refresh Status",
+        download: "Get Download Link",
+        month: "Month",
+        invalid:
+          "The filter is not valid. Use YYYY-MM for months and YYYY-MM-DD for dates.",
+        unavailable:
+          "Access audit logging is temporarily unavailable; data is withheld per audit policy.",
+        forbidden:
+          "This account lacks export permission (agency_exporter), or the requested data does not belong to this agency.",
+        failed: (status: number) => `Operation failed (HTTP ${status})`,
+      },
+    };
+    type Action = "preview" | "create" | "refresh" | "download";
+    const answer = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status });
+    const apiError = (status: number, code: string) =>
+      answer(status, { error: { code, message: API_MESSAGE } });
+    const click = (name: string) =>
+      fireEvent.click(screen.getByRole("button", { name }));
+
+    const realLocation = window.location;
+    const assign = vi.fn();
+    beforeEach(() => {
+      assign.mockReset();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: { assign },
+      });
+    });
+    afterEach(() => {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: realLocation,
+      });
+    });
+
+    /** Opens the panel and runs one action against `failure`. */
+    async function fail(
+      locale: Locale,
+      action: Action,
+      failure: Response | Error,
+    ) {
+      const copy = COPY[locale];
+      const fetchMock = vi.fn();
+      global.fetch = fetchMock;
+      render(
+        React.createElement(TripExportPanel, {
+          initialScope: { month: "2026-11" },
+          locale,
+        }),
+      );
+      if (action !== "preview")
+        fireEvent.change(screen.getByLabelText(copy.purpose), {
+          target: { value: "audit" },
+        });
+      if (action === "refresh" || action === "download") {
+        fetchMock.mockResolvedValueOnce(
+          answer(200, { data: { job_id: "job-1", status: "completed" } }),
+        );
+        click(copy.create);
+        await screen.findByText("job-1");
+      }
+      if (failure instanceof Error) fetchMock.mockRejectedValueOnce(failure);
+      else fetchMock.mockResolvedValueOnce(failure);
+      click(copy[action]);
+    }
+
+    it.each(
+      (["zh", "en"] as const).flatMap((locale) =>
+        (["preview", "create", "refresh", "download"] as const).map(
+          (action) => ({ locale, action }),
+        ),
+      ),
+    )(
+      "$action in $locale never shows the API's English message",
+      async ({ locale, action }) => {
+        const copy = COPY[locale];
+        const cases: Array<[Response | Error, string]> = [
+          [apiError(400, "AGENCY_QUERY_INVALID"), copy.invalid],
+          [apiError(503, "AGENCY_AUDIT_UNAVAILABLE"), copy.unavailable],
+          [apiError(403, "AUTH_SCOPE_DENIED"), copy.forbidden],
+          [apiError(409, "SOMETHING_NEW"), copy.failed(409)],
+          // The portal's own proxy puts the code directly in `error`.
+          [
+            answer(400, { error: "AGENCY_PATH_INVALID", message: API_MESSAGE }),
+            copy.failed(400),
+          ],
+          [new Error("network down"), copy.failed(0)],
+        ];
+        for (const [failure, text] of cases) {
+          await fail(locale, action, failure);
+          const alert = await screen.findByRole("alert");
+          expect(alert.textContent).not.toContain(API_MESSAGE);
+          expect(alert.textContent).toBe(text);
+          cleanup();
+        }
+        expect(assign).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["preview", "create", "refresh", "download"] as const)(
+      "%s returns an ended session to the login page and back to exports",
+      async (action) => {
+        await fail("zh", action, apiError(401, "AUTHENTICATION_REQUIRED"));
+        await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+        const target = new URL(assign.mock.calls[0]![0], "http://localhost");
+        expect(target.pathname).toBe("/login");
+        expect([...target.searchParams]).toEqual([
+          ["redirect_uri", "/trip-records/exports"],
+        ]);
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
+    );
+
+    it.each(["preview", "create", "refresh", "download"] as const)(
+      "%s: a 401 for conditions that have since changed does not navigate",
+      async (action) => {
+        let settle!: (response: Response) => void;
+        const late = new Promise<Response>((resolve) => {
+          settle = resolve;
+        });
+        await fail("zh", action, late as unknown as Response);
+        fireEvent.change(screen.getByLabelText(COPY.zh.month), {
+          target: { value: "2026-10" },
+        });
+        await React.act(async () => {
+          settle(apiError(401, "AUTHENTICATION_REQUIRED"));
+        });
+        expect(assign).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
     );
   });
 });

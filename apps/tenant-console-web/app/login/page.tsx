@@ -54,9 +54,17 @@ export default async function LoginPage({
         fontFamily: '"Inter", "Noto Sans TC", system-ui, sans-serif',
       }}
     >
+      <style>{`#tenant_id:focus-visible { outline: 2px solid ${tenantColors.fg}; outline-offset: 2px; }`}</style>
       <div style={{ width: "min(520px, 100%)", display: "grid", gap: 20 }}>
         <CanvasCard theme={th} style={{ padding: 28 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              marginBottom: 16,
+            }}
+          >
             <CanvasPill
               theme={th}
               tone="neutral"
@@ -91,7 +99,9 @@ export default async function LoginPage({
               }}
             >
               <strong>{t("login.error.title", locale)}</strong> {params.error}
-              {params.message ? <p style={{ marginTop: 4 }}>{params.message}</p> : null}
+              {params.message ? (
+                <p style={{ marginTop: 4 }}>{params.message}</p>
+              ) : null}
             </div>
           ) : null}
 
@@ -131,7 +141,6 @@ export default async function LoginPage({
                   padding: "10px 12px",
                   color: th.text,
                   fontSize: 13,
-                  outline: "none",
                 }}
               />
             </div>
@@ -159,7 +168,10 @@ export default async function LoginPage({
             </button>
           </form>
 
-          <PortalLoginFormSection locale={locale} redirectUri={sanitizedRedirect} />
+          <PortalLoginFormSection
+            locale={locale}
+            redirectUri={sanitizedRedirect}
+          />
 
           <div
             style={{
@@ -171,9 +183,7 @@ export default async function LoginPage({
               lineHeight: 1.6,
             }}
           >
-            <p>
-              {t("login.securityNote", locale)}
-            </p>
+            <p>{t("login.securityNote", locale)}</p>
           </div>
         </CanvasCard>
       </div>

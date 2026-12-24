@@ -214,19 +214,30 @@ export function displayStatusCode(
   return key ? t(key, undefined, locale) : status;
 }
 
+/**
+ * Localized wording for the agency API failures that have one, else null.
+ * The API message is English-only, so a zh page must not show it verbatim.
+ */
+export function knownErrorMessage(
+  code: string | null | undefined,
+  status: number,
+  locale: Locale = "zh",
+): string | null {
+  if (status === 503) {
+    return t("common.error.auditUnavailable503", undefined, locale);
+  }
+  const known = code ? KNOWN_ERROR_KEYS[code] : undefined;
+  return known ? t(known, undefined, locale) : null;
+}
+
 export function errorMessage(
   error: { code: string | null; message: string | null } | null,
   status: number,
   locale: Locale = "zh",
 ): string {
   if (status === 403) return t("common.error.forbidden403", undefined, locale);
-  if (status === 503) {
-    return t("common.error.auditUnavailable503", undefined, locale);
-  }
-  // Known agency query refusals have localized wording; the API message is
-  // English-only, so a zh page must not show it verbatim.
-  const known = error?.code ? KNOWN_ERROR_KEYS[error.code] : undefined;
-  if (known) return t(known, undefined, locale);
+  const known = knownErrorMessage(error?.code, status, locale);
+  if (known) return known;
   const failed = t("common.error.queryFailed", { status }, locale);
   if (locale !== "en") {
     return error?.code ? `${failed}：${error.code}` : failed;

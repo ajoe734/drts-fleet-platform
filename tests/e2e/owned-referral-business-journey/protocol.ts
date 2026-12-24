@@ -1733,6 +1733,7 @@ export class NativeTransport {
             "AUTH_REALM_DENIED",
             "AUTH_SCOPE_DENIED",
             "DEV_WORKFORCE_SESSION_EXCHANGE_DENIED",
+            "DRIVER_ONBOARDING_CREDENTIAL_INVALID",
           ].includes(value)
           ? value
           : undefined,

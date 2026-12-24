@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { PbxAgentDialResult, PbxAnsweredAgentLeg, PbxPreparedAgentBridge } from "../handoff/pbx-agent-leg";
 
 import type { PbxPairedCapture } from "../recording/pbx-paired-pcm";
-import type { CompletePbxHandoffCommand, PbxCarrierRecoveryProof, PbxHandoffAttempt, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
+import type { CompletePbxHandoffCommand, GetSessionResult, PbxCarrierRecoveryProof, PbxHandoffAttempt, PbxHandoffReservation, VoiceApiClient } from "../server/voice-api-client";
 
 import { AriHttpClient } from "./ari-http-client";
 import { AriEventStreamClient } from "./ari-event-stream";
@@ -81,7 +81,12 @@ interface HandoffRelay {
   leg: PbxAnsweredAgentLeg;
   prepared: PbxPreparedAgentBridge;
   carrierConnectionId: string;
+  /** Zero, which forwards nothing, until the relay's greeting is accepted. */
   frameSize: number;
+  /** Resolves true once the relay's greeting is accepted, false if it closes first. */
+  greeted: Promise<boolean>;
+  /** Bounds preparation, from opening the relay media until `ready`. */
+  deadline: AbortSignal;
   ready: boolean;
   activating: boolean;
   completing?: boolean;
@@ -115,6 +120,19 @@ function handoffBridgeProof(
     carrierChannelId: leg.carrierChannelId, agentChannelId: leg.agentChannelId,
     relayChannelId: prepared.relayChannelId, bridgeId: prepared.bridgeId, endpointName,
   };
+}
+
+/** The caller is waiting for a human, with the AI still answering, or a
+ * human is being connected. Same rule as `isWaitingOrPendingHandoffSession`
+ * in apps/api's `voice-handoff.service.ts`, which checks it again under the
+ * session lock before anything is closed. */
+function isWaitingOrPendingHandoffSession(
+  session: Pick<GetSessionResult["session"], "controlOwner" | "dialogState">,
+): boolean {
+  return session.dialogState === "handoff_wait"
+    ? session.controlOwner === "ai"
+    : session.dialogState === "handoff_pending" &&
+        (session.controlOwner === "coordinator" || session.controlOwner === "handoff");
 }
 
 /**
@@ -758,8 +776,11 @@ export class PbxGateway extends EventEmitter {
     return this.controller.verifyHumanHandoffLeg(leg, signal);
   }
 
+  /** Connect the relay's media, then join the agent and the relay in their
+   * own bridge. The relay stays unready until `prepareHumanHandoffMedia` has
+   * checked its greeting, so neither party is forwarded yet. */
   prepareHumanHandoffBridge(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<PbxPreparedAgentBridge | undefined> {
-    return this.controller.prepareHumanHandoffBridge(leg, signal);
+    return this.controller.prepareHumanHandoffBridge(leg, signal, (relay) => this.openHandoffRelay(leg, relay, signal));
   }
 
   /** Verify the relay's own media connection before a caller can authorize
@@ -770,32 +791,48 @@ export class PbxGateway extends EventEmitter {
   ): Promise<PbxPreparedAgentBridge | undefined> {
     const carrierConnectionId = this.sessionToConnection.get(leg.sessionId);
     const carrier = carrierConnectionId ? this.startedCarrierMedia.get(carrierConnectionId) : undefined;
-    const carrierSocket = carrierConnectionId ? this.mediaSockets.get(carrierConnectionId) : undefined;
-    if (signal.aborted || !carrier || !carrierSocket) return;
+    if (signal.aborted || !carrier || !this.mediaSockets.has(carrier.connectionId)) return;
     const prepared = await this.prepareHumanHandoffBridge(leg, signal);
     if (!prepared) return;
 
-    const id = prepared.relayConnectionId;
-    const deadline = AbortSignal.any([signal, prepared.ended, AbortSignal.timeout(8_000)]);
-    const carrierIsCurrent = () => this.startedCarrierMedia.get(carrier.connectionId) === carrier &&
+    const relay = this.handoffMedia.get(prepared.relayConnectionId);
+    const isCurrent = () => relay?.prepared === prepared && !relay.deadline.aborted &&
+      this.handoffMedia.get(prepared.relayConnectionId) === relay &&
+      this.startedCarrierMedia.get(carrier.connectionId) === carrier &&
       this.sessionToConnection.get(leg.sessionId) === carrier.connectionId;
-    if (deadline.aborted || !carrierIsCurrent() || this.mediaSockets.has(id) || this.handoffMedia.has(id)) {
-      await this.discardHumanHandoffLeg(leg);
-      return;
+    if (relay && await relay.greeted && isCurrent() &&
+        await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, relay.deadline) && isCurrent()) {
+      relay.ready = true;
+      return prepared;
     }
+    relay?.close();
+    await this.discardHumanHandoffLeg(leg);
+    return undefined;
+  }
+
+  /** Open the media of a relay that ARI has created but not yet started. The
+   * agent leg calls this while it waits for the relay's StasisStart, and the
+   * relay closes with that leg if any later step fails. */
+  private openHandoffRelay(leg: PbxAnsweredAgentLeg, prepared: PbxPreparedAgentBridge, signal: AbortSignal): boolean {
+    const id = prepared.relayConnectionId;
+    const carrierConnectionId = this.sessionToConnection.get(leg.sessionId);
+    const carrierSocket = carrierConnectionId ? this.mediaSockets.get(carrierConnectionId) : undefined;
+    const deadline = AbortSignal.any([signal, prepared.ended, AbortSignal.timeout(8_000)]);
+    if (deadline.aborted || !carrierConnectionId || !carrierSocket ||
+        this.mediaSockets.has(id) || this.handoffMedia.has(id)) return false;
 
     let finishHandshake!: (ready: boolean) => void;
-    const handshake = new Promise<boolean>((resolve) => { finishHandshake = resolve; });
+    const greeted = new Promise<boolean>((resolve) => { finishHandshake = resolve; });
     let acceptedGreeting = false;
     let closed = false;
     const close = (relayLost = false) => {
       if (closed) return;
       closed = true;
       this.handoffMedia.delete(id);
-      const wasActive = this.carrierHandoff.get(carrier.connectionId) === relay;
+      const wasActive = this.carrierHandoff.get(carrierConnectionId) === relay;
       const reason: unknown = prepared.ended.reason;
       if (wasActive) {
-        this.carrierHandoff.set(carrier.connectionId, null);
+        this.carrierHandoff.set(carrierConnectionId, null);
         try {
           carrierSocket.flush();
         } catch {
@@ -806,7 +843,7 @@ export class PbxGateway extends EventEmitter {
         }
       }
       prepared.ended.removeEventListener("abort", end);
-      deadline.removeEventListener("abort", end);
+      deadline.removeEventListener("abort", expire);
       finishHandshake(false);
       try {
         relay.socket?.close();
@@ -822,23 +859,26 @@ export class PbxGateway extends EventEmitter {
       }
     };
     const end = () => close();
+    // The deadline covers preparation only. A ready relay lasts until its leg ends.
+    const expire = () => { if (!relay.ready) close(); };
     const relay: HandoffRelay = {
-      leg, prepared, carrierConnectionId: carrier.connectionId, frameSize: carrier.optimalFrameSize,
+      leg, prepared, carrierConnectionId, frameSize: 0, greeted, deadline,
       ready: false, activating: false, close,
     };
     this.handoffMedia.set(id, relay);
     prepared.ended.addEventListener("abort", end, { once: true });
-    deadline.addEventListener("abort", end, { once: true });
+    deadline.addEventListener("abort", expire, { once: true });
     try {
       relay.socket = new ExternalMediaSocket(
         id,
         this.mediaSocketFactory(new URL(`/media/${id}`, this.config.ariWsBaseUrl).toString()),
         {
-          handleExternalMediaTextFrame(_, text) {
+          handleExternalMediaTextFrame: (_, text) => {
             if (isMediaXoff(text)) return { kind: "xoff" };
             if (isMediaXon(text)) return { kind: "xon" };
             const greeting = parseMediaStartFrame(text);
-            if (acceptedGreeting || !greeting || greeting.connectionId !== id ||
+            const carrier = this.startedCarrierMedia.get(carrierConnectionId);
+            if (acceptedGreeting || !greeting || !carrier || greeting.connectionId !== id ||
                 greeting.channel !== prepared.relayChannelName || greeting.format !== carrier.format ||
                 greeting.ptimeMs !== carrier.ptimeMs || greeting.optimalFrameSize !== carrier.optimalFrameSize ||
                 greeting.optimalFrameSize !== greeting.ptimeMs * 8 ||
@@ -847,13 +887,14 @@ export class PbxGateway extends EventEmitter {
               return { kind: "rejected", reason: "handoff_relay_media_mismatch" };
             }
             acceptedGreeting = true;
+            relay.frameSize = greeting.optimalFrameSize;
             return { kind: "media_start", sessionId: leg.sessionId, optimalFrameSize: greeting.optimalFrameSize };
           },
         },
         {
           onReady: () => finishHandshake(true),
           onInboundAudio: (_, chunk) => {
-            if (this.carrierHandoff.get(carrier.connectionId) === relay) {
+            if (this.carrierHandoff.get(carrierConnectionId) === relay) {
               this.forwardHandoffAudio(relay, carrierSocket, chunk);
             }
           },
@@ -861,20 +902,10 @@ export class PbxGateway extends EventEmitter {
         },
       );
       if (closed) relay.socket.close();
-      if (await handshake && !closed && carrierIsCurrent() &&
-          await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, deadline) &&
-          !closed && !deadline.aborted && carrierIsCurrent()) {
-        relay.ready = true;
-        return prepared;
-      }
     } catch {
       close();
-    } finally {
-      deadline.removeEventListener("abort", end);
     }
-    close();
-    await this.discardHumanHandoffLeg(leg);
-    return undefined;
+    return !closed;
   }
 
   /** Recheck the exact ARI bridge and fence AI output before reporting the
@@ -1112,8 +1143,7 @@ export class PbxGateway extends EventEmitter {
           if (recovery && !await this.isCurrentPbxCarrierRecovery(sessionId, recovery.observedInstance, signal)) return;
           if (!await this.controller.verifyHandoffChannelGone(evidence.carrierChannelId, signal)) continue;
           const { session } = await api.getSession(sessionId, signal);
-          const pending = session.dialogState === "handoff_pending" &&
-            (session.controlOwner === "coordinator" || session.controlOwner === "handoff");
+          const pending = isWaitingOrPendingHandoffSession(session);
           const human = recovery && session.dialogState === "human_controlled" && session.controlOwner === "human";
           if (session.voiceSessionId !== sessionId || session.mediaState !== "active" || (!pending && !human)) return;
           const capability = await api.issueCapability({

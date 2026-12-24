@@ -59,7 +59,9 @@ export async function registerDriver(
           r.url().endsWith("/auth/driver/device/register") &&
           r.request().method() === "POST",
       ),
-      driver.goto(`${base}/driver-activate#token=${encodeURIComponent(activationToken)}`),
+      driver.goto(
+        `${base}/driver-activate#token=${encodeURIComponent(activationToken)}`,
+      ),
     ]);
     expect(registration.status()).toBeLessThan(300);
     await expect(driver).not.toHaveURL(/\/driver-activate/);
@@ -423,6 +425,10 @@ export async function finish(
   await completeStartedTrip(driver, pax, orderId, ops, step, stale);
 }
 
+/** The Driver clock as formatTripDuration prints it. A trip left running keeps
+ * counting from its original start, so after 99:59:59 the hours grow a digit. */
+export const LIVE_TRIP_DURATION = /^\d{2,}:[0-5]\d:[0-5]\d$/;
+
 /** Continue an already started trip through the same original Driver UI. */
 export async function completeStartedTrip(
   driver: Page,
@@ -476,7 +482,7 @@ export async function completeStartedTrip(
       const duration = driver
         .getByText("時長", { exact: true })
         .locator("..")
-        .getByText(/^\d{2}:\d{2}:\d{2}$/);
+        .getByText(LIVE_TRIP_DURATION);
       await expect
         .poll(
           async () => {
