@@ -1401,7 +1401,10 @@ function parseToolCall(entry: string): { name: string; args: string; outcome: st
 
 /** Reads one named argument, written as `key=value` or as JSON. */
 function toolCallArg(args: string, key: string): string | null {
-  return new RegExp(`\\b${key}\\b["']?\\s*[:=]\\s*["']?([\\w.-]+)`).exec(args)?.[1] ?? null;
+  return (
+    new RegExp(`\\b${key}\\b["']?\\s*[:=]\\s*["']?([\\w.\\p{L}\\p{N}-]+)`, "u").exec(args)?.[1] ??
+    null
+  );
 }
 
 /** The answer passed to `respond_to_confirmation`, named or positional. */
@@ -2729,6 +2732,27 @@ function validateCaseSpecificEffects(
             cid,
             "FAKE_CONNECTED_EVIDENCE",
             `VA-H03 negated transfer must show zero handoff queue activity; found media_and_handoff_verified=${h03MediaStatus}, literal status=${h03LiteralStatus}, queue_receipt affirmed=${isAffirmed(pool, "queue_receipt")}`,
+          ),
+        );
+      }
+      // VCS-TELEPHONY-001-DEV-6: expected_tools is search_service_knowledge, so
+      // zero handoffs alone does not show the AI answered the booking-rule
+      // question. voiceToolOutcomeSchema has no "no result" member: only "ok"
+      // is a successful lookup (needs_input/rejected/unavailable/pending are not).
+      const h03Searched = toolCalls
+        .map((entry) => parseToolCall(typeof entry === "string" ? entry : ""))
+        .some(
+          ({ name, args, outcome }) =>
+            name === "search_service_knowledge" &&
+            toolCallArg(args, "query") !== null &&
+            outcome === "ok",
+        );
+      if (!h03Searched) {
+        violations.push(
+          violation(
+            cid,
+            "MISSING_CRITICAL_EVIDENCE_KEY",
+            "VA-H03 must log a successful search_service_knowledge(query=...)=ok call in tool_calls_observed; zero request_handoff calls alone do not show the AI looked up and answered the booking rules",
           ),
         );
       }
