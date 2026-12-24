@@ -434,7 +434,8 @@ function reconcile(context, output) {
       "durableAt",
     ]) &&
       manifestKey(ref.objectKey, archive, ref.checksum) &&
-      typeof ref.objectVersion === "string" && /^[\x21-\x7e]{1,500}$/.test(ref.objectVersion) &&
+      typeof ref.objectVersion === "string" &&
+      /^[\x21-\x7e]{1,500}$/.test(ref.objectVersion) &&
       hex(ref.checksum) &&
       integer(ref.byteLength) &&
       ref.byteLength > 0 &&

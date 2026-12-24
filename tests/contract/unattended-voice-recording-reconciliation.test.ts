@@ -614,8 +614,14 @@ describe.concurrent(
           "more segments",
           (k: string) => k.replace("/manifest/", "/manifest/extra/"),
         ],
-        ["another prefix", (k: string) => k.replace("voice-recording", "other")],
-        ["a space", (k: string) => k.replace("synthetic-brand", "synthetic brand")],
+        [
+          "another prefix",
+          (k: string) => k.replace("voice-recording", "other"),
+        ],
+        [
+          "a space",
+          (k: string) => k.replace("synthetic-brand", "synthetic brand"),
+        ],
         ["a dot segment", (k: string) => k.replace("synthetic-brand", "..")],
       ])("refuses a key with %s", async (_, change) => {
         const f = scenario();
