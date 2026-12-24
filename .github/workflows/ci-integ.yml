@@ -94,6 +94,16 @@ on:
         required: false
         default: false
         type: boolean
+      readonly_scheduler_restart_export:
+        description: "Read-only export and offline assessment of Cloud Scheduler attempts around a dev API deploy run; never triggers or restarts"
+        required: false
+        default: false
+        type: boolean
+      scheduler_deploy_run_id:
+        description: "For readonly_scheduler_restart_export: numeric Deploy — Dev run ID to observe (for example 50708287957)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -1055,6 +1065,81 @@ jobs:
           path: .artifacts/dev-admin-root-instance-failure-readback/snapshot.json
           if-no-files-found: error
           retention-days: 14
+
+  readonly-scheduler-restart-export:
+    if: github.event_name == 'workflow_dispatch' && inputs.readonly_scheduler_restart_export == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      EXPECTED_DEFINITION_SHA: ${{ inputs.ref }}
+      EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+      SCHEDULER_DEPLOY_RUN_ID: ${{ inputs.scheduler_deploy_run_id }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+    steps:
+      - name: Validate immutable definition and deploy target before authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_DEFINITION_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
+          [[ "$EXPECTED_RUNTIME_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SCHEDULER_DEPLOY_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
+          [[ "$DEV_GCP_REGION" == us-central1 ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify actual checkout before authentication
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_DEFINITION_SHA"
+      - name: Authenticate existing deploy identity for read-only scheduler restart export
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Export read-only Scheduler and Cloud Run records
+        id: export
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 infra/gcp/dev/ops-drill/export_scheduler_restart.py
+          --deploy-run-id "$SCHEDULER_DEPLOY_RUN_ID"
+          --expected-deploy-sha "$EXPECTED_RUNTIME_SHA"
+          --output-dir .artifacts/dev-scheduler-restart-export
+      - name: Assess exported Scheduler restart evidence offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=".artifacts/dev-scheduler-restart-export/export-manifest.json"
+          read -r window_start window_end sched_limit run_limit < <(
+            python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["window_start"], m["window_end"], m["scheduler_limit"], m["run_limit"])' "$manifest"
+          )
+          python3 infra/gcp/dev/ops-drill/assess_scheduler_restart.py \
+            --scheduler-export .artifacts/dev-scheduler-restart-export/scheduler-attempts.json \
+            --run-export .artifacts/dev-scheduler-restart-export/run-requests.json \
+            --schedules .artifacts/dev-scheduler-restart-export/schedules.json \
+            --revision-map .artifacts/dev-scheduler-restart-export/revision-map.json \
+            --restart-receipt .artifacts/dev-scheduler-restart-export/restart-receipt.json \
+            --window-start "$window_start" \
+            --window-end "$window_end" \
+            --scheduler-limit "$sched_limit" \
+            --run-limit "$run_limit" \
+            --output .artifacts/dev-scheduler-restart-export/assessment.json
+      - name: Upload sanitized Scheduler restart export and assessment
+        if: always() && steps.export.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-scheduler-restart-export-${{ inputs.scheduler_deploy_run_id }}-${{ github.run_id }}
+          path: .artifacts/dev-scheduler-restart-export/
+          if-no-files-found: error
+          retention-days: 30
 
   # Owner checkpoints are intentionally cheap. A review candidate is the first
   # immutable SHA that may start the full integration gate.

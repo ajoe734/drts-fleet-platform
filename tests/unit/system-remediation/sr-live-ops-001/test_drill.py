@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import sweep_drill as sweep  # noqa: E402
 import check_readiness as readiness  # noqa: E402
 import validate_live_evidence as live_evidence  # noqa: E402
 import assess_scheduler_restart as scheduler_restart  # noqa: E402
+import export_scheduler_restart as scheduler_export  # noqa: E402
 
 
 class Clock:
@@ -2010,6 +2012,942 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
         self.assertEqual(parsed, json.loads(proc.stdout))
         self.assertEqual(parsed["verdict"], "restart_continuity_observed")
         self.assertEqual(parsed["live_acceptance_status"], "not_live_acceptance")
+
+
+FAKE_EXPORT_CLI_SOURCE = r'''
+import json
+import os
+import sys
+import time
+
+state_path = os.environ["EXPORT_FAKE_STATE"]
+log_path = os.environ["EXPORT_FAKE_LOG"]
+tool = sys.argv[1]
+args = sys.argv[2:]
+
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"tool": tool, "args": args}) + "\n")
+
+with open(state_path, "r", encoding="utf-8") as fh:
+    state = json.load(fh)
+
+def respond(entry):
+    if entry.get("sleep"):
+        time.sleep(entry["sleep"])
+    if entry.get("stderr"):
+        sys.stderr.write(entry["stderr"])
+    if "stdout_raw" in entry:
+        sys.stdout.write(entry["stdout_raw"])
+    elif "stdout" in entry:
+        sys.stdout.write(json.dumps(entry["stdout"]))
+    sys.exit(entry.get("rc", 0))
+
+if tool == "gh":
+    if args[:2] == ["run", "view"]:
+        respond(state.get("gh_run_view", {"rc": 1, "stderr": "404 Not Found"}))
+    respond({"rc": 99, "stderr": "unexpected gh command"})
+
+if tool == "gcloud":
+    if args[:3] == ["scheduler", "jobs", "list"]:
+        respond(state["scheduler_jobs_list"])
+    if args[:3] == ["run", "revisions", "list"]:
+        respond(state["run_revisions_list"])
+    if args[:3] == ["run", "revisions", "describe"]:
+        rev = args[3]
+        by_name = state.get("run_revisions_describe", {})
+        if rev in by_name:
+            respond(by_name[rev])
+        respond({"rc": 1, "stderr": "NOT_FOUND: revision missing"})
+    if args[:2] == ["logging", "read"]:
+        flt = args[2]
+        if 'resource.type="cloud_scheduler_job"' in flt:
+            respond(state["scheduler_logs"])
+        if 'resource.type="cloud_run_revision"' in flt:
+            respond(state["run_logs"])
+    respond({"rc": 99, "stderr": "unexpected gcloud command"})
+
+respond({"rc": 99, "stderr": "unexpected tool"})
+'''
+
+
+class SchedulerRestartExportTest(unittest.TestCase):
+    PROJECT = "drts-dev-devcc-20260825"
+    REGION = "us-central1"
+    SERVICE = "drts-dev-api"
+    DEPLOY_RUN_ID = "50708287957"
+    SHA_BEFORE = "1111111111111111111111111111111111111111"
+    SHA_DEPLOY = "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d"
+    DIGEST_BEFORE = "sha256:" + "a" * 64
+    DIGEST_AFTER = "sha256:" + "b" * 64
+    REV_BEFORE = "drts-dev-api-00210-aaa"
+    REV_MID = "drts-dev-api-00211-bbb"
+    REV_AFTER = "drts-dev-api-00212-ccc"
+
+    MAIL_JOB = "drts-dev-mail-outbox-drain"
+    REMINDER_JOB = "drts-dev-approval-timeout-reminders-run"
+    EXPIRY_JOB = "drts-dev-regulatory-expiry-run"
+
+    MAIL_PATH = "/api/internal/scheduled-tasks/mail-outbox/drain"
+    REMINDER_PATH = "/api/internal/scheduled-tasks/approval-timeout-reminders/run"
+    EXPIRY_PATH = "/api/internal/scheduled-tasks/regulatory-expiry/run"
+
+    DEPLOY_START = "2026-12-21T03:55:01Z"
+    DEPLOY_END = "2026-12-21T03:58:14Z"
+    RESTARTED_AT = "2026-12-21T03:57:50Z"
+    WINDOW_START = "2026-12-21T03:24:01Z"
+    WINDOW_END = "2026-12-21T04:28:50Z"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix="ops-sched-export-")
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.out_dir = self.root / "out"
+        self.out_dir.mkdir()
+        self.state_path = self.root / "state.json"
+        self.log_path = self.root / "calls.jsonl"
+        fake_script = self.root / "fake_export_cli.py"
+        fake_script.write_text(FAKE_EXPORT_CLI_SOURCE)
+        for binary in ("gcloud", "gh"):
+            wrapper = self.bin_dir / binary
+            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "{fake_script}" "{binary}" "$@"\n')
+            wrapper.chmod(0o755)
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "PATH": str(self.bin_dir) + ":" + os.environ.get("PATH", ""),
+                "EXPORT_FAKE_STATE": str(self.state_path),
+                "EXPORT_FAKE_LOG": str(self.log_path),
+                "GITHUB_ACTIONS": "false",
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _calls(self):
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text().splitlines() if line.strip()]
+
+    def _reset_log(self):
+        if self.log_path.exists():
+            self.log_path.unlink()
+
+    def _write_state(self, state):
+        self.state_path.write_text(json.dumps(state))
+
+    def _seed_stale_files(self):
+        for name in scheduler_export.STALE_DATA_FILENAMES:
+            (self.out_dir / name).write_text('{"stale": true}\n')
+
+    def _run_export(self, extra_args=None, *, expected_sha=SHA_DEPLOY):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        argv = [
+            "--deploy-run-id", self.DEPLOY_RUN_ID,
+            "--output-dir", str(self.out_dir),
+            "--scheduler-limit", "500",
+            "--run-limit", "500",
+        ]
+        if expected_sha:
+            argv.extend(["--expected-deploy-sha", expected_sha])
+        if extra_args:
+            argv.extend(extra_args)
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            rc = scheduler_export.main(argv)
+        return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def _base_jobs(self):
+        base = f"projects/{self.PROJECT}/locations/{self.REGION}/jobs"
+        origin = "https://drts-dev-api-fake.a.run.app"
+        return [
+            {
+                "name": f"{base}/{self.MAIL_JOB}",
+                "state": "ENABLED",
+                "schedule": "* * * * *",
+                "timeZone": "Etc/UTC",
+                "httpTarget": {
+                    "httpMethod": "POST",
+                    "uri": f"{origin}{self.MAIL_PATH}?secret=TOP-SECRET-URI",
+                    "headers": {"Authorization": "Bearer TOP-SECRET-JOB-HDR"},
+                    "oidcToken": {"serviceAccountEmail": "drts-dev-scheduler@drts-dev-devcc-20260825.iam.gserviceaccount.com"},
+                },
+            },
+            {
+                "name": f"{base}/{self.REMINDER_JOB}",
+                "state": "ENABLED",
+                "schedule": "*/5 * * * *",
+                "timeZone": "UTC",
+                "httpTarget": {
+                    "httpMethod": "POST",
+                    "uri": f"{origin}{self.REMINDER_PATH}",
+                },
+            },
+            {
+                "name": f"{base}/{self.EXPIRY_JOB}",
+                "state": "ENABLED",
+                "schedule": "*/15 * * * *",
+                "timeZone": "Etc/UTC",
+                "httpTarget": {
+                    "httpMethod": "POST",
+                    "uri": f"{origin}{self.EXPIRY_PATH}",
+                },
+            },
+            {
+                "name": f"{base}/paused-ignored-job",
+                "state": "PAUSED",
+                "schedule": "* * * * *",
+                "timeZone": "Etc/UTC",
+                "httpTarget": {"httpMethod": "POST", "uri": f"{origin}/api/internal/scheduled-tasks/paused"},
+            },
+            {
+                "name": f"{base}/non-task-ignored-job",
+                "state": "ENABLED",
+                "schedule": "* * * * *",
+                "timeZone": "Etc/UTC",
+                "httpTarget": {"httpMethod": "GET", "uri": f"{origin}/health"},
+            },
+        ]
+
+    def _base_deploy_run(self):
+        return {
+            "databaseId": int(self.DEPLOY_RUN_ID),
+            "headSha": self.SHA_DEPLOY,
+            "status": "completed",
+            "conclusion": "success",
+            "createdAt": "2026-12-21T01:33:44Z",
+            "updatedAt": "2026-12-21T05:39:27Z",
+            "workflowName": "Deploy — Dev",
+            "event": "workflow_dispatch",
+            "jobs": [
+                {
+                    "name": "Prepare dev deploy",
+                    "conclusion": "success",
+                    "startedAt": "2026-12-21T02:32:43Z",
+                    "completedAt": "2026-12-21T02:32:46Z",
+                    "steps": [],
+                },
+                {
+                    "name": "Deploy services",
+                    "conclusion": "success",
+                    "startedAt": "2026-12-21T03:54:14Z",
+                    "completedAt": self.DEPLOY_END,
+                    "steps": [
+                        {
+                            "name": "Deploy — api",
+                            "conclusion": "success",
+                            "startedAt": self.DEPLOY_START,
+                            "completedAt": "2026-12-21T03:55:32Z",
+                        },
+                        {
+                            "name": "Reconcile password login configuration on the API service",
+                            "conclusion": "success",
+                            "startedAt": "2026-12-21T03:55:32Z",
+                            "completedAt": "2026-12-21T03:56:03Z",
+                        },
+                    ],
+                },
+            ],
+        }
+
+    def _rev_obj(self, name, created_at, ready_at, digest, sha, *, ready=True):
+        return {
+            "metadata": {
+                "name": name,
+                "creationTimestamp": created_at,
+            },
+            "spec": {
+                "containers": [
+                    {
+                        "image": f"us-central1-docker.pkg.dev/{self.PROJECT}/drts/api@{digest}",
+                        "env": [{"name": "DRTS_CANDIDATE_SHA", "value": sha}],
+                    }
+                ],
+                "serviceAccountName": f"drts-dev-runtime@{self.PROJECT}.iam.gserviceaccount.com",
+            },
+            "status": {
+                "imageDigest": f"us-central1-docker.pkg.dev/{self.PROJECT}/drts/api@{digest}",
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "True" if ready else "False",
+                        "lastTransitionTime": ready_at,
+                    }
+                ],
+            },
+        }
+
+    def _base_revisions(self):
+        return [
+            self._rev_obj(
+                self.REV_BEFORE,
+                "2026-12-20T12:00:00Z",
+                "2026-12-20T12:00:25Z",
+                self.DIGEST_BEFORE,
+                self.SHA_BEFORE,
+            ),
+            self._rev_obj(
+                self.REV_MID,
+                "2026-12-21T03:55:20Z",
+                "2026-12-21T03:55:45Z",
+                self.DIGEST_AFTER,
+                self.SHA_DEPLOY,
+            ),
+            self._rev_obj(
+                self.REV_AFTER,
+                "2026-12-21T03:57:35Z",
+                self.RESTARTED_AT,
+                self.DIGEST_AFTER,
+                self.SHA_DEPLOY,
+            ),
+        ]
+
+    def _base_logs(self):
+        import datetime as dt
+
+        start = dt.datetime(2026, 12, 21, 3, 25, 0, tzinfo=dt.timezone.utc)
+        end = dt.datetime(2026, 12, 21, 4, 28, 0, tzinfo=dt.timezone.utc)
+        restarted = dt.datetime(2026, 12, 21, 3, 57, 50, tzinfo=dt.timezone.utc)
+        sched_logs = []
+        run_logs = []
+        t = start
+        idx = 0
+        while t <= end:
+            ts_sched = t.strftime("%Y-%m-%dT%H:%M:%S.200000Z")
+            ts_run = t.strftime("%Y-%m-%dT%H:%M:%S.100000Z")
+            rev = self.REV_BEFORE if t < restarted else self.REV_AFTER
+            # Mix OK and absent-status + HTTP 201 fallback shape.
+            payload = {"@type": scheduler_restart.ATTEMPT_FINISHED_TYPE}
+            if idx % 3 != 0:
+                payload["status"] = "OK"
+            sched_logs.append({
+                "insertId": f"mail-{idx:04d}",
+                "timestamp": ts_sched,
+                "resource": {
+                    "type": "cloud_scheduler_job",
+                    "labels": {"project_id": self.PROJECT, "location": self.REGION, "job_id": self.MAIL_JOB},
+                },
+                "jsonPayload": payload,
+                "httpRequest": {"status": 201},
+            })
+            run_logs.append({
+                "insertId": f"run-mail-{idx:04d}",
+                "timestamp": ts_run,
+                "resource": {
+                    "type": "cloud_run_revision",
+                    "labels": {
+                        "project_id": self.PROJECT,
+                        "location": self.REGION,
+                        "service_name": self.SERVICE,
+                        "revision_name": rev,
+                    },
+                },
+                "httpRequest": {
+                    "requestMethod": "POST",
+                    "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
+                    "status": 201,
+                },
+            })
+            if t.minute % 5 == 0:
+                sched_logs.append({
+                    "insertId": f"rem-{idx:04d}",
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S.500000Z"),
+                    "resource": {
+                        "type": "cloud_scheduler_job",
+                        "labels": {"project_id": self.PROJECT, "location": self.REGION, "job_id": self.REMINDER_JOB},
+                    },
+                    "jsonPayload": {"@type": scheduler_restart.ATTEMPT_FINISHED_TYPE, "status": "OK"},
+                    "httpRequest": {"status": 201},
+                })
+                run_logs.append({
+                    "insertId": f"run-rem-{idx:04d}",
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S.400000Z"),
+                    "resource": {
+                        "type": "cloud_run_revision",
+                        "labels": {
+                            "project_id": self.PROJECT,
+                            "location": self.REGION,
+                            "service_name": self.SERVICE,
+                            "revision_name": rev,
+                        },
+                    },
+                    "httpRequest": {
+                        "requestMethod": "POST",
+                        "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.REMINDER_PATH}",
+                        "status": 201,
+                    },
+                })
+            if t.minute % 15 == 0:
+                sched_logs.append({
+                    "insertId": f"exp-{idx:04d}",
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S.800000Z"),
+                    "resource": {
+                        "type": "cloud_scheduler_job",
+                        "labels": {"project_id": self.PROJECT, "location": self.REGION, "job_id": self.EXPIRY_JOB},
+                    },
+                    "jsonPayload": {"@type": scheduler_restart.ATTEMPT_FINISHED_TYPE, "status": "OK"},
+                    "httpRequest": {"status": 201},
+                })
+                run_logs.append({
+                    "insertId": f"run-exp-{idx:04d}",
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S.700000Z"),
+                    "resource": {
+                        "type": "cloud_run_revision",
+                        "labels": {
+                            "project_id": self.PROJECT,
+                            "location": self.REGION,
+                            "service_name": self.SERVICE,
+                            "revision_name": rev,
+                        },
+                    },
+                    "httpRequest": {
+                        "requestMethod": "POST",
+                        "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.EXPIRY_PATH}",
+                        "status": 201,
+                    },
+                })
+            t += dt.timedelta(minutes=1)
+            idx += 1
+
+        # Add non-scheduler POST noise and OPTIONS preflight that must be dropped in memory.
+        run_logs.append({
+            "insertId": "noise-post-extra",
+            "timestamp": "2026-12-21T04:00:10Z",
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": self.PROJECT,
+                    "location": self.REGION,
+                    "service_name": self.SERVICE,
+                    "revision_name": self.REV_AFTER,
+                },
+            },
+            "httpRequest": {
+                "requestMethod": "POST",
+                "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}/extra-non-scheduler",
+                "status": 200,
+            },
+        })
+        run_logs.append({
+            "insertId": "noise-options",
+            "timestamp": "2026-12-21T04:00:11Z",
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": self.PROJECT,
+                    "location": self.REGION,
+                    "service_name": self.SERVICE,
+                    "revision_name": self.REV_AFTER,
+                },
+            },
+            "httpRequest": {
+                "requestMethod": "OPTIONS",
+                "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
+                "status": 204,
+            },
+        })
+        return sched_logs, run_logs
+
+    def _base_state(self):
+        sched_logs, run_logs = self._base_logs()
+        return {
+            "scheduler_jobs_list": {"rc": 0, "stdout": self._base_jobs()},
+            "gh_run_view": {"rc": 0, "stdout": self._base_deploy_run()},
+            "run_revisions_list": {"rc": 0, "stdout": self._base_revisions()},
+            "scheduler_logs": {"rc": 0, "stdout": sched_logs},
+            "run_logs": {"rc": 0, "stdout": run_logs},
+        }
+
+    def test_normal_export_feeds_assessor_read_only_and_covers_all_jobs_around_switch(self):
+        self._write_state(self._base_state())
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(INFRA / "export_scheduler_restart.py"),
+                "--deploy-run-id", self.DEPLOY_RUN_ID,
+                "--expected-deploy-sha", self.SHA_DEPLOY,
+                "--output-dir", str(self.out_dir),
+                "--scheduler-limit", "500",
+                "--run-limit", "500",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["status"], "exported")
+        self.assertEqual(manifest["before_revision"], self.REV_BEFORE)
+        self.assertEqual(manifest["after_revision"], self.REV_AFTER)
+        self.assertEqual(manifest["deploy_revisions"], [self.REV_MID, self.REV_AFTER])
+        self.assertEqual(manifest["live_acceptance_status"], "not_live_acceptance")
+        self.assertEqual(
+            manifest["job_ids"],
+            sorted([self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB]),
+        )
+
+        # Verify strictly read-only CLI calls.
+        calls = self._calls()
+        self.assertGreaterEqual(len(calls), 5)
+        for call in calls:
+            joined = " ".join(call["args"])
+            if call["tool"] == "gh":
+                self.assertEqual(call["args"][:2], ["run", "view"])
+            else:
+                self.assertIn(
+                    tuple(call["args"][:3]) if call["args"][0] != "logging" else tuple(call["args"][:2]),
+                    scheduler_export.ALLOWED_GCLOUD_PREFIXES,
+                )
+            for forbidden in ("jobs run", "deploy", "update", "delete", "create", "add-iam"):
+                self.assertIsNone(
+                    re.search(r"(?<![A-Za-z0-9])" + re.escape(forbidden) + r"(?![A-Za-z0-9])", joined),
+                    msg=f"Unexpected mutating token {forbidden!r} in {joined!r}",
+                )
+
+        # Noise POST and OPTIONS entries must have been excluded in memory.
+        run_export = json.loads((self.out_dir / "run-requests.json").read_text())
+        run_ids = {r["insertId"] for r in run_export}
+        self.assertNotIn("noise-post-extra", run_ids)
+        self.assertNotIn("noise-options", run_ids)
+
+        # Feed exported files directly into unchanged assess_scheduler_restart.py.
+        assessment = scheduler_restart.assess_files(
+            scheduler_export=self.out_dir / "scheduler-attempts.json",
+            run_export=self.out_dir / "run-requests.json",
+            schedules_file=self.out_dir / "schedules.json",
+            revision_map_file=self.out_dir / "revision-map.json",
+            restart_receipt_file=self.out_dir / "restart-receipt.json",
+            window_start=manifest["window_start"],
+            window_end=manifest["window_end"],
+            scheduler_limit=manifest["scheduler_limit"],
+            run_limit=manifest["run_limit"],
+        )
+        self.assertEqual(assessment["verdict"], "restart_continuity_observed")
+        self.assertEqual(assessment["candidate_binding"], "candidate_bound")
+        self.assertEqual(assessment["cloud_run"]["revision_corroboration"]["status"], "corroborated")
+        self.assertEqual(assessment["restart_receipt"]["receipt_id"], f"deploy-run-{self.DEPLOY_RUN_ID}")
+        self.assertEqual(assessment["restart_receipt"]["restart_type"], "controlled_revision_restart")
+        self.assertEqual(assessment["live_acceptance_status"], "not_live_acceptance")
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
+            job = assessment["jobs"][job_id]
+            self.assertGreaterEqual(job["before_restart"]["succeeded_count"], 2)
+            self.assertGreaterEqual(job["after_restart"]["succeeded_count"], 2)
+
+    def test_describe_fallback_populates_missing_list_metadata_without_fabricating(self):
+        state = self._base_state()
+        revs = state["run_revisions_list"]["stdout"]
+        # Strip imageDigest from before revision in list response so describe is invoked.
+        revs[0]["status"].pop("imageDigest")
+        revs[0]["spec"]["containers"][0]["image"] = f"us-central1-docker.pkg.dev/{self.PROJECT}/drts/api:latest"
+        state["run_revisions_describe"] = {
+            self.REV_BEFORE: {
+                "rc": 0,
+                "stdout": self._rev_obj(
+                    self.REV_BEFORE,
+                    "2026-12-20T12:00:00Z",
+                    "2026-12-20T12:00:25Z",
+                    self.DIGEST_BEFORE,
+                    self.SHA_BEFORE,
+                ),
+            }
+        }
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        rev_map = json.loads((self.out_dir / "revision-map.json").read_text())
+        self.assertEqual(rev_map[self.REV_BEFORE]["image_digest"], self.DIGEST_BEFORE)
+        self.assertTrue(
+            any(c["tool"] == "gcloud" and c["args"][:4] == ["run", "revisions", "describe", self.REV_BEFORE] for c in self._calls())
+        )
+
+    def test_empty_results_fail_closed_and_never_use_defaults(self):
+        sched_logs, run_logs = self._base_logs()
+        noise_only_runs = [
+            {
+                "insertId": "only-noise",
+                "timestamp": "2026-12-21T04:00:10Z",
+                "resource": {
+                    "type": "cloud_run_revision",
+                    "labels": {
+                        "project_id": self.PROJECT,
+                        "location": self.REGION,
+                        "service_name": self.SERVICE,
+                        "revision_name": self.REV_AFTER,
+                    },
+                },
+                "httpRequest": {
+                    "requestMethod": "POST",
+                    "requestUrl": "https://drts-dev-api-fake.a.run.app/api/other",
+                    "status": 200,
+                },
+            }
+        ]
+        cases = [
+            ("empty_scheduler_jobs", {"scheduler_jobs_list": {"rc": 0, "stdout": []}}, "empty_scheduler_jobs"),
+            ("empty_revisions_list", {"run_revisions_list": {"rc": 0, "stdout": []}}, "empty_revisions_list"),
+            ("empty_scheduler_logs", {"scheduler_logs": {"rc": 0, "stdout": []}}, "empty_scheduler_export"),
+            ("empty_run_logs", {"run_logs": {"rc": 0, "stdout": []}}, "empty_run_export"),
+            ("non_matching_run_logs", {"run_logs": {"rc": 0, "stdout": noise_only_runs}}, "empty_run_export"),
+        ]
+        for label, overrides, expected_code in cases:
+            with self.subTest(case=label):
+                state = self._base_state()
+                state.update(overrides)
+                self._write_state(state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_code, stderr)
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["status"], "failed")
+                self.assertEqual(manifest["failure_code"], expected_code)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+    def test_permission_denied_reports_command_and_permission_without_leaking_secrets(self):
+        cases = [
+            (
+                "scheduler_jobs_list",
+                "scheduler_jobs_list",
+                "ERROR: (gcloud.scheduler.jobs.list) PERMISSION_DENIED: Permission 'cloudscheduler.jobs.list' denied on resource for github-actions-deployer@drts-dev-devcc-20260825.iam.gserviceaccount.com token=TOP-SECRET-ERR",
+                "gcloud scheduler jobs list",
+                "cloudscheduler.jobs.list",
+            ),
+            (
+                "run_revisions_list",
+                "run_revisions_list",
+                "ERROR: PERMISSION_DENIED: missing run.revisions.list for caller@example.test",
+                "gcloud run revisions list",
+                "run.revisions.list",
+            ),
+            (
+                "scheduler_logs",
+                "scheduler_logs",
+                "ERROR: (gcloud.logging.read) PERMISSION_DENIED: The caller does not have permission (logging.logEntries.list) Bearer TOP-SECRET-JWT",
+                "gcloud logging read",
+                "logging.logEntries.list",
+            ),
+        ]
+        for label, key, err_text, cmd_prefix, expected_perm in cases:
+            with self.subTest(case=label):
+                state = self._base_state()
+                state[key] = {"rc": 1, "stderr": err_text}
+                self._write_state(state)
+                self._seed_stale_files()
+                rc, stdout, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["failure_code"], "permission_denied")
+                self.assertIn(cmd_prefix, manifest["denied_command"])
+                self.assertIn(expected_perm, manifest["denied_permissions"])
+                self.assertIn(expected_perm, stderr)
+                self.assertIn(cmd_prefix, stderr)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+                combined = stdout + stderr + json.dumps(manifest)
+                for forbidden in ("TOP-SECRET", "iam.gserviceaccount.com", "caller@example.test", "Bearer"):
+                    self.assertNotIn(forbidden, combined)
+
+    def test_query_limit_reached_fails_before_dedup_or_route_filtering(self):
+        # Scheduler logs raw count == limit (all duplicates still must fail).
+        state = self._base_state()
+        dup_sched = state["scheduler_logs"]["stdout"][0]
+        state["scheduler_logs"] = {"rc": 0, "stdout": [dup_sched] * 5}
+        self._write_state(state)
+        rc, _, stderr = self._run_export(["--scheduler-limit", "5"])
+        self.assertEqual(rc, 1)
+        self.assertIn("scheduler_export_limit_reached", stderr)
+        self.assertEqual(
+            json.loads((self.out_dir / "export-manifest.json").read_text())["failure_code"],
+            "scheduler_export_limit_reached",
+        )
+
+        # Cloud Run logs raw count == limit (even if noise routes would have been filtered out).
+        state = self._base_state()
+        noise_run = {
+            "insertId": "noise-only",
+            "timestamp": "2026-12-21T04:00:10Z",
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": self.PROJECT,
+                    "location": self.REGION,
+                    "service_name": self.SERVICE,
+                    "revision_name": self.REV_AFTER,
+                },
+            },
+            "httpRequest": {
+                "requestMethod": "POST",
+                "requestUrl": "https://drts-dev-api-fake.a.run.app/api/unrelated",
+                "status": 200,
+            },
+        }
+        state["run_logs"] = {"rc": 0, "stdout": [noise_run] * 5}
+        self._write_state(state)
+        rc, _, stderr = self._run_export(["--run-limit", "5"])
+        self.assertEqual(rc, 1)
+        self.assertIn("run_export_limit_reached", stderr)
+        self.assertEqual(
+            json.loads((self.out_dir / "export-manifest.json").read_text())["failure_code"],
+            "run_export_limit_reached",
+        )
+
+    def test_missing_deploy_record_or_revisions_never_fabricate_receipt(self):
+        cases = []
+
+        # 1) gh run view 404
+        s1 = self._base_state()
+        s1["gh_run_view"] = {"rc": 1, "stderr": "HTTP 404: Not Found"}
+        cases.append(("gh_404", s1, "missing_deploy_run_record"))
+
+        # 2) Deploy run failed
+        s2 = self._base_state()
+        s2["gh_run_view"]["stdout"]["conclusion"] = "failure"
+        cases.append(("deploy_failed", s2, "deploy_run_not_succeeded"))
+
+        # 3) Deploy SHA mismatch
+        s3 = self._base_state()
+        s3["gh_run_view"]["stdout"]["headSha"] = "2" * 40
+        cases.append(("sha_mismatch", s3, "deploy_sha_mismatch"))
+
+        # 4) Missing Deploy services job
+        s4 = self._base_state()
+        s4["gh_run_view"]["stdout"]["jobs"] = s4["gh_run_view"]["stdout"]["jobs"][:1]
+        cases.append(("missing_deploy_job", s4, "missing_deploy_job_record"))
+
+        # 5) Missing Deploy — api step
+        s5 = self._base_state()
+        s5["gh_run_view"]["stdout"]["jobs"][1]["steps"] = s5["gh_run_view"]["stdout"]["jobs"][1]["steps"][1:]
+        cases.append(("missing_api_step", s5, "deploy_api_step_missing_or_failed"))
+
+        # 6) No Ready revision in deploy window matching deploy SHA
+        s6 = self._base_state()
+        s6["run_revisions_list"]["stdout"] = s6["run_revisions_list"]["stdout"][:1]
+        cases.append(("missing_after_rev", s6, "missing_after_revision_for_deploy"))
+
+        # 7) No Ready revision before deploy window
+        s7 = self._base_state()
+        s7["run_revisions_list"]["stdout"] = s7["run_revisions_list"]["stdout"][1:]
+        cases.append(("missing_before_rev", s7, "missing_before_revision_for_deploy"))
+
+        for label, state, expected_code in cases:
+            with self.subTest(case=label):
+                self._write_state(state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_code, stderr)
+                self.assertFalse((self.out_dir / "restart-receipt.json").exists())
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["failure_code"], expected_code)
+
+    def test_missed_tick_and_failed_attempt_preserve_evidence_for_degraded_verdict(self):
+        # Missed 5-minute reminder tick at 04:05:00Z.
+        state = self._base_state()
+        state["scheduler_logs"]["stdout"] = [
+            r for r in state["scheduler_logs"]["stdout"]
+            if not (r["resource"]["labels"]["job_id"] == self.REMINDER_JOB and r["timestamp"].startswith("2026-12-21T04:05:"))
+        ]
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        missed_assessment = scheduler_restart.assess_files(
+            scheduler_export=self.out_dir / "scheduler-attempts.json",
+            run_export=self.out_dir / "run-requests.json",
+            schedules_file=self.out_dir / "schedules.json",
+            revision_map_file=self.out_dir / "revision-map.json",
+            restart_receipt_file=self.out_dir / "restart-receipt.json",
+            window_start=manifest["window_start"],
+            window_end=manifest["window_end"],
+            scheduler_limit=manifest["scheduler_limit"],
+            run_limit=manifest["run_limit"],
+        )
+        self.assertEqual(missed_assessment["verdict"], "restart_degraded")
+        rem = missed_assessment["jobs"][self.REMINDER_JOB]
+        self.assertEqual(rem["missed_tick_count"], 1)
+        self.assertIn("missed_scheduled_ticks_present", rem["restart_reasons"])
+
+        # Failed scheduler attempt (INTERNAL / HTTP 500).
+        state = self._base_state()
+        for r in state["scheduler_logs"]["stdout"]:
+            if r["resource"]["labels"]["job_id"] == self.MAIL_JOB and r["timestamp"].startswith("2026-12-21T04:01:"):
+                r["jsonPayload"]["status"] = "INTERNAL"
+                r["httpRequest"]["status"] = 500
+                failed_id = r["insertId"]
+                break
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        failed_assessment = scheduler_restart.assess_files(
+            scheduler_export=self.out_dir / "scheduler-attempts.json",
+            run_export=self.out_dir / "run-requests.json",
+            schedules_file=self.out_dir / "schedules.json",
+            revision_map_file=self.out_dir / "revision-map.json",
+            restart_receipt_file=self.out_dir / "restart-receipt.json",
+            window_start=manifest["window_start"],
+            window_end=manifest["window_end"],
+            scheduler_limit=manifest["scheduler_limit"],
+            run_limit=manifest["run_limit"],
+        )
+        self.assertEqual(failed_assessment["verdict"], "restart_degraded")
+        mail = failed_assessment["jobs"][self.MAIL_JOB]
+        self.assertEqual(mail["failed_count"], 1)
+        self.assertEqual([a["insert_id"] for a in mail["failed_attempts"]], [failed_id])
+
+    def test_command_failure_malformed_json_and_disallowed_command_fail_closed(self):
+        # Non-permission exit 1
+        state = self._base_state()
+        state["scheduler_logs"] = {"rc": 1, "stderr": "ERROR: INTERNAL server error TOP-SECRET-RAW"}
+        self._write_state(state)
+        self._seed_stale_files()
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        self.assertIn("command_failed", stderr)
+        self.assertNotIn("TOP-SECRET-RAW", stderr)
+
+        # Malformed JSON response
+        state = self._base_state()
+        state["run_logs"] = {"rc": 0, "stdout_raw": "{not-json TOP-SECRET-RAW"}
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        self.assertIn("invalid_command_json", stderr)
+        self.assertNotIn("TOP-SECRET-RAW", stderr)
+
+        # Suspended historical project refused before any CLI call
+        self._reset_log()
+        rc, _, stderr = self._run_export(["--project", "nodal-alloy-503700-s3"])
+        self.assertEqual(rc, 1)
+        self.assertIn("suspended_project_refused", stderr)
+        self.assertEqual(self._calls(), [])
+
+        # Timeout fails closed without leaking command internals
+        with patch.object(
+            scheduler_export.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["gcloud"], timeout=1),
+        ):
+            self._seed_stale_files()
+            rc, _, stderr = self._run_export()
+            self.assertEqual(rc, 1)
+            self.assertIn("command_timeout", stderr)
+            self.assertEqual(
+                json.loads((self.out_dir / "export-manifest.json").read_text())["failure_code"],
+                "command_timeout",
+            )
+            for name in scheduler_export.STALE_DATA_FILENAMES:
+                self.assertFalse((self.out_dir / name).exists())
+
+        # Structural read-only allowlist rejects mutating subcommands
+        with self.assertRaisesRegex(scheduler_export.ExportFailure, "disallowed_command"):
+            scheduler_export._run_readonly_gcloud(
+                ["scheduler", "jobs", "run", self.MAIL_JOB],
+                required_permission="none",
+                sanitized_command="blocked",
+            )
+        with self.assertRaisesRegex(scheduler_export.ExportFailure, "disallowed_command"):
+            scheduler_export._run_readonly_gh(
+                ["workflow", "run", "ci-integ.yml"],
+                sanitized_command="blocked",
+            )
+
+    def test_sanitized_outputs_strip_urls_headers_tokens_accounts_and_pii(self):
+        state = self._base_state()
+        sched_rec = state["scheduler_logs"]["stdout"][0]
+        sched_rec["jsonPayload"]["debugInfo"] = "URL_UNREACHABLE https://user:TOP-SECRET@h.invalid/x?token=TOP-SECRET"
+        sched_rec["jsonPayload"]["status"] = "Bearer TOP-SECRET-UNRECOGNIZED"
+        sched_rec["httpRequest"]["headers"] = {"Authorization": "Bearer TOP-SECRET-SCHED-HDR"}
+        sched_rec["httpRequest"]["requestUrl"] = f"https://user:TOP-SECRET@drts-dev-api-fake.a.run.app{self.MAIL_PATH}?email=passenger@example.test&phone=0912-345-678"
+        sched_rec["labels"] = {"caller": "drts-dev-scheduler@drts-dev-devcc-20260825.iam.gserviceaccount.com"}
+
+        run_rec = state["run_logs"]["stdout"][0]
+        run_rec["httpRequest"]["requestUrl"] = f"https://user:TOP-SECRET@drts-dev-api-fake.a.run.app{self.MAIL_PATH}?token=TOP-SECRET-RUN"
+        run_rec["httpRequest"]["headers"] = {"Authorization": "Bearer TOP-SECRET-RUN-HDR"}
+        run_rec["httpRequest"]["remoteIp"] = "203.0.113.99"
+        run_rec["textPayload"] = "passenger@example.test 0912-345-678"
+        self._write_state(state)
+
+        rc, stdout, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        all_text = stdout + stderr
+        for path in sorted(self.out_dir.iterdir()):
+            all_text += "\n" + path.read_text()
+
+        for forbidden in (
+            "http://",
+            "https://",
+            "requestUrl",
+            "Authorization",
+            "Bearer",
+            "TOP-SECRET",
+            "debugInfo",
+            "remoteIp",
+            "docker.pkg.dev",
+            "iam.gserviceaccount.com",
+            "passenger@example.test",
+            "0912-345-678",
+        ):
+            self.assertNotIn(forbidden, all_text, msg=f"Forbidden string leaked: {forbidden}")
+
+        sched_out = json.loads((self.out_dir / "scheduler-attempts.json").read_text())
+        self.assertEqual(sched_out[0]["jsonPayload"]["status"], "UNRECOGNIZED_STATUS")
+
+    def test_ci_integ_workflow_adds_only_manual_readonly_scheduler_export_job(self):
+        import yaml
+
+        wf_path = REPO / ".github/workflows/ci-integ.yml"
+        wf_text = wf_path.read_text()
+        wf = yaml.safe_load(wf_text)
+        triggers = wf.get(True) or wf.get("on")
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertLessEqual(len(inputs), 25, "GitHub Actions workflow_dispatch inputs limit is 25")
+        self.assertIn("readonly_scheduler_restart_export", inputs)
+        self.assertEqual(inputs["readonly_scheduler_restart_export"]["type"], "boolean")
+        self.assertEqual(inputs["readonly_scheduler_restart_export"]["default"], False)
+        self.assertIn("scheduler_deploy_run_id", inputs)
+        self.assertEqual(inputs["scheduler_deploy_run_id"]["type"], "string")
+        self.assertEqual(inputs["scheduler_deploy_run_id"]["default"], "")
+
+        job_name = "readonly-scheduler-restart-export"
+        self.assertIn(job_name, wf["jobs"])
+        self.assertNotIn("readback", job_name)
+        job = wf["jobs"][job_name]
+        self.assertEqual(
+            job["if"],
+            "github.event_name == 'workflow_dispatch' && inputs.readonly_scheduler_restart_export == true",
+        )
+        self.assertIn("timeout-minutes", job)
+        self.assertEqual(job["permissions"]["contents"], "read")
+        self.assertEqual(job["permissions"]["actions"], "read")
+        self.assertEqual(job["permissions"]["id-token"], "write")
+
+        steps = job["steps"]
+        step_names = [s.get("name") or s.get("uses") for s in steps]
+        auth_idx = step_names.index("Authenticate existing deploy identity for read-only scheduler restart export")
+        validate_idx = step_names.index("Validate immutable definition and deploy target before authentication")
+        verify_idx = step_names.index("Verify actual checkout before authentication")
+        export_idx = step_names.index("Export read-only Scheduler and Cloud Run records")
+        assess_idx = step_names.index("Assess exported Scheduler restart evidence offline")
+        upload_idx = step_names.index("Upload sanitized Scheduler restart export and assessment")
+        self.assertLess(validate_idx, auth_idx)
+        self.assertLess(verify_idx, auth_idx)
+        self.assertLess(auth_idx, export_idx)
+        self.assertLess(export_idx, assess_idx)
+        self.assertLess(assess_idx, upload_idx)
+
+        job_text = wf_text.split(f"  {job_name}:\n", 1)[1].split("\n  # Owner checkpoints", 1)[0]
+        for forbidden in ("scheduler jobs run", "run deploy", "add-iam", "gcloud auth login"):
+            self.assertNotIn(forbidden, job_text)
+
+        # Required check job remains intact.
+        self.assertIn("ci-integ", wf["jobs"])
+        self.assertIn("readonly_scheduler_restart_export", job["if"])
+        self.assertNotIn("readonly_scheduler_restart_export", json.dumps(wf["jobs"]["candidate"]))
 
 
 if __name__ == "__main__":
