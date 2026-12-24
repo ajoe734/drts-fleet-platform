@@ -2939,7 +2939,7 @@ export class NativeVoiceCallRoute {
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
         ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
         sourceUtteranceRefs:
-          confirming || receiptLookup
+          confirming || receiptLookup || readsReceipt
             ? evidence
               ? [evidence.sourceUtteranceRef]
               : []

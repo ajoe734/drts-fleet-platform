@@ -137,24 +137,30 @@ describe.each(["dropped", "overtaken"] as const)("the reply was %s", (lost) => {
   });
 });
 
-it("asks for the receipt of an overtaken answer without evidence", async () => {
-  const backend = storingApi();
-  await start(backend);
-  await agree(backend, "overtaken");
-  await say("confirm");
-  await call.caller(1_000);
-  expect(answers(backend.calls)).toEqual(["confirm with evidence", "unclear"]);
-  expect(backend.calls.at(-1)!.context.sourceUtteranceRefs).toEqual([]);
-  // The worker still knows the task, so the same trip is not prepared again.
-  call.tool(...PREPARE.create_booking);
-  await call.caller(500);
-  expect(outputs().at(-1)).toMatchObject({
-    outcome: "rejected",
-    suggested_next_actions: ["get_operation_status"],
-    data: { operation_ref: "op_1" },
-  });
-  expect(backend.answered.prepared).toBe(1);
-});
+it.each(["confirm", "reject", "correct"] as const)(
+  "only asks for the receipt when an overtaken answer is followed by %s",
+  async (decision) => {
+    const backend = storingApi();
+    await start(backend);
+    await agree(backend, "overtaken");
+    await say(decision);
+    await call.caller(1_000);
+    expect(answers(backend.calls)).toEqual([
+      "confirm with evidence",
+      "unclear",
+    ]);
+    expect(backend.calls.at(-1)!.context.sourceUtteranceRefs).toEqual([]);
+    // The worker still knows the task, so the same trip is not prepared again.
+    call.tool(...PREPARE.create_booking);
+    await call.caller(500);
+    expect(outputs().at(-1)).toMatchObject({
+      outcome: "rejected",
+      suggested_next_actions: ["get_operation_status"],
+      data: { operation_ref: "op_1" },
+    });
+    expect(backend.answered.prepared).toBe(1);
+  },
+);
 
 it("saves the task as stored, for a new connection", async () => {
   const backend = storingApi();
@@ -243,7 +249,10 @@ it("tells a silent caller before a transfer is requested", async () => {
   await start(backend);
   await agree(backend, "dropped");
   await call.caller(12_000);
-  expect(lookups(backend.calls)).toHaveLength(1);
+  // The lookup is no answer of the caller, so it names no words of theirs.
+  expect(lookups(backend.calls)).toMatchObject([
+    { decision: "unclear", context: { sourceUtteranceRefs: [] } },
+  ]);
   expect(told().at(-1)).toMatchObject(receipt());
   expect(backend.calls.map(({ toolCall }) => toolCall.name)).not.toContain(
     "request_handoff",
