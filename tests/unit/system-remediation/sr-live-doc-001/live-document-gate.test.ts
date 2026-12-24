@@ -364,6 +364,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
       "live_platform_admin_origin",
       "live_bank_code",
       "live_statement_path",
+      "bank_login_source",
     ]);
     // A step-level value would win over the one in GITHUB_ENV.
     for (const env of [jobs.acceptance.env, ...steps.map((step) => step.env)])
@@ -459,5 +460,49 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
         document_samples_outcome: "failure",
       });
     });
+  });
+});
+
+describe("SR-LIVE-DOC-001-DEV-5: bank login source in the workflow", () => {
+  const index = (id: string) => steps.findIndex((step) => step.id === id);
+
+  it("must be chosen at dispatch, with stored cookies as the default", () => {
+    expect(triggers.workflow_dispatch.inputs.bank_login_source).toMatchObject({
+      required: true,
+      type: "choice",
+      options: ["stored_cookie", "shared_dev_demo_login"],
+      default: "stored_cookie",
+    });
+    expect(jobs.acceptance.env.SR_LIVE_DOC_BANK_LOGIN_SOURCE).toBe(
+      "${{ github.event.inputs.bank_login_source }}",
+    );
+  });
+
+  it("settles the bank sessions before any other session, wait or case", () => {
+    const login = steps[index("bank_login")]!;
+    expect(login.if).toBe(
+      "${{ github.event.inputs.live_target_origin != '' || github.event.inputs.bank_login_source == 'shared_dev_demo_login' }}",
+    );
+    expect(login.run).toBe(
+      "./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts bank-login",
+    );
+    const order = [
+      "id_token_target",
+      "install",
+      "bank_login",
+      "id_token_tenant_session",
+      "document_samples",
+      "harness",
+    ].map(index);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(order[0]).toBeGreaterThan(-1);
+    // No always() or failure() here, so a refused login skips the cases. The
+    // gate still runs and finds no report.
+    for (const step of steps.slice(index("bank_login"), index("gate")))
+      expect(step.if ?? "").not.toMatch(/always|failure|cancelled/);
+    expectRejected(
+      runGate(null, { liveTarget: true }),
+      "no test report was produced",
+    );
   });
 });
