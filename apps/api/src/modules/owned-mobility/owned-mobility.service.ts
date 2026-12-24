@@ -254,6 +254,7 @@ import {
 } from "../driver-settings/owned-dispatch-radius";
 import { PlatformPresenceService } from "../platform-presence/platform-presence.service";
 import { DriverProofPushDispatcher } from "./driver-proof-push.dispatcher";
+import { DriverTaskOfferPushDispatcher } from "./driver-task-offer-push.dispatcher";
 import {
   OWNED_MOBILITY_MULTI_TAXI_TRIP_COMPLETED_EVENT,
   OWNED_MOBILITY_TRIP_COMPLETED_EVENT,
@@ -747,6 +748,8 @@ export class OwnedMobilityService
     // Appended LAST: preserve all existing positional constructor consumers.
     @Optional()
     private readonly driverProofPushDispatcher?: DriverProofPushDispatcher,
+    @Optional()
+    private readonly driverTaskOfferPushDispatcher?: DriverTaskOfferPushDispatcher,
   ) {
     this.forwarder?.registerOwnedTripReader(this);
   }
@@ -8301,7 +8304,15 @@ export class OwnedMobilityService
         }).then(async (bundle) => {
           await this.resolveSuccessfulFareQuoteAnomalies(bundle);
           guard?.();
-          return this.applyDispatchAssignmentBundle(bundle, requestId, false);
+          const applied = this.applyDispatchAssignmentBundle(
+            bundle,
+            requestId,
+            false,
+          );
+          // The transaction above has committed; a push failure must never
+          // change the assignment result.
+          this.dispatchTaskOfferPush(bundle, requestId);
+          return applied;
         }),
       );
     }
@@ -16267,6 +16278,24 @@ export class OwnedMobilityService
     return this.dispatchAssignments.filter(
       (assignment) => assignment.orderId === orderId,
     ).length;
+  }
+
+  private dispatchTaskOfferPush(
+    bundle: DispatchAssignmentBundle,
+    requestId?: string,
+  ): void {
+    try {
+      this.driverTaskOfferPushDispatcher?.dispatchTaskOffered(
+        bundle.task,
+        bundle.assignment,
+        requestId,
+      );
+    } catch (error: unknown) {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      this.logger.warn(
+        `Task offer push dispatch failed for ${bundle.task.taskId}: ${errorName}`,
+      );
+    }
   }
 
   private applyDispatchAssignmentBundle(
