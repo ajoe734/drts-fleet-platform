@@ -78,6 +78,8 @@ async function backend() {
     requests: [] as ToolRequest[],
     results: [] as Result[],
     scopes: [] as string[][],
+    /** When the worker looked at the session. */
+    looks: [] as number[],
     writes: [] as VoiceDialogueSnapshotContent[],
     snapshot: null as Data | null,
     /** Set to lose the reply to the next confirm. */
@@ -128,6 +130,7 @@ async function backend() {
   };
   const api = {
     getSession: async (_sid: string, signal?: AbortSignal) => {
+      state.looks.push(Date.now());
       await arrive(signal);
       return session();
     },
@@ -787,11 +790,24 @@ it("needs no other proof than a reply that comes late", async () => {
   f.expectStoredOnce();
 });
 
+it("reports only the receipt if the callback is stored just after the loss", async () => {
+  const f = await waiting();
+  f.state.storesAfter = 600;
+  await f.agree("dropped");
+  // Not first that the result is unknown.
+  expect(f.told()).toEqual([receipt(f)]);
+  f.expectStoredOnce();
+});
+
 it("keeps waiting if the callback was not stored", async () => {
   const f = await waiting();
   f.state.delivered = false;
   await f.agree("dropped");
-  await f.line.caller(20_000);
+  await f.line.caller(10_000);
+  const looks = f.state.looks.length;
+  await f.line.caller(10_000);
+  // The confirm cannot arrive any more, so nobody looks for it.
+  expect(f.state.looks).toHaveLength(looks);
   expect(f.line.main.closed).toBe(false);
   expect(f.transfers()).toBe(1);
   expect(f.told()).toMatchObject([{ outcome: "unavailable" }]);
