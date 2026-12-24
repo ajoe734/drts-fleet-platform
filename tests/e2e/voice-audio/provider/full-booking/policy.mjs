@@ -272,9 +272,10 @@ export const phrases = Object.freeze({
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
 });
 
-// Two speakers of the caller's synthesizer: a man and a woman. Of its 103 they
-// were the two whose answers four local recognizers wrote down whole each time,
-// after the worker's own cut. A places the calls. See the README.
+// Two speakers of the caller's synthesizer: a man (zm_080) and a woman (zf_079).
+// Of its 100 Chinese voices they were the two whose answers four local
+// recognizers wrote down whole each time, after the worker's own cut. A places
+// the calls. See the README.
 export const callerVoices = Object.freeze({ A: 93, B: 46 });
 // The synthesizer never says a sentence twice alike, so an unclear one is said
 // again. The first clear take is used, at most this many are made.

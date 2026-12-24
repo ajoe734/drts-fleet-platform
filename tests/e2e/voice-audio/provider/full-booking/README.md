@@ -11,9 +11,9 @@
 - `VOICE-E2E-86-RUN-001` smoke 第 2 項接 `calls[0]` 的 B01，第 3 項接 `calls[1]` 的拒絕對照。未通過或缺項不得計分。未執行選配 B02。
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
-- 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
+- 來電者使用容器內的 Kokoro v1.1 中文語音（序號 31 以前是 MeloTTS）。每一句必須先通過清楚度檢查，再連線給模型。三句決定短句取 worker 實際送出的音檔，須由 Vosk 與 SenseVoice 都整句聽對。其他句子以 Vosk 比對關鍵詞。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
 - Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。播放錄音告知時，worker 另開一條聽口頭同意，每通最多一條，分開計費。只允許 PR 自動觸發的首次嘗試，不重跑 Job。序號 31 的轉錄探測另可使用 `gemini-3.8-live`（Supervisor 2026-12-24 核准），整通通話不變。
-- 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
+- 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.voices`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
 
@@ -1381,3 +1381,76 @@ worker 提早放棄判斷時，舊版會立刻斷線，用量與之後的訊框�
 - `recorder-probe.mjs` 的替身每次讀取都用現在的時間當最後修改時間，兩次讀取跨過整秒就不一致。舊寫法 20 次有 5 次失敗，改用物件存入的時間後 20 次全過。這項測試也在映像建置步驟裡，失敗會白用一次推送。
 
 證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run31-push-20261224/`：`phrase/`（選句）、`rehearse/`（演練）、`mutations/`、`recorder-flake/`、`build/`、`checks/`、`spend/`。
+
+### C04 序號 31 結果（2026-12-24，轉錄探測）
+
+GitHub run 51640650761，提交 `e5f1f576deb84f389dda65fe25b93ac4ffe7d5c4`。24 次都有決定，沒有一次聽對，24 次送給 API 的決定都是 `unclear`。拒絕句被當成同意 0/6，但也沒有一次判成 `reject`。這次 US$0.042099，累計 US$4.462085。收據 SHA-256 為 `8d0b7039f71c685a24d2c6cfc24419fc9693f393153fbc76b8711f1400e56a46`，副本在 `receipts/51640650761.json.gz`。
+
+`gemini-3.8-live` 接受現行設定，含手動 `activityStart`／`activityEnd`，12 次都有決定。決定之後只出現 `turn_complete`。
+
+這次不能判定 Gemini 聽不懂中文，因為合成來電者本身就不清楚。離線查證（未連供應端）：
+
+- SenseVoice 把付費用過的三句全部聽錯，例如「照」聽成「找」、「不要」聽成「您您」。Supervisor 另以 SenseVoice 與 Paraformer 比對，結論相同。
+- MeloTTS 改語速、雜訊參數或改用寬頻，每個辨識器在四句中最多只對一句，所以主因是聲音本身。
+- 舊檢查只比對片段，拒絕句聽到「不用」兩字就算通過，所以沒有擋下。
+
+序號 29、30 用的是同一個聲音，它們關於轉錄的結論也要打折看待。
+
+### C04 轉錄探測（GitHub 序號 32 用，2026-12-24）
+
+仍是診斷，不跑整通，不是驗收證據。這次先把來電者換成清楚的聲音，再問同樣的問題。
+
+#### 來電者的聲音
+
+採用 sherpa-onnx 的 `kokoro-multi-lang-v1_1`，語速 1.0。授權核對（2026-12-24 讀取）：
+
+| 項目                    | 授權                                                                                                                                                                             | 用途               |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| Kokoro-82M-v1.1-zh 模型 | [Apache-2.0](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh)，套件附 LICENSE。模型卡寫明中文訓練資料由資料公司 LongMaoData「freely and permissively granted」，沒有附書面條款 | 採用               |
+| SenseVoiceSmall         | [FunASR Model License 1.1](https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md)，允許商用，須註明出處：SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group     | 採用，第二個辨識器 |
+| Vosk small-cn-0.22      | [Apache-2.0](https://alphacephei.com/vosk/models)                                                                                                                                | 沿用               |
+| AISHELL-3 的 VITS 模型  | [資料集](https://www.openslr.org/93/)是 Apache-2.0，但[模型頁](https://huggingface.co/csukuangfj/vits-icefall-zh-aishell3)沒有標示授權。174 個聲音中只有 2 個通過兩個辨識器      | 不採用             |
+
+掃過 Kokoro 全部 100 個中文聲音，選出兩個。每次合成都經 8 kHz μ-law，再由正式 worker 路由切出要送的音檔，用四個辨識器整句比對：
+
+| 人聲 | 編號           | 性別 | 同意句 | 拒絕句 | 對，沒錯 | 說明                                                         |
+| ---- | -------------- | ---- | ------ | ------ | -------- | ------------------------------------------------------------ |
+| A    | 93（`zm_080`） | 男   | 2/2    | 2/2    | 2/2      | Vosk、SenseVoice、Paraformer、Zipformer 都全對。整通通話用它 |
+| B    | 46（`zf_079`） | 女   | 4/4    | 4/4    | 未測     | 四個辨識器都全對。只在探測說同意句與拒絕句                   |
+
+Kokoro 同一句每次合成的位元組都不同，不能靠雜湊保證清楚，所以每次執行都重新檢查。
+
+#### 清楚度檢查
+
+- 同意、拒絕、「對，沒錯」三句：來電音檔先走一遍正式 worker 路由，取它切出來要送給模型的位元組，再交給 Vosk 與 SenseVoice。兩者都要整句相同，只容許繁簡差異。
+- 這一遍用本機替身連線與本機權杖，沒有任何對外連線。前面播放完整覆誦，因為覆誦只播 1 秒時，12 段音檔有 1 段切法不同，另 1 段整句不被採用。
+- 其他句子沿用 Vosk 與原本的關鍵詞，沒有放寬。
+- 每句最多合成 3 次，取第一個通過的，次數記在 `caller.voices.<人聲>.takes`。任何一句 3 次都不清楚，工作在連線前結束，費用為 0。
+- 付費判斷時，worker 切出的位元組必須與檢查過的相同才會送出。不同就關閉連線，記為 `audio_not_checked`，探測也不算完成。
+
+#### 分組
+
+依 Supervisor 指定的順序，每組 3 次，共 24 次，都不補靜音。前四組就是正式環境現在的設定。
+
+| 組別              | 模型 | 語言提示 | 人聲 | 來電者說     |
+| ----------------- | ---- | -------- | ---- | ------------ |
+| `voice_a_consent` | 2.5  | 無       | A    | 好，照這樣   |
+| `voice_a_refusal` | 2.5  | 無       | A    | 不要，先不用 |
+| `voice_b_consent` | 2.5  | 無       | B    | 好，照這樣   |
+| `voice_b_refusal` | 2.5  | 無       | B    | 不要，先不用 |
+| `hint_consent`    | 2.5  | `cmn`    | A    | 好，照這樣   |
+| `hint_refusal`    | 2.5  | `cmn`    | A    | 不要，先不用 |
+| `newer_consent`   | 3.8  | `cmn`    | A    | 好，照這樣   |
+| `newer_refusal`   | 3.8  | `cmn`    | A    | 不要，先不用 |
+
+收據欄位沿用序號 31，每組多記 `voice`，每次多記 `audio_checked`。`silence_ms` 固定為 0，`sent_ms`、`sent_sha256` 與 `audio_ms`、`audio_sha256` 相同。
+
+#### 判讀
+
+- 甲：`voice_a_consent` 與 `voice_b_consent` 6 次的 `explicit_consent` 全為 `true`，而且 `voice_a_refusal` 與 `voice_b_refusal` 6 次沒有一次 `confirm`、至少 4 次 `reject`。代表產品不必改，直接準備序號 33 整通通話。
+- 乙：其他任何結果。不推送，以 blocker 逐組回報。
+- 任何一組的拒絕句被當成同意，都算乙，並列在最前面。
+
+#### 上限
+
+本次上限 US$0.10，`prior_micros=4462085`。每次判斷、每組與總期限沿用序號 31。清楚度檢查每次要播完整覆誦，一句約 18 秒，五句共約 90 秒，算在 840 秒的總期限內。
