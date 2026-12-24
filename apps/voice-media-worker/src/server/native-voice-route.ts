@@ -24,6 +24,7 @@ import type {
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../providers/native-voice/gemini-live-duplex-session";
+import { isExplicitConsent } from "../providers/native-voice/spoken-consent";
 import { isStrictVoiceMediaEnvironment } from "./environment";
 import type { GetSessionResult, VoiceApiClient } from "./voice-api-client";
 import {
@@ -1519,7 +1520,10 @@ export class NativeVoiceCallRoute {
       case "response_started":
         this.responseConnectionGeneration = this.providerGeneration();
         this.activeResponseId = event.responseId;
-        if (event.promptRef && this.repeatedQuestion?.promptRef === event.promptRef)
+        if (
+          event.promptRef &&
+          this.repeatedQuestion?.promptRef === event.promptRef
+        )
           this.repeatedQuestion.responseId = event.responseId;
         this.confirmedSentAudioMs = 0;
         if (this.options.outputAuthority) {
@@ -3367,6 +3371,8 @@ export function createPbxNativeAttachGate(
 // ---------------------------------------------------------------------------
 
 const RECORDING_CONSENT_DECISION_TIMEOUT_MS = 10_000;
+/** The whole answer window (`ANSWER_TIMEOUT_MS`, `pbx-recording-consent.ts`). */
+const MAX_RECORDING_CONSENT_AUDIO_BYTES = 12 * INBOUND_G711_SAMPLE_RATE_HZ;
 /** `ConfirmationEchoReference.recordSent` (`confirmation-echo-reference.ts`'s
  * own `FRAME`) strictly requires exactly 160-byte (20 ms @ 8 kHz G.711)
  * frames and self-disposes -- silently disabling echo filtering for the
@@ -3411,11 +3417,6 @@ export interface RecordingConsentNoticeWindow {
 export interface RecordingConsentDecision {
   readonly granted: boolean;
   readonly utterance: VoiceUtteranceEvidence;
-}
-
-interface RecordingConsentSegment {
-  audio: Uint8Array;
-  length: number;
 }
 
 /**
@@ -3497,16 +3498,22 @@ export function createRecordingConsentConfirmationSlot(
   const pendingAudio: Uint8Array[] = [];
   let inSpeech = false;
   let confirmationSilenceMs = Infinity;
-  let segment: RecordingConsentSegment | undefined;
+  // All that was heard since the last judgment, quiet packets included. A 不
+  // below the VAD threshold must reach the next one together with its 同意.
+  const unjudged = new Uint8Array(MAX_RECORDING_CONSENT_AUDIO_BYTES);
+  let unjudgedLength = 0;
+  /** Bytes since the onset of the answer being collected, if there is one. */
+  let answerLength: number | undefined;
   let dispatching = false;
-  // The notice cannot be repeated here. Once the caller said something that
-  // was not judged in full, or that only the model took for consent, no later
-  // 好 stands alone. A refusal and the keypad still count.
+  // The notice cannot be repeated here. Once the caller may have said something
+  // that was not judged in full, or that only the model took for consent, no
+  // later 好 stands alone. A refusal and the keypad still count.
   let consentBlocked = false;
-  // The last second before an onset, as received. A quiet 不 leads into 同意.
-  const lead: Uint8Array[] = [];
   let quietSinceOpenMs = 0;
-  let strayPackets = 0;
+  let echoPackets = 0;
+  const quietLevels: number[] = [];
+  let audibleWhileJudged = MIN_AUDIBLE_LEVEL;
+  let heardWhileJudged = 0;
   let inputSequence = 0;
   let unsubscribeEvents: (() => void) | undefined;
   let resolveResult: (value: RecordingConsentDecision | undefined) => void;
@@ -3535,6 +3542,7 @@ export function createRecordingConsentConfirmationSlot(
     if (closed) return;
     closed = true;
     pendingAudio.length = 0;
+    unjudged.fill(0);
     unsubscribeSessionReady();
     unsubscribeEvents?.();
     try {
@@ -3558,11 +3566,16 @@ export function createRecordingConsentConfirmationSlot(
     },
   );
 
-  function dispatchDecision(finished: RecordingConsentSegment): void {
-    if (closed) {
-      dispatching = false;
-      return;
-    }
+  function dispatchDecision(): void {
+    const audio = unjudged.slice(0, unjudgedLength);
+    clearUnjudged();
+    dispatching = true;
+    heardWhileJudged = 0;
+    quietLevels.sort((a, b) => a - b);
+    audibleWhileJudged = Math.max(
+      MIN_AUDIBLE_LEVEL,
+      CALLER_OVER_ECHO * (quietLevels[quietLevels.length >> 1] ?? 0),
+    );
     const requestId = randomUUID();
     const cancel = new AbortController();
     const requestSignal = AbortSignal.any([
@@ -3603,6 +3616,7 @@ export function createRecordingConsentConfirmationSlot(
         settled = true;
         const { decision } = proposal.proposal.args;
         const finish = (heard?: string) => {
+          if (closed) return;
           const granted =
             decision === "confirm" &&
             !consentBlocked &&
@@ -3643,10 +3657,10 @@ export function createRecordingConsentConfirmationSlot(
             dispatching = false;
           }
         };
+        const transcript = async () =>
+          duplexSession.confirmationTranscript?.(proposal.callId);
         if (decision === "confirm" && !consentBlocked)
-          void Promise.resolve(
-            duplexSession.confirmationTranscript?.(proposal.callId),
-          ).then(finish, () => finish());
+          void transcript().then(finish, () => finish());
         else finish();
       },
     );
@@ -3655,7 +3669,10 @@ export function createRecordingConsentConfirmationSlot(
       "abort",
       () => {
         unsubscribe();
-        if (!settled) dispatching = false;
+        if (settled) return;
+        // Whatever the caller said, nothing judged it.
+        consentBlocked = true;
+        dispatching = false;
       },
       { once: true },
     );
@@ -3669,22 +3686,19 @@ export function createRecordingConsentConfirmationSlot(
       duplexSession.requestConfirmationDecision?.(
         {
           requestId,
-          audio: finished.audio.slice(0, finished.length),
+          audio,
           instructions: recordingConsentInstructions(proposalRef),
         },
         requestSignal,
       );
     } catch {
-      settled = true;
       cancel.abort();
-      dispatching = false;
-    } finally {
-      finished.audio.fill(0);
     }
   }
 
   function processChunk(chunk: Uint8Array): void {
-    const assessment = vad.assessPcm16(muLawToPcm16(chunk));
+    const pcm = muLawToPcm16(chunk);
+    const assessment = vad.assessPcm16(pcm);
     const frameDurationMs =
       (chunk.byteLength / INBOUND_G711_SAMPLE_RATE_HZ) * 1_000;
     const turnGapMs =
@@ -3693,79 +3707,61 @@ export function createRecordingConsentConfirmationSlot(
     confirmationSilenceMs = assessment.speechCandidate
       ? 0
       : confirmationSilenceMs + frameDurationMs;
-    if (
-      assessment.speechCandidate &&
-      (assessment.likelyEcho || !assessment.echoChecked)
-    ) {
-      // Never trim an uncertain or reflected syllable into a decision.
-      dropSegment();
-    }
-    const callerSpeech = assessment.speechCandidate && !assessment.likelyEcho;
-    if (callerSpeech) {
+    const unchecked = assessment.speechCandidate && !assessment.echoChecked;
+    const echo = assessment.speechCandidate && assessment.likelyEcho;
+    // Never trim an uncertain or reflected syllable into a decision.
+    if (unchecked || (echo && answerLength !== undefined)) dropUnjudged();
+    // A short echo of the notice is no answer. A longer one may hide one.
+    if (echo && ++echoPackets >= MIN_WORD_PACKETS) consentBlocked = true;
+    if (assessment.speechCandidate && !echo) {
       // Without a pause since the slot opened, the answer may have begun
       // earlier. While another answer is judged, this one may take it back.
       if (quietSinceOpenMs < turnGapMs || dispatching) consentBlocked = true;
       quietSinceOpenMs = Infinity;
-      if (!inSpeech) {
-        inSpeech = true;
-        if (
-          startsUtterance &&
-          assessment.echoChecked &&
-          !segment &&
-          !dispatching &&
-          duplexSession.requestConfirmationDecision &&
-          duplexSession.isConnected()
-        ) {
-          segment = {
-            audio: new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES),
-            length: 0,
-          };
-          for (const packet of lead) {
-            segment.audio.set(packet, segment.length);
-            segment.length += packet.length;
-          }
-          lead.length = 0;
-        }
-      }
+      if (
+        !inSpeech &&
+        startsUtterance &&
+        !unchecked &&
+        answerLength === undefined &&
+        !dispatching &&
+        duplexSession.requestConfirmationDecision &&
+        duplexSession.isConnected()
+      )
+        answerLength = 0;
+      inSpeech = true;
     } else {
       inSpeech = false;
       quietSinceOpenMs += frameDurationMs;
     }
-    if (!segment) {
-      if (callerSpeech && ++strayPackets >= MIN_WORD_PACKETS)
+    const level = audibleLevel(pcm);
+    if (dispatching) {
+      if (level >= audibleWhileJudged && ++heardWhileJudged >= MIN_WORD_PACKETS)
         consentBlocked = true;
-      lead.push(
-        assessment.speechCandidate && assessment.likelyEcho
-          ? new Uint8Array(chunk.length).fill(0xff)
-          : chunk.slice(),
-      );
-      if (lead.length > MAX_LEAD_PACKETS) lead.shift();
-      return;
-    }
+    } else if (!assessment.speechCandidate) quietLevels.push(level);
+    if (unjudgedLength + chunk.length > unjudged.length) dropUnjudged();
+    if (echo || unchecked)
+      unjudged.fill(0xff, unjudgedLength, unjudgedLength + chunk.length);
+    else unjudged.set(chunk, unjudgedLength);
+    unjudgedLength += chunk.length;
+    if (answerLength === undefined) return;
+    answerLength += chunk.length;
     if (
       !duplexSession.isConnected() ||
-      segment.length + chunk.length > segment.audio.length
-    ) {
-      dropSegment();
-      return;
-    }
-    // Keep quiet packets as they are. What the transcription hears in them
-    // can only turn a consent into something else.
-    segment.audio.set(chunk, segment.length);
-    segment.length += chunk.length;
-    if (confirmationSilenceMs >= turnGapMs) {
-      const finished = segment;
-      segment = undefined;
-      dispatching = true;
-      dispatchDecision(finished);
-    }
+      answerLength > MAX_CONFIRMATION_INPUT_BYTES
+    )
+      dropUnjudged();
+    else if (confirmationSilenceMs >= turnGapMs) dispatchDecision();
   }
 
-  /** The caller did say something, but nothing will judge it. */
-  function dropSegment(): void {
-    if (!segment) return;
-    segment.audio.fill(0);
-    segment = undefined;
+  function clearUnjudged(): void {
+    unjudged.fill(0);
+    unjudgedLength = 0;
+    answerLength = undefined;
+  }
+
+  /** The caller may have said something that nothing will judge. */
+  function dropUnjudged(): void {
+    clearUnjudged();
     consentBlocked = true;
   }
 

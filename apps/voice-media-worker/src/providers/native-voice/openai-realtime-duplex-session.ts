@@ -712,8 +712,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         tools: getRealtimeVoiceTools(
           this.availableVerificationMethods
             ? {
-                availableVerificationMethods:
-                  this.availableVerificationMethods,
+                availableVerificationMethods: this.availableVerificationMethods,
               }
             : undefined,
         ),
