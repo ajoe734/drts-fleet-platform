@@ -32,6 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from github_job_reconciliation import reconcile_contradictory_action_checks
 from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
@@ -1231,6 +1232,37 @@ def _status_check_rollup_malformed(checks: Any) -> bool:
     return False
 
 
+def note_job_row_checks(
+    config: dict[str, Any], entry: dict[str, Any], task_id: Any, pr_number: int, observation: dict[str, Any],
+) -> None:
+    """Log how contradictory check rows were judged, once per distinct result.
+
+    GitHub can leave such a row unresolved for days, so logging every sync
+    would only repeat the same line.
+    """
+    results = observation.get("jobReconciliation")
+    if not results:
+        entry.pop("job_row_checks", None)
+        return
+    noted = {"head_sha": observation.get("headRefOid"), "results": results}
+    if entry.get("job_row_checks") == noted:
+        return
+    entry["job_row_checks"] = noted
+    write_activity_log(
+        config,
+        {
+            "type": "github_candidate_job_row_checked",
+            "task_id": task_id,
+            "message": f"PR #{pr_number} has check rows in flight with a passing conclusion: " + "; ".join(
+                f"run {row['run_id']} job {row['job_id']} {'settled' if row['verified'] else 'kept'}, {row['reason']}"
+                + (f" ({row['unmet_condition']})" if row.get("unmet_condition") else "")
+                for row in results
+            ),
+            "github_pr": pr_number,
+        },
+    )
+
+
 def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     data = gh_json(
         [
@@ -1412,7 +1444,10 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
         except GitHubBusError:
             # Missing provenance cannot prove either supersession or a pass.
             data["workflowRunLookupFailed"] = True
-    return data
+    # The only place a row in flight with a SUCCESS conclusion can be settled:
+    # `candidate_ci_status` and the recovery check both read this result
+    # (DEV-FIX-E470FC841BC83344).
+    return reconcile_contradictory_action_checks(repo, data, gh_json_fn=gh_json)
 
 
 def action_run_id(check: dict[str, Any]) -> int | None:
@@ -2558,6 +2593,8 @@ def reconcile_candidate_lifecycle(
             # (DEV-FIX-1992273A4B060926 F1d).
             note_workflow_run_lookup_failure(config, unverified_candidates, task.get("id"), number)
             continue
+        note_job_row_checks(
+            config, task_bus_entry(bus_state, str(task["id"])), task["id"], number, observation)
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         # Only an actually-MERGED PR with a well-formed commit oid is merge
