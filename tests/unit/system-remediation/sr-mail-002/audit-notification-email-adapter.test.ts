@@ -1,8 +1,16 @@
+import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const apiRequire = createRequire(
+  new URL("../../../../apps/api/package.json", import.meta.url),
+);
+apiRequire("reflect-metadata");
+const { Module } = apiRequire("@nestjs/common");
+const { NestFactory } = apiRequire("@nestjs/core");
 
 import {
   AuditNotificationEmailAdapter,
@@ -335,5 +343,120 @@ describe("SR-MAIL-002 approval-notification email delivery", () => {
     expect(listed[0]?.approvalRequestId).toBe("approval-list-2");
     listed[0]!.status = "unavailable";
     expect(adapter.listDeliveries()[0]?.status).toBe("sent");
+  });
+
+  it("annotates constructor with @Optional() and @Inject(NotificationDeliveryService) for NestJS DI resolution", () => {
+    const selfParams: Array<{ index: number; param: unknown }> =
+      Reflect.getMetadata("self:paramtypes", AuditNotificationEmailAdapter) ||
+      [];
+    const optionalParams: number[] =
+      Reflect.getMetadata(
+        "optional:paramtypes",
+        AuditNotificationEmailAdapter,
+      ) || [];
+
+    expect(
+      selfParams.some(
+        (p) => p.index === 0 && p.param === NotificationDeliveryService,
+      ),
+    ).toBe(true);
+    expect(optionalParams).toContain(0);
+  });
+
+  it("resolves and injects NotificationDeliveryService when instantiated in a NestJS DI container", async () => {
+    const transport = acceptingTransport();
+    const mockService = deliveryService(transport);
+
+    @Module({
+      providers: [
+        {
+          provide: NotificationDeliveryService,
+          useValue: mockService,
+        },
+        AuditNotificationEmailAdapter,
+      ],
+    })
+    class TestModule {}
+
+    const appCtx = await NestFactory.createApplicationContext(TestModule, {
+      logger: false,
+    });
+    try {
+      const resolved = appCtx.get(AuditNotificationEmailAdapter);
+      const moduleDeliveryService = appCtx.get(NotificationDeliveryService);
+      expect(resolved).toBeDefined();
+      expect(
+        (resolved as unknown as { deliveryService: unknown }).deliveryService,
+      ).toBe(moduleDeliveryService);
+      expect(
+        (resolved as unknown as { deliveryService: unknown }).deliveryService,
+      ).toBe(mockService);
+
+      const requiredTemplates = [
+        "new_request",
+        "approaching_timeout",
+        "approved",
+        "rejected",
+      ] as const;
+      let firstNewRequest: Awaited<ReturnType<typeof resolved.send>> | null =
+        null;
+      for (const templateKey of requiredTemplates) {
+        const record = await resolved.send(
+          message({
+            templateKey,
+            approvalRequestId: `approval-di-${templateKey}`,
+          }),
+        );
+        expect(record.status).toBe("sent");
+        expect(record.errorCode).toBeNull();
+        expect(record.errorCode).not.toBe("notification_outbox_unavailable");
+        if (templateKey === "new_request") {
+          firstNewRequest = record;
+        }
+      }
+      expect(transport.send).toHaveBeenCalledTimes(4);
+
+      const retry = await resolved.send(
+        message({
+          templateKey: "new_request",
+          approvalRequestId: "approval-di-new_request",
+        }),
+      );
+      expect(transport.send).toHaveBeenCalledTimes(4);
+      expect(retry.deliveryId).toBe(firstNewRequest!.deliveryId);
+      expect(retry.sentAt).toBe(firstNewRequest!.sentAt);
+    } finally {
+      await appCtx.close();
+    }
+  });
+
+  it("degrades to unavailable without bootstrap crash in a NestJS DI container when NotificationDeliveryService is null", async () => {
+    @Module({
+      providers: [
+        {
+          provide: NotificationDeliveryService,
+          useValue: null,
+        },
+        AuditNotificationEmailAdapter,
+      ],
+    })
+    class UnconfiguredModule {}
+
+    const appCtx = await NestFactory.createApplicationContext(
+      UnconfiguredModule,
+      { logger: false },
+    );
+    try {
+      const resolved = appCtx.get(AuditNotificationEmailAdapter);
+      const record = await resolved.send(message());
+      expect(record).toMatchObject({
+        status: "unavailable",
+        sentAt: null,
+        messageId: null,
+        errorCode: "notification_outbox_unavailable",
+      });
+    } finally {
+      await appCtx.close();
+    }
   });
 });
