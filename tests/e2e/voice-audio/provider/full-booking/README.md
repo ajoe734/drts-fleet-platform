@@ -2,7 +2,7 @@
 
 初版基準為 `e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`。2026-12-15 為重驗 #4006，已併入 `origin/dev` 的 `0f712b9ed5c8ae03e966f54e05e14f240fd1d413`。
 這是 B01 即時叫車及同一路程拒絕的兩通合成測試。候選 SHA 取 PR head，合併點另計。
-只有 [PR 工作流程](../../../../../.github/workflows/voice-full-booking-sim.yml) 執行通話。不要在 VM 啟動容器、媒體或產品服務。
+只有 [PR 工作流程](../../../../../.github/workflows/voice-full-booking-sim.yml) 會撥打付費通話。推送前先在本機執行 [`walkthrough/run.sh`](walkthrough/run.sh)，不連網、不花錢，走完同樣的兩通。
 
 ## 驗收位置與邊界
 
@@ -679,3 +679,40 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 | 以唯讀 `gh` 模擬序號 28（線上、全部過期各一） | 都得到 `prior_micros=4023804`，兩通都允許                                  |
 
 以上都是本機離線結果。尚未推送，也沒有新的付費執行。
+
+### C04 推送序號 28 前的離線全程走查（2026-12-24，尚未推送）
+
+已併入 `origin/dev` 的 `2c8a75117`，含 #4453（覆誦長度）與 #4460（靜音保底）。同一映像離線走兩通，結果 B01 走不到派單，原因在產品，因此沒有推送。
+
+#### 走查方式
+
+`walkthrough/run.sh` 用付費 Job 的映像與未改的 `entry.sh`、`run.mjs`。worker、API、PostgreSQL 遷移、來電者、判定都是同一份，容器只有 loopback 網路。只換掉容器連不到的東西：
+
+- Vertex WebSocket 換成 `walkthrough/gemini.mjs`。它用 Vosk 辨識實際收到的來電者聲音，再依固定步驟呼叫工具，不知道正在跑哪一通。
+- Google 公鑰與 metadata token 換成本機身分服務。API 仍驗簽章、issuer、audience 與 principal。
+- `walkthrough/dispatch.mjs` 只記派單結果的固定代碼。設 `WALKTHROUGH_RECORDER=1` 時，在第一次派單被擋後補一份合成的錄音完成紀錄，用來看後面還有沒有別的問題。這種執行不能當成派單通過的證據。
+
+它不能證明真模型會怎麼選工具、怎麼判斷，也不能證明 Cloud Run 上的速度。
+
+#### 產品問題：語音訂單在通話中無法派單
+
+確認後訂單、收據、確認都正確，但 `request_dispatch` 失敗，代碼是 `DISPATCH_COMPLIANCE_BLOCKED`，擋下的關卡是 `recording`：
+
+1. 確認工具建立的訂單標成 `recording_pending`，電話訂單在 `recordingId` 綁定前一律不能派（`buildRecordingGate`）。
+2. 整通錄音要掛斷後才能完成。SD §8 要求改用「已封閉的確認片段」在通話中放行，但這條路徑沒有讀 checkpoint。
+3. runner 只試 5 次，間隔 2、4、8、16 秒。確認後約 31 秒工作就變成 `failed`，之後綁定錄音也不會重新排入，只剩人工修復。
+
+第 3 點與本測試環境無關：來電者確認後再講半分鐘，或錄音晚一點完成，訂單就不會自動派出。補上合成錄音後，下一次重試就派出，也產生司機任務。
+
+本環境（`ari_loopback`）沒有錄音來源，所以推送序號 28 時，B01 一定失敗。
+
+#### 隨產品更新調整的部分
+
+- `readback-observation.mjs` 認得 worker 新的中止原因（`caller_spoke`、`superseded`、`stalled`），並記錄覆誦失敗與重試次數。worker 自己的固定提示不算覆誦。
+- `provider-trace.mjs` 認得 7 種新提示。離線測試會比對產品的提示清單，少一種就失敗。
+- 由 worker 發出的轉人工與撤回，不再算成來電者的決定。`diagnostics.handoff_requests` 記錄時間、來源與結果。
+- 一進入轉人工，來電端立即停止並判失敗。
+- `renders` 每列加上 `summary`，區分確認內容與固定提示。
+- `answer-probe.mjs` 可用 `VOICE_CLIPS` 目錄內的 `summary.ulaw` 播放真正的覆誦音檔。
+
+替身語速 240 只讓 espeak 接近來電者的語速。正式 Google TTS 的語速沒有量測過，不能由本測試推論覆誦長度的問題已修好。

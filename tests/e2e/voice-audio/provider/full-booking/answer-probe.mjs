@@ -4,11 +4,12 @@
 // provider's replies, the HTTP peer with its slot, and the RTP sockets.
 // No network, database, model or cost. Run it by hand, not in the image build:
 //   TSX_TSCONFIG_PATH=.../loader.json node --import tsx --test answer-probe.mjs
-// VOICE_CLIPS may name a directory with the real confirm.ulaw and reject.ulaw.
+// VOICE_CLIPS may name a directory with the real confirm.ulaw and reject.ulaw,
+// and with the summary.ulaw they answer.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
 import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
@@ -23,7 +24,10 @@ import {
   formatSafeStructuredLog,
   hashOpaqueId,
 } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
+import {
+  encodeWavPcm16,
+  ulawToPcm16Le,
+} from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import { converse, verdict } from "./conversation.mjs";
 import { capture } from "./media.mjs";
@@ -67,13 +71,18 @@ const clips = new Map([
 ]);
 // Two seconds of syllable-like tones. The seeds share one synthetic voice, and
 // the worker takes an answer in the voice of its own summary for an echo.
-const summaryAudio = Buffer.from(
+const tones = Buffer.from(
   Int16Array.from({ length: 16_000 }, (_, i) => {
     const t = i / 8_000;
     const level = 6_000 * Math.abs(Math.sin(2 * Math.PI * 2 * t));
     return Math.round(level * Math.sin(2 * Math.PI * 173 * t));
   }).buffer,
 );
+const summaryFile = `${process.env.VOICE_CLIPS}/summary.ulaw`;
+const summaryAudio =
+  process.env.VOICE_CLIPS && existsSync(summaryFile)
+    ? ulawToPcm16Le(readFileSync(summaryFile))
+    : tones;
 const candidate = "a".repeat(40);
 const secret = "PRIVATE_SUMMARY_TEXT";
 

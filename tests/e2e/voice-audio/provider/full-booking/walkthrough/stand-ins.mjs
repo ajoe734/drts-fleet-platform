@@ -29,13 +29,14 @@ const clips = JSON.parse(
 );
 for (const [name, { answer }] of Object.entries(speech)) {
   const said = Buffer.from(clips[name], "base64");
-  // Lower than the caller, whose synthesizer this is. The worker takes an
-  // answer in the voice it has just played for an echo.
+  // Higher than the caller, whose synthesizer this is. The worker drops an
+  // answer that it cannot tell from anything it has played on this call. At
+  // 6800 the pickup question alone made it drop every refusal.
   const pcm = execFileSync(
     "ffmpeg",
     [
       ..."-loglevel error -f wav -i - -ac 1 -f s16le -ar 24000 -af".split(" "),
-      "asetrate=6800,aresample=24000,atempo=1.17647",
+      "asetrate=9600,aresample=24000,atempo=0.83333",
       "-",
     ],
     { input: encodeWavPcm16(ulawToPcm16Le(said)), maxBuffer: 4 * 1024 * 1024 },
