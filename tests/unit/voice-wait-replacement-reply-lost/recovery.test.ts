@@ -4,7 +4,8 @@
  * The caller waits for a human and agrees to a callback that replaces the
  * wait. The API stores both, but the reply is lost. The worker used to stop
  * the AI dialogue at its next look at the session, so the caller never heard
- * the result.
+ * the result. This caller waits for it in silence: the worker has to find out
+ * and have it told by itself, also if the API is slow to store it.
  *
  * Formal bridge, route, Gemini session, recovery, executor and API services.
  * Doubles: the provider socket, Asterisk, the HTTP boundary and the SQL
@@ -87,6 +88,8 @@ async function backend() {
     storesAfter: 0,
     lost: 0,
     stored: 0,
+    storedAt: 0,
+    onStore: undefined as (() => void) | undefined,
     /** How long the API needs to answer anything but that confirm. */
     latency: 0,
     /** Edits what the worker reads. */
@@ -213,7 +216,9 @@ async function backend() {
           outcome: "ok",
           data: { receipt_status: "succeeded" },
         });
+        state.onStore?.();
         state.stored++;
+        state.storedAt = Date.now();
         return result;
       };
       const result = state.storesAfter
@@ -259,11 +264,9 @@ async function waiting({
   const line = (call = await startCall(api, { sessionId: SID }));
   line.model = "mute";
   const outputs = (name: string): Result[] =>
-    line.wires.flatMap((wire) =>
-      wire.sent.flatMap((frame) =>
-        ((frame.toolResponse?.functionResponses ?? []) as Data[]).flatMap(
-          (reply) => (reply.name === name ? [reply.response as Result] : []),
-        ),
+    line.main.sent.flatMap((frame) =>
+      ((frame.toolResponse?.functionResponses ?? []) as Data[]).flatMap(
+        (reply) => (reply.name === name ? [reply.response as Result] : []),
       ),
     );
   /** A tool call of the main model, and what it is told. */
@@ -314,7 +317,7 @@ async function waiting({
       wire!.message(turnComplete);
       await settle();
     },
-    /** The caller agrees, and the reply never arrives. */
+    /** The caller agrees, and the reply never arrives. Says nothing else. */
     async agree(loss: Loss) {
       state.loss = loss;
       await f.say("confirm", "好");
@@ -325,7 +328,9 @@ async function waiting({
       if (loss === "timed out") await line.caller(10_000);
       await line.caller(2_000);
     },
+    /** The provider accepts the next connection as soon as it is opened. */
     async reconnect() {
+      for (let i = 0; i < 200 && line.main.closed; i++) await line.caller(100);
       await line.connect();
       await line.caller(200);
     },
@@ -345,8 +350,8 @@ async function waiting({
           toolCall.name === "respond_to_confirmation" &&
           toolCall.args.decision === "confirm",
       ),
-    /** What the model is told of the caller's last answer. */
-    answered: () =>
+    /** What the model is told of the caller's answers. */
+    told: () =>
       line.main.sent
         .map((frame) => {
           const text = String(
@@ -355,8 +360,11 @@ async function waiting({
           return text.split("[CONFIRMATION_RESULT] ")[1];
         })
         .filter((json) => json !== undefined)
-        .map((json) => JSON.parse(json) as Result)
-        .at(-1),
+        .map((json) => JSON.parse(json!) as Result),
+    transfers: () =>
+      state.requests.filter(
+        ({ toolCall }) => toolCall.name === "request_handoff",
+      ).length,
     /** What the worker asked the API for on its own. */
     reads: () =>
       state.requests
@@ -373,6 +381,12 @@ async function waiting({
       expect(f.restored()).toEqual([]);
       expect(state.writes).toEqual([]);
       expect(f.confirms()).toHaveLength(1);
+    },
+    /** Nobody but the queue, or a human asked for anew, can answer then. */
+    expectStoppedTo(next: "queue" | "human") {
+      f.expectStopped();
+      expect(f.transfers()).toBe(next === "human" ? 2 : 1);
+      expect(h.session.conversation_mode).toBe("handoff_wait");
     },
     /** One callback, and the queue left once. */
     expectStoredOnce() {
@@ -407,6 +421,22 @@ const succeeded = (f: Awaited<ReturnType<typeof waiting>>) => ({
 const registered = (f: Awaited<ReturnType<typeof waiting>>) => ({
   ...succeeded(f),
   receipt_instruction: expect.stringContaining("這筆專人回電已經登記"),
+});
+/** The reply that was lost, as the records of the API prove it. */
+const receipt = (f: Awaited<ReturnType<typeof waiting>>) => ({
+  tool: "respond_to_confirmation",
+  outcome: "ok",
+  data: {
+    proposal_ref: f.proposal,
+    task_ref: f.task,
+    operation_ref: f.operation,
+    effect: "schedule_callback",
+    receipt_status: "succeeded",
+    callback_ref: f.callbackRef(),
+    replaced_handoff_ref: f.queue,
+    receipt_instruction: expect.stringContaining("這筆專人回電已經登記"),
+  },
+  correlation_ref: expect.any(String),
 });
 const savedCallback = (f: Awaited<ReturnType<typeof waiting>>) => ({
   taskRef: f.task,
@@ -454,22 +484,57 @@ describe("the provider connection closes before the reply", () => {
     },
   );
 
-  it("waits for a confirm that is still being stored", async () => {
+  it.each([600, 1_500, 3_000, 6_000, 9_000])(
+    "waits for a confirm that is stored after %i ms",
+    async (storesAfter) => {
+      const f = await waiting();
+      f.line.model = "speaks";
+      f.state.storesAfter = storesAfter;
+      const { now } = f.line;
+      await f.agree("disconnected");
+      await f.reconnect();
+      expect(f.restored()).toEqual([registered(f)]);
+      expect(f.line.spoken().at(-1)).toBe("CONNECTION_RESTORED");
+      // Two seconds for the look, the connection and the model.
+      expect(Date.now() - f.state.storedAt).toBeLessThan(2_100);
+      await f.line.caller(20_000);
+      expect(f.line.silences(now)[0]).toBeLessThan(
+        Math.max(storesAfter + 4_000, 11_000),
+      );
+      expect(f.transfers()).toBe(1);
+      f.expectStoredOnce();
+    },
+  );
+
+  it("gives a new connection all of its time after a late callback", async () => {
     const f = await waiting();
-    f.state.storesAfter = 600;
+    f.state.storesAfter = 9_000;
     await f.agree("disconnected");
+    for (let i = 0; i < 200 && f.line.main.closed; i++)
+      await f.line.caller(100);
+    await f.line.caller(12_000);
     await f.reconnect();
     expect(f.restored()).toEqual([registered(f)]);
-    f.expectStoredOnce();
+  });
+
+  it("asks for a human if no new connection opens after the wait", async () => {
+    const f = await waiting();
+    await f.agree("disconnected");
+    await f.line.caller(20_000);
+    expect(f.line.main.closed || !f.line.route()?.isConnected()).toBe(true);
+    expect(f.transfers()).toBe(2);
+    expect(f.h.session.conversation_mode).toBe("handoff_wait");
+    expect(f.h.tasks).toHaveLength(1);
+    expect(f.confirms()).toHaveLength(1);
   });
 
   it("stops if the callback was not stored", async () => {
     const f = await waiting();
     f.state.delivered = false;
     await f.agree("disconnected");
-    f.expectStopped();
+    await f.line.caller(12_000);
+    f.expectStoppedTo("queue");
     expect(f.h.tasks).toHaveLength(0);
-    expect(f.h.session.conversation_mode).toBe("handoff_wait");
     // No proof was asked for while the wait goes on.
     expect(f.reads()).toEqual([]);
   });
@@ -477,18 +542,19 @@ describe("the provider connection closes before the reply", () => {
   it("stops if the callback was stored beside the wait", async () => {
     const f = await waiting({ replaces: false });
     await f.agree("disconnected");
-    f.expectStopped();
+    f.expectStoppedTo("queue");
     expect(f.h.tasks).toHaveLength(1);
-    expect(f.h.session.conversation_mode).toBe("handoff_wait");
   });
 
-  it("stops if the records cannot be read", async () => {
+  it("asks for a human if the records cannot be read", async () => {
     const f = await waiting();
-    f.state.readTool = () => {
-      throw new Error("503");
+    f.state.readTool = (toolCall) => {
+      if (toolCall.name !== "request_handoff") throw new Error("503");
     };
     await f.agree("disconnected");
-    f.expectStopped();
+    expect(f.transfers()).toBe(1);
+    await f.line.caller(10_000);
+    f.expectStoppedTo("human");
   });
 });
 
@@ -515,17 +581,34 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
       f.expectStoredOnce();
     });
 
-    it("tells the caller who speaks again that it is registered", async () => {
+    it("has a quiet caller told at once that it is registered", async () => {
+      const f = await waiting();
+      f.line.model = "speaks";
+      const { now } = f.line;
+      await f.agree(loss);
+      // Never that the result is unknown, and only once.
+      expect(f.told()).toEqual([receipt(f)]);
+      expect(f.line.spoken().at(-1)).toBe("CONFIRMATION_RESULT");
+      await f.line.caller(30_000);
+      // The dialogue is active again, and so is its guard against silence.
+      // The worker waits 10 s for a reply that does not come.
+      expect(f.line.silences(now)[0]).toBeLessThan(11_000);
+      expect(f.told()).toHaveLength(1);
+      expect(f.transfers()).toBe(1);
+      f.expectStoredOnce();
+    });
+
+    it("answers a further 好 with the callback that is registered", async () => {
       const f = await waiting();
       await f.agree(loss);
-      await f.say("unclear", "喂？");
-      await f.line.caller(1_000);
-      expect(f.answered()).toMatchObject({
+      const again = await f.tool("respond_to_confirmation", {
+        proposal_ref: f.proposal,
+        decision: "confirm",
+      });
+      expect(again).toMatchObject({
         outcome: "ok",
         data: {
           callback_ref: f.callbackRef(),
-          operation_ref: f.operation,
-          receipt_status: "succeeded",
           receipt_instruction:
             expect.stringContaining("這筆專人回電先前已經登記"),
         },
@@ -533,31 +616,35 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
       f.expectStoredOnce();
     });
 
-    it("holds back a tool until a late callback is proven", async () => {
-      const f = await waiting();
-      f.state.storesAfter = loss === "timed out" ? 14_000 : 4_000;
-      await f.agree(loss);
-      expect(f.state.stored).toBe(0);
-      await f.line.caller(3_000);
-      expect(f.state.stored).toBe(1);
-      expect(f.state.writes).toEqual([]);
-      const seen = f.state.requests.length;
-      expect(await f.status()).toMatchObject({ outcome: "unavailable" });
-      // Only the reads of the worker. The model's own request never ran.
-      expect(
-        f.state.requests
-          .slice(seen)
-          .every(({ context }) =>
-            context.providerCallId.startsWith("recovery_"),
-          ),
-      ).toBe(true);
-      expect(f.state.writes[0]!.tasks).toEqual([savedCallback(f)]);
-      expect(await f.status()).toMatchObject({
-        outcome: "ok",
-        data: { status: "succeeded" },
-      });
-      f.expectStoredOnce();
-    });
+    it.each([1_500, 4_000, 8_000])(
+      "has a quiet caller told of a callback stored %i ms after the loss",
+      async (late) => {
+        const f = await waiting();
+        f.line.model = "speaks";
+        f.state.storesAfter = late + (loss === "timed out" ? 10_000 : 0);
+        f.state.onStore = () => {
+          // Nothing is said or saved of a callback which is not stored yet.
+          expect(JSON.stringify(f.told())).not.toContain("登記");
+          expect(f.state.writes).toEqual([]);
+        };
+        await f.agree(loss);
+        for (let i = 0; i < 100 && !f.state.stored; i++)
+          await f.line.caller(100);
+        expect(f.state.stored).toBe(1);
+        await f.line.caller(1_100);
+        expect(f.told().at(-1)).toEqual(receipt(f));
+        expect(f.state.writes).toHaveLength(1);
+        expect(f.state.writes[0]!.tasks).toEqual([savedCallback(f)]);
+        await f.line.caller(12_000);
+        expect(f.told().filter((r) => r.outcome === "ok")).toHaveLength(1);
+        expect(await f.status()).toMatchObject({
+          outcome: "ok",
+          data: { status: "succeeded" },
+        });
+        expect(f.transfers()).toBe(1);
+        f.expectStoredOnce();
+      },
+    );
 
     it.each([
       [
@@ -572,19 +659,60 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
           result.outcome = "unavailable";
         },
       ],
-    ])("tries to read the records again after %s", async (_, readTool) => {
+    ])("holds back every tool until proof follows %s", async (_, readTool) => {
       const f = await waiting();
       f.state.readTool = readTool;
       await f.agree(loss);
       expect(f.state.writes).toEqual([]);
       expect(f.line.main.closed).toBe(false);
+      const seen = f.state.requests.length;
       expect(await f.status()).toMatchObject({ outcome: "unavailable" });
       expect(f.state.writes).toEqual([]);
+      // Only the reads of the worker. The model's own request never ran.
+      const later = f.state.requests.slice(seen);
+      expect(later).not.toEqual([]);
+      expect(
+        later.every(({ context }) =>
+          context.providerCallId.startsWith("recovery_"),
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(f.told())).not.toContain("登記");
       f.state.readTool = undefined;
-      expect(await f.status()).toMatchObject({ outcome: "unavailable" });
+      await f.line.caller(1_100);
       expect(f.state.writes).toHaveLength(1);
+      expect(f.told().at(-1)).toEqual(receipt(f));
       expect(await f.status()).toMatchObject({ outcome: "ok" });
       f.expectStoredOnce();
+    });
+
+    it("has it told if a tool of the model brings the proof", async () => {
+      const f = await waiting();
+      f.state.readTool = () => {
+        throw new Error("503");
+      };
+      await f.agree(loss);
+      f.state.readTool = undefined;
+      // Before the next look of the worker.
+      expect(await f.status()).toMatchObject({ outcome: "unavailable" });
+      expect(f.told().at(-1)).toEqual(receipt(f));
+      expect(await f.status()).toMatchObject({ outcome: "ok" });
+      await f.line.caller(5_000);
+      expect(f.told().filter((r) => r.outcome === "ok")).toHaveLength(1);
+      f.expectStoredOnce();
+    });
+
+    it("asks for a human if the proof stays out of reach", async () => {
+      const f = await waiting();
+      f.state.readTool = (toolCall) => {
+        if (toolCall.name !== "request_handoff") throw new Error("503");
+      };
+      await f.agree(loss);
+      await f.line.caller(5_000);
+      expect(f.line.main.closed).toBe(false);
+      expect(f.transfers()).toBe(1);
+      await f.line.caller(6_000);
+      f.expectStoppedTo("human");
+      expect(JSON.stringify(f.told())).not.toContain("登記");
     });
 
     it("settles it on the next connection", async () => {
@@ -602,6 +730,38 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
     });
   },
 );
+
+it("follows a late callback also after the caller says 好 again", async () => {
+  const f = await waiting();
+  f.state.storesAfter = 6_000;
+  await f.agree("dropped");
+  await f.say("confirm", "好");
+  await f.line.caller(1_000);
+  // That answer is asked about on its own, and shows nothing of the first.
+  expect(
+    f.state.requests.filter(
+      ({ toolCall }) => toolCall.name === "respond_to_confirmation",
+    ),
+  ).toHaveLength(2);
+  expect(f.state.stored).toBe(0);
+  await f.line.caller(5_000);
+  expect(f.state.stored).toBe(1);
+  expect(f.told().at(-1)).toEqual(receipt(f));
+  expect(await f.status()).toMatchObject({ outcome: "ok" });
+  f.expectStoredOnce();
+});
+
+it("no longer promises a human after the callback replaced the wait", async () => {
+  // This model never spoke, so the transfer is still to be announced.
+  const f = await waiting();
+  await f.agree("dropped");
+  await f.line.caller(12_000);
+  expect(f.line.spoken()).toContain("CALL_SILENT");
+  expect(f.line.syntheses.map(({ text }) => text)).not.toContain(
+    "已為您登記由專人協助，請在線上稍候。",
+  );
+  f.expectStoredOnce();
+});
 
 it("asks for proof if only a repeated receipt arrives", async () => {
   const f = await waiting();
@@ -631,7 +791,10 @@ it("keeps waiting if the callback was not stored", async () => {
   const f = await waiting();
   f.state.delivered = false;
   await f.agree("dropped");
+  await f.line.caller(20_000);
   expect(f.line.main.closed).toBe(false);
+  expect(f.transfers()).toBe(1);
+  expect(f.told()).toMatchObject([{ outcome: "unavailable" }]);
   expect(f.reads()).toEqual([]);
   expect(f.state.writes).toEqual([]);
   // The queue still answers, and still protects this caller from the AI.
@@ -640,8 +803,8 @@ it("keeps waiting if the callback was not stored", async () => {
   ).toMatchObject({ outcome: "ok", data: { status: "queued" } });
   expect(f.h.session.conversation_mode).toBe("handoff_wait");
   f.line.main.close();
-  await f.line.caller(1_000);
-  f.expectStopped();
+  await f.line.caller(12_000);
+  f.expectStoppedTo("queue");
 });
 
 /** Everything the API shows is true and complete, except for one thing. */
@@ -723,13 +886,14 @@ describe.each(["disconnected", "dropped"] as const)(
       expect(f.h.session.session_version).toBe(4);
       arrange(f);
       await f.agree(loss);
-      // The next look at the session, at the latest, ends the dialogue.
-      if (loss === "dropped") await f.status();
       f.expectStopped();
       return f;
     }
     it.each(RECORDS)("%s: the AI does not go on", async (_, arrange) => {
-      expect((await stops(arrange)).reads()).not.toEqual([]);
+      const f = await stops(arrange);
+      expect(f.reads()).not.toEqual([]);
+      // The queue is gone as well. The caller may not be left with nobody.
+      f.expectStoppedTo("human");
     });
     it.each(ENDED)("%s: the AI does not go on", async (_, edit) => {
       await stops(showing(edit));
@@ -739,6 +903,7 @@ describe.each(["disconnected", "dropped"] as const)(
       // Nothing is asked for on the terms of a session that is not this one.
       expect(f.reads()).toEqual([]);
       expect(f.scopesSince()).toEqual([["session_execute", "session_execute"]]);
+      expect(f.transfers()).toBe(1);
     });
   },
 );
@@ -762,7 +927,6 @@ it("stops if the worker waits in another queue than the replaced one", async () 
   });
   await f.line.caller(5_000);
   expect(f.state.stored).toBe(1);
-  await f.status();
   f.expectStopped();
   expect(f.reads()).toEqual([]);
 });

@@ -56,8 +56,10 @@ export interface NativeProviderRecoveryOptions {
 // immediately dropping the new connection. Only transport setup is retried.
 const BACKOFF_MS = [250, 500];
 const ATTEMPT_TIMEOUT_MS = 15_000;
-// As long as the route allows for a tool call.
+// As long as the route allows for a tool call. The API may still be storing a
+// confirm for that long after its reply was lost.
 const SETTLE_TIMEOUT_MS = 10_000;
+const LOOK_EVERY_MS = 1_000;
 // The prompt after a reconnect calls earlier confirmations void. This one is
 // stored, and nobody told the caller.
 const REPLACED_WAIT_INSTRUCTION =
@@ -508,11 +510,16 @@ class NativeTasks {
 
   /** The callback that this answer stores in place of the wait, if any. */
   confirmedReplacement(call: VoiceAgentToolCall) {
-    const task =
-      call.name === "respond_to_confirmation" &&
-      call.args.decision === "confirm" &&
-      this.fresh.get(call.args.proposal_ref);
-    return task && this.replacementFor(task) ? task : undefined;
+    if (
+      call.name !== "respond_to_confirmation" ||
+      call.args.decision !== "confirm"
+    )
+      return undefined;
+    const { proposal_ref: proposalRef } = call.args;
+    const task = this.fresh.get(proposalRef);
+    return task && this.replacementFor(task)
+      ? { proposalRef, task }
+      : undefined;
   }
 
   finishWait() {
@@ -1313,8 +1320,13 @@ export class NativeProviderRecovery {
   private replacement:
     | {
         readonly callId: string;
+        readonly proposalRef: string;
         readonly task: Task;
         reply: "awaited" | "lost" | "checking";
+        /** From the first look for the result, how long to go on looking. */
+        lookUntil?: number;
+        /** The API no longer keeps the caller waiting. Why is not known. */
+        waitOver?: boolean;
       }
     | undefined;
   /** The task settled that way, until a new connection is told of it. */
@@ -1330,6 +1342,8 @@ export class NativeProviderRecovery {
       prepared?: { callId: string; taskRef: string },
     ) => void,
     private readonly stop: () => void,
+    /** The callback is proven to have ended the wait. */
+    private readonly waitReplaced: () => void = () => undefined,
   ) {
     this.admittedLeg =
       binding.dialogState === "admitted" &&
@@ -1356,8 +1370,8 @@ export class NativeProviderRecovery {
     }
     const replacing = this.tasks.confirmedReplacement(call);
     // A repeated answer does not show what became of the first one.
-    if (replacing && replacing !== this.replacement?.task)
-      this.replacement = { callId, task: replacing, reply: "awaited" };
+    if (replacing && replacing.task !== this.replacement?.task)
+      this.replacement = { callId, ...replacing, reply: "awaited" };
     const pending = preparationLookup(
       this.binding.voiceSessionId,
       call,
@@ -1372,6 +1386,23 @@ export class NativeProviderRecovery {
 
   get pending() {
     return !!this.current;
+  }
+
+  /** Whether to look again for the result of a confirm whose reply was lost.
+   * Neither the caller nor the model has a reason to ask for it. */
+  get looksForReplacement() {
+    const open = this.replacement;
+    return (
+      open?.reply === "lost" &&
+      Date.now() < (open.lookUntil ?? 0) &&
+      this.live() &&
+      !this.pending
+    );
+  }
+
+  /** Nobody will answer this caller if the AI stops now. */
+  get waitOver() {
+    return this.replacement?.waitOver === true;
   }
 
   cancel() {
@@ -1445,7 +1476,7 @@ export class NativeProviderRecovery {
         this.binding = session;
         this.cancelledWaitVersion = undefined;
       } else if (unexplained) {
-        this.verifyBinding(session);
+        this.noteWaitOver(this.replacement!, session);
       } else {
         this.verifySession(session);
       }
@@ -1456,6 +1487,16 @@ export class NativeProviderRecovery {
     // recordToolResult has the records checked if the reply was lost.
     if (unexplained)
       throw new Error("The wait just ended. Retry this request.");
+  }
+
+  private noteWaitOver(
+    open: NonNullable<NativeProviderRecovery["replacement"]>,
+    session: Session,
+  ) {
+    open.waitOver = false;
+    this.verifyBinding(session);
+    requireValid(session.conversationMode === "active");
+    open.waitOver = true;
   }
 
   private endWait() {
@@ -1653,8 +1694,19 @@ export class NativeProviderRecovery {
       );
     };
     check();
-    if (this.replacement)
-      await this.settleReplacement(this.replacement, previous, signal, check);
+    if (this.replacement) {
+      await this.settleReplacement(
+        this.replacement,
+        previous,
+        signal,
+        check,
+        Date.now() + SETTLE_TIMEOUT_MS,
+      );
+      check();
+      // The new connection still gets all of its time.
+      clearTimeout(attempt.timer);
+      attempt.timer = setTimeout(this.stop, ATTEMPT_TIMEOUT_MS);
+    }
     const { session: before } = await api.getSession(voiceSessionId, signal);
     check();
     this.verifySession(before);
@@ -1795,27 +1847,57 @@ export class NativeProviderRecovery {
 
   /** Only the serial mutation queue writes. Resolve the native turn and
    * append under its new CAS version with the same capability (V0106).
-   * Never acknowledge a proposal if either step is uncertain. */
-  async persistTask(task: Task, signal: AbortSignal) {
-    const check = () => {
+   * Never acknowledge a proposal if either step is uncertain.
+   * Returns the receipt of a callback whose reply was lost, once proven. */
+  async persistTask(
+    task: Task,
+    signal: AbortSignal,
+  ): Promise<VoiceToolExecutionResult | undefined> {
+    const open = this.replacement;
+    // That confirm may only just have been stored, so look more than once.
+    if (open?.reply === "lost") return this.lookFor(open, 750);
+    const check = this.connectedCheck(signal);
+    check();
+    await this.saveChange(task, signal, check);
+    return undefined;
+  }
+
+  /** One more look, also from the mutation queue. */
+  async lookAgain() {
+    const open = this.replacement;
+    return open?.reply === "lost" ? this.lookFor(open, 0) : undefined;
+  }
+
+  private connectedCheck(signal: AbortSignal) {
+    return () => {
       signal.throwIfAborted();
       requireValid(this.live() && !this.pending && this.duplex.isConnected());
     };
-    const open = this.replacement;
-    if (open?.reply === "lost") {
-      // The deadline of that confirm may be what lost its reply.
-      signal = AbortSignal.any([
-        this.options.signal,
-        AbortSignal.timeout(SETTLE_TIMEOUT_MS),
-      ]);
-      open.reply = "checking";
-      const generation = this.duplex.getConnectionGeneration?.() ?? 0;
-      await this.settleReplacement(open, generation, signal, check);
-      open.reply = "lost";
-      return;
-    }
-    check();
-    await this.saveChange(task, signal, check);
+  }
+
+  private async lookFor(
+    open: NonNullable<NativeProviderRecovery["replacement"]>,
+    ms: number,
+  ) {
+    // The deadline of that confirm may be what lost its reply.
+    const signal = AbortSignal.any([
+      this.options.signal,
+      AbortSignal.timeout(SETTLE_TIMEOUT_MS),
+    ]);
+    const lookUntil = (open.lookUntil ??= Date.now() + SETTLE_TIMEOUT_MS);
+    open.reply = "checking";
+    const receipt = await this.settleReplacement(
+      open,
+      this.duplex.getConnectionGeneration?.() ?? 0,
+      signal,
+      this.connectedCheck(signal),
+      Date.now() + ms,
+    );
+    open.reply = "lost";
+    // Nobody answers this caller, and the AI may not go on without proof.
+    if (!receipt && this.replacement === open)
+      requireValid(!open.waitOver || Date.now() < lookUntil);
+    return receipt;
   }
 
   private async saveChange(task: Task, signal: AbortSignal, check: () => void) {
@@ -1839,43 +1921,71 @@ export class NativeProviderRecovery {
     generation: number,
     signal: AbortSignal,
     check: () => void,
+    until: number,
+  ): Promise<VoiceToolExecutionResult | undefined> {
+    const { task } = open;
+    const usable = () => {
+      try {
+        check();
+        // A new connection may have settled it meanwhile.
+        return this.replacement === open;
+      } catch {
+        return false;
+      }
+    };
+    let proof: Awaited<ReturnType<typeof this.proveReplacement>>;
+    for (let wait = 250; ; wait = Math.min(2 * wait, LOOK_EVERY_MS)) {
+      proof = await this.proveReplacement(open, generation, signal, usable);
+      if (proof) break;
+      if (!usable() || Date.now() + wait > until) return undefined;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    this.endWait();
+    this.settledRef = task.taskRef;
+    this.waitReplaced();
+    // Verifies the session again, now as one that no longer waits.
+    await this.saveChange(task, signal, check);
+    // The reply that was lost.
+    return {
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: {
+        proposal_ref: open.proposalRef,
+        task_ref: task.taskRef,
+        operation_ref: task.operationRef,
+        effect: "schedule_callback",
+        receipt_status: "succeeded",
+        ...proof,
+        receipt_instruction: REPLACED_WAIT_INSTRUCTION,
+      },
+      correlation_ref: `settled_${randomUUID()}`,
+    };
+  }
+
+  private async proveReplacement(
+    open: NonNullable<NativeProviderRecovery["replacement"]>,
+    generation: number,
+    signal: AbortSignal,
+    usable: () => boolean,
   ) {
     const { api } = this.options;
     const { task } = open;
     const ask = async <T>(request: Promise<T>) => {
-      try {
-        const reply = await request;
-        check();
-        // A new connection may have settled it meanwhile.
-        return this.replacement === open ? reply : undefined;
-      } catch {
-        return undefined;
-      }
+      const reply = await request.catch(() => undefined);
+      return usable() ? reply : undefined;
     };
     const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
       this.binding;
-    let session: Session | undefined;
-    // That confirm may still be running, so look again.
-    for (const delay of [0, ...BACKOFF_MS]) {
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-      session = (await ask(api.getSession(voiceSessionId, signal)))?.session;
-      if (session?.conversationMode !== "handoff_wait") break;
-    }
+    const session = (await ask(api.getSession(voiceSessionId, signal)))
+      ?.session;
     if (!session || session.conversationMode === "handoff_wait") return;
-    this.verifyBinding(session);
+    this.noteWaitOver(open, session);
     const handoffRef = this.tasks.replacementFor(task);
     requireValid(
-      session.conversationMode === "active" &&
-        validRef(task.operationRef) &&
+      validRef(task.operationRef) &&
         validRef(handoffRef) &&
         handoffRef === this.waitingRef,
     );
-    const binding = {
-      voiceSessionId,
-      resourceScopeId,
-      routeProfileVersion,
-      leaseEpoch,
-    };
     const calls = [
       {
         name: "get_operation_status",
@@ -1886,7 +1996,10 @@ export class NativeProviderRecovery {
     const capability = await ask(
       api.issueCapability(
         {
-          ...binding,
+          voiceSessionId,
+          resourceScopeId,
+          routeProfileVersion,
+          leaseEpoch,
           scopes: [
             "session_execute",
             ...calls.map(({ name }) => scopeForVoiceTool(name)),
@@ -1923,10 +2036,7 @@ export class NativeProviderRecovery {
       operation.result,
     );
     requireValid(status === "succeeded" && validRef(resource_ref));
-    this.endWait();
-    this.settledRef = task.taskRef;
-    // Verifies the session again, now as one that no longer waits.
-    await this.saveChange(task, signal, check);
+    return { callback_ref: resource_ref, replaced_handoff_ref: handoffRef };
   }
 
   /** A read-only tool call of the worker itself. */

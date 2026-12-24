@@ -34,7 +34,7 @@ import {
 
 type Result = VoiceToolExecutionResult;
 type Data = Record<string, unknown>;
-type Loss = "disconnected" | "dropped" | "overtaken";
+type Loss = "disconnected" | "dropped" | "overtaken" | "timed out";
 
 describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
   "a callback replaced the wait and its reply was lost (real PostgreSQL)",
@@ -284,8 +284,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           await f.say("confirm", "好");
           await until(() => state.lost > count, "lost reply");
           if (loss === "overtaken") await line.caller(300, 2_000);
+          if (loss === "timed out") await line.caller(10_000);
           await line.caller(3_000);
-          expect(state.stored !== undefined).toBe(state.delivered);
+          if (state.delivered)
+            await until(() => state.stored !== undefined, "stored callback");
+          else expect(state.stored).toBeUndefined();
         },
         /** Not by the callback. */
         async cancelWait() {
@@ -300,6 +303,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           });
         },
         async reconnect() {
+          await until(() => !line.main.closed, "next connection");
           await line.connect();
           await until(() => f.restored().length > 0, "restored dialogue");
         },
@@ -323,6 +327,10 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               toolCall.name === "respond_to_confirmation" &&
               toolCall.args.decision === "confirm",
           ),
+        transfers: () =>
+          state.requests.filter(
+            ({ toolCall }) => toolCall.name === "request_handoff",
+          ).length,
         /** The receipts that the model is told to tell the caller. */
         receipts: () =>
           line.main.sent.flatMap((frame) => {
@@ -416,7 +424,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     });
 
     describe.concurrent("the dialogue goes on", () => {
-      it.each([0, 700])(
+      it.each([0, 700, 3_000, 7_000])(
         "on a new connection, if the callback is stored after %i ms",
         (storesAfter) =>
           during(async (f) => {
@@ -442,34 +450,70 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           })(),
       );
 
-      it.each(["dropped", "overtaken"] as const)(
-        "on the same connection after a reply was %s",
-        (loss) =>
+      // The caller says nothing more, and neither does the model by itself.
+      it.each([
+        ["dropped", 0],
+        ["dropped", 2_000],
+        ["dropped", 6_000],
+        ["overtaken", 0],
+        ["overtaken", 2_000],
+        ["timed out", 0],
+        ["timed out", 13_000],
+      ] as const)(
+        "on the same connection, if the reply was %s and stored after %i ms",
+        (loss, storesAfter) =>
           during(async (f) => {
+            f.line.model = "speaks";
+            f.state.storesAfter = storesAfter;
+            const { now } = f.line;
             await f.agree(loss);
-            const callbackRef = await expectStoredOnce(f);
-            expect(await f.snapshots()).toBe(1);
-            await f.say("unclear", "喂？");
+            const stored = Date.now();
             await f.until(() => f.receipts().length > 0, "receipt");
+            expect(Date.now() - stored).toBeLessThan(4_000);
+            const callbackRef = await expectStoredOnce(f);
             expect(f.receipts()).toMatchObject([
               {
                 callback_ref: callbackRef,
+                operation_ref: f.operation,
+                replaced_handoff_ref: f.queue,
                 receipt_status: "succeeded",
                 receipt_instruction:
-                  expect.stringContaining("這筆專人回電先前已經登記"),
+                  expect.stringContaining("這筆專人回電已經登記"),
               },
             ]);
-            await expectStoredOnce(f);
+            expect(await f.snapshots()).toBe(1);
+            await f.line.caller(2_000);
+            // Ten seconds for a reply that does not come, then the model.
+            expect(f.line.silences(now)[0]).toBeLessThan(12_000);
             expect(await f.status()).toMatchObject({
               outcome: "ok",
               data: { status: "succeeded", resource_ref: callbackRef },
             });
+            expect(f.receipts()).toHaveLength(1);
             f.line.main.close();
-            await f.line.caller(1_000);
             await f.reconnect();
             expect(f.restored()).toEqual([restoredCallback(f, callbackRef)]);
+            expect(f.transfers()).toBe(1);
             await expectStoredOnce(f);
           })(),
+      );
+
+      it(
+        "if the caller says 好 again while the callback is being stored",
+        during(async (f) => {
+          f.state.storesAfter = 7_000;
+          f.state.loss = "dropped";
+          await f.say("confirm", "好");
+          await f.until(() => f.state.lost > 0, "lost reply");
+          await f.line.caller(1_500);
+          await f.say("confirm", "好");
+          await f.line.caller(1_000);
+          expect(f.state.stored).toBeUndefined();
+          await f.until(() => f.receipts().length > 0, "receipt");
+          const callbackRef = await expectStoredOnce(f);
+          expect(f.receipts()).toMatchObject([{ callback_ref: callbackRef }]);
+          expect(await f.status()).toMatchObject({ outcome: "ok" });
+        }),
       );
     });
 
@@ -499,7 +543,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         );
 
         it(
-          "and the AI does not go on if something else then ends the wait",
+          "and the AI asks for a human if something else then ends the wait",
           during(async (f) => {
             f.state.delivered = false;
             await f.agree("dropped");
@@ -507,11 +551,19 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             await f.cancelWait();
             const { length } = f.state.requests;
             f.line.tool("get_operation_status", { operation_ref: f.operation });
+            await f.until(() => f.transfers() > 1, "another transfer");
             await f.line.caller(1_000);
             await f.expectStopped();
             // The lost confirm belongs to a preview that no longer counts.
-            expect(f.state.requests).toHaveLength(length);
-            expect((await f.records()).callback_task).toBeUndefined();
+            expect(
+              f.state.requests.slice(length).map((r) => r.toolCall.name),
+            ).toEqual(["request_handoff"]);
+            const rows = await f.records();
+            expect(rows.callback_task).toBeUndefined();
+            expect(rows.handoff).toHaveLength(2);
+            expect(await f.session()).toMatchObject({
+              conversationMode: "handoff_wait",
+            });
           }),
         );
       },
@@ -523,7 +575,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         during(async (f) => {
           f.state.delivered = false;
           await f.agree("disconnected");
+          await f.line.caller(9_000);
           await f.expectStopped();
+          expect(f.transfers()).toBe(1);
           const rows = await f.records();
           expect(rows.callback_task).toBeUndefined();
           expect(rows.handoff).toMatchObject([{ state: "queued" }]);
@@ -608,14 +662,8 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             };
             await f.agree(loss);
             expect(await f.session()).toMatchObject({ leaseEpoch: 2 });
-            // The next look at the session, at the latest, ends the dialogue.
-            if (loss === "dropped") {
-              f.line.tool("get_operation_status", {
-                operation_ref: f.operation,
-              });
-              await f.line.caller(1_000);
-            }
             await f.expectStopped();
+            expect(f.transfers()).toBe(1);
           })(),
       );
 
