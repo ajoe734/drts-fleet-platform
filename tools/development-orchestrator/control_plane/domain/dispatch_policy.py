@@ -131,6 +131,20 @@ def transferable_acceptance(task: Mapping[str, Any]) -> bool:
     )
 
 
+def acceptance_review_transfer(request: Mapping[str, Any], reviewer: str) -> Mapping[str, Any] | None:
+    """The complete record of the Supervisor moving this decision to ``reviewer``."""
+    transfer = request.get("transfer")
+    if not isinstance(transfer, Mapping) or any(
+        not isinstance(transfer.get(key), str) or not transfer[key].strip()
+        for key in ("from_reviewer", "from_request_id", "reason", "transferred_by", "transferred_at")
+    ):
+        return None
+    if (transfer["transferred_by"] != "Supervisor" or transfer["from_reviewer"] == reviewer
+            or transfer["from_request_id"] == request.get("request_id")):
+        return None
+    return transfer
+
+
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Fail closed on incomplete, foreign or drifted request metadata."""
     request = task.get("acceptance_review_request")
@@ -143,6 +157,8 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
            for key in ("request_id", "requested_at", "reason", "evidence_ref")):
         return None
     if not isinstance(request.get("requested_by"), str) or request["requested_by"] not in {task["owner"], task["reviewer"], "Supervisor"}:
+        return None
+    if "transfer" in request and acceptance_review_transfer(request, task["reviewer"]) is None:
         return None
     try:
         if datetime.fromisoformat(request["requested_at"].replace("Z", "+00:00")).tzinfo is None:
