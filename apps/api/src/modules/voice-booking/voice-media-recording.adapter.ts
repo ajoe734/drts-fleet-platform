@@ -51,7 +51,9 @@ export function validateFinalRecordingResult(
     !final.coverage.closedEventId.trim() || final.recordingId !== final.scope.recordingId ||
     Date.parse(final.manifestRef.durableAt) > Date.parse(final.verifiedAt) ||
     Date.parse(final.coverage.endedAt) >
-      Date.parse(final.manifestRef.durableAt) ||
+      (Date.parse(final.manifestRef.durableAt) % 1000 === 0
+        ? Date.parse(final.manifestRef.durableAt) + 999
+        : Date.parse(final.manifestRef.durableAt)) ||
     (expected &&
       (final.scope.brandId !== expected.brandId ||
         final.scope.callId !== expected.callId ||
