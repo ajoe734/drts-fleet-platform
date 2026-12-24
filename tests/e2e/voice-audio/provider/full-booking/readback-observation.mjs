@@ -313,6 +313,7 @@ export function observeReadback({
   echo,
   gemini,
   now = readbackClock(),
+  consent = () => false,
 }) {
   let completedAt;
   const stats = emptyStats();
@@ -444,7 +445,8 @@ export function observeReadback({
   if (typeof echo.recordSent === "function") {
     const started = new WeakSet();
     wrap(echo, "recordSent", function (original, args) {
-      if (!started.has(this)) {
+      // The spoken-consent slot keeps a reference to the recording notice.
+      if (!started.has(this) && !consent()) {
         started.add(this);
         stats.starts++;
         if (stats.start_ms.length < 10) stats.start_ms.push(now());

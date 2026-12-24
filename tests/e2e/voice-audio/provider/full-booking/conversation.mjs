@@ -2,7 +2,11 @@ import { setTimeout as retry } from "node:timers/promises";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
-import { maxRepeatedAnswers, nextTurn } from "./policy.mjs";
+import {
+  maxConsentConnections,
+  maxRepeatedAnswers,
+  nextTurn,
+} from "./policy.mjs";
 import { recognize } from "./caller.mjs";
 
 // Longer than any single step of the worker between two prompts: the 10 s
@@ -64,7 +68,7 @@ export async function converse({
   store = db,
   listen = recognize,
 }) {
-  const { readSlot, capturePresentation, offered, publicState } = store;
+  const { readSlot, capturePresentation, publicState } = store;
   let baseline = 0,
     completed = 0,
     markers = 0,
@@ -75,6 +79,9 @@ export async function converse({
   const { core } = bridge.ariServer;
   live.answers = [];
   live.received = () => rx.count;
+  // The recording notice ended with a marker of its own.
+  markers =
+    core.getMediaAudioSummary(live.connection)?.buffering_markers_count ?? 0;
   const read = async () => {
     const s = await readSlot(run, fixture, live.channel, presented);
     report.session = publicState(s);
@@ -278,15 +285,19 @@ export async function converse({
       if (
         s.state !== "consumed" ||
         s.receipt_status !== "succeeded" ||
-        s.work_status !== "completed"
+        !s.order_id
       )
         return false;
-      report.stage = "createdBooking";
-      report.booking = await offered(run, fixture, s, {
-        ...presentation,
-        principalId: live.principalId,
-        sourceUtteranceRefs: decision.sourceUtteranceRefs,
-      });
+      // The order waits for the whole recording, which ends with the call.
+      // settlement.mjs reads the booking back once it has been dispatched.
+      live.booking = {
+        presented,
+        presentation: {
+          ...presentation,
+          principalId: live.principalId,
+          sourceUtteranceRefs: decision.sourceUtteranceRefs,
+        },
+      };
     } else {
       if (
         s.state !== "invalidated" ||
@@ -329,8 +340,7 @@ export async function converse({
   }
 
   for (;;) {
-    report.stage =
-      report.scenario === "B01" ? "confirm_and_dispatch" : "reject";
+    report.stage = report.scenario === "B01" ? "confirm_and_book" : "reject";
     let progress, movedAt;
     const next = await until(signal, async () => {
       const s = await read();
@@ -346,7 +356,6 @@ export async function converse({
         s?.confirmation_state,
         s?.confirmation_id,
         s?.receipt_status,
-        s?.work_status,
       ].join();
       if (state !== progress || !quiet()) {
         progress = state;
@@ -399,11 +408,14 @@ export async function converse({
   }
 }
 
+export const answerFor = (scenario) =>
+  scenario === "B01" ? "confirm" : "reject";
+
 export function verdict(report) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
   const expected = scenario === "B01" ? 1 : 0;
-  const answer = expected ? "confirm" : "reject";
+  const answer = answerFor(scenario);
   const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
   const names = [
     "resolve_location",
@@ -469,6 +481,11 @@ export function verdict(report) {
               (name === "resolve_location" && e.outcome === "needs_input")),
         ),
     ) &&
+    // The whole call was recorded with the caller's consent, and that
+    // recording was stored, finalized and bound before anything was sent out.
+    report.recording?.verified === true &&
+    report.settlement?.recording === "completed" &&
+    (report.consent?.connections ?? 0) <= maxConsentConnections &&
     report.protocol_observed &&
     report.usage.length > 0 &&
     !report.budget_stop &&
@@ -483,7 +500,9 @@ export function verdict(report) {
       "consumed",
     ].every((k) => counts[k] === expected) &&
     (expected
-      ? !!report.booking &&
+      ? report.settlement.dispatch === "completed" &&
+        report.settlement.order_bound === true &&
+        !!report.booking &&
         report.decision.source_count === 1 &&
         report.booking.confirmation_sha256 ===
           report.playback.confirmation_sha256 &&

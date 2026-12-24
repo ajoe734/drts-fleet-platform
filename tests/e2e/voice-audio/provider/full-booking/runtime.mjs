@@ -24,8 +24,11 @@ import {
   providerDiagnostics,
 } from "./provider-trace.mjs";
 import db from "./database.ts";
-import { converse, until, verdict } from "./conversation.mjs";
+import { answerFor, converse, until, verdict } from "./conversation.mjs";
 import { dial, readbackSpeech } from "./media.mjs";
+import { startObjectStore } from "./object-store.mjs";
+import { startRecorder } from "./recorder.mjs";
+import { consentToRecording, settle } from "./settlement.mjs";
 
 const { checkWorkerProfileConsistency } = workerProfile;
 const { createNativeToolEvidenceCollector } = nativeEvents;
@@ -44,9 +47,17 @@ export function workloadAudience(run) {
   return "https://voice-api.invalid/" + run.runId;
 }
 
-// A fresh environment for each isolated database. Keep the worker on
-// Google identity. No internal key or signing material goes to the worker.
-export function apiEnvironment({ run, fixture, report, principal, audience }) {
+// A fresh environment for each isolated database. Keep the worker on Google
+// identity. Of these secrets it shares only the key with which the API asks it
+// to finalize a recording. No signing material goes to the worker.
+export function apiEnvironment({
+  run,
+  fixture,
+  report,
+  principal,
+  audience,
+  mediaKey,
+}) {
   const secret = () => randomBytes(48).toString("hex");
   return {
     ...common,
@@ -68,6 +79,8 @@ export function apiEnvironment({ run, fixture, report, principal, audience }) {
     VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
     VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
     VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+    VOICE_MEDIA_WORKER_BASE_URL: worker,
+    VOICE_MEDIA_INTERNAL_KEY: mediaKey,
     MAP_PROVIDER_BACKEND: "google",
     MAP_PROVIDER_MODE: "external",
     MAP_PROVIDER_NAME: "google",
@@ -444,6 +457,12 @@ export function workerMessages({
   const started = Date.now();
   const onPrompt = followPrompts(live);
   return (msg) => {
+    if (msg.consent) {
+      const row = (report.consent ??= { connections: 0, usage: [] });
+      row.connections = Math.max(row.connections, msg.consent);
+      if (msg.usage) row.usage.push(msg.usage);
+      return;
+    }
     if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
     if (msg.trace) trace.push(msg);
     if (msg.judgment) judged.push(msg);
@@ -628,7 +647,14 @@ export function ingressOptions(live, report, upstream = fetch) {
   };
 }
 
-export async function exercise({ run, fixture, clips, report, principal }) {
+export async function exercise({
+  run,
+  fixture,
+  clips,
+  notice,
+  report,
+  principal,
+}) {
   const abort = new AbortController();
   const { signal } = abort;
   const config = {
@@ -643,7 +669,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
   const collector = createNativeToolEvidenceCollector();
   const trace = [];
   const judged = [];
-  let apiChild, media, bridge, proxy, tts, clock;
+  const mediaKey = randomUUID();
+  let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock;
   let completed = false;
   try {
     report.stage = "api_boot";
@@ -653,6 +680,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       report,
       principal,
       audience,
+      mediaKey,
     });
     checkApiAuth(apiEnv, report.diagnostics);
     apiChild = launch(
@@ -672,6 +700,8 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     report.stage = "bridge";
     proxy = await startApiObserverProxy(ingressOptions(live, report));
     bridge = await startSipAriBridge(config);
+    recorder = await startRecorder({ bridge });
+    objectStore = await startObjectStore();
     bridge.ariServer.core.on("observation", (obs) => {
       if (obs.kind === "carrier_stasis_start") {
         live.channel = obs.channel_id;
@@ -702,13 +732,17 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       VOICE_MEDIA_PORT: "13002",
       VOICE_API_BASE_URL: proxy.baseUrl,
       VOICE_API_WORKLOAD_AUDIENCE: audience,
-      VOICE_PBX_ARI_HTTP_BASE_URL: bridge.ariServer.httpBaseUrl,
+      VOICE_PBX_ARI_HTTP_BASE_URL: recorder.httpBaseUrl,
       VOICE_PBX_ARI_WS_BASE_URL: bridge.ariServer.wsBaseUrl,
       VOICE_PBX_ARI_USERNAME: config.ariUsername,
       VOICE_PBX_ARI_PASSWORD: config.ariPassword,
       VOICE_PBX_STASIS_APP_NAME: config.stasisAppName,
       VOICE_PBX_CARRIER_ENDPOINT_NAME: config.carrierEndpointName,
       VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+      VOICE_PBX_PAIRED_RECORDING: "true",
+      VOICE_PBX_RECORDING_NOTICE_DIR: notice.directory,
+      VOICE_MEDIA_INTERNAL_KEY: mediaKey,
+      ...objectStore.environment,
       VOICE_NATIVE_ROUTE_ENABLED: "true",
       VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
       VOICE_NATIVE_PROVIDER: profile.provider,
@@ -756,9 +790,19 @@ export async function exercise({ run, fixture, clips, report, principal }) {
         dnis: fixture.dnis,
         report,
         onClipSent,
+        onReturned: recorder.sent,
         now,
-        dialogue: ({ rx, queue, playback }) =>
-          converse({
+        dialogue: async ({ rx, queue, playback }) => {
+          await consentToRecording({
+            rx,
+            queue,
+            playback,
+            recorder,
+            notice,
+            report,
+            signal,
+          });
+          await converse({
             run,
             fixture,
             clips,
@@ -769,12 +813,27 @@ export async function exercise({ run, fixture, clips, report, principal }) {
             playback,
             queue,
             signal,
-          }),
+          });
+        },
       });
       completed = !signal.aborted;
     } finally {
       report.elapsed_ms = Date.now() - callStart;
+      // The limit is for the call. Its recording has a bounded wait of its own.
+      clearTimeout(clock);
     }
+    await settle({
+      run,
+      fixture,
+      live,
+      report,
+      recorder,
+      objects: objectStore.objects,
+      notice,
+      answer: Buffer.concat(clips.get(answerFor(report.scenario))),
+      signal,
+      store: db,
+    });
   } finally {
     try {
       await collectReadback(media, report.diagnostics);
@@ -783,7 +842,13 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     } finally {
       clearTimeout(clock);
       try {
-        await Promise.all([bridge?.close(), tts?.close(), proxy?.close()]);
+        await Promise.all([
+          bridge?.close(),
+          recorder?.close(),
+          objectStore?.close(),
+          tts?.close(),
+          proxy?.close(),
+        ]);
       } finally {
         await closeChild(apiChild);
       }

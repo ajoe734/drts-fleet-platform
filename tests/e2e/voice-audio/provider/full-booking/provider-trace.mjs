@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { maxConnections, stopMicros, usageSample } from "./policy.mjs";
+import {
+  maxConnections,
+  maxConsentConnections,
+  stopMicros,
+  usageSample,
+} from "./policy.mjs";
 
 // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222's fixed, non-PII busy-gate
 // reply is a private module constant in native-voice-route.ts, so it cannot
@@ -157,13 +162,23 @@ function promptOf(data) {
   return prompts.find(([prefix]) => text.startsWith(prefix));
 }
 
+const frameOf = async (data) =>
+  JSON.parse(
+    typeof data === "string"
+      ? data
+      : data instanceof Blob
+        ? await data.text()
+        : Buffer.from(data).toString("utf8"),
+  );
+
 // One observation queue per socket. Stamp arrival before decoding. Only
 // the observer waits for a Blob, never a transport listener or send().
 export function observeVertex(
   Socket,
-  { endpoint, contracts, publish, stop, readback },
+  { endpoint, contracts, publish, stop, readback, consent = () => false },
 ) {
   let connections = 0;
+  let consents = 0;
   let spend = 0;
   let promptCount = 0;
   return class extends Socket {
@@ -171,9 +186,29 @@ export function observeVertex(
     constructor(url, options) {
       const vertex = String(url) === endpoint;
       if (!vertex && !String(url).startsWith("ws://127.0.0.1:")) stop();
-      if (vertex && ++connections > maxConnections) stop();
+      // Opened for the recording notice, before the conversation. It is no
+      // dialogue and no judgment of a summary, so it is metered by itself.
+      const forConsent = vertex && consent();
+      if (forConsent && ++consents > maxConsentConnections) stop();
+      if (vertex && !forConsent && ++connections > maxConnections) stop();
       super(url, options);
       if (!vertex) return;
+      if (forConsent) {
+        publish({ consent: consents });
+        this.addEventListener("message", async ({ data }) => {
+          try {
+            const { usageMetadata } = await frameOf(data);
+            if (!usageMetadata) return;
+            const usage = usageSample(usageMetadata);
+            spend += usage.micros;
+            publish({ consent: consents, usage });
+            if (spend >= stopMicros) stop();
+          } catch {
+            stop();
+          }
+        });
+        return;
+      }
       const socket = connections;
       // Only the first Vertex socket carries the continuing conversation.
       // Capture the boundary before Blob decoding can yield to later events.
@@ -244,13 +279,7 @@ export function observeVertex(
         enqueue(async () => {
           let frame;
           try {
-            frame = JSON.parse(
-              typeof data === "string"
-                ? data
-                : data instanceof Blob
-                  ? await data.text()
-                  : Buffer.from(data).toString("utf8"),
-            );
+            frame = await frameOf(data);
             if (frame.setupComplete) publish({ socket, ready: true });
             if (frame.usageMetadata) {
               const usage = usageSample(frame.usageMetadata);

@@ -112,6 +112,46 @@ export async function readSlot(
   return rows[0];
 }
 
+// The two background jobs of a call that has ended, and what they left behind.
+export async function readSettlement(
+  run: VoiceAudioDatabaseRun,
+  voiceSessionId: string,
+) {
+  const { rows } = await run.database.query<{
+    leg_id: string;
+    session_open: boolean;
+    evidence_ref: string | null;
+    recording: string | null;
+    recording_attempts: number | null;
+    dispatch: string | null;
+    dispatch_attempts: number | null;
+    order_bound: boolean | null;
+  }>(
+    `
+    SELECT l.leg_id, s.dialog_state <> 'closed' AS session_open,
+           crm.record->>'recordingEvidenceRef' AS evidence_ref,
+           f.status AS recording, f.attempt AS recording_attempts,
+           d.status AS dispatch, d.attempt AS dispatch_attempts,
+           o.record->>'recordingId' = crm.record->>'recordingId' AND
+             o.record->>'recordingEvidenceRef' = crm.record->>'recordingEvidenceRef'
+             AS order_bound
+    FROM voice.session s
+    JOIN crm.phase1_call_sessions crm ON crm.call_id=s.call_id
+    JOIN voice.call_leg l ON l.voice_session_id=s.voice_session_id
+    LEFT JOIN voice.work_item f ON f.voice_session_id=s.voice_session_id
+      AND f.work_type='finalize_recording'
+    LEFT JOIN voice.work_item d ON d.voice_session_id=s.voice_session_id
+      AND d.work_type='request_dispatch'
+    LEFT JOIN ops.phase1_owned_orders o ON o.call_id=s.call_id
+    WHERE s.voice_session_id=$1`,
+    [voiceSessionId],
+  );
+  const [row] = rows;
+  if (!row || rows.length !== 1) throw Error("ambiguous_settlement");
+  const { leg_id, evidence_ref, ...report } = row;
+  return { legId: leg_id, evidenceRef: evidence_ref, report };
+}
+
 export function publicState(s?: Slot) {
   if (!s) return null;
   return {
@@ -200,7 +240,12 @@ export async function offered(
   fixture: VoiceAudioFixture,
   slot: Slot,
   presentation: Presentation,
-  recordingWorkId?: string,
+  hangup: {
+    voiceSessionId: string;
+    pbxCarrierLegId: string;
+    endedAt: string;
+    endMs: number;
+  },
 ) {
   const {
     voice_session_id,
@@ -232,7 +277,13 @@ export async function offered(
     orderId: order_id,
     initialDispatchJobId: job_id,
     expectOffer: true,
-    ...(recordingWorkId ? { recordingWorkId } : {}),
+    recorderClose: {
+      ...hangup,
+      // The same identity as the API's own recording authority.
+      recordingId: hash(
+        JSON.stringify([hangup.voiceSessionId, hangup.pbxCarrierLegId]),
+      ),
+    },
   });
   const [assignment] = snapshot.offers;
   const [task] = snapshot.driverTasks;

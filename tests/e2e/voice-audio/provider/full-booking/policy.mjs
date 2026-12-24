@@ -24,6 +24,9 @@ export const maxTurns = 10;
 export const maxRepeatedAnswers = 2;
 // One socket carries the dialogue. Each answer opens one isolated judgment.
 export const maxConnections = 2 + maxRepeatedAnswers;
+// While the recording notice waits for its key, the worker also listens for a
+// spoken consent on one connection of its own, and closes it with the key.
+export const maxConsentConnections = 1;
 
 // Leave room for both calls and delayed usage. This is a gate on a new
 // attempt, never a charge against the next attempt.
@@ -76,10 +79,21 @@ export function usageSample(metadata) {
 // that is below 16,000 micros. Run 26 measured 804.
 export const unmeteredJudgmentMicros = 20_000;
 
+// The consent connection gets its instructions and tools, but no audio, so the
+// provider has no turn to report. The first turns of runs 15 to 27 counted at
+// most 860 tokens of instructions, 2,600 micros. Charge the same bound.
+export const unmeteredConsentMicros = 20_000;
+
 // Reprice measured tokens for both the live receipt and the history gate.
 // Empty usage is conclusive only when no provider socket was opened. The
 // dialogue has no such bound, so a dialogue without usage stays unverified.
-export function callCost({ connections, usage, geo_micros, diagnostics }) {
+export function callCost({
+  connections,
+  usage,
+  geo_micros,
+  diagnostics,
+  consent,
+}) {
   if (
     !Number.isInteger(connections) ||
     connections < 0 ||
@@ -112,6 +126,28 @@ export function callCost({ connections, usage, geo_micros, diagnostics }) {
     if (sockets.has(socket)) continue;
     sockets.add(socket);
     provider += unmeteredJudgmentMicros;
+  }
+  if (consent) {
+    const { connections: opened, usage: samples } = consent;
+    if (
+      !Number.isInteger(opened) ||
+      opened < 0 ||
+      opened > maxConsentConnections ||
+      !Array.isArray(samples) ||
+      (samples.length > 0 && opened === 0)
+    )
+      throw Error("budget_unverified");
+    for (const { input, output, total, micros } of samples)
+      if (
+        usageSample({
+          promptTokenCount: input,
+          responseTokenCount: output,
+          totalTokenCount: total,
+        }).micros !== micros
+      )
+        throw Error("budget_unverified");
+      else provider += micros;
+    if (!samples.length) provider += opened * unmeteredConsentMicros;
   }
   const cost = provider + geo_micros;
   if (sockets.size !== connections || !Number.isSafeInteger(cost))

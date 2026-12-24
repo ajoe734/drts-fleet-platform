@@ -2,7 +2,9 @@ import { randomInt, randomUUID, createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { execFile } from "node:child_process";
+import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { join } from "node:path";
 import {
   computeUlawRms,
   encodeWavPcm16,
@@ -53,7 +55,7 @@ function render(program, args, input) {
   });
 }
 
-export async function renderReadback(text) {
+async function speak(text) {
   const pcm = await render(
     "espeak-ng",
     ["-v", "cmn", "-s", readbackRate, "-a", "95", "--stdin", "--stdout"],
@@ -78,7 +80,19 @@ export async function renderReadback(text) {
   );
   if (bytes.length < 320 || computeUlawRms(bytes) < 0.01)
     throw Error("readback_synthesis");
-  return wav(bytes);
+  return bytes;
+}
+export const renderReadback = async (text) => wav(await speak(text));
+
+// The recording notice of this test line, in the format and under the name
+// the Worker reads it by. Its digest is part of the published route profile.
+export async function writeNotice(directory, render = speak) {
+  const spoken = await render("本通電話會錄音。同意請按一。");
+  const bytes = Buffer.alloc(Math.ceil(spoken.length / 160) * 160, 0xff);
+  spoken.copy(bytes);
+  const sha256 = digest(bytes);
+  await writeFile(join(directory, sha256 + ".ulaw"), bytes, { mode: 0o600 });
+  return { directory, bytes, sha256 };
 }
 
 // Gemini does not provide a programmatic duplex readback. Render only the
@@ -207,6 +221,7 @@ export async function dial({
   report,
   dialogue,
   onClipSent,
+  onReturned,
   now,
 }) {
   const sip = createSocket("udp4"),
@@ -236,7 +251,10 @@ export async function dial({
     playback = paceReturnAudio(
       bridge,
       rx,
-      (packet) => outbound.send(packet, peer.localRtpPort, host),
+      (packet, payload) => {
+        onReturned?.(payload);
+        outbound.send(packet, peer.localRtpPort, host);
+      },
       now,
     );
     report.diagnostics.playout = playback.stats;

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { publishReadback, readbackClock } from "./readback-ipc.mjs";
 import { observeReadback } from "./readback-observation.mjs";
@@ -23,10 +24,19 @@ const endpoint = hostedNativeVoiceEndpoint({
   apiVersion: profile.protocol,
 });
 
+// Everything the worker does to listen for a spoken recording consent runs in
+// this context, so its connection is never taken for the conversation.
+const consentScope = new AsyncLocalStorage();
+const consent = () => consentScope.getStore() === true;
+const nativeRoute = require("./dist/server/native-voice-route.js");
+const listenForConsent = nativeRoute.createRecordingConsentConfirmationSlot;
+nativeRoute.createRecordingConsentConfirmationSlot = (...args) =>
+  consentScope.run(true, () => listenForConsent(...args));
+
 const readback = observeReadback({
   now: readbackClock(process.env.READBACK_CLOCK_NS),
-  route: require("./dist/server/native-voice-route.js").NativeVoiceCallRoute
-    .prototype,
+  consent,
+  route: nativeRoute.NativeVoiceCallRoute.prototype,
   echo: require("./dist/media/confirmation-echo-reference.js")
     .ConfirmationEchoReference.prototype,
   gemini: require("./dist/providers/native-voice/gemini-live-duplex-session.js")
@@ -36,6 +46,7 @@ if (process.connected) publishReadback(process, readback);
 
 globalThis.WebSocket = observeVertex(WebSocket, {
   readback,
+  consent,
   endpoint,
   contracts: require("@drts/contracts"),
   publish: (message) => process.send(message),

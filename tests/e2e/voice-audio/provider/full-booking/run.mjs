@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import postgres from "../../api-db/postgres-run.ts";
 import fixtures from "../../api-db/run-fixture.ts";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -12,6 +15,8 @@ import {
 } from "./policy.mjs";
 import { corpus } from "./caller.mjs";
 import { exercise } from "./runtime.mjs";
+import { writeNotice } from "./media.mjs";
+import { noticeDigit } from "./settlement.mjs";
 
 const env = process.env;
 const summary = {
@@ -22,6 +27,7 @@ const summary = {
   stage: "authorization",
   calls: [],
 };
+const noticeFolder = await mkdtemp(join(tmpdir(), "voice-notice-"));
 async function main() {
   if (
     !/^[a-f0-9]{40}$/.test(env.CANDIDATE_SHA) ||
@@ -46,6 +52,7 @@ async function main() {
   summary.cumulative_micros = summary.prior_micros;
   summary.stage = "synthesis";
   const clips = await corpus(summary);
+  const notice = await writeNotice(noticeFolder);
   summary.stage = "calls";
   for (const scenario of cases) {
     const report = {
@@ -73,11 +80,21 @@ async function main() {
       await postgres.withVoiceAudioDatabase(env, async (run) => {
         report.schema = run.schema;
         report.stage = "seed";
-        const fixture = await fixtures.seedVoiceAudioRun(run);
+        // The line records its calls: this notice, then the caller's key.
+        const fixture = await fixtures.seedVoiceAudioRun(run, {
+          consentEvidenceRef: "synthetic-recording-consent",
+          disclosureTextVersion: "synthetic-1",
+          noticeAudio: {
+            sha256: notice.sha256,
+            format: "ulaw",
+            expectedDigit: noticeDigit,
+          },
+        });
         await exercise({
           run,
           fixture,
           clips,
+          notice,
           report,
           principal: env.RUNTIME_SA,
         });
@@ -111,6 +128,8 @@ try {
   await main();
 } catch {
   summary.passed = false;
+} finally {
+  await rm(noticeFolder, { recursive: true, force: true });
 }
 const line = formatSafeStructuredLog(summary);
 writeFileSync(3, line + "\n");

@@ -44,7 +44,7 @@ export function paceReturnAudio(bridge, rx, send, now) {
     sequenceNumber = (sequenceNumber + 1) & 0xffff;
     timestamp = (timestamp + payload.length) >>> 0;
     stats.forwarded++;
-    send(flight.packet);
+    send(flight.packet, payload);
   }
 
   function finishPacket() {
