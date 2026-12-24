@@ -20,6 +20,7 @@ const MAX_BACKOFF_MS = 5 * 60 * 1000;
 const RETENTION_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_QUEUE_DEPTH = 5_000;
 const SEQUENCE_METADATA_KEY = "driver_location_sequence";
+const SEQUENCE_ORIGIN_METADATA_KEY = "driver_location_sequence_origin";
 
 type QueueStatus =
   | "pending"
@@ -547,6 +548,7 @@ class SQLiteDriverLocationQueueStore implements QueueStore {
         value TEXT NOT NULL
       );
     `);
+    await this.ensureSequenceOrigin(database);
   }
 
   async markAcked(eventIds: string[]): Promise<void> {
@@ -668,6 +670,50 @@ class SQLiteDriverLocationQueueStore implements QueueStore {
       WHERE status = 'sending'`,
       [nowProvider().toISOString()],
     );
+  }
+
+  /**
+   * Removing the App on iOS deletes this database but keeps the device id in the
+   * Keychain, so counting from 1 again would reuse sequence numbers the server
+   * already stored: it accepts those as duplicates and the new locations are
+   * lost. Each database therefore moves its sequence past the current time once.
+   */
+  private async ensureSequenceOrigin(
+    database: SQLite.SQLiteDatabase,
+  ): Promise<void> {
+    await database.execAsync("BEGIN IMMEDIATE");
+    try {
+      const origin = await database.getFirstAsync<{ value: string }>(
+        "SELECT value FROM queue_metadata WHERE key = ?",
+        [SEQUENCE_ORIGIN_METADATA_KEY],
+      );
+      if (!origin) {
+        const metadata = await database.getFirstAsync<{ value: string }>(
+          "SELECT value FROM queue_metadata WHERE key = ?",
+          [SEQUENCE_METADATA_KEY],
+        );
+        const sequenceOrigin = String(
+          Math.max(
+            Number.parseInt(metadata?.value ?? "0", 10),
+            nowProvider().getTime(),
+          ),
+        );
+        await database.runAsync(
+          `INSERT INTO queue_metadata (key, value)
+          VALUES (?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          [SEQUENCE_METADATA_KEY, sequenceOrigin],
+        );
+        await database.runAsync(
+          "INSERT INTO queue_metadata (key, value) VALUES (?, ?)",
+          [SEQUENCE_ORIGIN_METADATA_KEY, sequenceOrigin],
+        );
+      }
+      await database.execAsync("COMMIT");
+    } catch (error) {
+      await database.execAsync("ROLLBACK");
+      throw error;
+    }
   }
 
   private async getDatabase(): Promise<SQLite.SQLiteDatabase> {
