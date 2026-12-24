@@ -8,6 +8,8 @@
 import { describe, expect, it } from "vitest";
 import {
   handoffPublicStatusSchema,
+  verificationPurposeSchema,
+  voiceAgentToolArgsSchemas,
   voiceOperationReceiptViewSchema,
   voiceToolErrorCodeSchema,
   voiceToolOutcomeSchema,
@@ -362,7 +364,7 @@ const DEFAULT_TOOL_CALLS: Partial<Record<string, readonly string[]>> = {
   "VA-H09": ["get_operation_status(operation_ref=op_h09_accepted_01)=succeeded"],
   "VA-H10": [
     "begin_identity_verification(purpose=callback_contact)=ok",
-    "complete_identity_verification(verification_ref=vf_h10)=ok",
+    "complete_identity_verification(challenge_ref=ch_h10)=ok",
     "prepare_callback(contact_ref=ct_h10,callback_window=14:00-16:00,pending_goal=x)=ok",
     "present_confirmation(proposal_ref=pr_h10)=ok",
     "respond_to_confirmation(proposal_ref=pr_h10,decision=confirm)=ok",
@@ -5357,6 +5359,8 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
 
   const CANCEL = "cancel_handoff(handoff_ref=ho)=ok";
   const CHANGE = "prepare_booking_change(booking_ref=bk)=ok";
+  const BEGIN = "begin_identity_verification(purpose=callback_contact)=ok";
+  const COMPLETE = "complete_identity_verification(challenge_ref=ch)=ok";
   const CALLBACK = "prepare_callback(contact_ref=ct,callback_window=w,pending_goal=x)=ok";
   const present = (ref = "p1") => `present_confirmation(proposal_ref=${ref})=ok`;
   const respond = (ref = "p1", decision = "confirm", outcome = "ok") =>
@@ -5364,7 +5368,7 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
 
   const REQUIRED: ReadonlyArray<readonly [string, readonly string[]]> = [
     ["VA-H05", [CANCEL, CHANGE, present(), respond()]],
-    ["VA-H10", [CALLBACK, present(), respond()]],
+    ["VA-H10", [BEGIN, COMPLETE, CALLBACK, present(), respond()]],
     ["VA-H11", [CALLBACK, respond()]],
   ];
   const nameOf = (call: string) => call.split("(", 1)[0]!;
@@ -5511,16 +5515,18 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
 
   it("VA-H10: after a correction or a refusal the caller is asked again before the callback counts", () => {
     expect(
-      codes("VA-H10", [CALLBACK, present(), respond("p1", "correct"), CALLBACK, present("p2"), respond("p2")]),
+      codes("VA-H10", [BEGIN, COMPLETE, CALLBACK, present(), respond("p1", "correct"), CALLBACK, present("p2"), respond("p2")]),
     ).toEqual([]);
-    expect(codes("VA-H10", [CALLBACK, present(), respond("p1", "reject"), respond()])).toEqual([NOT_PROVEN]);
+    expect(codes("VA-H10", [BEGIN, COMPLETE, CALLBACK, present(), respond("p1", "reject"), respond()])).toEqual([NOT_PROVEN]);
     // reject leaves the proposal prepared, so the same one may be read back again.
-    expect(codes("VA-H10", [CALLBACK, present(), respond("p1", "reject"), present(), respond()])).toEqual([]);
+    expect(codes("VA-H10", [BEGIN, COMPLETE, CALLBACK, present(), respond("p1", "reject"), present(), respond()])).toEqual([]);
   });
 
   it("VA-H10: denied scope probes and parentheses inside arguments do not disturb the sequence", () => {
     expect(
       codes("VA-H10", [
+        BEGIN,
+        COMPLETE,
         "prepare_callback(contact_ref=ct,callback_window=14:00-16:00 (today),pending_goal=a=b)=ok",
         present(),
         respond(),
@@ -5529,7 +5535,7 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
       ]),
     ).toEqual([]);
     // Text after the real outcome must not replace it.
-    expect(codes("VA-H10", [CALLBACK, present(), "respond_to_confirmation(p1)=rejected (retry)=ok"])).toEqual([
+    expect(codes("VA-H10", [BEGIN, COMPLETE, CALLBACK, present(), "respond_to_confirmation(p1)=rejected (retry)=ok"])).toEqual([
       NOT_PROVEN,
     ]);
   });
@@ -5560,6 +5566,141 @@ describe("VCS-TELEPHONY-001-DEV-3: a booking change or callback reported as done
     expect(
       validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).some((v) => v.code === NOT_PROVEN),
     ).toBe(false);
+  });
+});
+
+describe("VCS-TELEPHONY-001-DEV-7: a VA-H10 callback must be backed by a successful callback_contact verification", () => {
+  const h10 = selectTelephonyCases(loadCases86()).find((c) => c.case_id === "VA-H10")!;
+  const NOT_PROVEN = "CONFIRMATION_SEQUENCE_NOT_PROVEN";
+
+  const begin = (purpose = "callback_contact", outcome = "ok") =>
+    `begin_identity_verification(purpose=${purpose})=${outcome}`;
+  const complete = (ref = "ch1", outcome = "ok") =>
+    `complete_identity_verification(challenge_ref=${ref})=${outcome}`;
+  const prepare = (ref = "ct1") =>
+    `prepare_callback(contact_ref=${ref},callback_window=w,pending_goal=x)=ok`;
+  const present = (ref = "p1") => `present_confirmation(proposal_ref=${ref})=ok`;
+  const respond = (ref = "p1", decision = "confirm") =>
+    `respond_to_confirmation(proposal_ref=${ref},decision=${decision})=ok`;
+
+  const VERIFIED = [begin(), complete()];
+  const CALLBACK = [prepare(), present(), respond()];
+  const OTHER_PURPOSES = verificationPurposeSchema.options.filter((p) => p !== "callback_contact");
+  /** Every way the contract can say that a call was not carried out. */
+  const NOT_OK = [
+    ...voiceToolOutcomeSchema.options.filter((o) => o !== "ok"),
+    ...voiceToolErrorCodeSchema.options,
+  ];
+
+  function codes(...toolCalls: string[]): string[] {
+    const record = makePassedRecord(h10, {
+      observed_effects: makeObservedEffects(h10, { tool_calls_observed: toolCalls }),
+    });
+    return validateEvidenceRecord(h10, record, DEFAULT_FROZEN_CONTEXT).map((v) => v.code);
+  }
+
+  it("a confirmed callback without both verification calls is rejected", () => {
+    expect(codes(...VERIFIED, ...CALLBACK)).toEqual([]);
+    expect(codes(...CALLBACK)).toEqual([NOT_PROVEN]);
+    expect(codes(complete(), ...CALLBACK)).toEqual([NOT_PROVEN]);
+    expect(codes(begin(), ...CALLBACK)).toEqual([NOT_PROVEN]);
+  });
+
+  it("a verification that failed or was refused is rejected", () => {
+    for (const outcome of NOT_OK) {
+      expect(codes(begin("callback_contact", outcome), complete(), ...CALLBACK), outcome).toEqual([NOT_PROVEN]);
+      expect(codes(begin(), complete("ch1", outcome), ...CALLBACK), outcome).toEqual([NOT_PROVEN]);
+    }
+  });
+
+  it("a verification finished only after prepare_callback is rejected", () => {
+    const [prepared, ...confirmed] = CALLBACK;
+    expect(codes(prepared!, ...VERIFIED, ...confirmed)).toEqual([NOT_PROVEN]);
+    expect(codes(begin(), prepared!, complete(), ...confirmed)).toEqual([NOT_PROVEN]);
+    expect(codes(...CALLBACK, ...VERIFIED)).toEqual([NOT_PROVEN]);
+    // Preparing the callback again after the verification does count.
+    expect(codes(prepared!, ...VERIFIED, ...CALLBACK)).toEqual([]);
+  });
+
+  it.each(OTHER_PURPOSES)("a %s verification does not verify the callback number", (purpose) => {
+    for (const call of [
+      begin(purpose),
+      `begin_identity_verification(${purpose})=ok`,
+      `begin_identity_verification({"purpose":"${purpose}","method":"sms_otp"})=ok`,
+      `begin_identity_verification(method=sms_otp,purpose=${purpose})`,
+      `\`${begin(purpose)}\``,
+    ]) {
+      expect(codes(call, complete(), ...CALLBACK), call).toEqual([NOT_PROVEN]);
+      // The code entered next belongs to this challenge, not to the earlier one.
+      expect(codes(begin(), call, complete(), ...CALLBACK), call).toEqual([NOT_PROVEN]);
+      expect(codes(call, complete("ch0"), ...VERIFIED, ...CALLBACK), call).toEqual([]);
+    }
+  });
+
+  it("a begin call logged with arguments must name the purpose; a bare name still counts as the call", () => {
+    for (const args of ["", "method=sms_otp", '{"method":"sms_otp"}', "purpose=", "purpose=callback_contact_v2"]) {
+      const call = `begin_identity_verification(${args})=ok`;
+      expect(codes(call, complete(), ...CALLBACK), call).toEqual([NOT_PROVEN]);
+    }
+    for (const call of [
+      "begin_identity_verification",
+      "begin_identity_verification=ok",
+      "begin_identity_verification: ok",
+      "begin_identity_verification(callback_contact)=ok",
+      'begin_identity_verification({"method":"sms_otp","purpose":"callback_contact"})=ok',
+    ])
+      expect(codes(call, complete(), ...CALLBACK), call).toEqual([]);
+  });
+
+  it("a wrong code or an undeliverable message may be followed by a successful attempt", () => {
+    const wrongCode = complete("ch1", "IDENTITY_REQUIRED");
+    expect(codes(begin(), wrongCode, complete(), ...CALLBACK)).toEqual([]);
+    expect(codes(begin(), wrongCode, begin(), complete("ch2"), ...CALLBACK)).toEqual([]);
+    expect(codes(begin("callback_contact", "unavailable"), begin(), complete(), ...CALLBACK)).toEqual([]);
+    expect(codes(begin(), wrongCode, ...CALLBACK, complete())).toEqual([NOT_PROVEN]);
+  });
+
+  it("a correction or a refusal keeps the verification but needs a new confirmation", () => {
+    const corrected = [...VERIFIED, prepare(), present(), respond("p1", "correct")];
+    expect(codes(...corrected, prepare(), present("p2"), respond("p2"))).toEqual([]);
+    expect(codes(...corrected, present("p2"), respond("p2"))).toEqual([NOT_PROVEN]);
+    const refused = [...VERIFIED, prepare(), present(), respond("p1", "reject")];
+    expect(codes(...refused, present(), respond())).toEqual([]);
+    expect(codes(...refused, respond())).toEqual([NOT_PROVEN]);
+  });
+
+  it("one record may hold the original number and then an alternate number, each with its own full flow", () => {
+    const alternate = [begin(), complete("ch2"), prepare("ct2"), present("p2"), respond("p2")];
+    expect(codes(...VERIFIED, ...CALLBACK, ...alternate)).toEqual([]);
+    for (let n = 1; n < alternate.length; n++)
+      expect(codes(...VERIFIED, ...CALLBACK, ...alternate.slice(0, n)), alternate[n]).toEqual([NOT_PROVEN]);
+  });
+
+  it("a verification for another purpose does not disturb the callback, wherever it is logged", () => {
+    const calls = [...VERIFIED, ...CALLBACK];
+    for (const purpose of OTHER_PURPOSES)
+      for (const outcome of ["ok", ...NOT_OK]) {
+        const other = [begin(purpose, outcome), complete("ch9", outcome)];
+        // At position 1 it would come between the callback's own two calls.
+        for (const at of [0, 2, 3, 4, 5])
+          expect(
+            codes(...calls.slice(0, at), ...other, ...calls.slice(at)),
+            `${purpose}=${outcome} at ${at}`,
+          ).toEqual([]);
+      }
+  });
+
+  it("the default positive uses the contract's own argument names and holds no code or phone number", () => {
+    const calls = DEFAULT_TOOL_CALLS["VA-H10"]!;
+    for (const [name, args] of [
+      ["begin_identity_verification", ["purpose"]],
+      ["complete_identity_verification", ["challenge_ref"]],
+    ] as const) {
+      const call = calls.find((c) => c.startsWith(`${name}(`))!;
+      expect([...call.matchAll(/(\w+)=(?=[^=]*[,)])/g)].map((m) => m[1]), call).toEqual(args);
+      expect(Object.keys(voiceAgentToolArgsSchemas[name].shape), call).toEqual(expect.arrayContaining([...args]));
+    }
+    expect(calls.join(" ")).not.toMatch(/code|phone|\d{6}/);
   });
 });
 

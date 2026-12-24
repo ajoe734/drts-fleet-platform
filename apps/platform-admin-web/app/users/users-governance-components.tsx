@@ -14,7 +14,9 @@ import { useTranslation } from "@/lib/i18n";
 import { useBreakGlass } from "@/components/break-glass-context";
 import { ApiClientError } from "@drts/api-client";
 import { createPlatformAdminIamClient } from "@/lib/platform-admin-iam-client";
+import { formatPlatformCodeLabel } from "@/lib/localized-labels";
 import {
+  getAccessReviewCopy,
   getSessionGovernanceCopy,
   getBreakGlassCopy,
   getStepUpCopy,
@@ -22,6 +24,8 @@ import {
 import type {
   AccessReviewCampaignRecord,
   AccessReviewEvidenceRecord,
+  AccessReviewItemRecord,
+  AccessReviewRemediationBlockReason,
   BreakGlassGrantRecord,
   MaskedSessionSummary,
   PlatformAdminUserRecord,
@@ -923,19 +927,415 @@ export function RoleApprovalPanel() {
 
 // ── 3. Access Reviews Surface Panel ───────────────────────────────────────────
 
+type ReviewDecision = "certify" | "reduce" | "remove";
+
+type AccessReviewCopy = ReturnType<typeof getAccessReviewCopy>;
+
+/** What went wrong, and whether the listed accounts are out of date. */
+function describeDecisionError(
+  error: unknown,
+  copy: AccessReviewCopy,
+): { message: string; reload: boolean } {
+  const code = error instanceof ApiClientError ? error.code : "";
+  switch (code) {
+    case "STEP_UP_REQUIRED":
+    case "MFA_REQUIRED":
+      return { message: copy.errors.stepUp, reload: false };
+    case "IAM_LAST_ADMIN_PROTECTION":
+      return { message: copy.errors.lastAdmin, reload: false };
+    case "ACCESS_REVIEW_ENVIRONMENT_MANAGED":
+      return { message: copy.errors.environmentManaged, reload: true };
+    case "ACCESS_REVIEW_ROLE_CHANGED":
+      return { message: copy.errors.roleChanged, reload: true };
+    case "ACCESS_REVIEW_ALREADY_REMEDIATED":
+      return { message: copy.errors.alreadyRemediated, reload: true };
+    case "ACCESS_REVIEW_REDUCED_ROLE_REQUIRED":
+    case "ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED":
+      return { message: copy.errors.roleNotAllowed, reload: false };
+    case "ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE":
+      return { message: copy.errors.tenantUnavailable, reload: false };
+    // Raised by the API without a code of their own.
+    case "HTTP_409":
+      return { message: copy.errors.outdated, reload: true };
+    case "HTTP_403":
+      return { message: copy.errors.notReviewer, reload: false };
+    // Including a timeout, after which the change may well have been made.
+    default:
+      return { message: copy.errors.unconfirmed, reload: true };
+  }
+}
+
+function AccessReviewItemsDrawer({
+  campaign,
+  onClose,
+  onDecided,
+}: {
+  campaign: AccessReviewCampaignRecord;
+  onClose: () => void;
+  onDecided: () => void;
+}) {
+  const rawClient = usePlatformAdminClient();
+  const iamClient = useMemo(
+    () => createPlatformAdminIamClient(rawClient),
+    [rawClient],
+  );
+  const { locale } = useTranslation();
+  const copy = getAccessReviewCopy(locale);
+  const roleName = (roleCode: string) =>
+    copy.roles[roleCode] ?? formatPlatformCodeLabel(locale, roleCode);
+
+  const [items, setItems] = useState<AccessReviewItemRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  const [choice, setChoice] = useState<{
+    item: AccessReviewItemRecord;
+    decision: ReviewDecision;
+  } | null>(null);
+  const [newRole, setNewRole] = useState("");
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [choiceError, setChoiceError] = useState<string | null>(null);
+
+  const loadItems = useCallback(async () => {
+    setLoading(true);
+    try {
+      const detail = await iamClient.getAccessReviewCampaignDetail(
+        campaign.campaignId,
+      );
+      setItems(detail.items);
+    } catch {
+      setError(copy.loadFailed);
+    } finally {
+      setLoading(false);
+    }
+  }, [iamClient, campaign.campaignId, copy]);
+
+  useEffect(() => {
+    void loadItems();
+  }, [loadItems]);
+
+  const open = (item: AccessReviewItemRecord, decision: ReviewDecision) => {
+    setChoice({ item, decision });
+    setNewRole("");
+    setNote("");
+    setChoiceError(null);
+    setError(null);
+    setDone(null);
+  };
+
+  const handleConfirm = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!choice || saving) return;
+    const { item, decision } = choice;
+    setSaving(true);
+    setChoiceError(null);
+    try {
+      await iamClient.decideAccessReview(item.reviewId, {
+        reviewId: item.reviewId,
+        decision,
+        ...(decision === "reduce" ? { reducedRoleCode: newRole } : {}),
+        mutation: {
+          reasonCode: `ACCESS_REVIEW_${decision.toUpperCase()}`,
+          expectedVersion: item.version,
+          note: note.trim() || null,
+        },
+      });
+      setChoice(null);
+      setDone(copy.done[decision]);
+      await loadItems();
+      onDecided();
+    } catch (err: unknown) {
+      const failure = describeDecisionError(err, copy);
+      if (failure.reload) {
+        setChoice(null);
+        setError(failure.message);
+        await loadItems();
+      } else {
+        setChoiceError(failure.message);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const itemCols: CanvasTableColumn<
+    AccessReviewItemRecord & Record<string, unknown>
+  >[] = [
+    { h: copy.account, k: "targetPrincipalId", w: 200, mono: true },
+    {
+      h: copy.role,
+      w: 160,
+      r: (item) => (
+        <>
+          {roleName(item.roleCode)}
+          {item.status === "reduced" && item.reducedRoleCode ? (
+            <div style={{ fontSize: 11.5, color: theme.textMuted }}>
+              {copy.becomes} {roleName(item.reducedRoleCode)}
+            </div>
+          ) : null}
+        </>
+      ),
+    },
+    {
+      h: copy.status,
+      w: 100,
+      r: (item) => (
+        <CanvasPill theme={theme} tone={statusTone(item.status)} dot>
+          {copy.statuses[item.status]}
+        </CanvasPill>
+      ),
+    },
+    {
+      h: copy.decision,
+      w: 280,
+      r: (item) => {
+        const { remediation } = item;
+        if (remediation?.removeBlockedReason === "already_remediated")
+          return null;
+        const removeBlocked = remediation?.removeBlockedReason ?? null;
+        const reduceBlocked = remediation
+          ? remediation.reduceBlockedReason
+          : "no_lower_role";
+        const explain = (
+          label: string,
+          reason: AccessReviewRemediationBlockReason,
+        ) => `${label}${locale === "en" ? " " : ""}${copy.blocked[reason]}`;
+        const reasons =
+          removeBlocked && removeBlocked === reduceBlocked
+            ? [explain(copy.changeBlocked, removeBlocked)]
+            : [
+                ...(removeBlocked
+                  ? [explain(copy.removeBlocked, removeBlocked)]
+                  : []),
+                ...(reduceBlocked
+                  ? [explain(copy.reduceBlocked, reduceBlocked)]
+                  : []),
+              ];
+        return (
+          <div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                onClick={() => open(item, "certify")}
+              >
+                {copy.decide.certify}
+              </CanvasBtn>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                disabled={reduceBlocked !== null}
+                onClick={() => open(item, "reduce")}
+              >
+                {copy.decide.reduce}
+              </CanvasBtn>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                danger
+                disabled={removeBlocked !== null}
+                onClick={() => open(item, "remove")}
+              >
+                {copy.decide.remove}
+              </CanvasBtn>
+            </div>
+            {reasons.map((reason) => (
+              <div
+                key={reason}
+                style={{
+                  marginTop: 4,
+                  maxWidth: 280,
+                  whiteSpace: "normal",
+                  fontSize: 11.5,
+                  color: theme.textMuted,
+                }}
+              >
+                {reason}
+              </div>
+            ))}
+          </div>
+        );
+      },
+    },
+  ];
+
+  return (
+    <div
+      style={{ ...drawerStyle, width: "min(860px, 94vw)" }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.drawerTitle}
+    >
+      <div style={headerStyle}>
+        <div>
+          <h2 style={titleStyle}>{copy.drawerTitle}</h2>
+          <div style={{ fontSize: 11.5, color: theme.textMuted, marginTop: 2 }}>
+            {campaign.title} · {copy.panel.realms[campaign.realm]}
+          </div>
+        </div>
+        <CanvasBtn theme={theme} variant="ghost" onClick={onClose}>
+          {copy.close}
+        </CanvasBtn>
+      </div>
+
+      <div style={bodyStyle}>
+        <div>
+          <div role="status">
+            {done ? (
+              <CanvasBanner
+                theme={theme}
+                tone="success"
+                icon="check"
+                title={done}
+              />
+            ) : null}
+          </div>
+          <div role="alert">
+            {error ? (
+              <CanvasBanner
+                theme={theme}
+                tone="danger"
+                icon="warn"
+                title={error}
+              />
+            ) : null}
+          </div>
+        </div>
+        {loading && items.length === 0 ? (
+          <div style={{ padding: 24, color: theme.textMuted }}>
+            {copy.loading}
+          </div>
+        ) : items.length === 0 ? (
+          error ? null : (
+            <div style={{ padding: 24, color: theme.textMuted }}>
+              {copy.empty}
+            </div>
+          )
+        ) : (
+          <CanvasTable
+            theme={theme}
+            columns={itemCols}
+            rows={items.map((item) => ({ ...item }))}
+          />
+        )}
+      </div>
+
+      {choice ? (
+        <div style={{ ...overlayStyle, zIndex: 90 }}>
+          <div
+            style={modalStyle}
+            role="dialog"
+            aria-modal="true"
+            aria-label={copy.confirmTitle[choice.decision]}
+          >
+            <div style={headerStyle}>
+              <h2 style={titleStyle}>{copy.confirmTitle[choice.decision]}</h2>
+            </div>
+            <form onSubmit={(event) => void handleConfirm(event)}>
+              <div style={bodyStyle}>
+                <div style={{ fontSize: 12.5, color: theme.text }}>
+                  <span style={{ fontFamily: theme.monoFamily }}>
+                    {choice.item.targetPrincipalId}
+                  </span>{" "}
+                  · {roleName(choice.item.roleCode)}
+                </div>
+                <div style={{ fontSize: 12.5, color: theme.textMuted }}>
+                  {choice.decision === "remove" && !choice.item.roleBindingId
+                    ? copy.effect.removeMember
+                    : copy.effect[choice.decision]}
+                </div>
+                {choice.decision === "reduce" ? (
+                  <CanvasField
+                    theme={theme}
+                    label={copy.newRole}
+                    hint={copy.newRoleHint}
+                    required
+                  >
+                    <select
+                      required
+                      aria-label={copy.newRole}
+                      value={newRole}
+                      onChange={(event) => setNewRole(event.target.value)}
+                      style={controlStyle}
+                    >
+                      <option value="">{copy.chooseRole}</option>
+                      {(choice.item.remediation?.reducibleRoleCodes ?? []).map(
+                        (roleCode) => (
+                          <option key={roleCode} value={roleCode}>
+                            {roleName(roleCode)}
+                          </option>
+                        ),
+                      )}
+                    </select>
+                  </CanvasField>
+                ) : null}
+                <CanvasField theme={theme} label={copy.note}>
+                  <textarea
+                    aria-label={copy.note}
+                    rows={2}
+                    maxLength={1000}
+                    value={note}
+                    onChange={(event) => setNote(event.target.value)}
+                    style={controlStyle}
+                  />
+                </CanvasField>
+                <div role="alert">
+                  {choiceError ? (
+                    <CanvasBanner
+                      theme={theme}
+                      tone="danger"
+                      icon="warn"
+                      title={choiceError}
+                    />
+                  ) : null}
+                </div>
+              </div>
+              <div style={footerStyle}>
+                <CanvasBtn
+                  theme={theme}
+                  disabled={saving}
+                  onClick={() => setChoice(null)}
+                >
+                  {copy.cancel}
+                </CanvasBtn>
+                <CanvasBtn
+                  theme={theme}
+                  type="submit"
+                  variant="primary"
+                  danger={choice.decision === "remove"}
+                  disabled={
+                    saving || (choice.decision === "reduce" && !newRole)
+                  }
+                >
+                  {saving ? copy.saving : copy.confirm}
+                </CanvasBtn>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function AccessReviewPanel() {
   const rawClient = usePlatformAdminClient();
   const iamClient = useMemo(
     () => createPlatformAdminIamClient(rawClient),
     [rawClient],
   );
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
+  const copy = getAccessReviewCopy(locale);
 
   const [campaigns, setCampaigns] = useState<AccessReviewCampaignRecord[]>([]);
   const [evidence, setEvidence] = useState<AccessReviewEvidenceRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [openCampaign, setOpenCampaign] =
+    useState<AccessReviewCampaignRecord | null>(null);
 
   // Campaign create form
   const [title, setTitle] = useState("");
@@ -951,19 +1351,19 @@ export function AccessReviewPanel() {
     setError(null);
     try {
       const [cList, eList] = await Promise.all([
-        iamClient.listAccessReviews({ realm: "platform" }),
+        // Every realm: campaigns for the others are created here as well, and
+        // their undecided accounts lose the role once the deadline passes.
+        iamClient.listAccessReviews(),
         iamClient.queryAccessReviewEvidence({ limit: 20 }),
       ]);
       setCampaigns(cList ?? []);
       setEvidence(eList ?? []);
     } catch (e: unknown) {
-      setError(
-        e instanceof Error ? e.message : "Failed to load access reviews",
-      );
+      setError(e instanceof Error ? e.message : copy.panel.loadFailed);
     } finally {
       setLoading(false);
     }
-  }, [iamClient]);
+  }, [iamClient, copy]);
 
   useEffect(() => {
     void loadData();
@@ -988,11 +1388,7 @@ export function AccessReviewPanel() {
       setReviewerPrincipalId("");
       await loadData();
     } catch (err: unknown) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to create access review campaign",
-      );
+      setError(err instanceof Error ? err.message : copy.panel.createFailed);
     } finally {
       setCreating(false);
     }
@@ -1004,7 +1400,7 @@ export function AccessReviewPanel() {
       await iamClient.triggerOverdueSweep();
       await loadData();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Overdue sweep failed");
+      setError(err instanceof Error ? err.message : copy.panel.sweepFailed);
     } finally {
       setLoading(false);
     }
@@ -1013,24 +1409,33 @@ export function AccessReviewPanel() {
   const campaignCols: CanvasTableColumn<
     AccessReviewCampaignRecord & Record<string, unknown>
   >[] = [
-    { h: "CAMPAIGN ID", k: "campaignId", w: 140, mono: true },
-    { h: "TITLE", k: "title", w: 200 },
-    { h: "REALM", k: "realm", w: 100, mono: true },
-    { h: "REVIEWER", k: "reviewerPrincipalId", w: 160, mono: true },
+    { h: copy.panel.campaignId, k: "campaignId", w: 140, mono: true },
+    { h: copy.panel.title, k: "title", w: 200 },
+    { h: copy.panel.realm, w: 100, r: (r) => copy.panel.realms[r.realm] },
+    { h: copy.panel.reviewer, k: "reviewerPrincipalId", w: 160, mono: true },
     {
-      h: "STATUS",
+      h: copy.status,
       w: 100,
       r: (r) => (
         <CanvasPill theme={theme} tone={statusTone(r.status)} dot>
-          {r.status}
+          {copy.panel.campaignStatuses[r.status] ?? r.status}
         </CanvasPill>
       ),
     },
     {
-      h: "DEADLINE",
+      h: copy.panel.deadline,
       w: 150,
       mono: true,
       r: (r) => formatDateTime(r.deadlineAt),
+    },
+    {
+      h: copy.actionsHeader,
+      w: 130,
+      r: (r) => (
+        <CanvasBtn theme={theme} size="xs" onClick={() => setOpenCampaign(r)}>
+          {copy.openItems}
+        </CanvasBtn>
+      ),
     },
   ];
 
@@ -1043,7 +1448,7 @@ export function AccessReviewPanel() {
       <CanvasCard
         theme={theme}
         title={t("users.governance.accessReview.campaignsTitle")}
-        subtitle="Certify, reduce, or remove privileged role bindings before overdue policy auto-revokes access"
+        subtitle={copy.panel.campaignsSubtitle}
         actions={
           <>
             <CanvasBtn
@@ -1089,7 +1494,7 @@ export function AccessReviewPanel() {
       <CanvasCard
         theme={theme}
         title={t("users.governance.accessReview.evidenceTitle")}
-        subtitle="Audit trail for certified, reduced, or remediated access decisions"
+        subtitle={copy.panel.evidenceSubtitle}
       >
         {evidence.length === 0 ? (
           <div
@@ -1101,21 +1506,31 @@ export function AccessReviewPanel() {
           <CanvasTable
             theme={theme}
             columns={[
-              { h: "EVIDENCE ID", k: "evidenceId", w: 140, mono: true },
-              { h: "ACTOR", k: "actorPrincipalId", w: 150, mono: true },
-              { h: "TARGET", k: "targetPrincipalId", w: 150, mono: true },
+              { h: copy.panel.evidenceId, k: "evidenceId", w: 140, mono: true },
               {
-                h: "DECISION",
+                h: copy.panel.actor,
+                k: "actorPrincipalId",
+                w: 150,
+                mono: true,
+              },
+              {
+                h: copy.panel.target,
+                k: "targetPrincipalId",
+                w: 150,
+                mono: true,
+              },
+              {
+                h: copy.decision,
                 w: 110,
                 r: (r) => (
                   <CanvasPill theme={theme} tone={statusTone(r.decision)}>
-                    {r.decision}
+                    {copy.panel.decisions[r.decision] ?? r.decision}
                   </CanvasPill>
                 ),
               },
-              { h: "REASON CODE", k: "reasonCode", w: 140, mono: true },
+              { h: copy.panel.reasonCode, k: "reasonCode", w: 140, mono: true },
               {
-                h: "LOGGED AT",
+                h: copy.panel.loggedAt,
                 w: 150,
                 mono: true,
                 r: (r) => formatDateTime(r.createdAt),
@@ -1125,6 +1540,14 @@ export function AccessReviewPanel() {
           />
         )}
       </CanvasCard>
+
+      {openCampaign ? (
+        <AccessReviewItemsDrawer
+          campaign={openCampaign}
+          onClose={() => setOpenCampaign(null)}
+          onDecided={() => void loadData()}
+        />
+      ) : null}
 
       {/* Create Modal */}
       {showCreateModal ? (
@@ -1144,7 +1567,11 @@ export function AccessReviewPanel() {
             </div>
             <form onSubmit={handleCreateCampaign}>
               <div style={bodyStyle}>
-                <CanvasField theme={theme} label="Campaign Title" required>
+                <CanvasField
+                  theme={theme}
+                  label={copy.panel.titleField}
+                  required
+                >
                   <input
                     type="text"
                     required
@@ -1157,22 +1584,26 @@ export function AccessReviewPanel() {
                   />
                 </CanvasField>
 
-                <CanvasField theme={theme} label="Realm">
+                <CanvasField theme={theme} label={copy.panel.realmField}>
                   <select
                     value={realm}
                     onChange={(e) => setRealm(e.target.value as any)}
                     style={controlStyle}
                   >
-                    <option value="platform">platform</option>
-                    <option value="tenant">tenant</option>
-                    <option value="partner">partner</option>
-                    <option value="operations">operations</option>
+                    <option value="platform">
+                      {copy.panel.realms.platform}
+                    </option>
+                    <option value="tenant">{copy.panel.realms.tenant}</option>
+                    <option value="partner">{copy.panel.realms.partner}</option>
+                    <option value="operations">
+                      {copy.panel.realms.operations}
+                    </option>
                   </select>
                 </CanvasField>
 
                 <CanvasField
                   theme={theme}
-                  label="Reviewer Principal ID"
+                  label={copy.panel.reviewerField}
                   required
                 >
                   <input
@@ -1180,12 +1611,12 @@ export function AccessReviewPanel() {
                     required
                     value={reviewerPrincipalId}
                     onChange={(e) => setReviewerPrincipalId(e.target.value)}
-                    placeholder="e.g. user_pa_compliance_lead"
+                    placeholder={copy.panel.reviewerExample}
                     style={controlStyle}
                   />
                 </CanvasField>
 
-                <CanvasField theme={theme} label="Deadline Date">
+                <CanvasField theme={theme} label={copy.panel.deadlineField}>
                   <input
                     type="datetime-local"
                     value={deadlineAt}
@@ -1201,7 +1632,7 @@ export function AccessReviewPanel() {
                   variant="secondary"
                   onClick={() => setShowCreateModal(false)}
                 >
-                  Cancel
+                  {copy.cancel}
                 </CanvasBtn>
                 <button
                   type="submit"
@@ -1216,7 +1647,7 @@ export function AccessReviewPanel() {
                     cursor: creating ? "not-allowed" : "pointer",
                   }}
                 >
-                  {creating ? "Creating…" : "Create Campaign"}
+                  {creating ? copy.panel.creating : copy.panel.create}
                 </button>
               </div>
             </form>

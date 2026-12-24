@@ -6,6 +6,7 @@ import { DatabaseModule, DatabaseService } from "../../common/db";
 import { IdempotencyModule } from "../../common/idempotency";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
 import { BillingSettlementModule } from "../billing-settlement/billing-settlement.module";
+import { AccessReviewService } from "../identity/access-review.service";
 import { IdentityModule } from "../identity/identity.module";
 import { FleetPartnerRepository } from "../fleet-partner/fleet-partner.repository";
 import { createNotificationDeliveryServiceFromEnv } from "../notification-delivery/notification-delivery.factory";
@@ -98,4 +99,13 @@ export function createTenantInvitationNotificationDeliveryService(
     PartnerNotificationDispatchFacade,
   ],
 })
-export class TenantPartnerModule {}
+export class TenantPartnerModule {
+  // Connected here because this module already imports IdentityModule; the
+  // other direction would make the two modules depend on each other.
+  constructor(
+    accessReviewService: AccessReviewService,
+    tenantPartnerService: TenantPartnerService,
+  ) {
+    accessReviewService.registerTenantRoleAuthority(tenantPartnerService);
+  }
+}

@@ -19,6 +19,7 @@ import {
   Optional,
 } from "@nestjs/common";
 
+import type { PoolClient } from "pg";
 import type {
   AcknowledgeOpsApprovalRequestBreachCommand,
   AcceptTenantInvitationCommand,
@@ -247,6 +248,12 @@ import {
   type TenantOidcProof,
   type OidcBoundTenantUser,
 } from "../identity/identity.repository";
+import type {
+  TenantRoleAuthority,
+  TenantRoleReviewChange,
+  TenantRoleReviewPlan,
+} from "../identity/access-review.service";
+import { lastAdminProtectionError } from "../identity/privileged-role-governance.service";
 import {
   PasswordHashingService,
   PasswordPepperNotConfiguredError,
@@ -1409,7 +1416,9 @@ const PASSWORD_MIN_LENGTH = 8;
 const PASSWORD_MAX_LENGTH = 128;
 
 @Injectable()
-export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
+export class TenantPartnerService
+  implements OnModuleInit, OnModuleDestroy, TenantRoleAuthority
+{
   private readonly logger = new Logger(TenantPartnerService.name);
 
   private notificationPreferences = new Map<
@@ -8535,13 +8544,11 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
           command,
           identity,
         });
-        // Always later than the version it replaces, even if another instance's
-        // clock is ahead: the identity mirror ignores older timestamps.
-        const replaced = Date.parse(current.updatedAt);
-        const updatedAt = new Date(
-          Math.max(Date.now(), Number.isNaN(replaced) ? 0 : replaced + 1),
-        ).toISOString();
-        const next = this.applyTenantRoleCommand(current, command, updatedAt);
+        const next = this.applyTenantRoleCommand(
+          current,
+          command,
+          this.nextTenantUserVersion(current),
+        );
         return {
           changes: { userRoles: [next] },
           event: this.buildTenantUserRoleUpdatedEvent(
@@ -8561,6 +8568,113 @@ export class TenantPartnerService implements OnModuleInit, OnModuleDestroy {
       securityActor?.actorId,
       requestId,
     );
+  }
+
+  /**
+   * An access review's change to a tenant user (AccessReviewService). `client`
+   * is the review's transaction: the rows stay locked and this instance's copy
+   * is replaced only by `onCommitted`. The user's own row is kept, suspended,
+   * when the role is removed.
+   */
+  async planAccessReviewChange(
+    change: TenantRoleReviewChange,
+    client?: PoolClient,
+  ): Promise<TenantRoleReviewPlan> {
+    const { tenantId, userId, reviewedRoleCode, reducedRoleCode } = change;
+    const tenantUsers = client
+      ? await this.tenantPartnerRepository!.lockTenantUsers(client, tenantId)
+      : this.userRoles.filter((user) => user.tenantId === tenantId);
+    const current = tenantUsers.find((user) => user.userId === userId);
+    if (
+      !current ||
+      (reviewedRoleCode !== null && current.roleCode !== reviewedRoleCode) ||
+      (reducedRoleCode !== null && current.status !== "active")
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "ACCESS_REVIEW_ROLE_CHANGED",
+        "The account's role is no longer the one put up for review. Start a new review for its current role.",
+        { tenantId, userId, roleCode: reviewedRoleCode },
+      );
+    }
+
+    const command: UpdateTenantRoleCommand = {
+      roleCode: reducedRoleCode ?? current.roleCode,
+      status: reducedRoleCode ? current.status : "suspended",
+    };
+    try {
+      this.assertTenantUserRoleUpdateAllowed({
+        userRole: current,
+        tenantUsers,
+        command,
+        identity: change.reviewer,
+      });
+    } catch (error) {
+      if (
+        error instanceof ApiRequestError &&
+        ["TENANT_LAST_ADMIN_REQUIRED", "CANNOT_REMOVE_LAST_ADMIN"].includes(
+          error.code,
+        )
+      ) {
+        throw lastAdminProtectionError({
+          tenantId,
+          targetUserId: userId,
+          roleCode: current.roleCode,
+        });
+      }
+      throw error;
+    }
+
+    const changed =
+      command.roleCode !== current.roleCode ||
+      command.status !== current.status;
+    const next = changed
+      ? this.applyTenantRoleCommand(
+          current,
+          command,
+          this.nextTenantUserVersion(current),
+        )
+      : this.cloneUserRole(current);
+    return {
+      before: { roleCode: current.roleCode, status: current.status },
+      next,
+      apply: async () => {
+        if (client && changed)
+          await this.tenantPartnerRepository!.persistIdentityGovernanceChanges(
+            client,
+            { userRoles: [next] },
+          );
+      },
+      onCommitted: () => {
+        this.cacheStoredTenantUser(next);
+        if (!changed) return;
+        this.recordTenantAudit({
+          actorId: change.reviewer?.actorId ?? null,
+          actorType: (change.reviewer?.actorType ??
+            "system") as AuditLogRecord["actorType"],
+          tenantId,
+          moduleName: "tenant-partner",
+          actionName: reducedRoleCode
+            ? "access_review_reduce_tenant_role"
+            : "access_review_remove_tenant_role",
+          resourceType: "tenant_user_role",
+          resourceId: userId,
+          newValuesSummary: this.buildTenantUserAuditSummary(next),
+        });
+      },
+    };
+  }
+
+  /**
+   * Always later than the version it replaces, even if another instance's clock
+   * is ahead: older timestamps are ignored by the identity mirror and by
+   * persistTenantUserRolesWithExecutor.
+   */
+  private nextTenantUserVersion(current: TenantUserRoleRecord): string {
+    const replaced = Date.parse(current.updatedAt);
+    return new Date(
+      Math.max(Date.now(), Number.isNaN(replaced) ? 0 : replaced + 1),
+    ).toISOString();
   }
 
   private applyTenantRoleCommand(

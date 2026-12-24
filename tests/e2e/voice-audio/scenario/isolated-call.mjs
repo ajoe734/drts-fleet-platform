@@ -106,7 +106,31 @@ const opened = (socket) =>
     });
   });
 
-/** Answers one call and carries both directions of its assistant audio. */
+/** Calls `onCallerSpeechEnded` after each stretch of caller speech on the wire. */
+function createListener(onCallerSpeechEnded) {
+  function listen({ data }) {
+    if (typeof data === "string") return;
+    const bytes = Buffer.from(data);
+    for (let at = 0; at < bytes.length; at += 160) {
+      const loud = isLoud(bytes.subarray(at, at + 160));
+      listen.quiet = loud ? 0 : listen.quiet + 1;
+      listen.speaking ||= loud;
+      if (listen.speaking && listen.quiet === 35) {
+        listen.speaking = false;
+        onCallerSpeechEnded();
+      }
+    }
+  }
+  listen.quiet = 0;
+  listen.speaking = false;
+  return listen;
+}
+
+/**
+ * Answers one call and carries both directions of its assistant audio. Only
+ * the first seven calls use it. The formal handoff has no such stand-in: the
+ * Worker's PbxGateway answers it (see formalHandoff in isolated-seat.mjs).
+ */
 async function createPeer(onEvent, onCallerSpeechEnded) {
   const events = new WebSocket(`ws://${PBX}/ari/events?app=${APP}`, {
     headers: { authorization },
@@ -134,21 +158,7 @@ async function createPeer(onEvent, onCallerSpeechEnded) {
   let media;
   let carrierId;
 
-  function listen({ data }) {
-    if (typeof data === "string") return;
-    const bytes = Buffer.from(data);
-    for (let at = 0; at < bytes.length; at += 160) {
-      const loud = isLoud(bytes.subarray(at, at + 160));
-      listen.quiet = loud ? 0 : listen.quiet + 1;
-      listen.speaking ||= loud;
-      if (listen.speaking && listen.quiet === 35) {
-        listen.speaking = false;
-        onCallerSpeechEnded();
-      }
-    }
-  }
-  listen.quiet = 0;
-  listen.speaking = false;
+  const listen = createListener(onCallerSpeechEnded);
 
   return {
     async answer() {
@@ -298,8 +308,8 @@ async function call(name, caseId, script) {
     },
   });
   // Stand-in replies through the API's own serializer. No API or provider runs.
-  const voiceApi = line.observeFetch(async (_url, { reply }) =>
-    formalReply(reply),
+  const voiceApi = line.observeFetch(async (_url, { reply, status }) =>
+    formalReply(reply, status),
   );
   const api = (path, body, reply) =>
     voiceApi(`${LINE}/${path}`, {
@@ -307,13 +317,25 @@ async function call(name, caseId, script) {
       body: JSON.stringify(body),
       reply,
     });
-  peer = await createPeer(
-    (message) => {
-      line.observeAri(message);
-      script.observe?.(JSON.parse(message));
-    },
-    () => script.callerSpoke?.(peer),
-  );
+  const onEvent = (message) => line.observeAri(message);
+  const onCallerSpeechEnded = () => script.callerSpoke?.(peer);
+  peer = await (script.createPeer
+    ? script.createPeer({
+        app: APP,
+        ariConfig: {
+          baseUrl: `http://${PBX}`,
+          ariUsername: APP,
+          ariPassword: VOICE_SPIKE_ARI_PASSWORD,
+        },
+        wsBaseUrl: `ws://${PBX}`,
+        sessionId: SESSION,
+        clock,
+        voiceApi,
+        onEvent,
+        tone,
+        hear: createListener(onCallerSpeechEnded),
+      })
+    : createPeer(onEvent, onCallerSpeechEnded));
   try {
     const done = executeAndVerifyCase(
       {
@@ -329,11 +351,13 @@ async function call(name, caseId, script) {
       script.verify,
     );
     const { carrierId, left } = await peer.answer();
-    await api(
-      "pbx/admissions",
-      { providerCallId: carrierId },
-      { sessionId: SESSION, epoch: 1, expiresIn: 60 },
-    );
+    // A script that supplies its own peer has the Worker admit the call.
+    if (!script.createPeer)
+      await api(
+        "pbx/admissions",
+        { providerCallId: carrierId },
+        { sessionId: SESSION, epoch: 1, expiresIn: 60 },
+      );
     line.observeProvider({
       event_type: "provider_connected",
       provider: "openai",
@@ -355,11 +379,13 @@ async function call(name, caseId, script) {
     });
     const { execution: result, verification } = await done;
     await ua.spoken();
-    const seat = await script.finish?.();
+    let seat = await script.finish?.();
     ua.hangup();
     const exit = await ua.exited;
     assert(exit.code === 0, `${name}: the UA failed: ${exit.stderr}`);
     await left;
+    // What the caller's hangup left to clean up is the Worker's to clean.
+    if (script.closed) seat = await script.closed(seat);
     await stopCapture();
     const pcap = join(directory, "call.pcap");
     const { packets, starts } = speechOnTheWire(pcap);
@@ -494,7 +520,8 @@ const calls = [
   await call("seat-answers", "VA-H08", seatCall("connected")),
   await call("seat-does-not-answer", "VA-H08", seatCall("no_answer")),
   await call("handoff-withdrawn", "VA-H08", seatCall("withdrawn")),
-  // The way the Worker really dials. This one decides the exit status.
+  // The formal PbxGateway and handoff Worker admit, bridge and transfer this
+  // call. This one decides the exit status.
   await call("formal-handoff", "VA-H08", formalHandoff()),
 ];
 const formal = calls.at(-1);
@@ -513,6 +540,8 @@ writeFileSync(
         reached: formal.seat.reached,
         missing: formal.seat.missing,
         dial_status: formal.seat.dial_status,
+        ari_event_connections: formal.seat.ari_event_connections,
+        cleanup: formal.seat.cleanup,
         seat_sip: formal.seat.sip,
       },
       calls,
@@ -564,6 +593,13 @@ const overMs = progress.caller_after_assistant_ms;
 assert(overMs >= 500 && overMs < PROGRESS_MS, `R05 on the wire: ${overMs} ms`);
 console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
 
+// One application name has one event connection, and it is the Worker's. A
+// second one would have replaced it.
+assert(
+  formal.seat.ari_event_connections === 1 &&
+    formal.seat.unexpected_requests.length === 0,
+  `formal-handoff: ${JSON.stringify(formal.seat)}`,
+);
 // A seat that answered is not connected: nobody reported the media ACK.
 for (const [{ name, seat, handoff }, state, reasons, sip, connected] of [
   [
