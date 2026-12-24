@@ -32,6 +32,7 @@ Campaigns can be created for specific realms (`platform`, `tenant`, `partner`, `
 ### 2.2 Review Item Auto-Population
 
 Upon campaign creation, all active memberships and role bindings within the defined scope are automatically enumerated into review items (`ar_...`). Each item records:
+
 - Target principal ID (`targetPrincipalId`)
 - Target membership ID & role binding ID
 - Target role code (`roleCode`)
@@ -49,22 +50,22 @@ Reviewers interact with access reviews via `/api/platform-admin/access-reviews` 
 
 ### 3.1 Certification Options
 
-| Decision | Action Taken | Target Role State | Session State |
-|---|---|---|---|
-| `certify` | Confirms current access is legitimate and necessary. | Retained | Unchanged |
-| `reduce` | Ends the reviewed role and creates the role in `reducedRoleCode`. | Replaced by the lower role | **Immediately Revoked** |
-| `remove` / `revoke` | Ends the reviewed role only. An item without a role (`member`) disables the membership instead. | Ended | **Immediately Revoked** |
-| `defer` | Defers review decision for re-evaluation before campaign deadline. | Pending | Unchanged |
+| Decision            | Action Taken                                                                                    | Target Role State          | Session State           |
+| ------------------- | ----------------------------------------------------------------------------------------------- | -------------------------- | ----------------------- |
+| `certify`           | Confirms current access is legitimate and necessary.                                            | Retained                   | Unchanged               |
+| `reduce`            | Ends the reviewed role and creates the role in `reducedRoleCode`.                               | Replaced by the lower role | **Immediately Revoked** |
+| `remove` / `revoke` | Ends the reviewed role only. An item without a role (`member`) disables the membership instead. | Ended                      | **Immediately Revoked** |
+| `defer`             | Defers review decision for re-evaluation before campaign deadline.                              | Pending                    | Unchanged               |
 
-Ending a role sets `validTo`; the row stays. Other roles of the same account are not touched, except that an active temporary grant of the *same* role is ended too, because it would keep handing the role out.
+Ending a role sets `validTo`; the row stays. Other roles of the same account are not touched, except that an active temporary grant of the _same_ role is ended too, because it would keep handing the role out.
 
 **Where a login takes its role from.** The decision changes the record each login reads:
 
-| Realm | Login reads | Changed by the decision |
-|---|---|---|
-| `platform`, `operations` | `iam.identity_role_bindings` | The binding |
-| `partner` (fleet) | `iam.identity_role_bindings` | The binding |
-| `tenant` | `admin.phase1_tenant_user_roles` | That row and its mirrored binding. `remove` sets the tenant user to `suspended`. |
+| Realm                    | Login reads                      | Changed by the decision                                                          |
+| ------------------------ | -------------------------------- | -------------------------------------------------------------------------------- |
+| `platform`, `operations` | `iam.identity_role_bindings`     | The binding                                                                      |
+| `partner` (fleet)        | `iam.identity_role_bindings`     | The binding                                                                      |
+| `tenant`                 | `admin.phase1_tenant_user_roles` | That row and its mirrored binding. `remove` sets the tenant user to `suspended`. |
 
 A fleet account linked to a partner entry keeps the restricted entry sign-in (`partner:read`, `partner:write`) after its fleet role is removed. That access comes from the partner identity link, not from a role, and is not a review item. Deactivate the link to stop it.
 
@@ -72,28 +73,30 @@ A fleet account linked to a partner entry keeps the restricted entry sign-in (`p
 
 **Refusals.** Nothing is changed when a decision is refused:
 
-| Code | HTTP | What to do |
-|---|---|---|
-| `ACCESS_REVIEW_REDUCED_ROLE_REQUIRED` | 400 | Choose the lower role. |
-| `ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED` | 422 | Choose one of `reducibleRoleCodes`. |
-| `IAM_LAST_ADMIN_PROTECTION` | 409 | Give somebody else the administrator role first. The built-in platform account does not count as an administrator. |
-| `ACCESS_REVIEW_ENVIRONMENT_MANAGED` | 409 | The role of this service account comes from `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` and would return at its next sign-in. Change that setting instead. |
-| `ACCESS_REVIEW_ROLE_CHANGED` | 409 | The role changed after the campaign was created. Start a new campaign. |
-| `ACCESS_REVIEW_ALREADY_REMEDIATED` | 409 | A removed or reduced item is final. Start a new campaign. |
-| `ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE` | 503 | The tenant's user records cannot be changed; try again later. |
-| Conflict without a code | 409 | Somebody else decided first (`expectedVersion` is outdated). Reload the item. |
+| Code                                         | HTTP | What to do                                                                                                                                                   |
+| -------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ACCESS_REVIEW_REDUCED_ROLE_REQUIRED`        | 400  | Choose the lower role.                                                                                                                                       |
+| `ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED`     | 422  | Choose one of `reducibleRoleCodes`.                                                                                                                          |
+| `IAM_LAST_ADMIN_PROTECTION`                  | 409  | Give somebody else the administrator role first. The built-in platform account does not count as an administrator.                                           |
+| `ACCESS_REVIEW_ENVIRONMENT_MANAGED`          | 409  | The role of this service account comes from `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` and would return at its next sign-in. Change that setting instead. |
+| `ACCESS_REVIEW_ROLE_CHANGED`                 | 409  | The role changed after the campaign was created. Start a new campaign.                                                                                       |
+| `ACCESS_REVIEW_ALREADY_REMEDIATED`           | 409  | A removed or reduced item is final. Start a new campaign.                                                                                                    |
+| `ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE` | 503  | The tenant's user records cannot be changed; try again later.                                                                                                |
+| Conflict without a code                      | 409  | Somebody else decided first (`expectedVersion` is outdated). Reload the item.                                                                                |
 
 Platform reviewers need a step-up proof for `platform:access-reviews:decide`; the Platform Admin page (Users → Access Reviews → Review accounts) requests it.
 
 ### 3.2 Tenant Boundary Enforcement
 
 All review decisions strictly enforce tenant boundaries:
+
 - A reviewer operating in a tenant context (`actor.tenantId`) can only query and decide review items matching their `tenantId`.
 - Cross-tenant review mutation attempts by non-platform actors are immediately rejected with `403 Forbidden` (`AUTHZ_REALM_DENIED` / `IAM_ACCESS_REVIEW_CROSS_TENANT_DENIED`).
 
 ### 3.3 Session Revocation Mechanics
 
 When a decision of `remove` or `reduce` (or auto-remediation on overdue) is executed, these steps run in one database transaction. If any of them fails, none is kept:
+
 1. The role is ended or replaced (§3.1).
 2. `AccessReviewService` calls `IdentityRepository.revokeSessionsForPrincipal(targetPrincipalId, reason, actorId)`. All active sessions and refresh families for `targetPrincipalId` are marked `status = 'revoked'` with timestamp and reason.
 3. The review item sets `sessionRevoked = true` and `remediatedAt = now`, and the evidence record is written.
