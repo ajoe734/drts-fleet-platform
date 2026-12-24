@@ -379,7 +379,9 @@ describe("SR-LIVE-DOC-001-DEV: bank statement download", () => {
         modulusLength: 2048,
       });
       return {
-        privatePem: privateKey.export({ type: "pkcs8", format: "pem" }),
+        privatePem: privateKey
+          .export({ type: "pkcs8", format: "pem" })
+          .toString(),
         publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
         // What `openssl pkey -pubin -outform DER | sha256sum` prints.
         fingerprint: createHash("sha256")
@@ -2664,6 +2666,11 @@ describe(
           "there is no bank code",
           { SR_LIVE_DOC_LIVE_BANK_CODE: "" },
           "needs live_bank_code",
+        ],
+        [
+          "nothing listens at the live target",
+          { SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "http://127.0.0.1:1" },
+          "for bank_finance got no answer",
         ],
       ])("without a request when %s", async (_name, env, message) => {
         const result = await signIn(env);

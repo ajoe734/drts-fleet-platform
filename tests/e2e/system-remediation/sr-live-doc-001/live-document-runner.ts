@@ -868,6 +868,8 @@ export async function requestBankDemoLogin(
     body: JSON.stringify({ bank: bankCode, role }),
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
+  }).catch(() => {
+    throw new Error(`Bank demo login for ${role} got no answer.`);
   });
   if (response.status !== 303) {
     const body = await response.json().catch(() => null);
