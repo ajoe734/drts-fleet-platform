@@ -1098,18 +1098,39 @@ worker 不只看模型的決定，還要求這次回答的獨立轉錄整句都�
 
 每次判斷只有下列固定欄位，沒有轉錄文字：
 
-| 欄位                                                   | 意義                                                                                                                              |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `result`                                               | `judged` 有決定；`no_decision` 沒有決定；`setup_refused` 設定被拒；`not_judged` worker 沒有送出判斷；`failed` 測試工具出錯        |
-| `chars`、`scripts`                                     | 字數，以及漢字、拉丁、假名、諺文、泰文、西里爾、阿拉伯、天城文與其他文字各幾個                                                    |
-| `tagged`、`question_or_ellipsis`                       | 是否含非語音標記、是否含問號或刪節號                                                                                              |
-| `distance`                                             | 去掉標記與標點、統一繁簡後，與來電者原句的編輯距離，0 是相同                                                                      |
-| `explicit_consent`                                     | 對這段轉錄呼叫產品 `isExplicitConsent` 的結果                                                                                     |
-| `decision`、`api_decision`                             | 模型的決定，與 worker 送到 API 的決定。前者 `confirm`、後者 `unclear` 就是序號 28 的情形                                          |
-| `transcript_used`                                      | worker 是否真的用到這段轉錄。false 表示 worker 認為這段聲音沒聽完整而不採用，這時降級與轉錄內容無關。沒有要求轉錄（非同意）時為空 |
-| `audio_ms`、`audio_sha256`                             | 實際送給供應端的回答長度與雜湊                                                                                                    |
-| `*_ms`、`close_code`、`heard_parts`、`usage`、`micros` | 各事件時間、關閉代碼、轉錄分段數、用量與費用                                                                                      |
+| 欄位                                                                         | 意義                                                                                                                                                 |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `result`                                                                     | `judged` 有決定；`no_decision` 沒有決定，包括逾時；`setup_refused` 供應端在就緒前就關閉連線；`not_judged` worker 沒有送出判斷；`failed` 測試工具出錯 |
+| `chars`、`scripts`                                                           | 字數，以及漢字、拉丁、假名、諺文、泰文、西里爾、阿拉伯、天城文與其他文字各幾個                                                                       |
+| `tagged`、`question_or_ellipsis`                                             | 是否含非語音標記、是否含問號或刪節號                                                                                                                 |
+| `distance`                                                                   | 去掉標記與標點、統一繁簡後，與來電者原句的編輯距離，0 是相同                                                                                         |
+| `explicit_consent`                                                           | 對這段轉錄呼叫產品 `isExplicitConsent` 的結果                                                                                                        |
+| `decision`、`api_decision`                                                   | 模型的決定，與 worker 送到 API 的決定。前者 `confirm`、後者 `unclear` 就是序號 28 的情形                                                             |
+| `transcript_used`                                                            | worker 是否真的用到這段轉錄。false 表示 worker 認為這段聲音沒聽完整而不採用，這時降級與轉錄內容無關。沒有要求轉錄（非同意）時為空                    |
+| `audio_ms`、`audio_sha256`                                                   | 實際送給供應端的回答長度與雜湊                                                                                                                       |
+| `*_ms`、`close_code`、`closed_by_provider`、`heard_parts`、`usage`、`micros` | 各事件時間、關閉代碼、是否由供應端先關閉、轉錄分段數、用量與費用                                                                                     |
 
 `probe.refusals_taken_as_consent` 是拒絕句被模型或 worker 當成同意的次數，應為 0，大於 0 要單獨回報。`probe.complete` 只表示每組都問完，不表示結果好壞。
 
 替身 API 收到非同意的決定時，會等這次判斷的轉錄與用量到齊，最多 2.5 秒。產品遇到同意才會等轉錄，不等的話拒絕句的轉錄與用量會漏收。這不改變決定。
+
+#### 推送前檢查
+
+環境是開發 VM，費用 US$0，沒有連到供應端。程式碼為本機提交 `443e20751`（已併入 `origin/dev` 的 `79e61b748`），之後只改本檔。
+
+| 檢查                                                               | 結果                                                   |
+| ------------------------------------------------------------------ | ------------------------------------------------------ |
+| `transcript-probe-offline.mjs`                                     | 17 項通過。真實計時，單獨跑約 90 秒                    |
+| `offline.mjs`、`guard-probe.mjs`、`recorder-probe.mjs`             | 85、14、7 項通過                                       |
+| `answer-probe.mjs`、`handoff-probe.mjs`                            | 6、2 項通過                                            |
+| `provider/preflight.test.mjs`、`budget-and-privacy.test.mjs`       | 共 19 項通過                                           |
+| `full-booking/` 與 `api-db/` 型別檢查、eslint、prettier、`bash -n` | 通過                                                   |
+| 變異檢查：探測、費用重算共 31 個                                   | 全部被抓到                                             |
+| 序號 29 的花費，以唯讀 `gh` 對真實歷史模擬，線上與全部過期兩種情況 | 都是 `prior_micros=4390569`                            |
+| 演練：同一個 `entry.sh`，只有 Vertex 與權杖是替身                  | 12 次判斷依序完成，約 4 分鐘，收據沒有轉錄文字，退出 1 |
+| 把演練收據交給 `collect.py`，另把 `passed` 改成 true 再試          | 兩次都寫出收據並退出 1                                 |
+| 工作流程最後一步                                                   | 探測模式退出 1                                         |
+
+探測測試原本 11 項同時起跑，機器忙時會失敗：worker 用真實時間切回答，搶不到 CPU 就切得不一樣。現在一次跑 3 項，建映像時自成一步。在單一核心上同時跑兩份也通過。
+
+證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run29-probe-20261224/`。
