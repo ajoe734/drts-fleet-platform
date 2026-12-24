@@ -4327,12 +4327,10 @@ test("a prompt is answered only by a later, complete and audible turn of the mai
     connection_restored: "restored",
   };
   const source = readFileSync(
-    "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+    "apps/voice-media-worker/src/providers/native-voice/spoken-event-prompts.ts",
     "utf8",
   );
-  const [, table] = /const SPOKEN_EVENT_PROMPTS[^=]*= \{\n([\s\S]*?)\n\};/.exec(
-    source,
-  );
+  const [, table] = /const PROMPTS[^=]*= \{\n([\s\S]*?)\n\};/.exec(source);
   assert.deepEqual(
     [...table.matchAll(/^ {2}([a-z_]+):/gm)].map(([, event]) => event).sort(),
     Object.keys(kinds).sort(),
