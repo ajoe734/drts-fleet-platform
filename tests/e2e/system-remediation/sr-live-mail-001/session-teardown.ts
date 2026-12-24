@@ -2,14 +2,12 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateTarget } from "./preflight";
 
-export async function teardown(
-  env: Record<string, string | undefined>,
+export async function revokeSessionToken(
+  apiOrigin: string,
+  token: string,
   fetcher = fetch,
-) {
-  const token = env.DRTS_LIVE_MAIL_ROLE_SESSION_TOKEN;
-  if (!token) return;
-  const { origin } = validateTarget(env);
-  const response = await fetcher(`${origin}/api/auth/logout`, {
+): Promise<void> {
+  const response = await fetcher(`${apiOrigin}/api/auth/logout`, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
@@ -26,6 +24,16 @@ export async function teardown(
   };
   if (body.data?.revoked !== true || body.data.logged_out !== true)
     throw new Error("Session cleanup did not confirm revocation");
+}
+
+export async function teardown(
+  env: Record<string, string | undefined>,
+  fetcher = fetch,
+) {
+  const token = env.DRTS_LIVE_MAIL_ROLE_SESSION_TOKEN;
+  if (!token) return;
+  const { origin } = validateTarget(env);
+  await revokeSessionToken(origin, token, fetcher);
 }
 if (
   process.argv[1] &&

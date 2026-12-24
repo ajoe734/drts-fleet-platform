@@ -1,8 +1,58 @@
 # SR-LIVE-MAIL-001 — 邀請與簽核真郵件驗收
 
 - 現任 Owner / Reviewer：**Codex / Claude2**（2026-10-02T02:08:52Z reassignment）。
-- 現況：F18 retry option A 原始碼已可獨立交 Claude2 審查；F19 合法 approver session 與完整 live acceptance 仍未完成。邀請流程及真 24h expiry 的歷史證據見 §0.7，不冒充本輪候選的 live 通過。
-- **§0.8 是最新交接邊界與檢查結果**；§0–§0.7 保留先前全部 finding、候選與限制，§1–§6 保留前任歷史觀察。本輪沒有寄真郵件、讀 secret payload、部署、呼叫 `done` 或 `record-acceptance`。
+- 現況：F18 retry option A 原始碼見 §0.8；`SR-LIVE-MAIL-001-DEV-2` 自助簽核開發與離線測試見 **§0.9**（Owner / Reviewer：**Gemini2 / Claude2**）。原卡 `SR-LIVE-MAIL-001` 的完整 live acceptance 仍待合併、共享 dev 部署後由 Supervisor 安排唯一一次實測與 Claude2 複核；本卡不代行外部操作、不改原卡候選。
+- **§0.9 是 `SR-LIVE-MAIL-001-DEV-2` 最新開發交付與接回說明**；§0.8 保留 F18 交審邊界，§0–§0.7 保留先前全部 finding、候選與限制，§1–§6 保留前任歷史觀察。本輪沒有觸發 `live-mail-acceptance`、寄真郵件、讀 secret payload、部署、呼叫 `done` 或 `record-acceptance`。
+
+## 0.9 SR-LIVE-MAIL-001-DEV-2：自助簽核與三封通知信開發交付（2026-12-24）
+
+本節記錄子開發卡 `SR-LIVE-MAIL-001-DEV-2`（Owner / Reviewer：**Gemini2 / Claude2**，`base: origin/dev@ae76584cd`）的產品查證、實作與離線驗證。原卡 `SR-LIVE-MAIL-001` 保留既有證據與外部驗收；本節不宣稱 live acceptance 通過。
+
+### 先查證的四項產品事實
+
+1. **Step-up 與密碼工作階段／TOTP**：
+   - `POST /api/tenant/approval-requests/:approvalRequestId/approve` 需要 step-up action `tenant:approval-requests:approve`（`apps/api/src/common/auth/step-up.policy.ts:390-395`，`freshnessWindowMs: 15 * MINUTE_MS`）。
+   - `StepUpProofService.createProof`（`apps/api/src/common/auth/step-up-proof.service.ts:122-149`）強制 `hasTrustedMfa(identity)`；dev waiver 僅限 `platform`/`ops`，不適用於 `tenant`。
+   - 純密碼登入回傳 `amr: ["pwd"]`、`acr: "aal1"`（`apps/api/src/modules/auth/auth.controller.ts:535-576`），`hasTrustedMfa` 回 `false`（`403 MFA_REQUIRED`）。
+   - 流程內改以產品 API 註冊並確認 TOTP（`POST /api/auth/tenant/mfa/totp/enroll`、`confirm`），再以 `POST /api/auth/tenant/password-login` 帶 `totpCode` 或 `recoveryCode` 取得 `amr: ["pwd", "otp"]`；`"otp"` 屬 `STRICT_TRUSTED_AMR`（`apps/api/src/common/auth/trusted-mfa.policy.ts:17`），可通過 `identity/step-up-proofs`。
+   - Anti-replay：`TotpService.confirm()` 寫入 `last_used_step = matchedStep`，`verifyLoginCode()` 拒絕 `matchedStep <= last_used_step`（`apps/api/src/modules/auth/totp.service.ts:141-168, 233-237, 306-311`），窗口為 `[-1, 0, +1]`。故流程於 `confirmStep`（offset 0）確認，緊接著以 `confirmStep + 1`（offset +1）執行 `totpCode` 登入驗證。
+2. **`+approve` 最小角色**：
+   - `TENANT_ROLE_CATALOG`（`apps/api/src/modules/tenant-partner/tenant-partner.service.ts:814-843`）與 `IAM_TENANT_ROLE_POLICY_DEFINITIONS`（`packages/contracts/src/iam-policy-catalog.ts:978-1047`）僅有 `tenant_viewer`、`tenant_finance_admin`、`tenant_ops_admin`、`tenant_admin`。
+   - 核准路由需 `tenant:write`（`apps/api/src/common/auth/auth.policy.ts:764-769`）；`tenant_viewer` 與 `tenant_finance_admin` 皆無此 scope。故採用最小足夠角色 **`tenant_ops_admin`**（不含 `tenant_admin` 專屬的 `identity:sessions:*` 與 `tenant:billing:write`）。
+3. **跨次執行可重跑且不保存密碼或 TOTP 種子**：
+   - `accept-with-password` 會覆寫密碼雜湊但不會刪除 `iam.identity_totp_credentials`。
+   - 既有產品清理路徑：`POST /api/auth/tenant/password-login` 帶 `{ email, password, tenantId, recoveryCode }` 會呼叫 `TotpService.verifyRecoveryCode` → `TotpCredentialRepository.consumeRecoveryCodeAndInvalidate`（`apps/api/src/modules/auth/totp-credential.repository.ts:197-236`），在同一個 transaction **原子刪除 `iam.identity_totp_credentials` 與 `iam.identity_totp_recovery_codes`**，並仍回傳 `amr: ["pwd", "otp"]`。
+   - 因此流程在驗證完 `totpCode` 登入後立即消耗 `recovery_codes[0]` 換取實際簽核工作階段並清空 DB 中的 TOTP；若中途失敗亦於 `finally` 嘗試執行同一清理並撤銷所有已簽發工作階段。下次執行由 `tenant_admin` 將同一個 task-owned `+approve` 帳號重設為 `invited` 並重新邀請，全程不需保存前次密碼或 TOTP 種子。
+4. **提醒窗與排程（F19 身分限制說明已更新）**：
+   - `APPROVAL_NOTIFICATION_TIMEOUT_LEAD_MS = 12 * 60 * 60 * 1000`（`apps/api/src/modules/tenant-partner/tenant-partner.service.ts:543`）；規則設 `timeoutHoursOverride: 1` 即產生 `timeoutAt = now + 1h`（`tenant-approval-rule-evaluator.ts:175`、`tenant-partner.service.ts:3882-3885`），立即落入 12 小時提醒窗。
+   - `createBookingApprovalRequest` 會觸發一次 `pollPendingApprovalTimeoutNotifications()`（`tenant-partner.service.ts:3940`），且 Cloud Scheduler `drts-dev-approval-timeout-reminders-run` 每 5 分鐘執行 `*/5 * * * *`（`infra/gcp/dev/scheduler/provision-dev-scheduler.sh:54-56`）。
+   - 等候預算預設 390,000 ms（6.5 分鐘），可容納於 `live-mail.spec.ts` 850,000 ms 與 `.github/workflows/live-mail-acceptance.yml` 既有的 `timeout-minutes: 20`，故 workflow 未修改。
+   - §0.7／§0.8 中「F19 無法以自助流程完成 `+approve` 登入與簽核」之舊限制已由 `approval-profile.ts` 取代，並同步更新 `live-profiles.ts: observeApproval` 上方註解。
+
+### 逐項驗證對照表（`AI_COLLABORATION_GUIDE.md` §0.7）
+
+| Finding／驗收項                                       | 原始碼依據與修改位置                                                                                           | 舊版重現 → 修正版結果                                                                                                   | 命令、退出碼與證據位置                                                                                                                                           | 未驗項與具體限制                                                        |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 未提供 `approval_request_id` 時依序自助完成簽核並驗信 | `approval-profile.ts: runSelfProvisionedApproval`、`mail-acceptance-runner.ts: resolveApprovalHandler`         | 舊版略過 `approval` → 新版依序執行邀請、接受、登入、TOTP、規則、申請、`new_request`、提醒、決定與交棒 `observeApproval` | `vitest run tests/unit/system-remediation/sr-live-mail-001/` exit **0**（10 files / 219 tests）；`approval-profile.test.ts` 驗證完整呼叫順序                     | 尚未在共享 dev 執行 live workflow；合併部署後由 Supervisor 安排唯一實測 |
+| `approaching_timeout` 由既有規則逾時與真實排程觸發    | `approval-profile.ts: pollForAuditDelivery`（`timeoutHoursOverride: 1`，禁呼叫 `/internal/*`）                 | 離線確認無任何 `/internal/*` 呼叫、不改時鐘、不偽造 audit；真實排程 `*/5 * * * *`                                       | 同上 Vitest（`approval-profile.test.ts`）                                                                                                                        | 需共享 dev 實測接收真 Cloud Scheduler 觸發之 `approaching_timeout` 信件 |
+| 簽核決定由 `+approve` 自身送出，`tenant_admin` 仍被拒 | `approval-profile.ts` Step 12、`approval-authority.test.ts`                                                    | 既有 `tenant_admin` 403 `APPROVAL_NOT_AUTHORIZED` 保留；新增 `tenant_ops_admin` 核准與 StepUp/scope 驗證                | 同上 Vitest（`approval-authority.test.ts` 5/5 通過，含 `StepUpProofService` 拒 `["pwd"]` 收 `["pwd","otp"]`）                                                    | 無額外權限擴大；`tenant_ops_admin` 為具 `tenant:write` 最小角色         |
+| 密碼／TOTP 種子／權杖僅留記憶體，不入輸出或證據檔     | `approval-profile.ts`（`redactObservation`、記憶體變數清零）、`mailbox_observer.py`、`mailbox-observer.ts`     | 刻意注入回傳 `acceptance_password` 並檢查 `redactObject(recorder.finalize())` 與 console／錯誤訊息無洩漏                | 同上 Vitest + `python3 -m unittest` exit **0**（44 tests，含 `test_approve_flow_*`）                                                                             | 未讀取任何真實秘密；實測前由既有 workflow shell mask 機制保護           |
+| 中途失敗仍停用規則、清 TOTP、撤銷工作階段並標示階段   | `approval-profile.ts` `finally` + `ApprovalProfileError`、`session-teardown.ts: revokeSessionToken`            | 測試覆蓋 `approver_login_totp`、`approval_observe_approaching_timeout`、`approval_decide`、`approval_observe_emails`    | 同上 Vitest（`approval-profile.test.ts`、`hosted-runner.test.ts`）                                                                                               | 實測網路中斷情境仰賴既有 `session-teardown.ts` workflow `if: always()`  |
+| 同一帳號第二次執行可完成且不保存前次密碼／TOTP 種子   | `approval-profile.ts` Step 1/7（重設 `invited` + 重寄 + recovery code 清 TOTP）                                | 測試驗證既有 active task-owned `+approve` 經兩次獨立執行使用不同臨時密碼，且拒絕非 task-owned 帳號                      | 同上 Vitest（`approval-profile.test.ts`、對真實 `TotpService` + `PasswordPolicyService` 驗證）                                                                   | 需共享 dev 連跑確認真實 Postgres `iam.identity_totp_credentials` 刪除   |
+| 過期檢查仍排在重寄之前且不動 `+invite` 起算點         | `mail-acceptance-runner.ts: main`（`verifyExpiredInvitation` 先於 `runMailAcceptance`）；`approval-profile.ts` | 斷言全程未觸碰 `+invite@`；既有 `verifyExpiredInvitation` 位置未變                                                      | 同上 Vitest（`approval-profile.test.ts`、`live-profiles.test.ts`）                                                                                               | 實測需帶入既有過期 checkpoint 參數                                      |
+| 缺任何一封簽核信時整體結果仍為未通過                  | `live-profiles.ts: observeApproval`、`mail-acceptance-runner.ts`                                               | `observeApproval` 缺信即 throw；`approval-profile.ts` 先完成清理再拋出原 `MailboxObservationError`                      | 同上 Vitest（`live-profiles.test.ts`、`mail-acceptance-runner.test.ts`、`approval-profile.test.ts`）                                                             | 尚未收到三封真實簽核信內容與回執                                        |
+| TypeScript 與 Python 測試、typecheck、lint、coverage  | `tests/e2e/system-remediation/sr-live-mail-001/*`、`tests/unit/system-remediation/sr-live-mail-001/*`          | 全套離線檢查通過                                                                                                        | Vitest **219/219** (exit **0**)；Python **44/44** (exit **0**)；`tsc --noEmit` (exit **0**)；`eslint --max-warnings=0` (exit **0**)；coverage check (exit **0**) | 同 SHA 獨審（Claude2）與 hosted CI 待交接後完成                         |
+
+### 接回原卡 `SR-LIVE-MAIL-001` 說明
+
+- 本開發卡合併後，在原卡 `SR-LIVE-MAIL-001` 記明合併 SHA 與離線測試結果。
+- 共享 dev 部署該合併 SHA（確認無重疊 `deploy-dev` run）後，由 Supervisor 觸發唯一一次 `.github/workflows/live-mail-acceptance.yml`：
+  - `candidate_sha`: `<deployed_merge_sha>`（40-char SHA）
+  - `approval_request_id`: `""`（留空以啟用自助簽核流程；僅在需觀測既有申請時才填入）
+  - `expiry_user_id`: `<既有 invitation_expiry_checkpoint user_id>`
+  - `expiry_delivery_id`: `<既有 invitation_expiry_checkpoint delivery_id>`
+  - `retry_delivery_id`: `""`（維持 Option A）
+- 實測完成後由 `Claude2` 複核三封簽核信與 24h 過期證據。
 
 ## 0.8 F18 原始碼交審；F19 與 live gates 保留（2026-10-07）
 
