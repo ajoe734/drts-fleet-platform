@@ -42,7 +42,7 @@
 
 ## 4c. F4 之後的語音產品變更（待重新凍結，2026-12-24 補註）
 
-- `dev` 自 F4 起已有 32 筆改到語音產品碼的合併提交（`apps/api/src/modules/voice-booking`、`apps/voice-media-worker`、`packages/contracts`、`infra/gcp/voice-pbx` 等），另有尚未合併的語音修正，F4 因此需要重新凍結。F4 本身也沒有與它零差異的部署。
+- `dev` 自 F4 起已有 31 筆改到語音產品碼（路徑含 `voice` 的 36 檔）的合併提交（`apps/api/src/modules/voice-booking`、`apps/voice-media-worker`、`packages/contracts/src/voice-agent-tools.ts`、`infra/gcp/voice-pbx` 等），另有 4 筆被語音呼叫的共用碼提交，另有尚未合併的語音修正，F4 因此需要重新凍結。F4 本身也沒有與它零差異的部署。
 - 本節只做註記，不登錄新候選、不宣告任何案例通過，不改 F4 的既有記錄與驗收條件。盤點、選版條件與唯讀核對指令見 [voice-r03-f5-preflight-20261224.md](./evidence/voice-r03-f5-preflight-20261224.md)。
 
 ## 4b. F4 失效範圍記錄
