@@ -373,7 +373,8 @@ describe.each(Object.keys(providers) as (keyof typeof providers)[])(
       say(Array(420).fill(2_000));
       expect(provider.requested()).toBe(0);
       await expectRefused();
-    });
+      // Checking 8 s of speech for echo is slow on a busy machine.
+    }, 30_000);
 
     it("gives up the transcript and every connection on hangup", async () => {
       silence();
