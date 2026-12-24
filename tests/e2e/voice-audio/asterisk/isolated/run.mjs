@@ -58,6 +58,7 @@ const PORTS = {
 };
 const EMAIL = "voice-media-worker@isolated.invalid";
 const api = `http://127.0.0.1:${PORTS.api}`;
+const CALLER = "+886900000123"; // Synthetic.
 const CALLER_TONE_FRAMES = 6;
 // Return frames the UA must hear before the call ends. A reply has 100.
 const REPLY_FRAMES = { completed: 80, interrupted: 20 };
@@ -183,23 +184,12 @@ function pbxDriver(stage, consolePath) {
   return pbx;
 }
 
-// verify_capture.py checks the archive, manifest, source lock and timing module.
+// verify_pbx.py checks the archive, manifest, source lock and every ELF file.
 // A failure ends the run, so every build record below follows a passed check.
 const attestPackage = () =>
-  run(
-    "python3",
-    [
-      "-B",
-      `${here}/../../sip-ua-spike/verify_capture.py`,
-      evidence,
-      "--candidate-sha",
-      candidateSha,
-      "--pbx-package",
-      pbxPackage,
-      "--preflight-package-only",
-    ],
-    { timeout: 60_000 },
-  );
+  run("python3", ["-B", `${here}/verify_pbx.py`, pbxPackage], {
+    timeout: 60_000,
+  });
 const buildOf = (runNamespaceHash) => ({
   runNamespaceHash,
   sourceCommit: PINS.sourceCommit,
@@ -488,8 +478,9 @@ async function runCall(
       async () => {
         const { rows } = await database.query(
           `SELECT s.voice_session_id AS "sessionId", s.lease_epoch AS lease,
-                  h.handoff_id AS "handoffId"
+                  h.handoff_id AS "handoffId", c.record->>'callerPhone' AS caller
              FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
+             JOIN crm.phase1_call_sessions c ON c.call_id = s.call_id
             WHERE s.provider_account_id = $1 AND s.provider_call_id = $2`,
           [ENDPOINT, channelId],
         );
@@ -508,6 +499,10 @@ async function runCall(
       lease: row.lease,
     });
     ua.handoffId = row.handoffId;
+    facts.callerNumber = {
+      sentToWorker: started.args[1] === CALLER,
+      storedByApi: row.caller === CALLER,
+    };
     return {
       callIdHash: hashId("call", ua.callId),
       sameSipCall: started.channel.protocol_id === ua.callId,
@@ -640,8 +635,7 @@ async function runCall(
             },
             5000,
           );
-          // The pinned module set has no res_ari_asterisk.so, although the
-          // Worker reads this resource to recover a carrier leg. See README.md.
+          // The Worker reads this resource to recover a carrier leg.
           facts.asteriskInfoStatus = (
             await ari({ method: "GET", path: "/asterisk/info" })
           ).status;
@@ -663,9 +657,11 @@ async function runCall(
             5000,
           );
 
-          children.ua = spawn("python3", ["-B", `${here}/ua.py`, directory], {
-            stdio: ["pipe", "pipe", log(`${directory}/ua.log`)],
-          });
+          children.ua = spawn(
+            "python3",
+            ["-B", `${here}/ua.py`, directory, CALLER],
+            { stdio: ["pipe", "pipe", log(`${directory}/ua.log`)] },
+          );
           // An ended UA is reported by its exit code, not by a broken pipe.
           children.ua.stdin.on("error", () => {});
           createInterface({ input: children.ua.stdout }).on("line", (line) => {
@@ -716,12 +712,14 @@ async function runCall(
     });
     if (ua.handoffId) {
       const { rows } = await database.query(
-        `SELECT h.state, h.queue_status AS "queueStatus",
+        `SELECT extract(epoch FROM h.created_at)::float8 * 1000 - $2 AS "queuedMs",
+                extract(epoch FROM h.updated_at)::float8 * 1000 - $2 AS "changedMs",
+                h.state, h.queue_status AS "queueStatus",
                 s.dialog_state AS "dialogState", s.media_state AS "mediaState",
                 s.control_owner AS "controlOwner"
            FROM voice.handoff h JOIN voice.session s USING (voice_session_id)
           WHERE h.handoff_id = $1`,
-        [ua.handoffId],
+        [ua.handoffId, startedAtMs],
       );
       facts.receipt.afterHangup = rows[0];
     }
@@ -812,6 +810,14 @@ function judgeCall(mode, { result, facts }) {
     "the Worker hung up on the PBX's media greeting",
   );
   check(
+    facts.asteriskInfoStatus === 200,
+    `/ari/asterisk/info answered ${facts.asteriskInfoStatus}`,
+  );
+  check(
+    facts.callerNumber?.sentToWorker && facts.callerNumber.storedByApi,
+    "the caller's number did not reach the Worker and the API",
+  );
+  check(
     capture?.uaToPbx.callerToneFrames >= CALLER_TONE_FRAMES,
     "the caller's tone did not reach the PBX",
   );
@@ -822,6 +828,13 @@ function judgeCall(mode, { result, facts }) {
   check(
     receipt?.sameSipCall && receipt.afterHangup,
     "no handoff belongs to this SIP call",
+  );
+  const { state, dialogState, mediaState } = receipt?.afterHangup ?? {};
+  check(
+    !["queued", "claimed", "active"].includes(state) &&
+      dialogState === "closed" &&
+      mediaState === "ended",
+    `after the hangup the handoff is ${state} in a ${dialogState} call`,
   );
   const left = Object.entries(result.orphanCheck?.counts ?? {})
     .filter(([, count]) => count)
@@ -927,6 +940,8 @@ try {
             zeroOrphans: result.zeroOrphans,
             counts: result.orphanCheck?.counts,
             correlation: result.correlation,
+            asteriskInfoStatus: facts.asteriskInfoStatus,
+            callerNumber: facts.callerNumber,
             capture: facts.capture,
             provider: facts.provider,
             receipt: facts.receipt,

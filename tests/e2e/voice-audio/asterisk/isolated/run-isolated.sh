@@ -7,8 +7,6 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
-PBX_PACKAGE_SHA256=77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7
-
 if (( $# < 3 )); then
   echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return ...]" >&2
   exit 2
@@ -24,10 +22,7 @@ if [[ -n $(git -C "$root" status --porcelain) ]]; then
   echo "Commit the candidate before running it." >&2
   exit 2
 fi
-if ! sha256sum --check --status <<<"$PBX_PACKAGE_SHA256  $package"; then
-  echo "The PBX package must be the pinned one." >&2
-  exit 2
-fi
+python3 -B "$here/verify_pbx.py" "$package"
 sha=$(git -C "$root" rev-parse HEAD)
 git_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
 mkdir -m 700 -- "$evidence"

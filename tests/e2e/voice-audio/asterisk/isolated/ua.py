@@ -45,7 +45,7 @@ def command():
     return None
 
 
-def run(directory):
+def run(directory, caller):
     clip = directory / "caller-first.wav"
     write_wav(clip, tone(FIRST_HZ) * CALLER_FRAMES)
     endpoint = pj.Endpoint()
@@ -55,7 +55,7 @@ def run(directory):
         transport_id = configure(endpoint)
         config = pj.AccountConfig()
         config.sipConfig.transportId = transport_id
-        config.idUri = "sip:synthetic-caller@127.0.0.1:15061"
+        config.idUri = f"sip:{caller}@127.0.0.1:15061"
         config.regConfig.registerOnAdd = False
         config.mediaConfig.transportConfig.port = 16000
         config.mediaConfig.transportConfig.boundAddress = "127.0.0.1"
@@ -106,7 +106,7 @@ def run(directory):
 
 if __name__ == "__main__":
     try:
-        run(Path(sys.argv[1]))
+        run(Path(sys.argv[1]), sys.argv[2])
     except ValueError as error:
         sys.exit(str(error))
     except pj.Error:
