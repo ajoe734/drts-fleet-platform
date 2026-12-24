@@ -75,6 +75,7 @@ import {
   type ConversationalLocationStore,
   type ConversationalLocationTaskState,
   type ResolveLocationToolInput,
+  type SpokenStop,
 } from "../geo/voice-location.service";
 import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
 import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
@@ -116,7 +117,15 @@ import { VoiceBookingDraftService } from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
 import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
 import { VoiceCallbackService } from "./voice-callback.service";
-import { VoiceConfirmationService } from "./voice-confirmation.service";
+import {
+  MAX_READBACK_MS,
+  VoiceConfirmationService,
+  estimateReadbackMs,
+  fitFreeText,
+  fitReadback,
+  sayStop,
+} from "./voice-confirmation.service";
+import { buildOrderShortCode } from "./voice-booking-result-sms";
 import { VoiceContactService } from "./voice-contact.service";
 import { VoiceDispatchProjectionService } from "./voice-dispatch-projection.service";
 import { VoiceGeoCallBudget } from "./voice-geo-call-budget";
@@ -145,6 +154,23 @@ const prepareTaskKinds = {
   prepare_refund: "refund",
   prepare_callback: "callback",
 } as const;
+
+const SHORTER_STOP = {
+  how: "改用較短的地點描述或說明",
+  next: "resolve_location",
+} as const;
+/** What the caller can shorten when a summary is too long to play. The other
+ * summaries have a fixed wording, or are cut to fit. */
+const READBACK_REMEDY: Partial<
+  Record<
+    keyof typeof prepareTaskKinds,
+    { how: string; next: VoiceToolExecutionResult["tool"] }
+  >
+> = {
+  prepare_booking: SHORTER_STOP,
+  prepare_booking_change: SHORTER_STOP,
+  prepare_callback: { how: "改用較短的回撥時段", next: "prepare_callback" },
+};
 
 type CallbackQueueRow = {
   handoff_id: string;
@@ -230,6 +256,60 @@ function validSelection(
 }
 
 type StopField = "pickup" | "dropoff";
+
+/** What the caller hears for a stop. A row without the spoken form falls back
+ * to the address the driver receives. */
+function spokenStop(
+  location: Record<string, unknown> | null,
+  fallback: string,
+): SpokenStop {
+  const plan = location?.pickupPlan as
+    | { readback?: SpokenStop }
+    | null
+    | undefined;
+  if (plan?.readback) return plan.readback;
+  const address = location?.address as
+    | VoiceResolvedLocation["address"]
+    | undefined;
+  return {
+    address: address?.address || address?.normalizedAddress || fallback,
+    notes: [],
+  };
+}
+
+const NEED_LABELS: Record<string, string> = {
+  wheelchair: "輪椅",
+  child_seat: "兒童座椅",
+};
+
+/** Same code as in the booking SMS, read character by character. A full order
+ * id alone can take more than half of the time. */
+const spokenOrder = (orderId: string) =>
+  [...buildOrderShortCode(orderId)].join(" ");
+
+const sayNeeds = (needs: readonly string[], brief: boolean) =>
+  needs.map((need) => (brief && NEED_LABELS[need]) || need).join("、");
+
+/** Taipei time as a person says it. Pickups are at most 30 days ahead, so the
+ * year is left out. Asia/Taipei is a fixed UTC+8. */
+function spokenTime(iso: string) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const at = new Date(ms + 8 * 60 * 60 * 1000);
+  const hour = at.getUTCHours();
+  const minute = at.getUTCMinutes();
+  const part =
+    hour < 6
+      ? "凌晨"
+      : hour < 12
+        ? "上午"
+        : hour === 12
+          ? "中午"
+          : hour < 18
+            ? "下午"
+            : "晚上";
+  return `${at.getUTCMonth() + 1}月${at.getUTCDate()}日${part}${hour > 12 ? hour - 12 : hour}點${minute ? `${minute}分` : ""}`;
+}
 
 function unexpired(row: VoiceLocationTaskRecord) {
   return !!row.expiresAt && Date.parse(row.expiresAt) > Date.now();
@@ -2743,6 +2823,24 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       tool,
       JSON.stringify([generation, trusted.executionRef]),
     );
+    const shorten = READBACK_REMEDY[tool];
+    // The caller would hear silence instead of this summary.
+    if (estimateReadbackMs(details.authoritativeReadback) > MAX_READBACK_MS)
+      return {
+        tool,
+        outcome: "needs_input",
+        error_message:
+          "這份確認摘要太長，無法在一次覆誦內播完，尚未建立提案。" +
+          (shorten
+            ? `請來電者${shorten.how}，再準備一次；無法縮短時請轉人工。`
+            : "請轉人工協助。"),
+        data: { reason: "readback_too_long" },
+        suggested_next_actions: [
+          ...(shorten ? [shorten.next] : []),
+          "request_handoff",
+        ],
+        correlation_ref: trusted.executionRef,
+      };
     const conflict = () =>
       this.rejected(
         tool,
@@ -4023,17 +4121,27 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       args.timing.mode === "scheduled"
         ? `預約時間 ${args.timing.pickup_at} (${args.timing.time_zone})`
         : "即時叫車";
-    // Read back the same display address the driver receives, including
-    // passenger directions. The provider's normalized address omits them.
-    const readbackAddress = (location: Record<string, unknown>) => {
-      const address = location.address as
-        | VoiceResolvedLocation["address"]
-        | undefined;
-      return address?.address || address?.normalizedAddress;
-    };
-    const pickupAddr = readbackAddress(pickupLoc) || "已驗證上車點";
-    const dropoffAddr = readbackAddress(dropoffLoc) || "已驗證下車點";
-    const authoritativeReadback = `請確認本次${timingLabel}：上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位${args.required_capabilities?.length ? `，需求 ${args.required_capabilities.join("、")}` : ""}。如果資料正確請告訴我確認。`;
+    const pickup = spokenStop(pickupLoc, "已驗證上車點");
+    const dropoff = spokenStop(dropoffLoc, "已驗證下車點");
+    const briefTiming =
+      args.timing.mode === "scheduled"
+        ? `預約${spokenTime(args.timing.pickup_at)}`
+        : timingLabel;
+    const needs: readonly string[] = args.required_capabilities ?? [];
+    // A need the caller also gave with a stop is read once, with the needs.
+    const others = (stop: SpokenStop) => ({
+      ...stop,
+      notes: stop.notes.filter((note) => !needs.includes(note.text)),
+    });
+    const spokenNeeds = (brief: boolean) =>
+      needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
+    const authoritativeReadback = fitReadback(
+      (say, brief) =>
+        brief
+          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`
+          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`,
+      { full: "如果資料正確請告訴我確認。", brief: "請問正確嗎？" },
+    );
 
     const payload = {
       taskRef,
@@ -4059,7 +4167,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         session.callId,
         scope,
         payload,
-        `${timingLabel}，上車地點 ${pickupAddr}，下車地點 ${dropoffAddr}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
+        `${timingLabel}，上車地點 ${sayStop(pickup)}，下車地點 ${sayStop(dropoff)}，乘客 ${args.passenger_count} 位，行李 ${payload.luggageCount} 件`,
       );
     }
     const payloadHash = computePayloadHash(payload);
@@ -4093,7 +4201,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? args
         : undefined,
     );
-    if ("outcome" in proposal) return proposal;
+    if ("outcome" in proposal)
+      // Shortening a note starts from the version these selections produced.
+      return proposal.data.reason === "readback_too_long" && selected.length
+        ? {
+            ...proposal,
+            data: { ...proposal.data, selected_locations: selected },
+          }
+        : proposal;
 
     return this.ok(
       "prepare_booking",
@@ -4689,8 +4804,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         corr,
       );
 
+    let updatedPickup: Record<string, unknown> | null = null;
+    let updatedDropoff: Record<string, unknown> | null = null;
     if (args.changes.pickup_location_ref || args.changes.dropoff_location_ref) {
-      const [updatedPickup, updatedDropoff] = await Promise.all([
+      [updatedPickup, updatedDropoff] = await Promise.all([
         args.changes.pickup_location_ref
           ? this.findLocationByLocationRef(
               context.claims.voiceSessionId,
@@ -4708,8 +4825,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         (args.changes.pickup_location_ref && !updatedPickup) ||
         (args.changes.dropoff_location_ref && !updatedDropoff)
       ) {
-        // The readback of a change does not repeat the full address, so a
-        // missed select is never completed here. Return the exact call.
+        // Only prepare_booking completes a missed select. Return the exact
+        // call here.
         const locations: Partial<Record<StopField, Record<string, unknown>>> =
           {};
         if (repo.isEnabled?.())
@@ -4942,7 +5059,49 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (args.changes.dropoff_location_ref) {
       diffDescriptions.push("更新下車地點");
     }
-    const authoritativeReadback = `請確認修改訂單 ${args.booking_ref}：${diffDescriptions.join("、")}。確認後才會送出變更。`;
+    // Commit resolves a new pickup point without a location_ref the same way.
+    if (args.changes.pickup_point_ref && !updatedPickup)
+      updatedPickup =
+        (await repo.findResolvedPickupByPointRef?.(
+          sid,
+          args.changes.pickup_point_ref,
+        )) ?? null;
+    const {
+      timing,
+      passenger_count,
+      luggage_count,
+      luggage_size,
+      required_capabilities,
+    } = args.changes;
+    const pickup = updatedPickup && spokenStop(updatedPickup, "新的上車點");
+    const dropoff = updatedDropoff && spokenStop(updatedDropoff, "新的下車點");
+    const code = spokenOrder(args.booking_ref);
+    const authoritativeReadback = fitReadback(
+      (say, brief) => {
+        const label = (full: string, short: string) =>
+          `${brief ? short : full}改為 `;
+        const changes = [
+          timing &&
+            (timing.mode === "scheduled"
+              ? label("乘車時間", "時間") + spokenTime(timing.pickup_at)
+              : "改為即時乘車"),
+          passenger_count !== undefined &&
+            `${label("乘客人數", "人數")}${passenger_count} 位`,
+          luggage_count !== undefined &&
+            `${label("行李數", "行李")}${luggage_count} 件`,
+          luggage_size && label("行李尺寸", "行李尺寸") + luggage_size,
+          required_capabilities &&
+            label("特殊需求", "需求") +
+              (sayNeeds(required_capabilities, brief) || "無"),
+          pickup
+            ? label("上車地點", "上車") + say(pickup)
+            : args.changes.pickup_point_ref && "更新上車點",
+          dropoff && label("下車地點", "下車") + say(dropoff),
+        ];
+        return `${brief ? "" : "請確認"}修改訂單 ${code}：${changes.filter(Boolean).join("、")}。`;
+      },
+      { full: "確認後才會送出變更。", brief: "請問正確嗎？" },
+    );
     const payload = {
       bookingRef: args.booking_ref,
       changes: args.changes,
@@ -5122,7 +5281,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       "prepare_booking_cancellation",
       taskRef,
     );
-    const authoritativeReadback = `請確認是否取消訂單 ${args.booking_ref}：${evaluation.policyNote}`;
+    const authoritativeReadback = `請確認是否取消訂單 ${spokenOrder(args.booking_ref)}：${evaluation.policyNote}`;
     const payload = {
       bookingRef: args.booking_ref,
       reason: args.reason ?? "passenger_requested",
@@ -5253,7 +5412,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const authoritativeReadback =
       args.mode === "append"
         ? `我將為您補充案件 ${args.case_ref} 的說明內容，請確認是否送出。`
-        : `我為您建立${categoryLabel}案件：${args.description.slice(0, 120)}，確認後會立即立案。`;
+        : fitFreeText(
+            args.description,
+            (text) =>
+              `我為您建立${categoryLabel}案件：${text}，確認後會立即立案。`,
+          );
     const payload = {
       mode: args.mode,
       category: args.category,
@@ -5624,7 +5787,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     const replaceNote = args.replace_handoff_ref
       ? "並取消目前專員排隊等候"
       : "";
-    const authoritativeReadback = `請確認安排回撥至 ${destination.maskedDestination}，時段 ${args.callback_window}${replaceNote ? `，${replaceNote}` : ""}。確認後才會建立回撥工作。`;
+    const spokenWindow = args.callback_window
+      .replace(/\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)/g, (iso) =>
+        spokenTime(iso),
+      )
+      .replace(/\s*(?:\.\.|\/)\s*/, "到");
+    const readbackWith = (window: string) =>
+      `請確認回撥至 ${destination.maskedDestination}，時段 ${window}${replaceNote ? `，${replaceNote}` : ""}，確認後才會建立。`;
+    let authoritativeReadback = readbackWith(args.callback_window);
+    if (estimateReadbackMs(authoritativeReadback) > MAX_READBACK_MS)
+      authoritativeReadback = readbackWith(spokenWindow);
     const payload = {
       contactRef: args.contact_ref,
       // Pin the append-only verification event, even for numbers sharing a mask.
@@ -5727,6 +5899,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         res.message,
         corr,
         res.expiry,
+        res.unplayable && ["request_handoff"],
       );
       if (res.expiry)
         rejected.suggested_next_actions = [

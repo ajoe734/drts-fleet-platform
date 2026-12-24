@@ -1,4 +1,5 @@
 """Real candidate ranges exercised through the board writer and dispatch gate."""
+import copy
 import os
 from pathlib import Path
 import subprocess
@@ -222,3 +223,58 @@ class ReviewSourceTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(self.returns_to_signer(self.accepted(merge_sha, reviewer="Gemini")))
                 self.assertFalse(self.returns_to_signer(self.accepted(merge_sha, reviewer="Codex2")))
+
+    def move(self, task, reviewer):
+        """Ask for the pending decision to move, as the Supervisor does, on an otherwise empty board."""
+        ai_status.append_log.reset_mock()
+        state = dict(tasks=[task], blockers=[], handoffs=[], agents=[])
+        ai_status.command_reassign(state, ["T", "Codex", reviewer, "The signer is unavailable"])
+
+    def assert_not_moved(self, task, reviewer, error):
+        before = copy.deepcopy(task)
+        with self.assertRaisesRegex(SystemExit, error):
+            self.move(task, reviewer)
+        self.assertEqual(task, before)
+        ai_status.append_log.assert_not_called()
+
+    def test_decision_moves_only_to_someone_absent_from_the_merged_range(self):
+        check = review_source.task_is_dispatch_eligible_for_agent
+        squash = self.git("commit-tree", "HEAD^{tree}", "-p", "refs/remotes/origin/dev", "-m", "squash")
+        for name, merge_sha in (("squash", squash), ("merge", self.merge())):
+            with self.subTest(name):
+                # Claude committed; a list entry and no record of owning the task do not hide it.
+                author = self.accepted(merge_sha, previous_owners=["Codex2"],
+                                       eligible_agents=dict(owner=["Codex"], reviewer=["Claude2", "Claude"]))
+                self.assert_not_moved(author, "Claude", "check commits")
+                # Codex2 owned the task and committed nothing.
+                task = self.accepted(merge_sha)
+                self.assertIn("Codex2", task["previous_owners"])
+                self.move(task, "Codex2")
+                self.assertEqual(task["candidate_review_handoff"]["reviewer"], "Claude2")
+                for lane, allowed in (("Codex2", True), ("Claude2", False), ("Claude", False), ("Codex", False)):
+                    self.assertEqual(check(task, lane, root=self.root), allowed, lane)
+
+    def test_inconclusive_source_never_moves_a_decision(self):
+        self.cfg["agents"]["gemini"] = dict(display_name="Gemini")
+        merged = self.merge()
+        self.move(self.accepted(merged), "Gemini")
+        cut = self.git("commit-tree", "HEAD^{tree}", "-m", "shallow boundary")
+        disconnected = self.git("commit-tree", "HEAD^{tree}", "-p", cut, "-m", "squash")
+        for name, merge_sha in (("shallow", disconnected), ("fast-forward", self.task["candidate_sha"]),
+                                ("missing", "a" * 40)):
+            with self.subTest(name):
+                task = self.accepted(merge_sha)
+                # The signer may still answer; someone who never signed may not take over.
+                self.assertTrue(self.returns_to_signer(task))
+                self.assert_not_moved(task, "Gemini", "not every commit could be attributed")
+        self.commit("unknown")
+        self.task["candidate_sha"] = self.task["candidate_review_handoff"]["candidate_sha"] = self.git("rev-parse", "HEAD")
+        self.assert_not_moved(self.accepted(merged), "Gemini", "not every commit could be attributed")
+
+    def test_moved_decision_is_recounted_when_it_is_dispatched(self):
+        task = self.accepted(self.merge())
+        self.move(task, "Codex2")
+        self.assertTrue(self.returns_to_signer(task))
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Codex2", root=self.root / "gone"))
+        with patch.dict(self.cfg["agents"]["codex2"], provider="claude"):
+            self.assertFalse(self.returns_to_signer(task))
