@@ -1,7 +1,11 @@
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { FetchOptions, FetchResponse } from "@drts/passenger-client";
+import type {
+  FetchOptions,
+  FetchResponse,
+  NativePassengerTokenPair,
+} from "@drts/passenger-client";
 vi.mock("react-native", () => ({
   View: "View",
   ScrollView: "ScrollView",
@@ -18,7 +22,14 @@ import { NativePassengerRuntime } from "../../../lib/native-passenger-runtime";
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const BASE = "https://deletion-navigation.example.invalid";
-const PAIR = { accessToken: "fixture-access", refreshToken: "fixture-refresh" };
+const PAIR: NativePassengerTokenPair = {
+  accessToken: "fixture-access",
+  refreshToken: "fixture-refresh",
+};
+const PAIR_B: NativePassengerTokenPair = {
+  accessToken: "fixture-access-B",
+  refreshToken: "fixture-refresh-B",
+};
 const rendered: any[] = [];
 afterEach(async () => {
   await act(() => {
@@ -37,22 +48,39 @@ const account = {
   status: "active",
   created_at: "2026-10-14T00:00:00Z",
 };
+const accountB = {
+  drts_passenger_id: "fixture-B",
+  display_name: "示意乙",
+  contact_phone: "+886900000001",
+  contact_phone_verified: false,
+  fee_acknowledgement_version: "fixture-fare",
+  status: "active",
+  created_at: "2026-10-14T01:00:00Z",
+};
 async function flush() {
   for (let i = 0; i < 40; ++i) await Promise.resolve();
 }
-function setup(deleteBody: unknown = { success: true }) {
+function setup(
+  deleteReply: { status: number; body: unknown } = {
+    status: 200,
+    body: { data: { success: true } },
+  },
+) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
-  let stored: typeof PAIR | null = { ...PAIR };
-  let failClear = false;
+  let stored: NativePassengerTokenPair | null = { ...PAIR };
+  let failClearRemaining = 0;
   const calls: string[] = [];
   const store = {
     read: vi.fn(async () => stored),
-    write: vi.fn(async (v: typeof PAIR) => {
+    write: vi.fn(async (v: NativePassengerTokenPair) => {
       stored = { ...v };
     }),
     clear: vi.fn(async () => {
-      if (failClear) throw new Error("fixture clear failure");
+      if (failClearRemaining > 0) {
+        failClearRemaining -= 1;
+        throw new Error("fixture clear failure");
+      }
       stored = null;
     }),
   };
@@ -60,14 +88,39 @@ function setup(deleteBody: unknown = { success: true }) {
     if (url.endsWith("/me") && options?.method === "DELETE") {
       calls.push("DELETE");
       await gate;
-      return reply(200, { data: deleteBody });
+      return reply(deleteReply.status, deleteReply.body);
     }
-    if (url.endsWith("/me")) return reply(200, { data: { account } });
+    if (url.endsWith("/me/identities"))
+      return reply(200, { data: { identities: [] } });
+    if (url.endsWith("/me")) {
+      const auth = options?.headers?.Authorization;
+      return reply(200, {
+        data: {
+          account: auth === `Bearer ${PAIR_B.accessToken}` ? accountB : account,
+        },
+      });
+    }
     if (url.includes("/rides?")) return reply(200, { data: { rides: [] } });
     if (url.endsWith("/payment-methods"))
       return reply(200, { data: { methods: [] } });
     if (url.endsWith("/auth/providers"))
       return reply(200, { data: { providers: ["email"] } });
+    if (url.endsWith("/auth/otp/request"))
+      return reply(200, {
+        data: {
+          success: true,
+          challenge: "fixture-challenge-B",
+          message: "示意訊息",
+        },
+      });
+    if (url.endsWith("/auth/otp/verify"))
+      return reply(200, {
+        data: {
+          result: "logged_in",
+          access_token: PAIR_B.accessToken,
+          refresh_token: PAIR_B.refreshToken,
+        },
+      });
     if (url.endsWith("/fares") || url.endsWith("/settings"))
       return reply(404, { error: { code: "not_found" } });
     return reply(404, { error: { code: "not_found" } });
@@ -84,14 +137,19 @@ function setup(deleteBody: unknown = { success: true }) {
     bookingMap: { status: "unavailable" },
     newRequestId: () => "fixture-request",
     now: () => Date.parse("2026-10-14T16:00:00.000Z"),
-  } as any);
+  });
   return {
     runtime,
     store,
     calls,
     release: () => release(),
     stored: () => stored,
-    failClear: () => (failClear = true),
+    failClear: () => {
+      failClearRemaining = Number.POSITIVE_INFINITY;
+    },
+    failClearOnce: () => {
+      failClearRemaining = 1;
+    },
   };
 }
 async function mount(runtime: NativePassengerRuntime) {
@@ -105,11 +163,23 @@ async function mount(runtime: NativePassengerRuntime) {
 }
 const present = (r: any, id: string) =>
   r.root.findAllByProps({ testID: id }).length > 0;
+async function enter(r: any, id: string, value: string) {
+  await act(() => {
+    r.root.findByProps({ testID: id }).props.onChangeText(value);
+  });
+}
 async function press(r: any, id: string) {
   await act(async () => {
     await r.root.findByProps({ testID: id }).props.onPress();
     await flush();
   });
+}
+async function loginAsAccountB(r: any) {
+  await press(r, "auth-channel-email");
+  await enter(r, "auth-target", "member-b@example.invalid");
+  await press(r, "auth-request-otp");
+  await enter(r, "auth-code", "123456");
+  await press(r, "auth-verify-otp");
 }
 async function startDeletion(r: any) {
   await press(r, "app-nav-account");
@@ -145,7 +215,10 @@ describe.each([
       expect(s.calls).toEqual(["DELETE"]);
       expect(s.stored()).toBeNull();
       expect(signedOut).toHaveBeenCalledTimes(1);
-      expect(signedOut.mock.calls[0]![0]).toMatchObject({ reason: "deleted" });
+      expect(signedOut.mock.calls[0]![0]).toMatchObject({
+        reason: "deleted",
+        message: expect.stringContaining("帳號已刪除"),
+      });
       expect(s.runtime.getSnapshot().phase).toBe("signed_out");
       expect(present(r, "app-login")).toBe(true);
       expect(
@@ -153,8 +226,16 @@ describe.each([
       ).toContain("帳號已刪除");
     });
 
-    it("does not sign out or clear when the service does not confirm deletion", async () => {
-      const s = setup({ success: false });
+    it("does not sign out or clear when the service rejects deletion with HTTP 409", async () => {
+      const s = setup({
+        status: 409,
+        body: {
+          error: {
+            code: "pending_payment_block",
+            message: "尚有未結清款項，請處理後再刪除帳號。",
+          },
+        },
+      });
       const r = await mount(s.runtime);
       const signedOut = vi.spyOn(s.runtime, "signedOut");
       await startDeletion(r);
@@ -162,7 +243,20 @@ describe.each([
       await finish(s.release);
       expect(signedOut).not.toHaveBeenCalled();
       expect(s.store.clear).not.toHaveBeenCalled();
-      expect(s.stored()).not.toBeNull();
+      expect(s.stored()).toEqual(PAIR);
+      expect(s.runtime.getSnapshot().phase).toBe("active");
+    });
+
+    it("does not sign out or clear when the service does not confirm deletion", async () => {
+      const s = setup({ status: 200, body: { data: { success: false } } });
+      const r = await mount(s.runtime);
+      const signedOut = vi.spyOn(s.runtime, "signedOut");
+      await startDeletion(r);
+      await press(r, nav);
+      await finish(s.release);
+      expect(signedOut).not.toHaveBeenCalled();
+      expect(s.store.clear).not.toHaveBeenCalled();
+      expect(s.stored()).toEqual(PAIR);
       expect(s.runtime.getSnapshot().phase).toBe("active");
     });
 
@@ -175,6 +269,7 @@ describe.each([
       await press(r, nav);
       await finish(s.release);
       expect(signedOut).not.toHaveBeenCalled();
+      expect(s.stored()).toEqual(PAIR);
       expect(s.runtime.getSnapshot().phase).toBe("active");
       expect(present(r, "app-login")).toBe(false);
     });
@@ -190,6 +285,75 @@ describe("staying on the account screen", () => {
     await finish(s.release);
     expect(s.calls).toEqual(["DELETE"]);
     expect(signedOut).toHaveBeenCalledTimes(1);
+    expect(signedOut.mock.calls[0]![0]).toMatchObject({ reason: "deleted" });
     expect(present(r, "app-login")).toBe(true);
+  });
+
+  it("retries local storage cleanup after acknowledged deletion without deleting twice", async () => {
+    const s = setup();
+    s.failClearOnce();
+    const r = await mount(s.runtime);
+    const signedOut = vi.spyOn(s.runtime, "signedOut");
+    await startDeletion(r);
+    await finish(s.release);
+    expect(present(r, "account-retry-cleanup")).toBe(true);
+    expect(signedOut).not.toHaveBeenCalled();
+    expect(s.stored()).toEqual(PAIR);
+    await press(r, "account-retry-cleanup");
+    expect(s.calls).toEqual(["DELETE"]);
+    expect(s.store.clear).toHaveBeenCalledTimes(2);
+    expect(signedOut).toHaveBeenCalledTimes(1);
+    expect(signedOut.mock.calls[0]![0]).toMatchObject({ reason: "deleted" });
+    expect(s.stored()).toBeNull();
+    expect(present(r, "app-login")).toBe(true);
+  });
+});
+
+describe("switching identity during deletion", () => {
+  it("ignores an in-flight deletion result from Account A after Account B signs in", async () => {
+    const s = setup();
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    await press(r, "app-nav-history");
+    await act(async () => {
+      await s.runtime.sessionUnavailable();
+      await flush();
+    });
+    expect(present(r, "app-login")).toBe(true);
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    await finish(s.release);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    expect(present(r, "app-login")).toBe(false);
+    expect(s.stored()).toEqual(PAIR_B);
+  });
+
+  it("ignores a stale identityVersion passed to runtime.signedOut", async () => {
+    const s = setup();
+    const r = await mount(s.runtime);
+    const oldVersion = s.runtime.getSnapshot().identityVersion;
+    await act(async () => {
+      await s.runtime.sessionUnavailable();
+      await flush();
+    });
+    expect(present(r, "app-login")).toBe(true);
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().identityVersion).toBeGreaterThan(oldVersion);
+    await act(async () => {
+      await s.runtime.signedOut(
+        {
+          reason: "deleted",
+          message: "帳號已刪除，本機登入資料已清除。",
+        },
+        oldVersion,
+      );
+      await flush();
+    });
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    expect(present(r, "app-login")).toBe(false);
+    expect(s.stored()).toEqual(PAIR_B);
   });
 });
