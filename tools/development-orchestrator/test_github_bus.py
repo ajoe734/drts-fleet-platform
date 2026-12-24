@@ -9,6 +9,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -9100,6 +9101,258 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.assertIn("head", card["next"].lower())
         self.assertNotIn(self.DRIFT_SHA, card["next"])
         self.assertEqual(len(self._note_logs("STALE-SUCCESS")), 1)
+
+
+class UnchangedCiStallReasonTests(unittest.TestCase):
+    """DEV-FIX-1444E74891D52401 (`github-candidate-running-without-reason`).
+
+    A candidate whose CI stays `running` with nothing left to explain it must
+    name what it waits for once its checks and runs stop changing. Every round
+    goes through the real `sync_github_bus` and real board transactions; only
+    GitHub and the clock are scripted.
+    """
+
+    REPO = "example/repo"
+    SHA = "c" * 40
+    BRANCH = "owner/unchanged-ci-sample"
+    PR = 5002
+    BASE_NEXT = f"GitHub reconciled candidate {'c' * 12} from PR #5002."
+    MERGE = [["pr", "merge", "5002", "--repo", "example/repo", "--auto", "--squash"]]
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        self.minutes = 0
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        self.enterContext(mock.patch.object(
+            github_bus, "_iso_now_dt", side_effect=lambda: start + timedelta(minutes=self.minutes)))
+
+    def _write_task(self, **overrides: Any) -> None:
+        self.harness.write_tasks([{
+            "id": "UNCHANGED-CI", "title": "UNCHANGED-CI", "phase": "test", "summary_zh": "UNCHANGED-CI",
+            "owner": "Gemini2", "reviewer": "Claude", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": self.BASE_NEXT, "last_update": "2026-12-24T17:00:10Z",
+            "candidate_generation": "gen-1", "candidate_sha": self.SHA, "candidate_branch": self.BRANCH,
+            "pr_url": f"https://github.com/{self.REPO}/pull/{self.PR}", "reviewed_sha": self.SHA,
+            "ci_sha": self.SHA, "ci_status": "running", **overrides,
+        }])
+
+    def _live_4537(self, trunk_state: str = "in_flight") -> dict[str, Any]:
+        """De-identified copy of what GitHub returned for PR #4537 on
+        2026-12-24T17:10Z, reduced to the rows that matter: the draft-stage
+        runs it superseded, a finished CI run, and an integration run with one
+        finished shard and two in flight. A row in flight carries an empty
+        conclusion and a zero completion time. `trunk_state` sets how the
+        integration run looks in a later read."""
+        day = "2026-12-24T"
+        ci, trunk = ("CI", 101), ("CI (integration trunk)", 102)
+
+        def run(run_id: int, workflow: tuple[str, int], created: str, status: str, conclusion: str | None) -> dict[str, Any]:
+            return {
+                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
+                "run_attempt": 1, "head_branch": self.BRANCH, "head_sha": self.SHA,
+                "pull_requests": [{"number": self.PR}], "created_at": day + created,
+                "run_started_at": day + created, "updated_at": day + "17:05:40Z",
+                "status": status, "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def row(
+            of: dict[str, Any], name: str, job_id: int, started: str, completed: str = "",
+            conclusion: str = "SUCCESS", status: str = "COMPLETED",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
+                "conclusion": conclusion if completed else "", "startedAt": day + started,
+                "completedAt": day + completed if completed else "0001-01-01T00:00:00Z",
+                "detailsUrl": f"{of['html_url']}/job/{job_id}",
+            }
+
+        old_ci = run(8101, ci, "16:55:40Z", "completed", "cancelled")
+        draft = run(8102, trunk, "16:55:40Z", "completed", "cancelled")
+        done_ci = run(9101, ci, "16:57:27Z", "completed", "success")
+        integration = run(9102, trunk, "16:57:27Z", "in_progress", None)
+        shard = {
+            number: row(integration, f"Unit tests (shard {number}/4)", 3100 + number, started, status="IN_PROGRESS")
+            for number, started in ((1, "17:05:22Z"), (2, "17:05:04Z"))
+        }
+        finished = {
+            1: row(integration, "Unit tests (shard 1/4)", 3101, "17:05:22Z", "17:17:30Z"),
+            2: row(integration, "Unit tests (shard 2/4)", 3102, "17:05:04Z", "17:16:10Z"),
+        }
+        aggregate: list[dict[str, Any]] = []
+        if trunk_state == "progressed":
+            shard[2] = finished[2]
+        elif trunk_state in {"success", "failure", "cancelled"}:
+            shard = finished
+            integration.update(status="completed", conclusion=trunk_state)
+            aggregate = [row(integration, "ci-integ", 3110, "17:18:00Z", "17:18:02Z", trunk_state.upper())]
+        elif trunk_state == "held_for_approval":
+            shard = {**finished, 3: row(integration, "ui-route-e2e", 3120, "17:04:06Z", status="WAITING")}
+            integration["status"] = "waiting"
+        elif trunk_state != "in_flight":
+            raise ValueError(trunk_state)
+        return {
+            "view": {
+                "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
+                "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+                "mergeCommit": None,
+                "statusCheckRollup": [
+                    row(old_ci, "Product fast checks (lint/typecheck/native passenger)", 2101, "16:56:58Z",
+                        "16:57:43Z", "CANCELLED"),
+                    row(old_ci, "Smoke acceptance", 2102, "16:57:50Z", "16:57:52Z", "FAILURE"),
+                    row(draft, "lint", 2103, "16:57:20Z", "16:57:19Z", "SKIPPED"),
+                    row(draft, "ci-integ (draft checkpoint)", 2104, "17:02:36Z", "17:02:38Z"),
+                    row(done_ci, "Smoke acceptance", 3001, "17:04:38Z", "17:04:40Z"),
+                    row(integration, "lint", 3100, "17:04:13Z", "17:06:45Z"),
+                    *shard.values(), *aggregate,
+                ],
+            },
+            "runs": [{"workflow_runs": [integration, done_ci, old_ci, draft]}],
+        }
+
+    def _round(self, minutes: int, shape: dict[str, Any], *, reads: int = 2) -> dict[str, Any]:
+        """One whole sync at `minutes`; returns the card it leaves behind."""
+        self.minutes = minutes
+        self.harness.queue_view(self.PR, *[shape["view"]] * reads)
+        if shape["runs"] is not None:
+            self.harness.queue_actions_runs(self.SHA, *[shape["runs"]] * reads)
+        self.harness.sync()
+        self.assertFalse(any(self.harness.view_scripts.values()) or any(self.harness.actions_scripts.values()))
+        # An unexpected `gh` call would otherwise only show up as a bus outage.
+        self.assertIsNone(json.loads(self.harness.bus_state_path.read_text(encoding="utf-8"))["last_error"])
+        return self.harness.read_task("UNCHANGED-CI")
+
+    def _notes(self) -> list[str]:
+        return [row["message"] for row in self.harness.read_logs() if row.get("type") == "note"]
+
+    def test_three_unchanged_rounds_name_the_waiting_checks_once(self) -> None:
+        self._write_task()
+        card = self._round(0, self._live_4537())
+        self.assertEqual((card["ci_status"], card["next"]), ("running", self.BASE_NEXT))
+
+        noted = self._round(61, self._live_4537())
+        self.assertEqual(noted["ci_status"], "running")
+        self.assertIn("PR #5002; CI remains running: no check or workflow run has changed since ", noted["next"])
+        self.assertTrue(noted["next"].endswith(
+            "still waiting on run 9102 (in_progress); "
+            'run 9102 job 3101 "Unit tests (shard 1/4)" (in_progress); '
+            'run 9102 job 3102 "Unit tests (shard 2/4)" (in_progress).'
+        ), noted["next"])
+
+        self.assertEqual(self._round(122, self._live_4537()), noted)
+        self.assertEqual(self._notes(), [noted["next"]])
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_a_reported_wait_recovers_to_success_and_one_merge(self) -> None:
+        self._write_task()
+        self._round(0, self._live_4537())
+        self.assertIn("still waiting on run 9102", self._round(61, self._live_4537())["next"])
+        # Two reconciliation passes plus the auto-merge re-read.
+        card = self._round(122, self._live_4537("success"), reads=3)
+        self.assertEqual((card["ci_status"], card["next"]), ("success", self.BASE_NEXT))
+        self.assertEqual(self.harness.merge_calls, self.MERGE)
+        self.assertNotIn("ci_unchanged", json.loads(
+            self.harness.bus_state_path.read_text(encoding="utf-8"))["tasks"]["UNCHANGED-CI"])
+
+    def test_a_reported_wait_that_moves_again_clears_the_reason(self) -> None:
+        self._write_task()
+        self._round(0, self._live_4537())
+        self.assertIn("still waiting on run 9102", self._round(61, self._live_4537())["next"])
+        card = self._round(63, self._live_4537("progressed"))
+        self.assertEqual((card["ci_status"], card["next"]), ("running", self.BASE_NEXT))
+        # The time starts again from the change, not from the first round.
+        self.assertEqual(self._round(122, self._live_4537("progressed"))["next"], self.BASE_NEXT)
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_ordinary_ci_reaches_success_without_any_reason(self) -> None:
+        self._write_task()
+        self.assertEqual(self._round(0, self._live_4537())["next"], self.BASE_NEXT)
+        # Over an hour in total, but something changed in between.
+        self.assertEqual(self._round(48, self._live_4537("progressed"))["next"], self.BASE_NEXT)
+        self.assertEqual(self._round(96, self._live_4537("progressed"))["next"], self.BASE_NEXT)
+        card = self._round(97, self._live_4537("success"), reads=3)
+        self.assertEqual((card["ci_status"], card["next"]), ("success", self.BASE_NEXT))
+        self.assertEqual(self._notes(), [])
+        self.assertEqual(self.harness.merge_calls, self.MERGE)
+
+    def _assert_failure_after_a_reported_wait(self, outcome: str) -> None:
+        self._write_task()
+        self._round(0, self._live_4537())
+        self.assertIn("still waiting on run 9102", self._round(61, self._live_4537())["next"])
+        # The failure returns the card to its owner, so the second pass skips it.
+        card = self._round(122, self._live_4537(outcome), reads=1)
+        self.assertEqual((card["ci_status"], card["status"]), ("failure", "in_progress"))
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_failed_ci_after_a_reported_wait_is_a_failure(self) -> None:
+        self._assert_failure_after_a_reported_wait("failure")
+
+    def test_cancelled_ci_after_a_reported_wait_is_a_failure(self) -> None:
+        self._assert_failure_after_a_reported_wait("cancelled")
+
+    def _assert_missing_evidence_is_named(self, shape: dict[str, Any], expected: str) -> None:
+        self._write_task()
+        self.assertEqual(self._round(0, shape)["next"], self.BASE_NEXT)
+        card = self._round(61, shape)
+        self.assertEqual(card["ci_status"], "running")
+        self.assertTrue(card["next"].endswith("still waiting on " + expected), card["next"])
+        self.assertEqual(self._round(122, shape), card)
+        self.assertEqual(self._notes(), [card["next"]])
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_finished_runs_without_a_check_row_are_named_not_trusted(self) -> None:
+        """Another PR on the same commit owns every check row GitHub returned."""
+        shape = self._live_4537("success")
+        runs = shape["runs"][0]["workflow_runs"]
+        runs.append({**runs[1], "id": 7001, "head_branch": "other/branch", "pull_requests": [{"number": 6000}]})
+        shape["view"]["statusCheckRollup"] = [{
+            **shape["view"]["statusCheckRollup"][-1],
+            "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/7001/job/7101",
+        }]
+        self._assert_missing_evidence_is_named(
+            shape,
+            "run 9101 (completed/success, no check reported); run 9102 (completed/success, no check reported).",
+        )
+
+    def test_contradictory_checks_without_a_workflow_run_are_named_not_trusted(self) -> None:
+        """With no Actions run, `reconcile_contradictory_action_checks` returns
+        without a diagnostic. A name that is not a plain job name stays off the
+        card."""
+        shape = self._live_4537()
+        shape["runs"] = None
+        shape["view"]["statusCheckRollup"] = [
+            {"name": name, "workflowName": "", "status": "IN_PROGRESS", "conclusion": "SUCCESS", "detailsUrl": url}
+            for name, url in (("external gate", "https://ci.example.invalid/1"),
+                              ("leak@example.invalid", "https://ci.example.invalid/2"))
+        ]
+        self._assert_missing_evidence_is_named(
+            shape, '"external gate" (in_progress/success); unnamed check (in_progress/success).')
+
+    def test_jobs_held_for_the_review_are_not_a_stall_until_it_is_approved(self) -> None:
+        held = self._live_4537("held_for_approval")
+        self._write_task(status="review", reviewed_sha="")
+        for minutes in (0, 61, 122):
+            self.assertEqual(self._round(minutes, held)["next"], self.BASE_NEXT)
+        # Approval starts the time; the review itself never counts.
+        self._write_task()
+        self.assertEqual(self._round(123, held)["next"], self.BASE_NEXT)
+        self.assertEqual(self._notes(), [])
+        self.assertIn('run 9102 job 3120 "ui-route-e2e" (waiting)', self._round(184, held)["next"])
+
+    def test_a_long_waiting_list_is_cut_short(self) -> None:
+        shape = self._live_4537()
+        pending = shape["view"]["statusCheckRollup"][-1]
+        shape["view"]["statusCheckRollup"] += [
+            {**pending, "name": f"extra {number}", "detailsUrl": pending["detailsUrl"][:-4] + str(number)}
+            for number in range(4000, 4020)
+        ]
+        self._write_task()
+        self._round(0, shape)
+        self.assertTrue(self._round(61, shape)["next"].endswith("; and 13 more."))
 
 
 class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):

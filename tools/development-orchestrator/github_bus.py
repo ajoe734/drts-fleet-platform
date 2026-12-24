@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1266,6 +1267,10 @@ def note_job_row_checks(
 
 CANDIDATE_STALL_REASON_THRESHOLD = 2
 CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
+# The longest job limit in ci.yml and ci-integ.yml is 48 minutes, so a healthy
+# job always changes some check or run before this much time has passed.
+CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
+CANDIDATE_CI_WAITING_LIMIT = 10
 
 
 def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None:
@@ -1312,6 +1317,74 @@ def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None
             "only draft checkpoint checks observed; awaiting full ci-integ",
         )
     return None
+
+
+def _describe_waiting_ci(row: dict[str, Any]) -> str:
+    """Name one unfinished check or workflow run by its GitHub ids.
+
+    A check name is outside input, so it is shown only when it has the plain
+    shape of a job name.
+    """
+    state = "/".join(
+        str(row[field]).lower() for field in ("status", "conclusion", "state") if row.get(field)
+    ) or "no status"
+    if isinstance(row.get("id"), int):
+        # A finished run is only listed when it left no check row behind.
+        passed = str(row.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+        return f"run {row['id']} ({state}{', no check reported' if passed else ''})"
+    name = str(row.get("name") or row.get("context") or "")
+    parts = [
+        f"run {run_id}" if (run_id := action_run_id(row)) else "",
+        f"job {job_id}" if (job_id := _check_run_job_id(row)) > 0 else "",
+        f'"{name}"' if re.fullmatch(r"[\w .:/(){}$-]{1,80}", name) else "",
+    ]
+    return f"{' '.join(filter(None, parts)) or 'unnamed check'} ({state})"
+
+
+def _unchanged_ci_stall_reason(
+    entry: dict[str, Any], task: dict[str, Any], observation: dict[str, Any], waiting: list[dict[str, Any]],
+) -> tuple[str, str] | None:
+    """Return a stall (code, detail) once a running candidate's checks and runs
+    have all stayed the same for ``CANDIDATE_CI_UNCHANGED_STALL_SECONDS``.
+
+    The first sighting of the current state is kept on the bus entry. Any
+    change to a check or run starts the time again.
+    """
+    held_for_review = task.get("status") == "review" and all(
+        str(row.get("status") or "").upper() == "WAITING" for row in waiting
+    )
+    # ci-integ holds the UI E2E jobs until the review is approved
+    # (`release_ui_e2e`), so that wait belongs to the review, not to CI.
+    if not waiting or held_for_review or task.get("status") not in {"review", "integrating"}:
+        entry.pop("ci_unchanged", None)
+        return None
+    checks, workflow_runs = latest_workflow_checks(observation)
+    rows = sorted(
+        json.dumps([row.get(field) for field in fields])
+        for group, fields in (
+            (checks, ("detailsUrl", "targetUrl", "name", "context", "status", "conclusion", "state",
+                      "startedAt", "completedAt")),
+            (workflow_runs, ("id", "run_attempt", "status", "conclusion")),
+        )
+        for row in group
+    )
+    fingerprint = hashlib.sha256(json.dumps([observation.get("headRefOid"), rows]).encode()).hexdigest()
+    now = _iso_now_dt()
+    seen = entry.get("ci_unchanged")
+    since = _parse_iso(seen.get("since")) if isinstance(seen, dict) and seen.get("fingerprint") == fingerprint else None
+    if since is None:
+        since = now
+        entry["ci_unchanged"] = {"fingerprint": fingerprint, "since": now.isoformat().replace("+00:00", "Z")}
+    if (now - since).total_seconds() < CANDIDATE_CI_UNCHANGED_STALL_SECONDS:
+        return None
+    items = sorted({_describe_waiting_ci(row) for row in waiting})
+    listed = "; ".join(items[:CANDIDATE_CI_WAITING_LIMIT])
+    if len(items) > CANDIDATE_CI_WAITING_LIMIT:
+        listed += f"; and {len(items) - CANDIDATE_CI_WAITING_LIMIT} more"
+    return (
+        f"ci_unchanged:{fingerprint}",
+        f"no check or workflow run has changed since {entry['ci_unchanged']['since']}; still waiting on {listed}",
+    )
 
 
 def _record_candidate_stall_reason(
@@ -1931,8 +2004,14 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
     return status in IN_FLIGHT_WORKFLOW_STATUSES and not conclusion
 
 
-def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "") -> tuple[str, str]:
+def candidate_ci_status(
+    observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
+
+    `waiting_on`, when given, collects every check and workflow run that keeps
+    the candidate from success, so the caller names exactly what this function
+    waited for instead of judging the rows a second time.
 
     `preferred_url`: the caller's own already-recorded `ci_run_url` for this
     exact candidate head, if any. When the candidate still resolves to
@@ -2012,7 +2091,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
     details_url = ""
     preferred_match = ""
     failures: dict[int | None, str] = {}
-    pending = False
+    waiting: list[dict[str, Any]] = []
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
@@ -2091,11 +2170,11 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
             if conclusion == "CANCELLED" and _is_inflight_workflow_run(runs_by_id.get(run_id)):
-                pending = True
+                waiting.append(check)
                 continue
             failures.setdefault(run_id, check_url)
         if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-            pending = True
+            waiting.append(check)
     for run in workflow_runs:
         if run.get("id") in draft_run_ids:
             continue
@@ -2106,7 +2185,10 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # New dependent jobs may not have check rows yet. The workflow itself
         # must finish before its partial set of successful jobs can prove CI.
         if str(run.get("status") or "").upper() != "COMPLETED" or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
-            pending = True
+            waiting.append(run)
+    if waiting_on is not None:
+        # Finished runs without a single check row are still missing evidence.
+        waiting_on.extend(waiting or ([] if checks else workflow_runs))
     if failures:
         # The board stores one run. Never attribute an unlinked failure or
         # failures from distinct workflows to an arbitrary visible job.
@@ -2120,7 +2202,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # ci-integ.yml), so this cannot resolve to "success" even though
         # nothing failed (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
-    return ("running" if pending else "success"), (preferred_match or details_url)
+    return ("running" if waiting else "success"), (preferred_match or details_url)
 
 
 def candidate_ci_recovery_observation_succeeded(
@@ -2723,8 +2805,9 @@ def reconcile_candidate_lifecycle(
         # re-raises on the already-true flag and `candidate_ci_status`
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
+        waiting_on: list[dict[str, Any]] = []
         ci_status, ci_run_url = candidate_ci_status(
-            observation, preferred_url=str(task.get("ci_run_url") or ""))
+            observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
             # failure: leave the board's existing CI/merge fields untouched
@@ -2825,7 +2908,13 @@ def reconcile_candidate_lifecycle(
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha
-        running_stall = _running_stall_reason(observation) if ci_status == "running" else None
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        if ci_status == "running":
+            unchanged_stall = _unchanged_ci_stall_reason(entry, task, observation, waiting_on)
+            running_stall = _running_stall_reason(observation) or unchanged_stall
+        else:
+            entry.pop("ci_unchanged", None)
+            running_stall = None
         base_message = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
         reconcile_message = (
             f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}; "
@@ -2834,7 +2923,6 @@ def reconcile_candidate_lifecycle(
             else base_message
         )
         if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
-            entry = task_bus_entry(bus_state, str(task["id"]))
             if running_stall:
                 _record_candidate_stall_reason(
                     config,
@@ -2874,7 +2962,6 @@ def reconcile_candidate_lifecycle(
             actor="Supervisor",
             extra_env=env,
         )
-        entry = task_bus_entry(bus_state, str(task["id"]))
         if running_stall:
             entry["candidate_stall_observation"] = {
                 "candidate_sha": candidate_sha,
