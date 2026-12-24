@@ -6,7 +6,11 @@ import {
   type TestInfo,
   type Response as BrowserResponse,
 } from "@playwright/test";
-import { trackInterruptedRehearsal } from "./pax-review-shared-order/interrupted-rehearsal-finalizer";
+import {
+  finishNamedInterruptedTrip,
+  INTERRUPTED_TRIP_20261222,
+  trackInterruptedRehearsal,
+} from "./pax-review-shared-order/interrupted-rehearsal-finalizer";
 import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
@@ -30,7 +34,10 @@ import {
   ratingReadback,
   verifyRatingEvidence,
 } from "./pax-bureau-acceptance/uc11-rating-evidence";
-import { finish as finishExactAssignedTask } from "./pax-review-shared-order/additional-journey";
+import {
+  finish as finishExactAssignedTask,
+  LIVE_TRIP_DURATION,
+} from "./pax-review-shared-order/additional-journey";
 import { bookingResponseDiagnostic } from "./pax-review-shared-order/booking-diagnostic";
 import { dispatchResponseDiagnostic } from "./pax-review-shared-order/dispatch-diagnostic";
 import {
@@ -1315,7 +1322,7 @@ async function finish(
       const duration = driver
         .getByText("時長", { exact: true })
         .locator("..")
-        .getByText(/^\d{2}:\d{2}:\d{2}$/);
+        .getByText(LIVE_TRIP_DURATION);
       await expect
         .poll(
           async () => {
@@ -1518,6 +1525,34 @@ test.beforeEach(async ({}, info) => {
   // from 105s to 150s, so the total grows by the same 45s plus 15s of margin.
   if (info.title === threeRoleJourney) info.setTimeout(960_000);
 });
+
+// Shared dev only, and first: until this trip ends, driver A cannot take the
+// orders below (409 DISPATCH_RESOURCE_RESERVATION_CONFLICT, run 51300672200).
+// Once the trip is over this case is a single Ops read; delete it and its
+// constant after shared dev has recorded the completed readback.
+if (sharedDev)
+  test("the named interrupted rehearsal trip is completed on its original Driver screen before any new order", async ({
+    browser,
+  }, info) => {
+    const progress = createJourneyProgress(
+      info.outputPath("safe-progress.json"),
+    );
+    const contexts: BrowserContext[] = [];
+    try {
+      await finishNamedInterruptedTrip(
+        INTERRUPTED_TRIP_20261222,
+        {
+          ops: await roleBrowser(browser, "ops", contexts, progress),
+          newPage: (role) => roleBrowser(browser, role, contexts, progress),
+          driverBase: DRIVER,
+          step: progress.step,
+        },
+        info,
+      );
+    } finally {
+      for (const context of contexts) await context.close();
+    }
+  });
 
 test(threeRoleJourney, async ({ browser }, info) => {
   const publicPassenger =
@@ -2305,7 +2340,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
           })
           .catch(() => undefined);
     }
-    await finalizeInterruptedOrders().catch(() =>
+    await finalizeInterruptedOrders({
+      ops,
+      drivers: [{ driverId: "pax-review-driver-a", ...activeDriver }],
+      step,
+    }).catch(() =>
       info
         .attach("interrupted-rehearsal-finalization-unavailable", {
           body: "Original journey remains failed; the original owner finalization could not finish.",
@@ -2535,7 +2574,13 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
     throw error;
   } finally {
     if (interrupted)
-      await finalizeInterruptedOrders().catch(() =>
+      await finalizeInterruptedOrders({
+        ops,
+        drivers: [
+          { driverId: "pax-review-driver-b", page: driver, base: driverBase },
+        ],
+        step,
+      }).catch(() =>
         info
           .attach("wheelchair-interrupted-finalization-unavailable", {
             body: "Original wheelchair journey remains failed; its original-owner finalization could not finish.",
