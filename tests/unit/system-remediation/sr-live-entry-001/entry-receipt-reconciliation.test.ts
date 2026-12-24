@@ -1,17 +1,29 @@
+import {
+  AGENCY_ROLE_CODES,
+  FLEET_STAFF_ROLE_CODES,
+  IAM_ACTOR_POLICY_DEFINITIONS,
+  IAM_AGENCY_ROLE_CODES,
+  IAM_FLEET_ROLE_POLICY_DEFINITIONS,
+  IAM_TENANT_ROLE_POLICY_DEFINITIONS,
+  OPS_JOB_ROLES,
+} from "@drts/contracts";
 import { describe, expect, it } from "vitest";
 
-import type {
-  CleanupReceipt,
-  JourneyReceipt,
-  JourneyStepReceipt,
-  PortalReceipt,
+import {
+  SHARED_DEV_SERVICES,
+  type CleanupReceipt,
+  type JourneyReceipt,
+  type JourneyStepReceipt,
+  type PortalReceipt,
 } from "../../../e2e/agency-portal-business/shared-dev-password-journey";
 import { assertNoLeakedSecretsInEvidence } from "../../../e2e/agency-portal-business/totp-authenticator-fixture";
 import {
+  COVERED_ROLE_CODES,
   computeReceiptSha256,
   EntryReceiptReconciliationError,
   reconcileEntryReceipt,
   reconcileEntryReceiptJson,
+  UNCOVERED_ROLES,
 } from "../../../e2e/system-remediation/sr-live-entry-001/entry-receipt-reconciliation";
 
 const VALID_SHA = "1".repeat(40);
@@ -193,7 +205,7 @@ function validPortals(sha: string): PortalReceipt[] {
         hasSeparateInvitationUrl: true,
         passwordResetEmailPortal: "tenant-console-web",
       },
-      origin: "https://drts-dev-tenant-console-web-example.a.run.app",
+      origin: `https://${SHARED_DEV_SERVICES.tenant.host}`,
       sha,
       revision: "drts-dev-tenant-console-web-00001-abc",
       observedSha: sha,
@@ -212,7 +224,7 @@ function validPortals(sha: string): PortalReceipt[] {
         hasSeparateInvitationUrl: false,
         passwordResetEmailPortal: "tenant-console-web",
       },
-      origin: "https://drts-dev-enterprise-dispatch-web-example.a.run.app",
+      origin: `https://${SHARED_DEV_SERVICES.enterprise.host}`,
       sha,
       revision: "drts-dev-enterprise-dispatch-web-00001-abc",
       observedSha: sha,
@@ -231,7 +243,7 @@ function validPortals(sha: string): PortalReceipt[] {
         hasSeparateInvitationUrl: true,
         passwordResetEmailPortal: "agency-portal-web",
       },
-      origin: "https://drts-dev-agency-portal-web-example.a.run.app",
+      origin: `https://${SHARED_DEV_SERVICES.agency.host}`,
       sha,
       revision: "drts-dev-agency-portal-web-00001-abc",
       observedSha: sha,
@@ -250,7 +262,7 @@ function validPortals(sha: string): PortalReceipt[] {
         hasSeparateInvitationUrl: true,
         passwordResetEmailPortal: "fleet-partner-portal-web",
       },
-      origin: "https://drts-dev-fleet-partner-portal-web-example.a.run.app",
+      origin: `https://${SHARED_DEV_SERVICES.fleet.host}`,
       sha,
       revision: "drts-dev-fleet-partner-portal-web-00001-abc",
       observedSha: sha,
@@ -278,7 +290,7 @@ function validReceipt(sha: string = VALID_SHA): JourneyReceipt {
       physicalAuthenticator: false,
     },
     api: {
-      origin: "https://drts-dev-api-example.a.run.app",
+      origin: `https://${SHARED_DEV_SERVICES.api.host}`,
       sha,
       revision: "drts-dev-api-00001-abc",
       observedSha: sha,
@@ -577,15 +589,33 @@ describe("reconcileEntryReceipt — schema, phase, outcome, and input guards", (
         "passenger-app-web",
       ]),
     );
-    expect(report.uncoveredRoles).toEqual(
+    expect(report.uncoveredRoles.map((entry) => entry.code)).toEqual(
       expect.arrayContaining([
         "platform_admin",
+        "ops_user",
+        "ops_observer",
         "ops_dispatcher",
+        "ops_manager",
+        "ops_approval_triage",
+        "ops_compliance",
+        "ops_finance_reviewer",
         "tenant_admin",
+        "tenant_ops_admin",
+        "tenant_finance_admin",
+        "agency_viewer",
+        "fleet_partner_admin",
+        "fleet_partner_finance",
+        "partner_user",
+        "partner_api_key",
+        "driver_user",
+        "referral_passenger",
+        "bank_program_admin",
         "bank_finance",
         "bank_ops_viewer",
-        "channel_partner",
-        "unauthorized",
+        "platform_workforce_iap",
+        "ops_workforce_iap",
+        "passenger_app_account",
+        "unauthorized_negative_account",
       ]),
     );
 
@@ -595,5 +625,473 @@ describe("reconcileEntryReceipt — schema, phase, outcome, and input guards", (
     expect(serialized).not.toContain('"approved"');
     expect(() => assertNoLeakedSecretsInEvidence(serialized, [])).not.toThrow();
     expect(EMAIL_PATTERN.test(serialized)).toBe(false);
+  });
+});
+
+describe("UNCOVERED_ROLES — canonical contract catalog alignment (F1)", () => {
+  it("covers every tenant, agency, fleet, and ops contract role minus the receipt-covered roles", () => {
+    const tenantRoleCodes = IAM_TENANT_ROLE_POLICY_DEFINITIONS.map(
+      (definition) => definition.roleCode,
+    );
+    const fleetRoleCodes = IAM_FLEET_ROLE_POLICY_DEFINITIONS.map(
+      (definition) => definition.roleCode,
+    );
+
+    expect([...AGENCY_ROLE_CODES].sort()).toEqual(
+      [...IAM_AGENCY_ROLE_CODES].sort(),
+    );
+    expect([...FLEET_STAFF_ROLE_CODES].sort()).toEqual(
+      [...fleetRoleCodes].sort(),
+    );
+
+    const coveredSet = new Set<string>(COVERED_ROLE_CODES);
+    const expectedUncovered = [
+      ...tenantRoleCodes,
+      ...AGENCY_ROLE_CODES,
+      ...FLEET_STAFF_ROLE_CODES,
+      ...OPS_JOB_ROLES,
+    ].filter((roleCode) => !coveredSet.has(roleCode));
+
+    const canonicalEntries = UNCOVERED_ROLES.filter(
+      (entry) => entry.kind === "canonical_role_code",
+    );
+    const canonicalEntryCodes = canonicalEntries.map((entry) => entry.code);
+
+    for (const roleCode of expectedUncovered) {
+      expect(canonicalEntryCodes).toContain(roleCode);
+    }
+
+    const allCanonicalRoles = new Set<string>([
+      ...tenantRoleCodes,
+      ...AGENCY_ROLE_CODES,
+      ...FLEET_STAFF_ROLE_CODES,
+      ...OPS_JOB_ROLES,
+      ...IAM_ACTOR_POLICY_DEFINITIONS.flatMap(
+        (definition) => definition.defaultRoles,
+      ),
+    ]);
+
+    for (const entry of canonicalEntries) {
+      expect(allCanonicalRoles.has(entry.code)).toBe(true);
+      expect(coveredSet.has(entry.code)).toBe(false);
+    }
+
+    const allCodes = UNCOVERED_ROLES.map((entry) => entry.code);
+    expect(new Set(allCodes).size).toBe(allCodes.length);
+
+    const report = reconcileEntryReceipt(validReceipt(), {
+      expectedSha: VALID_SHA,
+    });
+    const missingGapsText =
+      report.acceptanceItems.legitimate_role_accounts.missingGaps.join(" ");
+
+    for (const nonexistent of [
+      "agency_admin",
+      "tenant_ops",
+      "channel_partner",
+    ]) {
+      expect(allCodes).not.toContain(nonexistent);
+      expect(missingGapsText).not.toMatch(new RegExp(`\\b${nonexistent}\\b`));
+    }
+  });
+
+  it("separates bank console display roles and descriptive identity labels from canonical IAM role codes", () => {
+    const displayRoles = UNCOVERED_ROLES.filter(
+      (entry) => entry.kind === "console_display_role",
+    ).map((entry) => entry.code);
+    expect(displayRoles).toEqual([
+      "bank_program_admin",
+      "bank_ops_viewer",
+      "bank_finance",
+    ]);
+
+    const descriptiveLabels = UNCOVERED_ROLES.filter(
+      (entry) => entry.kind === "descriptive_identity_label",
+    ).map((entry) => entry.code);
+    expect(descriptiveLabels).toEqual([
+      "platform_workforce_iap",
+      "ops_workforce_iap",
+      "passenger_app_account",
+      "unauthorized_negative_account",
+    ]);
+  });
+});
+
+describe("public DNS caveats and shared-dev origin validation (F2)", () => {
+  it("keeps offline public_dns_tls_readback gaps generic and points to SR-LIVE-ENTRY-001.md §5", () => {
+    const report = reconcileEntryReceipt(validReceipt(), {
+      expectedSha: VALID_SHA,
+    });
+    const gapsText =
+      report.acceptanceItems.public_dns_tls_readback.missingGaps.join(" ");
+
+    expect(gapsText).toContain("SR-LIVE-ENTRY-001.md §5");
+    expect(gapsText).not.toContain("agency.smarttransport.tw has no DNS");
+    expect(gapsText).not.toContain("resolve to the separate prod origin");
+  });
+
+  it.each([
+    ["custom prod domain", "https://api.smarttransport.tw"],
+    ["non-TLS scheme", `http://${SHARED_DEV_SERVICES.api.host}`],
+    ["prod run.app host", "https://drts-prod-api-r6ykdme3wa-uc.a.run.app"],
+    ["swapped portal host", `https://${SHARED_DEV_SERVICES.tenant.host}`],
+    ["trailing path", `https://${SHARED_DEV_SERVICES.api.host}/extra`],
+    ["empty string", ""],
+  ])("rejects non-shared-dev API origin (%s: %s)", (_label, invalidOrigin) => {
+    const receipt = validReceipt();
+    receipt.api = { ...receipt.api, origin: invalidOrigin };
+
+    const report = reconcileEntryReceipt(receipt, {
+      expectedSha: VALID_SHA,
+    });
+
+    expect(report.receiptCheckStatus).toBe("failed");
+    expect(report.api.status).toBe("failed");
+    expect(report.api.reasons.join(" ")).toMatch(
+      /API origin.*does not match expected shared-dev Cloud Run origin/,
+    );
+    expect(report.acceptanceItems.live_candidate_sha.status).toBe("missing");
+    expect(report.acceptanceItems.live_candidate_sha.summary).not.toContain(
+      "*.a.run.app",
+    );
+    expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+      "missing",
+    );
+  });
+
+  it.each([
+    ["tenant-console-web", "https://tenant.smarttransport.tw"],
+    ["enterprise-dispatch-web", "https://dispatch.smarttransport.tw"],
+    ["agency-portal-web", "https://agency.smarttransport.tw"],
+    ["fleet-partner-portal-web", "https://partners.smarttransport.tw"],
+    ["agency-portal-web", `https://${SHARED_DEV_SERVICES.tenant.host}`],
+  ])(
+    "rejects non-shared-dev origin on %s (%s)",
+    (portalName, invalidOrigin) => {
+      const receipt = validReceipt();
+      receipt.portals = receipt.portals.map((entry) =>
+        entry.portal === portalName
+          ? { ...entry, origin: invalidOrigin }
+          : entry,
+      );
+
+      const report = reconcileEntryReceipt(receipt, {
+        expectedSha: VALID_SHA,
+      });
+
+      const portalResult = report.portals.find((p) => p.portal === portalName);
+      expect(report.receiptCheckStatus).toBe("failed");
+      expect(portalResult?.status).toBe("failed");
+      expect(portalResult?.reasons.join(" ")).toMatch(
+        new RegExp(
+          `Portal "${portalName}" origin.*does not match expected shared-dev Cloud Run origin`,
+        ),
+      );
+      expect(report.acceptanceItems.live_candidate_sha.status).toBe("missing");
+      expect(report.acceptanceItems.live_candidate_sha.summary).not.toContain(
+        "*.a.run.app",
+      );
+      expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+        "missing",
+      );
+    },
+  );
+});
+
+describe("reconcileEntryReceipt — guard-by-guard negative matrix (F3)", () => {
+  it.each([
+    {
+      label: "login step 1e present with wrong HTTP status (401)",
+      portal: "tenant-console-web",
+      step: "1e",
+      patch: { status: 401 },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 1e/i,
+    },
+    {
+      label: "login step 1e present with wrong outcome",
+      portal: "tenant-console-web",
+      step: "1e",
+      patch: { outcome: "unexpected_outcome" },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 1e/i,
+    },
+    {
+      label: "enterprise login step 2b present with wrong outcome",
+      portal: "enterprise-dispatch-web",
+      step: "2b",
+      patch: { outcome: "initial_password_login" },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 2b/i,
+    },
+    {
+      label: "agency login step 3d2 present with wrong HTTP status (200)",
+      portal: "agency-portal-web",
+      step: "3d2",
+      patch: { status: 200 },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 3d2/i,
+    },
+    {
+      label: "non-login lifecycle step 1c present with wrong HTTP status (500)",
+      portal: "tenant-console-web",
+      step: "1c",
+      patch: { status: 500 },
+      field: "missingOtherSteps" as const,
+      expectedReason: /missing required lifecycle step\(s\): 1c/i,
+    },
+  ])(
+    "rejects mismatched step assertion: $label",
+    ({ portal, step, patch, field, expectedReason }) => {
+      const receipt = validReceipt();
+      receipt.portals = receipt.portals.map((entry) =>
+        entry.portal === portal
+          ? {
+              ...entry,
+              steps: entry.steps.map((s) =>
+                s.step === step ? { ...s, ...patch } : s,
+              ),
+            }
+          : entry,
+      );
+
+      const report = reconcileEntryReceipt(receipt, {
+        expectedSha: VALID_SHA,
+      });
+
+      const portalResult = report.portals.find((p) => p.portal === portal);
+      expect(report.receiptCheckStatus).toBe("failed");
+      expect(portalResult?.status).toBe("failed");
+      expect(portalResult?.[field]).toContain(step);
+      expect(portalResult?.reasons.join(" ")).toMatch(expectedReason);
+      expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+        "missing",
+      );
+    },
+  );
+
+  it.each([
+    {
+      label: "portal status is failed even when all steps are intact",
+      portal: "tenant-console-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        status: "failed",
+      }),
+      expectedReason: /reported status "failed", expected "passed"/,
+    },
+    {
+      label: "portal failure object is non-null",
+      portal: "agency-portal-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        failure: { after: "3e", code: "unexpected_error", status: 500 },
+      }),
+      expectedReason: /recorded a failure object instead of null/,
+    },
+    {
+      label: "portal notRunReason is non-null while status is passed",
+      portal: "fleet-partner-portal-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        notRunReason: "deployment_check_failed",
+      }),
+      expectedReason: /recorded notRunReason "deployment_check_failed"/,
+    },
+    {
+      label: "portal configured sha does not match expectedSha",
+      portal: "tenant-console-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        sha: OTHER_SHA,
+      }),
+      expectedReason: /configured sha/,
+    },
+    {
+      label: "portal realm does not match expectation",
+      portal: "fleet-partner-portal-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        realm: "tenant",
+      }),
+      expectedReason: /realm "tenant" does not match expected "partner"/,
+    },
+    {
+      label: "enterprise invitationModel.kind is direct_invitation",
+      portal: "enterprise-dispatch-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        invitationModel: {
+          kind: "direct_invitation",
+          sharedWithPortal: null,
+          hasSeparateInvitationUrl: true,
+          passwordResetEmailPortal: "enterprise-dispatch-web",
+        },
+      }),
+      expectedReason: /invitationModel\.kind/,
+    },
+    {
+      label: "tenant invitationModel.kind is shared_invitation",
+      portal: "tenant-console-web",
+      mutate: (entry: PortalReceipt): PortalReceipt => ({
+        ...entry,
+        invitationModel: {
+          kind: "shared_invitation",
+          sharedWithPortal: "tenant-console-web",
+          hasSeparateInvitationUrl: false,
+          passwordResetEmailPortal: "tenant-console-web",
+        },
+      }),
+      expectedReason: /invitationModel\.kind/,
+    },
+  ])(
+    "rejects portal guard violation: $label",
+    ({ portal, mutate, expectedReason }) => {
+      const receipt = validReceipt();
+      receipt.portals = receipt.portals.map((entry) =>
+        entry.portal === portal ? mutate(entry) : entry,
+      );
+
+      const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+      const portalResult = report.portals.find((p) => p.portal === portal);
+
+      expect(report.receiptCheckStatus).toBe("failed");
+      expect(portalResult?.status).toBe("failed");
+      expect(portalResult?.reasons.join(" ")).toMatch(expectedReason);
+      expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+        "missing",
+      );
+    },
+  );
+
+  it.each([
+    ["tenant-console-web", "1_invite"],
+    ["tenant-console-web", "1c"],
+    ["tenant-console-web", "1f"],
+    ["enterprise-dispatch-web", "2c"],
+    ["enterprise-dispatch-web", "2d"],
+  ])(
+    "rejects missing required non-login lifecycle step on %s (%s)",
+    (portal, omittedStep) => {
+      const receipt = validReceipt();
+      receipt.portals = receipt.portals.map((entry) =>
+        entry.portal === portal
+          ? {
+              ...entry,
+              steps: entry.steps.filter((s) => s.step !== omittedStep),
+            }
+          : entry,
+      );
+
+      const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+      const portalResult = report.portals.find((p) => p.portal === portal);
+
+      expect(report.receiptCheckStatus).toBe("failed");
+      expect(portalResult?.status).toBe("failed");
+      expect(portalResult?.missingOtherSteps).toContain(omittedStep);
+      expect(portalResult?.reasons.join(" ")).toMatch(
+        new RegExp(`missing required lifecycle step\\(s\\): ${omittedStep}`),
+      );
+      expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+        "missing",
+      );
+    },
+  );
+
+  it.each([
+    {
+      label: "API configured sha mismatches while observedSha matches",
+      mutate: (r: JourneyReceipt): void => {
+        r.api = { ...r.api, sha: OTHER_SHA };
+      },
+      expectedReason: /API configured sha/,
+    },
+    {
+      label: "API failure field is non-null",
+      mutate: (r: JourneyReceipt): void => {
+        r.api = { ...r.api, failure: "unexpected_error" };
+      },
+      expectedReason: /API recorded failure/,
+    },
+  ])("rejects API guard violation: $label", ({ mutate, expectedReason }) => {
+    const receipt = validReceipt();
+    mutate(receipt);
+
+    const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+
+    expect(report.receiptCheckStatus).toBe("failed");
+    expect(report.api.status).toBe("failed");
+    expect(report.api.reasons.join(" ")).toMatch(expectedReason);
+    expect(report.acceptanceItems.live_candidate_sha.status).toBe("missing");
+  });
+
+  it("marks legitimate_role_accounts missing when portal fails or cleanup fails (isolating hasPartialRoleEvidence)", () => {
+    const portalFailed = validReceipt();
+    portalFailed.portals = portalFailed.portals.map((entry) =>
+      entry.portal === "agency-portal-web"
+        ? { ...entry, status: "failed" }
+        : entry,
+    );
+    const portalFailedReport = reconcileEntryReceipt(portalFailed, {
+      expectedSha: VALID_SHA,
+    });
+    expect(portalFailedReport.receiptCheckStatus).toBe("failed");
+    expect(
+      portalFailedReport.acceptanceItems.legitimate_role_accounts.status,
+    ).toBe("missing");
+    expect(
+      portalFailedReport.acceptanceItems.legitimate_role_accounts.partial,
+    ).toBe(false);
+    expect(portalFailedReport.acceptanceItems.live_candidate_sha.status).toBe(
+      "candidate_evidence",
+    );
+
+    const cleanupFailed = validReceipt();
+    cleanupFailed.cleanup = cleanupFailed.cleanup.map((entry) =>
+      entry.account === "tenant" ? { ...entry, member: "still_active" } : entry,
+    );
+    const cleanupFailedReport = reconcileEntryReceipt(cleanupFailed, {
+      expectedSha: VALID_SHA,
+    });
+    expect(cleanupFailedReport.receiptCheckStatus).toBe("failed");
+    expect(cleanupFailedReport.cleanup.status).toBe("failed");
+    expect(
+      cleanupFailedReport.acceptanceItems.legitimate_role_accounts.status,
+    ).toBe("missing");
+    expect(
+      cleanupFailedReport.acceptanceItems.legitimate_role_accounts.partial,
+    ).toBe(false);
+    expect(cleanupFailedReport.acceptanceItems.live_candidate_sha.status).toBe(
+      "candidate_evidence",
+    );
+  });
+
+  it("throws when assertReportContainsNoLeaks detects an email or JWT inside the generated report", () => {
+    const syntheticEmail =
+      ["synthetic", "user"].join(".") +
+      String.fromCharCode(64) +
+      ["example", "invalid"].join(".");
+    const emailReceipt = validReceipt();
+    emailReceipt.totpSource = {
+      ...emailReceipt.totpSource,
+      label: syntheticEmail,
+    };
+    expect(() =>
+      reconcileEntryReceipt(emailReceipt, { expectedSha: VALID_SHA }),
+    ).toThrow(/email-like string/);
+
+    const syntheticJwt = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJ0ZXN0In0",
+      "synthetic_signature_01",
+    ].join(".");
+    const jwtReceipt = validReceipt();
+    jwtReceipt.api = {
+      ...jwtReceipt.api,
+      observedRevision: syntheticJwt,
+    };
+    expect(() =>
+      reconcileEntryReceipt(jwtReceipt, { expectedSha: VALID_SHA }),
+    ).toThrow(/JWT bearer token/);
   });
 });

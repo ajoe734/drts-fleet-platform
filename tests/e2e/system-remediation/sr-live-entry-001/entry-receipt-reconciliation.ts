@@ -19,11 +19,12 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import type {
-  CleanupReceipt,
-  JourneyReceipt,
-  JourneyStepReceipt,
-  PortalReceipt,
+import {
+  SHARED_DEV_SERVICES,
+  type CleanupReceipt,
+  type JourneyReceipt,
+  type JourneyStepReceipt,
+  type PortalReceipt,
 } from "../../agency-portal-business/shared-dev-password-journey";
 import { assertNoLeakedSecretsInEvidence } from "../../agency-portal-business/totp-authenticator-fixture";
 
@@ -42,6 +43,8 @@ interface StepExpectation {
 interface PortalExpectation {
   portal: string;
   realm: JourneyReceipt["portals"][number]["realm"];
+  expectedHost: string;
+  expectedOrigin: string;
   invitationModelKind: PortalReceipt["invitationModel"]["kind"];
   requiredLoginSteps: readonly StepExpectation[];
   requiredOtherSteps: readonly StepExpectation[];
@@ -50,11 +53,14 @@ interface PortalExpectation {
 function directPortalExpectation(
   portal: string,
   realm: PortalReceipt["realm"],
+  expectedHost: string,
   prefix: "1" | "3" | "4",
 ): PortalExpectation {
   return {
     portal,
     realm,
+    expectedHost,
+    expectedOrigin: `https://${expectedHost}`,
     invitationModelKind: "direct_invitation",
     requiredLoginSteps: [
       { step: `${prefix}b`, status: 200, outcome: "initial_password_login" },
@@ -87,10 +93,17 @@ function directPortalExpectation(
 }
 
 export const PORTAL_EXPECTATIONS: readonly PortalExpectation[] = [
-  directPortalExpectation("tenant-console-web", "tenant", "1"),
+  directPortalExpectation(
+    "tenant-console-web",
+    "tenant",
+    SHARED_DEV_SERVICES.tenant.host,
+    "1",
+  ),
   {
     portal: "enterprise-dispatch-web",
     realm: "tenant",
+    expectedHost: SHARED_DEV_SERVICES.enterprise.host,
+    expectedOrigin: `https://${SHARED_DEV_SERVICES.enterprise.host}`,
     invitationModelKind: "shared_invitation",
     requiredLoginSteps: [
       {
@@ -119,8 +132,18 @@ export const PORTAL_EXPECTATIONS: readonly PortalExpectation[] = [
       { step: "2d", status: 201 },
     ],
   },
-  directPortalExpectation("agency-portal-web", "agency", "3"),
-  directPortalExpectation("fleet-partner-portal-web", "partner", "4"),
+  directPortalExpectation(
+    "agency-portal-web",
+    "agency",
+    SHARED_DEV_SERVICES.agency.host,
+    "3",
+  ),
+  directPortalExpectation(
+    "fleet-partner-portal-web",
+    "partner",
+    SHARED_DEV_SERVICES.fleet.host,
+    "4",
+  ),
 ];
 
 export const UNCOVERED_ENTRIES: readonly string[] = [
@@ -136,21 +159,197 @@ export const UNCOVERED_ENTRIES: readonly string[] = [
   "custom public domains (*.smarttransport.tw for dev consoles/portals)",
 ];
 
-export const UNCOVERED_ROLES: readonly string[] = [
-  "platform_admin",
-  "platform_workforce (IAP)",
-  "ops_dispatcher",
-  "ops_workforce (IAP)",
-  "tenant_admin",
-  "tenant_ops",
-  "agency_admin",
-  "fleet_partner_admin",
-  "bank_finance",
-  "bank_ops_viewer",
-  "channel_partner",
-  "driver",
-  "passenger",
-  "unauthorized",
+export const COVERED_ROLE_CODES = [
+  "tenant_viewer",
+  "agency_exporter",
+  "fleet_partner_ops",
+] as const;
+
+export type UncoveredRoleKind =
+  | "canonical_role_code"
+  | "console_display_role"
+  | "descriptive_identity_label";
+
+export interface UncoveredRoleEntry {
+  code: string;
+  kind: UncoveredRoleKind;
+  source: string;
+  note?: string;
+}
+
+export const UNCOVERED_ROLES: readonly UncoveredRoleEntry[] = [
+  // Canonical contract role codes (packages/contracts/src/iam-policy-catalog.ts,
+  // packages/contracts/src/index.ts, packages/contracts/src/ops-job-roles.ts),
+  // excluding the three codes covered by the password journey receipt:
+  // tenant_viewer, agency_exporter, fleet_partner_ops.
+  {
+    code: "platform_admin",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Platform admin actor default role (platform-admin-web).",
+  },
+  {
+    code: "ops_user",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Base Ops login role (ops-console-web).",
+  },
+  {
+    code: "ops_observer",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Read-only Ops actor default role (cannot hold Ops job roles).",
+  },
+  {
+    code: "ops_dispatcher",
+    kind: "canonical_role_code",
+    source: "packages/contracts/src/ops-job-roles.ts (OPS_JOB_ROLES)",
+    note: "Ops job role held on top of ops_user.",
+  },
+  {
+    code: "ops_manager",
+    kind: "canonical_role_code",
+    source: "packages/contracts/src/ops-job-roles.ts (OPS_JOB_ROLES)",
+    note: "Ops job role held on top of ops_user.",
+  },
+  {
+    code: "ops_approval_triage",
+    kind: "canonical_role_code",
+    source: "packages/contracts/src/ops-job-roles.ts (OPS_JOB_ROLES)",
+    note: "Ops job role held on top of ops_user.",
+  },
+  {
+    code: "ops_compliance",
+    kind: "canonical_role_code",
+    source: "packages/contracts/src/ops-job-roles.ts (OPS_JOB_ROLES)",
+    note: "Ops job role held on top of ops_user.",
+  },
+  {
+    code: "ops_finance_reviewer",
+    kind: "canonical_role_code",
+    source: "packages/contracts/src/ops-job-roles.ts (OPS_JOB_ROLES)",
+    note: "Ops job role held on top of ops_user.",
+  },
+  {
+    code: "tenant_admin",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_TENANT_ROLE_POLICY_DEFINITIONS)",
+    note: "Tenant administrator role (tenant-console-web / enterprise-dispatch-web).",
+  },
+  {
+    code: "tenant_ops_admin",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_TENANT_ROLE_POLICY_DEFINITIONS)",
+    note: "Tenant operations administrator role (replaces non-existent tenant_ops label).",
+  },
+  {
+    code: "tenant_finance_admin",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_TENANT_ROLE_POLICY_DEFINITIONS)",
+    note: "Tenant finance administrator role.",
+  },
+  {
+    code: "agency_viewer",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/index.ts (AGENCY_ROLE_CODES) / packages/contracts/src/iam-policy-catalog.ts (IAM_AGENCY_ROLE_POLICY_DEFINITIONS)",
+    note: "Read-only regulatory agency role (agency-portal-web); agency_admin does not exist in the catalog.",
+  },
+  {
+    code: "fleet_partner_admin",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/index.ts (FLEET_STAFF_ROLE_CODES) / packages/contracts/src/iam-policy-catalog.ts (IAM_FLEET_ROLE_POLICY_DEFINITIONS)",
+    note: "Fleet partner administrator role (fleet-partner-portal-web).",
+  },
+  {
+    code: "fleet_partner_finance",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/index.ts (FLEET_STAFF_ROLE_CODES) / packages/contracts/src/iam-policy-catalog.ts (IAM_FLEET_ROLE_POLICY_DEFINITIONS)",
+    note: "Fleet partner finance role (fleet-partner-portal-web).",
+  },
+  {
+    code: "partner_user",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Individual vehicle owner Host (/host/*) on fleet-partner-portal-web.",
+  },
+  {
+    code: "partner_api_key",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS) / apps/channel-partner-portal-web/lib/referral-bootstrap-identity.ts",
+    note: "Used by channel-partner-portal-web bootstrap identity (x-roles: partner, x-role-families: partner); no channel_partner role code exists in code.",
+  },
+  {
+    code: "driver_user",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Driver app actor default role.",
+  },
+  {
+    code: "referral_passenger",
+    kind: "canonical_role_code",
+    source:
+      "packages/contracts/src/iam-policy-catalog.ts (IAM_ACTOR_POLICY_DEFINITIONS)",
+    note: "Referral embed / partner booking actor default role.",
+  },
+  // Bank console display roles (projected from canonical tenant roles; not separate IAM role codes).
+  {
+    code: "bank_program_admin",
+    kind: "console_display_role",
+    source:
+      "apps/bank-console-web/lib/bank-dev-read-models.ts (BankConsoleRole) / apps/bank-console-web/lib/users-data.ts (bankUserDisplayRole)",
+    note: "Display role projected from canonical tenant role tenant_admin.",
+  },
+  {
+    code: "bank_ops_viewer",
+    kind: "console_display_role",
+    source:
+      "apps/bank-console-web/lib/bank-dev-read-models.ts (BankConsoleRole) / apps/bank-console-web/lib/users-data.ts (bankUserDisplayRole)",
+    note: "Display role projected from canonical tenant roles tenant_ops_admin / tenant_viewer.",
+  },
+  {
+    code: "bank_finance",
+    kind: "console_display_role",
+    source:
+      "apps/bank-console-web/lib/bank-dev-read-models.ts (BankConsoleRole) / apps/bank-console-web/lib/users-data.ts (bankUserDisplayRole)",
+    note: "Display role projected from canonical tenant role tenant_finance_admin.",
+  },
+  // Descriptive identity/access labels (not IAM roleCodes).
+  {
+    code: "platform_workforce_iap",
+    kind: "descriptive_identity_label",
+    source: "SR-LIVE-ENTRY-001 (Cloud Run IAP workforce access)",
+    note: "Descriptive label for Cloud Run IAP workforce principal on platform-admin-web; not an IAM roleCode.",
+  },
+  {
+    code: "ops_workforce_iap",
+    kind: "descriptive_identity_label",
+    source: "SR-LIVE-ENTRY-001 (Cloud Run IAP workforce access)",
+    note: "Descriptive label for Cloud Run IAP workforce principal on ops-console-web; not an IAM roleCode.",
+  },
+  {
+    code: "passenger_app_account",
+    kind: "descriptive_identity_label",
+    source: "passenger-app-web / passenger-app (native mobile)",
+    note: "Descriptive label for passenger login identity outside the IAM role catalog; not an IAM roleCode.",
+  },
+  {
+    code: "unauthorized_negative_account",
+    kind: "descriptive_identity_label",
+    source: "SR-LIVE-ENTRY-001 (negative authorization check)",
+    note: "Descriptive label for negative-test account with no authorized role binding; not an IAM roleCode.",
+  },
 ];
 
 export type AcceptanceEvidenceStatus = "candidate_evidence" | "missing";
@@ -230,7 +429,7 @@ export interface EntryReceiptReconciliationReport {
     };
   };
   uncoveredEntries: readonly string[];
-  uncoveredRoles: readonly string[];
+  uncoveredRoles: readonly UncoveredRoleEntry[];
   acceptanceItems: Record<RequiredAcceptanceKey, AcceptanceItemAssessment>;
   reasons: string[];
 }
@@ -256,6 +455,28 @@ function readString(value: unknown): string | null {
 
 function readBoolean(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
+}
+
+function isExpectedSharedDevOrigin(
+  origin: string | null,
+  expectedHost: string,
+): boolean {
+  if (!origin) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "https:" &&
+    parsed.hostname === expectedHost &&
+    parsed.hostname.endsWith(".a.run.app") &&
+    parsed.port === "" &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    parsed.origin === origin
+  );
 }
 
 function findMatchingStep(
@@ -332,6 +553,11 @@ function reconcilePortal(
   ) {
     reasons.push(
       `Portal "${expectation.portal}" recorded notRunReason "${String(portalEntry.notRunReason)}".`,
+    );
+  }
+  if (!isExpectedSharedDevOrigin(origin, expectation.expectedHost)) {
+    reasons.push(
+      `Portal "${expectation.portal}" origin "${origin ?? "(missing)"}" does not match expected shared-dev Cloud Run origin "${expectation.expectedOrigin}".`,
     );
   }
   if (observedSha !== expectedSha) {
@@ -464,6 +690,7 @@ function reconcileCleanup(cleanupRaw: unknown): {
 
 function buildAcceptanceItems(params: {
   isAuthenticSharedDevReceipt: boolean;
+  apiOriginValid: boolean;
   versionAligned: boolean;
   portalsAllPassed: boolean;
   cleanupPassed: boolean;
@@ -471,6 +698,7 @@ function buildAcceptanceItems(params: {
 }): Record<RequiredAcceptanceKey, AcceptanceItemAssessment> {
   const {
     isAuthenticSharedDevReceipt,
+    apiOriginValid,
     versionAligned,
     portalsAllPassed,
     cleanupPassed,
@@ -479,7 +707,20 @@ function buildAcceptanceItems(params: {
 
   const hasLiveVersionEvidence = isAuthenticSharedDevReceipt && versionAligned;
   const hasPartialRoleEvidence =
-    isAuthenticSharedDevReceipt && portalsAllPassed && cleanupPassed;
+    isAuthenticSharedDevReceipt &&
+    apiOriginValid &&
+    portalsAllPassed &&
+    cleanupPassed;
+
+  const missingCanonicalRoles = UNCOVERED_ROLES.filter(
+    (entry) => entry.kind === "canonical_role_code",
+  ).map((entry) => entry.code);
+  const missingDisplayRoles = UNCOVERED_ROLES.filter(
+    (entry) => entry.kind === "console_display_role",
+  ).map((entry) => entry.code);
+  const missingIdentityLabels = UNCOVERED_ROLES.filter(
+    (entry) => entry.kind === "descriptive_identity_label",
+  ).map((entry) => entry.code);
 
   return {
     authorized_environment_change: {
@@ -501,9 +742,8 @@ function buildAcceptanceItems(params: {
       summary:
         "Password-journey receipt only covers *.a.run.app origins and cannot substitute for public DNS/TLS readback.",
       missingGaps: [
-        "Read-only DNS CNAME/A and TLS certificate readback for shared-dev console/portal custom domains (run.app URLs excluded).",
-        "agency.smarttransport.tw has no DNS record or TLS certificate.",
-        "fleets/ops/partners/dispatch/bank/channel/tenant/refer.smarttransport.tw resolve to the separate prod origin (not shared dev).",
+        "Read-only DNS CNAME/A and TLS certificate readback for shared-dev console/portal custom public domains (Cloud Run *.a.run.app URLs excluded).",
+        "Timestamped live DNS/TLS readback observations are recorded outside this offline tool in docs/04-uat/system-remediation-20260906/SR-LIVE-ENTRY-001.md §5 and must be re-verified whenever domain mappings change.",
       ],
     },
     legitimate_role_accounts: {
@@ -519,7 +759,9 @@ function buildAcceptanceItems(params: {
           : "TOTP codes were produced by a programmatic simulated authenticator (physicalAuthenticator: false), not a physical device.",
         "Enterprise portal shares tenant invitation/password/TOTP enrollment instead of running separate steps.",
         "Missing human Google OIDC login, Cloud Run IAP workforce login, and unauthorized negative-account check.",
-        "Missing platform_admin, ops_dispatcher, tenant_admin, tenant_ops, agency_admin, fleet_partner_admin, bank_finance, bank_ops_viewer, channel_partner, driver, and passenger accounts.",
+        `Missing canonical role codes (${missingCanonicalRoles.length}): ${missingCanonicalRoles.join(", ")}.`,
+        `Missing bank console display roles (${missingDisplayRoles.length}, projected from canonical tenant roles): ${missingDisplayRoles.join(", ")}.`,
+        `Missing non-IAM descriptive identity labels (${missingIdentityLabels.length}): ${missingIdentityLabels.join(", ")}.`,
       ],
     },
     live_candidate_sha: {
@@ -604,6 +846,7 @@ export function reconcileEntryReceipt(
       uncoveredRoles: UNCOVERED_ROLES,
       acceptanceItems: buildAcceptanceItems({
         isAuthenticSharedDevReceipt: false,
+        apiOriginValid: false,
         versionAligned: false,
         portalsAllPassed: false,
         cleanupPassed: false,
@@ -655,9 +898,19 @@ export function reconcileEntryReceipt(
     : null;
   const apiFailure = apiRecord ? apiRecord.failure : undefined;
 
+  const apiOriginValid = isExpectedSharedDevOrigin(
+    apiOrigin,
+    SHARED_DEV_SERVICES.api.host,
+  );
+
   if (!apiRecord) {
     apiReasons.push("Receipt api section is missing.");
   } else {
+    if (!apiOriginValid) {
+      apiReasons.push(
+        `API origin "${apiOrigin ?? "(missing)"}" does not match expected shared-dev Cloud Run origin "https://${SHARED_DEV_SERVICES.api.host}".`,
+      );
+    }
     if (apiObservedSha !== expectedSha) {
       apiReasons.push(
         `API observedSha "${apiObservedSha ?? "(missing)"}" does not match expected SHA "${expectedSha}".`,
@@ -714,8 +967,18 @@ export function reconcileEntryReceipt(
       ? enterpriseEntry.invitationModel
       : null;
 
-  const portalsVersionAligned = portals.every(
-    (p) => p.observedSha === expectedSha,
+  const portalsVersionAligned = PORTAL_EXPECTATIONS.every(
+    (expectation, index) => {
+      const portalResult = portals[index]!;
+      const rawPortalEntry = portalsArray.find(
+        (item) => isRecord(item) && item.portal === expectation.portal,
+      );
+      return (
+        portalResult.observedSha === expectedSha &&
+        rawPortalEntry?.sha === expectedSha &&
+        isExpectedSharedDevOrigin(portalResult.origin, expectation.expectedHost)
+      );
+    },
   );
   const versionAligned =
     apiStatus === "passed" &&
@@ -767,6 +1030,7 @@ export function reconcileEntryReceipt(
     uncoveredRoles: UNCOVERED_ROLES,
     acceptanceItems: buildAcceptanceItems({
       isAuthenticSharedDevReceipt,
+      apiOriginValid,
       versionAligned,
       portalsAllPassed,
       cleanupPassed,
