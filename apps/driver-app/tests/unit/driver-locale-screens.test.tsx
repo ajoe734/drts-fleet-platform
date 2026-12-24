@@ -149,7 +149,8 @@ vi.mock("react-native", () => {
   };
 });
 vi.mock("@expo/vector-icons", () => ({ Ionicons: "Ionicons" }));
-vi.mock("react-native-safe-area-context", () => ({
+vi.mock("react-native-safe-area-context", async () => ({
+  SafeAreaInsetsContext: (await import("react")).createContext(null),
   SafeAreaView: "SafeAreaView",
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
@@ -1480,7 +1481,9 @@ describe("normal Driver committed bilingual presentation", () => {
     await flush();
 
     const afterPoll = visible(renderer);
-    expect(afterPoll).toContain("Offer FWD-only-001 was cancelled by platform.");
+    expect(afterPoll).toContain(
+      "Offer FWD-only-001 was cancelled by platform.",
+    );
     expect(afterPoll).toContain(
       new Date("2026-12-14T01:00:15.000Z").toLocaleString("zh-TW"),
     );
@@ -1598,9 +1601,9 @@ describe("normal Driver committed bilingual presentation", () => {
     // Switching to an actually nonexistent task clears preserved state and shows genuine not-found
     ports.params = { taskId: "FWD-missing-999" };
     await act(async () => {
-      (renderer1 as unknown as { update: (el: React.ReactElement) => void }).update(
-        <Trip />,
-      );
+      (
+        renderer1 as unknown as { update: (el: React.ReactElement) => void }
+      ).update(<Trip />);
     });
     await flush();
     const afterSwitch = visible(renderer1);
@@ -1611,9 +1614,9 @@ describe("normal Driver committed bilingual presentation", () => {
     rejectedDone = false;
     ports.params = { taskId: "FWD-rej-001" };
     await act(async () => {
-      (renderer1 as unknown as { update: (el: React.ReactElement) => void }).update(
-        <Trip />,
-      );
+      (
+        renderer1 as unknown as { update: (el: React.ReactElement) => void }
+      ).update(<Trip />);
     });
     await flush();
     press(renderer1, "婉拒平台訂單");
@@ -1633,13 +1636,20 @@ describe("normal Driver committed bilingual presentation", () => {
 
   it("recovers live broadcasted offer on +15s poll after same-ID re-dispatch and keeps reject receipt during post-reject owned list transient failure (R3-C)", async () => {
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
     vi.setSystemTime(new Date("2026-12-14T02:00:00.000Z"));
     ports.params = { taskId: "FWD-rej-001" };
 
     let failOwnedList = false;
-    let offerPhase: "initial" | "empty_after_reject" | "redispatched" = "initial";
+    let offerPhase: "initial" | "empty_after_reject" | "redispatched" =
+      "initial";
     ports.overrides.set("listDriverTasksWithMeta", async () => {
       if (failOwnedList) {
         throw new TypeError("Network request failed");
@@ -1933,16 +1943,26 @@ describe("normal Driver committed bilingual presentation", () => {
     const acceptedRenderer = await mount(Trip);
     press(acceptedRenderer, "前往接送點");
     await flush();
-    expect(
-      ports.requests.some((req) => req.method === "departTask"),
-    ).toBe(true);
+    expect(ports.requests.some((req) => req.method === "departTask")).toBe(
+      true,
+    );
   });
 
   it("scopes Trip ActionReceipt to selected task & identity, ignores late A responses after switching to B, and clears receipts/refresh on protected cache clear (Finding 6)", async () => {
     const fixtureA = routeFixture("pending_acceptance");
-    const taskA = { ...fixtureA.task, taskId: "task-A", orderId: "order-A", acceptedAt: null };
+    const taskA = {
+      ...fixtureA.task,
+      taskId: "task-A",
+      orderId: "order-A",
+      acceptedAt: null,
+    };
     const orderA = { ...fixtureA.order, orderId: "order-A" };
-    const taskB = { ...fixtureA.task, taskId: "task-B", orderId: "order-B", status: "accepted" };
+    const taskB = {
+      ...fixtureA.task,
+      taskId: "task-B",
+      orderId: "order-B",
+      status: "accepted",
+    };
     const orderB = { ...fixtureA.order, orderId: "order-B" };
 
     ports.params = { taskId: "task-A" };
@@ -1971,9 +1991,9 @@ describe("normal Driver committed bilingual presentation", () => {
     // Trigger rerender of the SAME mounted Trip instance with new params
     await act(async () => {
       // ReactTestRenderer.update keeps the same component instance mounted
-      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
-        <Trip />,
-      );
+      (
+        renderer as unknown as { update: (el: React.ReactElement) => void }
+      ).update(<Trip />);
     });
     await flush();
 
@@ -2008,9 +2028,9 @@ describe("normal Driver committed bilingual presentation", () => {
       },
     }));
     await act(async () => {
-      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
-        <Trip />,
-      );
+      (
+        renderer as unknown as { update: (el: React.ReactElement) => void }
+      ).update(<Trip />);
     });
     await flush();
     const acceptBtnA = renderer.root.findAll(
@@ -2029,9 +2049,9 @@ describe("normal Driver committed bilingual presentation", () => {
     // Switch to B -> receipt for A must disappear
     ports.params = { taskId: "task-B" };
     await act(async () => {
-      (renderer as unknown as { update: (el: React.ReactElement) => void }).update(
-        <Trip />,
-      );
+      (
+        renderer as unknown as { update: (el: React.ReactElement) => void }
+      ).update(<Trip />);
     });
     await flush();
     expect(visible(renderer)).not.toContain("aud-task-A-visible");
@@ -2053,7 +2073,9 @@ describe("normal Driver committed bilingual presentation", () => {
           lastHeartbeatAt: null,
           updatedAt: "2026-12-14T00:00:00.000Z",
           bindingState: "bound_offline",
-          availableActions: [{ action: "go_online", enabled: true, riskLevel: "low" }],
+          availableActions: [
+            { action: "go_online", enabled: true, riskLevel: "low" },
+          ],
         },
       ],
       adapterStatuses: [],
@@ -2441,7 +2463,9 @@ describe("normal Driver committed bilingual presentation", () => {
       localStatus: "on_trip",
       driverActionState: "in_progress",
       allowedActions: ["complete"],
-      availableActions: [{ action: "complete", enabled: true, riskLevel: "medium" }],
+      availableActions: [
+        { action: "complete", enabled: true, riskLevel: "medium" },
+      ],
       routeLocked: false,
       fareAuthority: "drts",
       settlementAuthority: "drts",
@@ -2491,7 +2515,9 @@ describe("normal Driver committed bilingual presentation", () => {
         matchingSuppressions: [],
       };
     });
-    ports.overrides.set("getDriverTaskOrder", async () => structuredClone(order));
+    ports.overrides.set("getDriverTaskOrder", async () =>
+      structuredClone(order),
+    );
 
     const renderer = await mount(Trip);
     expect(visible(renderer)).toContain("台北舊上車地址");
@@ -2570,7 +2596,12 @@ describe("normal Driver committed bilingual presentation", () => {
           allowedActions: ["accept", "reject"],
           availableActions: [
             { action: "accept", enabled: true, riskLevel: "low" },
-            { action: "reject", enabled: true, riskLevel: "medium", requiresReason: true },
+            {
+              action: "reject",
+              enabled: true,
+              riskLevel: "medium",
+              requiresReason: true,
+            },
           ],
           routeLocked: false,
           requiresManualFallback: false,

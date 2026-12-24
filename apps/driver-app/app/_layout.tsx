@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AppState } from "react-native";
 import { Tabs, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
@@ -11,6 +11,10 @@ import {
 } from "@/lib/driver-location-heartbeat";
 import { syncDriverIdentityBootstrap } from "@/lib/driver-identity-bootstrap";
 import { startDriverPushBootstrap } from "@/lib/driver-push-bootstrap";
+import {
+  startDriverPushForeground,
+  type DriverPushNotice,
+} from "@/lib/driver-push-foreground";
 import { startDriverPushOpen } from "@/lib/driver-push-open";
 import { evaluateTrackingRecovery } from "@/lib/driver-tracking-recovery";
 import {
@@ -33,6 +37,7 @@ import {
 } from "@/lib/driver-locale-context";
 import { driverMessage } from "@/lib/locale-presentation";
 import { DriverBottomTabBar } from "@/components/driver-bottom-tab-bar";
+import { DriverPushForegroundNotice } from "@/components/driver-push-foreground-notice";
 
 const DRIVER_SESSION_REVALIDATE_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -40,10 +45,11 @@ export const unstable_settings = {
   initialRouteName: "onboarding",
 };
 
-function DriverHeartbeatBootstrap() {
+function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
   const router = useRouter();
   const segments = useSegments();
   const segmentsRef = useRef<string[]>(segments);
+  const [pushNotice, setPushNotice] = useState<DriverPushNotice | null>(null);
 
   useEffect(() => {
     segmentsRef.current = [...segments];
@@ -61,6 +67,11 @@ function DriverHeartbeatBootstrap() {
     const driverPushOpen = startDriverPushOpen({
       enabled: driverPush.available,
       navigate: (href) => router.push(href),
+    });
+    const driverPushForeground = startDriverPushForeground({
+      enabled: driverPush.available,
+      open: driverPushOpen.open,
+      onNoticeChange: setPushNotice,
     });
 
     const syncWithActiveTrip = async () => {
@@ -107,10 +118,15 @@ function DriverHeartbeatBootstrap() {
       clearInterval(refreshInterval);
       driverPush.dispose();
       driverPushOpen.dispose();
+      driverPushForeground.dispose();
     };
   }, [router]);
 
-  return null;
+  return (
+    <DriverPushForegroundNotice notice={pushNotice}>
+      {children}
+    </DriverPushForegroundNotice>
+  );
 }
 
 function RootTabsNavigator() {
@@ -209,9 +225,10 @@ export default function RootLayout() {
   return (
     <DriverLocaleProvider>
       <ThemeProvider value={driverNavigationTheme}>
-        <DriverHeartbeatBootstrap />
-        <StatusBar style={driverTheme.mode === "dark" ? "light" : "dark"} />
-        <RootTabsNavigator />
+        <DriverHeartbeatBootstrap>
+          <StatusBar style={driverTheme.mode === "dark" ? "light" : "dark"} />
+          <RootTabsNavigator />
+        </DriverHeartbeatBootstrap>
       </ThemeProvider>
     </DriverLocaleProvider>
   );

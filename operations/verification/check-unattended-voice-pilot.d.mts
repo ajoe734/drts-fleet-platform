@@ -30,6 +30,8 @@ export interface PilotAcceptanceReport {
   evaluated_at: string;
   expected_sha: string | null;
   applicable_ac_ids: string[];
+  pending_ac_ids: string[];
+  pending_ac_count: number;
   required_acceptance: RequiredAcceptance;
 }
 
@@ -54,6 +56,7 @@ export const DEFAULT_EVIDENCE_PATH: string;
 export const SHA_PATTERN: RegExp;
 export const AUTH_REF_PATTERN: RegExp;
 export const KNOWN_LANGUAGES: Set<string>;
+export const KNOWN_STATUS_CATEGORIES: Set<string>;
 export const RATE_EPSILON: number;
 export const DEFAULT_MAX_AGE_HOURS: number;
 export const DEFAULT_MAX_DRILL_AGE_HOURS: number;
@@ -61,6 +64,8 @@ export const DEFAULT_MAX_DRILL_AGE_HOURS: number;
 export function loadJson(filePath: string | undefined, label: string): { value: unknown; error: string | null };
 export function resolveExpectedSha(explicitSha?: string | null): string | null;
 export function getApplicableAcs(manifest: AcceptanceManifest | null | undefined): AcceptanceCriterion[];
+export function getPendingAcs(manifest: AcceptanceManifest | null | undefined): AcceptanceCriterion[];
+export function validateManifestAcs(manifest: unknown): string[];
 export function validateShaConsistency(evidence: unknown, expectedSha: string | null): string[];
 export function validateDeployUrls(evidence: unknown): string[];
 export function validateFreshness(evidence: unknown, maxAgeHours: number, now: Date): string[];
@@ -73,13 +78,16 @@ export function validateCohort(evidence: unknown, enabledLanguages: Set<string>)
 export function validateEnabledScope(evidence: unknown): {
   failures: string[];
   languages: Set<string>;
+  routes: Set<string>;
   modelProfiles: Set<string>;
 };
 export function validateLanguageRouteModelProfileSignoff(
   evidence: unknown,
   enabledLanguages: Set<string>,
+  enabledRoutes: Set<string>,
   enabledModelProfiles: Set<string>,
+  now: Date,
 ): string[];
-export function validateAuthorization(evidence: unknown): string[];
+export function validateAuthorization(evidence: unknown, now: Date): string[];
 export function validateDrills(evidence: unknown, maxDrillAgeHours: number, now: Date): string[];
 export function runPilotAcceptanceGate(options?: PilotAcceptanceGateOptions): PilotAcceptanceGateResult;

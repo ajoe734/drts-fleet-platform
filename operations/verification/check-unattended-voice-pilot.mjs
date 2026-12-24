@@ -45,6 +45,7 @@ export const DEFAULT_EVIDENCE_PATH = path.join(
 export const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 export const AUTH_REF_PATTERN = /^AUTH-UV-PILOT-[A-Z0-9_-]+$/;
 export const KNOWN_LANGUAGES = new Set(['zh-TW', 'nan-TW', 'hak-TW', 'en-mixed']);
+export const KNOWN_STATUS_CATEGORIES = new Set(['conditional', 'live', 'pending', 'pass']);
 export const RATE_EPSILON = 0.005;
 export const DEFAULT_MAX_AGE_HOURS = 168;
 export const DEFAULT_MAX_DRILL_AGE_HOURS = 720;
@@ -75,6 +76,33 @@ export function getApplicableAcs(manifest) {
   return acs.filter((ac) => ac && ac.status_category !== 'pending');
 }
 
+export function getPendingAcs(manifest) {
+  const acs = (manifest && Array.isArray(manifest.acceptance_criteria)) ? manifest.acceptance_criteria : [];
+  return acs.filter((ac) => ac && ac.status_category === 'pending');
+}
+
+export function validateManifestAcs(manifest) {
+  if (!Array.isArray(manifest?.acceptance_criteria)) {
+    return ['MANIFEST_ACCEPTANCE_CRITERIA_MISSING_OR_INVALID'];
+  }
+  const failures = [];
+  const seen = new Set();
+  manifest.acceptance_criteria.forEach((ac, index) => {
+    if (!isNonEmptyString(ac?.ac_id)) {
+      failures.push(`MANIFEST_AC_ID_MISSING:index=${index}`);
+      return;
+    }
+    if (!KNOWN_STATUS_CATEGORIES.has(ac.status_category)) {
+      failures.push(`MANIFEST_AC_STATUS_CATEGORY_INVALID:${ac.ac_id}:status_category=${ac.status_category ?? '(none)'}`);
+    }
+    if (seen.has(ac.ac_id)) {
+      failures.push(`MANIFEST_AC_DUPLICATE:${ac.ac_id}`);
+    }
+    seen.add(ac.ac_id);
+  });
+  return failures;
+}
+
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
@@ -83,6 +111,10 @@ function isParsableDate(value) {
   if (!isNonEmptyString(value)) return false;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed);
+}
+
+function isCallCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
 }
 
 function hoursSince(isoString, now) {
@@ -154,12 +186,25 @@ export function validateAcEvidence(evidence, applicableAcs, expectedSha) {
   const byAcId = new Map();
   for (const entry of entries) {
     if (entry && isNonEmptyString(entry.ac_id)) {
-      byAcId.set(entry.ac_id, entry);
+      byAcId.set(entry.ac_id, [...(byAcId.get(entry.ac_id) ?? []), entry]);
     }
   }
 
+  for (const [acId, acEntries] of byAcId) {
+    if (acEntries.length > 1) {
+      failures.push(`AC_DUPLICATE_EVIDENCE:${acId}:entries=${acEntries.length}`);
+    }
+  }
+
+  if (applicableAcs.length === 0) {
+    failures.push('AC_NONE_APPLICABLE');
+  }
+
   for (const ac of applicableAcs) {
-    const entry = byAcId.get(ac.ac_id);
+    const acEntries = byAcId.get(ac.ac_id) ?? [];
+    // Duplicates are already rejected above; there is no telling which entry counts.
+    if (acEntries.length > 1) continue;
+    const [entry] = acEntries;
     if (!entry) {
       failures.push(`AC_MISSING:${ac.ac_id}`);
       continue;
@@ -193,6 +238,19 @@ export function validateCohort(evidence, enabledLanguages) {
     return failures;
   }
 
+  const hasWindowStart = isParsableDate(cohort.window_start);
+  const hasWindowEnd = isParsableDate(cohort.window_end);
+  if (!hasWindowStart) failures.push('COHORT_WINDOW_START_MISSING_OR_INVALID');
+  if (!hasWindowEnd) failures.push('COHORT_WINDOW_END_MISSING_OR_INVALID');
+  if (hasWindowStart && hasWindowEnd && Date.parse(cohort.window_end) <= Date.parse(cohort.window_start)) {
+    failures.push(`COHORT_WINDOW_END_NOT_AFTER_START:start=${cohort.window_start}:end=${cohort.window_end}`);
+  }
+  if (!isParsableDate(evidence.submitted_at)) {
+    failures.push('COHORT_WINDOW_UNVERIFIABLE_WITHOUT_SUBMITTED_AT');
+  } else if (hasWindowEnd && Date.parse(cohort.window_end) > Date.parse(evidence.submitted_at)) {
+    failures.push(`COHORT_WINDOW_END_AFTER_SUBMISSION:end=${cohort.window_end}:submitted_at=${evidence.submitted_at}`);
+  }
+
   const total = cohort.total_incoming_calls;
   if (!Number.isFinite(total) || total <= 0) {
     failures.push('COHORT_TOTAL_INVALID');
@@ -214,14 +272,37 @@ export function validateCohort(evidence, enabledLanguages) {
     }
   }
 
-  let languageTotalSum = 0;
-  let languageExceptionSum = 0;
-  for (const stats of Object.values(perLanguage)) {
-    languageTotalSum += Number(stats?.total) || 0;
-    languageExceptionSum += Number(stats?.human_exceptions) || 0;
+  for (const lang of enabledLanguages ?? []) {
+    if (!perLanguageKeys.includes(lang)) {
+      failures.push(`COHORT_ENABLED_LANGUAGE_MISSING:${lang}`);
+    } else if (perLanguage[lang]?.total === 0) {
+      failures.push(`COHORT_ENABLED_LANGUAGE_HAS_NO_CALLS:${lang}`);
+    }
   }
 
-  if (languageTotalSum !== total) {
+  let languageTotalSum = 0;
+  let languageExceptionSum = 0;
+  let countsValid = true;
+  for (const [lang, stats] of Object.entries(perLanguage)) {
+    const invalidFields = ['total', 'human_exceptions'].filter((field) => !isCallCount(stats?.[field]));
+    if (invalidFields.length > 0) {
+      countsValid = false;
+      for (const field of invalidFields) {
+        failures.push(`COHORT_LANGUAGE_COUNT_INVALID:${lang}:${field}=${JSON.stringify(stats?.[field]) ?? '(none)'}`);
+      }
+      continue;
+    }
+    if (stats.human_exceptions > stats.total) {
+      failures.push(
+        `COHORT_LANGUAGE_EXCEPTIONS_EXCEED_TOTAL:${lang}:human_exceptions=${stats.human_exceptions}:total=${stats.total}`,
+      );
+    }
+    languageTotalSum += stats.total;
+    languageExceptionSum += stats.human_exceptions;
+  }
+
+  // The sums are only comparable once every per-language count is usable.
+  if (countsValid && languageTotalSum !== total) {
     failures.push(
       `COHORT_DENOMINATOR_MISMATCH:per_language_sum=${languageTotalSum}:total_incoming_calls=${total}`,
     );
@@ -230,7 +311,7 @@ export function validateCohort(evidence, enabledLanguages) {
   const humanExceptionCount = cohort.human_exception_count;
   if (!Number.isFinite(humanExceptionCount) || humanExceptionCount < 0) {
     failures.push('COHORT_HUMAN_EXCEPTION_COUNT_INVALID');
-  } else if (humanExceptionCount !== languageExceptionSum) {
+  } else if (countsValid && humanExceptionCount !== languageExceptionSum) {
     failures.push(
       `COHORT_HUMAN_EXCEPTION_COUNT_MISMATCH:per_language_sum=${languageExceptionSum}:reported=${humanExceptionCount}`,
     );
@@ -256,7 +337,7 @@ export function validateEnabledScope(evidence) {
   const scope = evidence?.enabled_scope;
   if (!scope || typeof scope !== 'object') {
     failures.push('ENABLED_SCOPE_MISSING');
-    return { failures, languages: new Set(), modelProfiles: new Set() };
+    return { failures, languages: new Set(), routes: new Set(), modelProfiles: new Set() };
   }
 
   const languages = Array.isArray(scope.languages) ? scope.languages : [];
@@ -273,10 +354,21 @@ export function validateEnabledScope(evidence) {
     }
   }
 
-  return { failures, languages: new Set(languages), modelProfiles: new Set(modelProfiles) };
+  return {
+    failures,
+    languages: new Set(languages),
+    routes: new Set(routes),
+    modelProfiles: new Set(modelProfiles),
+  };
 }
 
-export function validateLanguageRouteModelProfileSignoff(evidence, enabledLanguages, enabledModelProfiles) {
+export function validateLanguageRouteModelProfileSignoff(
+  evidence,
+  enabledLanguages,
+  enabledRoutes,
+  enabledModelProfiles,
+  now,
+) {
   const failures = [];
   const signoffs = Array.isArray(evidence?.language_route_model_profile_signoff)
     ? evidence.language_route_model_profile_signoff
@@ -299,15 +391,23 @@ export function validateLanguageRouteModelProfileSignoff(evidence, enabledLangua
   for (const s of signoffs) {
     if (!validSignoffs.includes(s)) {
       failures.push(`SIGNOFF_ENTRY_INCOMPLETE:${JSON.stringify(s)}`);
+    } else if (hoursSince(s.approved_at, now) < 0) {
+      failures.push(`SIGNOFF_APPROVED_AT_IN_FUTURE:${JSON.stringify(s)}`);
     }
   }
 
   const signedOffLanguages = new Set(validSignoffs.map((s) => s.language));
+  const signedOffRoutes = new Set(validSignoffs.map((s) => s.route));
   const signedOffProfiles = new Set(validSignoffs.map((s) => s.model_profile));
 
   for (const lang of enabledLanguages) {
     if (!signedOffLanguages.has(lang)) {
       failures.push(`SIGNOFF_MISSING_FOR_LANGUAGE:${lang}`);
+    }
+  }
+  for (const route of enabledRoutes) {
+    if (!signedOffRoutes.has(route)) {
+      failures.push(`SIGNOFF_MISSING_FOR_ROUTE:${route}`);
     }
   }
   for (const profile of enabledModelProfiles) {
@@ -319,7 +419,7 @@ export function validateLanguageRouteModelProfileSignoff(evidence, enabledLangua
   return failures;
 }
 
-export function validateAuthorization(evidence) {
+export function validateAuthorization(evidence, now) {
   const failures = [];
   const auth = evidence?.pilot_operational_authorization;
   if (isNonEmptyString(auth)) {
@@ -338,6 +438,19 @@ export function validateAuthorization(evidence) {
   }
   if (!isParsableDate(auth.approved_at)) {
     failures.push('AUTHORIZATION_APPROVED_AT_MISSING_OR_INVALID');
+  } else {
+    if (hoursSince(auth.approved_at, now) < 0) {
+      failures.push('AUTHORIZATION_APPROVED_AT_IN_FUTURE');
+    }
+    // Pilot traffic may only open after explicit authorization (operations runbook section 1, item 3).
+    const windowStart = evidence.cohort?.window_start;
+    if (!isParsableDate(windowStart)) {
+      failures.push('AUTHORIZATION_UNVERIFIABLE_WITHOUT_COHORT_WINDOW_START');
+    } else if (Date.parse(auth.approved_at) >= Date.parse(windowStart)) {
+      failures.push(
+        `AUTHORIZATION_NOT_BEFORE_COHORT_WINDOW:approved_at=${auth.approved_at}:window_start=${windowStart}`,
+      );
+    }
   }
   if (!isNonEmptyString(auth.reference) || !AUTH_REF_PATTERN.test(auth.reference)) {
     failures.push('AUTHORIZATION_REFERENCE_INVALID');
@@ -399,6 +512,9 @@ export function runPilotAcceptanceGate(options = {}) {
   const evidenceLoad = loadJson(evidencePath, 'EVIDENCE');
 
   const globalFailures = [];
+  // A non-finite limit makes every staleness comparison false, so no evidence would ever expire.
+  if (!Number.isFinite(maxAgeHours)) globalFailures.push(`MAX_AGE_HOURS_INVALID:${maxAgeHours}`);
+  if (!Number.isFinite(maxDrillAgeHours)) globalFailures.push(`MAX_DRILL_AGE_HOURS_INVALID:${maxDrillAgeHours}`);
   if (manifestLoad.error) globalFailures.push(manifestLoad.error);
   if (evidenceLoad.error) globalFailures.push(evidenceLoad.error);
 
@@ -414,15 +530,25 @@ export function runPilotAcceptanceGate(options = {}) {
   const evidence = evidenceLoad.value;
   const expectedSha = resolveExpectedSha(options.expectedSha);
   const applicableAcs = getApplicableAcs(manifest);
+  const pendingAcIds = getPendingAcs(manifest).map((ac) => ac.ac_id);
 
   const shaFailures = validateShaConsistency(evidence, expectedSha);
   const urlFailures = validateDeployUrls(evidence);
   const freshnessFailures = validateFreshness(evidence, maxAgeHours, now);
-  const acFailures = validateAcEvidence(evidence, applicableAcs, expectedSha);
+  const acFailures = [
+    ...validateManifestAcs(manifest),
+    ...validateAcEvidence(evidence, applicableAcs, expectedSha),
+  ];
   const scope = validateEnabledScope(evidence);
   const cohortFailures = validateCohort(evidence, scope.languages);
-  const signoffFailures = validateLanguageRouteModelProfileSignoff(evidence, scope.languages, scope.modelProfiles);
-  const authorizationFailures = validateAuthorization(evidence);
+  const signoffFailures = validateLanguageRouteModelProfileSignoff(
+    evidence,
+    scope.languages,
+    scope.routes,
+    scope.modelProfiles,
+    now,
+  );
+  const authorizationFailures = validateAuthorization(evidence, now);
   const drillFailures = validateDrills(evidence, maxDrillAgeHours, now);
 
   const allFailures = [
@@ -459,6 +585,8 @@ export function runPilotAcceptanceGate(options = {}) {
       evaluated_at: now.toISOString(),
       expected_sha: expectedSha,
       applicable_ac_ids: applicableAcs.map((ac) => ac.ac_id),
+      pending_ac_ids: pendingAcIds,
+      pending_ac_count: pendingAcIds.length,
       required_acceptance: requiredAcceptance,
     },
   };
@@ -474,9 +602,9 @@ function parseArgs(argv) {
       options.manifestPath = path.resolve(argv[++i]);
     } else if (arg === '--expected-sha' && i + 1 < argv.length) {
       options.expectedSha = argv[++i];
-    } else if (arg === '--max-age-hours' && i + 1 < argv.length) {
+    } else if (arg === '--max-age-hours') {
       options.maxAgeHours = Number(argv[++i]);
-    } else if (arg === '--max-drill-age-hours' && i + 1 < argv.length) {
+    } else if (arg === '--max-drill-age-hours') {
       options.maxDrillAgeHours = Number(argv[++i]);
     } else if (arg === '--output' && i + 1 < argv.length) {
       options.output = path.resolve(argv[++i]);
@@ -499,8 +627,8 @@ Options:
   --evidence <path>          Path to the pilot evidence JSON bundle (required)
   --manifest <path>          Path to the acceptance manifest (default: docs/04-uat/unattended-voice-acceptance-manifest.json)
   --expected-sha <sha>       Candidate SHA to validate against (default: git rev-parse HEAD)
-  --max-age-hours <n>        Max evidence submission age in hours (default: ${DEFAULT_MAX_AGE_HOURS})
-  --max-drill-age-hours <n>  Max drill evidence age in hours (default: ${DEFAULT_MAX_DRILL_AGE_HOURS})
+  --max-age-hours <n>        Max evidence submission age in hours, finite number (default: ${DEFAULT_MAX_AGE_HOURS})
+  --max-drill-age-hours <n>  Max drill evidence age in hours, finite number (default: ${DEFAULT_MAX_DRILL_AGE_HOURS})
   --output <path>            Optional path to write the JSON aggregate report
   --help, -h                 Show this help message
 `);
@@ -530,6 +658,10 @@ async function main() {
   if (report) {
     console.log(`Expected SHA: ${report.expected_sha ?? '(unresolved)'}`);
     console.log(`Applicable ACs (non-pending): ${report.applicable_ac_ids.length}`);
+    console.log(`Pending ACs not checked: ${report.pending_ac_count}`);
+    if (report.pending_ac_count > 0) {
+      console.log(`  ${report.pending_ac_ids.join(', ')}`);
+    }
     console.log('Required acceptance fields:');
     for (const [key, value] of Object.entries(report.required_acceptance)) {
       console.log(`  ${value ? '[PASS]' : '[FAIL]'} ${key}`);
