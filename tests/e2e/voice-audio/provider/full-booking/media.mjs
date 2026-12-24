@@ -85,9 +85,15 @@ export async function renderReadback(text) {
 // authoritative text requested by the worker through its TTS adapter.
 // `renders` gets one row for each request: lengths, times and a fixed result,
 // never the text. "format" is audio the worker itself would refuse to play.
+// `summary` tells the API's summary from the worker's own fixed sentences.
 export async function readbackSpeech(
   onWav,
-  { renders = [], now = () => null, render = renderReadback } = {},
+  {
+    renders = [],
+    now = () => null,
+    render = renderReadback,
+    summary = () => null,
+  } = {},
 ) {
   const server = createServer(async (req, res) => {
     const row = {
@@ -95,6 +101,7 @@ export async function readbackSpeech(
       done_ms: null,
       chars: null,
       audio_ms: null,
+      summary: null,
       result: "request",
     };
     renders.push(row);
@@ -107,6 +114,8 @@ export async function readbackSpeech(
       } = JSON.parse(Buffer.concat(chunks));
       if (typeof text !== "string" || !text) throw Error();
       row.chars = [...text].length;
+      const expected = summary();
+      if (expected !== null) row.summary = text.trim() === expected.trim();
       row.result = "text_limit";
       if (text.length > 500) throw Error();
       row.result = "synthesis";
@@ -114,7 +123,7 @@ export async function readbackSpeech(
       // 16-bit mono at 8 kHz behind a 44-byte header.
       row.audio_ms = Math.round((bytes.length - 44) / 16);
       row.result = "format";
-      onWav(bytes);
+      onWav(bytes, row.summary !== false);
       row.result = "ok";
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ audioContent: bytes.toString("base64") }));

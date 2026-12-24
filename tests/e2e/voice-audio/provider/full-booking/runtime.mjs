@@ -231,7 +231,8 @@ export function followPrompts(live) {
 
 // Every answer the caller gave and every prompt that could cause another one.
 export function answerSummary({ answers = [], prompts = [] }) {
-  const count = (kind) => prompts.filter((p) => p.kind === kind).length;
+  // "handoff" also counts the ones after a failed summary or a silent call.
+  const count = (kind) => prompts.filter((p) => p.kind.endsWith(kind)).length;
   return {
     given: answers.length,
     repeated: Math.max(0, answers.length - 1),
@@ -352,6 +353,15 @@ export function projectLocationDiagnostics(
   };
 }
 
+// Calls the worker makes itself when the model cannot take the call further.
+// Their ids are fixed prefixes in native-voice-route.ts. Provider ids start
+// with a connection number, isolated judgments with "confirmation_".
+function workerCall(context) {
+  return /^(handoff_answer|handoff_readback|handoff_silence|provider_lost|readback_withdrawn)_/.exec(
+    context?.providerCallId,
+  )?.[1];
+}
+
 // Sample the caller clock at request arrival. A slow API response must not
 // turn an early tool call into a decision made after the caller spoke.
 function observeAnswer(answer, body) {
@@ -364,7 +374,9 @@ function observeAnswer(answer, body) {
     toolCall.args.proposal_ref !== proposalRef ||
     context?.voiceSessionId !== armed.session ||
     typeof context.providerCallId !== "string" ||
-    !context.providerCallId
+    !context.providerCallId ||
+    // Taking back a summary that was never played is nobody's answer.
+    workerCall(context)
   )
     return;
   const isolated = context.providerCallId.startsWith("confirmation_");
@@ -406,7 +418,9 @@ function projectDecision(live, { toolCall, trustedContext: context } = {}) {
     ms: live.now?.() ?? null,
     role: String(context?.providerCallId).startsWith("confirmation_")
       ? "confirmation"
-      : "dialogue",
+      : workerCall(context)
+        ? "worker"
+        : "dialogue",
     decision: parsed.success ? parsed.data.args.decision : "invalid",
     attested: context?.confirmationUtterance != null,
     source_count: Array.isArray(context?.sourceUtteranceRefs)
@@ -491,6 +505,12 @@ export function ingressOptions(live, report, upstream = fetch) {
       const answer = request && observeAnswer(current, request);
       const decision = projectDecision(live, request);
       if (decision) (report.diagnostics.decisions ??= []).push(decision);
+      let handoff;
+      if (request?.toolCall?.name === "request_handoff") {
+        const by = workerCall(request.trustedContext) ?? "model";
+        handoff = { ms: live.now?.() ?? null, by, outcome: null };
+        (report.diagnostics.handoff_requests ??= []).push(handoff);
+      }
       const response = await upstream(
         api + "/api" + url.pathname + url.search,
         {
@@ -500,6 +520,16 @@ export function ingressOptions(live, report, upstream = fetch) {
       );
       if (isToolExecution) {
         const toolCall = request?.toolCall;
+        if (handoff || toolCall?.name === "present_confirmation") {
+          const body = await response
+            .clone()
+            .json()
+            .catch(() => null);
+          const { outcome, data } = body?.data ?? {};
+          if (!handoff) live.summary = data?.authoritative_readback ?? null;
+          else if (contracts.voiceToolOutcomeSchema.safeParse(outcome).success)
+            handoff.outcome = outcome;
+        }
         if (decision) {
           const body = await response
             .clone()
@@ -656,14 +686,15 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       wavToMuLawCarrierFrames,
     } = require("../../../../../apps/voice-media-worker/dist/server/native-booking-output.js");
     tts = await readbackSpeech(
-      (bytes) => {
+      (bytes, isSummary) => {
         const frames = wavToMuLawCarrierFrames(bytes);
         if (!frames?.length) throw Error("readback_format");
-        live.readback = Buffer.concat(frames);
+        if (isSummary) live.readback = Buffer.concat(frames);
       },
       {
         renders: (report.diagnostics.renders = []),
         now: () => live.now?.() ?? null,
+        summary: () => live.summary ?? null,
       },
     );
     const env = {

@@ -3,6 +3,13 @@ import { readbackClock } from "./readback-ipc.mjs";
 // Lists of small rows. Each keeps its latest entries and counts the rest in
 // dropped_rows, so a receipt with dropped_rows=0 lists every occurrence.
 const abortNames = ["none", "TimeoutError", "AbortError", "other"];
+// The worker names its own cancellations with fixed strings.
+const abortReasons = new Map([
+  ["confirmation_readback_caller_spoke", "caller_spoke"],
+  ["confirmation_readback_superseded", "superseded"],
+  ["confirmation_readback_stalled", "stalled"],
+]);
+abortNames.push(...abortReasons.values());
 const isFlag = (value) => value === 0 || value === 1;
 const rowLists = {
   changes: {
@@ -50,6 +57,9 @@ function emptyStats() {
     completed: 0,
     interrupted: 0,
     interrupted_ms: [],
+    failed: 0,
+    failed_ms: [],
+    retries: 0,
     created: 0,
     cleared: 0,
     capacity_stops: 0,
@@ -172,6 +182,8 @@ function observeOwnership({ route, echo, wrap, observation }) {
     target.options = {
       ...options,
       playConfirmationReadback(...args) {
+        // A fixed sentence of the worker itself. It confirms nothing.
+        if (args[2]?.notice !== undefined) return play.apply(options, args);
         const attempt = addRow(stats, "attempts", {
           begin_ms: now(),
           end_ms: null,
@@ -185,7 +197,9 @@ function observeOwnership({ route, echo, wrap, observation }) {
           if (attempt.end_ms !== null || attempt.abort_ms !== null) return;
           const name = signal.reason?.name;
           attempt.abort =
-            name === "TimeoutError" || name === "AbortError" ? name : "other";
+            name === "TimeoutError" || name === "AbortError"
+              ? name
+              : (abortReasons.get(signal.reason) ?? "other");
           attempt.abort_ms = now();
           observation.onChange?.();
         };
@@ -384,6 +398,22 @@ export function observeReadback({
     }
     return original.apply(this, args);
   });
+  // A summary that failed by itself sends no event. The worker plays it once
+  // more, or hands the call over.
+  if (settled) {
+    wrap(route, "readbackFailed", function (original, args) {
+      stats.failed++;
+      if (stats.failed_ms.length < 10) stats.failed_ms.push(now());
+      settled(this.duplexSession, false);
+      observation.onChange?.();
+      return original.apply(this, args);
+    });
+    wrap(route, "presentAgain", function (original, args) {
+      stats.retries++;
+      observation.onChange?.();
+      return original.apply(this, args);
+    });
+  }
   wrap(route, "handleInboundAudio", function (original, args) {
     if (!active()) return original.apply(this, args);
     stats.inbound++;

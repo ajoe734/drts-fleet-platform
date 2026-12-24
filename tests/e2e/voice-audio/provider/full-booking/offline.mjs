@@ -1758,6 +1758,13 @@ test("only a successful decision arriving after caller speech can bind to this p
     (await observe({ branch: "reject", context: main })).role,
     "dialogue",
   );
+  // The worker takes back a summary it could not play. Nobody refused it.
+  const withdrawn = { ...main, providerCallId: "readback_withdrawn_unit" };
+  assert.equal(
+    await observe({ branch: "reject", context: withdrawn }),
+    undefined,
+  );
+  assert.equal(observed.role, "worker");
   for (const bad of [
     { replaced: true },
     { spoken: false },
@@ -1774,6 +1781,54 @@ test("only a successful decision arriving after caller speech can bind to this p
     { change: { playbackGeneration: 2 } },
   ])
     assert.equal(await observe(bad), undefined);
+});
+
+test("the ingress keeps who asked for a human and the summary's text, and only the former is reported", async () => {
+  const live = { now: () => 5 };
+  const report = { ...apiArgs.report, api: [], failures: [], diagnostics: {} };
+  const replies = [];
+  const core = createApiObserverCore(
+    ingressOptions(live, report, async () =>
+      Response.json(
+        { data: replies.shift() },
+        {
+          status: 201,
+          headers: { "x-drts-candidate-sha": report.candidate_sha },
+        },
+      ),
+    ),
+  );
+  const run = (name, args, providerCallId, reply) => {
+    replies.push(reply);
+    return core.handleRequest({
+      url: "/callcenter/voice/sessions/session/tool-executions",
+      method: "POST",
+      body: JSON.stringify({
+        toolCall: { name, args },
+        trustedContext: { providerCallId },
+      }),
+    });
+  };
+  await run("present_confirmation", { proposal_ref: "p" }, "1:a", {
+    outcome: "ok",
+    data: { authoritative_readback: privateMarker },
+  });
+  assert.equal(live.summary, privateMarker);
+  const human = { reason_summary: privateMarker, customer_goal: "unit" };
+  for (const [id, outcome] of [
+    ["1:b", "rejected"],
+    ["handoff_readback_unit", "ok"],
+    ["handoff_silence_unit", privateMarker],
+    ["provider_lost_unit", "unavailable"],
+  ])
+    await run("request_handoff", human, id, { outcome });
+  assert.deepEqual(report.diagnostics.handoff_requests, [
+    { ms: 5, by: "model", outcome: "rejected" },
+    { ms: 5, by: "handoff_readback", outcome: "ok" },
+    { ms: 5, by: "handoff_silence", outcome: null },
+    { ms: 5, by: "provider_lost", outcome: "unavailable" },
+  ]);
+  assert(!JSON.stringify(report.diagnostics).includes(privateMarker));
 });
 
 test("offered passes the original playback epoch and utterance to the D1 reader before checking order ownership", async () => {
@@ -2058,6 +2113,12 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     { answers: { ...again.answers, handoffs: 1 } },
     { answers: { ...again.answers, handoffs_unavailable: 1 } },
     { final_session: { handoff_queued: true } },
+    {
+      diagnostics: {
+        ...again.diagnostics,
+        handoff_requests: [{ ms: 1, by: "handoff_silence", outcome: null }],
+      },
+    },
     { connections: 2 },
     {
       diagnostics: {
@@ -3963,6 +4024,16 @@ async function exerciseReadbackEnd(t, mode, observed) {
     if (mode === "timeout") expire();
     else if (mode === "barge") route.handleBargeIn(true);
     else if (mode === "disconnect") normal.close();
+    else if (mode === "superseded")
+      normal.calls({
+        id: "agent",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "unit",
+          customer_goal: "unit",
+        },
+      });
     else if (mode === "declined") seen.finish(false);
     else if (mode === "custom") deadline.abort(privateMarker);
     else if (mode === "completed") seen.finish(true);
@@ -3983,32 +4054,62 @@ async function exerciseReadbackEnd(t, mode, observed) {
   }
 }
 
-test("each readback keeps why it ended: deadline, cancellation or neither, without changing the route", async (t) => {
+test("each readback keeps why it ended and whether the worker played it again, without changing the route", async (t) => {
   const interruptedEvent = "confirmation_readback_interrupted";
-  for (const [mode, expected, event] of [
-    ["timeout", ["TimeoutError", 20, 30, 0], interruptedEvent],
-    ["barge", ["AbortError", 20, 30, 0], interruptedEvent],
-    ["custom", ["other", 20, 30, 0], interruptedEvent],
-    ["declined", ["none", null, 30, 0], interruptedEvent],
+  const completedEvent = "confirmation_readback_completed";
+  const row = (begin_ms, end_ms, abort = "none", abort_ms = null) => ({
+    begin_ms,
+    end_ms,
+    completed: 0,
+    abort,
+    abort_ms,
+  });
+  // This test's deadline signal stays aborted, so the second attempt ends at
+  // once and the worker asks for a human.
+  const twice = (abort) => ({
+    attempts: [row(10, 30, abort, 20), row(30, 30, abort, 30)],
+    events: ["confirmation_readback_handoff_requested"],
+    failed: 2,
+    retries: 1,
+  });
+  for (const [mode, expected] of Object.entries({
+    timeout: twice("TimeoutError"),
+    custom: twice("other"),
+    // The second attempt is still playing when the call ends.
+    declined: {
+      attempts: [row(10, 30), row(30, null, "AbortError", 40)],
+      failed: 1,
+      retries: 1,
+    },
+    // The caller took the turn. The model answers, nothing is played again.
+    barge: {
+      attempts: [row(10, 30, "caller_spoke", 20)],
+      events: [interruptedEvent],
+    },
+    superseded: {
+      attempts: [row(10, 30, "superseded", 20)],
+      events: [interruptedEvent],
+    },
     // A retired connection gets no event, so the end stays unknown.
-    ["disconnect", ["AbortError", 20, null, 0], undefined],
+    disconnect: { attempts: [row(10, null, "AbortError", 20)] },
     // The same deadline firing after a finished readback is not an abort.
-    ["completed", ["none", null, 30, 1], "confirmation_readback_completed"],
-  ]) {
+    completed: {
+      attempts: [{ ...row(10, 30), completed: 1 }],
+      events: [completedEvent],
+    },
+  })) {
     const plain = await exerciseReadbackEnd(t, mode, false);
     const { stats, ...actual } = await exerciseReadbackEnd(t, mode, true);
     assert.deepEqual(actual, plain, mode);
-    assert.deepEqual(actual.events, event ? [event] : [], mode);
-    const [abort, abort_ms, end_ms, completed] = expected;
-    assert.deepEqual(
-      stats.attempts,
-      [{ begin_ms: 10, end_ms, completed, abort, abort_ms }],
-      mode,
-    );
-    const interrupted = event === interruptedEvent;
-    assert.equal(stats.interrupted, Number(interrupted), mode);
-    assert.deepEqual(stats.interrupted_ms, interrupted ? [30] : [], mode);
-    assert.equal(stats.completed, completed, mode);
+    const { attempts, events = [], failed = 0, retries = 0 } = expected;
+    assert.deepEqual(actual.events, events, mode);
+    assert.deepEqual(stats.attempts, attempts, mode);
+    assert.deepEqual([stats.failed, stats.retries], [failed, retries], mode);
+    assert.deepEqual(stats.failed_ms, Array(failed).fill(30), mode);
+    const interrupted = Number(events[0] === interruptedEvent);
+    assert.equal(stats.interrupted, interrupted, mode);
+    assert.deepEqual(stats.interrupted_ms, Array(interrupted).fill(30), mode);
+    assert.equal(stats.completed, Number(events[0] === completedEvent), mode);
     assert(validReadbackStats(stats));
     assert(!formatSafeStructuredLog(stats).includes(privateMarker));
     assert(
@@ -4018,6 +4119,46 @@ test("each readback keeps why it ended: deadline, cancellation or neither, witho
       }),
     );
   }
+});
+
+test("the worker's own sentences pass through the readback player unrecorded", async () => {
+  const route = {
+    handleDuplexEvent() {},
+    handleInboundAudio() {},
+    clearConfirmationReadback() {},
+    readbackFailed() {},
+    presentAgain() {},
+  };
+  const echo = {
+    recordFollowUp() {},
+    checkAnswerPacket() {},
+    canIsolateAnswer() {},
+    dispose() {},
+  };
+  const gemini = {
+    appendApplicationEvent() {},
+    requestConfirmationDecision() {},
+  };
+  const { stats } = observeReadback({ route, echo, gemini });
+  const played = [];
+  const target = Object.assign(Object.create(route), {
+    duplexSession: gemini,
+    options: {
+      playConfirmationReadback(...args) {
+        played.push(args);
+        return "same result";
+      },
+    },
+  });
+  target.handleDuplexEvent({ kind: "tool_proposal" });
+  const play = target.options.playConfirmationReadback;
+  const signal = new AbortController().signal;
+  const notice = [{}, signal, { notice: privateMarker }];
+  assert.equal(play(...notice), "same result");
+  assert.deepEqual(stats.attempts, []);
+  assert.equal(play({}, signal, {}), "same result");
+  assert.equal(stats.attempts.length, 1);
+  assert.deepEqual(played[0], notice);
 });
 
 test("a prompt is answered only by a later, complete and audible turn of the main model", async (t) => {
@@ -4072,11 +4213,33 @@ test("a prompt is answered only by a later, complete and audible turn of the mai
   assert.equal((await latest()).spoken, false);
   normal.frame(boundary);
   assert.equal((await latest()).spoken, true);
-  for (const [event, kind] of [
-    ["confirmation_answer_retry_limit", "last_prompt"],
-    ["confirmation_handoff_requested", "handoff"],
-    ["confirmation_handoff_unavailable", "handoff_unavailable"],
-  ]) {
+  // Every prompt of this candidate that makes the model speak. A new one
+  // without a kind here would leave the caller and the receipt guessing.
+  const kinds = {
+    confirmation_answer_discarded: "reask",
+    confirmation_answer_retry_limit: "last_prompt",
+    confirmation_handoff_requested: "handoff",
+    confirmation_handoff_unavailable: "handoff_unavailable",
+    confirmation_readback_retrying: "readback_retry",
+    confirmation_readback_handoff_requested: "readback_handoff",
+    confirmation_readback_handoff_unavailable: "readback_handoff_unavailable",
+    call_silent: "silence",
+    call_handoff_requested: "call_handoff",
+    call_handoff_unavailable: "call_handoff_unavailable",
+    connection_restored: "restored",
+  };
+  const source = readFileSync(
+    "apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts",
+    "utf8",
+  );
+  const [, table] = /const SPOKEN_EVENT_PROMPTS[^=]*= \{\n([\s\S]*?)\n\};/.exec(
+    source,
+  );
+  assert.deepEqual(
+    [...table.matchAll(/^ {2}([a-z_]+):/gm)].map(([, event]) => event).sort(),
+    Object.keys(kinds).sort(),
+  );
+  for (const [event, kind] of Object.entries(kinds).slice(1)) {
     send(event);
     assert.equal((await latest()).kind, kind);
   }
@@ -4084,12 +4247,15 @@ test("a prompt is answered only by a later, complete and audible turn of the mai
   assert.equal((await latest()).kind, "result");
   // Ordinary events do not ask the model to speak.
   send("confirmation_readback_completed");
-  assert.equal(live.prompts.length, 5);
+  assert.equal(live.prompts.length, 12);
   const summary = answerSummary(live);
   assert.deepEqual(
-    [summary.given, summary.reasks, summary.last_prompts, summary.handoffs],
-    [0, 1, 1, 1],
+    [summary.given, summary.reasks, summary.last_prompts],
+    [0, 1, 1],
   );
+  // After an unusable answer, a failed summary and a silent call.
+  assert.equal(summary.handoffs, 3);
+  assert.equal(summary.handoffs_unavailable, 3);
   assert(!JSON.stringify(trace.messages).includes(privateMarker));
 });
 
@@ -4197,7 +4363,7 @@ test("one judgment socket is allowed for each answer and no more", () => {
 
 // The caller alone, with every event of the system given by the test. The
 // same phase runs against the production route in answer-probe.mjs.
-function scriptedCall(scenario, onAnswer) {
+function scriptedCall(scenario, onAnswer, onRequest) {
   const loud = Buffer.alloc(160, 0x10);
   const quiet = Buffer.alloc(160, 0xff);
   const frames = [];
@@ -4222,7 +4388,8 @@ function scriptedCall(scenario, onAnswer) {
     push(...packets);
     setImmediate(() => {
       queue.length = 0;
-      if (said.length === 1) summary("first", 1);
+      if (said.length === 1 && onRequest) onRequest(system);
+      else if (said.length === 1) summary("first", 1);
       else onAnswer(said.length - 1, system);
     });
   };
@@ -4273,6 +4440,7 @@ function scriptedCall(scenario, onAnswer) {
     summary,
     live,
     base,
+    report,
     prompt: (kind) => follow({ prompt: { id: ++ids, kind, ms: ids } }),
     // What the caller hears after a prompt, up to the end of the turn.
     speak({ audio = loud, complete = true } = {}) {
@@ -4411,6 +4579,32 @@ test("the caller answers once, repeats the same words only after a heard re-ask,
       first.report.playback.confirmation_sha256,
     false,
   );
+});
+
+test("the caller stops as soon as the system asks for a human before any summary was answered", async () => {
+  for (const act of [
+    (system) => (system.base.handoff_queued = true),
+    (system) => system.prompt("readback_handoff"),
+    (system) => system.prompt("call_handoff_unavailable"),
+    // Announced by the worker's own voice, so the model gets no prompt.
+    (system) =>
+      (system.report.diagnostics.handoff_requests = [{ by: "provider_lost" }]),
+  ]) {
+    const { result, report, said } = scriptedCall("B01", () => {}, act);
+    await assert.rejects(result, { message: "handoff" });
+    assert.equal(report.stall_code, "handoff_wait");
+    assert.deepEqual(said, ["request"]);
+  }
+  // A silent-call prompt alone is no reason to give up.
+  const { result } = scriptedCall(
+    "B01",
+    (_, system) => system.settle("confirm"),
+    (system) => {
+      system.prompt("silence");
+      system.summary("first", 1);
+    },
+  );
+  await result;
 });
 
 test("the caller stays silent without a heard re-ask of the open summary, and a stuck call fails", async (t) => {
@@ -4639,14 +4833,17 @@ test("each summary synthesis leaves its lengths and a fixed result, and one over
   let ms = 0;
   const wav = (seconds) =>
     encodeWavPcm16(new Uint8Array(Math.round(seconds * 16_000)).fill(1));
-  const lengths = { short: 24.387, long: 33.164 };
+  const lengths = { short: 24.387, long: 33.164, notice: 3 };
+  const played = [];
   const tts = await readbackSpeech(
-    (bytes) => {
+    (bytes, isSummary) => {
       if (!output.wavToMuLawCarrierFrames(bytes)?.length) throw Error();
+      played.push(isSummary);
     },
     {
       renders,
       now: () => ++ms,
+      summary: () => "short",
       render: async (text) => {
         if (!lengths[text]) throw Error(privateMarker);
         return wav(lengths[text]);
@@ -4668,17 +4865,23 @@ test("each summary synthesis leaves its lengths and a fixed result, and one over
   await assert.rejects(speak("long"));
   await assert.rejects(speak(privateMarker));
   await assert.rejects(speak("字".repeat(501)));
+  // The worker's own sentence is not the summary the caller waits for.
+  await speak("notice");
+  assert.deepEqual(played, [true, false]);
+  const row = (at_ms, chars, audio_ms, result, summary = false) => ({
+    at_ms,
+    done_ms: at_ms + 1,
+    chars,
+    audio_ms,
+    summary,
+    result,
+  });
   assert.deepEqual(renders, [
-    { at_ms: 1, done_ms: 2, chars: 5, audio_ms: 24387, result: "ok" },
-    { at_ms: 3, done_ms: 4, chars: 4, audio_ms: 33164, result: "format" },
-    {
-      at_ms: 5,
-      done_ms: 6,
-      chars: privateMarker.length,
-      audio_ms: null,
-      result: "synthesis",
-    },
-    { at_ms: 7, done_ms: 8, chars: 501, audio_ms: null, result: "text_limit" },
+    row(1, 5, 24387, "ok", true),
+    row(3, 4, 33164, "format"),
+    row(5, privateMarker.length, null, "synthesis"),
+    row(7, 501, null, "text_limit"),
+    row(9, 6, 3000, "ok"),
   ]);
   assert.equal(formatSafeStructuredLog(renders), JSON.stringify(renders));
   // The same audio is also what the worker's adapter itself refuses.

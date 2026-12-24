@@ -1,0 +1,11 @@
+# The paid job's image with two preload files wrapped. Nothing else differs:
+# the same Worker, API, PostgreSQL, caller, checks and entry point.
+ARG BASE
+FROM ${BASE}
+USER root
+RUN cd tests/e2e/voice-audio/provider/full-booking && \
+    for name in provider-observation api-preload; do \
+      mv "$name.mjs" "$name.real.mjs" && cp "walkthrough/$name.mjs" "$name.mjs" || exit 1; \
+    done
+USER postgres
+ENTRYPOINT ["bash", "tests/e2e/voice-audio/provider/full-booking/walkthrough/entry.sh"]

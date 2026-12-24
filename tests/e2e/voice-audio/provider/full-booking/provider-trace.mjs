@@ -128,6 +128,18 @@ const prompts = [
     "confirmation_handoffs_unavailable",
   ],
   ["[CONFIRMATION_RESULT] ", "result"],
+  // VOICE-SILENT-CALL-GUARD-20261224. Every kind with "handoff" in its name
+  // means that the system gave up on completing the call by itself.
+  ["[CONFIRMATION_READBACK_RETRYING] ", "readback_retry"],
+  ["[CONFIRMATION_READBACK_HANDOFF_REQUESTED] ", "readback_handoff"],
+  [
+    "[CONFIRMATION_READBACK_HANDOFF_UNAVAILABLE] ",
+    "readback_handoff_unavailable",
+  ],
+  ["[CALL_SILENT] ", "silence"],
+  ["[CALL_HANDOFF_REQUESTED] ", "call_handoff"],
+  ["[CALL_HANDOFF_UNAVAILABLE] ", "call_handoff_unavailable"],
+  ["[CONNECTION_RESTORED] ", "restored"],
 ];
 
 function promptOf(data) {

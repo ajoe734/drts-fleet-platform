@@ -25,7 +25,8 @@ export async function until(signal, check) {
 // Use observable conditions only. A completed provider turn without RTP
 // is distinct from receiving audio that the caller could not transcribe.
 export function stallCode({ error, session, completed, packets }) {
-  if (session?.dialog === "handoff_wait") return "handoff_wait";
+  if (session?.dialog === "handoff_wait" || error.message === "handoff")
+    return "handoff_wait";
   if (error.message === "recognition") return "recognizer_error";
   if (error.message === "turn_limit" || error.message === "needs_input_loop")
     return "branch_limit";
@@ -42,6 +43,12 @@ const audible = (bytes) => {
     if (computeUlawRms(bytes.subarray(i, i + 160)) >= 0.01) return true;
   return false;
 };
+
+// The system gave up and asked for a human, whether or not it could get one.
+const handedOver = (report) =>
+  report.answers?.handoffs > 0 ||
+  report.answers?.handoffs_unavailable > 0 ||
+  !!report.diagnostics?.handoff_requests?.some(({ by }) => by !== "model");
 
 export async function converse({
   run,
@@ -74,6 +81,15 @@ export async function converse({
     return s;
   };
   const quiet = () => !queue.length && playback.drained;
+  // Nobody answers a human handoff with a scripted sentence.
+  const stopAtHandoff = (s) => {
+    if (
+      s?.handoff_queued ||
+      live.prompts?.some(({ kind }) => kind.includes("handoff")) ||
+      handedOver(report)
+    )
+      throw Error("handoff");
+  };
 
   // The caller must have heard the whole summary, and the slot, the armed
   // playback and a new marker must all belong to it. Every summary, including
@@ -166,6 +182,7 @@ export async function converse({
     ]);
     const branch = await until(turn, async () => {
       const s = await read();
+      stopAtHandoff(s);
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
       else if (s?.confirmation_state === "readback_playing")
@@ -210,9 +227,9 @@ export async function converse({
       return next;
     }).catch((error) => {
       if (
-        history.length &&
-        report.stage === "model_response" &&
-        !report.budget_stop
+        !report.budget_stop &&
+        (error.message === "handoff" ||
+          (history.length && report.stage === "model_response"))
       )
         report.stall_code = stallCode({
           error,
@@ -318,13 +335,8 @@ export async function converse({
     const next = await until(signal, async () => {
       const s = await read();
       if (s && (await recorded(s))) return "recorded";
-      // Nobody answers a human handoff with a scripted answer.
-      if (
-        (s && s.control_owner !== "ai") ||
-        s?.handoff_queued ||
-        live.prompts.some(({ kind }) => kind.startsWith("handoff"))
-      )
-        throw Error("handoff");
+      if (s && s.control_owner !== "ai") throw Error("handoff");
+      stopAtHandoff(s);
       // Every judgment, question and summary has its own bound in the worker.
       // Give up when nothing the caller could observe has moved for a while.
       const state = [
@@ -412,8 +424,7 @@ export function verdict(report) {
     answers.given <= 1 + maxRepeatedAnswers &&
     turns.slice(-answers.given).every(({ branch }) => branch === answer) &&
     !turns.slice(0, -answers.given).some(isAnswer) &&
-    answers.handoffs === 0 &&
-    answers.handoffs_unavailable === 0 &&
+    !handedOver(report) &&
     report.final_session?.handoff_queued === false &&
     report.diagnostics?.connections_by_role?.dialogue === 1 &&
     report.diagnostics.connections_by_role.confirmation >= 1 &&
