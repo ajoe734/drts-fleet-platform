@@ -55,6 +55,25 @@
 Worker 要確認重啟前後的 Entity ID 與節點名稱相同、新啟動時間晚於原通道建立時間，
 還要從此次啟動的 ARI 確認原通道已消失，才會關閉原通話與派工。
 
+## 來電號碼的部署順序
+
+模組清單含 `res_pjsip_caller_id.so`。換用以這份清單建置的 PBX 套件後，來電號碼會傳到 Worker 與 API。
+API 收到號碼就要加密保存聯絡人，因此須依序執行：
+
+1. 先為 API 設定 `VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION` 與 `VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY`，
+   後者是 32 bytes 金鑰的標準 base64。兩者缺一，或金鑰格式不符，都視為未設定。
+2. 確認新版 API 已帶著這兩項設定接收流量。
+3. 最後才換用新的 PBX 套件。
+
+順序顛倒時，凡是帶有來電號碼的通話，Worker 讀取通話（`GET /api/callcenter/voice/sessions/{id}`）都會得到
+503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED`，語音供應商因此不會接上。退回時只換回舊套件，
+金鑰要保留，否則已加密的資料無法讀取。
+
+`deploy-dev.yml` 目前沒有設定這兩項。共用 dev 的 API 執行時是否已有金鑰，尚未查證。
+
+號碼取自 INVITE 的 `From`。範本沒有開啟 `trust_id_inbound`，所以不採用 `P-Asserted-Identity` 與
+`Remote-Party-ID`。範本也沒有開啟 `send_pai` 或 `send_rpid`，因此這個模組不會在撥出的 INVITE 加上這兩個標頭。
+
 ## 秘密處理
 
 所有範本中的密碼欄位渲染為固定字面字串 `${SECRET:<key>}`（例如 `${SECRET:ariPassword}`），
