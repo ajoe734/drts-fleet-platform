@@ -25,6 +25,7 @@ import {
   DRIVER_PUSH_FCM_PROJECT_ID_ENV,
   DRIVER_PUSH_PROVIDER,
   DRIVER_URGENT_PUSH_EVENT_BY_KIND,
+  DRIVER_URGENT_PUSH_RESOURCE_TYPES,
   FcmDriverPushProvider,
   type DriverUrgentPushMessage,
 } from "../../src/modules/driver-profile/driver-push.provider";
@@ -4886,5 +4887,198 @@ describe("driver urgent FCM push delivery", () => {
         }
       },
     );
+  });
+});
+
+describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-13 task offer provider contract", () => {
+  const offerMessage = (
+    overrides: Record<string, unknown> = {},
+  ): DriverUrgentPushMessage =>
+    ({
+      notification: { title: "ignored", body: "ignored" },
+      data: {
+        event_id: "evt:offer-001",
+        resource_type: "driver_task",
+        resource_id: "task-offer-001",
+        instruction_id: "task_offer:assign-001",
+        event: "driver.task.offered.v1",
+        kind: "task_offered",
+        severity: "critical",
+        effective_at: new Date(Date.now() - 1_000).toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        task_id: "task-offer-001",
+        order_id: "order-offer-001",
+        ...overrides,
+      },
+    }) as DriverUrgentPushMessage;
+
+  const makeProvider = () => {
+    const posts: any[] = [];
+    const provider = new FcmDriverPushProvider(
+      new GoogleMetadataTokens(
+        vi.fn<typeof fetch>(async () =>
+          Response.json(
+            {
+              access_token: ACCESS_TOKEN,
+              token_type: "Bearer",
+              expires_in: 3600,
+            },
+            { headers: { "Metadata-Flavor": "Google" } },
+          ),
+        ),
+      ),
+      vi.fn<typeof fetch>(async (_url, init) => {
+        posts.push(JSON.parse(String(init?.body)));
+        return Response.json({ name: "projects/drts-driver-test/messages/m1" });
+      }),
+    );
+    return { provider, posts };
+  };
+
+  beforeEach(() => {
+    vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+    vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, "drts-driver-test");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps the four existing urgent event names untouched", () => {
+    expect(Object.values(DRIVER_URGENT_PUSH_EVENT_BY_KIND)).not.toContain(
+      "driver.task.offered.v1",
+    );
+  });
+
+  it("posts a task offer with fixed copy and a high-priority envelope", async () => {
+    const { provider, posts } = makeProvider();
+    const result = await provider.send(
+      offerMessage(),
+      { deviceId: "dev-1", token: "token-abc" },
+      async () => true,
+    );
+    expect(result.kind).toBe("accepted");
+    expect(posts[0].message.notification).toEqual({
+      title: "新任務通知",
+      body: "您有一筆新任務待接單，請開啟司機 App 確認",
+    });
+    expect(posts[0].message.data.event).toBe("driver.task.offered.v1");
+    expect(posts[0].message.android.priority).toBe("high");
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["wrong event name", { event: "driver.task.offered.v2" }],
+    ["non-critical severity", { severity: "warning" }],
+    ["wrong resource type", { resource_type: "order" }],
+  ])("refuses a task offer with %s", async (_label, overrides) => {
+    const { provider, posts } = makeProvider();
+    const result = await provider.send(
+      offerMessage(overrides),
+      { deviceId: "dev-1", token: "token-abc" },
+      async () => true,
+    );
+    expect(result.kind).toBe("configuration_blocked");
+    expect(posts).toHaveLength(0);
+  });
+});
+
+describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-14 SOS acknowledgment provider contract", () => {
+  const sosMessage = (
+    overrides: Record<string, unknown> = {},
+  ): DriverUrgentPushMessage =>
+    ({
+      notification: {
+        title: SENSITIVE_INSTRUCTION_NOTE,
+        body: SENSITIVE_INSTRUCTION_NOTE,
+      },
+      data: {
+        event_id: "evt:sos-001",
+        resource_type: "driver_sos_event",
+        resource_id: "sos-event-001",
+        instruction_id: "sos_ack:sos-event-001",
+        event: "driver.sos.acknowledged.v1",
+        kind: "sos_acknowledged",
+        severity: "critical",
+        effective_at: new Date(Date.now() - 1_000).toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        acknowledged_by: "ops-actor-secret",
+        ...overrides,
+      },
+    }) as DriverUrgentPushMessage;
+
+  const send = async (message: DriverUrgentPushMessage) => {
+    const posts: any[] = [];
+    const provider = new FcmDriverPushProvider(
+      new GoogleMetadataTokens(async () =>
+        Response.json(
+          {
+            access_token: ACCESS_TOKEN,
+            token_type: "Bearer",
+            expires_in: 3600,
+          },
+          { headers: { "Metadata-Flavor": "Google" } },
+        ),
+      ),
+      async (_url, init) => {
+        posts.push(JSON.parse(String(init?.body)));
+        return Response.json({ name: "projects/drts-driver-test/messages/m1" });
+      },
+    );
+    const result = await provider.send(
+      message,
+      { deviceId: "dev-1", token: "token-abc" },
+      async () => true,
+    );
+    return { kind: result.kind, posts };
+  };
+
+  beforeEach(() => {
+    vi.stubEnv(DRIVER_PUSH_FCM_ENABLED_ENV, "true");
+    vi.stubEnv(DRIVER_PUSH_FCM_PROJECT_ID_ENV, "drts-driver-test");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("posts fixed copy and drops fields that are not allowlisted", async () => {
+    const { kind, posts } = await send(sosMessage());
+    expect(kind).toBe("accepted");
+    expect(posts[0].message.notification).toEqual({
+      title: "值班人員已認領 SOS",
+      body: "值班人員已認領您的 SOS 通報，請開啟司機 App 查看最新狀態",
+    });
+    expect(posts[0].message.data.resource_type).toBe("driver_sos_event");
+    expect(JSON.stringify(posts)).not.toContain("ops-actor-secret");
+    expect(JSON.stringify(posts)).not.toContain(SENSITIVE_INSTRUCTION_NOTE);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["another version", { event: "driver.sos.acknowledged.v2" }],
+    ["the task offer event", { event: "driver.task.offered.v1" }],
+    ["non-critical severity", { severity: "warning" }],
+    ["another resource type", { resource_type: "driver_task" }],
+    ["an unknown kind", { kind: "sos_resolved" }],
+    ["an inherited property name as kind", { kind: "constructor" }],
+  ])("refuses an SOS acknowledgment with %s", async (_label, overrides) => {
+    const { kind, posts } = await send(sosMessage(overrides));
+    expect(kind).toBe("configuration_blocked");
+    expect(posts).toHaveLength(0);
+  });
+
+  it("does not open the SOS resource type to the existing kinds", async () => {
+    expect(DRIVER_URGENT_PUSH_RESOURCE_TYPES).not.toContain("driver_sos_event");
+    const existing = [
+      ...Object.entries(DRIVER_URGENT_PUSH_EVENT_BY_KIND),
+      ["task_offered", "driver.task.offered.v1"],
+    ];
+    for (const [kind, event] of existing) {
+      expect(event).not.toBe("driver.sos.acknowledged.v1");
+      const refused = await send(sosMessage({ kind, event }));
+      expect([kind, refused.kind]).toEqual([kind, "configuration_blocked"]);
+      // Control: the same message passes with the kind's own resource type.
+      const allowed = await send(
+        sosMessage({ kind, event, resource_type: "driver_task" }),
+      );
+      expect([kind, allowed.kind]).toEqual([kind, "accepted"]);
+    }
   });
 });

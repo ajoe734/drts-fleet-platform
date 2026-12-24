@@ -4,6 +4,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Logger,
   OnModuleInit,
   Optional,
 } from "@nestjs/common";
@@ -48,6 +49,7 @@ import {
   type PersistedDriverMatchingSuppression,
 } from "../incident/driver-ops-instruction";
 import { IncidentService } from "../incident/incident.service";
+import { DriverSosAckPushDispatcher } from "./driver-sos-ack-push.dispatcher";
 import {
   type DriverSosRepositoryState,
   type PersistDriverSosSubmission,
@@ -111,6 +113,7 @@ export interface DriverSosEventReadback {
 
 @Injectable()
 export class DriverSosService implements OnModuleInit {
+  private readonly logger = new Logger(DriverSosService.name);
   private events: DriverSosEventRecord[] = [];
   private eventById = new Map<string, DriverSosEventRecord>();
   private eventIdByDriverClientKey = new Map<string, string>();
@@ -141,6 +144,8 @@ export class DriverSosService implements OnModuleInit {
     @Optional()
     @Inject(DRIVER_SOS_ATTACHMENT_SCANNER)
     private readonly attachmentScanner?: DriverSosAttachmentScanner,
+    @Optional()
+    private readonly ackPushDispatcher?: DriverSosAckPushDispatcher,
   ) {}
 
   async onModuleInit() {
@@ -1030,6 +1035,12 @@ export class DriverSosService implements OnModuleInit {
         }
         throw error;
       }
+      // Push here, not at the end: the acknowledgment has committed, but the
+      // Incident convergence below can still fail with a retryable 503, and
+      // the retry then reads `accepted: false` and would never push.
+      if (persisted?.accepted) {
+        this.dispatchAckPush(event, persisted, requestId);
+      }
       const accepted = persisted?.accepted ?? true;
       const finalOwner = persisted?.acknowledgedByActorId ?? incidentOwner;
       const finalAcknowledgedAt = accepted ? now : persisted!.acknowledgedAt;
@@ -1161,6 +1172,30 @@ export class DriverSosService implements OnModuleInit {
         wonAcknowledgement: finalOwner === actorId,
       };
     });
+  }
+
+  /** Fire-and-forget: a push failure must never reach the acknowledgment. */
+  private dispatchAckPush(
+    event: DriverSosEventRecord,
+    committed: { acknowledgedByActorId: string; acknowledgedAt: string },
+    requestId?: string,
+  ): void {
+    try {
+      this.ackPushDispatcher?.dispatchAcknowledged(
+        {
+          sosEventId: event.sosEventId,
+          driverId: event.driverId,
+          acknowledgedByActorId: committed.acknowledgedByActorId,
+          acknowledgedAt: committed.acknowledgedAt,
+        },
+        requestId,
+      );
+    } catch (error: unknown) {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      this.logger.warn(
+        `SOS acknowledgment push dispatch failed for ${event.sosEventId}: ${errorName}`,
+      );
+    }
   }
 
   /** Best-effort Incident handover convergence used for an idempotent

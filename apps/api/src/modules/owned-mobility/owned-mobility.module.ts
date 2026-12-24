@@ -30,6 +30,7 @@ import { TenantPartnerService } from "../tenant-partner/tenant-partner.service";
 import { VehicleEligibilityModule } from "../vehicle-eligibility/vehicle-eligibility.module";
 import { VoiceBookingModule } from "../voice-booking/voice-booking.module";
 import { DriverProofPushDispatcher } from "./driver-proof-push.dispatcher";
+import { DriverTaskOfferPushDispatcher } from "./driver-task-offer-push.dispatcher";
 import { OwnedMobilityController } from "./owned-mobility.controller";
 import { OwnedMobilityRepository } from "./owned-mobility.repository";
 import { OwnedMobilityTaskEventsService } from "./owned-mobility-task-events.service";
@@ -71,6 +72,7 @@ import { ReferralDemoTripService } from "./referral-demo-trip.service";
     OwnedMobilityRepository,
     PassengerFareRepository,
     DriverProofPushDispatcher,
+    DriverTaskOfferPushDispatcher,
     OwnedMobilityService,
     OwnedMobilityTaskEventsService,
     OwnedAutonomousDispatchExecutorService,

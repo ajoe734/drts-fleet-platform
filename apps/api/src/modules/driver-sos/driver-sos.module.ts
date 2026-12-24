@@ -2,7 +2,9 @@ import { Module } from "@nestjs/common";
 
 import { DatabaseModule } from "../../common/db";
 import { AuditNotificationModule } from "../audit-notification/audit-notification.module";
+import { DriverProfileModule } from "../driver-profile/driver-profile.module";
 import { IncidentModule } from "../incident/incident.module";
+import { DriverSosAckPushDispatcher } from "./driver-sos-ack-push.dispatcher";
 import {
   DriverSosController,
   OpsDriverSosController,
@@ -39,7 +41,12 @@ export function createDriverSosAttachmentScanner(
 }
 
 @Module({
-  imports: [DatabaseModule, AuditNotificationModule, IncidentModule],
+  imports: [
+    DatabaseModule,
+    AuditNotificationModule,
+    DriverProfileModule,
+    IncidentModule,
+  ],
   controllers: [DriverSosController, OpsDriverSosController],
   providers: [
     DriverSosRepository,
@@ -52,6 +59,7 @@ export function createDriverSosAttachmentScanner(
       provide: DRIVER_SOS_ATTACHMENT_SCANNER,
       useFactory: () => createDriverSosAttachmentScanner(),
     },
+    DriverSosAckPushDispatcher,
     DriverSosService,
   ],
   exports: [DriverSosService],

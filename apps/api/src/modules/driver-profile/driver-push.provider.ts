@@ -29,6 +29,28 @@ export type DriverUrgentInstructionKind = Exclude<
 export type DriverUrgentPushEventName =
   `driver.ops_instruction.${DriverUrgentInstructionKind}.v1`;
 
+/**
+ * New task offers are not `DriverOpsInstruction`s, so they carry their own
+ * kind/event pair next to (never inside) the ops-instruction tables.
+ */
+export const DRIVER_TASK_OFFER_PUSH_KIND = "task_offered" as const;
+export const DRIVER_TASK_OFFER_PUSH_EVENT = "driver.task.offered.v1" as const;
+export type DriverTaskOfferPushKind = typeof DRIVER_TASK_OFFER_PUSH_KIND;
+export type DriverTaskOfferPushEventName = typeof DRIVER_TASK_OFFER_PUSH_EVENT;
+export const DRIVER_TASK_OFFER_PUSH_NOTIFICATION = {
+  title: "新任務通知",
+  body: "您有一筆新任務待接單，請開啟司機 App 確認",
+} as const;
+
+/** A duty acknowledgment of the driver's own SOS; also not an ops instruction. */
+export const DRIVER_SOS_ACK_PUSH_KIND = "sos_acknowledged" as const;
+export const DRIVER_SOS_ACK_PUSH_EVENT = "driver.sos.acknowledged.v1" as const;
+export const DRIVER_SOS_ACK_PUSH_RESOURCE_TYPE = "driver_sos_event" as const;
+export const DRIVER_SOS_ACK_PUSH_NOTIFICATION = {
+  title: "值班人員已認領 SOS",
+  body: "值班人員已認領您的 SOS 通報，請開啟司機 App 查看最新狀態",
+} as const;
+
 export const DRIVER_URGENT_PUSH_RESOURCE_TYPES = [
   "driver_task",
   "order",
@@ -38,6 +60,10 @@ export const DRIVER_URGENT_PUSH_RESOURCE_TYPES = [
 ] as const;
 export type DriverUrgentPushResourceType =
   (typeof DRIVER_URGENT_PUSH_RESOURCE_TYPES)[number];
+/** `driver_sos_event` stays off the shared list: only the SOS kind may use it. */
+export type DriverPushResourceType =
+  | DriverUrgentPushResourceType
+  | typeof DRIVER_SOS_ACK_PUSH_RESOURCE_TYPE;
 
 export const DRIVER_URGENT_PUSH_EVENT_BY_KIND: Record<
   DriverUrgentInstructionKind,
@@ -73,6 +99,34 @@ export const DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY: Record<
   },
 };
 
+type DriverStandalonePushKind =
+  | DriverTaskOfferPushKind
+  | typeof DRIVER_SOS_ACK_PUSH_KIND;
+
+/**
+ * Kinds outside `DriverOpsInstruction`. Each is pinned to one event name, one
+ * resource type, critical severity and one fixed copy.
+ */
+const STANDALONE_PUSH_BY_KIND: Record<
+  DriverStandalonePushKind,
+  {
+    event: string;
+    resourceType: DriverPushResourceType;
+    notification: { title: string; body: string };
+  }
+> = {
+  [DRIVER_TASK_OFFER_PUSH_KIND]: {
+    event: DRIVER_TASK_OFFER_PUSH_EVENT,
+    resourceType: "driver_task",
+    notification: DRIVER_TASK_OFFER_PUSH_NOTIFICATION,
+  },
+  [DRIVER_SOS_ACK_PUSH_KIND]: {
+    event: DRIVER_SOS_ACK_PUSH_EVENT,
+    resourceType: DRIVER_SOS_ACK_PUSH_RESOURCE_TYPE,
+    notification: DRIVER_SOS_ACK_PUSH_NOTIFICATION,
+  },
+};
+
 export interface DriverUrgentPushMessage {
   notification: {
     title: string;
@@ -80,11 +134,14 @@ export interface DriverUrgentPushMessage {
   };
   data: {
     event_id: string;
-    resource_type: DriverUrgentPushResourceType;
+    resource_type: DriverPushResourceType;
     resource_id: string;
     instruction_id: string;
-    event: DriverUrgentPushEventName;
-    kind: DriverUrgentInstructionKind;
+    event:
+      | DriverUrgentPushEventName
+      | DriverTaskOfferPushEventName
+      | typeof DRIVER_SOS_ACK_PUSH_EVENT;
+    kind: DriverUrgentInstructionKind | DriverStandalonePushKind;
     severity: "info" | "warning" | "critical";
     effective_at: string;
     expires_at: string;
@@ -137,6 +194,13 @@ function isUrgentKind(value: unknown): value is DriverUrgentInstructionKind {
       DRIVER_URGENT_PUSH_EVENT_BY_KIND,
       value,
     )
+  );
+}
+
+function isStandaloneKind(value: unknown): value is DriverStandalonePushKind {
+  return (
+    typeof value === "string" &&
+    Object.prototype.hasOwnProperty.call(STANDALONE_PUSH_BY_KIND, value)
   );
 }
 
@@ -267,17 +331,34 @@ export class FcmDriverPushProvider implements DriverPushProvider {
       return { kind: "invalid", errorCode: "INVALID_ARGUMENT" };
     }
     const data = message?.data;
-    if (!data || !isUrgentKind(data.kind)) {
+    if (!data) {
       return { kind: "configuration_blocked" };
     }
-    const expectedEvent = DRIVER_URGENT_PUSH_EVENT_BY_KIND[data.kind];
+    const { kind } = data;
+    const standalone = isStandaloneKind(kind)
+      ? STANDALONE_PUSH_BY_KIND[kind]
+      : null;
+    let expectedEvent: string;
+    let isAllowedForKind: boolean;
+    if (standalone) {
+      expectedEvent = standalone.event;
+      isAllowedForKind =
+        data.severity === "critical" &&
+        data.resource_type === standalone.resourceType;
+    } else if (isUrgentKind(kind)) {
+      expectedEvent = DRIVER_URGENT_PUSH_EVENT_BY_KIND[kind];
+      isAllowedForKind =
+        isAllowedSeverityForUrgentKind(kind, data.severity) &&
+        isAllowedResourceType(data.resource_type);
+    } else {
+      return { kind: "configuration_blocked" };
+    }
     const instructionId = readNonBlankString(data.instruction_id);
     if (
       !instructionId ||
       data.event !== expectedEvent ||
-      !isAllowedSeverityForUrgentKind(data.kind, data.severity) ||
+      !isAllowedForKind ||
       !isSafeIdentifier(data.event_id) ||
-      !isAllowedResourceType(data.resource_type) ||
       !isSafeIdentifier(data.resource_id)
     ) {
       return { kind: "configuration_blocked" };
@@ -290,6 +371,7 @@ export class FcmDriverPushProvider implements DriverPushProvider {
 
     const projectId = process.env[DRIVER_PUSH_FCM_PROJECT_ID_ENV]!;
     const notification =
+      standalone?.notification ??
       DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY[data.severity];
     const collapseId = buildCollapseId(instructionId);
     const allowlistedData = buildAllowlistedData(data);
