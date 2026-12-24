@@ -10,7 +10,8 @@ set -euo pipefail
 # - Secret Manager metadata exists (probed via gcloud secrets describe only;
 #   never creating, reading, or printing secret values) for
 #   DRIVER_ONBOARDING_CODE_PEPPER (at least 32 bytes),
-#   DRIVER_ONBOARDING_DELIVERY_KEY (64 hex), and complete Twilio SMS
+#   DRIVER_ONBOARDING_DELIVERY_KEY (64 hex), and, unless explicitly configured
+#   for email-only delivery in shared dev, complete Twilio SMS
 #   (TWILIO_ACCOUNT_SID, TWILIO_API_KEY_SID, TWILIO_API_KEY_SECRET,
 #   TWILIO_FROM_NUMBER).
 
@@ -76,7 +77,12 @@ if [[ "$driver_onboarding_notifications_enabled" == true ]]; then
     exit 1
   fi
   driver_onboarding_twilio_mounts=""
-  for twilio_setting in TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER; do
+  case "${DEV_DRIVER_ONBOARDING_CHANNELS:-dual}" in
+    dual) sms_settings=(TWILIO_ACCOUNT_SID TWILIO_API_KEY_SID TWILIO_API_KEY_SECRET TWILIO_FROM_NUMBER) ;;
+    email) sms_settings=() ;;
+    *) echo '::error::DEV_DRIVER_ONBOARDING_CHANNELS must be dual or email.' >&2; exit 1 ;;
+  esac
+  for twilio_setting in "${sms_settings[@]}"; do
     twilio_suffix="$(printf '%s' "$twilio_setting" | tr '[:upper:]_' '[:lower:]-')"
     twilio_secret="${secret_prefix}-${twilio_suffix}"
     if ! gcloud secrets describe "$twilio_secret" --project "$project_id" >/dev/null 2>&1; then
