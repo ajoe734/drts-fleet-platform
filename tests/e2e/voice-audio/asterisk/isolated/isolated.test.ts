@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -531,4 +532,19 @@ describe("prepareStaging", () => {
       expect(() => amendTemplate(text, "a=1", "a=2")).toThrow("Unexpected");
     }
   });
+});
+
+test("verify_pbx.py refuses a package that is not the pinned one", () => {
+  const root = mkdtempSync(join(tmpdir(), "isolated-package-"));
+  cleanups.push(() => rmSync(root, { recursive: true }));
+  const file = join(root, "drts-pbx.tar.gz");
+  writeFileSync(file, "not the package");
+  const script = join(import.meta.dirname, "verify_pbx.py");
+  const { status, stderr } = spawnSync("python3", ["-B", script, file], {
+    encoding: "utf8",
+  });
+  expect(status).toBe(1);
+  expect(stderr).toBe(
+    "PBX package refused: PBX package archive size mismatch\n",
+  );
 });

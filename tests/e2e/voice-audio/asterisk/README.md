@@ -327,10 +327,15 @@ The isolated run answers the four points that this module's tests left open:
 ### 6. `isolated/` (`VOICE-E2E-ASTERISK-001`)
 
 ```bash
+tests/e2e/voice-audio/asterisk/isolated/build-pbx.sh \
+  NEW_PRIVATE_EVIDENCE_DIRECTORY ASTERISK_ARCHIVE PJPROJECT_ARCHIVE \
+  LIBSRTP_ARCHIVE SYSROOT PKG_CONFIG_WRAPPER
 tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh \
   NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY \
   [refusal|completed|interrupted|no-return ...]
 ```
+
+[`build-pbx.sh`](./isolated/build-pbx.sh) makes the PBX package. It runs [`voice-pbx-release-build`](../../../../operations/verification/voice-pbx-release-build/README.md) twice in an image that has the toolchain versions of `inputs.lock.json`, checks both builds and requires identical archives. The image is needed because the development VM has moved to a newer `binutils`, which `build.py` refuses. [`verify_pbx.py`](./isolated/verify_pbx.py) holds the digests of that package and checks it with the spike's own package check. The spike keeps its pin on the older 41-module package.
 
 [`run-isolated.sh`](./isolated/run-isolated.sh) refuses an uncommitted tree and any PBX package but the pinned one. It builds the API and the Worker of `HEAD` in `BUILD_DIRECTORY`, a private clone that later runs reuse, and then starts one container with `--network none`, a read-only root, no capability but `NET_RAW` and a time limit. Only the builds before it use the network. Without case names all four run. A run with fewer cases records `complete: false`.
 
