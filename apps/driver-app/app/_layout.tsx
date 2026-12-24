@@ -11,6 +11,7 @@ import {
 } from "@/lib/driver-location-heartbeat";
 import { syncDriverIdentityBootstrap } from "@/lib/driver-identity-bootstrap";
 import { startDriverPushBootstrap } from "@/lib/driver-push-bootstrap";
+import { startDriverPushOpen } from "@/lib/driver-push-open";
 import { evaluateTrackingRecovery } from "@/lib/driver-tracking-recovery";
 import {
   allowUnprovisionedDriverRoute,
@@ -57,6 +58,10 @@ function DriverHeartbeatBootstrap() {
         console.warn(event.message, event.statusCode ?? "");
       },
     });
+    const driverPushOpen = startDriverPushOpen({
+      enabled: driverPush.available,
+      navigate: (href) => router.push(href),
+    });
 
     const syncWithActiveTrip = async () => {
       await syncDriverIdentityBootstrap({
@@ -81,6 +86,7 @@ function DriverHeartbeatBootstrap() {
       });
       if (!cancelled) {
         void driverPush.syncSession();
+        driverPushOpen.identitySynced();
       }
     };
 
@@ -100,6 +106,7 @@ function DriverHeartbeatBootstrap() {
       subscription.remove();
       clearInterval(refreshInterval);
       driverPush.dispose();
+      driverPushOpen.dispose();
     };
   }, [router]);
 
