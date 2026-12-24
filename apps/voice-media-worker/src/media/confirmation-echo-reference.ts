@@ -504,6 +504,10 @@ interface PendingFit {
   lagCost: number;
 }
 
+const PREDICTOR_ORDER = 10;
+const PREDICTOR_FLOOR = 1e-3;
+const WHITENED_PEAK = 0.18;
+
 class AnswerEchoScan {
   readonly #fits: PendingFit[] = [];
   readonly #spectra: Float64Array[] = [];
@@ -809,6 +813,79 @@ class AnswerEchoScan {
     return false;
   }
 
+  #whitenedPeaks(
+    input: Int16Array,
+    mean: number,
+    first: number,
+    last: number,
+    total: (i: number) => number,
+  ): Uint8Array {
+    const n = input.length;
+    const P = PREDICTOR_ORDER;
+    const size = last - first;
+    const peaks = new Uint8Array(size);
+    this.#remaining -= (P + 1) * (4 * n + 2 * size) + 2 * P * size;
+    if (this.#remaining < 0) return peaks;
+    const y = Float64Array.from(input, (sample) => sample - mean);
+    const r = new Float64Array(P + 1);
+    for (let k = 0; k <= P; k++)
+      for (let i = k; i < n; i++) r[k]! += y[i]! * y[i - k]!;
+    r[0]! *= 1 + PREDICTOR_FLOOR;
+    // Levinson-Durbin recursion.
+    const filter = new Float64Array(P + 1);
+    filter[0] = 1;
+    let error = r[0]!;
+    for (let i = 1; i <= P; i++) {
+      let dot = 0;
+      for (let k = 0; k < i; k++) dot += filter[k]! * r[i - k]!;
+      const reflection = -dot / error;
+      const before = filter.slice();
+      for (let k = 1; k <= i; k++)
+        filter[k] = before[k]! + reflection * before[i - k]!;
+      error *= 1 - reflection * reflection;
+    }
+    const pcm = this.pcm;
+    const sum = this.#sum;
+    // Over an unbounded range <filter*y, filter*x> would be a short
+    // symmetric filter of the raw dots. Take out both ends, where cutting
+    // y off leaves a transient far larger than the whitened signal.
+    const kernel = new Float64Array(P + 1);
+    for (let m = 0; m <= P; m++)
+      for (let k = 0; k + m <= P; k++)
+        kernel[m]! += filter[k]! * filter[k + m]!;
+    const whitened = new Float64Array(n + P);
+    for (let i = 0; i < n; i++)
+      for (let k = 0; k <= P; k++) whitened[i + k]! += filter[k]! * y[i]!;
+    let energy = 0;
+    for (let i = P; i < n; i++) energy += whitened[i]! ** 2;
+    const dots = new Float64Array(size + 2 * P);
+    for (let i = 0; i < dots.length; i++) {
+      const a = first - P + i;
+      if (a >= 0) dots[i] = total(a) - mean * (sum[a + n]! - sum[a]!);
+      else for (let t = -a; t < n; t++) dots[i]! += y[t]! * pcm[a + t]!;
+    }
+    const sent = new Float64Array(size + n + P);
+    for (let i = 0; i < sent.length; i++)
+      for (let k = 0; k <= P; k++)
+        sent[i]! += filter[k]! * (pcm[first + i - k] ?? 0);
+    let power = 0;
+    for (let i = P; i < n - 1; i++) power += sent[i]! ** 2;
+    for (let j = 0; j < size; j++) {
+      power += sent[j + n - 1]! ** 2;
+      let dot = kernel[0]! * dots[j + P]!;
+      for (let m = 1; m <= P; m++)
+        dot += kernel[m]! * (dots[j + P - m]! + dots[j + P + m]!);
+      for (let k = 0; k < P; k++)
+        dot -=
+          whitened[k]! * sent[j + k]! + whitened[n + k]! * sent[j + n + k]!;
+      // Rolling sums over silence can leave a rounding remainder.
+      if (power > 1 && dot * dot >= power * energy * WHITENED_PEAK ** 2)
+        peaks[j] = 1;
+      power -= sent[j + P]! ** 2;
+    }
+    return peaks;
+  }
+
   #reflections(frames: number, end: number): boolean | undefined {
     const n = frames * FRAME;
     this.#remaining -= 2 * n;
@@ -854,6 +931,12 @@ class AnswerEchoScan {
           d2![i + 5 * FRAME]! +
           d1![i + 6 * FRAME]! +
           d0![i + 7 * FRAME]!;
+    // The predictor removes at most this window's own envelope.
+    const peaks =
+      frames === NEAR_FRAMES
+        ? this.#whitenedPeaks(input, mean, first, last, total)
+        : undefined;
+    if (this.#remaining < 0) return undefined;
     // Finish the direct scan even on overflow. Never retain total or its
     // rolling FFT buffers. The reference prefix sums remain valid until
     // extend invalidates the entire turn.
@@ -895,8 +978,10 @@ class AnswerEchoScan {
       // power, uncorrelated three-path value 1/sqrt(3). Cancellation or
       // interference can hide all actual paths in both projections.
       if (
-        !(dx > 0 && diff * diff >= dx * (delta / 9)) &&
-        !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
+        peaks
+          ? !peaks[a - first]
+          : !(dx > 0 && diff * diff >= dx * (delta / 9)) &&
+            !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
       )
         continue;
       if (this.#fits.length === MAX_PENDING_FITS) {
