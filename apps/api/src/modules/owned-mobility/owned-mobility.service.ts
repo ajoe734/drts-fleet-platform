@@ -8302,17 +8302,13 @@ export class OwnedMobilityService
           }
           return bundle;
         }).then(async (bundle) => {
+          // The transaction above has committed, so push before any later
+          // step: if one throws, the driver still holds this offer and no
+          // retry will announce it. A push failure never changes the result.
+          this.dispatchTaskOfferPush(bundle, requestId);
           await this.resolveSuccessfulFareQuoteAnomalies(bundle);
           guard?.();
-          const applied = this.applyDispatchAssignmentBundle(
-            bundle,
-            requestId,
-            false,
-          );
-          // The transaction above has committed; a push failure must never
-          // change the assignment result.
-          this.dispatchTaskOfferPush(bundle, requestId);
-          return applied;
+          return this.applyDispatchAssignmentBundle(bundle, requestId, false);
         }),
       );
     }
