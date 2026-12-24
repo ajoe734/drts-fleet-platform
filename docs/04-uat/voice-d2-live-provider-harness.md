@@ -166,7 +166,9 @@ Node.js v22.23.2，於本 VM 執行。程式版本 `5521f87a9008d38e2de27e714a69
 | `tests/unit/voice-w7-provider-recovery-20261212`                   | 1046 通過，0 失敗，0 略過                                                                      |
 | 正式通話路由（一次性探針，沒有提交）                               | 兩家供應商在指定連線關閉後都自行重連、讀回快照並核對兩筆工作                                   |
 | 逐一破壞 30 處防護                                                 | 30 處都被測試發現                                                                              |
-| 型別檢查與 lint                                                    | Worker 與 root 的 `tsc` 為 0，相關檔案的 `eslint` 為 0                                         |
+| 型別檢查與 lint                                                    | Worker 與本卡單元測試的 `tsc` 為 0，相關檔案的 `eslint` 為 0                                   |
+
+root 的 `tsc` 在本機有 2 個錯誤，都在本卡未改的 `tests/unit/pax-web-auth-ui-20261009`。只檢查那兩個檔案也會出現，與本卡變更無關，完整結果以 CI 為準。
 
 ```sh
 node --test tests/d2/voice-customer-service/*.test.mjs
