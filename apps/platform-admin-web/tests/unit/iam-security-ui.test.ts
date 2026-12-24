@@ -19,6 +19,7 @@ import * as apiClientModule from "@drts/api-client";
 import type { ApiClient } from "@drts/api-client";
 import type {
   AccessReviewCampaignRecord,
+  AccessReviewEvidenceRecord,
   AccessReviewItemRecord,
 } from "@drts/contracts";
 import * as canvas from "@drts/ui-web";
@@ -271,6 +272,22 @@ describe("AccessReviewPanel decisions", () => {
     },
   });
 
+  const pastDecision: AccessReviewEvidenceRecord = {
+    evidenceId: "evd_1",
+    campaignId: campaign.campaignId,
+    reviewId: "ar_past",
+    actorPrincipalId: "reviewer-1",
+    targetPrincipalId: "principal-past",
+    tenantId: null,
+    decision: "auto_revoke_overdue",
+    beforeState: {},
+    afterState: {},
+    sessionRevoked: true,
+    reasonCode: "OVERDUE",
+    reasonText: null,
+    createdAt: campaign.createdAt,
+  };
+
   /** The API as the page sees it: real client, real component, fake network. */
   function openPanel(
     locale: Locale,
@@ -306,7 +323,7 @@ describe("AccessReviewPanel decisions", () => {
         if (path === "/platform-admin/access-reviews")
           return ok({ campaigns: [campaign] });
         if (url.pathname === "/platform-admin/access-reviews/evidence")
-          return ok({ evidence: [] });
+          return ok({ evidence: [pastDecision] });
         if (path === "/platform-admin/access-reviews/campaigns/arc_1")
           return ok({ campaign, items: listed });
         if (method === "POST" && path === "/identity/step-up-proofs")
@@ -545,6 +562,27 @@ describe("AccessReviewPanel decisions", () => {
       ).toBe(reloads);
     },
   );
+
+  it("shows the whole page in Chinese, including the form for a new campaign", async () => {
+    openPanel("zh", [reducible]);
+    await screen.findByRole("button", { name: "審查帳號" });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate("users.governance.accessReview.newCampaign", "zh"),
+      }),
+    );
+
+    let text = document.body.textContent ?? "";
+    // What the API stored is shown as it is.
+    for (const stored of [
+      ...Object.values(campaign),
+      ...Object.values(pastDecision),
+    ])
+      if (typeof stored === "string") text = text.replaceAll(stored, " ");
+    expect(text.match(/[A-Za-z]{2,}/g)).toBeNull();
+    for (const label of ["營運", "進行中", "逾期自動移除", "建立審查活動"])
+      expect(text).toContain(label);
+  });
 
   it("asks for a new sign-in and sends no decision when the last one is too old", async () => {
     const requests = openPanel(

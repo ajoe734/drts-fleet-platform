@@ -931,6 +931,53 @@ type ReviewDecision = "certify" | "reduce" | "remove";
 
 const accessReviewCopy = {
   en: {
+    panel: {
+      campaignsSubtitle:
+        "Certify, reduce, or remove privileged role bindings before overdue policy auto-revokes access",
+      campaignId: "CAMPAIGN ID",
+      title: "TITLE",
+      realm: "REALM",
+      realms: {
+        platform: "platform",
+        tenant: "tenant",
+        partner: "partner",
+        operations: "operations",
+      },
+      reviewer: "REVIEWER",
+      deadline: "DEADLINE",
+      campaignStatuses: {
+        draft: "Draft",
+        active: "Active",
+        completed: "Completed",
+        overdue: "Overdue",
+        cancelled: "Cancelled",
+      } as Record<string, string>,
+      evidenceSubtitle:
+        "Audit trail for certified, reduced, or remediated access decisions",
+      evidenceId: "EVIDENCE ID",
+      actor: "ACTOR",
+      target: "TARGET",
+      reasonCode: "REASON CODE",
+      loggedAt: "LOGGED AT",
+      decisions: {
+        certify: "Keep",
+        reduce: "Reduce",
+        remove: "Remove",
+        revoke: "Remove",
+        defer: "Defer",
+        auto_revoke_overdue: "Removed automatically (overdue)",
+      } as Record<string, string>,
+      titleField: "Campaign Title",
+      realmField: "Realm",
+      reviewerField: "Reviewer Principal ID",
+      reviewerExample: "e.g. user_pa_compliance_lead",
+      deadlineField: "Deadline Date",
+      create: "Create Campaign",
+      creating: "Creating…",
+      loadFailed: "Failed to load access reviews",
+      createFailed: "Failed to create access review campaign",
+      sweepFailed: "Overdue sweep failed",
+    },
     actionsHeader: "ACTIONS",
     openItems: "Review accounts",
     drawerTitle: "Accounts under review",
@@ -1022,6 +1069,52 @@ const accessReviewCopy = {
     } as Record<string, string>,
   },
   zh: {
+    panel: {
+      campaignsSubtitle:
+        "請在期限前決定保留、降級或移除，以免逾期後依設定自動撤銷。",
+      campaignId: "活動編號",
+      title: "名稱",
+      realm: "範圍",
+      realms: {
+        platform: "平台",
+        tenant: "租戶",
+        partner: "合作夥伴",
+        operations: "營運",
+      },
+      reviewer: "審查人",
+      deadline: "期限",
+      campaignStatuses: {
+        draft: "草稿",
+        active: "進行中",
+        completed: "已完成",
+        overdue: "已逾期",
+        cancelled: "已取消",
+      } as Record<string, string>,
+      evidenceSubtitle: "每一次保留、降級與移除的稽核紀錄",
+      evidenceId: "證據編號",
+      actor: "決定者",
+      target: "對象",
+      reasonCode: "理由代碼",
+      loggedAt: "記錄時間",
+      decisions: {
+        certify: "保留",
+        reduce: "降級",
+        remove: "移除",
+        revoke: "移除",
+        defer: "暫緩",
+        auto_revoke_overdue: "逾期自動移除",
+      } as Record<string, string>,
+      titleField: "活動名稱",
+      realmField: "範圍",
+      reviewerField: "審查人帳號編號",
+      reviewerExample: "例如 user_pa_compliance_lead",
+      deadlineField: "期限",
+      create: "建立審查活動",
+      creating: "建立中…",
+      loadFailed: "無法載入審查活動",
+      createFailed: "無法建立審查活動",
+      sweepFailed: "逾期掃描失敗",
+    },
     actionsHeader: "操作",
     openItems: "審查帳號",
     drawerTitle: "審查中的帳號",
@@ -1347,7 +1440,7 @@ function AccessReviewItemsDrawer({
         <div>
           <h2 style={titleStyle}>{copy.drawerTitle}</h2>
           <div style={{ fontSize: 11.5, color: theme.textMuted, marginTop: 2 }}>
-            {campaign.title} · {campaign.realm}
+            {campaign.title} · {copy.panel.realms[campaign.realm]}
           </div>
         </div>
         <CanvasBtn theme={theme} variant="ghost" onClick={onClose}>
@@ -1534,13 +1627,11 @@ export function AccessReviewPanel() {
       setCampaigns(cList ?? []);
       setEvidence(eList ?? []);
     } catch (e: unknown) {
-      setError(
-        e instanceof Error ? e.message : "Failed to load access reviews",
-      );
+      setError(e instanceof Error ? e.message : copy.panel.loadFailed);
     } finally {
       setLoading(false);
     }
-  }, [iamClient]);
+  }, [iamClient, copy]);
 
   useEffect(() => {
     void loadData();
@@ -1565,11 +1656,7 @@ export function AccessReviewPanel() {
       setReviewerPrincipalId("");
       await loadData();
     } catch (err: unknown) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to create access review campaign",
-      );
+      setError(err instanceof Error ? err.message : copy.panel.createFailed);
     } finally {
       setCreating(false);
     }
@@ -1581,7 +1668,7 @@ export function AccessReviewPanel() {
       await iamClient.triggerOverdueSweep();
       await loadData();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Overdue sweep failed");
+      setError(err instanceof Error ? err.message : copy.panel.sweepFailed);
     } finally {
       setLoading(false);
     }
@@ -1590,21 +1677,21 @@ export function AccessReviewPanel() {
   const campaignCols: CanvasTableColumn<
     AccessReviewCampaignRecord & Record<string, unknown>
   >[] = [
-    { h: "CAMPAIGN ID", k: "campaignId", w: 140, mono: true },
-    { h: "TITLE", k: "title", w: 200 },
-    { h: "REALM", k: "realm", w: 100, mono: true },
-    { h: "REVIEWER", k: "reviewerPrincipalId", w: 160, mono: true },
+    { h: copy.panel.campaignId, k: "campaignId", w: 140, mono: true },
+    { h: copy.panel.title, k: "title", w: 200 },
+    { h: copy.panel.realm, w: 100, r: (r) => copy.panel.realms[r.realm] },
+    { h: copy.panel.reviewer, k: "reviewerPrincipalId", w: 160, mono: true },
     {
-      h: "STATUS",
+      h: copy.status,
       w: 100,
       r: (r) => (
         <CanvasPill theme={theme} tone={statusTone(r.status)} dot>
-          {r.status}
+          {copy.panel.campaignStatuses[r.status] ?? r.status}
         </CanvasPill>
       ),
     },
     {
-      h: "DEADLINE",
+      h: copy.panel.deadline,
       w: 150,
       mono: true,
       r: (r) => formatDateTime(r.deadlineAt),
@@ -1629,7 +1716,7 @@ export function AccessReviewPanel() {
       <CanvasCard
         theme={theme}
         title={t("users.governance.accessReview.campaignsTitle")}
-        subtitle="Certify, reduce, or remove privileged role bindings before overdue policy auto-revokes access"
+        subtitle={copy.panel.campaignsSubtitle}
         actions={
           <>
             <CanvasBtn
@@ -1675,7 +1762,7 @@ export function AccessReviewPanel() {
       <CanvasCard
         theme={theme}
         title={t("users.governance.accessReview.evidenceTitle")}
-        subtitle="Audit trail for certified, reduced, or remediated access decisions"
+        subtitle={copy.panel.evidenceSubtitle}
       >
         {evidence.length === 0 ? (
           <div
@@ -1687,21 +1774,31 @@ export function AccessReviewPanel() {
           <CanvasTable
             theme={theme}
             columns={[
-              { h: "EVIDENCE ID", k: "evidenceId", w: 140, mono: true },
-              { h: "ACTOR", k: "actorPrincipalId", w: 150, mono: true },
-              { h: "TARGET", k: "targetPrincipalId", w: 150, mono: true },
+              { h: copy.panel.evidenceId, k: "evidenceId", w: 140, mono: true },
               {
-                h: "DECISION",
+                h: copy.panel.actor,
+                k: "actorPrincipalId",
+                w: 150,
+                mono: true,
+              },
+              {
+                h: copy.panel.target,
+                k: "targetPrincipalId",
+                w: 150,
+                mono: true,
+              },
+              {
+                h: copy.decision,
                 w: 110,
                 r: (r) => (
                   <CanvasPill theme={theme} tone={statusTone(r.decision)}>
-                    {r.decision}
+                    {copy.panel.decisions[r.decision] ?? r.decision}
                   </CanvasPill>
                 ),
               },
-              { h: "REASON CODE", k: "reasonCode", w: 140, mono: true },
+              { h: copy.panel.reasonCode, k: "reasonCode", w: 140, mono: true },
               {
-                h: "LOGGED AT",
+                h: copy.panel.loggedAt,
                 w: 150,
                 mono: true,
                 r: (r) => formatDateTime(r.createdAt),
@@ -1738,7 +1835,11 @@ export function AccessReviewPanel() {
             </div>
             <form onSubmit={handleCreateCampaign}>
               <div style={bodyStyle}>
-                <CanvasField theme={theme} label="Campaign Title" required>
+                <CanvasField
+                  theme={theme}
+                  label={copy.panel.titleField}
+                  required
+                >
                   <input
                     type="text"
                     required
@@ -1751,22 +1852,26 @@ export function AccessReviewPanel() {
                   />
                 </CanvasField>
 
-                <CanvasField theme={theme} label="Realm">
+                <CanvasField theme={theme} label={copy.panel.realmField}>
                   <select
                     value={realm}
                     onChange={(e) => setRealm(e.target.value as any)}
                     style={controlStyle}
                   >
-                    <option value="platform">platform</option>
-                    <option value="tenant">tenant</option>
-                    <option value="partner">partner</option>
-                    <option value="operations">operations</option>
+                    <option value="platform">
+                      {copy.panel.realms.platform}
+                    </option>
+                    <option value="tenant">{copy.panel.realms.tenant}</option>
+                    <option value="partner">{copy.panel.realms.partner}</option>
+                    <option value="operations">
+                      {copy.panel.realms.operations}
+                    </option>
                   </select>
                 </CanvasField>
 
                 <CanvasField
                   theme={theme}
-                  label="Reviewer Principal ID"
+                  label={copy.panel.reviewerField}
                   required
                 >
                   <input
@@ -1774,12 +1879,12 @@ export function AccessReviewPanel() {
                     required
                     value={reviewerPrincipalId}
                     onChange={(e) => setReviewerPrincipalId(e.target.value)}
-                    placeholder="e.g. user_pa_compliance_lead"
+                    placeholder={copy.panel.reviewerExample}
                     style={controlStyle}
                   />
                 </CanvasField>
 
-                <CanvasField theme={theme} label="Deadline Date">
+                <CanvasField theme={theme} label={copy.panel.deadlineField}>
                   <input
                     type="datetime-local"
                     value={deadlineAt}
@@ -1795,7 +1900,7 @@ export function AccessReviewPanel() {
                   variant="secondary"
                   onClick={() => setShowCreateModal(false)}
                 >
-                  Cancel
+                  {copy.cancel}
                 </CanvasBtn>
                 <button
                   type="submit"
@@ -1810,7 +1915,7 @@ export function AccessReviewPanel() {
                     cursor: creating ? "not-allowed" : "pointer",
                   }}
                 >
-                  {creating ? "Creating…" : "Create Campaign"}
+                  {creating ? copy.panel.creating : copy.panel.create}
                 </button>
               </div>
             </form>
