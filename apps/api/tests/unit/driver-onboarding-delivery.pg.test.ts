@@ -286,6 +286,23 @@ describe.skipIf(!process.env.DATABASE_URL)(
       return rows[0]!;
     }
 
+    /** Waits until PostgreSQL reports a session waiting for a lock of `pid`. */
+    async function expectOneSessionBlockedBy(pid: number) {
+      await expect
+        .poll(
+          async () => {
+            const { rows } = await observer.query<{ blocked: number }>(
+              `SELECT count(*)::int AS blocked FROM pg_stat_activity
+               WHERE $1::int = ANY(pg_blocking_pids(pid))`,
+              [pid],
+            );
+            return rows[0]!.blocked;
+          },
+          { timeout: 5_000 },
+        )
+        .toBe(1);
+    }
+
     beforeEach(async () => {
       vi.stubEnv("DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED", "true");
       vi.stubEnv("DRIVER_ONBOARDING_DELIVERY_KEY", "5a".repeat(32));
@@ -509,12 +526,23 @@ describe.skipIf(!process.env.DATABASE_URL)(
       });
       expect(app.send).not.toHaveBeenCalled();
 
-      // Two API instances approve the same revision at once: one wins.
+      // Two API instances approve the same revision at once: one wins. The
+      // first has written everything but not committed when the second starts,
+      // so the second has read "in review" unless the submission row is locked.
+      const gate = commitGate("INSERT INTO fleet.driver_onboarding_deliveries");
+      const holder = instance({ hook: gate.hook });
       const peer = instance();
-      const attempts = await Promise.allSettled([
-        pending.approve(app),
-        pending.approve(peer),
-      ]);
+      const holding = pending.approve(holder);
+      let waiting: typeof holding;
+      try {
+        await gate.reached;
+        waiting = pending.approve(peer);
+        waiting.catch(() => undefined);
+        await expectOneSessionBlockedBy(gate.heldPid());
+      } finally {
+        gate.open();
+      }
+      const attempts = await Promise.allSettled([holding, waiting]);
       const approved = attempts.filter((item) => item.status === "fulfilled");
       expect(approved).toHaveLength(1);
       expect(attempts.find((item) => item.status === "rejected")).toMatchObject(
@@ -858,19 +886,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           losing.catch(() => undefined);
           // The two proofs take different advisory locks, so only the
           // invitation row can make the second redemption wait for the first.
-          await expect
-            .poll(
-              async () => {
-                const { rows } = await observer.query<{ blocked: number }>(
-                  `SELECT count(*)::int AS blocked FROM pg_stat_activity
-                   WHERE $1::int = ANY(pg_blocking_pids(pid))`,
-                  [gate.heldPid()],
-                );
-                return rows[0]!.blocked;
-              },
-              { timeout: 5_000 },
-            )
-            .toBe(1);
+          await expectOneSessionBlockedBy(gate.heldPid());
         } finally {
           gate.open();
         }
