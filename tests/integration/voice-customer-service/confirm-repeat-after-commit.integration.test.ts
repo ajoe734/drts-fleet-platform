@@ -530,7 +530,9 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
 
               const told = f.told().slice(heardBefore);
               expect(told).toHaveLength(1);
-              expect(told[0]).toMatchObject(receiptOf(bookingRef));
+              expect(told[0], JSON.stringify(told[0])).toMatchObject(
+                receiptOf(bookingRef),
+              );
               const instruction = String(told[0]!.data.receipt_instruction);
               expect(instruction).toContain("prepare_booking_cancellation");
               expect(instruction).toContain("request_handoff");
