@@ -399,7 +399,8 @@ describe("a readback that played to its end is reported as completed", () => {
       present(provider, "present-1");
       await caller(500);
       expect(api.confirmation).toBe("readback_playing");
-      expect(call.outboundFrames()).toBe(1_200);
+      // The PBX sends MEDIA_XOFF at 900 frames and drops audio at 1,000.
+      expect(call.outboundFrames()).toBeLessThan(900);
       present(provider, "present-2");
       await caller(20);
       expect(toolReplies(provider, "present-2")).toHaveLength(1);
