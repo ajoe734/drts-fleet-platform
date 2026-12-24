@@ -420,7 +420,7 @@ function fixtureInboundStasisStart(
 }
 
 function fixtureMediaStartText(connectionId: string, channel: string): string {
-  return `MEDIA_START connection_id:${connectionId} channel:${channel} format:ulaw optimal_frame_size:160 ptime:20`;
+  return `MEDIA_START connection_id:${connectionId} channel:${channel} channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`;
 }
 
 class FixturePbxWebSocket implements PbxWebSocketLike {

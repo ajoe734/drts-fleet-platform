@@ -72,13 +72,13 @@ import type {
  * UV-PBX-002: ARI / ExternalMedia authentication, call binding and
  * bidirectional media. All ARI/WS frames here are synthetic fixtures --
  * no PBX, API, or DB process is started. The chan_websocket wire format
- * (`MEDIA_START`/`MEDIA_XON`/`MEDIA_XOFF`) is the pinned Asterisk 22.6.0
+ * (`MEDIA_START`/`MEDIA_XON`/`MEDIA_XOFF`) is the pinned Asterisk 22.12.0
  * plain-text protocol read directly from
- * https://github.com/asterisk/asterisk/blob/22.6.0/channels/chan_websocket.c
- * for this task; the ExternalMedia creation contract
- * (`connection_type: "server"` deriving `MEDIA_WEBSOCKET_CONNECTION_ID`) is
- * read from
- * https://github.com/asterisk/asterisk/blob/22.6.0/res/ari/resource_channels.c.
+ * https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c;
+ * the ExternalMedia creation contract is `connection_type: "server"`, which
+ * https://github.com/asterisk/asterisk/blob/22.12.0/res/ari/resource_channels.c#L2631-L2660
+ * dials as an `INCOMING` channel, so chan_websocket generates the id and
+ * publishes it as `MEDIA_WEBSOCKET_CONNECTION_ID`.
  */
 
 const CARRIER_CODEC_PTIME_MATRIX: ReadonlyArray<{
@@ -107,7 +107,7 @@ function buildMediaStartText(params: {
   optimalFrameSize: number;
   ptimeMs: number;
 }): string {
-  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs}`;
+  return `MEDIA_START connection_id:${params.connectionId} channel:${params.channel} channel_id:1798052089.1 format:${params.format} optimal_frame_size:${params.optimalFrameSize} ptime:${params.ptimeMs} passthrough:false unbuffered:false`;
 }
 
 describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
@@ -182,7 +182,7 @@ describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
 
   it("rejects a malformed greeting (missing ptime field) instead of guessing its meaning -- the third bad-config case; dtmfMode (rfc4733 vs info) is validated at the PJSIP/carrier config layer (UV-PBX-001), not in this plain-text frame", () => {
     const malformed =
-      "MEDIA_START connection_id:c1 channel:WebSocket/c1/1 format:ulaw optimal_frame_size:160";
+      "MEDIA_START connection_id:c1 channel:WebSocket/c1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 passthrough:false unbuffered:false";
     expect(parseMediaStartFrame(malformed)).toBeNull();
   });
 
@@ -192,7 +192,7 @@ describe("UV-PBX-002: chan_websocket plain-text frame contract", () => {
     expect(isMediaXoff("MEDIA_XON")).toBe(false);
     expect(
       isMediaXon(
-        "MEDIA_START connection_id:c1 channel:x format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:c1 channel:x channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       ),
     ).toBe(false);
   });

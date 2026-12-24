@@ -14,6 +14,7 @@ import type {
 
 import { ApiRequestError } from "../../common/api-envelope";
 import { DriverOnboardingDeliveryService } from "../driver-onboarding/driver-onboarding-delivery.service";
+import { driverCredentialExpiryMs } from "../regulatory-registry/driver-credential-expiry";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
 import {
   type SubmissionApprovalArtifacts,
@@ -1238,8 +1239,8 @@ export class SupplyReviewService implements OnModuleInit {
   ): void {
     const now = Date.now();
     const expiresAt = [
-      Date.parse(draft?.professionalDriverLicenseExpiry ?? ""),
-      Date.parse(draft?.taxiDriverRegistrationExpiry ?? ""),
+      driverCredentialExpiryMs(draft?.professionalDriverLicenseExpiry),
+      driverCredentialExpiryMs(draft?.taxiDriverRegistrationExpiry),
     ];
     if (expiresAt.some((value) => !Number.isFinite(value) || value <= now)) {
       throw new ApiRequestError(

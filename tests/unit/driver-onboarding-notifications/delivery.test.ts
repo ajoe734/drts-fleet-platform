@@ -317,7 +317,12 @@ describe("driver onboarding delivery", () => {
   });
 });
 
-async function approvalFixture() {
+type CredentialExpiry = Pick<
+  DriverSupplyDraft,
+  "professionalDriverLicenseExpiry" | "taxiDriverRegistrationExpiry"
+>;
+
+async function approvalFixture(expiry: Partial<CredentialExpiry> = {}) {
   const database = new OnboardingSqlPort();
   const { registry, submissions } = services(database);
   const { driver } = approvalRecords(registry);
@@ -339,6 +344,7 @@ async function approvalFixture() {
     taxiDriverRegistrationExpiry: "2097-01-01",
     supportedServiceProductCodes: ["taxi_realtime"],
     preferredVehicleSubmissionId: null,
+    ...expiry,
   };
   await submissions.persistChanges({
     submissions: [pending],
@@ -360,7 +366,7 @@ async function approvalFixture() {
     isEnabled: () => true,
     enqueue,
   } as unknown as DriverOnboardingDeliveryService);
-  return { pending, database, registry, review, enqueue };
+  return { pending, database, registry, submissions, review, enqueue };
 }
 
 describe("driver onboarding approval transaction", () => {
@@ -412,5 +418,98 @@ describe("driver onboarding approval transaction", () => {
       database.table("fleet.supply_submissions").get(pending.submissionId)
         ?.status,
     ).toBe("in_review");
+  });
+
+  describe.each([
+    "professionalDriverLicenseExpiry",
+    "taxiDriverRegistrationExpiry",
+  ] as const)("%s cutoff", (field) => {
+    type Fixture = Awaited<ReturnType<typeof approvalFixture>>;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function expectApproved(f: Fixture) {
+      const approved = await f.review.approveSubmission(
+        f.pending.submissionId,
+        action,
+        "unit-reviewer",
+      );
+      expect(approved.status).toBe("approved");
+      expect(approved.canonicalDriverId).toBeTruthy();
+      expect(f.enqueue).toHaveBeenCalledOnce();
+    }
+
+    async function expectRejected(f: Fixture) {
+      const beforeDrivers = f.registry.listDrivers();
+      const failure = await f.review
+        .approveSubmission(f.pending.submissionId, action, "unit-reviewer")
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ApiRequestError);
+      expect((failure as ApiRequestError).getStatus()).toBe(409);
+      expect(failure).toMatchObject({
+        code: "DRIVER_ONBOARDING_CREDENTIAL_INVALID",
+      });
+      expect(f.enqueue).not.toHaveBeenCalled();
+      expect(f.registry.listDrivers()).toEqual(beforeDrivers);
+      expect(
+        f.database.table("fleet.supply_submissions").get(f.pending.submissionId)
+          ?.status,
+      ).toBe("in_review");
+    }
+
+    // The date columns are NOT NULL and read back as YYYY-MM-DD, so storage can
+    // only return the other shapes if the boundary itself is replaced.
+    async function rawExpiryFixture(value: string | null) {
+      const f = await approvalFixture();
+      const load = f.submissions.loadApprovalArtifacts.bind(f.submissions);
+      vi.spyOn(f.submissions, "loadApprovalArtifacts").mockImplementation(
+        async (...args) => {
+          const artifacts = await load(...args);
+          return {
+            ...artifacts,
+            driverDraft: {
+              ...artifacts.driverDraft!,
+              [field]: value,
+            } as DriverSupplyDraft,
+          };
+        },
+      );
+      return f;
+    }
+
+    it.each(["2026-12-23T00:00:00.000Z", "2026-12-23T23:59:59.999Z"])(
+      "approves a credential expiring 2026-12-23 at %s",
+      async (now) => {
+        vi.setSystemTime(Date.parse(now));
+        await expectApproved(await approvalFixture({ [field]: "2026-12-23" }));
+      },
+    );
+
+    it("rejects a credential that expired 2026-12-23 from the next UTC midnight", async () => {
+      vi.setSystemTime(Date.parse("2026-12-24T00:00:00.000Z"));
+      await expectRejected(await approvalFixture({ [field]: "2026-12-23" }));
+    });
+
+    it.each([null, "", "not-a-date", "2026-13-45"])(
+      "rejects a missing or invalid expiry (%j)",
+      async (value) => {
+        vi.setSystemTime(Date.parse("2026-12-23T00:00:00.000Z"));
+        await expectRejected(await rawExpiryFixture(value));
+      },
+    );
+
+    it("keeps a timestamped expiry at its exact instant", async () => {
+      const expiry = "2026-12-23T12:00:00.000Z";
+      vi.setSystemTime(Date.parse(expiry) - 1);
+      await expectApproved(await rawExpiryFixture(expiry));
+      vi.setSystemTime(Date.parse(expiry));
+      await expectRejected(await rawExpiryFixture(expiry));
+    });
   });
 });

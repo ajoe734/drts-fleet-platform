@@ -548,7 +548,7 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
     });
     mediaSocket.open();
     mediaSocket.receive(
-      "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+      "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
     );
 
     const signal = new AbortController().signal;
@@ -605,7 +605,7 @@ describe("F07: PBX handoff worker & gateway rebind after handoff_wait takeover",
     });
     relaySocket.open();
     relaySocket.receive(
-      "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 format:ulaw optimal_frame_size:160 ptime:20",
+      "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
     );
 
     const prepared = await prepPromise;
