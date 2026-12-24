@@ -304,3 +304,47 @@
 | **同輪 C**：`deliveries[].failureReason` 取自 `delivery_contexts.failure_reason` 並補列來源表 | `layer-b-readback.ts`（`LAYER_B_FIELD_SOURCE_TABLE` 新增列、`record.failureReason = ctx.failure_reason`）與 §10.2                                                       | 舊版寫死 `null` 且來源表缺列 → 修正版填入 `ctx.failure_reason`，來源表補列 `V0105` `failure_reason`；帶值時評估器報 `accepted_delivery_has_failure_reason`、`delivery_context_readback_mismatch`                                                                                                                                                          | `probe-assembler.test.ts` 與 `layer-b-readback.test.ts` 斷言欄位值、來源表條目與評估器拒絕                                                                                                                                            | —                                                                                                         |
 | 既有驗收回歸：唯讀交易／migration 核對／去識別／來源標註與 `evidence.ts` 不變                 | 未變更 `evidence.ts`、`apps/`、`infra/`；`layer-b-readback.test.ts` + `evidence.test.ts`                                                                                | 115/115 通過（含 6 份 migration 原文核對、單次＋重試＋無管道 `synthetic_valid`、密鑰／乘客識別排除、正式入口拒絕合成資料）                                                                                                                                                                                                                                | Vitest 4.1.4：`evidence.test.ts` **103/103** + `layer-b-readback.test.ts` **12/12**，共 **2 files / 115 tests passed, 0 failed, 0 skipped, exit 0**；ESLint 9.39.4 `--max-warnings=0` **exit 0**；Prettier 3.8.2 `--check` **exit 0** | 完整 hosted CI 與 `Claude2` 複審待新候選 handoff 後執行；原卡 `SR-LIVE-PUSH-001` 六項外部驗收仍保留未通過 |
 | 本機環境註記                                                                                  | canonical `node_modules` 部分符號連結指向已刪除工作樹；本輪以 `.pnpm` 直連路徑與 conversation scratch config 執行（未動任何 `node_modules` 或 repo config）             | 離線 vitest（115/115）、探針、48/48 突變、`tsc 5.9.3`（繼承根 `tsconfig.json`，0 錯誤）、`eslint --max-warnings=0`（0 error / 0 warning）與 `prettier --check` 皆 exit 0                                                                                                                                                                                  | 基準 `dev@01f0253deb1364fe44a67ac33adebcb77bf799e5`（含 `31134e67c`）                                                                                                                                                                 | 正式 CI 使用完整安裝之 `node_modules`，不受本機符號連結缺口影響                                           |
+
+## 11. C 層點擊交接唯讀採證工具（`SR-LIVE-PUSH-001-DEV-6`）
+
+> 原卡：`SR-LIVE-PUSH-001`（六項外部驗收全部保留）。程式：`tests/e2e/system-remediation/sr-live-push-001/layer-c-readback.ts`；測試：`tests/unit/system-remediation/sr-live-push-001/layer-c-readback.test.ts`。沿用 §10 的 `layer-b-readback.ts`（唯讀交易 SQL、路由查詢、`normalizeTimestamptzToUtcIso`、欄位來源表型別），未改 `evidence.ts`、`layer-b-readback.ts`、API 或遷移。合成資料測試不能代替真實端點、裝置送達或點擊證據。
+
+### 11.1 執行方式
+
+1. `readLayerCPersistentRows(client, { entrySlug, orderIds })`：於 `REPEATABLE READ READ ONLY` 交易內只執行兩個 `SELECT`——`admin.phase1_referral_embed_handoffs`（V0067；只取 `entry_slug`、`partner_user_ref`、`tenant_id`、`partner_id`、`issued_at`、`expires_at`、`consumed_at`、`record.navigationContext.orderId／screen`，不取 `artifact_hash`、`drts_passenger_id`、`entry_host` 或整筆 `record`）與 B 層匯出的 `orderPartnerNotificationRoutes`（V0104）。失敗時 `ROLLBACK` 並丟出固定訊息，不回顯驅動訊息。
+2. 另備擷取紀錄（見 11.3），呼叫 `assembleLayerCEvidence({ evidenceSource, isSynthetic, candidateSha, deployedSha, rows, layerBDeliveries, captures })`。純函式，無 I/O、無時鐘、無預設值。
+3. 通過時回傳 `layerC`，可放入 bundle 後交 `evaluateLayerCEvidence`（正式）或 `evaluateSyntheticLivePushBundle`（合成）；任一缺件或不一致回傳 `{ ok: false, missing[], issues[] }`，不輸出部分證據。
+
+### 11.2 對應規則與判定
+
+- **點擊對交接紀錄**：交接列沒有通知編號，改以「訂單（`navigationContext.orderId`）＋入口（`entry_slug`）＋住戶代號（`partner_user_ref`）＋`issued_at` 落在 `clickedAtUtc..openedAtUtc`」對應。零筆或多筆都回報 `handoff_not_uniquely_matched`（含窗外同訂單筆數），不取最近一筆。
+- **消耗不等於簽發**：`consumed_at` 只證明交接已消耗（`consume()` 只更新 `consumed_at IS NULL`）。`tenant-partner.service.ts` 在消耗後仍可能因入口停用、歸屬改變或身分連結撤銷而拒絕，故 `freshHttpOnlySessionIssued` 只取自擷取紀錄；缺少列 `missing[]`，為 `false` 回報 `session_not_issued`，`consumed_at` 為空回報 `handoff_not_consumed`。
+- **畫面對狀態**：`landedView` 取自資料列 `screen`，與擷取的點擊當時訂單狀態（`orderStatusAtClick`）核對，不符回報 `screen_status_mismatch`；採證時的目前訂單狀態不用於此判定。
+- **時鐘**：不修正任何時間。順序需為 `deviceReceivedAtUtc ≤ clickedAtUtc ≤ issued_at ≤ consumed_at ≤ expires_at`，且 `issued_at ≤ openedAtUtc`；否則回報 `timestamp_order_invalid`（或因落在窗外而無法對應）。
+- **與 B 層一致**：點擊以 `notificationId＋receiptId` 對到唯一 B 層投遞；V0104 路由列與交接列的訂單、入口、住戶代號、乘車參考、租戶、夥伴須與其一致，否則拒絕（`route_*_mismatch`、`handoff_*_mismatch`、`route_not_unique`、`layer_b_delivery_not_unique`）。
+- **機敏資料**：擷取或資料列若含交接權杖、雜湊、乘客識別碼、Cookie 或可登入網址的欄名／值樣式，回報 `forbidden_secret_material`（只列路徑，不回顯值）；輸出與錯誤訊息從不包含這些內容。
+
+### 11.3 欄位來源（與 `LAYER_C_FIELD_SOURCE_TABLE` 一致）
+
+| 證據欄位 | 來源 | 說明 |
+| --- | --- | --- |
+| `candidateSha`、`deployedSha` | 呼叫端出處 | 完整 SHA |
+| `orderId`、`entrySlug`、`partnerUserRef`、`landedView` | 資料列（V0067 `record.navigationContext`、`entry_slug`、`partner_user_ref`） | 與 B 層及 V0104 交叉核對 |
+| `rideRef` | 資料列（V0104 `ride_ref`） | 須等於 B 層投遞 |
+| `handoffTtlSeconds` | 資料列推導（`expires_at − issued_at`） | 非整數秒回報 `handoff_ttl_invalid` |
+| `singleUse` | 資料列推導（`consumed_at` 有值） | 僅表示已消耗 |
+| `notificationId`、`receiptId`、`deviceCode`、`appState`、`clickedAtUtc`、`openedAtUtc` | 擷取紀錄 | 資料庫不保存 |
+| `resolveEndpoint`、`resolveHttpStatus` | 擷取紀錄 | HTTP 不持久化 |
+| `freshHttpOnlySessionIssued`、`stalePayloadIgnored`、`handoffArtifactRedacted` | 擷取紀錄 | 不得由 `consumed_at` 推算 |
+| `latestOrderStatus` | 擷取紀錄（`orderStatusAtClick`） | 點擊當時狀態 |
+| `replayRejected.{getNavigationStatus, postSessionExchangeStatus}` | 擷取紀錄 | 重放 GET／POST 狀態 |
+| `authorization`、`deviceDeliveries[]`、`dedupeVerifications[]`（含夥伴重送 `partnerResendDispatches`）、`negativeSecurity` 七案 | 擷取紀錄（直通） | 缺哪一項逐項列入 `missing[]` |
+
+### 11.4 仍須由授權操作端提供、本工具不得代行的項目
+
+真實夥伴端點與裝置送達、裝置收件時間、點擊與開啟時間、resolve 的 HTTP 狀態、新工作階段簽發紀錄、重放 GET／POST 狀態、夥伴重送紀錄、七項負向安全案例，以及點擊當時的訂單狀態。以上任一缺少，C 層一律不得判為通過；原卡六項外部驗收維持待辦。
+
+### 11.5 驗證與接回
+
+- 單元測試涵蓋：唯讀交易與無寫入語句、重用 B 層路由查詢、零筆／多筆／窗外對應、已消耗無簽發紀錄、訂單／入口／住戶代號不一致（各一案）、畫面與狀態不符、時鐘順序、缺件逐項列出、機敏資料拒絕與不回顯、欄位來源表完整，以及合成資料經 `evaluateSyntheticLivePushBundle` 為 `synthetic_valid` 且正式判定仍拒絕。
+- 接回：合併後以完整 SHA 回報 `SR-LIVE-PUSH-001`。
