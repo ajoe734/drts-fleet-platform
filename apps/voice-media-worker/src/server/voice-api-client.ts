@@ -500,6 +500,19 @@ export interface AssistTranscriptSegmentInput {
   startedAt?: string | null;
 }
 
+/** Resolves a Voice API endpoint path against `baseUrl` while preserving any
+ * base path prefix (e.g. `/api`, where `apps/api` mounts its routes).
+ * `new URL("/callcenter/…", "https://host/api")` alone resolves against the
+ * origin and drops `/api`. */
+export function resolveVoiceApiUrl(baseUrl: string, path: string): URL {
+  const base = new URL(baseUrl);
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const url = new URL(normalizedPath, base);
+  const basePath = base.pathname.replace(/\/+$/, "");
+  url.pathname = `${basePath}${url.pathname}`;
+  return url;
+}
+
 export class VoiceApiClient {
   constructor(
     private readonly config: VoiceApiClientConfig,
@@ -1493,15 +1506,6 @@ export class VoiceApiClient {
     );
   }
 
-  /** `new URL("/callcenter/…", "https://host/api")` resolves against the
-   * origin and drops `/api`, the prefix apps/api serves these routes under. */
-  private endpointUrl(path: string): URL {
-    const url = new URL(path, this.config.baseUrl);
-    const basePath = new URL(this.config.baseUrl).pathname.replace(/\/+$/, "");
-    url.pathname = `${basePath}${url.pathname}`;
-    return url;
-  }
-
   private async request<T>(
     method: string,
     path: string,
@@ -1518,7 +1522,7 @@ export class VoiceApiClient {
       signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
-        fetchImpl(this.endpointUrl(path), {
+        fetchImpl(resolveVoiceApiUrl(this.config.baseUrl, path), {
           method,
           headers: {
             "content-type": "application/json",
