@@ -14,6 +14,8 @@ import { useTranslation } from "@/lib/i18n";
 import { useBreakGlass } from "@/components/break-glass-context";
 import { ApiClientError } from "@drts/api-client";
 import { createPlatformAdminIamClient } from "@/lib/platform-admin-iam-client";
+import { formatPlatformCodeLabel } from "@/lib/localized-labels";
+import type { Locale } from "@/lib/translations";
 import {
   getSessionGovernanceCopy,
   getBreakGlassCopy,
@@ -22,6 +24,8 @@ import {
 import type {
   AccessReviewCampaignRecord,
   AccessReviewEvidenceRecord,
+  AccessReviewItemRecord,
+  AccessReviewRemediationBlockReason,
   BreakGlassGrantRecord,
   MaskedSessionSummary,
   PlatformAdminUserRecord,
@@ -923,19 +927,587 @@ export function RoleApprovalPanel() {
 
 // ── 3. Access Reviews Surface Panel ───────────────────────────────────────────
 
+type ReviewDecision = "certify" | "reduce" | "remove";
+
+const accessReviewCopy = {
+  en: {
+    actionsHeader: "ACTIONS",
+    openItems: "Review accounts",
+    drawerTitle: "Accounts under review",
+    loading: "Loading accounts…",
+    empty: "This campaign lists no accounts.",
+    loadFailed: "The accounts could not be loaded. Try again.",
+    close: "Close",
+    account: "ACCOUNT",
+    role: "ROLE",
+    status: "STATUS",
+    decision: "DECISION",
+    becomes: "now",
+    decide: { certify: "Keep", reduce: "Reduce", remove: "Remove" },
+    confirmTitle: {
+      certify: "Keep this role",
+      reduce: "Reduce this role",
+      remove: "Remove this role",
+    },
+    effect: {
+      certify: "The role stays as it is. The person stays signed in.",
+      reduce:
+        "The current role ends now and the new role takes its place. The person is signed out and has the new role at the next sign-in.",
+      remove:
+        "Only this role ends now; other roles of the account stay. The person is signed out.",
+      removeMember:
+        "This account has no role. Its membership is disabled and the person is signed out.",
+    },
+    newRole: "New role",
+    chooseRole: "Choose the new role",
+    newRoleHint:
+      "Only roles of the same realm with fewer permissions are listed.",
+    note: "Reason (kept in the audit evidence)",
+    confirm: "Confirm",
+    saving: "Saving…",
+    cancel: "Cancel",
+    done: {
+      certify: "Role kept.",
+      reduce: "Role reduced. The person has been signed out.",
+      remove: "Role removed. The person has been signed out.",
+    },
+    reduceBlocked: "Cannot reduce:",
+    removeBlocked: "Cannot remove:",
+    blocked: {
+      already_remediated: "this item has already been removed or reduced.",
+      environment_managed:
+        "this service account's role is set in the environment configuration. Change it there.",
+      role_changed:
+        "the account's role changed after this review was created. Start a new review.",
+      role_ended: "the role has already ended.",
+      no_role_binding: "the account has no role to reduce.",
+      no_lower_role: "there is no role with fewer permissions in this realm.",
+    },
+    statuses: {
+      pending: "Pending",
+      certified: "Kept",
+      reduced: "Reduced",
+      removed: "Removed",
+      overdue: "Overdue",
+    },
+    errors: {
+      stepUp: "Sign in again, then repeat the decision.",
+      lastAdmin:
+        "This is the last administrator. Give somebody else the administrator role first.",
+      environmentManaged:
+        "This service account's role is set in the environment configuration. Change it there.",
+      roleChanged:
+        "The account's role changed after this review was created. Start a new review for its current role.",
+      alreadyRemediated: "This item has already been removed or reduced.",
+      roleNotAllowed:
+        "The new role must belong to the same realm and have fewer permissions than the current one.",
+      tenantUnavailable:
+        "The tenant's user records cannot be changed right now. The role was left as it is.",
+      outdated:
+        "Somebody else updated this item. The list has been reloaded; check it and decide again.",
+      notReviewer: "Only the campaign's assigned reviewer can decide.",
+      unconfirmed:
+        "The decision could not be confirmed. The list has been reloaded; check the status before you try again.",
+    },
+    roles: {
+      member: "Member without a role",
+      security_admin: "Security Admin",
+      tenant_ops_admin: "Tenant Operations Admin",
+      tenant_finance_admin: "Tenant Finance Admin",
+      tenant_viewer: "Tenant Viewer",
+      fleet_partner_admin: "Fleet admin",
+      fleet_partner_ops: "Fleet operations",
+      fleet_partner_finance: "Fleet finance",
+    } as Record<string, string>,
+  },
+  zh: {
+    actionsHeader: "操作",
+    openItems: "覆核帳號",
+    drawerTitle: "待覆核的帳號",
+    loading: "載入帳號中…",
+    empty: "這批覆核沒有列出任何帳號。",
+    loadFailed: "無法載入帳號，請再試一次。",
+    close: "關閉",
+    account: "帳號",
+    role: "角色",
+    status: "狀態",
+    decision: "決定",
+    becomes: "改為",
+    decide: { certify: "保留", reduce: "降級", remove: "移除" },
+    confirmTitle: {
+      certify: "保留這個角色",
+      reduce: "降級這個角色",
+      remove: "移除這個角色",
+    },
+    effect: {
+      certify: "角色維持不變，對方不會被登出。",
+      reduce:
+        "目前的角色立即結束，改為新角色。對方會被登出，下次登入時套用新角色。",
+      remove: "只結束這個角色，同帳號的其他角色保留。對方會被登出。",
+      removeMember: "這個帳號沒有角色，將停用其成員資格並登出。",
+    },
+    newRole: "新角色",
+    chooseRole: "請選擇新角色",
+    newRoleHint: "只列出同一範圍內、權限較少的角色。",
+    note: "理由（會留在稽核證據中）",
+    confirm: "確認",
+    saving: "儲存中…",
+    cancel: "取消",
+    done: {
+      certify: "已保留角色。",
+      reduce: "已降級，對方已被登出。",
+      remove: "已移除角色，對方已被登出。",
+    },
+    reduceBlocked: "無法降級：",
+    removeBlocked: "無法移除：",
+    blocked: {
+      already_remediated: "這筆已經移除或降級。",
+      environment_managed: "這個服務帳號的角色由環境設定管理，請修改環境設定。",
+      role_changed: "建立覆核後，這個帳號的角色已經變更，請重新建立覆核。",
+      role_ended: "這個角色已經結束。",
+      no_role_binding: "這個帳號沒有可降級的角色。",
+      no_lower_role: "這個範圍內沒有權限更少的角色。",
+    },
+    statuses: {
+      pending: "待決定",
+      certified: "已保留",
+      reduced: "已降級",
+      removed: "已移除",
+      overdue: "已逾期",
+    },
+    errors: {
+      stepUp: "請重新登入，再做一次決定。",
+      lastAdmin: "這是最後一位管理員。請先將管理員角色交給其他人。",
+      environmentManaged: "這個服務帳號的角色由環境設定管理，請修改環境設定。",
+      roleChanged:
+        "建立覆核後，這個帳號的角色已經變更。請針對目前的角色重新建立覆核。",
+      alreadyRemediated: "這筆已經移除或降級。",
+      roleNotAllowed: "新角色必須屬於同一範圍，而且權限少於目前的角色。",
+      tenantUnavailable: "目前無法更改租戶的使用者資料，角色維持不變。",
+      outdated: "其他人已更新這筆資料。清單已重新載入，請確認後再決定。",
+      notReviewer: "只有這批覆核指定的覆核人可以決定。",
+      unconfirmed:
+        "無法確認這項決定是否完成。清單已重新載入，請先查看狀態再決定是否重試。",
+    },
+    roles: {
+      member: "沒有角色的成員",
+      security_admin: "資安管理員",
+      tenant_ops_admin: "租戶營運管理員",
+      tenant_finance_admin: "租戶財務管理員",
+      tenant_viewer: "租戶檢視者",
+      fleet_partner_admin: "車隊管理員",
+      fleet_partner_ops: "車隊營運人員",
+      fleet_partner_finance: "車隊財務人員",
+    } as Record<string, string>,
+  },
+} as const;
+
+type AccessReviewCopy = (typeof accessReviewCopy)[Locale];
+
+/** What went wrong, and whether the listed accounts are out of date. */
+function describeDecisionError(
+  error: unknown,
+  copy: AccessReviewCopy,
+): { message: string; reload: boolean } {
+  const code = error instanceof ApiClientError ? error.code : "";
+  switch (code) {
+    case "IAM_STEP_UP_REQUIRED":
+    case "MFA_REQUIRED":
+      return { message: copy.errors.stepUp, reload: false };
+    case "IAM_LAST_ADMIN_PROTECTION":
+      return { message: copy.errors.lastAdmin, reload: false };
+    case "ACCESS_REVIEW_ENVIRONMENT_MANAGED":
+      return { message: copy.errors.environmentManaged, reload: true };
+    case "ACCESS_REVIEW_ROLE_CHANGED":
+      return { message: copy.errors.roleChanged, reload: true };
+    case "ACCESS_REVIEW_ALREADY_REMEDIATED":
+      return { message: copy.errors.alreadyRemediated, reload: true };
+    case "ACCESS_REVIEW_REDUCED_ROLE_REQUIRED":
+    case "ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED":
+      return { message: copy.errors.roleNotAllowed, reload: false };
+    case "ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE":
+      return { message: copy.errors.tenantUnavailable, reload: false };
+    // Raised by the API without a code of their own.
+    case "HTTP_409":
+      return { message: copy.errors.outdated, reload: true };
+    case "HTTP_403":
+      return { message: copy.errors.notReviewer, reload: false };
+    // Including a timeout, after which the change may well have been made.
+    default:
+      return { message: copy.errors.unconfirmed, reload: true };
+  }
+}
+
+function AccessReviewItemsDrawer({
+  campaign,
+  onClose,
+  onDecided,
+}: {
+  campaign: AccessReviewCampaignRecord;
+  onClose: () => void;
+  onDecided: () => void;
+}) {
+  const rawClient = usePlatformAdminClient();
+  const iamClient = useMemo(
+    () => createPlatformAdminIamClient(rawClient),
+    [rawClient],
+  );
+  const { locale } = useTranslation();
+  const copy = accessReviewCopy[locale];
+  const roleName = (roleCode: string) =>
+    copy.roles[roleCode] ?? formatPlatformCodeLabel(locale, roleCode);
+
+  const [items, setItems] = useState<AccessReviewItemRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  const [choice, setChoice] = useState<{
+    item: AccessReviewItemRecord;
+    decision: ReviewDecision;
+  } | null>(null);
+  const [newRole, setNewRole] = useState("");
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [choiceError, setChoiceError] = useState<string | null>(null);
+
+  const loadItems = useCallback(async () => {
+    setLoading(true);
+    try {
+      const detail = await iamClient.getAccessReviewCampaignDetail(
+        campaign.campaignId,
+      );
+      setItems(detail.items);
+    } catch {
+      setError(copy.loadFailed);
+    } finally {
+      setLoading(false);
+    }
+  }, [iamClient, campaign.campaignId, copy]);
+
+  useEffect(() => {
+    void loadItems();
+  }, [loadItems]);
+
+  const open = (item: AccessReviewItemRecord, decision: ReviewDecision) => {
+    setChoice({ item, decision });
+    setNewRole("");
+    setNote("");
+    setChoiceError(null);
+    setError(null);
+    setDone(null);
+  };
+
+  const handleConfirm = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!choice || saving) return;
+    const { item, decision } = choice;
+    setSaving(true);
+    setChoiceError(null);
+    try {
+      await iamClient.decideAccessReview(item.reviewId, {
+        reviewId: item.reviewId,
+        decision,
+        ...(decision === "reduce" ? { reducedRoleCode: newRole } : {}),
+        mutation: {
+          reasonCode: `ACCESS_REVIEW_${decision.toUpperCase()}`,
+          expectedVersion: item.version,
+          note: note.trim() || null,
+        },
+      });
+      setChoice(null);
+      setDone(copy.done[decision]);
+      await loadItems();
+      onDecided();
+    } catch (err: unknown) {
+      const failure = describeDecisionError(err, copy);
+      if (failure.reload) {
+        setChoice(null);
+        setError(failure.message);
+        await loadItems();
+      } else {
+        setChoiceError(failure.message);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const blockedText = (reason: AccessReviewRemediationBlockReason) =>
+    copy.blocked[reason];
+
+  const itemCols: CanvasTableColumn<
+    AccessReviewItemRecord & Record<string, unknown>
+  >[] = [
+    { h: copy.account, k: "targetPrincipalId", w: 200, mono: true },
+    {
+      h: copy.role,
+      w: 160,
+      r: (item) => (
+        <>
+          {roleName(item.roleCode)}
+          {item.status === "reduced" && item.reducedRoleCode ? (
+            <div style={{ fontSize: 11.5, color: theme.textMuted }}>
+              {copy.becomes} {roleName(item.reducedRoleCode)}
+            </div>
+          ) : null}
+        </>
+      ),
+    },
+    {
+      h: copy.status,
+      w: 100,
+      r: (item) => (
+        <CanvasPill theme={theme} tone={statusTone(item.status)} dot>
+          {copy.statuses[item.status]}
+        </CanvasPill>
+      ),
+    },
+    {
+      h: copy.decision,
+      w: 280,
+      r: (item) => {
+        const { remediation } = item;
+        if (remediation?.removeBlockedReason === "already_remediated")
+          return null;
+        const removeBlocked = remediation?.removeBlockedReason ?? null;
+        const reduceBlocked = remediation
+          ? remediation.reduceBlockedReason
+          : "no_lower_role";
+        // One line is enough when both are blocked for the same reason.
+        const reasons = [
+          ...(removeBlocked
+            ? [
+                `${copy.removeBlocked}${locale === "en" ? " " : ""}${blockedText(removeBlocked)}`,
+              ]
+            : []),
+          ...(reduceBlocked && reduceBlocked !== removeBlocked
+            ? [
+                `${copy.reduceBlocked}${locale === "en" ? " " : ""}${blockedText(reduceBlocked)}`,
+              ]
+            : []),
+        ];
+        return (
+          <div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                onClick={() => open(item, "certify")}
+              >
+                {copy.decide.certify}
+              </CanvasBtn>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                disabled={reduceBlocked !== null}
+                onClick={() => open(item, "reduce")}
+              >
+                {copy.decide.reduce}
+              </CanvasBtn>
+              <CanvasBtn
+                theme={theme}
+                size="xs"
+                danger
+                disabled={removeBlocked !== null}
+                onClick={() => open(item, "remove")}
+              >
+                {copy.decide.remove}
+              </CanvasBtn>
+            </div>
+            {reasons.map((reason) => (
+              <div
+                key={reason}
+                style={{
+                  marginTop: 4,
+                  maxWidth: 280,
+                  whiteSpace: "normal",
+                  fontSize: 11.5,
+                  color: theme.textMuted,
+                }}
+              >
+                {reason}
+              </div>
+            ))}
+          </div>
+        );
+      },
+    },
+  ];
+
+  return (
+    <div
+      style={{ ...drawerStyle, width: "min(860px, 94vw)" }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.drawerTitle}
+    >
+      <div style={headerStyle}>
+        <div>
+          <h2 style={titleStyle}>{copy.drawerTitle}</h2>
+          <div style={{ fontSize: 11.5, color: theme.textMuted, marginTop: 2 }}>
+            {campaign.title} · {campaign.realm}
+          </div>
+        </div>
+        <CanvasBtn theme={theme} variant="ghost" onClick={onClose}>
+          {copy.close}
+        </CanvasBtn>
+      </div>
+
+      <div style={bodyStyle}>
+        <div role="status">
+          {done ? (
+            <CanvasBanner
+              theme={theme}
+              tone="success"
+              icon="check"
+              title={done}
+            />
+          ) : null}
+        </div>
+        <div role="alert">
+          {error ? (
+            <CanvasBanner
+              theme={theme}
+              tone="danger"
+              icon="warn"
+              title={error}
+            />
+          ) : null}
+        </div>
+        {loading && items.length === 0 ? (
+          <div style={{ padding: 24, color: theme.textMuted }}>
+            {copy.loading}
+          </div>
+        ) : items.length === 0 ? (
+          error ? null : (
+            <div style={{ padding: 24, color: theme.textMuted }}>
+              {copy.empty}
+            </div>
+          )
+        ) : (
+          <CanvasTable
+            theme={theme}
+            columns={itemCols}
+            rows={items.map((item) => ({ ...item }))}
+          />
+        )}
+      </div>
+
+      {choice ? (
+        <div style={{ ...overlayStyle, zIndex: 90 }}>
+          <div
+            style={modalStyle}
+            role="dialog"
+            aria-modal="true"
+            aria-label={copy.confirmTitle[choice.decision]}
+          >
+            <div style={headerStyle}>
+              <h2 style={titleStyle}>{copy.confirmTitle[choice.decision]}</h2>
+            </div>
+            <form onSubmit={(event) => void handleConfirm(event)}>
+              <div style={bodyStyle}>
+                <div style={{ fontSize: 12.5, color: theme.text }}>
+                  <span style={{ fontFamily: theme.monoFamily }}>
+                    {choice.item.targetPrincipalId}
+                  </span>{" "}
+                  · {roleName(choice.item.roleCode)}
+                </div>
+                <div style={{ fontSize: 12.5, color: theme.textMuted }}>
+                  {choice.decision === "remove" && !choice.item.roleBindingId
+                    ? copy.effect.removeMember
+                    : copy.effect[choice.decision]}
+                </div>
+                {choice.decision === "reduce" ? (
+                  <CanvasField
+                    theme={theme}
+                    label={copy.newRole}
+                    hint={copy.newRoleHint}
+                    required
+                  >
+                    <select
+                      required
+                      aria-label={copy.newRole}
+                      value={newRole}
+                      onChange={(event) => setNewRole(event.target.value)}
+                      style={controlStyle}
+                    >
+                      <option value="">{copy.chooseRole}</option>
+                      {(choice.item.remediation?.reducibleRoleCodes ?? []).map(
+                        (roleCode) => (
+                          <option key={roleCode} value={roleCode}>
+                            {roleName(roleCode)}
+                          </option>
+                        ),
+                      )}
+                    </select>
+                  </CanvasField>
+                ) : null}
+                <CanvasField theme={theme} label={copy.note}>
+                  <textarea
+                    aria-label={copy.note}
+                    rows={2}
+                    maxLength={1000}
+                    value={note}
+                    onChange={(event) => setNote(event.target.value)}
+                    style={controlStyle}
+                  />
+                </CanvasField>
+                <div role="alert">
+                  {choiceError ? (
+                    <CanvasBanner
+                      theme={theme}
+                      tone="danger"
+                      icon="warn"
+                      title={choiceError}
+                    />
+                  ) : null}
+                </div>
+              </div>
+              <div style={footerStyle}>
+                <CanvasBtn
+                  theme={theme}
+                  disabled={saving}
+                  onClick={() => setChoice(null)}
+                >
+                  {copy.cancel}
+                </CanvasBtn>
+                <CanvasBtn
+                  theme={theme}
+                  type="submit"
+                  variant="primary"
+                  danger={choice.decision === "remove"}
+                  disabled={
+                    saving || (choice.decision === "reduce" && !newRole)
+                  }
+                >
+                  {saving ? copy.saving : copy.confirm}
+                </CanvasBtn>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function AccessReviewPanel() {
   const rawClient = usePlatformAdminClient();
   const iamClient = useMemo(
     () => createPlatformAdminIamClient(rawClient),
     [rawClient],
   );
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
+  const copy = accessReviewCopy[locale];
 
   const [campaigns, setCampaigns] = useState<AccessReviewCampaignRecord[]>([]);
   const [evidence, setEvidence] = useState<AccessReviewEvidenceRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [openCampaign, setOpenCampaign] =
+    useState<AccessReviewCampaignRecord | null>(null);
 
   // Campaign create form
   const [title, setTitle] = useState("");
@@ -951,7 +1523,9 @@ export function AccessReviewPanel() {
     setError(null);
     try {
       const [cList, eList] = await Promise.all([
-        iamClient.listAccessReviews({ realm: "platform" }),
+        // Every realm: campaigns for the others are created here as well, and
+        // their undecided accounts lose the role once the deadline passes.
+        iamClient.listAccessReviews(),
         iamClient.queryAccessReviewEvidence({ limit: 20 }),
       ]);
       setCampaigns(cList ?? []);
@@ -1031,6 +1605,15 @@ export function AccessReviewPanel() {
       w: 150,
       mono: true,
       r: (r) => formatDateTime(r.deadlineAt),
+    },
+    {
+      h: copy.actionsHeader,
+      w: 130,
+      r: (r) => (
+        <CanvasBtn theme={theme} size="xs" onClick={() => setOpenCampaign(r)}>
+          {copy.openItems}
+        </CanvasBtn>
+      ),
     },
   ];
 
@@ -1125,6 +1708,14 @@ export function AccessReviewPanel() {
           />
         )}
       </CanvasCard>
+
+      {openCampaign ? (
+        <AccessReviewItemsDrawer
+          campaign={openCampaign}
+          onClose={() => setOpenCampaign(null)}
+          onDecided={() => void loadData()}
+        />
+      ) : null}
 
       {/* Create Modal */}
       {showCreateModal ? (
