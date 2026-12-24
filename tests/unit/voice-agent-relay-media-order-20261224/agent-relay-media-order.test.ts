@@ -61,6 +61,7 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
   const { relayStart = "on_media_connect", relayGreeting = {} } = behaviour;
   const timeline: string[] = [];
   const deleted: string[] = [];
+  const openedMedia: string[] = [];
   const members = new Map<string, Set<string>>();
   const sockets = new Map<string, ReturnType<typeof socketStandIn>>();
   const ariEvents = socketStandIn();
@@ -178,6 +179,7 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
       const id = new URL(address).pathname.replace("/media/", "");
       const socket = socketStandIn();
       sockets.set(id, socket);
+      openedMedia.push(id);
       if (id === RELAY_MEDIA) timeline.push("relay media connect");
       setImmediate(() => {
         socket.open();
@@ -241,6 +243,7 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
     leg: answer.leg,
     timeline,
     deleted,
+    openedMedia,
     event,
     startRelay,
     carrierSocket: sockets.get(CARRIER_MEDIA)!,
@@ -526,7 +529,7 @@ describe("agent relay media connects before its StasisStart", () => {
     async (_, relayReply) => {
       const pbx = await answeredHandoff({ relayStart: "manual", relayReply });
       await expectRefused(pbx, await pbx.prepare());
-      expect(pbx.timeline).not.toContain("relay media connect");
+      expect(pbx.openedMedia).toEqual([CARRIER_MEDIA]);
       expect(pbx.joined()).toEqual([]);
       expect(pbx.carrierSocket.close).not.toHaveBeenCalled();
     },
@@ -544,7 +547,7 @@ describe("agent relay media connects before its StasisStart", () => {
     await new Promise((resolve) => setImmediate(resolve));
     reply();
     await expect(preparation).resolves.toBeUndefined();
-    expect(pbx.relaySocket()).toBeUndefined();
+    expect(pbx.openedMedia).toEqual([CARRIER_MEDIA]);
     expect(pbx.joined()).toEqual([]);
     expect(pbx.deleted).toContain(`/channels/${pbx.relayId()}`);
     expect(pbx.deleted).toContain(`/bridges/${pbx.agentBridgeId()}`);
