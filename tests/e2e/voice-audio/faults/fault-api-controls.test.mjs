@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import test from "node:test";
+import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
 import {
@@ -25,6 +25,9 @@ import { createOfflineFaultStore } from "./fault-reconciliation.mjs";
 // Real HTTP over loopback: a caller, the listener under test around the real
 // API observer, and an upstream that answers as apps/api does. The caller is
 // not the Worker, and nothing here is a call.
+
+// A case that hangs fails by name.
+const test = (name, run) => nodeTest(name, { timeout: 20_000 }, run);
 
 const hashId = createCorrelationHasher(Buffer.alloc(32, 7));
 const SESSION = "voice-session-raw-1";
@@ -59,7 +62,7 @@ const authority = {
   playbackGeneration: 7,
 };
 
-function schedule(atMs, { recoveryTimeoutMs, replyPending, ...changes }) {
+function schedule(atMs, { replyPending, ...changes }) {
   const source = { ...authority, ...changes };
   const tool = { ...source, toolName: "respond_to_confirmation" };
   const [trigger] = scheduleFaults(
@@ -68,7 +71,7 @@ function schedule(atMs, { recoveryTimeoutMs, replyPending, ...changes }) {
       seed: "api-controls",
       startedAtMs: atMs,
       triggerTimeoutMs: 20,
-      recoveryTimeoutMs,
+      recoveryTimeoutMs: 60_000,
       cleanupTimeoutMs: 5000,
       faults: ["api_timeout"],
       handoff: null,
@@ -103,10 +106,12 @@ const envelope = (data, outcome = "ok") =>
     data: { tool: "respond_to_confirmation", outcome, data },
     meta: { note: SPOKEN },
   });
-const committed = (operation = OPERATION) => ({
+const committed = (operation = OPERATION, receipt = "succeeded") => ({
   status: 201,
   headers: { "content-type": "application/json", "x-upstream": "kept" },
-  body: envelope({ operation_ref: operation, receipt_status: "succeeded" }),
+  body: envelope(
+    receipt ? { operation_ref: operation, receipt_status: receipt } : {},
+  ),
 });
 
 async function listen(t, handler) {
@@ -128,26 +133,42 @@ async function until(what, holds) {
   }
 }
 
+/** The clock of a run, which a test can move past a deadline. */
+function jumpingClock() {
+  const real = createRunClock();
+  const timers = new Set();
+  const clock = {
+    aheadMs: 0,
+    now: () => real.now() + clock.aheadMs,
+    at(deadlineMs, wake) {
+      const timer = { deadlineMs };
+      timer.fire = () => {
+        if (timers.delete(timer)) wake();
+      };
+      timer.disarm = real.at(deadlineMs - clock.aheadMs, timer.fire);
+      timers.add(timer);
+      return () => {
+        timers.delete(timer);
+        timer.disarm();
+      };
+    },
+    jumpTo(ms) {
+      clock.aheadMs += Math.max(0, ms - clock.now());
+      for (const timer of [...timers])
+        if (timer.deadlineMs <= clock.now()) {
+          timer.disarm();
+          timer.fire();
+        }
+    },
+    armed: () => timers.size,
+  };
+  return clock;
+}
+
 /** One run: the upstream, the listener, the other eight controls, a ledger. */
 async function rig(t, options = {}) {
   const { answer = () => committed(), wrap = (handle) => handle } = options;
-  const real = createRunClock();
-  const armed = new Set();
-  const clock = {
-    now: real.now,
-    at(deadlineMs, wake) {
-      const timer = {};
-      armed.add(timer);
-      const disarm = real.at(deadlineMs, () => {
-        armed.delete(timer);
-        wake();
-      });
-      return () => {
-        armed.delete(timer);
-        disarm();
-      };
-    },
-  };
+  const clock = jumpingClock();
   const received = [];
   const upstream = await listen(t, async (req, res) => {
     const chunks = [];
@@ -163,7 +184,7 @@ async function rig(t, options = {}) {
     requireExactShaMatch: false,
   });
   const decided = [];
-  const run = { decide: () => {}, armed, clock, core, decided, received };
+  const run = { decide: () => {}, clock, core, decided, received };
   const api = createApiFaultControls({
     clock,
     handleRequest: wrap(core.handleRequest),
@@ -187,7 +208,7 @@ async function rig(t, options = {}) {
   };
   const impairment = { apply: idle, affected: idle, remove: idle };
   const signals = [];
-  let connection = authority;
+  let connection;
   const boundaries = createFaultBoundaries({
     clock,
     controls: {
@@ -219,17 +240,9 @@ async function rig(t, options = {}) {
     upstreamBaseUrl,
     ledger: createFaultExecutionLedger(store),
     /** Scheduled, claimed, then executed, as COMPOSE will. */
-    inject({
-      recoveryTimeoutMs = 60_000,
-      replyPending = true,
-      ...changes
-    } = {}) {
-      const trigger = schedule(clock.now(), {
-        recoveryTimeoutMs,
-        replyPending,
-        ...changes,
-      });
-      connection = trigger;
+    inject({ replyPending = true, connected = {}, ...changes } = {}) {
+      const trigger = schedule(clock.now(), { replyPending, ...changes });
+      connection = { ...trigger, ...connected };
       run.trigger = trigger;
       run.runId = `run-${runs++}`;
       return (run.record = executeFault(
@@ -240,9 +253,11 @@ async function rig(t, options = {}) {
         clock.now,
       ));
     },
+    passDeadline: () => clock.jumpTo(run.trigger.recoveryDeadlineMs),
     /** One tool request, sent the way VoiceApiClient sends it. */
     request({
       session = SESSION,
+      endpoint = "tool-executions",
       toolCall = TOOL_CALL,
       generation = GENERATION,
       tool = "respond_to_confirmation",
@@ -250,7 +265,7 @@ async function rig(t, options = {}) {
     } = {}) {
       const reply = (async () => {
         const response = await fetch(
-          `http://127.0.0.1:${port}/api/callcenter/voice/sessions/${session}/tool-executions`,
+          `http://127.0.0.1:${port}/api/callcenter/voice/sessions/${session}/${endpoint}`,
           {
             method: "POST",
             headers: {
@@ -287,8 +302,8 @@ const DELIVERED = {
   body: committed().body,
 };
 const isHeld = (run) => () => run.signals.length > 0;
-function assertNothingLeft({ armed, signals }) {
-  assert.equal(armed.size, 0, "no timer is left armed");
+function assertNothingLeft({ clock, signals }) {
+  assert.equal(clock.armed(), 0, "no timer is left armed");
   assert.ok(signals.every(({ aborted }) => aborted));
 }
 function assertNoSecrets(...values) {
@@ -369,26 +384,40 @@ test("a hold that comes before the reply takes it without another decision", asy
 
 test("a caller that keeps waiting gets the original reply when the injection ends", async (t) => {
   const run = await rig(t);
-  run.decide = () => run.inject({ recoveryTimeoutMs: 300 }).promise;
+  run.decide = () => run.inject().promise;
   const confirm = run.request();
+  await until("the reply is held", isHeld(run));
+  run.passDeadline();
   assert.deepEqual(await confirm.reply, DELIVERED);
   await run.record.promise;
   assert.equal(run.record.status, "unknown");
   assert.equal(run.record.error.message, "api_timeout_unconfirmed");
   assert.equal(run.record.cleanup, "pending");
-  assert.ok(run.clock.now() >= run.trigger.recoveryDeadlineMs);
-  // Nothing is held for that claim any more.
+  assertNothingLeft(run);
+});
+
+test("a reply that comes after the injection ended is not held", async (t) => {
+  const run = await rig(t);
+  run.inject();
+  await until("hold was called", isHeld(run));
+  run.passDeadline();
+  await run.record.promise;
+  assert.equal(run.record.status, "unknown");
   assert.deepEqual(await run.request().reply, DELIVERED);
+  assert.deepEqual(run.decided, [identity], "it is an ordinary reply again");
   assertNothingLeft(run);
 });
 
 test("a connection that this side closes is not a caller giving up", async (t) => {
   const run = await rig(t);
-  run.decide = () => run.inject({ recoveryTimeoutMs: 400 }).promise;
+  run.decide = () => run.inject().promise;
   const confirm = run.request();
   await until("the reply is held", isHeld(run));
   run.server.closeAllConnections();
   await assert.rejects(confirm.reply);
+  await delay(50);
+  assert.equal(run.record.status, "pending");
+  run.passDeadline();
   await run.record.promise;
   assert.equal(run.record.status, "unknown");
   assertNothingLeft(run);
@@ -416,17 +445,32 @@ test("a caller that resets the connection has given up as well", async (t) => {
   assertNothingLeft(run);
 });
 
-// Each differs from the trigger in one field only.
+// Each differs from the trigger in one field only. `asked` is whether another
+// hold could still take it, so that there is something to decide.
 const OTHERS = {
-  "another tool call": { request: { toolCall: "provider-call-raw-2" } },
+  "another tool call": {
+    request: { toolCall: "provider-call-raw-2" },
+    asked: true,
+  },
   "another session": {
     request: { session: "voice-session-raw-2" },
     controls: { callIdHash: () => CALL_ID_HASH },
+    asked: true,
   },
-  "another call": { controls: { callIdHash: () => hashId("call", "other") } },
+  "another call": {
+    controls: { callIdHash: () => hashId("call", "other") },
+    asked: true,
+  },
   "an unknown call": { controls: { callIdHash: () => undefined } },
-  "another generation": { request: { generation: GENERATION - 1 } },
-  "another operation": { answer: () => committed("operation-2") },
+  "another generation": {
+    request: { generation: GENERATION - 1 },
+    asked: true,
+  },
+  "another operation": { answer: () => committed("operation-2"), asked: true },
+  "a confirmation without an operation": {
+    answer: () => committed(undefined, null),
+  },
+  "an endpoint that runs no tool": { request: { endpoint: "handoffs" } },
   "a tool that is not the confirmation": {
     request: { tool: "get_operation_status" },
   },
@@ -436,13 +480,14 @@ const OTHERS = {
   },
   "an ID hashed the observer's way": {
     trigger: { toolCallIdHash: hashOpaqueId(TOOL_CALL) },
+    asked: true,
   },
 };
 for (const [name, other] of Object.entries(OTHERS))
   test(`the reply of ${name} is not held`, async (t) => {
     const { answer, controls } = other;
     const run = await rig(t, { ...(answer && { answer }), controls });
-    const record = run.inject({ recoveryTimeoutMs: 600, ...other.trigger });
+    const record = run.inject(other.trigger);
     await until("hold was called", isHeld(run));
     const { reply } = run.request(other.request);
     assert.deepEqual(await reply, {
@@ -451,10 +496,23 @@ for (const [name, other] of Object.entries(OTHERS))
       body: answer ? answer().body : DELIVERED.body,
     });
     assert.equal(record.status, "pending", "delivered during the injection");
+    assert.equal(run.decided.length, other.asked ? 1 : 0);
+    run.passDeadline();
     await record.promise;
     assert.equal(record.status, "unknown");
     assertNothingLeft(run);
   });
+
+test("a trigger of an older connection holds nothing", async (t) => {
+  const run = await rig(t);
+  run.decide = () =>
+    run.inject({ connected: { generation: GENERATION + 1 } }).promise;
+  assert.deepEqual(await run.request().reply, DELIVERED);
+  assert.equal(run.record.status, "cancelled");
+  assert.equal(run.record.reason, "connection_mismatch");
+  assert.deepEqual(run.signals, [], "hold was never called");
+  assertNothingLeft(run);
+});
 
 test("a hold for another tool call does not take the reply that is waiting", async (t) => {
   const run = await rig(t);
@@ -463,14 +521,17 @@ test("a hold for another tool call does not take the reply that is waiting", asy
   const confirm = run.request();
   await until("the reply waits", () => run.decided.length === 1);
   const record = run.inject({
-    recoveryTimeoutMs: 300,
     toolCallIdHash: hashId("tool_call", "provider-call-raw-2"),
   });
-  await record.promise;
-  assert.equal(record.status, "unknown");
+  await until("hold was called", isHeld(run));
+  await delay(50);
+  assert.equal(record.status, "pending");
   assert.equal(confirm.settled, false, "its own decision is still open");
   decision.resolve();
   assert.deepEqual(await confirm.reply, DELIVERED);
+  run.passDeadline();
+  await record.promise;
+  assert.equal(record.status, "unknown");
   assertNothingLeft(run);
 });
 
@@ -527,7 +588,7 @@ test("a reply that was sent cannot be held, and nothing was injected", async (t)
 });
 
 test("the reply waits for the decision, but never longer than its bound", async (t) => {
-  const run = await rig(t, { controls: { decisionTimeoutMs: 300 } });
+  const run = await rig(t, { controls: { decisionTimeoutMs: 40_000 } });
   let askedAtMs;
   run.decide = () => {
     askedAtMs = run.clock.now();
@@ -535,10 +596,11 @@ test("the reply waits for the decision, but never longer than its bound", async 
   };
   const confirm = run.request();
   await until("the reply waits", () => run.decided.length === 1);
-  await delay(100);
+  run.clock.jumpTo(askedAtMs + 20_000);
+  await delay(50);
   assert.equal(confirm.settled, false);
+  run.clock.jumpTo(askedAtMs + 40_010);
   assert.deepEqual(await confirm.reply, DELIVERED);
-  assert.ok(run.clock.now() - askedAtMs >= 300);
   const late = run.inject();
   await late.promise;
   assert.equal(late.status, "cancelled");
@@ -584,7 +646,7 @@ test("a caller that gave up before the hold is not a clean cancellation", async 
   await until("the reply waits", () => run.decided.length === 1);
   caller.abort();
   await assert.rejects(confirm.reply);
-  await until("the listener stopped waiting", () => run.armed.size === 0);
+  await until("the listener stopped waiting", () => run.clock.armed() === 0);
   const late = run.inject();
   await late.promise;
   assert.equal(late.status, "unknown", "the wait may have cost the reply");
@@ -602,15 +664,18 @@ test("a caller that gave up while the API still worked is never reported", async
   const caller = new AbortController();
   const confirm = run.request({ signal: caller.signal });
   await until("the API has the request", () => run.received.length === 1);
-  const record = run.inject({ recoveryTimeoutMs: 400 });
-  await until("hold was called", isHeld(run));
   caller.abort();
   await assert.rejects(confirm.reply);
   await delay(50);
   release.resolve();
+  await until("the observer has the reply", () =>
+    run.core.getObservations().some(({ status_code }) => status_code === 201),
+  );
+  await delay(50);
+  assert.deepEqual(run.decided, [], "there is nobody left to hold it for");
+  const record = run.inject();
   await record.promise;
-  assert.equal(record.status, "unknown", "no reply was held");
-  assert.deepEqual(run.decided, []);
+  assert.equal(record.status, "unknown");
   assertNothingLeft(run);
 });
 
@@ -757,6 +822,10 @@ test("tokens, raw identifiers and request text stay out of every result", async 
   assert.throws(() => run.api.api_timeout.hold(run.trigger, context), {
     name: "FaultExecutionCancelled",
   });
+  await assert.rejects(
+    run.api.api_timeout.expired(run.trigger, context),
+    /injection_ended/u,
+  );
 });
 
 test("a missing option is refused by name", () => {

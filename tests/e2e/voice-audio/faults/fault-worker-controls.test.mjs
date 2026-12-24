@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import test from "node:test";
+import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
@@ -18,6 +18,9 @@ import { createWorkerFaultControls } from "./fault-worker-controls.mjs";
 
 // The processes are real but short-lived Node children that stand in for the
 // Worker. No Worker, API or PBX is started.
+
+// A case that hangs fails by name.
+const test = (name, run) => nodeTest(name, { timeout: 20_000 }, run);
 
 const hashId = createCorrelationHasher(Buffer.alloc(32, 7));
 const hex = (character) => character.repeat(64);
@@ -42,7 +45,7 @@ const scope = {
   playbackGeneration: 7,
 };
 
-function schedule(atMs, recoveryTimeoutMs) {
+function schedule(atMs) {
   const tool = { ...scope, toolName: "respond_to_confirmation" };
   const [trigger] = scheduleFaults(
     {
@@ -50,7 +53,7 @@ function schedule(atMs, recoveryTimeoutMs) {
       seed: "worker-controls",
       startedAtMs: atMs,
       triggerTimeoutMs: 20,
-      recoveryTimeoutMs,
+      recoveryTimeoutMs: 60_000,
       cleanupTimeoutMs: 5000,
       faults: ["worker_restart"],
       handoff: null,
@@ -87,7 +90,8 @@ const isAlive = ({ pid }) => {
 // Each ends by itself, so that a failed case leaves nothing for long.
 const BEHAVIOUR = {
   ready: "process.send('ready')",
-  slow: "process.on('SIGTERM', () => setTimeout(process.exit, 200)); process.send('ready')",
+  // Ends when the test says so, some time after SIGTERM.
+  slow: "process.on('SIGTERM', () => process.send('stopping')); process.on('message', () => process.exit()); process.send('ready')",
   stubborn: "process.on('SIGTERM', () => {}); process.send('ready')",
   silent: "process.send('started')",
   crashing: "process.exit(3)",
@@ -118,26 +122,42 @@ async function said(child, word, signal) {
   return true;
 }
 
-async function rig(t, options = {}) {
-  const { old = "ready", next = "ready", recoveryTimeoutMs = 30_000 } = options;
-  const { bear, children } = nursery(t);
+/** The clock of a run, which a test can move past a deadline. */
+function jumpingClock() {
   const real = createRunClock();
-  const armed = new Set();
+  const timers = new Set();
   const clock = {
-    now: real.now,
+    aheadMs: 0,
+    now: () => real.now() + clock.aheadMs,
     at(deadlineMs, wake) {
-      const timer = {};
-      armed.add(timer);
-      const disarm = real.at(deadlineMs, () => {
-        armed.delete(timer);
-        wake();
-      });
+      const timer = { deadlineMs };
+      timer.fire = () => {
+        if (timers.delete(timer)) wake();
+      };
+      timer.disarm = real.at(deadlineMs - clock.aheadMs, timer.fire);
+      timers.add(timer);
       return () => {
-        armed.delete(timer);
-        disarm();
+        timers.delete(timer);
+        timer.disarm();
       };
     },
+    jumpTo(ms) {
+      clock.aheadMs += Math.max(0, ms - clock.now());
+      for (const timer of [...timers])
+        if (timer.deadlineMs <= clock.now()) {
+          timer.disarm();
+          timer.fire();
+        }
+    },
+    armed: () => timers.size,
   };
+  return clock;
+}
+
+async function rig(t, options = {}) {
+  const { old = "ready", next = "ready" } = options;
+  const { bear, children } = nursery(t);
+  const clock = jumpingClock();
   const first = bear(old);
   await said(first, "ready", AbortSignal.timeout(20_000));
   const starts = [];
@@ -154,7 +174,7 @@ async function rig(t, options = {}) {
       checked.push({ child, signal });
       return said(child, "ready", signal);
     },
-    stopTimeoutMs: 20_000,
+    stopTimeoutMs: 80_000,
     ...options.controls?.({ bear, starts, children, clock }),
   });
 
@@ -200,7 +220,6 @@ async function rig(t, options = {}) {
   });
   const ledger = createFaultExecutionLedger(createOfflineFaultStore(clock.now));
   const run = {
-    armed,
     bear,
     calls,
     checked,
@@ -212,25 +231,20 @@ async function rig(t, options = {}) {
     starts,
     workers,
   };
+  run.passDeadline = () => clock.jumpTo(run.trigger.recoveryDeadlineMs);
   let runs = 0;
   run.inject = () => {
     run.runId = `run-${runs++}`;
-    run.trigger = schedule(clock.now(), recoveryTimeoutMs);
-    return executeFault(
-      ledger,
-      run.runId,
-      run.trigger,
-      boundaries,
-      clock.now,
-    );
+    run.trigger = schedule(clock.now());
+    return executeFault(ledger, run.runId, run.trigger, boundaries, clock.now);
   };
   return run;
 }
 
 const hashOf = ({ pid }) => hashId("worker", String(pid));
 const alive = ({ children }) => children.filter(isAlive);
-function assertNothingLeft({ armed, signals, checked }) {
-  assert.equal(armed.size, 0, "no timer is left armed");
+function assertNothingLeft({ clock, signals, checked }) {
+  assert.equal(clock.armed(), 0, "no timer is left armed");
   assert.ok(signals.every(({ aborted }) => aborted));
   assert.ok(
     checked.every(({ signal }) => signal.aborted),
@@ -261,13 +275,14 @@ test("the old Worker ends, then a new one starts and becomes ready", async (t) =
     workerIdHash: hashOf(first),
   });
   let endedAtMs;
-  first.once("exit", () => (endedAtMs = run.clock.now()));
+  first.prependOnceListener("exit", () => (endedAtMs = run.clock.now()));
   const record = run.inject();
-  await until("the Worker was told to stop", () => run.calls.includes("stop"));
+  await said(first, "stopping");
   await delay(60);
   assert.equal(isAlive(first), true);
   assert.equal(record.status, "pending", "asking is not an exit");
   assert.deepEqual(run.starts, []);
+  first.send("end");
 
   await record.promise;
   assert.equal(record.status, "succeeded");
@@ -351,10 +366,11 @@ test("a Worker that ended before was not stopped by the fault", async (t) => {
 test("two restarts at once: the second changes nothing", async (t) => {
   const run = await rig(t, { old: "slow" });
   const record = run.inject();
-  await until("the Worker was told to stop", () => run.calls.includes("stop"));
+  await said(run.first, "stopping");
   const second = run.inject();
   await second.promise;
   assert.equal(second.status, "cancelled");
+  run.first.send("end");
   await record.promise;
   assert.equal(record.status, "succeeded");
   assert.equal(run.starts.length, 1);
@@ -365,21 +381,25 @@ test("two restarts at once: the second changes nothing", async (t) => {
 test("a Worker that does not stop in time is killed, and that is no success", async (t) => {
   const run = await rig(t, {
     old: "stubborn",
-    controls: () => ({ stopTimeoutMs: 200 }),
+    controls: () => ({ stopTimeoutMs: 30_000 }),
   });
   const record = run.inject();
   await until("the Worker was told to stop", () => run.calls.includes("stop"));
-  await delay(100);
+  await delay(60);
   assert.equal(isAlive(run.first), true);
+  run.clock.jumpTo(run.clock.now() + 30_000);
   await assertUnknown(run, record);
+  assert.ok(record.settledAtMs < run.trigger.recoveryDeadlineMs);
   assert.equal(run.first.signalCode, "SIGKILL");
   assert.deepEqual(run.starts, []);
   assert.deepEqual(run.calls, ["exited", "stop"]);
 });
 
 test("the recovery deadline kills a Worker that is still stopping", async (t) => {
-  const run = await rig(t, { old: "stubborn", recoveryTimeoutMs: 300 });
+  const run = await rig(t, { old: "stubborn" });
   const record = run.inject();
+  await until("the Worker was told to stop", () => run.calls.includes("stop"));
+  run.passDeadline();
   await record.promise;
   assert.equal(record.status, "unknown");
   await until("the Worker is gone", () => !isAlive(run.first));
@@ -426,15 +446,17 @@ for (const [name, controls] of Object.entries(FAILED_STARTS))
     const record = run.inject();
     await assertUnknown(run, record);
     assert.equal(run.first.signalCode, "SIGTERM");
+    assert.ok(record.settledAtMs < run.trigger.recoveryDeadlineMs);
   });
 
 test("a new Worker that is never ready is killed at the recovery deadline", async (t) => {
-  const run = await rig(t, { next: "silent", recoveryTimeoutMs: 1500 });
+  const run = await rig(t, { next: "silent" });
   const record = run.inject();
   await until("a new process runs", () =>
     run.children[1]?.messages.includes("started"),
   );
   assert.equal(record.status, "pending");
+  run.passDeadline();
   await record.promise;
   assert.equal(record.status, "unknown");
   await until("no child is left", () => alive(run).length === 0);
@@ -442,20 +464,14 @@ test("a new Worker that is never ready is killed at the recovery deadline", asyn
 });
 
 test("a Worker that is ready too late is no success and does not stay", async (t) => {
-  // The clock passes the recovery deadline, but not that of the cleanup, while
-  // the check succeeds.
-  let late = 0;
+  // The clock passes the recovery deadline, but no timer has fired yet.
   const run = await rig(t, {
-    controls: ({ clock }) => {
-      const { now } = clock;
-      clock.now = () => now() + late;
-      return {
-        workerReady: async () => {
-          late = 31_000;
-          return true;
-        },
-      };
-    },
+    controls: ({ clock }) => ({
+      workerReady: async () => {
+        clock.aheadMs = 60_000;
+        return true;
+      },
+    }),
   });
   await assertUnknown(run, run.inject());
 });
@@ -477,16 +493,25 @@ test("a fault cancelled before its dispatch leaves the Worker running", async (t
   assert.deepEqual(alive(run), [run.first]);
 });
 
-test("nothing starts beside a running Worker, or after the injection ended", async (t) => {
+test("nothing starts beside a running Worker, or stops or starts after the injection ended", async (t) => {
   const run = await rig(t);
-  const { start } = run.workers.worker_restart;
+  const { start, stop } = run.workers.worker_restart;
   const ending = new AbortController();
-  const trigger = schedule(run.clock.now(), 30_000);
-  const context = { claimId: "claim", signal: ending.signal };
+  const trigger = schedule(run.clock.now());
+  const context = {
+    claimId: "claim",
+    signal: ending.signal,
+    workerIdHash: hashOf(run.first),
+  };
   await assert.rejects(start(trigger, context), /old_worker_running/u);
+  ending.abort();
+  await assert.rejects(stop(trigger, context), {
+    name: "FaultExecutionCancelled",
+  });
+  await delay(50);
+  assert.deepEqual(alive(run), [run.first]);
   run.first.kill("SIGKILL");
   await once(run.first, "exit");
-  ending.abort();
   await assert.rejects(start(trigger, context), /injection_ended/u);
   assert.deepEqual(run.starts, []);
 });
@@ -496,9 +521,10 @@ test("the observers stop when the injection ends", async (t) => {
   const { exited, ready } = run.workers.worker_restart;
   const ending = new AbortController();
   const context = { claimId: "claim", signal: ending.signal };
-  const waiting = [exited(null, context), ready(null, context)];
+  const observe = () => [exited(null, context), ready(null, context)];
+  const waiting = observe();
   ending.abort();
-  for (const observed of waiting)
+  for (const observed of [...waiting, ...observe()])
     await assert.rejects(observed, /injection_ended/u);
 });
 

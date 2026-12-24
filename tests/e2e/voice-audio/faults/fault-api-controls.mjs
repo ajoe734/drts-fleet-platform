@@ -23,7 +23,6 @@ const closedByCaller = ({ readableEnded, errored }) =>
   readableEnded || errored?.code === "ECONNRESET";
 
 function send(res, { statusCode, headers, body }) {
-  if (res.destroyed) return;
   res.statusCode = statusCode;
   for (const [name, value] of Object.entries(headers))
     res.setHeader(name, value);
@@ -72,7 +71,7 @@ export function createApiFaultControls({
       const { pathname } = new URL(url, "http://127.0.0.1");
       const { kind, session_id } = classifyVoiceApiEndpoint(method, pathname);
       if (kind !== "tool_execution") return null;
-      if (result.statusCode < 200 || result.statusCode > 299) return null;
+      if (Math.trunc(result.statusCode / 100) !== 2) return null;
       const { toolCall, trustedContext } = JSON.parse(body);
       const operationRef = JSON.parse(result.body).data.data.operation_ref;
       if (toolCall.name !== TOOL || !text(operationRef)) return null;
@@ -84,7 +83,7 @@ export function createApiFaultControls({
         toolCallIdHash: hashId("tool_call", trustedContext.providerCallId),
         operationRef,
       };
-      return text(reply.callIdHash) ? Object.freeze(reply) : null;
+      return text(reply.callIdHash) ? reply : null;
     } catch {
       return null; // Not a reply of this shape, so not one to hold.
     }
@@ -140,7 +139,6 @@ export function createApiFaultControls({
   function claimOf(claimId, signal) {
     if (claims.has(claimId)) return claims.get(claimId);
     const claim = { key: null, gaveUp: Promise.withResolvers() };
-    claim.gaveUp.promise.catch(() => {}); // Also when nobody observes it.
     claims.set(claimId, claim);
     const end = () => {
       claims.delete(claimId);

@@ -52,21 +52,17 @@ export function createWorkerFaultControls({
   }
 
   /** Rejects when the injection ends before `work` has settled. */
-  async function during(signal, work) {
+  function during(signal, work) {
     const ended = Promise.withResolvers();
     const end = () => ended.reject(new Error("injection_ended"));
-    signal.addEventListener("abort", end, { once: true });
     if (signal.aborted) end();
-    try {
-      return await Promise.race([ended.promise, work]);
-    } finally {
-      signal.removeEventListener("abort", end);
-    }
+    else signal.addEventListener("abort", end, { once: true });
+    return Promise.race([ended.promise, work]);
   }
 
-  async function kill(tracked) {
-    if (!hasExited(tracked)) tracked.child.kill("SIGKILL");
-    await tracked.exitedAtMs;
+  async function kill({ child, exitedAtMs }) {
+    child.kill("SIGKILL"); // Does nothing if it has ended already.
+    await exitedAtMs;
   }
 
   function launch() {
@@ -139,7 +135,6 @@ export function createWorkerFaultControls({
           const { workerIdHash } = next;
           if (
             isReady !== true ||
-            hasExited(next) ||
             workerIdHash === old.workerIdHash ||
             atMs >= recoveryDeadlineMs
           )
