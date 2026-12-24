@@ -20,7 +20,7 @@ import {
   withBookableTime,
 } from "@drts/passenger-client";
 import { AuthAlert, P5Btn, P5 } from "../auth/ui";
-import { P5Icon, P5Map, P5RouteFare } from "../p5-ui";
+import { P5Icon, P5Map, P5RouteFare, P5Title } from "../p5-ui";
 import { BookingForm, type BookingDraft } from "./booking-form";
 import { FeeDisclosure } from "./disclosure";
 import { BookingConfirmationSheet } from "./confirmation-sheet";
@@ -993,7 +993,7 @@ export function BookingScreen({
   }
   const view = currentView();
   return (
-    <PlanScreen title={view.title} right={view.right} overlay={view.overlay}>
+    <PlanScreen title={<P5Title>{view.title}</P5Title>} right={view.right} overlay={view.overlay}>
       {view.body}
     </PlanScreen>
   );

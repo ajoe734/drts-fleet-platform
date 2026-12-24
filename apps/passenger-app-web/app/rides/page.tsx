@@ -10,6 +10,7 @@ import { isDemoMode } from "../../lib/demo/store";
 import {
   P5Phone,
   P5Header,
+  P5Title,
   P5Card,
   P5Btn,
   P5Icon,
@@ -121,19 +122,23 @@ export default function RidesListPage() {
 
   if (loading) {
     return (
-      <div style={{ padding: 20, color: passengerChrome.text }}>
-        {t.Loading}
+      <div style={{ color: passengerChrome.text }}>
+        <P5Header status={<P5Title>{t.RideHistory}</P5Title>} order="" />
+        <div style={{ padding: 20 }}>{t.Loading}</div>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div style={{ padding: 20, color: passengerChrome.text }}>
-        <p>{error}</p>
-        <button onClick={loadInitial} style={{ padding: "8px 16px" }}>
-          {t.Retry}
-        </button>
+      <div style={{ color: passengerChrome.text }}>
+        <P5Header status={<P5Title>{t.RideHistory}</P5Title>} order="" />
+        <div style={{ padding: 20 }}>
+          <p>{error}</p>
+          <button onClick={loadInitial} style={{ padding: "8px 16px" }}>
+            {t.Retry}
+          </button>
+        </div>
       </div>
     );
   }
@@ -152,7 +157,7 @@ export default function RidesListPage() {
         }}
       >
         <P5Phone url="ride.smarttransport.tw/rides">
-          <P5Header status="行程紀錄" order="" />
+          <P5Header status={<P5Title>行程紀錄</P5Title>} order="" />
           <div
             style={{
               padding: "32px 14px",
@@ -196,7 +201,7 @@ export default function RidesListPage() {
       }}
     >
       <P5Phone url="ride.smarttransport.tw/rides">
-        <P5Header status={t.RideHistory} order="" />
+        <P5Header status={<P5Title>{t.RideHistory}</P5Title>} order="" />
         <div style={{ padding: "16px 0", flex: 1, overflowY: "auto" }}>
           {active.map((ride) => (
             <P5Card
