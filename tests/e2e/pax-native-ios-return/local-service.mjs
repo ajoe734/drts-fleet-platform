@@ -3,8 +3,9 @@
  * simulator check: sign-in, the payment method list, the card binding session
  * and a simulated 3DS page. It also records the order of every request.
  *
- * The page that sends the passenger back to the App is NOT made here. Requests
- * for the passenger web site are passed to the built apps/passenger-app-web.
+ * The pages that send the passenger back to the App, after a payment and after
+ * a Google sign-in, are NOT made here. Requests for the passenger web site are
+ * passed to the built apps/passenger-app-web.
  *
  * Everything is synthetic. No request leaves this machine: run-simulator.sh
  * maps the card SDK's host names to loopback, and this file answers for them.
@@ -19,6 +20,10 @@ export const TASK_ID =
   "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5";
 export const PARENT_TASK_ID =
   "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123";
+export const GOOGLE_TASK_ID =
+  "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV";
+export const GOOGLE_PARENT_TASK_ID =
+  "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123";
 
 export const HOSTS = Object.freeze({
   api: "api.pax-ios.test",
@@ -44,10 +49,24 @@ const API = "/api/passenger-app";
 const ORDER_RESULT_PATH = `${API}/payment-methods/ecpay/order-result`;
 const RETURN_PAGE_PATH = "/account/payment-methods";
 const PASSENGER_ID = "sim-passenger-1";
+const GOOGLE_PAGE_PATH = "/google/authorize";
+const GOOGLE_RETURN_PATH = "/auth/callback/google";
+/** A Google web client returns to a registered HTTPS address, never to an App. */
+export const GOOGLE_REDIRECT_URI = `https://${HOSTS.web}${GOOGLE_RETURN_PATH}`;
+/** Must stay equal to the API's encodeNativePassengerOAuthState (tested). */
+export const encodeGoogleState = (rawState) =>
+  `drtspassenger.${Buffer.from(OAUTH_CALLBACK_URI).toString("base64url")}.${rawState}`;
 
 /**
  * `cardAppears` decides whether finishing 3DS adds the card to the server's
  * list. The 3DS answer itself always claims success when the passenger finishes.
+ *
+ * `blockReturnScripts` adds one header to the formal Google return page, so its
+ * script cannot open the App and only the page's own link is left. When the
+ * script works the page closes at once and that link could never be tapped.
+ *
+ * The Google scenarios come last and sign out first: the ones before them share
+ * the sign-in of `login_return`.
  */
 export const SCENARIOS = Object.freeze({
   cold_start_signed_out: {
@@ -89,6 +108,19 @@ export const SCENARIOS = Object.freeze({
     acceptance: "App 已結束時由付款返回連結冷啟動（已登入）",
     check: checkColdStartSignedIn,
   },
+  google_login_return: {
+    acceptance: "Google 登入經正式 HTTPS 回呼頁自動返回 App 並完成登入",
+    check: checkGoogleLoginReturn,
+  },
+  google_manual_return: {
+    acceptance: "回呼頁沒有自動返回時，點頁面上的連結可返回 App 並完成登入",
+    blockReturnScripts: true,
+    check: checkGoogleManualReturn,
+  },
+  google_cancelled: {
+    acceptance: "在 Google 取消後仍在登入畫面、沒有工作階段且可再次登入",
+    check: checkGoogleCancelled,
+  },
 });
 
 /* ------------------------------------------------------------------ checks */
@@ -104,7 +136,16 @@ const isBind = (event) =>
   event.path === `${API}/payment-methods`;
 const isPage = (host) => (event) => event.host === host && event.status === 200;
 const isThreeDsPage = isPage(HOSTS.threeDs);
-const isLoginPage = isPage(HOSTS.login);
+const isLoginPage = (event) =>
+  isPage(HOSTS.login)(event) && event.path === "/authorize";
+const isGooglePage = (event) =>
+  isPage(HOSTS.login)(event) && event.path === GOOGLE_PAGE_PATH;
+const isGoogleReturnPage = (event) =>
+  isPage(HOSTS.web)(event) && event.path === GOOGLE_RETURN_PATH;
+const isGoogleStart = (event) =>
+  event.caller === "app" &&
+  event.path === `${API}/auth/oauth/google/start` &&
+  event.status === 200;
 const isReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
 
@@ -121,6 +162,11 @@ function hasColdStarted(own) {
   );
 }
 const hasSent = (isWanted) => (own) => own.some(isWanted);
+/** A second Google sign-in must not be satisfied by the pages of the first. */
+const hasSentForLastGoogleSignIn = (isWanted) => (own) => {
+  const start = own.findLastIndex(isGoogleStart);
+  return start !== -1 && own.slice(start).some(isWanted);
+};
 
 /**
  * What the flow waits for through `/wait/<name>` instead of on the screen,
@@ -134,6 +180,8 @@ const WAITS = Object.freeze({
   card_form: hasSent(isPage(HOSTS.cardSdk)),
   three_ds_page: hasSent(isThreeDsPage),
   return_page: hasSent(isReturnPage),
+  google_page: hasSentForLastGoogleSignIn(isGooglePage),
+  google_return_page: hasSentForLastGoogleSignIn(isGoogleReturnPage),
   cold_start: hasColdStarted,
 });
 
@@ -318,6 +366,122 @@ function checkLoginReturn(events) {
   );
   return finish(read, { start, page, callback, account });
 }
+/** The five requests of one Google sign-in, all of the same transaction. */
+function readGoogleSignIn(read, after) {
+  const start = read.need(
+    "Google sign-in started by the App",
+    after,
+    isGoogleStart,
+  );
+  const next = (what, before, matches) =>
+    read.need(
+      what,
+      before,
+      (event) => matches(event) && event.note?.login === start.note.login,
+    );
+  const page = next(
+    "simulated Google page opened in the browser",
+    start,
+    isGooglePage,
+  );
+  const returnPage = next(
+    "formal /auth/callback/google page with a code",
+    page,
+    (event) => isGoogleReturnPage(event) && event.note.result === "code",
+  );
+  const exchange = next(
+    "App exchanged the returned code",
+    returnPage,
+    (event) =>
+      event.caller === "app" &&
+      event.path === `${API}/auth/oauth/google/callback` &&
+      event.status === 200,
+  );
+  const account = next(
+    "App read the account after signing in",
+    exchange,
+    (event) =>
+      event.caller === "app" &&
+      event.method === "GET" &&
+      event.path === `${API}/me` &&
+      event.status === 200,
+  );
+  return { start, page, returnPage, exchange, account };
+}
+const isReturnLinkTap = (event) =>
+  event.caller === "flow" && event.path === "google_return_tap";
+
+/** Nothing was tapped on the formal page, so its script opened the App. */
+function checkGoogleLoginReturn(events) {
+  const read = reader(events);
+  const signedOut = read.mark("google_signed_out");
+  const signIn = readGoogleSignIn(read, signedOut);
+  if (events.some(isReturnLinkTap))
+    read.problems.push("the link was tapped, so the return was not automatic");
+  return finish(read, { signedOut, ...signIn });
+}
+/** The page's script was blocked, so the link the passenger tapped did it. */
+function checkGoogleManualReturn(events) {
+  const read = reader(events);
+  const signedOut = read.mark("google_signed_out");
+  const signIn = readGoogleSignIn(read, signedOut);
+  const tap = read.mark("google_return_tap");
+  const { returnPage, exchange } = signIn;
+  if (returnPage && returnPage.note.scripts !== "blocked")
+    read.problems.push("the return page could still open the App by itself");
+  if (returnPage && tap && tap.seq < returnPage.seq)
+    read.problems.push("the link was tapped before the return page loaded");
+  if (exchange && tap && exchange.seq < tap.seq)
+    read.problems.push("the App signed in before the link was tapped");
+  return finish(read, { signedOut, ...signIn, tap });
+}
+function checkGoogleCancelled(events) {
+  const read = reader(events);
+  const signedOut = read.mark("google_signed_out");
+  const start = read.need(
+    "Google sign-in started by the App",
+    signedOut,
+    isGoogleStart,
+  );
+  const page = read.need(
+    "simulated Google page opened in the browser",
+    start,
+    (event) => isGooglePage(event) && event.note.login === start.note.login,
+  );
+  const returnPage = read.need(
+    "formal /auth/callback/google page with access_denied",
+    page,
+    (event) =>
+      isGoogleReturnPage(event) &&
+      event.note.result === "access_denied" &&
+      event.note.login === start.note.login,
+  );
+  const shown = read.mark("google_cancel_shown");
+  if (returnPage && shown && shown.seq < returnPage.seq)
+    read.problems.push("the sign-in screen was read before the cancellation");
+  const usesSession = (event) =>
+    event.caller === "app" &&
+    [
+      `${API}/auth/oauth/google/callback`,
+      `${API}/auth/refresh`,
+      `${API}/me`,
+    ].includes(event.path);
+  if (shown && read.between(signedOut, shown, usesSession).length > 0)
+    read.problems.push("the App asked for a session after the cancellation");
+  const again = readGoogleSignIn(read, shown);
+  return finish(read, {
+    signedOut,
+    start,
+    page,
+    returnPage,
+    shown,
+    startAgain: again.start,
+    pageAgain: again.page,
+    returnPageAgain: again.returnPage,
+    exchange: again.exchange,
+    account: again.account,
+  });
+}
 /** Changing to the payment screen always reads the list; staying put does not. */
 function checkRunningLinks(events) {
   const read = reader(events);
@@ -401,7 +565,25 @@ export function checkScenario(name, events) {
 
 /* ----------------------------------------------------------------- receipt */
 
-/** The two external checks stay unverified whatever this run shows. */
+/**
+ * How the formal page brought the passenger back. Each way is read only from its
+ * own scenario, so a tapped link never counts as an automatic return.
+ */
+function readGoogleReturn(name, events, byTap) {
+  const { sequence } = checkScenario(name, events);
+  if (sequence.returnPage === null) return "not_tested";
+  if (sequence.exchange === null) return "did_not_return";
+  const tapped = events.some(
+    (event) =>
+      event.scenario === name &&
+      isReturnLinkTap(event) &&
+      event.seq < sequence.exchange,
+  );
+  if (tapped === byTap) return "returned";
+  return byTap ? "not_tested" : "did_not_return";
+}
+
+/** The external checks stay unverified whatever this run shows. */
 export function buildReceipt({ build, ui, events }) {
   const scenarios = Object.keys(SCENARIOS).map((name) => {
     const server = checkScenario(name, events);
@@ -429,11 +611,19 @@ export function buildReceipt({ build, ui, events }) {
     },
     simulated: [
       "passenger API",
-      "sign-in provider",
+      "LINE sign-in",
+      "Google sign-in",
       "ECPay card SDK",
       "3DS page",
     ],
     scenarios,
+    google: {
+      task: GOOGLE_TASK_ID,
+      parentTask: GOOGLE_PARENT_TASK_ID,
+      automaticReturn: readGoogleReturn("google_login_return", events, false),
+      returnByLink: readGoogleReturn("google_manual_return", events, true),
+      note: "returnByLink: the local service blocked the page's scripts with one added header; page and link come from the production build.",
+    },
     observations: {
       coldLoginLinkShowsUnmatchedRoute: events.some(
         (event) =>
@@ -443,6 +633,8 @@ export function buildReceipt({ build, ui, events }) {
     notVerified: {
       physicalDevice: "unverified",
       ecpayStage: "unverified",
+      googleRegistration: "unverified",
+      production: "unverified",
     },
     passed: scenarios.every((scenario) => scenario.passed),
   };
@@ -489,8 +681,9 @@ export function createLocalService({
   const cards = [];
   const transactions = new Map();
   const logins = new Map();
-  const accessTokens = new Set();
-  const refreshTokens = new Set();
+  // Token to the sign-in it came from.
+  const accessTokens = new Map();
+  const refreshTokens = new Map();
   const newId = (prefix) => `${prefix}-${randomBytes(12).toString("hex")}`;
 
   function record(caller, request, url, host) {
@@ -523,12 +716,71 @@ export function createLocalService({
       is_default: cards.length === 0,
     });
   }
-  function issueSession() {
+  function issueSession(login) {
     const access = newId("sim-access");
     const refresh = newId("sim-refresh");
-    accessTokens.add(access);
-    refreshTokens.add(refresh);
+    accessTokens.set(access, login);
+    refreshTokens.set(refresh, login);
     return { access_token: access, refresh_token: refresh };
+  }
+
+  /** One transaction per sign-in; any attempt uses it up, as in the API. */
+  function answerOAuth(provider, step, body, event) {
+    const fail = (status, code) => ({ status, body: { error: { code } } });
+    if (step === "start") {
+      if (
+        body?.provider !== provider ||
+        body.redirectUri !== OAUTH_CALLBACK_URI
+      )
+        return fail(400, "validation_error");
+      const rawState = newId("sim-state");
+      const login = {
+        number: logins.size + 1,
+        provider,
+        transactionId: newId("sim-login"),
+        state: provider === "google" ? encodeGoogleState(rawState) : rawState,
+        code: newId("sim-code"),
+        used: false,
+      };
+      logins.set(login.state, login);
+      event.note = { login: login.number };
+      const query = new URLSearchParams({ state: login.state });
+      if (provider === "google") query.set("redirect_uri", GOOGLE_REDIRECT_URI);
+      return {
+        status: 200,
+        body: {
+          data: {
+            auth_url: `https://${HOSTS.login}${provider === "google" ? GOOGLE_PAGE_PATH : "/authorize"}?${query}`,
+            transaction_id: login.transactionId,
+            expires_at: new Date(now().getTime() + 600_000).toISOString(),
+            state: login.state,
+          },
+        },
+      };
+    }
+    const login = [...logins.values()].find(
+      (one) => one.transactionId === body?.transactionId,
+    );
+    if (!login || login.used) return fail(401, "invalid_grant");
+    login.used = true;
+    event.note = { login: login.number };
+    if (
+      login.provider !== provider ||
+      body.provider !== provider ||
+      login.state !== body.state ||
+      login.code !== body.code
+    )
+      return fail(401, "invalid_grant");
+    return {
+      status: 200,
+      body: {
+        data: {
+          result: "logged_in",
+          drts_passenger_id: PASSENGER_ID,
+          ...issueSession(login),
+        },
+      },
+    };
   }
 
   /** Answers as the passenger API does: snake_case inside a data envelope. */
@@ -537,46 +789,20 @@ export function createLocalService({
     const fail = (status, code) => ({ status, body: { error: { code } } });
     const route = `${request.method} ${url.pathname}`;
     const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "");
-    const signedIn = Boolean(bearer && accessTokens.has(bearer[1]));
+    const session = bearer ? accessTokens.get(bearer[1]) : undefined;
+    const oauth =
+      /^POST .+\/auth\/oauth\/(google|line)\/(start|callback)$/.exec(route);
+    if (oauth) return answerOAuth(oauth[1], oauth[2], body, event);
 
     switch (route) {
       case `GET ${API}/auth/providers`:
-        return ok({ providers: ["line"] });
-      case `POST ${API}/auth/oauth/line/start`: {
-        if (body?.redirectUri !== OAUTH_CALLBACK_URI)
-          return fail(400, "validation_error");
-        const login = {
-          transactionId: newId("sim-login"),
-          state: newId("sim-state"),
-          code: newId("sim-code"),
-        };
-        logins.set(login.state, login);
-        return ok({
-          auth_url: `https://${HOSTS.login}/authorize?state=${login.state}`,
-          transaction_id: login.transactionId,
-          expires_at: new Date(now().getTime() + 600_000).toISOString(),
-          state: login.state,
-        });
-      }
-      case `POST ${API}/auth/oauth/line/callback`: {
-        const login = logins.get(body?.state);
-        logins.delete(body?.state);
-        if (
-          !login ||
-          login.code !== body.code ||
-          login.transactionId !== body.transactionId
-        )
-          return fail(400, "invalid_grant");
-        return ok({
-          result: "logged_in",
-          drts_passenger_id: PASSENGER_ID,
-          ...issueSession(),
-        });
-      }
-      case `POST ${API}/auth/refresh`:
+        return ok({ providers: ["google", "line"] });
+      case `POST ${API}/auth/refresh`: {
+        const login = refreshTokens.get(body?.refreshToken);
         if (!refreshTokens.delete(body?.refreshToken))
           return fail(401, "invalid_grant");
-        return ok(issueSession());
+        return ok(issueSession(login));
+      }
       case `POST ${API}/auth/logout`:
         refreshTokens.delete(body?.refreshToken);
         return ok({ success: true });
@@ -592,9 +818,10 @@ export function createLocalService({
         return ok({ status: "completed" });
       }
     }
-    if (!signedIn) return fail(401, "unauthorized");
+    if (!session) return fail(401, "unauthorized");
     switch (route) {
       case `GET ${API}/me`:
+        event.note = { login: session.number };
         return ok({
           account: {
             drts_passenger_id: PASSENGER_ID,
@@ -611,7 +838,7 @@ export function createLocalService({
           identities: [
             {
               drts_passenger_id: PASSENGER_ID,
-              provider: "line",
+              provider: session.provider,
               subject: "sim-subject",
               identity_id: "sim-identity-1",
             },
@@ -676,6 +903,21 @@ export function createLocalService({
     const event = url.pathname.startsWith("/_next/")
       ? null
       : record("browser", request, url, host);
+    let blockScripts = false;
+    if (event && url.pathname === GOOGLE_RETURN_PATH) {
+      const query = url.searchParams;
+      blockScripts = SCENARIOS[scenario]?.blockReturnScripts === true;
+      event.note = {
+        login: logins.get(query.get("state"))?.number ?? null,
+        result:
+          query.get("error") === "access_denied"
+            ? "access_denied"
+            : query.has("code")
+              ? "code"
+              : "other",
+        scripts: blockScripts ? "blocked" : "allowed",
+      };
+    }
     const upstream = http.request(
       {
         host: "127.0.0.1",
@@ -686,7 +928,13 @@ export function createLocalService({
       },
       (answer) => {
         if (event) event.status = answer.statusCode;
-        response.writeHead(answer.statusCode, answer.rawHeaders);
+        // A second policy can only take away; the site's own stays in force.
+        response.writeHead(answer.statusCode, [
+          ...answer.rawHeaders,
+          ...(blockScripts
+            ? ["Content-Security-Policy", "script-src 'none'"]
+            : []),
+        ]);
         answer.pipe(response);
       },
     );
@@ -711,9 +959,30 @@ export function createLocalService({
       return send(response, event, 200, script, "window.jQuery=window.$={};");
     if (host === HOSTS.cardSdk && url.pathname === "/Scripts/sdk-1.0.0.js")
       return send(response, event, 200, script, CARD_SDK_SCRIPT);
+    if (host === HOSTS.login && url.pathname === GOOGLE_PAGE_PATH) {
+      const login = logins.get(url.searchParams.get("state"));
+      const redirectUri = url.searchParams.get("redirect_uri");
+      // Google shows this to the passenger instead of returning anywhere.
+      if (login?.provider !== "google" || redirectUri !== GOOGLE_REDIRECT_URI)
+        return send(response, event, 400, html, "redirect_uri_mismatch");
+      event.note = { login: login.number };
+      const answer = (result, label) =>
+        `<a href="${escapeHtml(`${redirectUri}?${new URLSearchParams({ ...result, state: login.state })}`)}">${label}</a>`;
+      return send(
+        response,
+        event,
+        200,
+        html,
+        page(
+          "模擬 Google 登入（非 Google）",
+          answer({ code: login.code }, "以測試帳號登入") +
+            answer({ error: "access_denied" }, "取消登入"),
+        ),
+      );
+    }
     if (host === HOSTS.login && url.pathname === "/authorize") {
       const login = logins.get(url.searchParams.get("state"));
-      if (login)
+      if (login?.provider === "line")
         return send(
           response,
           event,
