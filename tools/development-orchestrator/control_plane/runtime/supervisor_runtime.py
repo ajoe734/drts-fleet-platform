@@ -1562,6 +1562,19 @@ def attach_workspace_metadata(
         "you started. Hand a step to a person only for a physical device, a payment authorization or a "
         "person's own identity, and state which automated check you tried first.\n"
     )
+    repair_root = str(workspace_root) if workspace_root != canonical_root else "<worktree-path>"
+    node_deps_notice = (
+        "- Node dependencies: run `python3 tools/development-orchestrator/bin/ensure-local-node-modules.py "
+        f"repair --root {repair_root}` ONLY if a Node check fails with unresolved modules or this task "
+        "modified dependencies (skip for docs-only or Python-only work to save disk). "
+        "Before running repair, check `df -h /` (and `df -BM --output=avail /`); if available space is "
+        "below 20G (20480M), stop and report instead of installing. "
+        "Do NOT run `pnpm install` directly in a worktree that still has legacy symlinked `node_modules`. "
+        "`packages/control-plane-auth` exports only `dist/`, so before running typecheck/tests on packages "
+        "that depend on `@drts/control-plane-auth` (such as `apps/api` or `apps/passenger-app-web`), build it "
+        "first with `pnpm --filter @drts/control-plane-auth build` (or `pnpm --filter \"<app>^...\" build` / "
+        "`turbo run typecheck`).\n"
+    )
     is_reviewer = task_role_for_dispatch_reason(request.reason) == "reviewer"
     status_cli = task_board_cli_path()
     task_payload = request.metadata.get("task")
@@ -1608,6 +1621,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_source == "unresolvable_pinned_candidate":
         # The task locked a candidate_sha we could not resolve to any local
@@ -1625,6 +1639,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root != canonical_root:
         # `branch` is actually the resolved candidate commit here (see
@@ -1640,6 +1655,7 @@ def attach_workspace_metadata(
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root == canonical_root:
         notice = (
@@ -1649,6 +1665,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and branch:
         if workspace_root == canonical_root:
@@ -1666,6 +1683,7 @@ def attach_workspace_metadata(
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             "- Do not `git switch` the canonical root for task code; use the assigned cwd/branch.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif mode == "coordination" and workspace_root != canonical_root:
         notice = (
@@ -1676,6 +1694,7 @@ def attach_workspace_metadata(
             "do not infer live status from this worktree's checked-out copy.\n"
             "- Do not edit product code from a coordination run.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     else:
         return

@@ -252,6 +252,30 @@ describe("SR-LIVE-FINANCE-001-DEV-2 evidence loader: input", () => {
     );
   });
 
+  it("lists every item separately, with and without submitted scenarios", () => {
+    const categories = {
+      issuerEligibility: "missing_issuer_contract_or_evidence",
+      paymentRecovery: "missing_payment_recovery_evidence",
+      refund: "not_recorded",
+      erpReconciliation: "missing_erp_contract_or_receipt",
+    };
+    const nothing = load(undefined, undefined).items;
+    const bundle = load(writeEvidence(buildLiveShapedBundle()), CANDIDATE_SHA);
+
+    expect(nothing).toMatchObject(categories);
+    expect(bundle.items).toMatchObject(categories);
+    for (const scenario of SR_LIVE_FINANCE_PAYMENT_SCENARIOS) {
+      expect(nothing.scenarios[scenario]).toEqual({
+        status: "missing",
+        codes: [`missing_scenario:${scenario}`],
+      });
+      expect(bundle.items.scenarios[scenario]).toEqual({
+        status: "correlated_offline",
+        codes: [],
+      });
+    }
+  });
+
   it("reports only the missing file when the candidate SHA is provided", () => {
     for (const [file, code] of [
       [undefined, "evidence_path_not_provided"],

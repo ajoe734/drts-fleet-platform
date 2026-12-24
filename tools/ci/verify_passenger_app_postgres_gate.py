@@ -5,10 +5,10 @@ from pathlib import Path
 import sys
 
 PREFIX = "tests/unit/pax-qa-20261009/"
-# Source-derived collection after V0126 policy cases: 117 native PG + 38 HTTP + 1 adapter.
+# Source-derived collection after V0126 policy cases: 122 native PG + 38 HTTP + 1 adapter.
 EXPECTED = {
     PREFIX + "account-auth-fare-http.test.ts": 13,
-    PREFIX + "account-session.postgres.test.ts": 13,
+    PREFIX + "account-session.postgres.test.ts": 18,
     PREFIX + "booking-history.postgres.test.ts": 5,
     PREFIX + "fare-quote.postgres.test.ts": 15,
     PREFIX + "otp-oauth.postgres.test.ts": 22,
@@ -85,7 +85,7 @@ def main(paths):
         print("ERROR: " + error)
     if errors:
         return 1
-    print("Passenger App QA: 9 suites; native PG=117; HTTP=38; business=155; adapter=1; total=156; failed=0; skipped=0")
+    print("Passenger App QA: 9 suites; native PG=122; HTTP=38; business=160; adapter=1; total=161; failed=0; skipped=0")
     return 0
 
 

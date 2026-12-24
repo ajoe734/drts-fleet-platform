@@ -38,6 +38,9 @@ describe("production deletion transaction guard (database replies mocked; no PG 
     expect(f.calls.map((c) => c.sql)).toContain("ROLLBACK");
     expect(f.calls.map((c) => c.sql)).not.toContain("COMMIT");
     expect(f.calls.some((c) => c.sql.includes("status='deleted'"))).toBe(false);
+    expect(
+      f.calls.some((c) => c.sql.includes("iam.phase1_passenger_push_devices")),
+    ).toBe(false);
     const guard = f.calls.find((c) =>
       c.sql.includes("FROM passenger.booking_histories"),
     );
@@ -54,11 +57,19 @@ describe("production deletion transaction guard (database replies mocked; no PG 
       await tx.anonymize("synthetic_owner", "2026-10-11T08:00:00Z");
     });
     expect(f.calls.at(-1)?.sql).toBe("COMMIT");
+    const writes = f.calls.filter(
+      (c) => c.sql.startsWith("UPDATE") || c.sql.startsWith("DELETE"),
+    );
+    expect(writes).toHaveLength(5);
     expect(
-      f.calls.filter(
-        (c) => c.sql.startsWith("UPDATE") || c.sql.startsWith("DELETE"),
-      ),
-    ).toHaveLength(4);
+      writes.map((c) => c.sql.match(/^(?:UPDATE|DELETE FROM)\s+(\S+)/)?.[1]),
+    ).toEqual([
+      "passenger.sessions",
+      "passenger.accounts",
+      "passenger.logins",
+      "passenger.sessions",
+      "iam.phase1_passenger_push_devices",
+    ]);
     expect(
       f.calls.some((c) => /^(UPDATE|DELETE).*billing\./s.test(c.sql)),
     ).toBe(false);
@@ -75,6 +86,9 @@ describe("production deletion transaction guard (database replies mocked; no PG 
         await tx.anonymize("synthetic_owner", "2026-10-11T08:00:00Z");
       }),
     ).rejects.toMatchObject({ code: "pending_payment_block" });
+    expect(
+      f.calls.some((c) => c.sql.includes("iam.phase1_passenger_push_devices")),
+    ).toBe(false);
     expect(f.calls.at(-1)?.sql).toBe("ROLLBACK");
   });
 });

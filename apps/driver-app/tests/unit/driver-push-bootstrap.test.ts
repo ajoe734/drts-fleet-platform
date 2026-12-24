@@ -70,6 +70,8 @@ vi.mock("@react-native-firebase/messaging", () => {
     requestPermission: async () => (native.permission.granted ? 1 : 0),
     isDeviceRegisteredForRemoteMessages: () => true,
     registerDeviceForRemoteMessages: async () => undefined,
+    getInitialNotification: async () => null,
+    onNotificationOpenedApp: () => () => undefined,
   };
 });
 

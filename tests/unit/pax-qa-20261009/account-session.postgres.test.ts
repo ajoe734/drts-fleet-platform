@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { inspect } from "node:util";
 import {
   afterAll,
   afterEach,
@@ -12,7 +13,11 @@ import {
 import { PassengerAccountRepository } from "../../../apps/api/src/modules/passenger-app/account/passenger-account.repository";
 import { PassengerAccountService } from "../../../apps/api/src/modules/passenger-app/account/passenger-account.service";
 import { PassengerJwtService } from "../../../apps/api/src/common/auth/passenger-jwt.service";
+import { PassengerPushService } from "../../../apps/api/src/modules/passenger-app/push/passenger-push.service";
+import { PassengerPushDevicesRepository } from "../../../apps/api/src/modules/passenger-push-devices/passenger-push-devices.repository";
+import { PassengerPushDevicesService } from "../../../apps/api/src/modules/passenger-push-devices/passenger-push-devices.service";
 import {
+  DiagnosedDatabaseService,
   hostedPaymentEnabled,
   PaymentPostgresHarness,
   accountSigningFixture,
@@ -409,6 +414,439 @@ describe.skipIf(!hostedPaymentEnabled)(
       expect(before.sessions[0]!.refresh_token_hash).toBe(
         createHash("sha256").update(f.session.refreshToken).digest("hex"),
       );
+    });
+
+    async function pushDevicesFor(owner: string) {
+      return (
+        await h.pool!.query(
+          "SELECT device_id, drts_passenger_id, status, status_reason, token, updated_at FROM iam.phase1_passenger_push_devices WHERE drts_passenger_id=$1 ORDER BY device_id",
+          [owner],
+        )
+      ).rows;
+    }
+
+    async function waitForAccountLockWaiter() {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const res = await h.pool!.query(
+          `SELECT pid FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND wait_event_type = 'Lock'
+             AND query LIKE '%passenger.accounts%'
+             AND array_length(pg_blocking_pids(pid), 1) > 0`,
+        );
+        if (res.rows.length > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(
+        "Timed out waiting for concurrent query to block on passenger.accounts row lock.",
+      );
+    }
+
+    function pushBody(token: string) {
+      return {
+        platform: "ios" as const,
+        provider: "fcm_v1" as const,
+        app_id: "com.cctechsupport.drts.passenger",
+        app_version: "0.1.0",
+        token,
+        notification_consent_version: "qa-consent-v1",
+      };
+    }
+
+    it("account deletion revokes all active push devices in the same transaction while preserving tokens, device history, other passengers, and trip/payment/complaint records", async () => {
+      const ownerA = await h.authenticatedAccount();
+      const ownerB = await h.authenticatedAccount();
+      const devicesRepo = new PassengerPushDevicesRepository(h.database);
+      const devicesService = new PassengerPushDevicesService(devicesRepo);
+      const pushService = new PassengerPushService(
+        h.accounts,
+        devicesService,
+        h.database,
+      );
+
+      const devA1 = await pushService.register(
+        ownerA.identity,
+        pushBody("qa-token-a1"),
+      );
+      const devA2 = await pushService.register(
+        ownerA.identity,
+        pushBody("qa-token-a2"),
+      );
+      const devARevoked = await pushService.register(
+        ownerA.identity,
+        pushBody("qa-token-a-revoked"),
+      );
+      const devAInvalid = await pushService.register(
+        ownerA.identity,
+        pushBody("qa-token-a-invalid"),
+      );
+      const devB = await pushService.register(
+        ownerB.identity,
+        pushBody("qa-token-b"),
+      );
+      await devicesRepo.revokeDevice(devARevoked.deviceId, "logout");
+      await devicesRepo.invalidateDevice(
+        devAInvalid.deviceId,
+        "provider_invalid",
+      );
+
+      const event = await h.receiptTrip(ownerA.owner, true);
+      const services = await h.receiptServices();
+      await services.certificates.writeCompletedTrip({
+        ...event,
+        e04Snapshot: structuredClone(simulatedE04),
+      });
+      await services.passengerComplaints.create(
+        ownerA.owner,
+        event.orderId,
+        {
+          rideId: event.orderId,
+          category: "service",
+          content: "QA complaint retained after deletion",
+          contactConsent: true,
+        },
+        "qa-del-push-complaint",
+      );
+
+      const beforeDevicesA = await pushDevicesFor(ownerA.owner);
+      const beforeDevicesB = await pushDevicesFor(ownerB.owner);
+      const beforeReceipts = await h.receiptState(event.orderId);
+      const beforePayments = (
+        await h.pool!.query(
+          "SELECT * FROM billing.multi_taxi_passenger_payments WHERE order_id=$1",
+          [event.orderId],
+        )
+      ).rows;
+      const beforeBookings = (
+        await h.pool!.query(
+          "SELECT * FROM passenger.booking_histories WHERE drts_passenger_id=$1",
+          [ownerA.owner],
+        )
+      ).rows;
+
+      await h.accounts.deleteAccount(ownerA.identity);
+
+      const afterDevicesA = new Map(
+        (await pushDevicesFor(ownerA.owner)).map((row) => [row.device_id, row]),
+      );
+      expect(afterDevicesA.size).toBe(4);
+      for (const [deviceId, token] of [
+        [devA1.deviceId, "qa-token-a1"],
+        [devA2.deviceId, "qa-token-a2"],
+      ] as const) {
+        const before = beforeDevicesA.find(
+          (row) => row.device_id === deviceId,
+        )!;
+        const after = afterDevicesA.get(deviceId)!;
+        expect(after).toMatchObject({
+          status: "revoked",
+          status_reason: "account_deleted",
+          token,
+        });
+        expect(new Date(after.updated_at).getTime()).toBeGreaterThanOrEqual(
+          new Date(before.updated_at).getTime(),
+        );
+      }
+      expect(afterDevicesA.get(devARevoked.deviceId)).toMatchObject({
+        status: "revoked",
+        status_reason: "logout",
+        token: "qa-token-a-revoked",
+      });
+      expect(afterDevicesA.get(devAInvalid.deviceId)).toMatchObject({
+        status: "invalid",
+        status_reason: "provider_invalid",
+        token: "qa-token-a-invalid",
+      });
+      expect(await devicesRepo.resolveActiveDevices(ownerA.owner)).toEqual([]);
+
+      expect(await pushDevicesFor(ownerB.owner)).toEqual(beforeDevicesB);
+      expect(
+        (await devicesRepo.resolveActiveDevices(ownerB.owner)).map(
+          (d) => d.deviceId,
+        ),
+      ).toEqual([devB.deviceId]);
+
+      expect(await h.receiptState(event.orderId)).toEqual(beforeReceipts);
+      expect(
+        (
+          await h.pool!.query(
+            "SELECT * FROM billing.multi_taxi_passenger_payments WHERE order_id=$1",
+            [event.orderId],
+          )
+        ).rows,
+      ).toEqual(beforePayments);
+      expect(
+        (
+          await h.pool!.query(
+            "SELECT * FROM passenger.booking_histories WHERE drts_passenger_id=$1",
+            [ownerA.owner],
+          )
+        ).rows,
+      ).toEqual(beforeBookings);
+    });
+
+    it("unpaid deletion refusal rolls back and keeps all passenger push devices active", async () => {
+      const f = await h.authenticatedAccount();
+      const devicesRepo = new PassengerPushDevicesRepository(h.database);
+      const pushService = new PassengerPushService(
+        h.accounts,
+        new PassengerPushDevicesService(devicesRepo),
+        h.database,
+      );
+      const d1 = await pushService.register(f.identity, pushBody("qa-debt-1"));
+      const d2 = await pushService.register(f.identity, pushBody("qa-debt-2"));
+      await h.receiptTrip(f.owner, false);
+      const before = await pushDevicesFor(f.owner);
+
+      await expect(h.accounts.deleteAccount(f.identity)).rejects.toMatchObject({
+        code: "pending_payment_block",
+      });
+
+      expect(await pushDevicesFor(f.owner)).toEqual(before);
+      expect(
+        (await devicesRepo.resolveActiveDevices(f.owner))
+          .map((d) => d.deviceId)
+          .sort(),
+      ).toEqual([d1.deviceId, d2.deviceId].sort());
+    });
+
+    it("Facebook data deletion revokes all active push devices only when deleting the last login identity, while multi-identity unlink and ordinary logout keep devices unchanged", async () => {
+      const auth = h.authServices();
+      const devicesRepo = new PassengerPushDevicesRepository(h.database);
+      const pushService = new PassengerPushService(
+        h.accounts,
+        new PassengerPushDevicesService(devicesRepo),
+        h.database,
+      );
+
+      // (a) Sole Facebook identity deletion revokes all active push devices.
+      const soleSubject = "42420011";
+      const soleAccount = await h.accounts.findOrCreateByIdentity(
+        "facebook",
+        soleSubject,
+      );
+      const soleSession = await h.accounts.issueSession(
+        soleAccount.drtsPassengerId,
+        "QA FB UA",
+        { provider: "facebook", subject: soleSubject },
+      );
+      const soleIdentity = await h.accounts.authenticateAccessToken(
+        soleSession.accessToken,
+      );
+      expect(soleIdentity).not.toBeNull();
+      await pushService.register(soleIdentity, pushBody("qa-fb-sole-1"));
+      await pushService.register(soleIdentity, pushBody("qa-fb-sole-2"));
+      await auth.facebookDeletion.delete(
+        auth.signedFacebookDeletion(soleSubject),
+      );
+      const soleAfter = await pushDevicesFor(soleAccount.drtsPassengerId);
+      expect(soleAfter).toHaveLength(2);
+      for (const row of soleAfter) {
+        expect(row).toMatchObject({
+          status: "revoked",
+          status_reason: "account_deleted",
+        });
+        expect(row.token).toMatch(/^qa-fb-sole-/);
+      }
+
+      // (b) Multi-identity Facebook unlink leaves account and push device active.
+      const multi = await h.authenticatedAccount();
+      const multiFbSubject = "42420022";
+      await h.accounts.linkIdentity(multi.identity, "facebook", multiFbSubject);
+      const multiDevice = await pushService.register(
+        multi.identity,
+        pushBody("qa-fb-multi-1"),
+      );
+      await auth.facebookDeletion.delete(
+        auth.signedFacebookDeletion(multiFbSubject),
+      );
+      expect((await rows(multi.owner)).account.status).toBe("active");
+      expect(await pushDevicesFor(multi.owner)).toEqual([
+        expect.objectContaining({
+          device_id: multiDevice.deviceId,
+          status: "active",
+          status_reason: null,
+          token: "qa-fb-multi-1",
+        }),
+      ]);
+
+      // (c) Ordinary logout and logoutAll leave push device active.
+      const logoutUser = await h.authenticatedAccount();
+      const extraSession = await h.accounts.issueSession(logoutUser.owner);
+      const logoutDevice = await pushService.register(
+        logoutUser.identity,
+        pushBody("qa-logout-device"),
+      );
+      await h.accounts.logout(extraSession.refreshToken);
+      await h.accounts.logoutAll(logoutUser.identity);
+      expect(await pushDevicesFor(logoutUser.owner)).toEqual([
+        expect.objectContaining({
+          device_id: logoutDevice.deviceId,
+          status: "active",
+          status_reason: null,
+          token: "qa-logout-device",
+        }),
+      ]);
+    });
+
+    it("concurrent device registration and account deletion (delete locks account first) rejects registration with 401 unauthorized without token leakage and leaves no active device", async () => {
+      const f = await h.authenticatedAccount();
+      const rawToken = "qa-race-delete-first-sensitive-token";
+      const deleteDb = h.database as DiagnosedDatabaseService;
+      const peerAccountDb = h.peerDatabase();
+      const peerDeviceDb = h.peerDatabase() as DiagnosedDatabaseService;
+      const peerAccounts = new PassengerAccountService(
+        new PassengerAccountRepository(peerAccountDb),
+        new PassengerJwtService(),
+      );
+      const peerDevicesRepo = new PassengerPushDevicesRepository(peerDeviceDb);
+      const peerPush = new PassengerPushService(
+        peerAccounts,
+        new PassengerPushDevicesService(peerDevicesRepo),
+        peerDeviceDb,
+      );
+
+      let releaseDelete!: () => void;
+      const deleteHold = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+      let deleteLocked!: () => void;
+      const deleteLockedPromise = new Promise<void>((resolve) => {
+        deleteLocked = resolve;
+      });
+      let deletePromise: Promise<unknown> | undefined;
+      let triggeredDelete = false;
+      let observedDeleteLock = false;
+
+      deleteDb.leaseObserver = async (sql) => {
+        if (
+          !observedDeleteLock &&
+          sql.includes("FROM passenger.accounts") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          observedDeleteLock = true;
+          deleteLocked();
+          await Promise.race([
+            deleteHold,
+            new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+          ]);
+        }
+      };
+
+      peerDeviceDb.leaseObserver = async (sql) => {
+        if (!triggeredDelete && sql.includes("pg_advisory_xact_lock")) {
+          triggeredDelete = true;
+          deletePromise = h.accounts.deleteAccount(f.identity);
+          await Promise.race([
+            deleteLockedPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+          ]);
+        }
+      };
+
+      try {
+        const registerPromise = peerPush.register(
+          f.identity,
+          pushBody(rawToken),
+        );
+        await deleteLockedPromise;
+        await waitForAccountLockWaiter();
+        releaseDelete();
+
+        const [deleteResult, registerResult] = await Promise.allSettled([
+          deletePromise!,
+          registerPromise,
+        ]);
+        expect(deleteResult.status).toBe("fulfilled");
+        expect(registerResult.status).toBe("rejected");
+        const reason = (registerResult as PromiseRejectedResult).reason;
+        expect(reason).toMatchObject({ status: 401, code: "unauthorized" });
+        expect(inspect(reason)).not.toContain(rawToken);
+        expect((await rows(f.owner)).account.status).toBe("deleted");
+        expect(await pushDevicesFor(f.owner)).toEqual([]);
+      } finally {
+        releaseDelete();
+        delete deleteDb.leaseObserver;
+        delete peerDeviceDb.leaseObserver;
+      }
+    });
+
+    it("concurrent device registration and account deletion (register locks account first) commits registration then deletion revokes that device leaving no active device", async () => {
+      const f = await h.authenticatedAccount();
+      const rawToken = "qa-race-register-first-token";
+      const peerAccountDb = h.peerDatabase();
+      const peerDeviceDb = h.peerDatabase() as DiagnosedDatabaseService;
+      const peerAccounts = new PassengerAccountService(
+        new PassengerAccountRepository(peerAccountDb),
+        new PassengerJwtService(),
+      );
+      const peerDevicesRepo = new PassengerPushDevicesRepository(peerDeviceDb);
+      const peerPush = new PassengerPushService(
+        peerAccounts,
+        new PassengerPushDevicesService(peerDevicesRepo),
+        peerDeviceDb,
+      );
+
+      let releaseRegister!: () => void;
+      const registerHold = new Promise<void>((resolve) => {
+        releaseRegister = resolve;
+      });
+      let registerLocked!: () => void;
+      const registerLockedPromise = new Promise<void>((resolve) => {
+        registerLocked = resolve;
+      });
+      let deletePromise: Promise<unknown> | undefined;
+      let observedAccountLock = false;
+
+      peerDeviceDb.leaseObserver = async (sql) => {
+        if (
+          !observedAccountLock &&
+          sql.includes("FROM passenger.accounts") &&
+          sql.includes("FOR UPDATE")
+        ) {
+          observedAccountLock = true;
+          deletePromise = h.accounts.deleteAccount(f.identity);
+          registerLocked();
+          await Promise.race([
+            registerHold,
+            new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+          ]);
+        }
+      };
+
+      try {
+        const registerPromise = peerPush.register(
+          f.identity,
+          pushBody(rawToken),
+        );
+        await registerLockedPromise;
+        await waitForAccountLockWaiter();
+        releaseRegister();
+
+        const [registerResult, deleteResult] = await Promise.allSettled([
+          registerPromise,
+          deletePromise!,
+        ]);
+        expect(registerResult.status).toBe("fulfilled");
+        expect(deleteResult.status).toBe("fulfilled");
+        const deviceId = (
+          registerResult as PromiseFulfilledResult<{ deviceId: string }>
+        ).value.deviceId;
+        expect((await rows(f.owner)).account.status).toBe("deleted");
+        expect(await pushDevicesFor(f.owner)).toEqual([
+          expect.objectContaining({
+            device_id: deviceId,
+            status: "revoked",
+            status_reason: "account_deleted",
+            token: rawToken,
+          }),
+        ]);
+        expect(await peerDevicesRepo.resolveActiveDevices(f.owner)).toEqual([]);
+      } finally {
+        releaseRegister();
+        delete peerDeviceDb.leaseObserver;
+      }
     });
   },
 );

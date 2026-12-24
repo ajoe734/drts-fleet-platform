@@ -14,6 +14,7 @@ import {
 } from "../../lib/auth/otp-state";
 import { t } from "../../lib/auth/translations";
 import { AuthScreen, AuthAlert, P5Btn, P5, inputStyle } from "./ui";
+import { P5Title } from "../p5-ui";
 import {
   useReviewDemo,
   useReviewDemoPending,
@@ -215,13 +216,15 @@ export function OtpFlow({
   return (
     <AuthScreen
       title={
-        sent
-          ? t("codeTitle")
-          : purpose === "verify_contact_phone"
-            ? t("verifyPhone")
-            : provider === "phone"
-              ? t("phoneLogin")
-              : t("emailLogin")
+        <P5Title>
+          {sent
+            ? t("codeTitle")
+            : purpose === "verify_contact_phone"
+              ? t("verifyPhone")
+              : provider === "phone"
+                ? t("phoneLogin")
+                : t("emailLogin")}
+        </P5Title>
       }
     >
       {!sent ? (
