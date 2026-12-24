@@ -44,7 +44,10 @@ const only = (match: (step: Step) => boolean | undefined) => {
 };
 const guard = only((step) => step.run?.endsWith("lookup.cjs guard"));
 const lookup = only((step) => step.run?.endsWith("lookup.cjs lookup"));
-const upload = only((step) => step.uses?.startsWith("actions/upload-artifact"));
+// seal-receipt.test.ts covers the other upload, the public index.
+const upload = only((step) =>
+  String(step.with?.path).endsWith("driver-existing-builds-receipt.cms"),
+);
 
 const android = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ios = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -261,9 +264,10 @@ describe("private route for the hosted Driver lookup", () => {
     }
   });
 
+  // The synthetic artifact is not the pinned one, so no case exports an index.
   it.each([
-    ["FINISHED", 0, "verified_finished_and_signed", 2],
-    ["ERRORED", 0, "verified_terminal_with_build_error", 2],
+    ["FINISHED", 1, "verified_finished_and_signed", 2],
+    ["ERRORED", 1, "verified_terminal_with_build_error", 2],
     ["IN_QUEUE", 1, "incomplete_or_failed", 2],
     ["DENIED", 1, "blocked_unauthorized_awaiting_operator", 1],
   ])(
