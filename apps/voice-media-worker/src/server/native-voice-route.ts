@@ -2884,16 +2884,10 @@ export class NativeVoiceCallRoute {
         event.proposal.name === "respond_to_confirmation"
           ? event.proposal
           : undefined;
-      // A proposal that this worker may not confirm any more can already be
-      // stored. `unclear` lets the API return its receipt and nothing else.
       const refused = this.recovery?.tasks.rejection(event.proposal, callId);
-      const readsReceipt =
-        !!refused &&
-        !!answered &&
-        this.maybeStored.has(answered.args.proposal_ref);
       const evidence =
         confirming &&
-        !readsReceipt &&
+        !refused &&
         decision &&
         isConfirmationCurrent(decision.readback.leaseEpoch)
           ? {
@@ -2939,7 +2933,7 @@ export class NativeVoiceCallRoute {
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
         ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
         sourceUtteranceRefs:
-          confirming || receiptLookup || readsReceipt
+          confirming || receiptLookup
             ? evidence
               ? [evidence.sourceUtteranceRef]
               : []
@@ -2963,32 +2957,39 @@ export class NativeVoiceCallRoute {
       };
       let result: VoiceToolExecutionResult;
       try {
-        result =
-          refused && !readsReceipt
-            ? refused
-            : await untilAborted(
-                executeFn(
-                  readsReceipt && answered
-                    ? {
-                        ...answered,
-                        args: { ...answered.args, decision: "unclear" },
-                      }
-                    : event.proposal,
-                  callId,
-                  signal,
-                  toolMeta,
-                ),
-                signal,
-              );
-        // Nothing is stored, so the proposal stays refused.
+        const execute = (
+          proposal: typeof event.proposal,
+          meta: NativeVoiceToolCallMeta,
+        ) => untilAborted(executeFn(proposal, callId, signal, meta), signal);
+        result = refused ?? (await execute(event.proposal, toolMeta));
         if (
-          refused &&
-          !isRepeatedReceipt(result) &&
-          (result.outcome === "ok" ||
-            (result.outcome === "rejected" &&
-              result.error_code !== "OPERATION_PENDING"))
-        )
-          result = refused;
+          answered &&
+          this.maybeStored.has(answered.args.proposal_ref) &&
+          (refused ||
+            ((answered.args.decision === "reject" ||
+              answered.args.decision === "correct") &&
+              (result.error_code === "CONFIRMATION_NOT_ARMED" ||
+                result.error_code === "PROPOSAL_EXPIRED")))
+        ) {
+          // Refused, but it can already be stored. `unclear` lets the API
+          // return the receipt and nothing else.
+          const stored = await execute(
+            {
+              name: "respond_to_confirmation",
+              args: { ...answered.args, decision: "unclear" },
+            },
+            { ...toolMeta, sourceUtteranceRefs: [] },
+          );
+          // The refusal is true if there is none. It may not be repeated to
+          // the caller while that is unknown.
+          if (
+            isRepeatedReceipt(stored) ||
+            stored.outcome === "unavailable" ||
+            stored.outcome === "pending" ||
+            stored.error_code === "OPERATION_PENDING"
+          )
+            result = stored;
+        }
       } catch (err) {
         if (
           confirming &&

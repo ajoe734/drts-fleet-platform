@@ -660,13 +660,22 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
               "reject",
               "correct",
             ] as const) {
-              expect(await f.direct(decision)).toMatchObject({
-                outcome: "ok",
-                data: {
-                  booking_ref: bookingRef,
-                  receipt_status: "succeeded",
-                },
-              });
+              expect(await f.direct(decision)).toMatchObject(
+                decision === "reject" || decision === "correct"
+                  ? {
+                      outcome: "rejected",
+                      error_code: "CONFIRMATION_NOT_ARMED",
+                      error_message:
+                        expect.stringContaining("already submitted"),
+                    }
+                  : {
+                      outcome: "ok",
+                      data: {
+                        booking_ref: bookingRef,
+                        receipt_status: "succeeded",
+                      },
+                    },
+              );
               const foreign = await other.deliver(
                 {
                   name: "respond_to_confirmation",

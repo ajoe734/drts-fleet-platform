@@ -54,7 +54,8 @@ export const LOST = {
 };
 
 /** An API that can lose the reply to an answer. Once the request is stored it
- * reads the receipt, whatever is said, as `api-receipt.test.ts` proves. */
+ * reads the receipt for a yes or an unclear answer, and refuses any other, as
+ * `api-receipt.test.ts` proves. */
 export function storingApi(
   effect: Effect = "create_booking",
   proposalRef = PROPOSAL,
@@ -106,6 +107,13 @@ export function storingApi(
     // Without a stored request the double of the harness decides.
     if (!state.stored || toolCall.args.proposal_ref !== proposalRef)
       return undefined;
+    if (["reject", "correct"].includes(toolCall.args.decision))
+      return {
+        ...ok({}),
+        outcome: "rejected",
+        error_code: "CONFIRMATION_NOT_ARMED",
+        error_message: "This proposal was already submitted.",
+      };
     return ok({
       ...refs(1),
       receipt_status: state.receiptStatus,

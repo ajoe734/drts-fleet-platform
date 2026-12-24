@@ -1,5 +1,5 @@
-// The API half: once the operation of a proposal is stored, every answer reads
-// its receipt, and nothing else does.
+// The API half: once the operation of a proposal is stored, a yes or an unclear
+// answer reads its receipt, and no answer changes it.
 // `confirm-repeat-after-commit.integration.test.ts` proves it on PostgreSQL.
 import type { TrustedExecutionContext } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
@@ -99,33 +99,68 @@ function setup(
   };
 }
 
+const LIFETIMES = [
+  ["consumed", FUTURE],
+  ["consumed", PAST],
+  ["executed", FUTURE],
+  ["executed", PAST],
+] as const;
+
+describe.each(["confirm", "unclear"] as const)(
+  "%s for a stored operation",
+  (decision) => {
+    it.each(LIFETIMES)(
+      "reads its receipt and writes nothing (%s, %s)",
+      async (status, expiresAt) => {
+        const f = setup({ status, expiresAt });
+        expect(await f.answer(decision)).toMatchObject({
+          ok: true,
+          status: "accepted",
+          idempotentReplay: true,
+          confirmationId: "conf_1",
+          recoveredReceipt: { state: "succeeded", resourceRef: "ORD-1" },
+        });
+        f.expectOnlyRead();
+      },
+    );
+
+    it("is pending while there is no receipt", async () => {
+      const f = setup(
+        { status: "consumed", expiresAt: PAST },
+        { receipt: null },
+      );
+      expect(await f.answer(decision)).toMatchObject({
+        ok: false,
+        errorCode: "OPERATION_PENDING",
+      });
+      f.expectOnlyRead();
+    });
+  },
+);
+
+// `w7-dryrun-replay-precheck.test.ts` fixes this code. The worker asks for the
+// receipt before it tells the caller, see `worker-receipt.test.ts`.
+describe.each(["reject", "correct"] as const)(
+  "%s for a stored operation",
+  (decision) => {
+    it.each(LIFETIMES)(
+      "is refused, says why, and writes nothing (%s, %s)",
+      async (status, expiresAt) => {
+        const f = setup({ status, expiresAt });
+        expect(await f.answer(decision)).toMatchObject({
+          ok: false,
+          errorCode: "CONFIRMATION_NOT_ARMED",
+          message: expect.stringMatching(
+            /already submitted.*did not cancel or change it/,
+          ),
+        });
+        f.expectOnlyRead();
+      },
+    );
+  },
+);
+
 describe.each(DECISIONS)("%s for a stored operation", (decision) => {
-  it.each([
-    ["consumed", FUTURE],
-    ["consumed", PAST],
-    ["executed", FUTURE],
-    ["executed", PAST],
-  ])("reads its receipt and writes nothing (%s, %s)", async (status, until) => {
-    const f = setup({ status, expiresAt: until });
-    expect(await f.answer(decision)).toMatchObject({
-      ok: true,
-      status: "accepted",
-      idempotentReplay: true,
-      confirmationId: "conf_1",
-      recoveredReceipt: { state: "succeeded", resourceRef: "ORD-1" },
-    });
-    f.expectOnlyRead();
-  });
-
-  it("is pending while there is no receipt", async () => {
-    const f = setup({ status: "consumed", expiresAt: PAST }, { receipt: null });
-    expect(await f.answer(decision)).toMatchObject({
-      ok: false,
-      errorCode: "OPERATION_PENDING",
-    });
-    f.expectOnlyRead();
-  });
-
   it.each([
     [
       "the proposal of another call",
