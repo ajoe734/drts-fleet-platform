@@ -103,27 +103,34 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 後四通是 VA-H08，由 PBX 呼叫另一支隔離的 PJSUA2 席位 UA，兩種撥法分開列結果：
 
 - **單次 originate**（`seat-answers`、`seat-does-not-answer`、`handoff-withdrawn`）：只證明席位 UA 與觀測層。正式 `PbxGateway` 不這樣撥，不能當作交接已接通。
-- **正式流程**（`formal-handoff`）：由正式 `PbxAgentLegs` 建通道、記來源、`/dial`，類別直接從候選的 Worker 原始碼載入。`summary.json` 的 `formal_handoff` 列出走到哪一步與第一個缺少的步驟。
+- **正式流程**（`formal-handoff`）：由正式 `PbxGateway` 受理來電、建橋、收送音訊並開啟中繼，`attachPbxHandoffWorker` 預約、撥接、接管、完成並送出 `pbx-media-ack`。兩者直接從候選的 Worker 原始碼載入，腳本不呼叫 `PbxAgentLegs`，也沒有自己的 ARI 用戶端。`summary.json` 的 `formal_handoff` 列出走到哪一步、第一個缺少的步驟、ARI 事件連線數與正式程式清掉了哪些通道與橋接。
 
-腳本沒有 `pbx-media-ack` 的替身回應，ACK 只能由正式 Worker 送出。因此席位接聽後仍停在 `event_timeout`，交接判讀不通過。席位 UA 不計真人服務。
+正式流程只有一條 ARI 事件連線，就是 `PbxGateway` 自己的。腳本包住它的連線工廠，把原始訊息交給 `observeAri`，因此同名應用不會另開連線，也不會出現 `ari_stream_replaced`。Voice API 仍是替身，涵蓋 `processHandoff` 實際呼叫的讀取、預約、接管、完成與權限核發，並跟著租約世代拒絕不符的請求。`pbx-media-ack` 的替身只回覆正式 Worker 送來的請求，腳本與替身都沒有送出它的路徑。因此 ACK 只能由正式 Worker 經 `VoiceApiClient` 送出，沒有送出時交接判讀不通過。席位 UA 不計真人服務。有效 ACK 也不是雙向互聽，VA-H08 仍停在 `evt_h08_two_way`。
 
-離開碼 0 表示八通都如預期且正式流程取得 ACK。3 表示其他通話如預期，但正式流程沒有接通。其他值表示有通話失敗。正式流程目前停在 `seat_rang`，因此離開碼是 3，原因是下列產品缺陷：
+離開碼 0 表示八通都如預期且正式流程取得 ACK。3 表示其他通話如預期，但正式流程沒有接通。其他值表示有通話失敗，包括正式流程出現第二條 ARI 事件連線或沒有替身的請求。
 
-1. `infra/gcp/voice-pbx/lib/constants.ts` 的模組清單與 PBX 套件都缺 `bridge_holding.so`，PBX 記錄 `Could not create class stasis`。Worker 會把它當成 `no_answer`。
-2. `pbx-agent-leg.ts` 的 `setupBridge` 先等中繼通道的 `StasisStart` 才交出連線識別，但 PBX 要媒體連上才送 `StasisStart`。這是先前以單次 originate 實測到的，正式流程要先過第 1 項才會走到。
-3. `external-media-protocol.ts` 不接受 22.12.0 的 `MEDIA_START`，由 `DEV-FIX-827AE0DC0283D26A` 處理。
+### 缺陷與修正
 
-這支腳本只有撥接與席位橋接，沒有 `PbxGateway` 與 `PbxHandoffWorker`。缺陷修好後，最後一步 `media_ack` 還需要接上這兩者。
+正式流程要實撥取得 `pbx-media-ack`，須先有下列修正合併。表中沒有 SHA 的列尚未合併，不得當作已修。
+
+| 缺陷                                                                                                          | 修正                                                                                                                               | 合併 SHA                                   | 狀態                                                       |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------- |
+| PBX 固定模組清單缺 `bridge_holding.so`，PBX 記錄 `Could not create class stasis`，Worker 把它當成 `no_answer` | [#4462](https://github.com/ajoe734/drts-fleet-platform/pull/4462)（`DEV-FIX-0F4CD98381F6E0FB`）。合併後須以新模組清單重建 PBX 套件 | 未合併                                     | 待合併，套件待重建                                         |
+| `setupBridge` 先等中繼的 `StasisStart` 才交出連線識別，但 Asterisk 22.12.0 要媒體連上才送                     | [#4459](https://github.com/ajoe734/drts-fleet-platform/pull/4459)（`DEV-FIX-C4D621091E97D3EF`）                                    | 未合併                                     | 待合併。含它時離線測試走到 `media_ack`，不含時停在席位橋接 |
+| `external-media-protocol.ts` 不接受 22.12.0 的 `MEDIA_START`                                                  | `DEV-FIX-827AE0DC0283D26A`，[#4418](https://github.com/ajoe734/drts-fleet-platform/pull/4418)                                      | `8ae09aa83ddc2dcd81b2d3c6c86f70c801607e63` | 已合併                                                     |
+| 腳本沒有 `PbxGateway` 與 `PbxHandoffWorker`，席位轉接直接呼叫 `PbxAgentLegs`                                  | 本卡 `VOICE-E2E-SCENARIO-001-DEV-13`，`formal-handoff.test.mjs`                                                                    | 見本卡 handoff                             | 離線完成，待審查與合併                                     |
+
+離線測試以替身 PBX 重現這些順序，不是實撥。含 #4459 時全部通過。不含 #4459 時，正式 Worker 開了中繼通道卻等不到 `StasisStart`，8 秒後清理，停在 `seat_answered`，缺 `seat_bridge_prepared`，沒有 ACK。
 
 ## 真實通話尚缺條件
 
 真實 provider 通話數為 0。下列條件齊備前不宣稱案例通過：
 
 1. 真 provider 通話的費用授權，以及同時具備正式 API、Worker、DB、PBX 與憑證的隔離 hosted runner。
-2. COMPOSE 接線。ARI 訊息須由既有代理分流，若用相同應用名稱另開連線，Asterisk 會中斷 Worker 的事件，本模組以 `ari_stream_replaced` 停止。
+2. COMPOSE 接線。ARI 訊息須取自正式連線的原始訊息，若用相同應用名稱另開連線，Asterisk 會中斷 Worker 的事件，本模組以 `ari_stream_replaced` 停止。八通隔離通話中的 `formal-handoff` 已照此接線。
 3. `selectTurn` 的語音判讀器。儲存庫目前沒有。R05 還需要它能從未說完的語音判讀，並在播報結束前回覆。
 4. `readReceipt` 接 [`readback.ts`](../api-db/readback.ts)，以及固定的交接佇列與響鈴期限（Worker 預設 20 秒）。
-5. VA-H08 的正式流程接通席位，並補齊「VA-H08 停止點」列出的欄位。
+5. #4462 與 #4459 合併後，以新模組清單重建 PBX 套件，在獲授權的隔離環境實撥，取得正式 `pbx-media-ack`。再補齊「VA-H08 停止點」列出的欄位。離線測試通過不代表 `no_oracle_injection_and_handoff` 已通過。
 6. 47 案缺少的 84 段語音，見[素材清單](./README.md)。
 
 `provider_connected` 只表示連線已開啟，不代表 provider 已完成設定。UA 目標固定為 `127.0.0.1:15060`，hosted runner 須把 PBX 放在同一網路空間。
