@@ -56,6 +56,10 @@ const SECRET_USER = "voice_secret_user";
 const SECRET_PASS = "hunter2-super-secret";
 const SECRET_URL = `postgresql://${SECRET_USER}:${SECRET_PASS}@127.0.0.1:5432/voice_audio_test`;
 const SECRET_TOKEN = "Bearer tok_live_very_secret_value";
+const DEFAULT_ARI = Object.freeze({
+  httpBaseUrl: "http://127.0.0.1:18088",
+  wsBaseUrl: "ws://127.0.0.1:18089",
+});
 
 let nsSeq = 0;
 function freshNamespace(label = "run") {
@@ -185,6 +189,7 @@ function makeRealAsteriskFactory(approvedScope, overrides = {}) {
   return {
     proc,
     factory: createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
       build: makeBuild(approvedScope.runNamespaceHash),
       driver: {
         spawn(authorizedIdentity) {
@@ -337,6 +342,7 @@ test("createApiDbStageFactory and returned factory are synchronous and start not
 
 test("createApiDbStageFactory validates options synchronously", () => {
   const valid = {
+    env: {},
     withDatabase: async () => {},
     startApi: async () => ({}),
     stopApi: async () => {},
@@ -362,6 +368,21 @@ test("createApiDbStageFactory validates options synchronously", () => {
   assert.throws(
     () => createApiDbStageFactory({ ...valid, env: "bad" }),
     TypeError,
+  );
+  assert.throws(
+    () => createApiDbStageFactory({ ...valid, env: undefined }),
+    TypeError,
+  );
+  assert.throws(
+    () => createApiDbStageFactory({ ...valid, env: [] }),
+    TypeError,
+  );
+  assert.throws(
+    () => createApiDbStageFactory({ ...valid, env: new Date() }),
+    TypeError,
+  );
+  assert.doesNotThrow(() =>
+    createApiDbStageFactory({ ...valid, env: process.env }),
   );
   assert.throws(() => createApiDbStageFactory({ ...valid, timeoutMs: 0 }));
 });
@@ -493,6 +514,7 @@ test("database cleanup failure marks the whole run failed and never released", a
   const events = [];
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       await use({
         runId: "db-run-cleanup-fail",
@@ -544,6 +566,7 @@ test("stopApi failure still ends DB callback, drops DB, and reports release_fail
   const events = [];
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       await use({
         runId: "db-run-stop-fail",
@@ -591,6 +614,7 @@ test("direct repeated releaseResource releases API and DB only once", async () =
   let dbOuterExits = 0;
 
   const factory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       await use({
         runId: "db-double",
@@ -642,6 +666,7 @@ test("cancellation during migration ends DB callback immediately without startin
   let dbDropped = false;
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       events.push("db:migrating");
       // Cancel flips during migration, before callback starts API.
@@ -706,6 +731,7 @@ test("direct acquireResource cancellation during migration rejects only after DB
   let dbRemoved = false;
 
   const factory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       cancelled = true;
       await use({
@@ -757,6 +783,7 @@ test("cancellation during startApi stops API once and removes DB once", async ()
   let dbRemoved = false;
 
   const factory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       await use({
         runId: "db-cancel-api",
@@ -809,6 +836,7 @@ test("DB cleanup failure after migration cancellation reports api_db_cleanup_fai
   let cancelled = false;
 
   const factory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       cancelled = true;
       await use({
@@ -865,6 +893,7 @@ test("180s migration exhausts run.mjs 180s acquireMs budget and late arrival cle
   let dbDrops = 0;
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     timeoutMs: 180_000,
     withDatabase: async (_env, use) => {
       markMigrationStarted();
@@ -951,6 +980,7 @@ test("170s migration leaves only 10s for later stages under run.mjs 180s acquire
   let dbDropped = 0;
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     timeoutMs: 180_000,
     withDatabase: async (_env, use) => {
       markMigrationStarted();
@@ -975,6 +1005,7 @@ test("170s migration leaves only 10s for later stages under run.mjs 180s acquire
   });
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -1055,6 +1086,7 @@ test("missing or drifted dbRun.schema.migrationSha256 rejects even if observeRes
     let dbDropped = 0;
 
     const apiDbFactory = createApiDbStageFactory({
+      env: {},
       withDatabase: async (_env, use) => {
         await use({
           runId: `db-${label}`,
@@ -1111,6 +1143,7 @@ test("omitting any other pinned field rejects api_db and cleans up API and DB on
     delete incomplete[field];
 
     const apiDbFactory = createApiDbStageFactory({
+      env: {},
       withDatabase: async (_env, use) => {
         await use({
           runId: `db-omit-${field}`,
@@ -1201,6 +1234,7 @@ test("errors from withDatabase, startApi, observeResources, and env never leak D
     const approvedScope = makeScope(ns);
     const events = [];
     const apiDbFactory = createApiDbStageFactory({
+      env: {},
       withDatabase: async (_env, use) => {
         await use({
           runId: `db-redact-${item.label}`,
@@ -1242,6 +1276,7 @@ test("pre-cancelled acquireResource rejects without starting DB or API", async (
   let apiCalls = 0;
 
   const factory = createApiDbStageFactory({
+    env: {},
     withDatabase: async () => {
       dbCalls += 1;
     },
@@ -1281,6 +1316,7 @@ test("DB cleanup failure during reverse unwind after asterisk failure is recorde
   const events = [];
 
   const apiDbFactory = createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       await use({
         runId: "db-unwind-fail",
@@ -1299,6 +1335,7 @@ test("DB cleanup failure during reverse unwind after asterisk failure is recorde
   });
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: { ...makeBuild(ns), preflightExitCode: 1 },
     driver: {
       spawn: () => new FakeProcess(),
@@ -1324,6 +1361,291 @@ test("DB cleanup failure during reverse unwind after asterisk failure is recorde
   assert.equal(result.cleanup[0].id, "api_db");
   assert.equal(result.cleanup[0].status, "release_failed");
   assert.deepEqual(events, ["api:stopped", "db:drop_failed"]);
+  assertNoSecrets(result);
+  assertNoSecrets(formatReport(result));
+});
+
+test("process.env is accepted directly and via factory function without mutating process.env", async () => {
+  const sentinelKey = "VOICE_AUDIO_STAGE_ENV_SENTINEL_DEV23";
+  const previousSentinel = process.env[sentinelKey];
+  try {
+    for (const [label, envOption] of [
+      ["direct", process.env],
+      ["factory", () => process.env],
+    ]) {
+      const ns = freshNamespace(`process-env-${label}`);
+      const approvedScope = makeScope(ns);
+      const events = [];
+      let receivedEnv = null;
+      const apiDbFactory = createApiDbStageFactory({
+        env: envOption,
+        withDatabase: async (env, use) => {
+          receivedEnv = env;
+          env[sentinelKey] = `mutated-${label}`;
+          await use({
+            runId: `db-env-${label}`,
+            database: {},
+            connectionString: SECRET_URL,
+            schema: makeSchema(approvedScope),
+          });
+        },
+        startApi: async () => ({ apiPid: 111 }),
+        stopApi: async () => {},
+        observeResources: () => makeReadback(approvedScope),
+      });
+      const { factory: asteriskFactory } =
+        makeRealAsteriskFactory(approvedScope);
+      const result = await runHarness(
+        makeHarnessOptions({
+          approvedScope,
+          apiDbFactory,
+          asteriskFactory,
+          events,
+        }),
+      );
+      assert.equal(result.status, "passed", label);
+      assert.equal(receivedEnv.PATH, process.env.PATH, label);
+      assert.notEqual(receivedEnv, process.env, label);
+      assert.equal(Object.hasOwn(process.env, sentinelKey), false, label);
+    }
+  } finally {
+    if (previousSentinel === undefined) delete process.env[sentinelKey];
+    else process.env[sentinelKey] = previousSentinel;
+  }
+
+  for (const [label, badEnv] of [
+    ["array", () => []],
+    ["null", () => null],
+  ]) {
+    const ns = freshNamespace(`bad-env-${label}`);
+    const approvedScope = makeScope(ns);
+    const events = [];
+    const apiDbFactory = createApiDbStageFactory({
+      env: badEnv,
+      withDatabase: async () => {
+        assert.fail("withDatabase must not run for invalid env");
+      },
+      startApi: async () => ({}),
+      stopApi: async () => {},
+      observeResources: () => makeReadback(approvedScope),
+    });
+    const { factory: asteriskFactory } = makeRealAsteriskFactory(approvedScope);
+    const result = await runHarness(
+      makeHarnessOptions({
+        approvedScope,
+        apiDbFactory,
+        asteriskFactory,
+        events,
+      }),
+    );
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.firstFailure.error.code, "api_db_env_failed", label);
+    assert.equal(result.firstFailure.error.reason, "invalid_env", label);
+  }
+});
+
+test("stopApi failure after cancellation during startApi reports api_db_stop_api_failed", async () => {
+  const ns = freshNamespace("cancel-startapi-stop-fail");
+  const approvedScope = makeScope(ns);
+  const events = [];
+  let cancelled = false;
+  let stopApiCalls = 0;
+  let dbDropped = 0;
+
+  const factory = createApiDbStageFactory({
+    env: {},
+    withDatabase: async (_env, use) => {
+      await use({
+        runId: "db-cancel-stop-fail",
+        database: {},
+        connectionString: SECRET_URL,
+        schema: makeSchema(approvedScope),
+      });
+      dbDropped += 1;
+      events.push("db:dropped");
+    },
+    startApi: async () => {
+      events.push("api:starting");
+      cancelled = true;
+      return { apiPid: 304 };
+    },
+    stopApi: async () => {
+      stopApiCalls += 1;
+      events.push("api:stop_threw");
+      throw new Error(`stopApi failed ${SECRET_URL} ${SECRET_TOKEN}`);
+    },
+    observeResources: () => makeReadback(approvedScope),
+  });
+
+  const stage = factory({
+    runId: "cancel-startapi-stop-fail",
+    candidateSha,
+    profile,
+    approvedScope,
+  });
+
+  await assert.rejects(
+    stage.acquireResource({
+      cancelled: () => cancelled,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof ApiDbStageError, true);
+      assert.equal(error.code, "api_db_stop_api_failed");
+      assert.equal(error.reason, "api_stop_failed");
+      assertNoSecrets(error);
+      return true;
+    },
+  );
+  assert.equal(stopApiCalls, 1);
+  assert.equal(dbDropped, 1);
+  assert.deepEqual(events, ["api:starting", "api:stop_threw", "db:dropped"]);
+
+  // Also verify via formal runHarness.
+  const ns2 = freshNamespace("cancel-startapi-stop-fail-harness");
+  const approvedScope2 = makeScope(ns2);
+  const events2 = [];
+  const cancellation = createLifecycleCancellation();
+  let harnessStopCalls = 0;
+  let harnessDbDrops = 0;
+
+  const apiDbFactory = createApiDbStageFactory({
+    env: {},
+    withDatabase: async (_env, use) => {
+      await use({
+        runId: "db-cancel-stop-fail-h",
+        database: {},
+        connectionString: SECRET_URL,
+        schema: makeSchema(approvedScope2),
+      });
+      harnessDbDrops += 1;
+      events2.push("db:dropped");
+    },
+    startApi: async () => {
+      events2.push("api:starting");
+      cancellation.cancel("user_cancelled");
+      return { apiPid: 305 };
+    },
+    stopApi: async () => {
+      harnessStopCalls += 1;
+      events2.push("api:stop_threw");
+      throw new Error(`stopApi failed ${SECRET_URL} ${SECRET_TOKEN}`);
+    },
+    observeResources: () => makeReadback(approvedScope2),
+  });
+  const { factory: asteriskFactory } = makeRealAsteriskFactory(approvedScope2);
+  const result = await runHarness(
+    makeHarnessOptions({
+      approvedScope: approvedScope2,
+      apiDbFactory,
+      asteriskFactory,
+      events: events2,
+      cancellation,
+    }),
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.phase, "acquire");
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(harnessStopCalls, 1);
+  assert.equal(harnessDbDrops, 1);
+  assert.deepEqual(events2, ["api:starting", "api:stop_threw", "db:dropped"]);
+  assert.deepEqual(
+    result.lateArrivals.map(({ id: stageId, status, error }) => ({
+      stageId,
+      status,
+      code: error?.code,
+      reason: error?.reason,
+    })),
+    [
+      {
+        stageId: "api_db",
+        status: "late_failed",
+        code: "api_db_stop_api_failed",
+        reason: "api_stop_failed",
+      },
+    ],
+  );
+  assertNoSecrets(result);
+  assertNoSecrets(formatReport(result));
+});
+
+test("withDatabase resolving without invoking callback rejects with api_db_callback_not_invoked", async () => {
+  const ns = freshNamespace("callback-not-invoked");
+  const approvedScope = makeScope(ns);
+  const events = [];
+  const apiDbFactory = createApiDbStageFactory({
+    env: {},
+    withDatabase: async () => {
+      events.push("db:returned_without_use");
+    },
+    startApi: async () => {
+      assert.fail("startApi must not run");
+    },
+    stopApi: async () => {
+      assert.fail("stopApi must not run");
+    },
+    observeResources: () => makeReadback(approvedScope),
+  });
+  const { factory: asteriskFactory } = makeRealAsteriskFactory(approvedScope);
+  const result = await runHarness(
+    makeHarnessOptions({
+      approvedScope,
+      apiDbFactory,
+      asteriskFactory,
+      events,
+    }),
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.phase, "acquire");
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(result.firstFailure.error instanceof ApiDbStageError, true);
+  assert.equal(result.firstFailure.error.code, "api_db_callback_not_invoked");
+  assert.equal(result.firstFailure.error.reason, "db_acquire_failed");
+});
+
+test("withDatabase passing an invalid dbRun without schema rejects with api_db_invalid_run", async () => {
+  const ns = freshNamespace("invalid-db-run");
+  const approvedScope = makeScope(ns);
+  const events = [];
+  let startApiCalls = 0;
+  let dbOuterSettled = false;
+
+  const apiDbFactory = createApiDbStageFactory({
+    env: {},
+    withDatabase: async (_env, use) => {
+      await use({
+        runId: "db-invalid-run",
+        database: {},
+        connectionString: SECRET_URL,
+        schema: null,
+      });
+      dbOuterSettled = true;
+    },
+    startApi: async () => {
+      startApiCalls += 1;
+      return {};
+    },
+    stopApi: async () => {},
+    observeResources: () => makeReadback(approvedScope),
+  });
+  const { factory: asteriskFactory } = makeRealAsteriskFactory(approvedScope);
+  const result = await runHarness(
+    makeHarnessOptions({
+      approvedScope,
+      apiDbFactory,
+      asteriskFactory,
+      events,
+    }),
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(result.firstFailure.phase, "acquire");
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(result.firstFailure.error instanceof ApiDbStageError, true);
+  assert.equal(result.firstFailure.error.code, "api_db_invalid_run");
+  assert.equal(result.firstFailure.error.reason, "invalid_db_run");
+  assert.equal(startApiCalls, 0);
+  assert.equal(dbOuterSettled, true);
   assertNoSecrets(result);
   assertNoSecrets(formatReport(result));
 });

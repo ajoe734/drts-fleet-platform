@@ -24,7 +24,7 @@ import {
   slug,
 } from "../evidence/format.mjs";
 
-export const DEFAULT_ASTERISK_TIMEOUT_MS = 30_000;
+export const DEFAULT_ASTERISK_TIMEOUT_MS = 40_000;
 
 export class AsteriskStageError extends Error {
   constructor(code, reason = code) {
@@ -54,6 +54,44 @@ function safeReason(value, fallback) {
   } catch {
     return fallback;
   }
+}
+
+const ARI_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
+const ARI_WS_PROTOCOLS = new Set(["ws:", "wss:"]);
+const ARI_ALLOWED_KEYS = new Set(["httpBaseUrl", "wsBaseUrl"]);
+
+function isSafeEndpointUrl(value, allowedProtocols) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (!allowedProtocols.has(parsed.protocol)) return false;
+  if (!parsed.hostname) return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.search || parsed.hash) return false;
+  return true;
+}
+
+function normalizeAriEndpoints(value) {
+  if (!isPlainObject(value)) return null;
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== ARI_ALLOWED_KEYS.size) return null;
+  for (const key of keys) {
+    if (typeof key !== "string" || !ARI_ALLOWED_KEYS.has(key)) return null;
+  }
+  if (!isSafeEndpointUrl(value.httpBaseUrl, ARI_HTTP_PROTOCOLS)) {
+    return null;
+  }
+  if (!isSafeEndpointUrl(value.wsBaseUrl, ARI_WS_PROTOCOLS)) {
+    return null;
+  }
+  return Object.freeze({
+    httpBaseUrl: value.httpBaseUrl,
+    wsBaseUrl: value.wsBaseUrl,
+  });
 }
 
 function validateDriverObject(driver) {
@@ -98,6 +136,7 @@ export function createAsteriskStageFactory(options) {
   const {
     build,
     driver,
+    ari,
     observeResources: readObserved,
     timeoutMs = DEFAULT_ASTERISK_TIMEOUT_MS,
     readyTimeoutMs,
@@ -116,6 +155,15 @@ export function createAsteriskStageFactory(options) {
     throw new TypeError(
       "driver must be a function or a plain object with spawn and probePreStart",
     );
+  }
+  let staticAri = null;
+  if (typeof ari !== "function") {
+    staticAri = normalizeAriEndpoints(ari);
+    if (!staticAri) {
+      throw new TypeError(
+        "ari must be a function or a plain object with credential-free httpBaseUrl and wsBaseUrl",
+      );
+    }
   }
   validateFunction(readObserved, "observeResources");
   positive(timeoutMs, "timeoutMs");
@@ -140,6 +188,26 @@ export function createAsteriskStageFactory(options) {
     async function acquireResource(ctx) {
       if (ctx?.cancelled?.()) {
         throw new AsteriskStageError("asterisk_cancelled", "cancelled");
+      }
+
+      let resolvedAri = staticAri;
+      if (typeof ari === "function") {
+        let rawAri;
+        try {
+          rawAri = ari({
+            runId,
+            candidateSha,
+            profile,
+            runNamespaceHash,
+            resources: ctx?.resources,
+          });
+        } catch {
+          throw new AsteriskStageError("asterisk_ari_invalid", "invalid_ari");
+        }
+        resolvedAri = normalizeAriEndpoints(rawAri);
+        if (!resolvedAri) {
+          throw new AsteriskStageError("asterisk_ari_invalid", "invalid_ari");
+        }
       }
 
       let resolvedBuild;
@@ -275,10 +343,19 @@ export function createAsteriskStageFactory(options) {
       }
 
       if (startResult?.status !== "ready") {
-        if (cancelResult?.reason === "cancel_timeout") {
+        if (
+          cancelResult?.reason === "cancel_timeout" ||
+          startResult?.reason === "cancel_timeout"
+        ) {
           throw new AsteriskStageError(
             "asterisk_cancel_failed",
             "cancel_timeout",
+          );
+        }
+        if (startResult?.cleanupConfirmed === false) {
+          throw new AsteriskStageError(
+            "asterisk_cleanup_failed",
+            "cleanup_unconfirmed",
           );
         }
         if (
@@ -316,6 +393,7 @@ export function createAsteriskStageFactory(options) {
         build: startResult.build,
         preStart: startResult.preStart,
         waitedMs: startResult.waitedMs,
+        ari: resolvedAri,
       });
       teardowns.set(resource, {
         runNamespaceHash: startResult.runNamespaceHash,

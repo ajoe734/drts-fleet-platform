@@ -47,6 +47,10 @@ const SECRET_USER = "pbx_secret_user";
 const SECRET_PASS = "hunter2-ari-secret";
 const SECRET_URL = `postgresql://${SECRET_USER}:${SECRET_PASS}@127.0.0.1:5432/voice_audio_pbx`;
 const SECRET_TOKEN = "Bearer ari_tok_very_secret_value";
+const DEFAULT_ARI = Object.freeze({
+  httpBaseUrl: "http://127.0.0.1:18088",
+  wsBaseUrl: "ws://127.0.0.1:18089",
+});
 
 let nsSeq = 0;
 function freshNamespace(label = "run") {
@@ -173,6 +177,7 @@ function makePreStart(runNamespaceHash, overrides = {}) {
 
 function makeRealApiDbFactory(approvedScope, events) {
   return createApiDbStageFactory({
+    env: {},
     withDatabase: async (_env, use) => {
       events.push("db:acquired");
       await use({
@@ -218,6 +223,8 @@ function makeHarnessOptions({
   approvedScope,
   asteriskFactory,
   events,
+  workerOverrides,
+  driveCall,
   timeouts,
   scheduler,
   cancellation,
@@ -234,13 +241,18 @@ function makeHarnessOptions({
     stageFactories: {
       api_db: makeRealApiDbFactory(approvedScope, events),
       asterisk: asteriskFactory,
-      worker: makeStubStageFactory("worker", approvedScope, events),
+      worker: (stageInput) => ({
+        ...makeStubStageFactory("worker", approvedScope, events)(stageInput),
+        ...workerOverrides,
+      }),
       provider: makeStubStageFactory("provider", approvedScope, events),
     },
-    driveCall: ({ step }) => {
-      events.push(`call:${step.id}`);
-      return { status: "passed" };
-    },
+    driveCall:
+      driveCall ??
+      (({ step }) => {
+        events.push(`call:${step.id}`);
+        return { status: "passed" };
+      }),
     timeouts: timeouts ?? {
       acquireMs: 10_000,
       callMs: 1_000,
@@ -269,6 +281,10 @@ test("createAsteriskStageFactory and returned factory are synchronous and start 
   const approvedScope = makeScope(ns);
   const calls = [];
   const factory = createAsteriskStageFactory({
+    ari: () => {
+      calls.push("ari");
+      return DEFAULT_ARI;
+    },
     build: () => {
       calls.push("build");
       return makeBuild(ns);
@@ -310,10 +326,12 @@ test("createAsteriskStageFactory and returned factory are synchronous and start 
 
 test("createAsteriskStageFactory validates options synchronously", () => {
   const valid = {
+    ari: DEFAULT_ARI,
     build: {},
     driver: { spawn: () => {}, probePreStart: () => {} },
     observeResources: () => ({}),
   };
+  assert.equal(DEFAULT_ASTERISK_TIMEOUT_MS, 40_000);
   assert.throws(() => createAsteriskStageFactory(null), TypeError);
   assert.throws(
     () => createAsteriskStageFactory({ ...valid, build: "bad" }),
@@ -327,6 +345,43 @@ test("createAsteriskStageFactory validates options synchronously", () => {
     () => createAsteriskStageFactory({ ...valid, observeResources: null }),
     TypeError,
   );
+  for (const badAri of [
+    undefined,
+    null,
+    {},
+    { ...DEFAULT_ARI, password: SECRET_PASS },
+    { ...DEFAULT_ARI, username: SECRET_USER },
+    { ...DEFAULT_ARI, token: SECRET_TOKEN },
+    {
+      httpBaseUrl: `http://${SECRET_USER}:${SECRET_PASS}@127.0.0.1:18088`,
+      wsBaseUrl: DEFAULT_ARI.wsBaseUrl,
+    },
+    {
+      httpBaseUrl: DEFAULT_ARI.httpBaseUrl,
+      wsBaseUrl: `ws://${SECRET_USER}:${SECRET_PASS}@127.0.0.1:18089`,
+    },
+    {
+      httpBaseUrl: "http://127.0.0.1:18088?api_key=secret",
+      wsBaseUrl: DEFAULT_ARI.wsBaseUrl,
+    },
+    {
+      httpBaseUrl: DEFAULT_ARI.httpBaseUrl,
+      wsBaseUrl: "ws://127.0.0.1:18089#tok",
+    },
+    {
+      httpBaseUrl: "ws://127.0.0.1:18088",
+      wsBaseUrl: DEFAULT_ARI.wsBaseUrl,
+    },
+    {
+      httpBaseUrl: DEFAULT_ARI.httpBaseUrl,
+      wsBaseUrl: "http://127.0.0.1:18089",
+    },
+  ]) {
+    assert.throws(
+      () => createAsteriskStageFactory({ ...valid, ari: badAri }),
+      TypeError,
+    );
+  }
   assert.throws(() => createAsteriskStageFactory({ ...valid, timeoutMs: -1 }));
   assert.throws(() =>
     createAsteriskStageFactory({ ...valid, stopTimeoutMs: 0 }),
@@ -353,6 +408,7 @@ test("runHarness starts and stops real asterisk/runtime.mjs and cleans up once",
   const clock = makeClock();
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -404,6 +460,7 @@ test("reusing runNamespaceHash in the same process is rejected without spawning 
   const proc1 = new FakeProcess();
   const clock1 = makeClock();
   const asteriskFactory1 = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -431,6 +488,7 @@ test("reusing runNamespaceHash in the same process is rejected without spawning 
   const events2 = [];
   let spawnCalls2 = 0;
   const asteriskFactory2 = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -543,6 +601,31 @@ test("non-ready startRuntime outcomes reject asterisk stage and clean up resourc
       expectedReason: "process_exited_before_ready",
     },
     {
+      label: "pre_start_probe_error",
+      build: (ns) => makeBuild(ns),
+      setup: () => {
+        const proc = new FakeProcess();
+        const clock = makeClock();
+        return {
+          proc,
+          expectKilled: true,
+          driver: {
+            spawn(identity) {
+              Object.assign(proc, identity);
+              return proc;
+            },
+            probePreStart: () => {
+              throw new Error(`probe failed ${SECRET_URL}`);
+            },
+            now: clock.now,
+            sleep: clock.sleep,
+            pollIntervalMs: 5,
+          },
+        };
+      },
+      expectedReason: "pre_start_probe_error",
+    },
+    {
       label: "ready_timeout",
       build: (ns) => makeBuild(ns),
       setup: () => {
@@ -551,6 +634,7 @@ test("non-ready startRuntime outcomes reject asterisk stage and clean up resourc
         return {
           proc,
           expectKilled: true,
+          clock,
           driver: {
             spawn(identity) {
               Object.assign(proc, identity);
@@ -589,8 +673,9 @@ test("non-ready startRuntime outcomes reject asterisk stage and clean up resourc
     const ns = freshNamespace(`non-ready-${item.label}`);
     const approvedScope = makeScope(ns);
     const events = [];
-    const { proc, expectKilled, driver, readyTimeoutMs } = item.setup(ns);
+    const { proc, expectKilled, driver, readyTimeoutMs, clock } = item.setup(ns);
     const asteriskFactory = createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
       build: item.build(ns),
       driver,
       observeResources: () => makeReadback(approvedScope),
@@ -606,10 +691,18 @@ test("non-ready startRuntime outcomes reject asterisk stage and clean up resourc
     assert.equal(result.firstFailure.phase, "acquire", item.label);
     assert.equal(result.firstFailure.stageId, "asterisk", item.label);
     assert.equal(
+      result.firstFailure.error.code,
+      "asterisk_start_failed",
+      item.label,
+    );
+    assert.equal(
       result.firstFailure.error.reason,
       item.expectedReason,
       item.label,
     );
+    if (readyTimeoutMs && clock) {
+      assert.ok(clock.now() <= 50, `${item.label}: clock=${clock.now()}`);
+    }
     assert.deepEqual(
       result.cleanup,
       [{ id: "api_db", status: "released" }],
@@ -631,6 +724,7 @@ test("real stopRuntime stop_timeout marks asterisk release_failed and still rele
   const clock = makeClock();
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -672,6 +766,7 @@ test("injected stopRuntime returning non-stopped status is recorded as release_f
   const events = [];
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn: () => new FakeProcess(),
@@ -725,6 +820,7 @@ test("cancellation mid-poll calls cancelRuntime, terminates process once, and un
   let probes = 0;
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -774,6 +870,7 @@ test("stage timeout during startRuntime releases late-ready process once", async
   });
 
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -841,6 +938,7 @@ test("cancellation with uncooperative process reports cancel_timeout and unwinds
   let probes = 0;
 
   const factory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -892,6 +990,7 @@ test("cancellation landing right after startRuntime becomes ready calls stopRunt
   let stopCalls = 0;
 
   const factory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn: () => new FakeProcess(),
@@ -947,6 +1046,7 @@ test("direct repeated releaseResource calls stopRuntime only once", async () => 
   let stopCalls = 0;
 
   const factory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn: () => new FakeProcess(),
@@ -1010,6 +1110,7 @@ test("omitting any pinned field or cross-run namespace rejects asterisk and stop
     delete incomplete[field];
 
     const asteriskFactory = createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
       build: makeBuild(ns),
       driver: {
         spawn(authorizedIdentity) {
@@ -1048,6 +1149,7 @@ test("omitting any pinned field or cross-run namespace rejects asterisk and stop
   const proc = new FakeProcess();
   const clock = makeClock();
   const asteriskFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
     build: makeBuild(ns),
     driver: {
       spawn(authorizedIdentity) {
@@ -1160,6 +1262,7 @@ test("asterisk stage errors never leak DB URL, credentials, or tokens", async ()
     const events = [];
     const clock = makeClock();
     const asteriskFactory = createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
       build: makeBuild(ns),
       driver: {
         spawn(identity) {
@@ -1189,4 +1292,545 @@ test("asterisk stage errors never leak DB URL, credentials, or tokens", async ()
     assertNoSecrets(result);
     assertNoSecrets(formatReport(result));
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Unconfirmed cleanup, ARI endpoints, post-ready cancel, and guard coverage
+// ---------------------------------------------------------------------------
+
+test("unkillable process on ready_timeout, pre_start_rejected, and pre_start_probe_error reports asterisk_cleanup_failed via runHarness", async () => {
+  const cases = [
+    {
+      label: "ready_timeout",
+      probe: () => undefined,
+    },
+    {
+      label: "pre_start_rejected",
+      probe: (ns) => makePreStart(ns, { moduleShow: ["chan_pjsip.so"] }),
+    },
+    {
+      label: "pre_start_probe_error",
+      probe: () => {
+        throw new Error(`probe boom ${SECRET_URL}`);
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const ns = freshNamespace(`unkillable-${item.label}`);
+    const approvedScope = makeScope(ns);
+    const events = [];
+    const proc = new FakeProcess({ exitOn: [] });
+    const asteriskFactory = createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
+      build: makeBuild(ns),
+      driver: {
+        spawn(authorizedIdentity) {
+          Object.assign(proc, authorizedIdentity);
+          return proc;
+        },
+        probePreStart: () => item.probe(ns),
+        pollIntervalMs: 5,
+        stopGraceMs: 10,
+      },
+      observeResources: () => makeReadback(approvedScope),
+      timeoutMs: 5000,
+      readyTimeoutMs: 40,
+      stopTimeoutMs: 30,
+    });
+
+    const result = await runHarness(
+      makeHarnessOptions({ approvedScope, asteriskFactory, events }),
+    );
+    assert.equal(result.status, "failed", item.label);
+    assert.equal(result.firstFailure.phase, "acquire", item.label);
+    assert.equal(result.firstFailure.stageId, "asterisk", item.label);
+    assert.equal(
+      result.firstFailure.error instanceof AsteriskStageError,
+      true,
+      item.label,
+    );
+    assert.equal(
+      result.firstFailure.error.code,
+      "asterisk_cleanup_failed",
+      item.label,
+    );
+    assert.equal(
+      result.firstFailure.error.reason,
+      "cleanup_unconfirmed",
+      item.label,
+    );
+    const parsed = JSON.parse(formatReport(result));
+    assert.deepEqual(
+      parsed.firstFailure.error,
+      {
+        name: "AsteriskStageError",
+        code: "asterisk_cleanup_failed",
+        reason: "cleanup_unconfirmed",
+      },
+      item.label,
+    );
+    assert.ok(proc.calls.includes("SIGTERM"), item.label);
+    assert.ok(proc.calls.includes("SIGKILL"), item.label);
+    assert.deepEqual(
+      result.cleanup,
+      [{ id: "api_db", status: "released" }],
+      item.label,
+    );
+    assertNoSecrets(result);
+    assertNoSecrets(formatReport(result));
+  }
+});
+
+test("worker stage reads credential-free ARI endpoints from ctx.resources for static and factory forms", async () => {
+  for (const [label, ariOption, expected] of [
+    ["static", DEFAULT_ARI, DEFAULT_ARI],
+    [
+      "factory",
+      ({ runNamespaceHash }) => ({
+        httpBaseUrl: `http://127.0.0.1:18088/${runNamespaceHash.slice(0, 8)}`,
+        wsBaseUrl: `ws://127.0.0.1:18089/${runNamespaceHash.slice(0, 8)}`,
+      }),
+      null,
+    ],
+  ]) {
+    const ns = freshNamespace(`ari-worker-${label}`);
+    const approvedScope = makeScope(ns);
+    const events = [];
+    const proc = new FakeProcess();
+    const clock = makeClock();
+    const expectedAri = expected ?? {
+      httpBaseUrl: `http://127.0.0.1:18088/${ns.slice(0, 8)}`,
+      wsBaseUrl: `ws://127.0.0.1:18089/${ns.slice(0, 8)}`,
+    };
+    let seenAsterisk = null;
+    let seenApi = null;
+
+    const asteriskFactory = createAsteriskStageFactory({
+      ari: ariOption,
+      build: makeBuild(ns),
+      driver: {
+        spawn(authorizedIdentity) {
+          Object.assign(proc, authorizedIdentity);
+          return proc;
+        },
+        probePreStart: () => makePreStart(ns),
+        now: clock.now,
+        sleep: clock.sleep,
+        pollIntervalMs: 5,
+      },
+      observeResources: () => makeReadback(approvedScope),
+      timeoutMs: 5000,
+    });
+
+    const result = await runHarness(
+      makeHarnessOptions({
+        approvedScope,
+        asteriskFactory,
+        events,
+        workerOverrides: {
+          acquireResource(ctx) {
+            seenAsterisk = ctx.resources.get("asterisk");
+            seenApi = ctx.resources.get("api_db");
+            events.push("acquire:worker");
+            return { stageId: "worker" };
+          },
+        },
+      }),
+    );
+
+    assert.equal(result.status, "passed", label);
+    assert.deepEqual(seenAsterisk.ari, expectedAri, label);
+    assert.equal(Object.isFrozen(seenAsterisk.ari), true, label);
+    assert.deepEqual(
+      Object.keys(seenAsterisk.ari).sort(),
+      ["httpBaseUrl", "wsBaseUrl"],
+      label,
+    );
+    assert.ok(seenApi.api, label);
+    assertNoSecrets(seenAsterisk);
+    assertNoSecrets(seenApi);
+  }
+
+  for (const [label, ariOption] of [
+    [
+      "throws",
+      () => {
+        throw new Error(`ari boom ${SECRET_URL} ${SECRET_TOKEN}`);
+      },
+    ],
+    [
+      "extra_password",
+      () => ({ ...DEFAULT_ARI, password: SECRET_PASS }),
+    ],
+    [
+      "userinfo",
+      () => ({
+        httpBaseUrl: `http://${SECRET_USER}:${SECRET_PASS}@127.0.0.1:18088`,
+        wsBaseUrl: DEFAULT_ARI.wsBaseUrl,
+      }),
+    ],
+  ]) {
+    const ns = freshNamespace(`ari-invalid-${label}`);
+    const approvedScope = makeScope(ns);
+    const events = [];
+    let spawnCalls = 0;
+    const asteriskFactory = createAsteriskStageFactory({
+      ari: ariOption,
+      build: makeBuild(ns),
+      driver: {
+        spawn: () => {
+          spawnCalls += 1;
+          return new FakeProcess();
+        },
+        probePreStart: () => makePreStart(ns),
+      },
+      observeResources: () => makeReadback(approvedScope),
+      timeoutMs: 5000,
+    });
+    const result = await runHarness(
+      makeHarnessOptions({ approvedScope, asteriskFactory, events }),
+    );
+    assert.equal(result.status, "failed", label);
+    assert.equal(result.firstFailure.phase, "acquire", label);
+    assert.equal(result.firstFailure.stageId, "asterisk", label);
+    assert.equal(
+      result.firstFailure.error.code,
+      "asterisk_ari_invalid",
+      label,
+    );
+    assert.equal(result.firstFailure.error.reason, "invalid_ari", label);
+    assert.equal(spawnCalls, 0, label);
+    assert.deepEqual(
+      result.cleanup,
+      [{ id: "api_db", status: "released" }],
+      label,
+    );
+    assertNoSecrets(result);
+    assertNoSecrets(formatReport(result));
+  }
+});
+
+test("post-ready cancellation with non-stopped or throwing stopRuntime reports asterisk_stop_failed", async () => {
+  for (const [label, stopRuntime, expectedReason] of [
+    [
+      "non_stopped",
+      async () => ({ status: "failed", reason: "stop_timeout" }),
+      "stop_timeout",
+    ],
+    [
+      "stop_threw",
+      async () => {
+        throw new Error(`stop boom ${SECRET_URL} ${SECRET_TOKEN}`);
+      },
+      "stop_threw",
+    ],
+  ]) {
+    const ns = freshNamespace(`cancel-post-ready-fail-${label}`);
+    const approvedScope = makeScope(ns);
+    let cancelled = false;
+    let stopCalls = 0;
+
+    const factory = createAsteriskStageFactory({
+      ari: DEFAULT_ARI,
+      build: makeBuild(ns),
+      driver: {
+        spawn: () => new FakeProcess(),
+        probePreStart: () => makePreStart(ns),
+      },
+      observeResources: () => makeReadback(approvedScope),
+      runtime: {
+        startRuntime: async ({ isolation }) => {
+          cancelled = true;
+          return {
+            status: "ready",
+            runNamespaceHash: isolation.runNamespaceHash,
+            candidateSha,
+            build: { status: "pass" },
+            preStart: { status: "pass" },
+            waitedMs: 1,
+          };
+        },
+        cancelRuntime: async () => ({ status: "cancelled" }),
+        stopRuntime: async () => {
+          stopCalls += 1;
+          return stopRuntime();
+        },
+      },
+    });
+
+    const stage = factory({
+      runId: `cancel-post-ready-fail-${label}`,
+      candidateSha,
+      profile,
+      approvedScope,
+    });
+    await assert.rejects(
+      stage.acquireResource({
+        cancelled: () => cancelled,
+        now: () => 0,
+        resources: new Map(),
+      }),
+      (error) => {
+        assert.equal(error instanceof AsteriskStageError, true, label);
+        assert.equal(error.code, "asterisk_stop_failed", label);
+        assert.equal(error.reason, expectedReason, label);
+        assertNoSecrets(error);
+        return true;
+      },
+    );
+    assert.equal(stopCalls, 1, label);
+  }
+});
+
+test("pre-cancel and cancel-before-spawn reject without starting runtime or calling spawn", async () => {
+  const ns1 = freshNamespace("precancel");
+  const scope1 = makeScope(ns1);
+  const calls = [];
+  const factory1 = createAsteriskStageFactory({
+    ari: () => {
+      calls.push("ari");
+      return DEFAULT_ARI;
+    },
+    build: () => {
+      calls.push("build");
+      return makeBuild(ns1);
+    },
+    driver: () => {
+      calls.push("driver");
+      return {
+        spawn: () => {
+          calls.push("spawn");
+          return new FakeProcess();
+        },
+        probePreStart: () => makePreStart(ns1),
+      };
+    },
+    observeResources: () => makeReadback(scope1),
+  });
+  const stage1 = factory1({
+    runId: "precancel",
+    candidateSha,
+    profile,
+    approvedScope: scope1,
+  });
+  await assert.rejects(
+    stage1.acquireResource({
+      cancelled: () => true,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof AsteriskStageError, true);
+      assert.equal(error.code, "asterisk_cancelled");
+      assert.equal(error.reason, "cancelled");
+      return true;
+    },
+  );
+  assert.deepEqual(calls, []);
+  assert.equal(inspectRuntime(ns1), undefined);
+
+  const ns2 = freshNamespace("cancel-before-spawn");
+  const scope2 = makeScope(ns2);
+  let cancelled = false;
+  let spawnCalls = 0;
+  const factory2 = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
+    build: makeBuild(ns2),
+    driver: () => {
+      cancelled = true;
+      return {
+        spawn: () => {
+          spawnCalls += 1;
+          return new FakeProcess();
+        },
+        probePreStart: () => makePreStart(ns2),
+      };
+    },
+    observeResources: () => makeReadback(scope2),
+  });
+  const stage2 = factory2({
+    runId: "cancel-before-spawn",
+    candidateSha,
+    profile,
+    approvedScope: scope2,
+  });
+  await assert.rejects(
+    stage2.acquireResource({
+      cancelled: () => cancelled,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof AsteriskStageError, true);
+      assert.equal(error.code, "asterisk_cancelled");
+      assert.equal(error.reason, "cancelled");
+      return true;
+    },
+  );
+  assert.equal(spawnCalls, 0);
+});
+
+test("asterisk forwards readyTimeoutMs and stopGraceMs and sanitizes invalid driver, start throw, and cancel throw", async () => {
+  const nsForward = freshNamespace("forward-options");
+  const scopeForward = makeScope(nsForward);
+  let capturedRequest = null;
+  const forwardFactory = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
+    build: makeBuild(nsForward),
+    driver: {
+      spawn: () => new FakeProcess(),
+      probePreStart: () => makePreStart(nsForward),
+      stopGraceMs: 1234,
+    },
+    observeResources: () => makeReadback(scopeForward),
+    timeoutMs: 5000,
+    readyTimeoutMs: 25,
+    runtime: {
+      startRuntime: async (req) => {
+        capturedRequest = req;
+        return {
+          status: "ready",
+          runNamespaceHash: nsForward,
+          candidateSha,
+          build: { status: "pass" },
+          preStart: { status: "pass" },
+          waitedMs: 1,
+        };
+      },
+      cancelRuntime: async () => ({ status: "cancelled" }),
+      stopRuntime: async () => ({ status: "stopped" }),
+    },
+  });
+  const forwardStage = forwardFactory({
+    runId: "forward-options",
+    candidateSha,
+    profile,
+    approvedScope: scopeForward,
+  });
+  await forwardStage.acquireResource({
+    cancelled: () => false,
+    now: () => 0,
+    resources: new Map(),
+  });
+  assert.equal(capturedRequest.readyTimeoutMs, 25);
+  assert.equal(capturedRequest.driver.stopGraceMs, 1234);
+
+  const nsBadDriver = freshNamespace("bad-driver");
+  const scopeBadDriver = makeScope(nsBadDriver);
+  let startCalls = 0;
+  const badDriverStage = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
+    build: makeBuild(nsBadDriver),
+    driver: () => ({}),
+    observeResources: () => makeReadback(scopeBadDriver),
+    runtime: {
+      startRuntime: async () => {
+        startCalls += 1;
+        return { status: "ready" };
+      },
+      cancelRuntime: async () => ({ status: "cancelled" }),
+      stopRuntime: async () => ({ status: "stopped" }),
+    },
+  })({
+    runId: "bad-driver",
+    candidateSha,
+    profile,
+    approvedScope: scopeBadDriver,
+  });
+  await assert.rejects(
+    badDriverStage.acquireResource({
+      cancelled: () => false,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof AsteriskStageError, true);
+      assert.equal(error.code, "asterisk_driver_init_failed");
+      assert.equal(error.reason, "invalid_driver");
+      return true;
+    },
+  );
+  assert.equal(startCalls, 0);
+
+  const nsStartThrow = freshNamespace("start-throw");
+  const scopeStartThrow = makeScope(nsStartThrow);
+  const startThrowStage = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
+    build: makeBuild(nsStartThrow),
+    driver: {
+      spawn: () => new FakeProcess(),
+      probePreStart: () => makePreStart(nsStartThrow),
+    },
+    observeResources: () => makeReadback(scopeStartThrow),
+    runtime: {
+      startRuntime: async () => {
+        throw new Error(`start boom ${SECRET_URL} ${SECRET_TOKEN}`);
+      },
+      cancelRuntime: async () => ({ status: "cancelled" }),
+      stopRuntime: async () => ({ status: "stopped" }),
+    },
+  })({
+    runId: "start-throw",
+    candidateSha,
+    profile,
+    approvedScope: scopeStartThrow,
+  });
+  await assert.rejects(
+    startThrowStage.acquireResource({
+      cancelled: () => false,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof AsteriskStageError, true);
+      assert.equal(error.code, "asterisk_start_failed");
+      assert.equal(error.reason, "start_threw");
+      assertNoSecrets(error);
+      return true;
+    },
+  );
+
+  const nsCancelThrow = freshNamespace("cancel-throw");
+  const scopeCancelThrow = makeScope(nsCancelThrow);
+  let cancelled = false;
+  const cancelThrowStage = createAsteriskStageFactory({
+    ari: DEFAULT_ARI,
+    build: makeBuild(nsCancelThrow),
+    driver: {
+      spawn: () => new FakeProcess(),
+      probePreStart: () => makePreStart(nsCancelThrow),
+    },
+    observeResources: () => makeReadback(scopeCancelThrow),
+    runtime: {
+      startRuntime: async (req) => {
+        cancelled = true;
+        await req.driver.probePreStart({});
+        return { status: "cancelled" };
+      },
+      cancelRuntime: async () => {
+        throw new Error(`cancel boom ${SECRET_URL} ${SECRET_TOKEN}`);
+      },
+      stopRuntime: async () => ({ status: "stopped" }),
+    },
+  })({
+    runId: "cancel-throw",
+    candidateSha,
+    profile,
+    approvedScope: scopeCancelThrow,
+  });
+  await assert.rejects(
+    cancelThrowStage.acquireResource({
+      cancelled: () => cancelled,
+      now: () => 0,
+      resources: new Map(),
+    }),
+    (error) => {
+      assert.equal(error instanceof AsteriskStageError, true);
+      assert.equal(error.code, "asterisk_cancel_failed");
+      assert.equal(error.reason, "cancel_threw");
+      assertNoSecrets(error);
+      return true;
+    },
+  );
 });

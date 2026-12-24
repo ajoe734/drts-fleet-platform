@@ -29,6 +29,15 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+function isEnvObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  if (value === process.env) return true;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function validateFunction(value, name) {
   if (typeof value !== "function") {
     throw new TypeError(`${name} must be a function`);
@@ -73,7 +82,7 @@ export function createApiDbStageFactory(options) {
     startApi,
     stopApi,
     observeResources: readObserved,
-    env = {},
+    env,
     timeoutMs = DEFAULT_API_DB_TIMEOUT_MS,
   } = options;
 
@@ -81,8 +90,8 @@ export function createApiDbStageFactory(options) {
   validateFunction(startApi, "startApi");
   validateFunction(stopApi, "stopApi");
   validateFunction(readObserved, "observeResources");
-  if (typeof env !== "function" && !isPlainObject(env)) {
-    throw new TypeError("env must be a plain object or a function");
+  if (typeof env !== "function" && !isEnvObject(env)) {
+    throw new TypeError("env must be an environment object or a function");
   }
   positive(timeoutMs, "timeoutMs");
 
@@ -104,7 +113,7 @@ export function createApiDbStageFactory(options) {
       } catch {
         throw new ApiDbStageError("api_db_env_failed", "env_failed");
       }
-      if (!isPlainObject(rawEnv)) {
+      if (!isEnvObject(rawEnv)) {
         throw new ApiDbStageError("api_db_env_failed", "invalid_env");
       }
       const resolvedEnv = { ...rawEnv };
