@@ -29,6 +29,19 @@ export type DriverUrgentInstructionKind = Exclude<
 export type DriverUrgentPushEventName =
   `driver.ops_instruction.${DriverUrgentInstructionKind}.v1`;
 
+/**
+ * New task offers are not `DriverOpsInstruction`s, so they carry their own
+ * kind/event pair next to (never inside) the ops-instruction tables.
+ */
+export const DRIVER_TASK_OFFER_PUSH_KIND = "task_offered" as const;
+export const DRIVER_TASK_OFFER_PUSH_EVENT = "driver.task.offered.v1" as const;
+export type DriverTaskOfferPushKind = typeof DRIVER_TASK_OFFER_PUSH_KIND;
+export type DriverTaskOfferPushEventName = typeof DRIVER_TASK_OFFER_PUSH_EVENT;
+export const DRIVER_TASK_OFFER_PUSH_NOTIFICATION = {
+  title: "新任務通知",
+  body: "您有一筆新任務待接單，請開啟司機 App 確認",
+} as const;
+
 export const DRIVER_URGENT_PUSH_RESOURCE_TYPES = [
   "driver_task",
   "order",
@@ -83,8 +96,8 @@ export interface DriverUrgentPushMessage {
     resource_type: DriverUrgentPushResourceType;
     resource_id: string;
     instruction_id: string;
-    event: DriverUrgentPushEventName;
-    kind: DriverUrgentInstructionKind;
+    event: DriverUrgentPushEventName | DriverTaskOfferPushEventName;
+    kind: DriverUrgentInstructionKind | DriverTaskOfferPushKind;
     severity: "info" | "warning" | "critical";
     effective_at: string;
     expires_at: string;
@@ -267,15 +280,23 @@ export class FcmDriverPushProvider implements DriverPushProvider {
       return { kind: "invalid", errorCode: "INVALID_ARGUMENT" };
     }
     const data = message?.data;
-    if (!data || !isUrgentKind(data.kind)) {
+    const isTaskOffer = data?.kind === DRIVER_TASK_OFFER_PUSH_KIND;
+    if (!data || (!isTaskOffer && !isUrgentKind(data.kind))) {
       return { kind: "configuration_blocked" };
     }
-    const expectedEvent = DRIVER_URGENT_PUSH_EVENT_BY_KIND[data.kind];
+    const expectedEvent = isTaskOffer
+      ? DRIVER_TASK_OFFER_PUSH_EVENT
+      : DRIVER_URGENT_PUSH_EVENT_BY_KIND[data.kind as DriverUrgentInstructionKind];
     const instructionId = readNonBlankString(data.instruction_id);
     if (
       !instructionId ||
       data.event !== expectedEvent ||
-      !isAllowedSeverityForUrgentKind(data.kind, data.severity) ||
+      (isTaskOffer
+        ? data.severity !== "critical" || data.resource_type !== "driver_task"
+        : !isAllowedSeverityForUrgentKind(
+            data.kind as DriverUrgentInstructionKind,
+            data.severity,
+          )) ||
       !isSafeIdentifier(data.event_id) ||
       !isAllowedResourceType(data.resource_type) ||
       !isSafeIdentifier(data.resource_id)
@@ -289,8 +310,9 @@ export class FcmDriverPushProvider implements DriverPushProvider {
     }
 
     const projectId = process.env[DRIVER_PUSH_FCM_PROJECT_ID_ENV]!;
-    const notification =
-      DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY[data.severity];
+    const notification = isTaskOffer
+      ? DRIVER_TASK_OFFER_PUSH_NOTIFICATION
+      : DRIVER_URGENT_PUSH_NOTIFICATION_BY_SEVERITY[data.severity];
     const collapseId = buildCollapseId(instructionId);
     const allowlistedData = buildAllowlistedData(data);
 
