@@ -4,11 +4,16 @@ import { resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { IdentityContext, OwnedOrderRecord } from "@drts/contracts";
+import type {
+  IdentityContext,
+  OwnedOrderRecord,
+  TenantUserRoleRecord,
+} from "@drts/contracts";
 
 import { ApiRequestError } from "../../src/common/api-envelope";
 import { getTenantRoleScopes } from "../../src/common/auth/auth.constants";
 import { JwtAuthService } from "../../src/common/auth/jwt-auth.service";
+import { DatabaseService } from "../../src/common/db";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
 import { IdentityRepository } from "../../src/modules/identity/identity.repository";
@@ -18,6 +23,7 @@ import {
   type PartnerEligibilityAdapterInterface,
 } from "../../src/modules/tenant-partner/partner-eligibility-adapter.interface";
 import { TenantInvitationDeliveryService } from "../../src/modules/tenant-partner/tenant-invitation-delivery.service";
+import { SecurityEventsRepository } from "../../src/modules/security-events/security-events.repository";
 import { SecurityEventsService } from "../../src/modules/security-events/security-events.service";
 import { TenantApiKeyAuthGuard } from "../../src/modules/tenant-partner/tenant-partner.controller";
 import {
@@ -6036,5 +6042,348 @@ describe("TenantPartnerService approval rules", () => {
         },
       },
     } satisfies Partial<ApiRequestError>);
+  });
+});
+
+// The production repository and services over a stand-in connection pool that
+// keeps tenant users and security events. Row locks and real SQL are covered on
+// PostgreSQL by tenant-user-role-stale-write.pg.test.ts.
+describe("TenantPartnerService stored tenant user changes", () => {
+  const TENANT = "tenant-role-write-001";
+  const LOADED_AT = "2026-12-01T00:00:00.000Z";
+  const running: TenantPartnerService[] = [];
+
+  afterEach(() => {
+    for (const service of running.splice(0)) service.onModuleDestroy();
+    vi.unstubAllEnvs();
+  });
+
+  function tenantUser(
+    userId: string,
+    overrides: Partial<TenantUserRoleRecord> = {},
+  ): TenantUserRoleRecord {
+    return {
+      userId,
+      tenantId: TENANT,
+      email: `${userId}@example.org`,
+      displayName: userId,
+      roleCode: "tenant_viewer",
+      status: "active",
+      approvalNotificationOptOut: false,
+      invitedAt: LOADED_AT,
+      updatedAt: LOADED_AT,
+      ...overrides,
+    };
+  }
+
+  async function startStored(users: readonly TenantUserRoleRecord[]) {
+    const stored = new Map(users.map((user) => [user.userId, user]));
+    const events: unknown[] = [];
+    const writes: string[] = [];
+    const failures = new Map<string, Error>();
+    let undo: (() => void) | null = null;
+    const query = async (sql: string, values: readonly unknown[] = []) => {
+      const text = sql.trim();
+      for (const [fragment, error] of failures) {
+        if (text.includes(fragment)) throw error;
+      }
+      if (text === "BEGIN") {
+        const rows = [...stored];
+        const eventCount = events.length;
+        undo = () => {
+          stored.clear();
+          for (const [key, value] of rows) stored.set(key, value);
+          events.length = eventCount;
+        };
+      } else if (text === "ROLLBACK") {
+        undo?.();
+      } else if (text.includes("INSERT INTO admin.phase1_tenant_user_roles")) {
+        const record = JSON.parse(String(values[6])) as TenantUserRoleRecord;
+        writes.push(record.userId);
+        stored.set(record.userId, record);
+      } else if (text.includes("INSERT INTO admin.security_events")) {
+        events.push(values);
+      } else if (
+        /SELECT record\s+FROM admin.phase1_tenant_user_roles/.test(text)
+      ) {
+        return {
+          rows: [...stored.values()]
+            .filter((user) => !values[0] || user.tenantId === values[0])
+            .map((record) => ({ record: structuredClone(record) })),
+        };
+      }
+      return { rows: [] };
+    };
+    const database = new DatabaseService({
+      query,
+      connect: async () => ({ query, release: () => undefined }),
+    } as never);
+    const service = new TenantPartnerService(
+      new AuditNotificationService(),
+      new TenantPartnerRepository(database),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new SecurityEventsService(new SecurityEventsRepository(database)),
+    );
+    running.push(service);
+    await service.onModuleInit();
+    writes.length = 0;
+    return { service, stored, events, writes, failures };
+  }
+
+  const operator: IdentityContext = {
+    authMode: "jwt_bearer",
+    actorType: "tenant_admin",
+    actorId: "operator-001",
+    realm: "tenant",
+    tenantId: TENANT,
+    roleFamilies: ["tenant"],
+    roles: ["tenant_admin"],
+    scopes: ["tenant:read", "tenant:write"],
+    supportedExecutionModes: [],
+  };
+
+  function cached(service: TenantPartnerService, userId: string) {
+    return service.listTenantUsers(TENANT).find((u) => u.userId === userId);
+  }
+
+  it.each([
+    ["status", { status: "suspended" }],
+    ["role", { roleCode: "tenant_finance_admin" }],
+    ["version", { approvalNotificationOptOut: true }],
+  ] as const)(
+    "refuses a change when the stored %s moved on, and shows the stored user",
+    async (_field, change) => {
+      const { service, stored, events, writes } = await startStored([
+        tenantUser("admin", { roleCode: "tenant_admin" }),
+        tenantUser("member"),
+      ]);
+      // An older timestamp: a later clock reading is not what marks a change.
+      const elsewhere = tenantUser("member", {
+        ...change,
+        updatedAt: "2026-11-30T00:00:00.000Z",
+      });
+      stored.set("member", elsewhere);
+      const warn = vi.spyOn(
+        TenantPartnerRepository.prototype,
+        "reportPersistenceFailure",
+      );
+
+      await expect(
+        service.updateTenantUserRole(
+          TENANT,
+          "member",
+          { roleCode: "tenant_ops_admin" },
+          "req-stale",
+          operator,
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "IAM_CONCURRENCY_CONFLICT",
+      });
+      expect(stored.get("member")).toEqual(elsewhere);
+      expect(cached(service, "member")).toEqual(elsewhere);
+      expect([events, writes]).toEqual([[], []]);
+      expect(warn).not.toHaveBeenCalled();
+      warn.mockRestore();
+
+      const retried = await service.updateTenantUserRole(
+        TENANT,
+        "member",
+        { roleCode: "tenant_ops_admin" },
+        "req-retry",
+        operator,
+      );
+      expect(retried).toEqual({
+        ...elsewhere,
+        roleCode: "tenant_ops_admin",
+        updatedAt: retried.updatedAt,
+      });
+      expect(stored.get("member")).toEqual(retried);
+      expect(events).toHaveLength(1);
+    },
+  );
+
+  it("forgets a cached user whose row is gone", async () => {
+    const { service, stored, writes } = await startStored([
+      tenantUser("admin", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+    stored.delete("member");
+
+    await expect(
+      service.updateTenantUserRole(
+        TENANT,
+        "member",
+        { roleCode: "tenant_ops_admin" },
+        undefined,
+        operator,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(cached(service, "member")).toBeUndefined();
+    expect(cached(service, "admin")).toBeDefined();
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses an earlier version and keeps versions moving forward", async () => {
+    const { service, stored, events } = await startStored([
+      tenantUser("admin", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+    const change = (roleCode: string) =>
+      Promise.resolve(
+        service.updateTenantUserRole(
+          TENANT,
+          "member",
+          { roleCode },
+          undefined,
+          operator,
+        ),
+      );
+    await change("tenant_ops_admin");
+    const seen = cached(service, "member")!;
+    // Another instance, whose clock runs ahead, stored a later version.
+    stored.set("member", { ...seen, updatedAt: "2027-01-01T00:00:00.000Z" });
+    await expect(change("tenant_finance_admin")).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(stored.get("member")?.roleCode).toBe("tenant_ops_admin");
+    expect(events).toHaveLength(1);
+
+    // Our clock is behind that one; the next version still comes after it.
+    const next = await change("tenant_finance_admin");
+    expect(next.updatedAt).toBe("2027-01-01T00:00:00.001Z");
+  });
+
+  it("applies the last-admin and self-elevation rules to the stored users", async () => {
+    const { service, stored, events, writes } = await startStored([
+      tenantUser("admin-1", { roleCode: "tenant_admin" }),
+      tenantUser("admin-2", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+    stored.set(
+      "admin-2",
+      tenantUser("admin-2", {
+        roleCode: "tenant_viewer",
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      }),
+    );
+
+    await expect(
+      service.updateTenantUserRole(
+        TENANT,
+        "admin-1",
+        { roleCode: "tenant_viewer" },
+        undefined,
+        operator,
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "CANNOT_REMOVE_LAST_ADMIN" });
+    await expect(
+      service.updateTenantUserRole(
+        TENANT,
+        "member",
+        { roleCode: "tenant_admin" },
+        undefined,
+        { ...operator, actorId: "member" },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "SELF_ELEVATION_FORBIDDEN" });
+    expect([events, writes]).toEqual([[], []]);
+    expect(cached(service, "admin-1")?.roleCode).toBe("tenant_admin");
+  });
+
+  it.each([
+    ["the role write", "INSERT INTO admin.phase1_tenant_user_roles"],
+    ["the event write", "INSERT INTO admin.security_events"],
+    ["the commit", "COMMIT"],
+  ])("changes nothing when %s fails", async (_step, fragment) => {
+    const { service, stored, events, failures } = await startStored([
+      tenantUser("admin", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+    const memory = service.listTenantUsers(TENANT);
+    failures.set(fragment, new Error("storage failed"));
+
+    await expect(
+      service.updateTenantUserRole(
+        TENANT,
+        "member",
+        { roleCode: "tenant_ops_admin", status: "suspended" },
+        undefined,
+        operator,
+      ),
+    ).rejects.toThrow("storage failed");
+    expect(stored.get("member")).toEqual(tenantUser("member"));
+    expect(events).toEqual([]);
+    expect(service.listTenantUsers(TENANT)).toEqual(memory);
+  });
+
+  it("undoes only the new user when creating one fails", async () => {
+    const { service, stored, failures } = await startStored([
+      tenantUser("admin", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+    const elsewhere = tenantUser("member", {
+      status: "suspended",
+      updatedAt: "2026-12-02T00:00:00.000Z",
+    });
+    stored.set("member", elsewhere);
+    failures.set(
+      "INSERT INTO admin.security_events",
+      new Error("storage failed"),
+    );
+
+    const creating = service.createTenantUser(
+      TENANT,
+      {
+        email: "new@example.org",
+        displayName: "New",
+        roleCode: "tenant_viewer",
+      },
+      undefined,
+      operator,
+    );
+    // A conflict refreshes the member while the creation is still in flight.
+    const [created, updated] = await Promise.allSettled([
+      creating,
+      service.updateTenantUserRole(
+        TENANT,
+        "member",
+        { roleCode: "tenant_ops_admin" },
+        undefined,
+        operator,
+      ),
+    ]);
+    expect(created).toMatchObject({
+      status: "rejected",
+      reason: { message: "storage failed" },
+    });
+    expect(updated).toMatchObject({
+      status: "rejected",
+      reason: { status: 409 },
+    });
+
+    expect(service.listTenantUsers(TENANT).map((u) => u.userId)).toEqual([
+      "admin",
+      "member",
+    ]);
+    expect(cached(service, "member")).toEqual(elsewhere);
+  });
+
+  it("binds a subject by writing only that user", async () => {
+    vi.stubEnv("OIDC_ISSUER", "https://issuer.example");
+    const { service, stored, writes } = await startStored([
+      tenantUser("admin", { roleCode: "tenant_admin" }),
+      tenantUser("member"),
+    ]);
+
+    service.bindTenantUserSubject(TENANT, "member", "subject-001");
+    await vi.waitFor(() => expect(writes).toEqual(["member"]));
+    expect(stored.get("member")).toMatchObject({
+      oidcIssuer: "https://issuer.example",
+      subjectId: "subject-001",
+    });
   });
 });
