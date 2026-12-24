@@ -30,6 +30,8 @@ class CorruptionReport:
     empty_scope_dirs: list[str]
     broken_symlinks: list[str]
     symlinked_dot_entries: list[str]
+    symlinked_scope_dirs: list[str]
+    symlinked_pnpm_entries: list[str]
     corrupted_roots: set[Path]
 
 
@@ -199,9 +201,8 @@ def _scan_single_node_modules(
         rel = str(entry_path.relative_to(root))
         if entry.name.startswith("@"):
             if entry.is_symlink():
-                if not os.path.exists(entry.path):
-                    report.broken_symlinks.append(f"{rel} -> {_read_link_target(entry.path)}")
-                    report.corrupted_roots.add(owner_nm)
+                report.symlinked_scope_dirs.append(f"{rel} -> {_read_link_target(entry.path)}")
+                report.corrupted_roots.add(owner_nm)
             elif entry.is_dir(follow_symlinks=False):
                 try:
                     with os.scandir(entry.path) as sub_it:
@@ -236,7 +237,7 @@ def _scan_single_node_modules(
 
 
 def _scan_node_modules_corruption(root: Path) -> CorruptionReport:
-    report = CorruptionReport([], [], [], [], set())
+    report = CorruptionReport([], [], [], [], [], [], set())
     for candidate in _workspace_node_modules_candidates(root):
         if candidate.is_symlink():
             if not candidate.exists():
@@ -258,7 +259,13 @@ def _scan_node_modules_corruption(root: Path) -> CorruptionReport:
         except OSError:
             pkg_entries = []
         for pkg_entry in pkg_entries:
-            if pkg_entry.name == "node_modules" or pkg_entry.is_symlink() or not pkg_entry.is_dir(follow_symlinks=False):
+            if pkg_entry.is_symlink():
+                report.symlinked_pnpm_entries.append(
+                    f"{Path(pkg_entry.path).relative_to(root)} -> {_read_link_target(pkg_entry.path)}"
+                )
+                report.corrupted_roots.add(root_nm)
+                continue
+            if pkg_entry.name == "node_modules" or not pkg_entry.is_dir(follow_symlinks=False):
                 continue
             inner_nm = Path(pkg_entry.path) / "node_modules"
             if inner_nm.is_symlink():
@@ -266,7 +273,11 @@ def _scan_node_modules_corruption(root: Path) -> CorruptionReport:
                     report.broken_symlinks.append(
                         f"{inner_nm.relative_to(root)} -> {_read_link_target(inner_nm)}"
                     )
-                    report.corrupted_roots.add(root_nm)
+                else:
+                    report.symlinked_pnpm_entries.append(
+                        f"{inner_nm.relative_to(root)} -> {_read_link_target(inner_nm)}"
+                    )
+                report.corrupted_roots.add(root_nm)
             elif inner_nm.is_dir():
                 _scan_single_node_modules(inner_nm, root_nm, root, report)
     return report
@@ -420,6 +431,14 @@ def check_node_modules_health(root: Path) -> HealthCheck:
         details.append(
             f"symlinked dot entries found in node_modules: {_format_preview(corruption.symlinked_dot_entries)}"
         )
+    if corruption.symlinked_scope_dirs:
+        details.append(
+            f"symlinked @scope directories found in node_modules: {_format_preview(corruption.symlinked_scope_dirs)}"
+        )
+    if corruption.symlinked_pnpm_entries:
+        details.append(
+            f"symlinked .pnpm entries found in node_modules: {_format_preview(corruption.symlinked_pnpm_entries)}"
+        )
 
     if not _dependency_marker_matches(root):
         details.append("installed dependencies do not match the workspace dependency inputs")
@@ -459,11 +478,13 @@ def repair_node_modules(root: Path) -> int:
         for corrupted_dir in corrupted_list:
             _safe_remove_tree_within(corrupted_dir, root)
         root_nm = root / "node_modules"
-        if root_nm not in corruption.corrupted_roots:
+        if root_nm not in corruption.corrupted_roots and not root_nm.is_symlink() and root_nm.is_dir():
             # Invalidate pnpm's install state markers so it does not short-circuit
             # as "Already up to date" when only a workspace node_modules was purged.
             _unlink_if_regular_within(root / MODULES_YAML, root)
-            _unlink_if_regular_within(root / "node_modules/.pnpm/lock.yaml", root)
+            pnpm_dir = root_nm / ".pnpm"
+            if not pnpm_dir.is_symlink() and pnpm_dir.is_dir():
+                _unlink_if_regular_within(pnpm_dir / "lock.yaml", root)
     env = dict(os.environ)
     env["CI"] = "true"
     result = subprocess.run(
