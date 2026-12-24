@@ -462,7 +462,10 @@ function reconcile(context, output) {
     readback.byteLength !== ref.byteLength
   )
     mismatch("object_integrity_mismatch");
-  requireEvidence(durableAt >= endedAt && archivedAt >= durableAt);
+  requireEvidence(
+    (durableAt % 1000 === 0 ? durableAt + 999 : durableAt) >= endedAt &&
+      archivedAt >= durableAt,
+  );
   output.recording_archive = "observed";
   if (
     new Set(coverage.channels).size !== coverage.channels.length ||

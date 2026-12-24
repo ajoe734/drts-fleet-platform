@@ -12,6 +12,10 @@ import {
   DRIVER_PUSH_CLOUD_DEADLINE_MS,
   DRIVER_PUSH_FCM_ENABLED_ENV,
   DRIVER_PUSH_PROVIDER,
+  DRIVER_SOS_ACK_PUSH_EVENT,
+  DRIVER_SOS_ACK_PUSH_KIND,
+  DRIVER_SOS_ACK_PUSH_NOTIFICATION,
+  DRIVER_SOS_ACK_PUSH_RESOURCE_TYPE,
   DRIVER_TASK_OFFER_PUSH_EVENT,
   DRIVER_TASK_OFFER_PUSH_KIND,
   DRIVER_TASK_OFFER_PUSH_NOTIFICATION,
@@ -20,6 +24,7 @@ import {
   isAllowedSeverityForUrgentKind,
   type DriverPushProvider,
   type DriverPushProviderResult,
+  type DriverPushResourceType,
   type DriverUrgentInstructionKind,
   type DriverUrgentPushMessage,
   type DriverUrgentPushResourceType,
@@ -195,7 +200,7 @@ export interface DriverPushDeliveryResult {
   reason: DriverPushDeliveryRejectionReason | null;
   instructionId: string | null;
   eventId: string | null;
-  resourceType: DriverUrgentPushResourceType | null;
+  resourceType: DriverPushResourceType | null;
   resourceId: string | null;
   driverId: string | null;
   event: DriverUrgentPushMessage["data"]["event"] | null;
@@ -244,8 +249,33 @@ export interface SendDriverTaskOfferCommand extends DriverTaskOfferSnapshot {
   requestId?: string;
 }
 
+/**
+ * Server-owned facts of one committed SOS duty acknowledgment. The duty actor
+ * is deliberately absent: the caller compares it, the push never carries it.
+ */
+export interface DriverSosAcknowledgementSnapshot {
+  driverId: string;
+  sosEventId: string;
+  /** The committed acknowledgment time; it keys the event id and the expiry. */
+  acknowledgedAt: string;
+}
+
+export interface SendDriverSosAcknowledgementCommand extends DriverSosAcknowledgementSnapshot {
+  /**
+   * Re-reads the persisted SOS event. Must return null unless this same
+   * acknowledgment still stands and the event is still open.
+   */
+  resolveLatestAcknowledgement: (
+    signal?: AbortSignal,
+  ) => Promise<DriverSosAcknowledgementSnapshot | null>;
+  requestId?: string;
+}
+
 export type UrgentRecheckOutcome =
-  | { status: "eligible"; snapshot: { presences?: readonly PlatformPresenceRecord[] | undefined } }
+  | {
+      status: "eligible";
+      snapshot: { presences?: readonly PlatformPresenceRecord[] | undefined };
+    }
   | { status: "expired" }
   | { status: "ineligible" };
 
@@ -1260,8 +1290,7 @@ export class DriverPushService {
             DRIVER_PUSH_CLOUD_DEADLINE_MS,
             async (signal) => {
               try {
-                const preSendInstructionCheck =
-                  await recheck(signal);
+                const preSendInstructionCheck = await recheck(signal);
                 signal.throwIfAborted();
                 if (preSendInstructionCheck.status === "expired") {
                   return { kind: "expired" as const };
@@ -1681,22 +1710,130 @@ export class DriverPushService {
       },
     };
 
-    return this.deliverToDevices({
+    return this.deliverCommittedEvent({
       driverId,
+      wireMessage,
+      onDeviceInvalidated: command.onDeviceInvalidated,
+      requestId: command.requestId,
+      deadlineMs,
+      isStillCurrent: async (signal) =>
+        matchesExpected(await command.resolveLatestOffer(signal)),
+    });
+  }
+
+  /**
+   * Sends the T0 `driver.sos.acknowledged.v1` push for one committed duty
+   * acknowledgment. The payload holds the SOS event id and fixed copy only.
+   * The expiry counts from the acknowledgment, so a late retry cannot extend it.
+   */
+  async sendSosAcknowledgement(
+    command: SendDriverSosAcknowledgementCommand,
+  ): Promise<DriverPushDeliveryResult> {
+    const driverId = readNonBlankString(command?.driverId);
+    const sosEventId = readNonBlankString(command?.sosEventId);
+    const instructionId = sosEventId ? `sos_ack:${sosEventId}` : null;
+    const reject = (
+      status: DriverPushDeliveryResult["status"],
+      reason: DriverPushDeliveryRejectionReason,
+    ) => {
+      const result = emptyDeliveryResult(
+        status,
+        reason,
+        driverId,
+        instructionId,
+      );
+      this.recordAudit(result, command?.requestId);
+      return result;
+    };
+
+    if (!this.isEnabled()) {
+      return reject("blocked", "configuration_blocked");
+    }
+    const acknowledgedAtMs = parseIsoMs(command?.acknowledgedAt);
+    if (!driverId || !sosEventId || acknowledgedAtMs === null) {
+      return reject("rejected", "instruction_not_eligible");
+    }
+    if (!this.hasDeviceAuthority()) {
+      return reject("blocked", "device_authority_unavailable");
+    }
+    if (typeof command.resolveLatestAcknowledgement !== "function") {
+      return reject("blocked", "instruction_authority_unavailable");
+    }
+    const expiresAtMs =
+      acknowledgedAtMs + DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS * 1000;
+    if (expiresAtMs <= Date.now()) {
+      return reject("rejected", "instruction_expired");
+    }
+
+    const isStillCurrent = async (signal?: AbortSignal) => {
+      const latest = await command.resolveLatestAcknowledgement(signal);
+      return (
+        !!latest &&
+        readNonBlankString(latest.driverId) === driverId &&
+        readNonBlankString(latest.sosEventId) === sosEventId &&
+        parseIsoMs(latest.acknowledgedAt) === acknowledgedAtMs
+      );
+    };
+    if (!(await isStillCurrent())) {
+      return reject("rejected", "instruction_not_eligible");
+    }
+
+    const acknowledgedAt = new Date(acknowledgedAtMs).toISOString();
+    const eventId = `evt:${sha256Hex(
+      JSON.stringify([sosEventId, acknowledgedAt, DRIVER_SOS_ACK_PUSH_EVENT]),
+    ).slice(0, 32)}`;
+    return this.deliverCommittedEvent({
+      driverId,
+      wireMessage: {
+        notification: { ...DRIVER_SOS_ACK_PUSH_NOTIFICATION },
+        data: {
+          event_id: eventId,
+          resource_type: DRIVER_SOS_ACK_PUSH_RESOURCE_TYPE,
+          resource_id: toSafeResourceId(sosEventId),
+          instruction_id: instructionId!,
+          event: DRIVER_SOS_ACK_PUSH_EVENT,
+          kind: DRIVER_SOS_ACK_PUSH_KIND,
+          severity: "critical",
+          effective_at: acknowledgedAt,
+          expires_at: new Date(expiresAtMs).toISOString(),
+        },
+      },
+      onDeviceInvalidated: undefined,
+      requestId: command.requestId,
+      deadlineMs: expiresAtMs,
+      isStillCurrent,
+    });
+  }
+
+  /**
+   * Delivers an event outside the ops-instruction authority, re-reading its
+   * committed state through `isStillCurrent` right before every post.
+   */
+  private deliverCommittedEvent(params: {
+    driverId: string;
+    wireMessage: DriverUrgentPushMessage;
+    onDeviceInvalidated:
+      | ((event: DriverPushDeviceInvalidationEvent) => Promise<void>)
+      | undefined;
+    requestId: string | undefined;
+    deadlineMs: number;
+    isStillCurrent: (signal: AbortSignal) => Promise<boolean>;
+  }): Promise<DriverPushDeliveryResult> {
+    const { wireMessage, deadlineMs, isStillCurrent, ...delivery } = params;
+    return this.deliverToDevices({
+      ...delivery,
       wireMessage,
       platformCode: null,
       initialPresences: undefined,
-      onDeviceInvalidated: command.onDeviceInvalidated,
-      requestId: command.requestId,
       recheck: async (signal) => {
         signal.throwIfAborted();
         if (!this.isEnabled()) return { status: "ineligible" };
         if (Date.parse(wireMessage.data.expires_at) <= Date.now()) {
           return { status: "expired" };
         }
-        const latest = await command.resolveLatestOffer(signal);
+        const current = await isStillCurrent(signal);
         signal.throwIfAborted();
-        if (!matchesExpected(latest)) return { status: "ineligible" };
+        if (!current) return { status: "ineligible" };
         if (deadlineMs <= Date.now()) return { status: "expired" };
         return { status: "eligible", snapshot: {} };
       },
