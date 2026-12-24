@@ -4,6 +4,9 @@
 # The job's image is built from this checkout, unless an earlier commit's image
 # is named and only this harness changed since. The images stay until
 # `docker image rm`. The container and its database are always removed.
+# WALKTHROUGH_RECEIPT=<run id> replays a preserved receipt instead of the ideal
+# calls. WALKTHROUGH_TRANSCRIPT says what the provider wrote for the answer:
+# its words, the words with a non-speech tag, or another language.
 set -Eeuo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -33,9 +36,11 @@ timeout --kill-after 10s 900s docker run --name "$name" --init \
   --tmpfs /ram:mode=1777,size=2g --env TMPDIR=/ram \
   --env PROJECT=drts-dev-devcc-20260825 --env REGION=us-central1 \
   --env RUNTIME_SA=walkthrough@drts-dev-devcc-20260825.iam.gserviceaccount.com \
-  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=28 \
-  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4023804}" \
+  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=29 \
+  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4390569}" \
   --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
+  --env "WALKTHROUGH_RECEIPT=${WALKTHROUGH_RECEIPT:-}" \
+  --env "WALKTHROUGH_TRANSCRIPT=${WALKTHROUGH_TRANSCRIPT:-}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \
   --env CLOUD_RUN_TASK_COUNT=1 --env CLOUD_RUN_TASK_INDEX=0 \
   "$image-walkthrough" >"$evidence/receipt.json" 2>"$evidence/stderr.log" ||

@@ -1,7 +1,8 @@
 // What the container cannot reach: Google's identity service, and a voice for
 // the scripted model. Both exist only inside this container.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { startIdentityServer } from "../../../asterisk/isolated/google-identity.mjs";
 import {
   encodeWavPcm16,
@@ -9,7 +10,8 @@ import {
 } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { recognize } from "../caller.mjs";
 import { answerQuestion } from "../policy.mjs";
-import { identityPort, speech, speechFolder } from "./shared.mjs";
+import { heardText, scriptsFrom } from "./receipt-script.mjs";
+import { identityPort, receiptFile, speech, speechFolder } from "./shared.mjs";
 
 const python = "/opt/asr/bin/python";
 const folder = new URL("../", import.meta.url).pathname;
@@ -17,13 +19,26 @@ const model =
   "bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d";
 
 mkdirSync(speechFolder, { recursive: true, mode: 0o700 });
+// Replay the recorded calls instead of the ideal ones.
+const { WALKTHROUGH_RECEIPT: receipt, WALKTHROUGH_TRANSCRIPT: transcript } =
+  process.env;
+if (receipt) {
+  const file = `${folder}receipts/${receipt}.json.gz`;
+  const calls = scriptsFrom(JSON.parse(gunzipSync(readFileSync(file))));
+  for (const { heard } of calls.flatMap(({ judgments }) => judgments))
+    for (const row of heard) row.text = heardText(transcript, row.chars);
+  writeFileSync(receiptFile, JSON.stringify(calls));
+}
+const lines = Object.entries(speech).filter(
+  ([, { replay }]) => !replay || existsSync(receiptFile),
+);
 // Raw mono samples from any audio, or from the caller's codec.
 const convert = (args, input) =>
   execFileSync("ffmpeg", ["-loglevel", "error", ...args.split(" "), "-"], {
     input,
     maxBuffer: 4 * 1024 * 1024,
   });
-const questions = Object.entries(speech).filter(([, { answer }]) => answer);
+const questions = lines.filter(([, { answer }]) => answer);
 const clips = JSON.parse(
   execFileSync(python, [folder + "caller.py", model], {
     input: JSON.stringify(
@@ -33,7 +48,7 @@ const clips = JSON.parse(
     maxBuffer: 16 * 1024 * 1024,
   }),
 );
-for (const [name, { text, answer }] of Object.entries(speech)) {
+for (const [name, { text, answer, given }] of lines) {
   let pcm;
   if (answer) {
     // Only the caller's own synthesizer is understood well enough. Higher than
@@ -48,7 +63,7 @@ for (const [name, { text, answer }] of Object.entries(speech)) {
     const heard = await recognize(
       convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm),
     );
-    if (answerQuestion(heard, ["request"]) !== answer)
+    if (answerQuestion(heard, given ?? ["request"]) !== answer)
       throw Error(`The caller misunderstands ${name}: ${heard}`);
   } else {
     // The caller repeats its answer right after the last of these. In its own

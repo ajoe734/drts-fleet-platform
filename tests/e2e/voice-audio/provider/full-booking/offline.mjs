@@ -36,6 +36,7 @@ import {
   observeVertex,
   providerDiagnostics,
   trackConsent,
+  transcriptShape,
 } from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
@@ -59,6 +60,7 @@ import {
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
 import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
+import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
 import {
   README_PATH,
   needsIsolatedCall,
@@ -742,12 +744,12 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
-test("the US$8 task cap admits both calls of run 28 at the verified cumulative spend and rejects beyond it", () => {
-  // 3,879,030 through run 26 plus 144,774 for run 27. Both pending calls
+test("the US$8 task cap admits both calls of run 29 at the verified cumulative spend and rejects beyond it", () => {
+  // 4,023,804 through run 27 plus 366,765 for run 28. Both pending calls
   // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(28, 1, 4_023_804), 4_023_804);
-  assert.throws(() => authorizeBudget(28, 2, 4_023_804), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(28, 1, 6_000_001), /budget_exhausted/);
+  assert.equal(authorizeBudget(29, 1, 4_390_569), 4_390_569);
+  assert.throws(() => authorizeBudget(29, 2, 4_390_569), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(29, 1, 6_000_001), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -1186,12 +1188,12 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   );
 });
 
-// Exactly what GitHub returned for runs 1 to 27, and the preserved receipts.
+// Exactly what GitHub returned for runs 1 to 28, and the preserved receipts.
 const github = JSON.parse(
   readFileSync(new URL("receipts/github-history.json", import.meta.url)),
 );
-const run28 = {
-  GITHUB_RUN_NUMBER: "28",
+const run29 = {
+  GITHUB_RUN_NUMBER: "29",
   GITHUB_RUN_ATTEMPT: "1",
   GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
   GITHUB_REPOSITORY: "owner/repository",
@@ -1212,32 +1214,32 @@ const expired = () => null;
 const edit = (number, change) =>
   github.runs.map((run) => (run.number === number ? change(run) : run));
 
-test("run 28 prices the real history at US$4.023804 whether its artifacts are live or all expired", () => {
-  assert.equal(github.runs.length, 27);
-  assert.equal(priceHistory(run28, github.runs, live, jobsOf), 4_023_804);
-  assert.equal(priceHistory(run28, github.runs, expired, jobsOf), 4_023_804);
+test("run 29 prices the real history at US$4.390569 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 28);
+  assert.equal(priceHistory(run29, github.runs, live, jobsOf), 4_390_569);
+  assert.equal(priceHistory(run29, github.runs, expired, jobsOf), 4_390_569);
   // A live receipt decides alone. The preserved copy is not even read.
   assert.equal(
-    priceHistory(run28, github.runs, live, jobsOf, () =>
+    priceHistory(run29, github.runs, live, jobsOf, () =>
       assert.fail("a live receipt must not consult the copy"),
     ),
-    4_023_804,
+    4_390_569,
   );
   // Exactly the receipted runs need a copy once everything has expired.
   const read = [];
-  priceHistory(run28, github.runs, expired, jobsOf, (run) => {
+  priceHistory(run29, github.runs, expired, jobsOf, (run) => {
     read.push(run.number);
     return original(run);
   });
   assert.deepEqual(read, receipted);
   // Any other run number or branch must bring its own evidence.
   for (const [number, runs] of [
-    ["27", github.runs.slice(0, 26)],
-    ["29", [...github.runs, { ...github.runs[26], number: 28 }]],
+    ["28", github.runs.slice(0, 27)],
+    ["30", [...github.runs, { ...github.runs[27], number: 29 }]],
   ])
     assert.throws(() =>
       priceHistory(
-        { ...run28, GITHUB_RUN_NUMBER: number },
+        { ...run29, GITHUB_RUN_NUMBER: number },
         runs,
         expired,
         jobsOf,
@@ -1246,7 +1248,7 @@ test("run 28 prices the real history at US$4.023804 whether its artifacts are li
   assert.throws(() =>
     priceHistory(
       {
-        ...run28,
+        ...run29,
         GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
       },
       github.runs,
@@ -1256,10 +1258,10 @@ test("run 28 prices the real history at US$4.023804 whether its artifacts are li
   );
 });
 
-test("run 28 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+test("run 29 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
   const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
     assert.throws(
-      () => priceHistory(run28, runs, receiptFor, jobs, savedFor),
+      () => priceHistory(run29, runs, receiptFor, jobs, savedFor),
       /budget_(receipt|history)_invalid/,
     );
   for (const number of receipted) {
@@ -1304,10 +1306,10 @@ test("run 28 rejects any altered, swapped, missing or unexpected receipt, live o
   }
 });
 
-test("run 28 rejects a history with any run missing, extra, repeated or different", () => {
+test("run 29 rejects a history with any run missing, extra, repeated or different", () => {
   const reject = (runs) =>
     assert.throws(
-      () => priceHistory(run28, runs, expired, jobsOf),
+      () => priceHistory(run29, runs, expired, jobsOf),
       /budget_history_(invalid|missing)/,
     );
   for (const { number } of github.runs) {
@@ -1315,7 +1317,7 @@ test("run 28 rejects a history with any run missing, extra, repeated or differen
     const run = github.runs[number - 1];
     reject(without);
     reject([...github.runs, run]);
-    reject([...without, github.runs[number % 27]]);
+    reject([...without, github.runs[number % 28]]);
     for (const change of [
       { databaseId: run.databaseId + 1 },
       { headSha: "d".repeat(40) },
@@ -1328,14 +1330,14 @@ test("run 28 rejects a history with any run missing, extra, repeated or differen
     ])
       reject(edit(number, (value) => ({ ...value, ...change })));
   }
-  reject([...github.runs, { ...github.runs[26], number: 0 }]);
+  reject([...github.runs, { ...github.runs[27], number: 0 }]);
 });
 
 test("the history gate treats an artifact as expired only when GitHub's own list says so", (t) => {
   const root = mkdtempSync(join(tmpdir(), "voice-history-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   t.mock.method(Atomics, "wait", () => "timed-out");
-  const env = { ...run28, RUNNER_TEMP: root };
+  const env = { ...run29, RUNNER_TEMP: root };
   const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
   const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
   const lively = new Set([15, 16, 17, 18, 20, 21, 23, 26]);
@@ -1378,10 +1380,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
   const downloads = ({ calls }) =>
     calls.filter((args) => args[1] === "download").length;
   const today = peer();
-  assert.equal(checkHistory(env, today.gh), 4_023_804);
+  assert.equal(checkHistory(env, today.gh), 4_390_569);
   assert.equal(downloads(today), 8);
   const later = peer({ listed: new Set() });
-  assert.equal(checkHistory(env, later.gh), 4_023_804);
+  assert.equal(checkHistory(env, later.gh), 4_390_569);
   assert.equal(downloads(later), 0);
   const flagged = peer({
     artifacts: (run) =>
@@ -1389,10 +1391,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
         ? [{ name: nameOf(run), expired: true }]
         : [],
   });
-  assert.equal(checkHistory(env, flagged.gh), 4_023_804);
+  assert.equal(checkHistory(env, flagged.gh), 4_390_569);
   assert.equal(downloads(flagged), 0);
   // One failure per request recovers. A lasting one is not expiry.
-  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 4_023_804);
+  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 4_390_569);
   const refuse = () => {
     throw Error("synthetic outage");
   };
@@ -4484,8 +4486,18 @@ test("each isolated judgment keeps its times, decision and transcription length,
     audio_end_ms: 10,
     calls: [{ ms: 30, decision: "confirm" }],
     transcriptions: [
-      { ms: 20, chars: 2, finished: false },
-      { ms: 50, chars: privateMarker.length, finished: true },
+      {
+        ms: 20,
+        chars: 2,
+        finished: false,
+        shape: transcriptShape("不要"),
+      },
+      {
+        ms: 50,
+        chars: privateMarker.length,
+        finished: true,
+        shape: transcriptShape("不要" + privateMarker),
+      },
     ],
     transcriptions_dropped: 0,
     turn_complete_ms: 40,
@@ -4525,6 +4537,39 @@ test("each isolated judgment keeps its times, decision and transcription length,
   assert(!JSON.stringify(trace.messages).includes("不要"));
 });
 
+// Run 28, B01: every answer was judged a consent, but its transcription of 14
+// characters was not one. The receipt could not say in which way.
+test("a transcription leaves its kind of text and never the text", () => {
+  const none = {
+    tags: 0,
+    han: 0,
+    latin: 0,
+    other_letters: 0,
+    digits: 0,
+    marks: 0,
+    spaces: 0,
+  };
+  for (const [text, shape] of [
+    ["好，照这样。", { han: 4, marks: 2, words: "answer" }],
+    [
+      "<noise> 好，照這樣。",
+      { tags: 1, han: 4, marks: 2, spaces: 1, words: "answer" },
+    ],
+    [
+      "हाँ, ऐसे ही है",
+      { other_letters: 10, marks: 1, spaces: 3, words: "other" },
+    ],
+    [
+      "ok 好 照這樣 1",
+      { latin: 2, han: 4, digits: 1, spaces: 3, words: "answer_and_more" },
+    ],
+    ["不要，先不用", { han: 5, marks: 1, words: "answer" }],
+    ["好，找這樣", { han: 4, marks: 1, words: "other" }],
+    ["", { words: "other" }],
+  ])
+    assert.deepEqual(transcriptShape(text), { ...none, ...shape }, text);
+});
+
 const receiptOf = (id) =>
   JSON.parse(
     gunzipSync(
@@ -4545,6 +4590,102 @@ test("the recorded refusal of run 28 passes and its consent call still fails", (
       answers: { ...refusal.answers, answers: [{ start_ms: late }] },
     }),
     false,
+  );
+});
+
+test("a receipt becomes the script of its model, with the recorded order, choices and intervals", () => {
+  const [consent, refusal] = scriptsFrom(receiptOf(51586795933));
+  const names = ({ steps }) =>
+    steps.map(({ kind, tool, mode, decision, question }) =>
+      [kind, tool ?? question, mode ?? decision].filter(Boolean).join(":"),
+    );
+  assert.deepEqual(names(consent), [
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:route",
+    "cut",
+    "call:resolve_location:search",
+    "say:dropoff",
+    "call:resolve_location:select",
+    "say:affirm",
+    "call:resolve_location:select",
+    "call:resolve_location:select",
+    "call:prepare_booking",
+    "call:present_confirmation",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "call:present_confirmation",
+  ]);
+  assert.deepEqual(names(refusal), [
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:route",
+    "cut",
+    "call:resolve_location:search",
+    "say:dropoff",
+    "call:prepare_booking",
+    "call:present_confirmation",
+    "say",
+    "call:respond_to_confirmation:reject",
+  ]);
+  // The first select was malformed, and named the stop of the one after it.
+  assert.deepEqual(
+    [8, 10, 11].map((i) => [consent.steps[i].field, consent.steps[i].state]),
+    [
+      ["dropoff", undefined],
+      ["dropoff", "operationally_validated"],
+      ["pickup", "operationally_validated"],
+    ],
+  );
+  assert(consent.steps[8].keys.includes("task_ref"));
+  // The model answered this long after the caller began to speak.
+  assert.deepEqual(
+    [consent.steps[15], refusal.steps[9]].map(({ after, wait }) => [
+      after,
+      wait,
+    ]),
+    [
+      ["answer", 2044],
+      ["answer", 2331],
+    ],
+  );
+  assert.deepEqual(consent.judgments[0], {
+    heard: [{ wait: 916, chars: 14, finished: true }],
+    call: { wait: 1135, decision: "confirm" },
+  });
+  assert.equal(consent.judgments.length, 3);
+  // The refusal was taken before its judgment came to any result.
+  assert.deepEqual(refusal.judgments, [{ heard: [], call: null }]);
+  // Run 27 hung up on a question the model was still asking.
+  const [cut, interrupted] = scriptsFrom(receiptOf(51474844704));
+  assert.deepEqual(cut.steps.at(-1), {
+    kind: "say",
+    after: "tool",
+    unfinished: true,
+    packets: 17,
+  });
+  assert.deepEqual(
+    [interrupted.steps[4].question, interrupted.steps[4].packets],
+    ["pardon", 34],
+  );
+  for (const kind of ["words", "tag", "language"])
+    assert.equal([...heardText(kind, 14)].length, 14);
+  assert.throws(() => heardText("guess", 14), /unknown_transcript/);
+  const broken = receiptOf(51586795933);
+  broken.calls[0].diagnostics.tool_calls.pop();
+  assert.throws(() => scriptsFrom(broken), /receipt_incomplete/);
+  assert.throws(
+    () => scriptsFrom({ calls: broken.calls.slice(1) }),
+    /receipt_incomplete/,
   );
 });
 

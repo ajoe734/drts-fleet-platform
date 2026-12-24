@@ -3,10 +3,10 @@
 // it does depends on the audio that really arrived. It never sees which
 // scenario is running. It says nothing about how the real model behaves.
 import { randomUUID } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { pcm16LeToUlaw } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { startListening } from "../caller.mjs";
-import { eventsFile, speech, speechFolder } from "./shared.mjs";
+import { eventsFile, receiptFile, speech, speechFolder } from "./shared.mjs";
 
 const RATE = 16_000;
 const FRAME_BYTES = (RATE / 50) * 2;
@@ -97,8 +97,8 @@ class ScriptedSocket extends EventTarget {
       const tools = message.setup.tools[0].functionDeclarations;
       this.role =
         tools.length === 1
-          ? new Judgment(this, message.setup)
-          : new Dialogue(this);
+          ? new (replaying ? RecordedJudgment : Judgment)(this, message.setup)
+          : new (replaying ? RecordedDialogue : Dialogue)(this);
       note({ setup: this.role.constructor.name, tools: tools.length });
       return this.frame({ setupComplete: {} });
     }
@@ -117,9 +117,12 @@ class ScriptedSocket extends EventTarget {
 class Judgment {
   constructor(socket, setup) {
     this.socket = socket;
-    this.ear = new Ear(socket.closed.signal);
+    this.ear = this.listen();
     const [{ text }] = setup.systemInstruction.parts;
     this.proposal = JSON.parse(text.split("\n").at(-1)).proposal_ref;
+  }
+  listen() {
+    return new Ear(this.socket.closed.signal);
   }
   receive({ realtimeInput: input }) {
     if (input?.audio) this.ear.write(Buffer.from(input.audio.data, "base64"));
@@ -194,7 +197,7 @@ class Dialogue {
       else this.utterance = [...this.utterance.slice(-24), Buffer.from(frame)];
       if (!this.speaking && this.speech === SPEECH_FRAMES) {
         this.speaking = true;
-        this.ear = new Ear(this.socket.closed.signal);
+        this.ear = this.listen();
         this.ear.write(Buffer.concat(this.utterance));
         if (this.playing) {
           this.stop();
@@ -208,6 +211,9 @@ class Dialogue {
         void this.understand(this.ear);
       }
     }
+  }
+  listen() {
+    return new Ear(this.socket.closed.signal);
   }
   async understand(ear) {
     const text = await ear.text();
@@ -275,6 +281,249 @@ class Dialogue {
     } else if (code === "CONFIRMATION_ANSWER_DISCARDED") this.say("again");
     else if (this.presented) this.say("waiting");
     else this.proceed();
+  }
+}
+
+const replaying = existsSync(receiptFile);
+const silent = { write() {}, text: async () => "" };
+// The worker is a new process for each call, and only the dialogue ever hears
+// the caller. Its first utterance therefore opens the next recorded call.
+let recorded;
+let judged = 0;
+function openRecordedCall() {
+  if (recorded) return recorded;
+  const calls = JSON.parse(readFileSync(receiptFile));
+  for (const [i, call] of calls.entries()) {
+    const taken = `${receiptFile}.${i}`;
+    if (existsSync(taken)) continue;
+    mkdirSync(taken);
+    note({ replay: i, steps: call.steps.length });
+    return (recorded = call);
+  }
+  throw Error("no recorded call left");
+}
+
+/** Follows the recorded steps. Leaves them for the scripted dialogue when
+ * they end, or as soon as the call went further than the recorded one. */
+class RecordedDialogue extends Dialogue {
+  at = 0;
+  since = performance.now();
+  events = {};
+  found = { pickup: {}, dropoff: {} };
+  followed = true;
+  stop() {
+    super.stop();
+    clearTimeout(this.next);
+    this.followed = false;
+  }
+  leave(reason) {
+    if (!this.followed) return;
+    note({ left_recording: reason, step: this.at });
+    clearTimeout(this.next);
+    this.followed = false;
+    this.presented = !!this.proposal;
+    for (const [field, { ref }] of Object.entries(this.found))
+      this.stops[field] = { heard: !!ref, ref };
+  }
+  listen() {
+    if (!this.followed) return super.listen();
+    this.steps ??= openRecordedCall().steps;
+    this.happened("onset");
+    return silent;
+  }
+  understand(ear) {
+    if (!this.followed) return super.understand(ear);
+    this.happened("caller");
+  }
+  happened(event) {
+    this.events[event] = performance.now();
+    this.follow();
+  }
+  follow() {
+    const step = this.steps[this.at];
+    if (!step) {
+      // Whatever comes now was not recorded any more.
+      if (
+        !(this.events.caller > this.since) &&
+        !(this.events.tool > this.since)
+      )
+        return;
+      this.leave("end");
+      if (!this.presented) super.proceed();
+      return;
+    }
+    const cause = step.after === "answer" ? "onset" : step.after;
+    const caused =
+      cause === "previous" ? this.since : (this.events[cause] ?? null);
+    if (caused === null || this.next || this.open) return;
+    delete this.events[cause];
+    if (cause === "caller") delete this.events.onset;
+    const due = step.wait === undefined ? this.since : caused;
+    const wait = due + (step.wait ?? step.gap ?? 0) - performance.now();
+    if (step.kind === "say") return this.speak(step, wait);
+    this.next = setTimeout(
+      () => this.act(step),
+      step.after === "onset" ? 0 : wait,
+    );
+  }
+  done(step) {
+    this.next = undefined;
+    this.at++;
+    this.since = performance.now();
+    note({ step: this.at, kind: step.kind, tool: step.tool });
+    if (this.followed) this.follow();
+  }
+  act(step) {
+    // A prompt first interrupts the turn. The call is the answer to it, and
+    // the worker takes nothing more from an interrupted turn.
+    if (step.interrupted)
+      this.socket.frame({ serverContent: { interrupted: true } });
+    if (step.kind === "call") {
+      const args = this.arguments(step);
+      note({ call: step.tool, args });
+      this.socket.frame({
+        toolCall: {
+          functionCalls: [{ id: randomUUID(), name: step.tool, args }],
+        },
+      });
+      this.field = step.field;
+    }
+    this.socket.end(20);
+    this.done(step);
+  }
+  // The receipt has the end of a speech and how much the caller had received
+  // of it. When the audio began is unknown, so it all comes at once and the
+  // turn ends at its recorded time.
+  speak(step, wait) {
+    delete this.events.caller;
+    delete this.events.onset;
+    const name = step.question ?? (step.until ? "waiting" : "again");
+    const pcm = readFileSync(`${speechFolder}/${name}.s16`);
+    const first = (step.packets ?? 0) * 960;
+    // A longer recorded question ends in silence. A shorter one stopped.
+    const audio = Buffer.concat([
+      pcm,
+      Buffer.alloc(Math.max(0, first - pcm.length)),
+    ]);
+    note({ say: name, bytes: audio.length, first });
+    const send = (bytes) => {
+      for (let at = 0; at < bytes.length; at += 9_600) {
+        const data = bytes.subarray(at, at + 9_600).toString("base64");
+        const inlineData = { mimeType: "audio/pcm;rate=24000", data };
+        this.socket.frame({
+          serverContent: { modelTurn: { parts: [{ inlineData }] } },
+        });
+      }
+    };
+    const stalled = first > 0 && first < pcm.length;
+    send(stalled ? audio.subarray(0, first) : audio);
+    if (step.until) {
+      this.open = step;
+      if (this.events.prompt) this.finishSpeech(step);
+      return;
+    }
+    this.next = setTimeout(
+      () => {
+        if (stalled) send(audio.subarray(first));
+        this.finishSpeech(step);
+      },
+      stalled ? Math.max(wait, first / 48 + 1500) : wait,
+    );
+  }
+  finishSpeech(step) {
+    this.open = undefined;
+    if (step.until) delete this.events.prompt;
+    this.socket.frame({
+      serverContent: step.interrupted
+        ? { interrupted: true }
+        : { generationComplete: true },
+    });
+    this.socket.end(20);
+    this.done(step);
+  }
+  arguments({ keys, mode, field, state, decision }) {
+    const { task, version, candidate } = this.found[field] ?? {};
+    const pickup = field === "pickup";
+    const road = pickup ? "中山路100號" : "中央路20號";
+    const stop = ({ ref, candidate: only }) => ref ?? only;
+    const values = {
+      mode,
+      field,
+      decision,
+      task_ref: "task_1",
+      // Too little to find anything, where the recorded search found nothing.
+      description: "桃園市中壢區" + (state === "collecting_clues" ? "" : road),
+      clues: { locality: "桃園市中壢區", road_names: [road.slice(0, 3)] },
+      location_task_ref: task,
+      expected_resolution_version: version,
+      candidate_ref: candidate,
+      pickup_location_ref: stop(this.found.pickup),
+      dropoff_location_ref: stop(this.found.dropoff),
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+      proposal_ref: this.proposal,
+    };
+    return Object.fromEntries(keys.map((key) => [key, values[key]]));
+  }
+  continueAfter(name, response) {
+    if (!this.followed) return super.continueAfter(name, response);
+    const { outcome, data, error_code } = response;
+    note({ result: name, outcome, error_code });
+    if (name === "resolve_location" && data?.location_task_ref) {
+      const [only] = data.candidates ?? [];
+      const found = this.found[this.field];
+      found.task = data.location_task_ref;
+      found.version = data.resolution_version;
+      if (only) found.candidate = only.candidate_ref;
+      if (data.location_ref) found.ref = data.location_ref;
+    }
+    if (name === "prepare_booking") this.proposal ??= data?.proposal_ref;
+    this.happened("tool");
+  }
+  prompted(text) {
+    if (!this.followed) return super.prompted(text);
+    const [, code] = /^\[([A-Z_]+)\]/.exec(text) ?? [];
+    // The recorded call never got this far.
+    if (code === "CONFIRMATION_RESULT") {
+      this.leave("decided");
+      return super.prompted(text);
+    }
+    note({ prompt: code });
+    this.events.prompt = performance.now();
+    if (this.open) return this.finishSpeech(this.open);
+    this.follow();
+  }
+}
+
+class RecordedJudgment extends Judgment {
+  timers = [];
+  // Called while the base class is constructed. A judgment after the recorded
+  // ones is the scripted kind.
+  listen() {
+    this.row = openRecordedCall().judgments[judged++];
+    return this.row ? silent : super.listen();
+  }
+  stop() {
+    this.timers.forEach(clearTimeout);
+  }
+  decide() {
+    note({ judgment: judged, recorded: !!this.row });
+    if (!this.row) return super.decide();
+    const { heard, call } = this.row;
+    const later = (wait, act) => this.timers.push(setTimeout(act, wait));
+    for (const { wait, text, finished } of heard)
+      later(wait, () =>
+        this.socket.frame({
+          serverContent: { inputTranscription: { text, finished } },
+        }),
+      );
+    if (call)
+      later(call.wait, () =>
+        this.socket.call("respond_to_confirmation", {
+          proposal_ref: this.proposal,
+          decision: call.decision,
+        }),
+      );
   }
 }
 

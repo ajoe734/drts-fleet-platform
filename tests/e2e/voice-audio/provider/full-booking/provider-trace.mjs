@@ -4,6 +4,7 @@ import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget
 import {
   maxConnections,
   maxConsentConnections,
+  phrases,
   stopMicros,
   usageSample,
 } from "./policy.mjs";
@@ -276,8 +277,10 @@ export function observeVertex(
         });
       };
       // One isolated judgment: when its audio was sent and what came back.
-      // Transcriptions leave only their length and end mark.
+      // Transcriptions leave only their length, end mark and shape. The shape
+      // is that of everything heard so far.
       let audioSent = false;
+      let transcript = "";
       const judgment = (kind, ms, fields) =>
         enqueue(() => {
           if (role === "confirmation" && !incomplete)
@@ -341,12 +344,15 @@ export function observeVertex(
           if (role === "confirmation") {
             const heard =
               content?.inputTranscription ?? frame.inputTranscription;
-            if (heard)
+            if (heard) {
+              const text = typeof heard.text === "string" ? heard.text : "";
+              transcript += text;
               judgment("heard", at, {
-                chars:
-                  typeof heard.text === "string" ? [...heard.text].length : 0,
+                chars: [...text].length,
                 finished: heard.finished === true,
+                shape: transcriptShape(transcript),
               });
+            }
             if (content?.turnComplete === true) judgment("turn_complete", at);
           }
           if (
@@ -525,6 +531,43 @@ export function connectionCounts(events) {
 }
 
 const maxTranscriptRows = 40;
+
+// Why the worker may not take a transcription for a consent: a non-speech tag,
+// another language or other words. Counts and fixed codes, never the text. The
+// caller only ever says the two answers compared here.
+const tag = /<[a-z_ ]{1,20}>/giu;
+const kinds = {
+  han: /\p{Script=Han}/gu,
+  latin: /\p{Script=Latin}/gu,
+  other_letters: /(?![\p{Script=Han}\p{Script=Latin}])[\p{L}\p{M}]/gu,
+  digits: /\p{N}/gu,
+  marks: /[\p{P}\p{S}]/gu,
+  spaces: /\s/gu,
+};
+const lettersOf = (text) =>
+  text
+    .replace(/[^\p{L}\p{N}]/gu, "")
+    .replace(/[这样]/gu, (char) => (char === "这" ? "這" : "樣"));
+export function transcriptShape(text) {
+  const tags = text.match(tag)?.length ?? 0;
+  const rest = text.replace(tag, "");
+  const letters = lettersOf(rest);
+  const answers = [phrases.confirm, phrases.reject].map(lettersOf);
+  return {
+    tags,
+    ...Object.fromEntries(
+      Object.entries(kinds).map(([kind, pattern]) => [
+        kind,
+        rest.match(pattern)?.length ?? 0,
+      ]),
+    ),
+    words: answers.includes(letters)
+      ? "answer"
+      : answers.some((answer) => letters.includes(answer))
+        ? "answer_and_more"
+        : "other",
+  };
+}
 
 // One row per isolated judgment. Every time counts from the same worker
 // launch as the caller's answers and the API requests. The worker holds one

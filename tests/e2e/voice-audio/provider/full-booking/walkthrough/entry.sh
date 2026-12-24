@@ -4,6 +4,7 @@ set -euo pipefail
 folder=tests/e2e/voice-audio/provider/full-booking
 [[ "$(ls /sys/class/net)" == lo ]] || { echo "Expected only loopback" >&2; exit 1; }
 mkdir -m 700 /tmp/walkthrough
+[[ -z "${WALKTHROUGH_RECEIPT:-}" || "${WALKTHROUGH_TRANSCRIPT:-}" =~ ^(words|tag|language)$ ]]
 [[ "${WALKTHROUGH_PRECISE_TIMES:-0}" != 1 ]] || touch /tmp/walkthrough/precise-times
 TSX_TSCONFIG_PATH="$PWD/$folder/loader.json" \
   node --import tsx "$folder/walkthrough/stand-ins.mjs" >/tmp/walkthrough/stand-ins.log 2>&1 &
