@@ -21,10 +21,25 @@
  *
  * archive: the sealed manifestRef {objectKey, objectVersion, checksum,
  *   byteLength, durableAt}, its coverage {startMs, endMs, channels,
- *   closedEventId, endedAt} and the readback {objectVersion, checksum,
- *   byteLength} taken from the object store. Readback must equal the ref.
+ *   closedEventId, endedAt}, recordingStartedAt (the signed UTC of recording
+ *   offset 0, the recorder's sample zero) and the readback {objectVersion,
+ *   checksum, byteLength} taken from the object store. Readback must equal
+ *   the ref. objectKey is at most 500 characters (the manifest-ref contract)
+ *   and is the production shape voice-recording/{brand}/{call}/{recordingId}/
+ *   {leg}/manifest/{checksum}; its recording segment must equal recordingId.
  * carrier_end: {answeredAt, endedAt, closedEventId} from the carrier record.
- *   Coverage must start at 0 and end where the call ended (one frame allowed).
+ * Offset 0 is recording start, not answer. Coverage must start at 0 and
+ *   recordingStartedAt + endMs must equal the signed coverage endedAt exactly
+ *   (the recorder contract); that endedAt must match the carrier endedAt
+ *   within one frame. Recording must not start before answer. The time from
+ *   answer to recording start is not recorded; it is reported as
+ *   unrecorded_before_recording_ms on a consistent result, never hidden.
+ * occurredAt per source: archive = when the object store was read back;
+ *   carrier_end = when the carrier end was observed; track_speech = when the
+ *   measurement was taken. Each lies inside the signed report window; the
+ *   archive reading is not before the object was durable, the carrier
+ *   observation is not before the call ended, the measurement is not before
+ *   the archive reading, and the call was not answered before the report began.
  * track_speech: measured from the recording content, for the very object in
  *   the archive: analyzed range, {precisionMs, determinable} and per track
  *   {speech:[{startMs,endMs}], gaps:[{startMs,endMs}]}.
@@ -91,6 +106,19 @@ const fields = (object, names) =>
   !Array.isArray(object) &&
   Object.keys(object).length === names.length &&
   names.every((name) => Object.hasOwn(object, name));
+// Production key: voice-recording/{brand}/{call}/{recordingId}/{leg}/manifest/{checksum}.
+const manifestKey = (value, recordingId) => {
+  if (typeof value !== "string" || value.length < 1 || value.length > 500)
+    return false;
+  const parts = value.split("/");
+  return (
+    parts.length === 7 &&
+    parts[0] === "voice-recording" &&
+    parts[3] === recordingId &&
+    parts[5] === "manifest" &&
+    parts.every((p) => /^[\x21-\x7e]+$/.test(p) && p !== "." && p !== "..")
+  );
+};
 const opaque = (value) =>
   typeof value === "string" && /^[A-Za-z0-9_:.~-]{1,128}$/.test(value);
 const agree = (a, b) => Math.abs(a - b) <= precisionMs;
@@ -380,11 +408,13 @@ function ordered(list, limit) {
 
 function reconcile(context, output) {
   const read = eventReader(context);
+  const { report } = context;
 
   const { event: archive, time: archivedAt } = read("recording_archive", [
     "manifestRef",
     "coverage",
     "readback",
+    "recordingStartedAt",
   ]);
   resolveCall(archive, context);
   const { manifestRef: ref, coverage, readback } = archive;
@@ -396,7 +426,7 @@ function reconcile(context, output) {
       "byteLength",
       "durableAt",
     ]) &&
-      opaque(ref.objectKey.replaceAll("/", "_")) &&
+      manifestKey(ref.objectKey, archive.recordingId) &&
       opaque(ref.objectVersion) &&
       hex(ref.checksum) &&
       integer(ref.byteLength) &&
@@ -416,6 +446,7 @@ function reconcile(context, output) {
   );
   const durableAt = timestamp(ref.durableAt);
   const endedAt = timestamp(coverage.endedAt);
+  const startedAt = timestamp(archive.recordingStartedAt);
   // Any difference between the sealed reference and what was read back.
   if (
     readback.objectVersion !== ref.objectVersion ||
@@ -434,7 +465,7 @@ function reconcile(context, output) {
   if (coverage.startMs !== 0) mismatch("coverage_not_from_zero");
   requireEvidence(coverage.endMs > 0);
 
-  const { event: carrier } = read("carrier_end", [
+  const { event: carrier, time: carrierTime } = read("carrier_end", [
     "answeredAt",
     "endedAt",
     "closedEventId",
@@ -442,18 +473,24 @@ function reconcile(context, output) {
   resolveCall(carrier, context);
   requireEvidence(sameBinding(carrier, archive), "binding_mismatch");
   const answeredAt = timestamp(carrier.answeredAt);
+  const carrierEndedAt = timestamp(carrier.endedAt);
   requireEvidence(
-    opaque(carrier.closedEventId) && timestamp(carrier.endedAt) > answeredAt,
+    opaque(carrier.closedEventId) &&
+      carrierEndedAt > answeredAt &&
+      carrierTime >= carrierEndedAt &&
+      answeredAt >= timestamp(report.started_at),
   );
   output.carrier_end = "observed";
   if (
     carrier.closedEventId !== coverage.closedEventId ||
-    carrier.endedAt !== coverage.endedAt ||
-    !agree(coverage.endMs, timestamp(carrier.endedAt) - answeredAt)
+    startedAt + coverage.endMs !== endedAt ||
+    !agree(carrierEndedAt, endedAt)
   )
     mismatch("coverage_end_mismatch");
+  // Recording cannot begin before the call was answered.
+  if (startedAt < answeredAt) mismatch("recording_before_answer");
 
-  const { event: speech } = read("track_speech", [
+  const { event: speech, time: speechTime } = read("track_speech", [
     "measuredObject",
     "analyzedStartMs",
     "analyzedEndMs",
@@ -465,7 +502,8 @@ function reconcile(context, output) {
   requireEvidence(sameBinding(speech, archive), "binding_mismatch");
   const { measuredObject: measured } = speech;
   requireEvidence(
-    fields(measured, ["objectKey", "objectVersion", "checksum"]) &&
+    speechTime >= archivedAt &&
+      fields(measured, ["objectKey", "objectVersion", "checksum"]) &&
       speech.tracks !== null &&
       typeof speech.tracks === "object" &&
       !Array.isArray(speech.tracks) &&
@@ -509,6 +547,7 @@ function reconcile(context, output) {
   if (tracks.some((track) => output[track] === "silent"))
     mismatch("track_silent");
 
+  output.unrecorded_before_recording_ms = startedAt - answeredAt;
   output.status = "consistent";
   output.reason = null;
 }
@@ -524,6 +563,7 @@ const output = {
   inbound: "unverified",
   outbound: "unverified",
   precision_ms: precisionMs,
+  unrecorded_before_recording_ms: null,
 };
 try {
   reconcile(hosted(process.argv.slice(2)), output);

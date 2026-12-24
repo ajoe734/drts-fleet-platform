@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { ObjectStoreRecorderObjectStore } from "../../apps/voice-media-worker/src/recording/object-store-recorder";
 
 const root = resolve(__dirname, "../..");
 const verification = join(root, "operations/verification");
@@ -305,9 +306,33 @@ const unverified = {
   inbound: "unverified",
   outbound: "unverified",
   precision_ms: 20,
+  unrecorded_before_recording_ms: null,
 };
 const endMs = 30_000;
 const answeredMs = 1000;
+// Recording offset 0 comes after the answer, as in the production flow.
+const unrecordedMs = 300;
+const startMs = answeredMs + unrecordedMs;
+const endedMs = startMs + endMs;
+
+// The key comes from the production writer, never from a hand-made string.
+const scope = {
+  brandId: "synthetic-brand",
+  callId: sha("synthetic-pbx-call"),
+  recordingId: "synthetic-recording",
+  legId: "synthetic-leg",
+};
+const writer = (callId = scope.callId) =>
+  new ObjectStoreRecorderObjectStore({
+    putObjectVersion: async () => ({
+      versionId: "synthetic-version-1",
+      storedAt: at(endedMs + 1000),
+    }),
+    getObjectVersion: async () => {
+      throw new Error("not used");
+    },
+  }).putImmutable({ ...scope, callId }, Buffer.from("synthetic-manifest"));
+const objectKey = (await writer()).objectKey;
 const spans = [{ startMs: 500, endMs: 4000 }];
 
 function strings(value: unknown): string[] {
@@ -333,13 +358,12 @@ function scenario() {
   for (const stage of stages) f.env[pin(stage)] = pem(keys[stage].publicKey);
 
   const checksum = sha("synthetic-recording-object");
-  const objectKey = "brand/call/recording/object";
   const common = (stage: Stage, point: string) => ({
     ...structuredClone(batch.binding),
     ...batch.calls[0]!,
     stage,
     sourceEventId: `synthetic-${stage}`,
-    occurredAt: at(answeredMs + endMs + 2000),
+    occurredAt: at(endedMs + 2000),
     observationPoint: point,
     batch_id: batch.batch_id,
     report_sha256: sha(JSON.stringify(f.report)),
@@ -362,15 +386,16 @@ function scenario() {
         objectVersion: "synthetic-version-1",
         checksum,
         byteLength: 4096,
-        durableAt: at(answeredMs + endMs + 1000),
+        durableAt: at(endedMs + 1000),
       },
       coverage: {
         startMs: 0,
         endMs,
         channels: ["inbound", "outbound"],
         closedEventId: "synthetic-closed-event",
-        endedAt: at(answeredMs + endMs),
+        endedAt: at(endedMs),
       },
+      recordingStartedAt: at(startMs),
       readback: {
         objectVersion: "synthetic-version-1",
         checksum,
@@ -380,7 +405,7 @@ function scenario() {
     carrier_end: {
       ...common("carrier_end", "carrier_signalling"),
       answeredAt: at(answeredMs),
-      endedAt: at(answeredMs + endMs),
+      endedAt: at(endedMs),
       closedEventId: "synthetic-closed-event",
     },
     track_speech: {
@@ -455,6 +480,7 @@ function scenario() {
         track_speech: "observed",
         inbound: "audible",
         outbound: "audible",
+        unrecorded_before_recording_ms: unrecordedMs,
       },
     });
   }
@@ -509,20 +535,84 @@ describe.concurrent(
       });
     });
 
-    it("tolerates one frame of difference at the call end only", async () => {
+    it("tolerates one frame at the carrier end and reports the unrecorded start", async () => {
       const f = scenario();
-      f.edit("carrier_end.answeredAt", at(answeredMs - 20));
-      await f.accepts();
-      f.edit("carrier_end.answeredAt", at(answeredMs - 21));
-      await f.refuses(
-        "mismatch",
-        "coverage_end_mismatch",
-        ended &&
-          archived && {
-            recording_archive: "observed",
-            carrier_end: "observed",
-          },
+      expect((await f.check()).output.unrecorded_before_recording_ms).toBe(
+        unrecordedMs,
       );
+      f.edit("carrier_end.endedAt", at(endedMs + 20));
+      await f.accepts();
+      f.edit("carrier_end.endedAt", at(endedMs - 20));
+      await f.accepts();
+      f.edit("carrier_end.endedAt", at(endedMs + 21));
+      await f.refuses("mismatch", "coverage_end_mismatch", ended);
+      f.edit("carrier_end.endedAt", at(endedMs - 21));
+      await f.refuses("mismatch", "coverage_end_mismatch", ended);
+    });
+
+    it("accepts a recording that starts 21 ms or 5 s after answer and lists the gap", async () => {
+      for (const late of [21, 5000]) {
+        const f = scenario();
+        f.edit("recording_archive.recordingStartedAt", at(answeredMs + late));
+        f.edit("recording_archive.coverage.endMs", endedMs - answeredMs - late);
+        f.edit("track_speech.analyzedEndMs", endedMs - answeredMs - late);
+        expect((await f.check()).output).toMatchObject({
+          status: "consistent",
+          unrecorded_before_recording_ms: late,
+        });
+      }
+    });
+
+    it("refuses a recording that starts before the call was answered", async () => {
+      const f = scenario();
+      f.edit("recording_archive.recordingStartedAt", at(answeredMs - 1));
+      f.edit("recording_archive.coverage.endMs", endedMs - answeredMs + 1);
+      await f.refuses("mismatch", "recording_before_answer", ended);
+    });
+
+    it("refuses a start plus coverage that is not the signed end", async () => {
+      const f = scenario();
+      f.edit("recording_archive.recordingStartedAt", at(startMs + 1));
+      await f.refuses("mismatch", "coverage_end_mismatch", ended);
+    });
+
+    describe("production object key", () => {
+      it("is longer than the old limit yet accepted", () => {
+        expect(objectKey.length).toBeGreaterThan(128);
+        expect(objectKey.length).toBeLessThanOrEqual(500);
+      });
+
+      it("accepts a UUID-style call id key and a 500 character key", async () => {
+        const f = scenario();
+        const key = (await writer("11111111-1111-4111-8111-111111111111"))
+          .objectKey;
+        f.edit("recording_archive.manifestRef.objectKey", key);
+        f.edit("track_speech.measuredObject.objectKey", key);
+        await f.accepts();
+        const long = key.replace(
+          "synthetic-brand",
+          "b".repeat(500 - key.length + "synthetic-brand".length),
+        );
+        expect(long.length).toBe(500);
+        f.edit("recording_archive.manifestRef.objectKey", long);
+        f.edit("track_speech.measuredObject.objectKey", long);
+        await f.accepts();
+      });
+
+      it("refuses a key over 500 characters, another recording or a wrong shape", async () => {
+        const f = scenario();
+        const tooLong = objectKey.replace("synthetic-brand", "b".repeat(400));
+        for (const key of [
+          tooLong,
+          objectKey.replace("synthetic-recording", "synthetic-other"),
+          objectKey.replace("/manifest/", "/segment/"),
+          "brand/call/recording/object",
+        ]) {
+          f.edit("recording_archive.manifestRef.objectKey", key);
+          f.edit("track_speech.measuredObject.objectKey", key);
+          await f.refuses("unverified", "unverified_chain");
+        }
+      });
     });
 
     describe("object integrity", () => {
@@ -583,22 +673,45 @@ describe.concurrent(
 
       it("refuses an end time that is not the signed carrier end", async () => {
         const f = await counterexample();
-        f.edit(
-          "recording_archive.coverage.endedAt",
-          at(answeredMs + endMs - 1000),
-        );
+        f.edit("recording_archive.coverage.endedAt", at(endedMs - 1000));
         await f.refuses("mismatch", "coverage_end_mismatch", {
           recording_archive: "observed",
           carrier_end: "observed",
         });
       });
 
+      it("refuses a coverage that ends at zero", async () => {
+        const f = scenario();
+        f.edit("recording_archive.coverage.endMs", 0);
+        f.edit("recording_archive.recordingStartedAt", at(endedMs));
+        await f.refuses("unverified", "unverified_chain", archived);
+      });
+
+      it("refuses signed times that contradict each other", async () => {
+        const f = scenario();
+        // Object read back before it was durable.
+        f.edit("recording_archive.occurredAt", at(endedMs + 999));
+        await f.refuses("unverified", "unverified_chain");
+        f.edit("recording_archive.occurredAt", at(endedMs + 1000));
+        await f.accepts();
+        // Carrier end observed before the call ended.
+        f.edit("carrier_end.occurredAt", at(endedMs - 1));
+        await f.refuses("unverified", "unverified_chain", archived);
+        f.edit("carrier_end.occurredAt", at(endedMs));
+        await f.accepts();
+        // Speech measured before the object was read back.
+        f.edit("track_speech.occurredAt", at(endedMs + 999));
+        await f.refuses("unverified", "unverified_chain", ended);
+        f.edit("track_speech.occurredAt", at(endedMs + 1000));
+        await f.accepts();
+        // Call answered before the signed report began.
+        f.edit("carrier_end.answeredAt", at(-1));
+        await f.refuses("unverified", "unverified_chain", archived);
+      });
+
       it("refuses a manifest sealed before the call ended", async () => {
         const f = await counterexample();
-        f.edit(
-          "recording_archive.manifestRef.durableAt",
-          at(answeredMs + endMs - 1),
-        );
+        f.edit("recording_archive.manifestRef.durableAt", at(endedMs - 1));
         await f.refuses("unverified", "unverified_chain");
       });
     });
@@ -614,6 +727,32 @@ describe.concurrent(
           "mix",
         ]);
         await f.refuses("mismatch", "channel_missing", archived);
+        f.edit("recording_archive.coverage.channels", [
+          "inbound",
+          "inbound",
+          "outbound",
+        ]);
+        await f.refuses("mismatch", "channel_missing", archived);
+      });
+
+      it("refuses overlapping speech intervals", async () => {
+        const f = await counterexample();
+        f.edit("track_speech.tracks.inbound.speech", [
+          { startMs: 500, endMs: 4000 },
+          { startMs: 3999, endMs: 5000 },
+        ]);
+        await f.refuses("unverified", "unverified_chain", {
+          ...ended,
+          track_speech: "observed",
+        });
+      });
+
+      it("refuses a gap inside the inbound track", async () => {
+        const f = await counterexample();
+        f.edit("track_speech.tracks.inbound.gaps", [
+          { startMs: 5000, endMs: 5200 },
+        ]);
+        await f.refuses("mismatch", "recording_gap", measuredAll);
       });
 
       it.each(["inbound", "outbound"])(
@@ -723,11 +862,7 @@ describe.concurrent(
       it.each([
         ["application state", "applicationState", "synthetic-recording-state"],
         ["a byte count", "byteCount", 4096],
-        [
-          "a callback arrival time",
-          "callbackArrivedAt",
-          at(answeredMs + endMs),
-        ],
+        ["a callback arrival time", "callbackArrivedAt", at(endedMs)],
       ])(
         "refuses %s offered as a substitute for audible speech",
         async (_, name, value) => {
