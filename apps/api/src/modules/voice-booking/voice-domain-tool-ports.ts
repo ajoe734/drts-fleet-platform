@@ -5770,7 +5770,11 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         spokenTime(iso),
       )
       .replace(/\s*(?:\.\.|\/)\s*/, "到");
-    const authoritativeReadback = `請確認安排回撥至 ${destination.maskedDestination}，時段 ${spokenWindow}${replaceNote ? `，${replaceNote}` : ""}。確認後才會建立回撥工作。`;
+    const readbackWith = (window: string) =>
+      `請確認回撥至 ${destination.maskedDestination}，時段 ${window}${replaceNote ? `，${replaceNote}` : ""}，確認後才會建立。`;
+    let authoritativeReadback = readbackWith(args.callback_window);
+    if (estimateReadbackMs(authoritativeReadback) > MAX_READBACK_MS)
+      authoritativeReadback = readbackWith(spokenWindow);
     const payload = {
       contactRef: args.contact_ref,
       // Pin the append-only verification event, even for numbers sharing a mask.

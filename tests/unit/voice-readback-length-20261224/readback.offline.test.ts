@@ -125,7 +125,11 @@ describe("the readback does not repeat the address", () => {
 
 /** Words that point to another place than the selected address. */
 const CONTRADICTIONS: [string, VoiceLocationClues, string][] = [
-  ["another road", { road_names: ["中山路", "中正路"] }, "道路：中正路"],
+  [
+    "another road",
+    { road_names: ["中山路", "中正路"] },
+    "道路：中山路／中正路",
+  ],
   ["another number", { entrance_description: "中山路200號" }, "中山路200號"],
   ["a shorter number", { entrance_description: "中山路10號" }, "中山路10號"],
   ["a sub-number", { landmark: "中山路100號之5" }, "中山路100號之5"],

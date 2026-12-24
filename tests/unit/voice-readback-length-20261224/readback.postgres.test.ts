@@ -235,7 +235,9 @@ describe.skipIf(!connectionString)(
       expect(changed.outcome, JSON.stringify(changed)).toBe("ok");
       const { heard, proposalRef, id } = await present(c, changed);
       expect(heard).toContain(`${next.pickup}、`);
-      expect(heard).toContain(`${next.dropoff}（乘客描述：道路：中正路）`);
+      expect(heard).toContain(
+        `${next.dropoff}（乘客描述：道路：中山路／中正路）`,
+      );
       const done = await c.answer(proposalRef, id, "confirm");
       expect(done.outcome, JSON.stringify(done)).toBe("ok");
 

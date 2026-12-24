@@ -295,13 +295,15 @@ function spokenNotes(
       must: (text.match(ADDRESS_FRAGMENTS) ?? []).join("…"),
     };
   };
-  const roads = notes.roads.filter(
+  const newRoads = notes.roads.filter(
     (road) =>
       !(ADDRESS_UNIT.test(road) ? [""] : ["路", "街", "大道"]).some((unit) =>
         covers(said, comparable(road + unit)),
       ),
   );
-  const road = roads.length ? `道路：${roads.join("／")}` : "";
+  // Two roads name a crossing. Reading only the one that the address lacks
+  // would sound like a different road instead, so they are read together.
+  const road = newRoads.length ? `道路：${notes.roads.join("／")}` : "";
   const list = [
     { text: notes.relation ?? "", must: "" },
     words("", notes.entrance),
@@ -313,7 +315,7 @@ function spokenNotes(
   return list.filter(
     (note) =>
       note.text !== road ||
-      !roads.every((name) =>
+      !newRoads.every((name) =>
         list.some(
           (other) =>
             other !== note && covers(comparable(other.must), comparable(name)),
