@@ -227,6 +227,31 @@ function mockSocket() {
     disconnect() {
       listeners.get("close")?.({ code: 1006 });
     },
+    fail() {
+      listeners.get("error")?.({});
+    },
+  };
+}
+
+/** Every `AbortSignal.timeout` expires only when the test moves this clock. */
+function controlDeadlines() {
+  let now = 0;
+  const pending = new Set<{ at: number; controller: AbortController }>();
+  const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    pending.add({ at: now + ms, controller });
+    return controller.signal;
+  });
+  return {
+    advance(ms: number) {
+      now += ms;
+      for (const deadline of pending) {
+        if (deadline.at > now) continue;
+        pending.delete(deadline);
+        deadline.controller.abort(new DOMException("expired", "TimeoutError"));
+      }
+    },
+    restore: () => spy.mockRestore(),
   };
 }
 
@@ -285,6 +310,7 @@ async function pbxWithAdmittedCall(
   let deferAgentHangup: Promise<void> | undefined;
   let agentHangupFails = false;
   let deferRelayResponse: Promise<void> | undefined;
+  let relaySocketError: Error | undefined;
   const agentSnapshot = () => {
     if (!agent) throw new Error("Fixture has no originated agent");
     return agent;
@@ -470,7 +496,9 @@ async function pbxWithAdmittedCall(
     (address) => {
       const path = new URL(address).pathname;
       openedMedia.push(path);
-      return path === "/media/agent-relay" ? relaySocket : mediaSocket;
+      if (path !== "/media/agent-relay") return mediaSocket;
+      if (relaySocketError) throw relaySocketError;
+      return relaySocket;
     },
     () => ariSocket,
     undefined,
@@ -583,6 +611,9 @@ async function pbxWithAdmittedCall(
     },
     deferAgentRelayResponse(until: Promise<void>) {
       deferRelayResponse = until;
+    },
+    setRelaySocketError(error: Error | undefined) {
+      relaySocketError = error;
     },
   };
 }
@@ -938,6 +969,153 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
           });
       } finally {
         f.gateway.stop();
+      }
+    },
+  );
+
+  // Asterisk 22.12.0 starts the relay in Stasis only after its media connects,
+  // so a relay that never connects sends no greeting and no StasisStart.
+  it.each([
+    "cannot be created",
+    "is refused and closed",
+    "only reports an error", // All that Node 22 reports for a refused connection.
+    "never opens",
+  ] as const)(
+    "leaves nothing behind when the relay's media connection %s",
+    async (cause) => {
+      const deadlines = controlDeadlines();
+      const signal = new AbortController().signal; // Only the Worker gives up.
+      const handoffApi = {
+        verifyPbxHandoffOwner: vi.fn(),
+        reservePbxHandoff: async (
+          voiceSessionId: string,
+          _token: string,
+          carrierChannelId: string,
+          _signal?: AbortSignal,
+          agentChannelId?: string,
+        ) => ({
+          reservation: {
+            voiceSessionId,
+            carrierChannelId,
+            handoffId: "handoff-1",
+            agentId: "operator-1",
+            ...(agentChannelId ? { agentChannelId } : {}),
+            endpointName: "reserved-agent",
+            expectedBridgeAttempt: 1,
+            expectedSessionVersion: 1,
+            leaseEpoch: 1,
+          },
+        }),
+        recordPbxDialOrigin: async () => ({ recorded: true as const }),
+      };
+      const f = await pbxWithAdmittedCall("fixture-agent", false, handoffApi);
+      const aiInput = vi.fn();
+      f.gateway.on("audio.inbound", aiInput);
+      const callerFrame = new Uint8Array(160).fill(11);
+      const agentFrame = new Uint8Array(160).fill(22);
+      const talk = () => {
+        f.mediaSocket.receive(callerFrame);
+        f.relaySocket.receive(agentFrame);
+      };
+      const audioSentTo = (socket: typeof f.relaySocket) =>
+        socket.send.mock.calls
+          .flat()
+          .filter((data) => typeof data !== "string");
+      const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+      const answeredLeg = async () => {
+        const dials = f.dialRequests.length;
+        const dial = f.gateway.reserveAndDialHumanHandoff(
+          f.sessionId,
+          { capabilityToken: "coordinator-scope", leaseEpoch: 1 },
+          signal,
+        );
+        await vi.waitFor(() => expect(f.dialRequests).toHaveLength(dials + 1));
+        f.agentAnswer();
+        const answer = await dial;
+        if (answer.status !== "answered")
+          throw new Error("fixture expected the answered leg");
+        return answer.leg;
+      };
+      try {
+        f.mediaSocket.receive(
+          "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
+        );
+        const leg = await answeredLeg();
+        const moves = [...f.moves];
+        if (cause === "cannot be created")
+          f.setRelaySocketError(new Error("fixture socket not created"));
+        const settled = vi.fn();
+        void f.gateway.prepareHumanHandoffMedia(leg, signal).then(settled);
+        await vi.waitFor(() =>
+          expect(f.openedMedia).toEqual([
+            "/media/conn-1",
+            "/media/agent-relay",
+          ]),
+        );
+        talk();
+
+        if (cause === "is refused and closed") {
+          f.relaySocket.fail();
+          f.relaySocket.disconnect();
+        } else if (cause === "only reports an error") {
+          f.relaySocket.fail();
+        } else if (cause === "never opens") {
+          // Node 22 cannot send yet, and reports an error from within close().
+          f.relaySocket.send.mockImplementationOnce(() => {
+            throw new Error("fixture socket is still connecting");
+          });
+          f.relaySocket.close.mockImplementationOnce(f.relaySocket.fail);
+          deadlines.advance(7_999);
+          await nextTurn();
+          expect(settled).not.toHaveBeenCalled();
+          expect(f.hangups).toEqual([]);
+          deadlines.advance(1);
+        }
+        await vi.waitFor(() =>
+          expect(settled).toHaveBeenCalledExactlyOnceWith(undefined),
+        );
+
+        const agentBridgeId = [...f.bridgeMembers.keys()].at(-1);
+        expect([...f.hangups].sort()).toEqual(
+          [
+            `/ari/channels/${leg.agentChannelId}`,
+            `/ari/channels/${f.getRelay()?.id}`,
+            `/ari/bridges/${agentBridgeId}`,
+          ].sort(),
+        );
+        if (cause === "never opens")
+          expect(f.relaySocket.close).toHaveBeenCalledOnce();
+
+        f.relayStart(); // A late event cannot revive the retired attempt.
+        talk();
+        await nextTurn();
+        expect(f.moves).toEqual(moves);
+        expect(audioSentTo(f.relaySocket)).toEqual([]);
+        expect(audioSentTo(f.mediaSocket)).toEqual([]);
+        // The caller stayed with the AI throughout and nobody heard the agent.
+        expect(aiInput.mock.calls.map(([input]) => input.chunk)).toEqual([
+          callerFrame,
+          callerFrame,
+        ]);
+
+        // The same call and connection id work again, so the Worker kept no
+        // record of the failed relay.
+        f.setRelaySocketError(undefined);
+        const retry = f.gateway.prepareHumanHandoffMedia(
+          await answeredLeg(),
+          signal,
+        );
+        await vi.waitFor(() => expect(f.openedMedia).toHaveLength(3));
+        f.relaySocket.receive(
+          "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
+        );
+        f.relayStart();
+        await expect(retry).resolves.toMatchObject({
+          relayConnectionId: "agent-relay",
+        });
+      } finally {
+        f.gateway.stop();
+        deadlines.restore();
       }
     },
   );

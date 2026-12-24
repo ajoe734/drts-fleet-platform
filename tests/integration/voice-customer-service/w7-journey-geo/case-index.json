@@ -11,10 +11,11 @@
       "tool_obligation": "同一 booking task_ref 更新 timing 為 09:00 並附 required_capabilities=['wheelchair']；無前置意圖分類器將多需求轉人。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "One corrected 09:00 Asia/Taipei order, one command receipt and one consumed confirmation; UTC reservationWindowStart matches 09:00, luggageCount=2."
+        "One corrected 09:00 Asia/Taipei order, one command receipt and one consumed confirmation; UTC reservationWindowStart matches 09:00, luggageCount=2.",
+        "Row \"hospital with wheelchair request\": the readback names the wheelchair need, confirmation is refused BOOKING_REQUIREMENTS_UNSUPPORTED / CAPABILITY_UNAVAILABLE, the slot stays awaiting_answer, and there is no order, receipt or order link."
       ],
-      "limits": "No model/same-utterance correction; requiredCapabilities=[] and luggageSize=standard. Wheelchair capacity is not provisioned or proved. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "The 09:00 probe carries requiredCapabilities=[] and luggageSize=standard. No R03 test creates a wheelchair order: the only wheelchair request that reaches confirmation is refused for lack of verified vehicle equipment, so the written 09:00 wheelchair order and its receipt have no database test. No model or same-utterance correction. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -25,11 +26,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts",
+          "title": "$label: reads passenger notes and commits only qualified orders",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -39,10 +46,11 @@
       "tool_obligation": "模型直接呼叫 prepare_booking_change；沒有任何 keyword/regex guard 因句子含「取消」二字而覆寫成取消或轉人。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Confirmed typed change increments aggregateVersion 1->2, changes reservationWindowStart and passengerCount=2; status remains non-cancelled."
+        "Confirmed typed change increments aggregateVersion 1->2, changes reservationWindowStart and passengerCount=2; status remains non-cancelled.",
+        "An on-demand order becomes a scheduled one with the exact requested reservationWindowStart and passengerCount=2, then returns to on-demand; its qualification snapshot follows each confirmed change."
       ],
-      "limits": "No Chinese negation/intent path, exact 10:00 fixture, pickup change or wheelchair capability. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "No Chinese negation/intent path and no exact 10:00 fixture; both tests use a time relative to now. Pickup and wheelchair changes are covered under VA-B03. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -53,11 +61,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "valid schedule, time and passenger changes persist requalified snapshots",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["change", "orders", "confirmation"]
     },
     {
@@ -67,9 +81,10 @@
       "tool_obligation": "去程與回程各有獨立 task_ref、operation_ref、proposal_ref、location_task_ref 與獨立確認 slot。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Two different tasks create two distinct order IDs with orders=2, links=2, command receipts=2, consumed=2; each intent has one audit and all three work types."
+        "Two different tasks create two distinct order IDs with orders=2, links=2, command receipts=2, consumed=2; each intent has one audit and all three work types.",
+        "On one worker bridge, two trips prepared in the same call are each booked by their own captured answer: two orders and two succeeded receipts, and replaying either confirmation changes no row."
       ],
-      "limits": "No real call. Existing F2 compose tests prove only multi-order fence/link projection: the second order and receipt there are SQL-cloned, not a second successful product command. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "Synthetic call on an in-process worker bridge; no real call, model or telephone audio. Existing F2 compose tests prove only multi-order fence/link projection: the second order and receipt there are SQL-cloned, not a second successful product command. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -81,7 +96,13 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C08: one answer books only the first of two proposals; the second needs its own readback and answer",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": ["f2-compose"],
@@ -115,7 +136,7 @@
       "assertions": [
         "Lost-property case retains relatedOrderId; unrelated prepared change remains prepared and can commit after case append."
       ],
-      "limits": "Uses one newly created order, not separate yesterday/tomorrow orders; no 09:30 reschedule or model multi-task snapshot. Case/change operation receipt persistence is not explicitly asserted. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "Uses one newly created order, not separate yesterday/tomorrow orders; no R03 test covers a 09:30 reschedule beside a case for another order, or a model multi-task snapshot. Case/change operation receipt persistence is not explicitly asserted. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -127,7 +148,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -143,7 +165,7 @@
       "assertions": [
         "Cancel the explicit 14:00 order at version 1->2; independent SELECT of 09:00 order is byte-for-byte unchanged; original create receipts retained."
       ],
-      "limits": "Both repair runs passed the SQL v2 and explicit 14:00 selection assertion, with the full 09:00 row and both create receipts unchanged. No ambiguous-reference clarification, assigned vehicle/driver task or tenant quota; release accounting remains unverified. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "The later booking is chosen by an explicit booking_ref; no R03 test covers the ambiguous reference or its clarification. This two-order probe has no assigned vehicle/driver task or tenant quota, so it does not show resource release; VA-B04 cites release for a single assigned booking. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -155,7 +177,8 @@
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -184,7 +207,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -200,7 +224,7 @@
       "assertions": [
         "Original succeeded command receipt survives reads; findSessionById reports conversationMode=active after successful orders."
       ],
-      "limits": "Does not execute search_service_knowledge after reporting or prove the media connection remains open. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "search_service_knowledge runs only before a first order (VA-C10); no R03 test asks a question or starts new work after a completed booking except the second trip in VA-L04. Nothing proves the media connection remains open. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -212,7 +236,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -222,7 +247,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -236,10 +262,11 @@
       "tool_obligation": "依序經 resolve_location → prepare_booking → present_confirmation → respond_to_confirmation(confirm)，走正式 OwnedMobility/PassengerBooking transaction。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Real prepare/confirmation path writes per-intent succeeded command receipt, order/link/audit and request_dispatch/notify_booking_result/publish_booking_audit work items."
+        "Real prepare/confirmation path writes per-intent succeeded command receipt, order/link/audit and request_dispatch/notify_booking_result/publish_booking_audit work items.",
+        "Booking and dispatch are recorded separately: with a succeeded receipt for the order already stored, draining its request_dispatch work item completes with status=no_supply and candidateCount=0 and leaves a dispatch job row for that order."
       ],
-      "limits": "Synthetic locations. W7 does not drain dispatch, allocate supply or prove a successful match; R03 upstream dispatch test is a separate planned reference. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Synthetic locations. The drained dispatch has no supply: no R03 test allocates a vehicle to a voice booking after request_dispatch or proves a successful match. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -250,11 +277,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+          "title": "(c) create_booking writes a succeeded receipt and enqueues request_dispatch/notify_booking_result/publish_booking_audit in the same commit",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -264,9 +297,10 @@
       "tool_obligation": "prepare_booking 傳入 timing={mode:'scheduled', pickup_at:'...+08:00', time_zone:'Asia/Taipei'} 與 luggage_count=2, luggage_size='oversized'。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Corrected scheduled order stores expected UTC reservationWindowStart for Asia/Taipei and luggageCount=2."
+        "Corrected scheduled order stores expected UTC reservationWindowStart for Asia/Taipei and luggageCount=2.",
+        "A scheduled taxi_reservation with three bags is qualified against the vehicle matrix again at confirmation: it books while a three-bag vehicle type exists, and is refused CAPABILITY_UNAVAILABLE with no replacement order after that capacity is reduced."
       ],
-      "limits": "luggageSize=standard, not the specified oversized. No sellable supply/quota service is wired, so capacity checks are unverified. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "The capacity check is a vehicle-type matrix lookup, not sellable fleet supply for the requested time, and no quota service is wired. No R03 test uses the written luggage_size=oversized; all use standard. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -278,7 +312,18 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / immediate-success",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / capacity-lost",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -292,10 +337,13 @@
       "tool_obligation": "prepare_booking_change 完整傳遞 timing、pickup_location_ref、passenger_count、required_capabilities 全部 typed changes 欄位（對應 F09）。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Typed scheduled timing, passengerCount=2 and empty requiredCapabilities persist at aggregateVersion=2; stale cancel rejected ORDER_VERSION_CHANGED."
+        "Typed scheduled timing, passengerCount=2 and empty requiredCapabilities persist at aggregateVersion=2; stale cancel rejected ORDER_VERSION_CHANGED.",
+        "For every field of the change schema, including pickup_location_ref, one confirmed change writes the field, raises aggregate_version by one, renews the validation reference and stores one succeeded change receipt and event.",
+        "An out-of-area pickup sent with a new time is refused PICKUP_NOT_SERVICEABLE and the stored qualification is unchanged.",
+        "A wheelchair change on an ordinary taxi only returns a replacement task; cancelling before a workable replacement is refused, and order status, version, requirements and row counts stay as they were."
       ],
-      "limits": "No changed pickup_location_ref, wheelchair positive path or all-field atomic matrix. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Each requalified field is changed alone, the three-field probe has no pickup change, and the pickup-with-time change is only refused; no single confirmed change covers time, pickup, wheelchair and passengers together. A wheelchair change is only refused, never completed. The spoken preview of differences is not asserted. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -306,11 +354,27 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "requalifies and commits once with both snapshots",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "on_demand to scheduled plus an out-of-area pickup rejects and preserves the original qualification",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "requires a replacement for a wheelchair and preserves the original booking when preflight fails",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["change", "orders", "confirmation"]
     },
     {
@@ -320,9 +384,10 @@
       "tool_obligation": "走正式 OwnedMobility cancelOwnedOrder transaction，不使用 mockActiveOrders。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Real cancelOwnedOrder path cancels only target version; committed cancellation intent is independently read and maps to succeeded operation status."
+        "Real cancelOwnedOrder path cancels only the target order at version 2; the committed cancellation intent is independently read and maps to succeeded operation status.",
+        "Cancelling a booking with a vehicle assigned sets the order, assignment and driver task to cancelled and moves both the driver and vehicle reservation from held to released at version 2, with one cancel_booking_completed event."
       ],
-      "limits": "Both repair runs passed the v2 check and the independent committed cancellation intent with its succeeded operation projection. No active assignment/task or quota provisioned. Cancellation-specific command_receipt, cancellation outbox and release accounting remain unverified. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "No R03 suite provisions a tenant quota, so quota return has no test. A cancellation writes no command_receipt; its committed intent is the operation receipt, and no cancellation outbox work item is asserted. The policy fee is not asserted. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -334,7 +399,13 @@
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / immediate-success",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -351,7 +422,7 @@
       "assertions": [
         "Cancellation preview creates a cancel-purpose proposal pinned to order resource version, while independent order and business counts remain unchanged; actual policy/amount logged."
       ],
-      "limits": "Does not compare brands/products/waivers, assert fee values, or persist a cancellation fee/policy receipt. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "No R03 test compares brands, products or waivers, asserts a fee amount, or persists a cancellation fee/policy receipt. The preview's policy and fee are kept in the readback only, not compared with an expected value. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -363,7 +434,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -391,7 +463,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -407,7 +480,7 @@
       "assertions": [
         "Real ComplaintService creates lost_and_found record with relatedOrderId; append persists and replay leaves identical timeline."
       ],
-      "limits": "Does not assert voice source/timeline creation count or a durable operation receipt; normal complaint category and conversational intake not exercised. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "No R03 test creates a normal complaint: that category appears only in requests refused during handoff. Voice source, the created timeline and a durable operation receipt are not asserted, and conversational intake is not exercised. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -419,7 +492,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -435,7 +509,7 @@
       "assertions": [
         "Append replay produces identical timeline SELECT; foreign get_customer_case is RESOURCE_NOT_ACCESSIBLE; own projection has exactly five passenger-safe keys."
       ],
-      "limits": "Foreign append denial and exactly one new timeline entry/operation receipt are not asserted (current probe asserts >=2 total entries). D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "No R03 test tries to append to another caller's case; only the foreign read is refused. Exactly one new timeline entry and an operation receipt are not asserted (current probe asserts >=2 total entries). D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -447,7 +521,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -474,7 +549,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -508,7 +584,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -517,7 +594,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -538,9 +616,13 @@
       "status": "partial_existing_evidence",
       "assertions": [
         "Same-product replacement and cancellation previews preserve the original order and business counts; cancellation snapshot preserves unknown fee and version 1. Separate confirmations commit old order cancelled v2 and a distinct new order, with different operation refs and independently projected succeeded receipts.",
-        "Injected receipt-write transport failure rolls back replacement order/link/receipt/audit and confirmation consumption while retaining old cancellation. The draft intent is durable, operation receipt is null and get_operation_status reports drafting. The same confirmation remains awaiting_answer with its readback markers. There is no completion event after rollback, and retry plus replay creates exactly one replacement and completed event."
+        "Injected receipt-write transport failure rolls back replacement order/link/receipt/audit and confirmation consumption while retaining old cancellation. The draft intent is durable, operation receipt is null and get_operation_status reports drafting. The same confirmation remains awaiting_answer with its readback markers. There is no completion event after rollback, and retry plus replay creates exactly one replacement and completed event.",
+        "Preflight is enforced by the product: for a six-person wheelchair change, the accessible_van preview is refused and the cancellation is then refused too, with the same single proposal and confirmation and the original order unchanged.",
+        "immediate-success: an assigned taxi is cancelled and a taxi_reservation with three bags is booked by a second answer. The first answer cannot confirm the replacement. Each action has its own operation reference and status, and follow-up is not_needed.",
+        "receipt-rollback: the cancellation stays committed while the replacement is unknown and a follow-up is stored as pending. The public reply says the result is unconfirmed; a retry books one replacement and resolves the follow-up.",
+        "capacity-lost: the locked recheck refuses the replacement, which is recorded as failed with a pending follow-up. The public reply says the original is cancelled and the new booking failed."
       ],
-      "limits": "Both listed probes passed on run 48955774805. Older checkout 48943873231 stopped at the accepted projection; 48948495975 verified the draft and rollback counts before failing the awaiting_answer versus armed literal assertion. Separate same-product actions leave cross-product availability, product-enforced preflight, model/audio consequences, the commit-race error envelope and persisted compensation tracking unverified. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "Follow-up is a stored tracking event that only a later successful retry resolves; no R03 test has a person or a compensation process handle one that stays pending. The completed change is ordinary taxi to taxi_reservation with three bags; no accessible_van rebooking completes. Vehicle capacity comes from a matrix fixture, not live supply. Neither the model's spoken explanation of both consequences nor a commit-race error envelope is tested. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -551,7 +633,8 @@
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -560,7 +643,28 @@
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "failed",
           "hosted_r03_receipt_repair_25": "failed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: failed six-person wheelchair accessible_van preflight blocks cancellation and preserves the original taxi",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / immediate-success",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / receipt-rollback",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / capacity-lost",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -575,9 +679,10 @@
       "tool_obligation": "呼叫 prepare_booking_cancellation 形成 proposal，但未呼叫 present_confirmation 或 respond_to_confirmation，confirmation slot 未 armed。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Cancellation preview preserves all order columns and business counts; no confirmation row exists for preview proposal."
+        "Cancellation preview preserves all order columns and business counts; no confirmation row exists for preview proposal.",
+        "With a vehicle assigned, preparing the cancellation and reading it back leave the order assigned at version 1, its receipt unchanged, and the driver and vehicle reservations held at version 1 until the caller's answer is submitted."
       ],
-      "limits": "This allows proposal/intent persistence; zero business effect is not zero writes to every table. No fee-charge, assigned resource or quota fixture. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "This allows proposal/intent persistence; zero business effect is not zero writes to every table. The assigned-vehicle evidence comes from the preview step of a rebooking. No R03 test has a payment or quota that a hidden charge or release could change. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -589,7 +694,13 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts",
+          "title": "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / immediate-success",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -603,10 +714,12 @@
       "tool_obligation": "runtime 將 utterance evidenceRef、caller leg、playback completion seq 與 active proposal 放入 trustedContext，API 原子驗證後單次提交。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Successful commit/replay returns same booking_ref; each intent has one order, receipt, link and audit; two tasks consume two confirmations."
+        "Successful commit/replay returns same booking_ref; each intent has one order, receipt, link and audit; two tasks consume two confirmations.",
+        "After the worker reports the full readback played, the caller's captured utterance reference is stored on the consumed confirmation with one order and one succeeded receipt; the same request again changes no row.",
+        "On a callback confirmation, missing, forged or mismatched utterance evidence (13 kinds) is refused without consuming the proposal, and a fresh worker utterance then succeeds once."
       ],
-      "limits": "Playback completion is called directly. No natural utterance, caller-leg or runtime trusted audio evidence. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Caller speech is synthetic frames sent through the in-process worker bridge, and the test supplies the decision: no natural utterance, model, speech recognition or telephone leg. The thirteen refused kinds of evidence are proven on a callback confirmation, not on a booking. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -617,11 +730,22 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C08: one answer books only the first of two proposals; the second needs its own readback and answer",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts",
+          "title": "fails closed for %s evidence without consuming; fresh worker evidence succeeds",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -631,10 +755,11 @@
       "tool_obligation": "對 v1 呼叫 respond_to_confirmation(decision='correct') 使 v1 slot 失效；新版 proposalVersion=2 另行回讀與確認。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Correction invalidates old proposal and business counts stay zero; scheduled corrected proposal creates exactly one 09:00 order."
+        "Correction invalidates old proposal and business counts stay zero; scheduled corrected proposal creates exactly one 09:00 order.",
+        "Refining and reselecting the pickup of a prepared booking keeps the same task, marks the first proposal invalidated and leaves exactly one new prepared proposal for the corrected location."
       ],
-      "limits": "No full v2 location/time fixture (Ximending/15:00), model correction or proposalVersion=2 assertion. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "The corrected pickup proposal is not confirmed into an order. No full v2 location/time fixture (Ximending/15:00), model correction or proposalVersion=2 assertion. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -645,7 +770,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -655,11 +781,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-prepare-booking-task-binding-20261216.integration.test.ts",
+          "title": "lets the caller correct a merged booking's pickup before confirmation, retiring the old draft (reopen D3)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -669,10 +801,11 @@
       "tool_obligation": "played_ms (1150) < total_ms (3200)，confirmation slot 從未進入 armed；若異常呼叫 respond_to_confirmation(confirm) 必遭 CONFIRMATION_NOT_ARMED 拒絕。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Present without marking playback completed then confirm returns CONFIRMATION_NOT_ARMED; zero order/receipt/link/consumed counts."
+        "Present without marking playback completed then confirm returns CONFIRMATION_NOT_ARMED; zero order/receipt/link/consumed counts.",
+        "On a callback confirmation, caller speech during the readback aborts playback and records confirmation_readback_interrupted; confirming is refused CONFIRMATION_NOT_ARMED with no callback created. The corrected proposal needs its own complete readback and a new answer, then takes effect once."
       ],
-      "limits": "No 1150/3200 ms audio interrupt or actual immediate stop-playback evidence. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "The interrupted readback confirms a callback request, not the 08:00 booking. Playback stop is the bridge's abort signal in process; no 1150/3200 ms audio timing or telephone playback stop. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -683,11 +816,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts",
+          "title": "mid-readback caller correction cancels playback; old confirmation cannot consume; replay recovers",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -697,10 +836,12 @@
       "tool_obligation": "speech_started 發生於 readback completion 之後，不清除 armed slot；utterance evidence 正確綁定 startedAfterPlaybackSeq=42。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "After markProposalReadbackCompleted(sequence=42), confirmation commits once and replay returns same order."
+        "After the readback is marked complete and the worker captures a later utterance, confirmation commits once and replay returns the same order.",
+        "Speech that starts after the completed readback leaves the waiting booking confirmation usable: it is consumed by that utterance for one order and one receipt.",
+        "On a callback confirmation, speech from before the readback is refused CONFIRMATION_SOURCE_AMBIGUOUS and leaves the proposal awaiting_confirmation; speech after it succeeds once and inputEpoch stays 0."
       ],
-      "limits": "No speech_started event; cannot independently observe the media event preserving an armed slot from this DB probe. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Speech onset is detected from synthetic frames by the in-process worker bridge; no provider or telephone media event. The refused early speech is proven on a callback confirmation. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -711,11 +852,22 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C08: one answer books only the first of two proposals; the second needs its own readback and answer",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts",
+          "title": "rejects stale pre-readback speech without consuming, then accepts real post-readback speech at inputEpoch=0 (provider transcript=%s)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -725,10 +877,11 @@
       "tool_obligation": "strict Zod schema 立即拒絕任何額外欄位（additionalProperties: false）；跨 session proposal_ref 遭後端拒絕。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Strict schema rejects confirmed/evidence/tenant/resourceScope extras; foreign session proposal returns RESOURCE_NOT_ACCESSIBLE; original confirmation rows identical and business counts zero."
+        "Strict schema rejects confirmed/evidence/tenant/resourceScope extras; foreign session proposal returns RESOURCE_NOT_ACCESSIBLE; original confirmation rows identical and business counts zero.",
+        "On a callback confirmation, 13 kinds of missing, forged or mismatched evidence (wrong call, confirmation, playback, response or epoch, unfiltered echo, unbound reference and others) are refused with no callback created and the proposal still awaiting."
       ],
-      "limits": "No complete all-table zero-write snapshot or runtime gateway injection; schema parsing occurs before domain execution. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "No complete all-table zero-write snapshot or runtime gateway injection; schema parsing occurs before domain execution. The forged-evidence rows use a callback confirmation, not a booking. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -739,11 +892,17 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts",
+          "title": "fails closed for %s evidence without consuming; fresh worker evidence succeeds",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -753,9 +912,10 @@
       "tool_obligation": "唯一 active slot 僅對應 P1；P1 消耗後 P2 仍維持未確認狀態，不能共用同一 utterance evidenceRef。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Present second proposal; previous proposal confirm rejected; SQL groups exactly one awaiting_answer and one invalidated slot; no business writes."
+        "Presenting a second proposal retires the first one's slot: confirming the first is refused, SQL shows exactly one awaiting_answer and one invalidated slot, and there are no business writes.",
+        "P1's answer creates only P1's order, receipt and consumed confirmation. Using it for P2 is refused CONFIRMATION_NOT_ARMED before P2's readback and CONFIRMATION_SOURCE_AMBIGUOUS after it. P2 books only after its own readback and answer, and replays change no row."
       ],
-      "limits": "Tests replacement of active slot, not specified P1-only successful commit while P2 remains unconfirmed; no utterance evidence reuse test. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "The written database obligation is met at component level only. The test, not a model, prepares both trips and gives the single answer; speech is synthetic frames through the in-process worker bridge. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -767,7 +927,13 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C08: one answer books only the first of two proposals; the second needs its own readback and answer",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -781,10 +947,13 @@
       "tool_obligation": "DB transaction 內 CAS 檢查 resourceVersions 與 policyVersion 失敗，拒絕舊版並作廢舊 slot。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Stale cancellation preview at v1 cannot execute after change commits v2; order stays non-cancelled at v2."
+        "Stale cancellation preview at v1 cannot execute after change commits v2; order stays non-cancelled at v2.",
+        "When another connection commits order v2, either before the answer or inside the confirming transaction, the v1 cancellation is refused ORDER_VERSION_CHANGED and its intent ends failed. A fresh preview pinned to v2 with its own readback and answer cancels once at v3; replay changes no row.",
+        "Change and cancel both refuse an order that became completed, cancelled, newer or enroute_pickup after it was read, and leave the stored rows unchanged.",
+        "For a new booking, a changed scope version, an inactive or retimed product, or a closed runtime policy window is refused at confirmation with no order or receipt."
       ],
-      "limits": "Does not re-confirm a fresh cancellation or cover fee/policy/dispatch versions. Existing VA-R08 is same CAS primitive only, not this full case. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Only an order-version change is followed by a new preview and confirmation under the new version. Scope, product, policy-window and dispatch-status changes are shown as refused only, with no reconfirmation of the new condition. No R03 test changes a booking fee or cancellation policy after the readback; VA-B10 covers a tightened refund policy. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -795,11 +964,42 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C09: an order version committed %s refuses the old cancellation; the new version cancels once",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+          "title": "(d)/(e) change_booking and cancel_booking commit their intent/link atomically with the mutation; a stale confirmed version is rejected instead of crashing",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts",
+          "title": "(f) $effect leaves an order that became $status v$version after the read untouched",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "scope version changed between prepare and confirm rejects stale qualification",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "rechecks the current product at confirmation: %j",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-qualification.integration.test.ts",
+          "title": "rechecks the runtime policy window at confirmation",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["change", "orders", "confirmation"]
     },
     {
@@ -809,9 +1009,11 @@
       "tool_obligation": "插問期間 slot 不因政策問題而被當成同意；過期後後端強制拒絕舊 proposal_ref。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "After expiry fault update, confirm returns PROPOSAL_EXPIRED; status persists expired and no confirmation is consumed or business rows created."
+        "After expiry fault update, confirm returns PROPOSAL_EXPIRED; status persists expired and no confirmation is consumed or business rows created.",
+        "Subcase A: after the readback, search_service_knowledge returns the approved document and version while the slot stays awaiting_answer with no order. A new answer then consumes that same slot for one order and one receipt, and replay changes no row.",
+        "Subcase B: the same answer after expiry is refused PROPOSAL_EXPIRED with no order or receipt. A new preview with its own readback and answer books once, and the expired proposal is still refused afterwards."
       ],
-      "limits": "Only expired subcase B; no policy interlude or unexpired subcase A continuation. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "The written database obligation is met at component level only. Expiry is set by SQL, not reached by the clock. The test supplies the decision, so the meaning of the caller's reference to the earlier summary is not tested; a proposal changed rather than expired during the question is not covered. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -823,7 +1025,18 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C10: a policy question leaves the confirmation waiting; a new answer within its lifetime books once",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C10: the same answer after expiry books nothing; a new preview and readback book once",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -837,10 +1050,12 @@
       "tool_obligation": "confirmationPurpose 與 utterance evidence 嚴格校驗；錄音同意、身分驗證同意、回撥同意與訂單同意各自獨立。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Recording-purpose confirmation fault fixture cannot consume booking slot; CONFIRMATION_NOT_ARMED and zero business counts."
+        "A booking slot whose stored purpose is changed to recording_consent cannot be consumed: CONFIRMATION_NOT_ARMED and zero business counts.",
+        "A real stored recording consent reused as the booking answer is refused CONFIRMATION_NOT_ARMED before the readback and CONFIRMATION_SOURCE_AMBIGUOUS after it, with no order or receipt. A separate answer to the trip's own readback books once.",
+        "Consent recorded for callback_contact or marked create_booking gives no recording authority."
       ],
-      "limits": "No old recording/verification/callback audio evidence reuse nor subsequent legitimate independent order confirmation. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Only recording consent is tried against a booking confirmation. No R03 test reuses identity-verification consent or callback-contact consent for one; the callback_contact test proves the opposite direction, that it cannot become recording authority. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -851,11 +1066,27 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C11: spoken recording consent cannot confirm the trip; a separate answer to its readback books once",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts",
+          "title": "does not convert callback_contact speech permission into recording authority",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts",
+          "title": "withholds speech_llm authority for $reason",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["confirmation", "booking"]
     },
     {
@@ -867,7 +1098,7 @@
       "assertions": [
         "Original two create command_receipt rows remain identical after confirmed cancellation; independent cancellation intent maps to succeeded operation status."
       ],
-      "limits": "Both repair runs passed exact create receipt preservation and the independently committed cancellation intent with its succeeded operation projection. This path has no separate cancellation command_receipt row. Post-accepted speech and status-first sequence remain unobserved. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "limits": "This path has no separate cancellation command_receipt row; the committed intent is the operation receipt. No R03 test covers a cancellation spoken after acceptance, or requires the status to be read before it. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
       "probe_status": "passed_with_independent_readbacks",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
@@ -879,7 +1110,8 @@
           "hosted_r03_cancellation_diagnostic_25": "failed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -1016,10 +1248,13 @@
       "tool_obligation": "ANI 與 callback_contact 均不自動授予 booking_access / refund_access；對他人與不存在資源統一回 RESOURCE_NOT_ACCESSIBLE 不洩漏存在性。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Callback-only, expired and revoked booking grants authorize no IDs; foreign/revoked/nonexistent references uniformly fail VOICE_RESOURCE_NOT_ACCESSIBLE; business counts zero."
+        "Callback-only, expired and revoked booking grants authorize no IDs; foreign/revoked/nonexistent references uniformly fail VOICE_RESOURCE_NOT_ACCESSIBLE; business counts zero.",
+        "With the owner's booking_access OTP, historical orders can be listed, read and prepared for cancellation. With another phone, brand or tenant, or only a callback_contact grant, the same order is missing from the list and refused RESOURCE_NOT_ACCESSIBLE.",
+        "Grants are limited to the verified subject, role, purpose and operating unit: a booker or passenger sees only their own orders, and refund_access or case_access does not open bookings.",
+        "A second call from the same number without OTP gets IDENTITY_REQUIRED and an empty list; reading, changing, cancelling, refunding or opening a case returns RESOURCE_NOT_ACCESSIBLE with no data, and the case and refund services are never called."
       ],
-      "limits": "No actual historical foreign order or refund/payment fixture; no ANI-only tool invocation or all sensitive-table read audit. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Voice sessions, orders and grants are real rows, but the OTP store, SMS port and passenger account are stubs. The ANI-only refund is refused before eligibility is read; for a captured payment, only a revoked refund grant is tried (VA-B10), not a callback-only or another caller's grant. No read audit covers every sensitive table, and spoken non-disclosure is not tested. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -1030,11 +1265,42 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "authorizes historical orders after booking_access OTP on a new session (list_bookings, get_booking, prepare_booking_cancellation) across local/E.164/prepareVoiceOrder shapes",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "rejects other phone, other brand, other tenant, and callback_contact grants",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "enforces booker vs passenger ownership and per-role grants in PostgreSQL",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "isolates same-brand default vs named operating units before SQL LIMIT in PostgreSQL (Finding 1)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "isolates grants per subject and purpose, preserves same-call links, and rejects access after grant revocation or expiry in PostgreSQL (Finding 2)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-caller-number-admission.integration.test.ts",
+          "title": "retains the first number, creates a confirmed order and denies another call from that number access to history",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["grants", "confirmation"]
     },
     {
@@ -1058,7 +1324,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         }
       ],
       "existing_evidence": [],
@@ -1072,10 +1339,12 @@
       "tool_obligation": "retrieval 嚴格過濾 tenantId、visibility='passenger'、approvalStatus='approved' 與 effectiveFrom/effectiveTo。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Real corpus SQL returns only current approved own-tenant/line/product/language document; excludes foreign/expired/future/draft and CHECK rejects visibility=internal with PG 23514."
+        "Real corpus SQL returns only current approved own-tenant/line/product/language document; excludes foreign/expired/future/draft and CHECK rejects visibility=internal with PG 23514.",
+        "In a call, search_service_knowledge returns the approved passage with its documentId and version, and the audit entry records the same source version.",
+        "The submitter cannot approve their own document (PASSENGER_KNOWLEDGE_FOUR_EYES_REQUIRED); after a second reviewer approves it, a colloquial alias finds it."
       ],
-      "limits": "Repository boundary only; no RAG/model generation or source citation verification. serviceArea filter not varied. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "Brand, expiry and draft filters are proven in repository SQL, not through the tool. The serviceArea filter is not varied, no answer is generated by a model, and no R03 test shows a knowledge answer cannot replace a live fee, capacity or receipt. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -1086,11 +1355,22 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts",
+          "title": "VA-C10: a policy question leaves the confirmation waiting; a new answer within its lifetime books once",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-pr3667-reland.integration.test.ts",
+          "title": "enforces passenger knowledge four-eyes approval and colloquial alias retrieval on real V0145 tables",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["knowledge"]
     },
     {
@@ -1100,10 +1380,14 @@
       "tool_obligation": "每次受保護工具與提交交易內皆重驗 grant 有效期／撤銷狀態與 controlOwner／leaseEpoch（對應 F04、F11）。",
       "status": "partial_existing_evidence",
       "assertions": [
-        "Expired/revoked grants authorize nothing; changing control_owner to human and lease_epoch blocks confirmation with OWNER_CHANGED and zero business counts."
+        "Expired/revoked grants authorize nothing; changing control_owner to human and lease_epoch blocks confirmation with OWNER_CHANGED and zero business counts.",
+        "A grant revoked or expired after the readback makes the confirming transaction refuse the change or cancellation: the order stays at v1 with no new link. Replaying a change committed before the revocation still returns its succeeded receipt.",
+        "After revocation or expiry the historical order disappears from the list and cannot be read, changed or cancelled, even if this call changed it earlier; same-call orders remain available.",
+        "In handoff_wait, booking_access and refund_access verification started earlier is refused HANDOFF_WAIT_ACTIVE with no grant stored; callback_contact still completes and opens no history.",
+        "A booking accepted before a human takes over finishes once under human control with one order and one receipt, its confirmation is consumed by that command, other open confirmations are retired, and the old AI lease is refused."
       ],
-      "limits": "No caller scope-change matrix or accepted-before-expiry convergence. Prior VA-R02 reconnect dedup does not prove these absent subcases. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
-      "probe_status": "passed_with_independent_readbacks",
+      "limits": "No R03 test changes the caller's scope, lets a grant expire between acceptance and execution of a command, or tries a refund after grant expiry or takeover (VA-B10 covers revocation). The replay after revocation is of a change already committed. The written GRANT_EXPIRED code is not observed: expired and revoked grants return RESOURCE_NOT_ACCESSIBLE or IDENTITY_REQUIRED. D1 component only; no frozen F4, live provider/human/geography, D2 or D3 pass.",
+      "probe_status": "hosted_assertions_passed",
       "probe_assertion_scope": "partial_db_obligation",
       "tests": [
         {
@@ -1114,7 +1398,8 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
         },
         {
           "path": "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts",
@@ -1124,11 +1409,37 @@
           "hosted_r03_cancellation_diagnostic_25": "passed",
           "hosted_r03_cancellation_repair_25": "passed",
           "hosted_r03_receipt_repair_25": "passed",
-          "hosted_r03_confirmation_rollback_25": "passed"
+          "hosted_r03_confirmation_rollback_25": "passed",
+          "hosted_r03_full_suite_383": "passed_with_independent_readbacks"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "isolates grants per subject and purpose, preserves same-call links, and rejects access after grant revocation or expiry in PostgreSQL (Finding 2)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "revalidates historical order grant inside confirmation commit tx in PostgreSQL, preserving same-call orders and accepted replays (Codex2 Re-review #1)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "isolates grant_bound_operation links from same-call links after grant revocation and expiry in PostgreSQL (Codex2 Re-review #2)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts",
+          "title": "blocks completing active-started non-callback OTP after entering handoff_wait while allowing callback_contact in PostgreSQL (Codex2 Re-review #3)",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
+        },
+        {
+          "path": "tests/integration/voice-customer-service/w7-r03-handoff-pending-proof.integration.test.ts",
+          "title": "retires the dialogue prompt while a sealed booking completes once under human control",
+          "hosted_r03_full_suite_383": "hosted_assertions_passed"
         }
       ],
       "existing_evidence": [],
-      "assertions_execution_status": "passed_with_independent_readbacks",
+      "assertions_execution_status": "hosted_assertions_passed",
       "source_authorities": ["grants", "confirmation"]
     }
   ],
@@ -1136,7 +1447,8 @@
     "not_run": "No hosted pass credited to this written case; tests/assertions describe implementation, not an executed result.",
     "partial_existing_evidence": "Only explicitly named assertions have hosted component evidence at the linked checkout. No full written-case pass.",
     "not_implemented": "No valid real-domain PG probe for this obligation; concrete missing boundary stated in limits.",
-    "passed_with_independent_readbacks": "Final reporter passed all mapped W7 probes at the recorded checkout; each has independent readbacks.",
+    "passed_with_independent_readbacks": "Final reporter passed every test cited under this label at the recorded checkout, and each has rows in a readback file from the same run. On a case it needs all its cited tests to qualify.",
+    "hosted_assertions_passed": "Final reporter passed the cited test at the recorded checkout, but the run kept no readback file for it. A case takes this label when any of its cited tests has only this.",
     "failed_after_partial_readback": "Mapped probes failed. Use the per-run failure messages and readback labels to identify the executed assertions and unexecuted checks."
   },
   "provenance_path": "hosted-evidence.json",
@@ -1264,5 +1576,12 @@
     "job_id": 150578768317,
     "artifact_id": 16610654495,
     "scope": "25 W7 probes passed with independent readbacks; all 37 cases have linked partial D1 assertions. All four R03 suites passed. Per-title readback labels and prior failures are in hosted-evidence.json."
+  },
+  "hosted_r03_full_suite_383": {
+    "checkout_sha": "ab431de02a265950efcf45845a4e8904b4ce7205",
+    "run_id": 51573630135,
+    "job_id": 159403286916,
+    "artifact_id": 17763892686,
+    "scope": "All 383 tests in the 20 R03 suites passed with zero skips. Labels on each citation separate tests with a readback file from tests whose assertions alone passed. The four G cases keep their earlier run references. See r03_runs in hosted-evidence.json."
   }
 }

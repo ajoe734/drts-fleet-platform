@@ -4,17 +4,105 @@
 這是 D1 component evidence 索引，沒有任何完整 VA 案通過、凍結 F4、真人、電話、
 真地理、D2/D3 或支付成功聲明。原案例規格保持唯讀。
 
-25 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。
-最新 `hosted_r03_confirmation_rollback_25` 對應 run 48955774805。37 案所連結的
+W7 的 25 個正式 domain/repository PG probes 對應 37 案的部分資料庫義務。
+VCS-JOURNEYQA-001 的 33 案另引用其他 12 個 R03 測試檔的 37 個標題，最新結果是
+`hosted_r03_full_suite_383`，對應 run 51573630135，見[R03 引用與最新結果](#r03-引用與最新結果)。
+四個 G 案沿用 `hosted_r03_confirmation_rollback_25`，對應 run 48955774805。該次
 25 個 probes 全部通過，共有 103 組讀回。B11 的正向與故障 probes 都通過。
 較早的 `hosted_r03_receipt_repair_25` 和 `hosted_r03_cancellation_repair_25`
 分別對應 48948495975 和 48943873231，各有一項 B11 故障 probe 失敗。
 原 20 項、第一輪 25 項及取消診斷的證據保留在 `hosted_r03_original_20`、
 `hosted_r03_repaired_25`、`hosted_r03_cancellation_diagnostic_25`。
-B11 的跨產品可售性、正式複合 preflight 與持久化補償追蹤仍缺證據。
+B11 的跨產品變更、強制 preflight 與後續追蹤紀錄已由 `w7-r03-rebook` 的四項測試證明。
 原 F2 compose fixture 的第二筆訂單與 receipt 是 SQL clone，
 只能證明讀取與 linking guard，不能當作第二次產品建單成功。
 本組新增的兩單 probe 兩次都走正式 prepare/confirm/transaction，沒有 SQL 植入成功收據。
+
+## R03 引用與最新結果
+
+由 VCS-JOURNEYQA-001-DEV-5 加入，成果接回原卡 VCS-JOURNEYQA-001。原卡四個驗收鍵仍待驗。
+
+### 引用規則
+
+- 索引可引用 `tests/integration/voice-customer-service/*r03-*.integration.test.ts`，
+  與 `ci-integ.yml` 的 R03 選檔相同。`*` 不跨目錄。
+- 標題須與原始碼逐字相符，且在該檔只宣告一次。`it.each` 寫樣板原文，例如
+  `VA-C09: an order version committed %s refuses …`，一個樣板涵蓋它的全部資料列。
+  由輔助函式以迴圈註冊的標題寫展開後的全文，例如 B11 的 `… / immediate-success`。
+- `skip`、`todo` 與註解掉的測試不能引用。同一案不能重複引用同一項。
+- `w7-r03-journey-geo` 的每一項仍須列入索引，其他檔只核對被引用的標題。
+
+### 標籤
+
+- `passed_with_independent_readbacks`：該項通過，且同一次 run 的讀回檔有它的資料。
+  目前只有 `w7-r03-journey-geo`、`w7-r03-confirmation-continuity` 與 `w7-r03-rebook` 符合。
+- `hosted_assertions_passed`：該項在託管 PostgreSQL 通過，但沒有留下讀回檔。
+- 案例層的 `probe_status` 與 `assertions_execution_status` 取所引用測試中最弱的一級。
+  加入只有斷言的測試後，14 案因此標為 `hosted_assertions_passed`，原 W7 probe 的讀回仍在。
+- 33 案的 `status` 都是 `partial_existing_evidence`。兩種標籤都不是整案通過。
+
+### 綁定的託管執行
+
+完整欄位在 `hosted-evidence.json` 的 `r03_runs.hosted_r03_full_suite_383`。
+
+| 項目          | 值                                                                                                                                                                                                                    |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| run／job      | [51573630135](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135)／[159403286916](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135/job/159403286916)，`integration`，成功 |
+| artifact      | [17763892686](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135/artifacts/17763892686)，2027-01-07 到期                                                                                         |
+| PR head       | `5a971046ef60c02bb814419ed3f34efe56509773`（#4508，DEV-4 候選）                                                                                                                                                       |
+| 實際 checkout | `ab431de02a265950efcf45845a4e8904b4ce7205`，PR head 併入 base 的合併提交                                                                                                                                              |
+| `GITHUB_SHA`  | `ab431de02a265950efcf45845a4e8904b4ce7205`，這次與 checkout 相同，與 PR head 不同                                                                                                                                     |
+| 結果          | 20 檔 383 項，383 通過、0 失敗、0 略過                                                                                                                                                                                |
+| 索引引用      | 13 檔 62 個標題，對應 105 筆結果，全部通過                                                                                                                                                                            |
+| 原始檔        | zip、job log 與九個解壓檔的路徑、大小、SHA-256 在帳本；檔案在 `.local/vcs-journeyqa-001-dev-5/`，未進版本庫                                                                                                           |
+
+```sh
+python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidence.py \
+  --results <artifact>/postgres-results.json \
+  --expected-files <artifact>/expected-files.txt \
+  --readbacks <artifact>/w7-journey-geo-readbacks.json \
+  --checkout-sha ab431de02a265950efcf45845a4e8904b4ce7205 \
+  --run-id 51573630135
+```
+
+三個檔案須在同一個解壓目錄。驗證器會核對九檔的摘要、被引用測試與其測試輔助檔在
+checkout 與目前版本一致、每個引用的結果筆數，以及每個讀回標籤的讀回檔。
+被引用的測試檔日後若修改，這個命令會以 `Hosted/selected source mismatch` 拒絕，
+須取得新的託管結果並在 `r03_runs` 加一筆，舊紀錄保留。
+
+### 仍沒有資料庫測試的書面義務
+
+以下依 `db_obligation` 逐字核對，全部 R03 檔案都找不到對應斷言。逐案完整限制見索引的 `limits`。
+
+- L01：09:00 輪椅預約訂單與收據。現有輪椅請求都被拒絕，沒有成立訂單。
+- L05：昨日訂單的案件與明日訂單改為 09:30 並存，且各自有收據。
+- L06：兩張訂單情境中，被取消那張的資源釋放。釋放只在 B04 的單筆取消證明。
+- B02：可售運能檢查。現有測試只核對車型容量表。
+- B04：quota 回補與取消的 outbox 事件。
+- B05：取消收據上的費用與 policyVersion。
+- B07：voice source、timeline 與收據；一般客訴類別也沒有成功建案的測試。
+- B08：補件的收據、恰好新增一筆，以及補他人案件被拒。
+- C01：預覽取消不產生隱性扣費。沒有測試帶付款或 quota 資料。
+- C09：費用、政策或派單版本改變後，以新條件重新確認。現有測試只證明拒絕。
+- S05：grant 在命令受理後、執行前到期，以及 caller scope 改變。
+
+### 查過但不引用的測試
+
+- `e03681c450d8358426ef91100e564f5b546baf34` 在 `w7-r03-handoff-recovery` 加入的測試處理
+  乘客等待真人時掛斷。它們沒有真人接手、grant 到期或 scope 改變，不符合 S05。
+- `e193891683518ffcf4942bb6402f8decdcd9c041` 加入的 `agent-relay-media-order.test.ts`
+  驗證媒體接續順序，沒有資料庫，也不在 R03 選檔內。
+- `w7-r03-handoff-recovery` 的 `VA-H09` 也證明接手後受理命令收斂，屬 VCS-TELEPHONY-001。S05 改引用
+  `w7-r03-handoff-pending-proof` 的同類測試。
+
+| Finding                                | 原始碼                                               | 舊→新結果                                                                                      | 命令與證據                                                                    | 未驗項                                  |
+| -------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------- |
+| 索引只能引用單一測試檔                 | `validate-evidence.py`：`is_r03`、`declared_titles`  | `r03-history-order-auth` 的既有測試加進 VA-S01，舊版以 `Unexpected test source` 拒絕，新版接受 | `.local/vcs-journeyqa-001-dev-5/logs/before.log`；`w7-evidence-index.test.ts` | 無                                      |
+| 不存在的標題、重複引用、R03 以外的檔案 | `titles_in`、`declared_titles`、`Duplicate citation` | 各有負向測試；擷取的標題與 artifact 的 383 個實際標題雙向相符                                  | `w7-evidence-index.test.ts`                                                   | 非 Prettier 排版的宣告不支援            |
+| 沒有讀回檔的測試不得標成有獨立讀回     | `check_labels`、`check_readbacks`                    | 新增 `hosted_assertions_passed`；標籤錯誤會被拒絕                                              | 同上                                                                          | 無                                      |
+| 託管結果綁定                           | `check_citations`；帳本 `r03_runs`                   | 舊版只對 W7 一檔核對標題、讀回與原始碼；新版對全部引用核對，另核對九檔摘要與帳本 SHA           | 上方命令 exit 0；`logs/hosted-after.log`                                      | artifact 到期後只能用已下載的原始檔重驗 |
+| 歷史 `--source-ref`                    | `main` 的 `source`                                   | 六次保存的 run 重播，輸出與退出碼和修改前逐字相同                                              | `logs/historical-before.log`、`logs/historical-after.log`                     | 無                                      |
+| 33 案的限制與現況不符                  | `case-index.json`                                    | C08 至 C11、S01、S05、B11 及另外 14 案補上實際斷言；已證明的限制移除，其餘逐條保留             | 索引的 `assertions`、`limits`、`tests`                                        | 上方清單與各案 `limits`                 |
 
 ## 證據與版本
 
@@ -107,13 +195,15 @@ python3 tests/integration/voice-customer-service/w7-journey-geo/validate-evidenc
 修正版 run 48926234209 用同一命令，三個 artifact 路徑換成該次下載檔，
 `--source-ref` 與 `--checkout-sha` 同時改為 `238af5a94f4543cd47a35cffa144adfede414033`，
 `--run-id 48926234209`。預期 exit 1，22 個通過的 probes 均有獨立讀回。
-驗證本組最新版時，使用 run 48955774805 的三個 artifact 檔，
-`--checkout-sha f0cdd5550501e49c305d3c6363e06f5bf5307d7a --run-id 48955774805`，
-省略 `--source-ref`。預期 exit 0，四套 R03 suite 共 36 項通過、零跳過。
+Run 48955774805 也用歷史方式驗證，`--source-ref` 與 `--checkout-sha` 都是
+`f0cdd5550501e49c305d3c6363e06f5bf5307d7a`。預期 exit 0，四套 R03 suite 共 36 項通過、零跳過。
+目前版本的驗證命令見[綁定的託管執行](#綁定的託管執行)。
 驗證器同時核對 artifact 內的 task ID、run ID、實際 checkout SHA 及 `GITHUB_SHA`。
 以上 `workflow_dispatch` 的兩個 SHA 相同。若不同，用 `--github-sha` 指定經核對的事件 SHA。
 
 ## 驗收與未解 finding
+
+本節記錄 2026-12-12 各次 run 當時的狀態。B11 等案的現況以[R03 引用與最新結果](#r03-引用與最新結果)和索引為準。
 
 B09／B10 三項 probe 都在 run 48926234209 通過並附獨立讀回。前一 anchor
 `855a5f283` 尚未接入 paymentRefund，無退款 PG fixture。
