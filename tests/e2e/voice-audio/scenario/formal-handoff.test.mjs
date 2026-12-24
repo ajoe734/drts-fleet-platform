@@ -547,6 +547,27 @@ test("the script transfers through PbxGateway and the handoff Worker, not PbxAge
   );
   assert.match(runner, /status != 0 && status != 3/u);
   assert.match(runner, /status == 3/u);
+  // The package is checked by the one pin that follows the module list, before
+  // it is unpacked. The runner has no other check and no digest of its own.
+  const check =
+    'python3 -B tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py /drts-pbx.tar.gz >"$evidence/pbx-package.json"';
+  assert.equal(runner.split(check).length, 2);
+  assert.ok(runner.indexOf(check) < runner.indexOf("tar -xzf"));
+  assert.doesNotMatch(runner, /verify_capture|[0-9a-f]{64}/u);
+  // That check reads the build's lock, so the container needs it as well.
+  const [, lock] = /^LOCK = ROOT \/ "(.+)"$/mu.exec(
+    readFileSync(
+      new URL("../asterisk/isolated/verify_pbx.py", import.meta.url),
+      "utf8",
+    ),
+  );
+  const [, checkout] = /git sparse-checkout set ((?:.*\\\n)*.*)\n/u.exec(
+    runner,
+  );
+  assert.ok(
+    checkout.split(/[\s\\]+/u).some((path) => lock.startsWith(`${path}/`)),
+    `${lock} is not in the sparse checkout`,
+  );
 });
 
 test(
