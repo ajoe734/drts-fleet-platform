@@ -555,6 +555,15 @@ export const LAYER_B_FIELD_SOURCE_TABLE: readonly LayerBFieldSourceEntry[] =
         "Mapped to 'partner_webhook' when delivery_target='partner_endpoint' and no channelRouting='none'.",
     },
     {
+      evidencePath: "layerB.deliveries[].failureReason",
+      sourceKind: "database",
+      tableOrSource: "mobility.phase1_partner_notification_delivery_contexts",
+      columnOrKey: "failure_reason",
+      migrationOrContractRef: "V0105",
+      notes:
+        "Taken directly from delivery_contexts.failure_reason (null on accepted delivery; never hardcoded).",
+    },
+    {
       evidencePath: "layerB.deliveries[].route",
       sourceKind: "database",
       tableOrSource: "mobility.phase1_order_partner_notification_routes",
@@ -1101,8 +1110,23 @@ const ALLOWED_WIRE_DATA_KEY_MAP: Readonly<Record<string, string>> = {
   eta: "eta",
 };
 
+const VALID_ATTEMPT_OUTCOMES = new Set([
+  "timeout",
+  "transient_error",
+  "unknown_db_failure",
+  "partner_accepted",
+]);
+const VALID_ATTEMPT_RETRY_DISPOSITIONS = new Set(["automatic", "none"]);
+const VALID_ATTEMPT_ACK_STATUSES = new Set(["accepted", "duplicate"]);
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFieldPresent(obj: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined
+  );
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -1277,6 +1301,13 @@ export function normalizeWirePayloadForEvidence(
       message: "delivery_contexts.wire_payload must be a plain object",
     };
   }
+  if (!isNonEmptyString(raw.event)) {
+    return {
+      ok: false,
+      code: "wire_payload_invalid",
+      message: "wire_payload.event must be a non-empty string",
+    };
+  }
 
   for (const key of Object.keys(raw)) {
     if (!ALLOWED_WIRE_ENVELOPE_KEYS.has(key)) {
@@ -1430,8 +1461,23 @@ export function normalizeWirePayloadForEvidence(
     }
   }
 
+  if (!isPlainObject(normalizedData.recipient)) {
+    return {
+      ok: false,
+      code: "wire_payload_invalid",
+      message: "wire_payload.data.recipient is required",
+    };
+  }
+  if (!isPlainObject(normalizedData.navigation)) {
+    return {
+      ok: false,
+      code: "wire_payload_invalid",
+      message: "wire_payload.data.navigation is required",
+    };
+  }
+
   const envelope: LayerBDeliveryRecord["wirePayload"] = {
-    event: raw.event as string,
+    event: raw.event,
     data: normalizedData as LayerBDeliveryRecord["wirePayload"]["data"],
   };
   const deliveryId = raw.deliveryId ?? raw.delivery_id;
@@ -1610,8 +1656,7 @@ function deriveServiceReadbackResult(
   ctx: PartnerNotificationDeliveryContextRow | null,
 ): string | null {
   if (outbox.status === "delivered") return "delivered";
-  const hasChannelRouting = isPlainObject(outbox.channel_routing);
-  const failureReason = hasChannelRouting
+  const failureReason = isPlainObject(outbox.channel_routing)
     ? outbox.channel_routing.failureReason
     : (ctx?.failure_reason ??
       (isPlainObject(outbox.partner_notification)
@@ -2286,6 +2331,17 @@ export function assembleLayerBEvidence(
             "no_notification_channel outbox row must only appear in expectedNonDeliveries, never in deliveries",
         });
         continue;
+      } else if (
+        outbox.channel_routing !== null &&
+        outbox.channel_routing !== undefined
+      ) {
+        issues.push({
+          code: "delivery_has_channel_routing",
+          path: `${pathPrefix}.outbox.channelRouting`,
+          message:
+            "Partner webhook delivery outbox row must not carry payload.channelRouting (router-sealed non-partner outcome)",
+        });
+        continue;
       }
     }
 
@@ -2467,12 +2523,26 @@ export function assembleLayerBEvidence(
     }
 
     // Cross-table consistency checks (outbox <-> context <-> route <-> claim <-> receipt).
-    if (outbox.outbox_id !== ctx.outbox_id) {
-      issues.push({
-        code: "outbox_context_outbox_id_mismatch",
-        path: `${pathPrefix}.deliveryContext.outboxId`,
-        message: "outbox.outbox_id does not match delivery_contexts.outbox_id",
-      });
+    let outboxAssignmentVersion: number | null = null;
+    let outboxAssignmentVersionValid = true;
+    if (
+      outbox.assignment_version !== null &&
+      outbox.assignment_version !== undefined
+    ) {
+      const parsedAssignmentVersion = parseIntegerField(
+        outbox.assignment_version,
+      );
+      if (parsedAssignmentVersion === null || parsedAssignmentVersion < 0) {
+        outboxAssignmentVersionValid = false;
+        issues.push({
+          code: "invalid_assignment_version",
+          path: `${pathPrefix}.outbox.assignmentVersion`,
+          message:
+            "outbox.assignment_version must be null or a non-negative safe integer",
+        });
+      } else {
+        outboxAssignmentVersion = parsedAssignmentVersion;
+      }
     }
     if (outbox.order_id !== ctx.order_id) {
       issues.push({
@@ -2536,14 +2606,6 @@ export function assembleLayerBEvidence(
         });
       }
     }
-    if (claim.outbox_id !== outbox.outbox_id) {
-      issues.push({
-        code: "claim_outbox_id_mismatch",
-        path: `${pathPrefix}.claim.outboxId`,
-        message: "claim.outbox_id does not match outbox.outbox_id",
-      });
-    }
-
     const claimFenceToken = parsePgBigIntToSafePositiveInt(claim.fence_token);
     if (claimFenceToken === null) {
       issues.push({
@@ -2551,6 +2613,37 @@ export function assembleLayerBEvidence(
         path: `${pathPrefix}.claim.fenceToken`,
         message: "claim.fence_token must be a positive safe integer",
       });
+    }
+
+    // Index and verify dedupe_key across all receipt rows for this outbox.
+    const receiptByFence = new Map<number, PushDeliveryReceiptRow>();
+    for (const r of receiptsForOutbox) {
+      const rFence = parsePgBigIntToSafePositiveInt(r.fence_token);
+      if (rFence === null) {
+        issues.push({
+          code: "claim_receipt_fence_mismatch",
+          path: `${pathPrefix}.pushDeliveryReceipt.fenceToken`,
+          message: "receipt.fence_token must be a positive safe integer",
+        });
+        continue;
+      }
+      const expectedDedupeKey = `${outbox.outbox_id}:${rFence}`;
+      if (r.dedupe_key !== expectedDedupeKey) {
+        issues.push({
+          code: "receipt_dedupe_key_mismatch",
+          path: `${pathPrefix}.pushDeliveryReceipt.dedupeKey`,
+          message: `receipt.dedupe_key must equal "${expectedDedupeKey}"`,
+        });
+      }
+      if (receiptByFence.has(rFence)) {
+        issues.push({
+          code: "claim_receipt_fence_mismatch",
+          path: `${pathPrefix}.pushDeliveryReceipt`,
+          message: `Duplicate push_delivery_receipts row for fence_token=${rFence}`,
+        });
+      } else {
+        receiptByFence.set(rFence, r);
+      }
     }
 
     // Match receipt row strictly by (outbox_id, claim.fence_token).
@@ -2581,14 +2674,6 @@ export function assembleLayerBEvidence(
       });
     } else {
       matchedReceipt = matchingReceipts[0]!;
-      const expectedDedupeKey = `${outbox.outbox_id}:${claimFenceToken}`;
-      if (matchedReceipt.dedupe_key !== expectedDedupeKey) {
-        issues.push({
-          code: "receipt_dedupe_key_mismatch",
-          path: `${pathPrefix}.pushDeliveryReceipt.dedupeKey`,
-          message: `receipt.dedupe_key must equal "${expectedDedupeKey}"`,
-        });
-      }
       if (!isNonEmptyString(ctx.receipt_id)) {
         missing.push({
           path: `${pathPrefix}.deliveryContext.receiptId`,
@@ -2613,6 +2698,19 @@ export function assembleLayerBEvidence(
           });
         }
       }
+    }
+
+    if (
+      attemptCount === 1 &&
+      capture?.attempts === undefined &&
+      receiptByFence.size > 1
+    ) {
+      issues.push({
+        code: "capture_attempts_receipt_mismatch",
+        path: `${pathPrefix}.pushDeliveryReceipt`,
+        message:
+          "Single-attempt delivery without captured attempts[] cannot have extra push_delivery_receipts rows on other fences",
+      });
     }
 
     // Validate outbox.payload.partnerNotification metadata.
@@ -2861,6 +2959,17 @@ export function assembleLayerBEvidence(
         : null;
 
       if (
+        outboxAssignmentVersionValid &&
+        wireData.assignment_version !== outboxAssignmentVersion
+      ) {
+        issues.push({
+          code: "outbox_wire_assignment_version_mismatch",
+          path: `${pathPrefix}.wirePayload.data.assignment_version`,
+          message:
+            "wire_payload.data.assignment_version must match ops.consumer_notification_outbox.assignment_version",
+        });
+      }
+      if (
         wireDeliveryId !== ctx.delivery_id ||
         wireTenantId !== ctx.tenant_id ||
         wireData.notification_id !== outbox.outbox_id ||
@@ -2951,6 +3060,8 @@ export function assembleLayerBEvidence(
         });
       } else {
         const pickedAttempts: LayerBDeliveryAttemptRecord[] = [];
+        const expectedReceiptFences = new Set<number>();
+        let allAttemptsHaveValidFenceAndOutcome = true;
         const optionalAttemptTsKeys = [
           "acknowledgedAtUtc",
           "failedAtUtc",
@@ -2960,14 +3071,303 @@ export function assembleLayerBEvidence(
         ] as const;
         for (let idx = 0; idx < capture.attempts.length; idx += 1) {
           const att = capture.attempts[idx]!;
-          const attIso = normalizeTimestamptzToUtcIso(att.attemptedAtUtc);
-          if (attIso === null) {
+          const attPath = `${pathPrefix}.attempts[${idx}]`;
+          const isFinalAttempt = idx === capture.attempts.length - 1;
+          if (!isPlainObject(att)) {
+            allAttemptsHaveValidFenceAndOutcome = false;
             issues.push({
-              code: "invalid_timestamp",
-              path: `${pathPrefix}.attempts[${idx}].attemptedAtUtc`,
-              message: "Attempt attemptedAtUtc must be a valid UTC timestamp",
+              code: "capture_attempts_invalid",
+              path: attPath,
+              message: "Each captured attempt entry must be a plain object",
+            });
+            continue;
+          }
+          const attRec = att as unknown as Record<string, unknown>;
+          let attemptValid = true;
+
+          if (
+            !isFieldPresent(attRec, "attemptNumber") ||
+            attRec.attemptNumber === null
+          ) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.attemptNumber`,
+              source: "capture",
+              reason: "Attempt attemptNumber is required in capture record",
+            });
+          } else if (!isPositiveSafeInteger(attRec.attemptNumber)) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.attemptNumber`,
+              message: "Attempt attemptNumber must be a positive safe integer",
             });
           }
+
+          let attFence: number | null = null;
+          if (
+            !isFieldPresent(attRec, "fenceToken") ||
+            attRec.fenceToken === null
+          ) {
+            attemptValid = false;
+            allAttemptsHaveValidFenceAndOutcome = false;
+            missing.push({
+              path: `${attPath}.fenceToken`,
+              source: "capture",
+              reason: "Attempt fenceToken is required in capture record",
+            });
+          } else if (!isPositiveSafeInteger(attRec.fenceToken)) {
+            attemptValid = false;
+            allAttemptsHaveValidFenceAndOutcome = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.fenceToken`,
+              message: "Attempt fenceToken must be a positive safe integer",
+            });
+          } else {
+            attFence = attRec.fenceToken;
+          }
+
+          let attIso: string | null = null;
+          if (
+            !isFieldPresent(attRec, "attemptedAtUtc") ||
+            attRec.attemptedAtUtc === null
+          ) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.attemptedAtUtc`,
+              source: "capture",
+              reason: "Attempt attemptedAtUtc is required in capture record",
+            });
+          } else {
+            attIso = normalizeTimestamptzToUtcIso(attRec.attemptedAtUtc);
+            if (attIso === null) {
+              attemptValid = false;
+              issues.push({
+                code: "invalid_timestamp",
+                path: `${attPath}.attemptedAtUtc`,
+                message: "Attempt attemptedAtUtc must be a valid UTC timestamp",
+              });
+            }
+          }
+
+          const hasWireBytes =
+            isFieldPresent(attRec, "wirePayloadBytes") &&
+            attRec.wirePayloadBytes !== null;
+          if (!hasWireBytes) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.wirePayloadBytes`,
+              source: "capture",
+              reason: "Attempt wirePayloadBytes is required in capture record",
+            });
+          }
+          const hasWireHash =
+            isFieldPresent(attRec, "wirePayloadHash") &&
+            attRec.wirePayloadHash !== null;
+          if (!hasWireHash) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.wirePayloadHash`,
+              source: "capture",
+              reason: "Attempt wirePayloadHash is required in capture record",
+            });
+          }
+
+          let attOutcome: string | null = null;
+          if (!isFieldPresent(attRec, "outcome") || attRec.outcome === null) {
+            attemptValid = false;
+            allAttemptsHaveValidFenceAndOutcome = false;
+            missing.push({
+              path: `${attPath}.outcome`,
+              source: "capture",
+              reason: "Attempt outcome is required in capture record",
+            });
+          } else if (
+            typeof attRec.outcome !== "string" ||
+            !VALID_ATTEMPT_OUTCOMES.has(attRec.outcome)
+          ) {
+            attemptValid = false;
+            allAttemptsHaveValidFenceAndOutcome = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.outcome`,
+              message:
+                "Attempt outcome must be timeout, transient_error, unknown_db_failure, or partner_accepted",
+            });
+          } else {
+            attOutcome = attRec.outcome;
+          }
+
+          if (!isFieldPresent(attRec, "retryDisposition")) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.retryDisposition`,
+              source: "capture",
+              reason:
+                "Attempt retryDisposition is required in capture record (explicit null allowed)",
+            });
+          } else if (
+            attRec.retryDisposition !== null &&
+            (typeof attRec.retryDisposition !== "string" ||
+              !VALID_ATTEMPT_RETRY_DISPOSITIONS.has(attRec.retryDisposition))
+          ) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.retryDisposition`,
+              message:
+                "Attempt retryDisposition must be 'automatic', 'none', or null",
+            });
+          }
+
+          if (!isFieldPresent(attRec, "failureReason")) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.failureReason`,
+              source: "capture",
+              reason:
+                "Attempt failureReason is required in capture record (explicit null allowed)",
+            });
+          } else if (
+            attRec.failureReason !== null &&
+            attRec.failureReason !== "provider_transient_error"
+          ) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.failureReason`,
+              message:
+                "Attempt failureReason must be 'provider_transient_error' or null",
+            });
+          }
+
+          if (!isFieldPresent(attRec, "httpStatus")) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.httpStatus`,
+              source: "capture",
+              reason:
+                "Attempt httpStatus is required in capture record (explicit null allowed)",
+            });
+          } else if (
+            attRec.httpStatus !== null &&
+            !isPositiveSafeInteger(attRec.httpStatus)
+          ) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.httpStatus`,
+              message:
+                "Attempt httpStatus must be a positive safe integer or null",
+            });
+          }
+
+          if (!isFieldPresent(attRec, "ackStatus")) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.ackStatus`,
+              source: "capture",
+              reason:
+                "Attempt ackStatus is required in capture record (explicit null allowed)",
+            });
+          } else if (
+            attRec.ackStatus !== null &&
+            (typeof attRec.ackStatus !== "string" ||
+              !VALID_ATTEMPT_ACK_STATUSES.has(attRec.ackStatus))
+          ) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.ackStatus`,
+              message:
+                "Attempt ackStatus must be 'accepted', 'duplicate', or null",
+            });
+          }
+
+          if (!isFieldPresent(attRec, "receiptId")) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.receiptId`,
+              source: "capture",
+              reason:
+                "Attempt receiptId is required in capture record (explicit null allowed)",
+            });
+          } else if (
+            attRec.receiptId !== null &&
+            !isNonEmptyString(attRec.receiptId)
+          ) {
+            attemptValid = false;
+            issues.push({
+              code: "capture_attempts_invalid",
+              path: `${attPath}.receiptId`,
+              message: "Attempt receiptId must be a non-empty string or null",
+            });
+          }
+
+          // Outcome-conditional required timestamp and lease fields.
+          if (
+            !isFinalAttempt &&
+            (attOutcome === "timeout" || attOutcome === "transient_error")
+          ) {
+            if (
+              !isFieldPresent(attRec, "failedAtUtc") ||
+              attRec.failedAtUtc === null
+            ) {
+              attemptValid = false;
+              missing.push({
+                path: `${attPath}.failedAtUtc`,
+                source: "capture",
+                reason:
+                  "Prior timeout/transient_error attempt requires failedAtUtc",
+              });
+            }
+            if (
+              !isFieldPresent(attRec, "nextAttemptAtUtc") ||
+              attRec.nextAttemptAtUtc === null
+            ) {
+              attemptValid = false;
+              missing.push({
+                path: `${attPath}.nextAttemptAtUtc`,
+                source: "capture",
+                reason:
+                  "Prior timeout/transient_error attempt requires nextAttemptAtUtc",
+              });
+            }
+          }
+          const isUnknownDbNonFinal =
+            !isFinalAttempt && attOutcome === "unknown_db_failure";
+          const prevAttempt = idx > 0 ? capture.attempts[idx - 1] : undefined;
+          const prevWasUnknownDb =
+            isPlainObject(prevAttempt) &&
+            prevAttempt.outcome === "unknown_db_failure";
+          const hasLeaseExpiresAt =
+            isFieldPresent(attRec, "leaseExpiresAtUtc") &&
+            attRec.leaseExpiresAtUtc !== null;
+          if (isUnknownDbNonFinal || prevWasUnknownDb || hasLeaseExpiresAt) {
+            if (
+              !isFieldPresent(attRec, "claimedAtUtc") ||
+              attRec.claimedAtUtc === null
+            ) {
+              attemptValid = false;
+              missing.push({
+                path: `${attPath}.claimedAtUtc`,
+                source: "capture",
+                reason:
+                  "Attempt claimedAtUtc is required when leaseExpiresAtUtc is present or around unknown_db_failure",
+              });
+            }
+          }
+          if (isUnknownDbNonFinal && !hasLeaseExpiresAt) {
+            attemptValid = false;
+            missing.push({
+              path: `${attPath}.leaseExpiresAtUtc`,
+              source: "capture",
+              reason:
+                "Prior unknown_db_failure attempt requires leaseExpiresAtUtc",
+            });
+          }
+
           let optionalTsValid = true;
           const normalizedOptionalTs: Partial<
             Record<(typeof optionalAttemptTsKeys)[number], string | null>
@@ -2984,7 +3384,7 @@ export function assembleLayerBEvidence(
               optionalTsValid = false;
               issues.push({
                 code: "invalid_timestamp",
-                path: `${pathPrefix}.attempts[${idx}].${tsKey}`,
+                path: `${attPath}.${tsKey}`,
                 message: `Attempt ${tsKey} must be a valid timezone-aware UTC timestamp`,
               });
             } else {
@@ -2992,33 +3392,92 @@ export function assembleLayerBEvidence(
             }
           }
           if (
+            hasWireBytes &&
+            hasWireHash &&
             canonicalWireBytes &&
             (att.wirePayloadBytes !== canonicalWireBytes ||
               att.wirePayloadHash !== ctx.wire_payload_hash)
           ) {
             issues.push({
               code: "capture_attempts_wire_hash_mismatch",
-              path: `${pathPrefix}.attempts[${idx}]`,
+              path: attPath,
               message:
                 "Captured attempt wirePayloadBytes/wirePayloadHash must match canonical DB wire payload",
             });
           }
           if (
-            idx === capture.attempts.length - 1 &&
+            isFinalAttempt &&
+            attFence !== null &&
             claimFenceToken !== null &&
-            att.fenceToken !== claimFenceToken
+            attFence !== claimFenceToken
           ) {
             issues.push({
               code: "capture_attempts_final_fence_mismatch",
-              path: `${pathPrefix}.attempts[${idx}].fenceToken`,
+              path: `${attPath}.fenceToken`,
               message:
                 "Final captured attempt fenceToken must equal claim.fence_token",
             });
           }
-          if (attIso !== null && optionalTsValid) {
+
+          // Reconcile captured attempt against durable push_delivery_receipts rows.
+          if (attFence !== null && attOutcome !== null) {
+            const dbReceipt = receiptByFence.get(attFence);
+            if (attOutcome === "timeout" || attOutcome === "transient_error") {
+              expectedReceiptFences.add(attFence);
+              if (
+                !dbReceipt ||
+                dbReceipt.provider_ack_state !== "provider_rejected" ||
+                dbReceipt.provider_message_ref !== null
+              ) {
+                issues.push({
+                  code: "capture_attempts_receipt_mismatch",
+                  path: attPath,
+                  message: `Attempt outcome="${attOutcome}" at fence_token=${attFence} requires a DB push_delivery_receipts row with provider_ack_state='provider_rejected' and null provider_message_ref`,
+                });
+              }
+            } else if (attOutcome === "partner_accepted") {
+              expectedReceiptFences.add(attFence);
+              if (
+                !dbReceipt ||
+                dbReceipt.provider_ack_state !== "provider_acknowledged" ||
+                dbReceipt.provider_message_ref !== ctx.receipt_id
+              ) {
+                issues.push({
+                  code: "capture_attempts_receipt_mismatch",
+                  path: attPath,
+                  message: `Attempt outcome="partner_accepted" at fence_token=${attFence} requires a DB push_delivery_receipts row with provider_ack_state='provider_acknowledged' and provider_message_ref matching delivery_contexts.receipt_id`,
+                });
+              }
+            } else if (attOutcome === "unknown_db_failure") {
+              if (dbReceipt !== undefined) {
+                issues.push({
+                  code: "capture_attempts_receipt_mismatch",
+                  path: attPath,
+                  message: `Attempt outcome="unknown_db_failure" at fence_token=${attFence} must not have a DB push_delivery_receipts row`,
+                });
+              }
+            }
+          }
+
+          if (attemptValid && attIso !== null && optionalTsValid) {
             pickedAttempts.push(
-              pickAttemptRecord(att, attIso, normalizedOptionalTs),
+              pickAttemptRecord(
+                att as unknown as LayerBDeliveryAttemptRecord,
+                attIso,
+                normalizedOptionalTs,
+              ),
             );
+          }
+        }
+        if (allAttemptsHaveValidFenceAndOutcome) {
+          for (const [dbFence, dbReceipt] of receiptByFence.entries()) {
+            if (!expectedReceiptFences.has(dbFence)) {
+              issues.push({
+                code: "capture_attempts_receipt_mismatch",
+                path: `${pathPrefix}.pushDeliveryReceipt`,
+                message: `DB push_delivery_receipts has fence_token=${dbFence} (${dbReceipt.provider_ack_state}) not accounted for by captured attempts[]`,
+              });
+            }
           }
         }
         if (pickedAttempts.length === capture.attempts.length) {
@@ -3094,7 +3553,7 @@ export function assembleLayerBEvidence(
         wireEvent: normalizedWirePayload.event,
         eventSequence,
         channel: "partner_webhook",
-        failureReason: null,
+        failureReason: ctx.failure_reason,
         route: {
           orderId: route.order_id,
           tenantId: route.tenant_id,
@@ -3228,6 +3687,79 @@ export function assembleLayerBEvidence(
           "Absence of first-party/Web Push fallback is not persisted in outbox rows; attach capture record",
       });
     }
+    if (!claim) {
+      missing.push({
+        path: `${pathPrefix}.claim`,
+        source: "database",
+        reason: `Missing ops.phase1_push_delivery_claims row for ${outboxId}`,
+      });
+    }
+    const claimFenceToken = claim
+      ? parsePgBigIntToSafePositiveInt(claim.fence_token)
+      : null;
+    if (claim && claimFenceToken === null) {
+      issues.push({
+        code: "claim_fence_invalid",
+        path: `${pathPrefix}.claim.fenceToken`,
+        message: "claim.fence_token must be a positive safe integer",
+      });
+    }
+
+    let matchingFenceReceiptCount = 0;
+    for (const r of receiptsForOutbox) {
+      const rFence = parsePgBigIntToSafePositiveInt(r.fence_token);
+      if (rFence === null) {
+        issues.push({
+          code: "expected_non_delivery_receipt_invalid",
+          path: `${pathPrefix}.pushDeliveryReceipt`,
+          message:
+            "Expected non-delivery receipt fence_token must be a positive safe integer",
+        });
+        continue;
+      }
+      const expectedDedupeKey = `${outboxId}:${rFence}`;
+      if (r.dedupe_key !== expectedDedupeKey) {
+        issues.push({
+          code: "receipt_dedupe_key_mismatch",
+          path: `${pathPrefix}.pushDeliveryReceipt.dedupeKey`,
+          message: `Expected non-delivery receipt.dedupe_key must equal "${expectedDedupeKey}"`,
+        });
+      }
+      if (
+        r.provider_ack_state !== "provider_not_configured" ||
+        r.provider_message_ref !== null
+      ) {
+        issues.push({
+          code: "expected_non_delivery_receipt_invalid",
+          path: `${pathPrefix}.pushDeliveryReceipt`,
+          message:
+            "Every receipt on an expected non-delivery outbox must be provider_not_configured with null provider_message_ref",
+        });
+      }
+      if (claimFenceToken !== null && rFence === claimFenceToken) {
+        matchingFenceReceiptCount += 1;
+      }
+    }
+    if (
+      receiptsForOutbox.length === 0 ||
+      (claimFenceToken !== null && matchingFenceReceiptCount === 0)
+    ) {
+      missing.push({
+        path: `${pathPrefix}.pushDeliveryReceipt`,
+        source: "database",
+        reason:
+          claimFenceToken !== null
+            ? `Missing ops.phase1_push_delivery_receipts row matching claim.fence_token=${claimFenceToken} for ${outboxId}`
+            : `Missing ops.phase1_push_delivery_receipts row for ${outboxId}`,
+      });
+    } else if (matchingFenceReceiptCount > 1) {
+      issues.push({
+        code: "expected_non_delivery_receipt_invalid",
+        path: `${pathPrefix}.pushDeliveryReceipt`,
+        message:
+          "Expected at most one push_delivery_receipts row per fence_token on an expected non-delivery outbox",
+      });
+    }
     if (!outbox) continue;
 
     if (deliveryOrderIds.has(outbox.order_id)) {
@@ -3261,31 +3793,11 @@ export function assembleLayerBEvidence(
       });
     }
 
-    const claimFenceToken = claim
-      ? parsePgBigIntToSafePositiveInt(claim.fence_token)
-      : null;
-    if (claimFenceToken !== null && receiptsForOutbox.length > 0) {
-      const matchingReceipt = receiptsForOutbox.find(
-        (r) =>
-          r.outbox_id === outbox.outbox_id &&
-          parsePgBigIntToSafePositiveInt(r.fence_token) === claimFenceToken,
-      );
-      if (
-        matchingReceipt &&
-        (matchingReceipt.provider_ack_state !== "provider_not_configured" ||
-          matchingReceipt.provider_message_ref !== null)
-      ) {
-        issues.push({
-          code: "expected_non_delivery_invalid_row",
-          path: `${pathPrefix}.pushDeliveryReceipt`,
-          message:
-            "Expected non-delivery receipt must be provider_not_configured with null provider_message_ref",
-        });
-      }
-    }
-
     if (
       hasValidNonDeliveryRow &&
+      claim !== null &&
+      claimFenceToken !== null &&
+      matchingFenceReceiptCount === 1 &&
       nonDeliveryCapture &&
       typeof nonDeliveryCapture.fallbackUsed === "boolean"
     ) {

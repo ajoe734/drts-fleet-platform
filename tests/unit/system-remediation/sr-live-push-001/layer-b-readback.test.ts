@@ -1013,6 +1013,15 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
         },
       },
       {
+        code: "route_context_order_id_mismatch",
+        mutate: (fx) => {
+          (
+            fx.rows
+              .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow
+          ).order_id = "other-order-id";
+        },
+      },
+      {
         code: "route_context_scope_mismatch",
         mutate: (fx) => {
           (
@@ -1021,15 +1030,57 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
         },
       },
       {
-        code: "claim_outbox_id_mismatch",
+        code: "outbox_context_binding_mismatch",
         mutate: (fx) => {
-          // Mutate the claim row's outbox_id by putting a mismatched claim object.
-          const claim = fx.rows.claimRows[0] as PushDeliveryClaimRow;
-          (fx.rows.claimRows as PushDeliveryClaimRow[])[0] = {
-            ...claim,
-            outbox_id: "other-outbox-id",
-          };
-          // Keep lookup keyed by swapping? Actually lookup uses outbox_id, so test outbox_context_outbox_id_mismatch too.
+          (
+            fx.rows
+              .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow
+          ).binding_version = 1;
+        },
+      },
+      {
+        code: "outbox_context_scope_mismatch",
+        mutate: (fx) => {
+          (
+            fx.rows
+              .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow
+          ).tenant_id = "other-tenant-id";
+          (fx.rows.routeRows[0] as OrderPartnerNotificationRouteRow).tenant_id =
+            "other-tenant-id";
+        },
+      },
+      {
+        code: "outbox_context_delivered_at_mismatch",
+        mutate: (fx) => {
+          (
+            fx.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+          ).delivered_at = "2026-12-13T10:00:06.000Z";
+        },
+      },
+      {
+        code: "outbox_context_expires_at_mismatch",
+        mutate: (fx) => {
+          (
+            fx.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+          ).partner_notification!.expiresAt = "2026-12-13T10:11:00.000Z";
+        },
+      },
+      {
+        code: "binding_webhook_id_mismatch",
+        mutate: (fx) => {
+          fx.rows.webhookEndpoint!.webhook_id = "other-webhook-id";
+        },
+      },
+      {
+        code: "authorization_entry_slug_mismatch",
+        mutate: (fx) => {
+          fx.rows.entry!.entry_slug = "other-entry-slug";
+        },
+      },
+      {
+        code: "binding_ownership_mismatch",
+        mutate: (fx) => {
+          fx.rows.entry!.tenant_id = "other-tenant-id";
         },
       },
       {
@@ -1101,9 +1152,24 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
         },
       },
       {
+        code: "outbox_wire_assignment_version_mismatch",
+        mutate: (fx) => {
+          (
+            fx.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+          ).assignment_version = 4;
+        },
+      },
+      {
         code: "binding_fingerprint_mismatch",
         mutate: (fx) => {
           fx.rows.binding!.validated_endpoint_fingerprint = "f".repeat(64);
+        },
+      },
+      {
+        code: "capture_ack_identity_mismatch",
+        mutate: (fx) => {
+          fx.captures.deliveries![fx.singleOutboxId]!.ack!.delivery_id =
+            "00000000-0000-4000-8000-00000000dead";
         },
       },
       {
@@ -1111,6 +1177,20 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
         mutate: (fx) => {
           fx.captures.deliveries![fx.singleOutboxId]!.ack!.receipt_id =
             "partner-rcpt-wrong-capture";
+        },
+      },
+      {
+        code: "capture_http_secret_version_mismatch",
+        mutate: (fx) => {
+          fx.captures.deliveries![fx.singleOutboxId]!.http!.secretVersion = 99;
+        },
+      },
+      {
+        code: "capture_attempts_count_mismatch",
+        mutate: (fx) => {
+          fx.captures.deliveries![fx.retryOutboxId]!.attempts = [
+            fx.captures.deliveries![fx.retryOutboxId]!.attempts![0]!,
+          ];
         },
       },
       {
@@ -1129,6 +1209,14 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
           fx.captures.deliveries![fx.retryOutboxId]!.attempts = arr;
         },
       },
+      {
+        code: "capture_attempts_receipt_mismatch",
+        mutate: (fx) => {
+          const arr = [...fx.captures.deliveries![fx.retryOutboxId]!.attempts!];
+          arr[0] = { ...arr[0]!, fenceToken: 5 };
+          fx.captures.deliveries![fx.retryOutboxId]!.attempts = arr;
+        },
+      },
     ];
 
     for (const tc of cases) {
@@ -1137,18 +1225,111 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
       const result = assembleLayerBEvidence(makeBaseInput(fx));
       expect(result.ok, tc.code).toBe(false);
       expect(result.bundle, tc.code).toBeNull();
-      if (tc.code === "claim_outbox_id_mismatch") {
-        // When claim.outbox_id is replaced, the lookup reports missing claim.
-        expect(
-          result.missing.some((m) => m.path.endsWith(".claim")),
-          tc.code,
-        ).toBe(true);
-      } else {
-        expect(
-          result.issues.some((i) => i.code === tc.code),
-          `${tc.code}: got issues=${JSON.stringify(result.issues)} missing=${JSON.stringify(result.missing)}`,
-        ).toBe(true);
-      }
+      expect(
+        result.issues.some((i) => i.code === tc.code),
+        `${tc.code}: got issues=${JSON.stringify(result.issues)} missing=${JSON.stringify(result.missing)}`,
+      ).toBe(true);
+    }
+
+    // Authorization-specific mismatch codes (entrySlug & endpointUrl).
+    const fxAuthSlug = makeFixture();
+    const resAuthSlug = assembleLayerBEvidence({
+      ...makeBaseInput(fxAuthSlug),
+      authorization: makeAuthorization({ entrySlug: "other-auth-entry" }),
+    });
+    expect(resAuthSlug.ok).toBe(false);
+    expect(
+      resAuthSlug.issues.some(
+        (i) => i.code === "authorization_entry_slug_mismatch",
+      ),
+    ).toBe(true);
+
+    const fxAuthUrl = makeFixture();
+    const resAuthUrl = assembleLayerBEvidence({
+      ...makeBaseInput(fxAuthUrl),
+      authorization: makeAuthorization({
+        endpointUrl: "https://other.partner-example.com/v1/push",
+      }),
+    });
+    expect(resAuthUrl.ok).toBe(false);
+    expect(
+      resAuthUrl.issues.some(
+        (i) => i.code === "authorization_endpoint_url_mismatch",
+      ),
+    ).toBe(true);
+
+    // Missing required DB rows (outbox/context/route/claim/receipt) are itemized in missing[].
+    const fxMissingClaim = makeFixture();
+    (fxMissingClaim.rows.claimRows as PushDeliveryClaimRow[])[0] = {
+      ...fxMissingClaim.rows.claimRows[0]!,
+      outbox_id: "other-outbox-id",
+    };
+    const resMissingClaim = assembleLayerBEvidence(
+      makeBaseInput(fxMissingClaim),
+    );
+    expect(resMissingClaim.ok).toBe(false);
+    expect(
+      resMissingClaim.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.deliveries[${fxMissingClaim.singleOutboxId}].claim`,
+      ),
+    ).toBe(true);
+
+    // outbox.assignment_version null vs wire_payload mismatch rejected; both null accepted.
+    const fxNullMismatch = makeFixture();
+    (
+      fxNullMismatch.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+    ).assignment_version = null;
+    const resNullMismatch = assembleLayerBEvidence(
+      makeBaseInput(fxNullMismatch),
+    );
+    expect(resNullMismatch.ok).toBe(false);
+    expect(
+      resNullMismatch.issues.some(
+        (i) => i.code === "outbox_wire_assignment_version_mismatch",
+      ),
+    ).toBe(true);
+
+    const fxBothNull = makeFixture();
+    (
+      fxBothNull.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+    ).assignment_version = null;
+    const ctxNull = fxBothNull.rows
+      .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow;
+    const wpNull = ctxNull.wire_payload as Record<string, unknown>;
+    const patchedWpNull = {
+      ...wpNull,
+      data: {
+        ...(wpNull.data as Record<string, unknown>),
+        assignmentVersion: null,
+      },
+    };
+    ctxNull.wire_payload = patchedWpNull;
+    ctxNull.wire_payload_hash =
+      computePartnerNotificationWireHash(patchedWpNull);
+    const resBothNull = assembleLayerBEvidence(makeBaseInput(fxBothNull));
+    expect(resBothNull.ok).toBe(true);
+
+    // Delivery outbox row carrying channelRouting (ambiguous / first_party_app) must be rejected.
+    for (const ch of ["ambiguous", "first_party_app"] as const) {
+      const fxCh = makeFixture();
+      (
+        fxCh.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+      ).channel_routing = {
+        resolvedChannel: ch,
+        failureReason:
+          ch === "ambiguous" ? "route_ambiguous" : "configuration_blocked",
+        retryDisposition: "manual_only",
+        deliveryStage: null,
+        receiptId: null,
+      };
+      const resCh = assembleLayerBEvidence(makeBaseInput(fxCh));
+      expect(resCh.ok, ch).toBe(false);
+      expect(
+        resCh.issues.some((i) => i.code === "delivery_has_channel_routing"),
+        ch,
+      ).toBe(true);
     }
   });
 
@@ -1295,6 +1476,173 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
         deliveryStage: null,
       },
     ]);
+
+    // Order-id overlap between expectedNonDeliveries and deliveries must be rejected.
+    const fxOrderOverlap = makeFixture();
+    (
+      fxOrderOverlap.rows.outboxRows[2] as ConsumerNotificationOutboxRow
+    ).order_id = fxOrderOverlap.rows.outboxRows[0]!.order_id;
+    const resOrderOverlap = assembleLayerBEvidence(
+      makeBaseInput(fxOrderOverlap),
+    );
+    expect(resOrderOverlap.ok).toBe(false);
+    expect(
+      resOrderOverlap.issues.some(
+        (i) => i.code === "expected_non_delivery_overlaps_delivery",
+      ),
+    ).toBe(true);
+
+    // Invalid non-delivery outbox row metadata (status='delivered').
+    const fxBadRow = makeFixture();
+    (fxBadRow.rows.outboxRows[2] as ConsumerNotificationOutboxRow).status =
+      "delivered";
+    const resBadRow = assembleLayerBEvidence(makeBaseInput(fxBadRow));
+    expect(resBadRow.ok).toBe(false);
+    expect(
+      resBadRow.issues.some(
+        (i) => i.code === "expected_non_delivery_invalid_row",
+      ),
+    ).toBe(true);
+
+    // N1: acknowledged receipt with partner ref on another fence.
+    const fxN1 = makeFixture();
+    (fxN1.rows.receiptRows as PushDeliveryReceiptRow[]).push({
+      ...fxN1.rows.receiptRows[3]!,
+      receipt_id: "00000000-0000-4000-8000-00000000c099",
+      fence_token: 2,
+      dedupe_key: `${fxN1.nonDeliveryOutboxId}:2`,
+      provider_name: "partner_webhook",
+      provider_ack_state: "provider_acknowledged",
+      provider_message_ref: "partner-rcpt-real",
+    });
+    const resN1 = assembleLayerBEvidence(makeBaseInput(fxN1));
+    expect(resN1.ok).toBe(false);
+    expect(
+      resN1.issues.some(
+        (i) => i.code === "expected_non_delivery_receipt_invalid",
+      ),
+    ).toBe(true);
+
+    // N2: claim fence 9, only receipt is acknowledged at fence 3.
+    const fxN2 = makeFixture();
+    (fxN2.rows.claimRows[2] as PushDeliveryClaimRow).fence_token = 9;
+    Object.assign(fxN2.rows.receiptRows[3]!, {
+      provider_ack_state: "provider_acknowledged",
+      provider_message_ref: "partner-rcpt-real",
+    });
+    const resN2 = assembleLayerBEvidence(makeBaseInput(fxN2));
+    expect(resN2.ok).toBe(false);
+    expect(
+      resN2.issues.some(
+        (i) => i.code === "expected_non_delivery_receipt_invalid",
+      ),
+    ).toBe(true);
+    expect(
+      resN2.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.expectedNonDeliveries[${fxN2.nonDeliveryOutboxId}].pushDeliveryReceipt`,
+      ),
+    ).toBe(true);
+
+    // N3: no claim row, receipt acknowledged.
+    const fxN3 = makeFixture();
+    (fxN3.rows.claimRows as PushDeliveryClaimRow[]).splice(2, 1);
+    Object.assign(fxN3.rows.receiptRows[3]!, {
+      provider_ack_state: "provider_acknowledged",
+      provider_message_ref: "partner-rcpt-real",
+    });
+    const resN3 = assembleLayerBEvidence(makeBaseInput(fxN3));
+    expect(resN3.ok).toBe(false);
+    expect(
+      resN3.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.expectedNonDeliveries[${fxN3.nonDeliveryOutboxId}].claim`,
+      ),
+    ).toBe(true);
+    expect(
+      resN3.issues.some(
+        (i) => i.code === "expected_non_delivery_receipt_invalid",
+      ),
+    ).toBe(true);
+
+    // N4: acknowledged at claim fence.
+    const fxN4 = makeFixture();
+    Object.assign(fxN4.rows.receiptRows[3]!, {
+      provider_ack_state: "provider_acknowledged",
+      provider_message_ref: "partner-rcpt-real",
+    });
+    const resN4 = assembleLayerBEvidence(makeBaseInput(fxN4));
+    expect(resN4.ok).toBe(false);
+    expect(
+      resN4.issues.some(
+        (i) => i.code === "expected_non_delivery_receipt_invalid",
+      ),
+    ).toBe(true);
+
+    // N5: claim fence 9 vs receipt fence 3 (provider_not_configured).
+    const fxN5 = makeFixture();
+    (fxN5.rows.claimRows[2] as PushDeliveryClaimRow).fence_token = 9;
+    const resN5 = assembleLayerBEvidence(makeBaseInput(fxN5));
+    expect(resN5.ok).toBe(false);
+    expect(
+      resN5.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.expectedNonDeliveries[${fxN5.nonDeliveryOutboxId}].pushDeliveryReceipt`,
+      ),
+    ).toBe(true);
+
+    // N6: no claim and no receipt rows.
+    const fxN6 = makeFixture();
+    (fxN6.rows.claimRows as PushDeliveryClaimRow[]).splice(2, 1);
+    fxN6.rows.receiptRows = fxN6.rows.receiptRows.filter(
+      (r) => r.outbox_id !== fxN6.nonDeliveryOutboxId,
+    );
+    const resN6 = assembleLayerBEvidence(makeBaseInput(fxN6));
+    expect(resN6.ok).toBe(false);
+    expect(
+      resN6.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.expectedNonDeliveries[${fxN6.nonDeliveryOutboxId}].claim`,
+      ),
+    ).toBe(true);
+    expect(
+      resN6.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.expectedNonDeliveries[${fxN6.nonDeliveryOutboxId}].pushDeliveryReceipt`,
+      ),
+    ).toBe(true);
+
+    // Bad dedupe_key on non-delivery receipt.
+    const fxBadDedupe = makeFixture();
+    (fxBadDedupe.rows.receiptRows[3] as PushDeliveryReceiptRow).dedupe_key =
+      "wrong:dedupe";
+    const resBadDedupe = assembleLayerBEvidence(makeBaseInput(fxBadDedupe));
+    expect(resBadDedupe.ok).toBe(false);
+    expect(
+      resBadDedupe.issues.some((i) => i.code === "receipt_dedupe_key_mismatch"),
+    ).toBe(true);
+
+    // Manual retry on non-delivery leaving multiple provider_not_configured receipts remains valid.
+    const fxManualRetry = makeFixture();
+    (fxManualRetry.rows.claimRows[2] as PushDeliveryClaimRow).fence_token = 4;
+    (fxManualRetry.rows.receiptRows as PushDeliveryReceiptRow[]).push({
+      ...fxManualRetry.rows.receiptRows[3]!,
+      receipt_id: "00000000-0000-4000-8000-00000000c004",
+      fence_token: 4,
+      dedupe_key: `${fxManualRetry.nonDeliveryOutboxId}:4`,
+    });
+    const resManualRetry = assembleLayerBEvidence(makeBaseInput(fxManualRetry));
+    expect(resManualRetry.ok).toBe(true);
+    if (resManualRetry.ok) {
+      expect(evaluateSyntheticLayerBEvidence(resManualRetry.bundle).state).toBe(
+        "synthetic_valid",
+      );
+    }
   });
 
   it("rejects non-allowlisted or conflicting keys in wire_payload normalization", () => {
@@ -1326,6 +1674,340 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
     expect(badConflict.ok).toBe(false);
     if (!badConflict.ok) {
       expect(badConflict.code).toBe("wire_payload_conflicting_keys");
+    }
+
+    // Missing wire_payload.data.recipient or navigation (with recomputed hash) must return wire_payload_invalid without throwing.
+    for (const missingKey of ["recipient", "navigation"] as const) {
+      const fx = makeFixture();
+      const ctx = fx.rows
+        .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow;
+      const wp = ctx.wire_payload as Record<string, unknown>;
+      const dataCopy = { ...(wp.data as Record<string, unknown>) };
+      delete dataCopy[missingKey];
+      ctx.wire_payload = { ...wp, data: dataCopy };
+      ctx.wire_payload_hash = computePartnerNotificationWireHash(
+        ctx.wire_payload,
+      );
+      const res = assembleLayerBEvidence(makeBaseInput(fx));
+      expect(res.ok, missingKey).toBe(false);
+      expect(
+        res.issues.some((i) => i.code === "wire_payload_invalid"),
+        missingKey,
+      ).toBe(true);
+    }
+  });
+
+  it("itemizes missing attempts[] fields, distinguishes explicit null, reconciles attempts[] with DB receipts, and populates deliveries[].failureReason", () => {
+    // 1. Omitting any of the 11 required fields or outcome-conditional timestamps/claim must report missing[] (no silent ok:true).
+    const requiredAttemptKeys = [
+      "attemptNumber",
+      "fenceToken",
+      "attemptedAtUtc",
+      "wirePayloadBytes",
+      "wirePayloadHash",
+      "outcome",
+      "retryDisposition",
+      "failureReason",
+      "httpStatus",
+      "ackStatus",
+      "receiptId",
+      "failedAtUtc",
+      "nextAttemptAtUtc",
+      "claimedAtUtc",
+    ] as const;
+
+    for (const key of requiredAttemptKeys) {
+      const fx = makeFixture();
+      const attempts = [
+        ...fx.captures.deliveries![fx.retryOutboxId]!.attempts!,
+      ];
+      const copy = { ...attempts[0]! } as Record<string, unknown>;
+      delete copy[key];
+      attempts[0] = copy as unknown as LayerBDeliveryAttemptRecord;
+      fx.captures.deliveries![fx.retryOutboxId]!.attempts = attempts;
+      const res = assembleLayerBEvidence(makeBaseInput(fx));
+      expect(res.ok, `omitted ${key}`).toBe(false);
+      expect(
+        res.missing.some(
+          (m) =>
+            m.path ===
+            `layerB.deliveries[${fx.retryOutboxId}].attempts[0].${key}`,
+        ),
+        `omitted ${key}: got missing=${JSON.stringify(res.missing)} issues=${JSON.stringify(res.issues)}`,
+      ).toBe(true);
+      expect(res.issues, `omitted ${key}`).toEqual([]);
+    }
+
+    // 2. Omitting optional secretVersion or leaseExpiresAtUtc on transient_error still passes as synthetic_valid.
+    for (const optKey of ["secretVersion", "leaseExpiresAtUtc"] as const) {
+      const fx = makeFixture();
+      const attempts = [
+        ...fx.captures.deliveries![fx.retryOutboxId]!.attempts!,
+      ];
+      const copy = { ...attempts[0]! } as Record<string, unknown>;
+      delete copy[optKey];
+      attempts[0] = copy as unknown as LayerBDeliveryAttemptRecord;
+      fx.captures.deliveries![fx.retryOutboxId]!.attempts = attempts;
+      const res = assembleLayerBEvidence(makeBaseInput(fx));
+      expect(res.ok, `optional ${optKey}`).toBe(true);
+      if (res.ok) {
+        expect(
+          evaluateSyntheticLayerBEvidence(res.bundle).state,
+          `optional ${optKey}`,
+        ).toBe("synthetic_valid");
+      }
+    }
+
+    // 3. Reconcile attempts[] against DB push_delivery_receipts (A2, A3, A4, A5, single-attempt extra receipt).
+    // A2: captured transient_error/timeout with missing DB receipt for fence 11.
+    const fxA2 = makeFixture();
+    fxA2.rows.receiptRows = fxA2.rows.receiptRows.filter(
+      (r) => !(r.outbox_id === fxA2.retryOutboxId && r.fence_token === 11),
+    );
+    const resA2 = assembleLayerBEvidence(makeBaseInput(fxA2));
+    expect(resA2.ok).toBe(false);
+    expect(
+      resA2.issues.some((i) => i.code === "capture_attempts_receipt_mismatch"),
+    ).toBe(true);
+
+    // A3: extra DB rejected receipt fence 10 not listed in captured attempts[].
+    const fxA3 = makeFixture();
+    (fxA3.rows.receiptRows as PushDeliveryReceiptRow[]).push({
+      ...fxA3.rows.receiptRows[1]!,
+      receipt_id: "00000000-0000-4000-8000-00000000c010",
+      fence_token: 10,
+      dedupe_key: `${fxA3.retryOutboxId}:10`,
+    });
+    const resA3 = assembleLayerBEvidence(makeBaseInput(fxA3));
+    expect(resA3.ok).toBe(false);
+    expect(
+      resA3.issues.some((i) => i.code === "capture_attempts_receipt_mismatch"),
+    ).toBe(true);
+
+    // A4: DB receipt says provider_not_configured while capture says transient_error.
+    const fxA4 = makeFixture();
+    (fxA4.rows.receiptRows[1] as PushDeliveryReceiptRow).provider_ack_state =
+      "provider_not_configured";
+    const resA4 = assembleLayerBEvidence(makeBaseInput(fxA4));
+    expect(resA4.ok).toBe(false);
+    expect(
+      resA4.issues.some((i) => i.code === "capture_attempts_receipt_mismatch"),
+    ).toBe(true);
+
+    // Single-attempt delivery without attempts[] cannot have an extra receipt row on another fence.
+    const fxSingleExtra = makeFixture();
+    (fxSingleExtra.rows.receiptRows as PushDeliveryReceiptRow[]).push({
+      ...fxSingleExtra.rows.receiptRows[0]!,
+      receipt_id: "00000000-0000-4000-8000-00000000c098",
+      fence_token: 6,
+      dedupe_key: `${fxSingleExtra.singleOutboxId}:6`,
+      provider_ack_state: "provider_rejected",
+      provider_message_ref: null,
+    });
+    const resSingleExtra = assembleLayerBEvidence(makeBaseInput(fxSingleExtra));
+    expect(resSingleExtra.ok).toBe(false);
+    expect(
+      resSingleExtra.issues.some(
+        (i) => i.code === "capture_attempts_receipt_mismatch",
+      ),
+    ).toBe(true);
+
+    // 4. unknown_db_failure: valid when DB has no receipt for fence 11; rejected when DB has receipt; missing lease/claimedAtUtc itemized.
+    const makeUnknownDbFx = () => {
+      const fx = makeFixture();
+      fx.rows.receiptRows = fx.rows.receiptRows.filter(
+        (r) => !(r.outbox_id === fx.retryOutboxId && r.fence_token === 11),
+      );
+      // Use assignment_disclosure_ready (TTL 600s) so 120s lease recovery finishes well before expires_at.
+      const unknownExpiresAt = new Date(
+        Date.parse("2026-12-13T10:01:00.000Z") +
+          PARTNER_PASSENGER_EVENT_DEFAULT_TTL_SECONDS.assignment_disclosure_ready *
+            1000,
+      ).toISOString();
+      const origWp = fx.rows.deliveryContextRows[1]!.wire_payload as Record<
+        string,
+        unknown
+      >;
+      const retryWp = {
+        ...origWp,
+        event:
+          PARTNER_PASSENGER_EVENT_TO_EXTERNAL_NAME.assignment_disclosure_ready,
+        data: {
+          ...(origWp.data as Record<string, unknown>),
+          expiresAt: unknownExpiresAt,
+          message: "車輛已安排，請回行程查看。",
+        },
+      };
+      delete (retryWp.data as Record<string, unknown>).eta;
+      const wireBytes = computePartnerNotificationWireBytes(retryWp);
+      const wireHash = computePartnerNotificationWireHash(retryWp);
+      (fx.rows.outboxRows[1] as ConsumerNotificationOutboxRow).event_type =
+        "assignment_disclosure_ready";
+      (
+        fx.rows.outboxRows[1] as ConsumerNotificationOutboxRow
+      ).partner_notification!.expiresAt = unknownExpiresAt;
+      (
+        fx.rows.deliveryContextRows[1] as PartnerNotificationDeliveryContextRow
+      ).wire_payload = retryWp;
+      (
+        fx.rows.deliveryContextRows[1] as PartnerNotificationDeliveryContextRow
+      ).wire_payload_hash = wireHash;
+      (
+        fx.rows.deliveryContextRows[1] as PartnerNotificationDeliveryContextRow
+      ).expires_at = unknownExpiresAt;
+      // queued_at = 10:01:01.000Z, claimed = 10:01:01.500Z, lease = 10:03:01.500Z, reclaim = 10:03:02.000Z
+      (fx.rows.outboxRows[1] as ConsumerNotificationOutboxRow).delivered_at =
+        "2026-12-13T10:03:03.000Z";
+      (fx.rows.outboxRows[1] as ConsumerNotificationOutboxRow).next_attempt_at =
+        "2026-12-13T10:03:03.000Z";
+      (
+        fx.rows.deliveryContextRows[1] as PartnerNotificationDeliveryContextRow
+      ).delivered_at = "2026-12-13T10:03:03.000Z";
+      (fx.rows.claimRows[1] as PushDeliveryClaimRow).claimed_at =
+        "2026-12-13T10:03:02.000Z";
+      (fx.rows.claimRows[1] as PushDeliveryClaimRow).lease_expires_at =
+        "2026-12-13T10:05:02.000Z";
+      fx.captures.deliveries![fx.retryOutboxId]!.timestamps = {
+        firstAttemptAtUtc: "2026-12-13T10:01:02.000Z",
+        partnerAcceptedAtUtc: "2026-12-13T10:03:02.500Z",
+      };
+      fx.captures.deliveries![fx.retryOutboxId]!.ack = {
+        ...fx.captures.deliveries![fx.retryOutboxId]!.ack!,
+        status: "accepted",
+      };
+      const ackObj = fx.captures.deliveries![fx.retryOutboxId]!.ack!;
+      fx.captures.deliveries![fx.retryOutboxId]!.http!.ackBodyBytes =
+        Buffer.byteLength(JSON.stringify(ackObj), "utf8");
+      fx.captures.deliveries![fx.retryOutboxId]!.attempts = [
+        {
+          attemptNumber: 1,
+          fenceToken: 11,
+          attemptedAtUtc: "2026-12-13T10:01:02.000Z",
+          wirePayloadBytes: wireBytes,
+          wirePayloadHash: wireHash,
+          outcome: "unknown_db_failure",
+          retryDisposition: null,
+          failureReason: null,
+          httpStatus: null,
+          ackStatus: null,
+          receiptId: null,
+          secretVersion: SECRET_VERSION,
+          claimedAtUtc: "2026-12-13T10:01:01.500Z",
+          leaseExpiresAtUtc: "2026-12-13T10:03:01.500Z",
+        },
+        {
+          attemptNumber: 2,
+          fenceToken: 12,
+          attemptedAtUtc: "2026-12-13T10:03:02.100Z",
+          wirePayloadBytes: wireBytes,
+          wirePayloadHash: wireHash,
+          outcome: "partner_accepted",
+          retryDisposition: "none",
+          failureReason: null,
+          httpStatus: 200,
+          ackStatus: "accepted",
+          receiptId: fx.retryReceiptPartnerId,
+          secretVersion: SECRET_VERSION,
+          acknowledgedAtUtc: "2026-12-13T10:03:02.500Z",
+          nextAttemptAtUtc: "2026-12-13T10:03:03.000Z",
+          claimedAtUtc: "2026-12-13T10:03:02.000Z",
+          leaseExpiresAtUtc: "2026-12-13T10:05:02.000Z",
+        },
+      ];
+      return fx;
+    };
+
+    const fxUnknownOk = makeUnknownDbFx();
+    const resUnknownOk = assembleLayerBEvidence(makeBaseInput(fxUnknownOk));
+    expect(resUnknownOk.ok).toBe(true);
+    if (resUnknownOk.ok) {
+      const ev = evaluateSyntheticLayerBEvidence(resUnknownOk.bundle);
+      expect(ev.state, JSON.stringify(ev.reasons)).toBe("synthetic_valid");
+    }
+
+    const fxUnknownWithReceipt = makeUnknownDbFx();
+    (fxUnknownWithReceipt.rows.receiptRows as PushDeliveryReceiptRow[]).push({
+      receipt_id: "00000000-0000-4000-8000-00000000c011",
+      outbox_id: fxUnknownWithReceipt.retryOutboxId,
+      dedupe_key: `${fxUnknownWithReceipt.retryOutboxId}:11`,
+      fence_token: 11,
+      provider_name: "partner_webhook",
+      provider_ack_state: "provider_rejected",
+      provider_message_ref: null,
+      device_delivery_state: "unknown",
+      acked_at: null,
+      created_at: "2026-12-13T10:01:03.000Z",
+    });
+    const resUnknownWithReceipt = assembleLayerBEvidence(
+      makeBaseInput(fxUnknownWithReceipt),
+    );
+    expect(resUnknownWithReceipt.ok).toBe(false);
+    expect(
+      resUnknownWithReceipt.issues.some(
+        (i) => i.code === "capture_attempts_receipt_mismatch",
+      ),
+    ).toBe(true);
+
+    const fxUnknownMissingLease = makeUnknownDbFx();
+    const attArr = [
+      ...fxUnknownMissingLease.captures.deliveries![
+        fxUnknownMissingLease.retryOutboxId
+      ]!.attempts!,
+    ];
+    const att0Copy = { ...attArr[0]! } as Record<string, unknown>;
+    delete att0Copy.leaseExpiresAtUtc;
+    const att1Copy = { ...attArr[1]! } as Record<string, unknown>;
+    delete att1Copy.claimedAtUtc;
+    delete att1Copy.leaseExpiresAtUtc;
+    attArr[0] = att0Copy as unknown as LayerBDeliveryAttemptRecord;
+    attArr[1] = att1Copy as unknown as LayerBDeliveryAttemptRecord;
+    fxUnknownMissingLease.captures.deliveries![
+      fxUnknownMissingLease.retryOutboxId
+    ]!.attempts = attArr;
+    const resUnknownMissingLease = assembleLayerBEvidence(
+      makeBaseInput(fxUnknownMissingLease),
+    );
+    expect(resUnknownMissingLease.ok).toBe(false);
+    expect(
+      resUnknownMissingLease.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.deliveries[${fxUnknownMissingLease.retryOutboxId}].attempts[0].leaseExpiresAtUtc`,
+      ),
+    ).toBe(true);
+    expect(
+      resUnknownMissingLease.missing.some(
+        (m) =>
+          m.path ===
+          `layerB.deliveries[${fxUnknownMissingLease.retryOutboxId}].attempts[1].claimedAtUtc`,
+      ),
+    ).toBe(true);
+
+    // 5. deliveries[].failureReason comes from delivery_contexts.failure_reason and is documented in LAYER_B_FIELD_SOURCE_TABLE.
+    const failureReasonEntry = LAYER_B_FIELD_SOURCE_TABLE.find(
+      (e) => e.evidencePath === "layerB.deliveries[].failureReason",
+    );
+    expect(failureReasonEntry).toBeDefined();
+    expect(failureReasonEntry?.sourceKind).toBe("database");
+    expect(failureReasonEntry?.tableOrSource).toBe(
+      "mobility.phase1_partner_notification_delivery_contexts",
+    );
+    expect(failureReasonEntry?.columnOrKey).toBe("failure_reason");
+
+    const fxFailReason = makeFixture();
+    (
+      fxFailReason.rows
+        .deliveryContextRows[0] as PartnerNotificationDeliveryContextRow
+    ).failure_reason = "provider_transient_error";
+    const resFailReason = assembleLayerBEvidence(makeBaseInput(fxFailReason));
+    expect(resFailReason.ok).toBe(true);
+    if (resFailReason.ok) {
+      expect(resFailReason.layerB.deliveries![0]!.failureReason).toBe(
+        "provider_transient_error",
+      );
+      expect(evaluateSyntheticLayerBEvidence(resFailReason.bundle).state).toBe(
+        "rejected",
+      );
     }
   });
 
@@ -1443,5 +2125,108 @@ describe("SR-LIVE-PUSH-001-DEV-5 Layer B read-only readback & assembler", () => 
             `layerB.deliveries[${fxFields.singleOutboxId}].deliveryContext.bindingVersion`,
       ),
     ).toBe(true);
+
+    // 4. Schema/list/shape validation issue codes.
+    const shapeCases: Array<{
+      code: string;
+      mutate: (
+        fx: ReturnType<typeof makeFixture>,
+        input: AssembleLayerBEvidenceInput,
+      ) => void;
+    }> = [
+      {
+        code: "invalid_outbox_id",
+        mutate: (_fx, input) => {
+          input.deliveryOutboxIds = ["", ...input.deliveryOutboxIds];
+        },
+      },
+      {
+        code: "duplicate_outbox_id",
+        mutate: (fx, input) => {
+          input.deliveryOutboxIds = [fx.singleOutboxId, fx.singleOutboxId];
+        },
+      },
+      {
+        code: "binding_version_invalid",
+        mutate: (fx) => {
+          fx.rows.binding!.version = 0;
+        },
+      },
+      {
+        code: "webhook_events_invalid",
+        mutate: (fx) => {
+          fx.rows.webhookEndpoint!.events = "not-an-array";
+        },
+      },
+      {
+        code: "binding_event_types_invalid",
+        mutate: (fx) => {
+          fx.rows.binding!.event_types = "not-an-array";
+        },
+      },
+      {
+        code: "webhook_secret_version_invalid",
+        mutate: (fx) => {
+          fx.rows.webhookEndpoint!.secret_version = 0;
+        },
+      },
+      {
+        code: "webhook_owner_ref_invalid",
+        mutate: (fx) => {
+          fx.rows.webhookEndpoint!.owner_ref = 123;
+        },
+      },
+      {
+        code: "retry_policy_snapshot_invalid",
+        mutate: (fx) => {
+          fx.rows.webhookEndpoint!.retry_policy = { maxAttempts: 0 };
+        },
+      },
+      {
+        code: "invalid_attempt_count",
+        mutate: (fx) => {
+          (
+            fx.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+          ).attempt_count = 0;
+        },
+      },
+      {
+        code: "invalid_assignment_version",
+        mutate: (fx) => {
+          (
+            fx.rows.outboxRows[0] as ConsumerNotificationOutboxRow
+          ).assignment_version = -1;
+        },
+      },
+      {
+        code: "claim_fence_invalid",
+        mutate: (fx) => {
+          (fx.rows.claimRows[0] as PushDeliveryClaimRow).fence_token = 0;
+        },
+      },
+      {
+        code: "capture_attempts_invalid",
+        mutate: (fx) => {
+          const arr = [...fx.captures.deliveries![fx.retryOutboxId]!.attempts!];
+          arr[0] = {
+            ...arr[0]!,
+            outcome: "bogus_outcome" as LayerBDeliveryAttemptRecord["outcome"],
+          };
+          fx.captures.deliveries![fx.retryOutboxId]!.attempts = arr;
+        },
+      },
+    ];
+
+    for (const sc of shapeCases) {
+      const fx = makeFixture();
+      const input = makeBaseInput(fx);
+      sc.mutate(fx, input);
+      const res = assembleLayerBEvidence(input);
+      expect(res.ok, sc.code).toBe(false);
+      expect(
+        res.issues.some((i) => i.code === sc.code),
+        `${sc.code}: got issues=${JSON.stringify(res.issues)}`,
+      ).toBe(true);
+    }
   });
 });
