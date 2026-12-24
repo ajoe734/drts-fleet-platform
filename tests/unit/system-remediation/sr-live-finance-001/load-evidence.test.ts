@@ -480,16 +480,22 @@ describe("SR-LIVE-FINANCE-001-DEV-2 evidence loader: offline correlation is not 
 
 describe("SR-LIVE-FINANCE-001-DEV-2 acceptance entry", () => {
   interface PlaywrightJsonReport {
+    config: { metadata: Record<string, unknown> };
     errors: unknown[];
     stats: { expected: number; skipped: number; unexpected: number };
   }
 
+  // With GITHUB_ACTIONS set, Playwright fetches the PR base and copies the whole
+  // PR diff into the JSON report. That diff can contain this file, so the
+  // "output must not contain" checks below would match their own source.
   function runAcceptanceEntry(env: Record<string, string>) {
     const cli = createRequire(import.meta.url).resolve("@playwright/test/cli");
     const inherited = Object.fromEntries(
       Object.entries(process.env).filter(
         ([name]) =>
-          !name.startsWith("DRTS_LIVE_FINANCE_") && name !== "CANDIDATE_SHA",
+          !name.startsWith("DRTS_LIVE_FINANCE_") &&
+          name !== "CANDIDATE_SHA" &&
+          name !== "GITHUB_ACTIONS",
       ),
     );
     const child = spawnSync(
@@ -512,10 +518,12 @@ describe("SR-LIVE-FINANCE-001-DEV-2 acceptance entry", () => {
         maxBuffer: 16 * 1024 * 1024,
       },
     );
+    const report = JSON.parse(child.stdout) as PlaywrightJsonReport;
+    expect(Object.keys(report.config.metadata)).not.toContain("gitDiff");
     return {
       exitCode: child.status,
       output: `${child.stdout}\n${child.stderr}`,
-      report: JSON.parse(child.stdout) as PlaywrightJsonReport,
+      report,
     };
   }
 
