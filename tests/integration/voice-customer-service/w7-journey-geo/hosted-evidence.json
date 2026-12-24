@@ -2263,5 +2263,441 @@
       "failure": "apps/platform-admin-web/tests/unit/admin-supply-fleet-nav-20261209.test.ts: one navigation/breadcrumb test failed, TypeError reading href in resolveNavRouteHref.",
       "scope": "The corrected composition differs from its parent only in the W7 probe. This separate failed job provides no normal candidate-CI credit."
     }
+  },
+  "r03_runs": {
+    "hosted_r03_full_suite_383": {
+      "observed_at": "2026-12-24T15:24:00+00:00",
+      "purpose": "VCS-JOURNEYQA-001-DEV-5: hosted results for the R03 tests cited by the 33 VCS-JOURNEYQA-001 cases.",
+      "candidate_task": "VCS-JOURNEYQA-001-DEV-4",
+      "pull_request": 4508,
+      "event": "pull_request",
+      "run_id": 51573630135,
+      "run_attempt": 1,
+      "run_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135",
+      "run_conclusion": "success",
+      "job_id": 159403286916,
+      "job_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135/job/159403286916",
+      "job_name": "integration",
+      "job_conclusion": "success",
+      "step": "Run VOICE-R03 real PostgreSQL regression suite (no-skip gate)",
+      "step_conclusion": "success",
+      "artifact_id": 17763892686,
+      "artifact_url": "https://github.com/ajoe734/drts-fleet-platform/actions/runs/51573630135/artifacts/17763892686",
+      "artifact_name": "voice-r03-postgres-ab431de02a265950efcf45845a4e8904b4ce7205",
+      "artifact_created_at": "2026-12-24T11:36:27Z",
+      "artifact_expires_at": "2027-01-07T11:36:26Z",
+      "pull_request_head_sha": "5a971046ef60c02bb814419ed3f34efe56509773",
+      "pull_request_base_sha": "b703860a4cb05aeededa9f5f74503afdea917b04",
+      "checkout_sha": "ab431de02a265950efcf45845a4e8904b4ce7205",
+      "github_sha": "ab431de02a265950efcf45845a4e8904b4ce7205",
+      "checkout_source": "Integration job log: HEAD is now at ab431de, the merge of the pull request head into its base. The readback files record the same sourceSha. GITHUB_SHA is recorded separately; in this run both are equal and differ from the pull request head.",
+      "merged_to_dev_as": "317b0575296f7a44394ed903ce0e6e759d6b763a",
+      "command": "pnpm exec vitest run \"${files[@]}\" --no-file-parallelism --maxConcurrency=1 --reporter=default --reporter=json --outputFile.json=.artifacts/voice-r03-postgres/postgres-results.json",
+      "database": "16.4 (Debian 16.4-1.pgdg110+2); PostGIS 3.4.3",
+      "artifact_zip": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact.zip",
+        "size_bytes": 69910,
+        "sha256": "10147798b459ad16e0d45b1f25d6cc5a012482fe1594a6c6d1963fe99efc7bdd"
+      },
+      "job_log": {
+        "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/logs/integration-job.log",
+        "size_bytes": 679540,
+        "sha256": "191a63c56a82068fa5adbc6890047db6fd20339f1b4a23fff2b61e14ddaee4e8"
+      },
+      "files": {
+        "expected-files.txt": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/expected-files.txt",
+          "size_bytes": 1749,
+          "sha256": "e6269409b30c6426b8de8fdcc3186361787fa0ce0347da03c022e81d290a327d"
+        },
+        "postgres-results.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/postgres-results.json",
+          "size_bytes": 174259,
+          "sha256": "9b1b5c1ceece33e293c34712257cc231dff649af32cebdf97e2d312208da968e"
+        },
+        "w7-confirmation-continuity-readbacks.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-confirmation-continuity-readbacks.json",
+          "size_bytes": 28455,
+          "sha256": "ccbf2f408c7dfc13fcc4498e1c84b4e9ba8bca7efdbaef22c38da785292dae2c"
+        },
+        "w7-handoff-recovery-readbacks.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-handoff-recovery-readbacks.json",
+          "size_bytes": 7985,
+          "sha256": "8ea13732241345ba399d3a415fb127d1110f4826d0d81fdb8d118b173f8e2204"
+        },
+        "w7-journey-geo-readbacks.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-journey-geo-readbacks.json",
+          "size_bytes": 240171,
+          "sha256": "6911feebfe40d892fa4695fb96b7433d4aa08ad7dd77b60dcf01087406ec1b99"
+        },
+        "w7-rebook-capacity-lost.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-rebook-capacity-lost.json",
+          "size_bytes": 117065,
+          "sha256": "d4955b01cab1006b99038ff513dbb3c7204278597a275db0c32723eea6f20271"
+        },
+        "w7-rebook-immediate-success.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-rebook-immediate-success.json",
+          "size_bytes": 149417,
+          "sha256": "a9438ee2b0eba290d877a2527a6d08d7782c7faed4dabd844d3707fcbd991af5"
+        },
+        "w7-rebook-readbacks.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-rebook-readbacks.json",
+          "size_bytes": 17046,
+          "sha256": "bc96e7db61dbce50a95cc1ec6c752924a279cc74d7223b8b861c411d4e61773b"
+        },
+        "w7-rebook-receipt-rollback.json": {
+          "path": "/home/lupin/workspace/drts-fleet-platform/.local/vcs-journeyqa-001-dev-5/artifact/w7-rebook-receipt-rollback.json",
+          "size_bytes": 340394,
+          "sha256": "19175c0b232ff7365725da68a1083e9fff75bfc170772742cd8756746b15a1d0"
+        }
+      },
+      "totals": {
+        "files": 20,
+        "tests": 383,
+        "passed": 383,
+        "failed": 0,
+        "skipped": 0
+      },
+      "suites": {
+        "tests/integration/voice-customer-service/r03-callback-recipient.integration.test.ts": 15,
+        "tests/integration/voice-customer-service/r03-caller-number-admission.integration.test.ts": 3,
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts": 14,
+        "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts": 98,
+        "tests/integration/voice-customer-service/r03-geo-call-budget.integration.test.ts": 10,
+        "tests/integration/voice-customer-service/r03-geo-ports.integration.test.ts": 4,
+        "tests/integration/voice-customer-service/r03-handoff-enqueue-atomicity-20261217.integration.test.ts": 12,
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts": 13,
+        "tests/integration/voice-customer-service/r03-location-reject-degraded.integration.test.ts": 32,
+        "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts": 35,
+        "tests/integration/voice-customer-service/r03-pr3667-reland.integration.test.ts": 2,
+        "tests/integration/voice-customer-service/r03-prepare-booking-task-binding-20261216.integration.test.ts": 14,
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts": 51,
+        "tests/integration/voice-customer-service/r03-sms-booking-result.integration.test.ts": 3,
+        "tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts": 8,
+        "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts": 6,
+        "tests/integration/voice-customer-service/w7-r03-handoff-pending-proof.integration.test.ts": 16,
+        "tests/integration/voice-customer-service/w7-r03-handoff-recovery.integration.test.ts": 18,
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": 25,
+        "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts": 4
+      },
+      "source_sha256": {
+        "tests/integration/voice-customer-service/r03-caller-number-admission.integration.test.ts": "1a30edc705c33e5f3d7fce202916a04cd8cc9e4a6e98d65005a5b9d6e85deb14",
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts": "7e59bb36bd0c5f84bc9ec89d6ce186e8e89c2117af0352f31d42a03a16485d78",
+        "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts": "e70ad535ed9d77bf268168ba8f33c14bcab491ba2714170a3e15ccce857e4320",
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts": "10a11d3ccbb97b969b1b097c9413428a75d56ccef5e00e311ec613a2e9b58e93",
+        "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts": "fe69a7aaa65426d8e236cc8831bacdc3e57b3bb665e57662a0d6d73c22afb08b",
+        "tests/integration/voice-customer-service/r03-pr3667-reland.integration.test.ts": "814509f09cdc583424b1631feb7b9b38b85de76840d6cd14cb4118e3a14ee7d9",
+        "tests/integration/voice-customer-service/r03-prepare-booking-task-binding-20261216.integration.test.ts": "c6015bee4823246d48570665f01e7b09f7dbabafa32d9e0002d82703834e9632",
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts": "5d6693901fd3409f4c7a835375d39c3d19548a73ef8eb60e40412ecff3499a50",
+        "tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts": "3bdd4388b04e560ca89303f25e7ca7f0b2d9c3919ff276f76a948db870d0c1c1",
+        "tests/integration/voice-customer-service/w7-handoff-recovery/harness.ts": "68b86193b48037efc13d018076e6611a5305447abeea826af2647cdd9763f579",
+        "tests/integration/voice-customer-service/w7-journey-geo/postgres-harness.ts": "1df601bfe98589df863b7b6d10c72cc822f931a72ba98d123b1bb289e7b11be1",
+        "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts": "87a61dc12a3f6e0f62b8e58f325b2897c1ed69a390f7e822aa133b15d12cdfb4",
+        "tests/integration/voice-customer-service/w7-r03-handoff-pending-proof.integration.test.ts": "f21240c92842185e8577becd18c3fcc5aa31c7bbd43db689f8d64db4a66b2886",
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": "c1a003716439550a68414268cf6478606c34a1c0d50aaf901b3c216bcbdd7091",
+        "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts": "077626e36ce7092ac4172f3dd394c6db56941dea6e8e528f52e2e668e271f75d",
+        "tests/integration/voice-customer-service/w7-rebook/assigned-taxi.ts": "493a7c22acc01f89ad9a8429b527dabdf0d98cc829399ddab9cf002a4a5cfc6d",
+        "tests/integration/voice-customer-service/w7-rebook/attempt-sequence.ts": "e9bcc8082fee5d771b3e6f059e3541461ccf17572211650434041c57bdd89061",
+        "tests/integration/voice-customer-service/w7-rebook/caller-leg.ts": "2bc3aa7663659348e956203cda333bb6e47a95a2fc9fb3e1a4c2372299404c1c",
+        "tests/integration/voice-customer-service/w7-rebook/confirmation-readback.ts": "1ecd77829b6fabf3c66f3116807df799843af3ec9fa945de953f82bc89ee1142",
+        "tests/integration/voice-customer-service/w7-rebook/followup-readback.ts": "30f246d479e287674405eee1874a6fad73cbd391661f40014c801b4abeb55879",
+        "tests/integration/voice-customer-service/w7-rebook/hosted-rebook.ts": "56e4dcec4f2a56632e0a4c43730a824a3d2ea7047d8ae2f404723672cea0e6b5",
+        "tests/integration/voice-customer-service/w7-rebook/operation-projection.ts": "ef089ba410ae81b2644212210ff62722441ae255e4c3351b2c879a9f9cb80e8d",
+        "tests/integration/voice-customer-service/w7-rebook/operation-readback.ts": "97cb3c2efe8e26eb0765c40e86b8c2fa68455ed851b3aee281eba1a56d23d711",
+        "tests/integration/voice-customer-service/w7-rebook/preflight-preservation.ts": "643bf4fc1c3829317bb5ffe3e83842b0c2570eb5313235a02ab3f2096c6f8f0b",
+        "tests/integration/voice-customer-service/w7-rebook/preflight-rejection.ts": "e48735c3919e4f9b0fe416af406179ad3039429acd85c25e44d86d0522276b5d",
+        "tests/integration/voice-customer-service/w7-rebook/rebook-evidence-sequence.ts": "ac33c7384f87c0587aa55dee612023f9b78059e2b69b8377da9033ef8386d98e",
+        "tests/integration/voice-customer-service/w7-rebook/replacement-fault-observation.ts": "adf0b739e9ec9f6b126163663f1a9a3172160ee1115d70de9abf3790bd10fad8",
+        "tests/integration/voice-customer-service/w7-rebook/replacement-requirements.ts": "f530a9c1ac322ccac39e8c871e6579a56d366fd7005ca553234a2f871c2a43c9",
+        "tests/support/voice-booking-command-fixture.ts": "a83f86ccbb6acc3422a9a7b5ad332f4b1dfaee015fea5d1d254596c56416f2e6",
+        "tests/support/voice-dispatch-workitem-postgres-fixture.ts": "628095c0b773e53a8f111a3c6946b1d900e9678f3ea88fa76667ac772142352c",
+        "tests/unit/pax-qa-20261009/payment-postgres-harness.ts": "8bcb3804c7bea79b9c29c778d0d10c982d08e44af86fe514414b046e90bb9029",
+        "tests/unit/voice-r03-callback-recipient-20261210/verified-callback.ts": "47291b0973f38065932a09c0a810d881aa7e62b55d4dd6a066b389a968f5da65",
+        "tests/unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture.ts": "60a9abea510a4282c199ee2422d0543c08ea8d9a19f3ab60ba12c04f01f6f462"
+      },
+      "cited_tests": {
+        "tests/integration/voice-customer-service/r03-caller-number-admission.integration.test.ts": {
+          "retains the first number, creates a confirmed order and denies another call from that number access to history": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts": {
+          "(c) create_booking writes a succeeded receipt and enqueues request_dispatch/notify_booking_result/publish_booking_audit in the same commit": {
+            "reported": 1
+          },
+          "(d)/(e) change_booking and cancel_booking commit their intent/link atomically with the mutation; a stale confirmed version is rejected instead of crashing": {
+            "reported": 1
+          },
+          "(f) $effect leaves an order that became $status v$version after the read untouched": {
+            "reported": 8
+          }
+        },
+        "tests/integration/voice-customer-service/r03-confirm-utterance-evidence.integration.test.ts": {
+          "fails closed for %s evidence without consuming; fresh worker evidence succeeds": {
+            "reported": 13
+          },
+          "mid-readback caller correction cancels playback; old confirmation cannot consume; replay recovers": {
+            "reported": 1
+          },
+          "rejects stale pre-readback speech without consuming, then accepts real post-readback speech at inputEpoch=0 (provider transcript=%s)": {
+            "reported": 2
+          }
+        },
+        "tests/integration/voice-customer-service/r03-history-order-auth.integration.test.ts": {
+          "authorizes historical orders after booking_access OTP on a new session (list_bookings, get_booking, prepare_booking_cancellation) across local/E.164/prepareVoiceOrder shapes": {
+            "reported": 1
+          },
+          "rejects other phone, other brand, other tenant, and callback_contact grants": {
+            "reported": 1
+          },
+          "enforces booker vs passenger ownership and per-role grants in PostgreSQL": {
+            "reported": 1
+          },
+          "isolates same-brand default vs named operating units before SQL LIMIT in PostgreSQL (Finding 1)": {
+            "reported": 1
+          },
+          "isolates grants per subject and purpose, preserves same-call links, and rejects access after grant revocation or expiry in PostgreSQL (Finding 2)": {
+            "reported": 1
+          },
+          "revalidates historical order grant inside confirmation commit tx in PostgreSQL, preserving same-call orders and accepted replays (Codex2 Re-review #1)": {
+            "reported": 1
+          },
+          "isolates grant_bound_operation links from same-call links after grant revocation and expiry in PostgreSQL (Codex2 Re-review #2)": {
+            "reported": 1
+          },
+          "blocks completing active-started non-callback OTP after entering handoff_wait while allowing callback_contact in PostgreSQL (Codex2 Re-review #3)": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/r03-natural-recording-consent.integration.test.ts": {
+          "does not convert callback_contact speech permission into recording authority": {
+            "reported": 1
+          },
+          "withholds speech_llm authority for $reason": {
+            "reported": 12
+          }
+        },
+        "tests/integration/voice-customer-service/r03-pr3667-reland.integration.test.ts": {
+          "enforces passenger knowledge four-eyes approval and colloquial alias retrieval on real V0145 tables": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/r03-prepare-booking-task-binding-20261216.integration.test.ts": {
+          "lets the caller correct a merged booking's pickup before confirmation, retiring the old draft (reopen D3)": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/r03-qualification.integration.test.ts": {
+          "valid schedule, time and passenger changes persist requalified snapshots": {
+            "reported": 1
+          },
+          "requalifies and commits once with both snapshots": {
+            "reported": 9
+          },
+          "on_demand to scheduled plus an out-of-area pickup rejects and preserves the original qualification": {
+            "reported": 1
+          },
+          "requires a replacement for a wheelchair and preserves the original booking when preflight fails": {
+            "reported": 1
+          },
+          "scope version changed between prepare and confirm rejects stale qualification": {
+            "reported": 1
+          },
+          "rechecks the current product at confirmation: %j": {
+            "reported": 2
+          },
+          "rechecks the runtime policy window at confirmation": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/voice-r03-geo-ordinary-taxi-pickup-align-20261211.integration.test.ts": {
+          "$label: reads passenger notes and commits only qualified orders": {
+            "reported": 3
+          }
+        },
+        "tests/integration/voice-customer-service/w7-r03-confirmation-continuity.integration.test.ts": {
+          "VA-C08: one answer books only the first of two proposals; the second needs its own readback and answer": {
+            "reported": 1,
+            "readback_file": "w7-confirmation-continuity-readbacks.json",
+            "readback_rows": 8
+          },
+          "VA-C09: an order version committed %s refuses the old cancellation; the new version cancels once": {
+            "reported": 2,
+            "readback_file": "w7-confirmation-continuity-readbacks.json",
+            "readback_rows": 10
+          },
+          "VA-C10: a policy question leaves the confirmation waiting; a new answer within its lifetime books once": {
+            "reported": 1,
+            "readback_file": "w7-confirmation-continuity-readbacks.json",
+            "readback_rows": 4
+          },
+          "VA-C10: the same answer after expiry books nothing; a new preview and readback book once": {
+            "reported": 1,
+            "readback_file": "w7-confirmation-continuity-readbacks.json",
+            "readback_rows": 6
+          },
+          "VA-C11: spoken recording consent cannot confirm the trip; a separate answer to its readback books once": {
+            "reported": 1,
+            "readback_file": "w7-confirmation-continuity-readbacks.json",
+            "readback_rows": 5
+          }
+        },
+        "tests/integration/voice-customer-service/w7-r03-handoff-pending-proof.integration.test.ts": {
+          "retires the dialogue prompt while a sealed booking completes once under human control": {
+            "reported": 1
+          }
+        },
+        "tests/integration/voice-customer-service/w7-r03-journey-geo.integration.test.ts": {
+          "VA-L01 / VA-B02 (timing component): corrected Taipei scheduled time commits once, never at the old time": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-L03 / VA-B03 / VA-C09: typed time/requirements change increments version and rejects a stale cancellation": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-L04 / VA-B01 / VA-C02 / VA-C05 / VA-L09: two independent confirmed tasks retain receipts/outbox and active conversation": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 5
+          },
+          "VA-L05 / VA-B07 / VA-B08: confirmed lost-property case keeps booking link, append deduplicates, foreign session is denied": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-L06 / VA-B04 / VA-C12: cancel only the later booking and retain original create receipts and independent cancellation status": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 7
+          },
+          "VA-L08 / VA-B06 / VA-L09: repeated authorized reads reflect a new aggregate version without modifying orders or receipts": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-C01 / VA-B05: cancellation preview persists policy/fee proposal but changes no order, receipt or confirmation": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 6
+          },
+          "VA-B09: real refund eligibility submits one review case with operation link and zero PSP refunds": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 6
+          },
+          "VA-B10: confirmed policy refund persists synthetic PSP receipt and one journal key across replay": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 7
+          },
+          "VA-B10: revoked refund grant and tightened commit policy reject with unchanged payment authorities": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 12
+          },
+          "VA-B11 (separate-action component): replacement preview preserves original; confirmed cancel and rebook retain independent operation receipts": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 10
+          },
+          "VA-B11 (partial-state component): rebook receipt-write failure rolls back only rebook; operation stays drafting and same-proposal retry creates once": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 19
+          },
+          "VA-C03 / VA-C04: correction invalidates old proposal; unfinished playback rejects with zero business writes": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-C07 / VA-S03: strict model schema rejects forged authority; cross-session confirmation consumes nothing": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-C08: presenting a second proposal invalidates only the previous active slot": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 2
+          },
+          "VA-C10: proposal expiry is persisted and cannot consume the awaiting slot": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 2
+          },
+          "VA-C11: mismatched confirmation purpose cannot consume booking slot": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-G03: clue remove/set persists, stale CAS is rejected and only that task's proposal invalidates": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-G08: expired candidate revalidates stable identity after provider reorder and persists fresh location": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-G08: identity mismatch and expired resolved refs cannot overwrite a selected location": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-G09: identical roadside point persists taxi eligibility and autonomous denial separately": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-G11: outbound/return, pickup/dropoff and cross-session candidates are isolated with zero overwrite": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 3
+          },
+          "VA-S01 / VA-S05: callback-only, expired and revoked grants never authorize historical resources": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-S04: real corpus SQL filters brand, effective window, approval and line/product/language": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-S05: changed control owner/lease blocks new confirmation without consuming prior state": {
+            "reported": 1,
+            "readback_file": "w7-journey-geo-readbacks.json",
+            "readback_rows": 1
+          }
+        },
+        "tests/integration/voice-customer-service/w7-r03-rebook.integration.test.ts": {
+          "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / immediate-success": {
+            "reported": 1,
+            "readback_file": "w7-rebook-immediate-success.json",
+            "readback_rows": 1
+          },
+          "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / capacity-lost": {
+            "reported": 1,
+            "readback_file": "w7-rebook-capacity-lost.json",
+            "readback_rows": 1
+          },
+          "VA-B11: failed six-person wheelchair accessible_van preflight blocks cancellation and preserves the original taxi": {
+            "reported": 1,
+            "readback_file": "w7-rebook-readbacks.json",
+            "readback_rows": 1
+          },
+          "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / receipt-rollback": {
+            "reported": 1,
+            "readback_file": "w7-rebook-receipt-rollback.json",
+            "readback_rows": 1
+          }
+        }
+      },
+      "boundary": "Database component results on the synthetic fixtures named in each case's limits. No full VA case, F4, D2 or D3 pass. The four G cases keep their earlier references although their probes also passed here."
+    }
   }
 }
