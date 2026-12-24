@@ -17,10 +17,10 @@ from verify_capture import PINNED_PBX_PACKAGE, EvidenceError, _verify_package  #
 LOCK = ROOT / "operations/verification/voice-pbx-release-build/inputs.lock.json"
 PIN = replace(
     PINNED_PBX_PACKAGE,
-    archive_bytes=0,
-    archive_sha256="",
-    manifest_bytes=0,
-    manifest_sha256="",
+    archive_bytes=18_928_143,
+    archive_sha256="00c2794987bbcbc1e07f480330fa062d71f55c760c8db49d2861633195b0240c",
+    manifest_bytes=56_262,
+    manifest_sha256="0b2034533ec4cda76c10bf6512f581f2a65947ddf0719023ef9ddcd6e2701d35",
     lock=json.loads(LOCK.read_text(encoding="utf-8")),
 )
 
