@@ -9,10 +9,11 @@
 | 原卡         | [SR-LIVE-FINANCE-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-FINANCE-001.md)，維持 `blocked`。真實外部操作與四個驗收鍵都留在原卡                       |
 | 第一張開發卡 | `SR-LIVE-FINANCE-001-DEV`，PR #3901，候選 `9854a5d99a77c0567883b53029a854525c5c7404`，合併為 `fad0ce3ecef6e2c9ad5162b5f7a8d8a158abcb76`。交付離線判定器 `evidence.ts` |
 | 第二張開發卡 | `SR-LIVE-FINANCE-001-DEV-2`，PR #4479。補上原卡檢查指令缺少的 `.spec.ts`、證據載入程式、負向測試與本文件                                                              |
-| 本卡         | `SR-LIVE-FINANCE-001-DEV-3`，Owner Claude2，Reviewer Gemini。把既有綠界 Stage 收據接到同一個判定入口，逐項列出缺件（第 4 節）                                         |
-| 接回         | 本卡合併後，把完整合併 SHA 與第 4 節的缺件表回報原卡。原卡的四個驗收鍵與外部條件不變                                                                                  |
+| 第三張開發卡 | `SR-LIVE-FINANCE-001-DEV-3`，PR #4518，合併為 `9d16482a3193d938e666843fd082ff0f840ddf0b`。把既有綠界 Stage 收據接到同一個判定入口，逐項列出缺件（第 4 節）            |
+| 本卡         | `DEV-FIX-DA6F4B60F1876174`，Owner Claude2，Reviewer Gemini。判定器接受綁卡回應沒有操作鍵（第 5.1、8 節）                                                              |
+| 接回         | 本卡合併後，把完整合併 SHA 回報 `SR-LIVE-FINANCE-001` 與 `PAX-PAYMENT-CORE-20261009`。兩張原卡的驗收鍵與外部條件不變                                                  |
 
-三張開發卡都只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。
+四張開發卡都只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。
 
 ## 2. 執行方式
 
@@ -57,7 +58,7 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 ## 3. 檢查結果（`SR-LIVE-FINANCE-001-DEV-2`）
 
-`SR-LIVE-FINANCE-001-DEV-3` 的結果在第 7 節。
+`SR-LIVE-FINANCE-001-DEV-3` 的結果在第 7 節，`DEV-FIX-DA6F4B60F1876174` 的結果在第 8 節。
 
 - 基準：`origin/dev` `b92928433b229c2abcfcfc9257ff067a97c6010e`
 - 程式碼提交：`b9c2bff0922d4a497477e9a0d8d5b9c7957e38ad`。下表是這個版本的結果。其後的程式變更只有第 3.1 節的測試修正，最終候選 SHA 以交審紀錄為準
@@ -177,15 +178,22 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 ### 5.1 目前的 Stage 收據格式無法通過 `success` 情境
 
-`SR-LIVE-FINANCE-001-DEV-3` 用真實收據核對後發現：即使重跑 Stage，只要收據產生器不變，`success` 仍會被拒絕。要另立開發卡處理，本卡沒有修改 `evidence.ts` 或收據產生器。
+`SR-LIVE-FINANCE-001-DEV-3` 用真實收據核對後找到三個原因。`DEV-FIX-DA6F4B60F1876174` 修正了其中一個，**其餘兩個還在**。因此即使重跑 Stage，只要收據產生器不變，`success` 仍會被拒絕。
 
-| 原因                                                             | 位置                                                                  | 建議                                                                       |
-| ---------------------------------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| 第 4.3 節的欄位沒有寫進收據                                      | `tests/e2e/pax-psp-sandbox/ecpay-stage-sandbox.spec.ts` 步驟 07 至 09 | 由產生器記錄。**修改這個檔案的 PR 會觸發 Stage 交易**，需先安排            |
-| 判定器要求 `operationKey_present` 為真，三份真實收據都是 `false` | `evidence.ts:3669-3675`，代碼 `pax_source_step_mismatch`              | 產品的綁卡回應沒有 operation key，這是正常值。判定器應接受 `false`         |
-| 判定器要求成功的扣款回應帶有金額，三份真實收據都沒有             | `evidence.ts:7087-7089`，代碼 `ledger_amount_mismatch`                | 先確認綠界回應是否提供金額，再決定由產生器記錄，或改以其他已記錄的金額核對 |
+| 原因                                                             | 狀態       | 位置                                                                  | 處理                                                                                                     |
+| ---------------------------------------------------------------- | ---------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 判定器要求 `operationKey_present` 為真，三份真實收據都是 `false` | **已修正** | `evidence.ts:3669-3675`，代碼 `pax_source_step_mismatch`              | 產品的綁卡回應沒有 operation key，`false` 是正常值。判定器改為接受布林 `true` 或 `false`，其他型別仍拒絕 |
+| 第 4.3 節的欄位沒有寫進收據                                      | 未處理     | `tests/e2e/pax-psp-sandbox/ecpay-stage-sandbox.spec.ts` 步驟 07 至 09 | 由產生器記錄。**修改這個檔案的 PR 會觸發 Stage 交易**，需先安排                                          |
+| 判定器要求成功的扣款回應帶有金額，三份真實收據都沒有             | 未處理     | `evidence.ts:7087-7089`，代碼 `ledger_amount_mismatch`                | 先確認綠界回應是否提供金額，再決定由產生器記錄，或改以其他已記錄的金額核對                               |
 
-最小重現是 `stage-receipt.test.ts` 的 `shows exactly what stops a real successful receipt from correlating`：以自編值補滿第 4.3 節的欄位後只剩 `pax_source_step_mismatch`，再把 `operationKey_present` 改為真，`success` 才沒有拒絕代碼。這些自編值只存在於測試，不是證據。
+`false` 是正常值的依據：
+
+- `payment-method.service.ts` 的 `bind` 只回傳 `{ status, method }`、`{ status: "pending" }` 或 `{ status: "action_required", nextActionUrl }`，沒有 operation key。
+- `ecpay-stage-sandbox.spec.ts:483-487` 在回應沒有 operation key 時寫入 `false`。
+
+最小重現是 `stage-receipt.test.ts` 的 `correlates a real successful receipt once the unrecorded fields are filled`：以自編值補滿第 4.3 節的欄位，`operationKey_present` 維持 `false`。修正前剩 `pax_source_step_mismatch`，修正後沒有拒絕代碼。這些自編值只存在於測試，不是證據。
+
+**真實收據的正式輸出仍有 `pax_source_step_mismatch`**：這次的來源是缺少 `callbackDelivery.replayCount`，屬於第 4.3 節的缺件，不是操作鍵。
 
 ## 6. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-2`）
 
@@ -235,3 +243,37 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 另外暫時改壞轉換與載入程式 27 種方式，例如補上幣別、以日誌代替金流商結果、忽略失敗步驟、不檢查 SHA，每一種都有測試失敗；未改動的對照組全部通過。改動只在複本內，沒有留在版本中。
 
 交審前自查修正一處：退款步驟存在但沒有記錄退款後狀態時，初版會改用退款前的狀態，等於補值。現在列為缺件。
+
+## 8. 驗收項對照（`DEV-FIX-DA6F4B60F1876174`）
+
+- 基準：`origin/dev` `83db0860580ae1c937caebb55ac47373b1af1e49`，包含 `9d16482a3193d938e666843fd082ff0f840ddf0b`
+- 程式碼提交：`a849fa9981af0f858c442fa13d4ef0743ca35c7b`，下表是這個版本的結果。其後只有本文件的變更，最終候選 SHA 以交審紀錄為準
+- 環境：開發 VM 的任務工作樹，Node v22.23.2，2026-12-24。沒有呼叫綠界，也沒有啟動瀏覽器或服務
+- 「修正前」是同一份測試搭配基準版本的 `evidence.ts`
+
+| 指令                                                                                                              | 修正前                     | 修正後                                | 修正後退出碼 |
+| ----------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------- | ------------ |
+| `vitest run …/sr-live-finance-001/stage-receipt.test.ts`                                                          | 2 失敗、72 通過，退出碼 1  | 74 通過                               | 0            |
+| `vitest run …/sr-live-finance-001/evidence.test.ts`                                                               | 1 失敗、141 通過，退出碼 1 | 142 通過                              | 0            |
+| `vitest run …/sr-live-finance-001/load-evidence.test.ts`                                                          | 17 通過                    | 17 通過                               | 0            |
+| `eslint --max-warnings=0`（本任務兩個目錄）                                                                       | 未執行                     | 無錯誤                                | 0            |
+| `tsc -p <窄範圍設定>`（本任務兩個目錄）                                                                           | 未執行                     | 無錯誤。全庫型別檢查由 hosted CI 執行 | 0            |
+| `playwright test -c playwright.system-remediation.config.ts sr-live-finance-001/live-finance.spec.ts`，不提供輸入 | 4 失敗，退出碼 1           | 4 失敗，代碼相同                      | 1            |
+| 同上，三份真實收據各配自己的候選 SHA                                                                              | 各 4 失敗，退出碼 1        | 各 4 失敗，代碼相同                   | 1            |
+
+修正前的 3 個失敗都是因為多了 `pax_source_step_mismatch`。
+
+| 本卡驗收項                                                  | 位置                                                                                       | 結果                                                                     |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `false` 且其他條件不變時不再產生 `pax_source_step_mismatch` | `correlates a real successful receipt…`                                                    | 測資與三份真實收據補滿缺欄後，修正前都只剩這個代碼，修正後都沒有拒絕代碼 |
+| `true` 的既有正例仍通過                                     | `still accepts a bind response that carries an operation key`、`evidence.test.ts` 既有案例 | 通過                                                                     |
+| 非布林值仍拒絕                                              | `refuses the non-boolean operationKey_present %j`、`accepts either boolean…`               | `null`、字串、數字、陣列、物件共 8 種都拒絕                              |
+| 步驟失敗、端點、HTTP 狀態、3DS 網域不符仍拒絕               | `still refuses a bind step %s`                                                             | 四種都在 `false` 的收據上單獨驗證，代碼完全相符                          |
+| 缺欄仍列為缺件且不補值                                      | `NEVER_RECORDED`、`lists what the recorder never saves…`                                   | 既有案例未改且通過。`stage-receipt.ts` 沒有修改                          |
+| 四個驗收鍵維持未通過，正式指令非零結束                      | 上表最後兩列                                                                               | 四鍵都沒有通過，退出碼 1                                                 |
+| 不改會觸發測試站交易的四個路徑                              | 變更檔案清單                                                                               | 只改 `evidence.ts`、兩個測試檔與本文件                                   |
+| Gemini 獨審、CI、合併 dev                                   | 交審紀錄                                                                                   | 待執行，由交審後的流程記錄                                               |
+
+另外暫時改壞判定器 8 種方式，包含還原舊判斷、不檢查型別、放行 `null`、只接受 `false`，以及分別拿掉步驟狀態、端點、HTTP 狀態與 3DS 網域檢查。每一種都有測試失敗，未改動的對照組全部通過。改動只在測試載入時套用，沒有寫入檔案。
+
+完整輸出與重跑腳本在開發 VM 的 `.local/dev-fix-da6f4b60f1876174-20261224/`（`before/`、`after/`、`checks/`、`real-*.txt`、`mutations.txt`、`harness/`）。
