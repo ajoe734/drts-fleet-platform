@@ -23,10 +23,7 @@ import {
   formatSafeStructuredLog,
   hashOpaqueId,
 } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import {
-  encodeWavPcm16,
-  ulawToPcm16Le,
-} from "../../sip-to-llm-sim/audio-synth.mjs";
+import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import { converse, verdict } from "./conversation.mjs";
 import { capture } from "./media.mjs";
@@ -66,9 +63,17 @@ const clip = (branch, seed) =>
 const clips = new Map([
   ["request", packets(recording("b01-instant-booking")).slice(0, 40)],
   ["confirm", clip("confirm", "b01-confirm")],
-  ["reject", clip("reject", "h05-withdraw-handoff")],
+  ["reject", clip("reject", "c04-correction")],
 ]);
-const summaryAudio = recording("r05-barge-in").subarray(0, 100 * 160);
+// Two seconds of syllable-like tones. The seeds share one synthetic voice, and
+// the worker takes an answer in the voice of its own summary for an echo.
+const summaryAudio = Buffer.from(
+  Int16Array.from({ length: 16_000 }, (_, i) => {
+    const t = i / 8_000;
+    const level = 6_000 * Math.abs(Math.sin(2 * Math.PI * 2 * t));
+    return Math.round(level * Math.sin(2 * Math.PI * 173 * t));
+  }).buffer,
+);
 const candidate = "a".repeat(40);
 const secret = "PRIVATE_SUMMARY_TEXT";
 
@@ -470,7 +475,7 @@ async function call(scenario, { judge, ask, chat }) {
       playAudio: wiring.createPbxConfirmationReadbackAudioPlayer(
         source,
         async () => {
-          const wav = encodeWavPcm16(ulawToPcm16Le(summaryAudio));
+          const wav = encodeWavPcm16(summaryAudio);
           live.readback = Buffer.concat(output.wavToMuLawCarrierFrames(wav));
           return wav;
         },

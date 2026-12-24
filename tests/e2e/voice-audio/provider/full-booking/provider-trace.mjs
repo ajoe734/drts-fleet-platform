@@ -275,7 +275,8 @@ export function observeVertex(
           if (socket === 1) followTurn(seq, content, audio, calls?.length > 0);
           else if (content?.turnComplete) publish({ socket, complete: true });
           if (role === "confirmation") {
-            const heard = content?.inputTranscription ?? frame.inputTranscription;
+            const heard =
+              content?.inputTranscription ?? frame.inputTranscription;
             if (heard)
               judgment("heard", at, {
                 chars:
@@ -497,9 +498,7 @@ export function judgmentRows(events, requests) {
     const next = list.slice(i + 1).find((other) => other.calls.length);
     const request = requests.find(
       ({ role, ms }) =>
-        role === "confirmation" &&
-        ms >= call.ms &&
-        !(ms >= next?.calls[0].ms),
+        role === "confirmation" && ms >= call.ms && !(ms >= next?.calls[0].ms),
     );
     if (!request) continue;
     const { ms, decision, outcome, error_code } = request;

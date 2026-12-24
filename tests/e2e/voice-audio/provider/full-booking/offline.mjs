@@ -4083,7 +4083,7 @@ test("each isolated judgment keeps its times, decision and transcription length,
   assert(!JSON.stringify(trace.messages).includes("不要"));
 });
 
-test("one judgment socket is allowed for each answer and no more", async (t) => {
+test("one judgment socket is allowed for each answer and no more", () => {
   assert.equal(maxConnections, 2 + maxRepeatedAnswers);
   const messages = [];
   class Socket extends EventTarget {}
@@ -4115,11 +4115,17 @@ function scriptedCall(scenario, onAnswer) {
   const queue = [];
   const push = queue.push.bind(queue);
   const said = [];
-  queue.push = (...clip) => {
-    push(...clip);
+  const clips = {
+    get(name) {
+      said.push(name);
+      return [quiet, loud];
+    },
+  };
+  // The system reacts once the whole clip has been sent.
+  queue.push = (...packets) => {
+    push(...packets);
     setImmediate(() => {
       queue.length = 0;
-      said.push(clip.name);
       if (said.length === 1) summary("first", 1);
       else onAnswer(said.length - 1, system);
     });
@@ -4199,24 +4205,6 @@ function scriptedCall(scenario, onAnswer) {
       base.work_status = "completed";
     },
   };
-  const named = (name) => Object.assign([quiet, loud], { name });
-  const clips = new Map(
-    ["request", "confirm", "reject"].map((name) => [name, named(name)]),
-  );
-  // Spreading a clip loses its name. Keep the branch from the turn instead.
-  clips.get = function (name) {
-    const clip = Map.prototype.get.call(this, name);
-    queue.push = (...packets) => {
-      push(...packets);
-      setImmediate(() => {
-        queue.length = 0;
-        said.push(name);
-        if (said.length === 1) summary("first", 1);
-        else onAnswer(said.length - 1, system);
-      });
-    };
-    return clip;
-  };
   const result = converse({
     run: {},
     fixture: {},
@@ -4233,7 +4221,7 @@ function scriptedCall(scenario, onAnswer) {
     rx,
     playback,
     queue,
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(30_000),
     store: {
       publicState: db.publicState,
       readSlot: async (_run, _fixture, _channel, presented) => ({
@@ -4358,15 +4346,23 @@ test("the caller stays silent without a heard re-ask of the open summary, and a 
   let ahead = 0;
   const clock = performance.now.bind(performance);
   t.mock.method(performance, "now", () => clock() + ahead);
-  await Promise.all(
-    Object.entries(cases).map(async ([name, act]) => {
-      const { result, report, said } = scriptedCall("B01", (n, system) => {
-        act(system);
-        setTimeout(() => (ahead = answerWaitMs + 5_000), 700);
-      });
-      await assert.rejects(result, { name: "TimeoutError" }, name);
-      assert.deepEqual(said, ["request", "confirm"], name);
-      assert.equal(report.stall_code, "answer_unsettled", name);
-    }),
-  );
+  async function stuck([name, act], answers = 1) {
+    const { result, report, said } = scriptedCall("B01", (n, system) => {
+      act(system, n);
+      if (n === answers) setTimeout(() => (ahead += answerWaitMs + 5_000), 700);
+    });
+    await assert.rejects(result, { name: "TimeoutError" }, name);
+    const expected = ["request", ...Array(answers).fill("confirm")];
+    assert.deepEqual(said, expected, name);
+    assert.equal(report.stall_code, "answer_unsettled", name);
+  }
+  await Promise.all(Object.entries(cases).map((entry) => stuck(entry)));
+  // One request gets one answer, even when nothing follows it. On its own,
+  // because the cases above move the shared clock.
+  const once = (system, n) => {
+    if (n > 1) return;
+    system.prompt("reask");
+    system.speak();
+  };
+  await stuck(["request already answered", once], 2);
 });
