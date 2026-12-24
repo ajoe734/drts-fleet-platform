@@ -1682,7 +1682,7 @@ test("a built-in module that is missing, stopped or renamed is still rejected", 
   for (const stdout of [
     recorded
       .replace(/^udptl .*\n/mu, "")
-      .replace("57 modules loaded", "56 modules loaded"),
+      .replace(/^\d+(?= modules loaded$)/mu, (count) => count - 1),
     recorded.replace(/^(udptl .*)Running {4}/mu, "$1Not Running"),
     recorded.replace(/^udptl {3}/mu, "udptl.so"),
   ]) {
