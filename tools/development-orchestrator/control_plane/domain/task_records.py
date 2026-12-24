@@ -125,6 +125,17 @@ def implementation_owners(task: dict[str, Any]) -> set[str]:
     return owners
 
 
+def _signed_submission(task: dict[str, Any]) -> dict[str, Any] | None:
+    """The handoff that was approved, while its candidate is under a pending acceptance review."""
+    handoff = task.get("candidate_review_handoff")
+    if pending_acceptance_review(task) is None or not isinstance(handoff, dict):
+        return None
+    if any(not isinstance(task.get(key), str) or not task[key].strip() or handoff.get(key) != task[key]
+           for key in ("candidate_sha", "candidate_branch", "candidate_generation")):
+        return None
+    return handoff
+
+
 def acceptance_review_signer(task: dict[str, Any]) -> str | None:
     """The assigned reviewer, if on record as approving the candidate now under acceptance review.
 
@@ -134,13 +145,21 @@ def acceptance_review_signer(task: dict[str, Any]) -> str | None:
     signer even when the approval left no worker receipt or the bounded
     receipts were pruned.
     """
-    handoff = task.get("candidate_review_handoff")
-    if pending_acceptance_review(task) is None or not isinstance(handoff, dict):
+    handoff = _signed_submission(task)
+    return task["reviewer"] if handoff and handoff.get("reviewer") == task["reviewer"] else None
+
+
+def acceptance_review_transferee(task: dict[str, Any]) -> str | None:
+    """The assigned reviewer, if the Supervisor moved the pending decision to them.
+
+    They may decide the request but did not approve the candidate. The handoff
+    keeps naming whoever did.
+    """
+    handoff = _signed_submission(task)
+    if handoff is None or "transfer" not in task["acceptance_review_request"]:
         return None
-    if any(not isinstance(task.get(key), str) or not task[key].strip() or handoff.get(key) != task[key]
-           for key in ("reviewer", "candidate_sha", "candidate_branch", "candidate_generation")):
-        return None
-    return task["reviewer"]
+    signer = handoff.get("reviewer")
+    return task["reviewer"] if isinstance(signer, str) and signer.strip() else None
 
 
 def task_is_dispatch_eligible_for_agent(
@@ -148,7 +167,8 @@ def task_is_dispatch_eligible_for_agent(
 ) -> bool:
     """Nonempty review lists yield only to verified, independent candidate reviewers.
 
-    After the merge that means the recorded signer alone, for a pending request.
+    After the merge that means the recorded signer, or whoever the Supervisor
+    moved the decision to, for a pending request.
     """
     role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
     if (role == "reviewer" and agent_name != task.get("reviewer")
@@ -172,7 +192,8 @@ def task_is_dispatch_eligible_for_agent(
     if not raw:
         return not strict
     if role == "reviewer" and independent and (
-        task.get("status") == "review" or acceptance_review_signer(task) == agent_name
+        task.get("status") == "review"
+        or agent_name in (acceptance_review_signer(task), acceptance_review_transferee(task))
     ):
         return True
     return agent_name in raw if strict else agent_name in {item.strip() for item in raw}

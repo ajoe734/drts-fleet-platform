@@ -57,3 +57,15 @@ def outside_list_request():
         "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
     )}
     return task
+
+
+def transferred_request():
+    """The same request after the Supervisor moved it to a reviewer who is not listed either."""
+    task = outside_list_request()
+    task["eligible_agents"]["reviewer"] = ["Claude"]
+    task["reviewer"] = "Gemini"
+    task["acceptance_review_request"].update(
+        reviewer="Gemini", request_id="request-2", requested_at="2026-10-14T01:28:18Z",
+        transfer={"from_reviewer": "Codex", "from_request_id": "request-1", "reason": "Codex is out of quota",
+                  "transferred_by": "Supervisor", "transferred_at": "2026-10-14T01:28:18Z"})
+    return task

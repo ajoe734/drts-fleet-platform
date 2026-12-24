@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from common import ROOT, load_config
+from control_plane.domain.dispatch_policy import pending_acceptance_review
 from control_plane.domain.task_records import (
     acceptance_review_signer,
+    acceptance_review_transferee,
     implementation_owners,
     task_is_dispatch_eligible_for_agent as eligible,
 )
@@ -75,25 +77,34 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
     return _range_independent("refs/remotes/origin/dev", sha, target, identity, root)
 
 
-def _signature_stands(task: dict[str, Any], reviewer: str, root: Path) -> bool:
-    """Recheck the recorded signer of a merged candidate against its owners and source.
+def merged_source_independent(task: dict[str, Any], reviewer: str, *, root: Path) -> bool | None:
+    """Check a reviewer against the owners and every commit of a merged candidate.
 
-    The approval already passed the source check, so an inconclusive recount
-    keeps it, except for someone who has owned this task.
+    None means the commits could not all be attributed.
     """
     identity = _account_identity()
     if identity is None:
         return False
     # Evidence collection can move to another owner after the merge.
     target = identity(reviewer)
-    owners = [identity(name) for name in (task.get("owner"), task["candidate_review_handoff"].get("owner"))]
+    handoff = task.get("candidate_review_handoff") or {}
+    owners = [identity(name) for name in (task.get("owner"), handoff.get("owner"))]
     if not target or None in owners or target in owners:
         return False
     # origin/dev may already contain the candidate, so count from the trunk it
     # was merged into. A fast-forward leaves no such boundary.
     sha, merge_sha = task["candidate_sha"], task["merge_sha"]
-    proof = None if merge_sha == sha else _range_independent(
+    return None if merge_sha == sha else _range_independent(
         f"{merge_sha}^1", sha, target, identity, root, connected=True)
+
+
+def _signature_stands(task: dict[str, Any], reviewer: str, root: Path) -> bool:
+    """Recheck the recorded signer of a merged candidate against its owners and source.
+
+    The approval already passed the source check, so an inconclusive recount
+    keeps it, except for someone who has owned this task.
+    """
+    proof = merged_source_independent(task, reviewer, root=root)
     if proof is None:
         former = {str(name).strip().casefold() for name in implementation_owners(task)}
         return reviewer.strip().casefold() not in former
@@ -157,6 +168,16 @@ def task_is_dispatch_eligible_for_agent(
     reopening: bool = False,
 ) -> bool:
     if task.get("status") != "review" or role not in (None, "reviewer"):
+        request = pending_acceptance_review(task) if role in (None, "reviewer") else None
+        if request is not None and "transfer" in request:
+            # A moved decision has no approval by this reviewer to fall back
+            # on, and being listed does not show they left the source alone.
+            return bool(
+                agent_name and acceptance_review_transferee(task) == agent_name
+                and not any(task.get(k) for k in HOLDS)
+                and eligible(task, agent_name, "reviewer", independent=True)
+                and merged_source_independent(task, agent_name, root=root) is True
+            )
         if eligible(task, agent_name, role):
             return True
         # A pending acceptance review returns to whoever signed the candidate.
