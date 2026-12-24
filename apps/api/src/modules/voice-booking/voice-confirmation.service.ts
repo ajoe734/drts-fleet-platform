@@ -1250,10 +1250,10 @@ export class VoiceConfirmationService {
           message: "通話版本已變更，請先查詢換車操作結果。",
         };
       }
-      if (
-        input.decision === "confirm" &&
-        (proposal.status === "consumed" || proposal.status === "executed")
-      ) {
+      // The operation is stored. Whatever the caller answers now, and also
+      // after the proposal's lifetime, only its receipt is true. This answer
+      // changes nothing: neither a rejection nor a correction takes it back.
+      if (proposal.status === "consumed" || proposal.status === "executed") {
         const recoveredReceipt =
           await this.repository.findOperationReceiptByExecutionRef(
             input.voiceSessionId,

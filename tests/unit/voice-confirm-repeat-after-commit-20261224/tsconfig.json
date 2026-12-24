@@ -1,0 +1,7 @@
+{
+  "extends": "../../../tsconfig.json",
+  "include": [
+    "./*.ts",
+    "../../integration/voice-customer-service/confirm-repeat-after-commit.integration.test.ts"
+  ]
+}
