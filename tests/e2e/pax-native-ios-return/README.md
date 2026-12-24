@@ -1,30 +1,36 @@
-# Payment return to the passenger App in an iPhone simulator
+# Payment and sign-in returns to the passenger App in an iPhone simulator
 
-Builds the real passenger App for an iPhone simulator, opens its payment browser, and checks where the App lands and
-whether it asks the server for the card list again.
+Builds the real passenger App for an iPhone simulator, opens its payment and sign-in browser, and checks where the App
+lands and what it asks the server for afterwards.
 
-- Task: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5`
-- Parent: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`. The parent owns the ECPay Stage run and the phone check.
+| Part           | Task                                                      | Parent, which owns the outside checks                                                             |
+| -------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Payment        | `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5` | `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`: ECPay Stage, phone                           |
+| Google sign-in | `PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV`  | `PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123`: Google's registration, production and phone |
 
-**A pass proves neither a phone nor ECPay Stage.** The receipt always lists both as `unverified`.
+**A pass proves none of these: a phone, ECPay Stage, Google's own registration, production.** The receipt always lists
+all four as `unverified`.
 
 | File                | Purpose                                                                                       |
 | ------------------- | --------------------------------------------------------------------------------------------- |
 | `run-simulator.sh`  | Certificate, host names, builds, simulator, scenarios, clean-up                               |
-| `local-service.mjs` | Sign-in, card list, binding session, simulated 3DS page, request log, checks, receipt         |
+| `local-service.mjs` | Sign-in, card list, binding session, simulated Google and 3DS pages, log, checks, receipt     |
 | `return-flow.yaml`  | What the passenger taps and must see (Maestro)                                                |
 | Workflow            | `.github/workflows/passenger-ios-return-simulator.yml`, on pull requests that touch this path |
 | Offline tests       | `tests/unit/pax-native-ios-return-20261224/local-service.test.ts`                             |
 
 ## What is real
 
-| Part                                                                | Here                                             |
-| ------------------------------------------------------------------- | ------------------------------------------------ |
-| Passenger App, its `app.config.ts`, plugins, `configured` mode      | real, Release build                              |
-| iOS payment browser (`ASWebAuthenticationSession`), Keychain, links | real, in the simulator                           |
-| 3DS return route and payment methods page of `passenger-app-web`    | real production build                            |
-| HTTPS check in the App and in iOS                                   | real; the simulator trusts a CA made for the run |
-| Passenger API, sign-in provider, ECPay card script, 3DS page        | simulated by `local-service.mjs`                 |
+| Part                                                             | Here                                             |
+| ---------------------------------------------------------------- | ------------------------------------------------ |
+| Passenger App, its `app.config.ts`, plugins, `configured` mode   | real, Release build                              |
+| iOS payment and sign-in browser (`ASWebAuthenticationSession`)   | real, in the simulator                           |
+| Keychain and links                                               | real, in the simulator                           |
+| 3DS return route and payment methods page of `passenger-app-web` | real production build                            |
+| `/auth/callback/google` page of `passenger-app-web`              | real production build                            |
+| HTTPS check in the App and in iOS                                | real; the simulator trusts a CA made for the run |
+| Passenger API, LINE, Google, ECPay card script, 3DS page         | simulated by `local-service.mjs`                 |
+| State sent to Google, and Google's return address                | simulated; tests compare both with the API's own |
 
 The App always loads its card form from ECPay's and jQuery's own addresses. `run-simulator.sh` points those names, and
 every other ECPay host the product knows, at the runner itself, and stops before building the App if one resolves
@@ -47,12 +53,32 @@ Each needs both the screen (Maestro) and the request order (`checkScenario`) to 
 | `cancelled_3ds`          | Still unconfirmed, can ask again                                 | Return page says `failed`; list read after the return and again on request                                    |
 | `closed_browser`         | Closed by hand: still unconfirmed, can ask again                 | 3DS never answered; list read after closing and again on request                                              |
 | `cold_start_signed_in`   | App ended in 3DS; link in Safari starts it; no "Unmatched Route" | Its own binding and 3DS page, then account and list read after the start; no second binding                   |
+| `google_login_return`    | Nothing tapped after Google's page; booking home                 | Five of one sign-in in order: started, Google's page, formal return page, code exchanged, account read        |
+| `google_manual_return`   | Return page stays; its link is tapped; booking home              | The same five; the code is exchanged only after the tap                                                       |
+| `google_cancelled`       | Cancelled at Google: sign-in screen with a message; then home    | Return page says `access_denied`; no session asked for; then the same five in a new sign-in                   |
 
 After `completed_without_card`, the server adds the card and the App must then show success, so the "no success" checks
 cannot pass just because the screen never shows it.
 
-Only the sign-in is shared: `login_return` signs in and the later scenarios stay signed in. Each 3DS scenario makes its
-own binding, so a failure in one does not carry over to the next.
+The payment scenarios share only the sign-in: `login_return` signs in and they stay signed in. Each 3DS scenario makes
+its own binding, so a failure in one does not carry over to the next. The Google scenarios come after them, and each
+first signs out with the App's own button, so none of them depends on another.
+
+### Google sign-in: automatic return and the link
+
+LINE returns straight to the App. Google returns to the passenger web site's `/auth/callback/google`, whose script opens
+the App at once (`window.location.assign`); the page also has a link for when that does not happen. The receipt lists the
+two apart, each from its own scenario:
+
+- `google.automaticReturn` (`google_login_return`): nothing is tapped on that page. If the App does not come back, the
+  scenario fails and this says `did_not_return`; it does not try the link. `google_cancelled` needs the automatic return
+  too.
+- `google.returnByLink` (`google_manual_return`): when the script works, the browser closes at once and the link cannot
+  be tapped. So in this scenario alone the local service adds one header, `Content-Security-Policy: script-src 'none'`,
+  to that page. The page and its link stay exactly as the production build sends them.
+
+The simulated Google accepts only the registered HTTPS address and answers anything else with `redirect_uri_mismatch`,
+as Google does. The code is exchanged only with the state and transaction it was issued for, and only once.
 
 ### Waiting for a web page
 
@@ -100,7 +126,7 @@ opens payment methods, with the earlier binding still unconfirmed (added in DEV-
 
 ## Running it
 
-Open a pull request that touches one of the workflow's paths. The job uses GitHub's standard `macos-15` runner, which is
+Open a pull request that touches one of the workflow's paths, which include the web site's sign-in code. The job uses GitHub's standard `macos-15` runner, which is
 free only for a public repository, so it is skipped if this one becomes private. It uses no secret and no EAS build.
 
 On your own Mac with Xcode 16.4 and Java 17 (this edits `/etc/hosts`; `stop` restores it):
@@ -124,6 +150,9 @@ request's own head and not GitHub's merge commit.
 
 ## Handing back to the parent task
 
-After this merges, report the full merge SHA and the run number to
-`PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`. The parent still needs its ECPay Stage receipt and the check on a
-phone.
+After a change to one part merges, report the full merge SHA, the run number and the receipt to that part's parent.
+
+- `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123` still needs its ECPay Stage receipt and the check on a phone.
+- `PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123` can use this as simulator evidence only. Its acceptance item
+  `google_web_client_production_compatible_mobile_sign_in_returns_to_same_passenger_native_session` stays open until
+  Google's registration, production and a phone have been checked.

@@ -289,6 +289,121 @@ name: pax-native-ios-return
           id: payment-pending
       - takeScreenshot: completed_without_card_listed_later
 
+# --- Google: sign out in the App first, then open the simulated Google page ----
+# LINE above returns straight to the App. Google returns to the passenger web
+# site's own /auth/callback/google page, and that page opens the App.
+- runFlow:
+    when:
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account|auth-oauth-google
+          timeout: 90000
+      # Signed in by the scenario before this one.
+      - runFlow:
+          when:
+            visible:
+              id: app-nav-account
+          commands:
+            - extendedWaitUntil:
+                notVisible:
+                  id: booking-loading
+                timeout: 30000
+            - tapOn:
+                id: app-nav-account
+            - scrollUntilVisible:
+                element:
+                  id: account-logout
+                  enabled: true
+                timeout: 60000
+            - tapOn:
+                id: account-logout
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-google
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: app-nav-account
+      - evalScript: ${http.get(CONTROL + '/mark/google_signed_out')}
+      - tapOn:
+          id: auth-oauth-google
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - takeScreenshot: ${SCENARIO + '_google_page'}
+
+# Nothing is tapped after Google's page: only the formal page's own script can
+# bring the App back. If it does not, this fails; it never falls back to the link.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_login_return'}
+    commands:
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+
+# The local service blocks that script here, so the page stays and its link works.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_manual_return'}
+    commands:
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+      - extendedWaitUntil:
+          visible: 返回智行乘客 App
+          timeout: 60000
+      - takeScreenshot: google_manual_return_page
+      - evalScript: ${http.get(CONTROL + '/mark/google_return_tap')}
+      - tapOn: 返回智行乘客 App
+
+# Cancelled at Google: still signed out, then the passenger signs in after all.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_cancelled'}
+    commands:
+      - tapOn: 取消登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+      - extendedWaitUntil:
+          visible:
+            id: auth-error
+            text: 第三方登入未完成，請重新嘗試。
+          timeout: 60000
+      - assertVisible:
+          id: auth-oauth-google
+          enabled: true
+      - assertNotVisible:
+          id: app-nav-account
+      - assertNotVisible: Unmatched Route
+      - takeScreenshot: google_cancelled_signed_out
+      - evalScript: ${http.get(CONTROL + '/mark/google_cancel_shown')}
+      - tapOn:
+          id: auth-oauth-google
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+
+- runFlow:
+    when:
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: ${SCENARIO + '_app'}
+
 # --- Observation only: a stale sign-in link starts the App ---------------------
 - runFlow:
     when:
