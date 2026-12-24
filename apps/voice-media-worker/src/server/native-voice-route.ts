@@ -431,9 +431,9 @@ const CALL_SILENCE_LIMIT_MS = 8_000;
 /** What the model gets to start speaking after a prompt or a tool result.
  * Another prompt before that would cancel the reply it is generating. */
 const MODEL_REPLY_WAIT_MS = 5_000;
-/** Tool calls in quick succession, or packets the leg never takes, cannot put
- * the prompt off any longer than this. */
-const MAX_SILENCE_DEFERRAL_MS = 20_000;
+/** A tool result puts the prompt off by one reply, and so do packets that the
+ * leg never takes. Any number of them cannot put it off any longer. */
+const MAX_SILENCE_DEFERRAL_MS = CALL_SILENCE_LIMIT_MS + MODEL_REPLY_WAIT_MS;
 /** Prompts without a single packet of speech before a human is involved. */
 const MAX_SILENT_PROMPTS = 2;
 const SILENCE_POLL_MS = 250;
@@ -444,7 +444,8 @@ const READBACK_HOLD_AFTER_MS = 4_000;
  * last sound on the line. The synthesis always gets at least this long. */
 const MIN_READBACK_START_MS = 5_000;
 const NOTICE_START_MS = 5_000;
-const NOTICE_DEADLINE_MS = 20_000;
+/** After its last sound. A lost marker must not hold back the next sentence. */
+const NOTICE_MARKER_WAIT_MS = 2_000;
 const MAX_STRANDED_HANDOFFS = 3;
 
 /** Abort reasons of a readback. Anything else is a failure to retry too. */
@@ -536,6 +537,48 @@ export function untilAborted<T>(
       .then(resolve, reject)
       .finally(() => signal.removeEventListener("abort", abort));
   });
+}
+
+/** Plays one of `NOTICES`. True once the caller heard at least the beginning
+ * of it. `onFrame` sees every packet that was sent. */
+async function playNotice(
+  play: (
+    signal: AbortSignal,
+    meta: NativeConfirmationReadbackMeta,
+  ) => Promise<boolean>,
+  notice: string,
+  ended: AbortSignal,
+  position = { playbackGeneration: 0, playbackSequence: 0 },
+  onFrame?: (frame: Uint8Array) => void,
+): Promise<boolean> {
+  const cancel = new AbortController();
+  const signal = AbortSignal.any([ended, cancel.signal]);
+  let timer = setTimeout(() => cancel.abort(), NOTICE_START_MS);
+  let end = 0;
+  try {
+    const played = await untilAborted(
+      play(signal, {
+        ...position,
+        notice,
+        onReadbackFrameTransmitted: (frame) => {
+          const now = Date.now();
+          end = Math.max(now, end) + frame.length / 8;
+          clearTimeout(timer);
+          timer = setTimeout(
+            () => cancel.abort(),
+            end - now + NOTICE_MARKER_WAIT_MS,
+          );
+          onFrame?.(frame);
+        },
+      }),
+      signal,
+    );
+    return played || end > 0;
+  } catch {
+    return end > 0;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 interface ConfirmationDecision {
@@ -903,7 +946,6 @@ export class NativeVoiceCallRoute {
           this.readyConnectionGeneration = generation;
           // Recovery verifies an active session before resuming.
           this.dialogueActive = true;
-          this.silentPrompts = 0;
           this.heldLine = false;
           // What the caller said in the gap is gone, so nobody would answer.
           if (this.guardsSilence) this.promptModel("connection_restored");
@@ -2225,7 +2267,6 @@ export class NativeVoiceCallRoute {
       )
     )
       return false;
-    this.silentPrompts++;
     this.promptModel(
       limitReached
         ? "confirmation_answer_retry_limit"
@@ -2241,6 +2282,7 @@ export class NativeVoiceCallRoute {
     eventRef = `evt_prompt_${randomUUID().slice(0, 10)}`,
   ): void {
     this.promptedAt = Date.now();
+    this.silentPrompts++;
     try {
       this.duplexSession.appendApplicationEvent?.({
         event_ref: eventRef,
@@ -3363,18 +3405,19 @@ export class NativeVoiceCallRoute {
       this.suppressProviderAudioForReadback ||
       this.readbackRetry ||
       this.notice ||
-      // It repeats the question by itself, but not to a model that is mute.
-      (this.confirmationWatch && this.silentPrompts < MAX_SILENT_PROMPTS) ||
+      // It repeats the question by itself, unless the model did not ask it.
+      (this.confirmationWatch && !this.silentPrompts) ||
       (this.callerSegment && !this.callerSegment.signal.aborted) ||
       (this.confirmationDecision && !this.confirmationDecision.signal.aborted)
     )
       return SILENCE_POLL_MS;
-    const overdue = now >= heardAt + MAX_SILENCE_DEFERRAL_MS;
-    if (this.queuedVoice && !overdue) return SILENCE_POLL_MS;
-    const replyBy =
-      Math.max(this.promptedAt, overdue ? 0 : this.toolsEndedAt) +
-      MODEL_REPLY_WAIT_MS;
-    return Math.max(0, replyBy - now);
+    const latest = heardAt + MAX_SILENCE_DEFERRAL_MS;
+    if (this.queuedVoice && now < latest) return SILENCE_POLL_MS;
+    const promptAt = Math.max(
+      this.promptedAt + MODEL_REPLY_WAIT_MS,
+      Math.min(this.toolsEndedAt + MODEL_REPLY_WAIT_MS, latest),
+    );
+    return Math.max(0, promptAt - now);
   }
 
   private breakSilence(): void {
@@ -3407,52 +3450,39 @@ export class NativeVoiceCallRoute {
     }
     // Whatever the model says next may be another question.
     if (readback) this.clearConfirmationReadback();
-    this.silentPrompts++;
+    this.stopConfirmationWatch();
     this.promptModel("call_silent");
   }
 
   /** True once the caller heard at least the beginning of it. */
   private async speakNotice(text: string): Promise<boolean> {
     const play = this.options.playConfirmationReadback;
-    if (!play || this.notice) return false;
+    if (!play) return false;
     // A 好 after this sentence answers no summary.
     if (this.completedReadback) this.clearConfirmationReadback();
+    this.notice?.abort();
     const cancel = new AbortController();
     this.notice = cancel;
-    const signal = AbortSignal.any([
-      cancel.signal,
-      this.left.signal,
-      AbortSignal.timeout(NOTICE_DEADLINE_MS),
-    ]);
-    const start = setTimeout(() => cancel.abort(), NOTICE_START_MS);
-    let heard = false;
-    try {
-      const played = await untilAborted(
-        play(NOTICE_RESULT, signal, {
-          notice: text,
-          playbackGeneration: this.fence.getGeneration(),
-          playbackSequence: this.readbackPlaybackSeq,
-          onReadbackFrameTransmitted: (frame) => {
-            clearTimeout(start);
-            heard = true;
-            this.noteVoice(frame.length);
-            const history = this.recentOutput;
-            history?.recordSent(
-              "notice",
-              frame,
-              history.estimatePlayoutStart(frame.length),
-            );
-          },
-        }),
-        signal,
-      );
-      return played || heard;
-    } catch {
-      return heard;
-    } finally {
-      clearTimeout(start);
-      if (this.notice === cancel) this.notice = undefined;
-    }
+    const heard = await playNotice(
+      (signal, meta) => play(NOTICE_RESULT, signal, meta),
+      text,
+      AbortSignal.any([cancel.signal, this.left.signal]),
+      {
+        playbackGeneration: this.fence.getGeneration(),
+        playbackSequence: this.readbackPlaybackSeq,
+      },
+      (frame) => {
+        this.noteVoice(frame.length);
+        const history = this.recentOutput;
+        history?.recordSent(
+          "notice",
+          frame,
+          history.estimatePlayoutStart(frame.length),
+        );
+      },
+    );
+    if (this.notice === cancel) this.notice = undefined;
+    return heard;
   }
 
   /** The model is lost for good, but the caller is still on the line. */
@@ -4395,18 +4425,11 @@ export function attachNativeVoiceCallBridge(
     unanswered.set(sessionId, ended);
     for (let i = 0; i < MAX_STRANDED_HANDOFFS; i++) {
       if (closed || ended.signal.aborted || !carrierAttached(sessionId)) break;
-      const signal = AbortSignal.any([
+      await playNotice(
+        (signal, meta) => play(sessionId, NOTICE_RESULT, signal, meta),
+        NOTICES.handoffUnavailable,
         ended.signal,
-        AbortSignal.timeout(NOTICE_DEADLINE_MS),
-      ]);
-      await untilAborted(
-        play(sessionId, NOTICE_RESULT, signal, {
-          notice: NOTICES.handoffUnavailable,
-          playbackGeneration: 0,
-          playbackSequence: 0,
-        }),
-        signal,
-      ).catch(() => undefined);
+      );
       await pause(CALL_SILENCE_LIMIT_MS, ended.signal);
     }
     unanswered.delete(sessionId);

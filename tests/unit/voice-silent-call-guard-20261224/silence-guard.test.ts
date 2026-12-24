@@ -130,16 +130,13 @@ describe("nobody is prompted", () => {
     const backend = fakeApi();
     await start(backend);
     call.model = "mute";
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       await call.caller(4_000);
       call.tool("search_service_knowledge", { query: "help" });
     }
     expect(call.spoken()).toEqual([]);
-    // But not without end.
-    for (let i = 0; i < 2; i++) {
-      await call.caller(4_000);
-      call.tool("search_service_knowledge", { query: "help" });
-    }
+    // But not without end: one reply on top of the limit.
+    await call.caller(1_500);
     expect(call.spoken()).toEqual(["CALL_SILENT"]);
   });
 
