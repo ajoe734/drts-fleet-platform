@@ -1,0 +1,577 @@
+/**
+ * DEV-FIX-DE2148FBDF2213B8, for VOICE-CONFIRM-REPEAT-AFTER-COMMIT-20261224:
+ * the caller waits for a human and agrees to a callback that replaces the
+ * wait. Both are stored, and the reply is lost.
+ *
+ * Real PostgreSQL only (UV_BOOKING_TEST_DATABASE_URL, a PostGIS image). It
+ * creates and drops a database of its own. The formal worker (bridge, route,
+ * Gemini session, recovery, executor, readback player) talks to the formal
+ * gateway, capability guard and services. Doubles: the provider socket,
+ * Asterisk, the HTTP transport and the SMS provider. The clock is real, so
+ * the calls run side by side.
+ */
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type {
+  VoiceDialogueSnapshotContent,
+  VoiceToolExecutionResult,
+} from "@drts/contracts";
+import { verifyCallbackContact } from "../../unit/voice-r03-callback-recipient-20261210/verified-callback";
+import {
+  heard,
+  judged,
+  realClock,
+  speechWav,
+  startCall,
+  turnComplete,
+  type Api,
+  type ToolRequest,
+} from "../../unit/voice-silent-call-guard-20261224/harness";
+import {
+  createW7PgHarness,
+  type W7PgHarness,
+} from "./w7-handoff-recovery/harness";
+
+type Result = VoiceToolExecutionResult;
+type Data = Record<string, unknown>;
+type Loss = "disconnected" | "dropped" | "overtaken";
+
+describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
+  "a callback replaced the wait and its reply was lost (real PostgreSQL)",
+  { timeout: 60_000 },
+  () => {
+    let h: W7PgHarness;
+    beforeAll(async () => {
+      h = await createW7PgHarness(process.env.UV_BOOKING_TEST_DATABASE_URL!);
+    }, 60_000);
+    afterAll(() => h?.close(), 60_000);
+
+    /** Every voice row of a call, except the two that follow the dialogue. */
+    async function records(sid: string) {
+      const tables = await h.pool.query<{ name: string }>(
+        `SELECT table_name AS name FROM information_schema.columns
+         WHERE table_schema='voice' AND column_name='voice_session_id'
+           AND table_name NOT IN ('session', 'dialogue_snapshot')
+         ORDER BY 1`,
+      );
+      const rows: Record<string, Data[]> = {};
+      for (const { name } of tables.rows) {
+        const found = await h.pool.query<{ row: Data }>(
+          `SELECT to_jsonb(t) AS row FROM voice.${name} t
+           WHERE voice_session_id::text=$1 ORDER BY to_jsonb(t)::text`,
+          [sid],
+        );
+        if (found.rowCount) rows[name] = found.rows.map(({ row }) => row);
+      }
+      return rows;
+    }
+
+    /** The caller waits for a human, and has heard the summary of a callback. */
+    async function waiting({ replaces = true } = {}) {
+      const seeded = await h.seedSession();
+      const sid = seeded.voiceSessionId;
+      await h.contactService.initializeContacts({
+        voiceSessionId: sid,
+        callerPhone: seeded.callerPhone,
+      });
+      const state = {
+        requests: [] as ToolRequest[],
+        loss: undefined as Loss | undefined,
+        /** False: the confirm never reaches the API. */
+        delivered: true,
+        storesAfter: 0,
+        lost: 0,
+        /** The rows right after the callback was stored. */
+        stored: undefined as Awaited<ReturnType<typeof records>> | undefined,
+        /** Something else happens to the session then. */
+        afterwards: undefined as (() => Promise<unknown>) | undefined,
+      };
+      const session = async () => ({
+        session: (await h.sessionRepo.findSessionById(sid))!,
+      });
+      const executeToolCall = async (
+        toolCall: ToolRequest["toolCall"],
+        trustedContext: ToolRequest["context"],
+      ) =>
+        h
+          .createGatewayForSession(seeded, {
+            leaseEpoch: trustedContext.leaseEpoch,
+          })
+          .executeToolCall({ toolCall, trustedContext });
+      const api = {
+        getSession: session,
+        issueCapability: async () => ({ token: "synthetic" }),
+        getDialogueSnapshotRestoration: () =>
+          h.sessionService.getDialogueSnapshotRestoration(sid),
+        resolveInput: async (
+          _sid: string,
+          _token: string,
+          c: {
+            expectedSessionVersion: number;
+            inputEpoch: number;
+            resolution: "relevant";
+          },
+        ) => ({
+          session: await h.sessionService.resolveInput(
+            sid,
+            c.expectedSessionVersion,
+            c.inputEpoch,
+            c.resolution,
+          ),
+        }),
+        persistDialogueSnapshot: (
+          _sid: string,
+          _token: string,
+          c: {
+            expectedSessionVersion: number;
+            inputEpoch: number;
+            mediaEpoch: number;
+            turnId: string;
+            content: VoiceDialogueSnapshotContent;
+          },
+        ) =>
+          h.sessionService.persistDialogueSnapshot({
+            voiceSessionId: sid,
+            expectedLeaseEpoch: 1,
+            expectedResourceScopeId: seeded.scopeId,
+            expectedRouteProfileVersion: 1,
+            ...c,
+          }),
+        markConfirmationReadbackCompleted: async (
+          _sid: string,
+          _token: string,
+          confirmationId: string,
+          playback: { playbackSequence: number; playbackGeneration: number },
+        ) => ({
+          confirmationId,
+          ...playback,
+          armed: await h.confirmationService.markProposalReadbackCompleted({
+            voiceSessionId: sid,
+            confirmationId,
+            ...playback,
+          }),
+        }),
+        executeToolCall: async (
+          _sid: string,
+          _token: string,
+          request: {
+            toolCall: ToolRequest["toolCall"];
+            trustedContext: ToolRequest["context"];
+          },
+          signal: AbortSignal,
+        ) => {
+          const { toolCall, trustedContext: context } = request;
+          state.requests.push({ at: Date.now(), toolCall, context });
+          const { loss } = state;
+          if (!loss || toolCall.name !== "respond_to_confirmation")
+            return executeToolCall(toolCall, context);
+          state.loss = undefined;
+          const store = async () => {
+            if (!state.delivered) return;
+            const result = await executeToolCall(toolCall, context);
+            expect(result, JSON.stringify(result)).toMatchObject({
+              outcome: "ok",
+              data: { receipt_status: "succeeded" },
+            });
+            await state.afterwards?.();
+            state.stored = await records(sid);
+          };
+          if (state.storesAfter) setTimeout(store, state.storesAfter);
+          else await store();
+          state.lost++;
+          if (loss === "disconnected") line.main.close();
+          if (loss === "dropped") throw new Error("socket hang up");
+          return new Promise<never>((_, reject) => {
+            const abort = () => reject(signal.reason as Error);
+            if (signal.aborted) abort();
+            else signal.addEventListener("abort", abort, { once: true });
+          });
+        },
+      } as unknown as Api;
+
+      const line = await startCall(api, {
+        sessionId: sid,
+        clock: realClock,
+        synthesize: async () => speechWav(600),
+      });
+      line.model = "mute";
+      const until = async (done: () => boolean, what: string) => {
+        for (let i = 0; !done(); i++) {
+          if (i > 200) throw new Error(`Timed out: ${what}`);
+          await line.caller(100);
+        }
+      };
+      const outputs = (name: string) =>
+        line.wires.flatMap((wire) =>
+          wire.sent.flatMap((frame) =>
+            ((frame.toolResponse?.functionResponses ?? []) as Data[]).flatMap(
+              (reply) =>
+                reply.name === name ? [reply.response as Result] : [],
+            ),
+          ),
+        );
+      /** A tool call of the main model, and what it is told. */
+      async function tool(name: string, args: object) {
+        const count = outputs(name).length;
+        line.tool(name, args);
+        await until(() => outputs(name).length > count, name);
+        return outputs(name)[count]!;
+      }
+      const contact_ref = await verifyCallbackContact((toolCall) =>
+        executeToolCall(toolCall, h.makeTrustedContext(seeded)),
+      );
+      const queued = await tool("request_handoff", {
+        initiated_by: "customer_request",
+        reason_summary: "客服忙線中",
+        customer_goal: "請專員協助",
+      });
+      expect(queued.outcome, JSON.stringify(queued)).toBe("ok");
+      const queue = String(queued.data.handoff_ref);
+      const prepared = await tool("prepare_callback", {
+        contact_ref,
+        callback_window: "今天稍後",
+        pending_goal: "請專員回撥",
+        ...(replaces ? { replace_handoff_ref: queue } : {}),
+      });
+      expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
+      const proposal_ref = String(prepared.data.proposal_ref);
+      line.tool("present_confirmation", { proposal_ref });
+      await until(() => line.readbacks().length > 0, "readback");
+      expect(line.readbacks()).toEqual(["completed"]);
+      await line.caller(1_200);
+
+      const f = {
+        sid,
+        seeded,
+        state,
+        line,
+        tool,
+        until,
+        queue,
+        operation: String(prepared.data.operation_ref),
+        task: String(prepared.data.task_ref),
+        session: async () => (await session()).session,
+        records: () => records(sid),
+        async say(decision: "confirm" | "unclear", text: string) {
+          const wire = await line.answer();
+          expect(wire, "isolated judgment").toBeDefined();
+          wire!.message(judged(decision, proposal_ref));
+          wire!.message(heard(text, true));
+          wire!.message(turnComplete);
+        },
+        /** The caller agrees, and the reply never arrives. */
+        async agree(loss: Loss) {
+          state.loss = loss;
+          await f.say("confirm", "好");
+          await until(() => state.lost > 0, "lost reply");
+          if (loss === "overtaken") await line.caller(300, 2_000);
+          await line.caller(3_000);
+          expect(state.stored !== undefined).toBe(state.delivered);
+        },
+        async reconnect() {
+          await line.connect();
+          await until(() => f.restored().length > 0, "restored dialogue");
+        },
+        status: () =>
+          tool("get_operation_status", { operation_ref: f.operation }),
+        /** Tasks in the dialogue given to the new connection. */
+        restored: () =>
+          line.main.sent.flatMap((frame) => {
+            const text = String(
+              frame.clientContent?.turns?.[0]?.parts?.[0]?.text,
+            );
+            const json = text.split(
+              "[APPLICATION_EVENT:dialogue_restored] ",
+            )[1];
+            return json ? (JSON.parse(json).tasks as Data[]) : [];
+          }),
+        confirms: () =>
+          state.requests.filter(
+            ({ toolCall }) => toolCall.name === "respond_to_confirmation",
+          ),
+        snapshots: async () =>
+          (
+            await h.pool.query<{ n: number }>(
+              "SELECT count(*)::int AS n FROM voice.dialogue_snapshot WHERE voice_session_id=$1",
+              [sid],
+            )
+          ).rows[0]!.n,
+        /** The AI dialogue is over, and recovery changed nothing. */
+        async expectStopped() {
+          expect(line.main.closed).toBe(true);
+          expect(line.route()?.isConnected() ?? false).toBe(false);
+          expect(f.restored()).toEqual([]);
+          expect(f.confirms()).toHaveLength(1);
+          expect(await f.snapshots()).toBe(0);
+          if (state.stored) expect(await f.records()).toEqual(state.stored);
+        },
+      };
+      return f;
+    }
+    type Waiting = Awaited<ReturnType<typeof waiting>>;
+    const during =
+      (
+        run: (f: Waiting) => Promise<void>,
+        options?: Parameters<typeof waiting>[0],
+      ) =>
+      async () => {
+        const f = await waiting(options);
+        try {
+          await run(f);
+        } finally {
+          f.line.close();
+        }
+      };
+
+    /** One callback with one receipt, and the wait ended once, by it. */
+    async function expectStoredOnce(f: Waiting) {
+      const rows = await f.records();
+      // Recovery only read them.
+      expect(rows).toEqual(f.state.stored);
+      expect(f.confirms()).toHaveLength(1);
+      expect(
+        f.state.requests.map(({ toolCall }) => toolCall.name),
+      ).not.toContain("cancel_handoff");
+      expect(rows.callback_task).toHaveLength(1);
+      const callbackRef = String(rows.callback_task![0]!.task_id);
+      expect(rows.handoff).toMatchObject([
+        { handoff_id: f.queue, queue_status: "cancelled" },
+      ]);
+      expect(rows.intent).toMatchObject([
+        {
+          operation_ref: f.operation,
+          effect: "schedule_callback",
+          status: "committed",
+          target_resource_ref: callbackRef,
+        },
+      ]);
+      expect(rows.proposal).toMatchObject([
+        {
+          status: "consumed",
+          operation_ref: f.operation,
+          payload: { replaceHandoffRef: f.queue },
+        },
+      ]);
+      expect(rows.confirmation).toMatchObject([{ state: "consumed" }]);
+      expect(await f.session()).toMatchObject({
+        conversationMode: "active",
+        dialogState: "collecting",
+        controlOwner: "ai",
+        leaseEpoch: 1,
+      });
+      return callbackRef;
+    }
+    const restoredCallback = (f: Waiting, resource_ref: string) => ({
+      task_ref: f.task,
+      kind: "callback",
+      operation_ref: f.operation,
+      status: "succeeded",
+      resource_ref,
+      revalidation_required: false,
+    });
+
+    describe.concurrent("the dialogue goes on", () => {
+      it.each([0, 700])(
+        "on a new connection, if the callback is stored after %i ms",
+        (storesAfter) =>
+          during(async (f) => {
+            f.state.storesAfter = storesAfter;
+            await f.agree("disconnected");
+            await f.reconnect();
+            const callbackRef = await expectStoredOnce(f);
+            expect(f.restored()).toEqual([restoredCallback(f, callbackRef)]);
+            expect(f.line.spoken()).toContain("CONNECTION_RESTORED");
+            expect(await f.snapshots()).toBe(1);
+            // The caller can ask for a human again. That is a new wait.
+            const again = await f.tool("request_handoff", {
+              initiated_by: "customer_request",
+              reason_summary: "改等專員",
+              customer_goal: "請專員協助",
+            });
+            expect(again, JSON.stringify(again)).toMatchObject({
+              outcome: "ok",
+              data: { conversation_mode: "handoff_wait" },
+            });
+            expect(again.data.handoff_ref).not.toBe(f.queue);
+            expect((await f.records()).callback_task).toHaveLength(1);
+          })(),
+      );
+
+      it.each(["dropped", "overtaken"] as const)(
+        "on the same connection after a reply was %s",
+        (loss) =>
+          during(async (f) => {
+            await f.agree(loss);
+            const callbackRef = await expectStoredOnce(f);
+            expect(await f.snapshots()).toBe(1);
+            expect(await f.status()).toMatchObject({
+              outcome: "ok",
+              data: { status: "succeeded", resource_ref: callbackRef },
+            });
+            f.line.main.close();
+            await f.line.caller(1_000);
+            await f.reconnect();
+            expect(f.restored()).toEqual([restoredCallback(f, callbackRef)]);
+            await expectStoredOnce(f);
+          })(),
+      );
+    });
+
+    describe.concurrent("the AI does not go on", () => {
+      it(
+        "if the callback was not stored",
+        during(async (f) => {
+          f.state.delivered = false;
+          await f.agree("disconnected");
+          await f.expectStopped();
+          const rows = await f.records();
+          expect(rows.callback_task).toBeUndefined();
+          expect(rows.handoff).toMatchObject([{ state: "queued" }]);
+        }),
+      );
+
+      it(
+        "if the callback did not replace the wait",
+        during(
+          async (f) => {
+            await f.agree("disconnected");
+            await f.expectStopped();
+            const rows = await f.records();
+            expect(rows.callback_task).toHaveLength(1);
+            expect(rows.handoff).toMatchObject([{ state: "queued" }]);
+          },
+          { replaces: false },
+        ),
+      );
+
+      it(
+        "if something else then ended the wait beside that callback",
+        during(
+          async (f) => {
+            f.state.afterwards = async () => {
+              const cancelled = await h.handoffService.cancelHandoff({
+                voiceSessionId: f.sid,
+                handoffRef: f.queue,
+                expectedLeaseEpoch: 1,
+              });
+              expect(cancelled.ok).toBe(true);
+            };
+            await f.agree("disconnected");
+            expect(await f.session()).toMatchObject({
+              conversationMode: "active",
+            });
+            await f.expectStopped();
+          },
+          { replaces: false },
+        ),
+      );
+
+      it(
+        "if the caller already waits in another queue",
+        during(async (f) => {
+          f.state.afterwards = async () => {
+            const next = await h
+              .createGatewayForSession(f.seeded)
+              .executeToolCall({
+                toolCall: {
+                  name: "request_handoff",
+                  args: {
+                    initiated_by: "customer_request",
+                    reason_summary: "改等專員",
+                    customer_goal: "請專員協助",
+                  },
+                },
+                trustedContext: h.makeTrustedContext(f.seeded),
+              });
+            expect(next.outcome, JSON.stringify(next)).toBe("ok");
+          };
+          await f.agree("disconnected");
+          await f.expectStopped();
+          expect((await f.records()).handoff).toHaveLength(2);
+        }),
+      );
+
+      it.each(["disconnected", "dropped"] as const)(
+        "if a human then took the call (%s)",
+        (loss) =>
+          during(async (f) => {
+            f.state.afterwards = async () => {
+              const requested = await h
+                .createGatewayForSession(f.seeded)
+                .executeToolCall({
+                  toolCall: {
+                    name: "request_handoff",
+                    args: {
+                      initiated_by: "customer_request",
+                      reason_summary: "改等專員",
+                      customer_goal: "請專員協助",
+                    },
+                  },
+                  trustedContext: h.makeTrustedContext(f.seeded),
+                });
+              await h.handoffService.beginTakeover({
+                voiceSessionId: f.sid,
+                handoffRef: String(requested.data.handoff_ref),
+                agentId: "agent-w7-01",
+                expectedLeaseEpoch: 1,
+              });
+            };
+            await f.agree(loss);
+            expect(await f.session()).toMatchObject({ leaseEpoch: 2 });
+            // The next look at the session, at the latest, ends the dialogue.
+            if (loss === "dropped") {
+              f.line.tool("get_operation_status", {
+                operation_ref: f.operation,
+              });
+              await f.line.caller(1_000);
+            }
+            await f.expectStopped();
+          })(),
+      );
+
+      it(
+        "if another worker holds the lease",
+        during(async (f) => {
+          f.state.afterwards = () =>
+            h.pool.query(
+              "UPDATE voice.session SET lease_epoch=2, session_version=session_version+1 WHERE voice_session_id=$1",
+              [f.sid],
+            );
+          await f.agree("disconnected");
+          await f.expectStopped();
+        }),
+      );
+    });
+
+    it("refuses another preview of a stored callback", async () => {
+      // The receipt of an operation therefore belongs to the last preview
+      // that the worker knows, and to the queue named in it.
+      const f = await waiting();
+      try {
+        await f.agree("dropped");
+        const rows = f.state.stored!;
+        const { contactRef } = rows.proposal![0]!.payload as Data;
+        const again = await h
+          .createGatewayForSession(f.seeded)
+          .executeToolCall({
+            toolCall: {
+              name: "prepare_callback",
+              args: {
+                contact_ref: String(contactRef),
+                callback_window: "明天上午",
+                pending_goal: "請專員回撥",
+                task_ref: f.task,
+              },
+            },
+            trustedContext: h.makeTrustedContext(f.seeded, {
+              executionRef: `exec-${randomUUID()}`,
+            }),
+          });
+        expect(again.outcome, JSON.stringify(again)).toBe("rejected");
+        expect((await f.records()).proposal).toEqual(rows.proposal);
+      } finally {
+        f.line.close();
+      }
+    });
+  },
+);

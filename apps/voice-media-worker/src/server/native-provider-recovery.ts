@@ -56,6 +56,8 @@ export interface NativeProviderRecoveryOptions {
 // immediately dropping the new connection. Only transport setup is retried.
 const BACKOFF_MS = [250, 500];
 const ATTEMPT_TIMEOUT_MS = 15_000;
+// As long as the route allows for a tool call.
+const SETTLE_TIMEOUT_MS = 10_000;
 
 function requireValid(condition: unknown): asserts condition {
   if (!condition) throw new Error("voice_provider_recovery_rejected");
@@ -492,8 +494,21 @@ class NativeTasks {
     return { ...receipt, revalidation };
   }
 
+  // Every accepted preview has its own Task. A later one retires the terms of
+  // this one, also if it kept the operation.
   replacementFor(task: Task) {
-    return this.waitingCallbacks.get(task.taskRef)?.replaces;
+    return this.known.get(task.taskRef) === task
+      ? this.waitingCallbacks.get(task.taskRef)?.replaces
+      : undefined;
+  }
+
+  /** The callback that this answer stores in place of the wait, if any. */
+  confirmedReplacement(call: VoiceAgentToolCall) {
+    const task =
+      call.name === "respond_to_confirmation" &&
+      call.args.decision === "confirm" &&
+      this.fresh.get(call.args.proposal_ref);
+    return task && this.replacementFor(task) ? task : undefined;
   }
 
   finishWait() {
@@ -1288,6 +1303,16 @@ export class NativeProviderRecovery {
   private readonly admittedLeg: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
+  // A confirm that replaces the wait with a callback. The API can store it
+  // although its reply never arrives, so it stays open until a reply or the
+  // API's own records settle it.
+  private replacement:
+    | {
+        readonly callId: string;
+        readonly task: Task;
+        reply: "awaited" | "lost" | "checking";
+      }
+    | undefined;
 
   constructor(
     private readonly options: NativeProviderRecoveryOptions,
@@ -1323,6 +1348,10 @@ export class NativeProviderRecovery {
       }
       return;
     }
+    const replacing = this.tasks.confirmedReplacement(call);
+    // A repeated answer does not show what became of the first one.
+    if (replacing && replacing !== this.replacement?.task)
+      this.replacement = { callId, task: replacing, reply: "awaited" };
     const pending = preparationLookup(
       this.binding.voiceSessionId,
       call,
@@ -1395,6 +1424,9 @@ export class NativeProviderRecovery {
   // callback replacement). Keep that decision separate from resumption,
   // but never mint a capability using a different call or lease.
   checkToolSession(session: Session) {
+    // Nothing shows yet why the wait ended. No tool may run on that alone.
+    const unexplained =
+      !!this.replacement && session.conversationMode === "active";
     try {
       requireValid(this.live());
       if (session.conversationMode === "handoff_wait") {
@@ -1406,6 +1438,8 @@ export class NativeProviderRecovery {
         );
         this.binding = session;
         this.cancelledWaitVersion = undefined;
+      } else if (unexplained) {
+        this.verifyBinding(session);
       } else {
         this.verifySession(session);
       }
@@ -1413,11 +1447,15 @@ export class NativeProviderRecovery {
       this.stop();
       throw error;
     }
+    // recordToolResult has the records checked if the reply was lost.
+    if (unexplained)
+      throw new Error("The wait just ended. Retry this request.");
   }
 
   private endWait() {
     this.cancelledWaitVersion = this.binding.sessionVersion;
     this.waitingRef = undefined;
+    this.replacement = undefined;
     return this.tasks.finishWait();
   }
 
@@ -1482,6 +1520,24 @@ export class NativeProviderRecovery {
       this.tasks.invalidateConfirmations();
     }
     const changed = this.tasks.record(call, callId, result, waiting);
+    const open = this.replacement;
+    if (open) {
+      const answer = waiting && call.name === "respond_to_confirmation";
+      // A repeated receipt does not name the queue that it replaced.
+      const inconclusive =
+        result.outcome === "ok"
+          ? result.data.idempotent_replay === true
+          : result.outcome !== "rejected" ||
+            result.error_code === "OPERATION_PENDING";
+      if (answer && inconclusive && result.data.replaced_handoff_ref == null) {
+        if (open.reply === "awaited") open.reply = "lost";
+      } else if (answer && open.callId === callId && open.reply === "awaited")
+        this.replacement = undefined;
+      // Outside the wait, checkToolSession kept this tool from running.
+      if (open.reply === "lost" && (!waiting || (answer && inconclusive)))
+        // Never as prepared. The route would let a prepare reuse its call ID.
+        return { ...open.task, status: "pending" as const };
+    }
     // An active confirmation already has a durable prepare to reconcile.
     // During a wait even that prepare was deferred, so cancellation above
     // must save the operation even if its outcome is still pending.
@@ -1591,6 +1647,8 @@ export class NativeProviderRecovery {
       );
     };
     check();
+    if (this.replacement)
+      await this.settleReplacement(this.replacement, previous, signal, check);
     const { session: before } = await api.getSession(voiceSessionId, signal);
     check();
     this.verifySession(before);
@@ -1736,7 +1794,24 @@ export class NativeProviderRecovery {
       signal.throwIfAborted();
       requireValid(this.live() && !this.pending && this.duplex.isConnected());
     };
+    const open = this.replacement;
+    if (open?.reply === "lost") {
+      // The deadline of that confirm may be what lost its reply.
+      signal = AbortSignal.any([
+        this.options.signal,
+        AbortSignal.timeout(SETTLE_TIMEOUT_MS),
+      ]);
+      open.reply = "checking";
+      const generation = this.duplex.getConnectionGeneration?.() ?? 0;
+      await this.settleReplacement(open, generation, signal, check);
+      open.reply = "lost";
+      return;
+    }
     check();
+    await this.saveChange(task, signal, check);
+  }
+
+  private async saveChange(task: Task, signal: AbortSignal, check: () => void) {
     requireValid(!this.persisting);
     this.persisting = true;
     try {
@@ -1745,6 +1820,137 @@ export class NativeProviderRecovery {
     } finally {
       this.persisting = false;
     }
+  }
+
+  /** The reply to a confirm that replaces the wait was lost. An active session
+   * does not prove that this callback ended the wait. Go on only if the API's
+   * records show the callback as stored and that very queue as cancelled.
+   * Only reads, and never repeats the confirm. Without an answer, or while
+   * the wait goes on, nothing changes. */
+  private async settleReplacement(
+    open: NonNullable<NativeProviderRecovery["replacement"]>,
+    generation: number,
+    signal: AbortSignal,
+    check: () => void,
+  ) {
+    const { api } = this.options;
+    const { task } = open;
+    const ask = async <T>(request: Promise<T>) => {
+      try {
+        const reply = await request;
+        check();
+        // A new connection may have settled it meanwhile.
+        return this.replacement === open ? reply : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const { voiceSessionId, resourceScopeId, routeProfileVersion, leaseEpoch } =
+      this.binding;
+    let session: Session | undefined;
+    // That confirm may still be running, so look again.
+    for (const delay of [0, ...BACKOFF_MS]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      session = (await ask(api.getSession(voiceSessionId, signal)))?.session;
+      if (session?.conversationMode !== "handoff_wait") break;
+    }
+    if (!session || session.conversationMode === "handoff_wait") return;
+    this.verifyBinding(session);
+    const handoffRef = this.tasks.replacementFor(task);
+    requireValid(
+      session.conversationMode === "active" &&
+        validRef(task.operationRef) &&
+        validRef(handoffRef) &&
+        handoffRef === this.waitingRef,
+    );
+    const binding = {
+      voiceSessionId,
+      resourceScopeId,
+      routeProfileVersion,
+      leaseEpoch,
+    };
+    const calls = [
+      {
+        name: "get_operation_status",
+        args: { operation_ref: task.operationRef },
+      },
+      { name: "get_handoff_status", args: { handoff_ref: handoffRef } },
+    ] as const;
+    const capability = await ask(
+      api.issueCapability(
+        {
+          ...binding,
+          scopes: [
+            "session_execute",
+            ...calls.map(({ name }) => scopeForVoiceTool(name)),
+          ],
+        },
+        signal,
+      ),
+    );
+    if (!capability) return;
+    const [operation, queue] = await Promise.all(
+      calls.map((toolCall) =>
+        ask(
+          this.readTool(toolCall, session, capability.token, signal, {
+            generation,
+          }),
+        ).then((read) =>
+          read?.result.outcome === "unavailable" ? undefined : read,
+        ),
+      ),
+    );
+    if (!operation || !queue) return;
+    const { data } = queue.result;
+    requireValid(
+      queue.result.tool === "get_handoff_status" &&
+        queue.result.outcome === "ok" &&
+        queue.result.correlation_ref === queue.executionRef &&
+        data.handoff_ref === handoffRef &&
+        data.status === "cancelled" &&
+        data.conversation_mode === "active",
+    );
+    const { status, resource_ref } = this.tasks.reconcile(
+      task,
+      operation.executionRef,
+      operation.result,
+    );
+    requireValid(status === "succeeded" && validRef(resource_ref));
+    this.endWait();
+    this.verifySession(session);
+    await this.saveChange(task, signal, check);
+  }
+
+  /** A read-only tool call of the worker itself. */
+  private async readTool(
+    toolCall: VoiceAgentToolCall,
+    session: Session,
+    token: string,
+    signal: AbortSignal,
+    context: { generation: number; executionRef?: string | undefined },
+  ) {
+    const { executionRef } = context;
+    const trustedContext = buildTrustedExecutionContext({
+      voiceSessionId: session.voiceSessionId,
+      resourceScopeId: session.resourceScopeId,
+      routeProfileVersion: session.routeProfileVersion,
+      leaseEpoch: session.leaseEpoch,
+      sessionVersion: session.sessionVersion,
+      inputEpoch: session.inputEpoch ?? 0,
+      lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
+      providerConnectionGeneration: context.generation,
+      providerCallId: `recovery_${randomUUID()}`,
+      ...(executionRef ? { executionRef } : {}),
+    });
+    const result = voiceToolExecutionResultSchema.parse(
+      await this.options.api.executeToolCall(
+        session.voiceSessionId,
+        token,
+        { toolCall, trustedContext },
+        signal,
+      ),
+    );
+    return { executionRef: trustedContext.executionRef, result };
   }
 
   private async saveTask(
@@ -1891,42 +2097,29 @@ export class NativeProviderRecovery {
         ).token;
         check();
       }
-      const trustedContext = buildTrustedExecutionContext({
-        ...binding,
-        sessionVersion: session.sessionVersion,
-        inputEpoch: session.inputEpoch,
-        lastProcessedInputSequence: session.lastAppliedControlSequence,
-        providerConnectionGeneration: generation,
-        providerCallId: `recovery_${randomUUID()}`,
-        ...(location
-          ? { executionRef: `reconcile_location_${randomUUID()}` }
-          : {}),
-        ...(interrupted && pending
-          ? {
-              executionRef: `reconcile_${pending.proposalRef}_${randomUUID()}`,
-            }
-          : {}),
-      });
-      const result = voiceToolExecutionResultSchema.parse(
-        await api.executeToolCall(
-          voiceSessionId,
-          readToken,
-          {
-            toolCall: {
-              name: "get_operation_status",
-              args: { operation_ref: operationRef },
-            },
-            trustedContext,
-          },
-          signal,
-        ),
+      const { executionRef, result } = await this.readTool(
+        {
+          name: "get_operation_status",
+          args: { operation_ref: operationRef },
+        },
+        session,
+        readToken,
+        signal,
+        {
+          generation,
+          executionRef: location
+            ? `reconcile_location_${randomUUID()}`
+            : interrupted && pending
+              ? `reconcile_${pending.proposalRef}_${randomUUID()}`
+              : undefined,
+        },
       );
       check();
       requireValid(
         result.tool === "get_operation_status" &&
-          result.correlation_ref === trustedContext.executionRef,
+          result.correlation_ref === executionRef,
       );
-      return { trustedContext, result };
+      return { executionRef, result };
     };
     const verified = [];
     for (const ref of locationRefs) {
@@ -1958,13 +2151,13 @@ export class NativeProviderRecovery {
         reconciled.push({ task });
         continue;
       }
-      const { trustedContext, result } = await readStatus(
+      const { executionRef, result } = await readStatus(
         task.operationRef,
         task === repair ? "interrupted" : "operation",
       );
       const receipt = this.tasks.reconcile(
         task,
-        trustedContext.executionRef,
+        executionRef,
         result,
         task === repair ? pending : undefined,
       );
