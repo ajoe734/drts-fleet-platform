@@ -788,9 +788,9 @@ export class NativeVoiceCallRoute {
     | undefined;
   private modelAudioEnd = 0;
   private confirmationDecision: ConfirmationDecision | undefined;
-  /** Proposals whose confirm went to the API with its evidence. Only these can
-   * already be stored. The API has answered the ones marked "settled". */
-  private readonly sentConfirms = new Map<string, "unknown" | "settled">();
+  /** Proposals whose confirm went to the API with its evidence, until the API
+   * says that nothing was stored. Its reply may have been lost. */
+  private readonly maybeStored = new Set<string>();
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
   // proposal_ref of the readback currently being armed/played by
@@ -2270,10 +2270,7 @@ export class NativeVoiceCallRoute {
   /** If the reply to an earlier confirm was lost, the request may be stored.
    * Find out before the caller hears that nothing was confirmed. */
   private unlessStored(proposalRef: string, next: () => void): void {
-    if (
-      this.sentConfirms.get(proposalRef) !== "unknown" ||
-      !this.options.executeToolCall
-    )
+    if (!this.maybeStored.has(proposalRef) || !this.options.executeToolCall)
       return next();
     const readback = this.completedReadback;
     const callId = `receipt_${randomUUID()}`;
@@ -2325,12 +2322,12 @@ export class NativeVoiceCallRoute {
       this.watchConfirmation(readback, true);
       return;
     }
-    notice.phase = "pending";
     readback.answerAttempted = true;
     readback.stoppedForCapacity = true;
     if (this.confirmationSilenceMs >= this.inputSilenceDurationMs())
-      this.notifyDiscardedAnswer();
-    // Otherwise the end of the caller's speech sends the prompt.
+      this.sendDiscardNotice(readback, notice);
+    // The end of the caller's speech sends the prompt.
+    else notice.phase = "pending";
     if (!this.confirmationWatch) this.watchConfirmation(readback);
   }
 
@@ -2395,6 +2392,18 @@ export class NativeVoiceCallRoute {
     const readback = this.completedReadback;
     const notice = readback?.discardNotice;
     if (!readback || notice?.phase !== "pending") return;
+    notice.phase = "idle";
+    this.unlessStored(readback.proposalRef, () => {
+      if (readback.discardNotice) this.sendDiscardNotice(readback, notice);
+      // The API answered that this question cannot be confirmed any more.
+      else this.handOverConfirmation(readback);
+    });
+  }
+
+  private sendDiscardNotice(
+    readback: CompletedReadback,
+    notice: NonNullable<CompletedReadback["discardNotice"]>,
+  ): void {
     notice.phase = "idle";
     this.expireStaleReadback();
     if (
@@ -2881,7 +2890,7 @@ export class NativeVoiceCallRoute {
       const readsReceipt =
         !!refused &&
         !!answered &&
-        this.sentConfirms.has(answered.args.proposal_ref);
+        this.maybeStored.has(answered.args.proposal_ref);
       const evidence =
         confirming &&
         !readsReceipt &&
@@ -2910,7 +2919,7 @@ export class NativeVoiceCallRoute {
       const toolMeta: NativeVoiceToolCallMeta = {
         onDispatch: () => {
           if (evidence && answered)
-            this.sentConfirms.set(answered.args.proposal_ref, "unknown");
+            this.maybeStored.add(answered.args.proposal_ref);
           this.recovery?.trackPreparation(
             event.proposal,
             callId,
@@ -3060,12 +3069,12 @@ export class NativeVoiceCallRoute {
           : event.proposal;
       if (
         answered &&
-        (evidence || receipt) &&
-        (result.outcome === "ok" ||
+        evidence &&
+        (unclear ||
           (result.outcome === "rejected" &&
             result.error_code !== "OPERATION_PENDING"))
       )
-        this.sentConfirms.set(answered.args.proposal_ref, "settled");
+        this.maybeStored.delete(answered.args.proposal_ref);
       if (this.recovery) {
         try {
           const changed = this.recovery.recordToolResult(
