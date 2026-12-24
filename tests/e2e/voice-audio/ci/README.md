@@ -15,7 +15,7 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
   --worker-source apps/voice-media-worker \
   --api-source apps/api \
   --schema-source infra/migrations \
-  --missing-modules COMPOSE,FAULT \
+  --missing-modules COMPOSE \
   --out "$RUNNER_TEMP/voice-audio-offline"
 ```
 
@@ -30,13 +30,13 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
 
 ### 缺件模組
 
-以 `origin/dev` 的 `232a515a08f3281b130d8d50f2669bde7b2752af` 核對，已含 `1c974efd53ea27c63125f00899b311b3d6254033`（VOICE-E2E-SCENARIO-001-DEV-13）與 `7cee5ce5fc81bc3aaabd400e916ddab3374328b9`（VOICE-E2E-ASTERISK-001）。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案或案例。`hosted-plan.test.mjs` 直接讀本表、[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 及實際檔案清單，三者不一致即失敗。
+以 `origin/dev` 的 `b19350095edb9ef0755ccff93f6f43f2ae291743` 核對，已含 `1c974efd53ea27c63125f00899b311b3d6254033`（VOICE-E2E-SCENARIO-001-DEV-13）、`7cee5ce5fc81bc3aaabd400e916ddab3374328b9`（VOICE-E2E-ASTERISK-001）、`b6099bd16`（COMPOSE-001-DEV-23）與 `970bc77e7`（FAULT-001-DEV-13）。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案或案例。`hosted-plan.test.mjs` 直接讀本表、[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 及實際檔案清單，三者不一致即失敗。
 
 | 模組     | 缺件 | dev 上的依據                                                                                                                                                                                                                                                                                         | 尚缺                                                                                                                                                                                      |
 | -------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ASTERISK | 否   | [#4409](https://github.com/ajoe734/drts-fleet-platform/pull/4409) 已合併為 `7cee5ce5fc81bc3aaabd400e916ddab3374328b9`，[asterisk/isolated/](../asterisk/isolated/run-isolated.sh) 有 `run.mjs`、`run-isolated.sh`、`build-pbx.sh`、`ua.py`、`verify_pbx.py` 等隔離實撥程式                           | 無                                                                                                                                                                                        |
 | COMPOSE  | 是   | [run.mjs](../run.mjs) 已存在（`b1e557e63`），接 [compose/](../compose/README.md) 的階段期限、清理與資源釘選                                                                                                                                                                                          | `.github/workflows/` 沒有 `voice-audio-e2e.yml`；`run.mjs` 的 `wiring.stageFactories` 為空、`driveCall` 未設，任何合法請求都以 `missing_stage` 拒絕。屬 `VOICE-E2E-COMPOSE-001`，本卡不接 |
-| FAULT    | 是   | [DEV-11](../faults/fault-scenario-source.mjs)（`b5cc62bb2`）把情境觀測轉成排程事件；[DEV-12](../faults/fault-postgres-store.mjs)（`01f0253de`）補上隔離 PostgreSQL 持久儲存。離線測試 12 檔                                                                                                          | 持久儲存已補。仍沒有操作真實邊界的轉接：`executeFault` 的 `boundaries` 只由測試注入，`faults/` 與測試之外沒有任何呼叫端提供九種故障的實際邊界                                             |
+| FAULT    | 否   | [DEV-11](../faults/fault-scenario-source.mjs)（`b5cc62bb2`）轉成排程事件；[DEV-12](../faults/fault-postgres-store.mjs)（`01f0253de`）隔離 PostgreSQL 持久儲存；[DEV-13](../faults/fault-boundaries.mjs)（`970bc77e7`）`createFaultBoundaries` 把九種故障轉成 `executeFault` 的 `boundaries`，離線測試經 `scheduleFaults` 與 `executeFault` 呼叫 | 轉接程式無缺件。九種控制函式仍由接線端提供（RTP 的 nft／qdisc 隔離介面等見 [faults/README](../faults/README.md#真實邊界轉接)），屬 COMPOSE 接線，不是缺少轉接 |
 | RTP      | 否   | 原卡 [#4400](https://github.com/ajoe734/drts-fleet-platform/pull/4400) 已合併為 `57af68074d760608d5ccbd6fa09bc41a2a646aa4`，含隔離實撥 [run-isolated.sh](../rtp/run-isolated.sh) 與判讀                                                                                                              | 無                                                                                                                                                                                        |
 | SCENARIO | 否   | 原卡 [#4396](https://github.com/ajoe734/drts-fleet-platform/pull/4396)、[#4422](https://github.com/ajoe734/drts-fleet-platform/pull/4422) 已合併為 `708f07b037ec96c3ae1783c0d15f9ab3396bc3b2`、`2b9a67c094c4ba13cd6568bb14adf892f280917f`，另含 `1c974efd53ea27c63125f00899b311b3d6254033`（DEV-13） | 程式無缺件。原卡的交接驗收仍受產品缺陷阻擋，見[通話觀測轉接](../scenario/call-source.md#執行檢查)，那是驗收未完成，不是缺少程式                                                           |
 
