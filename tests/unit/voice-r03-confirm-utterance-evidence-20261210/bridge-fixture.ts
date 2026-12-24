@@ -327,6 +327,8 @@ export function createR03Bridge(
         signal,
       });
     },
+    // The caller of this fixture always gives plain consent.
+    confirmationTranscript: async () => "對",
     candidateId: "r03-external-provider",
     supportsInputTranscript,
     isConnected: () => true,
