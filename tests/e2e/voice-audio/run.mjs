@@ -22,11 +22,13 @@ import { EvidenceError } from "./evidence/format.mjs";
 const wiring = {
   stageFactories: {},
   driveCall: undefined,
+  // Worst case 180 + 10 * 60 + 10 + 4 * 25 = 890 s, inside the 900 s limit of
+  // the execution envelope in tools/voice-d2-live-provider.
   timeouts: {
-    acquireMs: 300_000,
+    acquireMs: 180_000,
     callMs: 60_000,
     drainMs: 10_000,
-    releaseMs: 30_000,
+    releaseMs: 25_000,
   },
 };
 

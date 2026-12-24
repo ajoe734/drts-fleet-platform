@@ -268,6 +268,11 @@ const refusals = [
     "live_not_authorized",
   ],
   [
+    "a live label on a deterministic provider",
+    { approvedScope: scope({ evidenceClass: LIVE }) },
+    "live_not_authorized",
+  ],
+  [
     "a live provider under the deterministic label",
     { approvedScope: scope({ provider: "gemini_live" }) },
     "live_not_authorized",
@@ -627,7 +632,7 @@ test("a result returned at the deadline is late even before the timer fires", as
 test("a call that ignores its deadline is abandoned and reported, not awaited", async () => {
   let signal;
   const fixture = setup({
-    timeouts: { acquireMs: 5000, callMs: 30, drainMs: 20, releaseMs: 1000 },
+    timeouts: { acquireMs: 5000, callMs: 250, drainMs: 20, releaseMs: 1000 },
     driveCall: atThird((call) => {
       signal = call.signal;
       return new Promise(() => {});
@@ -870,10 +875,15 @@ test("real timers fire at or after their due time and stay silent once cleared",
 test("a delay beyond Node's timer range neither fires early nor throws", async () => {
   const scheduler = createMonotonicScheduler();
   const fired = mock.fn();
+  const warned = mock.fn();
+  // Node replaces such a delay with 1 ms and warns about it.
+  process.on("warning", warned);
   const token = scheduler.setTimer(2 ** 31 + 5, fired);
   await new Promise((resolve) => scheduler.setTimer(20, resolve));
   scheduler.clearTimer(token);
+  process.off("warning", warned);
   assert.equal(fired.mock.callCount(), 0);
+  assert.equal(warned.mock.callCount(), 0);
   for (const delayMs of [-1, 1.5, Infinity, "5"])
     assert.throws(() => scheduler.setTimer(delayMs, fired), TypeError);
   assert.throws(() => scheduler.setTimer(5), TypeError);
@@ -916,6 +926,7 @@ const commands = [
   ["a live profile", argv({ profile: LIVE }), "live_not_authorized"],
   ["no arguments", [], "invalid_request"],
   ["an unknown option", [...argv(), "--live"], "invalid_request"],
+  ["a stray argument", [...argv(), SECRET], "invalid_request"],
   ["unreadable control", argv({ control: garbled }), "invalid_request"],
 ];
 for (const [name, args, reason] of commands) {
