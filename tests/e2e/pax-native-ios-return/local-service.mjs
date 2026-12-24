@@ -109,15 +109,32 @@ const isReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
 
 /**
- * Pages the flow waits for through `/wait/<name>` instead of on the screen. On
- * the hosted Mac the web view's process twice took about 70 seconds to start,
- * both times until a few seconds after Maestro had stopped reading the screen.
+ * The App runs once it has sent a request after the last `cold_start` marker.
+ * What it sent before iOS ended it does not count.
  */
-const PAGES = Object.freeze({
-  login_page: isLoginPage,
-  card_form: isPage(HOSTS.cardSdk),
-  three_ds_page: isThreeDsPage,
-  return_page: isReturnPage,
+function hasColdStarted(own) {
+  const opened = own.findLastIndex(
+    (event) => event.caller === "flow" && event.path === "cold_start",
+  );
+  return (
+    opened !== -1 && own.slice(opened).some((event) => event.caller === "app")
+  );
+}
+const hasSent = (isWanted) => (own) => own.some(isWanted);
+
+/**
+ * What the flow waits for through `/wait/<name>` instead of on the screen,
+ * judged on the current scenario's own requests. On the hosted Mac the web
+ * view's process twice took about 70 seconds to start, both times until a few
+ * seconds after Maestro had stopped reading the screen; the App's first start
+ * has taken longer than the 90 seconds the screen check allows. See README.md.
+ */
+const WAITS = Object.freeze({
+  login_page: hasSent(isLoginPage),
+  card_form: hasSent(isPage(HOSTS.cardSdk)),
+  three_ds_page: hasSent(isThreeDsPage),
+  return_page: hasSent(isReturnPage),
+  cold_start: hasColdStarted,
 });
 
 function reader(events) {
@@ -762,12 +779,12 @@ export function createLocalService({
       record("flow", request, mark, "control").status = 200;
       return reply(200, { marked: name });
     }
-    if (action === "wait" && PAGES[name]) {
+    if (action === "wait" && WAITS[name]) {
       const giveUpAt = Date.now() + pageWaitMs;
       const look = () => {
         if (response.destroyed) return;
-        const served = events.some(
-          (event) => event.scenario === scenario && PAGES[name](event),
+        const served = WAITS[name](
+          events.filter((event) => event.scenario === scenario),
         );
         if (served || Date.now() >= giveUpAt) reply(200, { served });
         else setTimeout(look, 100);

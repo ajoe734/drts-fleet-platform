@@ -64,6 +64,31 @@ four scenarios, and about 0.2 seconds in the others. Both long starts ended 3 to
 and stopped reading the screen. Two cases do not prove that reading the screen holds the start back, so the wait covers
 both: it leaves the screen alone, and it is long enough for a slow start. The page itself loaded normally each time.
 
+### Waiting for a cold start
+
+After "Open" is tapped, both cold starts ask `/wait/cold_start` before they read the screen. It answers once the App has
+sent a request after the last `cold_start` marker of the scenario, or after the same 3 minutes. What the App sent before
+the marker does not count: `cold_start_signed_in` has used the App already. The 90-second screen check and the request
+order are unchanged, so an App that never starts still fails.
+
+Seconds from the marker to the App's first request, before this wait existed:
+
+| Run (attempt)   | `cold_start_signed_out` | `cold_start_signed_in` |
+| --------------- | ----------------------- | ---------------------- |
+| 51539028437 (1) | 61.8                    | 9.0                    |
+| 51548834663 (1) | 11.0                    | 8.2                    |
+| 51584976426 (1) | 44.2                    | 8.8                    |
+| 51586112602 (2) | 18.2                    | 8.0                    |
+| 51603859410 (1) | 91.6                    | 14.3                   |
+| 51611575639 (2) | 111.0, screen failed    | 9.1                    |
+
+`cold_start_signed_out` is the App's first start after it is installed. In run 51611575639 "Open" was tapped at 16:11:47,
+the screen check gave up at 16:13:19, and the App's first log line came at 16:13:29. **Why the start is slow is not
+proven.** These runs all read the screen while the App started, so they cannot show whether that slows it down.
+
+The wait does not help when "Open" is never tapped. In run 51586112602, attempt 1, the simulator did not show that
+question in time; the App did not start and the scenario failed, as it still would.
+
 ### Which screen a cold start opens
 
 `+native-intent.ts` sends a cold start to `/`, the App's home route and its only page. What that page shows depends on
