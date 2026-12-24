@@ -244,6 +244,8 @@ async function answeredHandoff(behaviour: PbxBehaviour = {}) {
     carrierSocket: sockets.get(CARRIER_MEDIA)!,
     relaySocket: () => sockets.get(RELAY_MEDIA),
     relayId: () => relay!.id,
+    /** The agent's own bridge is the last one created, after the caller's. */
+    agentBridgeId: () => [...members.keys()].at(-1)!,
     joined: () => timeline.filter((step) => step.endsWith("joins bridge")),
     prepare: (signal = AbortSignal.timeout(1_500)) =>
       gateway.prepareHumanHandoffMedia(answer.leg, signal),
@@ -292,12 +294,12 @@ const SILENT = { toAgent: [], toCaller: [] };
 /** The refused attempt leaves nothing behind, and the caller keeps their leg. */
 async function expectRefused(pbx: Pbx, prepared: Prepared) {
   expect(prepared).toBeUndefined();
-  const agentPath = `/channels/${pbx.leg.agentChannelId}`;
-  const relayPath = `/channels/${pbx.relayId()}`;
-  await vi.waitFor(() => {
-    expect(pbx.deleted.filter((path) => path === agentPath)).toHaveLength(1);
-    expect(pbx.deleted.filter((path) => path === relayPath)).toHaveLength(1);
-  });
+  for (const owned of [
+    `/channels/${pbx.leg.agentChannelId}`,
+    `/channels/${pbx.relayId()}`,
+    `/bridges/${pbx.agentBridgeId()}`,
+  ])
+    expect(pbx.deleted.filter((path) => path === owned)).toEqual([owned]);
   const joinedBefore = pbx.joined();
   if (pbx.relaySocket())
     expect(pbx.relaySocket()!.close).toHaveBeenCalledOnce();
@@ -310,9 +312,6 @@ async function expectRefused(pbx: Pbx, prepared: Prepared) {
     pbx.gateway.verifyHumanHandoffLeg(pbx.leg, AbortSignal.timeout(500)),
   ).resolves.toBe(false);
 }
-
-const bridgesDeleted = (pbx: Pbx) =>
-  pbx.deleted.filter((path) => path.startsWith("/bridges/"));
 
 describe("agent relay media connects before its StasisStart", () => {
   it("bridges the agent when the PBX starts the relay only after its media connects", async () => {
@@ -386,7 +385,6 @@ describe("agent relay media connects before its StasisStart", () => {
     const preparation = pbx.prepare(AbortSignal.timeout(300));
     await vi.waitFor(() => expect(pbx.joined()).toHaveLength(2));
     await expectRefused(pbx, await preparation);
-    expect(bridgesDeleted(pbx)).toHaveLength(1);
   });
 
   it.each([
@@ -400,7 +398,6 @@ describe("agent relay media connects before its StasisStart", () => {
     await expectRefused(pbx, await pbx.prepare());
     expect(pbx.timeline).toContain("relay media connect");
     expect(pbx.joined()).toEqual([]);
-    expect(bridgesDeleted(pbx)).toHaveLength(1);
     expect(pbx.deleted).not.toContain(`/channels/${CARRIER.id}`);
   });
 
@@ -408,7 +405,6 @@ describe("agent relay media connects before its StasisStart", () => {
     const pbx = await answeredHandoff({ foreignBridgeMember: true });
     await expectRefused(pbx, await pbx.prepare());
     expect(pbx.joined()).toHaveLength(2);
-    expect(bridgesDeleted(pbx)).toHaveLength(1);
   });
 
   it.each([
@@ -423,19 +419,21 @@ describe("agent relay media connects before its StasisStart", () => {
       pbx.startRelay(channel);
       await expectRefused(pbx, await preparation);
       expect(pbx.joined()).toEqual([]);
-      expect(bridgesDeleted(pbx)).toHaveLength(1);
     },
   );
 
   it.each([
     [
       "the caller hangs up",
-      (pbx: Pbx) => pbx.event({ type: "StasisEnd", channel: CARRIER }),
+      (pbx: Pbx): void => pbx.event({ type: "StasisEnd", channel: CARRIER }),
     ],
-    ["the caller's media drops", (pbx: Pbx) => pbx.carrierSocket.disconnect()],
+    [
+      "the caller's media drops",
+      (pbx: Pbx): void => pbx.carrierSocket.disconnect(),
+    ],
     [
       "the agent hangs up",
-      (pbx: Pbx) =>
+      (pbx: Pbx): void =>
         pbx.event({
           type: "ChannelDestroyed",
           cause: 16,
@@ -446,10 +444,13 @@ describe("agent relay media connects before its StasisStart", () => {
           },
         }),
     ],
-    ["the relay media drops", (pbx: Pbx) => pbx.relaySocket()!.disconnect()],
+    [
+      "the relay media drops",
+      (pbx: Pbx): void => pbx.relaySocket()!.disconnect(),
+    ],
     [
       "the handoff is discarded",
-      (pbx: Pbx) => void pbx.gateway.discardHumanHandoffLeg(pbx.leg),
+      (pbx: Pbx): void => void pbx.gateway.discardHumanHandoffLeg(pbx.leg),
     ],
   ] as const)(
     "refuses the bridge when %s before StasisStart",
@@ -463,7 +464,7 @@ describe("agent relay media connects before its StasisStart", () => {
       expect(pbx.joined()).toEqual([]);
       expect(pbx.deleted).toContain(`/channels/${pbx.leg.agentChannelId}`);
       expect(pbx.deleted).toContain(`/channels/${pbx.relayId()}`);
-      expect(bridgesDeleted(pbx).length).toBeGreaterThan(0);
+      expect(pbx.deleted).toContain(`/bridges/${pbx.agentBridgeId()}`);
       if (cause !== "the relay media drops")
         expect(pbx.relaySocket()!.close).toHaveBeenCalledOnce();
       pbx.startRelay();
@@ -483,7 +484,6 @@ describe("agent relay media connects before its StasisStart", () => {
     await expectRefused(pbx, await pbx.prepare(new AbortController().signal));
     expect(pbx.timeline).toContain("relay media connect");
     expect(pbx.joined()).toEqual([]);
-    expect(bridgesDeleted(pbx)).toHaveLength(1);
   });
 
   it.each([
@@ -525,5 +525,6 @@ describe("agent relay media connects before its StasisStart", () => {
     expect(pbx.relaySocket()).toBeUndefined();
     expect(pbx.joined()).toEqual([]);
     expect(pbx.deleted).toContain(`/channels/${pbx.relayId()}`);
+    expect(pbx.deleted).toContain(`/bridges/${pbx.agentBridgeId()}`);
   });
 });
