@@ -338,6 +338,8 @@ function standInVoiceApi(sessionId) {
         { reply: { reservation: state.reservation } },
       ];
     }
+    if (seg[2] === "pbx-handoff-recovery")
+      return [seg[2], current ? { reply: { binding: null } } : refused()];
     if (seg[2] !== "handoffs" || seg[3] !== HANDOFF || !state.reservation)
       return [null, null];
     const { reservation } = state;

@@ -168,9 +168,13 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
         const agent = channels.get(path.split("/")[2]);
         timeline.push("seat dialed");
         setImmediate(() => {
-          if (seat === "answers") {
-            agent.state = "Up";
-            event({ type: "ChannelStateChange", channel: { ...agent } });
+          if (seat !== "no_answer") {
+            api.seatDialed(() => {
+              if (seat !== "answers") return false;
+              agent.state = "Up";
+              setImmediate(() => event({ type: "ChannelStateChange", channel: { ...agent } }));
+              return true;
+            });
           } else if (seat === "no_answer") {
             event({ type: "ChannelDestroyed", channel: agent, cause: 19 });
           }
@@ -242,6 +246,9 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
 
   return {
     seatMode: seat,
+    onSeatDialed(listener) {
+      api.seatDialed = listener;
+    },
     onSeatEnded(listener) {
       api.seatEnded = listener;
     },
@@ -290,7 +297,7 @@ function fakeSeat(clock) {
       if (entry.type === type) entry.resolve(frame);
   };
   setImmediate(() => emit("listening"));
-  return {
+  const self = {
     frames,
     seen: (type) => frames.some((frame) => frame.type === type),
     async until(type, ms = 10_000) {
@@ -301,11 +308,12 @@ function fakeSeat(clock) {
       timer.unref();
       await promise.finally(() => clearTimeout(timer));
     },
-    answer: () => setImmediate(() => emit("answered")),
+    answer: () => self.pick?.() && emit("answered"),
     ring: () => emit("ringing"),
     end: () => emit("ended"),
     close: async () => ({ code: 0 }),
   };
+  return self;
 }
 
 /**
@@ -329,17 +337,10 @@ async function run({
       // The seat rings once the PBX has dialed it, as a UA does on an INVITE.
       // A seat that does not answer never gets the INVITE through: the PBX
       // destroys the channel with cause 19, so its UA neither rings nor answers.
-      const dialed = setInterval(() => {
-        if (
-          pbx.seatMode !== "no_answer" &&
-          pbx.timeline.includes("seat dialed") &&
-          !seat.seen("ringing")
-        ) {
-          seat.ring();
-          clearInterval(dialed);
-        }
-      }, 10);
-      dialed.unref();
+      pbx.onSeatDialed((pick) => {
+        seat.pick = pick;
+        seat.ring();
+      });
       return seat;
     },
   });
@@ -362,7 +363,9 @@ async function run({
       reason: "test prompt",
     }),
   });
+  const voiceRequests = [];
   const voiceApi = line.observeFetch(async (url, init) => {
+    voiceRequests.push(String(url));
     const edge = await voiceApiEdge?.(url, init);
     return edge ?? formalReply(init.reply, init.status);
   });
@@ -461,11 +464,14 @@ async function run({
     const seen = await script.finish();
     pbx.callerHangsUp();
     await left;
+    const live = () => [...pbx.channels.keys(), ...pbx.bridges.keys(), ...pbx.ofKind('/media/').filter((s) => s.closes === 0).map((s) => s.url)];
+    await waitFor(() => live().length === 0, 'the clean-up of the Worker', 5000).catch(() => {});
+    assert.deepEqual(live(), [], 'left by the Worker');
     const closed = await script.closed(seen);
     await peer.release();
     return { execution, verification, seat: closed };
   };
-  return { pbx, seat: () => seat, line, rawEvents, finish, script, clock };
+  return { voiceRequests, pbx, seat: () => seat, line, rawEvents, finish, script, clock };
 }
 
 const waitFor = async (condition, what, ms = 15_000) => {
@@ -743,7 +749,7 @@ async function refusedCase(options, until) {
     false,
   );
   assert.equal(
-    run1.pbx.requests.some(({ path }) => path.includes("pbx-media-ack")),
+    run1.voiceRequests.some((url) => url.endsWith("/pbx-media-ack")),
     false,
   );
   assert.equal(verification.handoff.passed, false);
