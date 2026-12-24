@@ -80,7 +80,10 @@ const cloneTables = (t: Tables): Tables => ({
 });
 
 const rowsOf = <T>(records: T[], extra: Record<string, unknown> = {}) => ({
-  rows: records.map((record) => ({ record: structuredClone(record), ...extra })),
+  rows: records.map((record) => ({
+    record: structuredClone(record),
+    ...extra,
+  })),
   rowCount: records.length,
 });
 
@@ -622,7 +625,9 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-13 driver.task.offered push
     );
     expect(Date.parse(message.data.expires_at)).toBeGreaterThan(Date.now());
     expect(Number.parseInt(message.android.ttl, 10)).toBeLessThanOrEqual(
-      Math.ceil((Date.parse(assignment.acceptanceDeadline!) - Date.now()) / 1000),
+      Math.ceil(
+        (Date.parse(assignment.acceptanceDeadline!) - Date.now()) / 1000,
+      ),
     );
     for (const secret of PRIVATE_TEXT) {
       expect(JSON.stringify(fcmPosts)).not.toContain(secret);
@@ -676,6 +681,57 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-13 driver.task.offered push
       "cancelled",
     );
   });
+
+  it.each<[string, (h: Harness) => string]>([
+    [
+      "the dispatch guard sees the in-memory order change",
+      (h) => {
+        db().onAssignmentCommitted = () => {
+          (h.service as any).orders[0].updatedAt = new Date(0).toISOString();
+        };
+        return "DISPATCH_ROUND_SUPERSEDED";
+      },
+    ],
+    [
+      "applying the committed bundle fails",
+      (h) => {
+        vi.spyOn(h.audit, "recordNotification").mockImplementation(() => {
+          throw Object.assign(new Error("inbox"), { code: "INBOX_FAILED" });
+        });
+        return "INBOX_FAILED";
+      },
+    ],
+  ])(
+    "still pushes the committed offer once when %s",
+    async (_label, breakAfterCommit) => {
+      const h = await boot();
+      const code = breakAfterCommit(h);
+      const s = h.service as any;
+      // The autonomous executor's call: the attempt sequence arms the guard.
+      await expect(
+        h.service.createDispatchAssignment(
+          s.dispatchJobs[0],
+          s.orders[0],
+          VEHICLE_ID,
+          DRIVER_ID,
+          undefined,
+          "req-post-commit-throw",
+          { dispatchAttemptSequence: 1 },
+        ),
+      ).rejects.toMatchObject({ code });
+      await settle(h);
+
+      const assignment = newAssignment();
+      expect(assignment.status).toBe("assigned");
+      expect(h.send).toHaveBeenCalledTimes(1);
+      expect(fcmPosts).toHaveLength(1);
+      expect(fcmPosts[0]!.body.message.token).toBe(`token-${DRIVER_ID}`);
+      expect(fcmPosts[0]!.body.message.data.instruction_id).toBe(
+        `task_offer:${assignment.assignmentId}`,
+      );
+      expect(unhandled).toEqual([]);
+    },
+  );
 
   it("sends nothing when the transaction rolls back at COMMIT, and the original error is unchanged", async () => {
     db().failCommits = 1;
@@ -893,10 +949,7 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-13 driver.task.offered push
     fcmResponse = () => new Promise((resolve) => (release = resolve));
     const h = await boot();
 
-    const result = await h.service.assignDispatch(
-      assignCommand(),
-      "req-hang",
-    );
+    const result = await h.service.assignDispatch(assignCommand(), "req-hang");
     expect(result).toMatchObject({ status: "assigned" });
     await vi.waitFor(() => expect(fcmPosts).toHaveLength(1));
     release(new Response("{}", { status: 503 }));
@@ -907,10 +960,7 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-13 driver.task.offered push
   it("does not push on the no-database path", async () => {
     vi.stubEnv("DATABASE_URL", "");
     const h = await boot();
-    const result = await h.service.assignDispatch(
-      assignCommand(),
-      "req-no-db",
-    );
+    const result = await h.service.assignDispatch(assignCommand(), "req-no-db");
     await settle(h);
 
     expect(result).toMatchObject({ status: "assigned" });
