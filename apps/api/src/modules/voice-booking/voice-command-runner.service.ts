@@ -40,15 +40,21 @@ import {
 } from "./voice-recording-context";
 
 /**
- * Maximum time a `request_dispatch` work item waits for call recording
- * evidence before failing into the existing ops repair flow.
+ * Feature-owned wait limits for a `request_dispatch` work item waiting on call
+ * recording evidence before failing into the existing ops repair flow.
  *
- * Policy basis (aligned with existing voice call-lifetime constants):
- * - `DEFAULT_TOKEN_TTL_SECONDS = 600` (`VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS`
- *   in `voice-pbx-admission.service.ts:87`)
- * - Worker `maxDurationMs = 600_000` (`provider-composition.ts:141`)
+ * These limits are independent of PBX call-authority token TTL
+ * (`VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS`, which only bounds presenting an
+ * unused admission token) and ASR stream duration limits (`maxDurationMs` in
+ * `provider-composition.ts`), neither of which defines call lifetime:
+ * - `DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS` (5 min): maximum
+ *   post-call wait measured from call end or `finalize_recording` creation.
+ * - `DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS` (60 min): total safety cap
+ *   measured from `request_dispatch` work item creation (or last ops repair),
+ *   preventing unbounded waiting if a call never closes.
  */
-export const DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS = 600_000;
+export const DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS = 300_000;
+export const DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS = 3_600_000;
 export const VOICE_DISPATCH_RECORDING_WAIT_POLL_DELAY_SECONDS = 5;
 export const VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX =
   "VOICE_DISPATCH_WAITING_FOR_RECORDING";
@@ -57,7 +63,10 @@ export const VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX =
 export const VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX =
   "VOICE_DISPATCH_RECORDING_FINALIZE_FAILED";
 
-function resolveRecordingWaitMaxMs(overrideMs?: number): number {
+function resolvePositiveWaitMs(
+  overrideMs: number | undefined,
+  fallbackMs: number,
+): number {
   if (
     typeof overrideMs === "number" &&
     Number.isFinite(overrideMs) &&
@@ -65,11 +74,7 @@ function resolveRecordingWaitMaxMs(overrideMs?: number): number {
   ) {
     return Math.floor(overrideMs);
   }
-  const envSeconds = Number(process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS);
-  if (Number.isFinite(envSeconds) && envSeconds > 0) {
-    return Math.floor(envSeconds * 1000);
-  }
-  return DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS;
+  return fallbackMs;
 }
 
 function readRecordingOnlyComplianceBlock(error: unknown): {
@@ -1180,6 +1185,7 @@ export class VoiceCommandRunnerService
     supportedTypes?: string[] | undefined;
     maxAttempts?: number | undefined;
     recordingWaitMaxMs?: number | undefined;
+    recordingFinalizeWaitMaxMs?: number | undefined;
   }): Promise<VoiceWorkExecutionResult | null> {
     if (this.isDraining) {
       return null;
@@ -1200,11 +1206,17 @@ export class VoiceCommandRunnerService
     supportedTypes?: string[] | undefined;
     maxAttempts?: number | undefined;
     recordingWaitMaxMs?: number | undefined;
+    recordingFinalizeWaitMaxMs?: number | undefined;
   }): Promise<VoiceWorkExecutionResult | null> {
     const repository = this.commands.repository;
     const maxAttempts = options?.maxAttempts ?? 5;
-    const recordingWaitMaxMs = resolveRecordingWaitMaxMs(
+    const recordingWaitMaxMs = resolvePositiveWaitMs(
       options?.recordingWaitMaxMs,
+      DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS,
+    );
+    const recordingFinalizeWaitMaxMs = resolvePositiveWaitMs(
+      options?.recordingFinalizeWaitMaxMs,
+      DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS,
     );
 
     const supportedTypes = options?.supportedTypes ?? null;
@@ -1317,11 +1329,10 @@ export class VoiceCommandRunnerService
       if (record.workType === "request_dispatch") {
         const recordingBlock = readRecordingOnlyComplianceBlock(error);
         if (recordingBlock) {
-          return this.handleRecordingBlockedDispatch(
-            record,
-            recordingBlock,
-            recordingWaitMaxMs,
-          );
+          return this.handleRecordingBlockedDispatch(record, recordingBlock, {
+            totalWaitMaxMs: recordingWaitMaxMs,
+            finalizeWaitMaxMs: recordingFinalizeWaitMaxMs,
+          });
         }
       }
 
@@ -1574,7 +1585,7 @@ export class VoiceCommandRunnerService
   private async handleRecordingBlockedDispatch(
     record: VoiceWorkItemRecord,
     block: { message: string; orderId?: string },
-    recordingWaitMaxMs: number,
+    limits: { totalWaitMaxMs: number; finalizeWaitMaxMs: number },
   ): Promise<VoiceWorkExecutionResult> {
     const repository = this.commands.repository;
     return repository.withTransaction(async (tx) => {
@@ -1591,6 +1602,8 @@ export class VoiceCommandRunnerService
       }
 
       if (orderId) {
+        // Lock the order row so finalize_recording cannot commit a binding
+        // between this order read and the finalize_recording status read below.
         const orderRes = await tx.query<{
           status?: string | null;
           record?: Partial<OwnedOrderRecord> | string | null;
@@ -1598,7 +1611,8 @@ export class VoiceCommandRunnerService
         }>(
           `SELECT status, record, aggregate_version
            FROM ops.phase1_owned_orders
-           WHERE order_id = $1`,
+           WHERE order_id = $1
+           FOR UPDATE`,
           [orderId],
         );
         const orderRow = orderRes.rows[0];
@@ -1722,14 +1736,54 @@ export class VoiceCommandRunnerService
       }
 
       let terminalFailureReason: string | null = null;
+      let sessionEnded = false;
+      let sessionEndedElapsedMs: number | null = null;
+      let finalizeWorkElapsedMs: number | null = null;
       if (record.voiceSessionId) {
-        const sessionRes = await tx.query<{ recording_state: string | null }>(
-          `SELECT recording_state FROM voice.session WHERE voice_session_id = $1 LIMIT 1`,
+        const sessionRes = await tx.query<{
+          recording_state: string | null;
+          dialog_state?: string | null;
+          media_state?: string | null;
+          updated_at?: Date | string | null;
+          updated_elapsed_ms?: number | string | null;
+        }>(
+          `SELECT recording_state,
+                  dialog_state,
+                  media_state,
+                  updated_at,
+                  EXTRACT(EPOCH FROM (now() - updated_at)) * 1000 AS updated_elapsed_ms
+           FROM voice.session
+           WHERE voice_session_id = $1
+           LIMIT 1`,
           [record.voiceSessionId],
         );
-        const recordingState = sessionRes.rows[0]?.recording_state ?? null;
+        const sessionRow = sessionRes.rows[0];
+        const recordingState = sessionRow?.recording_state ?? null;
         if (recordingState === "failed" || recordingState === "expired") {
           terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: Voice session ${record.voiceSessionId} recording_state is '${recordingState}'.`;
+        }
+        sessionEnded =
+          sessionRow != null &&
+          (sessionRow.dialog_state === "closed" ||
+            sessionRow.media_state === "ended" ||
+            sessionRow.recording_state === "finalizing");
+        if (sessionEnded && sessionRow) {
+          const rawUpdatedElapsed = sessionRow.updated_elapsed_ms;
+          if (rawUpdatedElapsed !== null && rawUpdatedElapsed !== undefined) {
+            const parsed = Number(rawUpdatedElapsed);
+            if (Number.isFinite(parsed)) {
+              sessionEndedElapsedMs = parsed;
+            }
+          } else if (sessionRow.updated_at != null) {
+            const parsed =
+              Date.now() -
+              (sessionRow.updated_at instanceof Date
+                ? sessionRow.updated_at.getTime()
+                : Date.parse(sessionRow.updated_at));
+            if (Number.isFinite(parsed)) {
+              sessionEndedElapsedMs = parsed;
+            }
+          }
         }
 
         if (!terminalFailureReason) {
@@ -1737,8 +1791,14 @@ export class VoiceCommandRunnerService
             work_id: string;
             status: string;
             last_error: string | null;
+            created_at?: Date | string | null;
+            elapsed_ms?: number | string | null;
           }>(
-            `SELECT work_id, status, last_error
+            `SELECT work_id,
+                    status,
+                    last_error,
+                    created_at,
+                    EXTRACT(EPOCH FROM (now() - created_at)) * 1000 AS elapsed_ms
              FROM voice.work_item
              WHERE voice_session_id = $1 AND work_type = 'finalize_recording'
              ORDER BY created_at DESC
@@ -1754,6 +1814,26 @@ export class VoiceCommandRunnerService
               terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: finalize_recording work ${finalizeRow.work_id} ended with status '${finalizeRow.status}'${finalizeRow.last_error ? ` (${finalizeRow.last_error})` : ""}.`;
             } else if (finalizeRow.status === "completed") {
               terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: finalize_recording work ${finalizeRow.work_id} completed without binding recording evidence.`;
+            } else {
+              const rawFinalizeElapsed = finalizeRow.elapsed_ms;
+              if (
+                rawFinalizeElapsed !== null &&
+                rawFinalizeElapsed !== undefined
+              ) {
+                const parsed = Number(rawFinalizeElapsed);
+                if (Number.isFinite(parsed)) {
+                  finalizeWorkElapsedMs = parsed;
+                }
+              } else if (finalizeRow.created_at != null) {
+                const parsed =
+                  Date.now() -
+                  (finalizeRow.created_at instanceof Date
+                    ? finalizeRow.created_at.getTime()
+                    : Date.parse(finalizeRow.created_at));
+                if (Number.isFinite(parsed)) {
+                  finalizeWorkElapsedMs = parsed;
+                }
+              }
             }
           }
         }
@@ -1798,16 +1878,40 @@ export class VoiceCommandRunnerService
           }
         }
         const rawWorkElapsed = elapsedRes.rows[0]?.elapsed_ms;
-        const elapsedMs =
-          repairElapsedMs !== null
-            ? repairElapsedMs
-            : rawWorkElapsed !== null && rawWorkElapsed !== undefined
-              ? Number(rawWorkElapsed)
-              : record.createdAt
-                ? Date.now() - Date.parse(record.createdAt)
-                : 0;
-        if (Number.isFinite(elapsedMs) && elapsedMs >= recordingWaitMaxMs) {
-          terminalFailureReason = `${VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX}: Waited ${Math.floor(elapsedMs)}ms (limit ${recordingWaitMaxMs}ms) for call recording evidence.`;
+        const rawWorkElapsedMs =
+          rawWorkElapsed !== null && rawWorkElapsed !== undefined
+            ? Number(rawWorkElapsed)
+            : record.createdAt
+              ? Date.now() - Date.parse(record.createdAt)
+              : 0;
+
+        const rawFinalizeElapsedMs =
+          finalizeWorkElapsedMs ??
+          (sessionEnded ? sessionEndedElapsedMs : null);
+        if (
+          rawFinalizeElapsedMs !== null &&
+          Number.isFinite(rawFinalizeElapsedMs)
+        ) {
+          const finalizeElapsedMs =
+            repairElapsedMs !== null
+              ? Math.min(rawFinalizeElapsedMs, repairElapsedMs)
+              : rawFinalizeElapsedMs;
+          if (finalizeElapsedMs >= limits.finalizeWaitMaxMs) {
+            terminalFailureReason = `${VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX}: Waited ${Math.floor(finalizeElapsedMs)}ms after call end/finalize start (finalize limit ${limits.finalizeWaitMaxMs}ms) for call recording evidence.`;
+          }
+        }
+
+        if (!terminalFailureReason) {
+          const totalElapsedMs =
+            repairElapsedMs !== null
+              ? Math.min(rawWorkElapsedMs, repairElapsedMs)
+              : rawWorkElapsedMs;
+          if (
+            Number.isFinite(totalElapsedMs) &&
+            totalElapsedMs >= limits.totalWaitMaxMs
+          ) {
+            terminalFailureReason = `${VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX}: Waited ${Math.floor(totalElapsedMs)}ms since dispatch work creation (total limit ${limits.totalWaitMaxMs}ms) for call recording evidence.`;
+          }
         }
       }
 

@@ -30,6 +30,8 @@ import type {
   VoiceSessionRecord,
 } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import {
+  DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS,
+  DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS,
   VoiceCommandRunnerService,
   type VoiceWorkExecutionResult,
 } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
@@ -39,7 +41,6 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import type { VoiceMediaRecordingAdapter } from "../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { OwnedAutonomousDispatchExecutorService } from "../../../apps/api/src/modules/owned-mobility/owned-autonomous-dispatch-executor.service";
 
-const WAIT_MAX_MS = 600_000;
 const BRAND_ID = "brand-wait-1";
 const SCOPE_ID = "33333333-3333-4333-8333-333333333333";
 const LINE_ID = "44444444-4444-4444-8444-444444444444";
@@ -191,6 +192,7 @@ function validCoverage(params: {
   snapshotHash?: string;
   readbackPlaybackId?: string;
   mediaEpoch?: number;
+  receiptMediaEpoch?: number;
   startMs?: number;
   endMs?: number;
   confirmationReceipt?: Record<string, unknown> | null;
@@ -216,7 +218,7 @@ function validCoverage(params: {
             snapshotHash: params.snapshotHash ?? DEFAULT_SNAPSHOT_HASH,
             readbackPlaybackId:
               params.readbackPlaybackId ?? DEFAULT_PLAYBACK_ID,
-            mediaEpoch: params.mediaEpoch ?? 1,
+            mediaEpoch: params.receiptMediaEpoch ?? params.mediaEpoch ?? 1,
             disclosure: { startMs: 0, endMs: 500 },
             readback: { startMs: 500, endMs: 1200, outcome: "completed" },
             confirmation: { method: "speech", startMs: 1200, endMs: 1800 },
@@ -433,11 +435,22 @@ function createRecordingWaitHarness(options?: {
       };
     }
 
-    if (sql.startsWith("SELECT recording_state FROM voice.session")) {
+    if (
+      sql.startsWith("SELECT recording_state") &&
+      sql.includes("FROM voice.session")
+    ) {
       const sid = String(rawParams[0]);
       if (sid !== session.voiceSessionId) return { rows: [], rowCount: 0 };
       return {
-        rows: [{ recording_state: session.recordingState }],
+        rows: [
+          {
+            recording_state: session.recordingState,
+            dialog_state: session.dialogState,
+            media_state: session.mediaState,
+            updated_at: session.updatedAt,
+            updated_elapsed_ms: nowMs - Date.parse(session.updatedAt),
+          },
+        ],
         rowCount: 1,
       };
     }
@@ -520,18 +533,27 @@ function createRecordingWaitHarness(options?: {
       if (!conf) return { rows: [], rowCount: 0 };
       if (reqSid && conf.voice_session_id !== reqSid)
         return { rows: [], rowCount: 0 };
-      if (session.callId !== reqCallId) return { rows: [], rowCount: 0 };
-      if (conf.state !== "accepted" && conf.state !== "consumed") {
+      if (sql.includes("s.call_id = $3") && session.callId !== reqCallId)
+        return { rows: [], rowCount: 0 };
+      if (
+        sql.includes("c.state IN") &&
+        conf.state !== "accepted" &&
+        conf.state !== "consumed"
+      ) {
         return { rows: [], rowCount: 0 };
       }
 
+      const requireVerified = sql.includes("rc.verified_at IS NOT NULL");
+      const requireCallMatch = sql.includes("rc.call_id = $3");
       const candidates = [...checkpoints.values()]
         .filter((rc) => {
-          if (rc.call_id !== reqCallId || !rc.verified_at) return false;
+          if (requireCallMatch && rc.call_id !== reqCallId) return false;
+          if (requireVerified && !rc.verified_at) return false;
           if (conf.recording_checkpoint_id !== null) {
             return rc.checkpoint_id === conf.recording_checkpoint_id;
           }
           return (
+            rc.call_id === session.callId &&
             rc.coverage?.snapshotHash === conf.snapshot_hash &&
             rc.coverage?.readbackPlaybackId === conf.readback_playback_id
           );
@@ -861,6 +883,8 @@ function createRecordingWaitHarness(options?: {
                 work_id: found.work_id,
                 status: found.status,
                 last_error: found.last_error,
+                created_at: new Date(found.created_at_ms).toISOString(),
+                elapsed_ms: nowMs - found.created_at_ms,
               },
             ],
             rowCount: 1,
@@ -1719,6 +1743,14 @@ function createRecordingWaitHarness(options?: {
     return row;
   }
 
+  function closeCallSession() {
+    session.dialogState = "closed";
+    session.mediaState = "ended";
+    session.recordingState = "finalizing";
+    session.updatedAt = new Date(nowMs).toISOString();
+    return enqueueFinalizeRecording();
+  }
+
   function seedCheckpoint(overrides?: Partial<CheckpointRow>): CheckpointRow {
     const checkpointId = overrides?.checkpoint_id ?? randomUUID();
     const row: CheckpointRow = {
@@ -1772,6 +1804,7 @@ function createRecordingWaitHarness(options?: {
     makeRunner,
     createConfirmedVoiceBooking,
     enqueueFinalizeRecording,
+    closeCallSession,
     seedCheckpoint,
   };
 }
@@ -1982,7 +2015,59 @@ describe("DEV-FIX-EDA0FCE0C519BD02: voice request_dispatch recording wait & wake
     });
   });
 
-  it("terminates waiting request_dispatch when explicit wait timeout is reached and repair resets wait origin", async () => {
+  it("keeps waiting while call is still active past finalize wait cap and ignores VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS", async () => {
+    const prevTtl = process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS;
+    process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS = "60";
+    try {
+      const h = createRecordingWaitHarness();
+      const { orderId, dispatchWorkId } = await h.createConfirmedVoiceBooking();
+      const runner = h.makeRunner();
+
+      const waiting = (await runner.runOnce({
+        supportedTypes: ["request_dispatch"],
+      })) as DeferredResult;
+      expect(waiting.deferred).toBe(true);
+
+      // Past both the unrelated 60s token TTL and the 300s post-call finalize cap
+      // (601s total), but still well below the 3600s total cap while the call is active.
+      h.advanceMs(
+        DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS + 301_000,
+      );
+      const stillWaiting = (await runner.runOnce({
+        supportedTypes: ["request_dispatch"],
+      })) as DeferredResult;
+      expect(stillWaiting.success).toBe(false);
+      expect(stillWaiting.deferred).toBe(true);
+      expect(stillWaiting.error).toMatch(
+        /^VOICE_DISPATCH_WAITING_FOR_RECORDING/,
+      );
+      expect(h.workItems.get(dispatchWorkId)!.status).toBe("pending");
+      expect(h.workItems.get(dispatchWorkId)!.attempt).toBe(0);
+
+      // Once the call closes and finalizes, dispatch wakes and runs once.
+      h.closeCallSession();
+      const finalized = await runner.runOnce({
+        supportedTypes: ["finalize_recording"],
+      });
+      expect(finalized?.success).toBe(true);
+      const dispatched = await runner.runOnce({
+        supportedTypes: ["request_dispatch"],
+      });
+      expect(dispatched).toMatchObject({
+        success: true,
+        result: { status: "offered", orderId },
+      });
+      expect(h.ownedMobility.getDriverTasksForOrder(orderId)).toHaveLength(1);
+    } finally {
+      if (prevTtl === undefined) {
+        delete process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS;
+      } else {
+        process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS = prevTtl;
+      }
+    }
+  });
+
+  it("terminates waiting request_dispatch when finalize wait cap elapses after call end and repair resets wait origin", async () => {
     const h = createRecordingWaitHarness();
     const { orderId, dispatchWorkId } = await h.createConfirmedVoiceBooking();
     const runner = h.makeRunner();
@@ -1992,24 +2077,62 @@ describe("DEV-FIX-EDA0FCE0C519BD02: voice request_dispatch recording wait & wake
     })) as DeferredResult;
     expect(waiting.deferred).toBe(true);
 
-    h.advanceMs(WAIT_MAX_MS);
+    h.closeCallSession();
+    h.advanceMs(DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS);
     const timedOut = await runner.runOnce({
       supportedTypes: ["request_dispatch"],
     });
     expect(timedOut?.success).toBe(false);
     expect(timedOut?.error).toMatch(/^VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT/);
+    expect(timedOut?.error).toContain("after call end/finalize start");
     const failedRow = h.workItems.get(dispatchWorkId)!;
     expect(failedRow.status).toBe("failed");
 
     await runner.repairFailedWorkItem({
       workId: dispatchWorkId,
-      requestId: "repair-req-timeout-1",
+      requestId: "repair-req-finalize-timeout-1",
       actorId: "ops-admin-1",
       reason: "Re-open wait window after investigating recorder delay",
       expectedLeaseEpoch: failedRow.lease_epoch,
     });
 
     // Immediately after repair, wait window is fresh so it defers instead of timing out again.
+    const reWaiting = (await runner.runOnce({
+      supportedTypes: ["request_dispatch"],
+    })) as DeferredResult;
+    expect(reWaiting.deferred).toBe(true);
+    expect(h.workItems.get(dispatchWorkId)!.status).toBe("pending");
+    expect(h.ownedMobility.getDriverTasksForOrder(orderId)).toHaveLength(0);
+  });
+
+  it("terminates waiting request_dispatch when total wait cap is reached on a call that never closes and repair resets wait origin", async () => {
+    const h = createRecordingWaitHarness();
+    const { orderId, dispatchWorkId } = await h.createConfirmedVoiceBooking();
+    const runner = h.makeRunner();
+
+    const waiting = (await runner.runOnce({
+      supportedTypes: ["request_dispatch"],
+    })) as DeferredResult;
+    expect(waiting.deferred).toBe(true);
+
+    h.advanceMs(DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS);
+    const timedOut = await runner.runOnce({
+      supportedTypes: ["request_dispatch"],
+    });
+    expect(timedOut?.success).toBe(false);
+    expect(timedOut?.error).toMatch(/^VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT/);
+    expect(timedOut?.error).toContain("since dispatch work creation");
+    const failedRow = h.workItems.get(dispatchWorkId)!;
+    expect(failedRow.status).toBe("failed");
+
+    await runner.repairFailedWorkItem({
+      workId: dispatchWorkId,
+      requestId: "repair-req-total-timeout-1",
+      actorId: "ops-admin-1",
+      reason: "Re-open total wait window after investigating unclosed call",
+      expectedLeaseEpoch: failedRow.lease_epoch,
+    });
+
     const reWaiting = (await runner.runOnce({
       supportedTypes: ["request_dispatch"],
     })) as DeferredResult;
@@ -2224,13 +2347,14 @@ describe("DEV-FIX-EDA0FCE0C519BD02: voice request_dispatch recording wait & wake
         }),
     ],
     [
-      "mismatched confirmation mediaEpoch",
+      "mismatched confirmation mediaEpoch (coverage only)",
       (h: ReturnType<typeof createRecordingWaitHarness>) =>
         h.seedCheckpoint({
           coverage: validCoverage({
             callId: h.callId,
             recordingId: h.recordingId,
             mediaEpoch: 99,
+            receiptMediaEpoch: 1,
           }),
         }),
     ],

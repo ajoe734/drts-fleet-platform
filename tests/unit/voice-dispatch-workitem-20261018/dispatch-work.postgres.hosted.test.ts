@@ -35,7 +35,12 @@ import { VehicleEligibilityRepository } from "../../../apps/api/src/modules/vehi
 import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingCommandService } from "../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
-import { VoiceCommandRunnerService } from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import {
+  DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS,
+  DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS,
+  VoiceCommandRunnerService,
+} from "../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import { readVerifiedConfirmationCheckpoint } from "../../../apps/api/src/modules/voice-booking/voice-recording-context";
 import {
   createVoiceBookingResultDelivery,
   type VoiceBookingResultDelivery,
@@ -1290,5 +1295,579 @@ describe.skipIf(!hostedPaymentEnabled)(
       ]);
       expect(await linkedRows(committed.orderId!)).toHaveLength(1);
     }, 30000);
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    async function readyToFinalize(
+      a: ReturnType<typeof makePeer>,
+      f: Awaited<ReturnType<typeof seedVoiceDispatchWorkFixture>>,
+    ) {
+      const store = new VoiceSessionRepository(a.database);
+      const session = await store.findSessionById(f.request.voiceSessionId);
+      await new VoiceSessionService(store).closeSession(
+        f.request.voiceSessionId,
+        session!.sessionVersion,
+      );
+      await seedSimulatedRecordingClosure(a, f);
+    }
+
+    function injectAtHandlerOrderRead(
+      b: ReturnType<typeof makePeer>,
+      when: "before" | "after",
+      fire: () => Promise<unknown>,
+    ) {
+      const original = b.voice.withTransaction.bind(b.voice);
+      let done = false;
+      const armed = { on: false };
+      (b.voice as { withTransaction: unknown }).withTransaction = (
+        work: (tx: unknown) => Promise<unknown>,
+      ) =>
+        original((tx) =>
+          work(
+            new Proxy(tx as object, {
+              get(target, key) {
+                if (key !== "query") {
+                  return Reflect.get(target, key);
+                }
+                return async (sql: string, params?: unknown[]) => {
+                  const hit =
+                    !done &&
+                    armed.on &&
+                    /^SELECT status, record, aggregate_version\s+FROM ops\.phase1_owned_orders/.test(
+                      sql.trim(),
+                    );
+                  if (hit && when === "before") {
+                    done = true;
+                    await fire();
+                  }
+                  const res = await (
+                    target as {
+                      query: (s: string, p?: unknown[]) => Promise<unknown>;
+                    }
+                  ).query(sql, params);
+                  if (hit && when === "after") {
+                    done = true;
+                    await fire();
+                  }
+                  return res;
+                };
+              },
+            }),
+          ),
+        );
+      return armed;
+    }
+
+    async function dispatchSnapshot(commandId: string, orderId: string) {
+      const w = await h.pool!.query<{
+        status: string;
+        attempt: number;
+        last_error: string | null;
+        ready_now: boolean;
+      }>(
+        `SELECT status, attempt, last_error, (run_after <= now()) AS ready_now
+         FROM voice.work_item
+         WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+        [commandId],
+      );
+      const o = await h.pool!.query<{
+        status: string;
+        rec: string | null;
+      }>(
+        `SELECT status, record ->> 'recordingId' AS rec
+         FROM ops.phase1_owned_orders
+         WHERE order_id = $1`,
+        [orderId],
+      );
+      return {
+        dispatchWork: w.rows[0],
+        order: o.rows[0],
+        dispatched: (await linkedRows(orderId)).length,
+      };
+    }
+
+    for (const when of ["before", "after"] as const) {
+      it(`locks the order row so finalize_recording committing ${when} handler read never fails request_dispatch`, async () => {
+        const { a, b } = await seededPeers();
+        const { f, committed } = await commitVoiceOrderWithoutRecording(a);
+        await readyToFinalize(a, f);
+
+        let fin:
+          | Promise<Awaited<ReturnType<VoiceCommandRunnerService["runOnce"]>>>
+          | undefined;
+        const armed = injectAtHandlerOrderRead(b, when, async () => {
+          fin = runnerFor(
+            a,
+            f,
+            undefined,
+            undefined,
+            simulatedRecorder(),
+          ).runOnce({ supportedTypes: ["finalize_recording"] });
+          await Promise.race([fin, sleep(300)]);
+        });
+
+        const executor = b.owned.getAutonomousDispatchExecutor();
+        const realRequestDispatch = executor.requestDispatch.bind(executor);
+        (
+          executor as unknown as {
+            requestDispatch: (...args: unknown[]) => Promise<unknown>;
+          }
+        ).requestDispatch = async (...args: unknown[]) => {
+          try {
+            return await (
+              realRequestDispatch as (...a: unknown[]) => Promise<unknown>
+            )(...args);
+          } catch (error) {
+            armed.on = true;
+            throw error;
+          }
+        };
+
+        const first = await runnerFor(b, f).runOnce({
+          supportedTypes: ["request_dispatch"],
+        });
+        const finResult = await fin;
+        (
+          executor as unknown as {
+            requestDispatch: typeof realRequestDispatch;
+          }
+        ).requestDispatch = realRequestDispatch;
+
+        expect(finResult?.success).toBe(true);
+        expect(first?.deferred).toBe(true);
+        const mid = await dispatchSnapshot(
+          committed.commandId,
+          committed.orderId!,
+        );
+        expect(mid.order?.rec).toBeTruthy();
+        expect(mid.dispatchWork).toEqual({
+          status: "pending",
+          attempt: 0,
+          last_error: null,
+          ready_now: true,
+        });
+        expect(mid.dispatched).toBe(0);
+
+        // Woken row is immediately claimable with no run_after edit and dispatches once.
+        const second = await runnerFor(a, f).runOnce({
+          supportedTypes: ["request_dispatch"],
+        });
+        expect(second).toMatchObject({
+          success: true,
+          result: { status: "offered", orderId: committed.orderId },
+        });
+        expect(await linkedRows(committed.orderId!)).toHaveLength(1);
+      }, 60000);
+    }
+
+    it("keeps waiting while call is active past finalize cap and ignores VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS", async () => {
+      const { a, b } = await seededPeers();
+      const { f, committed } = await commitVoiceOrderWithoutRecording(a);
+      const prevTtl = process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS;
+      process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS = "60";
+      try {
+        const ageSeconds =
+          DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS / 1000 + 301;
+        await h.pool!.query(
+          `UPDATE voice.work_item
+           SET created_at = now() - make_interval(secs => $2)
+           WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+          [committed.commandId, ageSeconds],
+        );
+
+        const waiting = await runnerFor(b, f).runOnce({
+          supportedTypes: ["request_dispatch"],
+        });
+        expect(waiting).toMatchObject({
+          success: false,
+          deferred: true,
+          commandId: committed.commandId,
+        });
+        expect(waiting?.error).toMatch(/^VOICE_DISPATCH_WAITING_FOR_RECORDING/);
+
+        const pendingRow = await h.pool!.query<{
+          status: string;
+          attempt: number;
+        }>(
+          `SELECT status, attempt
+           FROM voice.work_item
+           WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+          [committed.commandId],
+        );
+        expect(pendingRow.rows).toEqual([{ status: "pending", attempt: 0 }]);
+
+        await readyToFinalize(a, f);
+        expect(
+          await runnerFor(
+            a,
+            f,
+            undefined,
+            undefined,
+            simulatedRecorder(),
+          ).runOnce({ supportedTypes: ["finalize_recording"] }),
+        ).toMatchObject({ success: true });
+
+        const dispatched = await runnerFor(b, f).runOnce({
+          supportedTypes: ["request_dispatch"],
+        });
+        expect(dispatched).toMatchObject({
+          success: true,
+          result: { status: "offered", orderId: committed.orderId },
+        });
+        expect(await linkedRows(committed.orderId!)).toHaveLength(1);
+      } finally {
+        if (prevTtl === undefined) {
+          delete process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS;
+        } else {
+          process.env.VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS = prevTtl;
+        }
+      }
+    }, 60000);
+
+    it("fails waiting request_dispatch after finalize wait cap elapses post-call and allows repairFailedWorkItem reset", async () => {
+      const { a, b } = await seededPeers();
+      const { f, committed } = await commitVoiceOrderWithoutRecording(a);
+      await readyToFinalize(a, f);
+
+      const postCallAgeSeconds =
+        DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS / 1000 + 1;
+      await h.pool!.query(
+        `UPDATE voice.work_item
+         SET created_at = now() - make_interval(secs => $2)
+         WHERE voice_session_id = $1 AND work_type = 'finalize_recording'`,
+        [f.request.voiceSessionId, postCallAgeSeconds],
+      );
+      await h.pool!.query(
+        `UPDATE voice.session
+         SET updated_at = now() - make_interval(secs => $2)
+         WHERE voice_session_id = $1`,
+        [f.request.voiceSessionId, postCallAgeSeconds],
+      );
+
+      const timedOut = await runnerFor(b, f).runOnce({
+        supportedTypes: ["request_dispatch"],
+      });
+      expect(timedOut?.success).toBe(false);
+      expect(timedOut?.error).toMatch(/^VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT/);
+      expect(timedOut?.error).toContain("after call end/finalize start");
+
+      const workRow = await h.pool!.query<{
+        work_id: string;
+        status: string;
+        lease_epoch: number;
+      }>(
+        `SELECT work_id, status, lease_epoch
+         FROM voice.work_item
+         WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+        [committed.commandId],
+      );
+      expect(workRow.rows[0]?.status).toBe("failed");
+
+      await runnerFor(b, f).repairFailedWorkItem({
+        workId: workRow.rows[0]!.work_id,
+        requestId: `repair-finalize-timeout:${committed.commandId}`,
+        actorId: "hosted-ci-ops",
+        reason: "Reset post-call finalize wait window after ops review",
+        expectedLeaseEpoch: workRow.rows[0]!.lease_epoch,
+      });
+
+      const reWaiting = await runnerFor(b, f).runOnce({
+        supportedTypes: ["request_dispatch"],
+      });
+      expect(reWaiting).toMatchObject({ success: false, deferred: true });
+      expect(await linkedRows(committed.orderId!)).toHaveLength(0);
+    }, 60000);
+
+    it("fails waiting request_dispatch when total wait cap is reached on an unclosed call and allows repairFailedWorkItem reset", async () => {
+      const { a, b } = await seededPeers();
+      const { f, committed } = await commitVoiceOrderWithoutRecording(a);
+
+      const totalAgeSeconds =
+        DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS / 1000 + 1;
+      await h.pool!.query(
+        `UPDATE voice.work_item
+         SET created_at = now() - make_interval(secs => $2)
+         WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+        [committed.commandId, totalAgeSeconds],
+      );
+
+      const timedOut = await runnerFor(b, f).runOnce({
+        supportedTypes: ["request_dispatch"],
+      });
+      expect(timedOut?.success).toBe(false);
+      expect(timedOut?.error).toMatch(/^VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT/);
+      expect(timedOut?.error).toContain("since dispatch work creation");
+
+      const workRow = await h.pool!.query<{
+        work_id: string;
+        status: string;
+        lease_epoch: number;
+      }>(
+        `SELECT work_id, status, lease_epoch
+         FROM voice.work_item
+         WHERE command_id = $1 AND work_type = 'request_dispatch'`,
+        [committed.commandId],
+      );
+      expect(workRow.rows[0]?.status).toBe("failed");
+
+      await runnerFor(b, f).repairFailedWorkItem({
+        workId: workRow.rows[0]!.work_id,
+        requestId: `repair-total-timeout:${committed.commandId}`,
+        actorId: "hosted-ci-ops",
+        reason: "Reset total wait window after unclosed call investigation",
+        expectedLeaseEpoch: workRow.rows[0]!.lease_epoch,
+      });
+
+      const reWaiting = await runnerFor(b, f).runOnce({
+        supportedTypes: ["request_dispatch"],
+      });
+      expect(reWaiting).toMatchObject({ success: false, deferred: true });
+      expect(await linkedRows(committed.orderId!)).toHaveLength(0);
+    }, 60000);
+
+    it("enforces single-field checkpoint verification and pinned no-fallback on real PostgreSQL", async () => {
+      const { a } = await seededPeers();
+      const { f } = await commitVoiceOrderWithoutRecording(a);
+      let manifestVersion = 10;
+
+      interface VariantRow {
+        rec: string;
+        hash: string;
+        verified: string | null;
+        manifest: Record<string, unknown>;
+        coverage: {
+          scope: {
+            brandId: string;
+            callId: string;
+            recordingId: string;
+            legId: string;
+          };
+          snapshotHash: string;
+          readbackPlaybackId: string;
+          mediaEpoch: number;
+          startMs: number;
+          endMs: number;
+          confirmationReceipt?: {
+            scope?: {
+              brandId: string;
+              callId: string;
+              recordingId: string;
+              legId: string;
+            };
+            snapshotHash?: string;
+            readbackPlaybackId?: string;
+            mediaEpoch?: number;
+          };
+        };
+      }
+
+      const insertCheckpoint = async (
+        change: (r: VariantRow) => void,
+        pin = true,
+      ) => {
+        const id = randomUUID();
+        const rec = `SIM-v:${id}`;
+        const checksum = "c".repeat(64);
+        const scope = {
+          brandId: f.authority.brandId,
+          callId: f.callId,
+          recordingId: rec,
+          legId: `SIM-leg:${id}`,
+        };
+        const base = {
+          snapshotHash: f.request.snapshotHash,
+          readbackPlaybackId: f.playbackId,
+          mediaEpoch: 0,
+        };
+        const r: VariantRow = {
+          rec,
+          hash: checksum,
+          verified: new Date().toISOString(),
+          manifest: {
+            objectKey: `simulation/${id}`,
+            objectVersion: "v1",
+            checksum,
+            byteLength: 2048,
+            durableAt: new Date().toISOString(),
+          },
+          coverage: {
+            scope: { ...scope },
+            ...base,
+            startMs: 0,
+            endMs: 1500,
+            confirmationReceipt: { scope: { ...scope }, ...base },
+          },
+        };
+        change(r);
+        await h.pool!.query(
+          `INSERT INTO voice.recording_checkpoint (
+             checkpoint_id, call_id, recording_id, manifest_version, manifest,
+             manifest_hash, coverage, policy_version, verified_at
+           ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,'uv-policy-20260906-v1',$8)`,
+          [
+            id,
+            f.callId,
+            r.rec,
+            manifestVersion++,
+            JSON.stringify(r.manifest),
+            r.hash,
+            JSON.stringify(r.coverage),
+            r.verified,
+          ],
+        );
+        if (pin) {
+          await h.pool!.query(
+            `UPDATE voice.confirmation SET recording_checkpoint_id = $2 WHERE confirmation_id = $1`,
+            [f.request.confirmationId, id],
+          );
+        }
+        return { id, rec };
+      };
+
+      const check = (
+        arg: Partial<{
+          callId: string;
+          confirmationId: string;
+          brandId: string;
+          voiceSessionId: string | null;
+        }> = {},
+      ) =>
+        readVerifiedConfirmationCheckpoint(h.pool! as never, {
+          callId: f.callId,
+          confirmationId: f.request.confirmationId,
+          brandId: f.authority.brandId,
+          voiceSessionId: f.request.voiceSessionId,
+          ...arg,
+        });
+
+      const valid = await insertCheckpoint(() => {});
+      expect(await check()).toEqual({
+        checkpointId: valid.id,
+        recordingId: valid.rec,
+        recordingEvidenceRef: valid.id,
+      });
+
+      const variants: Array<
+        [
+          string,
+          (r: VariantRow) => void,
+          Partial<{
+            callId: string;
+            confirmationId: string;
+            brandId: string;
+            voiceSessionId: string | null;
+          }>?,
+        ]
+      > = [
+        [
+          "unverified",
+          (r) => {
+            r.verified = null;
+          },
+        ],
+        [
+          "empty receipt",
+          (r) => {
+            r.coverage.confirmationReceipt = {};
+          },
+        ],
+        [
+          "missing receipt",
+          (r) => {
+            delete r.coverage.confirmationReceipt;
+          },
+        ],
+        [
+          "other brand in coverage scope only",
+          (r) => {
+            r.coverage.scope.brandId = "other-brand";
+          },
+        ],
+        [
+          "other brand in both scopes",
+          (r) => {
+            r.coverage.scope.brandId = "other-brand";
+            r.coverage.confirmationReceipt!.scope!.brandId = "other-brand";
+          },
+        ],
+        [
+          "other recordingId in scope",
+          (r) => {
+            r.coverage.scope.recordingId = "other-rec";
+            r.coverage.confirmationReceipt!.scope!.recordingId = "other-rec";
+          },
+        ],
+        [
+          "coverage.mediaEpoch mismatch only",
+          (r) => {
+            r.coverage.mediaEpoch = 9;
+            r.coverage.confirmationReceipt!.mediaEpoch = 0;
+          },
+        ],
+        [
+          "confirmationReceipt.mediaEpoch mismatch only",
+          (r) => {
+            r.coverage.mediaEpoch = 0;
+            r.coverage.confirmationReceipt!.mediaEpoch = 9;
+          },
+        ],
+        [
+          "coverage.snapshotHash mismatch only",
+          (r) => {
+            r.coverage.snapshotHash = "x";
+          },
+        ],
+        [
+          "coverage.readbackPlaybackId mismatch only",
+          (r) => {
+            r.coverage.readbackPlaybackId = randomUUID();
+          },
+        ],
+        [
+          "manifest_hash mismatch only",
+          (r) => {
+            r.hash = "d".repeat(64);
+          },
+        ],
+        [
+          "empty manifest only",
+          (r) => {
+            r.manifest = {};
+          },
+        ],
+        [
+          "invalid window (endMs <= startMs)",
+          (r) => {
+            r.coverage.endMs = 0;
+          },
+        ],
+        [
+          "valid row, other confirmationId",
+          () => {},
+          { confirmationId: randomUUID() },
+        ],
+        ["valid row, other callId", () => {}, { callId: "other-call" }],
+      ];
+
+      for (const [name, change, arg] of variants) {
+        await insertCheckpoint(change);
+        expect(
+          await check(arg),
+          `variant "${name}" must be rejected`,
+        ).toBeNull();
+      }
+
+      // Pinned unverified checkpoint must not fall back to a newer valid checkpoint.
+      const badPinned = await insertCheckpoint((r) => {
+        r.verified = null;
+      }, false);
+      await insertCheckpoint(() => {}, false);
+      await h.pool!.query(
+        `UPDATE voice.confirmation SET recording_checkpoint_id = $2 WHERE confirmation_id = $1`,
+        [f.request.confirmationId, badPinned.id],
+      );
+      expect(await check(), "pinned invalid must not fall back").toBeNull();
+    }, 60000);
   },
 );
