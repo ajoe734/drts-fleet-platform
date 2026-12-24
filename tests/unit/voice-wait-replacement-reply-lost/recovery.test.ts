@@ -338,10 +338,25 @@ async function waiting({
         const [, json] = text.split("[APPLICATION_EVENT:dialogue_restored] ");
         return json ? (JSON.parse(json).tasks as Data[]) : [];
       }),
+    /** Not the lookups of a stored receipt, which can store nothing. */
     confirms: () =>
       state.requests.filter(
-        ({ toolCall }) => toolCall.name === "respond_to_confirmation",
+        ({ toolCall }) =>
+          toolCall.name === "respond_to_confirmation" &&
+          toolCall.args.decision === "confirm",
       ),
+    /** What the model is told of the caller's last answer. */
+    answered: () =>
+      line.main.sent
+        .map((frame) => {
+          const text = String(
+            frame.clientContent?.turns?.[0]?.parts?.[0]?.text,
+          );
+          return text.split("[CONFIRMATION_RESULT] ")[1];
+        })
+        .filter((json) => json !== undefined)
+        .map((json) => JSON.parse(json) as Result)
+        .at(-1),
     /** What the worker asked the API for on its own. */
     reads: () =>
       state.requests
@@ -492,6 +507,24 @@ describe.each(["dropped", "overtaken", "timed out"] as const)(
       await f.line.caller(1_000);
       await f.reconnect();
       expect(f.restored()).toEqual([succeeded(f)]);
+      f.expectStoredOnce();
+    });
+
+    it("tells the caller who speaks again that it is registered", async () => {
+      const f = await waiting();
+      await f.agree(loss);
+      await f.say("unclear", "喂？");
+      await f.line.caller(1_000);
+      expect(f.answered()).toMatchObject({
+        outcome: "ok",
+        data: {
+          callback_ref: f.callbackRef(),
+          operation_ref: f.operation,
+          receipt_status: "succeeded",
+          receipt_instruction:
+            expect.stringContaining("這筆專人回電先前已經登記"),
+        },
+      });
       f.expectStoredOnce();
     });
 

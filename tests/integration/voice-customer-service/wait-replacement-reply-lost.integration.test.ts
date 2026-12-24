@@ -316,10 +316,23 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             )[1];
             return json ? (JSON.parse(json).tasks as Data[]) : [];
           }),
+        /** Not the lookups of a stored receipt, which can store nothing. */
         confirms: () =>
           state.requests.filter(
-            ({ toolCall }) => toolCall.name === "respond_to_confirmation",
+            ({ toolCall }) =>
+              toolCall.name === "respond_to_confirmation" &&
+              toolCall.args.decision === "confirm",
           ),
+        /** The receipts that the model is told to tell the caller. */
+        receipts: () =>
+          line.main.sent.flatMap((frame) => {
+            const text = String(
+              frame.clientContent?.turns?.[0]?.parts?.[0]?.text,
+            );
+            const json = text.split("[CONFIRMATION_RESULT] ")[1];
+            const result = json ? (JSON.parse(json) as Result) : undefined;
+            return result?.outcome === "ok" ? [result.data] : [];
+          }),
         snapshots: async () =>
           (
             await h.pool.query<{ n: number }>(
@@ -435,6 +448,17 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             await f.agree(loss);
             const callbackRef = await expectStoredOnce(f);
             expect(await f.snapshots()).toBe(1);
+            await f.say("unclear", "喂？");
+            await f.until(() => f.receipts().length > 0, "receipt");
+            expect(f.receipts()).toMatchObject([
+              {
+                callback_ref: callbackRef,
+                receipt_status: "succeeded",
+                receipt_instruction:
+                  expect.stringContaining("這筆專人回電先前已經登記"),
+              },
+            ]);
+            await expectStoredOnce(f);
             expect(await f.status()).toMatchObject({
               outcome: "ok",
               data: { status: "succeeded", resource_ref: callbackRef },
