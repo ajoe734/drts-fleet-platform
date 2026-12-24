@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import type { buildEmbedTheme } from "../lib/embed-presentation";
 import { useTranslation } from "../lib/i18n";
 import {
@@ -244,6 +250,7 @@ export function ReferralPlaceField({
         >
           {icon}
           <input
+            className="referral-embed-input"
             aria-label={label}
             name={name}
             value={value}
@@ -257,17 +264,19 @@ export function ReferralPlaceField({
             disabled={disabled}
             autoComplete="off"
             placeholder={t("place.placeholder")}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              border: "none",
-              outline: "none",
-              background: "transparent",
-              color: theme.ink,
-              fontFamily: theme.sans,
-              fontSize: 14,
-              padding: "11px 0",
-            }}
+            style={
+              {
+                flex: 1,
+                minWidth: 0,
+                border: "none",
+                background: "transparent",
+                color: theme.ink,
+                fontFamily: theme.sans,
+                fontSize: 14,
+                padding: "11px 0",
+                "--referral-focus-ring": theme.tenantFg,
+              } as CSSProperties & { "--referral-focus-ring": string }
+            }
           />
         </span>
       </label>

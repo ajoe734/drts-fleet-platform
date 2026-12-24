@@ -173,9 +173,20 @@ export async function measureKeyboard(page: Page) {
     tabbables,
     "tab audit bound exceeded; split page into reviewed state recipes",
   ).toBeLessThanOrEqual(200);
-  await page.evaluate(() =>
-    (document.activeElement as HTMLElement | null)?.blur(),
-  );
+  await page.evaluate(() => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    const body = document.body;
+    if (!body) return;
+    const prevTabIndex = body.getAttribute("tabindex");
+    body.setAttribute("tabindex", "-1");
+    body.focus({ preventScroll: true });
+    body.blur();
+    if (prevTabIndex === null) {
+      body.removeAttribute("tabindex");
+    } else {
+      body.setAttribute("tabindex", prevTabIndex);
+    }
+  });
   const focus: Array<{
     tag: string;
     indicator: boolean;
