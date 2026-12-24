@@ -29,6 +29,7 @@ class CorruptionReport:
     empty_package_dirs: list[str]
     empty_scope_dirs: list[str]
     broken_symlinks: list[str]
+    symlinked_dot_entries: list[str]
     corrupted_roots: set[Path]
 
 
@@ -189,6 +190,10 @@ def _scan_single_node_modules(
         return
     for entry in entries:
         if entry.name.startswith("."):
+            if entry.is_symlink():
+                rel = str(Path(entry.path).relative_to(root))
+                report.symlinked_dot_entries.append(f"{rel} -> {_read_link_target(entry.path)}")
+                report.corrupted_roots.add(owner_nm)
             continue
         entry_path = Path(entry.path)
         rel = str(entry_path.relative_to(root))
@@ -231,7 +236,7 @@ def _scan_single_node_modules(
 
 
 def _scan_node_modules_corruption(root: Path) -> CorruptionReport:
-    report = CorruptionReport([], [], [], set())
+    report = CorruptionReport([], [], [], [], set())
     for candidate in _workspace_node_modules_candidates(root):
         if candidate.is_symlink():
             if not candidate.exists():
@@ -321,7 +326,7 @@ def _candidate_pnpm_symlinks(root: Path) -> list[Path]:
 
 def _external_virtual_store_links(root: Path) -> dict[Path, Path]:
     """Package links that lead to a store other than this root's own."""
-    local_virtual_store = (root / "node_modules/.pnpm").resolve(strict=False)
+    local_virtual_store = root.resolve(strict=False) / "node_modules" / ".pnpm"
     offenders: dict[Path, Path] = {}
     for candidate in _candidate_pnpm_symlinks(root):
         try:
@@ -337,7 +342,7 @@ def _virtual_store_is_local(root: Path, virtual_store_dir: str | None) -> bool:
     if virtual_store_dir is None:
         return False
 
-    expected = (root / "node_modules/.pnpm").resolve(strict=False)
+    expected = root.resolve(strict=False) / "node_modules" / ".pnpm"
     actual = (root / "node_modules" / virtual_store_dir).resolve(strict=False)
     return actual == expected
 
@@ -410,6 +415,10 @@ def check_node_modules_health(root: Path) -> HealthCheck:
     if corruption.broken_symlinks:
         details.append(
             f"broken symlinks found in node_modules: {_format_preview(corruption.broken_symlinks)}"
+        )
+    if corruption.symlinked_dot_entries:
+        details.append(
+            f"symlinked dot entries found in node_modules: {_format_preview(corruption.symlinked_dot_entries)}"
         )
 
     if not _dependency_marker_matches(root):

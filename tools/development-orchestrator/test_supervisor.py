@@ -2071,38 +2071,87 @@ class ExecutionWorkspaceTests(unittest.TestCase):
                     self.assertIn("pnpm --filter @drts/control-plane-auth build", msg)
 
     def test_workspace_provisioning_never_runs_pnpm_install_in_dispatch_loop(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = self._workspace_repo(tmpdir)
-            _git(root, "branch", "gemini2/t-no-install")
-            request = supervisor.DeliveryRequest(
-                agent_id="gemini2",
-                provider="gemini2",
-                delivery_mode="antigravity",
-                message="wake",
-                task_id="T-NO-INSTALL",
-                metadata={"mode": "execution"},
-            )
-            real_run = subprocess.run
-            commands: list[list[str]] = []
+        cases = [
+            (
+                "created_worktree",
+                {
+                    "agent_id": "gemini2",
+                    "provider": "gemini2",
+                    "delivery_mode": "antigravity",
+                    "task_id": "T-NO-INSTALL",
+                    "metadata": {"mode": "execution"},
+                },
+                False,
+            ),
+            (
+                "created_review_worktree",
+                {
+                    "agent_id": "claude2",
+                    "provider": "claude2",
+                    "delivery_mode": "claude_cli",
+                    "task_id": "T-NO-INSTALL",
+                    "reason": "review_ready_dispatch",
+                    "metadata": {
+                        "mode": "execution",
+                        "task": {"owner": "gemini2", "execution_branch": "gemini2/t-no-install"},
+                    },
+                },
+                False,
+            ),
+            (
+                "created_coordination_worktree",
+                {
+                    "agent_id": "gemini2",
+                    "provider": "gemini2",
+                    "delivery_mode": "antigravity",
+                    "task_id": None,
+                    "reason": "coordination:audit",
+                    "metadata": {"mode": "coordination", "workspace_key": "audit"},
+                },
+                True,
+            ),
+        ]
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+        for expected_source, fields, reuse_check in cases:
+            with self.subTest(source=expected_source), tempfile.TemporaryDirectory() as tmpdir:
+                root = self._workspace_repo(tmpdir)
+                _git(root, "branch", "gemini2/t-no-install")
+                config = self._repo_config(root)
+                request = supervisor.DeliveryRequest(message="wake", **copy.deepcopy(fields))
+                routing = supervisor.route_task(request.task_id) if request.task_id else None
+                commands: list[list[str]] = []
 
-            def spy_run(cmd, *args, **kwargs):
-                if isinstance(cmd, (list, tuple)):
-                    commands.append([str(part) for part in cmd])
-                else:
-                    commands.append([str(cmd)])
-                return real_run(cmd, *args, **kwargs)
+                def _record(cmd) -> None:
+                    if isinstance(cmd, (list, tuple)):
+                        commands.append([str(part) for part in cmd])
+                    else:
+                        commands.append([str(cmd)])
 
-            with mock.patch.object(subprocess, "run", side_effect=spy_run):
-                workspace, _, _, source = supervisor.ensure_execution_workspace(
-                    self._repo_config(root), request, supervisor.route_task("T-NO-INSTALL"),
-                )
+                def spy_run(cmd, *args, **kwargs):
+                    _record(cmd)
+                    return real_run(cmd, *args, **kwargs)
 
-            self.assertEqual(source, "created_worktree")
-            self.assertTrue(workspace.is_dir())
-            for cmd in commands:
-                joined = " ".join(cmd)
-                self.assertNotIn("pnpm", joined)
-                self.assertNotIn("ensure-local-node-modules", joined)
+                def spy_popen(cmd, *args, **kwargs):
+                    _record(cmd)
+                    return real_popen(cmd, *args, **kwargs)
+
+                with (
+                    mock.patch.object(subprocess, "run", side_effect=spy_run),
+                    mock.patch.object(subprocess, "Popen", side_effect=spy_popen),
+                ):
+                    workspace, _, _, source = supervisor.ensure_execution_workspace(config, request, routing)
+                    self.assertEqual(source, expected_source)
+                    self.assertTrue(workspace.is_dir())
+                    if reuse_check:
+                        reused_ws, _, _, reused_source = supervisor.ensure_execution_workspace(config, request, routing)
+                        self.assertEqual(reused_source, "existing_coordination_worktree")
+                        self.assertEqual(reused_ws, workspace)
+
+                for cmd in commands:
+                    joined = " ".join(cmd)
+                    self.assertNotIn("pnpm", joined)
+                    self.assertNotIn("ensure-local-node-modules", joined)
 
 
 class RunOnceSupervisorStateTests(unittest.TestCase):
