@@ -26,4 +26,16 @@ if (expectedMode === "configured") {
       `Missing Passenger App build configuration: ${missing.join(", ")}`,
     );
   }
+
+  // Keep in step with isApiBaseUrl in lib/config.ts; this runs before install,
+  // so it cannot import TypeScript. The error must never include the value.
+  const apiBaseUrl = process.env.EXPO_PUBLIC_PASSENGER_API_BASE_URL.trim();
+  if (
+    !/^https:\/\/[^\s\\/?#@]+(?:\/[^\s\\?#]*)?$/i.test(apiBaseUrl) ||
+    !URL.canParse(apiBaseUrl)
+  ) {
+    throw new Error(
+      "Invalid Passenger App build configuration: EXPO_PUBLIC_PASSENGER_API_BASE_URL must be an absolute https:// URL without credentials, query or fragment.",
+    );
+  }
 }
