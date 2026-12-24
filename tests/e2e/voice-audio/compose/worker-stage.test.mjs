@@ -78,6 +78,14 @@ const SECRETS = [
   "hunter2",
 ];
 const boom = () => new Error(`boom ${SECRETS.join(" ")}`);
+/** An object whose own `name` cannot be read. */
+const unreadable = (name) =>
+  Object.defineProperty({}, name, {
+    enumerable: true,
+    get() {
+      throw boom();
+    },
+  });
 const READY = Object.freeze({ ariSubscribed: true, stasisApplication: APP });
 const TIMEOUTS = Object.freeze({
   acquireMs: 280_000,
@@ -582,6 +590,7 @@ test("the resource is held back until both ARI conditions are true", async () =>
     { ariSubscribed: "yes", stasisApplication: APP },
     { ariSubscribed: true, stasisApplication: null },
     { ariSubscribed: true, stasisApplication: "other-app" },
+    unreadable("ariSubscribed"),
     boom, // The Worker does not listen yet.
     READY,
   ];
@@ -635,14 +644,7 @@ test("a missing or unsafe API endpoint refuses to start the Worker", async () =>
     [{ baseUrl: "ws://127.0.0.1:18080" }, "api_endpoint_invalid"],
     [{ baseUrl: "http://u:hunter2@127.0.0.1/" }, "api_endpoint_invalid"],
     [{ baseUrl: "http://127.0.0.1/?k=hunter2" }, "api_endpoint_invalid"],
-    [
-      {
-        get baseUrl() {
-          throw boom();
-        },
-      },
-      "api_endpoint_invalid",
-    ],
+    [unreadable("baseUrl"), "api_endpoint_invalid"],
   ]) {
     const run = makeRun({ apiDb: { startApi: async () => handle } });
     await run.finish();
@@ -725,6 +727,7 @@ test("env cannot replace an endpoint or credential, and failures stay masked", a
       "worker_env_failed",
       "env_failed",
     ],
+    [{ env: unreadable("PATH") }, "worker_env_failed", "env_failed"],
     [{ env: () => null }, "worker_env_failed", "invalid_env"],
     [
       {
@@ -768,7 +771,8 @@ test("a start that throws or returns no process is refused", async () => {
     [throws, "start_threw"],
     [async () => throws(), "start_threw"],
     [() => undefined, "invalid_handle"],
-    [() => ({ pid: 5 }), "invalid_handle"],
+    [() => ({ pid: 5, kill() {} }), "invalid_handle"],
+    [() => Object.assign(new EventEmitter(), { pid: 5 }), "invalid_handle"],
   ]) {
     const run = makeRun({ worker: { startWorker } });
     await run.finish();
@@ -1143,7 +1147,11 @@ test("every missing or drifted pinned field is refused and stops the Worker once
     ]) {
       const run = makeRun({
         worker: ({ scope }) => ({
-          observeResources: () => ({ ...readbackOf(scope), [field]: value }),
+          observeResources() {
+            const observed = { ...readbackOf(scope), [field]: value };
+            if (value === undefined) delete observed[field];
+            return observed;
+          },
         }),
       });
       await run.finish();
@@ -1160,6 +1168,12 @@ test("a readback that fails, hangs or outlives the Worker is refused", async () 
       () => {
         throw boom();
       },
+      "readback_failed",
+      "released",
+    ],
+    [
+      "is unreadable",
+      () => unreadable("candidateSha"),
       "readback_failed",
       "released",
     ],
@@ -1223,7 +1237,7 @@ test("the readback hook sees the resource and never the approved scope", async (
 // 7. Real child processes and the unchanged entry point
 // ---------------------------------------------------------------------------
 
-test("real child processes are started, stopped and judged", async () => {
+test("real child processes are started, stopped and judged", async (t) => {
   const program = (onTerm) =>
     `process.on("SIGTERM", () => { ${onTerm} });` +
     `setInterval(() => {}, 1000); process.send("ready");`;
@@ -1249,6 +1263,7 @@ test("real child processes are started, stopped and judged", async () => {
           stdio: ["ignore", "ignore", "ignore", "ipc"],
         });
         child.on("message", () => (child.ready = true));
+        t.after(() => child.kill("SIGKILL"));
         return child;
       },
       probeReady: ({ child }) => (child.ready ? READY : null),
@@ -1285,10 +1300,15 @@ test("real child processes are started, stopped and judged", async () => {
     }),
   );
 
-  await assert.rejects(start(join(scratch, "absent"), []).acquired, {
-    code: "worker_start_failed",
-    reason: "spawn_failed",
+  // Outside a promise callback, Node reports ENOENT before any await resumes.
+  const absent = await new Promise((resolve) => {
+    setImmediate(() => {
+      const { acquired } = start(join(scratch, "absent"), []);
+      resolve(acquired.catch((error) => error));
+    });
   });
+  assert.equal(absent.code, "worker_start_failed");
+  assert.equal(absent.reason, "spawn_failed");
   await assert.rejects(
     start(process.execPath, ["-e", "process.exit(7)"]).acquired,
     { code: "worker_start_failed", reason: "exited_during_startup" },

@@ -303,11 +303,12 @@ export function createWorkerStageFactory(options) {
     function buildEnv({ api, ari }) {
       let base;
       try {
-        base = typeof env === "function" ? env({ ...run }) : env;
+        const given = typeof env === "function" ? env({ ...run }) : env;
+        base = isPlainObject(given) ? { ...given } : null;
       } catch {
         throw new WorkerStageError("worker_env_failed", "env_failed");
       }
-      if (!isPlainObject(base)) {
+      if (!base) {
         throw new WorkerStageError("worker_env_failed", "invalid_env");
       }
       if (STAGE_ENV_KEYS.some((key) => Object.hasOwn(base, key))) {
@@ -351,27 +352,25 @@ export function createWorkerStageFactory(options) {
         })[via];
       for (;;) {
         const controller = new AbortController();
-        const probe = (async () =>
-          probeReady({
+        const probe = (async () => {
+          const seen = await probeReady({
             ...run,
             ...endpoints,
             child: worker.child,
             stasisApp,
             signal: controller.signal,
-          }))();
+          });
+          return (
+            seen?.ariSubscribed === true && seen.stasisApplication === stasisApp
+          );
+        })();
         const outcome = await waitFor(probe, limits);
         // Ends a probe that is still open. A finished one no longer listens.
         controller.abort();
         if (failed(outcome)) return failed(outcome);
-        const { via, value } = outcome;
-        if (
-          value?.ariSubscribed === true &&
-          value.stasisApplication === stasisApp
-        ) {
-          return null;
-        }
+        if (outcome.value) return null;
         // The Worker may not listen yet, so a failed probe is tried again.
-        probeThrew = via === "threw";
+        probeThrew = outcome.via === "threw";
         const pause = await waitFor(
           within(worker.ended, pollIntervalMs),
           limits,
@@ -439,7 +438,10 @@ export function createWorkerStageFactory(options) {
     async function observeResources(resource, ctx) {
       const { worker, deadlineMs } = stateOf(resource);
       const { via, value } = await waitFor(
-        (async () => readObserved(resource, ctx))(),
+        (async () => {
+          const observed = await readObserved(resource, ctx);
+          return isPlainObject(observed) ? { ...observed } : null;
+        })(),
         { worker, cancelled: () => Boolean(ctx?.cancelled?.()), deadlineMs },
       );
       if (via !== "value") {
@@ -448,10 +450,10 @@ export function createWorkerStageFactory(options) {
           via === "threw" ? "readback_failed" : `readback_${via}`,
         );
       }
-      if (!isPlainObject(value)) {
+      if (!value) {
         throw new WorkerStageError("worker_readback_failed", "no_observation");
       }
-      return { ...value };
+      return value;
     }
 
     async function stopAndJudge(worker, lateArrival) {

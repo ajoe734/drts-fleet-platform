@@ -267,10 +267,11 @@ live execution and dispatch requirements.
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
 prints one JSON result on stdout.
 
-**It cannot run a call yet.** The real stage factories and call driver belong
-to `VOICE-E2E-COMPOSE-001`. Until they are added to `wiring` in `run.mjs`,
-every otherwise valid request is refused with `missing_stage`. The command line
-has no option for supplying substitutes.
+**It cannot run a call yet.** The `api_db`, `asterisk` and `worker` factories
+exist, but `wiring` in `run.mjs` is still empty. Filling it, the `provider`
+factory and the call driver belong to `VOICE-E2E-COMPOSE-001`. Until then every
+otherwise valid request is refused with `missing_stage`. The command line has no
+option for supplying substitutes.
 
 ```sh
 node tests/e2e/voice-audio/run.mjs \
@@ -327,8 +328,81 @@ keeps it alive.
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `api_db`   | [`withVoiceAudioDatabase`](../api-db/postgres-run.ts). It takes a callback, so acquisition resolves inside that callback, and release ends the callback and awaits the outer promise. Stop the API before that.          |
 | `asterisk` | [`startRuntime` / `stopRuntime`](../asterisk/runtime.mjs), which already check the build and pre-start readiness. Both resolve with a `status` on failure, so the factory must reject unless it is `ready` or `stopped`. |
-| `worker`   | The production Worker `main()`, given its API and ARI endpoints from `ctx.resources`.                                                                                                                                    |
+| `worker`   | [`createWorkerStageFactory`](./worker-stage.mjs) runs the production Worker `main()`. See [The `worker` stage](#the-worker-stage). |
 | `provider` | The provider session, with [`checkPreflightAndWorkerProfile`](../provider/worker-profile.ts) once live runs are authorized.                                                                                              |
+
+### The `worker` stage
+
+[`createWorkerStageFactory`](./worker-stage.mjs) starts one Worker process, waits
+until it can take calls and stops it. The injected functions only do the I/O.
+The stage owns the deadlines, the signals and the verdict.
+
+```js
+import { spawn } from "node:child_process";
+import { createWorkerStageFactory } from "./worker-stage.mjs";
+
+const worker = createWorkerStageFactory({
+  stasisApp: "media-spike",
+  ariUsername: "media-spike",
+  // Only what the Worker needs. `process.env` itself is refused.
+  env: {
+    PATH: process.env.PATH,
+    VOICE_MEDIA_PORT: "18091",
+    VOICE_PBX_CARRIER_ENDPOINT_NAME: "spike-endpoint",
+    VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+  },
+  secrets: () => ({ ariPassword, internalKey }),
+  startWorker: ({ entry, cwd, env }) =>
+    spawn(process.execPath, [entry], { cwd, env, stdio: "ignore" }),
+  probeReady, // ({ api, ari, stasisApp, child, signal }) => { ariSubscribed, stasisApplication }
+  observeResources, // (resource, ctx) => every pinned field, read back
+});
+```
+
+| Option             | Contract                                                                                                                                                                                                                                                                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env`              | Plain object, or a function that returns one. Without the two `VOICE_PBX_*` values above the Worker never connects to ARI. Variables the stage sets itself are refused (`reserved_env_key`).                                                                                                 |
+| `secrets`          | Synchronous. The ARI password and the internal key go into the Worker's environment and nowhere else.                                                                                                                                                                                        |
+| `startWorker`      | Returns the `ChildProcess`. It must run `entry`, the built `apps/voice-media-worker/dist/server.js`, or a wrapper that calls the same `main()`, such as [`worker-entry.mjs`](../asterisk/isolated/worker-entry.mjs) with its provider double. If it returns a promise, it must limit its own wait. |
+| `probeReady`       | Called every 50 ms until `ariSubscribed` is `true` and `stasisApplication` equals `stasisApp`. For example, read `pbx.ariConnected` from the Worker's `/status` and the name from ARI's `/applications/{app}`. An error means "not yet". A hanging probe is not repeated, so limit each request. |
+| `stopWorker`       | Optional `(child, { signal, lateArrival })`. Sends that one signal. The default is `child.kill(signal)`.                                                                                                                                                                                     |
+| `observeResources` | As in the table above. The result is passed on unchanged, so a missing field stays missing. It must finish within `timeoutMs`.                                                                                                                                                               |
+
+**Endpoints.** The API is `ctx.resources.get("api_db").api.baseUrl`, so
+`startApi` must return a handle with `baseUrl`, including the `/api` prefix. The
+Worker's token audience is that URL's origin. ARI is
+`ctx.resources.get("asterisk").ari`. A missing endpoint, or one with
+credentials, a query or a fragment, stops the run before a process exists.
+
+**Resource.** `{ pid, stasisApp, api: { baseUrl }, ari, waitedMs, isRunning() }`,
+frozen. The `provider` stage and the call driver get it from
+`ctx.resources.get("worker")` and `resources.get("worker")`. It holds neither
+the process handle nor the environment.
+
+| Time limit            |  Default | Reason                                                                                                                                                |
+| --------------------- | -------: | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeoutMs`           | `25_000` | The [budget below](#180-s-migration-timeout-vs-runmjs-acquirems).                                                                                     |
+| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                                        |
+| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits.                  |
+| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                                       |
+| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the current `releaseMs` of 25 s and the recommended 35 s. Keep it below both. |
+
+Release succeeds only if the Worker was still running, got `SIGTERM` and exited
+with code 0. The Worker also exits with 0 when its own drain ran out of time, so
+that shows only in its log. Every error is a `WorkerStageError` with a fixed code
+and reason:
+
+| Code                     | Reasons                                                                                                                                   |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker_endpoint_failed` | `api_endpoint_missing`, `api_endpoint_invalid`, `ari_endpoint_missing`, `ari_endpoint_invalid`                                            |
+| `worker_env_failed`      | `env_failed`, `invalid_env`, `reserved_env_key`                                                                                           |
+| `worker_secrets_failed`  | `secrets_failed`, `invalid_secrets`                                                                                                       |
+| `worker_start_failed`    | `start_threw`, `invalid_handle`, `spawn_failed`, `exited_during_startup`, `ready_timeout`, `ready_probe_failed`. The process is gone.     |
+| `worker_cancelled`       | `cancelled`. The process is gone.                                                                                                         |
+| `worker_cleanup_failed`  | `cleanup_unconfirmed`: startup failed, and the process did not end after `SIGKILL` either.                                                |
+| `worker_readback_failed` | `readback_failed`, `no_observation`, `readback_exited`, `readback_cancelled`, `readback_expired`                                          |
+| `worker_stop_failed`     | `stop_unconfirmed`, `forced_kill`, `exited_before_release`, `signal_exit`, `nonzero_exit`. The harness reports each as `release_failed`. |
+| `worker_unknown_resource` | `unknown_resource`                                                                                                                       |
 
 ### Call driver
 
@@ -381,6 +455,72 @@ the driver must keep their own controlled diagnostics.
 
 ## Offline verification
 
+### `worker` stage factory (`VOICE-E2E-COMPOSE-001-DEV-24`)
+
+The base was `origin/dev` at `83db0860580ae1c937caebb55ac47373b1af1e49`, which
+includes `b6099bd16994ad03574ced200eb0832e48697bf6` (`DEV-23`). No branch or pull
+request had a `worker-stage.mjs`. `run.mjs`, `provider/`, `api-db/`, `asterisk/`
+and the workflows are unchanged.
+
+[`worker-stage.test.mjs`](./worker-stage.test.mjs) runs `runHarness` with the real
+`api_db` and `asterisk` factories on one manual clock. The Worker is a process
+double, except in one test that stops real Node child processes.
+
+Node v22.23.2 on the development VM, offline:
+
+| Check                                                     | Expected | Executed | Passed | Failed | Skipped | Exit |
+| --------------------------------------------------------- | -------: | -------: | -----: | -----: | ------: | ---: |
+| `compose/worker-stage.test.mjs`, before the module existed |      31 |        0 |      0 | 1 file |       0 |    1 |
+| `compose/worker-stage.test.mjs`                           |       31 |       31 |     31 |      0 |       0 |    0 |
+| `compose/*.test.mjs` (1,197 existing + 31 new)            |    1,228 |    1,228 |  1,228 |      0 |       0 |    0 |
+| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}` |       99 |       99 |     99 |      0 |       0 |    0 |
+
+```sh
+d=tests/e2e/voice-audio
+timeout 60s node --test "$d/compose/worker-stage.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+Each of 65 single faults put into a copy of `worker-stage.mjs` made the suite
+fail or hang, and the unchanged copy passed. The first round let three through:
+filling the readback from `approvedScope`, a handle without `kill`, and an await
+that turns ENOENT into an uncaught error. The tests now cover them.
+
+The stage also ran the real built Worker on the VM, against a loopback stand-in
+for ARI and no API. This is a local probe and is not part of the suite:
+
+| Case                                 | Result                                                        | Exit      |
+| ------------------------------------ | ------------------------------------------------------------- | --------- |
+| Normal start and stop                | Ready after 644 ms, `released` after 18 ms                    | 0         |
+| `SIGKILL` from outside during the run | `worker_stop_failed` / `exited_before_release`                | `SIGKILL` |
+| Process frozen with `SIGSTOP`        | `worker_stop_failed` / `forced_kill` after the 1.5 s set here | `SIGKILL` |
+| ARI refuses the subscription         | `worker_start_failed` / `ready_timeout`                       | 0         |
+| No carrier endpoint configured       | `worker_start_failed` / `ready_timeout`                       | 0         |
+| Port already in use                  | `worker_start_failed` / `exited_during_startup`               | 1         |
+
+No process was left behind, and the Worker's logs held neither credential.
+
+| Acceptance                                             | Source                                                | Tests                                                                                                                            | Not verified here                    |
+| ------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Synchronous, starts nothing                            | `createWorkerStageFactory`                            | Construction, option and input checks                                                                                            |                                      |
+| Endpoints only from `ctx.resources`                    | `endpointsFrom`, `STAGE_ENV_KEYS`                     | Missing and unsafe API and ARI endpoints, nine reserved variables: no start                                                      | Real API and PBX                     |
+| Alive, subscribed and registered before handover       | `untilReady`, `waitFor`                               | Seven incomplete answers, readiness from a dead Worker                                                                             | Real Asterisk                        |
+| Cleaned up before a refusal                            | `acquireResource`, `terminate`                        | Exit, timeout, hanging and failing probe, cancellation, unstoppable process                                                      |                                      |
+| `SIGTERM` first, `SIGKILL` only after the grace period | `terminate`                                           | Double: exactly 20,000 ms apart, a 15.5 s drain is not killed. Real child processes                                              | Drain with active calls              |
+| Forced or non-zero end is `release_failed`             | `stopAndJudge`                                        | Forced, non-zero, signalled, early and unconfirmed ends                                                                          |                                      |
+| Released once, late resources too                      | `releasePromise`                                      | Three releases send one `SIGTERM`. `late_released` and `late_release_failed`                                                     |                                      |
+| Drift refused, nothing copied from the scope           | `observeResources`, existing `resource-pins.mjs`      | All 19 pinned fields, each missing and drifted                                                                                   | Real readback sources                |
+| No credentials in errors or reports                    | `WorkerStageError`, resource fields                   | Result, report and resource searched for the ARI password, internal key, provider key, token and database URL after the passing run and each refusal, drift and failed release | Logs, which belong to `startWorker` |
+| Formal `runHarness` with real earlier stages           | `makeRun` in the test                                 | The results above, before and after                                                                                              | Hosted run                           |
+| `run.mjs` unchanged                                    | None                                                  | The command line still exits 2 with `missing_stage`                                                                              |                                      |
+| Independent review, CI and merge                       | Pull request to `dev`                                 |                                                                                                                                  | Pending `Claude2`, CI and merge      |
+
+Pull request CI does not run `compose/*.test.mjs` yet. These offline results
+count toward neither hosted nor live acceptance. `VOICE-E2E-COMPOSE-001` keeps
+the `provider` stage, the call driver, the wiring in `run.mjs`, the real readback
+sources, the hosted run and its five acceptance keys.
+
 ### `api_db` and `asterisk` stage factories (`VOICE-E2E-COMPOSE-001-DEV-23`)
 
 The starting `origin/dev` was `77a083fe93e312db5f02518e9098bd860a9a7789`,
@@ -401,7 +541,7 @@ const stageFactories = {
   api_db: createApiDbStageFactory({
     env, // required: process.env, plain object, or ({ runId, candidateSha, profile }) => env
     withDatabase, // api-db/postgres-run.ts withVoiceAudioDatabase
-    startApi, // ({ runId, candidateSha, profile, dbRunId, database, connectionString, schema, ctx }) => apiHandle
+    startApi, // ({ runId, candidateSha, profile, dbRunId, database, connectionString, schema, ctx }) => apiHandle with baseUrl
     stopApi, // (apiHandle, { lateArrival }) => void | Promise<void>
     observeResources, // (resource, ctx) => all pinned fields (migrationSha256 is overridden from dbRun.schema)
     timeoutMs: 180_000, // optional; defaults to DEFAULT_API_DB_TIMEOUT_MS
@@ -416,7 +556,7 @@ const stageFactories = {
     stopTimeoutMs, // optional; passed through to runtime.startRuntime
     // runtime defaults to { startRuntime, cancelRuntime, stopRuntime } from ../asterisk/runtime.mjs
   }),
-  // worker and provider remain VOICE-E2E-COMPOSE-001 work.
+  // worker: see "The `worker` stage". provider remains VOICE-E2E-COMPOSE-001 work.
 };
 ```
 
@@ -596,7 +736,7 @@ These offline results grant zero hosted or live acceptance credit.
    `configSha256`, `corpusSha256`, `promptSha256`, `toolSchemaSha256`,
    `provider`, `model`, `region`, `protocol`, `pbxModuleManifest`, and
    `audioProfile`.
-2. Real `worker` and `provider` stage factories and `driveCall`.
+2. Real `provider` stage factory and `driveCall`. `DEV-24` delivered `worker`.
 3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
    budget above) and the dedicated hosted voice-audio E2E workflow.
 4. Hosted execution and external acceptance.
