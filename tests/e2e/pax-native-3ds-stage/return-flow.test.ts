@@ -23,6 +23,7 @@ import { Socket, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PassengerPaymentMethod } from "@drts/contracts";
+import type { Dialog, Page } from "@playwright/test";
 import { cleanup, render, within } from "@testing-library/react";
 import { NextRequest } from "next/server";
 import { createElement, useEffect, type ComponentType } from "react";
@@ -51,6 +52,7 @@ import {
   assertReturnPage,
   assertStageEndpoints,
   buildReceipt,
+  cancelStageThreeD,
   connectPassenger,
   createGuardedFetch,
   findReceiptLeak,
@@ -890,4 +892,71 @@ describe("the Playwright entry point", () => {
     expect(refused.processes).toBeGreaterThan(1);
     expect(byDefault.output).toContain("Total: 0 tests in 0 files");
   }, 180_000);
+});
+
+describe("cancelStageThreeD, against a stand-in page", () => {
+  type Handler = (dialog: Dialog) => Promise<void>;
+
+  /** A Page whose cancel link is present or not, and which raises `dialogs` on click. */
+  function fakePage(options: { link: boolean; dialogs: string[] }) {
+    let handler: Handler | null = null;
+    const accepted: string[] = [];
+    const page = {
+      on: (_event: string, h: Handler) => {
+        handler = h;
+      },
+      off: () => {
+        handler = null;
+      },
+      waitForTimeout: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+      getByText: () => ({
+        first: () => ({
+          waitFor: async () => {
+            if (!options.link) throw new Error("timeout");
+          },
+          click: async () => {
+            for (const type of options.dialogs)
+              await handler?.({
+                type: () => type,
+                accept: async () => {
+                  accepted.push(type);
+                },
+              } as unknown as Dialog);
+          },
+        }),
+      }),
+    } as unknown as Page;
+    return { page, accepted, isListening: () => handler !== null };
+  }
+
+  it("accepts the confirm dialog and reports it", async () => {
+    const fake = fakePage({ link: true, dialogs: ["confirm"] });
+    await expect(cancelStageThreeD(fake.page)).resolves.toEqual({
+      dialogType: "confirm",
+    });
+    expect(fake.accepted).toEqual(["confirm"]);
+    expect(fake.isListening()).toBe(false);
+  });
+
+  it("fails when the cancel link is not found", async () => {
+    const fake = fakePage({ link: false, dialogs: [] });
+    await expect(cancelStageThreeD(fake.page, 200)).rejects.toThrow(
+      "cancel_button_not_found",
+    );
+    expect(fake.isListening()).toBe(false);
+  });
+
+  it("fails when no dialog appears", async () => {
+    const fake = fakePage({ link: true, dialogs: [] });
+    await expect(cancelStageThreeD(fake.page, 300)).rejects.toThrow(
+      "cancel_confirmation_not_accepted",
+    );
+  });
+
+  it("does not count an alert as the confirmation", async () => {
+    const fake = fakePage({ link: true, dialogs: ["alert"] });
+    await expect(cancelStageThreeD(fake.page, 300)).rejects.toThrow(
+      "cancel_confirmation_not_accepted",
+    );
+  });
 });
