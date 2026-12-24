@@ -352,9 +352,10 @@ async function stored(t, { said = answer, played = readback } = {}) {
   call.caller(frames(said));
   call.hangUp();
   const { final } = call.recorder;
-  // S3's own times would depend on the second in which this test runs.
+  // S3's own times would depend on the second in which this test runs. Every
+  // read of an object gives the same time, even when the next second begins.
   const bucket = await startObjectStore({
-    lastModified: () => new Date(Date.now() + 1000).toUTCString(),
+    lastModified: (storedAt) => new Date(storedAt + 1000).toUTCString(),
   });
   t.after(() => bucket.close());
   const store = new stores.ObjectStoreRecorderObjectStore(
