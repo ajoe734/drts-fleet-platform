@@ -596,6 +596,16 @@ describe("a Google sign-in through the web site's return page", () => {
           change((event) => [{ ...event, note: { ...event.note, login: 99 } }]),
         ).toEqual([`missing: ${what}`]);
     }
+    expect(
+      checkScenario(
+        "google_login_return",
+        events.map((event) =>
+          event.note?.result === "code"
+            ? { ...event, note: { ...event.note, result: "access_denied" } }
+            : event,
+        ),
+      ).problems,
+    ).toEqual([`missing: ${missing.returnPage}`]);
   });
 
   it("uses the API's own state format and HTTPS address", async () => {
@@ -644,6 +654,44 @@ describe("a Google sign-in through the web site's return page", () => {
         text: "redirect_uri_mismatch",
       });
     }
+    // A LINE sign-in cannot be finished on Google's page either.
+    const line = await new AppUnderTest().session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const url = new URL(start.authUrl);
+    url.searchParams.set("state", line.state);
+    expect((await send(url.href)).status).toBe(400);
+  });
+
+  it("starts only for the App's own return address and one provider", async () => {
+    const post = (step: string, body: object) =>
+      send(`${API_BASE}/api/passenger-app/auth/oauth/google/${step}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    const start = {
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    };
+    for (const change of [
+      { provider: "line" },
+      { redirectUri: GOOGLE_REDIRECT_URI },
+      { redirectUri: "drtspassenger://payment-methods/return" },
+    ])
+      expect((await post("start", { ...start, ...change })).status).toBe(400);
+
+    const app = new AppUnderTest();
+    const signIn = await app.openGoogle();
+    const { fields } = await answerGoogle(signIn.page, "以測試帳號登入");
+    const refused = await post("callback", {
+      ...Object.fromEntries(fields),
+      provider: "line",
+      transactionId: signIn.start.transactionId,
+    });
+    expect(refused.status).toBe(401);
   });
 
   it("refuses a reused or mismatched state, code or transaction", async () => {
@@ -817,6 +865,7 @@ describe("a Google sign-in through the web site's return page", () => {
     expect(await control("wait/google_page")).toEqual({ served: false });
     const first = await app.openGoogle();
     expect(await control("wait/google_page")).toEqual({ served: true });
+    expect(await control("wait/login_page")).toEqual({ served: false }); // LINE
     expect(await control("wait/google_return_page")).toEqual({ served: false });
     await answerGoogle(first.page, "取消登入");
     expect(await control("wait/google_return_page")).toEqual({ served: true });
