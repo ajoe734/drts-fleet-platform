@@ -525,7 +525,12 @@ const stripComments = (text) =>
 // to functions. Comments never count.
 function wiresFault(text) {
   const code = stripComments(text);
-  if (/import\s*\{[^}]*\bexecuteFault\b[^}]*\}/u.test(code)) return true;
+  if (
+    /import\s*\{[^}]*\b(executeFault|createFaultBoundaries)\b[^}]*\}/u.test(
+      code,
+    )
+  )
+    return true;
   const mapped = FAULT_KINDS.filter((kind) =>
     new RegExp(
       `\\b${kind}\\s*(:\\s*(async\\s*)?(\\(|function|\\w+\\s*=>)|\\()`,
@@ -563,8 +568,10 @@ function checkMissingModules({ workflow, readme, exists, sources }) {
   const sample = readme.match(/^ *--missing-modules (\S+) \\$/mu)?.[1];
   if ([...listed].sort().join() !== [...tableMissing].sort().join())
     errors.push(`workflow ${listed} differs from README table ${tableMissing}`);
-  if (sample && sample !== proposal)
-    errors.push(`README sample ${sample} differs from workflow ${listed}`);
+  if (sample !== proposal)
+    errors.push(
+      `README sample ${sample ?? "(missing)"} differs from workflow ${proposal}`,
+    );
 
   const probes = delivered(exists, sources);
   for (const name of Object.keys(probes)) {
@@ -594,9 +601,9 @@ const actualInputs = () => ({
   exists: (path) => existsSync(join(repoRoot, path)),
   sources: {
     run: readRepo("tests/e2e/voice-audio/run.mjs"),
-    faultCallers: listSourceFiles(voiceDir).map((path) =>
-      readFileSync(path, "utf8"),
-    ),
+    faultCallers: listSourceFiles(voiceDir)
+      .filter((path) => !path.endsWith("faults/fault-boundaries.mjs"))
+      .map((path) => readFileSync(path, "utf8")),
   },
 });
 
@@ -728,4 +735,32 @@ test("a module in both documents without a probe fails", () => {
       /NEWMOD: no delivery probe/u.test(e),
     ),
   );
+});
+
+test("an adapter that imports createFaultBoundaries counts as delivered", () => {
+  const errors = fault(
+    'import { createFaultBoundaries } from "../faults/fault-boundaries.mjs";',
+  );
+  assert.ok(errors.some((e) => /FAULT: required files exist/u.test(e)));
+});
+
+test("a README table that differs from the proposal fails", () => {
+  const input = moduleInputs();
+  input.readme = input.readme.replace(
+    /^\| FAULT \| 是 \|/mu,
+    "| FAULT | 否 |",
+  );
+  assert.ok(
+    checkMissingModules(input).some((e) => /differs from README/u.test(e)),
+  );
+});
+
+test("a README sample that differs from the proposal, or is absent, fails", () => {
+  for (const value of ["  --missing-modules ASTERISK \\", ""]) {
+    const input = moduleInputs();
+    input.readme = input.readme.replace(/^ *--missing-modules .*$/mu, value);
+    const errors = checkMissingModules(input);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /^README sample/u);
+  }
 });
