@@ -81,6 +81,8 @@ export interface NativeVoiceSessionReadyEvent {
 export interface NativeVoiceResponseStartedEvent {
   kind: "response_started";
   responseId: string;
+  /** The `requestResponse` reference which this response answers. */
+  promptRef?: string;
 }
 
 export interface NativeVoiceAudioOutputEvent {
@@ -231,14 +233,22 @@ export interface NativeAudioDuplexSession {
   sendAudioFrame(frame: Uint8Array): void;
   commitInput(): void;
   clearInput(): void;
-  requestResponse(): void;
+  requestResponse(promptRef?: string): void;
   /** Defer automatic responses on sessions that support explicit generation. */
   beginConfirmationInput?(signal: AbortSignal): void;
+  /** `onUnresolved` reports a judgment which ended without any decision. */
   requestConfirmationDecision?(
     input: NativeConfirmationInput,
     signal: AbortSignal,
+    onUnresolved?: () => void,
   ): void;
+  /** What the caller was heard to say in the answer behind this decision,
+   * independent of the model that chose the tool arguments. Undefined if that
+   * cannot be established. Without this method nothing can be confirmed. */
+  confirmationTranscript?(callId: string): Promise<string | undefined>;
   submitToolResult?(callId: string, result: VoiceToolExecutionResult): void;
+  /** Gives the dialogue an outcome which answers none of its own calls. */
+  relayConfirmationResult?(result: VoiceToolExecutionResult): void;
   /** A main-route recovery rebuilds context from the API. Do not flush
    * application events queued on the abandoned connection into its replacement. */
   setApplicationEventsPaused?(paused: boolean): void;

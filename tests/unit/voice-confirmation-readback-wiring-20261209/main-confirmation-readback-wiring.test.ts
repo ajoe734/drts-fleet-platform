@@ -800,6 +800,22 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
         origSend(data);
         if (idx >= 2 && typeof data === "string") {
           const parsed = JSON.parse(data) as { type?: string };
+          if (parsed.type === "input_audio_buffer.commit") {
+            // The caller's answer, transcribed on a connection of its own.
+            const item_id = `item_heard_${idx}`;
+            queueMicrotask(() => {
+              fake.emitServerEvent({
+                type: "input_audio_buffer.committed",
+                item_id,
+              });
+              fake.emitServerEvent({
+                type: "conversation.item.input_audio_transcription.completed",
+                item_id,
+                content_index: 0,
+                transcript: "對",
+              });
+            });
+          }
           if (parsed.type === "response.create") {
             const respId = `resp_rb_${idx}`;
             // Use a distinct waveform so the echo detector can compare it with caller audio.
@@ -1132,8 +1148,15 @@ describe("VOICE-CONFIRMATION-READBACK-PRODUCTION-WIRING-20261209: main() confirm
     }
 
     // Hosted TTS was invoked once per proposal with verbatim authoritative_readback,
-    // and no secondary duplex synthesis transport was opened.
-    expect(transports.length).toBe(1);
+    // and no secondary duplex synthesis transport was opened. The others each
+    // transcribed one answer.
+    expect(
+      transports.filter(
+        ({ sentEvents }) =>
+          !sentEvents.some(({ type }) => type === "input_audio_buffer.commit"),
+      ),
+    ).toEqual([callTransport]);
+    expect(transports).toHaveLength(1 + sixProposals.length);
     expect(ttsRequests).toHaveLength(sixProposals.length);
     for (let i = 0; i < sixProposals.length; i += 1) {
       expect(ttsRequests[i]!.url).toBe(
