@@ -54,7 +54,7 @@ export interface LineLevelReport {
     readonly tailPackets: number;
   } | null;
   /** Everything the leg returned while we played, as a percentage of the
-   * level played. An echo of any kind is not above this. */
+   * level played. No echo within the first second can be above this. */
   readonly atMostPct: number | null;
 }
 /** A readback the caller talked over has no complete measurement. */
@@ -267,8 +267,10 @@ export class LineLevelMeter {
     const sentLevels = levelsOf(played);
     const sentAt = percentiles(sentLevels);
     const split = endAt! + ECHO_RETURN_MS;
-    const mean = (levels: readonly number[]) =>
-      levels.reduce((sum, level) => sum + level ** 2, 0) / levels.length;
+    const energy = (levels: readonly number[]) =>
+      levels.reduce((sum, level) => sum + level ** 2, 0);
+    // Whatever its delay, the echo of all but the last second is in `during`.
+    const settled = energy(sentLevels.slice(0, -ECHO_RETURN_MS / FRAME_MS));
     const report = {
       call: this.call,
       readback: this.readbacks,
@@ -283,8 +285,8 @@ export class LineLevelMeter {
       ),
       background: this.background(),
       atMostPct:
-        duringLevels.length && mean(sentLevels)
-          ? round(100 * Math.sqrt(mean(duringLevels) / mean(sentLevels)), 2)
+        duringLevels.length && settled
+          ? round(100 * Math.sqrt(energy(duringLevels) / settled), 2)
           : null,
     };
     if (!during.length) {
