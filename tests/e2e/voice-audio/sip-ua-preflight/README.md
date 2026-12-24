@@ -152,6 +152,41 @@ Worker 以 `POST /ari/channels/{id}/dial` 撥席位。缺少這個模組時 ARI 
 
 合併後把完整 SHA 回報 `VOICE-E2E-SCENARIO-001`。`DEV-FIX-C4D621091E97D3EF` 已合併（#4459），該卡可改用上述套件，以正式流程取得 `pbx-media-ack`。
 
+## 模組清單更新為 45 個
+
+`DEV-FIX-B212534FDBDA69C5` 從 `dev` 的 `f63c990ccbb435be91c497dc5f802df488ab391a` 開始，修正共用問題 `pbx-inbound-caller-number-module`。原卡是 `VCS-LANGGEOQA-001`，該卡的交付與外部驗收不變。
+[PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 加入上游模組 `res_pjsip_caller_id.so`，總數由 44 變為 45。
+
+`func_callerid.so` 只從通道讀取號碼。少了這個模組，就沒有程式把 INVITE 的號碼放進通道，`CALLERID(num)` 是空字串，Worker 與 API 都拿不到來電號碼。以下行號取自固定的 Asterisk 22.12.0 原包（SHA-256 `f8b2ba98…e35e2`，與鎖檔相符）：
+
+| 步驟              | 原始碼位置                                  | 行為                                                                                                                                 |
+| ----------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 收到第一個 INVITE | `res/res_pjsip_caller_id.c:218–228,611–617` | 在建立通道之前，把來電身分寫進 `session->id`。                                                                                       |
+| 號碼來源          | `res/res_pjsip.c:2847–2861`                 | 端點預設不信任 `P-Asserted-Identity` 與 `Remote-Party-ID`，因此取 `From`。預設值見 `res/res_pjsip/pjsip_configuration.c:2312`。      |
+| 建立通道          | `channels/chan_pjsip.c:661–663,735–736`     | 從 `session->id` 設定通道的來電號碼，`CALLERID(num)` 讀的就是這個值。                                                                |
+| 撥出方向          | `res/res_pjsip_caller_id.c:536–547,560–577` | 只有設定 `send_pai` 或 `send_rpid` 才加身分標頭。兩者預設關閉（`pjsip_configuration.c:2314–2315`），範本也沒有開啟，席位端不受影響。 |
+| 模組相依          | `res/res_pjsip_caller_id.c:19–24,638`       | 需要 `res_pjsip`、`res_pjsip_session` 與隨附的 pjproject。清單都已有，不需再加模組。                                                 |
+
+| 驗收項             | 依據與修正前後結果                                                                                                                                                                                                                                                              | 待驗範圍                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| 清單與 manifest    | [`uv-pbx-001.test.ts`](../../../unit/voice-native-sip-gcp/uv-pbx-001.test.ts) 要求 dialplan 讀取 `CALLERID(num)` 時，清單與 manifest 各列一次 `res_pjsip_caller_id.so`，且它的相依模組都在清單。清單未改時只有這個新案例失敗（116 通過、1 失敗，退出 1），改後 117 項全部通過。 | 無。                             |
+| 建置來源鎖定       | [`inputs.lock.json`](../../../../operations/verification/voice-pbx-release-build/inputs.lock.json) 的來源提交為 `d510477491d437356659a01b5a8e8e7acea1af24`，共 156,769 bytes。`export_source` 核對通過並取出 42 個上游模組。換回舊提交、舊雜湊或舊位元組數，三者都拒絕。        | 無，新套件已由此來源建成。       |
+| 模組集合           | `config.test.mjs` 核對 53 個路徑，逐一移除 45 個模組或加入多餘模組都拒絕。扣除 #3866 之後新增的四個模組後，其餘 49 個路徑仍與 #3866 原包的清單雜湊相同。                                                                                                                        | 無，新套件已核對。               |
+| 歷史套件與現行鎖檔 | [`test_spike.py`](../sip-ua-spike/test_spike.py) 只更新註解。該目錄的固定套件仍是 #3866 的 41 模組建置，原值不變，也仍拒絕它冒用現行清單的雜湊。                                                                                                                                | 該目錄換用新套件時再更新固定值。 |
+
+本卡另在開發機的離線容器建出 45 模組套件：
+
+- 套件共 19,235,898 bytes，SHA-256 為 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`。兩份獨立建置完全相同。與 44 模組套件相比，只多一個 `res_pjsip_caller_id.so`，建置清單隨之更新。
+- [`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 只接受這個套件，43 與 44 模組套件都被拒絕。
+
+四個通話案例、號碼判定與錄製輸出見 [Asterisk README](../asterisk/README.md#45-module-package)。
+
+**部署順序：API 先設定對話快照加密金鑰，才可換用新套件。** 缺金鑰時，讀取帶有來電號碼的通話會回 503。步驟見 [PBX README](../../../../infra/gcp/voice-pbx/README.md#來電號碼的部署順序)。共用 dev 是否已有金鑰，本卡沒有查證。
+
+來源提交同樣只在本卡分支上，合併後的取回方式與前兩節相同，ref 改用本卡 PR 的編號。
+
+合併後把完整 SHA 與新套件雜湊回報 `VOICE-E2E-ASTERISK-001`、`VOICE-E2E-SCENARIO-001`、`VOICE-E2E-FAULT-001`、`VOICE-E2E-LIVE-PROVIDER-001` 與 `VCS-TELEPHONY-001`，並通知原卡 `VCS-LANGGEOQA-001`。這些卡須改用新套件，因為舊套件會被新的固定值拒絕。原卡已登錄的驗收證據綁定舊候選，不改寫。
+
 ## 寫入入口的離線核對
 
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-9` 從 `dev` 的 `e16eee0b5` 開始，新增 [`apply-config.mjs`](./apply-config.mjs)。

@@ -66,7 +66,8 @@ API 收到號碼就要加密保存聯絡人，因此須依序執行：
 3. 最後才換用新的 PBX 套件。
 
 順序顛倒時，凡是帶有來電號碼的通話，Worker 讀取通話（`GET /api/callcenter/voice/sessions/{id}`）都會得到
-503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED`，語音供應商因此不會接上。退回時只換回舊套件，
+503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED`。語音供應商收不到來電音訊，也無法轉接真人，通話等於中斷。
+這在隔離容器以新套件實測過，見 [Asterisk README](../../../tests/e2e/voice-audio/asterisk/README.md#the-callers-number)。退回時只換回舊套件，
 金鑰要保留，否則已加密的資料無法讀取。
 
 `deploy-dev.yml` 目前沒有設定這兩項。共用 dev 的 API 執行時是否已有金鑰，尚未查證。

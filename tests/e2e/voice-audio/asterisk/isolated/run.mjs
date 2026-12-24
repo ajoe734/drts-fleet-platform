@@ -830,11 +830,11 @@ function judgeCall(mode, { result, facts }) {
   );
   check(
     callerNumber?.sentToWorker === true,
-    "the PBX did not send the caller's number to the Worker",
+    "nothing shows that the caller's number reached the Worker",
   );
   check(
     callerNumber?.storedByApi === true,
-    "the API's call record does not have the caller's number",
+    "nothing shows that the API stored the caller's number",
   );
   const { state, dialogState, mediaState } = receipt?.afterHangup ?? {};
   check(

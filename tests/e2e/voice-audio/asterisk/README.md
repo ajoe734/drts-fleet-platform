@@ -365,7 +365,33 @@ After the last case the runner compares every listening socket and process with 
 
 #### Results
 
-The package was rebuilt when `bridge_holding.so` joined the module list. The 43-module record below stays as it was written.
+The package was rebuilt each time a module joined the list: `bridge_holding.so` for 44 modules, `res_pjsip_caller_id.so` for 45. The older records below stay as they were written.
+
+##### 45-module package
+
+Run for `DEV-FIX-B212534FDBDA69C5` on the development VM on 2026-12-24 at `12d868e6b`. `build-pbx.sh` made the package from source commit `d51047749`. It has 19,235,898 bytes and SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`. All cases pass.
+
+| Case                       | Result                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `refusal`                  | `build_rejected` without starting the binary, then `pre_start_rejected` for the missing module              |
+| Identity control           | 401 and 401                                                                                                 |
+| `completed`                | Lifecycle `pass`. 138 packets up and 82 down, none lost. 82 reply frames reached the caller                 |
+| `interrupted`              | Lifecycle `pass`. 76 packets up and 22 down, none lost. 22 reply frames reached the caller before the abort |
+| `no-return`                | RTP correlation fails with `rtp_pbx_to_ua_empty` alone, as intended. 304 packets up and 0 down, none lost   |
+| Caller's number            | `sentToWorker` and `storedByApi` are true in all three calls                                                |
+| Processes and sockets left | None                                                                                                        |
+
+- **Package.** Compared with the 44-module archive, it has one more file, `res_pjsip_caller_id.so`, and a different build manifest. Every other member is identical. Both builds gave the same archive.
+- **Old packages.** `verify_pbx.py` refuses the 43- and 44-module archives. Given the 44-module one, `run-isolated.sh` stops before it creates a directory.
+- **Calls.** The other points listed for the 43-module run hold for all three calls here. The last change to the handoff came 105 to 149 ms after the BYE.
+- **Number missing.** A diagnostic in a throwaway worktree changed what the runner saw. `completed` ran without `CALLERID(num)` in the dialplan, so both facts were false. In `interrupted` only `storedByApi` was forced to false, in `no-return` only `sentToWorker`. Each case failed on exactly those checks, and everything else in it still passed.
+- **Key missing.** A second diagnostic started the API without its key, see [the caller's number](#the-callers-number).
+
+The source commit and `12d868e6b` are on this card's branch only. After the squash merge, `git fetch origin refs/pull/<number of this card's PR>/head` brings them back.
+
+##### Recorded CLI output
+
+[`cli-output-22.12.0.json`](./cli-output-22.12.0.json) holds what the 45-module package printed in `completed` for `core show version`, `module show` and `timing test`. The other two calls printed the same. `module show` ends with `61 modules loaded`: the 45 in the package and 16 built in.
 
 ##### 44-module package
 
@@ -386,10 +412,6 @@ Run for `DEV-FIX-0F4CD98381F6E0FB` on the development VM on 2026-12-24 at `5e92e
 - **Dialling an agent.** A separate diagnostic, not a case of `run.mjs`, dialled a stand-in agent on loopback through the Worker's own `AriHttpClient`. The same package ran as built and with `noload=bridge_holding.so`. ARI answered 204 both times. With the module, the agent got the INVITE and its ringing came back as a `Dial` event. Without it, no INVITE was sent and the PBX logged `Could not create class stasis`. The agent never answered, so this does not show a connected handoff.
 
 The source commit and `5e92e9d96` are on this card's branch only. After the squash merge, `git fetch origin refs/pull/4462/head` brings them back.
-
-##### Recorded CLI output
-
-[`cli-output-22.12.0.json`](./cli-output-22.12.0.json) holds what the 44-module package printed in `completed` for `core show version`, `module show` and `timing test`. The other two calls printed the same. `module show` ends with `60 modules loaded`: the 44 in the package and 16 built in.
 
 ##### 43-module package
 
@@ -426,7 +448,7 @@ The first run, on 2026-12-23 at `16321ba83`, failed in every call. None of the c
 
 ##### The caller's number
 
-The number and the API's encryption key belong together. The runner sets `VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION` and `VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY` for the API. A diagnostic on 2026-12-24 left them out. The number then arrived and the call broke: the API answered 503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED` when the Worker read the session, so the provider never connected.
+The number and the API's encryption key belong together. The runner sets `VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION` and `VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY` for the API. A diagnostic on 2026-12-24 left them out and ran `completed` with the 45-module package. The API answered 503 `VOICE_CONTACT_REVISION_ENCRYPTION_UNCONFIGURED` each of the 13 times the Worker read the session. The provider got no audio from the caller, no handoff was made and the case failed.
 
 A deployment must therefore give the API its key before it gets this PBX package. The [PBX README](../../../../infra/gcp/voice-pbx/README.md) has the order. `deploy-dev.yml` sets neither variable. What the shared dev service has at run time was not checked.
 
