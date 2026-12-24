@@ -48,6 +48,7 @@ DEPLOY_CLOCK_SKEW_SECONDS = 30
 SUSPENDED_PROJECT = "nodal-alloy-503700-s3"
 
 UTC_TIMEZONES = frozenset({"UTC", "Etc/UTC", "GMT", "Etc/GMT"})
+SCHEDULER_USER_AGENT = "Google-Cloud-Scheduler"
 SCHEDULED_TASK_PATH_PREFIXES = (
     "/api/internal/scheduled-tasks/",
     "/internal/scheduled-tasks/",
@@ -128,6 +129,7 @@ class ExportFailure(DrillError):
         gcp_error_codes=None,
         denied_permissions=None,
         required_permission=None,
+        ineligible_scheduler_jobs=None,
     ):
         super().__init__(code)
         self.code = code
@@ -135,6 +137,7 @@ class ExportFailure(DrillError):
         self.gcp_error_codes = sorted(set(gcp_error_codes or ()))
         self.denied_permissions = sorted(set(denied_permissions or ()))
         self.required_permission = required_permission
+        self.ineligible_scheduler_jobs = list(ineligible_scheduler_jobs or ())
 
 
 def _fail(condition, code, **kwargs):
@@ -310,21 +313,43 @@ def _read_schedules(*, project, region):
     schedules = {}
     route_paths = set()
     intervals = []
+    ineligible_jobs = []
     for entry in raw_jobs:
         _fail(isinstance(entry, dict), "invalid_scheduler_jobs_response", denied_command=sanitized_cmd)
         raw_name = entry.get("name")
         match = name_prefix_re.fullmatch(raw_name) if isinstance(raw_name, str) else None
         _fail(match is not None, "invalid_scheduler_job_name", denied_command=sanitized_cmd)
         job_id = match.group(1)
-        if entry.get("state") != "ENABLED":
-            continue
         http_target = entry.get("httpTarget")
         if not isinstance(http_target, dict):
             continue
-        if http_target.get("httpMethod") != "POST":
-            continue
         route_path = _extract_route_path(http_target.get("uri"))
         if route_path is None:
+            continue
+        raw_state = entry.get("state")
+        raw_method = http_target.get("httpMethod")
+        if raw_state != "ENABLED" or raw_method != "POST":
+            safe_state = (
+                raw_state
+                if isinstance(raw_state, str) and IDENTIFIER_RE.fullmatch(raw_state)
+                else "UNKNOWN_STATE"
+            )
+            safe_method = (
+                raw_method
+                if isinstance(raw_method, str) and IDENTIFIER_RE.fullmatch(raw_method)
+                else "UNKNOWN_METHOD"
+            )
+            reasons = []
+            if raw_state != "ENABLED":
+                reasons.append("not_enabled")
+            if raw_method != "POST":
+                reasons.append("not_post")
+            ineligible_jobs.append({
+                "job_id": job_id,
+                "state": safe_state,
+                "http_method": safe_method,
+                "reasons": reasons,
+            })
             continue
         time_zone = entry.get("timeZone")
         _fail(time_zone in UTC_TIMEZONES, "unsupported_schedule_timezone", denied_command=sanitized_cmd)
@@ -336,6 +361,19 @@ def _read_schedules(*, project, region):
         schedules[job_id] = schedule_expr.strip()
         route_paths.add(route_path)
         intervals.append(parsed_cron["interval_seconds"])
+
+    if ineligible_jobs:
+        ineligible_jobs.sort(key=lambda item: item["job_id"])
+        failure_code = (
+            "scheduler_job_not_enabled"
+            if any("not_enabled" in item["reasons"] for item in ineligible_jobs)
+            else "scheduler_job_not_post"
+        )
+        raise ExportFailure(
+            failure_code,
+            denied_command=sanitized_cmd,
+            ineligible_scheduler_jobs=ineligible_jobs,
+        )
 
     _fail(len(schedules) > 0, "empty_scheduler_jobs", denied_command=sanitized_cmd)
     ordered_schedules = {job_id: schedules[job_id] for job_id in sorted(schedules.keys())}
@@ -394,19 +432,17 @@ def _read_deploy_run(*, deploy_run_id, repo, expected_workflow_name, expected_de
         raise ExportFailure("missing_deploy_job_record", denied_command=sanitized_cmd) from None
 
     steps = deploy_job.get("steps")
-    if isinstance(steps, list) and len(steps) > 0:
-        api_step = next(
-            (s for s in steps if isinstance(s, dict) and s.get("name") == "Deploy — api"),
-            None,
-        )
-        _fail(api_step is not None, "deploy_api_step_missing_or_failed", denied_command=sanitized_cmd)
-        _fail(api_step.get("conclusion") == "success", "deploy_api_step_missing_or_failed", denied_command=sanitized_cmd)
-        try:
-            deploy_start_utc, deploy_start_nanos = parse_utc_timestamp(api_step.get("startedAt"))
-        except DrillError:
-            raise ExportFailure("deploy_api_step_missing_or_failed", denied_command=sanitized_cmd) from None
-    else:
-        deploy_start_utc, deploy_start_nanos = job_started_utc, job_started_nanos
+    _fail(isinstance(steps, list) and len(steps) > 0, "missing_deploy_job_steps", denied_command=sanitized_cmd)
+    api_step = next(
+        (s for s in steps if isinstance(s, dict) and s.get("name") == "Deploy — api"),
+        None,
+    )
+    _fail(api_step is not None, "deploy_api_step_missing_or_failed", denied_command=sanitized_cmd)
+    _fail(api_step.get("conclusion") == "success", "deploy_api_step_missing_or_failed", denied_command=sanitized_cmd)
+    try:
+        deploy_start_utc, deploy_start_nanos = parse_utc_timestamp(api_step.get("startedAt"))
+    except DrillError:
+        raise ExportFailure("deploy_api_step_missing_or_failed", denied_command=sanitized_cmd) from None
 
     _fail(deploy_start_utc <= job_completed_utc, "invalid_deploy_window", denied_command=sanitized_cmd)
     return {
@@ -444,19 +480,37 @@ def _parse_revision_object(raw_rev, *, service):
 
     status = raw_rev.get("status") if isinstance(raw_rev.get("status"), dict) else {}
     conditions = status.get("conditions") if isinstance(status.get("conditions"), list) else []
-    is_ready = False
+    ready_cond = next(
+        (c for c in conditions if isinstance(c, dict) and c.get("type") == "Ready"),
+        None,
+    )
+    healthy_cond = next(
+        (c for c in conditions if isinstance(c, dict) and c.get("type") == "ContainerHealthy"),
+        None,
+    )
+    is_ready = bool(ready_cond and ready_cond.get("status") == "True")
+    ready_reason = ready_cond.get("reason") if isinstance(ready_cond, dict) else None
     ready_utc = None
     ready_nanos = ""
-    for cond in conditions:
-        if isinstance(cond, dict) and cond.get("type") == "Ready" and cond.get("status") == "True":
-            is_ready = True
-            ltt = cond.get("lastTransitionTime")
+    ready_time_source = None
+    if is_ready:
+        if ready_reason == "Retired":
+            if healthy_cond and healthy_cond.get("status") == "True":
+                ltt = healthy_cond.get("lastTransitionTime")
+                if isinstance(ltt, str) and ltt:
+                    try:
+                        ready_utc, ready_nanos = parse_utc_timestamp(ltt)
+                        ready_time_source = "ContainerHealthy"
+                    except DrillError:
+                        ready_utc, ready_nanos = None, ""
+        else:
+            ltt = ready_cond.get("lastTransitionTime")
             if isinstance(ltt, str) and ltt:
                 try:
                     ready_utc, ready_nanos = parse_utc_timestamp(ltt)
+                    ready_time_source = "Ready"
                 except DrillError:
                     ready_utc, ready_nanos = None, ""
-            break
 
     spec = raw_rev.get("spec") if isinstance(raw_rev.get("spec"), dict) else {}
     containers = spec.get("containers") if isinstance(spec.get("containers"), list) else []
@@ -487,6 +541,7 @@ def _parse_revision_object(raw_rev, *, service):
         "is_ready": is_ready,
         "ready_utc": ready_utc,
         "ready_nanos": ready_nanos,
+        "ready_time_source": ready_time_source,
         "image_digest": image_digest,
         "candidate_sha": candidate_sha,
     }
@@ -561,6 +616,7 @@ def _select_deploy_revisions(revisions, deploy_info, *, project, region, service
         rev
         for rev in revisions
         if rev["is_ready"]
+        and rev["created_utc"] < deploy_info["deploy_window_start_utc"]
         and rev["created_utc"] < deploy_revisions[0]["created_utc"]
         and rev["name"] != after_rev["name"]
     ]
@@ -578,10 +634,14 @@ def _select_deploy_revisions(revisions, deploy_info, *, project, region, service
     before_rev = rev_by_name[before_rev["name"]]
     after_rev = rev_by_name[after_rev["name"]]
 
-    if after_rev["ready_utc"] is not None and after_rev["ready_utc"] >= after_rev["created_utc"]:
-        restarted_utc, restarted_nanos = after_rev["ready_utc"], after_rev["ready_nanos"]
-    else:
-        restarted_utc, restarted_nanos = after_rev["created_utc"], after_rev["created_nanos"]
+    _fail(before_rev["is_ready"], "missing_before_revision_for_deploy")
+    _fail(after_rev["is_ready"], "missing_after_revision_for_deploy")
+    _fail(after_rev["ready_utc"] is not None, "missing_revision_ready_timestamp")
+    restarted_utc, restarted_nanos = after_rev["ready_utc"], after_rev["ready_nanos"]
+    _fail(
+        after_rev["created_utc"] <= restarted_utc <= deploy_info["deploy_window_end_utc"],
+        "revision_ready_outside_deploy_window",
+    )
 
     return before_rev, after_rev, restarted_utc, restarted_nanos, rev_by_name, [r["name"] for r in deploy_revisions]
 
@@ -708,6 +768,7 @@ def _read_and_sanitize_run_logs(
         f'AND resource.labels.service_name="{service}" '
         f'AND resource.labels.location="{region}" '
         f'AND httpRequest.requestMethod="POST" '
+        f'AND httpRequest.userAgent="{SCHEDULER_USER_AGENT}" '
         f'AND ({route_clauses}) '
         f'AND timestamp>="{window_start_iso}" '
         f'AND timestamp<="{window_end_iso}"'
@@ -745,6 +806,8 @@ def _read_and_sanitize_run_logs(
         http_req = record.get("httpRequest")
         _fail(isinstance(http_req, dict), "invalid_run_http_request", denied_command=sanitized_cmd)
         if http_req.get("requestMethod") != "POST":
+            continue
+        if http_req.get("userAgent") != SCHEDULER_USER_AGENT:
             continue
         req_url = http_req.get("requestUrl")
         if not isinstance(req_url, str) or not req_url:
@@ -936,6 +999,7 @@ def export_scheduler_restart(
         "deploy_window_start": deploy_info["deploy_window_start"],
         "deploy_window_end": deploy_info["deploy_window_end"],
         "restarted_at": restarted_at_iso,
+        "restarted_at_source": after_rev["ready_time_source"],
         "before_revision": before_rev["name"],
         "after_revision": after_rev["name"],
         "deploy_revisions": deploy_revision_names,
@@ -983,6 +1047,7 @@ def _build_failure_manifest(err, *, project, region, service, deploy_run_id):
         "gcp_error_codes": err.gcp_error_codes if isinstance(err, ExportFailure) else [],
         "denied_permissions": err.denied_permissions if isinstance(err, ExportFailure) else [],
         "required_permission": err.required_permission if isinstance(err, ExportFailure) else None,
+        "ineligible_scheduler_jobs": err.ineligible_scheduler_jobs if isinstance(err, ExportFailure) else [],
         "read_only_commands_only": True,
         "live_acceptance_status": "not_live_acceptance",
         "live_acceptance_notice": LIVE_ACCEPTANCE_NOTICE,
@@ -1040,6 +1105,12 @@ def main(argv=None):
             parts.append(f"command={failure['denied_command']}")
         if failure["denied_permissions"]:
             parts.append(f"permissions={','.join(failure['denied_permissions'])}")
+        if failure["ineligible_scheduler_jobs"]:
+            job_desc = ",".join(
+                f"{item['job_id']}(state={item['state']},http_method={item['http_method']})"
+                for item in failure["ineligible_scheduler_jobs"]
+            )
+            parts.append(f"ineligible_jobs={job_desc}")
         print("; ".join(parts) + "; no live acceptance.", file=sys.stderr)
         return 1
 

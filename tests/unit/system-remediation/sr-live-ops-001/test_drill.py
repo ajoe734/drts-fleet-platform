@@ -2201,7 +2201,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 "state": "PAUSED",
                 "schedule": "* * * * *",
                 "timeZone": "Etc/UTC",
-                "httpTarget": {"httpMethod": "POST", "uri": f"{origin}/api/internal/scheduled-tasks/paused"},
+                "httpTarget": {"httpMethod": "POST", "uri": f"{origin}/internal/maintenance/paused"},
             },
             {
                 "name": f"{base}/non-task-ignored-job",
@@ -2253,7 +2253,32 @@ class SchedulerRestartExportTest(unittest.TestCase):
             ],
         }
 
-    def _rev_obj(self, name, created_at, ready_at, digest, sha, *, ready=True):
+    def _rev_obj(self, name, created_at, ready_at, digest, sha, *, ready=True, retired_at=None):
+        is_retired = bool(ready and retired_at)
+        conditions = [
+            {
+                "type": "Ready",
+                "status": "True" if ready else "False",
+                "lastTransitionTime": retired_at if is_retired else ready_at,
+                **({"reason": "Retired"} if is_retired else {}),
+            },
+            {
+                "type": "Active",
+                "status": "False" if (is_retired or not ready) else "True",
+                "lastTransitionTime": retired_at if is_retired else ready_at,
+                **({"reason": "Retired"} if is_retired else {}),
+            },
+            {
+                "type": "ContainerHealthy",
+                "status": "True" if ready else "False",
+                "lastTransitionTime": ready_at,
+            },
+            {
+                "type": "ContainerReady",
+                "status": "True" if ready else "False",
+                "lastTransitionTime": created_at,
+            },
+        ]
         return {
             "metadata": {
                 "name": name,
@@ -2270,13 +2295,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
             },
             "status": {
                 "imageDigest": f"us-central1-docker.pkg.dev/{self.PROJECT}/drts/api@{digest}",
-                "conditions": [
-                    {
-                        "type": "Ready",
-                        "status": "True" if ready else "False",
-                        "lastTransitionTime": ready_at,
-                    }
-                ],
+                "conditions": conditions,
             },
         }
 
@@ -2288,6 +2307,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 "2026-12-20T12:00:25Z",
                 self.DIGEST_BEFORE,
                 self.SHA_BEFORE,
+                retired_at="2026-12-21T03:55:45Z",
             ),
             self._rev_obj(
                 self.REV_MID,
@@ -2295,6 +2315,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 "2026-12-21T03:55:45Z",
                 self.DIGEST_AFTER,
                 self.SHA_DEPLOY,
+                retired_at="2026-12-21T03:57:50Z",
             ),
             self._rev_obj(
                 self.REV_AFTER,
@@ -2302,6 +2323,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 self.RESTARTED_AT,
                 self.DIGEST_AFTER,
                 self.SHA_DEPLOY,
+                retired_at="2026-12-21T10:22:55Z",
             ),
         ]
 
@@ -2347,6 +2369,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                 },
                 "httpRequest": {
                     "requestMethod": "POST",
+                    "userAgent": "Google-Cloud-Scheduler",
                     "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
                     "status": 201,
                 },
@@ -2376,6 +2399,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                     },
                     "httpRequest": {
                         "requestMethod": "POST",
+                        "userAgent": "Google-Cloud-Scheduler",
                         "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.REMINDER_PATH}",
                         "status": 201,
                     },
@@ -2405,6 +2429,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
                     },
                     "httpRequest": {
                         "requestMethod": "POST",
+                        "userAgent": "Google-Cloud-Scheduler",
                         "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.EXPIRY_PATH}",
                         "status": 201,
                     },
@@ -2412,7 +2437,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
             t += dt.timedelta(minutes=1)
             idx += 1
 
-        # Add non-scheduler POST noise and OPTIONS preflight that must be dropped in memory.
+        # Add non-scheduler POST noise, OPTIONS preflight, and manual curl POST that must be dropped in memory.
         run_logs.append({
             "insertId": "noise-post-extra",
             "timestamp": "2026-12-21T04:00:10Z",
@@ -2427,6 +2452,7 @@ class SchedulerRestartExportTest(unittest.TestCase):
             },
             "httpRequest": {
                 "requestMethod": "POST",
+                "userAgent": "Google-Cloud-Scheduler",
                 "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}/extra-non-scheduler",
                 "status": 200,
             },
@@ -2445,8 +2471,28 @@ class SchedulerRestartExportTest(unittest.TestCase):
             },
             "httpRequest": {
                 "requestMethod": "OPTIONS",
+                "userAgent": "Google-Cloud-Scheduler",
                 "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
                 "status": 204,
+            },
+        })
+        run_logs.append({
+            "insertId": "noise-curl-401",
+            "timestamp": "2026-12-21T04:00:12Z",
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": self.PROJECT,
+                    "location": self.REGION,
+                    "service_name": self.SERVICE,
+                    "revision_name": self.REV_AFTER,
+                },
+            },
+            "httpRequest": {
+                "requestMethod": "POST",
+                "userAgent": "curl/8.5.0",
+                "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
+                "status": 401,
             },
         })
         return sched_logs, run_logs
@@ -2482,6 +2528,8 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertEqual(manifest["status"], "exported")
         self.assertEqual(manifest["before_revision"], self.REV_BEFORE)
         self.assertEqual(manifest["after_revision"], self.REV_AFTER)
+        self.assertEqual(manifest["restarted_at"], self.RESTARTED_AT)
+        self.assertEqual(manifest["restarted_at_source"], "ContainerHealthy")
         self.assertEqual(manifest["deploy_revisions"], [self.REV_MID, self.REV_AFTER])
         self.assertEqual(manifest["live_acceptance_status"], "not_live_acceptance")
         self.assertEqual(
@@ -2507,11 +2555,26 @@ class SchedulerRestartExportTest(unittest.TestCase):
                     msg=f"Unexpected mutating token {forbidden!r} in {joined!r}",
                 )
 
-        # Noise POST and OPTIONS entries must have been excluded in memory.
-        run_export = json.loads((self.out_dir / "run-requests.json").read_text())
+        # Cloud Run logging query must filter by Google-Cloud-Scheduler userAgent.
+        run_log_calls = [
+            c for c in calls
+            if c["tool"] == "gcloud"
+            and c["args"][:2] == ["logging", "read"]
+            and 'resource.type="cloud_run_revision"' in c["args"][2]
+        ]
+        self.assertEqual(len(run_log_calls), 1)
+        self.assertIn('httpRequest.userAgent="Google-Cloud-Scheduler"', run_log_calls[0]["args"][2])
+
+        # Noise POST, OPTIONS, and manual curl POST entries must have been excluded in memory,
+        # and userAgent must never be persisted in the exported file.
+        run_export_text = (self.out_dir / "run-requests.json").read_text()
+        self.assertNotIn("userAgent", run_export_text)
+        self.assertNotIn("Google-Cloud-Scheduler", run_export_text)
+        run_export = json.loads(run_export_text)
         run_ids = {r["insertId"] for r in run_export}
         self.assertNotIn("noise-post-extra", run_ids)
         self.assertNotIn("noise-options", run_ids)
+        self.assertNotIn("noise-curl-401", run_ids)
 
         # Feed exported files directly into unchanged assess_scheduler_restart.py.
         assessment = scheduler_restart.assess_files(
@@ -2891,6 +2954,8 @@ class SchedulerRestartExportTest(unittest.TestCase):
             "iam.gserviceaccount.com",
             "passenger@example.test",
             "0912-345-678",
+            "userAgent",
+            "Google-Cloud-Scheduler",
         ):
             self.assertNotIn(forbidden, all_text, msg=f"Forbidden string leaked: {forbidden}")
 
@@ -2948,6 +3013,455 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertIn("ci-integ", wf["jobs"])
         self.assertIn("readonly_scheduler_restart_export", job["if"])
         self.assertNotIn("readonly_scheduler_restart_export", json.dumps(wf["jobs"]["candidate"]))
+
+    def test_f1_f3_retired_and_active_ready_timestamps_and_window_bounds(self):
+        # Active (non-retired) revision uses Ready.lastTransitionTime.
+        state = self._base_state()
+        state["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER,
+            "2026-12-21T03:57:35Z",
+            self.RESTARTED_AT,
+            self.DIGEST_AFTER,
+            self.SHA_DEPLOY,
+            retired_at=None,
+        )
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["restarted_at"], self.RESTARTED_AT)
+        self.assertEqual(manifest["restarted_at_source"], "Ready")
+
+        # Retired revision uses ContainerHealthy.lastTransitionTime (not Retired Ready timestamp).
+        state = self._base_state()
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["restarted_at"], self.RESTARTED_AT)
+        self.assertEqual(manifest["restarted_at_source"], "ContainerHealthy")
+
+        failure_cases = []
+
+        # Retired revision missing ContainerHealthy condition.
+        s_retired_no_ch = self._base_state()
+        s_retired_no_ch["run_revisions_list"]["stdout"][2]["status"]["conditions"] = [
+            c for c in s_retired_no_ch["run_revisions_list"]["stdout"][2]["status"]["conditions"]
+            if c["type"] != "ContainerHealthy"
+        ]
+        failure_cases.append(("retired_missing_container_healthy", s_retired_no_ch, "missing_revision_ready_timestamp"))
+
+        # Retired revision with ContainerHealthy status=False.
+        s_retired_ch_false = self._base_state()
+        for c in s_retired_ch_false["run_revisions_list"]["stdout"][2]["status"]["conditions"]:
+            if c["type"] == "ContainerHealthy":
+                c["status"] = "False"
+        failure_cases.append(("retired_container_healthy_false", s_retired_ch_false, "missing_revision_ready_timestamp"))
+
+        # Retired revision with ContainerHealthy missing lastTransitionTime.
+        s_retired_ch_no_ltt = self._base_state()
+        for c in s_retired_ch_no_ltt["run_revisions_list"]["stdout"][2]["status"]["conditions"]:
+            if c["type"] == "ContainerHealthy":
+                c.pop("lastTransitionTime")
+        failure_cases.append(("retired_container_healthy_no_ltt", s_retired_ch_no_ltt, "missing_revision_ready_timestamp"))
+
+        # Active revision missing Ready.lastTransitionTime (F3 P3).
+        s_active_no_ltt = self._base_state()
+        active_rev = self._rev_obj(
+            self.REV_AFTER,
+            "2026-12-21T03:57:35Z",
+            self.RESTARTED_AT,
+            self.DIGEST_AFTER,
+            self.SHA_DEPLOY,
+            retired_at=None,
+        )
+        active_rev["status"]["conditions"][0].pop("lastTransitionTime")
+        s_active_no_ltt["run_revisions_list"]["stdout"][2] = active_rev
+        failure_cases.append(("active_ready_no_ltt", s_active_no_ltt, "missing_revision_ready_timestamp"))
+
+        # Active revision Ready timestamp after deploy job ended (F1 P3b).
+        s_active_late = self._base_state()
+        s_active_late["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER,
+            "2026-12-21T03:57:35Z",
+            "2026-12-21T04:20:00Z",
+            self.DIGEST_AFTER,
+            self.SHA_DEPLOY,
+            retired_at=None,
+        )
+        failure_cases.append(("active_ready_after_deploy_end", s_active_late, "revision_ready_outside_deploy_window"))
+
+        # Retired revision ContainerHealthy timestamp after deploy job ended.
+        s_retired_late = self._base_state()
+        s_retired_late["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER,
+            "2026-12-21T03:57:35Z",
+            "2026-12-21T04:20:00Z",
+            self.DIGEST_AFTER,
+            self.SHA_DEPLOY,
+            retired_at="2026-12-21T10:22:55Z",
+        )
+        failure_cases.append(("retired_healthy_after_deploy_end", s_retired_late, "revision_ready_outside_deploy_window"))
+
+        # Ready timestamp earlier than creationTimestamp.
+        s_before_created = self._base_state()
+        s_before_created["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER,
+            "2026-12-21T03:57:35Z",
+            "2026-12-21T03:57:00Z",
+            self.DIGEST_AFTER,
+            self.SHA_DEPLOY,
+            retired_at=None,
+        )
+        failure_cases.append(("ready_before_created", s_before_created, "revision_ready_outside_deploy_window"))
+
+        # Deploy job with empty steps list (F3 P2).
+        s_empty_steps = self._base_state()
+        s_empty_steps["gh_run_view"]["stdout"]["jobs"][1]["steps"] = []
+        failure_cases.append(("deploy_job_empty_steps", s_empty_steps, "missing_deploy_job_steps"))
+
+        # Deploy job missing steps key (F3 P2b).
+        s_no_steps = self._base_state()
+        s_no_steps["gh_run_view"]["stdout"]["jobs"][1].pop("steps")
+        failure_cases.append(("deploy_job_no_steps", s_no_steps, "missing_deploy_job_steps"))
+
+        for label, bad_state, expected_code in failure_cases:
+            with self.subTest(case=label):
+                self._write_state(bad_state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_code, stderr)
+                self.assertFalse((self.out_dir / "restart-receipt.json").exists())
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["failure_code"], expected_code)
+
+    def test_f2_manual_curl_post_excluded_from_run_corroboration(self):
+        # P1: no Scheduler POST reaches REV_AFTER; only one manual curl/8.5.0 401 POST does.
+        state = self._base_state()
+        kept_runs = [
+            r for r in state["run_logs"]["stdout"]
+            if r["resource"]["labels"]["revision_name"] != self.REV_AFTER
+        ]
+        kept_runs.append({
+            "insertId": "manual-curl",
+            "timestamp": "2026-12-21T04:10:07Z",
+            "resource": {
+                "type": "cloud_run_revision",
+                "labels": {
+                    "project_id": self.PROJECT,
+                    "location": self.REGION,
+                    "service_name": self.SERVICE,
+                    "revision_name": self.REV_AFTER,
+                },
+            },
+            "httpRequest": {
+                "requestMethod": "POST",
+                "userAgent": "curl/8.5.0",
+                "requestUrl": f"https://drts-dev-api-fake.a.run.app{self.MAIL_PATH}",
+                "status": 401,
+            },
+        })
+        state["run_logs"]["stdout"] = kept_runs
+        self._write_state(state)
+        self._reset_log()
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        run_log_calls = [
+            c for c in self._calls()
+            if c["tool"] == "gcloud"
+            and c["args"][:2] == ["logging", "read"]
+            and 'resource.type="cloud_run_revision"' in c["args"][2]
+        ]
+        self.assertEqual(len(run_log_calls), 1)
+        self.assertIn('httpRequest.userAgent="Google-Cloud-Scheduler"', run_log_calls[0]["args"][2])
+        run_export_text = (self.out_dir / "run-requests.json").read_text()
+        self.assertNotIn("manual-curl", run_export_text)
+        self.assertNotIn("userAgent", run_export_text)
+        # In-process verification of POST-only and exact-route filtering as well.
+        state_noise = self._base_state()
+        self._write_state(state_noise)
+        rc_noise, _, stderr_noise = self._run_export()
+        self.assertEqual(rc_noise, 0, msg=stderr_noise)
+        noise_ids = {r["insertId"] for r in json.loads((self.out_dir / "run-requests.json").read_text())}
+        self.assertNotIn("noise-post-extra", noise_ids)
+        self.assertNotIn("noise-options", noise_ids)
+        self.assertNotIn("noise-curl-401", noise_ids)
+        # Re-run P1 state so the assessment below inspects P1's output.
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        assessment = scheduler_restart.assess_files(
+            scheduler_export=self.out_dir / "scheduler-attempts.json",
+            run_export=self.out_dir / "run-requests.json",
+            schedules_file=self.out_dir / "schedules.json",
+            revision_map_file=self.out_dir / "revision-map.json",
+            restart_receipt_file=self.out_dir / "restart-receipt.json",
+            window_start=manifest["window_start"],
+            window_end=manifest["window_end"],
+            scheduler_limit=manifest["scheduler_limit"],
+            run_limit=manifest["run_limit"],
+        )
+        self.assertEqual(assessment["cloud_run"]["revision_corroboration"]["status"], "mismatch")
+        self.assertIn(
+            "receipt_after_revision_not_observed",
+            assessment["cloud_run"]["revision_corroboration"]["reasons"],
+        )
+        self.assertEqual(assessment["verdict"], "restart_not_established")
+
+        # When all run logs are non-Scheduler userAgent (curl or missing), export fails closed.
+        for label, bad_ua in (("curl", "curl/8.5.0"), ("missing", None)):
+            with self.subTest(only_ua=label):
+                state = self._base_state()
+                for rec in state["run_logs"]["stdout"]:
+                    if bad_ua is None:
+                        rec["httpRequest"].pop("userAgent", None)
+                    else:
+                        rec["httpRequest"]["userAgent"] = bad_ua
+                self._write_state(state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn("empty_run_export", stderr)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+    def test_f4_ineligible_scheduled_task_jobs_fail_closed_with_job_and_state(self):
+        for bad_state in ("PAUSED", "DISABLED", "UPDATE_FAILED"):
+            with self.subTest(state=bad_state):
+                state = self._base_state()
+                state["scheduler_jobs_list"]["stdout"][2]["state"] = bad_state
+                self._write_state(state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn("scheduler_job_not_enabled", stderr)
+                self.assertIn(self.EXPIRY_JOB, stderr)
+                self.assertIn(bad_state, stderr)
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["failure_code"], "scheduler_job_not_enabled")
+                self.assertEqual(
+                    manifest["ineligible_scheduler_jobs"],
+                    [{
+                        "job_id": self.EXPIRY_JOB,
+                        "state": bad_state,
+                        "http_method": "POST",
+                        "reasons": ["not_enabled"],
+                    }],
+                )
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+        # Non-POST scheduled-tasks job fails closed with job name and method.
+        state = self._base_state()
+        state["scheduler_jobs_list"]["stdout"][2]["httpTarget"]["httpMethod"] = "GET"
+        self._write_state(state)
+        self._seed_stale_files()
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        self.assertIn("scheduler_job_not_post", stderr)
+        self.assertIn(self.EXPIRY_JOB, stderr)
+        self.assertIn("GET", stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["failure_code"], "scheduler_job_not_post")
+        self.assertEqual(
+            manifest["ineligible_scheduler_jobs"],
+            [{
+                "job_id": self.EXPIRY_JOB,
+                "state": "ENABLED",
+                "http_method": "GET",
+                "reasons": ["not_post"],
+            }],
+        )
+        for name in scheduler_export.STALE_DATA_FILENAMES:
+            self.assertFalse((self.out_dir / name).exists())
+
+        # Malformed secret-bearing state value is masked to UNKNOWN_STATE.
+        state = self._base_state()
+        state["scheduler_jobs_list"]["stdout"][2]["state"] = "https://secret@bad.invalid"
+        self._write_state(state)
+        rc, stdout, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["failure_code"], "scheduler_job_not_enabled")
+        self.assertEqual(manifest["ineligible_scheduler_jobs"][0]["state"], "UNKNOWN_STATE")
+        self.assertNotIn("secret", stdout + stderr + json.dumps(manifest))
+
+    def test_f5_interim_old_sha_revision_during_deploy_not_selected_as_before_revision(self):
+        # P5: interim secret-release revision created after Deploy — api startedAt (03:55:01Z)
+        # carrying SHA_BEFORE must not be chosen as before_revision.
+        interim = self._rev_obj(
+            "drts-dev-api-00211-aa0",
+            "2026-12-21T03:55:08Z",
+            "2026-12-21T03:55:15Z",
+            self.DIGEST_AFTER,
+            self.SHA_BEFORE,
+            retired_at="2026-12-21T03:55:45Z",
+        )
+        state = self._base_state()
+        state["run_revisions_list"]["stdout"].insert(1, interim)
+        self._write_state(state)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["before_revision"], self.REV_BEFORE)
+        self.assertEqual(manifest["after_revision"], self.REV_AFTER)
+        assessment = scheduler_restart.assess_files(
+            scheduler_export=self.out_dir / "scheduler-attempts.json",
+            run_export=self.out_dir / "run-requests.json",
+            schedules_file=self.out_dir / "schedules.json",
+            revision_map_file=self.out_dir / "revision-map.json",
+            restart_receipt_file=self.out_dir / "restart-receipt.json",
+            window_start=manifest["window_start"],
+            window_end=manifest["window_end"],
+            scheduler_limit=manifest["scheduler_limit"],
+            run_limit=manifest["run_limit"],
+        )
+        self.assertEqual(assessment["verdict"], "restart_continuity_observed")
+        self.assertEqual(assessment["cloud_run"]["revision_corroboration"]["status"], "corroborated")
+
+        # When only the interim revision exists (none strictly before Deploy — api startedAt), fail closed.
+        state = self._base_state()
+        state["run_revisions_list"]["stdout"] = [interim] + state["run_revisions_list"]["stdout"][1:]
+        self._write_state(state)
+        self._seed_stale_files()
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        self.assertIn("missing_before_revision_for_deploy", stderr)
+        self.assertFalse((self.out_dir / "restart-receipt.json").exists())
+
+    def test_f6_deploy_revision_timezone_and_gh_permission_rejection_guards(self):
+        cases = []
+
+        # 1) databaseId mismatch
+        s_dbid = self._base_state()
+        s_dbid["gh_run_view"]["stdout"]["databaseId"] = 99999999999
+        cases.append(("dbid_mismatch", s_dbid, "missing_deploy_run_record"))
+
+        # 2) workflowName mismatch
+        s_wf = self._base_state()
+        s_wf["gh_run_view"]["stdout"]["workflowName"] = "CI"
+        cases.append(("workflow_name_mismatch", s_wf, "unexpected_deploy_workflow"))
+
+        # 3) Deploy services job failed even though top-level run says success
+        s_job_fail = self._base_state()
+        s_job_fail["gh_run_view"]["stdout"]["jobs"][1]["conclusion"] = "failure"
+        cases.append(("deploy_job_conclusion_failure", s_job_fail, "deploy_job_not_succeeded"))
+
+        # 4) Deploy — api step failed even though job says success
+        s_step_fail = self._base_state()
+        s_step_fail["gh_run_view"]["stdout"]["jobs"][1]["steps"][0]["conclusion"] = "failure"
+        cases.append(("api_step_conclusion_failure", s_step_fail, "deploy_api_step_missing_or_failed"))
+
+        # 5) Revisions in deploy window have wrong candidate SHA
+        s_rev_sha = self._base_state()
+        s_rev_sha["run_revisions_list"]["stdout"][1] = self._rev_obj(
+            self.REV_MID, "2026-12-21T03:55:20Z", "2026-12-21T03:55:45Z", self.DIGEST_AFTER, self.SHA_BEFORE,
+        )
+        s_rev_sha["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER, "2026-12-21T03:57:35Z", self.RESTARTED_AT, self.DIGEST_AFTER, self.SHA_BEFORE,
+        )
+        cases.append(("rev_sha_mismatch", s_rev_sha, "missing_after_revision_for_deploy"))
+
+        # 6) Revision with deploy SHA was created outside the deploy window
+        s_rev_win = self._base_state()
+        s_rev_win["run_revisions_list"]["stdout"][1] = self._rev_obj(
+            self.REV_MID, "2026-12-21T05:30:00Z", "2026-12-21T05:30:20Z", self.DIGEST_AFTER, self.SHA_DEPLOY,
+        )
+        s_rev_win["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER, "2026-12-21T05:35:00Z", "2026-12-21T05:35:20Z", self.DIGEST_AFTER, self.SHA_DEPLOY,
+        )
+        cases.append(("rev_outside_deploy_window", s_rev_win, "missing_after_revision_for_deploy"))
+
+        # 7) After revisions in deploy window are not Ready
+        s_rev_not_ready_after = self._base_state()
+        s_rev_not_ready_after["run_revisions_list"]["stdout"][1] = self._rev_obj(
+            self.REV_MID, "2026-12-21T03:55:20Z", "2026-12-21T03:55:45Z", self.DIGEST_AFTER, self.SHA_DEPLOY, ready=False,
+        )
+        s_rev_not_ready_after["run_revisions_list"]["stdout"][2] = self._rev_obj(
+            self.REV_AFTER, "2026-12-21T03:57:35Z", self.RESTARTED_AT, self.DIGEST_AFTER, self.SHA_DEPLOY, ready=False,
+        )
+        cases.append(("rev_not_ready_after", s_rev_not_ready_after, "missing_after_revision_for_deploy"))
+
+        # 8) Only revision before deploy window is not Ready
+        s_rev_not_ready_before = self._base_state()
+        s_rev_not_ready_before["run_revisions_list"]["stdout"][0] = self._rev_obj(
+            self.REV_BEFORE, "2026-12-20T12:00:00Z", "2026-12-20T12:00:25Z", self.DIGEST_BEFORE, self.SHA_BEFORE, ready=False,
+        )
+        cases.append(("rev_not_ready_before", s_rev_not_ready_before, "missing_before_revision_for_deploy"))
+
+        # 9) Non-UTC schedule timezone rejected
+        s_tz = self._base_state()
+        s_tz["scheduler_jobs_list"]["stdout"][0]["timeZone"] = "Asia/Taipei"
+        cases.append(("non_utc_timezone", s_tz, "unsupported_schedule_timezone"))
+
+        for label, bad_state, expected_code in cases:
+            with self.subTest(case=label):
+                self._write_state(bad_state)
+                self._seed_stale_files()
+                rc, _, stderr = self._run_export()
+                self.assertEqual(rc, 1)
+                self.assertIn(expected_code, stderr)
+                self.assertFalse((self.out_dir / "restart-receipt.json").exists())
+                manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                self.assertEqual(manifest["failure_code"], expected_code)
+                for name in scheduler_export.STALE_DATA_FILENAMES:
+                    self.assertFalse((self.out_dir / name).exists())
+
+        # 10) gh permission denied reports actions:read without leaking secrets
+        s_gh_perm = self._base_state()
+        s_gh_perm["gh_run_view"] = {
+            "rc": 1,
+            "stderr": "HTTP 403: Resource not accessible by integration (forbidden) token=TOP-SECRET-GH",
+        }
+        self._write_state(s_gh_perm)
+        self._seed_stale_files()
+        rc, stdout, stderr = self._run_export()
+        self.assertEqual(rc, 1)
+        manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+        self.assertEqual(manifest["failure_code"], "permission_denied")
+        self.assertIn("gh run view", manifest["denied_command"])
+        self.assertEqual(manifest["denied_permissions"], ["actions:read"])
+        self.assertIn("actions:read", stderr)
+        self.assertNotIn("TOP-SECRET-GH", stdout + stderr + json.dumps(manifest))
+        for name in scheduler_export.STALE_DATA_FILENAMES:
+            self.assertFalse((self.out_dir / name).exists())
+
+        # 11) Non-Ready newer revisions are skipped in favor of the latest Ready revision
+        #     (catches removing is_ready from list selection even with post-describe defense-in-depth).
+        s_skip_after = self._base_state()
+        s_skip_after["run_revisions_list"]["stdout"].append(
+            self._rev_obj(
+                "drts-dev-api-00213-ddd",
+                "2026-12-21T03:58:00Z",
+                "2026-12-21T03:58:10Z",
+                self.DIGEST_AFTER,
+                self.SHA_DEPLOY,
+                ready=False,
+            )
+        )
+        self._write_state(s_skip_after)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        self.assertEqual(json.loads((self.out_dir / "export-manifest.json").read_text())["after_revision"], self.REV_AFTER)
+
+        s_skip_before = self._base_state()
+        s_skip_before["run_revisions_list"]["stdout"].insert(
+            1,
+            self._rev_obj(
+                "drts-dev-api-00210-zzz",
+                "2026-12-20T13:00:00Z",
+                "2026-12-20T13:00:25Z",
+                self.DIGEST_BEFORE,
+                self.SHA_BEFORE,
+                ready=False,
+            ),
+        )
+        self._write_state(s_skip_before)
+        rc, _, stderr = self._run_export()
+        self.assertEqual(rc, 0, msg=stderr)
+        self.assertEqual(json.loads((self.out_dir / "export-manifest.json").read_text())["before_revision"], self.REV_BEFORE)
 
 
 if __name__ == "__main__":
