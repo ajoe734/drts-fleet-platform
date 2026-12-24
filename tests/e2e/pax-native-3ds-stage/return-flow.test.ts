@@ -23,7 +23,7 @@ import { Socket, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { PassengerPaymentMethod } from "@drts/contracts";
-import { chromium, type Page } from "@playwright/test";
+import type { Dialog, Page } from "@playwright/test";
 import { cleanup, render, within } from "@testing-library/react";
 import { NextRequest } from "next/server";
 import { createElement, useEffect, type ComponentType } from "react";
@@ -51,7 +51,6 @@ import {
   assertCandidateCheckout,
   assertReturnPage,
   assertStageEndpoints,
-  SimulatedEcpay,
   buildReceipt,
   cancelStageThreeD,
   connectPassenger,
@@ -895,65 +894,69 @@ describe("the Playwright entry point", () => {
   }, 180_000);
 });
 
-describe("cancelling on the 3DS page, in headless Chromium", () => {
-  const ORDER_RESULT = "http://127.0.0.1:9/order-result";
-  const simulated = new SimulatedEcpay(simulatedMerchant());
-  simulated.pending = {
-    memberId: "M1",
-    tradeNo: "T1",
-    orderResultUrl: ORDER_RESULT,
-  };
+describe("cancelStageThreeD, against a stand-in page", () => {
+  type Handler = (dialog: Dialog) => Promise<void>;
 
-  /** Serves `html` and records the OrderResultURL form the page posts. */
-  async function withPage(
-    html: string,
-    body: (page: Page, posts: string[]) => Promise<void>,
-  ) {
-    const browser = await chromium.launch();
-    try {
-      const page = await (await browser.newContext()).newPage();
-      const posts: string[] = [];
-      await page.route("http://stage.test/**", (route) =>
-        route.fulfill({ contentType: "text/html; charset=utf-8", body: html }),
-      );
-      await page.route(ORDER_RESULT, (route) => {
-        posts.push(route.request().postData() ?? "");
-        return route.fulfill({ contentType: "text/html", body: "captured" });
-      });
-      await page.goto("http://stage.test/ThreeD/Verify");
-      await body(page, posts);
-    } finally {
-      await browser.close();
-    }
+  /** A Page whose cancel link is present or not, and which raises `dialogs` on click. */
+  function fakePage(options: { link: boolean; dialogs: string[] }) {
+    let handler: Handler | null = null;
+    const accepted: string[] = [];
+    const page = {
+      on: (_event: string, h: Handler) => {
+        handler = h;
+      },
+      off: () => {
+        handler = null;
+      },
+      waitForTimeout: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+      getByText: () => ({
+        first: () => ({
+          waitFor: async () => {
+            if (!options.link) throw new Error("timeout");
+          },
+          click: async () => {
+            for (const type of options.dialogs)
+              await handler?.({
+                type: () => type,
+                accept: async () => {
+                  accepted.push(type);
+                },
+              } as unknown as Dialog);
+          },
+        }),
+      }),
+    } as unknown as Page;
+    return { page, accepted, isListening: () => handler !== null };
   }
 
-  it("accepts the confirm dialog and sends the cancel form", async () => {
-    await withPage(simulated.threeDPage(), async (page, posts) => {
-      await expect(cancelStageThreeD(page)).resolves.toEqual({
-        dialogType: "confirm",
-      });
-      await expect.poll(() => posts.length).toBe(1);
+  it("accepts the confirm dialog and reports it", async () => {
+    const fake = fakePage({ link: true, dialogs: ["confirm"] });
+    await expect(cancelStageThreeD(fake.page)).resolves.toEqual({
+      dialogType: "confirm",
     });
-  }, 60_000);
+    expect(fake.accepted).toEqual(["confirm"]);
+    expect(fake.isListening()).toBe(false);
+  });
 
-  it("fails, and sends nothing, when there is no cancel link", async () => {
-    await withPage("<a href='#'>取消</a>", async (page, posts) => {
-      await expect(cancelStageThreeD(page, 1_500)).rejects.toThrow(
-        "cancel_button_not_found",
-      );
-      expect(posts).toEqual([]);
-    });
-  }, 60_000);
-
-  it("fails when the link opens no confirm dialog", async () => {
-    await withPage(
-      "<a href='#' onclick=\"document.title='x'\">取消(Cancel)</a>",
-      async (page, posts) => {
-        await expect(cancelStageThreeD(page, 1_500)).rejects.toThrow(
-          "cancel_confirmation_not_accepted",
-        );
-        expect(posts).toEqual([]);
-      },
+  it("fails when the cancel link is not found", async () => {
+    const fake = fakePage({ link: false, dialogs: [] });
+    await expect(cancelStageThreeD(fake.page, 200)).rejects.toThrow(
+      "cancel_button_not_found",
     );
-  }, 60_000);
+    expect(fake.isListening()).toBe(false);
+  });
+
+  it("fails when no dialog appears", async () => {
+    const fake = fakePage({ link: true, dialogs: [] });
+    await expect(cancelStageThreeD(fake.page, 300)).rejects.toThrow(
+      "cancel_confirmation_not_accepted",
+    );
+  });
+
+  it("does not count an alert as the confirmation", async () => {
+    const fake = fakePage({ link: true, dialogs: ["alert"] });
+    await expect(cancelStageThreeD(fake.page, 300)).rejects.toThrow(
+      "cancel_confirmation_not_accepted",
+    );
+  });
 });

@@ -70,8 +70,10 @@ Run the rehearsal on the merge commit first. The Stage run needs its own approva
   cancel run of PAX-PAYMENT-CORE-20261009, `cancel-run2`). The check registers its dialog handler before the click,
   because Playwright dismisses an unhandled dialog and nothing would be cancelled. It fails with `cancel_button_not_found`
   or `cancel_confirmation_not_accepted` rather than counting a cancel that did not happen. The simulated page uses the
-  same label and dialog. DEV-FIX-5936625E75329CCE made this change with no new Stage run; the PostgreSQL rehearsal was
-  not run on this machine.
+  same label and dialog. DEV-FIX-5936625E75329CCE made this change with no new Stage run. Offline cases use a stand-in Page. The three
+  headless-Chromium cases against the simulated page live in `stage-return.acceptance.ts` and run only with
+  `PAX_NATIVE_3DS_STAGE_RUN=rehearsal pnpm exec playwright test -c playwright.pax-native-3ds-stage.config.ts -g "cancelling on the 3DS page"`,
+  because the root vitest jobs install no browser.
 - **Not yet known:** whether Stage accepts the `.invalid` notice address. If no form comes back within 20 seconds of a
   confirmed cancel, the check closes the browser, as a passenger would.
 - **Masking:** the receipt is withheld, and the run fails, if it holds a key, token, full card number, ECPay URL or

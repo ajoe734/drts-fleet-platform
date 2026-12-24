@@ -939,8 +939,10 @@ export async function cancelStageThreeD(
   let dialogType: string | null = null;
   let accepted = false;
   const onDialog = async (dialog: Dialog) => {
-    dialogType = dialog.type();
+    const type = dialog.type();
     await dialog.accept();
+    if (type !== "confirm") return;
+    dialogType = type;
     accepted = true;
   };
   page.on("dialog", onDialog);
