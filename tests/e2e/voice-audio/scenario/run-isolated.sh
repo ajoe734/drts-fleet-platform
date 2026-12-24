@@ -42,6 +42,7 @@ if [[ ${1-} != --inside ]]; then
       git init -q /work/src
       cd /work/src
       git sparse-checkout set tests/e2e/voice-audio tests/fixtures infra/gcp/voice-pbx/lib \
+        operations/verification/voice-pbx-release-build \
         tools/voice-d2-live-provider apps/api/src/common \
         apps/voice-media-worker/src packages/contracts/src
       git fetch -q --depth 1 file:///git "$VOICE_SPIKE_CANDIDATE_SHA"
@@ -61,8 +62,7 @@ if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then
   echo "Expected a namespace with only loopback and no route." >&2
   exit 1
 fi
-python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py "$evidence" \
-  --candidate-sha "$VOICE_SPIKE_CANDIDATE_SHA" --pbx-package /drts-pbx.tar.gz --preflight-package-only
+python3 -B tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py /drts-pbx.tar.gz >"$evidence/pbx-package.json"
 
 asterisk() {
   LD_LIBRARY_PATH=$stage/opt/drts-pbx/lib timeout -k 2s "$1" \
