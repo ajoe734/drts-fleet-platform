@@ -75,6 +75,13 @@ API 收到號碼就要加密保存聯絡人，因此須依序執行：
 號碼取自 INVITE 的 `From`。範本沒有開啟 `trust_id_inbound`，所以不採用 `P-Asserted-Identity` 與
 `Remote-Party-ID`。範本也沒有開啟 `send_pai` 或 `send_rpid`，因此這個模組不會在撥出的 INVITE 加上這兩個標頭。
 
+撥給席位的 INVITE 則會改變：`From` 由匿名變成乘客號碼，與 `send_pai`、`send_rpid` 無關。Worker 撥席位時帶入來電通道，
+PBX 把來電身分複製到席位通道，再寫進 `From`。換用新套件後，乘客號碼會出現在席位端的 SIP 信令與封包。
+實測結果與原始碼位置見 [SIP UA preflight README](../../../tests/e2e/voice-audio/sip-ua-preflight/README.md#模組清單更新為-45-個)。
+
+以下由原始碼推論，尚未實測：席位端點若經外部線路，對方收到的 `From` 也是乘客號碼，除非該端點設了 `from_user`
+（Asterisk 22.12.0 `res/res_pjsip_session.c:1759–1763`）。範本的 `carrier-trunk` 沒有設定 `from_user`。
+
 ## 秘密處理
 
 所有範本中的密碼欄位渲染為固定字面字串 `${SECRET:<key>}`（例如 `${SECRET:ariPassword}`），
