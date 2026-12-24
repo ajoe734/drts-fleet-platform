@@ -12,7 +12,7 @@
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
 - 來電者使用容器內的 MeloTTS。十二個分支必須先通過 PCMU 來回辨識，再連線給模型。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
-- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及兩條 Vertex 連線（含獨立確認）。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
+- Cloud Run Job 限 `drts-dev-devcc-20260825`、`us-central1` 和 Vertex `gemini-live-2.5-flash-native-audio`。兩通各限 235 秒、10 個來電者回合及四條 Vertex 連線：主對話一條，每次回答覆誦各一條獨立判斷，最多三條。只允許 PR 自動觸發的首次嘗試，不重跑 Job。
 - 只收 `full-booking-<run_id>-<head_sha>/receipt.json`。檢視 `caller.checks`、`stall_code`、`stage`、`diagnostics.codes`、`diagnostics.issues`、`api`、`tools`、`session`、`final_session`、`usage`、`counts` 與雙向媒體摘要。Call-ID 為本次合成 SIP UUID，其他關聯識別碼雜湊。未收到 provider 資料時保留空 trace，不得認定為成功拒絕。
 
 ## 本卡費用
@@ -594,3 +594,52 @@ artifact 只保留七天，序號 2 至 14 的收據在撰寫時都已無法下�
 - `Commit trailers` 在 `940416fe7` 只有一筆失敗，就是 `6bc6805f4` 的 `test(...)` 標題，沒有其他原因。
 - 本節與序號 27 的準備只提交在本機。即使只推送 README 也會用掉一個 GitHub 序號，所以等兩張產品工單和 `CI-COMMIT-TRAILER-TEST-TYPE-20261223` 合併後，併入 dev 一次推送。
 - 重現程式、結果和日誌在主工作區 `.local/voice-e2e-live-provider-001-dev-4/940416fe7/run-51408490862/`。
+
+### C04 第 23 次付費執行前的準備（GitHub 序號 27，全部離線完成）
+
+已併入 `origin/dev` 的 `d06254f6e`，含 #4405、#4412、#4413。`prior_micros` 維持 3,879,030。本節沒有付費執行，也沒有驗證模型的實際反應。
+
+#### 來電者可以再答
+
+#4413 起，系統聽不到明確答覆時會重問，但來電端以前答一次就不再開口，任何一次重問都會讓通話失敗。現在符合下列全部條件才重說同一句，每通最多再答 2 次：
+
+- 最新的系統提示是重問，而且這次重問還沒回答過。
+- 系統在這次提示之後說了一段新的話，已說完、已播完，來電端收到的聲音也聽得見。
+- 同一份提案仍有效，資料庫仍在 `awaiting_answer`。
+
+系統重新覆誦時，來電端用新的武裝狀態、播放標記和實際收到的覆誦音訊重新核對，才會回答。第三次仍聽不懂時，系統的最後提示是提供轉人工，來電端不作答。進入轉人工就結束並判失敗。流程沒有固定等待，35 秒內沒有任何可觀察的進展也判失敗。
+
+`verdict` 的資料庫條件不變。另外要求答案前後一致、沒有轉人工，而且決定來自最後一次回答的判斷連線。
+
+#### 修正：伺服器補選地點時會誤判失敗
+
+#4412 讓伺服器在只剩一個候選時代為選定。原判定只認模型自己的 `select`，也要求 `resolve_location` 回過 `ok`，但查詢一律回 `needs_input`。因此序號 26 B01 的流程即使現在成功建單，也會被判失敗。
+
+收據現在分開記錄：`pickup_ref_selected`、`dropoff_ref_selected` 是模型選定，`pickup_selected_by_server`、`dropoff_selected_by_server` 是伺服器在成功回應中列出的補選。上下車點各需其中一種。提案路線、訂單、派單與司機任務仍由資料庫核對。
+
+#### 收據新增欄位
+
+| 欄位                                                              | 內容                                                                                                                                                             |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `answers`                                                         | 回答、再答、重問、最後提示、轉人工次數，每次回答的起訖時間及起因，每次提示的種類、時間、是否說完                                                                 |
+| `diagnostics.judgments`                                           | 每條判斷連線：開啟、開始送音訊、送完、模型的決定、每則轉錄的字數與是否結束、`turnComplete`、關閉、API 收到的決定，以及 `confirm` 是否降為 `unclear`（`lowered`） |
+| `diagnostics.decisions`                                           | 每次 `respond_to_confirmation` 送到 API 的決定、是否附來源、結果與錯誤碼                                                                                         |
+| `diagnostics.readback.confirmation_handoffs`（及 `_unavailable`） | worker 發出轉人工通知的次數                                                                                                                                      |
+
+時間都是相對毫秒，沒有逐字稿。判斷連線若在回報用量前關閉，以 20,000 微美元的上界計費，不當成零。主連線缺用量仍拒絕執行。
+
+#### 檢查
+
+| 檢查                                   | 結果                                                                                      |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `offline.mjs`                          | 71 項通過。含一次成功、重問後成功、重問用盡轉人工、拒絕後重問仍拒絕，及九種不該再答的情況 |
+| `guard-probe.mjs`、`handoff-probe.mjs` | 15 項通過                                                                                 |
+| `answer-probe.mjs`                     | 六種情境通過，seed 音檔與序號 26 的合成音檔各跑一輪                                       |
+| 變異檢查                               | 逐一拿掉 15 個條件，測試都會失敗                                                          |
+| 預算、`preflight`                      | 19 項通過                                                                                 |
+| 相關 vitest                            | 568 項通過，98 項因沒有 PostgreSQL 而跳過                                                 |
+| 以唯讀 `gh` 模擬序號 27                | 線上與全部過期都得到 `prior_micros=3879030`，兩通都允許                                   |
+
+`answer-probe.mjs` 以真實時間執行正式路由、Gemini session、工具執行器與覆誦播放器，替代的只有 provider 回覆、HTTP API 和 RTP。它受機器負載影響：本機滿載時，六通擠在同一行程有兩通的回答被 worker 捨棄；負載降下後，相同音檔全部通過。所以它不放進映像建置，要手動執行。覆誦與回答用同一合成聲線時，worker 會把回答當成回音，這與第 18 次執行前的聲線對照一致。
+
+待序號 27 確認：Gemini 是否穩定回傳轉錄、判斷是否正確，以及正反兩通的資料庫結果。

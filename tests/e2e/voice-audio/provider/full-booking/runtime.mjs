@@ -282,6 +282,7 @@ async function healthy(url, signal, sha) {
 }
 
 const LOCATION_MODES = new Set(["search", "select", "refine"]);
+const stopKey = (field, ref) => field + ":" + ref;
 
 // Only an integer, a boolean or a value from the candidate's own contract
 // enum may leave this function. Never the address, label, ref or question
@@ -308,8 +309,17 @@ export function projectLocationDiagnostics(
       typeof data?.location_ref === "string" && data.location_ref
         ? data.location_ref
         : null;
+    // prepare_booking also accepts the search result a selection came from.
     if (succeeded && mode === "select" && locationRef)
-      knownLocationRefs.set(locationRef, field);
+      for (const ref of [
+        locationRef,
+        args.candidate_ref,
+        args.location_task_ref,
+        data.location_task_ref,
+        data.task_ref,
+      ])
+        if (typeof ref === "string" && ref)
+          knownLocationRefs.add(stopKey(field, ref));
     return {
       tool: "resolve_location",
       mode,
@@ -319,15 +329,26 @@ export function projectLocationDiagnostics(
       has_location_ref: locationRef !== null,
     };
   }
+  const byModel = (field, ref) =>
+    typeof ref === "string" && knownLocationRefs.has(stopKey(field, ref));
+  // The server makes a missed select itself when only one candidate was left,
+  // and lists it in its reply. Keep that apart from the model's own choice.
+  const byServer = (field) =>
+    succeeded &&
+    Array.isArray(data?.selected_locations) &&
+    data.selected_locations.some(
+      (stop) =>
+        stop?.field === field &&
+        typeof stop.location_ref === "string" &&
+        stop.location_ref !== "",
+    );
   return {
     tool: "prepare_booking",
     succeeded,
-    pickup_ref_selected:
-      typeof args?.pickup_location_ref === "string" &&
-      knownLocationRefs.get(args.pickup_location_ref) === "pickup",
-    dropoff_ref_selected:
-      typeof args?.dropoff_location_ref === "string" &&
-      knownLocationRefs.get(args.dropoff_location_ref) === "dropoff",
+    pickup_ref_selected: byModel("pickup", args?.pickup_location_ref),
+    dropoff_ref_selected: byModel("dropoff", args?.dropoff_location_ref),
+    pickup_selected_by_server: byServer("pickup"),
+    dropoff_selected_by_server: byServer("dropoff"),
   };
 }
 
@@ -443,7 +464,7 @@ export function describeCall({ live, report, trace, judged }) {
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
-  const knownLocationRefs = new Map();
+  const knownLocationRefs = new Set();
   return {
     upstreamBaseUrl: api,
     expectedCandidateSha: report.candidate_sha,

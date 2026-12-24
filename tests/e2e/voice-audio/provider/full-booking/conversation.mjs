@@ -419,8 +419,8 @@ export function verdict(report) {
       (call) =>
         call.tool === "prepare_booking" &&
         call.succeeded &&
-        call.pickup_ref_selected &&
-        call.dropoff_ref_selected,
+        (call.pickup_ref_selected || call.pickup_selected_by_server) &&
+        (call.dropoff_ref_selected || call.dropoff_selected_by_server),
     ) &&
     report.decision?.role === "confirmation" &&
     report.diagnostics?.tool_calls?.some(
@@ -447,7 +447,10 @@ export function verdict(report) {
           (e) =>
             e.tool_name === name &&
             e.session_sha256 === session?.session_sha256 &&
-            e.outcome === "ok",
+            // A search always answers needs_input. That both stops were then
+            // selected is required above.
+            (e.outcome === "ok" ||
+              (name === "resolve_location" && e.outcome === "needs_input")),
         ),
     ) &&
     report.protocol_observed &&

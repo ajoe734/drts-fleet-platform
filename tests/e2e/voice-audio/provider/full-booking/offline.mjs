@@ -283,7 +283,7 @@ test("D2 keeps API error codes on their own failures without changing response b
 });
 
 test("location diagnostics project only integers, booleans and fixed enums, never raw refs or addresses", () => {
-  const refs = new Map();
+  const refs = new Set();
   assert.deepEqual(
     projectLocationDiagnostics(
       "resolve_location",
@@ -329,7 +329,7 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
       has_location_ref: true,
     },
   );
-  assert.ok(refs.has("loc_private_ref"));
+  assert.deepEqual([...refs], ["dropoff:loc_private_ref", "dropoff:cand_1"]);
   assert.deepEqual(
     projectLocationDiagnostics(
       "prepare_booking",
@@ -346,8 +346,53 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
       succeeded: true,
       pickup_ref_selected: false,
       dropoff_ref_selected: true,
+      pickup_selected_by_server: false,
+      dropoff_selected_by_server: false,
     },
   );
+  // The model sent search results. The server either finds the selection made
+  // from them or makes the only possible one itself, and then says so.
+  const prepare = (data, succeeded = true, known = refs) => {
+    const call = projectLocationDiagnostics(
+      "prepare_booking",
+      { pickup_location_ref: "task_private", dropoff_location_ref: "cand_1" },
+      data,
+      known,
+      succeeded,
+    );
+    assert.ok(!/private|cand_1/.test(JSON.stringify(call)));
+    return [
+      call.pickup_ref_selected,
+      call.dropoff_ref_selected,
+      call.pickup_selected_by_server,
+      call.dropoff_selected_by_server,
+    ];
+  };
+  const chosen = { field: "pickup", location_ref: "loc_private_server" };
+  const completed = { selected_locations: [chosen] };
+  assert.deepEqual(prepare(completed), [false, true, true, false]);
+  assert.deepEqual(prepare(completed, false), [false, true, false, false]);
+  for (const selected_locations of [
+    undefined,
+    "pickup",
+    [null],
+    [{ ...chosen, field: "桃園市" }],
+    [{ field: "pickup" }],
+    [{ ...chosen, location_ref: "" }],
+  ])
+    assert.deepEqual(prepare({ selected_locations }), [
+      false,
+      true,
+      false,
+      false,
+    ]);
+  assert.deepEqual(prepare({}, true, new Set()), [false, false, false, false]);
+  assert.deepEqual(prepare({}, true, new Set(["dropoff:task_private"])), [
+    false,
+    false,
+    false,
+    false,
+  ]);
   for (const [mode, succeeded] of [
     ["search", true],
     ["select", false],
@@ -359,7 +404,7 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
       refs,
       succeeded,
     );
-    assert.equal(refs.has("unselected"), false);
+    assert.equal(refs.size, 2);
   }
   assert.equal(
     projectLocationDiagnostics(
@@ -376,7 +421,7 @@ test("location diagnostics project only integers, booleans and fixed enums, neve
     "resolve_location",
     { mode: "'; DROP TABLE", field: "桃園市中壢區" },
     { candidates: "not-an-array", resolution_state: "made_up_state" },
-    new Map(),
+    new Set(),
     false,
   );
   assert.deepEqual(sanitized, {
@@ -461,7 +506,14 @@ test("location diagnostics reach the receipt through the real ingress without le
         dropoff_location_ref: "loc_other",
       },
     },
-    { data: { outcome: "ok", data: {} } },
+    {
+      data: {
+        outcome: "ok",
+        data: {
+          selected_locations: [{ field: "dropoff", location_ref: "loc_new" }],
+        },
+      },
+    },
   );
   assert.deepEqual(report.diagnostics.location_calls, [
     {
@@ -485,10 +537,12 @@ test("location diagnostics reach the receipt through the real ingress without le
       succeeded: true,
       pickup_ref_selected: true,
       dropoff_ref_selected: false,
+      pickup_selected_by_server: false,
+      dropoff_selected_by_server: true,
     },
   ]);
   const log = formatSafeStructuredLog(report);
-  assert.doesNotMatch(log, /桃園|loc_secret|loc_other/);
+  assert.doesNotMatch(log, /桃園|loc_secret|loc_other|loc_new/);
 });
 
 const pending = {
@@ -1931,6 +1985,43 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     counts,
   };
   assert.equal(verdict(r), true);
+  // Each stop was selected, by the model or by the server for it.
+  const [prepared] = r.diagnostics.location_calls;
+  const selection = (change, search = "ok") =>
+    verdict({
+      ...r,
+      api: r.api.map((e) =>
+        e.tool_name === "resolve_location" ? { ...e, outcome: search } : e,
+      ),
+      diagnostics: {
+        ...r.diagnostics,
+        location_calls: [{ ...prepared, ...change }],
+      },
+    });
+  for (const stop of ["pickup", "dropoff"]) {
+    const missed = { [stop + "_ref_selected"]: false };
+    const byServer = { ...missed, [stop + "_selected_by_server"]: true };
+    assert.equal(selection(missed), false);
+    assert.equal(selection(byServer), true);
+    assert.equal(selection({ ...byServer, succeeded: false }), false);
+  }
+  // As in run 26: two searches, no select. The server completes both stops.
+  const missed = { pickup_ref_selected: false, dropoff_ref_selected: false };
+  const completed = {
+    ...missed,
+    pickup_selected_by_server: true,
+    dropoff_selected_by_server: true,
+  };
+  assert.equal(selection(completed, "needs_input"), true);
+  assert.equal(selection(missed, "needs_input"), false);
+  for (const outcome of ["rejected", "unavailable", null])
+    assert.equal(selection(completed, outcome), false);
+  for (const name of names.slice(1)) {
+    const api = r.api.map((e) =>
+      e.tool_name === name ? { ...e, outcome: "needs_input" } : e,
+    );
+    assert.equal(verdict({ ...r, api }), false);
+  }
   // The same answer again, settled by the judgment of the last one.
   const again = {
     turns: [
