@@ -144,6 +144,7 @@ function setup(readbackSeconds = 1) {
   };
 
   const decisions: string[] = [];
+  const tools: string[] = [];
   const armed = vi.fn(
     async (
       _session: string,
@@ -171,6 +172,7 @@ function setup(readbackSeconds = 1) {
       request: { toolCall: { name: string; args: Record<string, string> } },
     ): Promise<VoiceToolExecutionResult> => {
       const { name, args } = request.toolCall;
+      tools.push(name);
       if (name === "respond_to_confirmation") decisions.push(args.decision!);
       return {
         tool: name,
@@ -225,7 +227,7 @@ function setup(readbackSeconds = 1) {
   });
   const primary = sockets[0]!;
   primary.open();
-  return { armed, carrier, decisions, primary, route, sockets };
+  return { armed, carrier, decisions, primary, route, sockets, tools };
 }
 
 const texts = (wire: ProviderWire): string[] =>
@@ -372,13 +374,25 @@ describe("B01-reject: readback that never arms", () => {
     },
   );
 
+  // VOICE-SILENT-CALL-GUARD-20261224: a lost marker is retried once. Then a
+  // human takes over, instead of 55 s of silence and an unspoken event.
   it("does not arm when the completion marker never arrives", async () => {
     call = setup(26);
-    const { armed, carrier, primary, route, sockets } = call;
+    const { armed, carrier, primary, route, sockets, tools } = call;
     carrier.echoMarkers = false;
     present(primary);
-    await caller(route, 60_000);
-    expect(readbackEvents(primary)).toEqual(["interrupted"]);
+    await caller(route, 75_000);
+    expect(tools).toEqual([
+      "present_confirmation",
+      "present_confirmation",
+      "request_handoff",
+    ]);
+    expect(readbackEvents(primary)).toEqual([]);
+    expect(
+      texts(primary).filter((text) =>
+        text.startsWith("[CONFIRMATION_READBACK_HANDOFF_REQUESTED]"),
+      ),
+    ).toHaveLength(1);
     await caller(route, 600, true);
     await caller(route, 400);
     expect(armed).not.toHaveBeenCalled();

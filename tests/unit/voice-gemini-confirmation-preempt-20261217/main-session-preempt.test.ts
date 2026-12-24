@@ -732,8 +732,16 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
       expect(primary.sent.slice(before)).toEqual([
         { clientContent: prompt(nudge) },
       ]);
-      vi.advanceTimersByTime(72_000);
+      vi.advanceTimersByTime(4_999);
       expect(prompts(primary)).toEqual([prompt(nudge)]);
+      // Never this prompt again. A model that stays silent anyway is up to
+      // the guard of VOICE-SILENT-CALL-GUARD-20261224.
+      vi.advanceTimersByTime(67_001);
+      expect(
+        prompts(primary).filter(({ turns }) =>
+          JSON.stringify(turns).includes("[EMPTY_TURN]"),
+        ),
+      ).toEqual([prompt(nudge)]);
       sendGeminiAudio(primary, readbackToneFrame(0));
       expect(sendAudio).toHaveBeenCalledTimes(1);
       expect(sockets).toHaveLength(1);
