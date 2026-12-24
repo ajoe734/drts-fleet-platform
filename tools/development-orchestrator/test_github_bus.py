@@ -8652,3 +8652,451 @@ class RealGitPreMergeGateTests(unittest.TestCase):
 
         self.assertFalse(allowed, detail)
         self.assertIn("does not merge", detail)
+
+
+class CandidateObservationStallReasonTests(unittest.TestCase):
+    """DEV-FIX-E80C9DA01F3B4BA8 (`candidate-ci-observation-stall-reason`).
+
+    Exercises the real `sync_github_bus` entry point with real `ai_status`
+    board transactions (no mocked `run_ai_status`) so card-visible `next`
+    reasons, deduplication across repeated rounds, non-leakage of raw GitHub
+    error text, non-interference with genuinely running CI, and recovery to
+    CI success + single auto-merge are all verified end to end.
+    """
+
+    REPO = "example/repo"
+    SHA1 = "a" * 40
+    DRIFT_SHA = "f" * 40
+    BRANCH = "owner/dev-fix-stall-sample"
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+
+    def _task(self, task_id: str, **overrides: Any) -> dict[str, Any]:
+        pr_number = overrides.pop("pr_number", 5001)
+        pr_url = f"https://github.com/{self.REPO}/pull/{pr_number}"
+        task = {
+            "id": task_id,
+            "title": task_id,
+            "phase": "test",
+            "summary_zh": task_id,
+            "owner": "Gemini2",
+            "reviewer": "Gemini",
+            "status": "integrating",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": f"GitHub reconciled candidate {self.SHA1[:12]} from PR #{pr_number}.",
+            "last_update": "2026-12-24T01:53:46Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": self.SHA1,
+            "candidate_branch": self.BRANCH,
+            "pr_url": pr_url,
+            "reviewed_sha": self.SHA1,
+            "ci_sha": self.SHA1,
+            "ci_status": "running",
+            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/9002/job/2007",
+        }
+        task.update(overrides)
+        return task
+
+    def _note_logs(self, task_id: str) -> list[dict[str, Any]]:
+        return [
+            row for row in self.harness.read_logs()
+            if row.get("task_id") == task_id and row.get("type") == "note"
+        ]
+
+    def _deidentified_live_4447_shape(self, *, unfinished_step: bool) -> dict[str, Any]:
+        """De-identified copy of the real PR #4447 observation shape."""
+        head, branch, day = self.SHA1, self.BRANCH, "2026-12-24T"
+        ci, trunk = ("CI", 101), ("CI (integration trunk)", 102)
+        pr_number = 5001
+        stuck_job_id = 3001
+
+        def run(run_id: int, workflow: tuple[str, int], created: str, updated: str, conclusion: str) -> dict[str, Any]:
+            return {
+                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
+                "run_attempt": 1, "head_branch": branch, "head_sha": head,
+                "pull_requests": [{"number": pr_number}],
+                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
+                "status": "completed", "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def row(
+            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
+            conclusion: str = "SUCCESS", status: str = "COMPLETED",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
+                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
+                "detailsUrl": f"{of['html_url']}/job/{job_id}",
+            }
+
+        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str, str, str]) -> dict[str, Any]:
+            return {
+                "id": int(check["detailsUrl"].rsplit("/", 1)[1]),
+                "run_id": int(check["detailsUrl"].split("/runs/")[1].split("/")[0]),
+                "run_attempt": 1, "head_sha": head, "head_branch": branch,
+                "workflow_name": check["workflowName"], "name": check["name"],
+                "html_url": check["detailsUrl"], "status": check["status"].lower(),
+                "conclusion": check["conclusion"].lower(), "created_at": day + created,
+                "started_at": check["startedAt"], "completed_at": check["completedAt"],
+                "steps": [
+                    {
+                        "number": number, "name": name, "status": st, "conclusion": co,
+                        "started_at": day + started, "completed_at": (day + completed) if completed else None,
+                    }
+                    for number, name, st, co, started, completed in steps
+                ],
+            }
+
+        old_ci = run(8001, ci, "01:28:48Z", "01:32:45Z", "cancelled")
+        draft = run(8002, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
+        target = run(9001, ci, "01:32:07Z", "01:39:13Z", "success")
+        integration = run(9002, trunk, "01:32:07Z", "01:50:29Z", "success")
+        stuck = row(target, "Spec source archive", stuck_job_id, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
+        skipped = row(target, "Dependency security", 3002, "01:32:45Z", "01:32:44Z", "SKIPPED")
+        smoke = row(target, "Smoke acceptance", 3003, "01:39:09Z", "01:39:12Z")
+        view = {
+            "url": f"https://github.com/{self.REPO}/pull/{pr_number}",
+            "state": "OPEN", "isDraft": False, "headRefName": branch, "headRefOid": head,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [
+                row(old_ci, "Spec source archive", 2001, "01:30:38Z", "01:30:48Z"),
+                row(old_ci, "Smoke acceptance", 2002, "01:32:41Z", "01:32:44Z", "FAILURE"),
+                row(draft, "lint", 2003, "01:31:51Z", "01:31:51Z", "SKIPPED"),
+                row(draft, "e2e", 2004, "01:31:51Z", "01:32:08Z", "CANCELLED"),
+                row(draft, "ci-integ (draft checkpoint)", 2005, "01:32:21Z", "01:32:23Z"),
+                stuck, skipped, smoke,
+                row(integration, "readonly-check", 2006, "01:32:34Z", "01:32:24Z", "SKIPPED"),
+                row(integration, "ci-integ", 2007, "01:50:26Z", "01:50:28Z"),
+            ],
+        }
+        last_step = (
+            (3, "Complete job", "in_progress", None, "01:32:55Z", "")
+            if unfinished_step
+            else (3, "Complete job", "completed", "success", "01:32:55Z", "01:32:56Z")
+        )
+        stuck_job = job(
+            stuck, "01:32:45Z",
+            (1, "Set up job", "completed", "success", "01:32:52Z", "01:32:52Z"),
+            (2, "Verify specs", "completed", "success", "01:32:52Z", "01:32:55Z"),
+            last_step,
+        )
+        jobs = [
+            stuck_job,
+            job(skipped, "01:32:45Z"),
+            job(smoke, "01:38:57Z", (1, "Set up job", "completed", "success", "01:39:10Z", "01:39:11Z")),
+        ]
+        base = f"repos/{self.REPO}/actions"
+        api = {
+            f"{base}/runs/9001": target,
+            f"{base}/jobs/{stuck_job_id}": stuck_job,
+        }
+        if not unfinished_step:
+            api[f"{base}/runs/9001/attempts/1/jobs?per_page=100"] = [{"total_count": len(jobs), "jobs": jobs}]
+        return {"view": view, "runs": [{"workflow_runs": [target, integration, draft, old_ci]}], "api": api}
+
+    def _queue_shape(self, shape: dict[str, Any], reads: int) -> None:
+        self.harness.queue_view(5001, *[shape["view"]] * reads)
+        self.harness.queue_actions_runs(self.SHA1, *[shape["runs"]] * reads)
+        for path, payload in shape["api"].items():
+            self.harness.queue_api(path, *[payload] * reads)
+
+    def test_deidentified_live_4447_shape_unsettled_job_writes_stall_reason_once_and_recovers(self) -> None:
+        self.harness.write_tasks([self._task("STALL-4447-SHAPE")])
+        unsettled = self._deidentified_live_4447_shape(unfinished_step=True)
+        settled = self._deidentified_live_4447_shape(unfinished_step=False)
+
+        # Round 1: card already shows ci_status=running with no reason;
+        # sync must write the structured stall reason once.
+        self._queue_shape(unsettled, 2)
+        self.harness.sync()
+        after_r1 = self.harness.read_task("STALL-4447-SHAPE")
+        self.assertEqual(after_r1["ci_status"], "running")
+        self.assertIn("unresolved_job_status_conflict", after_r1["next"])
+        self.assertIn("source_conflict_steps", after_r1["next"])
+        self.assertIn("run 9001", after_r1["next"])
+        self.assertIn("job 3001", after_r1["next"])
+        self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-4447-SHAPE")), 1)
+
+        # Round 2: identical unsettled observation must not write a duplicate note.
+        self._queue_shape(unsettled, 2)
+        self.harness.sync()
+        self.assertEqual(self.harness.read_task("STALL-4447-SHAPE")["ci_status"], "running")
+        self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-4447-SHAPE")), 1)
+
+        # Round 3: job step completes; card transitions to success and merges once.
+        self._queue_shape(settled, 3)
+        self.assertTrue(self.harness.sync())
+        after_r3 = self.harness.read_task("STALL-4447-SHAPE")
+        self.assertEqual(after_r3["ci_status"], "success")
+        self.assertEqual(after_r3["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_head_mismatch_writes_card_reason_once_after_consecutive_rounds_and_recovers(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALL-HEAD")])
+        drifted = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.DRIFT_SHA, ci="success")
+        recovered = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
+
+        for _ in range(3):
+            self.harness.queue_view(5001, drifted, drifted)
+            self.harness.sync()
+            card = self.harness.read_task("STALL-HEAD")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertIn("PR #5001", card["next"])
+            self.assertIn(self.SHA1[:12], card["next"])
+            self.assertIn("head", card["next"].lower())
+            self.assertNotIn(self.DRIFT_SHA, card["next"])
+            self.assertNotIn(self.DRIFT_SHA[:12], card["next"])
+            self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-HEAD")), 1)
+
+        self.harness.queue_view(5001, recovered, recovered, recovered)
+        self.assertTrue(self.harness.sync())
+        after_recovery = self.harness.read_task("STALL-HEAD")
+        self.assertEqual(after_recovery["ci_status"], "success")
+        self.assertEqual(after_recovery["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_branch_mismatch_writes_card_reason_once_after_consecutive_rounds_and_recovers(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALL-BRANCH")])
+        wrong_branch = self.harness.observation(
+            url=pr_url, branch="leak@example.invalid", head=self.SHA1, ci="success"
+        )
+        recovered = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
+
+        for _ in range(3):
+            self.harness.queue_view(5001, wrong_branch, wrong_branch)
+            self.harness.sync()
+            card = self.harness.read_task("STALL-BRANCH")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertIn("PR #5001", card["next"])
+            self.assertIn(self.BRANCH, card["next"])
+            self.assertIn("branch", card["next"].lower())
+            self.assertNotIn("@", card["next"])
+            self.assertNotIn("example.invalid", card["next"])
+            self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-BRANCH")), 1)
+
+        self.harness.queue_view(5001, recovered, recovered, recovered)
+        self.assertTrue(self.harness.sync())
+        after_recovery = self.harness.read_task("STALL-BRANCH")
+        self.assertEqual(after_recovery["ci_status"], "success")
+        self.assertEqual(after_recovery["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_workflow_run_lookup_failed_writes_card_reason_once_after_consecutive_rounds_and_recovers(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALL-LOOKUP")])
+        linked = {
+            "url": pr_url, "state": "OPEN", "isDraft": False,
+            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/3001",
+            }],
+        }
+        raw_err = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 secret-token@example.invalid")
+        ok_runs = [{"workflow_runs": [{
+            "id": 9001, "workflow_id": 101, "event": "pull_request",
+            "head_branch": self.BRANCH, "head_sha": self.SHA1,
+            "pull_requests": [{"number": 5001}],
+            "created_at": "2026-12-24T01:32:07Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
+        }]}]
+
+        for _ in range(3):
+            self.harness.queue_view(5001, linked, linked)
+            self.harness.queue_actions_runs(self.SHA1, raw_err, raw_err)
+            self.harness.sync()
+            card = self.harness.read_task("STALL-LOOKUP")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertIn("PR #5001", card["next"])
+            self.assertIn("workflow run lookup", card["next"].lower())
+            self.assertNotIn("@", card["next"])
+            self.assertNotIn("secret-token", card["next"])
+            self.assertNotIn("example.invalid", card["next"])
+            self.assertNotIn("HTTP 404", card["next"])
+            self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-LOOKUP")), 1)
+
+        self.harness.queue_view(5001, linked, linked, linked)
+        self.harness.queue_actions_runs(self.SHA1, ok_runs, ok_runs, ok_runs)
+        self.assertTrue(self.harness.sync())
+        after_recovery = self.harness.read_task("STALL-LOOKUP")
+        self.assertEqual(after_recovery["ci_status"], "success")
+        self.assertEqual(after_recovery["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_sync_deferred_writes_deidentified_card_reason_once_and_recovers(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALL-DEFERRED")])
+        raw_err = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 500 user@example.invalid")
+        recovered = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
+
+        for round_index in range(3):
+            self.harness.queue_view(5001, raw_err, raw_err)
+            self.harness.sync()
+            card = self.harness.read_task("STALL-DEFERRED")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertNotIn("@", card["next"])
+            self.assertNotIn("example.invalid", card["next"])
+            self.assertEqual(self.harness.merge_calls, [])
+            if round_index >= 1:
+                self.assertIn("github_http_500", card["next"])
+                self.assertIn("deferred", card["next"].lower())
+        self.assertEqual(len(self._note_logs("STALL-DEFERRED")), 1)
+
+        self.harness.queue_view(5001, recovered, recovered, recovered)
+        self.assertTrue(self.harness.sync())
+        after_recovery = self.harness.read_task("STALL-DEFERRED")
+        self.assertEqual(after_recovery["ci_status"], "success")
+        self.assertEqual(after_recovery["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_draft_checkpoint_only_writes_card_reason_once_and_recovers_on_full_ci(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALL-DRAFT-ONLY")])
+        draft_only = {
+            "url": pr_url, "state": "OPEN", "isDraft": False,
+            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
+                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
+            }],
+        }
+        full_ci = {
+            "url": pr_url, "state": "OPEN", "isDraft": False,
+            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "name": "ci-integ", "workflowName": "CI (integration trunk)",
+                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
+            }],
+        }
+
+        for _ in range(2):
+            self.harness.queue_view(5001, draft_only, draft_only)
+            self.harness.sync()
+            card = self.harness.read_task("STALL-DRAFT-ONLY")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertIn("draft checkpoint", card["next"].lower())
+            self.assertEqual(self.harness.merge_calls, [])
+        self.assertEqual(len(self._note_logs("STALL-DRAFT-ONLY")), 1)
+
+        self.harness.queue_view(5001, full_ci, full_ci, full_ci)
+        self.assertTrue(self.harness.sync())
+        after_recovery = self.harness.read_task("STALL-DRAFT-ONLY")
+        self.assertEqual(after_recovery["ci_status"], "success")
+        self.assertEqual(after_recovery["next"], f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001.")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_genuinely_running_ci_is_not_misreported_as_stalled(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        base_next = f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001."
+        self.harness.write_tasks([self._task("NORMAL-RUNNING")])
+        normal_running = {
+            "url": pr_url, "state": "OPEN", "isDraft": False,
+            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "name": "lint", "workflowName": "CI",
+                "status": "IN_PROGRESS", "conclusion": None,
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/3001",
+            }],
+        }
+        in_flight_runs = [{"workflow_runs": [{
+            "id": 9001, "workflow_id": 101, "event": "pull_request",
+            "head_branch": self.BRANCH, "head_sha": self.SHA1,
+            "pull_requests": [{"number": 5001}],
+            "created_at": "2026-12-24T01:32:07Z",
+            "status": "in_progress", "conclusion": None,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
+        }]}]
+
+        for _ in range(3):
+            self.harness.queue_view(5001, normal_running, normal_running)
+            self.harness.queue_actions_runs(self.SHA1, in_flight_runs, in_flight_runs)
+            self.harness.sync()
+            card = self.harness.read_task("NORMAL-RUNNING")
+            self.assertEqual(card["ci_status"], "running")
+            self.assertEqual(card["next"], base_next)
+        self.assertEqual(self._note_logs("NORMAL-RUNNING"), [])
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Even with a stale draft checkpoint row beside a genuinely running
+        # full CI workflow, do not misreport as draft-only stall.
+        with_stale_draft = {
+            **normal_running,
+            "statusCheckRollup": [
+                {
+                    "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/8002/job/2005",
+                },
+                *normal_running["statusCheckRollup"],
+            ],
+        }
+        mixed_runs = [{"workflow_runs": [
+            {
+                "id": 8002, "workflow_id": 102, "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": 5001}],
+                "created_at": "2026-12-24T01:28:48Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/8002",
+            },
+            *in_flight_runs[0]["workflow_runs"],
+        ]}]
+        self.harness.queue_view(5001, with_stale_draft, with_stale_draft)
+        self.harness.queue_actions_runs(self.SHA1, mixed_runs, mixed_runs)
+        self.harness.sync()
+        card = self.harness.read_task("NORMAL-RUNNING")
+        self.assertEqual(card["ci_status"], "running")
+        self.assertEqual(card["next"], base_next)
+        self.assertEqual(self._note_logs("NORMAL-RUNNING"), [])
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_stale_success_candidate_cannot_merge_while_unverified_and_records_reason(self) -> None:
+        pr_url = f"https://github.com/{self.REPO}/pull/5001"
+        self.harness.write_tasks([self._task("STALE-SUCCESS", ci_status="success")])
+        drifted = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.DRIFT_SHA, ci="success")
+
+        self.harness.queue_view(5001, drifted, drifted)
+        self.harness.sync()
+        card = self.harness.read_task("STALE-SUCCESS")
+        self.assertEqual(self.harness.merge_calls, [])
+        self.assertIn("PR #5001", card["next"])
+        self.assertIn("head", card["next"].lower())
+        self.assertNotIn(self.DRIFT_SHA, card["next"])
+        self.assertEqual(len(self._note_logs("STALE-SUCCESS")), 1)

@@ -1140,6 +1140,57 @@ describe("case-specific positive/negative evidence patterns", () => {
     );
   });
 
+  // VCS-TELEPHONY-001-DEV-6: VA-H03's expected_tools is search_service_knowledge,
+  // so a passed record must show the AI actually looked the rule up. The
+  // contract (voiceToolOutcomeSchema in packages/contracts/src/voice-agent-tools.ts)
+  // has no "no result found" member: an answered lookup is "ok" and every
+  // other member (needs_input, rejected, unavailable, ...) is a failed lookup.
+  // So only an "ok" outcome counts as success; an empty-result answer is "ok".
+  describe("VA-H03 must log a successful search_service_knowledge(query=...) call", () => {
+    const h03Rejects = (calls: string[], status: "passed" | "failed" = "passed") => {
+      const h03 = byId.get("VA-H03")!;
+      const record = makePassedRecord(h03, {
+        status,
+        observed_effects: makeObservedEffects(h03, { tool_calls_observed: calls }),
+      });
+      return validateEvidenceRecord(h03, record, DEFAULT_FROZEN_CONTEXT).filter(
+        (v) => v.case_id === "VA-H03" && v.code === "MISSING_CRITICAL_EVIDENCE_KEY",
+      );
+    };
+
+    it("rejects an empty tool log", () => {
+      expect(h03Rejects([]).length).toBe(1);
+    });
+    it.each([
+      ["a bare tool name", "search_service_knowledge"],
+      ["no query argument", "search_service_knowledge()=ok"],
+      ["a different argument", "search_service_knowledge(topic=x)=ok"],
+      ["no result", "search_service_knowledge(query=x)"],
+      ["needs_input", "search_service_knowledge(query=x)=needs_input"],
+      ["rejected", "search_service_knowledge(query=x)=rejected"],
+      ["unavailable", "search_service_knowledge(query=x)=unavailable"],
+      ["pending", "search_service_knowledge(query=x)=pending"],
+      ["another tool", "get_booking(booking_ref=bk)=ok"],
+    ])("rejects %s", (_label, call) => {
+      expect(h03Rejects([call]).length).toBe(1);
+    });
+    it("accepts a successful call, including a non-ASCII query", () => {
+      expect(h03Rejects(["search_service_knowledge(query=x)=ok"])).toEqual([]);
+      expect(h03Rejects(["search_service_knowledge(query=預約規則)=ok"])).toEqual([]);
+    });
+    it("accepts a failed lookup followed by a successful one", () => {
+      expect(
+        h03Rejects([
+          "search_service_knowledge(query=x)=unavailable",
+          "search_service_knowledge(query=x)=ok",
+        ]),
+      ).toEqual([]);
+    });
+    it("does not apply to a record that is not passed", () => {
+      expect(h03Rejects([], "failed")).toEqual([]);
+    });
+  });
+
   it("VA-H03: a connected media/handoff status or a human control owner claimed through any channel is rejected even with zero request_handoff calls", () => {
     const h03 = byId.get("VA-H03")!;
 

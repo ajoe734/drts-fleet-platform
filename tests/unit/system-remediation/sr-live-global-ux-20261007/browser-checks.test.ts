@@ -54,6 +54,9 @@ function fakePage(body: string, tabOrder: string[], focusStyled = "*") {
     keyboard: {
       press: async (key: string) => {
         expect(key).toBe("Tab");
+        document.dispatchEvent(
+          new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+        );
         const id = tabOrder[presses++];
         if (id === undefined) {
           // Past the last stop, focus leaves the page.
@@ -244,5 +247,119 @@ describe("measureKeyboard rejections", () => {
       /Expected: <= 200\s+Received: +201/,
     );
     expect(fake.presses()).toBe(0);
+  });
+});
+
+describe("measureKeyboard sequential focus starting point reset", () => {
+  function statefulFocusPage(
+    body: string,
+    tabStops: string[],
+    priorFocusId: string,
+    initialBodyTabIndex?: string,
+  ) {
+    const { window } = new JSDOM(`<!doctype html><body>${body}</body>`, {
+      runScripts: "outside-only",
+    });
+    const { document } = window;
+    if (initialBodyTabIndex !== undefined) {
+      document.body.setAttribute("tabindex", initialBodyTabIndex);
+    }
+    window.HTMLElement.prototype.getBoundingClientRect = function () {
+      return new window.DOMRect(10, 10, 100, 20);
+    };
+    document.elementFromPoint = () => document.activeElement;
+    const computedStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = (el) => {
+      const outlined = el.matches(":focus");
+      return {
+        visibility: computedStyle(el).visibility,
+        outlineWidth: outlined ? "2px" : "0px",
+        outlineStyle: outlined ? "solid" : "none",
+        outlineColor: "rgb(15, 118, 110)",
+        boxShadow: "none",
+      } as CSSStyleDeclaration;
+    };
+
+    // Model Chromium's sequential focus navigation starting point (SFNSP):
+    // blur() clears activeElement without moving the cursor, whereas focusing
+    // document.body resets the cursor back to the start of the document.
+    let cursor = -1;
+    const origFocus = window.HTMLElement.prototype.focus;
+    window.HTMLElement.prototype.focus = function (options?: FocusOptions) {
+      origFocus.call(this, options);
+      if (this === document.body) {
+        cursor = -1;
+      } else {
+        const idx = tabStops.indexOf(this.id);
+        if (idx >= 0) cursor = idx;
+      }
+    };
+
+    document.getElementById(priorFocusId)?.focus();
+    const page = {
+      evaluate: async (callback: (arg: never) => unknown, arg?: unknown) => {
+        const result: unknown = window.eval(
+          `(${callback.toString()})(${JSON.stringify(arg)})`,
+        );
+        return result === undefined
+          ? undefined
+          : JSON.parse(JSON.stringify(result));
+      },
+      keyboard: {
+        press: async (key: string) => {
+          expect(key).toBe("Tab");
+          document.dispatchEvent(
+            new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+          );
+          cursor += 1;
+          const id = tabStops[cursor];
+          if (id === undefined) {
+            (document.activeElement as HTMLElement | null)?.blur();
+            return;
+          }
+          document.getElementById(id)?.focus();
+        },
+      },
+    };
+    return {
+      page: page as unknown as Page,
+      body: document.body,
+      idAt: (index: number) => document.querySelectorAll("*")[index]?.id,
+    };
+  }
+
+  it.each(["b3", "b2"])(
+    "restarts from the first stop after prior focus moved to #%s and removes temporary body tabindex",
+    async (priorFocusId) => {
+      const fake = statefulFocusPage(
+        button("b1") + button("b2") + button("b3"),
+        ["b1", "b2", "b3"],
+        priorFocusId,
+      );
+      const focus = await measureKeyboard(fake.page);
+      expect(focus.map((sample) => fake.idAt(sample.domIndex))).toEqual([
+        "b1",
+        "b2",
+        "b3",
+      ]);
+      expect(focus.every((sample) => sample.tag !== "BODY")).toBe(true);
+      expect(fake.body.hasAttribute("tabindex")).toBe(false);
+    },
+  );
+
+  it("restores pre-existing body tabindex attribute after resetting focus", async () => {
+    const fake = statefulFocusPage(
+      button("b1") + button("b2") + button("b3"),
+      ["b1", "b2", "b3"],
+      "b3",
+      "-1",
+    );
+    const focus = await measureKeyboard(fake.page);
+    expect(focus.map((sample) => fake.idAt(sample.domIndex))).toEqual([
+      "b1",
+      "b2",
+      "b3",
+    ]);
+    expect(fake.body.getAttribute("tabindex")).toBe("-1");
   });
 });

@@ -363,6 +363,34 @@ After the last case the runner compares every listening socket and process with 
 
 #### Results
 
+The package was rebuilt when `bridge_holding.so` joined the module list. The 43-module record below stays as it was written.
+
+##### 44-module package
+
+Run for `DEV-FIX-0F4CD98381F6E0FB` on the development VM on 2026-12-24 at `5e92e9d96`. `build-pbx.sh` made the package from source commit `f96ec5b3c`. It has 19,053,204 bytes and SHA-256 `892cda83bb14a84573144670d1795e823582e4ae4f3f58a99a8b3e2eb77bb4d9`. All cases pass.
+
+| Case                       | Result                                                                                                      |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `refusal`                  | `build_rejected` without starting the binary, then `pre_start_rejected` for the missing module              |
+| Identity control           | 401 and 401                                                                                                 |
+| `completed`                | Lifecycle `pass`. 135 packets up and 82 down, none lost. 82 reply frames reached the caller                 |
+| `interrupted`              | Lifecycle `pass`. 73 packets up and 22 down, none lost. 22 reply frames reached the caller before the abort |
+| `no-return`                | RTP correlation fails with `rtp_pbx_to_ua_empty` alone, as intended. 302 packets up and 0 down, none lost   |
+| Processes and sockets left | None                                                                                                        |
+
+- **Package.** Compared with the 43-module archive, it has one more file, `bridge_holding.so`, and a different build manifest. Every other member is identical. Both builds gave the same archive.
+- **Old package.** `run-isolated.sh` refuses the 43-module archive before it creates a directory.
+- **Calls.** The points listed for the 43-module run hold for all three calls here. The last change to the handoff came 90 to 116 ms after the BYE.
+- **Dialling an agent.** A separate diagnostic, not a case of `run.mjs`, dialled a stand-in agent on loopback through the Worker's own `AriHttpClient`. The same package ran as built and with `noload=bridge_holding.so`. ARI answered 204 both times. With the module, the agent got the INVITE and its ringing came back as a `Dial` event. Without it, no INVITE was sent and the PBX logged `Could not create class stasis`. The agent never answered, so this does not show a connected handoff.
+
+The source commit and `5e92e9d96` are on this card's branch only. After the squash merge, `git fetch origin refs/pull/4462/head` brings them back.
+
+##### Recorded CLI output
+
+[`cli-output-22.12.0.json`](./cli-output-22.12.0.json) holds what the 44-module package printed in `completed` for `core show version`, `module show` and `timing test`. The other two calls printed the same. `module show` ends with `60 modules loaded`: the 44 in the package and 16 built in.
+
+##### 43-module package
+
 Run on the development VM on 2026-12-24 at `170de259c`, with the 43-module package that `build-pbx.sh` made (SHA-256 `00c2794987bbcbc1e07f480330fa062d71f55c760c8db49d2861633195b0240c`). All cases pass.
 
 | Case                       | Result                                                                                                      |

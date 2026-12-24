@@ -2182,20 +2182,36 @@ test(threeRoleJourney, async ({ browser }, info) => {
           },
         );
         pax.on("dialog", (dialog) => void dialog.accept());
-        // The real cancel action reloads the Passenger page after committing.
-        // Observe that navigation before the independent reload/readback below.
-        const cancellationNavigation = pax.waitForEvent("framenavigated", {
-          predicate: (frame) => frame === pax.mainFrame(),
-        });
-        await pax
-          .getByRole("button", { name: "取消行程", exact: true })
-          .first()
-          .click();
-        await cancellationNavigation;
-        await pax.waitForLoadState("domcontentloaded");
+        // The cancelled ride can reach the page through its event stream or the
+        // cancel response. Only a response that wins makes the page reload.
+        const [cancellation] = await Promise.all([
+          pax.waitForResponse(
+            (r) =>
+              new URL(r.url()).pathname.endsWith(
+                `/rides/${cancelled}/cancel`,
+              ) && r.request().method() === "POST",
+          ),
+          pax
+            .getByRole("button", { name: "取消行程", exact: true })
+            .first()
+            .click(),
+        ]);
+        expect(cancellation.status()).toBe(201);
+        expect(await cancellation.finished()).toBeNull();
         await expect
           .poll(async () => (await authority(pax, cancelled)).order.status)
           .toBe("cancelled");
+        // The page can still reload just after showing the cancelled text. It
+        // handles responses in order, so once it has read this later one, its own
+        // reload is either under way, which the text assertion waits for, or will
+        // not happen. The independent reload below then cannot collide with it.
+        await pax.waitForFunction(
+          async (url) => (await fetch(url, { cache: "no-store" })).json(),
+          `/api/passenger-app/rides/${cancelled}`,
+        );
+        await expect(
+          pax.getByText("此行程已取消", { exact: false }).first(),
+        ).toBeVisible();
         await pax.reload();
         await expect(
           pax.getByText("此行程已取消", { exact: false }).first(),

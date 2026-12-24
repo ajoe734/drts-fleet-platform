@@ -10,7 +10,7 @@ const STOP_MEDIA_BUFFERING_RE =
   /^STOP_MEDIA_BUFFERING ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/;
 
 /**
- * Pure protocol state machine emulating Asterisk 22.6.0 ARI REST + Events WS +
+ * Pure protocol state machine emulating Asterisk 22.12.0 ARI REST + Events WS +
  * chan_websocket ExternalMedia leg on Cloud Run Job loopback.
  *
  * Boundary guarantee: replaces ONLY the telephony/audio leg. It NEVER signs
@@ -279,13 +279,16 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         flushCount: 0,
         bufferingCompletedMarkers: [],
         // FIFO of pending playback-completion bookkeeping, mirroring
-        // Asterisk 22.6.0 chan_websocket's single `frame_queue`: audio
+        // Asterisk 22.12.0 chan_websocket's single `frame_queue`: audio
         // entries (`{ kind: "audio", durationMs }`, one per worker binary
         // message) and control-ack entries (`{ kind: "ack", markerId,
         // text }`, one per STOP_MEDIA_BUFFERING) share one ordered list, so
         // a completion ack can never be delivered ahead of audio that was
         // enqueued before it. See `#advanceQueueOnce()` below.
         playbackQueue: [],
+        // `bulk_media_in_progress`: set by START_MEDIA_BUFFERING, cleared by
+        // STOP_MEDIA_BUFFERING and FLUSH_MEDIA.
+        mediaBuffering: false,
         drainTimer: null,
         closed: false,
       };
@@ -386,46 +389,60 @@ export class AriLoopbackProtocolCore extends EventEmitter {
   }
 
   /**
-   * Builds the exact Asterisk 22.6.0 chan_websocket MEDIA_START greeting for a
-   * confirmed ExternalMedia connection.
+   * Builds the MEDIA_START greeting of a confirmed ExternalMedia connection
+   * with the fields, order and value forms of Asterisk 22.12.0
+   * (`_create_event_MEDIA_START`, chan_websocket.c L253-L263). A ulaw/alaw leg
+   * without dialstring options is neither passthrough nor unbuffered.
    */
   buildMediaStartGreeting(connectionId) {
     const rec = this.externalMediaByConnId.get(connectionId);
     if (!rec) return null;
-    return `MEDIA_START connection_id:${connectionId} channel:${rec.name} format:${rec.format} optimal_frame_size:${this.optimalFrameSize} ptime:${this.ptimeMs}`;
+    return `MEDIA_START connection_id:${connectionId} channel:${rec.name} channel_id:${rec.id} format:${rec.format} optimal_frame_size:${this.optimalFrameSize} ptime:${this.ptimeMs} passthrough:false unbuffered:false`;
   }
 
   /**
    * Processes one text or binary frame sent by the worker over ExternalMedia WS.
    *
-   * Playback-completion timing is pinned to Asterisk 22.6.0 `chan_websocket`
-   * (`channels/chan_websocket.c` at tag `22.6.0`) and
+   * Playback-completion timing is pinned to Asterisk 22.12.0 `chan_websocket`
+   * (`channels/chan_websocket.c` at tag `22.12.0`, cited by line below) and
    * https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/ :
    *
-   * - `STOP_MEDIA_BUFFERING <id>` does NOT reply immediately. Asterisk's
-   *   `process_text_message()` only appends a `MEDIA_BUFFERING_COMPLETED`
+   * - `STOP_MEDIA_BUFFERING <id>` is accepted only after
+   *   `START_MEDIA_BUFFERING`. Otherwise the reply is an `ERROR` event, sent at
+   *   once, and no completion is queued (L825-L828). A second
+   *   `START_MEDIA_BUFFERING` is refused the same way (L799-L802).
+   *   `STOP_MEDIA_BUFFERING` and `FLUSH_MEDIA` both turn buffering off (L834,
+   *   L885).
+   * - NOT reproduced: the queue limit. The PBX ignores audio while 1,000
+   *   frames are waiting and sends MEDIA_XOFF at 900 (L144-L146, L686-L689,
+   *   L1028-L1032). This simulation queues everything, so a pass here does not
+   *   prove that a long readback reaches the caller whole.
+   * - An accepted `STOP_MEDIA_BUFFERING <id>` does NOT reply immediately.
+   *   Asterisk's `handle_command()` only appends a `MEDIA_BUFFERING_COMPLETED`
    *   control frame to the TAIL of the single `frame_queue` FIFO that also
-   *   holds every previously-queued audio frame (`queue_option_frame()`);
-   *   the reply is written only once that control frame reaches the HEAD of
-   *   the queue in `dequeue_frame()`, i.e. after all audio enqueued ahead of
-   *   it has already been handed to the core. The docs describe the same
-   *   trigger: "sent when bulk media has finished being framed, timed and
-   *   sent to the Asterisk core" -- hand-off to the core, not confirmed
-   *   caller-audible playback (not confirmed in docs/pinned source for the
-   *   stronger claim).
+   *   holds every previously-queued audio frame (`queue_option_frame()`,
+   *   L843-L847, L716); the reply is written only once that control frame
+   *   reaches the HEAD of the queue in `dequeue_frame()` (L532-L560), i.e.
+   *   after all audio enqueued ahead of it has already been handed to the
+   *   core. The docs describe the same trigger: "when bulk media has
+   *   finished being framed, timed and sent to the Asterisk core" -- hand-off
+   *   to the core, not confirmed caller-audible playback (not confirmed in
+   *   docs/pinned source for the stronger claim).
    * - `dequeue_frame()` drains every leading control frame "for free" (a
-   *   control frame "MUST not use up a media timeslot") and then returns at
-   *   MOST one audio frame per call; that call is itself only driven by the
-   *   channel's periodic timer (`set_channel_timer()`, rate derived from
-   *   ptime), so even a marker with nothing queued ahead of it still waits
-   *   for the next tick, never for a synchronous reply.
-   * - `FLUSH_MEDIA` clears the ENTIRE `frame_queue` under lock, discarding
-   *   every still-queued audio frame AND any control/ack frame queued
-   *   before it (a pending `MEDIA_BUFFERING_COMPLETED` ack is dropped, never
-   *   sent -- docs: "No MEDIA_BUFFERING_COMPLETED notification will be sent
-   *   in this case").
+   *   control frame "MUST not use up a media timeslot", L528-L560) and then
+   *   returns at MOST one audio frame per call; on a leg that is not
+   *   unbuffered that call is itself only driven by the channel's periodic
+   *   timer (`webchan_read()` L638-L649; `set_channel_timer()` L1555-L1574,
+   *   rate derived from ptime), so even a marker with nothing queued ahead of
+   *   it still waits for the next tick, never for a synchronous reply.
+   * - `FLUSH_MEDIA` clears the ENTIRE `frame_queue` under lock (L880-L888),
+   *   discarding every still-queued audio frame AND any control/ack frame
+   *   queued before it (a pending `MEDIA_BUFFERING_COMPLETED` ack is dropped,
+   *   never sent -- docs: "No MEDIA_BUFFERING_COMPLETED notification will be
+   *   sent in this case").
    * - On channel/socket teardown, no further writes are attempted and
-   *   nothing queued is flushed out; the queue is simply freed.
+   *   nothing queued is flushed out; the queue is simply freed
+   *   (`webchan_hangup()` L1869-L1890, `websocket_destructor()` L1393-L1403).
    *
    * This simulation reproduces that FIFO/gating contract at message
    * granularity (one `playbackQueue` entry per worker WS message, not per
@@ -439,7 +456,8 @@ export class AriLoopbackProtocolCore extends EventEmitter {
    * scope and are not modeled.
    *
    * Returns any text reply frame to send back SYNCHRONOUSLY (reserved for
-   * frame kinds that have no queued-playback dependency); `null` otherwise
+   * replies that have no queued-playback dependency, i.e. `ERROR`); `null`
+   * otherwise
    * -- `MEDIA_BUFFERING_COMPLETED` is instead delivered asynchronously via
    * `this.mediaSockets` / the `"media_buffering_completed"` event once it
    * reaches the head of `playbackQueue` (see `#advanceQueueOnce()`).
@@ -459,14 +477,32 @@ export class AriLoopbackProtocolCore extends EventEmitter {
         // Discards queued audio AND any not-yet-delivered ack, matching
         // chan_websocket's full frame_queue wipe (see doc comment above).
         rec.playbackQueue = [];
+        rec.mediaBuffering = false;
         this.#record("external_media_flush", {
           connection_id: connectionId,
           flush_count: rec.flushCount,
         });
         return null;
       }
+      if (trimmed === "START_MEDIA_BUFFERING") {
+        if (rec.mediaBuffering) {
+          return this.#bufferingError(
+            rec,
+            "START_MEDIA_BUFFERING can't be called when media buffering is already active.",
+          );
+        }
+        rec.mediaBuffering = true;
+        return null;
+      }
       const stopMatch = STOP_MEDIA_BUFFERING_RE.exec(trimmed);
       if (stopMatch) {
+        if (!rec.mediaBuffering) {
+          return this.#bufferingError(
+            rec,
+            "STOP_MEDIA_BUFFERING can't be called when media buffering isn't active.",
+          );
+        }
+        rec.mediaBuffering = false;
         const markerId = stopMatch[1];
         rec.playbackQueue.push({
           kind: "ack",
@@ -545,6 +581,15 @@ export class AriLoopbackProtocolCore extends EventEmitter {
     });
     this.#maybeStartDrain(rec, connectionId);
     return null;
+  }
+
+  /** The plain-text `ERROR` event of `_create_event_ERROR` (L402-L435). Both
+   * buffering messages end in a line feed (L800, L826). */
+  #bufferingError(rec, text) {
+    this.#record("external_media_buffering_refused", {
+      connection_id: rec.connectionId,
+    });
+    return `ERROR channel_id:${rec.id} error_text:${text}\n`;
   }
 
   /**
