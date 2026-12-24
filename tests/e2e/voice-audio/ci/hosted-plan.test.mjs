@@ -746,10 +746,7 @@ test("an adapter that imports createFaultBoundaries counts as delivered", () => 
 
 test("a README table that differs from the proposal fails", () => {
   const input = moduleInputs();
-  input.readme = input.readme.replace(
-    /^\| FAULT \| 是 \|/mu,
-    "| FAULT | 否 |",
-  );
+  input.readme = input.readme.replace(/^\| FAULT \| 是 \|/mu, "| FAULT | 否 |");
   assert.ok(
     checkMissingModules(input).some((e) => /differs from README/u.test(e)),
   );
