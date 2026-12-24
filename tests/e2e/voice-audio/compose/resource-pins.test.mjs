@@ -438,7 +438,8 @@ test("a table that leaves out any field, or gives it no known stage, is refused"
   }
   assert.equal(PINNED_FIELDS.length, 19);
   for (const name of PINNED_FIELDS) {
-    const { [name]: _omitted, ...table } = FIELD_STAGES;
+    const table = { ...FIELD_STAGES };
+    delete table[name];
     for (const bad of [table, { ...table, [name]: "later" }]) {
       assert.throws(
         () => dueFieldsByStage(REQUIRED_STAGE_IDS, bad),

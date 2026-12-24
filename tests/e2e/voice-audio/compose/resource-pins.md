@@ -1,6 +1,6 @@
 # Frozen scope vs. actually acquired resource, before COMPOSE starts a call
 
-`VOICE-E2E-COMPOSE-001-DEV-3`, `VOICE-E2E-COMPOSE-001-DEV-4` and `VOICE-E2E-COMPOSE-001-DEV-6` under `VOICE-E2E-COMPOSE-001`
+`VOICE-E2E-COMPOSE-001-DEV-3`, `-DEV-4`, `-DEV-6` and `-DEV-25` under `VOICE-E2E-COMPOSE-001`
 ([execution plan](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md)
 §§2 and 3.2). The original card owns the single `run.mjs` entry point and hosted
 acceptance. Before starting a call, COMPOSE must check acquired resources
@@ -28,7 +28,7 @@ SHA-256, provider/model/region/protocol, audio profile, run namespace hash,
 ...); nothing in this repository compares that frozen scope to what a run
 actually acquired. That comparison is this module's only job:
 
-- `compareResourcePins(approvedScope, observedResources)` is the pure,
+- `compareResourcePins(approvedScope, observedResources, dueFields)` is the pure,
   synchronous comparison. `approvedScope` is the real `run.scope` (already
   `scopeShape`-valid); `observedResources` is whatever the original card's
   own resource acquisition independently read back for this run — never a
@@ -53,7 +53,11 @@ literal for the same reason, so this is precedented, not a rebuilt schema.
 ```js
 import { compareResourcePins } from "./resource-pins.mjs";
 
-const verdict = compareResourcePins(approvedScope, observedResources);
+const verdict = compareResourcePins(
+  approvedScope,
+  observedResources,
+  dueFields, // all 19 unless given
+);
 // { consistent: boolean, reason: string | null, fields: Record<string, { status }> | null }
 ```
 
@@ -78,7 +82,9 @@ const verdict = compareResourcePins(approvedScope, observedResources);
     "belongs to a different execution (`runNamespaceHash` mismatch)" signal
     [`asterisk/readiness.mjs`](../asterisk/readiness.mjs) already checks for
     build/pre-start/in-call/post-hangup evidence.
-- `result.reason` is fixed at the **first** non-`"match"` field, in a stable
+  - `"not_due"` — absent, and not in `dueFields`. It is no rejection and no match.
+    `consistent` then only says that nothing was refused so far.
+- `result.reason` is fixed at the **first** rejected field, in a stable
   field order (`runNamespaceHash`, then `RESOURCE_PIN_FIELDS` in the order
   below, then `pbxModuleManifest`, then `audioProfile`), formatted
   `"<field>_<status>"`. It is never replaced once set, and `result.fields`
@@ -100,6 +106,30 @@ already belongs to [`provider/preflight.mjs`](../provider/preflight.mjs) and
 [`ci/hosted-plan.mjs`](../ci/hosted-plan.mjs), and this module adds no second
 copy of it.
 
+## When each field is due
+
+A stage can only read what is running by then. When `api_db` is acquired there is
+no PBX, Worker or provider yet, so 12 of the 19 fields have no source.
+
+| Field                            | Before its stage | From its stage on, at every later stage too |
+| -------------------------------- | ---------------- | ------------------------------------------- |
+| Absent                           | `not_due`        | Refused, `missing`                          |
+| Present and equal                | `match`          | `match`                                     |
+| Present and different            | Refused          | Refused                                     |
+| Present and unusable, `null` too | Refused          | Refused                                     |
+
+- **One table.** `FIELD_STAGES` in
+  [`resource-readback.mjs`](./resource-readback.md#where-each-field-comes-from) gives
+  each field the first stage that can read it. That is the stage at which it is due.
+- **Nothing left out.** `dueFieldsByStage` turns the table into the list for each
+  stage and throws unless all 19 fields have one. `run-harness.mjs` calls it on
+  import. The lists add up, so `provider` compares all 19 before any call.
+- **Set by `runHarness`.** It passes `dueFields` to `createPinnedResourceStage`. A
+  stage factory is not told the list, and one that it returns is ignored.
+- **The run's own namespace.** `runNamespaceHash` is due from `api_db` on, so every
+  stage compares it. A `dueFields` without it is refused.
+- **The default is strict.** Without `dueFields`, both functions compare all 19.
+
 ## Wiring one resource into `runLifecycle`
 
 ```js
@@ -113,6 +143,7 @@ const stage = createPinnedResourceStage({
   acquireResource,
   releaseResource,
   observeResources,
+  dueFields, // as `runHarness` sets it, all 19 unless given
 });
 
 const result = await runLifecycle({
@@ -127,8 +158,9 @@ const result = await runLifecycle({
 It validates the supplied scope with `scopeShape`, deep-copies the entire
 scope with `structuredClone`, then validates the private snapshot with the
 same schema. This preserves the plain-object check and catches required
-fields lost during copying. The constructor neither modifies nor freezes
-the caller's objects. Callbacks have no access to the snapshot.
+fields lost during copying. `dueFields` is checked and copied as well. The
+constructor neither modifies nor freezes the caller's objects. Callbacks have no
+access to the snapshot.
 
 Every `acquire` passes that snapshot and the independent observation to
 `compareResourcePins`. Editing the original `configSha256`, a nested
@@ -175,7 +207,7 @@ What happens on drift, entirely via `lifecycle.mjs`'s own existing contract:
    times"), and every earlier stage's already-acquired resource is released
    through `runLifecycle`'s own reverse-order cleanup — exactly once, since
    the drifted stage was never pushed onto the acquired stack.
-4. On a normal run where every stage's observation matches, `runLifecycle`
+4. On a normal run where no stage refuses its observation, `runLifecycle`
    reports `status: "ready"` and `result.dispose()` releases every resource
    exactly once, in reverse order, idempotently on a repeated call — all
    unchanged `lifecycle.mjs` behavior this module only rides on top of.

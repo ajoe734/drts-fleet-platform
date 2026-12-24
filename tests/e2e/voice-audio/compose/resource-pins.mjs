@@ -205,7 +205,6 @@ export function dueFieldsByStage(stageIds, fieldStages) {
 // Without `runNamespaceHash` nothing shows which run a resource belongs to.
 function requireDueFields(dueFields) {
   if (
-    !Array.isArray(dueFields) ||
     !dueFields.includes("runNamespaceHash") ||
     !dueFields.every((name) => PINNED_FIELDS.includes(name))
   ) {

@@ -6,8 +6,9 @@ a run acquired. [`resource-readback.mjs`](./resource-readback.mjs) supplies the
 second half: it reads each value from what is running and never sees the approved
 scope.
 
-**It cannot be wired into `runHarness` yet.** See
-[Blocked](#blocked-every-stage-is-compared-with-all-19-fields).
+`runHarness` accepts it at all four stages, because each field is compared from the
+stage that can first read it. See
+[When each field is due](./resource-pins.md#when-each-field-is-due).
 
 ```js
 import { createResourceReadback } from "./resource-readback.mjs";
@@ -30,7 +31,8 @@ connection string, a token or a prompt.
 
 ## Where each field comes from
 
-"Stage" is the first one that can supply the field, exported as `FIELD_STAGES`.
+"Stage" is the first one that can supply the field, and the one at which it is due.
+`FIELD_STAGES` exports this column, and nothing else defines it.
 `sha256` is `digestBytes` and `manifest` is `manifestSha256`, both from
 [`evidence/format.mjs`](../evidence/format.mjs).
 
@@ -125,39 +127,16 @@ therefore be the same in every run.
 **Image digests** are registry digests, as in `image@sha256:…`. An image that was
 only built locally has none and is `missing`. So is one with two different digests.
 
-## Blocked: every stage is compared with all 19 fields
+**Two labels** are needed, and nothing sets them yet:
 
-`createPinnedResourceStage` compares the whole scope at each stage, and
-`runHarness` acquires `api_db` first. At that point no PBX, Worker or provider
-runs, so 12 of the 19 fields cannot be read from a running resource. An honest
-readback is refused there, and only a readback that copies or guesses gets past.
+| Label                               | On                                                    | Set by                         | Value                                                                             |
+| ----------------------------------- | ----------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------- |
+| `drts.voice-e2e.run-namespace-hash` | The API, PBX and Worker containers. New, for this use | Whoever creates the container  | The run's namespace hash                                                          |
+| `org.opencontainers.image.revision` | The API and Worker images. A standard OCI key         | The build that makes the image | The commit that the image was built from, taken from the checkout it was built in |
 
-The smallest reproduction is the last test in
-[`resource-readback.test.mjs`](./resource-readback.test.mjs). It gives the formal
-`runHarness` a world in which every value matches:
-
-```text
-firstFailure.stageId       api_db
-firstFailure.error.reason  workerImageDigest_missing
-matching fields            7 (those with stage api_db above)
-missing fields             12
-started afterwards         nothing. api_db is released once
-```
-
-Fixing this needs `resource-pins.mjs` and `run-harness.mjs`, which this card may
-not change. The proposal is to compare, at each stage, the fields that can be read
-by then. The `provider` stage still compares all 19 before any call. A trial in a
-scratch copy took 19 added lines in those two files:
-
-- With the real readback at all four stages, the run reached the ten calls and
-  released each resource once.
-- Each drift, loss and foreign namespace stopped the run at the field's own stage,
-  with no call.
-- Three existing tests failed, one each in the `api_db`, `asterisk` and `worker`
-  stage suites. They require an early stage to refuse the fields of later ones.
-
-Until that is decided, the `runHarness` tests here use the real readback at the
-`provider` stage and stand-ins at the three before it.
+The namespace label covers those three containers only. The database and the
+provider session carry none. They belong to the run because its stages opened them,
+and the readback does not prove that a second time.
 
 ## Verification
 
@@ -168,30 +147,51 @@ had a readback. Node v22.23.2 on the development VM, offline:
 ```sh
 d=tests/e2e/voice-audio/compose
 timeout 60s node --test "$d/resource-readback.test.mjs"
-timeout 110s node --test "$d"/*.test.mjs
+timeout 170s node --test "$d"/*.test.mjs
 ```
 
-| Check                                                           | Executed | Passed | Failed | Skipped | Exit |
-| --------------------------------------------------------------- | -------: | -----: | -----: | ------: | ---: |
-| `compose/resource-readback.test.mjs`, before the module existed |        0 |      0 | 1 file |       0 |    1 |
-| `compose/resource-readback.test.mjs`                            |      129 |    129 |      0 |       0 |    0 |
-| `compose/*.test.mjs` (1,228 existing + 129 new)                 |    1,357 |  1,357 |      0 |       0 |    0 |
-| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`       |       99 |     99 |      0 |       0 |    0 |
+**The defect, reproduced first.** At `3dd1cb20273dae594c23cc06d20fb958a9908baa`
+every stage was compared with all 19 fields. The formal `runHarness` refused a run in
+which every value matched:
 
-Each of 42 single faults put into a scratch copy of the module made the suite fail,
-and the unchanged copy passed. An earlier round let six through. One was a redundant
-check, now removed, and the tests cover the other five.
+```text
+firstFailure.stageId       api_db
+firstFailure.error.reason  workerImageDigest_missing
+matching fields            7 (those with stage api_db above)
+missing fields             12
+started afterwards         nothing. api_db is released once
+```
 
-| Acceptance                                                        | Tests                                                                                                                                  | Not verified here                           |
-| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| 19 fields, each with a stage                                      | `FIELD_STAGES` equals the fields of `compareResourcePins`. Each stage returns exactly the fields it can                                |                                             |
-| No approved scope                                                 | The option is refused. Two different scopes get the same readback and different verdicts                                               |                                             |
-| Absent, unreadable or malformed is `missing`                      | 52 losses, at least one per field. Every reader absent, throwing, rejecting and empty                                                  |                                             |
-| Images and package only from running resources                    | Stopped container, no container, other image, no daemon loaded, replaced module                                                        | Real containers and a real PBX process      |
-| `migrationSha256` not calculated twice                            | The measured value is passed on even where the ledger differs                                                                          |                                             |
-| Match, drift, loss and mixed runs through the formal entry points | `createPinnedResourceStage` with `runLifecycle`, and `runHarness` behind the real three stage factories. No later start, released once | The real readback at the first three stages |
-| No secrets in results                                             | Results, reports and hidden properties searched for passwords, tokens and the prompt                                                   |                                             |
-| `run.mjs` refuses with `missing_stage`                            | Unchanged. Covered by the existing suites                                                                                              |                                             |
+The last test keeps this case for a stage without `dueFields`, where comparing all 19
+is intended.
+
+| Check                                                                                   | Executed | Passed | Failed | Skipped | Exit |
+| --------------------------------------------------------------------------------------- | -------: | -----: | -----: | ------: | ---: |
+| The readback and three stage suites as they are now, with the comparison at `3dd1cb202` |      246 |    180 |     66 |       0 |    1 |
+| The same suites with the comparison as it is now                                        |      246 |    246 |      0 |       0 |    0 |
+| `compose/resource-readback.test.mjs`                                                    |      174 |    174 |      0 |       0 |    0 |
+| `compose/resource-pins.test.mjs` (13 existing + 4 new)                                  |       17 |     17 |      0 |       0 |    0 |
+| `compose/*.test.mjs`                                                                    |    1,406 |  1,406 |      0 |       0 |    0 |
+| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`                               |       99 |     99 |      0 |       0 |    0 |
+
+Single faults were put into a scratch copy, one at a time: 42 into the readback and
+26 into the comparison, the harness and the table. Each made the suites fail, and the
+unchanged copy passed. A 27th survived. It removed a redundant check, which is now
+gone.
+
+| Acceptance                                                        | Tests                                                                                                                                                                                                      | Not verified here                      |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| 19 fields, each with a stage                                      | The table is written out and compared. Leaving out any one field, or giving it no known stage, throws. Each stage returns exactly the fields it can                                                        |                                        |
+| No approved scope                                                 | The option is refused. Two different scopes get the same readback and different verdicts                                                                                                                   |                                        |
+| Absent, unreadable or malformed is `missing`                      | 52 losses, at least one per field. Every reader absent, throwing, rejecting and empty                                                                                                                      |                                        |
+| Images and package only from running resources                    | Stopped container, no container, other image, no daemon loaded, replaced module                                                                                                                            | Real containers and a real PBX process |
+| `migrationSha256` not calculated twice                            | The measured value is passed on even where the ledger differs                                                                                                                                              |                                        |
+| Match, drift, loss and mixed runs through the formal entry points | `runHarness` with the real readback at all four stages: one full match, 18 drifts, 52 losses, a foreign container at each stage. Each stops where the field is due: no later start, no call, released once | The real `provider` stage              |
+| Later stages compare earlier fields again                         | The namespace or the schema version changes after each stage. The next stage refuses it                                                                                                                    |                                        |
+| A field that is not due is no match, and may only be absent       | Each of 18 fields absent, equal, different, `null`, empty and of the wrong type                                                                                                                            |                                        |
+| A factory cannot compare less                                     | It is not told `dueFields`, and one that it returns is ignored                                                                                                                                             |                                        |
+| No secrets in results                                             | Results, reports and hidden properties of every refused run searched for passwords, tokens and the prompt                                                                                                  |                                        |
+| `run.mjs` refuses with `missing_stage`                            | Unchanged. Covered by the existing suites                                                                                                                                                                  |                                        |
 
 The package and Worker readers' formats were also tried on real content, without
 starting anything. The 45-module PBX package gave `778615da…` and `be4d4537…`, the
@@ -200,16 +200,23 @@ its daemon was replaced. The tool catalog gave the same digest from
 `buildProviderToolCatalog` and `getRealtimeVoiceTools`. The schema query was not run
 against PostgreSQL. It uses the table and column that `postgres-run.ts` reads.
 
-These offline results count toward neither hosted nor live acceptance.
+Pull request CI does not run `compose/*.test.mjs` yet, so the review has to run them
+again. These offline results count toward neither hosted nor live acceptance.
 
 ## Handback to `VOICE-E2E-COMPOSE-001`
 
-1. Decide the blocked item above, then wire `readback.*` into the four stages.
+1. Wire `readback.*` into the four stages in `run.mjs`. Nothing else is needed for the
+   comparison. `runHarness` sets when each field is due.
 2. Provide the sources marked **No** in the table: run the API and Worker from images
-   pushed to a registry, label images with the commit and containers with the run's
-   namespace, and have the Worker report its instructions and tools.
+   pushed to a registry, set the [two labels](#definitions-to-confirm), and have the
+   Worker report its instructions and tools. The `provider` stage reports the other
+   four after `VOICE-E2E-LIVE-PROVIDER-001-DEV-4`.
 3. Find a source for the packet time. In a recorded isolated run, Asterisk 22.12.0
    answered `pjsip show endpoint` with `allow : (ulaw)` and no packet time. Before a
    call nothing else reports it, so `audioProfile` stays `missing`.
 4. Write the readers, then freeze the approved values from a reviewed run.
    `smoke_and_freeze_readiness` stays open.
+
+Until 2 and 3 are done, a run with these readers stops at `api_db`, because
+`runNamespaceHash`, `candidateSha` and `apiImageDigest` are due there and have no
+source.

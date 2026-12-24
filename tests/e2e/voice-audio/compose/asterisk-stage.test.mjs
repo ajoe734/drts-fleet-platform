@@ -678,8 +678,7 @@ test("non-ready startRuntime outcomes reject asterisk stage and clean up resourc
     const ns = freshNamespace(`non-ready-${item.label}`);
     const approvedScope = makeScope(ns);
     const events = [];
-    const { proc, expectKilled, driver, readyTimeoutMs, clock } =
-      item.setup(ns);
+    const { proc, expectKilled, driver, readyTimeoutMs, clock } = item.setup(ns);
     const asteriskFactory = createAsteriskStageFactory({
       ari: DEFAULT_ARI,
       build: item.build(ns),
@@ -1486,7 +1485,10 @@ test("worker stage reads credential-free ARI endpoints from ctx.resources for st
         throw new Error(`ari boom ${SECRET_URL} ${SECRET_TOKEN}`);
       },
     ],
-    ["extra_password", () => ({ ...DEFAULT_ARI, password: SECRET_PASS })],
+    [
+      "extra_password",
+      () => ({ ...DEFAULT_ARI, password: SECRET_PASS }),
+    ],
     [
       "userinfo",
       () => ({
@@ -1518,7 +1520,11 @@ test("worker stage reads credential-free ARI endpoints from ctx.resources for st
     assert.equal(result.status, "failed", label);
     assert.equal(result.firstFailure.phase, "acquire", label);
     assert.equal(result.firstFailure.stageId, "asterisk", label);
-    assert.equal(result.firstFailure.error.code, "asterisk_ari_invalid", label);
+    assert.equal(
+      result.firstFailure.error.code,
+      "asterisk_ari_invalid",
+      label,
+    );
     assert.equal(result.firstFailure.error.reason, "invalid_ari", label);
     assert.equal(spawnCalls, 0, label);
     assert.deepEqual(
