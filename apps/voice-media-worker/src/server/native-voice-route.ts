@@ -480,9 +480,10 @@ export class NativeVoiceCallRoute {
   private readonly activeReadPromises = new Set<Promise<void>>();
   private activeToolExecutions = 0;
   private readonly gemini?: GeminiLiveDuplexSession;
-  // Only a provider that transcribes each answer on its own can confirm. An
-  // answer it cannot use is asked for again, then handed to a human agent.
-  private readonly transcribesAnswers: boolean;
+  // Both providers judge an answer apart from the dialogue and then tell the
+  // dialogue the outcome. An answer without one is asked for again, and in the
+  // end handed to a human agent.
+  private readonly repeatsQuestions: boolean;
   private dialogueActive = true;
   private responseTriggerPending = false;
   private callerUtteranceSeq = 0;
@@ -689,7 +690,7 @@ export class NativeVoiceCallRoute {
     });
     this.outputEpoch = this.fence.getOutputEpoch();
     this.duplexSession = options.createDuplexSession(this.fence);
-    this.transcribesAnswers = !!this.duplexSession.confirmationTranscript;
+    this.repeatsQuestions = !!this.duplexSession.relayConfirmationResult;
     const mode = options.providerRecovery?.binding.conversationMode;
     this.dialogueActive = mode === undefined || mode === "active";
     if (this.duplexSession instanceof GeminiLiveDuplexSession) {
@@ -911,7 +912,7 @@ export class NativeVoiceCallRoute {
             // transfer. That is never consent to the summary.
             const uncertain =
               lead?.lost === true ||
-              this.unjudgedSpeechAt !== undefined ||
+              (this.repeatsQuestions && this.unjudgedSpeechAt !== undefined) ||
               readback.discardNotice?.phase === "limit";
             if (readback.discardNotice) readback.discardNotice.phase = "idle";
             const audio = new Uint8Array(MAX_CONFIRMATION_INPUT_BYTES);
@@ -1872,7 +1873,7 @@ export class NativeVoiceCallRoute {
   ): void {
     this.stopConfirmationWatch();
     const { proposalRef, readback, relayed, limitReached } = target;
-    if (!this.transcribesAnswers || readback !== this.completedReadback) return;
+    if (!this.repeatsQuestions || readback !== this.completedReadback) return;
     const watch: ConfirmationWatch = {
       ...target,
       idleSince: Date.now(),
@@ -1928,7 +1929,7 @@ export class NativeVoiceCallRoute {
   /** The caller answered (or was asked again and did not), but nothing was
    * decided. Ask again within the budget, then involve a human agent. */
   private retryConfirmation(readback: CompletedReadback): void {
-    if (!this.transcribesAnswers || readback !== this.completedReadback) return;
+    if (!this.repeatsQuestions || readback !== this.completedReadback) return;
     const { proposalRef, discardNotice: notice } = readback;
     if (this.confirmationFailures?.proposalRef !== proposalRef)
       this.confirmationFailures = { proposalRef, count: 0 };
@@ -2663,7 +2664,7 @@ export class NativeVoiceCallRoute {
         this.announceConfirmationHandoff(result.outcome === "ok");
         return;
       }
-      if (this.transcribesAnswers && requestedDecision) {
+      if (this.repeatsQuestions && requestedDecision) {
         this.finishRequestedDecision(
           callId,
           judgedReadback,
@@ -2844,7 +2845,7 @@ export class NativeVoiceCallRoute {
               answerAttempted: false,
             };
             if (
-              this.transcribesAnswers &&
+              this.repeatsQuestions &&
               typeof result.data.expires_at === "string" &&
               result.data.proposal_ref === event.proposal.args.proposal_ref
             ) {
