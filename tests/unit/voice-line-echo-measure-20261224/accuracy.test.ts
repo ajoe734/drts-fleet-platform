@@ -1,10 +1,13 @@
 // How far the estimate is from a known echo. CI runs a fixed sample. For the
 // error table in the runbook, run more of the same cases:
 //   LINE_ECHO_CASES=600 LINE_ECHO_PART=0/6 LINE_ECHO_OUT=part-0.jsonl
+// This also runs all hands-free cases instead of a quarter of them.
 import { appendFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { estimateEcho } from "../../../apps/voice-media-worker/src/diagnostics/line-level/estimate-echo";
+import { call, only } from "./call";
 import {
+  FRAME,
   otherSpeaker,
   random,
   returned,
@@ -144,4 +147,77 @@ describe("echo of known level and delay", () => {
       );
     });
   }
+});
+
+/** Risk by audible echo packets after the readback, as in the runbook. */
+const grade = (packets: number) => (packets ? (packets < 5 ? 1 : 2) : 0);
+
+// The fit covers 8 ms, and a room returns sound for hundreds. So the estimate
+// is too low by the errors held here, and the grade must not rely on it.
+describe("echo of a hands-free phone in a room", () => {
+  const cases = [
+    { rt60Ms: 100, directOverRoomDb: 6, low: 0.08 },
+    { rt60Ms: 200, directOverRoomDb: 3, low: 0.2 },
+    { rt60Ms: 300, directOverRoomDb: 0, low: 0.35 },
+    { rt60Ms: 300, directOverRoomDb: -3, low: 0.45 },
+  ]
+    .flatMap((room) =>
+      [0, 1, 2, 3].flatMap((prompt) =>
+        [0.01, 0.02, 0.03, 0.05].flatMap((ratio) =>
+          [100, 200, 400].map((delayMs) => ({ prompt, ratio, delayMs, room })),
+        ),
+      ),
+    )
+    .filter(
+      ({ prompt }, i) =>
+        (process.env.LINE_ECHO_OUT || prompt === 0) && i % parts === part,
+    );
+  it.each(cases)(
+    "$room.rt60Ms ms, $room.directOverRoomDb dB, prompt $prompt, $ratio after $delayMs ms",
+    async ({ prompt, ratio, delayMs, room }) => {
+      let played = speech(
+        [0, 3, 7].map((n) => seeds[(prompt * 5 + n) % seeds.length]!),
+      ).slice(0, 6 * 8_000);
+      // End on speech, so that its echo is still loud.
+      let end = played.length / FRAME;
+      while (rms(played.subarray((end - 1) * FRAME, end * FRAME)) < 1_500)
+        end--;
+      played = played.slice(0, end * FRAME);
+      const line: Line = { ratio, delayMs, room, seed: 100 + prompt };
+      const report = only(
+        // The marker is there before the first packet of what follows.
+        await call(
+          { ...line, noise: 8 },
+          { played, idleMs: 1_000, markerMs: -1 },
+        ),
+      );
+      const echo = returned(
+        Int16Array.from([...new Int16Array(8_000), ...played]),
+        line,
+        5_000,
+      ).subarray(8_000 + played.length);
+      let audible = 0;
+      for (let at = 0; at < echo.length; at += FRAME)
+        if (rms(echo.subarray(at, at + FRAME)) >= 64) audible++;
+      const { tailPackets = 0 } = report.echo ?? {};
+      const heard = report.heardPackets!;
+      if (process.env.LINE_ECHO_OUT) {
+        appendFileSync(
+          process.env.LINE_ECHO_OUT.replace(/(\.jsonl)?$/, "-room.jsonl"),
+          JSON.stringify({ prompt, ratio, delayMs, room, audible, report }) +
+            "\n",
+        );
+        return;
+      }
+      expect(report.echo!.waveform).toBe(1);
+      expect(Math.abs(report.echo!.delayMs - delayMs)).toBeLessThanOrEqual(3);
+      const error = report.echo!.pct / 100 / ratio - 1;
+      expect(error).toBeGreaterThan(-room.low);
+      expect(error).toBeLessThan(0.05);
+      expect(report.atMostPct! / 100).toBeGreaterThan(ratio * 0.98);
+      expect(grade(Math.max(tailPackets, heard))).toBeGreaterThanOrEqual(
+        grade(audible),
+      );
+    },
+  );
 });

@@ -36,17 +36,21 @@ async function until(name, test, waitMs = 15_000) {
   }
 }
 
-/** Ten seconds of the committed synthetic speech stand in for the summary. */
-function summary() {
-  const pcm = muLawToPcm16(
-    Buffer.concat(
-      ["b01-instant-booking", "g04-mall"].map((name) =>
-        readFileSync(
-          join(root, `tests/fixtures/voice-audio-e2e/seeds/${name}.ulaw`),
-        ),
+/** The committed synthetic speech, repeated, stands in for the summary. */
+function summary(seconds) {
+  const speech = Buffer.concat(
+    ["b01-instant-booking", "g04-mall", "b03-change"].map((name) =>
+      readFileSync(
+        join(root, `tests/fixtures/voice-audio-e2e/seeds/${name}.ulaw`),
       ),
     ),
-  ).slice(0, 80_000);
+  );
+  const pcm = muLawToPcm16(
+    Uint8Array.from(
+      { length: seconds * 8_000 },
+      (_, i) => speech[i % speech.length],
+    ),
+  );
   const header = Buffer.alloc(44);
   header.write("RIFF", 0);
   header.writeUInt32LE(36 + pcm.byteLength, 4);
@@ -102,7 +106,19 @@ console.log = (line) => {
   print(line);
 };
 
-async function measure(ratio, delayMs, wav) {
+/** What the leg returned, taken from the gateway without the meter. */
+function listen(gateway) {
+  const packets = [];
+  gateway.on("audio.inbound", ({ chunk }) => {
+    const pcm = muLawToPcm16(chunk);
+    const mean = pcm.reduce((a, b) => a + b, 0) / pcm.length;
+    const power = pcm.reduce((a, b) => a + (b - mean) ** 2, 0) / pcm.length;
+    packets.push({ at: performance.now(), level: Math.sqrt(power) });
+  });
+  return packets;
+}
+
+async function measure(ratio, delayMs, seconds) {
   const http = `http://${ADDRESS}`;
   const credentials = { ariUsername: APP, ariPassword: password };
   let sessions = 0;
@@ -133,12 +149,16 @@ async function measure(ratio, delayMs, wav) {
   let ready = 0;
   gateway.on("media.ready", () => ready++);
   gateway.on("call.media_attached", () => ready++);
+  const line = listen(gateway);
   gateway.start();
   await until("ARI stream", () => gateway.status.ariConnected);
-  const log = openSync(join(evidence, `caller-${ratio}-${delayMs}.log`), "wx");
+  const log = openSync(
+    join(evidence, `caller-${ratio}-${delayMs}-${seconds}.log`),
+    "wx",
+  );
   const caller = spawn(
     "python3",
-    ["-B", join(here, "echo_caller.py"), ratio, delayMs, "40"],
+    ["-B", join(here, "echo_caller.py"), ratio, delayMs, `${seconds + 30}`],
     { stdio: ["ignore", "pipe", log] },
   );
   let exited;
@@ -156,16 +176,24 @@ async function measure(ratio, delayMs, wav) {
     });
     await sleep(3_000); // The line on its own.
     const heard = lineLevel.length;
+    const from = performance.now();
     const played = await createPbxConfirmationReadbackAudioPlayer(
       gateway,
-      async () => wav,
+      async () => summary(seconds),
     )(
       { sessionId: `line-${sessions}`, confirmationId: "c", text: "摘要" },
-      AbortSignal.timeout(20_000),
+      AbortSignal.timeout((seconds + 10) * 1_000),
     );
+    const marker = performance.now();
     if (!played) throw new Error("readback did not complete");
-    await until("report", () => lineLevel.length > heard, 10_000);
-    return lineLevel.at(-1);
+    await until("report", () => lineLevel.length > heard, 15_000);
+    const audible = line.filter(({ at, level }) => at > from && level >= 64);
+    return {
+      markerMs: Math.round(marker - from),
+      lastAudibleMs: Math.round((audible.at(-1)?.at ?? from) - from),
+      audibleAfterMarker: audible.filter(({ at }) => at > marker).length,
+      report: lineLevel.at(-1),
+    };
   } finally {
     gateway.stop();
     // The gateway leaves the carrier channel to the PBX when it stops.
@@ -239,14 +267,15 @@ async function measure(ratio, delayMs, wav) {
         .map((command) => `### ${command}\n${cli(command).stdout}`)
         .join("\n"),
     );
-    const wav = summary();
     const results = [];
     for (const line of lines) {
-      const [ratio, delayMs] = line.split("@");
+      const [ratio, delayMs, seconds = "10"] = line.split("@");
       const started = lineLevel.length;
       try {
-        const report = await measure(ratio, delayMs, wav);
-        results.push({ line, report });
+        results.push({
+          line,
+          ...(await measure(ratio, delayMs, Number(seconds))),
+        });
       } catch (error) {
         failed = true;
         results.push({

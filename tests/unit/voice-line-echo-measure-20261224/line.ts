@@ -82,10 +82,37 @@ export function rebuilt(
   return out;
 }
 
+/** A hands-free phone also returns the room: after the direct sound, noise
+ * that falls by 60 dB in `rt60Ms`. */
+export interface Room {
+  rt60Ms: number;
+  /** Power of the direct sound over that of all reflections. */
+  directOverRoomDb: number;
+}
+function inRoom(dry: Float64Array, room: Room, seed: number): Float64Array {
+  const next = random(seed);
+  const length = room.rt60Ms * 8;
+  const reflections = Float64Array.from({ length }, (_, i) =>
+    i < 8 ? 0 : gaussian(next) * 10 ** ((-3 * i) / length),
+  );
+  const gain =
+    10 ** (-room.directOverRoomDb / 20) /
+    Math.sqrt(reflections.reduce((sum, tap) => sum + tap * tap, 0));
+  const out = dry.slice();
+  for (let i = 0; i < dry.length; i++) {
+    const sample = dry[i]! * gain;
+    if (!sample) continue;
+    const taps = Math.min(length, dry.length - i);
+    for (let k = 8; k < taps; k++) out[i + k]! += sample * reflections[k]!;
+  }
+  return out;
+}
+
 export interface Line {
   ratio: number;
   delayMs: number;
   path?: Path;
+  room?: Room;
   /** White noise, RMS. */
   noise?: number;
   /** Somebody else speaking, RMS while they do. */
@@ -122,6 +149,7 @@ export function returned(
       HYBRID.reduce((sum, tap, k) => sum + tap * (dry[i - k] ?? 0), 0),
     );
   } else if (line.path === "codec") echo = rebuilt(echo, next);
+  if (line.room) echo = inRoom(echo, line.room, line.seed ?? 1);
   const gain = (line.ratio * clean) / (rms(echo) || 1);
   const voice = line.voice;
   const voiceGain = voice ? voice.rms / rms(voice.samples) : 0;

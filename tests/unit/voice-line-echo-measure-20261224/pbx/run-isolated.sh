@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Measure known line echoes through the PBX pinned by #4400, without a network.
-#   run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE RATIO@DELAY_MS...
+#   run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE RATIO@DELAY_MS[@SECONDS]...
 # Build packages/contracts and apps/voice-media-worker first: the compiled worker is what runs.
 set -Eeuo pipefail
 export LC_ALL=C

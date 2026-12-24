@@ -1,84 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { estimateEcho } from "../../../apps/voice-media-worker/src/diagnostics/line-level/estimate-echo";
-import {
-  LineLevelMeter,
-  type InterruptedReport,
-  type LineLevelReport,
-} from "../../../apps/voice-media-worker/src/diagnostics/line-level/line-level-meter";
+import { LineLevelMeter } from "../../../apps/voice-media-worker/src/diagnostics/line-level/line-level-meter";
 import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
-import { FRAME, otherSpeaker, returned, speech, type Line } from "./line";
-
-const played = speech(["b01-instant-booking", "g04-mall"]).slice(0, 10 * 8_000);
-const packets = (samples: Int16Array) =>
-  Array.from({ length: samples.length / FRAME }, (_, i) =>
-    pcm16ToMuLaw(samples.slice(i * FRAME, (i + 1) * FRAME)),
-  );
-
-/** One call: `idleMs` of line, a readback, and `tailMs` after it. The PBX gets
- * the readback in one burst and plays it at its own pace, as the real one. */
-async function call(
-  line: Line,
-  options: {
-    idleMs?: number;
-    tailMs?: number;
-    /** Arrival of packet `i`, moved by this much. */
-    late?: (i: number) => number;
-    lost?: (i: number) => boolean;
-    answer?: { atMs: number; samples: Int16Array };
-    until?: (meter: LineLevelMeter, now: number) => void;
-  } = {},
-) {
-  const reports: (LineLevelReport | InterruptedReport)[] = [];
-  const failures: unknown[] = [];
-  const meter = new LineLevelMeter(
-    7,
-    async (input) => estimateEcho(input),
-    (report) => reports.push(report),
-    (error) => failures.push(error),
-  );
-  const { idleMs = 4_000, tailMs = 5_100 } = options;
-  const quiet = new Int16Array(idleMs * 8);
-  const back = returned(Int16Array.from([...quiet, ...played]), line, tailMs);
-  if (options.answer)
-    options.answer.samples.forEach((sample, i) => {
-      const at = quiet.length + played.length + options.answer!.atMs * 8 + i;
-      if (at < back.length) back[at]! += sample;
-    });
-  const start = 50_000;
-  const begins = start + idleMs;
-  const ends = begins + played.length / 8;
-  const events = packets(back)
-    .map((frame, i) => ({
-      at: start + i * 20 + (options.late?.(i) ?? 0),
-      run: (now: number) => meter.received(frame, now),
-      lost: options.lost?.(i) ?? false,
-    }))
-    .filter(({ lost }) => !lost);
-  events.push(
-    {
-      at: begins - 0.5,
-      run: () => meter.opened(),
-      lost: false,
-    },
-    {
-      at: begins,
-      run: (now) =>
-        packets(played).forEach((frame) => meter.played(frame, now)),
-      lost: false,
-    },
-    { at: ends, run: (now) => meter.completed(now), lost: false },
-  );
-  events.sort((a, b) => a.at - b.at);
-  for (const { at, run } of events) run(at);
-  options.until?.(meter, events.at(-1)!.at);
-  await new Promise((resolve) => setImmediate(resolve));
-  expect(failures).toEqual([]);
-  return reports;
-}
-const only = (reports: (LineLevelReport | InterruptedReport)[]) => {
-  expect(reports).toHaveLength(1);
-  return reports[0] as LineLevelReport;
-};
+import { call, only, played } from "./call";
+import { FRAME, otherSpeaker, speech } from "./line";
 
 describe("line level meter", () => {
   it("reports the echo, its tail and the levels around one readback", async () => {
@@ -111,6 +35,88 @@ describe("line level meter", () => {
     expect(short).toBeLessThanOrEqual(5);
     expect(long).toBeGreaterThan(short);
     expect(long).toBeLessThanOrEqual(40);
+  });
+
+  // The queue of the PBX holds 1,000 packets and ignores all beyond that, so
+  // the marker comes back early. The booking summary takes about 24 s.
+  it.each([
+    { seconds: 21, notPlayedMs: 1_000 },
+    { seconds: 24, notPlayedMs: 4_000 },
+  ])(
+    "measures only what the PBX played of $seconds s",
+    async ({ seconds, notPlayedMs }) => {
+      const long = speech(["b01-instant-booking", "g04-mall", "b03-change"]);
+      const readback = Int16Array.from(
+        { length: seconds * 8_000 },
+        (_, i) => long[i % long.length]!,
+      );
+      const line = { ratio: 0.05, delayMs: 400, noise: 6 };
+      const cut = only(
+        await call(line, {
+          played: readback,
+          pbxHolds: 1_000,
+          tailMs: 5_100 + notPlayedMs,
+        }),
+      );
+      expect(cut.echo!.pct).toBeGreaterThan(4.9);
+      expect(cut.echo!.pct).toBeLessThan(5.1);
+      expect(cut).toMatchObject({ playedMs: 20_000, notPlayedMs });
+      expect(cut.during!.packets).toBe(999);
+      // Exactly as if the rest had never been sent.
+      const whole = only(
+        await call(line, { played: readback.slice(0, 20 * 8_000) }),
+      );
+      expect(whole.notPlayedMs).toBe(0);
+      expect(cut).toEqual({ ...whole, notPlayedMs });
+      expect(cut.echo!.tailPackets).toBeGreaterThan(4);
+      expect(cut.heardPackets).toBeGreaterThan(4);
+      expect(cut.afterFirstSecond!.max).toBeGreaterThan(100);
+    },
+  );
+
+  it("reports a readback of which nothing was played", async () => {
+    const report = only(
+      await call(
+        { ratio: 0.05, delayMs: 400 },
+        { pbxHolds: 0, tailMs: 15_100 },
+      ),
+    );
+    expect(report).toMatchObject({
+      playedMs: 0,
+      notPlayedMs: 10_000,
+      during: null,
+      echo: null,
+      atMostPct: null,
+    });
+  });
+
+  it("does not take a marker a few milliseconds early for a cut", async () => {
+    const report = only(
+      await call({ ratio: 0.03, delayMs: 400 }, { markerMs: -9 }),
+    );
+    expect(report).toMatchObject({ playedMs: 10_000, notPlayedMs: 0 });
+  });
+
+  it("counts what the route would hear after the readback", async () => {
+    const heard = async (...of: Parameters<typeof call>) =>
+      only(await call(...of)).heardPackets;
+    expect(await heard({ ratio: 0, delayMs: 0, noise: 20 })).toBe(0);
+    // Steady noise is silence to the route, however loud.
+    expect(await heard({ ratio: 0, delayMs: 0, noise: 100 })).toBe(0);
+    const caller = otherSpeaker(speech(["b03-confirm"])).slice(0, 8_000);
+    expect(
+      await heard(
+        { ratio: 0, delayMs: 0, noise: 20 },
+        { answer: { atMs: 300, samples: caller } },
+      ),
+    ).toBeGreaterThan(20);
+    // Unknown when the call ended within that second.
+    expect(
+      await heard(
+        { ratio: 0.05, delayMs: 400 },
+        { tailMs: 900, until: (meter) => meter.close() },
+      ),
+    ).toBeNull();
   });
 
   it("finds no echo on a clean line and still bounds it", async () => {

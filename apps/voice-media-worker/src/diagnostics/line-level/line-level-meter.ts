@@ -11,6 +11,10 @@ const FRAME_MS = 20;
 const ECHO_RETURN_MS = 1_000;
 const AUDIBLE_LEVEL = 64;
 const SPEECH_LEVEL = 400;
+/** Steady noise is silence to the route up to the smaller of these multiples
+ * of the 95th and 5th percentile of what the leg returned while we played. */
+const NOISE_OVER_LOUD = 1.25;
+const NOISE_OVER_QUIET = 1.5;
 /** How long the leg is watched after a readback. */
 const AFTER_MS = 5_000;
 /** The route refuses longer readbacks. */
@@ -35,16 +39,25 @@ export interface LineLevelReport {
   readonly call: number;
   readonly readback: number;
   readonly playedMs: number;
+  /** Given to the PBX but never played: its queue was full. All other values
+   * are about the part that did play. */
+  readonly notPlayedMs: number;
   readonly played: Percentiles<"p50" | "p95">;
   readonly during: LevelSummary | null;
   readonly afterFirstSecond: LevelSummary | null;
   readonly afterLater: LevelSummary | null;
+  /** Packets in the first second after the readback that the route takes for
+   * sound, whoever made it. Counted on the line, so it also holds where the
+   * estimate below is too low, as in a room that reverberates. Null when the
+   * leg was not watched for all of that second. */
+  readonly heardPackets: number | null;
   readonly background:
     | ({ readonly packets: number } & Percentiles<"p10" | "p50" | "p90">)
     | null;
   /** Null when no echo could be recognised. See `atMostPct` then. */
   readonly echo: {
-    /** Echo level as a percentage of the level played. */
+    /** Echo level as a percentage of the level played. Sound that a room
+     * returns more than 8 ms after the first is not in it. */
     readonly pct: number;
     readonly delayMs: number;
     /** 1: the waveform came back. 0: only its loudness, a coarse estimate. */
@@ -77,6 +90,8 @@ interface Readback {
   readonly received: Received[];
   /** Playout end. Unset while it still plays. */
   endAt: number | undefined;
+  /** Packets at its end which the PBX ignored. */
+  notPlayed: number;
   readonly after: { readonly at: number; readonly level: number }[];
 }
 
@@ -198,6 +213,7 @@ export class LineLevelMeter {
       sentBytes: 0,
       received: [],
       endAt: undefined,
+      notPlayed: 0,
       after: [],
     };
   }
@@ -207,7 +223,14 @@ export class LineLevelMeter {
     const readback = this.readback;
     if (!readback?.sentBytes || readback.endAt !== undefined) return;
     this.readbacks++;
-    this.playoutEnd = Math.max(this.playoutEnd, now);
+    // The PBX plays no faster than real time. When it is done early, its queue
+    // of 1,000 packets was full and it ignored what came after that.
+    const early = Math.round((this.playoutEnd - now) / FRAME_MS);
+    readback.notPlayed = Math.max(
+      0,
+      Math.min(early, readback.sentBytes / FRAME),
+    );
+    this.playoutEnd = early > 0 ? now : Math.max(this.playoutEnd, now);
     readback.endAt = this.playoutEnd;
   }
 
@@ -255,9 +278,12 @@ export class LineLevelMeter {
   }
 
   private finish(): void {
-    const { sent, sentBytes, received, endAt, after } = this.readback!;
+    const { sent, sentBytes, notPlayed, received, endAt, after } =
+      this.readback!;
     this.readback = undefined;
-    const played = muLawToPcm16(join(sent, sentBytes));
+    const played = muLawToPcm16(
+      join(sent, sentBytes).subarray(0, sentBytes - notPlayed * FRAME),
+    );
     const playedMs = (played.length / FRAME) * FRAME_MS;
     const playedAt = endAt! - playedMs;
     const during = received.filter(({ at }) => at >= playedAt && at < endAt!);
@@ -267,6 +293,13 @@ export class LineLevelMeter {
     const sentLevels = levelsOf(played);
     const sentAt = percentiles(sentLevels);
     const split = endAt! + ECHO_RETURN_MS;
+    const first = after.filter(({ at }) => at < split).map((p) => p.level);
+    const later = after.filter(({ at }) => at >= split).map((p) => p.level);
+    const line = percentiles(duringLevels);
+    const steady = Math.min(
+      NOISE_OVER_LOUD * line(0.95),
+      NOISE_OVER_QUIET * line(0.05),
+    );
     const energy = (levels: readonly number[]) =>
       levels.reduce((sum, level) => sum + level ** 2, 0);
     // Whatever its delay, the echo of all but the last second is in `during`.
@@ -275,14 +308,15 @@ export class LineLevelMeter {
       call: this.call,
       readback: this.readbacks,
       playedMs,
+      notPlayedMs: notPlayed * FRAME_MS,
       played: { p50: sentAt(0.5), p95: sentAt(0.95) },
       during: summary(duringLevels),
-      afterFirstSecond: summary(
-        after.filter(({ at }) => at < split).map(({ level }) => level),
-      ),
-      afterLater: summary(
-        after.filter(({ at }) => at >= split).map(({ level }) => level),
-      ),
+      afterFirstSecond: summary(first),
+      afterLater: summary(later),
+      heardPackets: later.length
+        ? first.filter((level) => level >= Math.max(AUDIBLE_LEVEL, steady))
+            .length
+        : null,
       background: this.background(),
       atMostPct:
         duringLevels.length && settled
