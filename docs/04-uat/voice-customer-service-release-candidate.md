@@ -40,6 +40,11 @@
 
 | **F4** | **`adf35659c0094a012c3c08c027f0d2d5601ea2fe`** | **已凍結（目前有效基線）** | `VOICE-R03-F4-CANDIDATE-REFREEZE-20261211` 於 2026-12-21 重算：在 `F3` 之後合併母卡十五項相依＋SMS 前提共 16 筆 PR（詳見 [freeze 紀錄](./evidence/voice-r03-f4-freeze-20261221.md) §2），全數以 `git merge-base --is-ancestor` 核實為祖先。trunk CI [run 50826238630](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50826238630) success，`integration` job 327/327 R03 案例與 5/5 DBQA 案例皆通過、0 略過。**尚無與 F4 零差異的成功 `Deploy — Dev` run**，部署與旗標證據待補（見 freeze 紀錄 §6） |
 
+## 4c. F4 之後的語音產品變更（待重新凍結，2026-12-24 補註）
+
+- `dev` 自 F4 起已有 32 筆改到語音產品碼的合併提交（`apps/api/src/modules/voice-booking`、`apps/voice-media-worker`、`packages/contracts`、`infra/gcp/voice-pbx` 等），另有尚未合併的語音修正，F4 因此需要重新凍結。F4 本身也沒有與它零差異的部署。
+- 本節只做註記，不登錄新候選、不宣告任何案例通過，不改 F4 的既有記錄與驗收條件。盤點、選版條件與唯讀核對指令見 [voice-r03-f5-preflight-20261224.md](./evidence/voice-r03-f5-preflight-20261224.md)。
+
 ## 4b. F4 失效範圍記錄
 
 - **觸發原因**：F3（`0fe49a4774`）凍結後，R03 §2 全部確認缺口（F02 可信 utterance、F04 歷史訂單、F05/F06/F09 確認交易與資格、F08 回撥對象、F13 一般計程車／Google 入口／ports、自然錄音同意）陸續合併，`apps/api/src/modules/voice-booking`、`apps/voice-media-worker` 與對應 migration 均有產品位元組變更，依第 1 節第 3–4 點須重新凍結。
