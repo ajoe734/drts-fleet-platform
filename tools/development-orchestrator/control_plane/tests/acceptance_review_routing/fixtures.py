@@ -47,3 +47,25 @@ def requested_task():
         "evidence_ref": "docs/04-uat/c123-failed-full900.md",
     }
     return task
+
+
+def outside_list_request():
+    """A pending request whose reviewer signed this candidate without being listed."""
+    task = requested_task()
+    task["eligible_agents"]["reviewer"] = ["Gemini"]
+    task["candidate_review_handoff"] = {key: task[key] for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    return task
+
+
+def transferred_request():
+    """The same request after the Supervisor moved it to a reviewer who is not listed either."""
+    task = outside_list_request()
+    task["eligible_agents"]["reviewer"] = ["Claude"]
+    task["reviewer"] = "Gemini"
+    task["acceptance_review_request"].update(
+        reviewer="Gemini", request_id="request-2", requested_at="2026-10-14T01:28:18Z",
+        transfer={"from_reviewer": "Codex", "from_request_id": "request-1", "reason": "Codex is out of quota",
+                  "transferred_by": "Supervisor", "transferred_at": "2026-10-14T01:28:18Z"})
+    return task

@@ -106,6 +106,7 @@ jobs:
       SR_LIVE_DOC_RUNNER_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/evidence-runner-record.json
       SR_LIVE_DOC_SHARED_DEV_ROUNDTRIP_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
       SR_LIVE_DOC_EXECUTION_LOG_PATH: ${{ github.workspace }}/.artifacts/live-document-acceptance/execution-log.txt
+      SR_LIVE_DOC_TENANT_SESSION_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/tenant-session.json
       SR_LIVE_DOC_LIVE_TARGET_ORIGIN: ${{ github.event.inputs.live_target_origin }}
       SR_LIVE_DOC_LIVE_API_ORIGIN: ${{ github.event.inputs.live_api_origin }}
       SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: ${{ github.event.inputs.live_tenant_console_origin }}
@@ -124,7 +125,6 @@ jobs:
       SR_LIVE_DOC_LIVE_PLACARD_PATH: ${{ github.event.inputs.live_placard_path }}
       SR_LIVE_DOC_LIVE_REPORT_PATH: ${{ github.event.inputs.live_report_path }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN }}
       SR_LIVE_DOC_LIVE_BANK_CODE: ${{ github.event.inputs.live_bank_code }}
@@ -270,8 +270,37 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
 
+      # The API accepts each Google assertion for one exchange only, and two
+      # assertions minted in the same second for the same audience can be
+      # identical. This one is therefore separate from id_token_api and is
+      # minted after the install, long after that one. The issue step still
+      # refuses an assertion that another step also holds.
+      - name: Mint identity token — tenant session exchange
+        id: id_token_tenant_session
+        if: ${{ github.event.inputs.live_api_origin != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ github.event.inputs.live_api_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      # Not piped into execution-log.txt: the step prints the add-mask command.
+      - name: Issue and check tenant acceptance session
+        id: tenant_session
+        if: ${{ github.event.inputs.live_api_origin != '' }}
+        env:
+          SR_LIVE_DOC_TENANT_SESSION_ASSERTION: ${{ steps.id_token_tenant_session.outputs.id_token }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts issue
+
       - name: Run SR-LIVE-DOC-RUNNER-001 unit + e2e acceptance suite
         id: harness
+        env:
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
         run: |
           set -o pipefail
           pnpm exec vitest run \
@@ -282,7 +311,7 @@ jobs:
             --outputFile.json=.artifacts/live-document-acceptance/test-report.json \
             2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
 
-      - name: Gate on zero skips beyond the expected live-acceptance placeholder, and all executed tests passed
+      - name: Gate on the five named live cases and every other executed test
         id: gate
         if: always()
         env:
@@ -291,7 +320,30 @@ jobs:
           python3 - <<'PY_GATE'
           import json
           import os
+          from collections import Counter
           from pathlib import Path
+
+          UNIT_DIR = "tests/unit/system-remediation/sr-live-doc-001/"
+          E2E_DIR = "tests/e2e/system-remediation/sr-live-doc-001/"
+          # The only cases that need a real deployment. Each is identified by
+          # file + full case name, so renaming one there means updating it here.
+          LIVE_FILE = E2E_DIR + "live-document-acceptance.test.ts"
+          LIVE_SUITE = (
+              "SR-LIVE-DOC-RUNNER-001: authenticated remote artifact download"
+              " + independent signature acceptance"
+              " Live storage/signing acceptance (real deployed target"
+              " -- only runs when explicitly dispatched with live env) "
+          )
+          LIVE_CASES = [
+              (LIVE_FILE, LIVE_SUITE + title)
+              for title in (
+                  "checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity",
+                  "downloads a real bank statement and requires SIGNED status and candidate SHA match",
+                  "rejects bank_ops_viewer from accessing bank statements with business denial and rejects forged sessions",
+                  "tenant invoice download/reissue via authorized metadata",
+                  "placard and report download via authorized metadata",
+              )
+          ]
 
           report_path = Path(".artifacts/live-document-acceptance/test-report.json")
           if not report_path.exists():
@@ -300,21 +352,47 @@ jobs:
                   "(the harness likely failed before vitest could write one)."
               )
           report = json.loads(report_path.read_text())
-          total = report.get("numTotalTests", 0)
-          passed = report.get("numPassedTests", 0)
-          pending = report.get("numPendingTests", 0)
           live_target_supplied = os.environ.get("LIVE_TARGET_SUPPLIED") == "true"
-          # Exactly one test (the live-acceptance placeholder) is allowed to be
-          # pending when no live target was supplied -- that is `it.runIf`
-          # correctly declining to fabricate a live result, not a real skip.
-          allowed_pending = 0 if live_target_supplied else 8
-          if total < 27 or passed != total - pending or pending > allowed_pending or not report.get("success"):
-              raise SystemExit(
-                  f"Live document acceptance incomplete: total={total}, "
-                  f"passed={passed}, pending={pending} (allowed={allowed_pending}), "
-                  f"success={report.get('success')}."
-              )
-          print(f"Live document acceptance: {passed}/{total} passed, pending={pending} (allowed={allowed_pending}).")
+          results = [
+              ((os.path.relpath(suite["name"]), case["fullName"]), case["status"])
+              for suite in report.get("testResults", [])
+              for case in suite["assertionResults"]
+          ]
+
+          problems = []
+          if report.get("success") is not True:
+              problems.append(f"success={report.get('success')}")
+
+          occurrences = Counter(case for case, _ in results)
+          for case in LIVE_CASES:
+              if occurrences[case] != 1:
+                  problems.append(f"live case reported {occurrences[case]} times, expected once: {case[1]}")
+
+          # vitest reports every kind of skip as "skipped" and a todo as "todo".
+          # Without live_target_origin a live case may be skipped; live_api_origin
+          # alone still runs some of them, so fewer than five skips is fine.
+          for case, status in results:
+              if status == "passed":
+                  continue
+              if status == "skipped" and case in LIVE_CASES and not live_target_supplied:
+                  continue
+              problems.append(f"{status}: {case[0]} > {case[1]}")
+
+          for directory in (UNIT_DIR, E2E_DIR):
+              if not any(
+                  case[0].startswith(directory) and case not in LIVE_CASES and status == "passed"
+                  for case, status in results
+              ):
+                  problems.append(f"no runner-validation case passed in {directory}")
+
+          if problems:
+              raise SystemExit("Live document acceptance incomplete:\n- " + "\n- ".join(problems))
+          skipped = sum(status == "skipped" for _, status in results)
+          print(
+              f"Live document acceptance: {len(results) - skipped} passed, "
+              f"{skipped} of {len(LIVE_CASES)} live cases skipped "
+              f"(live_target_origin supplied: {live_target_supplied})."
+          )
           PY_GATE
 
       - name: Run shared-dev artifact roundtrip acceptance (SR-GCP-ARTIFACT-ACTIVATION-20261004 item 4)
@@ -327,9 +405,20 @@ jobs:
           node tests/e2e/system-remediation/sr-live-doc-001/shared-dev-artifact-roundtrip.mjs \
             2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
 
+      # Also runs when the session failed its check, or a later step failed.
+      - name: Revoke tenant acceptance session
+        id: tenant_session_revoke
+        if: ${{ always() && steps.tenant_session.outputs.token != '' }}
+        env:
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts revoke
+
       - name: Record run status
         if: always()
         env:
+          SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          TENANT_SESSION_OUTCOME: ${{ steps.tenant_session.outcome }}
+          TENANT_SESSION_REVOKE_OUTCOME: ${{ steps.tenant_session_revoke.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           HARNESS_OUTCOME: ${{ steps.harness.outcome }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
@@ -345,6 +434,8 @@ jobs:
           report_path = Path(".artifacts/live-document-acceptance/test-report.json")
           roundtrip_path = Path(".artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json")
           exec_log_path = Path(".artifacts/live-document-acceptance/execution-log.txt")
+          evidence_path = Path(".artifacts/live-document-acceptance/evidence-runner-record.json")
+          tenant_session_path = Path(".artifacts/live-document-acceptance/tenant-session.json")
           status_path = Path(".artifacts/live-document-acceptance/run-status.json")
           status_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -355,7 +446,7 @@ jobs:
               "SR_LIVE_DOC_ID_TOKEN_TENANT",
               "SR_LIVE_DOC_ID_TOKEN_PLATFORM",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
-              "SR_LIVE_DOC_LIVE_SESSION_COOKIE_TENANT",
+              "SR_LIVE_DOC_TENANT_SESSION_TOKEN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
@@ -402,6 +493,26 @@ jobs:
                   sanitized = redact_artifact_text(artifact_file.read_text(encoding="utf-8", errors="replace"))
                   artifact_file.write_text(sanitized, encoding="utf-8")
 
+          # These are redacted value by value: the test report is a single line,
+          # so the line-based ::add-mask:: rule above would cut it short.
+          def redact_json(value):
+              if isinstance(value, str):
+                  return redact_artifact_text(value)
+              if isinstance(value, list):
+                  return [redact_json(item) for item in value]
+              if isinstance(value, dict):
+                  return {key: redact_json(item) for key, item in value.items()}
+              return value
+
+          for artifact_file in [report_path, evidence_path, tenant_session_path]:
+              if artifact_file.exists():
+                  raw = artifact_file.read_text(encoding="utf-8", errors="replace")
+                  try:
+                      sanitized = json.dumps(redact_json(json.loads(raw)), indent=2) + "\n"
+                  except ValueError:
+                      sanitized = redact_artifact_text(raw)
+                  artifact_file.write_text(sanitized, encoding="utf-8")
+
           install_outcome = os.environ.get("INSTALL_OUTCOME", "unknown")
           harness_outcome = os.environ.get("HARNESS_OUTCOME", "unknown")
           gate_outcome = os.environ.get("GATE_OUTCOME", "unknown")
@@ -414,6 +525,13 @@ jobs:
           else:
               mode = "runner_validation"
 
+          tenant_session_outcome = os.environ.get("TENANT_SESSION_OUTCOME", "unknown")
+          tenant_session_revoke_outcome = os.environ.get("TENANT_SESSION_REVOKE_OUTCOME", "unknown")
+          tenant_session_ok = (tenant_session_outcome, tenant_session_revoke_outcome) in (
+              ("skipped", "skipped"),
+              ("success", "success"),
+          )
+
           roundtrip_ok = (
               (not roundtrip_enabled)
               or (roundtrip_outcome == "success" and roundtrip_path.exists())
@@ -423,6 +541,7 @@ jobs:
               install_outcome == "success"
               and harness_outcome == "success"
               and gate_outcome == "success"
+              and tenant_session_ok
               and roundtrip_ok
               and report_path.exists()
           ):
@@ -448,6 +567,8 @@ jobs:
               "install_outcome": install_outcome,
               "harness_outcome": harness_outcome,
               "gate_outcome": gate_outcome,
+              "tenant_session_outcome": tenant_session_outcome,
+              "tenant_session_revoke_outcome": tenant_session_revoke_outcome,
               "shared_dev_roundtrip_enabled": roundtrip_enabled,
               "shared_dev_roundtrip_outcome": roundtrip_outcome,
               "shared_dev_roundtrip_status": roundtrip_recorded_status,
@@ -467,5 +588,6 @@ jobs:
             .artifacts/live-document-acceptance/test-report.json
             .artifacts/live-document-acceptance/evidence-runner-record.json
             .artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
+            .artifacts/live-document-acceptance/tenant-session.json
             .artifacts/live-document-acceptance/run-status.json
           if-no-files-found: warn

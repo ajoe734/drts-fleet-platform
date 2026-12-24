@@ -246,26 +246,35 @@ async function completeCallback(
   const code = request.nextUrl.searchParams.get("code")?.trim() || "";
   const state = request.nextUrl.searchParams.get("state")?.trim() || "";
   const stateCookie = request.cookies.get(AGENCY_OIDC_STATE_COOKIE_NAME)?.value;
-  const deny = (message: string) =>
-    NextResponse.json(
-      { error: "AUTH_SESSION_EXCHANGE_DENIED", message },
-      { status: 400 },
+  // A person is looking at this response, so every failure goes back to the
+  // login page, which explains the code in their language. Only the code
+  // travels: never the authorization code, state or an upstream message.
+  const failToLogin = (errorCode: string) => {
+    const loginUrl = new URL(loginFailurePath, resolveBrowserOrigin(request));
+    loginUrl.searchParams.set("error", errorCode);
+    const failure = NextResponse.redirect(loginUrl);
+    failure.cookies.set(
+      AGENCY_OIDC_STATE_COOKIE_NAME,
+      "",
+      expired(getOidcStateCookieOptions(isSecureEnvironment(request))),
     );
+    return failure;
+  };
 
-  if (!code) return deny("Authorization code is required.");
-  if (!state) return deny("Authorization state is required.");
-  if (!stateCookie) {
-    return deny("OIDC state cookie missing or expired.");
+  if (!code) {
+    return failToLogin(
+      request.nextUrl.searchParams.get("error") === "access_denied"
+        ? "AUTH_LOGIN_CANCELLED"
+        : "AUTH_LOGIN_FAILED",
+    );
   }
   const statePayload = decodeStateEnvelope(stateCookie);
-  if (!statePayload?.stateToken) {
-    return deny("OIDC state envelope is invalid or expired.");
+  if (!state || !statePayload?.stateToken) {
+    return failToLogin("AUTH_STATE_EXPIRED");
   }
   const { stateToken, returnUrl } = statePayload;
   if (state !== (statePayload.state || stateToken)) {
-    const loginUrl = new URL(loginFailurePath, resolveBrowserOrigin(request));
-    loginUrl.searchParams.set("error", "AUTH_STATE_MISMATCH");
-    return NextResponse.redirect(loginUrl);
+    return failToLogin("AUTH_STATE_MISMATCH");
   }
 
   try {
@@ -290,18 +299,13 @@ async function completeCallback(
     const payload = data && data.data ? data.data : data;
     const accessToken = payload?.access_token;
     if (!exchangeRes.ok || typeof accessToken !== "string" || !accessToken) {
-      const loginUrl = new URL(loginFailurePath, resolveBrowserOrigin(request));
-      loginUrl.searchParams.set(
-        "error",
-        data?.error?.code || "AUTH_SESSION_EXCHANGE_DENIED",
+      // A gateway error carries no API code and says nothing about the account.
+      return failToLogin(
+        data?.error?.code ||
+          (exchangeRes.status >= 500
+            ? "AUTH_CALLBACK_UNAVAILABLE"
+            : "AUTH_SESSION_EXCHANGE_DENIED"),
       );
-      const failure = NextResponse.redirect(loginUrl);
-      failure.cookies.set(
-        AGENCY_OIDC_STATE_COOKIE_NAME,
-        "",
-        expired(getOidcStateCookieOptions(isSecureEnvironment(request))),
-      );
-      return failure;
     }
 
     const isSecure = isSecureEnvironment(request);
@@ -336,13 +340,7 @@ async function completeCallback(
     );
     return response;
   } catch {
-    return NextResponse.json(
-      {
-        error: "AUTH_CALLBACK_UNAVAILABLE",
-        message: "Authentication callback service unavailable",
-      },
-      { status: 503 },
-    );
+    return failToLogin("AUTH_CALLBACK_UNAVAILABLE");
   }
 }
 

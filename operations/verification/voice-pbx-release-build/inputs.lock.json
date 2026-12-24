@@ -1,7 +1,7 @@
 {
-  "sourceCommit": "6336b2b94982e5adbe4b02c24221d53a7b130d8c",
+  "sourceCommit": "f96ec5b3ce5243b27c845c211f1b6fd4a33f71f6",
   "sourceFileMode": "100644",
-  "sourceBytes": 156051,
+  "sourceBytes": 156507,
   "sourceFileSha256": {
     "infra/gcp/voice-pbx/asterisk-modules/.gitattributes": "3e3fe343fb2de6327c65cb92fa20f87fd6c574f0be1d02cd1f22896da8e683ee",
     "infra/gcp/voice-pbx/asterisk-modules/Makefile": "6a9894072d7cf4222af86259b7c79369a4f3b36ddb48e3557080c44f21861126",
@@ -29,7 +29,7 @@
     "infra/gcp/voice-pbx/asterisk-modules/prepare-asterisk-source.sh": "e1c6e76b83fc511dc1459761720b45fd8bd85a32cb5e8d41ab6478517943c1a1",
     "infra/gcp/voice-pbx/asterisk-modules/sha256.c": "5d398ea4a7d35be921ecaeb629b8cb326cdce62400587cf1ff3a017a0b6c1ad4",
     "infra/gcp/voice-pbx/asterisk-modules/sha256.h": "a11d49c3b5446fe3390001a2a2e96b1dd2e6cba6e7eabf3a068022173321299e",
-    "infra/gcp/voice-pbx/lib/constants.ts": "c05cbc50ad1671f5fd80e65d33051b64c5b8f03e4c09b356c2539dd3fea2c74e",
+    "infra/gcp/voice-pbx/lib/constants.ts": "9c8970f02a718e218fc7c92442bbb5e476388b41c62b17774ed09439a77cb6de",
     "infra/gcp/voice-pbx/templates/asterisk-build-manifest.yaml.template": "f4e7651b71b12f23015a34f1166510025043d61f0342ba76ed9e1319daa29b50"
   },
   "sysrootProfileSha256": "9921edbdfebdf4ad9d47487d40a7af24c9465be1be8f488fa734c63ef439b5c3",

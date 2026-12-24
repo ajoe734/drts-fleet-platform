@@ -98,6 +98,86 @@ const PARENT_DEPENDS_ON = [
   "PAX-FARE-QUOTE-20261009",
 ] as const;
 
+type SharedDevReceiptExpectation = {
+  runId: string;
+  headSha: string;
+  headShaShort: string;
+  deployedSha: string;
+  deployedShaShort: string;
+  distinctHeadAndDeployed: boolean;
+  overallConclusion: "success" | "failure";
+  deployAndMigrationTokens: readonly string[];
+  forbidMigrationSuccess: boolean;
+  operationalConclusion: "success" | "failure";
+  quoteExpiryConclusion: "success" | "failure";
+};
+
+const EXPECTED_SHARED_DEV_DEPLOY_RECEIPTS: readonly SharedDevReceiptExpectation[] =
+  [
+    {
+      runId: "49451297242",
+      headSha: "e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d",
+      headShaShort: "e7c5cccd",
+      deployedSha: "1a245e19e00bc62a1c4f4794f7da03d6568e0baa",
+      deployedShaShort: "1a245e19",
+      distinctHeadAndDeployed: true,
+      overallConclusion: "failure",
+      deployAndMigrationTokens: ["Deploy services", "success", "DB migration"],
+      forbidMigrationSuccess: false,
+      operationalConclusion: "failure",
+      quoteExpiryConclusion: "success",
+    },
+    {
+      runId: "50708287957",
+      headSha: "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d",
+      headShaShort: "06dfb32b",
+      deployedSha: "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d",
+      deployedShaShort: "06dfb32b",
+      distinctHeadAndDeployed: false,
+      overallConclusion: "success",
+      deployAndMigrationTokens: [
+        "Deploy services",
+        "success",
+        "DB migration",
+        "skipped",
+      ],
+      forbidMigrationSuccess: true,
+      operationalConclusion: "success",
+      quoteExpiryConclusion: "success",
+    },
+    {
+      runId: "50778152332",
+      headSha: "bdc5955a34c36902631ab49f0a3843e17495b085",
+      headShaShort: "bdc5955a",
+      deployedSha: "bdc5955a34c36902631ab49f0a3843e17495b085",
+      deployedShaShort: "bdc5955a",
+      distinctHeadAndDeployed: false,
+      overallConclusion: "failure",
+      deployAndMigrationTokens: ["Deploy services", "success", "DB migration"],
+      forbidMigrationSuccess: false,
+      operationalConclusion: "success",
+      quoteExpiryConclusion: "failure",
+    },
+  ];
+
+const SHARED_DEV_REQUIRED_COLS = [
+  "Run ID",
+  "Head SHA",
+  "實際部署 SHA",
+  "整體結論",
+  "部署與 DB Migration",
+  "操作驗收 Job 結果",
+  "Quote-expiry 驗收 Job 結果",
+  "Artifact 涵蓋角色與案例數",
+  "查核時間（UTC）",
+  "能支持的範圍",
+  "不能支持的範圍",
+] as const;
+
+function stripLeadingTicks(value: string): string {
+  return value.trim().replace(/^`+/, "");
+}
+
 function splitTableLine(line: string): string[] {
   const trimmed = line.trim();
   const body = trimmed.replace(/^\|/, "").replace(/\|$/, "");
@@ -125,6 +205,17 @@ function extractSection(markdown: string, headingPrefix: string): string {
     }
   }
   return lines.slice(start, end).join("\n");
+}
+
+function tryExtractSection(
+  markdown: string,
+  headingPrefix: string,
+): string | null {
+  try {
+    return extractSection(markdown, headingPrefix);
+  } catch {
+    return null;
+  }
 }
 
 function extractTables(sectionMarkdown: string): MarkdownTable[] {
@@ -280,7 +371,7 @@ function validateFinalAcceptanceDocument(
         continue;
       }
       const state = row["核實狀態"] ?? "";
-      if (!state.includes("未核實") || !state.includes("待補")) {
+      if (state !== "未核實、待補") {
         errors.push(`unverified_key_bad_state:${key}`);
         fullSystemKeysUnverified = false;
       }
@@ -405,15 +496,27 @@ function validateFinalAcceptanceDocument(
       if (pid === "P04" || pid === "P10") {
         const conclusion = row["對帳結論與未解缺口"] ?? "";
         const statusCol = row["對應原任務與現況"] ?? "";
+        const [history, ...continuations] = statusCol.split("<br>");
         if (
-          !statusCol.includes("未核實") ||
-          !conclusion.includes("未解") ||
+          !history?.includes("歷史映射未核實") ||
+          !conclusion.startsWith("未解") ||
           !conclusion.includes("禁止臆造工作 ID")
         ) {
           errors.push(`p_unverified_guard_missing:${pid}`);
         }
+        const taskPrefix =
+          pid === "P04" ? "RETIRED-WEB-SHELLS-" : "AV-ROC-RECORDER-";
+        if (
+          !continuations.some((line) => line.includes(taskPrefix)) ||
+          /均無現行|無可掛接之現行任務/.test(Object.values(row).join(" "))
+        ) {
+          errors.push(`p_continuation_missing:${pid}`);
+        }
         if (pid === "P10" && !conclusion.includes("mock")) {
           errors.push("p10_mock_guard_missing");
+        }
+        if (pid === "P10" && !conclusion.includes("實車未驗收")) {
+          errors.push("p10_real_vehicle_guard_missing");
         }
       }
     }
@@ -463,6 +566,171 @@ function validateFinalAcceptanceDocument(
         JSON.stringify([...hitIssues].sort())
       ) {
         errors.push(`spec7_issue_hit_mismatch:${expected.taskId}`);
+      }
+    }
+  }
+
+  // Sections 6-8: preserve DEV-6 through DEV-8 records
+  for (const [heading, token, label] of [
+    ["## 6.", "SR-ACCEPT-001-DEV-6", "DEV-6"],
+    ["## 7.", "SR-ACCEPT-001-DEV-7", "DEV-7"],
+    ["## 8.", "SR-ACCEPT-001-DEV-8", "DEV-8"],
+  ] as const) {
+    const sec = tryExtractSection(finalAcceptanceMd, heading);
+    if (!sec || !sec.includes(token)) {
+      errors.push(`missing_prior_dev_section:${label}`);
+    }
+  }
+
+  // Section 5 -> Section 9 link
+  if (
+    !unverifiedSection.includes("#9-sr-accept-001-dev-9") ||
+    !unverifiedSection.includes("§9") ||
+    !EXPECTED_SHARED_DEV_DEPLOY_RECEIPTS.every((r) =>
+      unverifiedSection.includes(r.runId),
+    )
+  ) {
+    errors.push("unverified_section_missing_s9_link");
+  }
+
+  // Section 9: shared-dev deploy-dev receipts
+  const s9Section = tryExtractSection(finalAcceptanceMd, "## 9.");
+  if (!s9Section) {
+    errors.push("shared_dev_receipts_section_missing");
+  } else {
+    const s91Section = tryExtractSection(s9Section, "### 9.1");
+    const s9Tables = s91Section ? extractTables(s91Section) : [];
+    if (s9Tables.length !== 1 || s9Tables[0]!.rows.length !== 3) {
+      errors.push("shared_dev_receipts_table_invalid");
+    } else {
+      const rows = s9Tables[0]!.rows;
+      const seenRunIds = new Set<string>();
+      for (const row of rows) {
+        const rid = (row["Run ID"] ?? "").replace(/`/g, "").trim();
+        if (!rid || seenRunIds.has(rid)) {
+          errors.push(`shared_dev_receipt_duplicate_or_empty:${rid}`);
+        }
+        seenRunIds.add(rid);
+        for (const col of SHARED_DEV_REQUIRED_COLS) {
+          if (!isSubstantiveCell(row[col])) {
+            errors.push(`shared_dev_receipt_empty_col:${rid}:${col}`);
+          }
+        }
+      }
+
+      for (const expected of EXPECTED_SHARED_DEV_DEPLOY_RECEIPTS) {
+        const row = rows.find(
+          (r) =>
+            (r["Run ID"] ?? "").replace(/`/g, "").trim() === expected.runId,
+        );
+        if (!row) {
+          errors.push(`shared_dev_receipt_missing:${expected.runId}`);
+          continue;
+        }
+
+        const headCell = row["Head SHA"] ?? "";
+        if (
+          !headCell.includes(expected.headSha) ||
+          (expected.distinctHeadAndDeployed &&
+            headCell.includes(expected.deployedShaShort))
+        ) {
+          errors.push(`shared_dev_receipt_head_sha_mismatch:${expected.runId}`);
+        }
+
+        const deployedCell = row["實際部署 SHA"] ?? "";
+        if (
+          !deployedCell.includes(expected.deployedSha) ||
+          (expected.distinctHeadAndDeployed &&
+            deployedCell.includes(expected.headShaShort))
+        ) {
+          errors.push(
+            `shared_dev_receipt_deployed_sha_mismatch:${expected.runId}`,
+          );
+        }
+
+        const overallCell = row["整體結論"] ?? "";
+        const overallLead = stripLeadingTicks(overallCell)
+          .match(/^(success|failure)\b/i)?.[1]
+          ?.toLowerCase();
+        if (
+          overallLead !== expected.overallConclusion ||
+          (expected.overallConclusion === "failure" &&
+            (/整體(?:結論)?(?:為|：|:)\s*(?:success|成功|通過)/i.test(
+              overallCell,
+            ) ||
+              /^(?:success|passed|成功|通過)/i.test(
+                stripLeadingTicks(overallCell),
+              )))
+        ) {
+          errors.push(`shared_dev_receipt_overall_mismatch:${expected.runId}`);
+        }
+
+        const deployMigCell = row["部署與 DB Migration"] ?? "";
+        if (
+          !expected.deployAndMigrationTokens.every((tok) =>
+            deployMigCell.includes(tok),
+          ) ||
+          (expected.forbidMigrationSuccess &&
+            /DB migration[^；;]*success/i.test(deployMigCell))
+        ) {
+          errors.push(
+            `shared_dev_receipt_deploy_migration_mismatch:${expected.runId}`,
+          );
+        }
+
+        const opLead = stripLeadingTicks(row["操作驗收 Job 結果"] ?? "")
+          .match(/^(success|failure)\b/i)?.[1]
+          ?.toLowerCase();
+        if (opLead !== expected.operationalConclusion) {
+          errors.push(
+            `shared_dev_receipt_operational_mismatch:${expected.runId}`,
+          );
+        }
+
+        const qeLead = stripLeadingTicks(
+          row["Quote-expiry 驗收 Job 結果"] ?? "",
+        )
+          .match(/^(success|failure)\b/i)?.[1]
+          ?.toLowerCase();
+        if (qeLead !== expected.quoteExpiryConclusion) {
+          errors.push(
+            `shared_dev_receipt_quote_expiry_mismatch:${expected.runId}`,
+          );
+        }
+
+        const checkTimeCell = row["查核時間（UTC）"] ?? "";
+        if (
+          !/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z/.test(checkTimeCell) &&
+          !checkTimeCell.includes("待驗")
+        ) {
+          errors.push(
+            `shared_dev_receipt_check_time_invalid:${expected.runId}`,
+          );
+        }
+
+        const cannotSupportCell = row["不能支持的範圍"] ?? "";
+        if (
+          !cannotSupportCell.includes("full_system_candidate_sha") ||
+          !cannotSupportCell.includes("full_system_role_journey_evidence") ||
+          !cannotSupportCell.includes("待驗")
+        ) {
+          errors.push(
+            `shared_dev_receipt_parent_boundary_missing:${expected.runId}`,
+          );
+        }
+
+        if (
+          fullSystemKeysUnverified &&
+          Object.values(row).some((cell) =>
+            /full_system_(?:candidate_sha|role_journey_evidence)[^。；;]*(?:已通過|驗收通過|已核實)/.test(
+              cell,
+            ),
+          )
+        ) {
+          errors.push(
+            `shared_dev_receipt_premature_parent_claim:${expected.runId}`,
+          );
+        }
       }
     }
   }
@@ -591,30 +859,208 @@ describe("SR-ACCEPT-001-DEV-6 offline final-acceptance reconciliation", () => {
     expect(exclErrors).toContain("cap_unauthorized_exclusion:C001");
   });
 
-  it("rejects missing P04/P10 unresolved guards or missing checked sources on full_system_* keys", () => {
-    const { finalAcceptanceMd, findings, newGaps, capabilities, coverage } =
-      loadCanonicalInputs();
-
-    const droppedGuard = finalAcceptanceMd
-      .replace("禁止臆造工作 ID，亦嚴禁以 mock", "已補件，改以測試資料")
-      .replace("（2）**`ai-task-archive.jsonl`**", "（2）**`local-note-only`**")
-      .replaceAll(
-        "（2） **`ai-task-archive.jsonl`**",
-        "（2） **`local-note-only`**",
-      )
-      .replaceAll(
-        "(2) **`ai-task-archive.jsonl`**",
-        "(2) **`local-note-only`**",
+  it.each(["P04", "P10"])(
+    "keeps %s history unresolved alongside current work",
+    (id) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp(`^\\| ${id} \\|.*$`, "m");
+      const mutated = sources.finalAcceptanceMd.replace(row, (line) =>
+        line.replace("歷史映射未核實", "歷史映射已核實"),
       );
-    const errors = validateFinalAcceptanceDocument(droppedGuard, {
-      findings,
-      newGaps,
-      capabilities,
-      coverage,
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `p_unverified_guard_missing:${id}`,
+      );
+    },
+  );
+
+  it.each(["full_system_candidate_sha", "full_system_role_journey_evidence"])(
+    "requires checked sources and pending status for %s",
+    (key) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp("^\\| `" + key + "` \\|.*$", "m");
+      const mutate = (from: string, to: string) =>
+        sources.finalAcceptanceMd.replace(row, (line) =>
+          line.replace(from, to),
+        );
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("ai-task-archive.jsonl", "local-note-only"),
+          sources,
+        ),
+      ).toContain(`unverified_key_missing_source:${key}:ai-task-archive.jsonl`);
+      expect(
+        validateFinalAcceptanceDocument(
+          mutate("未核實、待補", "驗收通過"),
+          sources,
+        ),
+      ).toContain(`unverified_key_bad_state:${key}`);
+    },
+  );
+});
+
+describe("SR-ACCEPT-001-DEV-9 shared-dev deploy-dev receipt reconciliation", () => {
+  const mutateReceiptRow = (
+    md: string,
+    runId: string,
+    transform: (cells: string[]) => string[],
+  ): string => {
+    const rowRe = new RegExp(`^\\| \`?${runId}\`? \\|.*$`, "m");
+    const mutated = md.replace(rowRe, (line) => {
+      const cells = splitTableLine(line);
+      return `| ${transform(cells).join(" | ")} |`;
     });
-    expect(errors).toContain("p_unverified_guard_missing:P10");
-    expect(errors).toContain(
-      "unverified_key_missing_source:full_system_candidate_sha:ai-task-archive.jsonl",
+    expect(mutated).not.toBe(md);
+    return mutated;
+  };
+
+  it("validates §9 three deploy-dev receipts, §5 link, DEV-6..DEV-8 sections, and 44/134 counts", () => {
+    const sources = loadCanonicalInputs();
+    expect(
+      validateFinalAcceptanceDocument(sources.finalAcceptanceMd, sources),
+    ).toEqual([]);
+  });
+
+  it("rejects flipping 49451297242 overall or operational job failure to success", () => {
+    const sources = loadCanonicalInputs();
+    const overallFlip = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "49451297242",
+      (cells) => {
+        const next = [...cells];
+        next[3] = (next[3] ?? "").replace("failure", "success");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(overallFlip, sources)).toContain(
+      "shared_dev_receipt_overall_mismatch:49451297242",
+    );
+
+    const opFlip = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "49451297242",
+      (cells) => {
+        const next = [...cells];
+        next[5] = (next[5] ?? "").replace("failure", "success");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(opFlip, sources)).toContain(
+      "shared_dev_receipt_operational_mismatch:49451297242",
+    );
+  });
+
+  it("rejects flipping 50778152332 overall or quote-expiry failure to success", () => {
+    const sources = loadCanonicalInputs();
+    const overallFlip = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "50778152332",
+      (cells) => {
+        const next = [...cells];
+        next[3] = (next[3] ?? "").replace("failure", "success");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(overallFlip, sources)).toContain(
+      "shared_dev_receipt_overall_mismatch:50778152332",
+    );
+
+    const qeFlip = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "50778152332",
+      (cells) => {
+        const next = [...cells];
+        next[6] = (next[6] ?? "").replace("failure", "success");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(qeFlip, sources)).toContain(
+      "shared_dev_receipt_quote_expiry_mismatch:50778152332",
+    );
+  });
+
+  it("rejects marking 50708287957 skipped DB migration as success", () => {
+    const sources = loadCanonicalInputs();
+    const migFlip = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "50708287957",
+      (cells) => {
+        const next = [...cells];
+        next[4] = (next[4] ?? "").replace("skipped", "success");
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(migFlip, sources)).toContain(
+      "shared_dev_receipt_deploy_migration_mismatch:50708287957",
+    );
+  });
+
+  it("rejects collapsing 49451297242 deployed SHA to head SHA or swapping other run head SHAs", () => {
+    const sources = loadCanonicalInputs();
+    const collapsed = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "49451297242",
+      (cells) => {
+        const next = [...cells];
+        next[2] = "`e7c5cccddeb0ab35f5c6de1bb2618ab4d6700b4d`（`e7c5cccd`）";
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(collapsed, sources)).toContain(
+      "shared_dev_receipt_deployed_sha_mismatch:49451297242",
+    );
+
+    for (const [runId, wrongSha] of [
+      ["50708287957", "bdc5955a34c36902631ab49f0a3843e17495b085"],
+      ["50778152332", "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d"],
+    ] as const) {
+      const swapped = mutateReceiptRow(
+        sources.finalAcceptanceMd,
+        runId,
+        (cells) => {
+          const next = [...cells];
+          next[1] = `\`${wrongSha}\``;
+          return next;
+        },
+      );
+      expect(validateFinalAcceptanceDocument(swapped, sources)).toContain(
+        `shared_dev_receipt_head_sha_mismatch:${runId}`,
+      );
+    }
+  });
+
+  it.each(["full_system_candidate_sha", "full_system_role_journey_evidence"])(
+    "rejects flipping parent acceptance key %s to 已通過",
+    (key) => {
+      const sources = loadCanonicalInputs();
+      const row = new RegExp("^\\| `" + key + "` \\|.*$", "m");
+      const mutated = sources.finalAcceptanceMd.replace(row, (line) =>
+        line.replace("未核實、待補", "已通過"),
+      );
+      expect(mutated).not.toBe(sources.finalAcceptanceMd);
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `unverified_key_bad_state:${key}`,
+      );
+    },
+  );
+
+  it("rejects removing §5 -> §9 link or deleting DEV-8 section", () => {
+    const sources = loadCanonicalInputs();
+    const noLink = sources.finalAcceptanceMd.replace(
+      "#9-sr-accept-001-dev-9",
+      "#removed-link",
+    );
+    expect(noLink).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(noLink, sources)).toContain(
+      "unverified_section_missing_s9_link",
+    );
+
+    const noDev8 = sources.finalAcceptanceMd.replace(
+      /## 8\.[\s\S]*?(?=## 9\.)/,
+      "",
+    );
+    expect(noDev8).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(noDev8, sources)).toContain(
+      "missing_prior_dev_section:DEV-8",
     );
   });
 });

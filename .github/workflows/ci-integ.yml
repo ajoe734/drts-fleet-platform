@@ -100,7 +100,7 @@ permissions:
 
 concurrency:
   group: ci-integ-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
 
 env:
   CI: true
@@ -1186,13 +1186,11 @@ jobs:
           result=0
           for package in \
             @drts/channel-partner-portal-web \
-            @drts/concierge-portal-web \
             @drts/driver-app \
             @drts/enterprise-dispatch-web \
             @drts/fleet-partner-portal-web \
             @drts/ops-console-web \
             @drts/partner-booking-web \
-            @drts/passenger-web \
             @drts/platform-admin-web \
             @drts/referral-embed-web \
             @drts/tenant-console-web \
@@ -1366,6 +1364,7 @@ jobs:
             --include "tests/security/**/*.test.ts" \
             --include "tests/load/**/*.test.ts" \
             --include "tests/e2e/**/*.test.ts" \
+            --include "tests/d2/**/*.test.ts" \
             --exclude tests/integration/unattended-voice-postgres.integration.test.ts \
             --exclude "tests/integration/system-remediation/sr-leave-be-001/**" \
             --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts \
@@ -2166,7 +2165,6 @@ jobs:
           pnpm exec playwright test -c playwright.deterministic-route-suite.config.ts
           pnpm exec playwright test -c playwright.tenant-map-booking.config.ts
           pnpm exec playwright test -c playwright.partner-booking-surfaces.config.ts
-          pnpm exec playwright test -c playwright.concierge-map-booking.config.ts
           pnpm --filter @drts/passenger-app-web... build
           pnpm exec playwright test -c playwright.passenger-demo.config.ts
       - name: Verify partner booking localization ran without skips

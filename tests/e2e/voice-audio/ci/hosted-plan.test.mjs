@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
 import { EXECUTION_ENVELOPE } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -25,6 +27,7 @@ const { preflightHostedPlan } = await import("./hosted-plan.mjs");
 const { preflightProvider, pricingSha256 } =
   await import("../provider/preflight.mjs");
 const { loadSmokePlan } = await import("../compose/smoke-plan.mjs");
+const { parseRequest } = await import("./run-offline.mjs");
 
 const candidateSha = "ab".repeat(20);
 const otherSha = "cd".repeat(20);
@@ -384,5 +387,110 @@ test("a matching synthetic run returns only the original estimate and plan metad
       verifiedArtifactCount: 2,
     });
     assert.deepEqual(structuredClone(pair), before);
+  }
+});
+
+const workflow = readFileSync(
+  new URL("./hosted-workflow.yml.example", import.meta.url),
+  "utf8",
+);
+const jobs = Object.fromEntries(
+  workflow
+    .split("\njobs:\n")[1]
+    .split(/^ {2}(?=[a-z\d]+:\n)/mu)
+    .filter((text) => text.trim() !== "")
+    .map((text) => [text.slice(0, text.indexOf(":")), text]),
+);
+
+// The dedented body of every `run: |` block, in order.
+function scripts(job) {
+  return [...job.matchAll(/^( +)run: \|\n((?:\1 {2}.*\n|\n)+)/gmu)].map(
+    ([, indent, body]) => body.replaceAll(`${indent}  `, ""),
+  );
+}
+
+// `bash -e` is what Actions uses. `prelude` can stand in for a command.
+function shell(script, env = {}, prelude = "") {
+  return spawnSync("bash", ["-e", "-c", prelude + script], {
+    env: { PATH: process.env.PATH, ...env },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+}
+
+test("the offline job runs the single entry for the selected candidate and keeps its exit code", () => {
+  const { offline } = jobs;
+  const script = scripts(offline).at(-1);
+  const [, missingModules] = offline.match(/^ +MISSING_MODULES: (.+)$/mu);
+  const env = {
+    CANDIDATE_SHA: candidateSha,
+    MISSING_MODULES: missingModules,
+    RUNNER_TEMP: "/runner",
+  };
+  const ran = shell(script, env, 'node() { printf "%s\\0" "$@"; return 7; }\n');
+  assert.equal(ran.status, 7, ran.stderr);
+  const [entry, ...argv] = ran.stdout.split("\0").slice(0, -1);
+  assert.equal(entry, "tests/e2e/voice-audio/ci/run-offline.mjs");
+  const root = new URL("../../../../", import.meta.url);
+  assert.ok(existsSync(new URL(entry, root)));
+
+  // The entry's own parser accepts the command the job would run.
+  const request = parseRequest(argv, "/repo");
+  assert.equal(request.candidateSha, candidateSha);
+  assert.deepEqual(request.missingModules, missingModules.split(","));
+  assert.deepEqual(request.sources, {
+    workerSha: "/repo/apps/voice-media-worker",
+    apiSha: "/repo/apps/api",
+    schemaSha: "/repo/infra/migrations",
+  });
+  for (const directory of Object.values(request.sources))
+    assert.ok(existsSync(new URL(directory.slice("/repo/".length), root)));
+  assert.equal(request.out, "/runner/voice-audio-offline");
+  // Both phases have to end before the job limit does.
+  const [, minutes] = offline.match(/^ {4}timeout-minutes: (\d+)$/mu);
+  assert.ok(
+    request.collectTimeoutMs + request.runTimeoutMs < Number(minutes) * 60_000,
+  );
+  // An unset list must stop the job, not read as "nothing is missing".
+  const unset = shell(
+    script,
+    { ...env, MISSING_MODULES: "" },
+    'node() { printf "%s\\0" "$@"; }\n',
+  );
+  assert.throws(
+    () => parseRequest(unset.stdout.split("\0").slice(1, -1), "/repo"),
+    { path: "--missing-modules", code: "missing_input" },
+  );
+
+  assert.match(offline, /^ {4}permissions:\n {6}contents: read\n {4}env:/mu);
+  assert.match(offline, /ref: \$\{\{ needs\.select\.outputs\.sha \}\}/u);
+  assert.match(offline, /persist-credentials: false/u);
+  assert.doesNotMatch(
+    offline,
+    /continue-on-error|\|\| |secrets\.|services:|upload-artifact/u,
+  );
+});
+
+test("every adapter that is not connected still fails closed", () => {
+  assert.deepEqual(Object.keys(jobs), [
+    "select",
+    "offline",
+    "postgis",
+    "media",
+    "d2",
+  ]);
+  assert.match(workflow, /^permissions: \{\}$/mu);
+  for (const name of ["postgis", "media", "d2"]) {
+    const job = jobs[name];
+    const steps = scripts(job);
+    assert.equal(steps.length, job.match(/^ {6}- /gmu).length, name);
+    assert.doesNotMatch(job, /uses:|permissions:|continue-on-error|secrets\./u);
+    for (const script of steps) {
+      const commands = script
+        .split("\n")
+        .filter((line) => line.trim() && !line.startsWith("#"));
+      assert.deepEqual(commands, ["exit 1"], name);
+      assert.equal(shell(script).status, 1, name);
+    }
   }
 });

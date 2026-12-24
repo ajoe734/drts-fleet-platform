@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  cpSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -18,6 +19,7 @@ const checkedIn = () =>
   JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
 const bucket = "voice-corpus-unit-test";
 const license = "voice_e2e_internal_evaluation";
+const sourceTypes = [...Array(25).fill("synthetic_tts"), "noise_overlay"];
 const manifestFor = (...utterances) => ({
   schema_version: "1.0.0",
   utterances,
@@ -117,7 +119,7 @@ test("checked-in speech and noise validate and release only playback fields", as
   const { playbackAssets, humanHoldout } = await validateCorpus(checkedIn());
   assert.deepEqual(
     playbackAssets.map(({ source_type }) => source_type),
-    ["synthetic_tts", "synthetic_tts", "noise_overlay"],
+    sourceTypes,
   );
   for (const asset of playbackAssets) {
     assert.equal(asset.transcoded.frame_count % 160, 0);
@@ -137,7 +139,61 @@ test("checked-in speech and noise validate and release only playback fields", as
   assert.equal((await validateCorpus(relabeled)).humanHoldout.human_samples, 0);
 });
 
+test("only consented final speech enters human_holdout, independent of script partition", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const manifest = checkedIn();
+  for (const row of manifest.utterances) row.partition = "final_holdout";
+  const mixed = {
+    language_stratum: "code_switched_intra_sentential",
+    case_id: "VA-M01",
+    turn_id: "utt_m01_01",
+  };
+  manifest.utterances.push(
+    entry(1, { ...mixed, partition: "dev_tuning" }),
+    entry(2, mixed),
+  );
+  const { sourceCounts, humanHoldout } = await validateCorpus(manifest, {
+    controlledStore,
+  });
+  assert.deepEqual(sourceCounts, {
+    synthetic: 25,
+    human_tuning: 1,
+    human_holdout: 1,
+  });
+  assert.equal(humanHoldout.human_samples, 1);
+  assert.equal(
+    humanHoldout.strata.find((s) => s.stratum_id === mixed.language_stratum)
+      .human_samples,
+    1,
+  );
+});
+
+test("a Mandarin TTS recording cannot be relabeled as mixed, regional or noisy speech", async () => {
+  for (const patch of [
+    { language_stratum: "code_switched_intra_sentential" },
+    { language_stratum: "cross_turn_language_switch" },
+    { accent: "southern_tw" },
+    { noise_profile: "street_traffic" },
+    { speech_rate: "slow" },
+  ]) {
+    const [speech] = checkedIn().utterances;
+    await assert.rejects(
+      validateCorpus(
+        manifestFor({ ...speech, partition: "final_holdout", ...patch }),
+      ),
+      /tts_recipe_stratum_mismatch/,
+    );
+  }
+});
+
 const metadataRejections = [
+  [
+    "self-declared human holdout label",
+    (entry) => {
+      entry.source_label = "human_holdout";
+    },
+    /manifest_schema_invalid/,
+  ],
   [
     "unknown case",
     (entry) => {
@@ -186,7 +242,8 @@ const metadataRejections = [
   [
     "TTS for an unregistered turn even with its correct script hash",
     (entry) => {
-      entry.turn_id = "utt_l01_02";
+      entry.case_id = "VA-L02";
+      entry.turn_id = "utt_l02_01";
       entry.synthesis.input_sha256 = sha256(
         synthesisInput(entry.source_ref, entry.case_id, entry.turn_id),
       );
@@ -285,13 +342,14 @@ test("converts 16k stereo to 8k mono and pads only the last packet", () => {
   assert.ok(bytes.subarray(241).every((value) => value === 0xff));
 });
 
-for (const [label, index] of [
-  ["other-case speech", 1],
-  ["procedural noise", 2],
+for (const [label, index, sourceType] of [
+  ["other-case speech", 1, "synthetic_tts"],
+  ["procedural noise", sourceTypes.indexOf("noise_overlay"), "noise_overlay"],
 ]) {
   test(`rejects ${label} substituted for booking TTS with matching WAV and PCMU metadata`, async () => {
     const manifest = checkedIn();
-    const { original, transcoded } = manifest.utterances[index];
+    const { original, transcoded, source_type } = manifest.utterances[index];
+    assert.equal(source_type, sourceType);
     manifest.utterances[0] = {
       ...manifest.utterances[0],
       original,
@@ -303,6 +361,142 @@ for (const [label, index] of [
     );
   });
 }
+
+test("every registered TTS script is synthesized verbatim from its own audio turn", async () => {
+  const cases = JSON.parse(
+    readFileSync(
+      new URL("../voice-customer-service/cases-86.json", here),
+      "utf8",
+    ),
+  ).cases;
+  const speech = checkedIn().utterances.filter(
+    ({ source_ref }) => source_ref === "cases_86",
+  );
+  assert.deepEqual(
+    speech.map(({ turn_id }) => turn_id),
+    [
+      "utt_l01_01",
+      "utt_b01_01",
+      "utt_b01_02",
+      "utt_b02_01",
+      "utt_b02_02",
+      "utt_b03_01",
+      "utt_b03_02",
+      "utt_b04_01",
+      "utt_b04_02",
+      "utt_c04_01",
+      "utt_g01_01",
+      "utt_g01_02",
+      "utt_g04_01",
+      "utt_g05_01",
+      "utt_g05_02",
+      "utt_l01_02",
+      "utt_l01_03",
+      "utt_c02_01",
+      "utt_c02_02",
+      "utt_c03_01",
+      "utt_c03_02",
+      "utt_c05_01",
+      "utt_h05_01",
+      "utt_h08_01",
+    ],
+  );
+  for (const { case_id, turn_id, synthesis } of speech) {
+    const turn = cases
+      .find((row) => row.case_id === case_id)
+      .reproducible_inputs.turns_or_steps.find(
+        ({ source_utterance_ref }) => source_utterance_ref === turn_id,
+      );
+    assert.equal(
+      synthesis.input_sha256,
+      sha256(turn.content_or_event),
+      turn_id,
+    );
+  }
+});
+
+// Both turns are registered here, so neither the turn lookup nor the script
+// hash can reject the pair. Only the recipe binding catches the wrong audio.
+test("rejects registered TTS clips moved to another registered turn or swapped in pairs", async () => {
+  const speech = checkedIn().utterances.filter(
+    ({ source_type }) => source_type === "synthetic_tts",
+  );
+  for (const [i, entry] of speech.entries()) {
+    const other = speech[(i + 1) % speech.length];
+    const { case_id, turn_id, source_ref, synthesis } = other;
+    const wrongTurn = { ...entry, case_id, turn_id, source_ref, synthesis };
+    await assert.rejects(
+      validateCorpus(manifestFor(wrongTurn)),
+      /utterances\[0\]: tts_recipe_audio_mismatch/,
+      `${entry.turn_id} as ${turn_id}`,
+    );
+
+    const audioOf = ({ original, transcoded }) => ({ original, transcoded });
+    const swapped = checkedIn();
+    const at = (id) =>
+      swapped.utterances.findIndex((row) => row.utterance_id === id);
+    const [a, b] = [at(entry.utterance_id), at(other.utterance_id)];
+    Object.assign(swapped.utterances[a], audioOf(other));
+    Object.assign(swapped.utterances[b], audioOf(entry));
+    await assert.rejects(
+      validateCorpus(swapped),
+      new RegExp(
+        `utterances\\[${Math.min(a, b)}\\]: tts_recipe_audio_mismatch`,
+      ),
+      `${entry.turn_id} swapped with ${turn_id}`,
+    );
+  }
+});
+
+// Replacing one side of a clip must fail the whole manifest, both when the
+// stored bytes no longer match the hash and when the row is updated to match.
+test("rejects the full manifest when either file of a DEV-12 clip is replaced", async (t) => {
+  const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+  t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
+  cpSync(new URL("seeds", here), join(assetRoot, "seeds"), { recursive: true });
+  const { utterances } = checkedIn();
+  await validateCorpus(manifestFor(...utterances), { assetRoot });
+  for (const turnId of [
+    "utt_l01_02",
+    "utt_l01_03",
+    "utt_c02_01",
+    "utt_c02_02",
+    "utt_c03_01",
+    "utt_c03_02",
+    "utt_c05_01",
+    "utt_h05_01",
+    "utt_h08_01",
+  ]) {
+    const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
+    const entry = utterances[index];
+    assert.equal(entry.source_type, "synthetic_tts", turnId);
+    assert.equal(entry.partition, "dev_tuning", turnId);
+    const donor = utterances[index - 1];
+    for (const side of ["original", "transcoded"]) {
+      const path = join(assetRoot, entry[side].location);
+      const bytes = readFileSync(path);
+      writeFileSync(path, readFileSync(new URL(donor[side].location, here)));
+      await assert.rejects(
+        validateCorpus(checkedIn(), { assetRoot }),
+        new RegExp(`utterances\\[${index}\\]: asset_sha256_mismatch`),
+        `${turnId} ${side}`,
+      );
+      const rehashed = checkedIn();
+      rehashed.utterances[index][side] = {
+        ...donor[side],
+        location: entry[side].location,
+      };
+      await assert.rejects(
+        validateCorpus(rehashed, { assetRoot }),
+        new RegExp(
+          `utterances\\[${index}\\]: (transcoded_format|transcode_bytes)_mismatch`,
+        ),
+        `${turnId} ${side} rehashed`,
+      );
+      writeFileSync(path, bytes);
+    }
+  }
+});
 
 test("rejects a rehashed TTS WAV even when filenames, format and PCMU are unchanged", async (t) => {
   const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
@@ -324,7 +518,9 @@ test("rejects a rehashed TTS WAV even when filenames, format and PCMU are unchan
 });
 
 test("rejects speech labeled as procedural noise even with matching audio metadata", async () => {
-  const [speech, , noise] = checkedIn().utterances;
+  const { utterances } = checkedIn();
+  const [speech] = utterances;
+  const noise = utterances[sourceTypes.indexOf("noise_overlay")];
   await assert.rejects(
     validateCorpus(
       manifestFor({
@@ -499,7 +695,7 @@ test("strict holdout requires all five strata and speaker minima independently",
 for (const seed of checkedIn().utterances) {
   for (const rewrap of [false, true]) {
     const digest = rewrap ? "transcoded_sha256" : "original_sha256";
-    test(`rejects human claims matching ${seed.case_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
+    test(`rejects human claims matching ${seed.case_id} ${seed.turn_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
       const { entry, controlledStore } = controlledFixture();
       let wav = readFileSync(new URL(seed.original.location, here));
       if (rewrap) {

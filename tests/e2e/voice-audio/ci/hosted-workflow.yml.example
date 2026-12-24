@@ -1,5 +1,6 @@
 # Proposal only. Keep outside .github/workflows. COMPOSE owns activation.
-# The selector is testable offline. Every unconnected adapter fails closed.
+# The selector and the offline job are testable offline. Every unconnected
+# adapter fails closed.
 name: Voice audio verification proposal
 
 "on":
@@ -70,15 +71,42 @@ jobs:
     if: needs.select.outputs.profile == 'D1_contract_unit'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # The only write-free scope checkout needs. Nothing here holds a secret.
+    permissions:
+      contents: read
     env:
       CANDIDATE_SHA: ${{ needs.select.outputs.sha }}
     steps:
-      - name: Require COMPOSE collection and no-skip adapter
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22.23.2 }
+      - name: Install dependencies and build the packages the API imports
         run: |
-          # preflightHostedPlan -> discoverOfflineFiles -> buildOfflinePlan
-          # -> isolated tests without egress -> verifyOfflineReport.
-          # Require offlinePassed. List missing modules separately, never as passes.
-          exit 1
+          pnpm install --frozen-lockfile
+          pnpm --filter '@drts/api^...' run build
+      - name: Run the offline list through its single entry
+        env:
+          # COMPOSE removes a name once that module is delivered, and writes
+          # `none` when nothing is missing. An empty value is refused.
+          MISSING_MODULES: ASTERISK,COMPOSE,FAULT,RTP,SCENARIO
+        run: |
+          # Selection, collection, plan pin, isolated execution, receipt and
+          # verification. Exits non-zero unless every planned case passed.
+          # Prints counts only. The evidence stays on the runner.
+          node tests/e2e/voice-audio/ci/run-offline.mjs \
+            --candidate "$CANDIDATE_SHA" \
+            --worker-source apps/voice-media-worker \
+            --api-source apps/api \
+            --schema-source infra/migrations \
+            --missing-modules "$MISSING_MODULES" \
+            --collect-timeout-seconds 180 \
+            --run-timeout-seconds 420 \
+            --out "$RUNNER_TEMP/voice-audio-offline"
 
   postgis:
     needs: select

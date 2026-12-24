@@ -16,12 +16,26 @@ import {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/comparison-collector";
 import type { NativeVoiceDuplexEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 
+describe("reply language configuration", () => {
+  it("allows only verified language codes and falls back independently on each turn", () => {
+    const verified = replyLanguagesFromEnv({
+      VOICE_REPLY_VERIFIED_LANGUAGES: " nan-TW, unknown, nan-TW ",
+    });
+    expect(resolveReplyLanguage("nan-TW", verified)).toBe("nan-TW");
+    expect(resolveReplyLanguage("cmn-TW", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("unknown", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("hak-TW", verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage(null, verified)).toBe("cmn-TW");
+    expect(resolveReplyLanguage("nan-TW", replyLanguagesFromEnv({}))).toBe(
+      "cmn-TW",
+    );
+  });
+});
+
 /**
- * VOICE-LLM-VERIFY-20261208 F14: the audit found `language-router.ts`'s
- * `updateVoiceLanguageProfileFromUtterance` text-cue heuristic has no
- * production caller, so a passing test against it cannot stand in for
- * verified Taiwanese comprehension/output evidence. These tests cover the
- * honest replacement bookkeeping instead: `evaluateLanguageCapabilityEvidence`
+ * VOICE-LLM-VERIFY-20261208 F14: transcript markers cannot establish
+ * Taiwanese comprehension or pronunciation. These tests exercise
+ * `evaluateLanguageCapabilityEvidence`
  * (the shared pure function) and the comparison collector's per-case and
  * per-profile cohort reporting built on it. The scenarios/audio below are
  * ad hoc unit-test doubles for exercising collector logic, not the EVAL
@@ -199,7 +213,9 @@ function makeRunner(
     responseTrigger: "server_vad",
     bargeInStrategy: "cancel_only",
     createSession: () => new ScriptedDuplexSession(onCommit),
-    ...(verifiedOutputLanguages !== undefined ? { verifiedOutputLanguages } : {}),
+    ...(verifiedOutputLanguages !== undefined
+      ? { verifiedOutputLanguages }
+      : {}),
   };
 }
 
@@ -317,7 +333,10 @@ describe("comparison collector language capability cohort", () => {
       expectedOutcome: "handoff_human",
       requiredOutputLanguage: "nan-TW",
     };
-    const runner = makeRunner(emitUnderstoodHandoffTurn, replyLanguagesFromEnv({}));
+    const runner = makeRunner(
+      emitUnderstoodHandoffTurn,
+      replyLanguagesFromEnv({}),
+    );
     const profile = await collectForSingleScenario(scenario, runner);
 
     expect(profile.cases[0]!.language_capability).toEqual([

@@ -37,6 +37,7 @@ async function cancelWith(probePostCancel) {
       probeRtpCounters: assert.fail,
       probeHangup: assert.fail,
       probePostHangup: assert.fail,
+      probeChannelEnd: assert.fail,
       probePostCancel,
     },
   });

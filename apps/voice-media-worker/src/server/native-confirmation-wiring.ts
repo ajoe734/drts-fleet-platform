@@ -10,6 +10,7 @@ import type {
   NativeAudioDuplexSession,
   NativeVoiceToolProposalEvent,
 } from "../providers/native-voice/duplex-transport";
+import { isExplicitConsent } from "../providers/native-voice/spoken-consent";
 import {
   wavToMuLawCarrierFrames,
   type NativeBookingWavRenderer,
@@ -18,6 +19,8 @@ import type { ConfirmationTtsAdapter } from "./provider-composition";
 import type { VoiceSessionProviderFactory } from "./session-composer";
 import {
   MAX_NATIVE_READBACK_AUDIO_MS,
+  READBACK_STALLED,
+  untilAborted,
   type NativeConfirmationReadbackMeta,
   type NativeVoiceToolCallMeta,
 } from "./native-voice-route";
@@ -26,6 +29,8 @@ import {
   scopeForVoiceTool,
   type VoiceApiClient,
 } from "./voice-api-client";
+
+export { isExplicitConsent };
 
 export type NativeConfirmationReadbackAudioPlayer = (
   input: {
@@ -83,6 +88,16 @@ export function createNativeToolCallExecutor(
     signal: AbortSignal,
     meta?: NativeVoiceToolCallMeta,
   ): Promise<VoiceToolExecutionResult> => {
+    // Started before the admission calls, so both waits overlap. A provider
+    // without a transcript of this answer cannot confirm anything.
+    const heard =
+      toolCall.name === "respond_to_confirmation" &&
+      toolCall.args.decision === "confirm" &&
+      meta?.confirmationUtterance
+        ? Promise.resolve(meta.confirmationTranscript?.()).catch(
+            () => undefined,
+          )
+        : undefined;
     const def = VOICE_AGENT_TOOL_REGISTRY[toolCall.name];
     if (
       !confirmationReadbackAvailable &&
@@ -127,16 +142,27 @@ export function createNativeToolCallExecutor(
       signal,
     );
     requireCurrentConnection();
+    // The model's own arguments cannot vouch for what the caller said. This
+    // only ever lowers a confirm. Every other decision passes unchanged.
+    let call = toolCall;
+    if (heard && call.name === "respond_to_confirmation") {
+      const consented = isExplicitConsent(await heard);
+      requireCurrentConnection();
+      if (!consented)
+        call = { ...call, args: { ...call.args, decision: "unclear" } };
+    }
+    const lowered = call !== toolCall;
     // Zero marks an unknown transport generation. Playback has its own fence.
     const generation = meta?.providerConnectionGeneration ?? 0;
     const hasGeneration = Number.isSafeInteger(generation) && generation > 0;
     // A new onset or ownership change during either await invalidates the
     // queued decision. Let the API reject the unproven call without consuming.
-    const evidence =
+    const current =
       meta?.isConfirmationCurrent?.(session.leaseEpoch) &&
-      !meta?.confirmationSignal?.aborted
-        ? meta.confirmationUtterance
-        : undefined;
+      !meta?.confirmationSignal?.aborted;
+    // A lowered decision keeps its source, but no longer attests consent.
+    const evidence =
+      current && !lowered ? meta?.confirmationUtterance : undefined;
     // A checked single-input confirmation keeps its own request binding,
     // including Gemini's isolated decision on a separate socket.
     const providerResponseId =
@@ -154,7 +180,7 @@ export function createNativeToolCallExecutor(
         sessionId,
         capability.token,
         {
-          toolCall,
+          toolCall: call,
           trustedContext: buildTrustedExecutionContext({
             voiceSessionId: session.voiceSessionId,
             resourceScopeId: session.resourceScopeId,
@@ -164,7 +190,7 @@ export function createNativeToolCallExecutor(
             inputEpoch: session.inputEpoch ?? 0,
             lastProcessedInputSequence: session.lastAppliedControlSequence ?? 0,
             sourceUtteranceRefs:
-              meta?.confirmationUtterance && !evidence
+              meta?.confirmationUtterance && !current
                 ? []
                 : [...(meta?.sourceUtteranceRefs ?? [])],
             confirmationUtterance: evidence,
@@ -215,6 +241,18 @@ export function createNativeConfirmationReadbackPlayer(options: {
     meta?: NativeConfirmationReadbackMeta,
   ): Promise<boolean> => {
     if (signal.aborted || result.outcome !== "ok") return false;
+    if (meta?.notice !== undefined)
+      // A fixed sentence from the worker. It never arms a confirmation.
+      return options.playAudio(
+        {
+          sessionId,
+          confirmationId: "notice",
+          text: meta.notice,
+          result,
+        },
+        signal,
+        meta.onReadbackFrameTransmitted,
+      );
     const confirmationId =
       typeof result.data.confirmation_id === "string"
         ? result.data.confirmation_id.trim()
@@ -357,6 +395,15 @@ export function createRuntimeConfirmationWavRenderer(
   };
 }
 
+interface Rendering {
+  readonly text: string;
+  readonly wav: Promise<Uint8Array>;
+  readonly cancel: { abort(): void };
+  readonly expiry: ReturnType<typeof setTimeout>;
+}
+/** The synthesis itself may take 15 s. The text is dropped soon after. */
+const SLOW_RENDERING_KEPT_MS = 20_000;
+
 export function createPbxConfirmationReadbackAudioPlayer(
   pbxGateway: Pick<PbxGateway, "sendAudio"> &
     Partial<
@@ -369,10 +416,60 @@ export function createPbxConfirmationReadbackAudioPlayer(
     >,
   renderWav: NativeBookingWavRenderer,
 ): NativeConfirmationReadbackAudioPlayer {
+  // A synthesis slower than the caller can be left waiting. The retry asks
+  // again and takes whichever arrives first. Never kept for anything else.
+  const slow = new Map<string, Rendering>();
+  const takeSlow = (sessionId: string, text: string) => {
+    const kept = slow.get(sessionId);
+    if (!kept) return;
+    slow.delete(sessionId);
+    clearTimeout(kept.expiry);
+    if (kept.text === text) return kept;
+    kept.cancel.abort();
+    return;
+  };
+  const renderOnce = async (
+    sessionId: string,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> => {
+    const kept = takeSlow(sessionId, text);
+    const cancel = new AbortController();
+    const fresh = renderWav({ sessionId, text }, cancel.signal);
+    const wav = kept ? Promise.any([kept.wav, fresh]) : fresh;
+    // Also handled when nobody waits for it any more.
+    wav.catch(() => undefined);
+    try {
+      return await untilAborted(wav, signal);
+    } finally {
+      const cancelAll = () => {
+        cancel.abort();
+        kept?.cancel.abort();
+      };
+      if (signal.reason === READBACK_STALLED) {
+        const rendering: Rendering = {
+          text,
+          wav,
+          cancel: { abort: cancelAll },
+          expiry: setTimeout(() => {
+            if (slow.get(sessionId) === rendering) slow.delete(sessionId);
+            cancelAll();
+          }, SLOW_RENDERING_KEPT_MS),
+        };
+        slow.set(sessionId, rendering);
+      } else cancelAll();
+    }
+  };
+
   return async ({ sessionId, text }, signal, onTransmitted) => {
     if (!text.trim() || signal.aborted) return false;
-    const wav = await renderWav({ sessionId, text }, signal);
-    if (signal.aborted) return false;
+    let wav: Uint8Array;
+    try {
+      wav = await renderOnce(sessionId, text, signal);
+    } catch (error) {
+      if (signal.aborted) return false;
+      throw error;
+    }
     const frames = wavToMuLawCarrierFrames(wav);
     if (!frames || frames.length === 0) return false;
 

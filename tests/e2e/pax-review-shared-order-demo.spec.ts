@@ -6,7 +6,11 @@ import {
   type TestInfo,
   type Response as BrowserResponse,
 } from "@playwright/test";
-import { trackInterruptedRehearsal } from "./pax-review-shared-order/interrupted-rehearsal-finalizer";
+import {
+  finishNamedInterruptedTrip,
+  INTERRUPTED_TRIP_20261222,
+  trackInterruptedRehearsal,
+} from "./pax-review-shared-order/interrupted-rehearsal-finalizer";
 import type { ActionReceipt } from "@drts/contracts";
 import { readFile } from "node:fs/promises";
 import { recordOrderEvidence } from "./pax-review-shared-order/evidence";
@@ -30,7 +34,10 @@ import {
   ratingReadback,
   verifyRatingEvidence,
 } from "./pax-bureau-acceptance/uc11-rating-evidence";
-import { finish as finishExactAssignedTask } from "./pax-review-shared-order/additional-journey";
+import {
+  finish as finishExactAssignedTask,
+  LIVE_TRIP_DURATION,
+} from "./pax-review-shared-order/additional-journey";
 import { bookingResponseDiagnostic } from "./pax-review-shared-order/booking-diagnostic";
 import { dispatchResponseDiagnostic } from "./pax-review-shared-order/dispatch-diagnostic";
 import {
@@ -213,6 +220,24 @@ const camel = (value: any): any =>
         )
       : value;
 
+// Playwright's APIRequestContext GETs share one keep-alive Node agent per
+// worker, keyed by host:port. `connection: close` on *this* request cannot
+// stop it from being handed a socket some *earlier* same-origin GET left in
+// that agent's free-socket pool; Node's Agent.addRequest reuses whatever is
+// free regardless of the new request's own headers. If that earlier read
+// didn't also close its own connection, the pooled socket can go stale
+// during later UI work and reset on reuse (read ECONNRESET, runs
+// 50886658585, 50914340974) on a GET that has nothing to do with the one
+// that pooled it. Every Ops control-plane-proxy GET goes through this
+// helper so none of them ever leaves a reusable socket for a later one to
+// inherit.
+async function opsRequest(ops: Page, path: string) {
+  return ops.request.get(`${OPS}${path}`, {
+    headers: { connection: "close" },
+    maxRetries: 0,
+  });
+}
+
 async function authority(page: Page, id: string) {
   const response = await page.request.get(
     `${PAX}/api/passenger-app/rides/${id}`,
@@ -249,7 +274,9 @@ async function registerDriver(
           r.url().endsWith("/auth/driver/device/register") &&
           r.request().method() === "POST",
       ),
-      driver.goto(`${base}/driver-activate#token=${encodeURIComponent(activationToken)}`),
+      driver.goto(
+        `${base}/driver-activate#token=${encodeURIComponent(activationToken)}`,
+      ),
     ]);
     expect(registration.status()).toBeLessThan(300);
     await expect(driver).not.toHaveURL(/\/driver-activate/);
@@ -265,24 +292,54 @@ async function registerDriver(
 
 /** The rehearsal phone comes from the run id (0900000000–0900000099) and each
  * run binds two cards, so a phone's third run would hit the five-card cap.
- * Remove earlier runs' cards through the ordinary UI before binding. */
+ * Remove earlier runs' cards through the ordinary UI before binding.
+ *
+ * A card that an unsettled ride still uses cannot be removed (409
+ * pending_payment_block). An earlier run that failed mid-trip leaves such a
+ * ride, and `gh run rerun` keeps the run id, so it draws the same phone: run
+ * 51027807261 attempt 2 failed here after attempt 1 stopped on trip. Skip
+ * those cards and remove an earlier one; any other refusal still fails. */
 async function freeCardSlots(page: Page, needed: number) {
   await page.goto(`${PAX}/account/payment-methods`);
   const remove = page.getByRole("button", { name: "刪除", exact: true });
   await expect(
     remove.first().or(page.getByText("尚未設定付款卡片", { exact: true })),
   ).toBeVisible();
-  for (let count = await remove.count(); count > 5 - needed; count -= 1) {
-    await remove.last().click();
+  // Refused cards stay at the end of the list because removal goes from the
+  // last card backwards, so the next candidate is always `count - 1 - held`.
+  let held = 0;
+  let count = await remove.count();
+  while (count > 5 - needed && held < count) {
+    await remove.nth(count - 1 - held).click();
     const removed = page.waitForResponse(
       (r) =>
         /\/payment-methods\/[^/]+$/.test(new URL(r.url()).pathname) &&
         r.request().method() === "DELETE",
     );
     await page.getByRole("button", { name: "確定刪除", exact: true }).click();
-    expect((await removed).ok(), "Remove an earlier run's card").toBe(true);
-    await expect(remove).toHaveCount(count - 1);
+    const response = await removed;
+    if (response.ok()) {
+      count -= 1;
+      await expect(remove).toHaveCount(count);
+      continue;
+    }
+    const code = String(
+      camel(await response.json().catch(() => ({}))).error?.code ?? "",
+    );
+    expect(`${response.status()} ${code}`, "Remove an earlier run's card").toBe(
+      "409 pending_payment_block",
+    );
+    console.log(
+      `[shared-order] card ${count - held} of ${count} is held by an unsettled ride; trying an earlier one`,
+    );
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(remove).toHaveCount(count);
+    held += 1;
   }
+  expect(
+    count,
+    `Free ${needed} card slot(s): ${held} card(s) are held by unsettled rides`,
+  ).toBeLessThanOrEqual(5 - needed);
 }
 
 async function bind(page: Page, scenario: "success" | "retry_once") {
@@ -412,8 +469,9 @@ async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
-  const response = await ops.request.get(
-    `${OPS}/control-plane-proxy/orders/${orderId}`,
+  const response = await opsRequest(
+    ops,
+    `/control-plane-proxy/orders/${orderId}`,
   );
   expect(response.status()).toBe(200);
   expect(camel(await response.json()).data).toMatchObject({
@@ -464,8 +522,9 @@ async function submitLostItemForCompletedRide(
     body: await pax.screenshot({ fullPage: true }),
     contentType: "image/png",
   });
-  const readback = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}`,
+  const readback = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}`,
   );
   expect(readback.status()).toBe(200);
   const complaint = camel(await readback.json()).data;
@@ -486,8 +545,9 @@ async function submitLostItemForCompletedRide(
   await expect(
     ops.getByText(description, { exact: false }).first(),
   ).toBeVisible();
-  const timelineResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+  const timelineResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/timeline`,
   );
   expect(timelineResponse.status()).toBe(200);
   const timeline = camel(await timelineResponse.json()).data.items;
@@ -585,8 +645,9 @@ async function submitLostItemForCompletedRide(
       .getByTestId("complaint-list-activity")
       .getByText(handlingNote, { exact: true }),
   ).toBeVisible();
-  const updatedCaseResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}`,
+  const updatedCaseResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}`,
   );
   expect(updatedCaseResponse.status()).toBe(200);
   const updatedCase = camel(await updatedCaseResponse.json()).data;
@@ -595,8 +656,9 @@ async function submitLostItemForCompletedRide(
     relatedOrderId: orderId,
     status: "under_investigation",
   });
-  const updatedTimelineResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+  const updatedTimelineResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/timeline`,
   );
   expect(updatedTimelineResponse.status()).toBe(200);
   const updatedTimeline = camel(await updatedTimelineResponse.json()).data
@@ -706,8 +768,9 @@ async function completeInternalLostItemCase(
         .getByTestId("complaint-list-activity")
         .getByText(step.note, { exact: true }),
     ).toBeVisible();
-    const read = await ops.request.get(
-      `${OPS}/control-plane-proxy/complaints/${caseNo}`,
+    const read = await opsRequest(
+      ops,
+      `/control-plane-proxy/complaints/${caseNo}`,
     );
     expect(read.status()).toBe(200);
     const record = camel(await read.json()).data;
@@ -723,8 +786,9 @@ async function completeInternalLostItemCase(
         closingNote: step.note,
       });
     }
-    const timelineResponse = await ops.request.get(
-      `${OPS}/control-plane-proxy/complaints/${caseNo}/timeline`,
+    const timelineResponse = await opsRequest(
+      ops,
+      `/control-plane-proxy/complaints/${caseNo}/timeline`,
     );
     expect(timelineResponse.status()).toBe(200);
     const timeline = camel(await timelineResponse.json()).data.items;
@@ -753,8 +817,9 @@ async function completeInternalLostItemCase(
       .getByTestId("complaint-list-actions")
       .getByRole("button", { name: "新增備註", exact: true }),
   ).toHaveCount(0);
-  const exportResponse = await ops.request.get(
-    `${OPS}/control-plane-proxy/complaints/${caseNo}/export`,
+  const exportResponse = await opsRequest(
+    ops,
+    `/control-plane-proxy/complaints/${caseNo}/export`,
   );
   expect(exportResponse.status()).toBe(200);
   const exported = camel(await exportResponse.json()).data;
@@ -841,8 +906,9 @@ async function verifyRealCaseAudit(
   let auditRecord: any;
   await expect
     .poll(async () => {
-      const read = await ops.request.get(
-        `${OPS}/control-plane-proxy/audit?auditId=${encodeURIComponent(receipt.auditId)}`,
+      const read = await opsRequest(
+        ops,
+        `/control-plane-proxy/audit?auditId=${encodeURIComponent(receipt.auditId)}`,
       );
       expect(read.status()).toBe(200);
       const records = camel(await read.json()).data.items;
@@ -1193,24 +1259,54 @@ async function finish(
     await step(
       "Driver pause until real GPS freshness expires and resume",
       async () => {
+        const pausedAt = Date.now();
         await driver
           .getByRole("button", { name: "暫停模擬定位", exact: true })
           .click();
         await expect(
           driver.getByText(/已停止；等待真 freshness 過期/),
         ).toBeVisible();
-        await expect
-          .poll(
-            async () => {
-              const response = await ops.request.get(
-                `${OPS}/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
-              );
-              expect(response.status()).toBe(200);
-              return camel(await response.json()).data.locationFreshness;
-            },
-            { timeout: 105_000, intervals: [5000] },
-          )
-          .toBe("stale");
+        // The API calls a location stale 90s after the server last updated
+        // it. With 105s it took 94-95s for publishes v2026.12.20.0 and
+        // v2026.12.21.0, then still read "fresh" after 108s for v2026.12.22.0
+        // (run 51027807261). 150s leaves room for a late in-flight upload and
+        // slow polls. The log line records how long
+        // it took and, on failure, the server's timestamps (never
+        // coordinates: Actions logs are public), so a slow expiry can be told
+        // apart from one that never comes.
+        let last: Record<string, any> | undefined;
+        const elapsed = () => Math.round((Date.now() - pausedAt) / 1000);
+        try {
+          await expect
+            .poll(
+              async () => {
+                const response = await opsRequest(
+                  ops,
+                  `/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
+                );
+                expect(response.status()).toBe(200);
+                last = camel(await response.json()).data;
+                return last?.locationFreshness;
+              },
+              { timeout: 150_000, intervals: [5000] },
+            )
+            .toBe("stale");
+          console.log(`[shared-order] GPS stale ${elapsed()}s after pause`);
+        } catch (error) {
+          console.log(
+            `[shared-order] GPS still ${last?.locationFreshness} ${elapsed()}s after pause at ${new Date(pausedAt).toISOString()}: ${JSON.stringify(
+              {
+                locationRecordedAt: last?.currentLocation?.recordedAt ?? null,
+                locationUpdatedAt: last?.currentLocation?.updatedAt ?? null,
+                lastHeartbeatRecordedAt: last?.lastHeartbeatRecordedAt ?? null,
+                lastHeartbeatReceivedAt: last?.lastHeartbeatReceivedAt ?? null,
+                trackingState: last?.trackingState ?? null,
+                appState: last?.appState ?? null,
+              },
+            )}`,
+          );
+          throw error;
+        }
         await driver
           .getByRole("button", { name: "恢復模擬定位", exact: true })
           .click();
@@ -1226,7 +1322,7 @@ async function finish(
       const duration = driver
         .getByText("時長", { exact: true })
         .locator("..")
-        .getByText(/^\d{2}:\d{2}:\d{2}$/);
+        .getByText(LIVE_TRIP_DURATION);
       await expect
         .poll(
           async () => {
@@ -1425,8 +1521,38 @@ test.beforeEach(async ({}, info) => {
   // Hosted a75: A/B reached C at 674.9s, leaving only 45.1s of the 720s
   // total. C cancelled successfully but its post-reload assertion was cut off.
   // Reserve 150s for C plus 30s for history; retain all per-action deadlines.
-  if (info.title === threeRoleJourney) info.setTimeout(900_000);
+  // The two passing runs on 12-21 took 702s and 780s. The GPS-stale wait grew
+  // from 105s to 150s, so the total grows by the same 45s plus 15s of margin.
+  if (info.title === threeRoleJourney) info.setTimeout(960_000);
 });
+
+// Shared dev only, and first: until this trip ends, driver A cannot take the
+// orders below (409 DISPATCH_RESOURCE_RESERVATION_CONFLICT, run 51300672200).
+// Once the trip is over this case is a single Ops read; delete it and its
+// constant after shared dev has recorded the completed readback.
+if (sharedDev)
+  test("the named interrupted rehearsal trip is completed on its original Driver screen before any new order", async ({
+    browser,
+  }, info) => {
+    const progress = createJourneyProgress(
+      info.outputPath("safe-progress.json"),
+    );
+    const contexts: BrowserContext[] = [];
+    try {
+      await finishNamedInterruptedTrip(
+        INTERRUPTED_TRIP_20261222,
+        {
+          ops: await roleBrowser(browser, "ops", contexts, progress),
+          newPage: (role) => roleBrowser(browser, role, contexts, progress),
+          driverBase: DRIVER,
+          step: progress.step,
+        },
+        info,
+      );
+    } finally {
+      for (const context of contexts) await context.close();
+    }
+  });
 
 test(threeRoleJourney, async ({ browser }, info) => {
   const publicPassenger =
@@ -1985,8 +2111,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
         // This is a reservation outside its confirmation window. The real
         // no-supply branch queues it for redispatch rather than escalating a
         // realtime order. Verify that authority and the empty candidate list.
-        const queued = await ops.request.get(
-          `${OPS}/control-plane-proxy/orders/${cancelled}`,
+        const queued = await opsRequest(
+          ops,
+          `/control-plane-proxy/orders/${cancelled}`,
         );
         expect(queued.status()).toBe(200);
         expect(camel(await queued.json()).data).toMatchObject({
@@ -1998,8 +2125,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
         const queuedJob = await ops
           .getByTestId("ops-review-job-id")
           .innerText();
-        const noCandidates = await ops.request.get(
-          `${OPS}/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
+        const noCandidates = await opsRequest(
+          ops,
+          `/control-plane-proxy/dispatch/tasks/${queuedJob}/candidates`,
         );
         expect(noCandidates.status()).toBe(200);
         expect(camel(await noCandidates.json()).data.items).toEqual([]);
@@ -2054,20 +2182,36 @@ test(threeRoleJourney, async ({ browser }, info) => {
           },
         );
         pax.on("dialog", (dialog) => void dialog.accept());
-        // The real cancel action reloads the Passenger page after committing.
-        // Observe that navigation before the independent reload/readback below.
-        const cancellationNavigation = pax.waitForEvent("framenavigated", {
-          predicate: (frame) => frame === pax.mainFrame(),
-        });
-        await pax
-          .getByRole("button", { name: "取消行程", exact: true })
-          .first()
-          .click();
-        await cancellationNavigation;
-        await pax.waitForLoadState("domcontentloaded");
+        // The cancelled ride can reach the page through its event stream or the
+        // cancel response. Only a response that wins makes the page reload.
+        const [cancellation] = await Promise.all([
+          pax.waitForResponse(
+            (r) =>
+              new URL(r.url()).pathname.endsWith(
+                `/rides/${cancelled}/cancel`,
+              ) && r.request().method() === "POST",
+          ),
+          pax
+            .getByRole("button", { name: "取消行程", exact: true })
+            .first()
+            .click(),
+        ]);
+        expect(cancellation.status()).toBe(201);
+        expect(await cancellation.finished()).toBeNull();
         await expect
           .poll(async () => (await authority(pax, cancelled)).order.status)
           .toBe("cancelled");
+        // The page can still reload just after showing the cancelled text. It
+        // handles responses in order, so once it has read this later one, its own
+        // reload is either under way, which the text assertion waits for, or will
+        // not happen. The independent reload below then cannot collide with it.
+        await pax.waitForFunction(
+          async (url) => (await fetch(url, { cache: "no-store" })).json(),
+          `/api/passenger-app/rides/${cancelled}`,
+        );
+        await expect(
+          pax.getByText("此行程已取消", { exact: false }).first(),
+        ).toBeVisible();
         await pax.reload();
         await expect(
           pax.getByText("此行程已取消", { exact: false }).first(),
@@ -2212,7 +2356,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
           })
           .catch(() => undefined);
     }
-    await finalizeInterruptedOrders().catch(() =>
+    await finalizeInterruptedOrders({
+      ops,
+      drivers: [{ driverId: "pax-review-driver-a", ...activeDriver }],
+      step,
+    }).catch(() =>
       info
         .attach("interrupted-rehearsal-finalization-unavailable", {
           body: "Original journey remains failed; the original owner finalization could not finish.",
@@ -2372,8 +2520,9 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
           )
           .toEqual(enteredFare);
         expect(completed.payment.amount.amountMinor).toBe(minimum * 100);
-        const read = await ops.request.get(
-          `${OPS}/control-plane-proxy/orders/${orderId}`,
+        const read = await opsRequest(
+          ops,
+          `/control-plane-proxy/orders/${orderId}`,
         );
         expect(read.status()).toBe(200);
         expect(camel(await read.json()).data).toMatchObject({
@@ -2381,8 +2530,9 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
           status: "completed",
           serviceSelection: { accessible: true },
         });
-        const tasks = await ops.request.get(
-          `${OPS}/control-plane-proxy/driver/tasks`,
+        const tasks = await opsRequest(
+          ops,
+          `/control-plane-proxy/driver/tasks`,
         );
         expect(tasks.status()).toBe(200);
         const ownTasks = camel(await tasks.json()).data.items.filter(
@@ -2440,7 +2590,13 @@ test("a wheelchair booking keeps its UUID and requirement through ordinary Ops a
     throw error;
   } finally {
     if (interrupted)
-      await finalizeInterruptedOrders().catch(() =>
+      await finalizeInterruptedOrders({
+        ops,
+        drivers: [
+          { driverId: "pax-review-driver-b", page: driver, base: driverBase },
+        ],
+        step,
+      }).catch(() =>
         info
           .attach("wheelchair-interrupted-finalization-unavailable", {
             body: "Original wheelchair journey remains failed; its original-owner finalization could not finish.",

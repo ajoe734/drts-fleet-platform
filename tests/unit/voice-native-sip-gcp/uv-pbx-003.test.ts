@@ -883,7 +883,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
         expect(f.getRelay()).toBeUndefined();
 
         f.mediaSocket.receive(
-          "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+          "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
         );
         const preparation = f.gateway.prepareHumanHandoffMedia(
           answer.leg,
@@ -904,7 +904,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
             ? "WebSocket/conn-1/1"
             : "WebSocket/agent-relay/2";
         const codec = scenario === "wrong-codec" ? "alaw" : "ulaw";
-        const greeting = `MEDIA_START connection_id:${id} channel:${channel} format:${codec} optimal_frame_size:160 ptime:20`;
+        const greeting = `MEDIA_START connection_id:${id} channel:${channel} channel_id:1798052089.1 format:${codec} optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false`;
         if (scenario === "changed-membership") f.addForeignBridgeMember();
         const preTransferAudio = new Uint8Array([1, 2, 3]);
         f.relaySocket.receive(preTransferAudio);
@@ -991,7 +991,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
         if (answer.status !== "answered")
           throw new Error("fixture expected an answered agent");
         f.mediaSocket.receive(
-          "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+          "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
         );
         const preparation = f.gateway.prepareHumanHandoffMedia(
           answer.leg,
@@ -1003,7 +1003,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
           expect(f.openedMedia).toContain("/media/agent-relay"),
         );
         f.relaySocket.receive(
-          "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 format:ulaw optimal_frame_size:160 ptime:20",
+          "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
         );
         const prepared = await preparation;
         if (!prepared) throw new Error("fixture expected verified relay media");
@@ -1258,7 +1258,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
           if (answer.status !== "answered")
             throw new Error("fixture expected reserved answer");
           f.mediaSocket.receive(
-            "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+            "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
           );
           const preparation = f.gateway.prepareHumanHandoffMedia(
             answer.leg,
@@ -1270,7 +1270,7 @@ describe("UV-PBX-003: authorized agent leg through ARI HTTP and event stream", (
             expect(f.openedMedia).toContain("/media/agent-relay"),
           );
           f.relaySocket.receive(
-            "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 format:ulaw optimal_frame_size:160 ptime:20",
+            "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
           );
           const prepared = await preparation;
           if (!prepared) throw new Error("fixture expected prepared relay");
@@ -1459,7 +1459,7 @@ it.each(["same-instance", "different-event-node"] as const)(
     );
     try {
       f.mediaSocket.receive(
-        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       await vi.waitFor(() =>
         expect(operations).toContain("pbx-handoff-reservation"),
@@ -1701,7 +1701,7 @@ it.each([
     const f = await pbxWithAdmittedCall("unused", false, api);
     try {
       f.mediaSocket.receive(
-        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       await vi.waitFor(() =>
         expect(f.gateway.controller.getHandoffCarrierChannel(sessionId)).toBe(
@@ -1922,7 +1922,7 @@ it.each([
         scenario === "planned-created" ? "Down" : "Up",
       );
       f.mediaSocket.receive(
-        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       await vi.waitFor(() => expect(calls).toContain("pbx-handoff-recovery"));
       if (scenario === "disconnected") {
@@ -2361,7 +2361,7 @@ it.each([
       expect(calls).toEqual([]);
       if (scenario === "create-reply-lost") f.loseCreateReply();
       f.mediaSocket.receive(
-        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       if (scenario === "reservation-reply-lost") {
         await vi.waitFor(() => expect(failures).toEqual(["agent_ended"]), {
@@ -2440,7 +2440,7 @@ it.each([
       if (scenario === "completion-late-agent-unconfirmed")
         f.rejectAgentHangup();
       f.relaySocket.receive(
-        "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:agent-relay channel:WebSocket/agent-relay/2 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       if (lateCompletion || retireAttempt) {
         await vi.waitFor(() =>
@@ -2749,7 +2749,7 @@ it.each([
     });
     try {
       f.mediaSocket.receive(
-        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-1 channel:WebSocket/conn-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       );
       await vi.waitFor(() => expect(f.dialRequests).toHaveLength(1));
       f.event({

@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
+const { readRecipient, sealReceipt } = require("./receipt-seal.cjs");
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -145,12 +146,9 @@ function guardConfig(env, options = {}) {
     );
   }
 
-  const androidBuildId = (
-    env.LOOKUP_ANDROID_BUILD_ID || "cb4b7f81-90bd-481e-970a-fbb1009582c0"
-  ).trim();
-  const iosBuildId = (
-    env.LOOKUP_IOS_BUILD_ID || "3f4d1b8b-9811-4d03-ab31-e7554de30bff"
-  ).trim();
+  // No fallbacks. A missing controlled value must never select another build.
+  const androidBuildId = (env.LOOKUP_ANDROID_BUILD_ID || "").trim();
+  const iosBuildId = (env.LOOKUP_IOS_BUILD_ID || "").trim();
   if (!UUID_REGEX.test(androidBuildId)) {
     fail(
       "INVALID_ANDROID_BUILD_ID",
@@ -185,11 +183,7 @@ function guardConfig(env, options = {}) {
     );
   }
 
-  const expectedSourceSha = (
-    env.LOOKUP_EXPECTED_SOURCE_SHA ||
-    knownAndroid?.expectedSourceSha ||
-    "0e722795dec202e960e504a8fa67526fc567ed0f"
-  ).trim();
+  const expectedSourceSha = (env.LOOKUP_EXPECTED_SOURCE_SHA || "").trim();
   if (!SHA_REGEX.test(expectedSourceSha)) {
     fail(
       "INVALID_EXPECTED_SOURCE_SHA",
@@ -1058,13 +1052,56 @@ async function lookupExistingBuilds(env, options = {}) {
   return receipt;
 }
 
-function writeReceipt(receipt, outputPath, env = {}) {
+function serializeReceipt(receipt, env = {}) {
   assertRedactedReceipt(receipt, env);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, `${JSON.stringify(receipt, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  return Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+function publishFile(bytes, outputPath) {
+  const parent = path.dirname(outputPath);
+  fs.mkdirSync(parent, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(parent, ".receipt-"));
+  try {
+    const staged = path.join(staging, "receipt");
+    fs.writeFileSync(staged, bytes, { flag: "wx", mode: 0o600, flush: true });
+    if (!fs.readFileSync(staged).equals(bytes))
+      fail("RECEIPT_WRITE_INCOMPLETE");
+    // Publish only the complete file. link fails atomically if another writer
+    // won or any entry (including a dangling symlink) already owns this name.
+    fs.linkSync(staged, outputPath);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function writeReceipt(receipt, outputPath, env = {}) {
+  publishFile(serializeReceipt(receipt, env), outputPath);
+}
+
+/**
+ * Create the public index with receipt-cli.cjs export, which reads the original
+ * from a file. That file is private and is removed before the step ends.
+ */
+function exportPublicIndex(original, indexPath) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "receipt-original-"));
+  try {
+    const receiptPath = path.join(dir, "receipt.json");
+    fs.writeFileSync(receiptPath, original, { flag: "wx", mode: 0o600 });
+    execFileSync(
+      process.execPath,
+      [path.join(__dirname, "receipt-cli.cjs"), "export"],
+      {
+        env: { PD01_RECEIPT_FILE: receiptPath, PD01_INDEX_FILE: indexPath },
+        stdio: "ignore",
+        timeout: 30_000,
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function main(argv = process.argv.slice(2), env = process.env) {
@@ -1072,11 +1109,12 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   const outputPath = path.resolve(
     ".artifacts",
     "native-existing-builds",
-    "driver-existing-builds-receipt.json",
+    "driver-existing-builds-receipt.cms",
   );
 
   if (command === "guard") {
     const config = guardConfig(env);
+    readRecipient(env.LOOKUP_RECIPIENT_CERTIFICATE);
     process.stdout.write(
       `${JSON.stringify({
         phase: "guard",
@@ -1089,14 +1127,25 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   }
 
   if (command === "lookup") {
-    const receipt = await lookupExistingBuilds(env);
-    writeReceipt(receipt, outputPath, env);
-    if (
-      receipt.status !== "verified_finished_and_signed" &&
-      receipt.status !== "verified_terminal_with_build_error"
-    ) {
+    // Keep the step output out of the EAS subprocess environment. A complete
+    // failure receipt is still evidence, even when lookup exits nonzero.
+    const { GITHUB_OUTPUT, ...lookupEnv } = env;
+    const recipient = readRecipient(env.LOOKUP_RECIPIENT_CERTIFICATE);
+    const receipt = await lookupExistingBuilds(lookupEnv);
+    // Later steps share this disk, so only the encrypted original stays on it.
+    const original = serializeReceipt(receipt, lookupEnv);
+    publishFile(sealReceipt(original, recipient), outputPath);
+    if (GITHUB_OUTPUT) {
+      fs.appendFileSync(GITHUB_OUTPUT, "receipt_written=true\n");
+    }
+    // Exit 0 means this run exported the index, so the workflow may upload it.
+    const indexPath = path.join(
+      path.dirname(outputPath),
+      "driver-existing-builds-index.json",
+    );
+    if (!exportPublicIndex(original, indexPath)) {
       process.stderr.write(
-        `Existing Driver EAS build lookup finished with status=${receipt.status}; controlled receipt written.\n`,
+        `Existing Driver EAS build lookup finished with status=${receipt.status}; sealed receipt written, no public index.\n`,
       );
       return 1;
     }

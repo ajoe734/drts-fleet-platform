@@ -2632,7 +2632,7 @@ describe("UV-REC-002: createPbxRecordingContinuationSource over a real direction
     expect(
       gateway.controller.handleExternalMediaTextFrame(
         "conn-dir-1",
-        "MEDIA_START connection_id:conn-dir-1 channel:WebSocket/conn-dir-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+        "MEDIA_START connection_id:conn-dir-1 channel:WebSocket/conn-dir-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
       ),
     ).toMatchObject({ kind: "media_start", sessionId });
   }
@@ -5484,8 +5484,8 @@ describe("UV-REC-002: VoiceBookingRepository.appendRecordingContinuation enforce
 
 /**
  * UV-REC-002: `PbxGateway.capturePlaybackFence`/`awaitPlaybackBoundary`
- * wire the pinned Asterisk `STOP_MEDIA_BUFFERING`/`MEDIA_BUFFERING_
- * COMPLETED` vendor acknowledgment (chan_websocket.c, same pinned 22.6.0
+ * wire the pinned Asterisk `START_MEDIA_BUFFERING`/`STOP_MEDIA_BUFFERING`/
+ * `MEDIA_BUFFERING_COMPLETED` vendor acknowledgment (chan_websocket.c, same pinned 22.12.0
  * tag `external-media-protocol.ts` already cites) into a real per-leg
  * fence/boundary primitive: capturing a fence before queuing readback
  * audio, then awaiting the boundary only resolves for THIS leg's own
@@ -5586,7 +5586,7 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
       channel: { id: "em-playback-1", name: "WebSocket/conn-playback-1/1" },
     });
     onFrame(
-      "MEDIA_START connection_id:conn-playback-1 channel:WebSocket/conn-playback-1/1 format:ulaw optimal_frame_size:160 ptime:20",
+      "MEDIA_START connection_id:conn-playback-1 channel:WebSocket/conn-playback-1/1 channel_id:1798052089.1 format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
     );
     return { gateway, sessionId, socket, outgoing, detached, onFrame };
   }
@@ -5633,8 +5633,11 @@ describe("UV-REC-002: PbxGateway capturePlaybackFence/awaitPlaybackBoundary prov
     const fence = f.gateway.capturePlaybackFence(f.sessionId);
     f.gateway.sendAudio(f.sessionId, new Uint8Array(160).fill(1));
     const marker = pendingMarker(f, fence, AbortSignal.timeout(1500));
-    expect(f.outgoing[0]).toBe("(audio)");
-    expect(f.outgoing[1]).toBe(`STOP_MEDIA_BUFFERING ${marker.id}`);
+    expect(f.outgoing).toEqual([
+      "(audio)",
+      "START_MEDIA_BUFFERING",
+      `STOP_MEDIA_BUFFERING ${marker.id}`,
+    ]);
 
     f.onFrame("MEDIA_BUFFERING_COMPLETED 2034c0b5-923c-4c9d-a575-fb2897880332");
     await Promise.resolve();

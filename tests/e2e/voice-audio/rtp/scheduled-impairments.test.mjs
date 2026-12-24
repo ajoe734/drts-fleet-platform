@@ -15,10 +15,14 @@
  *   impairments without ever substituting schedule metadata for measurements.
  * - Offline only: synthetic 8 kHz PCMU 20 ms bidirectional packet arrays; no
  *   real audio, no network calls, no PBX, no dev servers, no hosted/D2 claim.
+ * - `VOICE-E2E-FAULT-001-DEV-5` synchronized `rtp_frame` events with explicit
+ *   `direction`/`source` and migrated `assessRecovery` calls to bind the same
+ *   bidirectional `mediaCapture` (removing self-reported RTP counter bypass).
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { RTP_SOURCE_BY_DIRECTION } from "../faults/fault-media-evidence.mjs";
 import {
   FAULT_KINDS,
   assessRecovery,
@@ -52,9 +56,11 @@ const SCOPE = Object.freeze({
   sessionIdHash: "2".repeat(64),
   generation: 1,
 });
+const CHANNEL_ID_HASH = "5".repeat(64);
 
 const PLAN_DEFAULTS = Object.freeze({
   ...SCOPE,
+  channelIdHash: CHANNEL_ID_HASH,
   operationRef: "op-voice-e2e-rtp-001-dev-5",
   startedAtMs: 40,
   triggerTimeoutMs: 260,
@@ -80,7 +86,12 @@ function buildCleanDirectionTrack({
   count = PACKET_COUNT,
 }) {
   return Array.from({ length: count }, (_, pos) => ({
+    callIdHash: SCOPE.callIdHash,
+    sessionIdHash: SCOPE.sessionIdHash,
+    generation: SCOPE.generation,
+    channelIdHash: CHANNEL_ID_HASH,
     direction,
+    source: RTP_SOURCE_BY_DIRECTION[direction],
     ssrc,
     payloadType: 0,
     sequenceNumber: (BASE_SEQ + pos) % SEQ_MOD,
@@ -118,6 +129,9 @@ function buildRtpFrameEvents(trackPackets, direction) {
     ...SCOPE,
     eventId: `${direction}-rtp-${pos}`,
     type: "rtp_frame",
+    direction,
+    channelIdHash: CHANNEL_ID_HASH,
+    source: RTP_SOURCE_BY_DIRECTION[direction],
     atMs: packet.arrivalMs,
   }));
 }
@@ -132,6 +146,7 @@ function expectedOccurrenceFromSeed(seed, kind, mediaWindow) {
 function resolveScheduledFrameIndex(trigger, direction) {
   assert.equal(trigger.status, "triggered");
   assert.equal(trigger.on, "rtp_frame");
+  assert.equal(trigger.direction, direction);
   assert.ok(typeof trigger.triggerId === "string");
   const prefix = `${direction}-rtp-`;
   assert.ok(
@@ -299,6 +314,7 @@ function computeIndependentExpectedStats(
       reorderedPacketCount,
       lostPacketCount,
       jitterMs: expectedRfc3550JitterMs(trackPackets),
+      senderPauses: [],
     },
     reconstruction: {
       minSequence,
@@ -306,6 +322,7 @@ function computeIndependentExpectedStats(
       totalFrameCount: expectedPacketCount,
       receivedFrameCount: receivedPacketCount,
       filledFrameCount: lostPacketCount,
+      pausedSampleCount: 0,
     },
     silentFrameCount,
     sha256: expectedPcmSha256(expectedPacketCount, byteAtRelativeFrame),
@@ -341,6 +358,10 @@ function assertMeasuredTrackMatchesIndependent(actualTrack, expected) {
       1e-12,
     `jitterMs mismatch: actual=${actualTrack.analysis.jitterMs}, expected=${expected.analysis.jitterMs}`,
   );
+  assert.deepEqual(
+    actualTrack.analysis.senderPauses,
+    expected.analysis.senderPauses,
+  );
   assert.deepEqual(actualTrack.reconstruction, expected.reconstruction);
   assert.equal(
     actualTrack.description.silentFrameCount,
@@ -356,7 +377,18 @@ function assertTrackUnchanged(actualTrack, baselineTrack) {
   assert.equal(Buffer.compare(actualTrack.wavBytes, baselineTrack.wavBytes), 0);
 }
 
-function buildObservedFromMeasuredTrack(trigger, measuredTrack) {
+const FAULT_TYPE_BY_KIND = Object.freeze({
+  rtp_loss: "packet_loss",
+  rtp_jitter: "packet_jitter",
+  rtp_reorder: "packet_reorder",
+});
+
+function buildObservedFromBidirectionalCapture(
+  trigger,
+  capturePackets,
+  analysis,
+  overrides = {},
+) {
   const booking = {
     action: "create_owned_order",
     intentId: "intent-rtp-001-dev-5",
@@ -375,34 +407,19 @@ function buildObservedFromMeasuredTrack(trigger, measuredTrack) {
     hangup: null,
   };
 
-  let faultObservation;
-  if (trigger.kind === "rtp_loss") {
-    faultObservation = {
-      ...SCOPE,
-      atMs: trigger.triggeredAtMs + 20,
-      triggerId: trigger.triggerId,
-      type: "packet_loss",
-      lostPacketCount: measuredTrack.analysis.lostPacketCount,
-    };
-  } else if (trigger.kind === "rtp_jitter") {
-    faultObservation = {
-      ...SCOPE,
-      atMs: trigger.triggeredAtMs + 20,
-      triggerId: trigger.triggerId,
-      type: "packet_jitter",
-      jitterMs: measuredTrack.analysis.jitterMs,
-    };
-  } else if (trigger.kind === "rtp_reorder") {
-    faultObservation = {
-      ...SCOPE,
-      atMs: trigger.triggeredAtMs + 20,
-      triggerId: trigger.triggerId,
-      type: "packet_reorder",
-      reorderedPacketCount: measuredTrack.analysis.reorderedPacketCount,
-    };
-  } else {
+  const faultType = FAULT_TYPE_BY_KIND[trigger.kind];
+  if (!faultType) {
     throw new Error(`unexpected fault kind ${trigger.kind}`);
   }
+
+  const faultObservation = {
+    ...SCOPE,
+    atMs: trigger.triggeredAtMs + 20,
+    triggerId: trigger.triggerId,
+    type: faultType,
+    direction: trigger.direction,
+    ...(overrides.faultOverrides ?? {}),
+  };
 
   return {
     confirmation: {
@@ -424,9 +441,9 @@ function buildObservedFromMeasuredTrack(trigger, measuredTrack) {
     recovery: {
       ...SCOPE,
       type: "audio_resumed",
+      direction: trigger.direction,
       triggerId: trigger.triggerId,
       atMs: trigger.triggeredAtMs + 60,
-      receivedFrameCount: measuredTrack.reconstruction.receivedFrameCount,
       echoAssessment: "checked_non_echo",
       booking: structuredClone(booking),
       commands: [
@@ -443,7 +460,20 @@ function buildObservedFromMeasuredTrack(trigger, measuredTrack) {
       durableCommitCount: 1,
       unexpectedWrites: 0,
       handoff: null,
+      ...(overrides.recoveryOverrides ?? {}),
     },
+    ...(overrides.omitMediaCapture
+      ? {}
+      : {
+          mediaCapture: {
+            ...SCOPE,
+            channelIdHash: CHANNEL_ID_HASH,
+            captureStartedMs: capturePackets[0].arrivalMs,
+            captureEndedMs: capturePackets[capturePackets.length - 1].arrivalMs,
+            packets: capturePackets,
+            analysis,
+          },
+        }),
     cleanup: {
       callIdHash: SCOPE.callIdHash,
       atMs: trigger.triggeredAtMs + 80,
@@ -467,6 +497,7 @@ function scheduleRtpFaults(
   const events = buildRtpFrameEvents(trackPackets, direction);
   const plan = {
     ...PLAN_DEFAULTS,
+    direction,
     seed,
     ...(faultsOrder ? { faults: faultsOrder } : {}),
   };
@@ -540,9 +571,8 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
     const trigger = byKind.get("rtp_loss");
     const dropStart = resolveScheduledFrameIndex(trigger, "caller");
     const impairedCaller = applyScheduledLoss(cleanCaller, dropStart, 2);
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(impairedCaller, cleanCallee),
-    );
+    const mergedLoss = mergeBidirectional(impairedCaller, cleanCallee);
+    const result = analyzeBidirectionalCall(mergedLoss);
     const expectedCaller = computeIndependentExpectedStats(impairedCaller, {
       ssrc: CALLER_SSRC,
       cleanByteAtFrame: callerByteAt,
@@ -589,7 +619,7 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
     assertTrackUnchanged(result.tracks.callee, baseline.tracks.callee);
     const assessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, result.tracks.caller),
+      buildObservedFromBidirectionalCapture(trigger, mergedLoss, result),
       NOW_MS,
     );
     assert.equal(assessment.ok, true);
@@ -604,9 +634,8 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
       jitterStart,
       [12, -6, 8],
     );
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(impairedCaller, cleanCallee),
-    );
+    const mergedJitter = mergeBidirectional(impairedCaller, cleanCallee);
+    const result = analyzeBidirectionalCall(mergedJitter);
     const expectedCaller = computeIndependentExpectedStats(impairedCaller, {
       ssrc: CALLER_SSRC,
       cleanByteAtFrame: callerByteAt,
@@ -625,7 +654,7 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
     assertTrackUnchanged(result.tracks.callee, baseline.tracks.callee);
     const assessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, result.tracks.caller),
+      buildObservedFromBidirectionalCapture(trigger, mergedJitter, result),
       NOW_MS,
     );
     assert.equal(assessment.ok, true);
@@ -636,9 +665,8 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
     const trigger = byKind.get("rtp_reorder");
     const reorderStart = resolveScheduledFrameIndex(trigger, "caller");
     const impairedCaller = applyScheduledReorder(cleanCaller, reorderStart, 10);
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(impairedCaller, cleanCallee),
-    );
+    const mergedReorder = mergeBidirectional(impairedCaller, cleanCallee);
+    const result = analyzeBidirectionalCall(mergedReorder);
     const expectedCaller = computeIndependentExpectedStats(impairedCaller, {
       ssrc: CALLER_SSRC,
       cleanByteAtFrame: callerByteAt,
@@ -658,7 +686,7 @@ test("same fixed-seed schedule drives rtp_loss, rtp_jitter, and rtp_reorder on c
     assertTrackUnchanged(result.tracks.callee, baseline.tracks.callee);
     const assessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, result.tracks.caller),
+      buildObservedFromBidirectionalCapture(trigger, mergedReorder, result),
       NOW_MS,
     );
     assert.equal(assessment.ok, true);
@@ -695,9 +723,8 @@ test("bidirectional symmetry: impairments scheduled on callee leave caller uncha
     const trigger = byKind.get(kind);
     const pos = resolveScheduledFrameIndex(trigger, "callee");
     const impairedCallee = mutate(pos);
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(cleanCaller, impairedCallee),
-    );
+    const mergedImpaired = mergeBidirectional(cleanCaller, impairedCallee);
+    const result = analyzeBidirectionalCall(mergedImpaired);
     const expectedCallee = computeIndependentExpectedStats(impairedCallee, {
       ssrc: CALLEE_SSRC,
       cleanByteAtFrame: calleeByteAt,
@@ -709,7 +736,7 @@ test("bidirectional symmetry: impairments scheduled on callee leave caller uncha
 
     const assessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, result.tracks.callee),
+      buildObservedFromBidirectionalCapture(trigger, mergedImpaired, result),
       NOW_MS,
     );
     assert.equal(assessment.ok, true);
@@ -720,26 +747,72 @@ test("negative: triggered schedule with unimpaired packets must fail fault asses
   const { caller: cleanCaller, callee: cleanCallee } =
     buildCleanBidirectionalTracks();
   const { byKind } = scheduleRtpFaults(cleanCaller, "caller", SEED_PRIMARY);
-  const cleanMeasured = analyzeBidirectionalCall(
-    mergeBidirectional(cleanCaller, cleanCallee),
-  );
+  const mergedClean = mergeBidirectional(cleanCaller, cleanCallee);
+  const cleanMeasured = analyzeBidirectionalCall(mergedClean);
 
   assert.equal(cleanMeasured.tracks.caller.analysis.lostPacketCount, 0);
   assert.equal(cleanMeasured.tracks.caller.analysis.jitterMs, 0);
   assert.equal(cleanMeasured.tracks.caller.analysis.reorderedPacketCount, 0);
 
+  const forgedCountersByKind = {
+    rtp_loss: { lostPacketCount: 2 },
+    rtp_jitter: { jitterMs: 5 },
+    rtp_reorder: { reorderedPacketCount: 1 },
+  };
+
   for (const kind of ["rtp_loss", "rtp_jitter", "rtp_reorder"]) {
     const trigger = byKind.get(kind);
     assert.equal(trigger.status, "triggered");
-    const assessment = assessRecovery(
+    const cleanAssessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, cleanMeasured.tracks.caller),
+      buildObservedFromBidirectionalCapture(
+        trigger,
+        mergedClean,
+        cleanMeasured,
+      ),
       NOW_MS,
     );
-    assert.equal(assessment.ok, false);
-    assert.equal(assessment.firstFailedStage, "fault");
-    assert.equal(assessment.failureCategory, "RTP_INGRESS");
-    assert.equal(assessment.reason, "invalid_fault");
+    assert.equal(cleanAssessment.ok, false);
+    assert.equal(cleanAssessment.firstFailedStage, "fault");
+    assert.equal(cleanAssessment.failureCategory, "RTP_INGRESS");
+    assert.equal(cleanAssessment.reason, "invalid_fault");
+
+    const forgedCleanAssessment = assessRecovery(
+      trigger,
+      buildObservedFromBidirectionalCapture(
+        trigger,
+        mergedClean,
+        cleanMeasured,
+        {
+          faultOverrides: forgedCountersByKind[kind],
+          recoveryOverrides: { receivedFrameCount: 2 },
+        },
+      ),
+      NOW_MS,
+    );
+    assert.equal(forgedCleanAssessment.ok, false);
+    assert.equal(forgedCleanAssessment.firstFailedStage, "fault");
+    assert.equal(forgedCleanAssessment.failureCategory, "RTP_INGRESS");
+    assert.equal(forgedCleanAssessment.reason, "invalid_fault");
+
+    const scheduleOnlyAssessment = assessRecovery(
+      trigger,
+      buildObservedFromBidirectionalCapture(
+        trigger,
+        mergedClean,
+        cleanMeasured,
+        {
+          omitMediaCapture: true,
+          faultOverrides: forgedCountersByKind[kind],
+          recoveryOverrides: { receivedFrameCount: 2 },
+        },
+      ),
+      NOW_MS,
+    );
+    assert.equal(scheduleOnlyAssessment.ok, false);
+    assert.equal(scheduleOnlyAssessment.firstFailedStage, "fault");
+    assert.equal(scheduleOnlyAssessment.failureCategory, "RTP_INGRESS");
+    assert.equal(scheduleOnlyAssessment.reason, "invalid_fault");
   }
 });
 
@@ -760,30 +833,50 @@ test("negative: impairing the wrong direction or dropping boundary packets canno
   for (const [kind, mutateCallee] of wrongDirectionCases) {
     const trigger = byKind.get(kind);
     const pos = resolveScheduledFrameIndex(trigger, "caller");
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(cleanCaller, mutateCallee(pos)),
-    );
+    const mergedWrongDir = mergeBidirectional(cleanCaller, mutateCallee(pos));
+    const result = analyzeBidirectionalCall(mergedWrongDir);
     assert.equal(result.tracks.caller.analysis.lostPacketCount, 0);
     assert.equal(result.tracks.caller.analysis.jitterMs, 0);
     assert.equal(result.tracks.caller.analysis.reorderedPacketCount, 0);
 
+    const calleeCopiedCounters =
+      kind === "rtp_loss"
+        ? { lostPacketCount: result.tracks.callee.analysis.lostPacketCount }
+        : kind === "rtp_jitter"
+          ? { jitterMs: result.tracks.callee.analysis.jitterMs }
+          : {
+              reorderedPacketCount:
+                result.tracks.callee.analysis.reorderedPacketCount,
+            };
+
     const assessment = assessRecovery(
       trigger,
-      buildObservedFromMeasuredTrack(trigger, result.tracks.caller),
+      buildObservedFromBidirectionalCapture(trigger, mergedWrongDir, result),
       NOW_MS,
     );
     assert.equal(assessment.ok, false);
     assert.equal(assessment.firstFailedStage, "fault");
     assert.equal(assessment.failureCategory, "RTP_INGRESS");
     assert.equal(assessment.reason, "invalid_fault");
+
+    const copiedAssessment = assessRecovery(
+      trigger,
+      buildObservedFromBidirectionalCapture(trigger, mergedWrongDir, result, {
+        faultOverrides: calleeCopiedCounters,
+      }),
+      NOW_MS,
+    );
+    assert.equal(copiedAssessment.ok, false);
+    assert.equal(copiedAssessment.firstFailedStage, "fault");
+    assert.equal(copiedAssessment.failureCategory, "RTP_INGRESS");
+    assert.equal(copiedAssessment.reason, "invalid_fault");
   }
 
   // Head/tail boundary drops shrink the min..max sequence window instead of creating an interior loss gap
   const lossTrigger = byKind.get("rtp_loss");
   for (const boundaryDrop of [cleanCaller.slice(1), cleanCaller.slice(0, -1)]) {
-    const result = analyzeBidirectionalCall(
-      mergeBidirectional(boundaryDrop, cleanCallee),
-    );
+    const mergedBoundary = mergeBidirectional(boundaryDrop, cleanCallee);
+    const result = analyzeBidirectionalCall(mergedBoundary);
     assert.equal(
       result.tracks.caller.analysis.expectedPacketCount,
       PACKET_COUNT - 1,
@@ -791,7 +884,11 @@ test("negative: impairing the wrong direction or dropping boundary packets canno
     assert.equal(result.tracks.caller.analysis.lostPacketCount, 0);
     const assessment = assessRecovery(
       lossTrigger,
-      buildObservedFromMeasuredTrack(lossTrigger, result.tracks.caller),
+      buildObservedFromBidirectionalCapture(
+        lossTrigger,
+        mergedBoundary,
+        result,
+      ),
       NOW_MS,
     );
     assert.equal(assessment.ok, false);
@@ -815,7 +912,7 @@ test("rerun consistency and seed sensitivity: identical seed yields identical sc
       ? ["rtp_reorder", "rtp_jitter", "rtp_loss"]
       : PLAN_DEFAULTS.faults;
     const triggers = scheduleFaults(
-      { ...PLAN_DEFAULTS, seed, faults },
+      { ...PLAN_DEFAULTS, direction: "caller", seed, faults },
       inputEvents,
       NOW_MS,
     );
@@ -842,20 +939,18 @@ test("rerun consistency and seed sensitivity: identical seed yields identical sc
     );
     const reorderImpaired = applyScheduledReorder(cleanCaller, reorderPos, 10);
 
-    const lossResult = analyzeBidirectionalCall(
-      mergeBidirectional(lossImpaired, cleanCallee),
-    );
-    const jitterResult = analyzeBidirectionalCall(
-      mergeBidirectional(jitterImpaired, cleanCallee),
-    );
-    const reorderResult = analyzeBidirectionalCall(
-      mergeBidirectional(reorderImpaired, cleanCallee),
-    );
+    const lossMerged = mergeBidirectional(lossImpaired, cleanCallee);
+    const jitterMerged = mergeBidirectional(jitterImpaired, cleanCallee);
+    const reorderMerged = mergeBidirectional(reorderImpaired, cleanCallee);
 
-    for (const [kind, res, impaired] of [
-      ["rtp_loss", lossResult, lossImpaired],
-      ["rtp_jitter", jitterResult, jitterImpaired],
-      ["rtp_reorder", reorderResult, reorderImpaired],
+    const lossResult = analyzeBidirectionalCall(lossMerged);
+    const jitterResult = analyzeBidirectionalCall(jitterMerged);
+    const reorderResult = analyzeBidirectionalCall(reorderMerged);
+
+    for (const [kind, merged, res, impaired] of [
+      ["rtp_loss", lossMerged, lossResult, lossImpaired],
+      ["rtp_jitter", jitterMerged, jitterResult, jitterImpaired],
+      ["rtp_reorder", reorderMerged, reorderResult, reorderImpaired],
     ]) {
       const expected = computeIndependentExpectedStats(impaired, {
         ssrc: CALLER_SSRC,
@@ -866,7 +961,7 @@ test("rerun consistency and seed sensitivity: identical seed yields identical sc
       assert.equal(
         assessRecovery(
           trigger,
-          buildObservedFromMeasuredTrack(trigger, res.tracks.caller),
+          buildObservedFromBidirectionalCapture(trigger, merged, res),
           NOW_MS,
         ).ok,
         true,

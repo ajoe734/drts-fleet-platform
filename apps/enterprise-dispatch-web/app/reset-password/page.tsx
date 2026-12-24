@@ -22,7 +22,7 @@ export default async function ResetPasswordPage({
   const token = firstParam(params.token);
 
   return (
-    <main
+    <div
       style={{
         minHeight: "100dvh",
         display: "grid",
@@ -35,7 +35,15 @@ export default async function ResetPasswordPage({
       }}
     >
       <div style={{ width: "min(480px, 100%)" }}>
-        <ECard t={th} title={t("resetPassword.title", undefined, locale)} sub={t("resetPassword.description", undefined, locale)}>
+        <ECard
+          t={th}
+          title={
+            <h1 style={{ margin: 0, fontSize: "inherit", fontWeight: "inherit" }}>
+              {t("resetPassword.title", undefined, locale)}
+            </h1>
+          }
+          sub={t("resetPassword.description", undefined, locale)}
+        >
           {token ? (
             <PortalResetPasswordForm
               messages={buildPortalAuthMessages(locale)}
@@ -48,6 +56,6 @@ export default async function ResetPasswordPage({
           )}
         </ECard>
       </div>
-    </main>
+    </div>
   );
 }

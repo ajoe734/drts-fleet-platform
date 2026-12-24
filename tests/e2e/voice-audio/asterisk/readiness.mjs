@@ -36,16 +36,39 @@ const lock = JSON.parse(
 );
 
 const REQUIRED_TIMING_MODULE = "res_timing_timerfd.so";
+// Compiled into the pinned Asterisk 22.12.0 binary, so no package file names
+// them, but `module show` lists them next to the loaded files. A module loaded
+// from a file always keeps its ".so" suffix (main/loader.c, load_dynamic_module).
+const BUILTIN_MODULES = Object.freeze([
+  "acl",
+  "ccss",
+  "cdr",
+  "cel",
+  "dnsmgr",
+  "dsp",
+  "enum",
+  "extconfig",
+  "features",
+  "http",
+  "indications",
+  "logger",
+  "manager",
+  "plc",
+  "sounds",
+  "udptl",
+]);
 const REQUIRED_MODULES = Object.freeze(
   [
     ...ASTERISK_REQUIRED_MODULES,
     ...ASTERISK_PILOT_CUSTOM_MODULES,
+    ...BUILTIN_MODULES,
     REQUIRED_TIMING_MODULE,
   ].sort(),
 );
 
-// The only fixed values this module cross-checks. Every one of them is
-// read, not re-derived, from a source some other already-merged module owns:
+// The only fixed values this module cross-checks. Except for the built-in module
+// names above, every one of them is read, not re-derived, from a source some
+// other already-merged module owns:
 // infra/gcp/voice-pbx/lib/constants.ts (config.mjs's own PBX module catalog)
 // and the #3866 build's inputs.lock.json. Archive bytes, manifest SHA-256 and
 // the res_timing_timerfd.so ELF digest stay exclusively verify_capture.py's
@@ -200,6 +223,26 @@ const preStartShape = shape({
   }),
 });
 
+const STARTED_MILESTONES = Object.freeze([
+  "channelStartedMs",
+  "bridgeJoinedMs",
+  "externalMediaStartedMs",
+]);
+
+// What ARI can report while the channel is still up: evidence/format.mjs's
+// `ari` without `channelEndedMs` and the closed `timeline`, which do not exist
+// yet. Carrying either one is an unknown field here.
+const inCallAri = shape({
+  callIdHash: hash,
+  channelIdHash: hash,
+  bridgeIdHash: hash,
+  externalMediaIdHash: hash,
+  source: oneOf("asterisk_ari"),
+  channelStartedMs: nat,
+  bridgeJoinedMs: nat,
+  externalMediaStartedMs: nat,
+});
+
 function phaseError(error) {
   if (error instanceof EvidenceError) {
     return { status: "fail", reasons: [`${error.path}: ${error.code}`] };
@@ -294,7 +337,7 @@ export function checkPreStart(preStart, path, runNamespaceHash) {
     : { status: "pass", reasons: [] };
 }
 
-export function checkInCall(inCall, path, runNamespaceHash) {
+function judgeInCall(inCall, path, runNamespaceHash, checkAri, milestones) {
   if (inCall === undefined) {
     return {
       status: "missing_evidence",
@@ -311,7 +354,7 @@ export function checkInCall(inCall, path, runNamespaceHash) {
       "empty_in_call_evidence",
     );
     hash(inCall.runNamespaceHash, `${path}.runNamespaceHash`);
-    observedShape({ ari: inCall.ari }, path);
+    checkAri(inCall.ari);
   } catch (error) {
     return phaseError(error);
   }
@@ -327,10 +370,8 @@ export function checkInCall(inCall, path, runNamespaceHash) {
     reasons.push("caller and ExternalMedia must have distinct channel IDs");
   }
   if (
-    !(
-      ari.channelStartedMs <= ari.bridgeJoinedMs &&
-      ari.bridgeJoinedMs <= ari.externalMediaStartedMs &&
-      ari.externalMediaStartedMs <= ari.channelEndedMs
+    !milestones.every(
+      (field, index) => index === 0 || ari[milestones[index - 1]] <= ari[field],
     )
   ) {
     reasons.push(
@@ -343,6 +384,28 @@ export function checkInCall(inCall, path, runNamespaceHash) {
     reasons: [],
     resourceIds: { channelIdHash, bridgeIdHash, externalMediaIdHash },
   };
+}
+
+// The complete record, once the channel has been released.
+export function checkInCall(inCall, path, runNamespaceHash) {
+  return judgeInCall(
+    inCall,
+    path,
+    runNamespaceHash,
+    (ari) => observedShape({ ari }, path),
+    [...STARTED_MILESTONES, "channelEndedMs"],
+  );
+}
+
+// The partial record a probe can take during the call.
+export function checkInCallObservation(observation, path, runNamespaceHash) {
+  return judgeInCall(
+    observation,
+    path,
+    runNamespaceHash,
+    (ari) => inCallAri(ari, `${path}.ari`),
+    STARTED_MILESTONES,
+  );
 }
 
 export function checkPostHangup(
@@ -422,8 +485,9 @@ function overallStatus(statuses) {
   return "pass";
 }
 
-// The single entry point. Judges a readiness/cleanup verdict for one bound
-// execution; never mutates, starts or re-verifies anything out of band.
+// The single entry point for a captured record. Judges a readiness/cleanup
+// verdict for one bound execution; never mutates, starts or re-verifies
+// anything out of band.
 export function judgeReadiness(execution) {
   const path = "execution";
   plainObject(execution, path);
@@ -434,16 +498,22 @@ export function judgeReadiness(execution) {
     `${path}.callOutcome`,
   );
 
+  return judgePhases(
+    execution,
+    checkInCall(execution.inCall, `${path}.inCall`, execution.runNamespaceHash),
+  );
+}
+
+// Combines an in-call verdict with the other three phases. lifecycle.mjs
+// supplies its own because it joins a live call's in-call observation and
+// channel end itself. The caller has already validated the envelope.
+export function judgePhases(execution, inCall) {
+  const path = "execution";
   const { runNamespaceHash } = execution;
   const build = checkBuild(execution.build, `${path}.build`, runNamespaceHash);
   const preStart = checkPreStart(
     execution.preStart,
     `${path}.preStart`,
-    runNamespaceHash,
-  );
-  const inCall = checkInCall(
-    execution.inCall,
-    `${path}.inCall`,
     runNamespaceHash,
   );
   const postHangup = checkPostHangup(

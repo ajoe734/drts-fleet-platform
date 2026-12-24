@@ -580,15 +580,32 @@ describe("lookup.cjs CLI output", () => {
     LOOKUP_EXPECTED_SOURCE_SHA: "a".repeat(40),
     GITHUB_SHA: "b".repeat(40),
     GITHUB_REF: "refs/heads/private-fixture",
+    LOOKUP_RECIPIENT_CERTIFICATE: "",
   };
   let cwd: string;
   beforeAll(() => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), "private-lookup-"));
-  });
+    const openssl = execFileSync("sh", ["-c", "command -v openssl"], {
+      encoding: "utf8",
+    });
+    fs.symlinkSync(openssl.trim(), path.join(cwd, "openssl"));
+    execFileSync(
+      "openssl",
+      [
+        ...["req", "-x509", "-nodes", "-newkey", "rsa:3072", "-days", "30"],
+        ...["-subj", "/CN=recipient", "-keyout", "key.pem", "-out", "cert.pem"],
+      ],
+      { cwd, stdio: "ignore" },
+    );
+    env.LOOKUP_RECIPIENT_CERTIFICATE = fs.readFileSync(
+      path.join(cwd, "cert.pem"),
+      "utf8",
+    );
+  }, 30000);
   afterAll(() => fs.rmSync(cwd, { recursive: true, force: true }));
 
   function run(command: string, overrides: Record<string, string> = {}) {
-    // No inherited credentials, Git or npx. Exercise the GITHUB_SHA fallback
+    // No inherited credentials, Git or npx, only OpenSSL. Exercise the GITHUB_SHA fallback
     // and let the real lookup record the unavailable CLI in a private receipt.
     const result = spawnSync(process.execPath, [cli, command], {
       cwd,
@@ -619,6 +636,7 @@ describe("lookup.cjs CLI output", () => {
     ["guard", { LOOKUP_ANDROID_BUILD_ID: "private\ninvalid-android" }],
     ["guard", { LOOKUP_IOS_BUILD_ID: env.LOOKUP_ANDROID_BUILD_ID }],
     ["guard", { LOOKUP_EXPECTED_SOURCE_SHA: "private-source" }],
+    ["guard", { LOOKUP_RECIPIENT_CERTIFICATE: "private-certificate" }],
     ["guard", { SUBMIT_TO_TESTFLIGHT: "true" }],
     ["guard", { EXPO_TOKEN: "" }],
     ["lookup", { TMPDIR: "missing-private-directory" }],
@@ -640,14 +658,19 @@ describe("lookup.cjs CLI output", () => {
     expect(status).toBe(1);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      "Existing Driver EAS build lookup finished with status=incomplete_or_failed; controlled receipt written.\n",
+      "Existing Driver EAS build lookup finished with status=incomplete_or_failed; sealed receipt written, no public index.\n",
     );
-    const file = path.join(
-      cwd,
-      ".artifacts/native-existing-builds/driver-existing-builds-receipt.json",
+    const original = execFileSync(
+      "openssl",
+      [
+        ...["cms", "-decrypt", "-binary", "-inform", "DER", "-inkey"],
+        ...["key.pem", "-in"],
+        ".artifacts/native-existing-builds/driver-existing-builds-receipt.cms",
+      ],
+      { cwd, encoding: "utf8" },
     );
     const ids = [env.LOOKUP_ANDROID_BUILD_ID, env.LOOKUP_IOS_BUILD_ID];
-    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({
+    expect(JSON.parse(original)).toMatchObject({
       project: { projectId: DRIVER_PROJECT_ID },
       expectedSourceSha: env.LOOKUP_EXPECTED_SOURCE_SHA,
       checkedOutHeadSha: env.GITHUB_SHA,
@@ -695,18 +718,33 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
     expect(wf).toContain("default: build");
     expect(wf).toContain("- build");
     expect(wf).toContain("- lookup-existing");
-    expect(wf).toContain("default: cb4b7f81-90bd-481e-970a-fbb1009582c0");
-    expect(wf).toContain("default: 3f4d1b8b-9811-4d03-ab31-e7554de30bff");
-    expect(wf).toContain("default: 0e722795dec202e960e504a8fa67526fc567ed0f");
+    // private-route.test.ts covers where the controlled values come from.
+    for (const value of [ANDROID_ID, IOS_ID, SIX_DIGIT_SHA])
+      expect(wf).not.toContain(value);
     expect(wf).toContain(
       "run: node operations/verification/native-existing-builds/lookup.cjs guard",
     );
-    expect(wf).toContain(
-      "run: node operations/verification/native-existing-builds/lookup.cjs lookup",
+    const steps = wf.split("\n      - ");
+    const readback = steps.find((step) =>
+      step.includes(
+        "run: node operations/verification/native-existing-builds/lookup.cjs lookup",
+      ),
     );
-    expect(wf).toContain(
-      "path: .artifacts/native-existing-builds/driver-existing-builds-receipt.json",
+    expect(readback).toContain("id: existing_build_lookup");
+    expect(readback).toContain("if: ${{ inputs.mode == 'lookup-existing' }}");
+    const uploads = steps.filter((step) =>
+      step.includes("uses: actions/upload-artifact"),
     );
+    // seal-receipt.test.ts covers the second upload, the public index.
+    expect(uploads).toHaveLength(2);
+    expect(uploads[0]).toContain(
+      "if: ${{ always() && inputs.mode == 'lookup-existing' && steps.existing_build_lookup.outputs.receipt_written == 'true' }}",
+    );
+    expect(uploads[0]).toContain(
+      "path: .artifacts/native-existing-builds/driver-existing-builds-receipt.cms\n",
+    );
+    expect(uploads[0]).toContain("include-hidden-files: true");
+    expect(uploads[0]).toContain("if-no-files-found: error");
     expect(wf).toContain(
       "if: ${{ (inputs.mode || 'build') == 'build' && inputs.submit == false }}",
     );
@@ -748,6 +786,17 @@ describe("NATIVE-EXISTING-EAS-HOSTED-BUILD-LOOKUP-20261123", () => {
         { repoRoot: REPO_ROOT },
       ),
     ).toThrow(/DRIVER_PROJECT_ID_MISMATCH/);
+
+    for (const [name, code] of [
+      ["LOOKUP_ANDROID_BUILD_ID", /INVALID_ANDROID_BUILD_ID/],
+      ["LOOKUP_IOS_BUILD_ID", /INVALID_IOS_BUILD_ID/],
+      ["LOOKUP_EXPECTED_SOURCE_SHA", /INVALID_EXPECTED_SOURCE_SHA/],
+    ] as const)
+      expect(() =>
+        lookup.guardConfig(baseEnv({ [name]: undefined }), {
+          repoRoot: REPO_ROOT,
+        }),
+      ).toThrow(code);
 
     expect(() =>
       lookup.guardConfig(

@@ -678,7 +678,7 @@ describe("VCS-BOOK-001: VoiceDomainToolPorts prepare_booking never creates an or
     expect(result.suggested_next_actions).toContain("resolve_location");
   });
 
-  it("rejects confirm with VOICE_PRODUCT_HANDOFF_REQUIRED and creates zero orders when qualification requires handoff", async () => {
+  it("rejects confirm with CAPABILITY_UNAVAILABLE and request_handoff, creating zero orders, when qualification requires handoff", async () => {
     const { repository, proposals } = makeRepositoryDouble();
     const fakeDb = createFakeVoiceDb();
     const ownedRepository = new OwnedMobilityRepository(fakeDb.db as never);
@@ -712,13 +712,14 @@ describe("VCS-BOOK-001: VoiceDomainToolPorts prepare_booking never creates an or
     );
     expect(prep.outcome).toBe("ok");
 
-    await expect(
-      run(
-        "respond_to_confirmation",
-        { proposal_ref: String(prep.data.proposal_ref), decision: "confirm" },
-        "exec-confirm-3",
-      ),
-    ).rejects.toMatchObject({ code: "VOICE_PRODUCT_HANDOFF_REQUIRED" });
+    const confirmed = await run(
+      "respond_to_confirmation",
+      { proposal_ref: String(prep.data.proposal_ref), decision: "confirm" },
+      "exec-confirm-3",
+    );
+    expect(confirmed.outcome).toBe("rejected");
+    expect(confirmed.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(confirmed.suggested_next_actions).toContain("request_handoff");
     expect(fakeDb.countOrders()).toBe(0);
   });
 

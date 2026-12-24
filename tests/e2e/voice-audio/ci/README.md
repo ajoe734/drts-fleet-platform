@@ -4,32 +4,73 @@
 
 ## COMPOSE 接線
 
-由 COMPOSE 在同一候選的乾淨 checkout 取得完整檔案樹和**執行前**的收集結果，將快照保存在執行報告之外。下例的 `trackedFiles` 取自 `git ls-tree -r --name-only -z "$CANDIDATE_SHA" -- tests/e2e/voice-audio tests/fixtures/voice-audio-e2e`，以 NUL 分隔並移除末尾空項。使用完整 PR head SHA。
+離線階段只有一個入口 [run-offline.mjs](run-offline.mjs)。COMPOSE 在候選的乾淨 checkout 執行它，以退出碼擋關，不再自行拼接收集、建計畫或核對步驟。[工作流提案](hosted-workflow.yml.example)的 `offline` 工作就是這樣呼叫，正式接線仍歸 COMPOSE。
 
-```js
-import {
-  discoverOfflineFiles,
-  buildOfflinePlan,
-  verifyOfflineReport,
-} from "./ci/discovery.mjs";
+```sh
+pnpm install --frozen-lockfile
+pnpm --filter '@drts/api^...' run build   # faults/ 會載入 API 相依套件的 dist
 
-const files = discoverOfflineFiles(trackedFiles);
-const snapshot = buildOfflinePlan({
-  candidateSha,
-  files,
-  tests: collectedTests,
-  missingModules,
-});
-
-// 執行後才提供另一份獨立的 report。任何例外或 offlinePassed !== true 都要擋下。
-const result = verifyOfflineReport(snapshot, report);
+node tests/e2e/voice-audio/ci/run-offline.mjs \
+  --candidate "$CANDIDATE_SHA" \
+  --worker-source apps/voice-media-worker \
+  --api-source apps/api \
+  --schema-source infra/migrations \
+  --missing-modules ASTERISK,COMPOSE,FAULT \
+  --out "$RUNNER_TEMP/voice-audio-offline"
 ```
 
+| 參數                                                 | 用途                                                                                                         |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `--candidate`                                        | 完整的 PR head SHA，40 位小寫十六進位，不能全為零                                                            |
+| `--worker-source`、`--api-source`、`--schema-source` | 各元件的原始碼目錄，可以在不同 checkout。入口各自量測 HEAD，缺一個就停止，不以候選值代填                     |
+| `--missing-modules`                                  | [尚未交付的模組](#缺件模組)，以逗號分隔。沒有缺件時明寫 `none`，空值會被拒絕，避免未設定的變數被當成沒有缺件 |
+| `--out`                                              | 空目錄或尚未建立的目錄，須在 checkout 之外或已被 Git 忽略                                                    |
+| `--repo`                                             | 候選 checkout，預設為目前目錄                                                                                |
+| `--collect-timeout-seconds`、`--run-timeout-seconds` | 收集與實跑兩個階段各自的總時限，預設 300 與 600 秒。兩者相加須小於工作本身的時限，逾時後才來得及寫出摘要     |
+
+### 缺件模組
+
+以 `origin/dev` 的 `1dee64222ec22f4bd20dff490223db727e297e99` 核對。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案。
+
+| 模組     | 缺件 | dev 上的依據                                                                                                                                                                                                                                              | 尚缺                                                                                                                               |
+| -------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| ASTERISK | 是   | [asterisk/](../asterisk/README.md) 有就緒判讀、啟停、生命週期、ARI 探測與 driver，離線測試 14 檔                                                                                                                                                          | 原卡的隔離實撥程式 `asterisk/isolated/` 只在草稿 [#4409](https://github.com/ajoe734/drts-fleet-platform/pull/4409)                 |
+| COMPOSE  | 是   | [compose/](../compose/README.md) 有階段期限與清理、資源釘選與 smoke 計畫，離線測試 21 檔                                                                                                                                                                  | `tests/e2e/voice-audio/` 沒有唯一入口 `run.mjs`，`.github/workflows/` 沒有 `voice-audio-e2e.yml`                                   |
+| FAULT    | 是   | [faults/](../faults/README.md) 有排程、單次執行帳本、恢復判定與媒體證據核對，離線測試 10 檔                                                                                                                                                               | 沒有操作真實邊界的轉接，也沒有持久儲存。唯一的儲存實作 `createOfflineFaultStore` 只供離線單測，`executeFault` 在該目錄外沒有呼叫端 |
+| RTP      | 否   | 原卡 [#4400](https://github.com/ajoe734/drts-fleet-platform/pull/4400) 已合併為 `57af68074d760608d5ccbd6fa09bc41a2a646aa4`，含隔離實撥 [run-isolated.sh](../rtp/run-isolated.sh) 與判讀，離線測試 22 檔                                                   | 無。原卡已結案                                                                                                                     |
+| SCENARIO | 否   | 原卡 [#4396](https://github.com/ajoe734/drts-fleet-platform/pull/4396)、[#4422](https://github.com/ajoe734/drts-fleet-platform/pull/4422) 已合併為 `708f07b037ec96c3ae1783c0d15f9ab3396bc3b2`、`2b9a67c094c4ba13cd6568bb14adf892f280917f`，離線測試 11 檔 | 程式無缺件。原卡的交接驗收仍受產品缺陷阻擋，見[通話觀測轉接](../scenario/call-source.md#執行檢查)                                  |
+
+模組交付後，由接線者依同一標準移除名稱。[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 仍是五個模組的舊值，該檔不在 `VOICE-E2E-CI-001-DEV-22` 的寫入範圍，由原卡 `VOICE-E2E-CI-001` 接回時改用上表。
+
+### 執行步驟
+
+入口依序執行以下步驟，任一步失敗即以非零退出：
+
+1. **核對來源**：checkout 的 HEAD 須等於候選，工作樹須乾淨，三個元件版本須與候選一致。被標為 `skip-worktree` 或 `assume-unchanged` 的檔案 `git status` 不會回報，也一併拒絕，稀疏 checkout 因此不能使用。
+2. **選案**：以 `git ls-tree` 讀取候選的完整檔案清單，交給 `discoverOfflineFiles`。
+3. **收集**：[offline-collector.mjs](offline-collector.mjs) 為每份 Node 檔、每份 Python 檔及 Vitest 各開一個程序，只登錄案例，不執行案例本體。Node 檔仍是該程序的主程式，與 `node --test` 相同。
+4. **固定計畫**：`buildOfflinePlan` 的摘要先寫入 `plan.json` 與 `pins.json` 並印出，之後才開始實跑。
+5. **實跑**：另開新程序，依序執行 Python、Vitest、Node。子程序只繼承 `PATH`、`TMPDIR`、語系與時區，`HOME` 換成空目錄，因此拿不到供應商憑證。入口本身不封鎖對外連線，隔離網路仍由執行環境負責。
+6. **收據**：重新量測來源後，由 `encodeOfflineReceipt` 產生收據，再以 `verifyOfflineReceipt` 對照固定的計畫核對。
+
+只有 `offlinePassed` 為 true 時退出碼才是 0。輸出目錄保留以下內容，失敗時也會寫出 `summary.json`：
+
+| 檔案                        | 內容                                                                                                                   |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `summary.json`              | 應跑、實跑、通過、失敗、略過、todo、取消與未發現，各執行器的命令、退出碼、版本，收據摘要。未完成時另列失敗的階段與原因 |
+| `plan.json`、`pins.json`    | 實跑前固定的計畫、完整檔案清單、逐案識別與來源版本                                                                     |
+| `receipt.json`              | 收據原件                                                                                                               |
+| `collection/`、`execution/` | 各程序的原始輸出與日誌                                                                                                 |
+
+檔案若在案例本體內用 `t.test()` 動態新增子測試，收集階段看不到，實跑時會以 `unexpected_test` 擋下，請改用 `describe` 與 `it`。整個 `describe` 被略過時，Node 不會回報其中的案例，它們會列為未發現。入口要求三種執行器各至少有一份檔案，因為收據契約不接受缺少的執行器。
+
+以下是入口所用函式的契約：
+
 1. `discoverOfflineFiles` 取兩個根目錄下的 `*.test.mjs`、`*.test.ts` 與 `test_*.py`。排除專供 hosted 的 `*.hosted.test.*`。現有 `*.node.test.ts` 只包裝同名 `*.test.mjs`，計原始測試一次，缺原檔即拒絕。保留 [ci.yml](../../../../.github/workflows/ci.yml) 的 Python spike 專項與 isolated PostGIS D1 gate。後者的 `fixture.hosted.test.ts` 不能充當離線結果。
-2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 是逐層 suite 至測試葉名的非空字串陣列。Node 取註冊名稱，Python 取 `TestCase.id()` 的模組、類別與方法。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
-3. `missingModules` 是 COMPOSE 依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列。本基線保留 ASTERISK、COMPOSE、FAULT、RTP、SCENARIO。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
+2. `collectedTests` 每列為 `{ file, namePath }`，`file` 是 repo 相對路徑，`namePath` 至少含一個非空字串。Node 和 Vitest 逐層保留 suite 至測試葉名。[Python](offline-results.md#python-unittest) 在計畫及報告中只接受單元素 `[TestCase.id()]`，完整保留空白和句點，例如 `["pkg.Sample.test_rate 1..5"]`。Vitest 還須附 `testId: TestCase.id`，完整展開 `it.each` 並保留原生 ID。不可串接標題、依實跑順序重新編號、只取通過項或從報告回填計畫。每個選定檔案至少一案。空集合、重複、兩邊檔案集合不符、夾帶狀態的預期列都會拋錯。
+3. `missingModules` 是呼叫端依交付狀態提供的缺件名稱陣列，沒有缺件才給空陣列，現況見[缺件模組](#缺件模組)。未接入的模組不假造測試、不計為略過，也不豁免已選檔案。計畫排序後以 `manifestSha256` 固定候選、檔案、逐案識別、缺件、`loadCaseMap()` 的完整摘要及其 fixture 雜湊。回傳 `{ plan, planSha256 }`。控制端須獨立保存原始 pin，避免受測端同時替換計畫與報告。
 4. `report` 必須含 `candidateSha`、`planSha256`、`status`、`files: [{ file, status }]`、`tests: [{ ...identity, status }]`。逐檔狀態取自實際套件或程序結束結果，保留所有回報列與重複項，缺席項不補值，不從逐案列推算檔案成功。執行器需先將 skip、todo、取消、程序失敗等分別映射為 `skipped`、`todo`、`cancelled`、`failed`，特別注意 Node 的 TAP `ok ... # SKIP`。只有執行、每個檔案及每案全為 `passed` 且一一對應才有 `offlinePassed: true`。未知欄位、格式錯誤、受損快照均拋錯。
-5. `expected` 固定取計畫長度。`executed` 只計唯一匹配的 `passed` 與 `failed`，另列 `passed`、`failed`、`skipped`、`cancelled`。`missing` 分列 modules、files、tests，`issues` 回傳拒絕原因。重複項不給分，錯版本或錯雜湊整份不給分。即使逐案全過，漏檔或程序失敗仍拒絕。
+5. `expected` 固定取計畫長度。`executed` 只計唯一匹配的 `passed` 與 `failed`，另列 `passed`、`failed`、`skipped`、`todo`、`cancelled`。`missing` 分列 modules、files、tests，`issues` 回傳拒絕原因。重複項不給分，錯版本或錯雜湊整份不給分。即使逐案全過，漏檔或程序失敗仍拒絕。
 
 ## 離線驗證
 
@@ -52,4 +93,237 @@ timeout 20s pnpm exec prettier --check "$ci"
 | 漏檔、刪案、同數量重複替代、略過、取消、失敗、多案、錯 SHA、錯雜湊 | 對實跑結果逐項變更，`verifyOfflineReport` 九項均拒絕，分母保持 737。另驗空集合、縮小後重算摘要、檔案失敗及不合規欄位                                                             | `verdict.json` 的 mutations，以上 Node 單元 17/17、語法與格式檢查退出 0                   | 只核對規範化報告，採集與信任來源由 COMPOSE 控制 |
 | 接回與同版獨審                                                     | 此基線沒有既有 ci/discovery 入口。僅新增本模組、測試與說明，未改共用 CI                                                                                                          | 候選 SHA、PR 與重驗結果見原任務 handoff                                                   | Claude 獨審、必要 CI 與 dev 合併由既有流程追蹤  |
 
-合併後由原卡 `VOICE-E2E-CI-001` 接回正式選案、預算、授權、隱私、清理與 workflow 提案。[COMPOSE](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 保有唯一啟動及接線權。這裡不啟動測試、不登錄另一套案例，也不依賴尚未合併的 SCENARIO 介面。
+合併後由原卡 `VOICE-E2E-CI-001` 接回正式選案、預算、授權、隱私、清理與 workflow 提案。[COMPOSE](../../../../docs/03-runbooks/voice-e2e-audio-simulation-execution-plan-20261212.md) 保有唯一啟動及接線權。這裡不啟動測試、不登錄另一套案例，也不依賴 SCENARIO 介面。
+
+## VOICE-E2E-CI-001-DEV-9 選案修復
+
+`discoverOfflineFiles` 只接受 `tests/e2e/voice-audio/` 和 `tests/fixtures/voice-audio-e2e/` 下的 Git 相對路徑。`isSuitePath` 按 `/` 分段，排除空段、`.`、`..`、反斜線和控制字元，保留目錄內的點與原始 Unicode 拼寫。只用最後一段比對上列三種測試檔名，星號部分至少一字元。不得先正規化路徑或由執行結果推算追蹤清單。
+
+基準為 fetch 後的 `origin/dev` `0fe08f8d163cbd29e35088bdf921edfbff545d9e`，程式及測試版為 `836405cbfbf1d7a150e8b14f6dbbd0c7032f7b4b`。以下命令從 repo 根目錄執行。機器證據位於本次工作樹的 `.local/VOICE-E2E-CI-001-DEV-9/`，各版結果存於短 SHA 目錄。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 20s node --test "$ci/discovery.test.mjs" "$ci/discovery-paths.test.mjs" "$ci/offline-receipt.test.mjs"
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項           | 來源與結果                                                                                                                                                                                                                                                                               | 驗證及限制                                                                                                                                                          |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 漏選導致錯誤通過 | 在第一個根目錄提供 `ci/a.test.mjs`、`ci.v2/b.test.ts`、`ci/語音.test.mjs`、`ci/test_語音.py`，每個選中檔案預收一案。舊版只選中第一檔，只報第一案時 `verifyOfflineReport` 與 `verifyOfflineReceipt` 都判通過。修正後應跑 4、實跑 1，兩者均拒絕，列出其餘 3 檔和 3 案，收據 `notFound=3`。 | 同一 `timeout 15s node "$ev/probe.mjs"`（`ev` 為上述證據目錄）兩次退出 0，見 `baseline.json`、`836405cbf/probe.json`。舊版跑新增路徑測試退出 1，見 `baseline.tap`。 |
+| 正逆序與身分     | [discovery-paths.test.mjs](discovery-paths.test.mjs) 在兩根目錄分別驗證相同排序與計畫摘要。完整報告及收據均 4/4，缺漏時保留原生 Vitest `testId`。只預收第一案時 `buildOfflinePlan` 拋出 `file_set_mismatch`。                                                                            | 模擬追蹤路徑、收集輸入與報告列，實際計算收據位元組摘要、重建計畫與核對逐案結果。                                                                                    |
+| 排除與拒絕       | 同名 wrapper 只計同目錄原檔。重複來源、重複 wrapper、缺原檔均拋錯。hosted、其他根目錄與非法分段不入選。[discovery.test.mjs](discovery.test.mjs) 驗證即使補齊對應案例也無法夾帶入計畫。                                                                                                   | Node 22.23.2，上列兩組回歸分別 34/34、131/131，均退出 0，失敗、取消、略過、todo 各 0。見 `836405cbf/{scoped.tap,ci.tap,verification.log}`。                         |
+| Git 檔案分母     | 依接線命令讀取 148 個追蹤檔，核對索引與該 SHA 清單一致。獨立用 `git ls-files -z` 的 `:(glob)<root>/**/<檔名模式>` 取得 57 檔，扣除 `config.node.test.ts`、`no-return-evidence.node.test.ts`、`fixture.hosted.test.ts`。正逆序逐檔一致，共 54 檔（Node 46、Vitest 7、Python 1）。         | `timeout 15s node "$ev/tracked.mjs"` 退出 0，見 `836405cbf/tracked.json`。54 是選案檔數，本輪只實跑上列離線回歸。                                                   |
+
+最終候選及重跑證據見本卡 handoff。由 Codex2 獨審同一 SHA，必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從上方 COMPOSE 接線與[收據核對](offline-receipt.md)接回完整選案。本輪未修改 workflow、啟動服務或執行外部驗收。
+
+## VOICE-E2E-CI-001-DEV-10 與檔案同名的 Node 案例
+
+基準為 fetch 後的 `origin/dev` `06faeeb1eaf9b9e20e68071e187fb63518f9d6e3`（#4145，含 #4062 的 `40363312fc5182219dd0f9587f8ef85056750f8b`）。以下修正取代 [#4062 的合成節點判斷說明](offline-results.md)。程式與[回歸測試](node-path-identity.test.mjs)版本為 `7cc56ab704c396760c0ad3cfc227842bdc8b15b4`。機器證據在本工作樹的 `.local/VOICE-E2E-CI-001-DEV-10/`。
+
+Node 22.23.2 的預設子程序會先在第 1 行第 1 欄以檔案路徑排入合成節點。真實宣告也能有完全相同的位置及名稱。[offline-results.mjs](offline-results.mjs) 的 `nodeCaseEvents` 逐檔追蹤首次入列、子案、逐檔摘要與程序結束。保留摘要前的真實案例及 suite，排除合成節點的入列及摘要後的同位置回報。若沒有逐檔摘要，另查程序退出碼、訊號或空檔唯一的完成、開始與通過事件。建立型別與狀態佇列、還原祖先鏈三者共用同一份篩選結果。`nodeFileOutcomes` 仍讀完整原始事件。
+
+`run({ files, isolation: "none" })` 只有整批摘要。當唯一一案恰在第 1 行第 1 欄、與檔案同名且通過時，其事件與預設空檔程序無法可靠區分。此時應同步傳入 `mapNodeTestResults(events, files, { cwd, isolation: "none" })`，省略模式時對此歧義按空檔處理。沒有逐檔摘要時，已記錄的失敗案例可解釋整批失敗，仍逐檔判定失敗。即使提供 `processOutcomeFor: () => "completed"` 也不能補發通過。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-10
+timeout 15s node "$ev/probe.mjs" none
+timeout 15s node "$ev/probe.mjs" default
+timeout 30s node --test "$ci/node-path-identity.test.mjs"
+timeout 90s node --test "$ci"/{offline-results,discovery,discovery-paths,offline-receipt,node-path-identity}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 觸發情境               | 原生事件、舊版與修正結果                                                                                                                                                                                                                                                         | 證據與限制                                                                                                                         |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 同名略過，無隔離       | 臨時 `probe.test.mjs` 註冊 `ordinary` 和 `test.skip('./tests/e2e/voice-audio/ci/probe.test.mjs')`。兩筆 `test:pass`，第二筆 `skip=true`，只有整批成功摘要。舊版只留第一案，修正後原名各得 `passed`、`skipped`，檔案前後均失敗。                                                  | `baseline-none.json`、`7cc56ab70/none.json`，probe 均退出 0。                                                                      |
+| 同名略過，預設子程序   | 同樣兩筆終態，另有合成入列、完成、逐檔及整批成功摘要。舊版只留第一案且將檔案判為通過。修正後保留兩案，檔案因略過而失敗。                                                                                                                                                         | `baseline-default.json`、`7cc56ab70/default.json`，probe 均退出 0。                                                                |
+| 獨立預收與缺漏         | 測試以同一份宣告攔截註冊，只執行 suite 回呼。先用 `collectNodeTestIdentities`、`buildOfflinePlan` 建計畫，另起程序實跑並交 `mapNodeTestResults`、`verifyOfflineReport`。應跑 2、實跑 1、通過 1。略過時 skipped 1、缺 0，另跑只有 ordinary 的檔案則 skipped 0、缺 1。兩者都拒絕。 | 新測試第 1 案。模擬追蹤清單與登記攔截，執行事件來自原生 `run()`。                                                                  |
+| 同名通過、失敗與 suite | 舊版漏案且遺失 suite 名稱。修正後相對與絕對標題在預設子程序均通過。絕對路徑同名的 suite 子案通過、頂層案例失敗，逐案核對無缺漏。移除頂層終態後仍只得到子案通過、同名案例失敗。                                                                                                   | 第 2 至 5 案，僅中斷測試移除原生終態以驗證入列型別。                                                                               |
+| 頂層 throw、空檔與崩潰 | 同名同位置的通過與程序失敗原先一起消失。修正後只保留真實通過，檔案失敗。空檔、註冊前 throw 與 `process.exit(2)` 前後均拒絕為 `no_node_cases`。                                                                                                                                   | 第 6、7 案。未啟動產品服務。                                                                                                       |
+| 限時回歸與交接         | 將同一組 7 案搭配基準映射，1 過 6 敗、退出 1。修正後 7/7、指定回歸 82/82、ci 目錄 138/138，失敗、取消、略過及 todo 各 0，均退出 0。                                                                                                                                              | `baseline-seven.tap`、`focused.tap`、`7cc56ab70/{scoped.tap,ci.tap,verification.log}`。Node 22.23.2、Vitest 4.1.4、Python 3.12.3。 |
+
+最終 SHA 及重跑結果見本卡 handoff。Gemini 同版獨審、完整 CI 與 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 由 [COMPOSE 接線](#compose-接線)與 [encodeOfflineReceipt](offline-receipt.mjs) 的 Node 映射入口接回。未改母卡、COMPOSE 或 workflow，未執行外部驗收。
+
+## VOICE-E2E-CI-001-DEV-13 Python 案例只計一次
+
+[discovery.mjs](discovery.mjs) 的 `testRow` 在檢查非空字串後，對 `.py` 列要求 `namePath` 恰有一個元素。舊計畫及收據中的分段 ID 一律拒絕，不串接或兼讀。請從同一候選重新預收完整 ID、建計畫並獨立實跑。[discovery-paths.test.mjs](discovery-paths.test.mjs) 兩個根目錄的 Unicode 正例已改用 `collectPythonTestIdentities`。搜尋建計畫、報告與收據的呼叫端，未發現其他依賴分段 Python ID 的正例。既有空白分段負例仍回報 `empty_value`。
+
+基準為 fetch 後的 `origin/dev` `27962809e25cf22300558ff4b7ed1e0c1c89a0e7`，包含 #4170（`00eae9f421acc3d9d5a87436233d00b97b20a61b`）。程式與[邊界測試](python-identity-boundary.test.mjs)版為 `4d45aadcbc63830d0d35c12312b57102d857cdb2`。工作樹證據在下列 `ev` 路徑，修正版按 SHA 前九碼分目錄，命令與退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-13
+timeout 15s node "$ev/probe.mjs"
+timeout 30s node --test "$ci/python-identity-boundary.test.mjs"
+timeout 60s node --test "$ci"/{python-*,node-path-identity,offline-results,offline-receipt,discovery,discovery-paths}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項           | 原始碼與結果                                                                                                                                                                                                                                   | 證據與限制                                                                                                                                                                  |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同案兩種表示     | `test_x.py` 同時預收並回報 `["pkg.Sample.test_a"]` 與 `["pkg","Sample","test_a"]`。基準的 `verifyOfflineReport` 和 `verifyOfflineReceipt` 均判 2/2 通過。修正後 `buildOfflinePlan` 在 `selection.tests[1].namePath` 拋出 `invalid_list_size`。 | 探針前後退出 0，見 `baseline.json`、`4d45aadcb/probe.json`。檔案與結果列為樣本。                                                                                            |
+| 舊格式與混用     | 依舊排序重算計畫摘要，或只改合法計畫的報告，均用 `manifestBytes` 產生標準收據並從實際位元組算摘要。兩個核對入口分別拒絕選案列或報告列。                                                                                                        | `timeout 30s node --test "$ev/baseline-boundary.test.mjs"` 只調整匯入路徑以使用基準原始碼，3 過 4 敗、退出 1，見 `baseline-sorted.tap`。修正版 `boundary.tap` 7/7、退出 0。 |
+| 重複、缺席、略過 | 重複預收拋出 `duplicate_identity`。獨立提供重複、缺席或略過的實跑列，即使檔案及整批均報成功，報告和收據皆保留分母 1，實跑及通過各 0。單次完整回報得 1 分。                                                                                     | 同一邊界測試另驗空陣列、空白 ID、Node 與 Vitest 多層標題及同名不同 Vitest ID。                                                                                              |
+| 既有回歸         | Node 22.23.2、Vitest 4.1.4、Python 3.12.3。實際 unittest 子程序分別收集與執行，保留空白、連續與尾端句點及子測試父案歸屬。此次未遇 EPERM。                                                                                                      | `scoped.tap` 103/103、`ci.tap` 159/159，均退出 0，失敗、取消、略過、todo 各 0。                                                                                             |
+
+最終候選及同版重跑結果見本卡 handoff。Codex2 獨審、必要 CI 及 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 與 [verifyOfflineReceipt](offline-receipt.mjs) 接回。未啟動服務、修改 workflow 或執行母卡外部驗收，不計入 D2。
+
+## VOICE-E2E-CI-001-DEV-14 同檔 Vitest 原生 ID 重複
+
+[discovery.mjs](discovery.mjs) 的 `buildOfflinePlan` 和 `reconcile` 共用 `vitestKey`。同一檔案的 `testId` 只能出現一次。預收重複會拋錯，實跑重複則回報 `duplicate_test`，該 ID 的所有列都不計分。是否缺案仍以 `testKey` 核對檔名、完整 `namePath` 和 ID。改名列會留下 `unexpected_test`，若原案也有回報就不列為缺案。[收據](offline-receipt.mjs) 的 `observed` 保留每筆原始結果。
+
+本輪從 `65c7f71423349c0529b14c843e54ba6ed1b90e9c` 執行 `git fetch origin` 及 `git merge --ff-only origin/dev`，基準為 `cc65d9ce6be134159b83718cfbc42700289e25aa`。`git merge-base --is-ancestor 9257d9f46fd77009bd569622f3ae65538aed47e3 origin/dev` 退出 0，包含 #4175。程式與[邊界測試](vitest-identity-boundary.test.mjs)版為 `fc6f305a3b811e0f194c7c52dfb0194432352eef`。本工作樹的 `ev` 保存基準證據、各版短 SHA 目錄及 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-14
+timeout 15s node "$ev/probe.mjs"
+timeout 30s node --import "./$ev/baseline-loader.mjs" --test "$ci/vitest-identity-boundary.test.mjs"
+timeout 30s node --test "$ci/vitest-identity-boundary.test.mjs"
+timeout 60s node --test "$ci"/{vitest-identity-boundary,python-*,node-path-identity,offline-results,offline-receipt,discovery,discovery-paths}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+```
+
+| 驗收項             | 重現與結果                                                                                                                                                                | 證據及限制                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 改名後仍得分       | 一檔預收 A 的 `["one"]`，回報原名 passed 及 `["two"]` skipped。`verifyOfflineReport` 前後都拒絕，應跑 1，實跑與通過從各 1 降為各 0，保留 `test_not_passed` 和意外列診斷。 | 探針前後退出 0，見 `baseline.json`、`fc6f305a3/probe.json`。                                                                                              |
+| 順序、狀態及第三筆 | 正逆序加入 passed、skipped 或 failed 的改名列，或先報兩個新標題再報原名，該 ID 均不計分。`verifyOfflineReceipt` 與報告的結果一致。                                        | 只模擬預收與報告輸入，使用實際收據位元組及摘要。第二條命令只載入基準的 discovery，2 過 5 敗、退出 1，見 `baseline-final.tap`。修正後 `boundary.tap` 7/7。 |
+| 完整標題及獨立案例 | 單獨漏掉 suite、合併分段或改葉名皆缺原案。同名不同 ID、跨檔同 ID 合計 3/3，再加入一筆改名重複列仍保留另兩案。                                                             | 邊界測試檢查缺案、各狀態計數、診斷及收據原列。                                                                                                            |
+| 既有身分與整體回歸 | Node 22.23.2 巢狀與同名案例、Vitest 4.1.4 參數案、Python 3.12.3 單元素 ID 及舊分段拒絕均通過。                                                                            | `scoped.tap` 110/110、`ci.tap` 166/166。修正版三組測試均退出 0，失敗、取消、略過和 todo 各 0。                                                            |
+
+最終 SHA 及重跑證據見本卡 handoff。Codex2 同版獨審及必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的 `verifyOfflineReport` 與 [verifyOfflineReceipt](offline-receipt.md) 接回 D1。本輪未啟動服務、修改 workflow 或代行母卡外部驗收。
+
+## VOICE-E2E-CI-001-DEV-15 離線報告與收據補齊 todo 分項
+
+[discovery.mjs](discovery.mjs) 的 `verifyOfflineReport` 已在正式 `totals` 計分迴圈補上 `todo: 0` 與 `if (status === "todo") totals.todo++`，移除已知 `todo` 被忽略的缺口。[offline-receipt.mjs](offline-receipt.mjs) 既有 `...result` 展開直接沿用同一份結果，不建立第二套計數器。`executed` 仍只計唯一匹配的 `passed` 與 `failed`，`row.status !== "passed"` 仍標記 `test_not_passed`，未知狀態維持拒絕且不折入 `todo` 或 `skipped`。既有完整物件斷言與邊界測試已同步更新：[discovery.test.mjs](discovery.test.mjs)、[vitest-identity-boundary.test.mjs](vitest-identity-boundary.test.mjs)、[offline-receipt.test.mjs](offline-receipt.test.mjs)，並新增跨執行器回歸 [todo-accounting.test.mjs](todo-accounting.test.mjs)。
+
+基準為 fetch 後的 `origin/dev` `a16316f1ea3149898feb359a96a7edc73d48cd65`，`git merge-base --is-ancestor 1777c627fd81330fd0e86a192110528c3b4a27fd origin/dev` 退出 0，確認包含 #4180。程式與測試 anchor 版為 `386369677f1f2cb30d21d4d4778c01af4996157e`。本工作樹機器證據在下列 `ev` 目錄，修正版按 SHA 前九碼分目錄，命令退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-15
+timeout 15s node "$ev/probe.mjs"
+timeout 12s node --check "$ci/discovery.mjs" "$ci/discovery.test.mjs" "$ci/vitest-identity-boundary.test.mjs" "$ci/offline-receipt.test.mjs" "$ci/todo-accounting.test.mjs"
+timeout 30s node --test "$ci/todo-accounting.test.mjs"
+timeout 60s node --test "$ci"/{todo-accounting,discovery,discovery-paths,vitest-identity-boundary,offline-receipt,offline-results,node-path-identity,python-*}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+timeout 20s pnpm exec prettier --check "$ci"
+```
+
+| 驗收項 / 觸發情境                      | 原始碼依據與修改位置                                                                                                                                            | 舊版重現 → 修正版結果                                                                                                                                                                                                                                                                                                                                                                  | 命令、退出碼、版本與證據位置                                                                                                          | 未驗項與具體限制                                 |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| 單案 `todo` 分項缺失與不計分語意       | `discovery.mjs` `verifyOfflineReport`；`discovery.test.mjs`、`offline-receipt.test.mjs` 完整斷言與 `node todo` 狀態斷言                                         | 基準 `baseline.json` 兩個入口 `reportHasTodoKey=false`、`receiptHasTodoKey=false`；修正後均為 `expected=1`、`todo=1`、`executed=0`、`passed=0`、`skipped=0`、`notFound=0`、`offlinePassed=false`                                                                                                                                                                                       | `probe.mjs` 前後均退出 0，`baseline.json`、`386369677/probe.json`；`todo-accounting.test.mjs` 基準 0 過 8 敗退出 1、修正後 8/8 退出 0 | 只驗證規範化與映射邊界，未啟動真實服務           |
+| 三種執行器既有映射一致性               | `offline-results.mjs`（未改）之 Node `data.todo`、Vitest `options.mode === "todo"`、Python `expectedFailures` → `encodeOfflineReceipt` / `verifyOfflineReceipt` | 基準三者皆缺 `todo` 鍵；修正後單獨與合併（`todo=3`、`expected=3`、`executed=0`、`passed=0`、`skipped=0`、`notFound=0`、`offlinePassed=false`）在報告與收據一致，並保留原生 `testId` 與單元素 Python ID                                                                                                                                                                                 | `386369677/probe.json`、`386369677/todo-accounting.tap`（第 2、3 案），退出 0                                                         | 本輪使用正式收集/映射函式的邊界樣本，未跑 hosted |
+| 混合結果、未知狀態與 no-skip 語意      | `todo-accounting.test.mjs` 第 4、5 案；`discovery.test.mjs` 狀態迴圈；`offline-receipt.test.mjs`                                                                | 9 案混合（Node pass/skip/todo、Vitest pass/todo/pending、Python fail/expectedFailure/缺席，`missingModules: ["SCENARIO"]`）逐案核對 `expected=9`、`executed=3`、`passed=2`、`failed=1`、`skipped=1`、`todo=3`、`cancelled=1`、`notFound=1` 並保留 8 筆 `observed.tests` 與缺案診斷；未知狀態 `TODO`/`skip`/`expected_failure`/`not_run`/`unknown` 維持拒絕且不折入 `todo` 或 `skipped` | `386369677/todo-accounting.tap`、`386369677/ci.tap`，退出 0                                                                           | —                                                |
+| 重複身分、改名重複、錯誤候選與錯誤計畫 | `discovery.mjs` `reconcile` 與 `matchesPlan`；`vitest-identity-boundary.test.mjs` 補 `todo`；`todo-accounting.test.mjs` 第 6–8 案                               | 三執行器精確重複及 Vitest 同檔同 ID 改名重複（含三筆出現）涉及 `todo` 時，該 ID 歸零不計任何分類分數，另案獨立保留；錯 `candidateSha` 與錯 `planSha256` 整份 `executed/passed/failed/skipped/todo/cancelled` 皆為 0、`notFound=3` 並保留原始 `observed` 列                                                                                                                             | `386369677/todo-accounting.tap`、`386369677/scoped.tap`，退出 0                                                                       | —                                                |
+| 限時離線回歸與格式檢查                 | 本任務 6 個 `write_scopes` 檔案；未改 `offline-receipt.mjs`、`offline-receipt.md` 或共用 workflow                                                               | 基準 `todo-accounting.test.mjs` 0/8 退出 1；修正後 `todo-accounting` 8/8、指定回歸 119/119、`ci/*.test.mjs` 175/175（皆 fail/cancelled/skipped/todo=0）、語法與 prettier 檢查全過                                                                                                                                                                                                      | Node v22.23.2、Python 3.12.3；`386369677/{todo-accounting,scoped,ci}.tap`、`exit.log`（均退出 0）                                     | 完整 PR CI、Codex2 同 SHA 獨審與 dev 合併待完成  |
+
+最終候選 SHA 及同版重跑證據見本卡 handoff。Codex2 同版獨審及必要 CI 通過並合併 dev 後，母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的 `verifyOfflineReport` 與 [verifyOfflineReceipt](offline-receipt.md) 接回 D1。本輪未啟動服務、未執行 hosted、未修改共用 workflow 或母卡。
+
+## VOICE-E2E-CI-001-DEV-16 離線候選 SHA
+
+[buildOfflinePlan](discovery.mjs) 先以 `commitSha` 檢查格式，再拒絕全零候選。`verifyOfflineReport` 會用快照重建計畫，因此兩個入口遇到全零計畫都會在計分前拋出 `EvidenceError`（`selection.candidateSha: zero_candidate_sha`）。若計畫有效，只有報告的 SHA 不同（含全零），則保留 `candidate_mismatch` 與原分母，整份報告不給分。格式及非零檢查無法證明實際 checkout，仍須由 [verifyOfflineReceipt](offline-receipt.mjs) 核對控制端候選、checkout、執行器版本及收據原始位元組。
+
+執行 `git fetch origin` 及 `git merge --ff-only origin/dev` 後，基準為 `811dca6ecd37533557144553f301d3d7683f1998`，程式與[測試](offline-candidate-sha.test.mjs)版為 `af5d60124b4d04b0fd041a58459df408553b5770`。以 `discovery.test.mjs` 的一案模擬預收和報告輸入，整批、檔案及案例均報 `passed`。計畫、摘要與核對均呼叫正式函式。Node v22.23.2 的結果存於本工作樹下的 `ev`，各修正版依 SHA 前九碼分目錄，命令與退出碼見 `exit.log`。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+ev=.local/VOICE-E2E-CI-001-DEV-16
+timeout 15s node "$ev/probe.mjs"
+timeout 20s node --test "$ci/offline-candidate-sha.test.mjs"
+timeout 60s node --test "$ci"/{discovery,offline-receipt,todo-accounting}.test.mjs
+timeout 90s node --test "$ci"/*.test.mjs
+timeout 12s node --check "$ci/discovery.mjs"
+timeout 12s node --check "$ci/offline-candidate-sha.test.mjs"
+timeout 20s pnpm exec prettier --check "$ci"
+```
+
+| 驗收項                        | 基準與修正結果                                                                                                                   | 證據與限制                                                                                             |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 全零候選建計畫                | 原可取得計畫及摘要，修正後 `buildOfflinePlan` 拋出 `zero_candidate_sha`。                                                        | `baseline.json`、`af5d60124/probe.json`，探針均退出 0。                                                |
+| 重算摘要的全零快照            | 另從有效計畫改寫候選，使用 `manifestSha256` 重算並同步報告。原本 `offlinePassed=true` 且通過 1/1，修正後重建計畫時拋出相同錯誤。 | 前兩案原先均未拋錯，`baseline.tap` 共 2 過 2 敗，退出 1。修正後 `af5d60124/boundary.tap` 4/4，退出 0。 |
+| 有效候選與錯版報告            | 39 個零接 `a` 通過 1/1。保持計畫摘要，報告改為 40 個 `b` 或全零，均列缺檔及缺案，應跑 1、實跑及通過均 0。                        | 同一測試第 3、4 案前後均通過。固定 SHA 為測試輸入。                                                    |
+| 收據來源、todo 計數與整體回歸 | 指定回歸 38/38，ci 目錄 179/179，失敗、取消、略過、todo 各 0。兩檔語法及目錄格式檢查通過。                                       | `af5d60124/{scoped.tap,ci.tap,*.log}`，均退出 0。                                                      |
+
+最終候選與重跑證據見本卡 handoff。Gemini 同版獨審、完整 CI 及 dev 合併由候選流程追蹤。母卡 `VOICE-E2E-CI-001` 從 [COMPOSE 接線](#compose-接線) 的計畫與報告驗證及[收據核對](offline-receipt.md)接回 D1。未改共用 workflow 或母卡候選，未啟動服務或代行外部驗收。
+
+## VOICE-E2E-CI-001-DEV-21 離線回歸的單一入口
+
+原卡 `VOICE-E2E-CI-001` 保留相依、交付及外部驗收，本卡未改原卡或其候選。基準為 `origin/dev` 的 `3f6b4bbde3c75512a4de0c85ac0751efa02c8271`。當時 `discoverOfflineFiles` 與 `encodeOfflineReceipt` 的呼叫端只有 `ci/` 內的測試與文件，沒有同類入口。用法見 [COMPOSE 接線](#compose-接線)。
+
+```sh
+ci=tests/e2e/voice-audio/ci
+timeout 120s node --test "$ci/run-offline.test.mjs"
+timeout 60s node --test "$ci/hosted-plan.test.mjs"
+timeout 400s node --test "$ci"/*.test.mjs
+timeout 45s pnpm exec eslint --max-warnings=0 "$ci"/{run-offline,offline-collector,run-offline.test,hosted-plan.test}.mjs
+timeout 40s pnpm exec prettier --check "$ci"
+timeout 25s pnpm exec prettier --parser yaml --check "$ci/hosted-workflow.yml.example"
+```
+
+候選 `299fe396f5a51eded8b2cd2012419381a580a2cc` 在本 VM 的獨立乾淨 checkout 完整實跑，已先以鎖定檔安裝並建置 API 的相依套件。Node 22.23.2、Vitest 4.1.4、Python 3.12.3，退出碼 0，全程約 6 分鐘。
+
+| 檔案 | 應跑  | 實跑  | 通過  | 失敗 | 略過 | todo | 取消 | 未發現 |
+| ---- | ----- | ----- | ----- | ---- | ---- | ---- | ---- | ------ |
+| 108  | 3,644 | 3,644 | 3,644 | 0    | 0    | 0    | 0    | 0      |
+
+應跑案例為 Node 3,144、Vitest 403、Python 97。計畫摘要 `5db2758c59b4f507e9ce76eb1b7135216fd1443ae8be870a1b095dc0859845ca`，收據摘要 `8ea834d6d6af5ea757641cc6bcf471ebec9d33f9f854b6df662792f1b0f37569`。該次傳入的缺件是當時的五個模組，現況見[缺件模組](#缺件模組)。之後的提交在摘要加列計畫外案例的名稱、讓收集階段指出 Vitest 漏掉的檔名並補上漏檔負例、合併 `origin/dev` 的 `bc170a1471af90278e127ab177b41f68952c4ab1`，並補上本節。合併後清單增為 109 檔、3,959 案，增加的都是 Node 案例。最終候選另跑一次完整清單，結果見本卡 handoff，證據在工作樹 `.local/VOICE-E2E-CI-001-DEV-21/<短 SHA>/`。
+
+| 驗收項           | 依據與修改位置                                                                           | 驗證結果                                                                                                                                                                                                                                                      |
+| ---------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 單一命令完成全程 | `runOffline`，沿用 discovery、offline-results、offline-receipt 的既有函式                | 小型樣本三種執行器 10/10 通過，退出 0，收據與計畫摘要一致                                                                                                                                                                                                     |
+| 收集與實跑分開   | `collectOfflineTests`、`executeOfflineTests`                                             | 樣本的案例本體各只執行一次，計畫檔早於第一個執行器。第二次載入時少登錄或改名的案例仍列為未發現，分母不變                                                                                                                                                      |
+| 各類負例         | [run-offline.test.mjs](run-offline.test.mjs)                                             | 空集合、無案例的檔案、收集時漏檔、實跑時漏檔、無法載入或提早退出的檔案、漏案、略過、todo、失敗、取消、收集逾時、實跑逾時、測試程序中途退出、執行器異常退出、命令被取消，共 15 個情境均退出 1 並留下 `summary.json` 與日誌。略過、todo、失敗三種執行器各有一例 |
+| 來源不符即拒絕   | `measureRevision`、`measureSources`                                                      | 已修改、未追蹤、被 `skip-worktree` 隱藏的檔案，候選不符或格式不符，元件目錄不存在、未受版控、有修改或停在前一版，以及實跑改動原始碼，全部拒絕。除最後一項外都在收集前就停止。缺參數由 `parseRequest` 拒絕                                                     |
+| 工作流提案       | [hosted-workflow.yml.example](hosted-workflow.yml.example)、[測試](hosted-plan.test.mjs) | 以 `bash -e` 執行 `offline` 的指令，參數可被入口解析且退出碼原樣傳回。`postgis`、`media`、`d2` 的每一步仍只有 `exit 1`                                                                                                                                        |
+
+完整清單第一次跑到最後時（`6603ca157c1d048f838ce186a6ee45547f1c311c`，3,642 案）有 14 案略過、1 案失敗，入口以退出碼 1 擋下。兩者都是入口的執行條件與模組文件不同，不是模組缺陷，已在入口修正：
+
+- [asterisk/runtime.test.mjs](../asterisk/runtime.test.mjs) 的回收案例需要 `--expose-gc`。這是 [asterisk](../asterisk/README.md) 與 [compose](../compose/README.md) 文件所列命令的一部分，現由 `executeNode` 帶入。
+- [sip-ua-spike/test_spike.py](../sip-ua-spike/test_spike.py) 檢查 baresip 127 位元組的路徑上限。入口原本把 `TMPDIR` 換到較深的目錄，現改為沿用呼叫端的設定。
+
+收集另有兩個既有檔案的特性須保留：[rtp/capture-window-validation.test.mjs](../rtp/capture-window-validation.test.mjs) 只在自己是主程式時登錄案例，[rtp/playback-cutoff.test.mjs](../rtp/playback-cutoff.test.mjs) 缺少 `--experimental-transform-types` 時會重新啟動自己並真的執行案例。因此收集器以 `--import` 預載登錄器，並直接帶上該旗標。
+
+未驗範圍：未執行 hosted 工作流，未啟動 SIP、PBX、資料庫或付費服務，結果不計入 D2。納入 SCENARIO 後的完整重跑見 [DEV-22](#voice-e2e-ci-001-dev-22-納入情境測試的完整離線回歸)，正式 workflow 接線由 COMPOSE 負責。Claude2 同版獨審、必要 CI 與 dev 合併由候選流程追蹤。
+
+## VOICE-E2E-CI-001-DEV-22 納入情境測試的完整離線回歸
+
+原卡 `VOICE-E2E-CI-001` 保留相依、交付及外部驗收，本卡未改原卡或其候選。基準為 fetch 後的 `origin/dev` `1dee64222ec22f4bd20dff490223db727e297e99`，以 `git merge-base --is-ancestor` 確認包含 `2b9a67c094c4ba13cd6568bb14adf892f280917f`（SCENARIO）與 `5b5f1109a0211bfc105d89c4706d4a7ab5d313c2`（DEV-21）。完整清單在基準上一次全過，因此本卡只更新本文，沒有修改入口、收集器或測試。
+
+在本 VM 重跑時，乾淨 checkout 須以鎖定的 worktree 建立。supervisor 的維護工作會移除閒置且未鎖定的 worktree。本輪第一次未鎖定，安裝途中 checkout 就被移除，鎖定後未再發生。用完請解鎖並移除。
+
+```sh
+sha=$(git rev-parse HEAD)
+git worktree add --lock --detach /tmp/voice-offline "$sha" && cd /tmp/voice-offline
+pnpm install --frozen-lockfile
+pnpm --filter '@drts/api^...' run build
+timeout 960s node tests/e2e/voice-audio/ci/run-offline.mjs \
+  --candidate "$sha" \
+  --worker-source apps/voice-media-worker \
+  --api-source apps/api \
+  --schema-source infra/migrations \
+  --missing-modules ASTERISK,COMPOSE,FAULT \
+  --out "$evidence/run"   # checkout 以外的新目錄
+```
+
+基準的結果如下，Node 22.23.2、Vitest 4.1.4、Python 3.12.3，退出碼 0，全程 5 分 32 秒。
+
+| 檔案 | 應跑  | 實跑  | 通過  | 失敗 | 略過 | todo | 取消 | 未發現 |
+| ---- | ----- | ----- | ----- | ---- | ---- | ---- | ---- | ------ |
+| 114  | 4,155 | 4,155 | 4,155 | 0    | 0    | 0    | 0    | 0      |
+
+應跑案例為 Node 3,638、Vitest 403、Python 114，其中 `scenario/` 11 檔 363 案。計畫摘要 `e654199dab8f185592ed207811545d6a5bec12a8547af2ad92344942316fb590`，收據摘要 `4b0fb2d4e0827c7d3583848326d9fc50c60bcd426d9c1944935803d5cfe44b7d`。提交本文會改變 SHA，因此最終候選另跑一次完整清單，數字與收據摘要見本卡 handoff。證據在主 repo 的 `.local/VOICE-E2E-CI-001-DEV-22/<短 SHA>/`。
+
+| 驗收項               | 核對方式                                                                                                             | 基準結果                                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| 選案分母             | `denominator.mjs` 只用 `git ls-files` 的 glob 取得 121 檔，扣除 6 個 `*.node.test.ts` 包裝與 1 個 `*.hosted.test.ts` | 114 檔，與 `discoverOfflineFiles` 及 `plan.json` 逐檔相同                                                                              |
+| 五項 SHA 與收據      | `recheck.mjs` 讀取 `receipt.json` 原始位元組，再交 `verifyOfflineReceipt` 核對                                       | checkout、worker、api、schema 在 pins、收據、摘要三處都等於候選，`offlinePassed` 為 true                                               |
+| 漏一檔               | 從收據移除 `scenario/call-source.test.mjs`，重新編碼並計算摘要                                                       | 拒絕，`missing_file`、`missing_test`，應跑維持 4,155，未發現 32                                                                        |
+| 略過一案             | 將一案改為 `skipped`，重新編碼並計算摘要                                                                             | 拒絕，`test_not_passed`，略過 1、通過 4,154                                                                                            |
+| 更換候選 SHA         | 依序為收據只換候選、收據五項全換、控制端只換候選、控制端五項全換，另以前一個 commit 執行入口                         | 依序為整份 0 分、`checkout_mismatch`、`candidate_mismatch`、`digest_mismatch`。入口在收集前以 `checkoutSha: candidate_mismatch` 退出 1 |
+| 沿用舊摘要的改動收據 | 改動位元組但保留原摘要                                                                                               | 拋出 `artifact_digest_mismatch`                                                                                                        |
+| 既有 ci 測試         | `node --test tests/e2e/voice-audio/ci/*.test.mjs`                                                                    | 260/260，失敗、取消、略過、todo 各 0                                                                                                   |
+| 引用路徑             | `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`                             | 首個候選 `d544a0108` 有 2 件：缺件表把 COMPOSE 尚未交付的兩個檔案寫成完整路徑，被視為引用不存在的檔案。改為既有目錄加檔名後 0 件       |
+
+未驗範圍：只做限時離線檢查，未啟動 SIP、PBX、資料庫、服務、瀏覽器或 Docker，未執行 hosted 或付費呼叫，也未改 workflow。結果不計入 D2、真通話或 86 案通過數。合併後接回原卡 `VOICE-E2E-CI-001` 的 `offline_no_skip`。hosted 核准、預算與隱私仍由原卡等待具名回執。

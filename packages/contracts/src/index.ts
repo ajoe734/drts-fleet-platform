@@ -9,6 +9,7 @@ import type {
 export * from "./booking-requirements";
 export * from "./subsidy-rule";
 import type { PassengerServiceSelection } from "./passenger-app";
+import type { OpsJobRoleAssignment, OpsJobRoleChange } from "./ops-job-roles";
 import { PLATFORM_CODES } from "./platform-codes";
 import type { PlatformCode } from "./platform-codes";
 export * from "./iam-contracts";
@@ -4160,6 +4161,8 @@ export interface DispatchAssignmentRecord {
   driverId: string;
   assignmentType: "metered" | "fixed_price";
   status: DispatchAssignmentStatus;
+  /** Autonomous round persisted before publication. Absent on manual/legacy offers. */
+  assignmentVersion?: number;
   /** Persisted offer deadline; absent legacy offers require reconciliation. */
   acceptanceDeadline?: string | null;
   acceptedAt: string | null;
@@ -7567,11 +7570,20 @@ export interface AttendanceRecord {
 // Driver Settings / Profile
 // ---------------------------------------------------------------------------
 
+// Only owned dispatch currently supports automatic acceptance. Forwarder
+// platform codes must not grant authority over an external provider's offers.
+export type DriverAutoAcceptPreferences = { owned?: boolean };
+
 export interface DriverSettings {
   driverId: string;
   language: string;
   notificationsEnabled: boolean;
+  /** Legacy preference only. Never implies consent on any platform. */
   autoAcceptEnabled: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
+  /** Server capability. Not writable through settings. */
+  autoAcceptAllowed?: DriverAutoAcceptPreferences;
+  /** Kilometres. Null uses the owned dispatch default of 5 km. */
   maxAcceptRadius: number | null;
   preferredAreas: string[];
   updatedAt: string;
@@ -7581,6 +7593,7 @@ export interface UpdateDriverSettingsCommand {
   language?: string;
   notificationsEnabled?: boolean;
   autoAcceptEnabled?: boolean;
+  autoAcceptByPlatform?: DriverAutoAcceptPreferences;
   maxAcceptRadius?: number | null;
   preferredAreas?: string[];
 }
@@ -7820,6 +7833,8 @@ export interface PlatformAdminUserRecord {
   displayName: string;
   roleCode: PlatformAdminUserRole;
   status: PlatformAdminUserStatus;
+  /** Active Ops job roles held on top of `roleCode`; empty for other accounts. */
+  opsJobRoles?: OpsJobRoleAssignment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -7834,6 +7849,7 @@ export interface CreatePlatformAdminUserCommand {
 export interface UpdatePlatformAdminUserRoleCommand {
   roleCode: PlatformAdminUserRole;
   status?: PlatformAdminUserStatus;
+  opsJobRoles?: OpsJobRoleChange;
   reason: string;
 }
 
@@ -8171,6 +8187,7 @@ export * from "./platform-adapter-registry";
 export * from "./iam-policy-catalog";
 export * from "./ui-runtime";
 export * from "./ops-revenue-export";
+export * from "./ops-job-roles";
 export * from "./phase1-delta-supply-eligibility";
 export * from "./phase2-tesla-fsd-sandbox";
 export * from "./phase1-p5-s3-multi-taxi";

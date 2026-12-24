@@ -106,8 +106,21 @@ export default async function FleetLoginPage({
             </button>
           </form>
 
-          <div style={{ marginTop: 20, paddingTop: 20, borderTop: `1px solid ${th.border}` }}>
-            <p style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: "0.05em", opacity: 0.7 }}>
+          <div
+            style={{
+              marginTop: 20,
+              paddingTop: 20,
+              borderTop: `1px solid ${th.border}`,
+            }}
+          >
+            <p
+              style={{
+                fontSize: 12,
+                textTransform: "uppercase",
+                letterSpacing: "0.05em",
+                opacity: 0.7,
+              }}
+            >
               {t("login.password.divider", locale)}
             </p>
             <PortalPasswordLoginForm
@@ -124,7 +137,7 @@ export default async function FleetLoginPage({
               paddingTop: 16,
               borderTop: `1px solid ${th.border}`,
               fontSize: 12,
-              color: th.textDim,
+              color: th.textMuted,
               lineHeight: 1.6,
             }}
           >

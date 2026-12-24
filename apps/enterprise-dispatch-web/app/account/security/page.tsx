@@ -26,9 +26,16 @@ export default async function AccountSecurityPage() {
   const locale = await getServerLocale();
 
   return (
-    <main style={{ padding: 24, background: th.bg, color: th.ink, minHeight: "100dvh", fontFamily: th.sans }}>
+    <div style={{ padding: 24, background: th.bg, color: th.ink, minHeight: "100dvh", fontFamily: th.sans }}>
       <div style={{ width: "min(640px, 100%)", margin: "0 auto" }}>
-        <ECard t={th} title={t("accountSecurity.title", undefined, locale)}>
+        <ECard
+          t={th}
+          title={
+            <h1 style={{ margin: 0, fontSize: "inherit", fontWeight: "inherit" }}>
+              {t("accountSecurity.title", undefined, locale)}
+            </h1>
+          }
+        >
           <div>
             <h2 style={{ fontSize: 15 }}>{t("accountSecurity.passwordSectionTitle", undefined, locale)}</h2>
             <p style={{ fontSize: 13, color: th.muted }}>{t("accountSecurity.passwordSectionBody", undefined, locale)}</p>
@@ -49,6 +56,6 @@ export default async function AccountSecurityPage() {
           </div>
         </ECard>
       </div>
-    </main>
+    </div>
   );
 }

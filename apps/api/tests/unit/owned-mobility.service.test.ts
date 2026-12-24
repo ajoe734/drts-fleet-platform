@@ -6320,6 +6320,448 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     });
   });
 
+  describe("P-5 driver public registration credential expiry day semantics (DEV-FIX-E1E314F04DAFC8BC)", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const multiTaxiServiceProduct = {
+      serviceProductType: "taxi_reservation",
+      displayName: "Multi-taxi reservation",
+      timing: "reservation",
+      active: true,
+      defaultBillingMode: "meter",
+      defaultProofRequirements: [],
+    };
+
+    const multiTaxiAuthorization = {
+      authorizationId: "auth-mtx-expiry-001",
+      operatorId: "operator-001",
+      authorityCode: "TPE-MTX-001",
+      businessPlanVersion: "2026.1",
+      status: "approved" as const,
+      serviceAreaCodes: ["TPE"],
+      activeFareVersionId: "fare-001",
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    function vehicleDisclosure(vehicleId: string) {
+      return {
+        vehicleId,
+        make: "Toyota",
+        model: "Sienta",
+        modelYear: 2024,
+        doorCount: 5,
+        color: "Silver",
+        status: "complete",
+        missingFieldCodes: [],
+        version: 2,
+      };
+    }
+
+    function createScenario(options: {
+      now: string;
+      credential: Record<string, unknown> | null;
+    }) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(options.now));
+      const { service, regulatoryRegistryService } = createOwnedMobilityService(
+        {
+          candidates: [
+            {
+              driverId: "drv-demo-001",
+              vehicleId: "veh-demo-001",
+              etaMinutes: 4,
+              operatingArea: "TPE",
+              serviceBuckets: ["standard_taxi"],
+            },
+          ],
+          serviceProductOverrides: multiTaxiServiceProduct,
+          vehicleDisclosureProfile: vehicleDisclosure("veh-demo-001"),
+          driverRegistrationCredential: options.credential,
+        },
+      );
+      const order = service.createMultiTaxiRide(
+        {
+          pickup: { address: "台北車站", lat: 25.0478, lng: 121.517 },
+          dropoff: { address: "松山機場", lat: 25.0697, lng: 121.5525 },
+          passenger: {
+            passengerId: "passenger-expiry-001",
+            name: "測試乘客",
+            phone: "0911222333",
+          },
+          requestedPickupAt: new Date().toISOString(),
+          timingMode: "on_demand",
+          paymentMethodTokenRef: null,
+        },
+        multiTaxiAuthorization,
+      );
+      const dispatch = service.dispatchOrder(order.orderId, { mode: "auto" });
+      return { service, order, dispatch, regulatoryRegistryService };
+    }
+
+    function expectRegistrationNotActive(
+      action: () => unknown,
+      expectedDetails?: Record<string, unknown>,
+    ) {
+      let caught: unknown;
+      try {
+        action();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ApiRequestError);
+      const apiError = caught as ApiRequestError;
+      expect(apiError.getStatus()).toBe(409);
+      expect(apiError.getResponse()).toMatchObject({
+        error: {
+          code: "P5_DRIVER_REGISTRATION_NOT_ACTIVE",
+          ...(expectedDetails ? { details: expectedDetails } : {}),
+        },
+      });
+    }
+
+    it.each([
+      ["expiry day start", "2026-04-29T00:00:00.000Z"],
+      ["expiry day end", "2026-04-29T23:59:59.999Z"],
+    ])(
+      "allows assignment for date-only effectiveUntil at %s and preserves the raw value",
+      (_label, now) => {
+        const { service, order, dispatch } = createScenario({
+          now,
+          credential: {
+            driverId: "drv-demo-001",
+            effectiveUntil: "2026-04-29",
+            status: "verified_active",
+            maskedDisplay: "RE***01",
+            version: 3,
+          },
+        });
+
+        const assignment = service.assignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-001",
+          driverId: "drv-demo-001",
+        });
+        const snapshot = service.getPassengerAssignmentDisclosure(
+          order.orderId,
+        );
+
+        expect(snapshot).toMatchObject({
+          assignmentId: assignment.assignmentId,
+          driver: {
+            driverId: "drv-demo-001",
+            registrationStatus: "verified_active",
+            registrationEffectiveUntil: "2026-04-29",
+          },
+        });
+      },
+    );
+
+    it("rejects assignment for date-only effectiveUntil at next UTC day start", () => {
+      const { service, dispatch } = createScenario({
+        now: "2026-04-30T00:00:00.000Z",
+        credential: {
+          driverId: "drv-demo-001",
+          effectiveUntil: "2026-04-29",
+          status: "verified_active",
+          maskedDisplay: "RE***01",
+          version: 3,
+        },
+      });
+
+      expectRegistrationNotActive(
+        () =>
+          service.assignDispatch({
+            dispatchJobId: dispatch.dispatchJobId,
+            vehicleId: "veh-demo-001",
+            driverId: "drv-demo-001",
+          }),
+        { driverId: "drv-demo-001", status: "verified_active" },
+      );
+    });
+
+    it("allows timestamped effectiveUntil one millisecond before expiry and preserves the raw value", () => {
+      const { service, order, dispatch } = createScenario({
+        now: "2026-04-29T11:59:59.999Z",
+        credential: {
+          driverId: "drv-demo-001",
+          effectiveUntil: "2026-04-29T12:00:00.000Z",
+          status: "verified_active",
+          maskedDisplay: "RE***01",
+          version: 3,
+        },
+      });
+
+      const assignment = service.assignDispatch({
+        dispatchJobId: dispatch.dispatchJobId,
+        vehicleId: "veh-demo-001",
+        driverId: "drv-demo-001",
+      });
+      const snapshot = service.getPassengerAssignmentDisclosure(order.orderId);
+
+      expect(snapshot).toMatchObject({
+        assignmentId: assignment.assignmentId,
+        driver: {
+          registrationStatus: "verified_active",
+          registrationEffectiveUntil: "2026-04-29T12:00:00.000Z",
+        },
+      });
+    });
+
+    it("rejects timestamped effectiveUntil at the exact expiry instant", () => {
+      const { service, dispatch } = createScenario({
+        now: "2026-04-29T12:00:00.000Z",
+        credential: {
+          driverId: "drv-demo-001",
+          effectiveUntil: "2026-04-29T12:00:00.000Z",
+          status: "verified_active",
+          maskedDisplay: "RE***01",
+          version: 3,
+        },
+      });
+
+      expectRegistrationNotActive(() =>
+        service.assignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-001",
+          driverId: "drv-demo-001",
+        }),
+      );
+    });
+
+    it("rejects assignment when the driver registration credential is missing", () => {
+      const { service, dispatch } = createScenario({
+        now: "2026-04-29T12:00:00.000Z",
+        credential: null,
+      });
+
+      expectRegistrationNotActive(
+        () =>
+          service.assignDispatch({
+            dispatchJobId: dispatch.dispatchJobId,
+            vehicleId: "veh-demo-001",
+            driverId: "drv-demo-001",
+          }),
+        { driverId: "drv-demo-001", status: "missing" },
+      );
+    });
+
+    it.each([
+      ["null", null],
+      ["undefined", undefined],
+      ["empty string", ""],
+      ["non-date string", "not-a-date"],
+      ["invalid calendar date", "2026-99-99"],
+    ])(
+      "rejects assignment when effectiveUntil is %s",
+      (_label, effectiveUntil) => {
+        const { service, dispatch } = createScenario({
+          now: "2026-04-29T12:00:00.000Z",
+          credential: {
+            driverId: "drv-demo-001",
+            effectiveUntil,
+            status: "verified_active",
+            maskedDisplay: "RE***01",
+            version: 3,
+          },
+        });
+
+        expectRegistrationNotActive(() =>
+          service.assignDispatch({
+            dispatchJobId: dispatch.dispatchJobId,
+            vehicleId: "veh-demo-001",
+            driverId: "drv-demo-001",
+          }),
+        );
+      },
+    );
+
+    it.each(["expired", "pending_verification", "suspended"])(
+      "rejects assignment when credential status is %s even if effectiveUntil is in the future",
+      (status) => {
+        const { service, dispatch } = createScenario({
+          now: "2026-04-29T12:00:00.000Z",
+          credential: {
+            driverId: "drv-demo-001",
+            effectiveUntil: "2027-01-01",
+            status,
+            maskedDisplay: "RE***01",
+            version: 3,
+          },
+        });
+
+        expectRegistrationNotActive(
+          () =>
+            service.assignDispatch({
+              dispatchJobId: dispatch.dispatchJobId,
+              vehicleId: "veh-demo-001",
+              driverId: "drv-demo-001",
+            }),
+          { driverId: "drv-demo-001", status },
+        );
+      },
+    );
+
+    it("enforces the same expiry-day and invalid-date check on reassignDispatch", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-04-29T12:00:00.000Z"));
+      const credentialByDriver: Record<string, Record<string, unknown>> = {
+        "drv-demo-001": {
+          driverId: "drv-demo-001",
+          effectiveUntil: "2027-01-01",
+          status: "verified_active",
+          maskedDisplay: "RE***01",
+          version: 3,
+        },
+        "drv-demo-002": {
+          driverId: "drv-demo-002",
+          effectiveUntil: "2026-04-29",
+          status: "verified_active",
+          maskedDisplay: "RE***02",
+          version: 4,
+        },
+        "drv-demo-003": {
+          driverId: "drv-demo-003",
+          effectiveUntil: "not-a-date",
+          status: "verified_active",
+          maskedDisplay: "RE***03",
+          version: 5,
+        },
+      };
+      const { service, regulatoryRegistryService } = createOwnedMobilityService(
+        {
+          candidates: [
+            {
+              driverId: "drv-demo-001",
+              vehicleId: "veh-demo-001",
+              etaMinutes: 4,
+              operatingArea: "TPE",
+              serviceBuckets: ["standard_taxi"],
+            },
+            {
+              driverId: "drv-demo-002",
+              vehicleId: "veh-demo-002",
+              etaMinutes: 5,
+              operatingArea: "TPE",
+              serviceBuckets: ["standard_taxi"],
+            },
+            {
+              driverId: "drv-demo-003",
+              vehicleId: "veh-demo-003",
+              etaMinutes: 6,
+              operatingArea: "TPE",
+              serviceBuckets: ["standard_taxi"],
+            },
+          ],
+          vehicleLicenseTypes: {
+            "veh-demo-001": "taxi",
+            "veh-demo-002": "taxi",
+            "veh-demo-003": "taxi",
+          },
+          serviceProductOverrides: multiTaxiServiceProduct,
+        },
+      );
+      regulatoryRegistryService.listVehicles.mockReturnValue([
+        {
+          vehicleId: "veh-demo-001",
+          plateNo: "TAXI-001",
+          operatingArea: "TPE",
+        },
+        {
+          vehicleId: "veh-demo-002",
+          plateNo: "TAXI-002",
+          operatingArea: "TPE",
+        },
+        {
+          vehicleId: "veh-demo-003",
+          plateNo: "TAXI-003",
+          operatingArea: "TPE",
+        },
+      ]);
+      regulatoryRegistryService.listDrivers.mockReturnValue([
+        { driverId: "drv-demo-001", name: "Driver One" },
+        { driverId: "drv-demo-002", name: "Driver Two" },
+        { driverId: "drv-demo-003", name: "Driver Three" },
+      ]);
+      (
+        regulatoryRegistryService.getVehiclePassengerDisclosureProfile as ReturnType<
+          typeof vi.fn
+        >
+      ).mockImplementation((vehicleId: string) => vehicleDisclosure(vehicleId));
+      (
+        regulatoryRegistryService.getDriverPublicRegistrationCredential as ReturnType<
+          typeof vi.fn
+        >
+      ).mockImplementation(
+        (driverId: string) => credentialByDriver[driverId] ?? null,
+      );
+
+      const order = service.createMultiTaxiRide(
+        {
+          pickup: { address: "台北車站", lat: 25.0478, lng: 121.517 },
+          dropoff: { address: "松山機場", lat: 25.0697, lng: 121.5525 },
+          passenger: {
+            passengerId: "passenger-expiry-reassign-001",
+            name: "測試乘客",
+            phone: "0911222333",
+          },
+          requestedPickupAt: new Date().toISOString(),
+          timingMode: "on_demand",
+          paymentMethodTokenRef: null,
+        },
+        multiTaxiAuthorization,
+      );
+      const dispatch = service.dispatchOrder(order.orderId, { mode: "auto" });
+      service.assignDispatch({
+        dispatchJobId: dispatch.dispatchJobId,
+        vehicleId: "veh-demo-001",
+        driverId: "drv-demo-001",
+      });
+
+      vi.setSystemTime(new Date("2026-04-29T23:59:59.999Z"));
+      expectRegistrationNotActive(() =>
+        service.reassignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-003",
+          driverId: "drv-demo-003",
+          reasonCode: "operator_reassign",
+        }),
+      );
+
+      const reassigned = service.reassignDispatch({
+        dispatchJobId: dispatch.dispatchJobId,
+        vehicleId: "veh-demo-002",
+        driverId: "drv-demo-002",
+        reasonCode: "operator_reassign",
+      });
+      expect(
+        service.getPassengerAssignmentDisclosure(order.orderId),
+      ).toMatchObject({
+        assignmentId: reassigned.assignmentId,
+        assignmentVersion: 2,
+        driver: {
+          driverId: "drv-demo-002",
+          registrationStatus: "verified_active",
+          registrationEffectiveUntil: "2026-04-29",
+        },
+      });
+
+      vi.setSystemTime(new Date("2026-04-30T00:00:00.000Z"));
+      expectRegistrationNotActive(() =>
+        service.reassignDispatch({
+          dispatchJobId: dispatch.dispatchJobId,
+          vehicleId: "veh-demo-002",
+          driverId: "drv-demo-002",
+          reasonCode: "operator_reassign",
+        }),
+      );
+    });
+  });
+
   it("persists one route_unresolved anomaly before failing assignment closed", async () => {
     const databaseService = {
       isEnabled: vi.fn(() => true),

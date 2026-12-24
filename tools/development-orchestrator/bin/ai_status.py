@@ -35,19 +35,29 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
 )
-from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
+from control_plane.infra.review_source import (
+    HOLDS as REVIEW_HOLDS,
+    merged_source_independent,
+    task_is_dispatch_eligible_for_agent,
+)
 from control_plane.domain.task_records import implementation_owners, validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
+    ReadyDispatchPolicy,
     acceptance_review_snapshot,
+    acceptance_review_transfer,
     transferable_acceptance,
     claim_snapshot,
     dependencies_satisfied,
     pending_acceptance_review,
+    resolve_dispatch_target,
 )
 from control_plane.domain.unblock_resolution import (  # noqa: E402
+    HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    has_unfinished_unblock_helper,
+    held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
     parent_resume_blocker,
@@ -1944,6 +1954,45 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
+def transferred_acceptance_review(
+    state: dict[str, Any], task: dict[str, Any], reviewer: str, message: str
+) -> dict[str, Any]:
+    """The request that replaces a pending one when its decision moves to another reviewer.
+
+    Everything is read from the locked board and refused before any write. The
+    result is checked with the same calls that later dispatch and launch it.
+    """
+    task_id = task["id"]
+    request = pending_acceptance_review(task)
+    if request is None:
+        raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is acceptance")
+    if not message.strip():
+        raise SystemExit("Acceptance review transfer requires a reason")
+    held = [key for key in ("external_gate", *REVIEW_HOLDS) if task.get(key)]
+    if open_task_blockers(state.get("blockers"), task_id):
+        held.append("an open blocker")
+    if held:
+        raise SystemExit(f"Acceptance review transfer is not allowed while {task_id} is held by {', '.join(held)}")
+    timestamp = iso_now()
+    moved = {**task, "reviewer": reviewer}
+    moved["acceptance_review_request"] = {
+        **request, "reviewer": reviewer, "request_id": uuid.uuid4().hex,
+        "requested_by": "Supervisor", "requested_at": timestamp,
+        "transfer": {"from_reviewer": task["reviewer"], "from_request_id": request["request_id"],
+                     "reason": message, "transferred_by": "Supervisor", "transferred_at": timestamp},
+    }
+    tasks = {str(row.get("id")): row for row in state.get("tasks", [])}
+    decision = resolve_dispatch_target(moved, tasks, ReadyDispatchPolicy())
+    if decision is None or decision.target_agent != reviewer:
+        raise SystemExit(f"Acceptance review transfer cannot be dispatched: {task_id} has an unfinished dependency")
+    if not reviewer_eligible(moved, reviewer):
+        detail = ("not every commit could be attributed (shallow history, fast-forward merge or missing LLM-Agent)"
+                  if merged_source_independent(moved, reviewer, root=ROOT) is None
+                  else "check commits, owners, shared accounts, the recorded handoff and eligibility")
+        raise SystemExit(f"{reviewer} is not proven independent of the merged candidate of {task_id}: {detail}")
+    return moved["acceptance_review_request"]
+
+
 def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 4:
         raise SystemExit("Usage: reassign <task-id> <owner> <reviewer> <message>")
@@ -1987,13 +2036,16 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     )
     if owner_changed and status not in {"backlog", "todo", "in_progress"} and not acceptance_move:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
-    if reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
+    review_transfer = None
+    if reviewer_changed and status == "acceptance":
+        review_transfer = transferred_acceptance_review(state, task, reviewer, message)
+    elif reviewer_changed and status not in {"backlog", "todo", "in_progress", "review"}:
         raise SystemExit(f"Reviewer reassignment is not allowed while {task_id} is {status}")
 
     # Owner changes during review have already been refused above. Even
     # retaining a reviewer outside the old list requires current proof.
     check_review = not owner_changed and (status == "review" or reviewer_changed)
-    if check_review and not reviewer_eligible(task, reviewer):
+    if check_review and not review_transfer and not reviewer_eligible(task, reviewer):
         raise SystemExit("Reviewer conflicts with implementation owner or eligibility")
     validate_task_eligibility({**task, "owner": owner, "reviewer": reviewer}, reviewer_checked=check_review)
     if owner_changed:
@@ -2010,7 +2062,8 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         task["status"] = "todo"
         clear_candidate_evidence(task)
     task["last_update"] = timestamp
-    if not expected or not task.get("next"):
+    # The owner still needs their own note once the moved decision comes back.
+    if not review_transfer and (not expected or not task.get("next")):
         task["next"] = message
     task.setdefault("candidate_lifecycle_version", 1)
 
@@ -2042,6 +2095,10 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
                 "created_at": timestamp,
             }
         )
+    # The activity log cannot be rolled back, so nothing after this may refuse.
+    if review_transfer:
+        _resolve_acceptance_review(task, dict(task["acceptance_review_request"]), "transferred", message)
+        _open_acceptance_review(task, review_transfer, message)
     append_log(
         {
             "ts": timestamp,
@@ -2083,6 +2140,16 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
                 or os.environ.get("TASK_SCOPE_BLOCKER") != open_blocker_fingerprint(state["blockers"], task_id)[0]):
             raise SystemExit("Scope request changed or no longer safe")
         task["write_scopes"].append(path)
+    elif resume_basis == HELD_RECHECK:
+        try:
+            min_age_hours = float(os.environ["TASK_HELD_MIN_AGE_HOURS"])
+        except (KeyError, ValueError):
+            raise SystemExit("Held recheck requires its minimum age") from None
+        if (resume_status != "in_progress" or os.environ.get("TASK_RESUME_HELPER_ID")
+                or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
+                or os.environ.get("TASK_HELD_BLOCKER") != open_blocker_fingerprint(state.get("blockers"), task_id)[0]
+                or not held_recheck_due(state, task, now=datetime.now(timezone.utc), min_age_hours=min_age_hours)):
+            raise SystemExit("Held task changed or is not due for a recheck")
     elif merged_acceptance:
         validate_merged_acceptance_resume(state, task)
     elif resume_basis:
@@ -2180,11 +2247,7 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         or not dependencies_satisfied(task, {str(row.get("id")): row for row in state.get("tasks", [])}, done_statuses)
     ):
         raise SystemExit("Dependencies changed or are no longer complete")
-    if any(
-        isinstance(row, dict) and row.get("task_class") == "unblock"
-        and row.get("helper_parent") == task_id and row.get("status") != "done"
-        for row in state.get("tasks", [])
-    ):
+    if has_unfinished_unblock_helper(state.get("tasks"), task_id):
         raise SystemExit("Merged acceptance resume cannot bypass an unfinished unblock helper")
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
     # Zero or one: with zero nothing is resolved and historical blockers stay
@@ -2429,9 +2492,19 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
         **snapshot, "request_id": uuid.uuid4().hex, "state": "pending",
         "requested_by": actor, "requested_at": iso_now(), "reason": reason, "evidence_ref": evidence_ref,
     }
+    # Whoever holds the seat by transfer still has no approval of their own.
+    previous = task.get("acceptance_review_request")
+    if isinstance(previous, dict) and all(previous.get(key) == value for key, value in snapshot.items()):
+        transfer = acceptance_review_transfer(previous, snapshot["reviewer"])
+        if transfer:
+            request["transfer"] = dict(transfer)
+    _open_acceptance_review(task, request, reason)
+
+
+def _open_acceptance_review(task: dict[str, Any], request: dict[str, Any], message: str) -> None:
     task["acceptance_review_request"] = request
-    append_log({"ts": request["requested_at"], "agent": actor, "type": "acceptance_review_requested",
-                "task_id": task_id, "message": reason, "request": dict(request)})
+    append_log({"ts": request["requested_at"], "agent": current_actor(), "type": "acceptance_review_requested",
+                "task_id": task["id"], "message": message, "request": dict(request)})
 
 
 def _require_pending_acceptance_review(task: dict[str, Any], request_id: str) -> dict[str, Any]:

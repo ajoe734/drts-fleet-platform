@@ -3,6 +3,7 @@ import {
   parseVoiceProviderToolCall,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
+  type VoiceVerificationMethod,
 } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
@@ -11,13 +12,16 @@ import {
   toOpenAiRealtimeGaAudioFormat,
   type NativeVoiceProfile,
   type OpenAiRealtimeGaClientEvent,
+  type OpenAiRealtimeGaInputTranscription,
   type OpenAiRealtimeGaServerEvent,
   type OpenAiRealtimeGaSessionConfig,
 } from "./types";
+import { transcribeAnswer } from "./openai-answer-transcript";
 import {
   getRealtimeVoiceTools,
   RealtimeSharedGateBridge,
 } from "./shared-gate-bridge";
+import { spokenEventPrompt } from "./spoken-event-prompts";
 import type {
   NativeConfirmationInput,
   NativeVoiceToolProposalEvent,
@@ -101,6 +105,15 @@ export interface OpenAiRealtimeDuplexSessionOptions {
    * source yet; a verified wiring is for whichever task first correlates
    * this session with a live `VoiceMediaOutputFence` sequence counter. */
   getPlaybackSequence?: () => number;
+  /** Currently-deliverable identity-verification methods (apps/api's
+   * `availableVoiceIdentityMethods`, surfaced over the wire today via
+   * `VoiceApiClient.admitPbxCall`'s `availableVerificationMethods` field)
+   * this session should advertise via `begin_identity_verification`'s
+   * `method` enum -- narrowed or, if empty, the tool removed entirely; see
+   * `buildProviderToolCatalog`'s own doc (`@drts/contracts`). Omitted
+   * (every composition caller today -- no native-voice provider account is
+   * verified yet, UV-EXEC-027/028) keeps the static enum, unchanged. */
+  availableVerificationMethods?: readonly VoiceVerificationMethod[];
 }
 
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
@@ -129,6 +142,13 @@ export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
  * a bounded-memory guard against protocol replay, not a security boundary. */
 const MAX_TRACKED_EVENT_IDS = 1000;
 
+/** Used for the caller's answer to a confirmation unless the session names
+ * another model. Audio committed as one turn, without VAD. */
+const ANSWER_TRANSCRIPTION: OpenAiRealtimeGaInputTranscription = {
+  model: "gpt-transcribe",
+  languages: ["zh"],
+};
+
 /** Same bounded-memory trade-off as `MAX_TRACKED_EVENT_IDS`, applied to the
  * record of proposed-but-not-yet-settled tool calls `submitToolResult`
  * checks against. */
@@ -137,6 +157,10 @@ const MAX_TRACKED_TOOL_CALLS = 500;
 /** Bounds `utteranceRefs` so `getLatestUtteranceRefs()` reflects only recent
  * causal history for a long-lived call, not its entire lifetime. */
 const MAX_TRACKED_UTTERANCE_REFS = 50;
+
+function confirmationEventId(requestId: string | undefined): string {
+  return `confirm_${requestId}`;
+}
 
 function base64ToBytes(value: string): Uint8Array {
   return new Uint8Array(Buffer.from(value, "base64"));
@@ -185,6 +209,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private readonly seenEventIdSet = new Set<string>();
   private readonly callerLegId: string;
   private readonly getPlaybackSequence: () => number;
+  private readonly availableVerificationMethods:
+    | readonly VoiceVerificationMethod[]
+    | undefined;
   /** Queued application events a transport gap (not yet connected, or
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
@@ -209,8 +236,15 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         arguments?: string;
         ambiguous: boolean;
         signal: AbortSignal;
+        transcript: Promise<string | undefined>;
+        onUnresolved: (() => void) | undefined;
       }
     | undefined;
+  /** The last decision handed out. Kept in memory for this one answer only. */
+  private decided:
+    | { callId: string; transcript: Promise<string | undefined> }
+    | undefined;
+  private transcription: AbortController | undefined;
   private readonly utteranceRefs: NativeVoiceInputUtteranceRef[] = [];
   /** `input_item_id` -> playback-sequence snapshot taken at
    * `input_audio_buffer.speech_started`, consumed at the matching
@@ -275,11 +309,18 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     );
     this.callerLegId = options.callerLegId ?? "";
     this.getPlaybackSequence = options.getPlaybackSequence ?? (() => 0);
+    this.availableVerificationMethods = options.availableVerificationMethods;
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
       instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
-      tools: getRealtimeVoiceTools(),
+      tools: getRealtimeVoiceTools(
+        this.availableVerificationMethods
+          ? {
+              availableVerificationMethods: this.availableVerificationMethods,
+            }
+          : undefined,
+      ),
       audio: {
         input: {
           format: toOpenAiRealtimeGaAudioFormat(profile.inputAudioFormat),
@@ -425,6 +466,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.activeResponseId = null;
     this.interruptedResponseId = null;
     this.confirmation = undefined;
+    this.transcription?.abort();
     this.argumentRecovery = "idle";
     this.correctionAttempted = false;
     this.utteranceRefs.length = 0;
@@ -577,6 +619,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           // transport can never be finalized against the next one's items.
           this.activeResponseId = null;
           this.interruptedResponseId = null;
+          this.transcription?.abort();
           this.pendingUtteranceStarts.clear();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
@@ -621,6 +664,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     // into the next connect()'s fresh session either.
     this.activeResponseId = null;
     this.interruptedResponseId = null;
+    this.transcription?.abort();
     this.pendingUtteranceStarts.clear();
     try {
       transport.close(1000, "transport_error");
@@ -657,14 +701,21 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.sendClientEvent({ type: "input_audio_buffer.clear" });
   }
 
-  requestResponse(): void {
+  requestResponse(promptRef?: string): void {
     this.assertNotTerminated();
     this.sendClientEvent({
       type: "response.create",
       response: {
+        ...(promptRef ? { metadata: { prompt_ref: promptRef } } : {}),
         output_modalities: ["audio"],
         instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
-        tools: getRealtimeVoiceTools(),
+        tools: getRealtimeVoiceTools(
+          this.availableVerificationMethods
+            ? {
+                availableVerificationMethods: this.availableVerificationMethods,
+              }
+            : undefined,
+        ),
       },
     });
   }
@@ -709,8 +760,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   requestConfirmationDecision(
     input: NativeConfirmationInput,
     signal: AbortSignal,
+    onUnresolved?: () => void,
   ): void {
     signal.throwIfAborted();
+    const main = this.transport;
     if (
       !this.isConnected() ||
       this.sessionConfig.audio?.input?.format.type !== "audio/pcmu" ||
@@ -718,22 +771,38 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     ) {
       throw new Error("Confirmation requires a connected G.711 caller input");
     }
+    this.transcription?.abort();
+    const transcription = (this.transcription = new AbortController());
     const request = {
       generation: this.connectGeneration,
       requestId: input.requestId,
       signal,
       ambiguous: false,
+      onUnresolved,
+      // The model below hears the same audio, but its arguments cannot vouch
+      // for what was said in it.
+      transcript: transcribeAnswer(
+        () => {
+          const transport = this.transportFactory(
+            this.url,
+            this.buildHeaders(),
+          );
+          if (transport === main)
+            throw new Error("Expected a separate transcription connection");
+          return transport;
+        },
+        input.audio,
+        this.sessionConfig.audio.input.transcription ?? ANSWER_TRANSCRIPTION,
+        AbortSignal.any([signal, transcription.signal]),
+      ),
     };
     this.confirmation = request;
-    signal.addEventListener(
-      "abort",
-      () => {
-        if (this.confirmation === request) this.confirmation = undefined;
-      },
-      { once: true },
-    );
+    signal.addEventListener("abort", () => this.unresolved(request), {
+      once: true,
+    });
     this.sendClientEvent({
       type: "response.create",
+      event_id: confirmationEventId(input.requestId),
       response: {
         // Only this audio is input. Write the function call to the normal
         // conversation so submitToolResult can deliver its matching output.
@@ -756,6 +825,24 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         tool_choice: "required",
       },
     });
+  }
+
+  /** Drops a judgment that can no longer produce a decision. */
+  private unresolved(request: OpenAiRealtimeDuplexSession["confirmation"]) {
+    if (!request || this.confirmation !== request) return;
+    this.confirmation = undefined;
+    request.onUnresolved?.();
+  }
+
+  async confirmationTranscript(callId: string): Promise<string | undefined> {
+    return this.decided?.callId === callId
+      ? this.decided.transcript
+      : undefined;
+  }
+
+  relayConfirmationResult(result: VoiceToolExecutionResult): void {
+    this.assertNotTerminated();
+    this.sendUserText(`[CONFIRMATION_RESULT] ${JSON.stringify(result)}`);
   }
 
   /** Delivers `result` for `callId` at most once, and only while `callId`
@@ -825,25 +912,29 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   appendApplicationEvent(event: DurableApplicationEvent): void {
     this.assertNotTerminated();
     if (this.applicationEventsPaused) return;
+    const prompt = spokenEventPrompt(event.event_type);
     if (!this.transport) {
-      this.pendingApplicationEvents.push(event);
+      // A prompt to speak now is no durable fact. Never replay it later.
+      if (!prompt) this.pendingApplicationEvents.push(event);
       return;
     }
-    this.sendApplicationEventNow(event);
+    if (prompt) this.sendUserText(prompt);
+    else this.sendApplicationEventNow(event);
   }
 
   private sendApplicationEventNow(event: DurableApplicationEvent): void {
+    this.sendUserText(
+      `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
+    );
+  }
+
+  private sendUserText(text: string): void {
     this.sendClientEvent({
       type: "conversation.item.create",
       item: {
         type: "message",
         role: "user",
-        content: [
-          {
-            type: "input_text",
-            text: `[APPLICATION_EVENT:${event.event_type}] ${JSON.stringify(event.public_projection)}`,
-          },
-        ],
+        content: [{ type: "input_text", text }],
       },
     });
   }
@@ -901,6 +992,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.transcription?.abort();
     const transport = this.transport;
     this.transport = undefined;
     this.sessionReady = false;
@@ -1120,7 +1212,12 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         this.activeResponseId = responseId;
         this.interruptedResponseId = null;
         this.knownResponseIds.add(responseId);
-        this.emit({ kind: "response_started", responseId });
+        const promptRef = event.response.metadata?.prompt_ref;
+        this.emit({
+          kind: "response_started",
+          responseId,
+          ...(promptRef ? { promptRef } : {}),
+        });
         return;
       }
       case "response.output_audio.delta": {
@@ -1257,7 +1354,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         this.interruptedResponseId = null;
         const pending = this.confirmation;
         if (pending && pending.responseId === responseId) {
-          this.confirmation = undefined;
           const proposal = pending.proposal;
           const output = event.response.output;
           if (
@@ -1277,6 +1373,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             pending.generation === this.connectGeneration &&
             !pending.signal.aborted
           ) {
+            this.confirmation = undefined;
+            this.decided = {
+              callId: proposal.callId,
+              transcript: pending.transcript,
+            };
             this.trackPendingToolCall(proposal.callId);
             this.emit({
               ...proposal,
@@ -1285,7 +1386,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
                 pending.generation === this.connectGeneration &&
                 !pending.signal.aborted,
             });
-          }
+          } else this.unresolved(pending);
         }
         if (event.response.status === "cancelled") {
           this.emit({ kind: "cancelled", responseId });
@@ -1319,11 +1420,18 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         return;
       }
       case "error": {
+        const pending = this.confirmation;
         this.emit({
           kind: "error",
           code: event.error.code ?? event.error.type,
           message: event.error.message,
         });
+        // The judgment was never started. Do not wait for its deadline.
+        if (
+          pending?.responseId === undefined &&
+          event.error.event_id === confirmationEventId(pending?.requestId)
+        )
+          this.unresolved(pending);
         return;
       }
       case "input_audio_buffer.speech_started":

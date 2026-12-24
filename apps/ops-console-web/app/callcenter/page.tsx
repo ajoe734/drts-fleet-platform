@@ -55,7 +55,11 @@ import type {
   UiHealthEnvelope,
   UiRefreshMetadata,
 } from "@drts/contracts";
-import { CALL_TYPES, COMPLAINT_CATEGORIES } from "@drts/contracts";
+import {
+  CALL_TYPES,
+  COMPLAINT_CATEGORIES,
+  compareCallbackDeadlines,
+} from "@drts/contracts";
 import { createIdempotencyKey } from "@drts/api-client";
 import { getOpsClient } from "@/lib/api-client";
 import { voiceCallbackCopy } from "./voice-callbacks/translations";
@@ -981,11 +985,12 @@ function isRefreshStale(refresh: UiRefreshMetadata) {
 }
 
 function formatRelativeDeadline(
-  value: string,
+  value: string | null,
   t: (key: string, params?: Record<string, string | number>) => string,
 ) {
+  if (value === null) return "—";
   const deltaMinutes = Math.round(
-    (new Date(value).getTime() - Date.now()) / (1000 * 60),
+    (Date.parse(value) - Date.now()) / (1000 * 60),
   );
 
   if (deltaMinutes >= 0) {
@@ -1382,9 +1387,8 @@ export default function CallcenterPage() {
         (session as ExtendedCallSessionRecord).aiMetadata?.exceptionDetails,
       ),
   );
-  const callbackQueue = [...callbacks].sort(
-    (left, right) =>
-      new Date(left.dueAt).getTime() - new Date(right.dueAt).getTime(),
+  const callbackQueue = [...callbacks].sort((left, right) =>
+    compareCallbackDeadlines(left.dueAt, right.dueAt),
   );
   const filteredCallbackQueue = callbackQueue.filter((callback) => {
     if (!deferredQuery) {

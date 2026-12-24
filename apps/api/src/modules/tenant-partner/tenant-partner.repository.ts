@@ -44,6 +44,18 @@ export class TenantMasterDirectoryOwnershipConflict extends Error {
   }
 }
 
+/**
+ * The stored tenant user is no longer the version the caller loaded. `current`
+ * is the row as locked by the failed attempt, or null when it no longer exists.
+ */
+export class TenantUserRoleStaleWriteError extends Error {
+  readonly name = "TenantUserRoleStaleWriteError";
+
+  constructor(readonly current: TenantUserRoleRecord | null) {
+    super("The tenant user changed after it was loaded.");
+  }
+}
+
 type JsonRecordRow = {
   record: unknown;
 };
@@ -1802,6 +1814,49 @@ export class TenantPartnerRepository {
         changes.webhookEndpoints ?? [],
       ),
     ]);
+  }
+
+  /**
+   * Entry point for every change to an existing tenant user's role or status.
+   * Locks all users of the tenant until the caller's transaction ends, so two
+   * changes cannot both count the other's admin as the remaining one, and fails
+   * when the stored user is not the version the caller loaded. Build the new
+   * record from `current`, check it against `tenantUsers`, then write it with
+   * `persistIdentityGovernanceChanges` on the same executor.
+   */
+  async lockTenantUserForRoleChange(
+    executor: TenantPartnerQueryExecutor,
+    loaded: TenantUserRoleRecord,
+  ) {
+    const result = await executor.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM admin.phase1_tenant_user_roles
+        WHERE tenant_id = $1
+        ORDER BY user_id
+        FOR UPDATE
+      `,
+      [loaded.tenantId],
+    );
+    const tenantUsers = result.rows.map((row) =>
+      this.parseRecord<TenantUserRoleRecord>(
+        row.record,
+        "admin.phase1_tenant_user_roles",
+      ),
+    );
+    const current =
+      tenantUsers.find((user) => user.userId === loaded.userId) ?? null;
+    // Compare the record's own text. Migrations write updatedAt with
+    // microseconds, which the timestamptz column loses once it becomes a Date.
+    if (
+      !current ||
+      current.updatedAt !== loaded.updatedAt ||
+      current.roleCode !== loaded.roleCode ||
+      current.status !== loaded.status
+    ) {
+      throw new TenantUserRoleStaleWriteError(current);
+    }
+    return { current, tenantUsers };
   }
 
   async withTransaction<T>(work: (executor: PoolClient) => Promise<T>) {

@@ -216,7 +216,9 @@ function capture(
           tool_calls_observed: [],
           domain_receipts_verified: receipts.map((r) => r.receipt_id),
           media_and_handoff_verified: "synthetic closure",
-          negative_assertions_checked: spec.negative_cases,
+          negative_assertions_checked: spec.negative_cases.map(
+            (_, index) => `negative_${index + 1}=pass`,
+          ),
           discrepancies: [] as string[],
         },
         reviewer: {
@@ -623,4 +625,132 @@ describe("evt_a08_drill → evt_a08_audit", () => {
         }),
     ],
   ]);
+});
+
+describe("observed_effects.negative_assertions_checked", () => {
+  const cases = [
+    [0, "VA-A07"],
+    [1, "VA-A08"],
+  ] as const;
+
+  it("accepts formal negative_N=pass entries regardless of order with no pass credit", () => {
+    const input = capture();
+    for (const [index] of cases) {
+      input.records[index]!.observed_effects.negative_assertions_checked = [
+        "negative_2=pass",
+        "negative_1=pass",
+      ];
+    }
+    const results = reconcileReleaseEvidence(
+      input.records,
+      input.pins,
+      input.store,
+    );
+    expect(results.map((r) => r.issues)).toEqual([[], []]);
+    expect(results.every((r) => r.full_acceptance_pass_credit === false)).toBe(
+      true,
+    );
+  });
+
+  const counterexamples: [
+    string,
+    (caseId: (typeof cases)[number][1]) => string[],
+  ][] = [
+    ["arbitrary prose", () => ["arbitrary negative assertion note"]],
+    [
+      "legacy cases-86 negative_cases prose",
+      (caseId) =>
+        catalog.cases.find((c) => c.case_id === caseId)!.negative_cases.slice(),
+    ],
+    ["missing negative_2", () => ["negative_1=pass"]],
+    ["missing negative_1", () => ["negative_2=pass"]],
+    [
+      "duplicate key replacing missing key",
+      () => ["negative_1=pass", "negative_1=pass"],
+    ],
+    [
+      "duplicate pass",
+      () => ["negative_1=pass", "negative_1=pass", "negative_2=pass"],
+    ],
+    [
+      "duplicate fail before pass",
+      () => ["negative_1=fail", "negative_1=pass", "negative_2=pass"],
+    ],
+    [
+      "duplicate pass before fail",
+      () => ["negative_1=pass", "negative_2=pass", "negative_1=fail"],
+    ],
+    [
+      "out-of-range key negative_3",
+      () => ["negative_1=pass", "negative_2=pass", "negative_3=pass"],
+    ],
+    ["unknown key negative_99", () => ["negative_99=pass", "negative_2=pass"]],
+    [
+      "zero-indexed key negative_0",
+      () => ["negative_0=pass", "negative_1=pass"],
+    ],
+    [
+      "case-prefixed key",
+      (caseId) => [`${caseId}_negative_1=pass`, "negative_2=pass"],
+    ],
+    ["negative_1=fail", () => ["negative_1=fail", "negative_2=pass"]],
+    ["negative_2=fail", () => ["negative_1=pass", "negative_2=fail"]],
+    ["negative_1=not_run", () => ["negative_1=not_run", "negative_2=pass"]],
+    ["key with trailing space", () => ["negative_1 =pass", "negative_2=pass"]],
+    ["empty value", () => ["negative_1=", "negative_2=pass"]],
+    ["empty key", () => ["=pass", "negative_2=pass"]],
+    ["blank entry", () => ["   ", "negative_2=pass"]],
+    ["uppercase value PASS", () => ["negative_1=PASS", "negative_2=pass"]],
+    ["value failed", () => ["negative_1=failed", "negative_2=pass"]],
+    ["value true", () => ["negative_1=true", "negative_2=pass"]],
+  ];
+
+  describe.each(cases)("case %s (%s)", (index, caseId) => {
+    it.each(counterexamples)("rejects %s", (_label, build) => {
+      const input = capture();
+      input.records[index]!.observed_effects.negative_assertions_checked =
+        build(caseId);
+      expect(recordErrors(input.records[index])).toEqual([]);
+      const results = reconcileReleaseEvidence(
+        input.records,
+        input.pins,
+        input.store,
+      );
+      expect(results[index]!.issues).toEqual([
+        "observed_effects.negative_assertions_checked",
+      ]);
+      expect(results[1 - index]!.issues).toEqual([]);
+      expect(
+        results.every((r) => r.full_acceptance_pass_credit === false),
+      ).toBe(true);
+    });
+
+    it("rejects empty negative_assertions_checked array via schema", () => {
+      const input = capture();
+      input.records[index]!.observed_effects.negative_assertions_checked = [];
+      const results = reconcileReleaseEvidence(
+        input.records,
+        input.pins,
+        input.store,
+      );
+      expect(results[index]!.issues).toEqual([
+        "record/observed_effects/negative_assertions_checked/minItems",
+      ]);
+      expect(results[1 - index]!.issues).toEqual([]);
+      expect(
+        results.every((r) => r.full_acceptance_pass_credit === false),
+      ).toBe(true);
+    });
+  });
+
+  it("keeps observed_effects and reviewer timing issues distinct", () => {
+    const input = capture();
+    input.records[0]!.observed_effects.dialogue_summary = " ";
+    input.records[1]!.observed_effects.media_and_handoff_verified = " ";
+    expect(check(input)).toEqual([["observed_effects"], ["observed_effects"]]);
+
+    const timed = capture();
+    timed.records[0]!.reviewer.reviewed_at = at(15);
+    expect(check(timed)).toEqual([["reviewer"], []]);
+  });
 });

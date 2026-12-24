@@ -14,6 +14,7 @@ import type {
   VoiceControlOwner,
   VoiceToolExecutionRequest,
   VoiceToolExecutionResult,
+  VoiceVerificationMethod,
 } from "@drts/contracts";
 import type { WorkloadIdentityTokenSource } from "./workload-identity-token-source";
 import type {
@@ -499,6 +500,19 @@ export interface AssistTranscriptSegmentInput {
   startedAt?: string | null;
 }
 
+/** Resolves a Voice API endpoint path against `baseUrl` while preserving any
+ * base path prefix (e.g. `/api`, where `apps/api` mounts its routes).
+ * `new URL("/callcenter/…", "https://host/api")` alone resolves against the
+ * origin and drops `/api`. */
+export function resolveVoiceApiUrl(baseUrl: string, path: string): URL {
+  const base = new URL(baseUrl);
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const url = new URL(normalizedPath, base);
+  const basePath = base.pathname.replace(/\/+$/, "");
+  url.pathname = `${basePath}${url.pathname}`;
+  return url;
+}
+
 export class VoiceApiClient {
   constructor(
     private readonly config: VoiceApiClientConfig,
@@ -753,6 +767,17 @@ export class VoiceApiClient {
      * provider leg right now. */
     recordingEligible: boolean;
     recordingNotice?: PbxRecordingNoticeAsset;
+    /** apps/api's `VoicePbxAdmissionService.admitCall` own live
+     * `availableVoiceIdentityMethods`-equivalent check (currently: whether
+     * the passenger-app SMS adapter is configured), re-derived fresh on
+     * every admission, never cached from a prior call. A realtime duplex
+     * session's `availableVerificationMethods` option -- threaded into
+     * `getRealtimeVoiceTools`/`buildProviderToolCatalog` -- is the
+     * intended consumer once a caller resolves this per-call, before
+     * constructing that call's session (no composition caller does so
+     * yet; no native-voice provider account is verified in any
+     * environment today, UV-EXEC-027/028). */
+    availableVerificationMethods: readonly VoiceVerificationMethod[];
   }> {
     // Use the same provider-call key as the API admission ledger.
     const idempotencyKey = createHash("sha256")
@@ -1497,7 +1522,7 @@ export class VoiceApiClient {
       signal?.throwIfAborted();
       response = await this.raceAgainstAbort(
         signal,
-        fetchImpl(new URL(path, this.config.baseUrl), {
+        fetchImpl(resolveVoiceApiUrl(this.config.baseUrl, path), {
           method,
           headers: {
             "content-type": "application/json",

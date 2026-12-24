@@ -37,14 +37,42 @@ const ALLOWED_OUTCOMES = new Set([
   "error",
   "unknown",
 ]);
-const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{2,64}$/;
+// Starts with a letter, so a bare number (a phone, a PIN) is never a code.
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/** The only form in which an API error code may reach an observation. */
+export function isSafeErrorCode(value) {
+  return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value);
+}
+
+/** Hash of one id inside a JSON body; undefined when it is absent. */
+function hashIdFromBody(bodyText, readId) {
+  try {
+    return hashOpaqueId(readId(JSON.parse(bodyText)));
+  } catch {
+    return undefined;
+  }
+}
+
+/** `error.code` of apps/api's error envelope; undefined unless it is safe. */
+function errorCodeFromBody(bodyText) {
+  try {
+    const code = JSON.parse(bodyText).error.code;
+    return isSafeErrorCode(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Classifies a first-party Voice API path into a fixed allowlisted category.
  * Never returns raw session/handoff/confirmation IDs in plain text.
  */
-export function classifyVoiceApiEndpoint(method, pathname) {
+export function classifyVoiceApiEndpoint(method, requestPathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
+  // apps/api serves these routes under its global `api` prefix. A worker may
+  // send it or leave it to the proxy; both are classified alike.
+  const pathname = String(requestPathname).replace(/^\/api(?=\/)/, "");
   if (
     normalizedMethod === "POST" &&
     pathname === "/callcenter/voice/pbx/admissions"
@@ -273,10 +301,7 @@ export function projectToolExecutionObservation({
 
     const rawErrorCode =
       payload?.error_code ?? payload?.errorCode ?? resJson?.error?.code ?? null;
-    if (
-      typeof rawErrorCode === "string" &&
-      SAFE_ERROR_CODE_RE.test(rawErrorCode)
-    ) {
+    if (isSafeErrorCode(rawErrorCode)) {
       errorCode = rawErrorCode;
     }
 
@@ -399,7 +424,8 @@ export function createApiObserverCore({
   onBeforeDelayedResponse = null,
   fetchImpl = fetch,
 }) {
-  const upstreamOrigin = new URL(upstreamBaseUrl);
+  const upstreamBase = new URL(upstreamBaseUrl);
+  const upstreamBasePath = upstreamBase.pathname.replace(/\/+$/, "");
   const observations = [];
   let shaMismatchDetected = false;
   let lastObservedApiSha = "absent_or_invalid";
@@ -435,13 +461,22 @@ export function createApiObserverCore({
 
     try {
       const urlObj = new URL(url ?? "/", "http://127.0.0.1");
-      const targetUrl = new URL(
-        `${urlObj.pathname}${urlObj.search}`,
-        upstreamOrigin,
-      );
+      // Keep the upstream's own path (apps/api's `/api`). A worker whose base
+      // URL already names it sends it itself, so it is never added twice.
+      const targetPath = urlObj.pathname.startsWith(`${upstreamBasePath}/`)
+        ? urlObj.pathname
+        : `${upstreamBasePath}${urlObj.pathname}`;
+      const targetUrl = new URL(`${targetPath}${urlObj.search}`, upstreamBase);
       const classification = classifyVoiceApiEndpoint(method, urlObj.pathname);
       const reqBody = Buffer.isBuffer(body) ? body : Buffer.from(body ?? "");
       const reqBodyText = reqBody.toString("utf8");
+
+      // Ties an admission to the call it is for, whichever case is active when
+      // it arrives.
+      const providerCallHash =
+        classification.kind === "pbx_admission"
+          ? hashIdFromBody(reqBodyText, (body) => body.providerCallId)
+          : undefined;
 
       const reqMeta =
         classification.kind === "tool_execution"
@@ -458,8 +493,27 @@ export function createApiObserverCore({
               ...(classification.session_id
                 ? { session_sha256: hashOpaqueId(classification.session_id) }
                 : {}),
+              ...(providerCallHash
+                ? { provider_call_sha256: providerCallHash }
+                : {}),
             };
       onRequest(reqMeta);
+
+      // An admission that never got a usable upstream answer. Other endpoints
+      // stay unreported: tool rows feed the duplicate-dispatch verdicts.
+      const reportAdmissionFailure = (failure, upstreamStatusCode) => {
+        if (classification.kind !== "pbx_admission") return;
+        const obs = {
+          ...reqMeta,
+          admission_failure: failure,
+          ...(upstreamStatusCode === undefined
+            ? {}
+            : { upstream_status_code: upstreamStatusCode }),
+          elapsed_ms: Date.now() - startedAt,
+        };
+        observations.push(obs);
+        onObservation(obs);
+      };
 
       // Forward headers untouched (including real OIDC Authorization), dropping hop-by-hop headers.
       const forwardHeaders = {};
@@ -476,6 +530,7 @@ export function createApiObserverCore({
       }
 
       let upstreamRes;
+      let resBytes;
       try {
         upstreamRes = await fetchImpl(targetUrl, {
           method,
@@ -483,7 +538,10 @@ export function createApiObserverCore({
           body: method === "GET" || method === "HEAD" ? undefined : reqBody,
           redirect: "manual",
         });
+        // A connection lost mid-body is as unusable as one never made.
+        resBytes = Buffer.from(await upstreamRes.arrayBuffer());
       } catch {
+        reportAdmissionFailure("upstream_unreachable");
         return {
           statusCode: 502,
           headers: { "content-type": "application/json" },
@@ -493,7 +551,6 @@ export function createApiObserverCore({
         };
       }
 
-      const resBytes = Buffer.from(await upstreamRes.arrayBuffer());
       const elapsedMs = Date.now() - startedAt;
 
       const headerSha = upstreamRes.headers.get("x-drts-candidate-sha");
@@ -507,6 +564,12 @@ export function createApiObserverCore({
       }
       if (!shaCheck.ok) {
         shaMismatchDetected = true;
+        reportAdmissionFailure(
+          shaCheck.observed_sha === "absent_or_invalid"
+            ? "candidate_version_absent"
+            : "candidate_version_mismatch",
+          upstreamRes.status,
+        );
         return {
           statusCode: 503,
           headers: { "content-type": "application/json" },
@@ -514,6 +577,20 @@ export function createApiObserverCore({
             JSON.stringify({ error: "api_candidate_sha_mismatch" }),
           ),
         };
+      }
+
+      let admittedSessionHash;
+      let admissionErrorCode;
+      if (classification.kind === "pbx_admission") {
+        const resBodyText = resBytes.toString("utf8");
+        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+          admittedSessionHash = hashIdFromBody(
+            resBodyText,
+            (body) => body.data.sessionId ?? body.data.session_id,
+          );
+        } else {
+          admissionErrorCode = errorCodeFromBody(resBodyText);
+        }
       }
 
       const obs =
@@ -540,6 +617,13 @@ export function createApiObserverCore({
               ...(classification.http_method
                 ? { http_method: classification.http_method }
                 : {}),
+              ...(providerCallHash
+                ? { provider_call_sha256: providerCallHash }
+                : {}),
+              ...(admittedSessionHash
+                ? { admitted_session_sha256: admittedSessionHash }
+                : {}),
+              ...(admissionErrorCode ? { error_code: admissionErrorCode } : {}),
             };
 
       const fixture =
@@ -579,7 +663,15 @@ export function createApiObserverCore({
       const responseHeaders = {};
       upstreamRes.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
-        if (lower === "transfer-encoding" || lower === "content-length") return;
+        // fetch() already decoded resBytes; a caller told otherwise would try
+        // to decode them again.
+        if (
+          lower === "transfer-encoding" ||
+          lower === "content-encoding" ||
+          lower === "content-length"
+        ) {
+          return;
+        }
         responseHeaders[key] = value;
       });
       responseHeaders["content-length"] = String(resBytes.byteLength);

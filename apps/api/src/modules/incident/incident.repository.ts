@@ -1,9 +1,6 @@
 import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 
-import type {
-  IncidentRecord,
-  IncidentTimelineEntry,
-} from "@drts/contracts";
+import type { IncidentRecord, IncidentTimelineEntry } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
 import { ApiRequestError } from "../../common/api-envelope";
@@ -206,7 +203,9 @@ export class IncidentRepository {
     prepare: (current: IncidentRecord | null) => {
       changes: PersistIncidentChanges;
       options?: PersistIncidentOptions;
-      publish: (actual?: IncidentRecord) => T;
+      /** Runs after COMMIT. `holdCreated` is true only when this commit
+       * inserted the driver hold row; replays, extensions and lifts are false. */
+      publish: (actual?: IncidentRecord, holdCreated?: boolean) => T;
     },
   ): Promise<T> {
     const client = await this.databaseService!.connect();
@@ -251,7 +250,12 @@ export class IncidentRepository {
         client,
       );
       await client.query("COMMIT");
-      return plan.publish(persisted?.incidents[0]);
+      const actual = persisted?.incidents[0];
+      return plan.publish(
+        actual,
+        actual !== undefined &&
+          persisted?.newHolds?.includes(actual.incidentId) === true,
+      );
     } catch (error) {
       try {
         await client.query("ROLLBACK");
@@ -268,7 +272,10 @@ export class IncidentRepository {
     changes: PersistIncidentChanges,
     options?: PersistIncidentOptions,
     executor: Pick<DatabaseService, "query"> = this.databaseService!,
-  ): Promise<{ incidents: IncidentRecord[]; newClaims: string[] } | undefined> {
+  ): Promise<
+    | { incidents: IncidentRecord[]; newClaims: string[]; newHolds?: string[] }
+    | undefined
+  > {
     if (!this.isEnabled()) {
       return {
         incidents: [...(changes.incidents ?? [])],
@@ -278,6 +285,7 @@ export class IncidentRepository {
 
     const persistedIncidents: IncidentRecord[] = [];
     const newClaims: string[] = [];
+    const newHolds: string[] = [];
     const assignmentOnly = new Set(options?.assignmentOnlyIncidentIds ?? []);
     const writes: Promise<unknown>[] = [];
     const assignIntent = new Set(options?.assignIntentIncidentIds ?? []);
@@ -429,8 +437,9 @@ export class IncidentRepository {
 
     for (const entry of changes.suppressions ?? []) {
       writes.push(
-        executor.query(
-          `
+        executor
+          .query<{ inserted: boolean }>(
+            `
             INSERT INTO ops.phase1_driver_matching_suppressions (
               source_incident_id, driver_id, active, reason_code,
               expires_at, lifted_at, updated_at, record
@@ -443,23 +452,28 @@ export class IncidentRepository {
               lifted_at = EXCLUDED.lifted_at,
               updated_at = EXCLUDED.updated_at,
               record = EXCLUDED.record
+            RETURNING (xmax = 0) AS inserted
           `,
-          [
-            entry.incidentId,
-            entry.driverId,
-            entry.suppression.active,
-            entry.suppression.reasonCode,
-            entry.suppression.expiresAt,
-            entry.suppression.liftedAt,
-            entry.updatedAt,
-            JSON.stringify(toPersistedSuppressionJsonb(entry.suppression)),
-          ],
-        ),
+            [
+              entry.incidentId,
+              entry.driverId,
+              entry.suppression.active,
+              entry.suppression.reasonCode,
+              entry.suppression.expiresAt,
+              entry.suppression.liftedAt,
+              entry.updatedAt,
+              JSON.stringify(toPersistedSuppressionJsonb(entry.suppression)),
+            ],
+          )
+          .then((result) => {
+            if (result?.rows[0]?.inserted === true)
+              newHolds.push(entry.incidentId);
+          }),
       );
     }
 
     await Promise.all(writes);
-    return { incidents: persistedIncidents, newClaims };
+    return { incidents: persistedIncidents, newClaims, newHolds };
   }
 
   /** A row lock arbitrates actual durable ownership. No full-record snapshot
@@ -737,6 +751,23 @@ export class IncidentRepository {
           "ops.phase1_incidents",
         )
       : null;
+  }
+
+  /** Durable state of one incident's matching hold, bypassing replica memory. */
+  async loadSuppression(
+    incidentId: string,
+  ): Promise<PersistedDriverMatchingSuppression | null> {
+    if (!this.isEnabled()) return null;
+    const result =
+      await this.databaseService!.query<PersistedSuppressionRowInput>(
+        `
+          SELECT source_incident_id, driver_id, active, reason_code, expires_at, lifted_at, updated_at, record
+          FROM ops.phase1_driver_matching_suppressions
+          WHERE source_incident_id = $1
+        `,
+        [incidentId],
+      );
+    return result.rows[0] ? parsePersistedSuppressionRow(result.rows[0]) : null;
   }
 
   /** Append a Fleet reply on the original Incident row; preserve the first receipt. */

@@ -8,7 +8,9 @@ import type {
   VoiceResolvedLocation,
 } from "@drts/contracts";
 
+import type { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import type { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import type {
   VoiceBookingRepository,
   VoiceProposalRecord,
@@ -79,7 +81,9 @@ function makeResolvedStop(
   };
 }
 
-function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord {
+function makeOrder(
+  overrides: Partial<OwnedOrderRecord> = {},
+): OwnedOrderRecord {
   const now = new Date().toISOString();
   const validUntil = new Date(Date.now() + 600_000).toISOString();
   const pickupStop = makeResolvedStop(
@@ -108,7 +112,7 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
     dispatchSemantics: "realtime",
     businessDispatchSubtype: null,
     serviceProductCode: "taxi_realtime",
-    status: "driver_accepted",
+    status: "created",
     aggregateVersion: 3,
     timingMode: "on_demand",
     pickup: { address: "台北車站東三門", lat: 25.0478, lng: 121.5191 },
@@ -117,8 +121,8 @@ function makeOrder(overrides: Partial<OwnedOrderRecord> = {}): OwnedOrderRecord 
     passenger: { name: "王小明", phone: "0912345678" },
     cancelableUntil: null,
     scheduledPickupAt: null,
-    assignedVehicleId: "veh-1",
-    dispatchTicketId: "disp-1",
+    assignedVehicleId: null,
+    dispatchTicketId: null,
     cancelReason: null,
     runtimeProfileCode: "ordinary_taxi",
     luggageCount: 0,
@@ -185,6 +189,18 @@ function makeChangeHarness(options: {
 }) {
   let currentOrder = options.initialOrder;
   const proposals = new Map<string, VoiceProposalRecord>();
+  const applicationEvents: Record<string, unknown>[] = [];
+  const vehicleEligibility = new VehicleEligibilityService({} as never);
+  const makeTx = () =>
+    ({
+      query: vi.fn(async () => ({
+        command: "SELECT",
+        oid: 0,
+        fields: [],
+        rows: [],
+        rowCount: 0,
+      })),
+    }) as unknown as VoiceQueryExecutor;
 
   const setOrder = (next: OwnedOrderRecord) => {
     currentOrder = next;
@@ -192,6 +208,9 @@ function makeChangeHarness(options: {
 
   const repository = {
     isEnabled: () => false,
+    withTransaction: vi.fn(
+      async <T>(fn: (tx: VoiceQueryExecutor) => Promise<T>) => fn(makeTx()),
+    ),
     findSessionById: vi.fn(
       async () =>
         ({
@@ -199,6 +218,9 @@ function makeChangeHarness(options: {
           callId: "call-chg-1",
           resourceScopeId: SCOPE_ID,
           conversationMode: "active",
+          leaseEpoch: 1,
+          controlOwner: "ai",
+          dialogState: "active",
         }) as VoiceSessionRecord,
     ),
     findResourceScopeById: vi.fn(async () => ({
@@ -206,6 +228,7 @@ function makeChangeHarness(options: {
       resourceScopeId: SCOPE_ID,
       brandId: "brand-1",
       version: 1,
+      status: "active",
       runtimeMapping: {},
     })),
     listSessionIntents: vi.fn(async () => [
@@ -244,23 +267,45 @@ function makeChangeHarness(options: {
     }),
     bindIntentResource: vi.fn(async () => undefined),
     upsertCallResourceLink: vi.fn(async () => undefined),
-    appendApplicationEvent: vi.fn(async () => undefined),
+    listApplicationEvents: vi.fn(async () => [...applicationEvents]),
+    appendApplicationEvent: vi.fn(
+      async (
+        input: Record<string, unknown>,
+        _executor?: VoiceQueryExecutor,
+        beforeInsert?: (tx: VoiceQueryExecutor) => Promise<void>,
+      ) => {
+        if (beforeInsert) await beforeInsert(makeTx());
+        const record = {
+          ...input,
+          eventSequence: applicationEvents.length + 1,
+        };
+        applicationEvents.push(record);
+        return record;
+      },
+    ),
   } as unknown as VoiceBookingRepository;
 
   const getOrderForRead = vi.fn(async () => currentOrder);
   const cancelOwnedOrder =
     options.cancelOwnedOrder ??
-    vi.fn(async (orderId: string, _input: unknown, _actor: unknown, opts?: { verifyAggregatePrecondition?: (o: OwnedOrderRecord) => void }) => {
-      opts?.verifyAggregatePrecondition?.(currentOrder);
-      const next: OwnedOrderRecord = {
-        ...currentOrder,
-        orderId,
-        status: "cancelled",
-        aggregateVersion: (currentOrder.aggregateVersion ?? 1) + 1,
-      };
-      currentOrder = next;
-      return next;
-    });
+    vi.fn(
+      async (
+        orderId: string,
+        _input: unknown,
+        _actor: unknown,
+        opts?: { verifyAggregatePrecondition?: (o: OwnedOrderRecord) => void },
+      ) => {
+        opts?.verifyAggregatePrecondition?.(currentOrder);
+        const next: OwnedOrderRecord = {
+          ...currentOrder,
+          orderId,
+          status: "cancelled",
+          aggregateVersion: (currentOrder.aggregateVersion ?? 1) + 1,
+        };
+        currentOrder = next;
+        return next;
+      },
+    );
   const commitVoiceOrderMutation =
     options.commitVoiceOrderMutation ??
     vi.fn(
@@ -322,6 +367,7 @@ function makeChangeHarness(options: {
     ),
   };
 
+  const confirmationTx = makeTx();
   const confirmation = {
     respondToProposalConfirmation: vi.fn(
       async (input: {
@@ -333,19 +379,7 @@ function makeChangeHarness(options: {
         ) => Promise<void>;
       }) => {
         const stored = proposals.get(input.proposalRef)!;
-        await input.onConfirmed(
-          {
-            query: vi.fn(async () => ({
-              command: "SELECT",
-              oid: 0,
-              fields: [],
-              rows: [],
-              rowCount: 0,
-            })),
-          } as unknown as VoiceQueryExecutor,
-          stored,
-          "conf-1",
-        );
+        await input.onConfirmed(confirmationTx, stored, "conf-1");
         return {
           ok: true as const,
           status: "accepted" as const,
@@ -371,7 +405,14 @@ function makeChangeHarness(options: {
     },
     undefined,
     undefined,
-    { ownedMobility },
+    {
+      ownedMobility,
+      ownedMobilityRepository: {
+        findOrderForUpdate: vi.fn(async () => ({ order: currentOrder })),
+      } as unknown as OwnedMobilityRepository,
+      vehicleEligibility,
+      vehicleMatrix: { loadAll: async () => vehicleEligibility.listMatrix() },
+    },
   );
 
   const run = (
@@ -396,6 +437,7 @@ function makeChangeHarness(options: {
   return {
     ports,
     repository,
+    confirmationTx,
     proposals,
     getOrderForRead,
     cancelOwnedOrder,
@@ -435,14 +477,13 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
     }
   });
 
-  it("seals a typed diff (luggage/wheelchair/pickup point) and the order's current version, never mutating the order itself", async () => {
+  it("seals a typed diff (luggage/passenger/pickup point) and the order's current version, never mutating the order itself", async () => {
     const h = makeChangeHarness({ initialOrder: makeOrder() });
     const result = await h.run("prepare_booking_change", {
       booking_ref: ORDER_ID,
       changes: {
         luggage_count: 2,
-        luggage_size: "oversized",
-        required_capabilities: ["wheelchair"],
+        passenger_count: 2,
         pickup_point_ref: "pp_east3_gate",
       },
     });
@@ -453,11 +494,32 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_change", () => {
     const proposal = h.proposals.get(String(result.data.proposal_ref))!;
     expect(proposal.effect).toBe("change_booking");
     expect(proposal.payload.expectedAggregateVersion).toBe(3);
-    expect((proposal.payload.changes as Record<string, unknown>).luggage_count).toBe(2);
     expect(
-      (proposal.payload.changes as Record<string, unknown>).required_capabilities,
-    ).toEqual(["wheelchair"]);
+      (proposal.payload.changes as Record<string, unknown>).luggage_count,
+    ).toBe(2);
+    expect(
+      (proposal.payload.changes as Record<string, unknown>).passenger_count,
+    ).toBe(2);
+    expect(
+      (proposal.payload.changes as Record<string, unknown>).pickup_point_ref,
+    ).toBe("pp_east3_gate");
     expect(h.getOrderForRead).toHaveBeenCalledWith(ORDER_ID);
+    expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+  });
+
+  it("routes unsupported standard-taxi wheelchair/oversized requests to replacement preflight without creating a change proposal", async () => {
+    const h = makeChangeHarness({ initialOrder: makeOrder() });
+    const result = await h.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: {
+        luggage_size: "oversized",
+        required_capabilities: ["wheelchair"],
+      },
+    });
+    expect(result.outcome).toBe("ok");
+    expect(result.data.requires_rebooking).toBe(true);
+    expect(result.suggested_next_actions).toContain("prepare_booking");
+    expect(h.repository.createProposal).not.toHaveBeenCalled();
     expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
   });
 });
@@ -519,6 +581,185 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts prepare_booking_cancellation", () 
   });
 });
 
+describe("V18 respond_to_confirmation after a valid order pre-read", () => {
+  async function confirmWithLockedOrder(
+    effect: "change_booking" | "cancel_booking",
+    status: OwnedOrderRecord["status"],
+    aggregateVersion: number,
+  ) {
+    const preview = makeOrder({ status: "created", aggregateVersion: 3 });
+    const lockedOrder = {
+      ...structuredClone(preview),
+      status,
+      aggregateVersion,
+    };
+    const finalize = vi.fn(async () => undefined);
+    const persist = vi.fn((order: OwnedOrderRecord) => ({
+      order: { ...order, aggregateVersion: aggregateVersion + 1 },
+      finalize,
+    }));
+
+    // Only the domain callbacks see the locked row. Record their synchronous
+    // result before the tool maps service errors to public rejection codes.
+    type Mutation = Parameters<
+      OwnedMobilityService["commitVoiceOrderMutation"]
+    >;
+    type Cancellation = Parameters<OwnedMobilityService["cancelOwnedOrder"]>;
+    const mutateLocked = vi.fn((mutator: Mutation[2]) =>
+      mutator(lockedOrder, lockedOrder.aggregateVersion),
+    );
+    const verifyLocked = vi.fn(
+      ({ verifyAggregatePrecondition }: Cancellation[3]) =>
+        verifyAggregatePrecondition!(lockedOrder),
+    );
+    const h = makeChangeHarness({
+      initialOrder: structuredClone(preview),
+      commitVoiceOrderMutation: vi.fn(async (...args: Mutation) => {
+        const { order, result } = mutateLocked(args[2]);
+        return { ...persist(order), result };
+      }),
+      cancelOwnedOrder: vi.fn(async (...args: Cancellation) => {
+        verifyLocked(args[3]);
+        return persist({ ...lockedOrder, status: "cancelled" });
+      }),
+    });
+
+    const prep =
+      effect === "change_booking"
+        ? await h.run("prepare_booking_change", {
+            booking_ref: ORDER_ID,
+            changes: { luggage_count: 2 },
+          })
+        : await h.run("prepare_booking_cancellation", {
+            booking_ref: ORDER_ID,
+            reason: "行程取消",
+          });
+    expect(prep.outcome).toBe("ok");
+    const proposalRef = String(prep.data.proposal_ref);
+    expect(h.proposals.get(proposalRef)).toMatchObject({
+      effect,
+      payload: { expectedAggregateVersion: 3 },
+    });
+    h.getOrderForRead.mockClear();
+    const confirm = await h.run("respond_to_confirmation", {
+      proposal_ref: proposalRef,
+      decision: "confirm",
+    });
+
+    if (effect === "change_booking") {
+      expect(h.commitVoiceOrderMutation).toHaveBeenCalledExactlyOnceWith(
+        ORDER_ID,
+        expect.any(String),
+        expect.any(Function),
+        h.confirmationTx,
+      );
+      expect(h.cancelOwnedOrder).not.toHaveBeenCalled();
+    } else {
+      expect(h.cancelOwnedOrder).toHaveBeenCalledExactlyOnceWith(
+        ORDER_ID,
+        { reason: "行程取消" },
+        undefined,
+        expect.objectContaining({
+          executor: h.confirmationTx,
+          verifyAggregatePrecondition: expect.any(Function),
+        }),
+      );
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    }
+    const callback = effect === "change_booking" ? mutateLocked : verifyLocked;
+    expect(h.getOrderForRead).toHaveBeenCalledExactlyOnceWith(ORDER_ID);
+    expect(h.getOrderForRead).toHaveResolvedWith(preview);
+    expect(h.getOrderForRead).toHaveBeenCalledBefore(callback);
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(lockedOrder).toEqual({ ...preview, status, aggregateVersion });
+    return { confirm, callback, persist, finalize, h };
+  }
+
+  it.each([
+    ["change_booking", "completed", 3],
+    ["change_booking", "cancelled", 3],
+    ["change_booking", "enroute_pickup", 3],
+    ["change_booking", "created", 4],
+    ["cancel_booking", "completed", 3],
+    ["cancel_booking", "cancelled", 3],
+    ["cancel_booking", "created", 4],
+  ] as const)(
+    "%s rejects locked %s v%i without order or resource writes",
+    async (effect, status, version) => {
+      const { confirm, callback, persist, finalize, h } =
+        await confirmWithLockedOrder(effect, status, version);
+      expect(callback.mock.results).toMatchObject([
+        {
+          type: "throw",
+          value: { status: 409, code: "ORDER_VERSION_CHANGED" },
+        },
+      ]);
+      expect(confirm).toMatchObject({
+        outcome: "rejected",
+        error_code: "ORDER_VERSION_CHANGED",
+      });
+      expect(persist).not.toHaveBeenCalled();
+      expect(finalize).not.toHaveBeenCalled();
+      expect(h.repository.bindIntentResource).not.toHaveBeenCalled();
+      expect(h.repository.upsertCallResourceLink).not.toHaveBeenCalled();
+      expect(h.repository.appendApplicationEvent).not.toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: `${effect}_completed` }),
+      );
+    },
+  );
+
+  it.each([
+    ["change_booking", "created", 2],
+    ["cancel_booking", "cancelled", 0],
+  ] as const)(
+    "%s commits once when the locked order still matches the preview",
+    async (effect, status, luggageCount) => {
+      const { confirm, callback, persist, finalize, h } =
+        await confirmWithLockedOrder(effect, "created", 3);
+      expect(callback).toHaveReturnedTimes(1);
+      expect(confirm).toMatchObject({
+        outcome: "ok",
+        data: {
+          effect,
+          booking_ref: ORDER_ID,
+          status,
+          receipt_status: "succeeded",
+        },
+      });
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveReturnedWith({
+        order: expect.objectContaining({
+          orderId: ORDER_ID,
+          status,
+          luggageCount,
+          aggregateVersion: 4,
+        }),
+        finalize,
+      });
+      expect(finalize).toHaveBeenCalledTimes(1);
+      expect(h.repository.bindIntentResource).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          boundOrderId: ORDER_ID,
+          status: "committed",
+        }),
+        h.confirmationTx,
+      );
+      expect(
+        h.repository.upsertCallResourceLink,
+      ).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          resourceType: "order",
+          resourceRef: ORDER_ID,
+        }),
+        h.confirmationTx,
+      );
+      expect(h.repository.appendApplicationEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ eventType: `${effect}_completed` }),
+      );
+    },
+  );
+});
+
 describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalified diff reaches the order", () => {
   it("writes luggage_count, passenger_count, and pickup_point_ref into bookingRequirements and the order", async () => {
     const pickupPointStop = {
@@ -552,7 +793,7 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalifie
     expect(updated.pickup.addressId).toBe("pp_east3_gate");
   });
 
-  it("rejects CAPABILITY_UNAVAILABLE at confirm time when the order has no requirements/qualification baseline (F09/R03)", async () => {
+  it("routes vehicle-need changes on orders missing baseline to replacement preflight, and rejects CAPABILITY_UNAVAILABLE at confirm time when baseline is absent (F09/R03)", async () => {
     for (const changes of [
       { required_capabilities: ["wheelchair"] },
       { passenger_count: 2 },
@@ -566,6 +807,35 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts change_booking confirm: requalifie
         changes,
       });
       expect(prep.outcome).toBe("ok");
+      expect(prep.data.requires_rebooking).toBe(true);
+      expect(h.repository.createProposal).not.toHaveBeenCalled();
+      expect(h.commitVoiceOrderMutation).not.toHaveBeenCalled();
+    }
+
+    const hNoBaseline = makeChangeHarness({
+      initialOrder: makeOrderWithoutBookingRequirements(),
+    });
+    const prepNote = await hNoBaseline.run("prepare_booking_change", {
+      booking_ref: ORDER_ID,
+      changes: { passenger_instructions: "東三門等候" },
+    });
+    expect(prepNote.outcome).toBe("ok");
+    const confirmNote = await hNoBaseline.run("respond_to_confirmation", {
+      proposal_ref: String(prepNote.data.proposal_ref),
+      decision: "confirm",
+    });
+    expect(confirmNote.outcome).toBe("rejected");
+    expect(confirmNote.error_code).toBe("CAPABILITY_UNAVAILABLE");
+    expect(hNoBaseline.commitVoiceOrderMutation).not.toHaveBeenCalled();
+
+    for (const changes of [{ passenger_count: 2 }, { luggage_count: 1 }]) {
+      const h = makeChangeHarness({ initialOrder: makeOrder() });
+      const prep = await h.run("prepare_booking_change", {
+        booking_ref: ORDER_ID,
+        changes,
+      });
+      expect(prep.outcome).toBe("ok");
+      h.setOrder(makeOrderWithoutBookingRequirements());
       const confirm = await h.run("respond_to_confirmation", {
         proposal_ref: String(prep.data.proposal_ref),
         decision: "confirm",
@@ -653,7 +923,9 @@ describe("VCS-CHANGE-001 VoiceDomainToolPorts cancel_booking confirm: legitimate
     expect(prep.data.fee_known).toBe(false);
 
     // Same aggregateVersion=3, but fee changed from unknown to 120.
-    h.setOrder(makeOrder({ aggregateVersion: 3, cancellationFeeMinor: 120 } as never));
+    h.setOrder(
+      makeOrder({ aggregateVersion: 3, cancellationFeeMinor: 120 } as never),
+    );
     const confirm = await h.run("respond_to_confirmation", {
       proposal_ref: String(prep.data.proposal_ref),
       decision: "confirm",

@@ -36,6 +36,8 @@ import type {
   CreatePublicInfoVersionCommand,
   CredentialExpiryWarningState,
   GeneratePlacardVersionCommand,
+  OpsJobRole,
+  OpsJobRoleChange,
   PlacardVersionRecord,
   PlatformAdapter,
   PlatformAdapterAuditEvidence,
@@ -53,6 +55,11 @@ import type {
   TenantInvoiceRecord,
   UpdatePlatformAdapterCommand,
   UpdatePlatformAdminUserRoleCommand,
+} from "@drts/contracts";
+import {
+  isIso8601InstantWithTimezone,
+  isOpsJobRole,
+  OPS_JOB_ROLES,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
@@ -91,6 +98,7 @@ import { buildMinimalPdf, buildPlacardPdfRows } from "./placard-pdf.renderer";
 import {
   CONTROL_PLANE_REALMS,
   CONTROL_PLANE_SCOPE_REF,
+  buildOpsJobRoleBindingRecord,
   buildPlatformAdminMembershipRecord,
   buildPlatformAdminPrincipalRecord,
   buildPlatformAdminRoleBindingRecord,
@@ -429,9 +437,18 @@ type PlatformAdminUserSnapshot = {
   principal: CanonicalIdentityPrincipalRecord;
   membership: CanonicalIdentityMembershipRecord;
   roleBinding: CanonicalIdentityRoleBindingRecord;
+  /** Every job-role row of the membership, including ended ones. */
+  opsJobRoleBindings: CanonicalIdentityRoleBindingRecord[];
   roleCode: PlatformAdminUserRole;
   status: PlatformAdminUserStatus;
 };
+
+const OPS_JOB_ROLE_ADMIN_ROLES: ReadonlySet<string> = new Set([
+  "superadmin",
+  "admin",
+  // Durable form of `admin`; see toExternalRoleCode.
+  "platform_admin",
+]);
 
 /**
  * `__publishClaimToken` (R7-followthrough/R8/R9) marks a placard record as
@@ -1398,6 +1415,7 @@ export class PlatformAdminService implements OnModuleInit {
     command: UpdatePlatformAdminUserRoleCommand,
     requestId?: string,
     actorId?: string | null,
+    actorIdentity?: BootstrapRequestIdentity | null,
   ): Promise<PlatformAdminUserRecord> {
     const reason = this.requireNonBlank(command.reason, "reason");
     const auditActorId = this.requirePlatformAdminActorId(
@@ -1434,6 +1452,13 @@ export class PlatformAdminService implements OnModuleInit {
       await this.identityRepository.findRoleBindingsByMembershipId(
         membership.membershipId,
       );
+    const jobRoleChanges = this.planOpsJobRoleChanges({
+      command,
+      membership,
+      roleBindings,
+      auditActorId,
+      actorIdentity,
+    });
     const currentRoleBinding = this.selectCurrentRoleBinding(roleBindings);
     if (!currentRoleBinding) {
       throw new ApiRequestError(
@@ -1448,6 +1473,7 @@ export class PlatformAdminService implements OnModuleInit {
       principal,
       membership,
       currentRoleBinding,
+      roleBindings,
     );
     const now = new Date().toISOString();
     const targetMembershipStatus = this.toCanonicalAccountStatus(
@@ -1488,7 +1514,7 @@ export class PlatformAdminService implements OnModuleInit {
     const persisted = await this.identityRepository.upsertWorkforceIdentity(
       updatedPrincipal,
       updatedMembership,
-      [updatedRoleBinding],
+      [updatedRoleBinding, ...jobRoleChanges],
       { allowValidFromMutation: true },
     );
     const revokedSessionIds = await this.revokePlatformAdminSessions({
@@ -1502,6 +1528,9 @@ export class PlatformAdminService implements OnModuleInit {
       persisted.principal,
       persisted.membership,
       persisted.roleBindings[0]!,
+      await this.identityRepository.findRoleBindingsByMembershipId(
+        persisted.membership.membershipId,
+      ),
     );
     const user = this.toPlatformAdminUserRecord(snapshot);
     this.recordAudit(
@@ -2748,6 +2777,7 @@ export class PlatformAdminService implements OnModuleInit {
           principal,
           membership,
           currentRoleBinding,
+          roleBindings,
         ),
       );
     }
@@ -2763,6 +2793,7 @@ export class PlatformAdminService implements OnModuleInit {
     principal: CanonicalIdentityPrincipalRecord,
     membership: CanonicalIdentityMembershipRecord,
     roleBinding: CanonicalIdentityRoleBindingRecord,
+    membershipBindings: CanonicalIdentityRoleBindingRecord[] = [],
   ): PlatformAdminUserSnapshot {
     const roleCode = this.toExternalRoleCode(roleBinding.roleCode);
     if (!roleCode) {
@@ -2784,6 +2815,12 @@ export class PlatformAdminService implements OnModuleInit {
       principal,
       membership,
       roleBinding,
+      opsJobRoleBindings:
+        membership.realm === "ops" && roleCode === "operator"
+          ? membershipBindings.filter((binding) =>
+              isOpsJobRole(binding.roleCode),
+            )
+          : [],
       roleCode,
       status: this.toPlatformAdminUserStatus(effectiveStatus),
     };
@@ -2805,11 +2842,17 @@ export class PlatformAdminService implements OnModuleInit {
         snapshot.principal.subject,
       roleCode: snapshot.roleCode,
       status: snapshot.status,
+      opsJobRoles: OPS_JOB_ROLES.flatMap((roleCode) =>
+        this.selectActiveRoleBindings(snapshot.opsJobRoleBindings)
+          .filter((binding) => binding.roleCode === roleCode)
+          .map(({ validFrom, validTo }) => ({ roleCode, validFrom, validTo })),
+      ),
       createdAt: snapshot.membership.createdAt,
       updatedAt: this.maxTimestamp(
         snapshot.principal.updatedAt,
         snapshot.membership.updatedAt,
         snapshot.roleBinding.updatedAt,
+        ...snapshot.opsJobRoleBindings.map((binding) => binding.updatedAt),
       ),
     };
   }
@@ -2908,26 +2951,164 @@ export class PlatformAdminService implements OnModuleInit {
     }
   }
 
-  private selectCurrentRoleBinding(
+  /**
+   * Resolves the job-role rows to write for one account update. Moving the
+   * account off `operator` ends every job role it holds, so they cannot
+   * reappear if the base role is later restored.
+   */
+  private planOpsJobRoleChanges(input: {
+    command: UpdatePlatformAdminUserRoleCommand;
+    membership: CanonicalIdentityMembershipRecord;
+    roleBindings: CanonicalIdentityRoleBindingRecord[];
+    auditActorId: string;
+    actorIdentity: BootstrapRequestIdentity | null | undefined;
+  }): CanonicalIdentityRoleBindingRecord[] {
+    const { command, membership, roleBindings } = input;
+    const change = this.parseOpsJobRoleChange(command.opsJobRoles);
+    const activeBindings = this.selectActiveRoleBindings(roleBindings);
+    const activeJobBindings = activeBindings.filter((binding) =>
+      isOpsJobRole(binding.roleCode),
+    );
+    const keepsOpsBase =
+      membership.realm === "ops" && command.roleCode === "operator";
+    const ended = activeJobBindings.filter(
+      (binding) =>
+        !keepsOpsBase || change.remove.includes(binding.roleCode as OpsJobRole),
+    );
+    if (
+      change.assign.length === 0 &&
+      change.remove.length === 0 &&
+      ended.length === 0
+    ) {
+      return [];
+    }
+
+    const actor = input.actorIdentity;
+    if (
+      actor?.realm !== "platform" ||
+      actor.actorType !== "platform_admin" ||
+      !actor.roles?.some((role) => OPS_JOB_ROLE_ADMIN_ROLES.has(role))
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.FORBIDDEN,
+        "OPS_JOB_ROLE_ADMIN_REQUIRED",
+        "Only a superadmin or admin can assign or remove Ops job roles.",
+      );
+    }
+    if (
+      change.assign.length > 0 &&
+      (!keepsOpsBase ||
+        activeBindings.some((binding) => binding.roleCode === "ops_observer"))
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "OPS_JOB_ROLE_ACCOUNT_INELIGIBLE",
+        "Ops job roles can only be held by an Ops operator account, never by an ops_observer account.",
+        { userId: membership.membershipId },
+      );
+    }
+
+    const now = new Date().toISOString();
+    const assigned = change.assign
+      .filter(
+        (roleCode) =>
+          !activeJobBindings.some(
+            (binding) =>
+              binding.roleCode === roleCode &&
+              binding.validTo === change.validTo,
+          ),
+      )
+      .map((roleCode) => {
+        const active = activeJobBindings.find(
+          (binding) => binding.roleCode === roleCode,
+        );
+        return active
+          ? {
+              ...active,
+              grantedByPrincipalId: input.auditActorId,
+              validTo: change.validTo,
+              updatedAt: now,
+            }
+          : buildOpsJobRoleBindingRecord({
+              membershipId: membership.membershipId,
+              roleCode,
+              actorPrincipalId: input.auditActorId,
+              now,
+              validTo: change.validTo,
+            });
+      });
+    return [
+      ...ended.map((binding) => ({
+        ...binding,
+        validTo: now,
+        updatedAt: now,
+      })),
+      ...assigned,
+    ];
+  }
+
+  private parseOpsJobRoleChange(change: OpsJobRoleChange | undefined): {
+    assign: OpsJobRole[];
+    remove: OpsJobRole[];
+    validTo: string | null;
+  } {
+    const assign = change?.assign ?? [];
+    const remove = change?.remove ?? [];
+    const validTo = change?.validTo ?? null;
+    if (
+      !Array.isArray(assign) ||
+      !Array.isArray(remove) ||
+      ![...assign, ...remove].every(isOpsJobRole) ||
+      assign.some((roleCode) => remove.includes(roleCode))
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "OPS_JOB_ROLE_INVALID",
+        "Ops job role changes must list known roles, each either assigned or removed.",
+        { allowedRoles: OPS_JOB_ROLES },
+      );
+    }
+    if (
+      validTo !== null &&
+      (!isIso8601InstantWithTimezone(validTo) ||
+        Date.parse(validTo) <= Date.now())
+    ) {
+      throw new ApiRequestError(
+        HttpStatus.BAD_REQUEST,
+        "OPS_JOB_ROLE_VALID_TO_INVALID",
+        "validTo must be a future timestamp with a timezone.",
+      );
+    }
+    return {
+      assign: [...new Set(assign)],
+      remove: [...new Set(remove)],
+      validTo: validTo === null ? null : new Date(validTo).toISOString(),
+    };
+  }
+
+  private selectActiveRoleBindings(
     roleBindings: CanonicalIdentityRoleBindingRecord[],
   ) {
     const now = Date.now();
-    return roleBindings
-      .filter((binding) => {
-        const validFromMs = Date.parse(binding.validFrom);
-        const validToMs = binding.validTo ? Date.parse(binding.validTo) : null;
-        if (!Number.isNaN(validFromMs) && validFromMs > now) {
-          return false;
-        }
-        if (
-          validToMs !== null &&
-          !Number.isNaN(validToMs) &&
-          validToMs <= now
-        ) {
-          return false;
-        }
-        return true;
-      })
+    return roleBindings.filter((binding) => {
+      const validFromMs = Date.parse(binding.validFrom);
+      const validToMs = binding.validTo ? Date.parse(binding.validTo) : null;
+      if (!Number.isNaN(validFromMs) && validFromMs > now) {
+        return false;
+      }
+      if (validToMs !== null && !Number.isNaN(validToMs) && validToMs <= now) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /** The account's base role; job roles are held beside it, never as it. */
+  private selectCurrentRoleBinding(
+    roleBindings: CanonicalIdentityRoleBindingRecord[],
+  ) {
+    return this.selectActiveRoleBindings(roleBindings)
+      .filter((binding) => !isOpsJobRole(binding.roleCode))
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
   }
 

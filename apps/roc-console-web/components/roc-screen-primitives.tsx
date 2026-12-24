@@ -1,15 +1,19 @@
 import type { ReactNode } from "react";
-import type { RocDataFreshness, UiRefreshMetadata } from "@drts/contracts";
+import type { RocDataFreshness } from "@drts/contracts";
 import { CanvasBanner, CanvasPill, type CanvasPillTone } from "@drts/ui-web";
-import type { Locale } from "@/lib/translations";
-import { t } from "@/lib/translations";
-import { rocTheme } from "@/lib/roc-theme";
+import type { Locale } from "../lib/translations";
+import { t } from "../lib/translations";
+import { rocTheme } from "../lib/roc-theme";
 import {
   formatRelativeAge,
   type RocAlertViewModel,
   type RocVehicleViewModel,
-} from "@/lib/roc-page-data";
-import type { RocEvidenceSource } from "@/lib/roc-fixtures";
+} from "../lib/roc-page-data";
+import {
+  supportsRocEvidenceClaim,
+  type RocReadback,
+} from "../lib/roc-evidence-boundary";
+import type { RocEvidenceSource } from "../lib/roc-fixtures";
 
 const EVIDENCE_TONE: Record<RocEvidenceSource, CanvasPillTone> = {
   tesla_provided: "info",
@@ -155,29 +159,21 @@ export function RocStatePill({
   );
 }
 
-export function RocRefreshBanner({
-  refresh,
-  usingFallback,
-  locale,
-}: {
-  refresh: UiRefreshMetadata;
-  usingFallback: boolean;
-  locale: Locale;
-}) {
-  if (!usingFallback && refresh.dataFreshness === "fresh") {
-    return null;
-  }
+export function RocRefreshBanner(props: RocReadback & { locale: Locale }) {
+  const { refresh, usingFallback, locale } = props;
+  const simulation = supportsRocEvidenceClaim(props, "simulation");
+  const messages = [
+    t(simulation ? "runtime.simulation" : "runtime.unverified", locale),
+    usingFallback && t("runtime.fallback", locale),
+    refresh.dataFreshness !== "fresh" && t("runtime.refreshHint", locale),
+  ];
 
   return (
     <CanvasBanner
       theme={rocTheme}
       tone={usingFallback ? "warn" : "info"}
       icon={usingFallback ? "warn" : "info"}
-      body={
-        usingFallback
-          ? t("runtime.fallback", locale)
-          : t("runtime.refreshHint", locale)
-      }
+      body={messages.filter(Boolean).join(" ")}
     />
   );
 }

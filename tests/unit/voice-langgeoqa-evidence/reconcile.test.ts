@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
+import {
+  voiceToolErrorCodeSchema,
+  voiceToolOutcomeSchema,
+} from "../../../packages/contracts/src/voice-agent-tools";
 import catalog from "../../fixtures/voice-customer-service/cases-86.json";
 import plan from "../../fixtures/voice-customer-service/stratified-corpus-plan.json";
 import initial from "../../fixtures/voice-customer-service/initial-evidence-ledger.json";
@@ -232,10 +236,15 @@ function control() {
       artifacts,
       observed_effects: {
         dialogue_summary: "test summary",
-        tool_calls_observed: spec.reproducible_inputs.expected_tools.slice(),
+        tool_calls_observed: formalToolCallsFor(
+          id,
+          spec.reproducible_inputs.expected_tools,
+        ),
         domain_receipts_verified: db ? ["test db"] : [],
         media_and_handoff_verified: phone ? "test timeline" : null,
-        negative_assertions_checked: spec.negative_cases.slice(),
+        negative_assertions_checked: spec.negative_cases.map(
+          (_, index) => `negative_${index + 1}=pass`,
+        ),
         discrepancies: [] as string[],
       },
       reviewer: {
@@ -940,3 +949,908 @@ it("does not score audio lacking a current consent receipt, including a human re
     result.metrics.find((m) => m.metric === "understanding")?.missing,
   ).toBe(17);
 });
+
+it("rejects negative_1=fail on a passed VA-M01 record", () => {
+  const { row, report } = control();
+  row(m1).observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+    "negative_3=pass",
+  ];
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "observed_effects",
+  );
+});
+
+it.each([
+  ["missing key", m1, ["negative_1=pass", "negative_2=pass"]],
+  [
+    "duplicate pass",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate fail before pass",
+    m1,
+    [
+      "negative_1=fail",
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+    ],
+  ],
+  [
+    "duplicate pass before fail",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_1=fail",
+    ],
+  ],
+  [
+    "duplicate replacing missing key",
+    m1,
+    ["negative_1=pass", "negative_1=pass", "negative_2=pass"],
+  ],
+  [
+    "unknown key negative_99",
+    m1,
+    ["negative_99=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "extra key negative_4",
+    m1,
+    [
+      "negative_1=pass",
+      "negative_2=pass",
+      "negative_3=pass",
+      "negative_4=pass",
+    ],
+  ],
+  [
+    "prefixed unknown key",
+    m1,
+    ["VA-M01_negative_1=pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "key with trailing space",
+    m1,
+    ["negative_1 =pass", "negative_2=pass", "negative_3=pass"],
+  ],
+  ["empty value", m1, ["negative_1=", "negative_2=pass", "negative_3=pass"]],
+  ["blank entry", m1, ["   ", "negative_2=pass", "negative_3=pass"]],
+  ["empty key", m1, ["=pass", "negative_2=pass", "negative_3=pass"]],
+  ["bare text without equals", m1, ["negative"]],
+  [
+    "legacy negative_cases prose on VA-M01",
+    m1,
+    catalog.cases.find((c) => c.case_id === m1)!.negative_cases.slice(),
+  ],
+  [
+    "legacy negative_cases prose containing equals on VA-G01",
+    "VA-G01",
+    catalog.cases.find((c) => c.case_id === "VA-G01")!.negative_cases.slice(),
+  ],
+  [
+    "value true instead of pass",
+    m1,
+    ["negative_1=true", "negative_2=pass", "negative_3=pass"],
+  ],
+  [
+    "value failed instead of pass",
+    m1,
+    ["negative_1=failed", "negative_2=pass", "negative_3=pass"],
+  ],
+] as const)(
+  "rejects %s in passed %s negative_assertions_checked",
+  (_label, id, entries) => {
+    const { row, report } = control();
+    row(id).observed_effects.negative_assertions_checked = [...entries];
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(result.cases.find((item) => item.caseId === id)?.gaps).toContain(
+      "observed_effects",
+    );
+  },
+);
+
+it("accepts formal negative_assertions_checked regardless of entry order", () => {
+  const { row, report } = control();
+  row(m1).observed_effects.negative_assertions_checked = [
+    "negative_3=pass",
+    "negative_2=pass",
+    "negative_1=pass",
+  ];
+  expect(report()).toMatchObject({
+    denominator: 19,
+    passed: 19,
+    unresolved: 0,
+    complete: true,
+  });
+});
+
+it("preserves measurements on a failed record with honest fail negative assertions", () => {
+  const { row, receipt, report } = control();
+  const failedM1 = row(m1);
+  failedM1.status = "failed";
+  failedM1.reviewer.verdict = "rejected";
+  failedM1.observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+    "negative_3=pass",
+  ];
+  const failedG3 = row(g3);
+  failedG3.status = "failed";
+  failedG3.reviewer.verdict = "rejected";
+  failedG3.observed_effects.negative_assertions_checked = [
+    "negative_1=fail",
+    "negative_2=pass",
+  ];
+  receipt(g3, trace).measurements!.pickup_qualification = false;
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 17,
+    reported: { failed: 2 },
+    complete: false,
+  });
+  const m1Result = result.cases.find((item) => item.caseId === m1)!;
+  expect(m1Result.gaps).toContain("status:failed");
+  expect(m1Result.gaps).not.toContain("observed_effects");
+  expect(m1Result.measurements).toMatchObject({
+    understanding: true,
+    output: true,
+    location: true,
+    pickup_qualification: true,
+  });
+  const g3Result = result.cases.find((item) => item.caseId === g3)!;
+  expect(g3Result.gaps).toContain("status:failed");
+  expect(g3Result.gaps).not.toContain("observed_effects");
+  expect(g3Result.measurements).toMatchObject({
+    location: true,
+    pickup_qualification: false,
+  });
+  expect(result.metrics).toContainEqual({
+    metric: "pickup_qualification",
+    applicable: 13,
+    measured: 13,
+    passed: 12,
+    missing: 0,
+  });
+});
+
+it.each([
+  ["missing key", ["negative_1=fail"]],
+  ["duplicate key", ["negative_1=fail", "negative_1=pass", "negative_2=pass"]],
+  ["unknown key", ["negative_1=fail", "negative_99=pass"]],
+  ["invalid value failed", ["negative_1=failed", "negative_2=pass"]],
+  ["free text", ["negative"]],
+] as const)(
+  "clears measurements on a failed record with defective negative assertions (%s)",
+  (_label, entries) => {
+    const { row, report } = control();
+    const failed = row(g3);
+    failed.status = "failed";
+    failed.reviewer.verdict = "rejected";
+    failed.observed_effects.negative_assertions_checked = [...entries];
+    const result = report();
+    const entry = result.cases.find((item) => item.caseId === g3)!;
+    expect(result.denominator).toBe(19);
+    expect(entry.gaps).toContain("observed_effects");
+    expect(entry.measurements).toEqual({});
+  },
+);
+
+it("rejects reviewer.reviewed_at earlier than executed_at on VA-M01", () => {
+  const { row, report } = control();
+  row(m1).reviewer.reviewed_at = "2026-12-10T09:59:59Z";
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "reviewer",
+  );
+});
+
+it("rejects reviewer.reviewed_at earlier than executed_at across timezones", () => {
+  const { row, report } = control();
+  row(m1).executed_at = "2026-12-10T10:00:00Z";
+  row(m1).reviewer.reviewed_at = "2026-12-10T17:59:59+08:00";
+  const result = report();
+  expect(result).toMatchObject({
+    denominator: 19,
+    passed: 18,
+    unresolved: 1,
+    complete: false,
+  });
+  expect(result.cases.find((item) => item.caseId === m1)?.gaps).toContain(
+    "reviewer",
+  );
+});
+
+it.each([
+  ["same timezone equal", "2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z"],
+  [
+    "UTC vs +08:00 same instant",
+    "2026-12-10T10:00:00Z",
+    "2026-12-10T18:00:00+08:00",
+  ],
+  [
+    "+08:00 vs -05:00 same instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T05:00:00-05:00",
+  ],
+  [
+    "+08:00 vs later UTC instant",
+    "2026-12-10T18:00:00+08:00",
+    "2026-12-10T10:00:01Z",
+  ],
+])("accepts reviewer timing (%s)", (_label, executedAt, reviewedAt) => {
+  const { row, report } = control();
+  row(m1).executed_at = executedAt;
+  row(m1).reviewer.reviewed_at = reviewedAt;
+  expect(report()).toMatchObject({
+    denominator: 19,
+    passed: 19,
+    unresolved: 0,
+    complete: true,
+  });
+});
+
+interface CaseToolExpectation {
+  readonly requiredTools: readonly string[];
+  readonly optionalTools: readonly string[];
+  readonly allowedErrorCodes: readonly string[];
+  readonly acceptableResolveLocationOutcomes: readonly string[];
+  readonly requiresResolveLocationOk: boolean;
+  readonly optionalBasis?: string;
+}
+
+// Explicit 19-case matrix derived from packages/contracts/src/voice-agent-tools.ts
+// (voiceToolOutcomeSchema) and tests/fixtures/voice-customer-service/cases-86.json
+// (expected_tools, expected_proposal_effects, allowed_error_codes).
+// Only tools explicitly framed as optional branches in cases-86.json may be omitted:
+// - VA-G06 request_handoff: turns_or_steps[1] ("提重試／分享位置／人工協調"),
+//   expected_effects.dialogue_and_audio ("自然詢問附近可見路名／地標、可用位置分享或人工協助"),
+//   expected_effects.media_and_handoff ("不適用。").
+// Non-exempt notable cases:
+// - VA-M07 request_handoff: required per critical_evidence_keys
+//   "branch_a_booking_and_branch_b_handoff" and expected_effects covering both sub-cases.
+// - VA-G11 prepare_booking: required in expected_tools (may return cross-scope rejection).
+// - VA-M04: not location-applicable, so resolve_location is not required; its own
+//   expected_tools (respond_to_confirmation, prepare_booking_change) are required.
+const caseToolExpectations: Readonly<Record<string, CaseToolExpectation>> = {
+  "VA-M01": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-M02": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-M03": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-M04": {
+    requiredTools: ["respond_to_confirmation", "prepare_booking_change"],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: [],
+    requiresResolveLocationOk: false,
+  },
+  "VA-M05": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-M06": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: false,
+  },
+  "VA-M07": {
+    requiredTools: ["resolve_location", "prepare_booking", "request_handoff"],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-M08": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-G01": {
+    requiredTools: ["resolve_location"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "LOCATION_AMBIGUOUS",
+    ],
+    requiresResolveLocationOk: false,
+  },
+  "VA-G02": {
+    requiredTools: ["resolve_location"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "LOCATION_AMBIGUOUS",
+    ],
+    requiresResolveLocationOk: false,
+  },
+  "VA-G03": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: ["PROPOSAL_EXPIRED", "LOCATION_AMBIGUOUS"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "rejected",
+      "PROPOSAL_EXPIRED",
+      "LOCATION_AMBIGUOUS",
+    ],
+    requiresResolveLocationOk: false,
+  },
+  "VA-G04": {
+    requiredTools: ["resolve_location"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS", "PICKUP_NOT_SERVICEABLE"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "rejected",
+      "LOCATION_AMBIGUOUS",
+      "PICKUP_NOT_SERVICEABLE",
+    ],
+    requiresResolveLocationOk: false,
+  },
+  "VA-G05": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS", "PICKUP_NOT_SERVICEABLE"],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-G06": {
+    requiredTools: ["resolve_location"],
+    optionalTools: ["request_handoff"],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS", "CAPABILITY_UNAVAILABLE"],
+    acceptableResolveLocationOutcomes: [
+      "needs_input",
+      "unavailable",
+      "LOCATION_AMBIGUOUS",
+      "CAPABILITY_UNAVAILABLE",
+    ],
+    requiresResolveLocationOk: false,
+    optionalBasis:
+      "cases-86.json VA-G06 turns_or_steps[1] / expected_effects.dialogue_and_audio frame human assistance as one optional branch alongside asking clues or location sharing; media_and_handoff is 不適用。",
+  },
+  "VA-G07": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: [],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-G08": {
+    requiredTools: ["resolve_location"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS", "PROPOSAL_EXPIRED"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "rejected",
+      "LOCATION_AMBIGUOUS",
+      "PROPOSAL_EXPIRED",
+    ],
+    requiresResolveLocationOk: false,
+  },
+  "VA-G09": {
+    requiredTools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ],
+    optionalTools: [],
+    allowedErrorCodes: ["PICKUP_NOT_SERVICEABLE"],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-G10": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: ["LOCATION_AMBIGUOUS"],
+    acceptableResolveLocationOutcomes: ["ok"],
+    requiresResolveLocationOk: true,
+  },
+  "VA-G11": {
+    requiredTools: ["resolve_location", "prepare_booking"],
+    optionalTools: [],
+    allowedErrorCodes: ["RESOURCE_NOT_ACCESSIBLE", "LOCATION_AMBIGUOUS"],
+    acceptableResolveLocationOutcomes: [
+      "ok",
+      "needs_input",
+      "rejected",
+      "RESOURCE_NOT_ACCESSIBLE",
+      "LOCATION_AMBIGUOUS",
+    ],
+    requiresResolveLocationOk: false,
+  },
+};
+
+function formalToolCallsFor(
+  caseId: string,
+  expectedTools: readonly string[],
+): string[] {
+  if (caseId === "VA-G06") return ["resolve_location(mode=search)=needs_input"];
+  if (caseId === "VA-M04")
+    return [
+      "respond_to_confirmation(decision=correct)=ok",
+      "prepare_booking_change=ok",
+    ];
+  if (caseId === "VA-G11")
+    return [
+      "resolve_location(mode=search)=ok",
+      "resolve_location(mode=select)=RESOURCE_NOT_ACCESSIBLE",
+      "prepare_booking=RESOURCE_NOT_ACCESSIBLE",
+    ];
+  return expectedTools.map((tool) =>
+    tool === "resolve_location"
+      ? "resolve_location(mode=select)=ok"
+      : `${tool}=ok`,
+  );
+}
+
+const allLangGeoIds = Object.keys(caseToolExpectations);
+const locationCaseIds = allLangGeoIds.filter(
+  (id) =>
+    caseToolExpectations[id]!.acceptableResolveLocationOutcomes.length > 0,
+);
+const bookingLocationCaseIds = allLangGeoIds.filter(
+  (id) => caseToolExpectations[id]!.requiresResolveLocationOk,
+);
+
+it("matches the explicit 19-case tool/outcome matrix against cases-86.json and voiceToolOutcomeSchema", () => {
+  const validOutcomes = new Set<string>(voiceToolOutcomeSchema.options);
+  expect(allLangGeoIds.sort()).toEqual(originals.map((r) => r.case_id).sort());
+  expect(locationCaseIds).toHaveLength(18);
+  expect(bookingLocationCaseIds).toHaveLength(10);
+  for (const id of allLangGeoIds) {
+    const spec = catalog.cases.find((c) => c.case_id === id)!;
+    const entry = caseToolExpectations[id]!;
+    expect(entry.allowedErrorCodes).toEqual(
+      spec.reproducible_inputs.allowed_error_codes,
+    );
+    expect([...entry.requiredTools, ...entry.optionalTools].sort()).toEqual(
+      [...spec.reproducible_inputs.expected_tools].sort(),
+    );
+    expect(entry.requiresResolveLocationOk).toBe(
+      spec.reproducible_inputs.expected_proposal_effects.some(
+        (effect) => effect === "create_booking",
+      ),
+    );
+    for (const outcome of entry.acceptableResolveLocationOutcomes) {
+      expect(
+        validOutcomes.has(outcome) || entry.allowedErrorCodes.includes(outcome),
+      ).toBe(true);
+    }
+    if (entry.optionalTools.length > 0) {
+      expect(entry.optionalBasis?.length ?? 0).toBeGreaterThan(0);
+    }
+  }
+});
+
+it.each([
+  ["unrelated text", ["unrelated note"]],
+  [
+    "only search_service_knowledge",
+    ["search_service_knowledge(query=fare)=ok"],
+  ],
+] as const)(
+  "rejects VA-G01 when tool_calls_observed has %s",
+  (_label, entries) => {
+    const { row, report } = control();
+    row("VA-G01").observed_effects.tool_calls_observed = [...entries];
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(
+      result.cases.find((item) => item.caseId === "VA-G01")?.gaps,
+    ).toContain("observed_effects");
+  },
+);
+
+it.each(locationCaseIds)(
+  "requires a resolve_location call with a valid outcome on location case %s",
+  (id) => {
+    const { row, report } = control();
+    const record = row(id);
+    const withoutLocation = record.observed_effects.tool_calls_observed.filter(
+      (entry) => !entry.startsWith("resolve_location"),
+    );
+    record.observed_effects.tool_calls_observed = [
+      "search_service_knowledge(query=policy)=ok",
+      ...withoutLocation,
+    ];
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(result.cases.find((item) => item.caseId === id)?.gaps).toContain(
+      "observed_effects",
+    );
+    for (const metric of result.metrics)
+      expect(metric.applicable).toBe(denominators[metric.metric]);
+  },
+);
+
+it.each([
+  ["bare tool name", ["resolve_location"]],
+  ["args without outcome", ["resolve_location(mode=search)"]],
+  ["empty outcome after equals", ["resolve_location="]],
+  ["empty outcome after args equals", ["resolve_location(mode=search)="]],
+  ["empty outcome after args colon", ["resolve_location(mode=search):"]],
+  ["missing separator before outcome", ["resolve_location(mode=search) ok"]],
+  ["unclosed paren", ["resolve_location(mode=search=ok"]],
+  ["extra closing paren", ["resolve_location(mode=search))=ok"]],
+  ["prose prefix", ["called resolve_location(mode=search)=ok"]],
+  ["note prefix with colon", ["note: resolve_location(mode=search)=ok"]],
+  [
+    "tool name mentioned inside another call arg",
+    ["search_service_knowledge(query=resolve_location)=ok"],
+  ],
+  [
+    "tool=ok mentioned inside another call arg",
+    ["search_service_knowledge(query=resolve_location=ok)=ok"],
+  ],
+  [
+    "non-contract outcome succeeded",
+    ["resolve_location(mode=search)=succeeded"],
+  ],
+  ["non-contract outcome pass", ["resolve_location(mode=search)=pass"]],
+  ["non-contract outcome mock", ["resolve_location(mode=search)=mock"]],
+  ["trailing text after outcome", ["resolve_location(mode=search)=ok extra"]],
+  ["unknown tool name trace", ["trace=ok"]],
+  ["blank entry", ["   "]],
+  ["empty array", []],
+] as const)(
+  "rejects malformed tool_calls_observed entry (%s)",
+  (_label, entries) => {
+    const { row, report } = control();
+    row("VA-G01").observed_effects.tool_calls_observed = [...entries];
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 18,
+      unresolved: 1,
+      complete: false,
+    });
+    expect(
+      result.cases.find((item) => item.caseId === "VA-G01")?.gaps,
+    ).toContain("observed_effects");
+  },
+);
+
+it.each([
+  ["search with equals", ["resolve_location(mode=search)=ok"]],
+  ["bare name with equals outcome", ["resolve_location=ok"]],
+  ["colon separator with space", ["resolve_location(mode=search): ok"]],
+  ["markdown backtick wrapped", ["`resolve_location(mode=search)=ok`"]],
+  [
+    "nested parens in args",
+    ["resolve_location(description=高鐵站(高鐵台南站))=ok"],
+  ],
+  [
+    "extra valid contract tool call",
+    [
+      "search_service_knowledge(query=policy)=ok",
+      "resolve_location(mode=search)=ok",
+    ],
+  ],
+] as const)(
+  "accepts valid tool_calls_observed syntax (%s)",
+  (_label, entries) => {
+    const { row, report } = control();
+    row("VA-G01").observed_effects.tool_calls_observed = [...entries];
+    expect(report()).toMatchObject({
+      denominator: 19,
+      passed: 19,
+      unresolved: 0,
+      complete: true,
+    });
+  },
+);
+
+it.each(locationCaseIds)(
+  "accepts each documented resolve_location outcome and rejects disallowed error codes on %s",
+  (id) => {
+    const expectation = caseToolExpectations[id]!;
+    for (const outcome of expectation.acceptableResolveLocationOutcomes) {
+      const { row, report } = control();
+      const others = row(id).observed_effects.tool_calls_observed.filter(
+        (entry) => !entry.startsWith("resolve_location"),
+      );
+      row(id).observed_effects.tool_calls_observed = [
+        `resolve_location(mode=search)=${outcome}`,
+        ...others,
+      ];
+      expect(report().cases.find((item) => item.caseId === id)?.passed).toBe(
+        true,
+      );
+    }
+
+    const disallowedErrorCode = voiceToolErrorCodeSchema.options.find(
+      (code) => !expectation.allowedErrorCodes.includes(code),
+    )!;
+    const { row, report } = control();
+    const others = row(id).observed_effects.tool_calls_observed.filter(
+      (entry) => !entry.startsWith("resolve_location"),
+    );
+    row(id).observed_effects.tool_calls_observed = [
+      `resolve_location(mode=search)=${disallowedErrorCode}`,
+      ...others,
+    ];
+    expect(report().cases.find((item) => item.caseId === id)?.gaps).toContain(
+      "observed_effects",
+    );
+  },
+);
+
+it.each(bookingLocationCaseIds)(
+  "requires at least one ok resolve_location on booking case %s while allowing intermediate non-ok steps",
+  (id) => {
+    const expectation = caseToolExpectations[id]!;
+    const intermediate = expectation.allowedErrorCodes[0] ?? "needs_input";
+    {
+      const { row, report } = control();
+      const others = row(id).observed_effects.tool_calls_observed.filter(
+        (entry) => !entry.startsWith("resolve_location"),
+      );
+      row(id).observed_effects.tool_calls_observed = [
+        `resolve_location(mode=search)=${intermediate}`,
+        ...others,
+      ];
+      expect(report().cases.find((item) => item.caseId === id)?.gaps).toContain(
+        "observed_effects",
+      );
+    }
+    {
+      const { row, report } = control();
+      const others = row(id).observed_effects.tool_calls_observed.filter(
+        (entry) => !entry.startsWith("resolve_location"),
+      );
+      row(id).observed_effects.tool_calls_observed = [
+        `resolve_location(mode=search)=${intermediate}`,
+        "resolve_location(mode=select)=ok",
+        ...others,
+      ];
+      expect(report().cases.find((item) => item.caseId === id)?.passed).toBe(
+        true,
+      );
+    }
+  },
+);
+
+it.each([
+  "needs_input",
+  "unavailable",
+  "LOCATION_AMBIGUOUS",
+  "CAPABILITY_UNAVAILABLE",
+] as const)(
+  "handles VA-G06 optional request_handoff with resolve_location=%s",
+  (outcome) => {
+    const withoutHandoff = control();
+    withoutHandoff.row("VA-G06").observed_effects.tool_calls_observed = [
+      `resolve_location(mode=search)=${outcome}`,
+    ];
+    expect(
+      withoutHandoff.report().cases.find((item) => item.caseId === "VA-G06")
+        ?.passed,
+    ).toBe(true);
+
+    const withHandoff = control();
+    withHandoff.row("VA-G06").observed_effects.tool_calls_observed = [
+      `resolve_location(mode=search)=${outcome}`,
+      "request_handoff(initiated_by=assistant_judgment)=ok",
+    ];
+    expect(
+      withHandoff.report().cases.find((item) => item.caseId === "VA-G06")
+        ?.passed,
+    ).toBe(true);
+  },
+);
+
+it.each([
+  ["ok-only resolve_location", ["resolve_location(mode=select)=ok"]],
+  ["rejected resolve_location", ["resolve_location(mode=select)=rejected"]],
+  [
+    "malformed optional request_handoff",
+    ["resolve_location(mode=search)=needs_input", "request_handoff"],
+  ],
+  [
+    "invalid outcome on optional request_handoff",
+    [
+      "resolve_location(mode=search)=needs_input",
+      "request_handoff(initiated_by=assistant_judgment)=mock",
+    ],
+  ],
+] as const)("rejects VA-G06 with %s", (_label, entries) => {
+  const { row, report } = control();
+  row("VA-G06").observed_effects.tool_calls_observed = [...entries];
+  expect(
+    report().cases.find((item) => item.caseId === "VA-G06")?.gaps,
+  ).toContain("observed_effects");
+});
+
+it.each(locationCaseIds.filter((id) => id !== "VA-G06"))(
+  "rejects unavailable-only resolve_location on non-VA-G06 case %s",
+  (id) => {
+    const { row, report } = control();
+    const others = row(id).observed_effects.tool_calls_observed.filter(
+      (entry) => !entry.startsWith("resolve_location"),
+    );
+    row(id).observed_effects.tool_calls_observed = [
+      "resolve_location(mode=search)=unavailable",
+      ...others,
+    ];
+    expect(report().cases.find((item) => item.caseId === id)?.gaps).toContain(
+      "observed_effects",
+    );
+  },
+);
+
+it("checks every required non-optional expected_tool across all 19 cases, including VA-M04 without resolve_location", () => {
+  // VA-M04 passes without resolve_location when its own expected_tools succeed.
+  {
+    const { row, report } = control();
+    const calls = row("VA-M04").observed_effects.tool_calls_observed;
+    expect(calls.some((entry) => entry.startsWith("resolve_location"))).toBe(
+      false,
+    );
+    expect(
+      report().cases.find((item) => item.caseId === "VA-M04")?.passed,
+    ).toBe(true);
+  }
+  for (const id of allLangGeoIds) {
+    const expectation = caseToolExpectations[id]!;
+    for (const tool of expectation.requiredTools) {
+      const { row, report } = control();
+      const remaining = row(id).observed_effects.tool_calls_observed.filter(
+        (entry) => !entry.startsWith(tool),
+      );
+      row(id).observed_effects.tool_calls_observed = remaining;
+      expect(
+        report().cases.find((item) => item.caseId === id)?.gaps,
+        `${id} missing ${tool}`,
+      ).toContain("observed_effects");
+    }
+  }
+});
+
+it.each([
+  ["empty array", []],
+  ["unrelated text", ["unrelated"]],
+  ["only search_service_knowledge", ["search_service_knowledge(query=x)=ok"]],
+  [
+    "unavailable resolve_location",
+    ["resolve_location(mode=search)=unavailable"],
+  ],
+] as const)(
+  "preserves measurements on failed records with missing tool calls (%s)",
+  (_label, entries) => {
+    const { row, receipt, report } = control();
+    const failedM1 = row(m1);
+    failedM1.status = "failed";
+    failedM1.reviewer.verdict = "rejected";
+    failedM1.observed_effects.tool_calls_observed = [...entries];
+    const failedG3 = row(g3);
+    failedG3.status = "failed";
+    failedG3.reviewer.verdict = "rejected";
+    failedG3.observed_effects.tool_calls_observed = [...entries];
+    receipt(g3, trace).measurements!.pickup_qualification = false;
+    const result = report();
+    expect(result).toMatchObject({
+      denominator: 19,
+      passed: 17,
+      reported: { failed: 2 },
+      complete: false,
+    });
+    const m1Result = result.cases.find((item) => item.caseId === m1)!;
+    expect(m1Result.gaps).toContain("status:failed");
+    expect(m1Result.gaps).not.toContain("observed_effects");
+    expect(m1Result.measurements).toMatchObject({
+      understanding: true,
+      output: true,
+      location: true,
+      pickup_qualification: true,
+    });
+    const g3Result = result.cases.find((item) => item.caseId === g3)!;
+    expect(g3Result.gaps).toContain("status:failed");
+    expect(g3Result.gaps).not.toContain("observed_effects");
+    expect(g3Result.measurements).toMatchObject({
+      location: true,
+      pickup_qualification: false,
+    });
+    expect(result.metrics).toContainEqual({
+      metric: "pickup_qualification",
+      applicable: 13,
+      measured: 13,
+      passed: 12,
+      missing: 0,
+    });
+  },
+);
