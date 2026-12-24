@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { IdentityContext } from "@drts/contracts";
+import { OPS_JOB_ROLES, type IdentityContext } from "@drts/contracts";
 
 import { AccessReviewService } from "../../src/modules/identity/access-review.service";
 import { IdentityRepository } from "../../src/modules/identity/identity.repository";
@@ -32,7 +32,11 @@ describe("AccessReviewService operations realm listing", () => {
     vi.useRealTimers();
   });
 
-  async function seed(key: string, realm: string, roles: Array<[string] | [string, string] | [string, string, string | null]>) {
+  async function seed(
+    key: string,
+    realm: string,
+    roles: Array<[string] | [string, string] | [string, string, string | null]>,
+  ) {
     const principalId = `principal_fixture_${key}`;
     const membershipId = `membership_fixture_${key}`;
     await repository.ensurePrincipalRecord({
@@ -97,29 +101,32 @@ describe("AccessReviewService operations realm listing", () => {
   it("lists every effective role of an Ops account, keeps realm operations, excludes other realms", async () => {
     const ops = await seed("ops", "ops", [
       ["ops_user"],
-      ["ops_dispatcher"],
-      ["ops_supervisor"],
-      ["ops_auditor"],
+      ...OPS_JOB_ROLES.map((role): [string] => [role]),
     ]);
     await seed("tenant", "tenant", [["tenant_admin"]]);
     await seed("platform", "platform", [["platform_admin"]]);
-    await seed("expired", "ops", [["old_role", PAST, "2026-12-10T00:00:00.000Z"]]);
+    await seed("expired", "ops", [
+      ["old_role", PAST, "2026-12-10T00:00:00.000Z"],
+    ]);
     await seed("future", "ops", [["new_role", "2026-12-30T00:00:00.000Z"]]);
 
     const { campaign, items } = await create("operations");
     expect(campaign.realm).toBe("operations");
-    const mine = items.filter((i) => i.targetPrincipalId === ops.principalId);
-    expect(mine.map((i) => i.roleCode)).toEqual([
-      "ops_user",
-      "ops_dispatcher",
-      "ops_supervisor",
-      "ops_auditor",
+    // Assert the whole listing: exactly one item per role of the Ops
+    // account and nobody else (no other realm, no expired/future roles).
+    // Expired / not-yet-effective roles are never listed; their (otherwise
+    // role-less) active membership shows only as a "member" placeholder.
+    expect(
+      items.map((i) => [i.targetPrincipalId, i.roleCode, i.roleBindingId]),
+    ).toEqual([
+      ...["ops_user", ...OPS_JOB_ROLES].map((role) => [
+        ops.principalId,
+        role,
+        `${ops.membershipId}:${role}`,
+      ]),
+      ["principal_fixture_expired", "member", null],
+      ["principal_fixture_future", "member", null],
     ]);
-    const principals = new Set(items.map((i) => i.targetPrincipalId));
-    expect(principals.has("principal_fixture_tenant")).toBe(false);
-    expect(principals.has("principal_fixture_platform")).toBe(false);
-    // Expired / not-yet-effective roles are not listed; their membership shows as "member".
-    expect(items.some((i) => i.roleCode === "old_role" || i.roleCode === "new_role")).toBe(false);
   });
 
   it("creates zero items and revokes nobody when the scope is empty", async () => {

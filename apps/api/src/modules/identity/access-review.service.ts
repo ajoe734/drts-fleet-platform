@@ -161,6 +161,84 @@ export class AccessReviewService {
     }
   }
 
+  private loadScopeFromMemory(realm: string, tenantId: string | null) {
+    const scopedMemberships = this.identityRepository
+      .listMemberships()
+      .filter(
+        (m) =>
+          m.realm === membershipRealmForCampaign(realm) &&
+          (!tenantId || m.tenantId === tenantId) &&
+          m.status === "active",
+      );
+    return {
+      scopedMemberships,
+      roleBindings: this.identityRepository.listRoleBindings(),
+    };
+  }
+
+  private async loadScopeFromDatabase(
+    realm: string,
+    tenantId: string | null,
+  ): Promise<{
+    scopedMemberships: Array<{
+      membershipId: string;
+      principalId: string;
+      tenantId: string | null;
+    }>;
+    roleBindings: CanonicalIdentityRoleBindingRecord[];
+  }> {
+    const membershipResult = await this.databaseService!.query<{
+      membership_id: string;
+      principal_id: string;
+      tenant_id: string | null;
+    }>(
+      `
+        SELECT membership_id, principal_id, tenant_id
+        FROM iam.identity_memberships
+        WHERE realm = $1
+          AND membership_status = 'active'
+          AND ($2::text IS NULL OR tenant_id = $2)
+        ORDER BY created_at, membership_id
+      `,
+      [membershipRealmForCampaign(realm), tenantId],
+    );
+    const scopedMemberships = membershipResult.rows.map((row) => ({
+      membershipId: row.membership_id,
+      principalId: row.principal_id,
+      tenantId: row.tenant_id,
+    }));
+    if (scopedMemberships.length === 0) {
+      return { scopedMemberships, roleBindings: [] };
+    }
+    const bindingResult = await this.databaseService!.query<{
+      role_binding_id: string;
+      membership_id: string;
+      role_code: string;
+      valid_from: Date | string;
+      valid_to: Date | string | null;
+    }>(
+      `
+        SELECT role_binding_id, membership_id, role_code, valid_from, valid_to
+        FROM iam.identity_role_bindings
+        WHERE membership_id = ANY($1::text[])
+        ORDER BY created_at, role_binding_id
+      `,
+      [scopedMemberships.map((m) => m.membershipId)],
+    );
+    const iso = (v: Date | string) => new Date(v).toISOString();
+    const roleBindings = bindingResult.rows.map(
+      (row) =>
+        ({
+          roleBindingId: row.role_binding_id,
+          membershipId: row.membership_id,
+          roleCode: row.role_code,
+          validFrom: iso(row.valid_from),
+          validTo: row.valid_to ? iso(row.valid_to) : null,
+        }) as unknown as CanonicalIdentityRoleBindingRecord,
+    );
+    return { scopedMemberships, roleBindings };
+  }
+
   async createCampaign(
     command: CreateAccessReviewCampaignCommand,
     actor: IdentityContext | null,
@@ -195,25 +273,13 @@ export class AccessReviewService {
       updatedAt: now,
     };
 
-    // Auto-populate campaign items from existing principals / memberships
-    const memberships = this.identityRepository.listMemberships();
-    const roleBindings = this.identityRepository.listRoleBindings();
-
+    // Auto-populate campaign items from in-scope active memberships and
+    // their effective role bindings. With a database the iam.* tables are the
+    // source of truth (the repository's in-memory maps are not written then).
     const items: AccessReviewItemRecord[] = [];
-
-    // Filter memberships/role bindings within scope
-    const scopedMemberships = memberships.filter((m) => {
-      if (m.realm !== membershipRealmForCampaign(command.realm)) {
-        return false;
-      }
-      if (tenantId && m.tenantId !== tenantId) {
-        return false;
-      }
-      if (m.status !== "active") {
-        return false;
-      }
-      return true;
-    });
+    const { scopedMemberships, roleBindings } = this.isEnabled()
+      ? await this.loadScopeFromDatabase(command.realm, tenantId)
+      : this.loadScopeFromMemory(command.realm, tenantId);
 
     if (scopedMemberships.length > 0) {
       for (const m of scopedMemberships) {
