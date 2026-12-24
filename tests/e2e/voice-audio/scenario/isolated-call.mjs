@@ -594,10 +594,11 @@ assert(overMs >= 500 && overMs < PROGRESS_MS, `R05 on the wire: ${overMs} ms`);
 console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
 
 // One application name has one event connection, and it is the Worker's. A
-// second one would have replaced it.
+// second one would have replaced it. The Worker leaves nothing of its own.
 assert(
   formal.seat.ari_event_connections === 1 &&
-    formal.seat.unexpected_requests.length === 0,
+    formal.seat.unexpected_requests.length === 0 &&
+    formal.seat.cleanup.left_behind.length === 0,
   `formal-handoff: ${JSON.stringify(formal.seat)}`,
 );
 // A seat that answered is not connected: nobody reported the media ACK.

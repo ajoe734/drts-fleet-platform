@@ -18,7 +18,8 @@ import { executeAndVerifyCase } from "./verification.mjs";
 // nothing here is a hosted call or a human agent.
 //
 // The PBX stand-in keeps the order seen on Asterisk 22.12.0: a server-mode
-// WebSocket channel enters Stasis only after its media client has connected.
+// WebSocket channel enters Stasis only after its media client has connected, and
+// it ends with that client's connection. A later DELETE of it gets a 404.
 
 const APP = "media-spike";
 const SESSION = "stand-in";
@@ -40,6 +41,7 @@ function socket(url) {
     send: (data) => self.sent.push(data),
     close() {
       self.closes++;
+      self.onClose?.();
     },
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
@@ -93,6 +95,8 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
       requests.push({ by, method, path: `${path}${url.search}` });
       if (method === "DELETE") {
         const [, kind, id] = path.split("/");
+        if (kind === "channels" && !channelOf(id))
+          return new Response(null, { status: 404 });
         if (kind === "bridges") bridges.delete(id);
         else {
           // Asterisk ends the SIP dialog of a seat channel it hangs up.
@@ -207,6 +211,10 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     }
     const connection = pathname.replace("/media/", "");
     const isRelay = connection === "agent-relay";
+    made.onClose = () => {
+      for (const [id, { name }] of channels)
+        if (name.startsWith(`WebSocket/${connection}/`)) channels.delete(id);
+    };
     setImmediate(() => {
       made.open();
       timeline.push(`${connection} socket opened`);
@@ -729,6 +737,10 @@ test(
         `${resource} was not cleaned`,
       );
     assert.deepEqual(seat.cleanup.left_behind, []);
+    // The relay ended with its media socket, before the Worker's DELETE.
+    const [relay, ...others] = seat.cleanup.already_gone;
+    assert.deepEqual(others, []);
+    assert.ok(relay?.startsWith("channel:") && !relay.endsWith(agent));
     assert.ok(
       seat.cleanup.created.some((resource) => resource.startsWith("bridge:")),
     );
