@@ -7,18 +7,19 @@
 | 項目         | 內容                                                                                                                                                                  |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 原卡         | [SR-LIVE-FINANCE-001](../../03-runbooks/system-remediation-20260906/SR-LIVE-FINANCE-001.md)，維持 `blocked`。真實外部操作與四個驗收鍵都留在原卡                       |
-| 前一張開發卡 | `SR-LIVE-FINANCE-001-DEV`，PR #3901，候選 `9854a5d99a77c0567883b53029a854525c5c7404`，合併為 `fad0ce3ecef6e2c9ad5162b5f7a8d8a158abcb76`。交付離線判定器 `evidence.ts` |
-| 本卡         | `SR-LIVE-FINANCE-001-DEV-2`，Owner Claude2，Reviewer Gemini。補上原卡檢查指令缺少的 `.spec.ts`、證據載入程式、負向測試與本文件                                        |
-| 接回         | 本卡合併後，把完整合併 SHA 回報原卡。原卡再依第 2 節提交真實證據                                                                                                      |
+| 第一張開發卡 | `SR-LIVE-FINANCE-001-DEV`，PR #3901，候選 `9854a5d99a77c0567883b53029a854525c5c7404`，合併為 `fad0ce3ecef6e2c9ad5162b5f7a8d8a158abcb76`。交付離線判定器 `evidence.ts` |
+| 第二張開發卡 | `SR-LIVE-FINANCE-001-DEV-2`，PR #4479。補上原卡檢查指令缺少的 `.spec.ts`、證據載入程式、負向測試與本文件                                                              |
+| 本卡         | `SR-LIVE-FINANCE-001-DEV-3`，Owner Claude2，Reviewer Gemini。把既有綠界 Stage 收據接到同一個判定入口，逐項列出缺件（第 4 節）                                         |
+| 接回         | 本卡合併後，把完整合併 SHA 與第 4 節的缺件表回報原卡。原卡的四個驗收鍵與外部條件不變                                                                                  |
 
-本卡只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。
+三張開發卡都只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。
 
 ## 2. 執行方式
 
-| 環境變數                          | 內容                                                                                 |
-| --------------------------------- | ------------------------------------------------------------------------------------ |
-| `DRTS_LIVE_FINANCE_EVIDENCE_PATH` | 去識別證據檔（JSON），格式為 `evidence.ts` 的 `SrLiveFinanceEvidenceBundle`          |
-| `DRTS_LIVE_FINANCE_CANDIDATE_SHA` | 候選完整 SHA，必須與證據檔分開提供。也可用 `CANDIDATE_SHA`；兩者同時提供但不同時拒絕 |
+| 環境變數                          | 內容                                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------------------- |
+| `DRTS_LIVE_FINANCE_EVIDENCE_PATH` | 去識別證據檔（JSON）：`SrLiveFinanceEvidenceBundle`，或一份綠界 Stage `evidence.json` |
+| `DRTS_LIVE_FINANCE_CANDIDATE_SHA` | 候選完整 SHA，必須與證據檔分開提供。也可用 `CANDIDATE_SHA`；兩者同時提供但不同時拒絕  |
 
 ```bash
 DRTS_LIVE_FINANCE_EVIDENCE_PATH=<證據檔> \
@@ -26,7 +27,19 @@ DRTS_LIVE_FINANCE_CANDIDATE_SHA=<候選完整 SHA> \
 pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-finance-001
 ```
 
-每個驗收鍵一個案例。失敗訊息只有驗收鍵、狀態與代碼，不含檔案路徑、SHA 或證據內容。
+每個驗收鍵一個案例。失敗訊息只有驗收鍵、狀態、逐項結果與代碼，不含檔案路徑、SHA 或證據內容。
+
+提交 Stage `evidence.json` 時，`stage-receipt.ts` 先轉成判定器的格式，再由同一個判定器判斷。規則只有三條：
+
+- **只搬移**：收據沒有的欄位不補值，以 `stage_receipt_field_missing:<欄位>` 列為缺件。
+- **一份收據只代表一次執行、一個版本**：最多填入 `success` 情境，不能與其他收據合併。
+- **以下情況拒絕，四鍵都是 `rejected`，也不填任何情境**：
+
+| 代碼                                   | 原因                                                     |
+| -------------------------------------- | -------------------------------------------------------- |
+| `stage_receipt_candidate_sha_mismatch` | 收據的候選 SHA 與預期不同                                |
+| `stage_receipt_run_not_successful`     | 執行沒有成功：未達成驗收、有步驟失敗或出錯、或沒有執行完 |
+| `stage_receipt_withheld_leak_detected` | 內容是 `artifact_withheld_leak_detected`，收據已被扣留   |
 
 | 狀態                       | 意思                                         | 退出碼 |
 | -------------------------- | -------------------------------------------- | ------ |
@@ -42,7 +55,9 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 **為何使用子程序**：`evidence.ts` 會載入 `payment-method.service.ts`。共用設定直接載入時，實際錯誤是 `Decorators cannot be used to decorate parameters. (40:4)`。因此 spec 以 tsx 子程序執行 `load-evidence.ts`，共用設定沒有修改。子程序若當掉，案例會以 `loader_process_failed` 失敗，不會被當成缺件。
 
-## 3. 檢查結果
+## 3. 檢查結果（`SR-LIVE-FINANCE-001-DEV-2`）
+
+`SR-LIVE-FINANCE-001-DEV-3` 的結果在第 7 節。
 
 - 基準：`origin/dev` `b92928433b229c2abcfcfc9257ff067a97c6010e`
 - 程式碼提交：`b9c2bff0922d4a497477e9a0d8d5b9c7957e38ad`。下表是這個版本的結果。其後的程式變更只有第 3.1 節的測試修正，最終候選 SHA 以交審紀錄為準
@@ -90,42 +105,60 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 ## 4. 證據現況
 
-### 4.1 已有：綠界測試環境回執（2026-11-23）
+### 4.1 綠界測試環境收據
 
-原卡列出的檔案都讀得到，本卡只讀取，沒有修改。前四個檔案位於開發 VM 的 `.local/system-release-20261123/`。
+2026-12-24 以唯讀方式向 GitHub 查詢並下載，沒有重跑任何流程。
 
-| 檔案                                                                 | sha256                                                             | 候選 SHA                                                                                           | 內容                                                                                   |
-| -------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `ecpay-stage-same-order-hosted-readback.json`                        | `0caddcb0e5e52f6980d362c683ee5612c5402c823ef61e022ff3d6e5173127d2` | `2c0ac4409e9c501c02aa812f7065045786d51397`                                                         | 綠界測試環境執行的讀回摘要，run `45114957542`、job `137495584651`                      |
-| `PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123.json`                        | `7870d61ddd8e56ed2c2e439e7b324b8128cf0238727b9885baa8f26e7e086d19` | 最終 `2c0ac4409e9c501c02aa812f7065045786d51397`，前一版 `3d04fc30b770f1bf5ff9fea84b3b93c014206ef6` | 同一次執行的任務與審查紀錄，PR #3390 合併為 `6d37eb01a74f431850db040aa622dd7b3495bb84` |
-| `pax-3ds-3399-hosted-language-failure.json`                          | `0303936e6726d8eb1dac0ba933a5a33c2575dc5dd52130ef629520959a4915a5` | 檔內沒有記載。GitHub run `45129839788` 的版本是 `2231e2c3b78798f620d2e9ac5991c52f31682815`         | PR #3399 的介面文字檢查失敗紀錄。**不是金流回執**                                      |
-| `pax-3ds-3399-hosted-language-fix.json`                              | `7200678516fbc99081ecba568dbe7f88f87d512e5b35b4d0ecb9904b45bd2062` | `97f04db505e04fb5a68256f7db37d77c270d2d00`                                                         | 上述問題的修正紀錄，檔內註明綠界傳輸為模擬。**不是金流回執**                           |
-| `.local/system-gap-inventory-20261122/external-execution-packet.csv` | `ba13f93b7c65077f4eb167649e1eda07048a57bdd28f75c7c694c52cc23e801c` | 不適用                                                                                             | 外部待辦清單，列出仍缺的發卡行、ERP 與電子發票資源                                     |
+| run                        | 結果 | 成品 ID       | 候選 SHA                                                      | 成品 zip sha256                                                    | `evidence.json` sha256                                             | 取得情形                                                                                           |
+| -------------------------- | ---- | ------------- | ------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `47441559851`，attempt `1` | 成功 | `15897292449` | `c3b97066e17a6db4a5ec1c8f8750b49b4e1ad30b`（PR #3612 最終版） | `25bdbe4a6fa72b21263647ae79e19bbdd2d528066b3066f1dfb0ea81fd86889d` | `02872fbac2e1552546623b6860df58c10d97a17757fb3185ea93b8f25feeb522` | 已下載，雜湊與 GitHub 記錄相同。GitHub 保留到 2027-01-03                                           |
+| `47435588435`，attempt `1` | 成功 | `15896255332` | `b45c456da8112f26a7a0d9316a738cc2323e9637`（PR #3612 前一版） | `6ae53f275ec9e32fb6609474caae6194fe5c928c2d64fa48604ab9deb048f19a` | `f6e56f8c6648036ae716319e9b628d31322f049d2887092ade0dbb69d3b7bf6a` | 已下載，雜湊與 GitHub 記錄相同。GitHub 保留到 2027-01-03                                           |
+| `45114957542`，attempt `1` | 成功 | `14791603165` | `2c0ac4409e9c501c02aa812f7065045786d51397`（PR #3390 最終版） | `cc4d4505be4f2401ff25f94a674691a5f6b761f77dccf6e1b85526eff97e778a` | `812fa14b0e12ed5f2419541a4f6d94174e85392888775b52b2094440d7dd57de` | GitHub 查詢成品回 HTTP 404。使用 2026-11-23 已存在 VM 的原檔，雜湊與當時紀錄相同                   |
+| `47519622642`，attempt `1` | 失敗 | 無            | `31079e707f42ad186b1916d955ecb1327ba35cd9`                    | 無                                                                 | 無                                                                 | 這次執行沒有任何 job，也沒有成品，**沒有收據可讀**。因此執行失敗的負向測試改用真實格式的去識別測資 |
 
-這次綠界執行涵蓋的情境：
+- 檔案在開發 VM 的 `.local/sr-live-finance-001-dev-3-20261224/`。11/23 的原檔在 `.local/system-release-20261123/codex2-stage-acceptance/hosted-artifact-14791603165.zip`，只記錄位置，沒有另存一份。原始收據都沒有進版本庫。
+- 三份收據分屬三個提交，只能各自判讀，不能拼成同一版。以上 SHA 都是 PR 分支上的提交，不是目前 `dev` 的版本。
+- 三份收據的回呼都由測試執行機攔截瀏覽器請求後轉送，沒有驗證綠界對公開網址的伺服器回呼。
+- 原卡列出的其他本機檔案與雜湊見 PR #4479 版本的本文件。其中兩份 `pax-3ds-3399-*` 是介面文字檢查紀錄，**不是金流回執**。
 
-| 判定器情境           | 是否涵蓋                                                                                  |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| `success`            | 有。同一筆測試訂單完成綁卡、3DS 驗證、扣款、雙帳本、電子收據、退款與解綁，11 個步驟都通過 |
-| `duplicate_callback` | 沒有獨立紀錄。上述訂單有綁卡回呼重送與扣款重送的冪等結果，是否足以作為此情境的回執未判定  |
-| `declined`           | 沒有                                                                                      |
-| `timeout`            | 沒有                                                                                      |
+### 4.2 逐項缺件
 
-限制：
+三份收據各自以自己的候選 SHA 判讀，結果完全相同。沒有任何一項通過。
 
-- **版本不同**：回執屬於 `2c0ac440`，不能當成目前或日後候選的 `live_candidate_sha` 證據。
-- **回呼方式**：加密回呼由測試執行機攔截瀏覽器請求後轉送到產品 controller，沒有驗證綠界對公開網址的伺服器回呼。
-- **格式不同**：原始回執是 `pax-psp-sandbox-evidence/v1`，不是本入口要的證據格式。直接提交會得到 `rejected`，代碼包括 `invalid_bundle_schema`、`missing_sandbox_authorization` 與 `incomplete_payment_scenarios`。
-- **只剩本機副本**：2026-12-24 查詢時，GitHub 上這次執行已沒有任何產物。原始壓縮檔只剩開發 VM 的 `.local/system-release-20261123/codex2-stage-acceptance/hosted-artifact-14791603165.zip`，sha256 `cc4d4505be4f2401ff25f94a674691a5f6b761f77dccf6e1b85526eff97e778a`，與當時的紀錄相符。
+| 項目                     | 已有收據                                                        | 綁定版本                                     | 還缺什麼                                                                                |
+| ------------------------ | --------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `success`                | 三次執行各一筆：同一訂單綁卡、3DS、扣款、雙帳本、電子收據、退款 | `c3b97066`、`b45c456d`、`2c0ac440`，各自獨立 | 收據沒有記錄第 4.3 節的欄位，判定器因此拒絕，狀態 `rejected`                            |
+| `declined`               | 無                                                              | 無                                           | 綠界 Stage 拒絕扣款的收據                                                               |
+| `timeout`                | 無                                                              | 無                                           | 扣款逾時及後續查詢結果的收據                                                            |
+| `duplicate_callback`     | 無                                                              | 無                                           | 獨立的重複回呼收據。成功收據內的回呼重送檢查只有「結果一致」，沒有次數，不算這個情境    |
+| 發卡行資格               | 無                                                              | 無                                           | 簽約發卡行、介面契約與資格回執。**repo 內的示範資格判斷與正式模式拒絕都不是發卡行回執** |
+| 支付補救 `retry_capture` | 無                                                              | 無                                           | 金流商補扣款回執。**上述三筆退款不能代替**                                              |
+| 退款                     | 三次執行各一筆成功退款，留在 `success` 收據內                   | 同 `success`                                 | 收據沒有退款冪等鍵，無法成為獨立退款紀錄，所以入口顯示 `not_recorded`                   |
+| ERP 對帳                 | 無                                                              | 無                                           | 簽約 ERP 與對帳回執。**退款與內部對帳都不能代替**                                       |
 
-### 4.2 仍缺
+| 驗收鍵                            | 狀態               | 缺件                                                                    | 需要誰提供                     |
+| --------------------------------- | ------------------ | ----------------------------------------------------------------------- | ------------------------------ |
+| `authorized_financial_sandbox`    | `rejected`         | 收據不含授權紀錄。缺涵蓋發卡行、支付補救與 ERP 的書面授權及隔離測試環境 | 財會負責人、各合作商           |
+| `issuer_eligibility_receipts`     | `missing_evidence` | 上表「發卡行資格」                                                      | 發卡行合作商                   |
+| `payment_recovery_reconciliation` | `rejected`         | 上表四個情境、支付補救與 ERP 對帳                                       | 金流商、ERP 合作商、財會負責人 |
+| `live_candidate_sha`              | `missing_evidence` | 所有回執綁定同一個候選 SHA，且執行紀錄可追溯。現有三份各屬不同提交      | 原卡 Owner                     |
 
-| 驗收鍵                            | 缺少的證據                                                                                               | 需要誰提供                     |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `authorized_financial_sandbox`    | 涵蓋發卡行、支付補救與 ERP 的書面授權及隔離測試環境                                                      | 財會負責人、各合作商           |
-| `issuer_eligibility_receipts`     | 簽約發卡行、實際介面契約，以及同一候選 SHA 的資格回執。repo 內的示範判斷與正式模式拒絕都不是發卡行回執   | 發卡行合作商                   |
-| `payment_recovery_reconciliation` | 拒絕與逾時情境的回執，以及重複回呼情境的獨立紀錄；外部補扣款（`retry_capture`）回執；簽約 ERP 的對帳回執 | 金流商、ERP 合作商、財會負責人 |
-| `live_candidate_sha`              | 上述所有回執綁定同一個候選 SHA，且執行紀錄可追溯                                                         | 原卡 Owner                     |
+`rejected` 是判定器既有規則：缺授權、情境不齊或必要欄位不完整都算拒絕，不代表收據造假。
+
+### 4.3 `success` 收據缺的欄位
+
+| 判定器需要的欄位                                 | 收據現況                                                                                     |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `productOrder.currency`                          | 只有名為 `amountTwd` 的金額，沒有幣別欄位                                                    |
+| `callbackDelivery.replayCount`                   | 只記錄重送後結果一致，沒有次數                                                               |
+| `paymentOutcome.status`、`.errorCode`            | 沒有金流商結果。扣款日誌的 `outcome` 由帳務狀態換算，會把 `pending` 記成 `unknown`，不能代替 |
+| `paymentOutcome.readbackCount`、`.nextOperation` | 沒有記錄                                                                                     |
+| `calls.08_capture_with_card_id.totalAmount`      | 綠界扣款回應的遮罩紀錄沒有金額                                                               |
+| `refundRecord.refundIdempotencyKey`              | 沒有記錄                                                                                     |
+
+另有兩個值來自收據明示的對應關係：收據記錄 `sameOrderAndPaymentLinked` 為真時，兩本帳才使用同一組訂單與付款編號；記錄 `providerCaptureRefMatchesBillingRef` 為真時，帳務端才使用同一個扣款摘要。該旗標不為真時，這些欄位列為缺件。
+
+電子收據的訂單編號取自同一筆 `productOrder` 紀錄，因為下載結果就記在該紀錄內。雙帳本狀態取退款步驟記錄的最後狀態；沒有退款步驟時才取扣款當下的狀態。
 
 ## 5. 回報原卡：目前真實回執也無法通過
 
@@ -140,9 +173,21 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 | `issuer_eligibility_receipts`     | `issuer_vendor_contract_undefined_in_repo`                                              | `classifyIssuerEligibilityEvidence` 結尾                                    |
 | `payment_recovery_reconciliation` | `retry_capture_psp_provider_not_provisioned`、`erp_provider_contract_undefined_in_repo` | `classifyPaymentRecoveryEvidence`、`classifyErpReconciliationEvidence` 結尾 |
 
-取得真實回執前，不需要修改判定器。取得後，原卡需要另立開發卡，為判定器加入可核對外部授權與執行 SHA 的方式，並依簽約內容定義發卡行、補扣款與 ERP 的契約。本卡沒有修改 `evidence.ts`。
+取得真實回執前，不需要為這五個代碼修改判定器。取得後，原卡需要另立開發卡，為判定器加入可核對外部授權與執行 SHA 的方式，並依簽約內容定義發卡行、補扣款與 ERP 的契約。
 
-## 6. 驗收項對照
+### 5.1 目前的 Stage 收據格式無法通過 `success` 情境
+
+`SR-LIVE-FINANCE-001-DEV-3` 用真實收據核對後發現：即使重跑 Stage，只要收據產生器不變，`success` 仍會被拒絕。要另立開發卡處理，本卡沒有修改 `evidence.ts` 或收據產生器。
+
+| 原因                                                             | 位置                                                                  | 建議                                                                       |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| 第 4.3 節的欄位沒有寫進收據                                      | `tests/e2e/pax-psp-sandbox/ecpay-stage-sandbox.spec.ts` 步驟 07 至 09 | 由產生器記錄。**修改這個檔案的 PR 會觸發 Stage 交易**，需先安排            |
+| 判定器要求 `operationKey_present` 為真，三份真實收據都是 `false` | `evidence.ts:3669-3675`，代碼 `pax_source_step_mismatch`              | 產品的綁卡回應沒有 operation key，這是正常值。判定器應接受 `false`         |
+| 判定器要求成功的扣款回應帶有金額，三份真實收據都沒有             | `evidence.ts:7087-7089`，代碼 `ledger_amount_mismatch`                | 先確認綠界回應是否提供金額，再決定由產生器記錄，或改以其他已記錄的金額核對 |
+
+最小重現是 `stage-receipt.test.ts` 的 `shows exactly what stops a real successful receipt from correlating`：以自編值補滿第 4.3 節的欄位後只剩 `pax_source_step_mismatch`，再把 `operationKey_present` 改為真，`success` 才沒有拒絕代碼。這些自編值只存在於測試，不是證據。
+
+## 6. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-2`）
 
 | 本卡驗收項                         | 位置                                                    | 結果                                        | 未驗項             |
 | ---------------------------------- | ------------------------------------------------------- | ------------------------------------------- | ------------------ |
@@ -155,3 +200,38 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 | 證據文件                           | 本文件                                                  | 第 3、4 節                                  | 無                 |
 | 既有測試通過，共用檔案未改         | `evidence.test.ts`、`evidence.ts`、共用 Playwright 設定 | 141 通過；相對基準沒有差異                  | 無                 |
 | Gemini 獨審、CI、合併 dev          | 交審紀錄                                                | 待執行                                      | 由交審後的流程記錄 |
+
+## 7. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-3`）
+
+- 基準：`origin/dev` `232a515a08f3281b130d8d50f2669bde7b2752af`，包含 `df03e0ee414e5518c4c927b48311fbb2b68b70f7`。開工時 `dev` 上沒有 Stage 收據轉換程式，也沒有同範圍的 PR
+- 程式碼提交：`8252cd9c4985a26bcc66a294e3c55cab5f8b1d4a`，下表是這個版本的結果。其後只有本文件的變更，最終候選 SHA 以交審紀錄為準
+- 環境：開發 VM，Node v22.23.2，2026-12-24，不需要瀏覽器。工作樹共用的 `node_modules` 中 `vitest`、`tsx`、`eslint` 等連結已失效，因此在路徑不含任務名的獨立複本執行，依賴以離線方式安裝在該複本內，沒有在工作樹安裝
+
+| 指令                                                                                           | 輸入                               | 結果                                                              | 退出碼 |
+| ---------------------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------- | ------ |
+| `pnpm exec vitest run tests/unit/system-remediation/sr-live-finance-001/stage-receipt.test.ts` | 去識別測資                         | 61 通過                                                           | 0      |
+| `pnpm exec vitest run tests/unit/system-remediation/sr-live-finance-001/load-evidence.test.ts` | 測試自建                           | 17 通過。原有 16 個沒有修改                                       | 0      |
+| `pnpm exec vitest run tests/unit/system-remediation/sr-live-finance-001/evidence.test.ts`      | 既有測試                           | 141 通過                                                          | 0      |
+| `npx eslint --max-warnings=0`（本任務兩個目錄）                                                | 不適用                             | 無錯誤                                                            | 0      |
+| `npx tsc -p <窄範圍設定> --noEmit`（本任務兩個目錄）                                           | 不適用                             | 無錯誤。全庫型別檢查由 hosted CI 執行                             | 0      |
+| `pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-finance-001`     | 不提供                             | 4 失敗、0 略過，列出缺件                                          | 1      |
+| 同上                                                                                           | 三份真實收據，各配自己的候選 SHA   | 各 4 失敗、0 略過，列出第 4.2、4.3 節的缺件                       | 1      |
+| 同上                                                                                           | `47441559851` 的收據配 `b45c456d…` | 4 失敗、0 略過，四鍵都列出 `stage_receipt_candidate_sha_mismatch` | 1      |
+
+完整輸出在開發 VM 的 `.local/sr-live-finance-001-dev-3-20261224/`（`before/`、`after/`、`formal/`、`checks/`、`mutations.txt`、`harness/`）。
+
+| 本卡驗收項                                   | 位置                                              | 舊版 → 本版結果                                                                                                                                                         |
+| -------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 真實格式測資修正前無法判讀，修正後可逐項判讀 | `buildStageReceipt`、`is unreadable as a bundle…` | 三份真實收據在舊版都得到 `invalid_bundle_schema` 與 `missing_scenario:success`，本版列出逐項結果。測資與三份真檔比對 483 個值相同、0 處差異，經入口的輸出與真檔完全相同 |
+| 只搬移，不補值                               | `SUCCESS_FIELDS`、`moves %s as recorded…`         | 39 個欄位逐一換成標記值並逐一移除：有就照搬，沒有就列為缺件                                                                                                             |
+| 最多只算 `success`                           | `fills only the success scenario…`                | 其餘三個情境維持 `missing`。收據沒有扣款紀錄時，連 `success` 也不填                                                                                                     |
+| SHA 不同、執行失敗、收據被扣留都拒絕         | `convertStageReceipt`、`Stage receipt: refusals`  | 各有負向測試，四鍵都是 `rejected`。執行失敗含六種情況                                                                                                                   |
+| 退款不得代替其他回執                         | `a refund is only a refund`                       | 有無退款，發卡行、支付補救與 ERP 都同樣缺件                                                                                                                             |
+| 收據編號、雜湊與缺件表                       | 第 4 節                                           | 已列出，含一筆沒有成品的失敗執行                                                                                                                                        |
+| 四鍵不成立，正式指令非零離開                 | 上表後三列、`Stage receipt: acceptance entry`     | 四鍵都沒有通過，退出碼 1                                                                                                                                                |
+| 判定規則與既有測試不放寬                     | `evidence.ts`、`evidence.test.ts`                 | 兩檔相對基準沒有差異                                                                                                                                                    |
+| Gemini 獨審、CI、合併 dev                    | 交審紀錄                                          | 待執行，由交審後的流程記錄                                                                                                                                              |
+
+另外暫時改壞轉換與載入程式 27 種方式，例如補上幣別、以日誌代替金流商結果、忽略失敗步驟、不檢查 SHA，每一種都有測試失敗；未改動的對照組全部通過。改動只在複本內，沒有留在版本中。
+
+交審前自查修正一處：退款步驟存在但沒有記錄退款後狀態時，初版會改用退款前的狀態，等於補值。現在列為缺件。
