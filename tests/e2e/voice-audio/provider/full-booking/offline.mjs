@@ -2269,17 +2269,101 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     }),
     false,
   );
+  // The worker also lets the dialogue itself take a refusal.
   const mainRejection = {
     ...refusal,
-    decision: { role: "dialogue", source_count: 0 },
+    decision: { role: "dialogue", source_count: 3 },
+    answers: { ...refusal.answers, answers: [{ start_ms: 100 }] },
     diagnostics: {
       ...refusal.diagnostics,
+      decisions: [
+        { ms: 101, role: "dialogue", decision: "reject", outcome: "ok" },
+      ],
       tool_calls: [
         { ...confirmation, decision: "reject", role: "dialogue", socket: 1 },
       ],
     },
   };
-  assert.equal(verdict(mainRejection), false);
+  assert.equal(verdict(mainRejection), true);
+  // It may come before the worker opened a judgment of the answer.
+  assert.equal(
+    verdict({
+      ...mainRejection,
+      connections: 1,
+      diagnostics: {
+        ...mainRejection.diagnostics,
+        connections_by_role: { dialogue: 1, confirmation: 0 },
+      },
+    }),
+    true,
+  );
+  const [refused] = mainRejection.diagnostics.decisions;
+  for (const decisions of [
+    undefined,
+    [],
+    // Nothing the caller said can have caused an earlier one.
+    [{ ...refused, ms: 99 }],
+    [{ ...refused, ms: null }],
+    [{ ...refused, role: "worker" }],
+    [{ ...refused, decision: "unclear" }],
+    [{ ...refused, outcome: "rejected" }],
+  ])
+    assert.equal(
+      verdict({
+        ...mainRejection,
+        diagnostics: { ...mainRejection.diagnostics, decisions },
+      }),
+      false,
+    );
+  for (const change of [
+    { answers: refusal.answers },
+    { decision: { role: "worker", source_count: 0 } },
+    { rejection: false },
+    { counts: { ...refusal.counts, orders: 1 } },
+    { recording: { verified: false } },
+    { diagnostics: { ...mainRejection.diagnostics, tool_calls: [] } },
+  ])
+    assert.equal(verdict({ ...mainRejection, ...change }), false);
+  // Only the isolated judgment can settle a consent.
+  for (const decision of ["confirm", "reject"])
+    assert.equal(
+      verdict({
+        ...r,
+        decision: { role: "dialogue", source_count: 1 },
+        answers: mainRejection.answers,
+        diagnostics: {
+          ...r.diagnostics,
+          decisions: [{ ...refused, decision }],
+          tool_calls: [{ ...confirmation, role: "dialogue", socket: 1 }],
+        },
+      }),
+      false,
+    );
+  // Each decision must come from the connection it is attributed to.
+  assert.equal(
+    verdict({
+      ...mainRejection,
+      diagnostics: {
+        ...mainRejection.diagnostics,
+        tool_calls: [
+          { ...confirmation, decision: "reject", role: "dialogue", socket: 2 },
+        ],
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...refusal,
+      connections: 1,
+      diagnostics: {
+        ...refusal.diagnostics,
+        connections_by_role: { dialogue: 1, confirmation: 0 },
+        tool_calls: [{ ...confirmation, decision: "reject", socket: 1 }],
+      },
+    }),
+    false,
+  );
   assert.equal(
     verdict({ ...refusal, decision: mainRejection.decision }),
     false,
@@ -4439,6 +4523,29 @@ test("each isolated judgment keeps its times, decision and transcription length,
   assert.equal(judgmentRows(many, [])[0].transcriptions_dropped, 3);
   assert(!JSON.stringify(trace.messages).includes(privateMarker));
   assert(!JSON.stringify(trace.messages).includes("不要"));
+});
+
+const receiptOf = (id) =>
+  JSON.parse(
+    gunzipSync(
+      readFileSync(new URL(`receipts/${id}.json.gz`, import.meta.url)),
+    ),
+  );
+
+test("the recorded refusal of run 28 passes and its consent call still fails", () => {
+  const [consent, refusal] = receiptOf(51586795933).calls;
+  assert.equal(refusal.decision.role, "dialogue");
+  assert.equal(verdict(refusal), true);
+  assert.equal(verdict(consent), false);
+  // Nothing else may stand in for the caller's own refusal.
+  const late = refusal.answers.answers[0].start_ms + 60_000;
+  assert.equal(
+    verdict({
+      ...refusal,
+      answers: { ...refusal.answers, answers: [{ start_ms: late }] },
+    }),
+    false,
+  );
 });
 
 test("one judgment socket is allowed for each answer and no more", () => {

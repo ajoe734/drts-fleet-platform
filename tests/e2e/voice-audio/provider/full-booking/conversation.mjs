@@ -440,6 +440,44 @@ export async function converse({
 export const answerFor = (scenario) =>
   scenario === "B01" ? "confirm" : "reject";
 
+// Who recorded the caller's decision. A consent always needs the isolated
+// judgment of the last answer. The worker also lets the dialogue itself take a
+// refusal, because that can only stop the booking. It must then have reached
+// the API after the caller began to refuse.
+function settledByCaller({
+  scenario,
+  decision,
+  diagnostics,
+  answers,
+  connections,
+}) {
+  const answer = answerFor(scenario);
+  const isolated = decision?.role === "confirmation";
+  if (
+    !isolated &&
+    !(decision?.role === "dialogue" && scenario === "B01-reject")
+  )
+    return false;
+  const called = diagnostics?.tool_calls?.some(
+    (call) =>
+      call.tool === "respond_to_confirmation" &&
+      call.accepted &&
+      call.role === decision.role &&
+      // Only the judgment of the last answer can have settled it.
+      call.socket === (isolated ? connections : 1) &&
+      call.decision === answer,
+  );
+  if (!called || isolated) return !!called;
+  const refusedFrom = answers.answers?.at(-1)?.start_ms;
+  return !!diagnostics.decisions?.some(
+    (row) =>
+      row.role === "dialogue" &&
+      row.decision === "reject" &&
+      row.outcome === "ok" &&
+      row.ms >= refusedFrom,
+  );
+}
+
 export function verdict(report) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
@@ -468,7 +506,9 @@ export function verdict(report) {
     !handedOver(report) &&
     report.final_session?.handoff_queued === false &&
     report.diagnostics?.connections_by_role?.dialogue === 1 &&
-    report.diagnostics.connections_by_role.confirmation >= 1 &&
+    // The dialogue can take a refusal before any judgment was opened.
+    report.diagnostics.connections_by_role.confirmation >=
+      (report.decision?.role === "dialogue" ? 0 : 1) &&
     report.diagnostics.connections_by_role.confirmation <= answers.given &&
     report.connections ===
       1 + report.diagnostics.connections_by_role.confirmation &&
@@ -479,16 +519,7 @@ export function verdict(report) {
         (call.pickup_ref_selected || call.pickup_selected_by_server) &&
         (call.dropoff_ref_selected || call.dropoff_selected_by_server),
     ) &&
-    report.decision?.role === "confirmation" &&
-    report.diagnostics?.tool_calls?.some(
-      (call) =>
-        call.tool === "respond_to_confirmation" &&
-        call.accepted &&
-        call.role === report.decision.role &&
-        // Only the judgment of the last answer can have settled it.
-        call.socket === report.connections &&
-        call.decision === answer,
-    ) &&
+    settledByCaller(report) &&
     turns.length >= 2 &&
     turns.at(-1).after_rx_packets === report.playback.received_frames &&
     api.filter(
