@@ -49,7 +49,13 @@ type Loss =
   /** The HTTP reply is lost. */
   | "dropped"
   /** The caller speaks before the reply arrives. */
-  | "overtaken";
+  | "overtaken"
+  /** The worker's own deadline for the request passes. */
+  | "timed out"
+  /** A retry below the worker brings the receipt of a repeated request. */
+  | "repeated"
+  /** Not lost, but it takes a second. */
+  | "late";
 
 async function backend() {
   const h = await createCallbackFixture({
@@ -81,11 +87,18 @@ async function backend() {
     storesAfter: 0,
     lost: 0,
     stored: 0,
+    /** How long the API needs to answer anything but that confirm. */
+    latency: 0,
     /** Edits what the worker reads. */
     readSession: undefined as ((session: Data) => void) | undefined,
     readTool: undefined as
       | ((call: VoiceAgentToolCall, result: Result) => void)
       | undefined,
+  };
+  const arrive = async (signal?: AbortSignal) => {
+    if (state.latency)
+      await new Promise((resolve) => setTimeout(resolve, state.latency));
+    signal?.throwIfAborted();
   };
   const session = async () => {
     const record = (await h.repository.findSessionById(SID))!;
@@ -111,8 +124,15 @@ async function backend() {
     if (version !== h.session.session_version) throw new Error("409");
   };
   const api = {
-    getSession: session,
-    issueCapability: async ({ scopes }: { scopes: string[] }) => {
+    getSession: async (_sid: string, signal?: AbortSignal) => {
+      await arrive(signal);
+      return session();
+    },
+    issueCapability: async (
+      { scopes }: { scopes: string[] },
+      signal?: AbortSignal,
+    ) => {
+      await arrive(signal);
       state.scopes.push(scopes);
       return { token: "synthetic" };
     },
@@ -166,6 +186,7 @@ async function backend() {
       },
       signal: AbortSignal,
     ) => {
+      signal.throwIfAborted();
       const { toolCall, trustedContext: context } = request;
       state.requests.push({ at: Date.now(), toolCall, context });
       const execute = async () => {
@@ -179,6 +200,7 @@ async function backend() {
       const loss =
         toolCall.name === "respond_to_confirmation" ? state.loss : undefined;
       if (!loss) {
+        await arrive(signal);
         const result = structuredClone(await execute());
         state.readTool?.(toolCall, result);
         return result;
@@ -186,15 +208,23 @@ async function backend() {
       state.loss = undefined;
       const store = async () => {
         if (!state.delivered) return;
-        expect(await execute()).toMatchObject({
+        const result = await execute();
+        expect(result).toMatchObject({
           outcome: "ok",
           data: { receipt_status: "succeeded" },
         });
         state.stored++;
+        return result;
       };
-      if (state.storesAfter) setTimeout(store, state.storesAfter);
-      else await store();
+      const result = state.storesAfter
+        ? void setTimeout(store, state.storesAfter)
+        : await store();
       state.lost++;
+      if (loss === "repeated") return execute();
+      if (loss === "late") {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        return structuredClone(result!);
+      }
       if (loss === "disconnected") call!.main.close();
       if (loss === "dropped") throw new Error("socket hang up");
       return new Promise<never>((_, reject) => {
@@ -290,7 +320,9 @@ async function waiting({
       await f.say("confirm", "好");
       for (let i = 0; i < 100 && !state.lost; i++) await line.caller(20);
       expect(state.lost).toBe(1);
+      if (loss === "late") return;
       if (loss === "overtaken") await line.caller(300, 2_000);
+      if (loss === "timed out") await line.caller(10_000);
       await line.caller(2_000);
     },
     async reconnect() {
@@ -335,9 +367,9 @@ async function waiting({
         state.results.filter((r) => r.data.replaced_handoff_ref === queue),
       ).toHaveLength(1);
       expect(f.confirms()).toHaveLength(1);
-      expect(
-        state.requests.map(({ toolCall }) => toolCall.name),
-      ).not.toContain("cancel_handoff");
+      expect(state.requests.map(({ toolCall }) => toolCall.name)).not.toContain(
+        "cancel_handoff",
+      );
       expect(h.session).toMatchObject({
         conversation_mode: "active",
         dialog_state: "collecting",
@@ -440,12 +472,15 @@ describe("the provider connection closes before the reply", () => {
   });
 });
 
-describe.each(["dropped", "overtaken"] as const)(
+describe.each(["dropped", "overtaken", "timed out"] as const)(
   "the reply is %s on a live connection",
   (loss) => {
     it("keeps the dialogue, and its tools work again", async () => {
       const f = await waiting();
+      // More than what is left of the deadline that this confirm used up.
+      f.state.latency = 400;
       await f.agree(loss);
+      f.state.latency = 0;
       expect(f.state.writes).toHaveLength(1);
       expect(f.state.writes[0]!.tasks).toEqual([savedCallback(f)]);
       expect(await f.status()).toMatchObject({
@@ -462,7 +497,7 @@ describe.each(["dropped", "overtaken"] as const)(
 
     it("holds back a tool until a late callback is proven", async () => {
       const f = await waiting();
-      f.state.storesAfter = 4_000;
+      f.state.storesAfter = loss === "timed out" ? 14_000 : 4_000;
       await f.agree(loss);
       expect(f.state.stored).toBe(0);
       await f.line.caller(3_000);
@@ -486,11 +521,22 @@ describe.each(["dropped", "overtaken"] as const)(
       f.expectStoredOnce();
     });
 
-    it("tries again after the records could not be read", async () => {
+    it.each([
+      [
+        "a failed request",
+        () => {
+          throw new Error("503");
+        },
+      ],
+      [
+        "an unavailable service",
+        (_: unknown, result: Result) => {
+          result.outcome = "unavailable";
+        },
+      ],
+    ])("tries to read the records again after %s", async (_, readTool) => {
       const f = await waiting();
-      f.state.readTool = () => {
-        throw new Error("503");
-      };
+      f.state.readTool = readTool;
       await f.agree(loss);
       expect(f.state.writes).toEqual([]);
       expect(f.line.main.closed).toBe(false);
@@ -518,6 +564,30 @@ describe.each(["dropped", "overtaken"] as const)(
     });
   },
 );
+
+it("asks for proof if only a repeated receipt arrives", async () => {
+  const f = await waiting();
+  await f.agree("repeated");
+  // It says that the callback is stored, but not which queue it replaced.
+  expect(f.state.results.at(-3)!.data).toMatchObject({
+    idempotent_replay: true,
+  });
+  expect(f.reads().map(({ name }) => name)).toEqual([
+    "get_operation_status",
+    "get_handoff_status",
+  ]);
+  expect(await f.status()).toMatchObject({ outcome: "ok" });
+  f.expectStoredOnce();
+});
+
+it("needs no other proof than a reply that comes late", async () => {
+  const f = await waiting();
+  await f.agree("late");
+  expect(f.state.stored).toBe(1);
+  expect(await f.status()).toMatchObject({ outcome: "ok" });
+  expect(f.reads()).toEqual([]);
+  f.expectStoredOnce();
+});
 
 it("keeps waiting if the callback was not stored", async () => {
   const f = await waiting();
@@ -551,18 +621,11 @@ const handoff =
       if (toolCall.name === "get_handoff_status") edit(result);
     };
   };
-/** The session, as soon as it is no longer waiting. */
-const session =
-  (edit: Data) =>
-  ({ state }: Awaited<ReturnType<typeof waiting>>) => {
-    state.readSession = (record) => {
-      if (record.conversationMode === "active") Object.assign(record, edit);
-    };
-  };
-const CONTRADICTIONS: [
+type Contradictions = [
   string,
   (f: Awaited<ReturnType<typeof waiting>>) => void,
-][] = [
+][];
+const RECORDS: Contradictions = [
   ["a callback still in draft", operation((d) => (d.status = "drafting"))],
   ["a callback of unknown outcome", operation((d) => (d.status = "unknown"))],
   ["a failed callback", operation((d) => (d.status = "failed"))],
@@ -584,29 +647,40 @@ const CONTRADICTIONS: [
   [
     "an inaccessible queue",
     handoff((r) => {
-      Object.assign(r, {
-        outcome: "rejected",
-        error_code: "RESOURCE_NOT_ACCESSIBLE",
-        data: {},
-      });
+      r.outcome = "rejected";
+      r.error_code = "RESOURCE_NOT_ACCESSIBLE";
     }),
   ],
-  ["another lease", session({ leaseEpoch: 2 })],
-  ["a human owner", session({ controlOwner: "human" })],
-  ["a coordinator", session({ controlOwner: "coordinator" })],
-  ["a human connecting", session({ conversationMode: "connecting" })],
-  ["a human on the line", session({ conversationMode: "human" })],
-  ["another scope", session({ resourceScopeId: "other" })],
-  ["another call", session({ callId: "other" })],
-  ["a closed session", session({ dialogState: "closed" })],
-  ["ended media", session({ mediaState: "ended" })],
-  ["an unchanged session version", session({ sessionVersion: 4 })],
 ];
+/** The session, as soon as it is no longer waiting. */
+const SESSIONS: [string, Data][] = [
+  ["another lease", { leaseEpoch: 2 }],
+  ["a human owner", { controlOwner: "human" }],
+  ["a coordinator", { controlOwner: "coordinator" }],
+  ["a human connecting", { conversationMode: "connecting" }],
+  ["a human on the line", { conversationMode: "human" }],
+  ["another scope", { resourceScopeId: "other" }],
+  ["another call", { callId: "other" }],
+  ["a session older than the wait", { sessionVersion: 3 }],
+];
+/** Found after the records were read. */
+const ENDED: [string, Data][] = [
+  ["a closed session", { dialogState: "closed" }],
+  ["ended media", { mediaState: "ended" }],
+  ["an unchanged session version", { sessionVersion: 4 }],
+];
+const showing =
+  (edit: Data) =>
+  ({ state }: Awaited<ReturnType<typeof waiting>>) => {
+    state.readSession = (record) => {
+      if (record.conversationMode === "active") Object.assign(record, edit);
+    };
+  };
 
 describe.each(["disconnected", "dropped"] as const)(
   "the callback is stored, its reply is %s, and the API shows",
   (loss) => {
-    it.each(CONTRADICTIONS)("%s: the AI does not go on", async (_, arrange) => {
+    async function stops(arrange: Contradictions[number][1]) {
       const f = await waiting();
       expect(f.h.session.session_version).toBe(4);
       arrange(f);
@@ -614,11 +688,43 @@ describe.each(["disconnected", "dropped"] as const)(
       // The next look at the session, at the latest, ends the dialogue.
       if (loss === "dropped") await f.status();
       f.expectStopped();
-      // No capability on the terms of a session that is not this one.
-      if (f.reads().length === 0)
-        expect(f.scopesSince()).toEqual([
-          ["session_execute", "session_execute"],
-        ]);
+      return f;
+    }
+    it.each(RECORDS)("%s: the AI does not go on", async (_, arrange) => {
+      expect((await stops(arrange)).reads()).not.toEqual([]);
+    });
+    it.each(ENDED)("%s: the AI does not go on", async (_, edit) => {
+      await stops(showing(edit));
+    });
+    it.each(SESSIONS)("%s: the AI does not go on", async (_, edit) => {
+      const f = await stops(showing(edit));
+      // Nothing is asked for on the terms of a session that is not this one.
+      expect(f.reads()).toEqual([]);
+      expect(f.scopesSince()).toEqual([["session_execute", "session_execute"]]);
     });
   },
 );
+
+it("stops if the worker waits in another queue than the replaced one", async () => {
+  const f = await waiting();
+  f.state.storesAfter = 6_000;
+  await f.agree("dropped");
+  f.state.readTool = (toolCall, result) => {
+    if (toolCall.name === "request_handoff")
+      result.data.handoff_ref = "another_queue";
+  };
+  const again = await f.tool("request_handoff", {
+    initiated_by: "customer_request",
+    reason_summary: "agent",
+    customer_goal: "booking",
+  });
+  expect(again).toMatchObject({
+    outcome: "ok",
+    data: { handoff_ref: "another_queue" },
+  });
+  await f.line.caller(5_000);
+  expect(f.state.stored).toBe(1);
+  await f.status();
+  f.expectStopped();
+  expect(f.reads()).toEqual([]);
+});

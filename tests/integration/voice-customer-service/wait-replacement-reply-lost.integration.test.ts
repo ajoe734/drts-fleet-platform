@@ -227,18 +227,25 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       });
       expect(queued.outcome, JSON.stringify(queued)).toBe("ok");
       const queue = String(queued.data.handoff_ref);
-      const prepared = await tool("prepare_callback", {
-        contact_ref,
-        callback_window: "今天稍後",
-        pending_goal: "請專員回撥",
-        ...(replaces ? { replace_handoff_ref: queue } : {}),
-      });
-      expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
-      const proposal_ref = String(prepared.data.proposal_ref);
-      line.tool("present_confirmation", { proposal_ref });
-      await until(() => line.readbacks().length > 0, "readback");
-      expect(line.readbacks()).toEqual(["completed"]);
-      await line.caller(1_200);
+      let proposal_ref = "";
+      /** Prepares the callback, and has its summary read out. */
+      async function prepare(replaces: boolean, more: object) {
+        const prepared = await tool("prepare_callback", {
+          contact_ref,
+          pending_goal: "請專員回撥",
+          ...(replaces ? { replace_handoff_ref: queue } : {}),
+          ...more,
+        });
+        expect(prepared.outcome, JSON.stringify(prepared)).toBe("ok");
+        proposal_ref = String(prepared.data.proposal_ref);
+        const count = line.readbacks().length;
+        line.tool("present_confirmation", { proposal_ref });
+        await until(() => line.readbacks().length > count, "readback");
+        expect(line.readbacks()[count]).toBe("completed");
+        await line.caller(1_200);
+        return prepared;
+      }
+      const prepared = await prepare(replaces, { callback_window: "今天稍後" });
 
       const f = {
         sid,
@@ -259,14 +266,38 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           wire!.message(heard(text, true));
           wire!.message(turnComplete);
         },
+        /** The first confirm never arrived. The caller picks another time. */
+        async change() {
+          expect(await f.status()).toMatchObject({
+            data: { status: "collecting", resource_ref: null },
+          });
+          const { data } = await prepare(true, {
+            callback_window: "明天上午",
+            task_ref: f.task,
+          });
+          expect(data.operation_ref).toBe(f.operation);
+        },
         /** The caller agrees, and the reply never arrives. */
         async agree(loss: Loss) {
+          const count = state.lost;
           state.loss = loss;
           await f.say("confirm", "好");
-          await until(() => state.lost > 0, "lost reply");
+          await until(() => state.lost > count, "lost reply");
           if (loss === "overtaken") await line.caller(300, 2_000);
           await line.caller(3_000);
           expect(state.stored !== undefined).toBe(state.delivered);
+        },
+        /** Not by the callback. */
+        async cancelWait() {
+          const cancelled = await h.handoffService.cancelHandoff({
+            voiceSessionId: sid,
+            handoffRef: queue,
+            expectedLeaseEpoch: 1,
+          });
+          expect(cancelled.ok).toBe(true);
+          expect(await f.session()).toMatchObject({
+            conversationMode: "active",
+          });
         },
         async reconnect() {
           await line.connect();
@@ -297,11 +328,11 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             )
           ).rows[0]!.n,
         /** The AI dialogue is over, and recovery changed nothing. */
-        async expectStopped() {
+        async expectStopped(confirms = 1) {
           expect(line.main.closed).toBe(true);
           expect(line.route()?.isConnected() ?? false).toBe(false);
           expect(f.restored()).toEqual([]);
-          expect(f.confirms()).toHaveLength(1);
+          expect(f.confirms()).toHaveLength(confirms);
           expect(await f.snapshots()).toBe(0);
           if (state.stored) expect(await f.records()).toEqual(state.stored);
         },
@@ -417,6 +448,50 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       );
     });
 
+    describe.concurrent(
+      "the caller changes a callback that was not stored",
+      () => {
+        it(
+          "and the dialogue goes on with the last preview",
+          during(async (f) => {
+            f.state.delivered = false;
+            await f.agree("dropped");
+            f.state.delivered = true;
+            await f.change();
+            await f.agree("dropped");
+            const rows = await f.records();
+            expect(rows).toEqual(f.state.stored);
+            expect(rows.callback_task).toHaveLength(1);
+            expect(rows.handoff).toMatchObject([{ queue_status: "cancelled" }]);
+            expect(await f.status()).toMatchObject({
+              data: {
+                status: "succeeded",
+                resource_ref: rows.callback_task![0]!.task_id,
+              },
+            });
+            expect(f.confirms()).toHaveLength(2);
+          }),
+        );
+
+        it(
+          "and the AI does not go on if something else then ends the wait",
+          during(async (f) => {
+            f.state.delivered = false;
+            await f.agree("dropped");
+            await f.change();
+            await f.cancelWait();
+            const { length } = f.state.requests;
+            f.line.tool("get_operation_status", { operation_ref: f.operation });
+            await f.line.caller(1_000);
+            await f.expectStopped();
+            // The lost confirm belongs to a preview that no longer counts.
+            expect(f.state.requests).toHaveLength(length);
+            expect((await f.records()).callback_task).toBeUndefined();
+          }),
+        );
+      },
+    );
+
     describe.concurrent("the AI does not go on", () => {
       it(
         "if the callback was not stored",
@@ -448,18 +523,8 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
         "if something else then ended the wait beside that callback",
         during(
           async (f) => {
-            f.state.afterwards = async () => {
-              const cancelled = await h.handoffService.cancelHandoff({
-                voiceSessionId: f.sid,
-                handoffRef: f.queue,
-                expectedLeaseEpoch: 1,
-              });
-              expect(cancelled.ok).toBe(true);
-            };
+            f.state.afterwards = f.cancelWait;
             await f.agree("disconnected");
-            expect(await f.session()).toMatchObject({
-              conversationMode: "active",
-            });
             await f.expectStopped();
           },
           { replaces: false },
@@ -543,14 +608,18 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       );
     });
 
-    it("refuses another preview of a stored callback", async () => {
-      // The receipt of an operation therefore belongs to the last preview
-      // that the worker knows, and to the queue named in it.
+    // The receipt of an operation therefore belongs to the last preview that
+    // the worker knows, and to the queue named in it.
+    it.each([
+      ["another preview of a stored callback", true],
+      ["another preview that does not replace the wait", false],
+    ])("the API refuses %s", async (_, stored) => {
       const f = await waiting();
       try {
+        f.state.delivered = stored;
         await f.agree("dropped");
-        const rows = f.state.stored!;
-        const { contactRef } = rows.proposal![0]!.payload as Data;
+        const { proposal } = await f.records();
+        const { contactRef } = proposal![0]!.payload as Data;
         const again = await h
           .createGatewayForSession(f.seeded)
           .executeToolCall({
@@ -561,6 +630,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
                 callback_window: "明天上午",
                 pending_goal: "請專員回撥",
                 task_ref: f.task,
+                ...(stored ? { replace_handoff_ref: f.queue } : {}),
               },
             },
             trustedContext: h.makeTrustedContext(f.seeded, {
@@ -568,7 +638,7 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             }),
           });
         expect(again.outcome, JSON.stringify(again)).toBe("rejected");
-        expect((await f.records()).proposal).toEqual(rows.proposal);
+        expect((await f.records()).proposal).toEqual(proposal);
       } finally {
         f.line.close();
       }

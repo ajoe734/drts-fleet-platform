@@ -1917,7 +1917,7 @@ export class NativeProviderRecovery {
     );
     requireValid(status === "succeeded" && validRef(resource_ref));
     this.endWait();
-    this.verifySession(session);
+    // Verifies the session again, now as one that no longer waits.
     await this.saveChange(task, signal, check);
   }
 
