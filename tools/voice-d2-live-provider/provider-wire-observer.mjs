@@ -20,15 +20,15 @@ export function installProviderWireObserver({ subscribe, report }) {
 /**
  * Answers the parent's request to close one provider connection. The worker's
  * own observation reports the disconnect; this only says whether a close
- * happened. A candidate without `close` answers false.
+ * happened.
  */
 export function answerCloseRequest(message, { close, reply }) {
   if (message?.kind !== "close_provider_connection") return;
   let closed = false;
   try {
-    closed = close?.(message.connection_sha256) === true;
+    closed = close(message.connection_sha256);
   } catch {
-    // Answered as not closed.
+    // An older candidate has no close function.
   }
   reply({ kind: "provider_connection_close_result", closed });
 }

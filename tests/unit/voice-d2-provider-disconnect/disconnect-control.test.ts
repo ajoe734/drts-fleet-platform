@@ -295,6 +295,22 @@ it("keeps a connection closable until its last subscriber leaves", async () => {
   expect(socket.readyState).toBe(3);
 });
 
+it("answers only a close request", () => {
+  const replies: object[] = [];
+  const answer = (message: unknown) =>
+    answerCloseRequest(message, {
+      close: () => true,
+      reply: (row: object) => replies.push(row),
+    });
+  for (const message of [undefined, null, "close", { kind: "other" }])
+    answer(message);
+  expect(replies).toEqual([]);
+  answer({ kind: "close_provider_connection", connection_sha256: "a" });
+  expect(replies).toEqual([
+    { kind: "provider_connection_close_result", closed: true },
+  ]);
+});
+
 /** Runs the real preload and the real worker module in a child, the way
  * job-runner.mjs starts the candidate. Only the socket is a stand-in. */
 function spawnWorker(edit = (source: string) => source) {

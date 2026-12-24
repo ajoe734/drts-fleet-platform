@@ -1898,6 +1898,22 @@ for (const [name, steps] of Object.entries({
     decline(b, "a"),
     expire(b, "b")
   ),
+  "a status lookup of a prepared job": (b) => (
+    prepare(b, "a"),
+    toolResult(b, "get_operation_status", "prop-a", {
+      data: { operation_ref: "op-a", status: "drafting" },
+    }),
+    expire(b, "b")
+  ),
+  "a confirmed job that failed": (b) => (
+    prepare(b, "a"),
+    toolResult(b, "respond_to_confirmation", "prop-a", {
+      outcome: "rejected",
+      error_code: "ORDER_VERSION_CHANGED",
+      data: { operation_ref: "op-a" },
+    }),
+    expire(b, "b")
+  ),
   "a repeated answer to the committed proposal": (b) => (
     prepare(b, "a"),
     commit(b, "a"),
@@ -1979,6 +1995,23 @@ test("VA-R06 does not take a second connection opened to judge an answer for its
     "provider_disconnected",
     "provider_connected",
     "session_reconnected",
+  ]);
+});
+
+test("another case keeps every connection row, and a judged answer is no reconnect there either", () => {
+  const bridge = createLiveObservationBridge({ startedAtMs: 1_000 });
+  bridge.beginCase("VA-R03");
+  wire(bridge, MAIN, "provider_connected");
+  for (const judge of [JUDGE, REPLACEMENT]) {
+    wire(bridge, judge, "provider_connected");
+    wire(bridge, judge, "provider_disconnected");
+  }
+  assert.deepEqual(lifecycleRows(bridge), [
+    "provider_connected",
+    "provider_connected",
+    "provider_disconnected",
+    "provider_connected",
+    "provider_disconnected",
   ]);
 });
 

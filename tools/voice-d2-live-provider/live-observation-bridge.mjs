@@ -867,7 +867,6 @@ export function createLiveObservationBridge({
       if (
         activeCaseId !== "VA-R06" ||
         !state.disconnectPreconditionMet ||
-        !state.conversationConnection ||
         state.providerDisconnectedOnce ||
         state.disconnectTargetTaken ||
         state.hungUp
