@@ -303,11 +303,101 @@ function audibleLevel(pcm: Int16Array): number {
   return Math.sqrt(Math.max(0, power - (sum * sum) / n) / n);
 }
 
+/** The API marks the receipt of an operation which an earlier answer stored. */
+function isRepeatedReceipt(result: VoiceToolExecutionResult): boolean {
+  return (
+    result.tool === "respond_to_confirmation" &&
+    result.outcome === "ok" &&
+    result.data.idempotent_replay === true
+  );
+}
+
+/** What was done, and the tools that can still change it. */
+const STORED_EFFECTS: Readonly<
+  Record<
+    string,
+    { done: string; change: string; next: VoiceToolExecutionResult["tool"][] }
+  >
+> = {
+  create_booking: {
+    done: "這筆叫車訂單先前已經成立",
+    change:
+      "要取消時呼叫 prepare_booking_cancellation，要更改時呼叫 prepare_booking_change",
+    next: ["prepare_booking_cancellation", "prepare_booking_change"],
+  },
+  change_booking: {
+    done: "這筆訂單先前已經更改完成",
+    change:
+      "要再更改時呼叫 prepare_booking_change，要取消訂單時呼叫 prepare_booking_cancellation",
+    next: ["prepare_booking_change", "prepare_booking_cancellation"],
+  },
+  cancel_booking: {
+    done: "這筆訂單先前已經取消完成",
+    change:
+      "取消無法復原，正在換車時接著確認已備妥的新單，其他情況要重新叫車時呼叫 prepare_booking",
+    next: ["prepare_booking"],
+  },
+  schedule_callback: {
+    done: "這筆專人回電先前已經登記",
+    change: "要更改或取消回電時請轉真人",
+    next: [],
+  },
+};
+const OTHER_STORED_EFFECT = {
+  done: "這筆需求先前已經受理",
+  change: "要更改或撤回時請轉真人",
+  next: [],
+};
+
+/** The caller answered a request that is already stored, usually because the
+ * reply to the first answer was lost. `decision` is what the model heard. */
+function repeatedReceiptResult(
+  result: VoiceToolExecutionResult,
+  decision: string | undefined,
+): VoiceToolExecutionResult {
+  const { effect, receipt_status } = result.data;
+  if (receipt_status !== "succeeded")
+    return {
+      ...result,
+      data: {
+        ...result.data,
+        receipt_instruction:
+          "這筆需求先前已經送出，但結果還不是成功。請立即用語音依 receipt_status 說明實際狀態，不要說已完成，也不要說沒有送出。用 get_operation_status 查詢進度，不要重新準備或再次確認。",
+      },
+      suggested_next_actions: ["get_operation_status", "request_handoff"],
+    };
+  const stored =
+    (typeof effect === "string" && Object.hasOwn(STORED_EFFECTS, effect)
+      ? STORED_EFFECTS[effect]
+      : undefined) ?? OTHER_STORED_EFFECT;
+  const objects = decision === "reject" || decision === "correct";
+  return {
+    ...result,
+    data: {
+      ...result.data,
+      receipt_instruction: [
+        `${stored.done}，沒有重複送出，也沒有因為之後的回答而取消或更改。`,
+        "請立即用語音告知來電者，並依本結果說明編號與狀態。",
+        "不要說還沒確認、已過期、未成立或已依這次回答取消，也不要重新準備或再次確認同一筆需求。",
+        objects
+          ? `來電者剛才表示${decision === "reject" ? "不要" : "要更正"}，請接著詢問是否要處理這筆已完成的需求。`
+          : "",
+        `${stored.change}，仍須覆誦並取得來電者同意；無法辦理或來電者要真人時呼叫 request_handoff。`,
+      ].join(""),
+    },
+    ...(objects
+      ? { suggested_next_actions: [...stored.next, "request_handoff"] }
+      : {}),
+  };
+}
+
 // Only the main dialogue receives this projection. Recovery, playback and
 // the isolated decision all need the original result, including the summary.
 function mainDialogueResult(
   result: VoiceToolExecutionResult,
+  decision?: string,
 ): VoiceToolExecutionResult {
+  if (isRepeatedReceipt(result)) return repeatedReceiptResult(result, decision);
   const presenting = result.tool === "present_confirmation";
   if (!presenting && !result.tool.startsWith("prepare_")) return result;
 
@@ -497,7 +587,12 @@ const HANDOFFS: Readonly<
   },
 };
 /** A tool call the worker issues itself. The model is never answered. */
-type WorkerCall = { readonly handoff: HandoffCause } | { readonly retry: true };
+type WorkerCall =
+  | { readonly handoff: HandoffCause }
+  | { readonly retry: true }
+  /** Asks for the receipt of a confirm whose outcome never arrived. Runs
+   * `otherwise` if nothing is stored, or if that is still unknown. */
+  | { readonly otherwise: () => void };
 
 function handoffRequest(cause: HandoffCause) {
   return {
@@ -693,6 +788,9 @@ export class NativeVoiceCallRoute {
     | undefined;
   private modelAudioEnd = 0;
   private confirmationDecision: ConfirmationDecision | undefined;
+  /** Proposals whose confirm went to the API with its evidence, until the API
+   * says that nothing was stored. Its reply may have been lost. */
+  private readonly maybeStored = new Set<string>();
   private readonly recentCallerUtteranceRefs: string[] = [];
   private activeReadbackCancel: AbortController | undefined;
   // proposal_ref of the readback currently being armed/played by
@@ -2136,21 +2234,23 @@ export class NativeVoiceCallRoute {
         return;
       }
       this.stopConfirmationWatch();
-      if (readback && !relayed) this.retryConfirmation(readback);
-      else if (
-        readback ||
-        limitReached ||
-        !this.promptConfirmationAnswer(proposalRef, true)
-      )
-        this.handOverConfirmation(readback);
-      else {
-        this.startConfirmationWatch({
-          ...target,
-          limitReached: true,
-          responseId: undefined,
-        });
-        this.speakAfterPrompt();
-      }
+      if (readback && !relayed) return this.retryConfirmation(readback);
+      this.unlessStored(proposalRef, () => {
+        if (
+          readback ||
+          limitReached ||
+          !this.promptConfirmationAnswer(proposalRef, true)
+        )
+          this.handOverConfirmation(readback);
+        else {
+          this.startConfirmationWatch({
+            ...target,
+            limitReached: true,
+            responseId: undefined,
+          });
+          this.speakAfterPrompt();
+        }
+      });
     };
     watch.timer = setTimeout(check, CONFIRMATION_ANSWER_WAIT_MS);
   }
@@ -2164,6 +2264,42 @@ export class NativeVoiceCallRoute {
    * decided. Ask again within the budget, then involve a human agent. */
   private retryConfirmation(readback: CompletedReadback): void {
     if (!this.repeatsQuestions || readback !== this.completedReadback) return;
+    this.unlessStored(readback.proposalRef, () => this.askAgain(readback));
+  }
+
+  /** If the reply to an earlier confirm was lost, the request may be stored.
+   * Find out before the caller hears that nothing was confirmed. */
+  private unlessStored(proposalRef: string, next: () => void): void {
+    if (!this.maybeStored.has(proposalRef) || !this.options.executeToolCall)
+      return next();
+    const readback = this.completedReadback;
+    const callId = `receipt_${randomUUID()}`;
+    this.enqueueToolProposal(
+      {
+        kind: "tool_proposal",
+        responseId: callId,
+        itemId: callId,
+        callId,
+        proposal: {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "unclear" },
+        },
+      },
+      {
+        otherwise: () => {
+          // A newer answer decides what happens next.
+          if (
+            readback === this.completedReadback &&
+            !this.callerSegment &&
+            !this.confirmationDecision
+          )
+            next();
+        },
+      },
+    );
+  }
+
+  private askAgain(readback: CompletedReadback): void {
     const { proposalRef, discardNotice: notice } = readback;
     if (this.confirmationFailures?.proposalRef !== proposalRef)
       this.confirmationFailures = { proposalRef, count: 0 };
@@ -2186,12 +2322,12 @@ export class NativeVoiceCallRoute {
       this.watchConfirmation(readback, true);
       return;
     }
-    notice.phase = "pending";
     readback.answerAttempted = true;
     readback.stoppedForCapacity = true;
     if (this.confirmationSilenceMs >= this.inputSilenceDurationMs())
-      this.notifyDiscardedAnswer();
-    // Otherwise the end of the caller's speech sends the prompt.
+      this.sendDiscardNotice(readback, notice);
+    // The end of the caller's speech sends the prompt.
+    else notice.phase = "pending";
     if (!this.confirmationWatch) this.watchConfirmation(readback);
   }
 
@@ -2256,6 +2392,18 @@ export class NativeVoiceCallRoute {
     const readback = this.completedReadback;
     const notice = readback?.discardNotice;
     if (!readback || notice?.phase !== "pending") return;
+    notice.phase = "idle";
+    this.unlessStored(readback.proposalRef, () => {
+      if (readback.discardNotice) this.sendDiscardNotice(readback, notice);
+      // The API answered that this question cannot be confirmed any more.
+      else this.handOverConfirmation(readback);
+    });
+  }
+
+  private sendDiscardNotice(
+    readback: CompletedReadback,
+    notice: NonNullable<CompletedReadback["discardNotice"]>,
+  ): void {
     notice.phase = "idle";
     this.expireStaleReadback();
     if (
@@ -2639,8 +2787,11 @@ export class NativeVoiceCallRoute {
         : undefined;
     const preemptedReadback = this.completedReadback;
     const judgedReadback = this.confirmationDecision?.readback;
+    const receiptLookup = !!workerCall && "otherwise" in workerCall;
     const decision =
-      preemptsIsolatedConfirmation || duplicatePresentInstruction
+      preemptsIsolatedConfirmation ||
+      duplicatePresentInstruction ||
+      receiptLookup
         ? undefined
         : this.claimConfirmation(event);
     const confirming =
@@ -2729,8 +2880,14 @@ export class NativeVoiceCallRoute {
       const signal = localDecision
         ? timeout
         : AbortSignal.any([connection, timeout]);
+      const answered =
+        event.proposal.name === "respond_to_confirmation"
+          ? event.proposal
+          : undefined;
+      const refused = this.recovery?.tasks.rejection(event.proposal, callId);
       const evidence =
         confirming &&
+        !refused &&
         decision &&
         isConfirmationCurrent(decision.readback.leaseEpoch)
           ? {
@@ -2754,12 +2911,15 @@ export class NativeVoiceCallRoute {
           : undefined;
       let waitingForHandoff = false;
       const toolMeta: NativeVoiceToolCallMeta = {
-        onDispatch: () =>
+        onDispatch: () => {
+          if (evidence && answered)
+            this.maybeStored.add(answered.args.proposal_ref);
           this.recovery?.trackPreparation(
             event.proposal,
             callId,
             providerConnectionGeneration,
-          ),
+          );
+        },
         checkSession: (session) => {
           this.recovery?.checkToolSession(session);
           waitingForHandoff = session.conversationMode === "handoff_wait";
@@ -2772,11 +2932,12 @@ export class NativeVoiceCallRoute {
         isConnectionCurrent,
         ...(hasWireResponse ? { providerResponseId: responseId } : {}),
         ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
-        sourceUtteranceRefs: confirming
-          ? evidence
-            ? [evidence.sourceUtteranceRef]
-            : []
-          : [...this.recentCallerUtteranceRefs],
+        sourceUtteranceRefs:
+          confirming || receiptLookup
+            ? evidence
+              ? [evidence.sourceUtteranceRef]
+              : []
+            : [...this.recentCallerUtteranceRefs],
         ...(evidence
           ? {
               confirmationUtterance: evidence,
@@ -2796,12 +2957,38 @@ export class NativeVoiceCallRoute {
       };
       let result: VoiceToolExecutionResult;
       try {
-        result =
-          this.recovery?.tasks.rejection(event.proposal, callId) ??
-          (await untilAborted(
-            executeFn(event.proposal, callId, signal, toolMeta),
-            signal,
-          ));
+        const execute = (
+          proposal: typeof event.proposal,
+          meta: NativeVoiceToolCallMeta,
+        ) => untilAborted(executeFn(proposal, callId, signal, meta), signal);
+        result = refused ?? (await execute(event.proposal, toolMeta));
+        if (
+          answered &&
+          this.maybeStored.has(answered.args.proposal_ref) &&
+          (refused ||
+            ((answered.args.decision === "reject" ||
+              answered.args.decision === "correct") &&
+              result.error_code === "CONFIRMATION_NOT_ARMED"))
+        ) {
+          // Refused, but it can already be stored. `unclear` lets the API
+          // return the receipt and nothing else.
+          const stored = await execute(
+            {
+              name: "respond_to_confirmation",
+              args: { ...answered.args, decision: "unclear" },
+            },
+            { ...toolMeta, sourceUtteranceRefs: [] },
+          );
+          // The refusal is true if there is none. It may not be repeated to
+          // the caller while that is unknown.
+          if (
+            isRepeatedReceipt(stored) ||
+            stored.outcome === "unavailable" ||
+            stored.outcome === "pending" ||
+            stored.error_code === "OPERATION_PENDING"
+          )
+            result = stored;
+        }
       } catch (err) {
         if (
           confirming &&
@@ -2867,13 +3054,27 @@ export class NativeVoiceCallRoute {
           (event.proposal.args.decision === "unclear" &&
             result.data.effect === undefined &&
             result.data.receipt_status === undefined));
+      // A receipt settles the confirm that stored the request, whatever the
+      // caller answered this time.
+      const receipt = isRepeatedReceipt(result);
       const executed =
-        unclear && event.proposal.name === "respond_to_confirmation"
+        answered && (unclear || receipt)
           ? {
-              ...event.proposal,
-              args: { ...event.proposal.args, decision: "unclear" as const },
+              ...answered,
+              args: {
+                ...answered.args,
+                decision: unclear ? ("unclear" as const) : ("confirm" as const),
+              },
             }
           : event.proposal;
+      if (
+        answered &&
+        evidence &&
+        (unclear ||
+          (result.outcome === "rejected" &&
+            result.error_code !== "OPERATION_PENDING"))
+      )
+        this.maybeStored.delete(answered.args.proposal_ref);
       if (this.recovery) {
         try {
           const changed = this.recovery.recordToolResult(
@@ -2921,12 +3122,27 @@ export class NativeVoiceCallRoute {
         if (!requested) await this.withdrawUnplayed(executeFn);
         return;
       }
+      if (workerCall && "otherwise" in workerCall) {
+        if (receipt) {
+          this.confirmationFailures = undefined;
+          if (
+            this.completedReadback?.proposalRef === answered?.args.proposal_ref
+          )
+            this.clearConfirmationReadback();
+          this.relayConfirmationResult(mainDialogueResult(result));
+        } else {
+          // The prompt or the transfer decides what is said.
+          this.responseTriggerPending = false;
+          workerCall.otherwise();
+        }
+        return;
+      }
       if (this.repeatsQuestions && requestedDecision) {
         this.finishRequestedDecision(
           callId,
           judgedReadback,
           decision,
-          result,
+          mainDialogueResult(result, answered?.args.decision),
           unclear,
         );
         return;
@@ -2940,13 +3156,19 @@ export class NativeVoiceCallRoute {
         try {
           this.duplexSession.submitToolResult?.(
             callId,
-            mainDialogueResult(result),
+            mainDialogueResult(result, answered?.args.decision),
           );
         } catch {
           // Ignore if session closed while waiting for tool execution.
         }
       if (!isConnectionCurrent()) return;
-      if (decision && decision === this.confirmationDecision) {
+      if (
+        receipt &&
+        this.completedReadback?.proposalRef === answered?.args.proposal_ref
+      ) {
+        // Nothing is left to confirm. The next words belong to the dialogue.
+        this.clearConfirmationReadback();
+      } else if (decision && decision === this.confirmationDecision) {
         this.retireConfirmationInput();
         if (confirming && result.outcome === "ok" && !unclear)
           this.clearConfirmationReadback();
