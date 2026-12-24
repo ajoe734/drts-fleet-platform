@@ -27,18 +27,18 @@
 
 「舊版」是 `6716869d4` 的 worker 原始碼，搭配本目錄同一份測試。都在本 VM 執行。
 
-| 驗收項                           | 舊版 → 修正版                                                                                     | 測試                                                               |
-| -------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| 五種連線結束，同一輪事件內       | 都送出 `confirm` → 都是 `unclear`，沒有佐證，只重問一次；重問後的明確同意成立一次                 | `lost-evidence.test.ts`                                            |
-| 五種連線結束，准入期間、已聽到好 | 都送出 `confirm` → 都是 `unclear`，只重問一次                                                     | 同上                                                               |
-| 次數上限                         | 連續四次失去證據：送出四次 `confirm` → 四次 `unclear`；兩者都是重問 2 次、最後提示 1 次、再轉真人 | 同上                                                               |
-| `reject`、`correct`、`unclear`   | 失去證據時都原樣送出 → 相同                                                                       | 同上                                                               |
-| 有證據的明確同意                 | 成立一次 → 相同                                                                                   | 同上，以及 `api-evidence.postgres.test.ts`                         |
-| 主對話未武裝時送 `confirm`       | 原樣送出，`CONFIRMATION_NOT_ARMED` 與 `present_confirmation` 指引原樣傳回 → 相同                  | `lost-evidence.test.ts`、既有 `main-session-preempt.test.ts`       |
-| OpenAI 路徑                      | 失去證據的 `confirm` 仍送出，由 API 拒絕 → 相同                                                   | `lost-evidence.test.ts`                                            |
-| 錄音告知同意                     | 不經過這個執行器，沒有修改                                                                        | 既有 `recording-consent.test.ts`、`speech-consent-capture.test.ts` |
-| 正式 API 加真 PostgreSQL         | 五種情況都送出 `confirm` → 都是 `unclear`、0 筆寫入；重問後的明確同意各寫入一筆                   | `api-evidence.postgres.test.ts`                                    |
-| API 的檢查保留                   | 直接送沒有來源的 `confirm`，仍回 `CONFIRMATION_SOURCE_AMBIGUOUS`、0 筆                            | 同上                                                               |
+| 驗收項                           | 舊版 → 修正版                                                                                                                                                 | 測試                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| 五種連線結束，同一輪事件內       | 都送出 `confirm` → 都是 `unclear`，沒有佐證，只重問一次；重問後的明確同意成立一次                                                                             | `lost-evidence.test.ts`                                            |
+| 五種連線結束，准入期間、已聽到好 | 都送出 `confirm` → 都是 `unclear`，只重問一次                                                                                                                 | 同上                                                               |
+| 次數上限                         | 連續四次失去證據：送出四次 `confirm` → 四次 `unclear`；前三次的提示相同（重問 2 次、最後提示 1 次），修正版第四次轉真人。舊版在這之前就失敗，沒有核對到轉真人 | 同上                                                               |
+| `reject`、`correct`、`unclear`   | 失去證據時都原樣送出 → 相同                                                                                                                                   | 同上                                                               |
+| 有證據的明確同意                 | 成立一次 → 相同                                                                                                                                               | 同上，以及 `api-evidence.postgres.test.ts`                         |
+| 主對話未武裝時送 `confirm`       | 原樣送出，`CONFIRMATION_NOT_ARMED` 與 `present_confirmation` 指引原樣傳回 → 相同                                                                              | `lost-evidence.test.ts`、既有 `main-session-preempt.test.ts`       |
+| OpenAI 路徑                      | 失去證據的 `confirm` 仍送出，由 API 拒絕 → 相同                                                                                                               | `lost-evidence.test.ts`                                            |
+| 錄音告知同意                     | 不經過這個執行器，沒有修改                                                                                                                                    | 既有 `recording-consent.test.ts`、`speech-consent-capture.test.ts` |
+| 正式 API 加真 PostgreSQL         | 五種情況都送出 `confirm` → 都是 `unclear`、0 筆寫入；重問後的明確同意各寫入一筆                                                                               | `api-evidence.postgres.test.ts`                                    |
+| API 的檢查保留                   | 直接送沒有來源的 `confirm`，仍回 `CONFIRMATION_SOURCE_AMBIGUOUS`、0 筆                                                                                        | 同上                                                               |
 
 舊版結果：單元 31 案失敗、18 案通過；PostgreSQL 5 案失敗、2 案通過。失敗的斷言都是收到
 `confirm`，通過的都是「不得改變」的對照。修正版 49 案與 7 案全部通過。
