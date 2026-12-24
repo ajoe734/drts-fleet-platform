@@ -2968,8 +2968,7 @@ export class NativeVoiceCallRoute {
           (refused ||
             ((answered.args.decision === "reject" ||
               answered.args.decision === "correct") &&
-              (result.error_code === "CONFIRMATION_NOT_ARMED" ||
-                result.error_code === "PROPOSAL_EXPIRED")))
+              result.error_code === "CONFIRMATION_NOT_ARMED"))
         ) {
           // Refused, but it can already be stored. `unclear` lets the API
           // return the receipt and nothing else.

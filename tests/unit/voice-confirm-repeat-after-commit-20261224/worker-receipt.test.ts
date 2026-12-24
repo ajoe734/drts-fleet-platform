@@ -299,6 +299,20 @@ describe("nothing was stored", () => {
     ]);
   });
 
+  it("takes a no to a question that is still open, without a lookup", async () => {
+    const backend = storingApi();
+    backend.answered.accepts = false;
+    await start(backend);
+    await agree(backend, "dropped");
+    await say("reject");
+    await call.caller(1_000);
+    expect(answers(backend.calls)).toEqual(["confirm with evidence", "reject"]);
+    expect(told().at(-1)).toMatchObject({
+      outcome: "ok",
+      data: { decision_status: "rejected" },
+    });
+  });
+
   it.each([
     ["is still being stored", failedAnswer("OPERATION_PENDING", "rejected")],
     ["cannot be read", failedAnswer("CAPABILITY_UNAVAILABLE", "unavailable")],
