@@ -54,9 +54,10 @@ export function PlatformNoticeBanner() {
       } catch (e) {
         if (!disposed && current === generation && !request.signal.aborted) {
           setNotices([]);
-          // The root layout also mounts this banner on signed-out pages such
-          // as /login, where the proxy answers 401. There are no notices to
-          // show there, and the raw API error must not be put on the page.
+          // The root layout mounts this banner only for a verified session,
+          // but the session can expire while the page stays open and the proxy
+          // then answers 401. There are no notices to show, and the raw API
+          // error must not be put on the page.
           setError(
             isUnauthenticated(e)
               ? null
