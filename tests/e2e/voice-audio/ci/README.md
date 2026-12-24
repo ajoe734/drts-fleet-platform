@@ -15,7 +15,7 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
   --worker-source apps/voice-media-worker \
   --api-source apps/api \
   --schema-source infra/migrations \
-  --missing-modules COMPOSE,FAULT \
+  --missing-modules COMPOSE \
   --out "$RUNNER_TEMP/voice-audio-offline"
 ```
 
@@ -30,13 +30,13 @@ node tests/e2e/voice-audio/ci/run-offline.mjs \
 
 ### 缺件模組
 
-以 `origin/dev` 的 `232a515a08f3281b130d8d50f2669bde7b2752af` 核對，已含 `1c974efd53ea27c63125f00899b311b3d6254033`（VOICE-E2E-SCENARIO-001-DEV-13）與 `7cee5ce5fc81bc3aaabd400e916ddab3374328b9`（VOICE-E2E-ASTERISK-001）。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案或案例。`hosted-plan.test.mjs` 直接讀本表、[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 及實際檔案清單，三者不一致即失敗。
+以 `origin/dev` 的 `b19350095edb9ef0755ccff93f6f43f2ae291743` 核對，已含 `1c974efd53ea27c63125f00899b311b3d6254033`（VOICE-E2E-SCENARIO-001-DEV-13）、`7cee5ce5fc81bc3aaabd400e916ddab3374328b9`（VOICE-E2E-ASTERISK-001）、`b6099bd16`（COMPOSE-001-DEV-23）與 `970bc77e7`（FAULT-001-DEV-13）。原卡須交付的執行程式還沒全部進 dev，就列為缺件。五個模組的離線測試都已在清單內，每一案都必須通過。缺件名稱只記錄覆蓋缺口，不豁免任何檔案或案例。`hosted-plan.test.mjs` 直接讀本表、[工作流提案](hosted-workflow.yml.example)的 `MISSING_MODULES` 及實際檔案清單，三者不一致即失敗。
 
 | 模組     | 缺件 | dev 上的依據                                                                                                                                                                                                                                                                                         | 尚缺                                                                                                                                                                                      |
 | -------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ASTERISK | 否   | [#4409](https://github.com/ajoe734/drts-fleet-platform/pull/4409) 已合併為 `7cee5ce5fc81bc3aaabd400e916ddab3374328b9`，[asterisk/isolated/](../asterisk/isolated/run-isolated.sh) 有 `run.mjs`、`run-isolated.sh`、`build-pbx.sh`、`ua.py`、`verify_pbx.py` 等隔離實撥程式                           | 無                                                                                                                                                                                        |
 | COMPOSE  | 是   | [run.mjs](../run.mjs) 已存在（`b1e557e63`），接 [compose/](../compose/README.md) 的階段期限、清理與資源釘選                                                                                                                                                                                          | `.github/workflows/` 沒有 `voice-audio-e2e.yml`；`run.mjs` 的 `wiring.stageFactories` 為空、`driveCall` 未設，任何合法請求都以 `missing_stage` 拒絕。屬 `VOICE-E2E-COMPOSE-001`，本卡不接 |
-| FAULT    | 是   | [DEV-11](../faults/fault-scenario-source.mjs)（`b5cc62bb2`）把情境觀測轉成排程事件；[DEV-12](../faults/fault-postgres-store.mjs)（`01f0253de`）補上隔離 PostgreSQL 持久儲存。離線測試 12 檔                                                                                                          | 持久儲存已補。仍沒有操作真實邊界的轉接：`executeFault` 的 `boundaries` 只由測試注入，`faults/` 與測試之外沒有任何呼叫端提供九種故障的實際邊界                                             |
+| FAULT    | 否   | [DEV-11](../faults/fault-scenario-source.mjs)（`b5cc62bb2`）轉成排程事件；[DEV-12](../faults/fault-postgres-store.mjs)（`01f0253de`）隔離 PostgreSQL 持久儲存；[DEV-13](../faults/fault-boundaries.mjs)（`970bc77e7`）`createFaultBoundaries` 把九種故障轉成 `executeFault` 的 `boundaries`，離線測試經 `scheduleFaults` 與 `executeFault` 呼叫 | 轉接程式無缺件。九種控制函式仍由接線端提供（RTP 的 nft／qdisc 隔離介面等見 [faults/README](../faults/README.md#真實邊界轉接)），屬 COMPOSE 接線，不是缺少轉接 |
 | RTP      | 否   | 原卡 [#4400](https://github.com/ajoe734/drts-fleet-platform/pull/4400) 已合併為 `57af68074d760608d5ccbd6fa09bc41a2a646aa4`，含隔離實撥 [run-isolated.sh](../rtp/run-isolated.sh) 與判讀                                                                                                              | 無                                                                                                                                                                                        |
 | SCENARIO | 否   | 原卡 [#4396](https://github.com/ajoe734/drts-fleet-platform/pull/4396)、[#4422](https://github.com/ajoe734/drts-fleet-platform/pull/4422) 已合併為 `708f07b037ec96c3ae1783c0d15f9ab3396bc3b2`、`2b9a67c094c4ba13cd6568bb14adf892f280917f`，另含 `1c974efd53ea27c63125f00899b311b3d6254033`（DEV-13） | 程式無缺件。原卡的交接驗收仍受產品缺陷阻擋，見[通話觀測轉接](../scenario/call-source.md#執行檢查)，那是驗收未完成，不是缺少程式                                                           |
 
@@ -327,3 +327,23 @@ timeout 960s node tests/e2e/voice-audio/ci/run-offline.mjs \
 | 引用路徑             | `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`                             | 首個候選 `d544a0108` 有 2 件：缺件表把 COMPOSE 尚未交付的兩個檔案寫成完整路徑，被視為引用不存在的檔案。改為既有目錄加檔名後 0 件       |
 
 未驗範圍：只做限時離線檢查，未啟動 SIP、PBX、資料庫、服務、瀏覽器或 Docker，未執行 hosted 或付費呼叫，也未改 workflow。結果不計入 D2、真通話或 86 案通過數。合併後接回原卡 `VOICE-E2E-CI-001` 的 `offline_no_skip`。hosted 核准、預算與隱私仍由原卡等待具名回執。
+
+## VOICE-E2E-CI-001-DEV-24 以最新 dev 核對缺件名單
+
+原卡 `VOICE-E2E-CI-001` 保留交付與外部驗收，本卡未改原卡或其候選。基準為 fetch 後的 `origin/dev` `b19350095edb9ef0755ccff93f6f43f2ae291743`，`git merge-base --is-ancestor` 確認含 `23d2086e`、`b6099bd1`、`970bc77e`、`7cee5ce5`。
+
+修改前在基準執行 `hosted-plan.test.mjs`：23 案、22 過、1 敗。敗在 DEV-23 的缺件一致檢查：`FAULT: required files exist but still listed missing`（原始輸出 sha256 `f28254fd00e805f9663733489d297212b7e030641bb93b2e556ac7772d0efddd`）。
+
+| 模組     | 缺件 | dev 上的依據                                                                          |
+| -------- | ---- | ------------------------------------------------------------------------------------- |
+| ASTERISK | 否   | `asterisk/isolated/run.mjs`、`run-isolated.sh`（#4409）                               |
+| COMPOSE  | 是   | `run.mjs` 存在，但 `.github/workflows/voice-audio-e2e.yml` 不存在，`stageFactories` 仍空 |
+| FAULT    | 否   | `faults/fault-boundaries.mjs`（970bc77e）加 `fault-postgres-store.mjs`；不計 `createOfflineFaultStore` |
+| RTP      | 否   | `rtp/run-isolated.sh`                                                                 |
+| SCENARIO | 否   | `scenario/call-source.mjs`                                                            |
+
+名單由 `COMPOSE,FAULT` 改為 `COMPOSE`，README 命令範例、缺件表與 `hosted-workflow.yml.example` 的 `MISSING_MODULES` 一致。三處一致檢查沿用 DEV-23，其負例（名單不符即失敗）已在 `hosted-plan.test.mjs`，未另寫。修改後 23/23。
+
+完整離線清單在鎖定的乾淨 worktree 實跑（Node 22.23.2），退出碼 0：123 檔，應跑、實跑、通過皆 4,402，失敗、略過、todo、取消、未發現各 0。基準後第一版 `2b096716a`：計畫摘要 `cdcaadef83f97932fe4637cc3a7bcdea1697f837ae57e2e0db849c7735ea1ec0`，收據摘要 `14eeb1c83b9851a9a2ce82bdcbae8f24f13795a2cb355475f248829e2325e747`。提交本節會改變 SHA，最終候選另跑一次，數字見 handoff。證據在主 repo `.local/VOICE-E2E-CI-001-DEV-24/`。
+
+未驗範圍：只做離線檢查，未執行 hosted 或付費呼叫，未接正式 workflow，結果不計入 D2 或 86 案。
