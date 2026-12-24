@@ -82,10 +82,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           [[...tenants]],
         );
         const people = [
-          [
-            ...principals.rows.map((row) => row.principal_id),
-            ...reviewerIds,
-          ],
+          [...principals.rows.map((row) => row.principal_id), ...reviewerIds],
         ];
         const memberships =
           "SELECT membership_id FROM iam.identity_memberships WHERE principal_id = ANY($1::text[])";
@@ -131,7 +128,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
       const db = new DatabaseService();
       const identity = new IdentityRepository(db);
       const repository = new TenantPartnerRepository(db);
-      const events = new SecurityEventsService(new SecurityEventsRepository(db));
+      const events = new SecurityEventsService(
+        new SecurityEventsRepository(db),
+      );
       const background = new Set<Promise<unknown>>();
       const track = <T>(work: Promise<T>) => {
         background.add(work);
@@ -466,6 +465,8 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
         const { evidence } = await decide(a, reviewerId, item, "remove");
 
+        // Checked first: a sign-in attempt would refresh this copy by itself.
+        expect(inMemory(a, member)).toMatchObject({ status: "suspended" });
         expect(await storedUser(a, member.userId)).toMatchObject({
           status: "suspended",
           record: { status: "suspended" },
@@ -475,7 +476,6 @@ describe.skipIf(!process.env.DATABASE_URL)(
           denied: "IAM_MEMBERSHIP_NOT_ACTIVE",
         });
         expect(await a.jwt.verifyAccessToken(before.token!)).toBeNull();
-        expect(inMemory(a, member)).toMatchObject({ status: "suspended" });
         expect(evidence.beforeState).toMatchObject({
           role: {
             roleBindingId: item.roleBindingId,
@@ -647,6 +647,47 @@ describe.skipIf(!process.env.DATABASE_URL)(
     );
 
     it(
+      "also ends a session stored under the tenant user's own id",
+      async () => {
+        const { a, tenantId, accounts, reviewerId } = await setup([
+          ["admin", "tenant_admin"],
+          ["member", "tenant_viewer"],
+        ]);
+        const member = accounts.member!;
+        const { itemFor } = await openCampaign(a, tenantId, reviewerId);
+        const item = itemFor(member);
+        // A sign-in before the account was mirrored has no membership yet, so
+        // the session carries this id instead of the principal's.
+        expect(member.userId).not.toBe(item.targetPrincipalId);
+        reviewerIds.add(member.userId);
+        const issued = await a.jwt.issueSessionToken({
+          authMode: "jwt_bearer",
+          actorType: "tenant_admin",
+          actorId: member.userId,
+          realm: "tenant",
+          tenantId,
+          roleFamilies: ["tenant"],
+          roles: ["tenant_viewer"],
+          scopes: [],
+        });
+
+        await decide(a, reviewerId, item, "remove");
+
+        const session = await a.db.query<{
+          principal_id: string;
+          status: string;
+        }>(
+          "SELECT principal_id, status FROM iam.identity_sessions WHERE session_id = $1",
+          [issued.sessionId],
+        );
+        expect(session.rows).toEqual([
+          { principal_id: member.userId, status: "revoked" },
+        ]);
+      },
+      TIMEOUT_MS,
+    );
+
+    it(
       "leaves the tenant user, the memory copy and the session alone when the decision cannot be stored",
       async () => {
         const { a, tenantId, accounts, reviewerId } = await setup([
@@ -717,6 +758,42 @@ describe.skipIf(!process.env.DATABASE_URL)(
     );
 
     it(
+      "refuses when the tenant role already changed but its mirror has not caught up",
+      async () => {
+        const { a, tenantId, accounts, reviewerId } = await setup([
+          ["admin", "tenant_admin"],
+          ["member", "tenant_finance_admin"],
+        ]);
+        const member = accounts.member!;
+        const { itemFor } = await openCampaign(a, tenantId, reviewerId);
+        const item = itemFor(member);
+        await a.repository.persistChanges({
+          userRoles: [
+            {
+              ...(await storedUser(a, member.userId))!.record,
+              roleCode: "tenant_viewer",
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        });
+        expect(await effectiveRoles(a, member.membershipId)).toEqual([
+          "tenant_finance_admin",
+        ]);
+        const before = await snapshot(a, member, item);
+
+        const result = await refusal(decide(a, reviewerId, item, "remove"));
+
+        expect(await snapshot(a, member, item)).toEqual(before);
+        expect(result).toEqual({
+          refused: true,
+          status: 409,
+          code: "ACCESS_REVIEW_ROLE_CHANGED",
+        });
+      },
+      TIMEOUT_MS,
+    );
+
+    it(
       "the overdue sweep signs out and suspends a user who is online but keeps the last administrator",
       async () => {
         const { a, tenantId, accounts, reviewerId } = await setup([
@@ -760,7 +837,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
           denied: "IAM_MEMBERSHIP_NOT_ACTIVE",
         });
         expect(inMemory(a, member)).toMatchObject({ status: "suspended" });
-        expect(await a.jwt.verifyAccessToken(adminSession.token!)).not.toBeNull();
+        expect(
+          await a.jwt.verifyAccessToken(adminSession.token!),
+        ).not.toBeNull();
         expect(await login(a, admin)).toMatchObject({
           roles: ["tenant_admin"],
         });

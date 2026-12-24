@@ -1,14 +1,8 @@
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 
 import * as jwt from "jsonwebtoken";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import type { PoolClient } from "pg";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AccessReviewItemRecord,
@@ -27,6 +21,7 @@ import { IAPSubjectAdapter } from "../../src/modules/auth/iap-subject.adapter";
 import { OidcPkceService } from "../../src/modules/auth/oidc-pkce.service";
 import { AccessReviewService } from "../../src/modules/identity/access-review.service";
 import { IdentityRepository } from "../../src/modules/identity/identity.repository";
+import { governanceLockKey } from "../../src/modules/identity/privileged-role-governance.service";
 import { PlatformAdminService } from "../../src/modules/platform-admin/platform-admin.service";
 import { SecurityEventsService } from "../../src/modules/security-events/security-events.service";
 import { PartnerUserIdentityLinkRepository } from "../../src/modules/tenant-partner/partner-user-identity-link.repository";
@@ -364,6 +359,50 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
     }
 
+    /**
+     * Starts decisions while another transaction holds the governance lock,
+     * lets it do `meanwhile` once they all wait (for it, or for a decision that
+     * waits for it), and then releases them.
+     */
+    async function whileLocked<T>(
+      { db }: Instance,
+      waiting: number,
+      start: () => Promise<T>,
+      meanwhile: (client: PoolClient) => Promise<unknown> = async () => {},
+    ): Promise<T> {
+      const holder = await db.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+          governanceLockKey(null),
+        ]);
+        const { rows } = await holder.query<{ pid: number }>(
+          "SELECT pg_backend_pid() AS pid",
+        );
+        const work = start();
+        await vi.waitFor(
+          async () => {
+            const blocked = await db.query<{ n: number }>(
+              `WITH RECURSIVE waiting(pid) AS (
+                 SELECT $1::int
+                 UNION
+                 SELECT a.pid FROM pg_stat_activity a
+                   JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))
+               ) SELECT count(*)::int - 1 AS n FROM waiting`,
+              [rows[0]!.pid],
+            );
+            expect(blocked.rows[0]?.n).toBeGreaterThanOrEqual(waiting);
+          },
+          { timeout: 10_000, interval: 25 },
+        );
+        await meanwhile(holder);
+        await holder.query("COMMIT");
+        return await work;
+      } finally {
+        holder.release(true);
+      }
+    }
+
     async function bindings({ db }: Instance, membershipId: string) {
       const result = await db.query<BindingRow>(
         `SELECT role_binding_id, source_ref, role_code, valid_to, record
@@ -663,6 +702,28 @@ describe.skipIf(!process.env.DATABASE_URL)(
             reviewer.principalId,
             "partner",
           );
+          // An invitation that is still open would hand the role out again.
+          const at = new Date().toISOString();
+          await instance.repo.upsertInvitationRecord({
+            invitationId: `inv_${runId}_fleet`,
+            sourceRef: `fleet_invitation:inv_${runId}_fleet`,
+            membershipId: staff.membershipId,
+            issuerPrincipalId: null,
+            realm: "partner",
+            scopeRef: `fleet:${FLEET_ENTRY}`,
+            tenantId: null,
+            partnerId: FLEET_ENTRY,
+            email: staff.email,
+            roleCode: "fleet_partner_admin",
+            tokenHash: createHash("sha256").update(randomUUID()).digest("hex"),
+            deliveryStatus: "delivered",
+            deliveryId: null,
+            expiresAt: FUTURE,
+            acceptedAt: null,
+            revokedAt: null,
+            createdAt: at,
+            updatedAt: at,
+          });
 
           await decide(
             instance,
@@ -671,6 +732,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
             "remove",
           );
 
+          expect(
+            await instance.repo.findInvitationByMembershipId(
+              staff.membershipId,
+            ),
+          ).toMatchObject({ acceptedAt: null, revokedAt: expect.any(String) });
           for (const target of [instance, await startInstance()]) {
             const session = await login(target);
             expect(session.roles).not.toContain("fleet_partner_admin");
@@ -909,14 +975,12 @@ describe.skipIf(!process.env.DATABASE_URL)(
             effective(await bindings(instance, target.membershipId)),
           ).toEqual(["platform_admin"]);
 
-          const results = await Promise.all([
-            refusal(decide(instance, reviewer.principalId, item, "remove")),
-            refusal(
-              decide(other, reviewer.principalId, item, "reduce", {
-                reducedRoleCode: "viewer",
-              }),
-            ),
-          ]);
+          const results = await whileLocked(instance, 2, () =>
+            Promise.all([
+              refusal(decide(instance, reviewer.principalId, item, "remove")),
+              refusal(decide(other, reviewer.principalId, item, "remove")),
+            ]),
+          );
           expect(results.filter((result) => !result.refused)).toHaveLength(1);
           expect(results.find((result) => result.refused)).toMatchObject({
             status: 409,
@@ -948,6 +1012,148 @@ describe.skipIf(!process.env.DATABASE_URL)(
         TIMEOUT_MS,
       );
     });
+
+    it.each([
+      ["was replaced by another role", ["viewer"]],
+      ["was given to an account listed without one", []],
+    ] as const)(
+      "changes nothing when the role %s after the review opened",
+      async (_, listed) => {
+        const instance = await startInstance();
+        const reviewer = await seedReviewer(instance);
+        const target = await seedAccount(instance, "target", "ops", listed);
+        const { itemFor } = await openCampaign(
+          instance,
+          reviewer.principalId,
+          "operations",
+        );
+        const item = itemFor(target.principalId);
+        // The same row, as the tenant mirror and the fleet screens write it.
+        const at = new Date().toISOString();
+        await instance.repo.ensureRoleBindingRecord({
+          roleBindingId: `${target.membershipId}:viewer`,
+          sourceRef: `src_b_${target.membershipId}:viewer`,
+          membershipId: target.membershipId,
+          roleCode: "ops_user",
+          grantedByPrincipalId: null,
+          approvalId: null,
+          validFrom: PAST,
+          validTo: null,
+          createdAt: at,
+          updatedAt: at,
+        });
+        const before = await snapshot(
+          instance,
+          target.principalId,
+          item.reviewId,
+        );
+
+        const result = await refusal(
+          decide(instance, reviewer.principalId, item, "remove"),
+        );
+
+        expect(
+          await snapshot(instance, target.principalId, item.reviewId),
+        ).toEqual(before);
+        expect(result).toMatchObject({
+          status: 409,
+          code: "ACCESS_REVIEW_ROLE_CHANGED",
+        });
+        expect(await workforceLogin(instance, target, "ops")).toMatchObject({
+          roles: ["ops_user"],
+        });
+      },
+      TIMEOUT_MS,
+    );
+
+    it(
+      "does not hand out a lower role when the old one ended while the decision waited",
+      async () => {
+        const instance = await startInstance();
+        const reviewer = await seedReviewer(instance);
+        const target = await seedAccount(instance, "target", "platform", [
+          "superadmin",
+        ]);
+        const { itemFor } = await openCampaign(
+          instance,
+          reviewer.principalId,
+          "platform",
+        );
+        const [role] = await bindings(instance, target.membershipId);
+
+        const result = await whileLocked(
+          instance,
+          1,
+          () =>
+            refusal(
+              decide(
+                instance,
+                reviewer.principalId,
+                itemFor(target.principalId, "superadmin"),
+                "reduce",
+                { reducedRoleCode: "viewer" },
+              ),
+            ),
+          (client) =>
+            instance.repo.endRoleBinding(
+              role!.record,
+              { endedAt: new Date().toISOString() },
+              client,
+            ),
+        );
+
+        expect(
+          effective(await bindings(instance, target.membershipId)),
+        ).toEqual([]);
+        expect(result).toMatchObject({
+          status: 409,
+          code: "ACCESS_REVIEW_ROLE_CHANGED",
+        });
+      },
+      TIMEOUT_MS,
+    );
+
+    it(
+      "keeps the role ended when it was written by an instance whose clock runs ahead",
+      async () => {
+        const instance = await startInstance();
+        const reviewer = await seedReviewer(instance);
+        const target = await seedAccount(instance, "target", "platform", [
+          "viewer",
+        ]);
+        const [role] = await bindings(instance, target.membershipId);
+        // A write with the same content is skipped, so this one also sets an
+        // end date.
+        const ahead = {
+          ...role!.record,
+          validTo: new Date(Date.now() + 86_400_000).toISOString(),
+          updatedAt: new Date(Date.now() + 3_600_000).toISOString(),
+        };
+        await instance.repo.ensureRoleBindingRecord(ahead);
+        expect(
+          (await bindings(instance, target.membershipId))[0]!.record.updatedAt,
+        ).toBe(ahead.updatedAt);
+        const { itemFor } = await openCampaign(
+          instance,
+          reviewer.principalId,
+          "platform",
+        );
+
+        await decide(
+          instance,
+          reviewer.principalId,
+          itemFor(target.principalId, "viewer"),
+          "remove",
+        );
+        // The other instance writes its copy again.
+        await instance.repo.ensureRoleBindingRecord(ahead);
+
+        expect(
+          effective(await bindings(instance, target.membershipId)),
+        ).toEqual([]);
+      },
+      TIMEOUT_MS,
+    );
 
     describe("last administrator", () => {
       /** Suspends every other platform account until this test ends. */
@@ -1027,7 +1233,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       );
 
       it(
-        "keeps one administrator when two are removed at the same time",
+        "keeps one administrator when two reviews remove the last two at the same time",
         async () => {
           const instance = await startInstance();
           const other = await startInstance();
@@ -1038,42 +1244,46 @@ describe.skipIf(!process.env.DATABASE_URL)(
           const second = await seedAccount(instance, "second", "platform", [
             "platform_admin",
           ]);
-          const { itemFor } = await openCampaign(
-            instance,
-            reviewer.principalId,
-            "platform",
-          );
+          // Two campaigns, so that their own rows do not keep the decisions
+          // apart.
+          const campaigns = [
+            await openCampaign(instance, reviewer.principalId, "platform"),
+            await openCampaign(other, reviewer.principalId, "platform"),
+          ] as const;
           await isolatePlatformAdmins(instance, [
             first.principalId,
             second.principalId,
           ]);
 
-          const results = await Promise.all([
-            refusal(
-              decide(
-                instance,
-                reviewer.principalId,
-                itemFor(first.principalId, "superadmin"),
-                "remove",
+          // Whichever goes second started before the first one ended its role.
+          const results = await whileLocked(instance, 2, () =>
+            Promise.all([
+              refusal(
+                decide(
+                  instance,
+                  reviewer.principalId,
+                  campaigns[0].itemFor(first.principalId, "superadmin"),
+                  "remove",
+                ),
               ),
-            ),
-            refusal(
-              decide(
-                other,
-                reviewer.principalId,
-                itemFor(second.principalId, "platform_admin"),
-                "remove",
+              refusal(
+                decide(
+                  other,
+                  reviewer.principalId,
+                  campaigns[1].itemFor(second.principalId, "platform_admin"),
+                  "remove",
+                ),
               ),
-            ),
-          ]);
+            ]),
+          );
 
           expect([
             ...effective(await bindings(instance, first.membershipId)),
             ...effective(await bindings(instance, second.membershipId)),
           ]).toHaveLength(1);
-          expect(results.find((result) => result.refused)).toMatchObject({
-            code: "IAM_LAST_ADMIN_PROTECTION",
-          });
+          expect(results.filter((result) => result.refused)).toMatchObject([
+            { code: "IAM_LAST_ADMIN_PROTECTION" },
+          ]);
         },
         TIMEOUT_MS,
       );
@@ -1204,7 +1414,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
               async () =>
                 new Response(
                   JSON.stringify({
-                    keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k" }],
+                    keys: [
+                      { ...publicKey.export({ format: "jwk" }), kid: "k" },
+                    ],
                   }),
                   { status: 200 },
                 ),
@@ -1261,9 +1473,9 @@ describe.skipIf(!process.env.DATABASE_URL)(
             });
             expect(result.refused && result.message).toMatch(/environment/i);
           }
-          expect(
-            await snapshot(instance, principalId, item.reviewId),
-          ).toEqual(before);
+          expect(await snapshot(instance, principalId, item.reviewId)).toEqual(
+            before,
+          );
 
           const opsItem = itemFor(ops.principalId, "ops_user");
           await expire(instance, campaign.campaignId, [item, opsItem]);

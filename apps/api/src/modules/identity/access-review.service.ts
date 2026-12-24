@@ -262,7 +262,8 @@ const roleChanged = (item: AccessReviewItemRecord) =>
   );
 
 type ReviewedRoleChange =
-  { kind: "remove" } | { kind: "reduce"; roleCode: string };
+  | { kind: "remove" }
+  | { kind: "reduce"; roleCode: string };
 
 interface RemediationOutcome {
   changedAt: string;
@@ -931,7 +932,11 @@ export class AccessReviewService {
         await this.saveItem(updatedItem, client);
         await this.saveEvidence(evidence, client);
         await this.completeCampaignIfDecided(item.campaignId, now, client);
-        return { item: updatedItem, evidence, onCommitted: outcome?.onCommitted };
+        return {
+          item: updatedItem,
+          evidence,
+          onCommitted: outcome?.onCommitted,
+        };
       },
     );
 
@@ -1101,11 +1106,12 @@ export class AccessReviewService {
 
     // A temporary grant of the same role would keep handing it out. Without a
     // role under review the whole membership goes, and with it every grant.
-    const activeGrants = await repository.findActivePrivilegedGrantsForMembership(
-      membershipId,
-      nowMs,
-      client,
-    );
+    const activeGrants =
+      await repository.findActivePrivilegedGrantsForMembership(
+        membershipId,
+        nowMs,
+        client,
+      );
     const lostGrants = binding
       ? activeGrants.filter((grant) => grant.roleCode === binding.roleCode)
       : activeGrants;
@@ -1142,7 +1148,9 @@ export class AccessReviewService {
     if (tenantPlan && change.kind === "remove")
       await repository.syncLegacyTenantUserRole(tenantPlan.next, client);
     // The mirror copies the tenant user's timestamp; see endRoleBinding.
-    const notBefore = tenantPlan ? { notBefore: tenantPlan.next.updatedAt } : {};
+    const notBefore = tenantPlan
+      ? { notBefore: tenantPlan.next.updatedAt }
+      : {};
     const reviewerPrincipalId = reviewer?.actorId ?? null;
 
     const roleSummary = (role: CanonicalIdentityRoleBindingRecord) => ({
@@ -1446,7 +1454,8 @@ export class AccessReviewService {
             item.campaignId === campaignId &&
             (item.status === "pending" || item.status === "overdue"),
         );
-    if (!open) await this.setCampaignStatus(campaignId, "completed", at, client);
+    if (!open)
+      await this.setCampaignStatus(campaignId, "completed", at, client);
   }
 
   async evaluateOverdueCampaigns(): Promise<{

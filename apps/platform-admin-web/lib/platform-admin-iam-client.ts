@@ -189,6 +189,7 @@ export class PlatformAdminIamClient {
     );
   }
 
+  /** Needs a recent sign-in: the API accepts it only with a step-up proof. */
   async decideAccessReview(
     reviewId: string,
     command: IamAccessReviewDecisionCommand,
@@ -196,12 +197,20 @@ export class PlatformAdminIamClient {
     item: AccessReviewItemRecord;
     evidence: AccessReviewEvidenceRecord;
   }> {
+    const proof = await this.createStepUpProof({
+      actionId: "platform:access-reviews:decide",
+    });
     return this.client.post<{
       item: AccessReviewItemRecord;
       evidence: AccessReviewEvidenceRecord;
     }>(
       `/platform-admin/access-reviews/${encodeURIComponent(reviewId)}/decision`,
-      { body: command },
+      {
+        body: command,
+        ...(proof.stepUpReference
+          ? { headers: { "x-drts-step-up-reference": proof.stepUpReference } }
+          : {}),
+      },
     );
   }
 

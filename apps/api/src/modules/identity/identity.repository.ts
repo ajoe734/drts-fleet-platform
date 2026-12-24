@@ -3226,7 +3226,10 @@ export class IdentityRepository implements OnModuleInit {
     const builtIn = "principal_platform_admin_default";
     if (!client) {
       const now = Date.parse(query.at);
-      const effective = (entry: { validFrom: string; validTo?: string | null }) =>
+      const effective = (entry: {
+        validFrom: string;
+        validTo?: string | null;
+      }) =>
         Date.parse(entry.validFrom) <= now &&
         (!entry.validTo || now < Date.parse(entry.validTo));
       const people = new Set<string>();

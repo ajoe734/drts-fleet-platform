@@ -973,6 +973,7 @@ const accessReviewCopy = {
     },
     reduceBlocked: "Cannot reduce:",
     removeBlocked: "Cannot remove:",
+    changeBlocked: "Cannot change:",
     blocked: {
       already_remediated: "this item has already been removed or reduced.",
       environment_managed:
@@ -1022,10 +1023,10 @@ const accessReviewCopy = {
   },
   zh: {
     actionsHeader: "操作",
-    openItems: "覆核帳號",
-    drawerTitle: "待覆核的帳號",
+    openItems: "審查帳號",
+    drawerTitle: "審查中的帳號",
     loading: "載入帳號中…",
-    empty: "這批覆核沒有列出任何帳號。",
+    empty: "這個審查活動沒有列出任何帳號。",
     loadFailed: "無法載入帳號，請再試一次。",
     close: "關閉",
     account: "帳號",
@@ -1060,10 +1061,11 @@ const accessReviewCopy = {
     },
     reduceBlocked: "無法降級：",
     removeBlocked: "無法移除：",
+    changeBlocked: "無法變更：",
     blocked: {
       already_remediated: "這筆已經移除或降級。",
       environment_managed: "這個服務帳號的角色由環境設定管理，請修改環境設定。",
-      role_changed: "建立覆核後，這個帳號的角色已經變更，請重新建立覆核。",
+      role_changed: "建立審查後，這個帳號的角色已經變更，請重新建立審查。",
       role_ended: "這個角色已經結束。",
       no_role_binding: "這個帳號沒有可降級的角色。",
       no_lower_role: "這個範圍內沒有權限更少的角色。",
@@ -1080,12 +1082,12 @@ const accessReviewCopy = {
       lastAdmin: "這是最後一位管理員。請先將管理員角色交給其他人。",
       environmentManaged: "這個服務帳號的角色由環境設定管理，請修改環境設定。",
       roleChanged:
-        "建立覆核後，這個帳號的角色已經變更。請針對目前的角色重新建立覆核。",
+        "建立審查後，這個帳號的角色已經變更。請針對目前的角色重新建立審查。",
       alreadyRemediated: "這筆已經移除或降級。",
       roleNotAllowed: "新角色必須屬於同一範圍，而且權限少於目前的角色。",
       tenantUnavailable: "目前無法更改租戶的使用者資料，角色維持不變。",
       outdated: "其他人已更新這筆資料。清單已重新載入，請確認後再決定。",
-      notReviewer: "只有這批覆核指定的覆核人可以決定。",
+      notReviewer: "只有這個審查活動指定的審查人可以決定。",
       unconfirmed:
         "無法確認這項決定是否完成。清單已重新載入，請先查看狀態再決定是否重試。",
     },
@@ -1111,7 +1113,7 @@ function describeDecisionError(
 ): { message: string; reload: boolean } {
   const code = error instanceof ApiClientError ? error.code : "";
   switch (code) {
-    case "IAM_STEP_UP_REQUIRED":
+    case "STEP_UP_REQUIRED":
     case "MFA_REQUIRED":
       return { message: copy.errors.stepUp, reload: false };
     case "IAM_LAST_ADMIN_PROTECTION":
@@ -1233,9 +1235,6 @@ function AccessReviewItemsDrawer({
     }
   };
 
-  const blockedText = (reason: AccessReviewRemediationBlockReason) =>
-    copy.blocked[reason];
-
   const itemCols: CanvasTableColumn<
     AccessReviewItemRecord & Record<string, unknown>
   >[] = [
@@ -1274,19 +1273,21 @@ function AccessReviewItemsDrawer({
         const reduceBlocked = remediation
           ? remediation.reduceBlockedReason
           : "no_lower_role";
-        // One line is enough when both are blocked for the same reason.
-        const reasons = [
-          ...(removeBlocked
-            ? [
-                `${copy.removeBlocked}${locale === "en" ? " " : ""}${blockedText(removeBlocked)}`,
-              ]
-            : []),
-          ...(reduceBlocked && reduceBlocked !== removeBlocked
-            ? [
-                `${copy.reduceBlocked}${locale === "en" ? " " : ""}${blockedText(reduceBlocked)}`,
-              ]
-            : []),
-        ];
+        const explain = (
+          label: string,
+          reason: AccessReviewRemediationBlockReason,
+        ) => `${label}${locale === "en" ? " " : ""}${copy.blocked[reason]}`;
+        const reasons =
+          removeBlocked && removeBlocked === reduceBlocked
+            ? [explain(copy.changeBlocked, removeBlocked)]
+            : [
+                ...(removeBlocked
+                  ? [explain(copy.removeBlocked, removeBlocked)]
+                  : []),
+                ...(reduceBlocked
+                  ? [explain(copy.reduceBlocked, reduceBlocked)]
+                  : []),
+              ];
         return (
           <div>
             <div style={{ display: "flex", gap: 6 }}>
@@ -1355,25 +1356,27 @@ function AccessReviewItemsDrawer({
       </div>
 
       <div style={bodyStyle}>
-        <div role="status">
-          {done ? (
-            <CanvasBanner
-              theme={theme}
-              tone="success"
-              icon="check"
-              title={done}
-            />
-          ) : null}
-        </div>
-        <div role="alert">
-          {error ? (
-            <CanvasBanner
-              theme={theme}
-              tone="danger"
-              icon="warn"
-              title={error}
-            />
-          ) : null}
+        <div>
+          <div role="status">
+            {done ? (
+              <CanvasBanner
+                theme={theme}
+                tone="success"
+                icon="check"
+                title={done}
+              />
+            ) : null}
+          </div>
+          <div role="alert">
+            {error ? (
+              <CanvasBanner
+                theme={theme}
+                tone="danger"
+                icon="warn"
+                title={error}
+              />
+            ) : null}
+          </div>
         </div>
         {loading && items.length === 0 ? (
           <div style={{ padding: 24, color: theme.textMuted }}>

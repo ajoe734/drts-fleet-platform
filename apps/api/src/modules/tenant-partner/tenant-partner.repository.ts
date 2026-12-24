@@ -1856,7 +1856,10 @@ export class TenantPartnerRepository {
   }
 
   /** Every user of the tenant, locked until the caller's transaction ends. */
-  async lockTenantUsers(executor: TenantPartnerQueryExecutor, tenantId: string) {
+  async lockTenantUsers(
+    executor: TenantPartnerQueryExecutor,
+    tenantId: string,
+  ) {
     const result = await executor.query<JsonRecordRow>(
       `
         SELECT record

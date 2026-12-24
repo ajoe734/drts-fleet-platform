@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { IAM_TENANT_ROLE_POLICY_DEFINITIONS } from "@drts/contracts";
 import type {
   AccessReviewItemRecord,
   CreateAccessReviewCampaignCommand,
@@ -291,5 +292,33 @@ describe("AccessReviewService multi-role bindings", () => {
       ["role_a", "removed"],
       ["role_b", "removed"],
     ]);
+  });
+
+  // tenant_finance_admin has fewer permissions than tenant_ops_admin, but some
+  // that tenant_ops_admin does not have.
+  it.each([
+    ["tenant_admin", ["tenant_finance_admin", "tenant_viewer"]],
+    ["tenant_ops_admin", ["tenant_viewer"]],
+    ["tenant_finance_admin", ["tenant_viewer"]],
+    ["tenant_viewer", []],
+  ])("reduces %s only to roles inside its permissions", async (from, to) => {
+    const { membershipId } = await seedMember("reduced");
+    await seedBinding(membershipId, from);
+    const { items } = await createCampaign();
+    const item = items[0]!;
+    expect(item.remediation?.reducibleRoleCodes).toEqual(to);
+
+    const others = IAM_TENANT_ROLE_POLICY_DEFINITIONS.map(
+      ({ roleCode }) => roleCode,
+    ).filter((roleCode) => !to.includes(roleCode));
+    for (const roleCode of others)
+      await expect(decide(item, "reduce", roleCode)).rejects.toMatchObject({
+        code: "ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED",
+      });
+    expect(
+      (await repository.findRoleBindingsByMembershipId(membershipId)).map(
+        ({ roleCode, validTo }) => [roleCode, validTo],
+      ),
+    ).toEqual([[from, null]]);
   });
 });

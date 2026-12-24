@@ -280,9 +280,15 @@ describe("AccessReviewPanel decisions", () => {
       body: unknown;
       items?: AccessReviewItemRecord[];
     } = () => ({ status: 500, body: {} }),
+    stepUp?: Response,
   ) {
     let listed = items;
-    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+    const requests: Array<{
+      method: string;
+      path: string;
+      body: unknown;
+      proof: string | null;
+    }> = [];
     vi.stubGlobal(
       "fetch",
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -291,7 +297,10 @@ describe("AccessReviewPanel decisions", () => {
         const body =
           typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
         const path = `${url.pathname}${url.search}`;
-        requests.push({ method, path, body });
+        const proof = new Headers(init?.headers).get(
+          "x-drts-step-up-reference",
+        );
+        requests.push({ method, path, body, proof });
         const ok = (data: unknown) =>
           Response.json({ data, meta: { requestId: "r" } });
         if (path === "/platform-admin/access-reviews")
@@ -300,6 +309,8 @@ describe("AccessReviewPanel decisions", () => {
           return ok({ evidence: [] });
         if (path === "/platform-admin/access-reviews/campaigns/arc_1")
           return ok({ campaign, items: listed });
+        if (method === "POST" && path === "/identity/step-up-proofs")
+          return stepUp ?? ok({ required: true, stepUpReference: "stepup_1" });
         if (method === "POST" && url.pathname.endsWith("/decision")) {
           const answer = decide(body);
           listed = answer.items ?? listed;
@@ -396,7 +407,14 @@ describe("AccessReviewPanel decisions", () => {
     expect(requests.filter(({ method }) => method === "POST")).toEqual([
       {
         method: "POST",
+        path: "/identity/step-up-proofs",
+        body: { actionId: "platform:access-reviews:decide" },
+        proof: null,
+      },
+      {
+        method: "POST",
         path: "/platform-admin/access-reviews/ar_reducible/decision",
+        proof: "stepup_1",
         body: {
           reviewId: "ar_reducible",
           decision: "reduce",
@@ -420,14 +438,14 @@ describe("AccessReviewPanel decisions", () => {
       "Review accounts",
       { certify: "Keep", reduce: "Reduce", remove: "Remove" },
       "Cannot reduce: there is no role with fewer permissions in this realm.",
-      "Cannot remove: this service account's role is set in the environment configuration. Change it there.",
+      "Cannot change: this service account's role is set in the environment configuration. Change it there.",
     ],
     [
       "zh",
-      "覆核帳號",
+      "審查帳號",
       { certify: "保留", reduce: "降級", remove: "移除" },
       "無法降級：這個範圍內沒有權限更少的角色。",
-      "無法移除：這個服務帳號的角色由環境設定管理，請修改環境設定。",
+      "無法變更：這個服務帳號的角色由環境設定管理，請修改環境設定。",
     ],
   ] as const)(
     "disables what cannot be done and says why (%s)",
@@ -482,13 +500,6 @@ describe("AccessReviewPanel decisions", () => {
       false,
     ],
     [
-      "a step-up request",
-      refusal("IAM_STEP_UP_REQUIRED"),
-      403,
-      "請重新登入，再做一次決定。",
-      false,
-    ],
-    [
       // Nest's own exceptions carry no code.
       "a version conflict",
       { message: "Concurrency conflict", error: "Conflict", status_code: 409 },
@@ -500,7 +511,7 @@ describe("AccessReviewPanel decisions", () => {
       "another reviewer",
       { message: "Only the reviewer", error: "Forbidden", status_code: 403 },
       403,
-      "只有這批覆核指定的覆核人可以決定。",
+      "只有這個審查活動指定的審查人可以決定。",
       false,
     ],
     [
@@ -514,7 +525,7 @@ describe("AccessReviewPanel decisions", () => {
     "explains %s and reloads only when the list is outdated",
     async (_name, body, status, message, reloads) => {
       const requests = openPanel("zh", [reducible], () => ({ status, body }));
-      await openItems("覆核帳號");
+      await openItems("審查帳號");
       fireEvent.click(
         (await row("principal-reducible")).getByRole("button", {
           name: "移除",
@@ -534,4 +545,23 @@ describe("AccessReviewPanel decisions", () => {
       ).toBe(reloads);
     },
   );
+
+  it("asks for a new sign-in and sends no decision when the last one is too old", async () => {
+    const requests = openPanel(
+      "zh",
+      [reducible],
+      undefined,
+      Response.json(refusal("STEP_UP_REQUIRED"), { status: 403 }),
+    );
+    await openItems("審查帳號");
+    fireEvent.click(
+      (await row("principal-reducible")).getByRole("button", { name: "移除" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+
+    expect(await screen.findByText("請重新登入，再做一次決定。")).toBeTruthy();
+    expect(
+      requests.filter(({ path }) => path.endsWith("/decision")),
+    ).toHaveLength(0);
+  });
 });
