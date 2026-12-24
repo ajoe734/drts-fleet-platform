@@ -372,9 +372,11 @@ export function computeDriverCredentialExpiryStatus(
 }
 
 /**
- * Exact-instant statuses (vehicle insurance endAt): expired (< now), expiring (now <= date <= now + window, inclusive,
- * same bounds as listExpiringDriverLicenses/listExpiringPolicies), valid
- * (> now + window), unavailable (missing or unparseable).
+ * Exact-instant statuses (vehicle insurance endAt): expired (< now),
+ * expiring (now <= date <= now + window, inclusive, same bounds as
+ * listExpiringPolicies), valid (> now + window), unavailable (missing or
+ * unparseable). Driver credentials must use
+ * computeDriverCredentialExpiryStatus instead.
  */
 export function computeExpiryStatus(
   value: string | null | undefined,

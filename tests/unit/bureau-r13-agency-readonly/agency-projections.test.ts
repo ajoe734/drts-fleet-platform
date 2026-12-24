@@ -580,6 +580,29 @@ describe("driver credential expiry uses the dispatch cutoff", () => {
     );
     expect(computeExpiryStatus("2026-12-24", SAME_DAY, 30)).toBe("expired");
   });
+
+  it("keeps the vehicle insurance exact-instant semantics via projection", () => {
+    const insuranceAt = (endAt: string, nowMs: number) =>
+      projectAgencyVehicleQualification(
+        {
+          vehicleId: "v",
+          plateNo: "RAA-5566",
+          operatingArea: "north",
+          dispatchableFlag: true,
+          insuranceStatus: "valid",
+          supplyLifecycle: {
+            insurance: { policyId: null, lifecycleStatus: "active", endAt },
+          },
+        } as unknown as VehicleRegistryRecord,
+        new Map(),
+        nowMs,
+        30,
+      ).insuranceExpiryStatus;
+    expect(insuranceAt(new Date(SAME_DAY).toISOString(), SAME_DAY)).toBe(
+      "expiring",
+    );
+    expect(insuranceAt("2026-12-24", SAME_DAY)).toBe("expired");
+  });
 });
 
 const agencyIdentity: BootstrapRequestIdentity = {
