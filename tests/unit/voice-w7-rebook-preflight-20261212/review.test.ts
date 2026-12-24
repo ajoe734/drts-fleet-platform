@@ -612,6 +612,7 @@ async function nativePair(h: Harness, providerConnectionGeneration: number) {
         sourceUtteranceRefs: [source],
         providerConnectionGeneration,
         confirmationUtterance: proof,
+        confirmationTranscript: async () => "對",
         isConfirmationCurrent: (lease) => lease === h.session.leaseEpoch,
         isConnectionCurrent: () => true,
         confirmationSignal: signal,
