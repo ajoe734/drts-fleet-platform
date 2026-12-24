@@ -390,6 +390,36 @@ the call. Selection, preflight, pins, lifecycle and real timers are the actual
 modules. The command line cases start `run.mjs` itself. The signal cases call
 its `main` in a child process, because only that can inject resources.
 
+| Acceptance                              | Source                                                   | Evidence at `49e09537b`                                                                                                         | Not verified here                       |
+| --------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| One entry point                         | `run.mjs` `main`, no resource option on the command line | Seven refused command lines and a start through a symlink print one JSON result and exit 2                                      | Real stages, driver and workflow        |
+| Existing decisions reused               | `refusal`, `buildStage`, `runHarness`                    | Digest equals the one from `preflightHostedPlan`. A drifted package is refused by the real pin stage                            | Real readback                           |
+| Real scheduler                          | `createMonotonicScheduler`                               | 200 concurrent 3 ms timers never fire early, cleared timers stay silent, a 25-day delay does not overflow                       | Timing on a hosted runner               |
+| Refusal before acquisition              | `refusal`, stage checks                                  | Each missing stage, three candidate mismatches, four live variants and invalid inputs: no acquisition, ten `blocked` steps      | Live authorization, owned by the parent |
+| Failure, timeout, cancellation, cleanup | `call`, `boundedRelease`, `finally`                      | First cause kept, each held resource released once in reverse. `SIGTERM` and `SIGINT` repeated during cleanup do not shorten it | Real teardown                           |
+| Separate results, no live credit        | `result`, `callResultShape`, `formatReport`              | Four statuses reported apart, a claimed `livePasses` is refused, credentials in errors are not printed                          | Hosted and live acceptance              |
+
+Node v22.23.2 on the development VM, offline. The new suite passed 62/62, all
+of COMPOSE 1,156/1,156 (1,094 before this card), and case map, hosted plan and
+discovery 85/85, each with exit 0 and zero skips. Before the implementation the
+new file failed to load. Each of 27 single faults put into a copy of
+`run.mjs` or `run-harness.mjs` then failed at least one test, while the unchanged
+copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI does not
+run any `compose/*.test.mjs` yet, because no workflow calls
+[`run-offline.mjs`](../ci/run-offline.mjs).
+
+```sh
+d=tests/e2e/voice-audio
+timeout 60s node --test "$d/compose/run-harness.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
+`wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
+ready, connects `voice-audio-e2e.yml` and runs the ten smoke steps. These
+offline results count toward neither hosted nor live acceptance.
+
 ### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
 
 The [nine regression cases](./lifecycle-stage-deadline.test.mjs) call
