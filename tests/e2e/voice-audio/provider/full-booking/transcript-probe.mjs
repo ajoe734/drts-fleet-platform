@@ -136,6 +136,7 @@ export function blankJudgment(attempt) {
     api_ms: null,
     turn_complete_ms: null,
     closed_ms: null,
+    closed_by_provider: null,
     close_code: null,
     usage: [],
     micros: 0,
@@ -177,6 +178,7 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
       complete.resolve();
   };
   class Judgment extends Socket {
+    #closedHere = false;
     constructor(url, options) {
       super(url, options);
       row.connected = true;
@@ -192,6 +194,7 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
       });
       this.addEventListener("close", (event) => {
         row.closed_ms ??= now();
+        row.closed_by_provider ??= !this.#closedHere;
         const code = event?.code;
         if (Number.isInteger(code) && code >= 1000 && code <= 4999)
           row.close_code ??= code;
@@ -209,6 +212,10 @@ function observeJudgment(Socket, { row, said, languageCodes, now }) {
         row.audio_sha256 = sha256(bytes);
       }
       if (frame.realtimeInput?.activityEnd) row.audio_end_ms = now();
+    }
+    close(...args) {
+      this.#closedHere = true;
+      super.close(...args);
     }
   }
   return {
@@ -436,7 +443,12 @@ export async function judgeAnswer({
   if (heard) Object.assign(row, heard);
   if (row.decision !== null) row.result = "judged";
   else if (row.connected)
-    row.result = row.ready_ms === null ? "setup_refused" : "no_decision";
+    // Only the provider refuses a setting. One the worker gave up on, or that
+    // took too long, says nothing about it.
+    row.result =
+      row.ready_ms === null && row.closed_by_provider
+        ? "setup_refused"
+        : "no_decision";
 }
 
 export async function probeTranscription(
