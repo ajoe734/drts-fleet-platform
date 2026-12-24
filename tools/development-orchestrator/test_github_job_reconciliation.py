@@ -808,12 +808,10 @@ class GitHubJobReconciliationTests(unittest.TestCase):
             MANDATORY_SUCCESS_CHECK_NAMES,
             {"ci-integ", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"},
         )
-        integ_job = dict(
-            _make_job_payload(
-                run_id=INTEG_RUN_ID, job_id=INTEG_JOB_ID, name="ci-integ", workflow_name=INTEG_WORKFLOW_NAME,
-                started_at="2026-12-16T21:16:32Z", completed_at="2026-12-16T21:16:35Z",
-                steps=[{"number": 1, "name": "Aggregate", "status": "completed", "conclusion": "success"}],
-            )
+        integ_job = _make_job_payload(
+            run_id=INTEG_RUN_ID, job_id=INTEG_JOB_ID, name="ci-integ", workflow_name=INTEG_WORKFLOW_NAME,
+            started_at="2026-12-16T21:16:32Z", completed_at="2026-12-16T21:16:35Z",
+            steps=[{"number": 1, "name": "Aggregate", "status": "completed", "conclusion": "success"}],
         )
         integ_run = _make_observation()["workflowRuns"][1]
         for name in sorted(MANDATORY_SUCCESS_CHECK_NAMES):
