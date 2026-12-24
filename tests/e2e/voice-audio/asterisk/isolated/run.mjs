@@ -65,8 +65,8 @@ const REPLY_FRAMES = { completed: 80, interrupted: 20 };
 const NO_RETURN_WAIT_MS = 5000;
 
 const secrets = [];
-const secret = () => {
-  const value = randomBytes(24).toString("hex");
+const secret = (encoding = "hex") => {
+  const value = randomBytes(32).toString(encoding);
   secrets.push(value);
   return value;
 };
@@ -225,6 +225,9 @@ async function startApi(connectionString, fixture, identityOrigin) {
           },
         ]),
         CONTROLLED_DOWNLOAD_SIGNING_SECRET: secret(),
+        // Without a key the API answers 503 once a call has a caller's number.
+        VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: "isolated",
+        VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: secret("base64"),
         REPORTING_SNAPSHOT_SCHEDULER_ENABLED: "false",
         VOICE_ISOLATED_IDENTITY_ORIGIN: identityOrigin,
         VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
