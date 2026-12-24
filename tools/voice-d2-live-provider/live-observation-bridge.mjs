@@ -19,6 +19,12 @@ const STALE_GENERATION_ERROR_CODES = new Set([
 // expired-proposal rejection masquerade as proof of generation fencing, or
 // vice versa -- see the `proposal_revalidated` emission below.
 const EXPIRED_PROPOSAL_ERROR_CODES = new Set(["PROPOSAL_EXPIRED"]);
+// The two tools whose request names a proposal_ref, so their
+// proposal_ref_sha256 values can be compared with each other.
+const CONFIRMATION_TOOLS = new Set([
+  "present_confirmation",
+  "respond_to_confirmation",
+]);
 const HEX_DIGEST_RE = /^[0-9a-f]{64}$/;
 const isHexDigest = (value) =>
   typeof value === "string" && HEX_DIGEST_RE.test(value);
@@ -325,9 +331,16 @@ export function createLiveObservationBridge({
         expiredRejectedProposalHash: null,
         providerConnectCount: 0,
         providerDisconnectedOnce: false,
-        completedReceiptedOperationObserved: false,
-        testHarnessFaultDisconnectEmitted: false,
         reconnectEmitted: false,
+        hungUp: false,
+        // The open connection the conversation runs on, and every connection
+        // opened beside one.
+        conversationConnection: null,
+        sideConnections: new Set(),
+        preparedOperations: new Set(),
+        committedProposals: new Set(),
+        disconnectPreconditionMet: false,
+        disconnectTargetTaken: false,
         // Every real connection_sha256 this case has genuinely seen its OWN
         // provider_connected for -- a Set, not a single "last" value, so a
         // THIRD (or later) connection re-observing an EARLIER one's id
@@ -531,6 +544,16 @@ export function createLiveObservationBridge({
             state.expiredRejectedProposalHash =
               proposalCorrelationHash(taggedObs);
           }
+          // The API gives a repeated answer to a committed proposal this same
+          // code, so the expired one must be another proposal.
+          if (
+            CONFIRMATION_TOOLS.has(taggedObs.tool_name) &&
+            isHexDigest(taggedObs.proposal_ref_sha256) &&
+            state.committedProposals.size > 0 &&
+            !state.committedProposals.has(taggedObs.proposal_ref_sha256)
+          ) {
+            state.disconnectPreconditionMet = true;
+          }
           return;
         }
 
@@ -539,16 +562,18 @@ export function createLiveObservationBridge({
           state.lastToolCallIdHash =
             taggedObs.call_id_sha256 ?? taggedObs.session_sha256 ?? null;
 
-          // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]:
-          // VA-R06's own fixture (`cases-86.json`'s "fixture_active_task_
-          // and_completed_receipt_before_drop") requires "一筆工作已完成"
-          // before the test-harness fault disconnect is isolated-precondition
-          // -eligible -- a genuine 2xx dispatch carrying its own stable
-          // `receipt_sha256` is exactly that "job completed" evidence (see
-          // `triggerTestHarnessFaultDisconnect` below). Tracked for every
-          // case harmlessly; only ever consumed for VA-R06.
-          if (isHexDigest(taggedObs.receipt_sha256)) {
-            state.completedReceiptedOperationObserved = true;
+          // An answer that commits a job returns the operation its prepare_*
+          // call returned. One that declines or is unclear returns only a
+          // confirmation, which is also hashed into receipt_sha256.
+          if (taggedObs.outcome === "ok" && taggedObs.has_receipt) {
+            if (taggedObs.tool_name?.startsWith("prepare_")) {
+              state.preparedOperations.add(taggedObs.receipt_sha256);
+            } else if (
+              taggedObs.tool_name === "respond_to_confirmation" &&
+              state.preparedOperations.has(taggedObs.receipt_sha256)
+            ) {
+              state.committedProposals.add(taggedObs.proposal_ref_sha256);
+            }
           }
 
           if (
@@ -759,6 +784,27 @@ export function createLiveObservationBridge({
       if (!targetCaseId) return;
 
       const state = ensureCase(targetCaseId);
+      const connected = event.event_type === "provider_connected";
+      const disconnected = event.event_type === "provider_disconnected";
+      if (
+        connected &&
+        hasConnection &&
+        !state.seenProviderConnections.has(event.connection_sha256) &&
+        state.conversationConnection
+      ) {
+        state.sideConnections.add(event.connection_sha256);
+      }
+      const side = state.sideConnections.has(event.connection_sha256);
+      // VA-R06 is judged on its conversation losing the provider mid-call.
+      // Gemini opens a second, short connection to judge each spoken answer,
+      // and hanging up closes everything. Neither is that disconnect.
+      if (
+        targetCaseId === "VA-R06" &&
+        (connected || disconnected) &&
+        (side || state.hungUp)
+      ) {
+        return;
+      }
       evaluationEvents.push({ ...event, case_id: targetCaseId });
       if (ALLOWLISTED_WIRE_TIMELINE_TYPES.has(event.event_type)) {
         const corr = isHexDigest(event.call_id_sha256)
@@ -776,15 +822,18 @@ export function createLiveObservationBridge({
         );
       }
 
+      if (side) return;
+
       // `session_reconnected` has no wire-level equivalent of its own --
       // native-provider-observation.ts only ever hands out a NEW
       // connection_sha256 together with provider_connected on reconnect.
       // Genuinely derived (never fabricated): only fires on a SECOND,
       // DIFFERENT real connection for this case that arrives after this
       // case already saw a genuine provider_disconnected.
-      if (event.event_type === "provider_connected" && hasConnection) {
+      if (connected && hasConnection) {
         if (!state.seenProviderConnections.has(event.connection_sha256)) {
           state.seenProviderConnections.add(event.connection_sha256);
+          state.conversationConnection = event.connection_sha256;
           state.providerConnectCount += 1;
           if (state.providerDisconnectedOnce && !state.reconnectEmitted) {
             state.reconnectEmitted = true;
@@ -796,71 +845,36 @@ export function createLiveObservationBridge({
             });
           }
         }
-      } else if (event.event_type === "provider_disconnected") {
+      } else if (disconnected) {
+        state.conversationConnection = null;
         state.providerDisconnectedOnce = true;
       }
     },
 
-    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: VA-R06's
-    // own case definition (`cases-86.json#VA-R06.reproducible_inputs.
-    // turns_or_steps[0]`) names step 1's `actor_or_layer` as
-    // `"test_harness_fault"` with `modality: "ws_disconnect"` -- the
-    // isolated synthetic Job causing this ONE disconnect is the case's own
-    // design, not a fabricated wire observation `onProviderWireObservation`
-    // (above) would refuse to invent. This method is the D1_contract_unit
-    // (offline, VM-safe) half of that step: a precondition-gated,
-    // single-fire marker on this harness's own tracked case state --
-    // `isolated receipt + expired-proposal` per the fixture's
-    // `fixture_active_task_and_completed_receipt_before_drop` +
-    // `"於一筆工作已完成、另一筆工作待確認且 proposal 逾時時切斷 provider
-    // WebSocket"`. It contains NO socket, network, or `apps/voice-media-
-    // worker` reference whatsoever -- by construction it can never obtain
-    // or close any real (or loopback) connection; it only ever pushes the
-    // same allowlisted `provider_disconnected` timeline/evaluation marker
-    // that a genuine wire observation would have produced, through the
-    // SAME `recordEvent` path, so `scenario-evaluator.mjs`'s existing
-    // `reconnected`/`snapshotLoaded`/`proposalRevalidated`/`staleRejected`/
-    // `oldOperationNotRedone` subchecks keep depending exclusively on
-    // genuinely-observed events arriving AFTER this marker via
-    // `onProviderWireObservation`/`onApiObservation` -- this method never
-    // synthesizes any of those, so "恢復完全由正式產品流程處理" holds by
-    // construction. The companion network-level capability that would make
-    // a REAL hosted provider connection actually drop (so a live run's own
-    // `native-provider-recovery.ts` has something genuine to reconnect
-    // from) is a separate, not-yet-built seam outside this task's
-    // `write_scopes` -- `cases-86.json#VA-R06.full_acceptance_owner` and
-    // `required_environment.native_voice_provider: "live_native_voice_
-    // provider"` already name that as the D2_formal_composition_live_
-    // provider-level acceptance this harness's VM-only, D1_contract_unit
-    // scope was never meant to satisfy (see docs/04-uat/voice-d2-live-
-    // provider-harness.md §7.3).
-    triggerTestHarnessFaultDisconnect(caseId) {
-      if (caseId !== "VA-R06") {
-        return { triggered: false, reason: "unsupported_case" };
-      }
-      const state = caseState.get(caseId);
-      if (!state) {
-        return { triggered: false, reason: "case_not_started" };
-      }
-      if (state.providerDisconnectedOnce) {
-        return { triggered: false, reason: "already_triggered" };
-      }
+    /**
+     * Names the provider connection VA-R06 has to lose, at most once: the one
+     * its conversation runs on, when a job is committed with a receipt and
+     * then another job's proposal is refused as expired. Returns null
+     * otherwise. Naming records nothing. `provider_disconnected` comes only
+     * from the worker, through onProviderWireObservation.
+     *
+     * The commit has to come first. The worker saves a snapshot after one, and
+     * a call that loses its provider during that write ends without
+     * reconnecting. It saves nothing after a refused proposal.
+     */
+    takeProviderDisconnectTarget() {
+      const state = caseState.get("VA-R06");
       if (
-        !state.completedReceiptedOperationObserved ||
-        !state.expiredProposalRejectedEmitted
+        activeCaseId !== "VA-R06" ||
+        !state.disconnectPreconditionMet ||
+        state.providerDisconnectedOnce ||
+        state.disconnectTargetTaken ||
+        state.hungUp
       ) {
-        return { triggered: false, reason: "preconditions_not_met" };
+        return null;
       }
-      state.providerDisconnectedOnce = true;
-      state.testHarnessFaultDisconnectEmitted = true;
-      recordEvent({
-        case_id: caseId,
-        event_type: "provider_disconnected",
-      });
-      return {
-        triggered: true,
-        reason: "isolated_receipt_and_expired_proposal_precondition_met",
-      };
+      state.disconnectTargetTaken = true;
+      return state.conversationConnection;
     },
 
     onAriOutboundAudio({ caseId, connectionId, rms }) {
@@ -932,6 +946,7 @@ export function createLiveObservationBridge({
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
+      if (ariObs.kind === "carrier_stasis_end") state.hungUp = true;
       if (
         ariObs.connection_id &&
         state.sessionConnectionHash &&
