@@ -119,6 +119,13 @@
 `voice-confirmation-model-misbehaviour-20261222` 情境 6 的 30 秒案拆成兩案：17 秒案保留
 原本全部斷言，兩版都通過；30 秒案改為驗證轉真人且不成立。
 
+另外兩個既有檔案也因此調整：
+
+- `voice-confirm-reject-misheard-20261223/caller-refusal.test.ts`：等待期間讓模型替身繼續
+  說話，每次重問都說出問題。原有斷言沒有放寬，舊版也全部通過。
+- `voice-no-audio-readback-stall-20261222/no-audio-readback-stall.test.ts`：改了兩案的預期。
+  覆誦停頓滿 8 秒會重播一次，由第二次完成；第一次遲到的標記不算完成，也不會武裝確認。
+
 | 測試                                      | dev `6d8cacca4` | 修正版   |
 | ----------------------------------------- | --------------- | -------- |
 | `random-calls.test.ts`：46 通隨機通話     | 46 失敗         | 全部通過 |
