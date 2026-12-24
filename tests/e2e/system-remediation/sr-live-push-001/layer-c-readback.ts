@@ -197,6 +197,22 @@ export const LAYER_C_FIELD_SOURCE_TABLE: readonly LayerBFieldSourceEntry[] =
       "De-identified reference; must equal route partner_user_ref and Layer B delivery.",
     ),
     entry(
+      "authenticatedPartnerUserRef",
+      "capture_required",
+      "click capture",
+      "authenticatedPartnerUserRef",
+      "evidence.ts LayerCClickHandoffRecord",
+      "Optional observed authenticated resident ref; when present must equal Layer B partnerUserRef.",
+    ),
+    entry(
+      "resolvedPartnerUserRef",
+      "capture_required",
+      "click capture",
+      "resolvedPartnerUserRef",
+      "evidence.ts LayerCClickHandoffRecord",
+      "Optional observed resolved resident ref; when present must equal Layer B partnerUserRef.",
+    ),
+    entry(
       "appState",
       "capture_required",
       "click capture",
@@ -375,6 +391,9 @@ export interface LayerCClickCapture {
   orderStatusAtClick?: OwnedOrderStatus;
   /** Optional observed view; when present it must equal the stored screen. */
   landedView?: "trip" | "cancelled" | "receipt";
+  /** Optional observed identities; when present they must equal Layer B. */
+  authenticatedPartnerUserRef?: string;
+  resolvedPartnerUserRef?: string;
   replayRejected?: {
     getNavigationStatus?: number;
     postSessionExchangeStatus?: number;
@@ -437,7 +456,7 @@ const NEGATIVE_CASES = [
 const FORBIDDEN_KEY_RE =
   /artifact|cookie|token|passengerid|passenger_id|passengersubject|passenger_subject|destinationurl|loginurl|sessionid|session_id|authorization_header/i;
 const FORBIDDEN_VALUE_RE =
-  /artifact(=|%3d)|notification-navigation(\?|%3f)|set-cookie|\bcookie\s*:|drts_[a-z_]*(session|bearer)|\b[0-9a-f]{64}\b|passenger_[0-9a-f]{8}|https?(:|%3a)(\/|%2f){2}/i;
+  /artifact["'\\]*\s*(=|:|%3a|%3d)|notification-navigation(\?|%3f)|set-cookie|\bcookie["'\\]*\s*[:=]|drts_[a-z_]*(session|bearer)|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])|passenger_[0-9a-f]{8}|https?(:|%3a)(\/|%2f){2}/i;
 
 const ALLOWED_ARTIFACT_NAMED_KEYS = new Set([
   "handoffArtifactRedacted",
@@ -460,6 +479,8 @@ const CLICK_CAPTURE_KEYS = new Set([
   "orderStatusAtClick",
   "landedView",
   "replayRejected",
+  "authenticatedPartnerUserRef",
+  "resolvedPartnerUserRef",
 ]);
 
 function isNonEmptyString(value: unknown): value is string {
@@ -501,11 +522,7 @@ function strictUtcMs(value: unknown): number | null {
 }
 
 function safeKey(key: string): string {
-  return /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(key) &&
-    !FORBIDDEN_KEY_RE.test(key) &&
-    !FORBIDDEN_VALUE_RE.test(key)
-    ? key
-    : "<key>";
+  return KNOWN_PATH_KEYS.has(key) ? key : "<key>";
 }
 
 type FieldKind =
@@ -614,6 +631,44 @@ const NEGATIVE_SPECS: Record<(typeof NEGATIVE_CASES)[number], FieldSpec> = {
     orderEnumerated: req("boolean"),
   },
 };
+
+function specKeys(spec: FieldSpec): string[] {
+  return Object.entries(spec).flatMap(([name, { kind }]) => {
+    const inner =
+      typeof kind === "object" && "arrayOf" in kind ? kind.arrayOf : kind;
+    return typeof inner === "object" && "object" in inner
+      ? [name, ...specKeys(inner.object)]
+      : [name];
+  });
+}
+
+/** Only contract field names may appear in an issue path. */
+const KNOWN_PATH_KEYS = new Set<string>([
+  "authorization",
+  "deviceDeliveries",
+  "dedupeVerifications",
+  "clickHandoffs",
+  "negativeSecurity",
+  ...NEGATIVE_CASES,
+  ...CLICK_CAPTURE_KEYS,
+  "entry_slug",
+  "partner_user_ref",
+  "tenant_id",
+  "partner_id",
+  "issued_at",
+  "expires_at",
+  "consumed_at",
+  "navigation_order_id",
+  "navigation_screen",
+  "order_id",
+  "ride_ref",
+  "notification_policy_version",
+  "created_at",
+  ...specKeys(AUTHORIZATION_SPEC),
+  ...specKeys(DEVICE_DELIVERY_SPEC),
+  ...specKeys(DEDUPE_SPEC),
+  ...Object.values(NEGATIVE_SPECS).flatMap(specKeys),
+]);
 
 interface PickContext {
   missing: LayerBReadbackMissingItem[];
@@ -1378,10 +1433,29 @@ export function assembleLayerCEvidence(
           "Stored screen does not match the order status captured at click time",
       });
     }
-    if (click.landedView !== undefined && click.landedView !== screen) {
+    const observedRefs: Partial<
+      Record<"authenticatedPartnerUserRef" | "resolvedPartnerUserRef", string>
+    > = {};
+    for (const f of [
+      "authenticatedPartnerUserRef",
+      "resolvedPartnerUserRef",
+    ] as const) {
+      const v = click[f];
+      if (v === undefined || v === null) continue;
+      if (typeof v !== "string" || v !== b.partnerUserRef) {
+        issues.push({
+          code: "observed_partner_user_ref_mismatch",
+          path: `${p}.${f}`,
+          message: "Observed resident differs from the Layer B delivery",
+        });
+      } else {
+        observedRefs[f] = v;
+      }
+    }
+    if (click.landedView != null && click.landedView !== screen) {
       issues.push({
         code: "landed_view_mismatch",
-        path: p,
+        path: `${p}.landedView`,
         message: "Observed landed view differs from the stored screen",
       });
     }
@@ -1409,6 +1483,7 @@ export function assembleLayerCEvidence(
       entrySlug: h.entry_slug,
       deviceCode,
       partnerUserRef: h.partner_user_ref,
+      ...observedRefs,
       appState,
       clickedAtUtc: new Date(clickedMs).toISOString(),
       openedAtUtc: new Date(openedMs).toISOString(),

@@ -923,4 +923,325 @@ describe("SR-LIVE-PUSH-001-DEV-6 layer C itemized missing captures", () => {
   });
 });
 
+describe("SR-LIVE-PUSH-001-DEV-6 layer C review round 2 fixes", () => {
+  const TOKEN32 = "Zk3vQ9xT1mP7rL2sN8wB4yH6cD0fG5jA";
+  const HASH64 = "a1".repeat(32);
+
+  it("F1: replaces a 32-char base64url token key with <key> in all issue paths", () => {
+    const locations: Mutator[] = [
+      (fx) => {
+        (
+          fx.input.captures.deviceDeliveries![0] as unknown as Record<
+            string,
+            unknown
+          >
+        )[TOKEN32] = { c: "Cookie: x" };
+      },
+      (fx) => {
+        (fx.input.captures as unknown as Record<string, unknown>)[TOKEN32] = {
+          c: "https://a.example",
+        };
+      },
+      (fx) => {
+        (
+          fx.input.captures.clickHandoffs![0]!.replayRejected as Record<
+            string,
+            unknown
+          >
+        )[TOKEN32] = "https://a.example";
+      },
+    ];
+    for (const mutate of locations) {
+      const fx = buildFixture();
+      mutate(fx);
+      const r = assembleLayerCEvidence(fx.input);
+      expect(r.ok).toBe(false);
+      expect(codes(r)).toContain("forbidden_secret_material");
+      expect(JSON.stringify(r)).not.toContain(TOKEN32);
+      const secretIssue = r.issues.find(
+        (i) => i.code === "forbidden_secret_material",
+      );
+      expect(secretIssue?.path).toContain("<key>");
+    }
+
+    const fx = buildFixture();
+    fx.input.captures.deviceDeliveries![0]!.deviceObservationRef = "Cookie: x";
+    const r = assembleLayerCEvidence(fx.input);
+    expect(r.ok).toBe(false);
+    expect(
+      r.issues.find((i) => i.code === "forbidden_secret_material")?.path,
+    ).toBe("captures.deviceDeliveries[0].deviceObservationRef");
+  });
+
+  it.each([
+    ["JSON artifact", JSON.stringify({ artifact: TOKEN32 }), TOKEN32],
+    ["JSON cookie", JSON.stringify({ cookie: "s=" + TOKEN32 }), TOKEN32],
+    ["underscore-prefixed sha256 hash", `sha256_${HASH64}`, HASH64],
+  ])(
+    "F2: rejects %s in deviceObservationRef without echoing it",
+    (_label, value, secret) => {
+      const fx = buildFixture();
+      fx.input.captures.deviceDeliveries![0]!.deviceObservationRef = value;
+      const r = assembleLayerCEvidence(fx.input);
+      expect(r.ok).toBe(false);
+      expect(codes(r)).toContain("forbidden_secret_material");
+      expect(JSON.stringify(r)).not.toContain(secret);
+    },
+  );
+
+  it("F3: accepts matching optional resident refs, includes them with source entries, and evaluates synthetic_valid", () => {
+    const fx = buildFixture();
+    const click = fx.input.captures.clickHandoffs![0]!;
+    const ref = fx.input.rows.handoffRows[0]!.partner_user_ref;
+    click.authenticatedPartnerUserRef = ref;
+    click.resolvedPartnerUserRef = ref;
+    const r = assembleLayerCEvidence(fx.input);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const outClick = r.layerC.clickHandoffs![0]!;
+    expect(outClick.authenticatedPartnerUserRef).toBe(ref);
+    expect(outClick.resolvedPartnerUserRef).toBe(ref);
+    const sourcePaths = LAYER_C_FIELD_SOURCE_TABLE.map((e) => e.evidencePath);
+    for (const key of Object.keys(outClick)) {
+      if (key === "replayRejected") continue;
+      expect(sourcePaths, key).toContain(key);
+    }
+    const bundle = clone(fx.bundle) as LivePushAcceptanceBundle;
+    bundle.layerC = r.layerC;
+    const evalResult = evaluateSyntheticLivePushBundle(bundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(evalResult.overallState).toBe("synthetic_valid");
+  });
+
+  it.each(["authenticatedPartnerUserRef", "resolvedPartnerUserRef"] as const)(
+    "F3: rejects mismatched or non-string %s",
+    (field) => {
+      const rMismatch = rejects((fx) => {
+        fx.input.captures.clickHandoffs![0]![field] = "opaque-other";
+      }, "observed_partner_user_ref_mismatch");
+      expect(
+        rMismatch.issues.find(
+          (i) => i.code === "observed_partner_user_ref_mismatch",
+        )?.path,
+      ).toBe(`layerC.clickHandoffs[0].${field}`);
+
+      const rType = rejects((fx) => {
+        (
+          fx.input.captures.clickHandoffs![0] as unknown as Record<
+            string,
+            unknown
+          >
+        )[field] = 42;
+      }, "observed_partner_user_ref_mismatch");
+      expect(
+        rType.issues.find(
+          (i) => i.code === "observed_partner_user_ref_mismatch",
+        )?.path,
+      ).toBe(`layerC.clickHandoffs[0].${field}`);
+    },
+  );
+
+  it("F3: treats null optional resident refs and null landedView as uncaptured", () => {
+    const fx = buildFixture();
+    const click = fx.input.captures.clickHandoffs![0] as unknown as Record<
+      string,
+      unknown
+    >;
+    click.authenticatedPartnerUserRef = null;
+    click.resolvedPartnerUserRef = null;
+    click.landedView = null;
+    const r = assembleLayerCEvidence(fx.input);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.layerC.clickHandoffs![0]).not.toHaveProperty(
+      "authenticatedPartnerUserRef",
+    );
+    expect(r.layerC.clickHandoffs![0]).not.toHaveProperty(
+      "resolvedPartnerUserRef",
+    );
+    const bundle = clone(fx.bundle) as LivePushAcceptanceBundle;
+    bundle.layerC = r.layerC;
+    expect(
+      evaluateSyntheticLivePushBundle(bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      }).overallState,
+    ).toBe("synthetic_valid");
+  });
+
+  it("sweep: deleting, nulling or mistyping any capture field reports missing or rejects", () => {
+    const optionalRe =
+      /\.(singlePlatformLimitationNote|observedAtUtc|resendSource|partnerResendDispatches|landedView|authenticatedPartnerUserRef|resolvedPartnerUserRef)$/;
+    const seed = buildFixture();
+    const click0 = seed.input.captures.clickHandoffs![0]!;
+    const ref = seed.input.rows.handoffRows[0]!.partner_user_ref;
+    click0.authenticatedPartnerUserRef = ref;
+    click0.resolvedPartnerUserRef = ref;
+    click0.landedView = seed.input.rows.handoffRows[0]!.navigation_screen as
+      | "trip"
+      | "cancelled"
+      | "receipt";
+    const paths: Array<Array<string | number>> = [];
+    const walk = (v: unknown, p: Array<string | number>) => {
+      if (p.length) paths.push(p);
+      if (Array.isArray(v)) {
+        v.forEach((x, i) => walk(x, [...p, i]));
+      } else if (v && typeof v === "object") {
+        for (const k of Object.keys(v)) {
+          walk((v as Record<string, unknown>)[k], [...p, k]);
+        }
+      }
+    };
+    walk(seed.input.captures, []);
+    let count = 0;
+    const bad: Array<Record<string, unknown>> = [];
+    for (const p of paths) {
+      const last = p[p.length - 1]!;
+      if (typeof last === "number") continue;
+      for (const mode of ["delete", "null", "wrong"] as const) {
+        const fx = structuredClone(seed.input);
+        let obj = fx.captures as unknown as Record<string | number, unknown>;
+        for (const k of p.slice(0, -1)) {
+          obj = obj[k] as Record<string | number, unknown>;
+        }
+        const text =
+          "layerC" +
+          p.map((k) => (typeof k === "number" ? `[${k}]` : `.${k}`)).join("");
+        if (mode === "delete") {
+          delete obj[last];
+        } else if (mode === "null") {
+          obj[last] = null;
+        } else {
+          obj[last] = typeof obj[last] === "string" ? 5 : "wrong!";
+        }
+        const r = assembleLayerCEvidence(fx);
+        count++;
+        const missingPaths = r.missing.map((m) => m.path);
+        const issuePaths = r.issues.map((i) => i.path);
+        const hit = (list: string[]) =>
+          list.some(
+            (x) =>
+              x === text ||
+              x.startsWith(`${text}.`) ||
+              (/replayRejected/.test(text) && text.startsWith(x)),
+          );
+        const ok =
+          mode === "wrong"
+            ? !r.ok && (hit(issuePaths) || hit(missingPaths))
+            : optionalRe.test(text)
+              ? r.ok
+              : !r.ok && hit(missingPaths);
+        if (!ok) {
+          bad.push({
+            text,
+            mode,
+            ok: r.ok,
+            missing: missingPaths.slice(0, 3),
+            issues: r.issues.slice(0, 3).map((i) => `${i.code}@${i.path}`),
+          });
+        }
+      }
+    }
+    expect(count).toBeGreaterThan(500);
+    expect(bad).toEqual([]);
+  });
+
+  it("reports missing entire authorization block", () => {
+    const fx = buildFixture();
+    delete fx.input.captures.authorization;
+    const r = assembleLayerCEvidence(fx.input);
+    expect(r.ok).toBe(false);
+    expect(r.missing.map((m) => m.path)).toContain("layerC.authorization");
+  });
+
+  it("rejects wrong types inside click captures", () => {
+    rejects((fx) => {
+      (
+        fx.input.captures.clickHandoffs![0] as unknown as Record<
+          string,
+          unknown
+        >
+      ).resolveHttpStatus = "200";
+    }, "click_capture_invalid");
+    rejects((fx) => {
+      (
+        fx.input.captures.clickHandoffs![0] as unknown as Record<
+          string,
+          unknown
+        >
+      ).freshHttpOnlySessionIssued = "true";
+    }, "click_capture_invalid");
+    rejects((fx) => {
+      (
+        fx.input.captures.clickHandoffs![0] as unknown as Record<
+          string,
+          unknown
+        >
+      ).replayRejected = "bad";
+    }, "click_capture_invalid");
+    rejects((fx) => {
+      (
+        fx.input.captures.clickHandoffs![0]!
+          .replayRejected as unknown as Record<string, unknown>
+      ).getNavigationStatus = "403";
+    }, "click_capture_invalid");
+    rejects((fx) => {
+      fx.input.captures.clickHandoffs = [null as never];
+    }, "click_capture_invalid");
+  });
+
+  it("rejects device appState mismatch and device delivery metadata mismatches", () => {
+    rejects((fx) => {
+      const click = fx.input.captures.clickHandoffs![0]!;
+      const dev = fx.input.captures.deviceDeliveries!.find(
+        (d) =>
+          d.notificationId === click.notificationId &&
+          d.receiptId === click.receiptId &&
+          d.deviceCode === click.deviceCode,
+      )!;
+      (dev as { appState: string }).appState =
+        click.appState === "background" ? "cold_start" : "background";
+    }, "device_app_state_mismatch");
+    for (const field of ["orderId", "rideRef", "entrySlug"] as const) {
+      rejects((fx) => {
+        const click = fx.input.captures.clickHandoffs![0]!;
+        const dev = fx.input.captures.deviceDeliveries!.find(
+          (d) =>
+            d.notificationId === click.notificationId &&
+            d.receiptId === click.receiptId &&
+            d.deviceCode === click.deviceCode,
+        )!;
+        (dev as unknown as Record<string, unknown>)[field] = "other-value";
+      }, "device_delivery_mismatch");
+    }
+  });
+
+  it("rejects invalid handoff screens, invalid handoff timestamps, false security invariants and invalid provenance", () => {
+    rejects((fx) => {
+      fx.input.rows.handoffRows[0]!.navigation_screen = null;
+    }, "handoff_screen_invalid");
+    rejects((fx) => {
+      fx.input.rows.handoffRows[0]!.navigation_screen = "other";
+    }, "handoff_screen_invalid");
+    rejects((fx) => {
+      fx.input.rows.handoffRows[0]!.expires_at = "not-a-timestamp";
+    }, "handoff_timestamp_invalid");
+    rejects((fx) => {
+      fx.input.rows.handoffRows[0]!.consumed_at = "not-a-timestamp";
+    }, "handoff_timestamp_invalid");
+    rejects((fx) => {
+      fx.input.captures.clickHandoffs![0]!.stalePayloadIgnored = false;
+    }, "security_invariant_capture_false");
+    rejects((fx) => {
+      fx.input.captures.clickHandoffs![0]!.handoffArtifactRedacted = false;
+    }, "security_invariant_capture_false");
+    rejects((fx) => {
+      (fx.input as unknown as Record<string, unknown>).evidenceSource = "other";
+    }, "invalid_provenance_combination");
+    rejects((fx) => {
+      (fx.input as unknown as Record<string, unknown>).isSynthetic = "true";
+    }, "invalid_provenance_combination");
+  });
+});
+
 type AssembleLayerCEvidenceInputAlias = AssembleLayerCEvidenceInput;
