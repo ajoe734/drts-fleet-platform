@@ -129,6 +129,14 @@ const DISPATCHED_TASK_STATUSES = new Set([
   "proof_pending",
   "completed",
 ]);
+// Production no-supply job:order status pairs from
+// apps/api/src/modules/owned-mobility/owned-mobility.service.ts (applyDispatchNoSupplyPolicy).
+const NO_SUPPLY_STATUS_PAIRS = new Set([
+  "no_supply:no_supply",
+  "no_supply:delayed_queue",
+  "queued:redispatch_required",
+  "failed:exception_hold",
+]);
 
 const ISOLATION_KEY_ENV = "UNATTENDED_VOICE_ISOLATION_MANIFEST_PUBLIC_KEY";
 const READBACK_KEY_ENV = "UNATTENDED_VOICE_ORDER_READBACK_PUBLIC_KEY";
@@ -756,7 +764,11 @@ function validateOrderReadbackSchema(
           "invalid_readback",
         );
         seenConfirmationIds.add(c.confirmationId);
-        return { ...c, confirmedAtMs: timestamp(c.confirmedAt) };
+        return {
+          ...c,
+          confirmedAtMs:
+            c.confirmedAt === null ? null : timestamp(c.confirmedAt),
+        };
       });
 
       const receipts = call.receipts.map((r) => {
@@ -1106,8 +1118,23 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
   }
   const latest = latestResults[0];
   const job = jobs.get(latest.dispatchJobId);
+  const activeAssignments = call.dispatchAssignments.filter((a) =>
+    DISPATCHED_ASSIGNMENT_STATUSES.has(a.status),
+  );
+  const activeTasks = call.driverTasks.filter((t) =>
+    DISPATCHED_TASK_STATUSES.has(t.status),
+  );
 
   if (latest.status === "offered" || latest.status === "already_assigned") {
+    const hasExtraneousActive =
+      activeAssignments.some((a) => a.assignmentId !== latest.assignmentId) ||
+      activeTasks.some(
+        (t) =>
+          t.assignmentId !== latest.assignmentId || t.taskId !== latest.taskId,
+      );
+    if (hasExtraneousActive) {
+      return { outcome: "unknown", inconsistent: true };
+    }
     const assignment = assignments.get(latest.assignmentId);
     const task = tasks.get(latest.taskId);
     if (
@@ -1122,13 +1149,10 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
   }
 
   if (latest.status === "no_supply") {
-    const hasActiveAssignment = call.dispatchAssignments.some((a) =>
-      DISPATCHED_ASSIGNMENT_STATUSES.has(a.status),
-    );
     if (
-      !hasActiveAssignment &&
-      job.status === "no_supply" &&
-      order.status === "no_supply"
+      activeAssignments.length === 0 &&
+      activeTasks.length === 0 &&
+      NO_SUPPLY_STATUS_PAIRS.has(`${job.status}:${order.status}`)
     ) {
       return { outcome: "no_supply", inconsistent: false };
     }
@@ -1219,6 +1243,18 @@ function reconcileOrders(context, output) {
         if (!orderCalls.has(orderId)) orderCalls.set(orderId, new Set());
         orderCalls.get(orderId).add(call.call_id);
       }
+    }
+  }
+
+  const seenSessions = new Set();
+  const sharedSessions = new Set();
+  for (const batch of readback.batches) {
+    for (const call of batch.calls) {
+      if (call.voiceSessionId === null) continue;
+      if (seenSessions.has(call.voiceSessionId)) {
+        sharedSessions.add(call.voiceSessionId);
+      }
+      seenSessions.add(call.voiceSessionId);
     }
   }
 
@@ -1355,8 +1391,13 @@ function reconcileOrders(context, output) {
         linkage.self_reported_non_booked++;
         const hasUnexpectedOrder = associatedOrderIds.size > 0;
         const hasBookingReceipt = call.receipts.some(
-          (r) => r.action === "create_owned_order" && r.status === "succeeded",
+          (r) =>
+            r.orderId !== null ||
+            (r.action === "create_owned_order" && r.status === "succeeded"),
         );
+        const hasSharedSession =
+          call.voiceSessionId !== null &&
+          sharedSessions.has(call.voiceSessionId);
         const hasDispatchActivity =
           call.dispatchWorkItems.length > 0 ||
           call.dispatchJobs.length > 0 ||
@@ -1365,7 +1406,11 @@ function reconcileOrders(context, output) {
           call.driverTasks.length > 0;
         if (hasUnexpectedOrder) {
           linkage.unexpected_orders_for_non_booked++;
-        } else if (hasBookingReceipt || hasDispatchActivity) {
+        } else if (
+          hasBookingReceipt ||
+          hasDispatchActivity ||
+          hasSharedSession
+        ) {
           linkage.non_booked_inconsistent++;
         } else {
           linkage.non_booked_consistent++;
@@ -1383,6 +1428,7 @@ function reconcileOrders(context, output) {
         : null;
       const uniqueOrderResolved =
         order !== null &&
+        associatedOrderIds.size === 1 &&
         scopeOrdersForCall.length === 1 &&
         scopeOrdersForCall[0].orderId === order.orderId &&
         !sharedOrders.has(order.orderId) &&
@@ -1398,21 +1444,24 @@ function reconcileOrders(context, output) {
       const bookingConfirmations = call.confirmations.filter(
         (c) =>
           c.action === "create_booking" &&
-          c.confirmationPurpose === "create_booking",
+          c.confirmationPurpose === "create_booking" &&
+          c.state !== "invalidated",
       );
       const confirmation =
         bookingConfirmations.length === 1 ? bookingConfirmations[0] : null;
       const confirmationValid =
         call.voiceSessionId !== null &&
+        !sharedSessions.has(call.voiceSessionId) &&
         confirmation !== null &&
         confirmation.voiceSessionId === call.voiceSessionId &&
         confirmation.state === "consumed" &&
         confirmation.decision === "confirm" &&
+        confirmation.confirmedAtMs !== null &&
         confirmation.confirmedAtMs >= runStartedAt &&
         confirmation.confirmedAtMs <= runFinishedAt;
 
       const bookingReceipts = call.receipts.filter(
-        (r) => r.action === "create_owned_order",
+        (r) => r.action === "create_owned_order" && r.status !== "rejected",
       );
       const receipt = bookingReceipts.length === 1 ? bookingReceipts[0] : null;
       const receiptValid =
@@ -1423,6 +1472,9 @@ function reconcileOrders(context, output) {
         receipt.callId === call.call_id &&
         receipt.intentId === confirmation.intentId &&
         receipt.orderId === order.orderId &&
+        call.receipts.every(
+          (r) => r.orderId === null || r.orderId === order.orderId,
+        ) &&
         (confirmation.consumedCommandId === null ||
           confirmation.consumedCommandId === receipt.commandId) &&
         receipt.updatedAtMs >= windowStart &&
@@ -1438,6 +1490,7 @@ function reconcileOrders(context, output) {
         order.customerConfirmationId === confirmation.confirmationId &&
         order.aggregateVersion >= receipt.resultVersion &&
         order.status !== "cancelled" &&
+        order.createdAtMs >= confirmation.confirmedAtMs &&
         order.createdAtMs >= runStartedAt &&
         order.createdAtMs <= runFinishedAt;
 

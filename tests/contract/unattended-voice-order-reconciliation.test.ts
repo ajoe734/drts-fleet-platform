@@ -935,6 +935,42 @@ describe("unattended-voice-order-reconciliation", () => {
           rb.scope_orders[0].customerConfirmationId = "conf-other";
         },
       ],
+      [
+        "receipt with mismatched intentId",
+        (rb) => {
+          rb.batches[0].calls[0].receipts[0].intentId = "int-other";
+        },
+      ],
+      [
+        "confirmation with mismatched voiceSessionId",
+        (rb) => {
+          rb.batches[0].calls[0].confirmations[0].voiceSessionId = "sess-other";
+        },
+      ],
+      [
+        "confirmation with non-confirm decision",
+        (rb) => {
+          rb.batches[0].calls[0].confirmations[0].decision = "reject";
+        },
+      ],
+      [
+        "order with mismatched voiceSessionId",
+        (rb) => {
+          rb.scope_orders[0].voiceSessionId = "sess-other";
+        },
+      ],
+      [
+        "order with mismatched voiceIntentId",
+        (rb) => {
+          rb.scope_orders[0].voiceIntentId = "int-other";
+        },
+      ],
+      [
+        "cancelled order",
+        (rb) => {
+          rb.scope_orders[0].status = "cancelled";
+        },
+      ],
     ])("rejects booked call with %s", async (_label, mutate) => {
       const fx = createFixture({ profiles: ["twm_llm_twm"] });
       const rb = fx.makeReadback(fx.isolationManifest);
@@ -945,7 +981,400 @@ describe("unattended-voice-order-reconciliation", () => {
       const p = (
         res.json.profiles as Array<{ linkage: Record<string, number> }>
       )[0];
-      expect(p.linkage.booked_inconsistent).toBeGreaterThanOrEqual(1);
+      expect(p.linkage.booked_inconsistent).toBe(1);
+    });
+  });
+
+  describe("production no_supply status pairs (applyDispatchNoSupplyPolicy)", () => {
+    it.each<[string, string]>([
+      ["no_supply", "no_supply"],
+      ["no_supply", "delayed_queue"],
+      ["queued", "redispatch_required"],
+      ["failed", "exception_hold"],
+    ])(
+      "accepts legitimate no_supply pair job=%s order=%s",
+      async (jobStatus, orderStatus) => {
+        const fx = createFixture({
+          profiles: ["twm_llm_twm"],
+          noSupplyScenarios: ["UV-HOLD-001"],
+        });
+        const rb = fx.makeReadback(fx.isolationManifest);
+        rb.batches[0].calls[0].dispatchJobs[0].status = jobStatus;
+        rb.scope_orders[0].status = orderStatus;
+        const res = await fx.runCli(fx.isolationManifest, rb);
+        expect(res.code).toBe(0);
+        expect(res.json.status).toBe("consistent");
+        const d = (
+          res.json.profiles as Array<{
+            dispatch_outcomes: Record<string, number>;
+          }>
+        )[0].dispatch_outcomes;
+        expect(d.no_supply).toBe(1);
+        expect(d.dispatched).toBe(29);
+        expect(d.unknown).toBe(0);
+        expect(d.inconsistent).toBe(0);
+      },
+    );
+
+    it.each<[string, string]>([
+      ["failed", "dispatch_failed"],
+      ["queued", "no_supply"],
+    ])(
+      "flags invalid no_supply pair job=%s order=%s as inconsistent",
+      async (jobStatus, orderStatus) => {
+        const fx = createFixture({
+          profiles: ["twm_llm_twm"],
+          noSupplyScenarios: ["UV-HOLD-001"],
+        });
+        const rb = fx.makeReadback(fx.isolationManifest);
+        rb.batches[0].calls[0].dispatchJobs[0].status = jobStatus;
+        rb.scope_orders[0].status = orderStatus;
+        const res = await fx.runCli(fx.isolationManifest, rb);
+        expect(res.code).toBe(1);
+        expect(res.json.status).toBe("inconsistent");
+        const d = (
+          res.json.profiles as Array<{
+            dispatch_outcomes: Record<string, number>;
+          }>
+        )[0].dispatch_outcomes;
+        expect(d.no_supply).toBe(0);
+        expect(d.unknown).toBe(1);
+        expect(d.inconsistent).toBe(1);
+      },
+    );
+  });
+
+  describe("historical invalidated confirmations and rejected receipts", () => {
+    it("accepts an invalidated confirmation with confirmedAt null alongside a consumed confirmation", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.confirmations.unshift({
+        ...call.confirmations[0],
+        confirmationId: "conf-old-null",
+        state: "invalidated",
+        decision: null,
+        consumedCommandId: null,
+        confirmedAt: null,
+      });
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(0);
+      expect(res.json.status).toBe("consistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_consistent).toBe(30);
+      expect(p.linkage.booked_inconsistent).toBe(0);
+    });
+
+    it("accepts an invalidated confirmation with decision=correct and non-null confirmedAt alongside a consumed confirmation", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.confirmations.unshift({
+        ...call.confirmations[0],
+        confirmationId: "conf-old-correct",
+        state: "invalidated",
+        decision: "correct",
+        consumedCommandId: null,
+      });
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(0);
+      expect(res.json.status).toBe("consistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_consistent).toBe(30);
+      expect(p.linkage.booked_inconsistent).toBe(0);
+    });
+
+    it("accepts a rejected receipt from an older intent alongside a succeeded create_owned_order receipt", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.receipts.unshift({
+        ...call.receipts[0],
+        commandId: "cmd-old-rej",
+        intentId: "int-old",
+        status: "rejected",
+        orderId: null,
+      });
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(0);
+      expect(res.json.status).toBe("consistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_consistent).toBe(30);
+      expect(p.linkage.booked_inconsistent).toBe(0);
+    });
+
+    it.each<
+      [
+        string,
+        (
+          rb: ReturnType<ReturnType<typeof createFixture>["makeReadback"]>,
+        ) => void,
+      ]
+    >([
+      [
+        "consumed confirmation with confirmedAt null",
+        (rb) => {
+          rb.batches[0].calls[0].confirmations[0].confirmedAt = null;
+        },
+      ],
+      [
+        "two consumed confirmations for create_booking",
+        (rb) => {
+          const call = rb.batches[0].calls[0];
+          call.confirmations.push({
+            ...call.confirmations[0],
+            confirmationId: "conf-second-consumed",
+          });
+        },
+      ],
+      [
+        "accepted confirmation alongside consumed confirmation",
+        (rb) => {
+          const call = rb.batches[0].calls[0];
+          call.confirmations.unshift({
+            ...call.confirmations[0],
+            confirmationId: "conf-extra-accepted",
+            state: "accepted",
+            consumedCommandId: null,
+          });
+        },
+      ],
+      [
+        "awaiting_answer confirmation alongside consumed confirmation",
+        (rb) => {
+          const call = rb.batches[0].calls[0];
+          call.confirmations.unshift({
+            ...call.confirmations[0],
+            confirmationId: "conf-extra-awaiting",
+            state: "awaiting_answer",
+            decision: null,
+            consumedCommandId: null,
+            confirmedAt: null,
+          });
+        },
+      ],
+      [
+        "pending create_owned_order receipt alongside succeeded receipt",
+        (rb) => {
+          const call = rb.batches[0].calls[0];
+          call.receipts.unshift({
+            ...call.receipts[0],
+            commandId: "cmd-extra-pending",
+            status: "pending",
+            orderId: null,
+          });
+        },
+      ],
+    ])("still rejects %s", async (_label, mutate) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      mutate(rb);
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_inconsistent).toBe(1);
+    });
+  });
+
+  describe("receipt orderId evidence", () => {
+    it.each<[string, Record<string, unknown>]>([
+      [
+        "succeeded create_booking receipt carrying unlisted orderId",
+        {
+          status: "succeeded",
+          action: "create_booking",
+          orderId: "ord-hidden",
+        },
+      ],
+      [
+        "succeeded change_booking receipt carrying unlisted orderId",
+        {
+          status: "succeeded",
+          action: "change_booking",
+          orderId: "ord-hidden",
+        },
+      ],
+      [
+        "pending receipt carrying unlisted orderId",
+        {
+          status: "pending",
+          action: "create_owned_order",
+          orderId: "ord-hidden",
+        },
+      ],
+      [
+        "pending receipt pointing at another call's real orderId",
+        { status: "pending", action: "create_owned_order", orderId: "ord-0-1" },
+      ],
+    ])("flags non-booked call with %s", async (_label, patch) => {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const nonBookedCall = rb.batches[0].calls[0];
+      const templateReceipt = rb.batches[0].calls[1].receipts[0];
+      nonBookedCall.receipts = [
+        {
+          ...templateReceipt,
+          commandId: "cmd-nb-evidence",
+          intentId: "int-nb-evidence",
+          callId: nonBookedCall.call_id,
+          ...patch,
+        },
+      ];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.non_booked_inconsistent).toBe(1);
+      expect(p.linkage.non_booked_consistent).toBe(0);
+    });
+
+    it("flags booked call with extra succeeded receipt pointing to a second unlisted orderId", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.receipts.push({
+        ...call.receipts[0],
+        commandId: "cmd-extra-ord",
+        action: "create_booking",
+        orderId: "ord-hidden",
+      });
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_inconsistent).toBe(1);
+    });
+  });
+
+  describe("relational contradictions", () => {
+    it("flags two calls sharing the same voiceSessionId", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const [a, b] = rb.batches[0].calls;
+      b.voiceSessionId = a.voiceSessionId;
+      b.confirmations[0].voiceSessionId = a.voiceSessionId;
+      b.dispatchWorkItems[0].voiceSessionId = a.voiceSessionId;
+      rb.scope_orders[1].voiceSessionId = a.voiceSessionId;
+
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_inconsistent).toBe(2);
+    });
+
+    it("flags two active assignments on one order", async () => {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        retryScenarios: ["UV-HOLD-001"],
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.dispatchAssignments[0].status = "accepted";
+      call.driverTasks[0].status = "accepted";
+
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const d = (
+        res.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0].dispatch_outcomes;
+      expect(d.unknown).toBe(1);
+      expect(d.inconsistent).toBe(1);
+      expect(d.dispatched).toBe(29);
+    });
+
+    it("flags an active assignment never listed in dispatchResults", async () => {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        retryScenarios: ["UV-HOLD-001"],
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.dispatchAssignments[0].status = "accepted";
+      call.driverTasks[0].status = "accepted";
+      call.dispatchResults.shift();
+
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const d = (
+        res.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0].dispatch_outcomes;
+      expect(d.unknown).toBe(1);
+      expect(d.inconsistent).toBe(1);
+      expect(d.dispatched).toBe(29);
+    });
+
+    it("flags no_supply when assignment is cancelled but driver task is on_trip", async () => {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        retryScenarios: ["UV-HOLD-001"],
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const call = rb.batches[0].calls[0];
+      call.dispatchAssignments.pop();
+      call.driverTasks.pop();
+      call.dispatchAssignments[0].status = "cancelled";
+      call.driverTasks[0].status = "on_trip";
+      Object.assign(call.dispatchResults[1], {
+        status: "no_supply",
+        assignmentId: null,
+        taskId: null,
+        driverId: null,
+        vehicleId: null,
+      });
+      call.dispatchJobs[0].status = "no_supply";
+      rb.scope_orders[0].status = "no_supply";
+
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const d = (
+        res.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0].dispatch_outcomes;
+      expect(d.no_supply).toBe(0);
+      expect(d.unknown).toBe(1);
+      expect(d.inconsistent).toBe(1);
+    });
+
+    it("flags an order created earlier than its confirmation", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      rb.scope_orders[0].createdAt = at(1);
+      rb.batches[0].calls[0].confirmations[0].confirmedAt = at(30_000);
+
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_inconsistent).toBe(1);
     });
   });
 
@@ -979,6 +1408,123 @@ describe("unattended-voice-order-reconciliation", () => {
       res.json.profiles as Array<{ linkage: Record<string, number> }>
     )[0];
     expect(p.linkage.unexpected_orders_for_non_booked).toBe(1);
+  });
+
+  it("flags non-booked calls with only a receipt, only dispatch activity, or an order only in scope_orders", async () => {
+    // 1. Only a succeeded create_owned_order receipt (orderId null, no order)
+    {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const nonBookedCall = rb.batches[0].calls[0];
+      const templateReceipt = rb.batches[0].calls[1].receipts[0];
+      nonBookedCall.receipts = [
+        {
+          ...templateReceipt,
+          commandId: "cmd-nb-only-receipt",
+          intentId: "int-nb-only-receipt",
+          callId: nonBookedCall.call_id,
+          orderId: null,
+        },
+      ];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.non_booked_inconsistent).toBe(1);
+      expect(p.linkage.unexpected_orders_for_non_booked).toBe(0);
+    }
+
+    // 2. Only dispatch work item (no order, no receipt)
+    {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const nonBookedCall = rb.batches[0].calls[0];
+      nonBookedCall.dispatchWorkItems = [
+        {
+          workId: "wrk-nb-only",
+          commandId: "cmd-nb-only",
+          voiceSessionId: nonBookedCall.voiceSessionId,
+          workType: "request_dispatch",
+          dedupeKey: "cmd-nb-only:request_dispatch",
+          payloadRef: "cmd-nb-only",
+          status: "pending",
+        },
+      ];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.non_booked_inconsistent).toBe(1);
+      expect(p.linkage.unexpected_orders_for_non_booked).toBe(0);
+    }
+
+    // 3. Only dispatch job (no order, no receipt)
+    {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const nonBookedCall = rb.batches[0].calls[0];
+      nonBookedCall.dispatchJobs = [
+        {
+          dispatchJobId: "job-nb-only",
+          orderId: "ord-nb-ghost",
+          resourceScopeId: SCOPE_ALLOWED,
+          status: "queued",
+        },
+      ];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.non_booked_inconsistent).toBe(1);
+      expect(p.linkage.unexpected_orders_for_non_booked).toBe(0);
+    }
+
+    // 4. Order appears only in scope_orders (not in call.orderIds, voiceSessionId null)
+    {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const nonBookedCall = rb.batches[0].calls[0];
+      rb.scope_orders.push({
+        orderId: "ord-nb-scope-only",
+        callId: nonBookedCall.call_id,
+        voiceSessionId: null,
+        voiceIntentId: "int-nb-scope-only",
+        customerConfirmationId: "conf-nb-scope-only",
+        resourceScopeId: SCOPE_ALLOWED,
+        status: "created",
+        aggregateVersion: 1,
+        createdAt: at(1500),
+        pickup: null,
+        dropoff: null,
+        bookingRequirements: null,
+      });
+      nonBookedCall.orderIds = [];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.unexpected_orders_for_non_booked).toBe(1);
+    }
   });
 
   it("blocks duplicate confirmation orders, one order shared across two calls, and unattributed scope orders", async () => {
@@ -1035,6 +1581,25 @@ describe("unattended-voice-order-reconciliation", () => {
       const sc = res.json.scope_checks as Record<string, number>;
       expect(sc.unattributed_orders).toBe(1);
     }
+
+    // 4. Duplicate voiceIntentId across two orders
+    {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const sharedIntent = rb.scope_orders[0].voiceIntentId;
+      rb.scope_orders[1].voiceIntentId = sharedIntent;
+      rb.batches[0].calls[1].confirmations[0].intentId = sharedIntent;
+      rb.batches[0].calls[1].receipts[0].intentId = sharedIntent;
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      const sc = res.json.scope_checks as Record<string, number>;
+      expect(sc.duplicate_intent_orders).toBe(1);
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0];
+      expect(p.linkage.booked_inconsistent).toBe(2);
+    }
   });
 
   it("classifies wrong orders, missing comparison fields as unknown, and non-identical coordinates as unknown (exact match only)", async () => {
@@ -1071,6 +1636,27 @@ describe("unattended-voice-order-reconciliation", () => {
     expect(acc.matched).toBe(25);
   });
 
+  it("reports dropoff lat/lng mismatches as coordinate_mismatch_unknown", async () => {
+    const fx = createFixture({ profiles: ["twm_llm_twm"] });
+    const rb = fx.makeReadback(fx.isolationManifest);
+    (rb.scope_orders[0].dropoff as Record<string, unknown>).lat =
+      ((rb.scope_orders[0].dropoff as Record<string, unknown>).lat as number) +
+      0.0001;
+    (rb.scope_orders[1].dropoff as Record<string, unknown>).lng =
+      ((rb.scope_orders[1].dropoff as Record<string, unknown>).lng as number) +
+      0.0001;
+    const res = await fx.runCli(fx.isolationManifest, rb);
+    expect(res.code).toBe(1);
+    expect(res.json.status).toBe("inconsistent");
+    const acc = (
+      res.json.profiles as Array<{ order_accuracy: Record<string, number> }>
+    )[0].order_accuracy;
+    expect(acc.coordinate_mismatch_unknown).toBe(2);
+    expect(acc.unknown).toBe(2);
+    expect(acc.wrong_orders).toBe(0);
+    expect(acc.matched).toBe(28);
+  });
+
   it("separates dispatched, no_supply, and unknown dispatch outcomes and flags contradictions", async () => {
     const fx = createFixture({
       profiles: ["twm_llm_twm"],
@@ -1100,6 +1686,54 @@ describe("unattended-voice-order-reconciliation", () => {
     expect(d.unknown).toBe(3);
     expect(d.inconsistent).toBe(1);
   });
+
+  it.each<
+    [
+      string,
+      (
+        rb: ReturnType<ReturnType<typeof createFixture>["makeReadback"]>,
+      ) => void,
+    ]
+  >([
+    [
+      "driverId mismatch",
+      (rb) => {
+        rb.batches[0].calls[0].driverTasks[0].driverId = DRIVER_APPROVED_2;
+      },
+    ],
+    [
+      "vehicleId mismatch",
+      (rb) => {
+        rb.batches[0].calls[0].driverTasks[0].vehicleId = VEHICLE_APPROVED_2;
+      },
+    ],
+    [
+      "resourceScopeId mismatch",
+      (rb) => {
+        rb.batches[0].calls[0].dispatchAssignments[0].resourceScopeId =
+          SCOPE_ALLOWED;
+        rb.batches[0].calls[0].driverTasks[0].resourceScopeId = SCOPE_EXTRA;
+      },
+    ],
+  ])(
+    "flags dispatch assignment vs driver task %s as inconsistent without failing isolation",
+    async (_label, mutate) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      mutate(rb);
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      expect(res.json.isolation_status).toBe("passed");
+      const d = (
+        res.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0].dispatch_outcomes;
+      expect(d.inconsistent).toBe(1);
+      expect(d.unknown).toBe(1);
+    },
+  );
 
   describe("sandbox fleet isolation", () => {
     it("fails isolation for unapproved driver on an earlier rejected round without leaking driver ID", async () => {
@@ -1150,6 +1784,53 @@ describe("unattended-voice-order-reconciliation", () => {
       expect(sc.scope_isolation_violations).toBe(1);
     });
 
+    it.each<
+      [
+        string,
+        (
+          rb: ReturnType<ReturnType<typeof createFixture>["makeReadback"]>,
+        ) => void,
+      ]
+    >([
+      [
+        "dispatchJobs",
+        (rb) => {
+          rb.batches[0].calls[0].dispatchJobs[0].resourceScopeId =
+            SCOPE_UNAPPROVED;
+        },
+      ],
+      [
+        "dispatchAssignments",
+        (rb) => {
+          rb.batches[0].calls[0].dispatchAssignments[0].resourceScopeId =
+            SCOPE_UNAPPROVED;
+        },
+      ],
+      [
+        "driverTasks",
+        (rb) => {
+          rb.batches[0].calls[0].driverTasks[0].resourceScopeId =
+            SCOPE_UNAPPROVED;
+        },
+      ],
+    ])(
+      "fails isolation when only %s has an unapproved resourceScopeId",
+      async (_entity, mutate) => {
+        const fx = createFixture({ profiles: ["twm_llm_twm"] });
+        const rb = fx.makeReadback(fx.isolationManifest);
+        mutate(rb);
+        const res = await fx.runCli(fx.isolationManifest, rb);
+        expect(res.code).toBe(1);
+        expect(res.json.isolation_status).toBe("failed");
+        const sc = res.json.scope_checks as Record<string, number>;
+        expect(sc.scope_isolation_violations).toBe(0);
+        const iso = (
+          res.json.profiles as Array<{ isolation: Record<string, number> }>
+        )[0].isolation;
+        expect(iso.unapproved_scope).toBe(1);
+      },
+    );
+
     it("keeps result unverified when isolation manifest is issued at or after run start", async () => {
       const fx = createFixture({ profiles: ["twm_llm_twm"] });
       const lateManifest = { ...fx.isolationManifest, issued_at: at(0) };
@@ -1167,6 +1848,7 @@ describe("unattended-voice-order-reconciliation", () => {
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
       expect(res.json.status).toBe("unverified");
+      expect(res.json.reason).toBe("binding_mismatch");
     });
   });
 
@@ -1295,17 +1977,19 @@ describe("unattended-voice-order-reconciliation", () => {
   describe("tampering, replay, duplicate JSON keys, and binding mismatches", () => {
     it("rejects tampered manifest payload without re-signing", async () => {
       const fx = createFixture({ profiles: ["twm_llm_twm"] });
-      const rb = fx.makeReadback(fx.isolationManifest);
       const tampered = {
         ...fx.isolationManifest,
         manifest_id: "manifest-tampered",
       };
+      // Bind readback to the tampered manifest digest so signature verification
+      // is the sole guard under test.
+      const rb = fx.makeReadback(tampered);
       const origEnv = fx.envelope(
         fx.isolationManifest,
         fx.signers.isolation.privateKey,
       );
       const rTamper = await fx.runCli(
-        fx.isolationManifest,
+        tampered,
         rb,
         {},
         {
@@ -1319,7 +2003,33 @@ describe("unattended-voice-order-reconciliation", () => {
       );
       expect(rTamper.code).toBe(1);
       expect(rTamper.json.status).toBe("unverified");
+      expect(rTamper.json.reason).toBe("invalid_manifest_signature");
       expect(rTamper.stdout).not.toContain("manifest-tampered");
+    });
+
+    it("rejects tampered readback payload without re-signing", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      const forged = {
+        ...rb,
+        readback_id: "readback-forged",
+      };
+      const origEnv = fx.envelope(rb, fx.signers.readback.privateKey);
+      const rTamper = await fx.runCli(
+        fx.isolationManifest,
+        rb,
+        {},
+        {
+          readbackEnvelope: {
+            payload: Buffer.from(JSON.stringify(forged)).toString("base64url"),
+            signature: origEnv.signature,
+          },
+        },
+      );
+      expect(rTamper.code).toBe(1);
+      expect(rTamper.json.status).toBe("unverified");
+      expect(rTamper.json.reason).toBe("invalid_readback_signature");
+      expect(rTamper.stdout).not.toContain("readback-forged");
     });
 
     it("rejects replayed readback pinned to a different isolation manifest digest", async () => {
@@ -1332,6 +2042,87 @@ describe("unattended-voice-order-reconciliation", () => {
       const rReplay = await fx.runCli(fx.isolationManifest, replayedRb);
       expect(rReplay.code).toBe(1);
       expect(rReplay.json.status).toBe("unverified");
+      expect(rReplay.json.reason).toBe("binding_mismatch");
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["readback candidate_sha mismatch", { candidate_sha: "c".repeat(40) }],
+      [
+        "readback report_sha256 mismatch",
+        { report_sha256: sha("other-report") },
+      ],
+      [
+        "readback source_registry_sha256 mismatch",
+        { source_registry_sha256: sha("other-registry") },
+      ],
+      [
+        "readback authorization_sha256 mismatch",
+        { authorization_sha256: sha("other-auth") },
+      ],
+    ])("rejects %s", async (_label, patch) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = { ...fx.makeReadback(fx.isolationManifest), ...patch };
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("unverified");
+      expect(res.json.reason).toBe("binding_mismatch");
+    });
+
+    it("rejects manifest authorization_sha256 mismatch", async () => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const badAuthManifest = {
+        ...fx.isolationManifest,
+        authorization_sha256: sha("other-auth"),
+      };
+      const res = await fx.runCli(
+        badAuthManifest,
+        fx.makeReadback(badAuthManifest),
+      );
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("unverified");
+      expect(res.json.reason).toBe("binding_mismatch");
+    });
+
+    it.each<
+      [
+        string,
+        (
+          rb: ReturnType<ReturnType<typeof createFixture>["makeReadback"]>,
+        ) => void,
+      ]
+    >([
+      [
+        "window.start after runStartedAt",
+        (rb) => {
+          (rb.window as Record<string, unknown>).start = at(1);
+        },
+      ],
+      [
+        "window.end before runFinishedAt",
+        (rb) => {
+          (rb.window as Record<string, unknown>).end = at(durationMs - 1);
+        },
+      ],
+      [
+        "captured_at before window.end",
+        (rb) => {
+          rb.captured_at = at(durationMs + 500);
+        },
+      ],
+      [
+        "captured_at in the future",
+        (rb) => {
+          rb.captured_at = new Date(Date.now() + 60_000).toISOString();
+        },
+      ],
+    ])("rejects readback with %s", async (_label, mutate) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      mutate(rb);
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("unverified");
+      expect(res.json.reason).toBe("invalid_readback_window");
     });
 
     it("rejects duplicate JSON key inside signed manifest payload", async () => {
@@ -1392,6 +2183,7 @@ describe("unattended-voice-order-reconciliation", () => {
       );
       expect(rSha.code).toBe(1);
       expect(rSha.json.status).toBe("unverified");
+      expect(rSha.json.reason).toBe("binding_mismatch");
     });
 
     it("rejects run ID mismatch", async () => {
@@ -1409,6 +2201,7 @@ describe("unattended-voice-order-reconciliation", () => {
       );
       expect(rRunId.code).toBe(1);
       expect(rRunId.json.status).toBe("unverified");
+      expect(rRunId.json.reason).toBe("binding_mismatch");
     });
 
     it("rejects run attempt mismatch", async () => {
@@ -1421,6 +2214,7 @@ describe("unattended-voice-order-reconciliation", () => {
       const rAttempt = await fx.runCli(fx.isolationManifest, badAttemptRb);
       expect(rAttempt.code).toBe(1);
       expect(rAttempt.json.status).toBe("unverified");
+      expect(rAttempt.json.reason).toBe("binding_mismatch");
     });
 
     it("never leaks sensitive input content on error paths", async () => {
