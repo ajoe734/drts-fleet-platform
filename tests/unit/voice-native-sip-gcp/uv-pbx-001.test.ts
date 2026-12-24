@@ -556,6 +556,27 @@ describe("UV-PBX-001 synthetic valid pilot config", () => {
     expect(manifest.match(/"bridge_holding\.so"/g)).toHaveLength(1);
   });
 
+  it("ships res_pjsip_caller_id.so because CALLERID(num) is empty without it", () => {
+    const result = renderVoicePbxPilot(validVoicePbxPilotConfig);
+    if (!result.ok) throw new Error("expected ok render result");
+
+    // func_callerid.so only reads the channel. For an inbound PJSIP call this
+    // module is what copies the number there from the INVITE (22.12.0
+    // res/res_pjsip_caller_id.c:227, channels/chan_pjsip.c:662,735).
+    expect(result.files["extensions.conf"]).toContain("${CALLERID(num)}");
+    const manifest = result.files["asterisk-build-manifest.yaml"] ?? "";
+    expect(
+      ASTERISK_REQUIRED_MODULES.filter(
+        (name) => name === "res_pjsip_caller_id.so",
+      ),
+    ).toHaveLength(1);
+    expect(manifest.match(/"res_pjsip_caller_id\.so"/g)).toHaveLength(1);
+    // Its .requires (res_pjsip_caller_id.c:638) must be in the list as well.
+    expect(ASTERISK_REQUIRED_MODULES).toEqual(
+      expect.arrayContaining(["res_pjsip.so", "res_pjsip_session.so"]),
+    );
+  });
+
   it("keeps the release build lock in step with every reviewed source file", () => {
     const root = new URL("../../../", import.meta.url);
     const lock = JSON.parse(
