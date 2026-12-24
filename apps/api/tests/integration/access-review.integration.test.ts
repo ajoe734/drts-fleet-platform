@@ -660,3 +660,488 @@ describe("Access review campaign listing against real Postgres (operations realm
     expect(count.rows[0]?.n).toBe("0");
   });
 });
+
+// ACCESS-REVIEW-REMEDIATION-ROLE-CHANGE-20261224-DEV-2: overdue sweep against
+// the real iam schema (V0070 FK on revoked_by_principal_id, V0073 items).
+// Real service + real repository; fails (does not skip) without DATABASE_URL.
+describe("Access review overdue sweep against real Postgres (session revocation)", () => {
+  const DATABASE_URL = process.env.DATABASE_URL;
+  const runId = randomUUID().replace(/-/g, "").slice(0, 12);
+  const PAST = "2026-01-01T00:00:00.000Z";
+  const FUTURE = "2999-01-01T00:00:00.000Z";
+  const actor = {
+    actorType: "platform_admin",
+    actorId: "x",
+    realm: "platform",
+    tenantId: null,
+  } as unknown as IdentityContext;
+  const databases: DatabaseService[] = [];
+  const principalIds: string[] = [];
+  const campaignIds: string[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    const cleanup = new DatabaseService();
+    try {
+      if (campaignIds.length) {
+        // iam.access_review_evidence is append-only (trigger); rows are keyed by
+        // this run's random ids and are intentionally left in the test database.
+        await cleanup.query(
+          `DELETE FROM iam.access_review_campaigns WHERE campaign_id = ANY($1::text[])`,
+          [campaignIds],
+        );
+      }
+      if (principalIds.length) {
+        await cleanup.query(
+          `DELETE FROM iam.identity_refresh_families WHERE session_id IN (SELECT session_id FROM iam.identity_sessions WHERE principal_id = ANY($1::text[]))`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_sessions WHERE principal_id = ANY($1::text[])`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_role_bindings WHERE membership_id IN (SELECT membership_id FROM iam.identity_memberships WHERE principal_id = ANY($1::text[]))`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_memberships WHERE principal_id = ANY($1::text[])`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_principals WHERE principal_id = ANY($1::text[])`,
+          [principalIds],
+        );
+      }
+    } finally {
+      campaignIds.length = 0;
+      principalIds.length = 0;
+      await cleanup.onModuleDestroy();
+      for (const db of databases.splice(0)) {
+        await db.onModuleDestroy();
+      }
+    }
+  });
+
+  function setup() {
+    const db = new DatabaseService();
+    databases.push(db);
+    const repo = new IdentityRepository(db);
+    const events = new SecurityEventsService();
+    const service = new AccessReviewService(repo, db, events);
+    return { db, repo, events, service };
+  }
+
+  async function seed(
+    repo: IdentityRepository,
+    key: string,
+    realm: string,
+    roleCode: string,
+    tenantId: string | null = null,
+  ) {
+    const principalId = `p_${runId}_${key}`;
+    const membershipId = `m_${runId}_${key}`;
+    principalIds.push(principalId);
+    await repo.ensurePrincipalRecord({
+      principalId,
+      sourceRef: `src_p_${runId}_${key}`,
+      issuer: "test_issuer",
+      subject: `sub_${principalId}`,
+      principalType: "human",
+      emailVerified: true,
+      displayName: key,
+      status: "active",
+      createdAt: PAST,
+      updatedAt: PAST,
+    } as never);
+    await repo.ensureMembershipRecord({
+      membershipId,
+      sourceRef: `src_m_${runId}_${key}`,
+      principalId,
+      realm,
+      scopeRef: tenantId ? `tenant:${tenantId}` : `${realm}:${runId}`,
+      tenantId,
+      partnerId: null,
+      status: "active",
+      invitedByPrincipalId: null,
+      invitationId: null,
+      createdAt: PAST,
+      updatedAt: PAST,
+    } as never);
+    await repo.ensureRoleBindingRecord({
+      roleBindingId: `${membershipId}:${roleCode}`,
+      sourceRef: `src_b_${membershipId}:${roleCode}`,
+      membershipId,
+      roleCode,
+      grantedByPrincipalId: null,
+      approvalId: null,
+      validFrom: PAST,
+      validTo: null,
+      createdAt: PAST,
+      updatedAt: PAST,
+    } as never);
+    return { principalId, membershipId };
+  }
+
+  async function login(repo: IdentityRepository, principalId: string) {
+    const sessionId = `s_${principalId}`;
+    const now = new Date().toISOString();
+    await repo.createSession({
+      sessionId,
+      sourceRef: `src_${sessionId}`,
+      principalId,
+      membershipId: null,
+      realm: "tenant",
+      status: "active",
+      authTime: now,
+      authMethods: ["password"],
+      tokenVersion: 1,
+      idleExpiresAt: null,
+      absoluteExpiresAt: FUTURE,
+      revokedAt: null,
+      revokedByPrincipalId: null,
+      revokeReason: null,
+      deviceSummary: {},
+      riskSummary: {},
+      createdAt: now,
+      updatedAt: now,
+    } as never);
+    await repo.createRefreshFamily({
+      familyId: `f_${principalId}`,
+      sourceRef: `src_f_${principalId}`,
+      sessionId,
+      currentTokenHash: `hash_${runId}_${principalId}`,
+      counter: 0,
+      status: "active",
+      expiresAt: FUTURE,
+      compromisedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    } as never);
+    return { sessionId, familyId: `f_${principalId}` };
+  }
+
+  async function overdueCampaign(
+    db: DatabaseService,
+    repo: IdentityRepository,
+    service: AccessReviewService,
+    tenantId: string,
+    policy: "auto_revoke" | "alert_only" = "auto_revoke",
+  ) {
+    const reviewer = await seed(
+      repo,
+      `reviewer_${tenantId}`,
+      "platform",
+      "platform_admin",
+    );
+    const { campaign, items } = await service.createCampaign(
+      {
+        title: "Overdue sweep",
+        realm: "tenant",
+        tenantId,
+        reviewerPrincipalId: reviewer.principalId,
+        deadlineAt: FUTURE,
+        overduePolicy: policy,
+      } as never,
+      actor,
+    );
+    campaignIds.push(campaign.campaignId);
+    await db.query(
+      `UPDATE iam.access_review_campaigns SET deadline_at = NOW() - interval '1 day' WHERE campaign_id = $1`,
+      [campaign.campaignId],
+    );
+    return { campaign, items };
+  }
+
+  async function readSession(db: DatabaseService, sessionId: string) {
+    const r = await db.query<{
+      status: string;
+      revoked_by_principal_id: string | null;
+      revoke_reason: string | null;
+      rec_status: string;
+      fam_status: string;
+    }>(
+      `SELECT s.status, s.revoked_by_principal_id, s.revoke_reason,
+              s.record->>'status' AS rec_status, f.status AS fam_status
+         FROM iam.identity_sessions s
+         JOIN iam.identity_refresh_families f ON f.session_id = s.session_id
+        WHERE s.session_id = $1`,
+      [sessionId],
+    );
+    return r.rows[0]!;
+  }
+
+  async function readItem(db: DatabaseService, reviewId: string) {
+    const r = await db.query<{
+      status: string;
+      version: string;
+      session_revoked: boolean;
+      record: Record<string, unknown>;
+    }>(
+      `SELECT status, version, session_revoked, record FROM iam.access_review_items WHERE review_id = $1`,
+      [reviewId],
+    );
+    return r.rows[0]!;
+  }
+
+  const evidenceFor = async (db: DatabaseService, reviewId: string) =>
+    (
+      await db.query<{
+        actor_principal_id: string;
+        decision: string;
+        session_revoked: boolean;
+      }>(
+        `SELECT actor_principal_id, decision, session_revoked FROM iam.access_review_evidence WHERE review_id = $1`,
+        [reviewId],
+      )
+    ).rows;
+
+  it("requires DATABASE_URL for Postgres integration tests", () => {
+    expect(DATABASE_URL).toBeTruthy();
+  });
+
+  it("revokes a still-logged-in target with NULL revoker, source kept in reason, evidence and security event", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, events, service } = setup();
+    const tenantId = `tenant_${runId}_a`;
+    const target = await seed(repo, "a", "tenant", "tenant_admin", tenantId);
+    const { sessionId } = await login(repo, target.principalId);
+    const { campaign } = await overdueCampaign(db, repo, service, tenantId);
+
+    const summary = await service.evaluateOverdueCampaigns();
+    expect(summary.remediatedItemCount).toBeGreaterThanOrEqual(1);
+
+    const session = await readSession(db, sessionId);
+    expect(session.status).toBe("revoked");
+    expect(session.rec_status).toBe("revoked");
+    expect(session.fam_status).toBe("revoked");
+    expect(session.revoked_by_principal_id).toBeNull();
+    expect(session.revoke_reason).toBe("ACCESS_REVIEW_OVERDUE_AUTO_REVOKE");
+
+    const detail = await service.getCampaign(campaign.campaignId, actor);
+    const item = detail.items.find(
+      (i) => i.targetPrincipalId === target.principalId,
+    )!;
+    expect(item.status).toBe("removed");
+    expect(item.sessionRevoked).toBe(true);
+    const evidence = await evidenceFor(db, item.reviewId);
+    expect(evidence).toEqual([
+      {
+        actor_principal_id: "system_overdue_sweep",
+        decision: "auto_revoke_overdue",
+        session_revoked: true,
+      },
+    ]);
+    const emitted = await events.listEvents(null, {});
+    expect(
+      emitted.some(
+        (e) =>
+          e.eventType === "access_review.overdue_auto_revoke" &&
+          e.actorId === "system_overdue_sweep" &&
+          e.targetId === item.reviewId,
+      ),
+    ).toBe(true);
+    // No fake account is created for the system source.
+    const fake = await db.query(
+      `SELECT 1 FROM iam.identity_principals WHERE principal_id = 'system_overdue_sweep'`,
+    );
+    expect(fake.rows).toHaveLength(0);
+  }, 30_000);
+
+  it("keeps item columns, record, and version consistent after the sweep (and decideReviewItem reads the swept state)", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, service } = setup();
+    const tenantId = `tenant_${runId}_c`;
+    const removed = await seed(repo, "c1", "tenant", "tenant_admin", tenantId);
+    const { campaign, items } = await overdueCampaign(
+      db,
+      repo,
+      service,
+      tenantId,
+    );
+    const reviewId = items.find(
+      (i) => i.targetPrincipalId === removed.principalId,
+    )!.reviewId;
+    const before = await readItem(db, reviewId);
+
+    await service.evaluateOverdueCampaigns();
+
+    const after = await readItem(db, reviewId);
+    expect(after.status).toBe("removed");
+    expect(Number(after.version)).toBe(Number(before.version) + 1);
+    expect(after.record).toMatchObject({
+      status: "removed",
+      decision: "remove",
+      sessionRevoked: true,
+      version: Number(after.version),
+    });
+    const reread = (
+      await service.getCampaign(campaign.campaignId, actor)
+    ).items.find((i) => i.reviewId === reviewId)!;
+    expect(reread.status).toBe("removed");
+    expect(reread.version).toBe(Number(after.version));
+  }, 30_000);
+
+  it("removes a target without any session and completes without error", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, service } = setup();
+    const tenantId = `tenant_${runId}_n`;
+    const target = await seed(repo, "n", "tenant", "tenant_admin", tenantId);
+    const { items } = await overdueCampaign(db, repo, service, tenantId);
+    await service.evaluateOverdueCampaigns();
+    const reviewId = items.find(
+      (i) => i.targetPrincipalId === target.principalId,
+    )!.reviewId;
+    expect((await readItem(db, reviewId)).status).toBe("removed");
+    expect(await evidenceFor(db, reviewId)).toHaveLength(1);
+  }, 30_000);
+
+  it("isolates a failing item: others complete, the failed item stays overdue with no evidence and a still-active session", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, events, service } = setup();
+    const tenantId = `tenant_${runId}_f`;
+    const good = await seed(repo, "fgood", "tenant", "tenant_admin", tenantId);
+    const bad = await seed(repo, "fbad", "tenant", "tenant_admin", tenantId);
+    const goodLogin = await login(repo, good.principalId);
+    const badLogin = await login(repo, bad.principalId);
+    const { items } = await overdueCampaign(db, repo, service, tenantId);
+
+    // Run the real revocation, then fail: proves the savepoint also undoes
+    // the session/refresh-family writes of the failed item.
+    const real = repo.revokeSessionsForPrincipal.bind(repo);
+    vi.spyOn(repo, "revokeSessionsForPrincipal").mockImplementation(
+      async (principalId, reason, by, client) => {
+        const n = await real(principalId, reason, by, client);
+        if (principalId === bad.principalId) {
+          throw new Error("simulated failure after revoke");
+        }
+        return n;
+      },
+    );
+
+    const summary = await service.evaluateOverdueCampaigns();
+    expect(summary.remediatedItemCount).toBeGreaterThanOrEqual(1);
+
+    const goodItem = items.find(
+      (i) => i.targetPrincipalId === good.principalId,
+    )!;
+    const badItem = items.find((i) => i.targetPrincipalId === bad.principalId)!;
+    expect((await readItem(db, goodItem.reviewId)).status).toBe("removed");
+    expect((await readSession(db, goodLogin.sessionId)).status).toBe("revoked");
+    expect(await evidenceFor(db, goodItem.reviewId)).toHaveLength(1);
+
+    const badRow = await readItem(db, badItem.reviewId);
+    expect(badRow.status).toBe("overdue");
+    expect(badRow.session_revoked).toBe(false);
+    expect(badRow.record).toMatchObject({ status: "overdue" });
+    expect(await evidenceFor(db, badItem.reviewId)).toHaveLength(0);
+    const badSession = await readSession(db, badLogin.sessionId);
+    expect(badSession.status).toBe("active");
+    expect(badSession.fam_status).toBe("active");
+    expect(badSession.revoked_by_principal_id).toBeNull();
+
+    const emitted = await events.listEvents(null, {});
+    expect(
+      emitted.some(
+        (e) =>
+          e.eventType === "access_review.overdue_auto_revoke_failed" &&
+          e.targetId === badItem.reviewId &&
+          e.outcome === "failure",
+      ),
+    ).toBe(true);
+  }, 30_000);
+
+  it("is idempotent on a repeated sweep", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, service } = setup();
+    const tenantId = `tenant_${runId}_r`;
+    const target = await seed(repo, "r", "tenant", "tenant_admin", tenantId);
+    await login(repo, target.principalId);
+    const { items } = await overdueCampaign(db, repo, service, tenantId);
+    const reviewId = items.find(
+      (i) => i.targetPrincipalId === target.principalId,
+    )!.reviewId;
+
+    await service.evaluateOverdueCampaigns();
+    const first = await readItem(db, reviewId);
+    await service.evaluateOverdueCampaigns();
+    const second = await readItem(db, reviewId);
+    expect(second.version).toBe(first.version);
+    expect(await evidenceFor(db, reviewId)).toHaveLength(1);
+  }, 30_000);
+
+  it("joins the caller's transaction: rollback leaves session and refresh family active; commit applies", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo } = setup();
+    const target = await seed(
+      repo,
+      "t",
+      "tenant",
+      "tenant_admin",
+      `tenant_${runId}_t`,
+    );
+    const { sessionId } = await login(repo, target.principalId);
+
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      const n = await repo.revokeSessionsForPrincipal(
+        target.principalId,
+        "TEST_ROLLBACK",
+        null,
+        client,
+      );
+      expect(n).toBe(1);
+      // Visible inside the caller's transaction, not yet outside.
+      expect(
+        (
+          await client.query(
+            `SELECT status FROM iam.identity_sessions WHERE session_id = $1`,
+            [sessionId],
+          )
+        ).rows[0].status,
+      ).toBe("revoked");
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
+    const afterRollback = await readSession(db, sessionId);
+    expect(afterRollback.status).toBe("active");
+    expect(afterRollback.fam_status).toBe("active");
+
+    // Without a caller client the legacy behaviour is unchanged (own
+    // transaction, real principal as revoker is accepted).
+    const reviewer = await seed(repo, "t_rev", "platform", "platform_admin");
+    expect(
+      await repo.revokeSessionsForPrincipal(
+        target.principalId,
+        "TEST_STANDALONE",
+        reviewer.principalId,
+      ),
+    ).toBe(1);
+    const standalone = await readSession(db, sessionId);
+    expect(standalone.status).toBe("revoked");
+    expect(standalone.revoked_by_principal_id).toBe(reviewer.principalId);
+  }, 30_000);
+
+  it("reproduces FK 23503 when a non-principal id is written as revoker (the pre-fix sweep input)", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo } = setup();
+    const target = await seed(
+      repo,
+      "fk",
+      "tenant",
+      "tenant_admin",
+      `tenant_${runId}_fk`,
+    );
+    const { sessionId } = await login(repo, target.principalId);
+    await expect(
+      repo.revokeSessionsForPrincipal(
+        target.principalId,
+        "ACCESS_REVIEW_OVERDUE_AUTO_REVOKE",
+        "system_overdue_sweep",
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+    expect((await readSession(db, sessionId)).status).toBe("active");
+  }, 30_000);
+});
