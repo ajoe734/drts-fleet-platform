@@ -36,10 +36,10 @@ if report.get("mode") != "full_booking":
     # It places no call, so it can never stand for a booking or a refusal.
     sys.exit("Diagnostic transcription probe only, not an acceptance result. See sanitized receipt.")
 caller = report.get("caller", {})
-checks = caller.get("checks", {})
+checks = caller.get("voices", {}).get("A", {}).get("checks", {})
 branches = {"request", "pickup", "dropoff", "route", "party", "timing",
             "contact", "repeat", "affirm", "confirm", "reject", "pardon"}
-if (caller.get("synthesizer") != "sherpa-onnx-melo-tts-zh_en"
+if (caller.get("synthesizer") != "sherpa-onnx-kokoro-multi-lang-v1_1"
         or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
         or set(checks) != branches or not all(value is True for value in checks.values())):
     sys.exit("Caller verification failed. See sanitized receipt.")

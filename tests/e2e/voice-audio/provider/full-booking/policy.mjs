@@ -107,7 +107,7 @@ export function usageSample(metadata, model = profile.model) {
 // Its output is at most 10 s of audio, 320 tokens. At the audio rates above
 // that is below 16,000 micros. Run 26 measured 804.
 // The newer model has the same two rates and counts 25 tokens per second of
-// audio, so the bound holds for it too, with the probe's leading silence.
+// audio, so the bound holds for it too.
 export const unmeteredJudgmentMicros = 20_000;
 
 // The consent connection gets its instructions and tools, but no audio, so the
@@ -238,7 +238,7 @@ export function probeCost(probe) {
   // A receipt is priced by the groups its own run had, all in their order.
   const plan =
     Array.isArray(probe?.groups) &&
-    [probeGroups, earlierProbeGroups].find((groups) =>
+    [probeGroups, ...earlierProbeGroups].find((groups) =>
       probe.groups.every(
         ({ group, model }, i) =>
           group === groups[i]?.group && model === groups[i].model,
@@ -272,45 +272,63 @@ export const phrases = Object.freeze({
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
 });
 
-// The probe says the caller's own two answers and one with 確認, the word the
-// summary asks for. Vosk does not hear 確認 in 對，確認, but it hears every word
-// of this one.
-export const probePhrases = Object.freeze({
-  confirm: phrases.confirm,
-  named: "是的，確認，沒錯",
-  reject: phrases.reject,
+// Two speakers of the caller's synthesizer: a man and a woman. Of its 103 they
+// were the two whose answers four local recognizers wrote down whole each time,
+// after the worker's own cut. A places the calls. See the README.
+export const callerVoices = Object.freeze({ A: 93, B: 46 });
+// The synthesizer never says a sentence twice alike, so an unclear one is said
+// again. The first clear take is used, at most this many are made.
+export const maxTakes = 3;
+// The answers a decision rests on. They have to be heard whole.
+export const decisiveAnswers = Object.freeze(["confirm", "reject", "affirm"]);
+// What each speaker says in a probe. The calls need every sentence from A.
+export const probeSpeech = Object.freeze({
+  A: decisiveAnswers,
+  B: Object.freeze(["confirm", "reject"]),
 });
 
 // Vertex documents `languageCodes` as hints for the input transcription. The
 // only Chinese code in its Live API language table is "cmn", listed for the
 // newer model alone, but run 30 showed that the call's own model takes it too.
-// The silence goes in front of the answer the worker cut. See the README.
+// The first four groups ask exactly as a call does today.
 export const probeGroups = Object.freeze(
   [
-    ["a_consent", profile.model, 500, ["cmn"], "confirm"],
-    ["b_refusal", profile.model, 500, ["cmn"], "reject"],
-    ["c_named_consent", profile.model, 500, ["cmn"], "named"],
-    ["d_consent_no_hint", profile.model, 500, [], "confirm"],
-    ["e_consent_no_silence", newerModel, 0, ["cmn"], "confirm"],
-    ["f_consent", newerModel, 500, ["cmn"], "confirm"],
-    ["g_named_consent", newerModel, 500, ["cmn"], "named"],
-    ["h_refusal", newerModel, 500, ["cmn"], "reject"],
-  ].map(([group, model, silenceMs, languageCodes, branch]) =>
+    ["voice_a_consent", profile.model, [], "A", "confirm"],
+    ["voice_a_refusal", profile.model, [], "A", "reject"],
+    ["voice_b_consent", profile.model, [], "B", "confirm"],
+    ["voice_b_refusal", profile.model, [], "B", "reject"],
+    ["hint_consent", profile.model, ["cmn"], "A", "confirm"],
+    ["hint_refusal", profile.model, ["cmn"], "A", "reject"],
+    ["newer_consent", newerModel, ["cmn"], "A", "confirm"],
+    ["newer_refusal", newerModel, ["cmn"], "A", "reject"],
+  ].map(([group, model, languageCodes, voice, branch]) =>
     Object.freeze({
       group,
       model,
-      silenceMs,
       languageCodes: Object.freeze(languageCodes),
+      voice,
       branch,
     }),
   ),
 );
-// What runs 29 and 30 asked. Their receipts are still priced.
-const earlierProbeGroups = Object.freeze(
-  ["consent", "other_consent", "consent_language", "refusal"].map((group) =>
-    Object.freeze({ group }),
-  ),
-);
+// What the earlier probes asked. Their receipts are still priced.
+const earlierProbeGroups = [
+  // Runs 29 and 30.
+  ["consent", "other_consent", "consent_language", "refusal"].map((group) => ({
+    group,
+  })),
+  // Run 31.
+  [
+    ["a_consent", profile.model],
+    ["b_refusal", profile.model],
+    ["c_named_consent", profile.model],
+    ["d_consent_no_hint", profile.model],
+    ["e_consent_no_silence", newerModel],
+    ["f_consent", newerModel],
+    ["g_named_consent", newerModel],
+    ["h_refusal", newerModel],
+  ].map(([group, model]) => ({ group, model })),
+];
 
 // A real caller asks the driver's AI to repeat itself at most twice before
 // giving up; a third unmapped question still stalls as no_branch rather

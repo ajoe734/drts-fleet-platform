@@ -544,7 +544,8 @@ const kinds = {
   marks: /[\p{P}\p{S}]/gu,
   spaces: /\s/gu,
 };
-// Every character of the answers above and of the probe's that has two forms.
+// Every character of the answers above and of the caller's 對，沒錯 that has two
+// forms, and those of 問題 and 確認.
 const traditional = {
   这: "這",
   样: "樣",
@@ -554,6 +555,7 @@ const traditional = {
   确: "確",
   认: "認",
   错: "錯",
+  对: "對",
 };
 export const lettersOf = (text) =>
   text

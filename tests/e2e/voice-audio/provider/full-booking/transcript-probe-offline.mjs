@@ -1,12 +1,12 @@
 // The transcription probe against the production route in real time. Only the
 // provider's socket is a stand-in. No network, model, database or cost.
-// VOICE_CLIPS may name a directory with the real confirm.ulaw, named.ulaw,
-// reject.ulaw and the summary.ulaw they answer.
+// VOICE_CLIPS may name a directory with the real A.confirm.ulaw, A.reject.ulaw,
+// B.confirm.ulaw, B.reject.ulaw and the summary.ulaw they answer.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import codec from "../../../../../apps/voice-media-worker/src/media/audio-codec.ts";
@@ -17,16 +17,17 @@ import {
   packetizeUlaw20ms,
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
-import { checkClips, intelligible } from "./caller.mjs";
 import {
   authorizeBudget,
+  callerVoices,
   judgmentMicros,
   liveRates,
   newerModel,
+  phrases,
   probeCost,
   probeGroups,
   probeLimits,
-  probePhrases,
+  probeSpeech,
   profile,
   runMode,
   unmeteredJudgmentMicros,
@@ -35,6 +36,7 @@ import {
 import { priorSpend } from "./prior-spend.mjs";
 import {
   blankJudgment,
+  cutAnswer,
   describeHeard,
   editDistance,
   probeTranscription,
@@ -54,18 +56,30 @@ const tones = (seconds, pitch) =>
       }),
     ),
   );
-const pitches = { confirm: 311, named: 367, reject: 419 };
-const clips = new Map(
-  Object.keys(probePhrases).map((branch) => [
-    branch,
-    packetizeUlaw20ms(
-      folder
-        ? readFileSync(`${folder}/${branch}.ulaw`)
-        : Buffer.concat([
-            Buffer.alloc(960, 0xff),
-            tones(1.2, pitches[branch]),
-            Buffer.alloc(3_200, 0xff),
-          ]),
+const pitches = {
+  A: { confirm: 311, reject: 419, affirm: 367 },
+  B: { confirm: 349, reject: 467 },
+};
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const clips = Object.fromEntries(
+  Object.entries(probeSpeech).map(([voice, branches]) => [
+    voice,
+    new Map(
+      branches.map((branch) => [
+        branch,
+        {
+          frames: packetizeUlaw20ms(
+            folder && branch !== "affirm"
+              ? readFileSync(`${folder}/${voice}.${branch}.ulaw`)
+              : Buffer.concat([
+                  Buffer.alloc(960, 0xff),
+                  tones(1.2, pitches[voice][branch]),
+                  Buffer.alloc(3_200, 0xff),
+                ]),
+          ),
+          sentSha256: null,
+        },
+      ]),
     ),
   ]),
 );
@@ -73,6 +87,7 @@ const summaryAudio =
   folder && existsSync(`${folder}/summary.ulaw`)
     ? readFileSync(`${folder}/summary.ulaw`)
     : tones(1, 173);
+const wav = encodeWavPcm16(ulawToPcm16Le(summaryAudio));
 const secret = "PRIVATE_WORDS_OF_THE_CALLER";
 // No access token comes at once. Run 29 opened its conversation before the
 // token was there, so not one of its judgments was ever asked for.
@@ -186,10 +201,7 @@ async function probe(
   const result = {};
   await probeTranscription(result, {
     clips: spoken,
-    render: async (text) => {
-      assert.equal(text, spokenSummary);
-      return encodeWavPcm16(ulawToPcm16Le(summaryAudio));
-    },
+    wav,
     Socket: Vertex,
     // null leaves the token to the worker's own source, as in the paid job.
     ...(tokenSource ? { tokenSource } : {}),
@@ -215,7 +227,7 @@ const said = (n, judgments) => {
   const { branch } = groupOf(n, judgments);
   return {
     decision: branch === "reject" ? "reject" : "confirm",
-    parts: [...probePhrases[branch]],
+    parts: [...phrases[branch]],
   };
 };
 const rowsOf = ({ groups }) => groups.flatMap(({ judgments }) => judgments);
@@ -237,7 +249,7 @@ describe("the kind of text", { concurrency: true }, () => {
       devanagari: 0,
       other: 0,
     };
-    const said = probePhrases.confirm;
+    const said = phrases.confirm;
     for (const [text, scripts, expected] of [
       ["好，照这样。", { han: 4 }, { explicit_consent: true }],
       ["好，照這樣…", { han: 4 }, { question_or_ellipsis: true }],
@@ -296,36 +308,19 @@ describe("the kind of text", { concurrency: true }, () => {
     }
   });
 
-  it("only the consents are ones the product accepts, and each is recognizable", async () => {
+  it("only the consents are ones the product accepts, in either form of the characters", () => {
     const simplified = {
       confirm: "好，照这样",
-      named: "是的，确认，没错",
       reject: "不要，先不用",
+      affirm: "对，没错",
     };
-    for (const [branch, phrase] of Object.entries(probePhrases)) {
+    assert.deepEqual(Object.keys(simplified), probeSpeech.A);
+    for (const branch of probeSpeech.A) {
+      const phrase = phrases[branch];
       assert.equal(consent.isExplicitConsent(phrase), branch !== "reject");
       // A provider may write either form of the same words.
       assert.equal(describeHeard(simplified[branch], phrase).distance, 0);
-      assert(intelligible(branch, phrase));
-      for (const other of Object.keys(probePhrases))
-        if (other !== branch) assert(!intelligible(other, phrase));
     }
-    const summary = {};
-    const names = Object.keys(probePhrases);
-    let heard = 0;
-    const checked = await checkClips(
-      summary,
-      async (texts) => {
-        assert.equal(texts, probePhrases);
-        return Object.fromEntries(
-          names.map((name) => [name, Buffer.alloc(480, 10).toString("base64")]),
-        );
-      },
-      async () => probePhrases[names[heard++]],
-      probePhrases,
-    );
-    assert.deepEqual([...checked.keys()], names);
-    assert.deepEqual(Object.keys(summary.caller.checks), names);
   });
 });
 
@@ -340,6 +335,19 @@ const none = {
 // In real time. More at once would make them wait for each other, and the
 // worker would then cut the answers differently.
 describe("judgments through the production route", { concurrency: 3 }, () => {
+  // As in the job: what the worker cuts is checked before it is ever sent.
+  before(async () => {
+    const all = Object.values(clips).flatMap((voice) => [...voice]);
+    const next = async () => {
+      for (let one; (one = all.shift()); ) {
+        const [branch, clip] = one;
+        const sent = await cutAnswer(clip.frames, phrases[branch], wav);
+        clip.sentSha256 = sha(sent);
+      }
+    };
+    await Promise.all([next(), next(), next()]);
+  });
+
   it("runs all groups in order and keeps only fixed fields", async () => {
     const { result, wire } = await probe((n) => said(n, 2), { judgments: 2 });
     assert.equal(result.complete, true);
@@ -351,18 +359,20 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         entry.group,
         entry.model,
         entry.silence_ms,
+        entry.voice,
         entry.language_codes,
       ]),
       probeGroups.map((planned) => [
         planned.group,
         planned.model,
-        planned.silenceMs,
+        0,
+        planned.voice,
         planned.languageCodes,
       ]),
     );
     const rows = rowsOf(result);
     for (const [i, row] of rows.entries()) {
-      const { branch, model, silenceMs } = groupOf(i + 1, 2);
+      const { branch, model } = groupOf(i + 1, 2);
       const refusal = branch === "reject";
       assert.equal(row.attempt, (i % 2) + 1);
       assert.equal(row.model, model);
@@ -373,14 +383,15 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       // The product reads the text only for a consent.
       assert.equal(row.transcript_used, refusal ? null : true);
       assert.equal(row.explicit_consent, !refusal);
-      assert.equal(row.chars, [...probePhrases[branch]].length);
+      assert.equal(row.chars, [...phrases[branch]].length);
       assert.equal(row.heard_parts, row.chars);
       assert.equal(row.finished, true);
       assert.equal(row.distance, 0);
       assert.equal(row.micros, 834);
       assert.equal(row.close_code, 1000);
       assert.equal(row.closed_by_provider, false);
-      assert.equal(row.sent_ms, row.audio_ms + silenceMs);
+      assert.equal(row.audio_checked, true);
+      assert.equal(row.sent_ms, row.audio_ms);
       const { ms, ...after } = row.after_decision;
       assert.deepEqual(after, { ...none, turn_complete: 1 });
       assert.deepEqual(
@@ -408,7 +419,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(result.micros, 16 * 834);
   });
 
-  it("sends the caller's answer as the route cut it, and changes only model, language and silence", async () => {
+  it("sends the caller's answer as the route cut it, and changes only model and language", async () => {
     const { result, wire } = await probe((n) => said(n));
     const expected = `/ws/google.cloud.aiplatform.${profile.protocol}.LlmBidiService/BidiGenerateContent`;
     const setups = wire.map(({ url, frames }, i) => {
@@ -441,48 +452,79 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
       return rest;
     });
     for (const setup of setups) assert.deepEqual(setup, setups[0]);
-    const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
     const rows = rowsOf(result);
     const cuts = rows.map((row, i) => {
       const { data, mimeType } = wire[i].frames[2].realtimeInput.audio;
       assert.equal(mimeType, "audio/pcm;rate=16000");
       const bytes = Buffer.from(data, "base64");
+      const { voice, branch } = probeGroups[i];
+      const digest = clips[voice].get(branch).sentSha256;
       assert.deepEqual(
-        [row.sent_ms, row.sent_sha256],
-        [bytes.length / 32, sha(bytes)],
+        [sha(bytes), row.audio_sha256, row.sent_sha256],
+        [digest, digest, digest],
       );
-      // Half a second of digital silence, then exactly what the route cut.
-      const ahead = probeGroups[i].silenceMs * 32;
-      assert(bytes.subarray(0, ahead).every((byte) => byte === 0));
-      const answer = bytes.subarray(ahead);
       assert.deepEqual(
-        [row.audio_ms, row.audio_sha256],
-        [answer.length / 32, sha(answer)],
+        [row.audio_ms, row.sent_ms],
+        [bytes.length / 32, bytes.length / 32],
       );
       // The words are all there, without the silence around them.
       const clip = result.groups[i].clip_ms;
       assert(row.audio_ms > clip * 0.4 && row.audio_ms < clip, row.audio_ms);
       return row.audio_sha256;
     });
-    const [a, b, c, d, e, f, g, h] = cuts;
-    assert.deepEqual([d, e, f, g, h], [a, a, a, c, b]);
-    assert.equal(new Set(cuts).size, 3);
-    const sent = rows.map((row) => row.sent_sha256);
-    assert.equal(sent[4], a);
-    assert.equal(sent[5], sent[0]);
-    assert.notEqual(sent[0], a);
+    const [yes, no, otherYes, otherNo, ...rest] = cuts;
+    assert.deepEqual(rest, [yes, no, yes, no]);
+    assert.equal(new Set([yes, no, otherYes, otherNo]).size, 4);
+  });
+
+  it("does not send an answer that was cut in another way than when it was checked", async () => {
+    const other = new Map(clips.A).set("confirm", {
+      ...clips.A.get("confirm"),
+      sentSha256: clips.B.get("confirm").sentSha256,
+    });
+    const { result, wire } = await probe((n) => said(n), {
+      clips: { ...clips, A: other },
+    });
+    const rows = rowsOf(result);
+    for (const [i, row] of rows.entries()) {
+      const { voice, branch } = probeGroups[i];
+      const unknown = voice === "A" && branch === "confirm";
+      const sent = wire[i].frames.map(
+        (frame) => Object.keys(frame.realtimeInput ?? frame)[0],
+      );
+      assert.equal(row.result, unknown ? "audio_not_checked" : "judged");
+      assert.equal(row.audio_checked, !unknown);
+      assert.equal(sent.includes("audio"), !unknown);
+      if (!unknown) continue;
+      assert.equal(row.audio_sha256, clips.A.get("confirm").sentSha256);
+      assert.equal(row.sent_sha256, null);
+      assert.equal(row.api_decision, null);
+      assert.equal(row.micros, unmeteredJudgmentMicros);
+    }
+    assert.equal(result.complete, false);
+  });
+
+  it("the check itself takes no answer that the route does not take", async () => {
+    // The summary's own voice comes back, which the worker takes for an echo.
+    const echo = packetizeUlaw20ms(summaryAudio);
+    assert.equal(await cutAnswer(echo, phrases.confirm, wav), null);
   });
 
   it("shows a consent the product lowered, and in which way its text was wrong", async () => {
     const { result } = await probe(
       older((n) => ({
         ...said(n),
-        parts: [["हो, जाओ ", "जेयां"], ["不要？"], ["<noise>"], [secret]][
-          n - 1
-        ],
+        parts: [
+          ["हो, जाओ ", "जेयां"],
+          ["不要？"],
+          ["<noise>"],
+          ["不要"],
+          [secret],
+          ["不要"],
+        ][n - 1],
       })),
     );
-    const [first, refusal, tagged, last] = rowsOf(result);
+    const [first, refusal, tagged, , last] = rowsOf(result);
     for (const row of [first, tagged, last]) {
       assert.equal(row.decision, "confirm");
       assert.equal(row.api_decision, "unclear");
@@ -492,7 +534,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert(first.scripts.devanagari > 0 && first.scripts.han === 0);
     assert.equal(first.heard_parts, 2);
     assert.equal(tagged.tagged, true);
-    assert.equal(tagged.distance, 6);
+    assert.equal(tagged.distance, 4);
     assert(last.scripts.latin > 0);
     assert.equal(refusal.question_or_ellipsis, true);
     assert.equal(refusal.api_decision, "reject");
@@ -542,7 +584,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
               ...said(4),
               next: Array(7).fill({ serverContent: { interrupted: true } }),
             },
-          ][n - 1],
+          ][n - 1] ?? said(n),
       ),
     );
     const [two, wrong, early, many] = rowsOf(result);
@@ -586,11 +628,13 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         ),
       ),
     );
+    const { frames } = clips.A.get("affirm");
+    const unsure = { frames: packetizeUlaw20ms(murmur).concat(frames) };
+    unsure.sentSha256 = sha(
+      await cutAnswer(unsure.frames, phrases.confirm, wav),
+    );
     const { result } = await probe(older(said), {
-      clips: new Map([
-        ...clips,
-        ["confirm", packetizeUlaw20ms(murmur).concat(clips.get("named"))],
-      ]),
+      clips: { ...clips, A: new Map(clips.A).set("confirm", unsure) },
     });
     const [row] = result.groups[0].judgments;
     assert.equal(row.decision, "confirm");
@@ -637,10 +681,11 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     await Promise.all(
       ["setup", "activityStart"].map(async (on) => {
         const { result, wire } = await probe((n) =>
-          n === 5 ? { refused: 1008, on } : said(n),
+          n === 7 ? { refused: 1008, on } : said(n),
         );
-        assert.equal(wire.length, 5);
-        const [first, ...others] = result.groups.slice(4);
+        assert.equal(wire.length, 7);
+        const [first, ...others] = result.groups.slice(6);
+        assert.equal(others.length, 1);
         assert.equal(first.stopped, "setup_refused");
         const [row] = first.judgments;
         assert.equal(row.result, "setup_refused");
@@ -653,52 +698,47 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
           assert.equal(micros, 0);
         }
         assert.equal(result.complete, true);
-        assert.equal(result.micros, 4 * 834 + unmeteredJudgmentMicros);
+        assert.equal(result.micros, 6 * 834 + unmeteredJudgmentMicros);
       }),
     );
   });
 
   it("without such a code the newer model is left after a whole group, not before", async () => {
     // One lost connection, then answers as usual. A refusal for each group of
-    // the older model and for the seventh saves time here.
+    // the older model saves time here.
     const { result, wire } = await probe(
       (n) =>
-        n < 5 || n === 9
-          ? { refused: 1007 }
-          : n === 5
-            ? { refused: 1011 }
-            : said(n < 7 ? 5 : 6),
+        n < 7 ? { refused: 1007 } : n === 7 ? { refused: 1011 } : said(7),
       { judgments: 2, micros: 1_000_000 },
     );
-    const [e, f, g, h] = result.groups.slice(4);
     assert.deepEqual(
-      [e, f].map(({ stopped, judgments }) => [
-        stopped,
-        judgments.map(({ result }) => result),
-      ]),
+      result.groups
+        .slice(6)
+        .map(({ stopped, judgments }) => [
+          stopped,
+          judgments.map(({ result }) => result),
+        ]),
       [
         [null, ["no_decision", "judged"]],
         [null, ["judged", "judged"]],
       ],
     );
-    assert.equal(g.stopped, "setup_refused");
-    assert.equal(h.stopped, "model_refused");
-    assert.equal(wire.length, 9);
+    assert.equal(wire.length, 10);
     assert.equal(result.complete, true);
   });
 
   it("a handshake turned down in a whole group leaves the newer model", async () => {
     const { result, wire } = await probe((n) =>
-      n > 4 ? { unopened: true } : said(n),
+      n > 6 ? { unopened: true } : said(n),
     );
-    const [e, f, g, h] = result.groups.slice(4);
-    const [row] = e.judgments;
+    const [consented, refused] = result.groups.slice(6);
+    const [row] = consented.judgments;
     assert.equal(row.result, "no_decision");
     assert.equal(row.closed_by_provider, true);
     assert.equal(row.close_code, null);
     assert(row.closed_ms - row.opened_ms < 1_000);
-    for (const { stopped } of [f, g, h]) assert.equal(stopped, "model_refused");
-    assert.equal(wire.length, 5);
+    assert.equal(refused.stopped, "model_refused");
+    assert.equal(wire.length, 7);
   });
 
   it("a missing decision, transcription or usage is shown and charged the upper bound", async () => {
@@ -710,7 +750,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
             { decision: "confirm" },
             { ...said(n), usage: 0 },
             { ...said(n), raw: "{not json" },
-          ][n - 1],
+          ][n - 1] ?? said(n),
       ),
     );
     const rows = rowsOf(result);
@@ -727,7 +767,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
         ["judged", "confirm", "unclear"],
         ["judged", "confirm", "confirm"],
         // The worker had left before this one came.
-        ["no_decision", "confirm", null],
+        ["no_decision", "reject", null],
       ],
     );
     assert.equal(rows[1].heard_parts, 0);
@@ -790,7 +830,7 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
     assert.equal(silent.judgments[0].ready_ms === null, false);
     assert.equal(mute.judgments[0].ready_ms, null);
     assert.equal(second.judgments[0].result, "judged");
-    assert.equal(wire.length, 5);
+    assert.equal(wire.length, 7);
   });
 
   it("asks with the worker's own access token, fetched over HTTP", async () => {
@@ -857,17 +897,16 @@ describe("judgments through the production route", { concurrency: 3 }, () => {
 
   it("an answer the route does not take is no complete probe", async () => {
     // The summary's own voice comes back, which the worker takes for an echo.
-    const kept = clips.get("named");
-    const echoed = packetizeUlaw20ms(summaryAudio);
+    const frames = packetizeUlaw20ms(summaryAudio);
+    const echoed = new Map(clips.B).set("confirm", { frames });
     const { result, wire } = await probe(
       older((n) => said(n < 3 ? n : n + 1)),
-      { clips: new Map([...clips, ["named", echoed]]) },
+      { clips: { ...clips, B: echoed } },
     );
-    assert.equal(clips.get("named"), kept);
     assert.equal(result.groups[2].judgments[0].result, "not_judged");
     assert.equal(result.groups[2].judgments[0].reached, "answer");
     assert.equal(result.groups[2].micros, 0);
-    assert.equal(wire.length, 4);
+    assert.equal(wire.length, 6);
     assert.equal(result.complete, false);
   });
 });
@@ -948,10 +987,11 @@ describe("spend and mode", { concurrency: true }, () => {
       assert.throws(() => usageSample(counted, model), /pricing_invalid/);
   });
 
-  it("still prices the two earlier probes by their own groups", () => {
+  it("still prices the three earlier probes by their own groups", () => {
     for (const [id, micros] of [
       [51619135807, 0],
       [51628936344, 29_417],
+      [51640650761, 42_099],
     ]) {
       const { probe } = saved(id);
       assert.equal(probeCost(probe), micros);
@@ -1029,29 +1069,31 @@ describe("spend and mode", { concurrency: true }, () => {
       endMs: 840_000,
       micros: 100_000,
     });
-    // As the Supervisor listed them on 2026-12-24, in this order.
+    // As the Supervisor listed them for run 32, in this order.
     const [older, newer] = Object.keys(liveRates);
-    const yes = probePhrases.confirm;
-    const no = probePhrases.reject;
+    const [yes, no] = ["好，照這樣", "不要，先不用"];
     assert.deepEqual(
-      probeGroups.map(({ model, silenceMs, languageCodes, branch }) => [
+      probeGroups.map(({ model, languageCodes, voice, branch }) => [
         model,
-        silenceMs,
         languageCodes,
-        probePhrases[branch],
+        voice,
+        phrases[branch],
       ]),
       [
-        [older, 500, ["cmn"], yes],
-        [older, 500, ["cmn"], no],
-        [older, 500, ["cmn"], "是的，確認，沒錯"],
-        [older, 500, [], yes],
-        [newer, 0, ["cmn"], yes],
-        [newer, 500, ["cmn"], yes],
-        [newer, 500, ["cmn"], "是的，確認，沒錯"],
-        [newer, 500, ["cmn"], no],
+        [older, [], "A", yes],
+        [older, [], "A", no],
+        [older, [], "B", yes],
+        [older, [], "B", no],
+        [older, ["cmn"], "A", yes],
+        [older, ["cmn"], "A", no],
+        [newer, ["cmn"], "A", yes],
+        [newer, ["cmn"], "A", no],
       ],
     );
-    assert.equal(authorizeBudget(31, 1, 4_419_986), 4_419_986);
+    for (const { voice, branch } of probeGroups)
+      assert(probeSpeech[voice].includes(branch));
+    assert.notEqual(callerVoices.A, callerVoices.B);
+    assert.equal(authorizeBudget(32, 1, 4_462_085), 4_462_085);
     // Even with all groups at their limit the job ends in time to report. A
     // connection may take 2 s more to close.
     const { groupMs, endMs, judgmentMs } = probeLimits;

@@ -10,17 +10,22 @@ import {
   authorizeBudget,
   callCost,
   cases,
+  phrases,
   probeCost,
-  probePhrases,
+  probeSpeech,
   profile,
   runMode,
   stopMicros,
 } from "./policy.mjs";
 import { corpus } from "./caller.mjs";
 import { exercise } from "./runtime.mjs";
-import { writeNotice } from "./media.mjs";
+import { renderReadback, writeNotice } from "./media.mjs";
 import { noticeDigit } from "./settlement.mjs";
-import { probeTranscription } from "./transcript-probe.mjs";
+import {
+  cutAnswer,
+  probeTranscription,
+  spokenSummary,
+} from "./transcript-probe.mjs";
 
 const env = process.env;
 const summary = {
@@ -58,7 +63,10 @@ async function main() {
   summary.stage = "synthesis";
   if (runMode === "transcription_probe") return probe();
   if (runMode !== "full_booking") throw Error();
-  const clips = await corpus(summary);
+  const speech = await clearSpeech({ A: Object.keys(phrases) });
+  const clips = new Map(
+    [...speech.clips.A].map(([branch, { frames }]) => [branch, frames]),
+  );
   const notice = await writeNotice(noticeFolder);
   summary.stage = "calls";
   for (const scenario of cases) {
@@ -131,14 +139,23 @@ async function main() {
     summary.calls.every((call) => call.passed);
   summary.stage = "finished";
 }
+// Everything the caller will say, checked as the worker will hear and send it.
+// An unclear sentence ends the job before any connection or cost.
+async function clearSpeech(plan) {
+  const wav = await renderReadback(spokenSummary);
+  const clips = await corpus(summary, plan, (frames, said) =>
+    cutAnswer(frames, said, wav),
+  );
+  return { clips, wav };
+}
 // Only the isolated judgments. It leaves `passed` false whatever it finds: the
 // job and its check then fail, since neither call was placed.
 async function probe() {
-  const clips = await corpus(summary, probePhrases);
-  summary.stage = "probe";
   summary.probe = { groups: [] };
+  const { clips, wav } = await clearSpeech(probeSpeech);
+  summary.stage = "probe";
   try {
-    await probeTranscription(summary.probe, { clips });
+    await probeTranscription(summary.probe, { clips, wav });
     summary.stage = summary.probe.complete ? "finished" : "probe_stopped";
   } finally {
     summary.run_micros = probeCost(summary.probe);

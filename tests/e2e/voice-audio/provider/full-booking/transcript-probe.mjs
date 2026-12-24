@@ -13,15 +13,14 @@ import hosting from "../../../../../apps/voice-media-worker/src/providers/native
 import consent from "../../../../../apps/voice-media-worker/src/providers/native-voice/spoken-consent.ts";
 import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
 import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
-import { renderReadback } from "./media.mjs";
 import {
   judgmentMicros,
   nativeVoiceEnvironment,
   newerModel,
+  phrases,
   probeCost,
   probeGroups,
   probeLimits,
-  probePhrases,
   profile,
   unmeteredJudgmentMicros,
   usageSample,
@@ -104,20 +103,8 @@ export function describeHeard(text, said) {
 }
 
 // The worker's audio is 16-bit mono at 16 kHz: 32 bytes for a millisecond.
-const audioOf = ({ realtimeInput: { audio } }) => {
-  const bytes = Buffer.from(audio.data, "base64");
-  return [bytes.length / 32, sha256(bytes)];
-};
-
-function withSilence(data, silenceMs) {
-  const frame = JSON.parse(data);
-  const { audio } = frame.realtimeInput;
-  audio.data = Buffer.concat([
-    Buffer.alloc(silenceMs * 32),
-    Buffer.from(audio.data, "base64"),
-  ]).toString("base64");
-  return JSON.stringify(frame);
-}
+const pcmOf = ({ realtimeInput: { audio } }) =>
+  Buffer.from(audio.data, "base64");
 
 function withLanguage(data, languageCodes) {
   if (!languageCodes.length) return data;
@@ -176,9 +163,11 @@ export function blankJudgment(attempt, model) {
     reached: "start",
     connected: false,
     unreadable: false,
-    // The answer as the worker cut it, and as sent with the silence before it.
+    // The answer as the worker cut it, whether both recognizers have heard
+    // exactly these bytes, and what was sent.
     audio_ms: null,
     audio_sha256: null,
+    audio_checked: null,
     sent_ms: null,
     sent_sha256: null,
     opened_ms: null,
@@ -207,12 +196,11 @@ export function blankJudgment(attempt, model) {
   };
 }
 
-// The judgment's real connection. The language hint and the silence are added
-// here, after the product has built and checked its own frames, and change
-// nothing else.
+// The judgment's real connection. The language hint is added here, after the
+// product has built and checked its own frames, and changes nothing else.
 function observeJudgment(
   Socket,
-  { row, said, languageCodes, silenceMs, proposalRef, now },
+  { row, said, languageCodes, isChecked, proposalRef, now },
 ) {
   const complete = Promise.withResolvers();
   const metered = Promise.withResolvers();
@@ -302,16 +290,21 @@ function observeJudgment(
     send(data) {
       const frame = JSON.parse(data);
       const audio = frame.realtimeInput?.audio?.data;
-      const sent = frame.setup
-        ? withLanguage(data, languageCodes)
-        : audio && silenceMs
-          ? withSilence(data, silenceMs)
-          : data;
+      if (audio) {
+        const pcm = pcmOf(frame);
+        [row.audio_ms, row.audio_sha256] = [pcm.length / 32, sha256(pcm)];
+        row.audio_checked = isChecked(pcm);
+        // Cut in another way than when it was checked, so nobody knows how
+        // clear it is. Nothing of it leaves this machine.
+        if (!row.audio_checked) this.close();
+      }
+      if (row.audio_checked === false) return;
+      const sent = frame.setup ? withLanguage(data, languageCodes) : data;
       super.send(sent);
       if (audio) {
         row.audio_start_ms = now();
-        [row.audio_ms, row.audio_sha256] = audioOf(frame);
-        [row.sent_ms, row.sent_sha256] = audioOf(JSON.parse(sent));
+        const pcm = pcmOf(JSON.parse(sent));
+        [row.sent_ms, row.sent_sha256] = [pcm.length / 32, sha256(pcm)];
       }
       if (frame.realtimeInput?.activityEnd) row.audio_end_ms = now();
       if (frame.toolResponse) this.#answered = true;
@@ -418,12 +411,13 @@ class Leg extends EventEmitter {
   }
 }
 
-// One summary, one answer and at most one judgment, filled into `row`.
+// One summary, one answer and at most one judgment, filled into `row`. The
+// answer is only sent when `isChecked` knows the bytes the worker cut.
 export async function judgeAnswer({
   frames,
   said,
   languageCodes,
-  silenceMs = 0,
+  isChecked,
   wav,
   row,
   now,
@@ -443,7 +437,7 @@ export async function judgeAnswer({
     row,
     said,
     languageCodes,
-    silenceMs,
+    isChecked,
     proposalRef,
     now,
   });
@@ -585,7 +579,8 @@ export async function judgeAnswer({
   }
   const heard = await observer.describe();
   if (heard) Object.assign(row, heard);
-  if (row.decision !== null && !row.decision_unread) row.result = "judged";
+  if (row.audio_checked === false) row.result = "audio_not_checked";
+  else if (row.decision !== null && !row.decision_unread) row.result = "judged";
   else if (row.connected)
     // Only the provider refuses a setting. One the worker gave up on, or that
     // took too long, says nothing about it.
@@ -597,11 +592,41 @@ export async function judgeAnswer({
         : "no_decision";
 }
 
+// The bytes the worker would send for an answer, or null when it takes none.
+// The answer goes the same way as in the probe, up to a judgment that is not
+// sent. Only the whole summary will do: after a shorter one the worker cut some
+// answers in another way. No network.
+export async function cutAnswer(frames, said, wav) {
+  let sent = null;
+  class Nobody extends Dialogue {
+    constructor() {
+      super();
+      this.connect();
+    }
+  }
+  await judgeAnswer({
+    frames,
+    said,
+    languageCodes: [],
+    isChecked(pcm) {
+      sent = pcm;
+      return false;
+    },
+    wav,
+    row: blankJudgment(1),
+    now: readbackClock(),
+    signal: AbortSignal.timeout(probeLimits.judgmentMs),
+    Socket: Nobody,
+    tokenSource: { getAccessToken: () => sleep(20, "local") },
+  });
+  return sent;
+}
+
 export async function probeTranscription(
   probe,
   {
     clips,
-    render = renderReadback,
+    wav,
     Socket = globalThis.WebSocket,
     tokenSource,
     now = readbackClock(),
@@ -617,15 +642,15 @@ export async function probeTranscription(
     micros: 0,
     groups: [],
   });
-  const wav = await render(spokenSummary);
   let newerRefused = false;
   for (const planned of probeGroups) {
-    const { group, model, silenceMs, languageCodes, branch } = planned;
-    const frames = clips.get(branch);
+    const { group, model, languageCodes, voice, branch } = planned;
+    const { frames, sentSha256 } = clips[voice].get(branch);
     const entry = {
       group,
       model,
-      silence_ms: silenceMs,
+      silence_ms: 0,
+      voice,
       language_codes: [...languageCodes],
       clip_ms: frames.length * 20,
       clip_sha256: sha256(Buffer.concat(frames)),
@@ -652,9 +677,9 @@ export async function probeTranscription(
       try {
         await judgeAnswer({
           frames,
-          said: probePhrases[branch],
+          said: phrases[branch],
           languageCodes,
-          silenceMs,
+          isChecked: (pcm) => sha256(pcm) === sentSha256,
           wav,
           row,
           now,
@@ -698,6 +723,10 @@ export async function probeTranscription(
   probe.complete = probe.groups.every(
     ({ stopped, judgments }) =>
       ["setup_refused", "model_refused"].includes(stopped) ||
-      (stopped === null && judgments.every(({ connected }) => connected)),
+      (stopped === null &&
+        judgments.every(
+          ({ connected, audio_checked }) =>
+            connected && audio_checked !== false,
+        )),
   );
 }

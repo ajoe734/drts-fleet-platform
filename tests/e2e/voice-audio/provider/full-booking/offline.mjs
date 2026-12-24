@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { publishReadback } from "./readback-ipc.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -46,6 +47,7 @@ import {
   authorizeBudget,
   callCost,
   callLimitMicros,
+  callerVoices,
   cases,
   nextTurn,
   answerQuestion,
@@ -69,7 +71,10 @@ import {
 } from "./change-scope.mjs";
 import { geocode } from "./maps.mjs";
 import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
-import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
+import {
+  encodeWavPcm16,
+  ulawToPcm16Le,
+} from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
 import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
@@ -748,12 +753,12 @@ test("both calls fit the authorized duration and existing budget gate", () => {
   assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
 });
 
-test("the US$8 task cap admits both calls of run 31 at the verified cumulative spend and rejects beyond it", () => {
-  // 4,390,569 through run 29 plus 29,417 for run 30. Both pending calls
+test("the US$8 task cap admits both calls of run 32 at the verified cumulative spend and rejects beyond it", () => {
+  // 4,419,986 through run 30 plus 42,099 for run 31. Both pending calls
   // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(31, 1, 4_419_986), 4_419_986);
-  assert.throws(() => authorizeBudget(31, 2, 4_419_986), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(31, 1, 6_000_001), /budget_exhausted/);
+  assert.equal(authorizeBudget(32, 1, 4_462_085), 4_462_085);
+  assert.throws(() => authorizeBudget(32, 2, 4_462_085), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(32, 1, 6_000_001), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -1192,12 +1197,12 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
   );
 });
 
-// Exactly what GitHub returned for runs 1 to 30, and the preserved receipts.
+// Exactly what GitHub returned for runs 1 to 31, and the preserved receipts.
 const github = JSON.parse(
   readFileSync(new URL("receipts/github-history.json", import.meta.url)),
 );
-const run31 = {
-  GITHUB_RUN_NUMBER: "31",
+const run32 = {
+  GITHUB_RUN_NUMBER: "32",
   GITHUB_RUN_ATTEMPT: "1",
   GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
   GITHUB_REPOSITORY: "owner/repository",
@@ -1218,32 +1223,32 @@ const expired = () => null;
 const edit = (number, change) =>
   github.runs.map((run) => (run.number === number ? change(run) : run));
 
-test("run 31 prices the real history at US$4.419986 whether its artifacts are live or all expired", () => {
-  assert.equal(github.runs.length, 30);
-  assert.equal(priceHistory(run31, github.runs, live, jobsOf), 4_419_986);
-  assert.equal(priceHistory(run31, github.runs, expired, jobsOf), 4_419_986);
+test("run 32 prices the real history at US$4.462085 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 31);
+  assert.equal(priceHistory(run32, github.runs, live, jobsOf), 4_462_085);
+  assert.equal(priceHistory(run32, github.runs, expired, jobsOf), 4_462_085);
   // A live receipt decides alone. The preserved copy is not even read.
   assert.equal(
-    priceHistory(run31, github.runs, live, jobsOf, () =>
+    priceHistory(run32, github.runs, live, jobsOf, () =>
       assert.fail("a live receipt must not consult the copy"),
     ),
-    4_419_986,
+    4_462_085,
   );
   // Exactly the receipted runs need a copy once everything has expired.
   const read = [];
-  priceHistory(run31, github.runs, expired, jobsOf, (run) => {
+  priceHistory(run32, github.runs, expired, jobsOf, (run) => {
     read.push(run.number);
     return original(run);
   });
   assert.deepEqual(read, receipted);
   // Any other run number or branch must bring its own evidence.
   for (const [number, runs] of [
-    ["30", github.runs.slice(0, 29)],
-    ["32", [...github.runs, { ...github.runs[29], number: 31 }]],
+    ["31", github.runs.slice(0, 30)],
+    ["33", [...github.runs, { ...github.runs[30], number: 32 }]],
   ])
     assert.throws(() =>
       priceHistory(
-        { ...run31, GITHUB_RUN_NUMBER: number },
+        { ...run32, GITHUB_RUN_NUMBER: number },
         runs,
         expired,
         jobsOf,
@@ -1252,7 +1257,7 @@ test("run 31 prices the real history at US$4.419986 whether its artifacts are li
   assert.throws(() =>
     priceHistory(
       {
-        ...run31,
+        ...run32,
         GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
       },
       github.runs,
@@ -1262,10 +1267,10 @@ test("run 31 prices the real history at US$4.419986 whether its artifacts are li
   );
 });
 
-test("run 31 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+test("run 32 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
   const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
     assert.throws(
-      () => priceHistory(run31, runs, receiptFor, jobs, savedFor),
+      () => priceHistory(run32, runs, receiptFor, jobs, savedFor),
       /budget_(receipt|history)_invalid/,
     );
   for (const number of receipted) {
@@ -1310,10 +1315,10 @@ test("run 31 rejects any altered, swapped, missing or unexpected receipt, live o
   }
 });
 
-test("run 31 rejects a history with any run missing, extra, repeated or different", () => {
+test("run 32 rejects a history with any run missing, extra, repeated or different", () => {
   const reject = (runs) =>
     assert.throws(
-      () => priceHistory(run31, runs, expired, jobsOf),
+      () => priceHistory(run32, runs, expired, jobsOf),
       /budget_history_(invalid|missing)/,
     );
   for (const { number } of github.runs) {
@@ -1321,7 +1326,7 @@ test("run 31 rejects a history with any run missing, extra, repeated or differen
     const run = github.runs[number - 1];
     reject(without);
     reject([...github.runs, run]);
-    reject([...without, github.runs[number % 30]]);
+    reject([...without, github.runs[number % 31]]);
     for (const change of [
       { databaseId: run.databaseId + 1 },
       { headSha: "d".repeat(40) },
@@ -1341,7 +1346,7 @@ test("the history gate treats an artifact as expired only when GitHub's own list
   const root = mkdtempSync(join(tmpdir(), "voice-history-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   t.mock.method(Atomics, "wait", () => "timed-out");
-  const env = { ...run31, RUNNER_TEMP: root };
+  const env = { ...run32, RUNNER_TEMP: root };
   const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
   const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
   const lively = new Set([15, 16, 17, 18, 20, 21, 23, 26]);
@@ -1384,10 +1389,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
   const downloads = ({ calls }) =>
     calls.filter((args) => args[1] === "download").length;
   const today = peer();
-  assert.equal(checkHistory(env, today.gh), 4_419_986);
+  assert.equal(checkHistory(env, today.gh), 4_462_085);
   assert.equal(downloads(today), 8);
   const later = peer({ listed: new Set() });
-  assert.equal(checkHistory(env, later.gh), 4_419_986);
+  assert.equal(checkHistory(env, later.gh), 4_462_085);
   assert.equal(downloads(later), 0);
   const flagged = peer({
     artifacts: (run) =>
@@ -1395,10 +1400,10 @@ test("the history gate treats an artifact as expired only when GitHub's own list
         ? [{ name: nameOf(run), expired: true }]
         : [],
   });
-  assert.equal(checkHistory(env, flagged.gh), 4_419_986);
+  assert.equal(checkHistory(env, flagged.gh), 4_462_085);
   assert.equal(downloads(flagged), 0);
   // One failure per request recovers. A lasting one is not expiry.
-  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 4_419_986);
+  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 4_462_085);
   const refuse = () => {
     throw Error("synthetic outage");
   };
@@ -2410,105 +2415,213 @@ test("production worker caches stage-one identity, admission placeholder cannot 
   assert.equal(await repo.findAssertedCallerPhone("test"), null);
 });
 
-test("unrestricted recognition must identify the requested service, both roads and opposite decisions", () => {
+// What Vosk and SenseVoice wrote down.
+const both = (text, other = text) => [text, other];
+test("unrestricted recognition must identify the requested service, both roads and whole answers", () => {
   for (const [key, phrase] of Object.entries(phrases)) {
-    assert.equal(intelligible(key, phrase), true, key);
-    assert.equal(intelligible(key, " "), false, key);
-    assert.equal(intelligible(key, "其他需求"), false, key);
+    assert.equal(intelligible(key, both(phrase)), true, key);
+    for (const text of [" ", "", "其他需求"])
+      assert.equal(intelligible(key, both(text)), false, key);
+    // One of them alone, or something that is no text, is not enough.
+    for (const heard of [phrase, [phrase], [phrase, null], undefined])
+      assert.equal(intelligible(key, heard), false, key);
   }
-  assert.ok(intelligible("request", "我要 叫 一台 计程车"));
-  assert.ok(!intelligible("request", "查 一下 计程车"));
-  assert.ok(!intelligible("route", phrases.pickup));
-  assert.ok(!intelligible("route", phrases.dropoff));
-  assert.ok(!intelligible("confirm", phrases.reject));
-  assert.ok(!intelligible("reject", phrases.confirm));
-  // The pardon retry keyword must never be confused with the decision
-  // keywords it is allowed to precede, in either direction.
-  for (const decisive of ["request", "confirm", "reject", "affirm"]) {
-    assert.ok(!intelligible("pardon", phrases[decisive]));
-    assert.ok(!intelligible(decisive, phrases.pardon));
-  }
+  assert.ok(intelligible("request", both("我要 叫 一台 计程车")));
+  assert.ok(!intelligible("request", both("查 一下 计程车")));
+  assert.ok(!intelligible("route", both(phrases.pickup)));
+  assert.ok(!intelligible("route", both(phrases.dropoff)));
+  // For a long sentence the words that matter are the ones Vosk finds.
+  assert.ok(!intelligible("dropoff", ["中央六二十号", phrases.dropoff]));
+  assert.ok(!intelligible("toString", both("中央路")));
+  // An answer that decides is the whole sentence for both, in either form of
+  // its characters. These are what they really heard in unclear voices.
+  assert.ok(intelligible("confirm", ["好 照 这样", "好，照这样。"]));
+  assert.ok(intelligible("reject", ["不要 先 不用", "不要先不用。"]));
+  assert.ok(intelligible("affirm", ["对 没错", "对，没错。"]));
+  for (const [branch, unclear] of [
+    ["confirm", ["照 这样", "好找这样", "好就这样", "好照这样啊", "号召这样"]],
+    ["reject", ["明天 不用", "不要", "不用", "您您不用", "不要先不用了"]],
+    ["affirm", ["没错", "对没说", "对没错啊"]],
+  ])
+    for (const text of unclear) {
+      assert.ok(!intelligible(branch, both(text)), text);
+      assert.ok(!intelligible(branch, [phrases[branch], text]), text);
+      assert.ok(!intelligible(branch, [text, phrases[branch]]), text);
+    }
+  for (const one of Object.keys(phrases))
+    for (const other of ["confirm", "reject", "affirm", "pardon"])
+      if (one !== other)
+        assert.ok(!intelligible(other, both(phrases[one])), one + other);
 });
 
-test("preflight checks the exact queued frames once, rejects partial recognition, emits no text or bytes", async () => {
+// A caller whose every sentence is clear at once, and what it was asked.
+function clearCaller() {
+  const asked = [];
+  const cuts = [];
+  return {
+    asked,
+    cuts,
+    async say({ text, speaker, edges }) {
+      asked.push([text, speaker, edges]);
+      return Buffer.alloc(321, 9 + asked.length).toString("base64");
+    },
+    async cut(frames, text) {
+      cuts.push([Buffer.concat(frames), text]);
+      return Buffer.from("cut " + cuts.length);
+    },
+    async hear() {
+      return both(asked.at(-1)[0]);
+    },
+  };
+}
+const everything = { A: Object.keys(phrases) };
+
+test("each voice says its own sentences, and answers are checked as the worker cuts them", async () => {
+  const caller = clearCaller();
+  const heard = [];
   const summary = {};
-  const names = Object.keys(phrases);
-  const source = names.map((_, i) => Buffer.alloc(321, 10 + i));
-  const render = async () =>
-    Object.fromEntries(
-      names.map((key, i) => [key, source[i].toString("base64")]),
-    );
-  const inputs = [];
-  const clips = await checkClips(summary, render, async (bytes) => {
-    const name = names[inputs.length];
-    inputs.push(bytes);
-    return phrases[name];
-  });
-  assert.equal(clips.size, names.length);
-  for (const [i, name] of names.entries()) {
-    assert.deepEqual(Buffer.concat(clips.get(name)), inputs[i]);
-    assert.deepEqual(
-      inputs[i],
-      Buffer.concat([source[i], Buffer.alloc(159, 255)]),
-    );
-  }
-  const privateText = "private@example.invalid";
-  let index = 0;
-  await assert.rejects(
-    checkClips(summary, render, async () => {
-      const name = names[index++];
-      return name === "reject" ? privateText : phrases[name];
-    }),
-    /caller_check/,
+  const { hear } = caller;
+  caller.hear = async (request) => {
+    heard.push(request);
+    return hear();
+  };
+  const plan = { ...everything, B: ["confirm", "reject"] };
+  const clips = await checkClips(summary, plan, caller);
+  const sentences = Object.entries(plan).flatMap(([voice, branches]) =>
+    branches.map((branch) => [voice, branch]),
   );
-  assert.equal(index, names.length);
-  const { caller } = JSON.parse(formatSafeStructuredLog(summary));
-  assert.deepEqual(Object.keys(caller).sort(), [
-    "checks",
-    "model_sha256",
-    "synthesizer",
-  ]);
-  assert.match(caller.model_sha256, /^[a-f0-9]{64}$/);
   assert.deepEqual(
-    caller.checks,
-    Object.fromEntries(names.map((key) => [key, key !== "reject"])),
+    caller.asked,
+    sentences.map(([voice, branch]) => [
+      phrases[branch],
+      callerVoices[voice],
+      ["confirm", "reject", "affirm"].includes(branch),
+    ]),
   );
+  let cut = 0;
+  for (const [i, [voice, branch]] of sentences.entries()) {
+    const { frames, sentSha256 } = clips[voice].get(branch);
+    // The padded PCMU frames that go on the wire, and no others.
+    const wire = Buffer.concat(frames);
+    assert.deepEqual(
+      wire,
+      Buffer.concat([Buffer.alloc(321, 10 + i), Buffer.alloc(159, 255)]),
+    );
+    const { pcm, rate } = heard[i];
+    if (caller.asked[i][2]) {
+      assert.deepEqual(caller.cuts[cut++], [wire, phrases[branch]]);
+      const sent = Buffer.from("cut " + cut);
+      assert.deepEqual([Buffer.from(pcm, "base64"), rate], [sent, 16000]);
+      const digest = createHash("sha256").update(sent).digest("hex");
+      assert.equal(sentSha256, digest);
+    } else {
+      assert.deepEqual(
+        [Buffer.from(pcm, "base64"), rate],
+        [Buffer.from(ulawToPcm16Le(wire)), 8000],
+      );
+      assert.equal(sentSha256, null);
+    }
+  }
+  assert.equal(heard.length, sentences.length);
+  const { caller: receipt } = JSON.parse(formatSafeStructuredLog(summary));
+  assert.deepEqual(Object.keys(receipt).sort(), [
+    "model_sha256",
+    "recognizers",
+    "synthesizer",
+    "voices",
+    "voices_sha256",
+  ]);
+  for (const [voice, branches] of Object.entries(plan))
+    assert.deepEqual(receipt.voices[voice], {
+      speaker: callerVoices[voice],
+      checks: Object.fromEntries(branches.map((name) => [name, true])),
+      takes: Object.fromEntries(branches.map((name) => [name, 1])),
+    });
+  // The image holds exactly the voice that is checked again at its start.
+  const image = readFileSync(new URL("Containerfile", import.meta.url), "utf8");
+  for (const digest of [receipt.model_sha256, receipt.voices_sha256])
+    assert.equal(image.split(digest).length, 3);
+});
+
+test("an unclear sentence is said again, at most three times, and stops the job without its words", async () => {
+  const unclear = async (branch, times, change = {}) => {
+    const caller = clearCaller();
+    const summary = {};
+    const { hear } = caller;
+    let left = times;
+    const result = await checkClips(summary, everything, {
+      ...caller,
+      async hear() {
+        const wrong = caller.asked.at(-1)[0] === phrases[branch] && left-- > 0;
+        return wrong ? both("private@example.invalid") : hear();
+      },
+      ...change,
+    }).catch(({ message }) => message);
+    const { A } = JSON.parse(formatSafeStructuredLog(summary)).caller.voices;
+    return { result, summary, takes: A.takes, passed: A.checks, caller };
+  };
+  for (const branch of ["reject", "pickup"]) {
+    const { result, takes, caller } = await unclear(branch, 2);
+    assert.equal(takes[branch], 3);
+    assert.equal(caller.asked.length, Object.keys(phrases).length + 2);
+    // The take that was clear, not one before it.
+    const said = caller.asked.findLastIndex(
+      ([text]) => text === phrases[branch],
+    );
+    const [frame] = result.A.get(branch).frames;
+    assert.equal(frame[0], 10 + said);
+  }
+  const { result, summary, takes, passed } = await unclear("reject", 3);
+  assert.equal(result, "caller_check");
+  assert.equal(takes.reject, 3);
+  // The others are still checked, so the receipt shows all that is unclear.
+  assert.deepEqual(
+    passed,
+    Object.fromEntries(
+      Object.keys(phrases).map((name) => [name, name !== "reject"]),
+    ),
+  );
+  assert.doesNotMatch(JSON.stringify(summary), /private|\p{Script=Han}/u);
+  // An answer that the worker does not take is not clear either.
+  const untaken = await unclear("reject", 0, { cut: async () => null });
+  assert.equal(untaken.result, "caller_check");
+  assert.equal(untaken.takes.confirm, 3);
 });
 
 test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
-  let attempts = 0;
-  const summary = {};
-  await assert.rejects(
-    checkClips(
-      summary,
-      async () => {
-        attempts++;
-        throw Error("not_available");
+  for (const [change, error] of [
+    [
+      {
+        async say() {
+          throw Error("not_available");
+        },
       },
-      assert.fail,
-    ),
-    /not_available/,
-  );
-  assert.equal(attempts, 1);
-  assert.ok(Object.values(summary.caller.checks).every((passed) => !passed));
-  await assert.rejects(
-    checkClips(
-      summary,
-      async () => ({ request: Buffer.alloc(320, 255).toString("base64") }),
-      assert.fail,
-    ),
-    /synthesis/,
-  );
-  await assert.rejects(
-    checkClips(
-      summary,
-      async () => ({ request: Buffer.alloc(320, 11).toString("base64") }),
-      async () => {
-        throw Error("recognition");
+      /not_available/,
+    ],
+    [
+      { say: async () => Buffer.alloc(320, 255).toString("base64") },
+      /synthesis/,
+    ],
+    [{ say: async () => "" }, /synthesis/],
+    [
+      {
+        async hear() {
+          throw Error("recognition");
+        },
       },
-    ),
-    /recognition/,
-  );
+      /recognition/,
+    ],
+  ]) {
+    const summary = {};
+    const caller = clearCaller();
+    await assert.rejects(
+      checkClips(summary, everything, { ...caller, ...change }),
+      error,
+    );
+    assert(caller.asked.length <= 1);
+    const { checks } = summary.caller.voices.A;
+    assert(Object.values(checks).every((passed) => !passed));
+  }
 });
 
 test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {

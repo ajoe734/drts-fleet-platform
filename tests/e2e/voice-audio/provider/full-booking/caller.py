@@ -1,4 +1,5 @@
-"""One batch of synthetic caller PCMU. Only the private pipe receives audio."""
+"""The caller's voice. One sentence per line in, one line of base64 PCMU out.
+Only the private pipe receives audio."""
 import base64
 import hashlib
 import json
@@ -12,22 +13,22 @@ import sherpa_onnx as onnx
 
 
 def load_voice(expected):
-    root = Path(sys.prefix).parent / "vits-melo-tts-zh_en"
-    weights = root / "model.onnx"
-    with weights.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-            raise ValueError("model_digest")
-    # Fixed duration and acoustic noise inputs for repeatable offline trials.
-    vits = onnx.OfflineTtsVitsModelConfig(
-        model=str(weights), tokens=str(root / "tokens.txt"),
-        lexicon=str(root / "lexicon.txt"), noise_scale=0, noise_scale_w=0,
+    root = Path(sys.prefix).parent / "kokoro-multi-lang-v1_1"
+    for name, digest in zip(("model.onnx", "voices.bin"), expected, strict=True):
+        with (root / name).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("model_digest")
+    kokoro = onnx.OfflineTtsKokoroModelConfig(
+        model=str(root / "model.onnx"), voices=str(root / "voices.bin"),
+        tokens=str(root / "tokens.txt"), data_dir=str(root / "espeak-ng-data"),
+        lexicon=f"{root}/lexicon-us-en.txt,{root}/lexicon-zh.txt",
     )
-    model = onnx.OfflineTtsModelConfig(vits=vits, num_threads=2)
+    model = onnx.OfflineTtsModelConfig(kokoro=kokoro, num_threads=2)
     return onnx.OfflineTts(onnx.OfflineTtsConfig(model=model))
 
 
-def render(voice, text, decision):
-    audio = voice.generate(text, sid=0, speed=0.85 if decision else 1.0)
+def render(voice, text, speaker, edges):
+    audio = voice.generate(text, sid=speaker, speed=1.0)
     pcm = numpy.asarray(audio.samples, dtype="<f4")
     if not numpy.isfinite(pcm).all() or not 0 < len(pcm) <= audio.sample_rate * 20:
         raise ValueError("caller_audio")
@@ -37,16 +38,16 @@ def render(voice, text, decision):
         input=pcm.tobytes(), capture_output=True, check=True, timeout=10,
     ).stdout
     # Preserve the edges of very short replies for both VAD and the local ASR.
-    if decision:
+    if edges:
         data = b"\xff" * 960 + data + b"\xff" * 3200
     return base64.b64encode(data).decode("ascii")
 
 
 if __name__ == "__main__":
-    phrases = json.load(sys.stdin)
-    tts = load_voice(sys.argv[1])
+    tts = load_voice(sys.argv[1:])
     # Only convert character forms for the model's simplified lexicon.
     convert = OpenCC("t2s").convert
-    decisions = ("confirm", "named", "reject", "affirm")
-    json.dump({branch: render(tts, convert(text), branch in decisions)
-               for branch, text in phrases.items()}, sys.stdout)
+    for line in sys.stdin:
+        request = json.loads(line)
+        print(json.dumps(render(tts, convert(request["text"]), request["speaker"],
+                                request["edges"])), flush=True)

@@ -8,16 +8,13 @@ import {
   encodeWavPcm16,
   ulawToPcm16Le,
 } from "../../../sip-to-llm-sim/audio-synth.mjs";
-import { recognize } from "../caller.mjs";
-import { answerQuestion } from "../policy.mjs";
+import { callerProcess, recognize } from "../caller.mjs";
+import { answerQuestion, callerVoices } from "../policy.mjs";
 import { heardText, scriptsFrom } from "./receipt-script.mjs";
 import { identityPort, receiptFile, speech, speechFolder } from "./shared.mjs";
 
 const python = "/opt/asr/bin/python";
 const folder = new URL("../", import.meta.url).pathname;
-const model =
-  "bf30582eb1b012250a35b1a4a80e7dfbcf8485e7bb9de0d95efbbeef0e4ad86d";
-
 mkdirSync(speechFolder, { recursive: true, mode: 0o700 });
 // Replay the recorded calls instead of the ideal ones.
 const { WALKTHROUGH_RECEIPT: receipt, WALKTHROUGH_TRANSCRIPT: transcript } =
@@ -39,15 +36,16 @@ const convert = (args, input) =>
     maxBuffer: 4 * 1024 * 1024,
   });
 const questions = lines.filter(([, { answer }]) => answer);
-const clips = JSON.parse(
-  execFileSync(python, [folder + "caller.py", model], {
-    input: JSON.stringify(
-      Object.fromEntries(questions.map(([name, { text }]) => [name, text])),
-    ),
-    timeout: 120_000,
-    maxBuffer: 16 * 1024 * 1024,
-  }),
-);
+const synthesizer = callerProcess(python);
+const clips = {};
+// The other speaker. The worker drops an answer that sounds like what it played.
+for (const [name, { text }] of questions)
+  clips[name] = await synthesizer.ask({
+    text,
+    speaker: callerVoices.B,
+    edges: false,
+  });
+synthesizer.stop();
 for (const [name, { text, answer, given }] of lines) {
   let pcm;
   if (answer) {
