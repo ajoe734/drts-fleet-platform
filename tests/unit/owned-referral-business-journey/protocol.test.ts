@@ -394,6 +394,39 @@ describe("owned hosted journey transport", () => {
     ).toBe(409);
   });
 
+  it("preserves the driver approval credential conflict without exporting its response body", async () => {
+    const { tx, fetcher } = setup();
+    fetcher.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "DRIVER_ONBOARDING_CREDENTIAL_INVALID",
+            message: "private detail",
+            details: { professionalDriverLicenseNo: "private licence" },
+          },
+        }),
+        { status: 409, headers: { "x-drts-candidate-sha": SHA } },
+      ),
+    );
+    const failure = await tx
+      .call(
+        "admin",
+        "/control-plane-proxy/admin/supply-review/submissions/own/approve",
+        { method: "POST", body: { expectedRevisionNo: 2 } },
+      )
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(JourneyFailure);
+    expect(failure).toMatchObject({
+      stage: "admin:request",
+      status: 409,
+      code: "DRIVER_ONBOARDING_CREDENTIAL_INVALID",
+    });
+    expect(
+      `${String(failure)} ${JSON.stringify(failure)} ${(failure as Error).stack}`,
+    ).not.toContain("private");
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it.each([SHA, "b".repeat(40), undefined])(
     "trusts the cancellation denial for recovery only from its exact served runtime (%s)",
     async (served) => {

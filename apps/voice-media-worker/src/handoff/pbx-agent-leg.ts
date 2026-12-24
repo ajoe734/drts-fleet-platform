@@ -18,6 +18,13 @@ export interface PbxPreparedAgentBridge {
   readonly ended: AbortSignal;
 }
 
+/** Opens the media WebSocket of a relay that ARI has just created. Asterisk
+ * sends the relay's StasisStart only once that media is connected, so this is
+ * called before the relay joins the bridge. `prepareBridge` resolves with this
+ * same object after it has verified the bridge members; until then it is no
+ * proof of a bridge. Returns false to refuse the relay. */
+export type PbxAgentRelayConnector = (relay: PbxPreparedAgentBridge) => boolean;
+
 export type PbxAgentDialResult =
   | { status: "answered"; leg: PbxAnsweredAgentLeg }
   | { status: "busy" | "no_answer" | "caller_ended" | "agent_ended" | "dial_in_progress" | "unavailable" };
@@ -259,6 +266,7 @@ export class PbxAgentLegs {
     leg: PbxAnsweredAgentLeg,
     format: string,
     signal: AbortSignal,
+    connectRelay: PbxAgentRelayConnector,
   ): Promise<PbxPreparedAgentBridge | undefined> {
     const attempt = this.bySession.get(leg.sessionId);
     if (!attempt || attempt.lease !== leg || attempt.bridge || attempt.cleanup ||
@@ -275,7 +283,7 @@ export class PbxAgentLegs {
     const deadline = AbortSignal.any([signal, attempt.cancellation.signal, AbortSignal.timeout(8_000)]);
     const stop = () => observeStart(null);
     deadline.addEventListener("abort", stop, { once: true });
-    bridge.setup = this.setupBridge(leg, format, bridge, started, deadline);
+    bridge.setup = this.setupBridge(leg, format, bridge, started, deadline, connectRelay);
     const prepared = await bridge.setup;
     deadline.removeEventListener("abort", stop);
     if (!prepared || attempt.cleanup || deadline.aborted) {
@@ -335,6 +343,7 @@ export class PbxAgentLegs {
     bridge: AgentBridgeAttempt,
     started: Promise<AriChannel | null>,
     signal: AbortSignal,
+    connectRelay: PbxAgentRelayConnector,
   ): Promise<PbxPreparedAgentBridge | undefined> {
     try {
       if (!this.ari.verifyHandoffBridge || !this.ari.getChannel || !await this.verify(leg, signal)) return;
@@ -352,16 +361,17 @@ export class PbxAgentLegs {
           typeof relay.creationtime !== "string" || !Number.isFinite(Date.parse(relay.creationtime)) ||
           typeof connectionId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(connectionId)) return;
       bridge.relay = relay;
+      const prepared: PbxPreparedAgentBridge = Object.freeze({
+        bridgeId: bridge.id, relayChannelId: relay.id, relayChannelName: relay.name,
+        relayConnectionId: connectionId, ended: bridge.ended,
+      });
+      if (signal.aborted || !connectRelay(prepared)) return;
       const eventChannel = await started;
       if (!eventChannel || !sameChannel(relay, eventChannel) || signal.aborted) return;
       await this.ari.addChannelToBridge(bridge.id, leg.agentChannelId);
       if (signal.aborted) return;
       await this.ari.addChannelToBridge(bridge.id, relay.id);
-      if (!await this.verifyBridgeMembers(leg, bridge.id, relay, signal)) return;
-      return Object.freeze({
-        bridgeId: bridge.id, relayChannelId: relay.id, relayChannelName: relay.name,
-        relayConnectionId: connectionId, ended: bridge.ended,
-      });
+      return await this.verifyBridgeMembers(leg, bridge.id, relay, signal) ? prepared : undefined;
     } catch (error) {
       if (error instanceof AriHttpError && error.status === 409 && !bridge.relayAllocated) {
         bridge.ownsBridge = false;

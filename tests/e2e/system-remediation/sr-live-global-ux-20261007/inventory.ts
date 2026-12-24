@@ -110,6 +110,40 @@ export function translationSourceAt(
         // Fall through to unsupported source adapter reason below.
       }
     }
+    if (app === "passenger-app-web") {
+      const layoutPath = "apps/passenger-app-web/app/layout.tsx";
+      const authTranslationsPath =
+        "apps/passenger-app-web/lib/auth/translations.ts";
+      try {
+        const layout = sourceAt(runtimeSha, layoutPath);
+        const authTranslations = sourceAt(runtimeSha, authTranslationsPath);
+        const hasZh =
+          /\b(?:const|let|var)\s+(?:zh|zhTW)\b|["']zh(?:-TW)?["']\s*:/m.test(
+            authTranslations,
+          ) && /[\u4e00-\u9fff]/.test(authTranslations);
+        const hasEn =
+          /\b(?:const|let|var)\s+(?:en|enUS)\b|["']en(?:-US)?["']\s*:/m.test(
+            authTranslations,
+          );
+        if (
+          /lang=["'](?:zh-Hant|zh-TW|zh)["']/i.test(layout) &&
+          hasZh &&
+          !hasEn
+        ) {
+          return {
+            app,
+            kind: "inline-locale",
+            source: layoutPath,
+            locales: ["zh-TW"],
+            keys: [],
+            unsupportedLocaleReason:
+              "passenger-en-us-translation-source-missing",
+          };
+        }
+      } catch {
+        // Fall through to unsupported source adapter reason below.
+      }
+    }
     return {
       app,
       kind: "unsupported",

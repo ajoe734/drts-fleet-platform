@@ -3,7 +3,7 @@
 import type { AgencyTripExportScope } from "@drts/contracts";
 import { useEffect, useRef, useState } from "react";
 
-import { displayStatusCode } from "@/lib/format";
+import { displayStatusCode, knownErrorMessage } from "@/lib/format";
 import { useTranslation } from "@/lib/i18n";
 import type { Locale } from "@/lib/translations";
 
@@ -139,14 +139,22 @@ export function TripExportPanel({
     ...(tripId.trim() ? { tripId: tripId.trim() } : {}),
     ...(recordId.trim() ? { recordId: recordId.trim() } : {}),
   };
-  const fail = (status: number, body: ApiEnvelope<unknown> | null) =>
+  // Callers drop answers for an older scope or job before calling this, so a
+  // late 401 cannot navigate away from newer work.
+  const fail = (status: number, body: ApiEnvelope<unknown> | null) => {
+    if (status === 401) {
+      window.location.assign(
+        `/login?redirect_uri=${encodeURIComponent("/trip-records/exports")}`,
+      );
+      return;
+    }
     setMessage(
       status === 403
         ? t("tripExports.error.forbidden403")
-        : body?.error?.message ||
-            body?.error?.code ||
-            t("tripExports.error.operationFailed", { status }),
+        : (knownErrorMessage(body?.error?.code, status, locale) ??
+            t("tripExports.error.operationFailed", { status })),
     );
+  };
 
   return (
     <fieldset

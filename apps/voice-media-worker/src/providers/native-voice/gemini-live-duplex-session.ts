@@ -96,6 +96,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private audioDone = false;
   private receivedToolCall = false;
   private canNudge: (() => boolean) | undefined;
+  private onNudge: (() => void) | undefined;
   private nudgeTimer: ReturnType<typeof setTimeout> | undefined;
   private nudgeHeld = false;
   private consecutiveNudges = 0;
@@ -282,8 +283,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   // Opt in only on the main call. A confirmation child has no dialogue
   // to resume. The route owns caller VAD, readback and media ownership.
-  enableEmptyTurnRecovery(canNudge: () => boolean): void {
+  enableEmptyTurnRecovery(canNudge: () => boolean, onNudge?: () => void): void {
     this.canNudge = canNudge;
+    this.onNudge = onNudge;
   }
 
   // The provider can close an empty turn in a mid-sentence pause and then
@@ -328,6 +330,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         return;
       }
       this.consecutiveNudges++;
+      this.onNudge?.();
       try {
         this.sendClientText(EMPTY_TURN_PROMPT, true);
       } catch {

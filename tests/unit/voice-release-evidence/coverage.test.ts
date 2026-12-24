@@ -1130,6 +1130,30 @@ it("does not elect a negative status by submission order", () => {
   }
 });
 
+function languageToolCalls(spec: (typeof catalog.cases)[number]): string[] {
+  const { case_id } = spec;
+  const { expected_tools, allowed_error_codes } = spec.reproducible_inputs;
+  const resolveOutcome =
+    case_id === "VA-G06"
+      ? allowed_error_codes.some((code) => code === "LOCATION_AMBIGUOUS")
+        ? "needs_input"
+        : "unavailable"
+      : "ok";
+  return expected_tools.map((tool) => {
+    if (tool === "resolve_location")
+      return `resolve_location(mode=search)=${resolveOutcome}`;
+    if (
+      case_id === "VA-G11" &&
+      tool === "prepare_booking" &&
+      allowed_error_codes.some((code) => code === "RESOURCE_NOT_ACCESSIBLE")
+    )
+      return "prepare_booking(scope=cross_scope)=RESOURCE_NOT_ACCESSIBLE";
+    if (tool === "respond_to_confirmation")
+      return `respond_to_confirmation(decision=${case_id === "VA-M04" ? "correct" : "confirm"})=ok`;
+    return `${tool}(case=${case_id})=ok`;
+  });
+}
+
 // Supply the projections consumed by the real language/geo reconciler.
 // Each product has a separate deployment readback under one freeze.
 function languageCases(...ids: string[]) {
@@ -1141,6 +1165,7 @@ function languageCases(...ids: string[]) {
   for (const row of input.ledger.records.filter((r) => r.status === "passed")) {
     const { case_id } = row;
     const spec = catalog.cases.find((c) => c.case_id === case_id)!;
+    row.observed_effects!.tool_calls_observed = languageToolCalls(spec);
     row.observed_effects!.negative_assertions_checked = spec.negative_cases.map(
       (_, i) => "negative_" + (i + 1) + "=pass",
     );
@@ -1178,9 +1203,6 @@ function languageCases(...ids: string[]) {
     const output = native ? attach("output") : audio;
     if (!row.required_evidence_levels.includes(d2)) {
       attach("trace", "tool_execution_trace");
-      row.observed_effects!.tool_calls_observed = [
-        ...spec.reproducible_inputs.expected_tools,
-      ];
     }
     for (const a of row.artifacts) {
       const p: ArtifactReceipt = {
@@ -2099,12 +2121,23 @@ it.each([
     const result = reconcileReleaseCoverage(input).cases.find(
       (c) => c.case_id === row.case_id,
     )!;
-    expect(result.ownerGaps).toEqual([]);
+    const expectedOwnerGaps =
+      key === "tool_calls_observed"
+        ? [
+            "observed_effects",
+            "missing:understanding",
+            "missing:output",
+            "missing:critical_readback",
+            "missing:location",
+            "missing:pickup_qualification",
+          ]
+        : [];
+    expect(result.ownerGaps).toEqual(expectedOwnerGaps);
     expect(result.items.map((i) => i.level)).toEqual([phone, human]);
     for (const i of result.items)
       expect(i).toMatchObject({
         status: "unknown",
-        gaps: ["observed_effects." + key],
+        gaps: [...expectedOwnerGaps, "observed_effects." + key],
       });
   },
 );

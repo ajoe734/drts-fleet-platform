@@ -13,6 +13,7 @@ import {
   type PbxAgentDialResult,
   type PbxDurableAgentDial,
   type PbxAnsweredAgentLeg,
+  type PbxAgentRelayConnector,
   type PbxPreparedAgentBridge,
 } from "../handoff/pbx-agent-leg";
 
@@ -539,8 +540,12 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  prepareHumanHandoffBridge(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<PbxPreparedAgentBridge | undefined> {
-    return this.agentLegs.prepareBridge(leg, this.options.negotiatedFormat, signal);
+  prepareHumanHandoffBridge(
+    leg: PbxAnsweredAgentLeg,
+    signal: AbortSignal,
+    connectRelay: PbxAgentRelayConnector,
+  ): Promise<PbxPreparedAgentBridge | undefined> {
+    return this.agentLegs.prepareBridge(leg, this.options.negotiatedFormat, signal, connectRelay);
   }
 
   verifyPreparedHumanHandoffBridge(

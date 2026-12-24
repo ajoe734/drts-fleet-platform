@@ -115,6 +115,8 @@ export interface NativeConfirmationReadbackMeta {
   /** Local carrier callback. Never included in the API acknowledgement. */
   readonly onArmed?: (leaseEpoch: number) => void;
   readonly onReadbackFrameTransmitted?: (frame: Uint8Array) => void;
+  /** Play this fixed sentence instead of a confirmation, and arm nothing. */
+  readonly notice?: string;
   readonly playbackGeneration: number;
   readonly playbackSequence: number;
 }
@@ -425,6 +427,165 @@ const CONFIRMATION_READBACK_BUSY_INSTRUCTION =
 const CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION =
   "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。";
 
+// VOICE-SILENT-CALL-GUARD-20261224: whatever the cause, a caller is never left
+// on a silent line. See the README of that task for every path and its owner.
+/** Nobody has been heard for this long. A reply normally starts 1 to 3 s after
+ * the caller stops, and the empty-turn prompt adds 3 s to that. This leaves
+ * room for both, and equals the wait for an answer to a repeated question. */
+const CALL_SILENCE_LIMIT_MS = 8_000;
+/** What the model gets to start speaking after a prompt or a tool result.
+ * Another prompt before that would cancel the reply it is generating. */
+const MODEL_REPLY_WAIT_MS = 5_000;
+/** A tool result puts the prompt off by one reply, and so do packets that the
+ * leg never takes. Any number of them cannot put it off any longer. */
+const MAX_SILENCE_DEFERRAL_MS = CALL_SILENCE_LIMIT_MS + MODEL_REPLY_WAIT_MS;
+/** Prompts without a single packet of speech before a human is involved. */
+const MAX_SILENT_PROMPTS = 2;
+const SILENCE_POLL_MS = 250;
+/** After this much silence the caller is asked to wait before the readback is
+ * tried again. A quick failure is simply retried. */
+const READBACK_HOLD_AFTER_MS = 4_000;
+/** A readback may stay silent up to the limit above, which counts from the
+ * last sound on the line. The synthesis always gets at least this long. */
+const MIN_READBACK_START_MS = 5_000;
+const NOTICE_START_MS = 5_000;
+/** After its last sound. A lost marker must not hold back the next sentence. */
+const NOTICE_MARKER_WAIT_MS = 2_000;
+const MAX_STRANDED_HANDOFFS = 3;
+
+/** Abort reasons of a readback. Anything else is a failure to retry too. */
+const READBACK_CALLER_SPOKE = "confirmation_readback_caller_spoke";
+const READBACK_SUPERSEDED = "confirmation_readback_superseded";
+export const READBACK_STALLED = "confirmation_readback_stalled";
+
+/** Spoken by the worker itself, for when the model cannot or does not. None
+ * of them states anything about a particular request. */
+const NOTICES = {
+  hold: "系統連線正在恢復，請稍候。",
+  handoffRequested: "已為您登記由專人協助，請在線上稍候。",
+  handoffUnavailable:
+    "很抱歉，系統目前無法繼續服務，也暫時無法轉接專人。還沒有確認的需求不會成立，請稍後再撥。",
+};
+
+type HandoffCause = "answer" | "readback" | "silence";
+const HANDOFFS: Readonly<
+  Record<
+    HandoffCause,
+    { reason: string; goal: string; requested: string; unavailable: string }
+  >
+> = {
+  answer: {
+    reason: "多次詢問後仍無法取得明確的確認答覆",
+    goal: "由真人確認或更正目前這筆需求",
+    requested: "confirmation_handoff_requested",
+    unavailable: "confirmation_handoff_unavailable",
+  },
+  readback: {
+    reason: "系統兩次都無法播放確認內容",
+    goal: "由真人確認或更正目前這筆需求",
+    requested: "confirmation_readback_handoff_requested",
+    unavailable: "confirmation_readback_handoff_unavailable",
+  },
+  silence: {
+    reason: "系統沒有語音回應，無法繼續通話",
+    goal: "由真人接續目前的通話",
+    requested: "call_handoff_requested",
+    unavailable: "call_handoff_unavailable",
+  },
+};
+/** A tool call the worker issues itself. The model is never answered. */
+type WorkerCall = { readonly handoff: HandoffCause } | { readonly retry: true };
+
+function handoffRequest(cause: HandoffCause) {
+  return {
+    name: "request_handoff" as const,
+    args: {
+      initiated_by: "assistant_judgment" as const,
+      reason_summary: HANDOFFS[cause].reason,
+      customer_goal: HANDOFFS[cause].goal,
+    },
+  };
+}
+
+/** What a notice is played for. It belongs to no tool call. */
+const NOTICE_RESULT: VoiceToolExecutionResult = {
+  tool: "request_handoff",
+  outcome: "ok",
+  data: {},
+  correlation_ref: "notice",
+};
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Settles with `work`, or rejects as soon as `signal` aborts, even if the
+ * work ignores that. */
+export function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/** Plays one of `NOTICES`. True once the caller heard at least the beginning
+ * of it. `onFrame` sees every packet that was sent. */
+async function playNotice(
+  play: (
+    signal: AbortSignal,
+    meta: NativeConfirmationReadbackMeta,
+  ) => Promise<boolean>,
+  notice: string,
+  ended: AbortSignal,
+  position = { playbackGeneration: 0, playbackSequence: 0 },
+  onFrame?: (frame: Uint8Array) => void,
+): Promise<boolean> {
+  const cancel = new AbortController();
+  const signal = AbortSignal.any([ended, cancel.signal]);
+  let timer = setTimeout(() => cancel.abort(), NOTICE_START_MS);
+  let end = 0;
+  try {
+    const played = await untilAborted(
+      play(signal, {
+        ...position,
+        notice,
+        onReadbackFrameTransmitted: (frame) => {
+          const now = Date.now();
+          end = Math.max(now, end) + frame.length / 8;
+          clearTimeout(timer);
+          timer = setTimeout(
+            () => cancel.abort(),
+            end - now + NOTICE_MARKER_WAIT_MS,
+          );
+          onFrame?.(frame);
+        },
+      }),
+      signal,
+    );
+    return played || end > 0;
+  } catch {
+    return end > 0;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface ConfirmationDecision {
   readonly requestId: string;
   readonly sourceUtteranceRef: string;
@@ -539,6 +700,32 @@ export class NativeVoiceCallRoute {
   private confirmationReplay:
     | { proposalRef: string; count: number }
     | undefined;
+  /** Set only where this route can prompt the model and reach the API. */
+  private readonly guardsSilence: boolean;
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** On the clock of `Date.now()`: the estimated end of our voice on the leg,
+   * and when the caller was last heard. */
+  private voiceEnd = Date.now();
+  private callerSpokeAt = 0;
+  /** Packets handed over which the leg has neither sent nor dropped. */
+  private queuedVoice = 0;
+  /** When the model was last asked to speak, or last finished its tools. */
+  private promptedAt = 0;
+  private toolsEndedAt = 0;
+  private silentPrompts = 0;
+  /** The caller was already asked to wait for this connection. */
+  private heldLine = false;
+  /** What to say if nobody tells the caller about a queued transfer. */
+  private unannounced: string | undefined;
+  private notice: AbortController | undefined;
+  private readbackFailures: { proposalRef: string; count: number } | undefined;
+  private readbackRetry:
+    | { proposalRef: string; timer: ReturnType<typeof setTimeout> | undefined }
+    | undefined;
+  /** Presented to the API, but never played in full. */
+  private unplayedProposalRef: string | undefined;
+  /** Aborted once nobody may act for this call any more. */
+  private readonly left = new AbortController();
   /** FIFO end-frame markers for locally superseded utterances whose provider
    * `input_speech_started` event has not yet arrived over the network. Each
    * entry consumes one delayed `input_speech_started` so an older utterance's
@@ -577,8 +764,17 @@ export class NativeVoiceCallRoute {
         ? this.repeatedQuestion
         : undefined;
     if (question) question.queued++;
+    let counted = false;
+    this.queuedVoice++;
+    const count = (sent: boolean) => {
+      if (counted) return;
+      counted = true;
+      this.queuedVoice--;
+      if (sent) this.noteModelVoice(chunk.length);
+    };
     let settled = false;
     const transmitted = () => {
+      count(true);
       if (settled) return;
       settled = true;
       if (connection.aborted) {
@@ -619,6 +815,7 @@ export class NativeVoiceCallRoute {
       onTransmitted?.();
     };
     const discarded = () => {
+      count(false);
       if (settled) return;
       settled = true;
       onDiscarded?.();
@@ -632,9 +829,13 @@ export class NativeVoiceCallRoute {
       );
       // ExternalMediaSocket confirms even immediate sends. A bare handoff
       // leaves the actual output unknown, so require a fresh readback.
-      if (!settled && result !== "queued") this.clearConfirmationReadback();
+      if (!settled && result !== "queued") {
+        count(true);
+        this.clearConfirmationReadback();
+      }
       return result;
     } catch (error) {
+      count(false);
       this.clearConfirmationReadback();
       throw error;
     }
@@ -663,6 +864,7 @@ export class NativeVoiceCallRoute {
           if (flushed) {
             this.recentOutput?.resetPlayoutClock();
             this.outputEnd = Math.min(this.outputEnd, performance.now());
+            this.voiceEnd = Math.min(this.voiceEnd, Date.now());
           }
           // Whatever was still to be played of it is gone.
           if (!this.questionHeard(performance.now()))
@@ -695,8 +897,15 @@ export class NativeVoiceCallRoute {
     this.dialogueActive = mode === undefined || mode === "active";
     if (this.duplexSession instanceof GeminiLiveDuplexSession) {
       this.gemini = this.duplexSession;
-      this.gemini.enableEmptyTurnRecovery(() => this.canNudge());
+      this.gemini.enableEmptyTurnRecovery(
+        () => this.canNudge(),
+        () => {
+          this.promptedAt = Date.now();
+          this.silentPrompts++;
+        },
+      );
     }
+    this.guardsSilence = !!this.gemini && !!options.executeToolCall;
     this.vad = new VoiceVadEchoGate({
       speechRmsThreshold: options.vadRmsThreshold ?? DEFAULT_VAD_RMS_THRESHOLD,
       isLikelyEcho: (samples) => {
@@ -747,8 +956,11 @@ export class NativeVoiceCallRoute {
           this.readyConnectionGeneration = generation;
           // Recovery verifies an active session before resuming.
           this.dialogueActive = true;
+          this.heldLine = false;
+          // What the caller said in the gap is gone, so nobody would answer.
+          if (this.guardsSilence) this.promptModel("connection_restored");
         },
-        this.revoke,
+        () => this.giveUp(),
       );
       recovery.signal.addEventListener("abort", this.revoke, { once: true });
     }
@@ -772,9 +984,10 @@ export class NativeVoiceCallRoute {
           !this.recovery.pending &&
           !this.readyConnectionGeneration
         )
-          this.close();
+          this.giveUp();
       },
     );
+    this.scheduleSilenceCheck();
   }
 
   /**
@@ -794,7 +1007,13 @@ export class NativeVoiceCallRoute {
    * no pre-restoration speech can become a new confirmation.
    */
   handleInboundAudio(chunk: Uint8Array): void {
-    if (this.closed || this.recovery?.pending) return;
+    if (this.closed) return;
+    if (this.recovery?.pending) {
+      // Discarded, but the worker must not talk over the caller.
+      if (audibleLevel(muLawToPcm16(chunk)) >= this.vadThreshold())
+        this.callerSpokeAt = Date.now();
+      return;
+    }
     const arrivedAt = performance.now();
     const frameSeq = ++this.inboundFrameSeq;
     const frameDurationMs =
@@ -877,6 +1096,7 @@ export class NativeVoiceCallRoute {
       this.confirmationWatch.idleSince = Date.now();
     if (assessment.speechCandidate && !assessment.likelyEcho) {
       // A continuing syllable need not cause another barge-in.
+      this.callerSpokeAt = Date.now();
       this.gemini?.holdEmptyTurnNudge();
       if (!this.inSpeech) {
         const silenceGapMs = this.silentSinceSpeechMs;
@@ -1208,6 +1428,8 @@ export class NativeVoiceCallRoute {
       this.dialogueActive &&
       !this.activeToolExecutions &&
       !this.suppressProviderAudioForReadback &&
+      !this.readbackRetry &&
+      !this.notice &&
       !this.callerSegment &&
       !this.confirmationDecision &&
       (!notice || notice.phase === "idle" || Date.now() >= notice.expiresAt)
@@ -1234,9 +1456,16 @@ export class NativeVoiceCallRoute {
       if (!startsUtterance && notice?.phase === "pending")
         notice.phase = "idle";
     }
-    this.activeReadbackCancel?.abort();
+    this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
+    this.notice?.abort();
+    // The caller took the turn. The model answers, as after an interruption.
+    if (this.readbackRetry) {
+      const { proposalRef } = this.readbackRetry;
+      this.cancelReadbackRetry();
+      this.reportReadback(false, proposalRef);
+    }
     const alreadyCleared = this.abortPendingNativeOutput();
     const itemId = this.activeItemId;
     const responseId = this.activeResponseId;
@@ -1725,8 +1954,8 @@ export class NativeVoiceCallRoute {
       case "ended": {
         const previous = this.readyConnectionGeneration;
         if (this.recovery) {
-          if (event.reason === "closed_by_caller" || !previous)
-            return this.close();
+          if (event.reason === "closed_by_caller") return this.close();
+          if (!previous) return this.giveUp();
           this.recovery.schedule(previous);
           if (this.closed) return;
         }
@@ -1753,8 +1982,8 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private clearConfirmationReadback(): void {
-    this.activeReadbackCancel?.abort();
+  private clearConfirmationReadback(reason?: string): void {
+    this.activeReadbackCancel?.abort(reason);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
     this.echoReference?.dispose();
@@ -1787,6 +2016,8 @@ export class NativeVoiceCallRoute {
     this.confirmedSentAudioMs = 0;
     this.clearConfirmationReadback();
     this.confirmationFailures = undefined;
+    this.cancelReadbackRetry();
+    this.readbackFailures = undefined;
     this.modelAudioEnd = 0;
     this.suppressProviderAudioForReadback = false;
     this.confirmationSilenceMs = Infinity;
@@ -1971,23 +2202,20 @@ export class NativeVoiceCallRoute {
     )
       return;
     this.stopConfirmationWatch();
-    const callId = `confirmation_exhausted_${randomUUID()}`;
+    this.handOver("answer");
+  }
+
+  private handOver(cause: HandoffCause): void {
+    const callId = `handoff_${cause}_${randomUUID()}`;
     this.enqueueToolProposal(
       {
         kind: "tool_proposal",
         responseId: callId,
         itemId: callId,
         callId,
-        proposal: {
-          name: "request_handoff",
-          args: {
-            initiated_by: "assistant_judgment",
-            reason_summary: "多次詢問後仍無法取得明確的確認答覆",
-            customer_goal: "由真人確認或更正目前這筆需求",
-          },
-        },
+        proposal: handoffRequest(cause),
       },
-      true,
+      { handoff: cause },
     );
   }
 
@@ -2110,21 +2338,34 @@ export class NativeVoiceCallRoute {
       )
     )
       return undefined;
+    this.promptModel(
+      limitReached
+        ? "confirmation_answer_retry_limit"
+        : "confirmation_answer_discarded",
+      eventRef,
+    );
+    return eventRef;
+  }
+
+  /** One of the fixed prompts that make the main model speak now. */
+  private promptModel(
+    eventType: string,
+    eventRef = `evt_prompt_${randomUUID().slice(0, 10)}`,
+  ): void {
+    this.promptedAt = Date.now();
+    this.silentPrompts++;
     try {
       this.duplexSession.appendApplicationEvent?.({
         event_ref: eventRef,
         session_ref: this.options.sessionId,
         event_sequence: 0,
-        event_type: limitReached
-          ? "confirmation_answer_retry_limit"
-          : "confirmation_answer_discarded",
+        event_type: eventType,
         public_projection: {},
         occurred_at: new Date().toISOString(),
       });
     } catch {
       // Never replay a prompt on a replacement connection.
     }
-    return eventRef;
   }
 
   private requestConfirmationDecision(): void {
@@ -2181,7 +2422,7 @@ export class NativeVoiceCallRoute {
       event.proposal.name === "request_handoff" ||
       event.proposal.name === "present_confirmation"
     ) {
-      this.clearConfirmationReadback();
+      this.clearConfirmationReadback(READBACK_SUPERSEDED);
     }
     if (event.proposal.name !== "respond_to_confirmation") return;
     // A main-session rejection/correction now owns the next response. The
@@ -2279,7 +2520,7 @@ export class NativeVoiceCallRoute {
    */
   private enqueueToolProposal(
     event: NativeVoiceToolProposalEvent,
-    workerIssued = false,
+    workerCall?: WorkerCall,
   ): void {
     const executeFn = this.options.executeToolCall;
     if (!executeFn || this.closed) return;
@@ -2307,7 +2548,7 @@ export class NativeVoiceCallRoute {
       callId.trim() !== callId ||
       (this.duplexSession.getConnectionGeneration &&
         !isolatedDecision &&
-        !workerIssued &&
+        !workerCall &&
         (!this.activeResponseId ||
           this.activeResponseId !== responseId ||
           this.responseConnectionGeneration !== providerConnectionGeneration))
@@ -2427,6 +2668,8 @@ export class NativeVoiceCallRoute {
     };
     const def = VOICE_AGENT_TOOL_REGISTRY[event.proposal.name];
     const isMutation = def?.concurrency !== "parallel_read";
+    // The model acts on the task itself. Its own call decides what follows.
+    if (isMutation && !workerCall) this.cancelReadbackRetry();
     this.activeToolExecutions += 1;
     this.responseTriggerPending = true;
 
@@ -2551,7 +2794,10 @@ export class NativeVoiceCallRoute {
       try {
         result =
           this.recovery?.tasks.rejection(event.proposal, callId) ??
-          (await executeFn(event.proposal, callId, signal, toolMeta));
+          (await untilAborted(
+            executeFn(event.proposal, callId, signal, toolMeta),
+            signal,
+          ));
       } catch (err) {
         if (
           confirming &&
@@ -2646,7 +2892,7 @@ export class NativeVoiceCallRoute {
               });
           }
         } catch {
-          this.close();
+          this.giveUp();
           return;
         }
       }
@@ -2659,9 +2905,16 @@ export class NativeVoiceCallRoute {
         else if (event.proposal.name === "request_handoff")
           this.dialogueActive = false;
         else if (result.data.replaced_handoff_ref) this.dialogueActive = true;
+        if (event.proposal.name === "request_handoff") {
+          this.unannounced = NOTICES.handoffRequested;
+          // The API invalidated it together with the transfer.
+          this.unplayedProposalRef = undefined;
+        }
       }
-      if (workerIssued) {
-        this.announceConfirmationHandoff(result.outcome === "ok");
+      if (workerCall && "handoff" in workerCall) {
+        const requested = result.outcome === "ok";
+        await this.announceHandoff(workerCall.handoff, requested);
+        if (!requested) await this.withdrawUnplayed(executeFn);
         return;
       }
       if (this.repeatsQuestions && requestedDecision) {
@@ -2674,14 +2927,20 @@ export class NativeVoiceCallRoute {
         );
         return;
       }
-      try {
-        this.duplexSession.submitToolResult?.(
-          callId,
-          mainDialogueResult(result),
-        );
-      } catch {
-        // Ignore if session closed while waiting for tool execution.
-      }
+      if (workerCall) {
+        if (result.outcome !== "ok") {
+          this.readbackNotPresented(event.proposal, result);
+          return;
+        }
+      } else
+        try {
+          this.duplexSession.submitToolResult?.(
+            callId,
+            mainDialogueResult(result),
+          );
+        } catch {
+          // Ignore if session closed while waiting for tool execution.
+        }
       if (!isConnectionCurrent()) return;
       if (decision && decision === this.confirmationDecision) {
         this.retireConfirmationInput();
@@ -2723,6 +2982,7 @@ export class NativeVoiceCallRoute {
         this.idleLine = { levels: [], sorted: false };
         this.activeReadbackCancel = readbackCancel;
         this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
+        this.unplayedProposalRef = event.proposal.args.proposal_ref;
         const readbackSignal = AbortSignal.any([
           connection,
           readbackCancel.signal,
@@ -2737,6 +2997,7 @@ export class NativeVoiceCallRoute {
           playbackGeneration: readbackGeneration,
           playbackSequence: readbackSequence,
           onReadbackFrameTransmitted: (frame) => {
+            this.noteVoice(frame.length);
             if (
               this.activeReadbackCancel === readbackCancel &&
               history === this.recentOutput &&
@@ -2779,11 +3040,17 @@ export class NativeVoiceCallRoute {
         // back (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
         const readbackPlayoutBaseline = history.estimatePlayoutStart(0);
         let completed = false;
+        const stopStallCheck = this.guardsSilence
+          ? this.abortStalledReadback(readbackCancel)
+          : undefined;
         try {
-          completed = await this.options.playConfirmationReadback(
-            result,
+          completed = await untilAborted(
+            this.options.playConfirmationReadback(
+              result,
+              readbackSignal,
+              readbackMeta,
+            ),
             readbackSignal,
-            readbackMeta,
           );
           if (completed) {
             const delta = history.reconcilePlayoutBoundary(
@@ -2805,6 +3072,7 @@ export class NativeVoiceCallRoute {
         } catch {
           completed = false;
         } finally {
+          stopStallCheck?.();
           if (this.activeReadbackCancel === readbackCancel) {
             this.activeReadbackCancel = undefined;
             this.armedConfirmationProposalRef = undefined;
@@ -2814,6 +3082,8 @@ export class NativeVoiceCallRoute {
         }
         if (!isConnectionCurrent()) return;
         if (completed) {
+          this.unplayedProposalRef = undefined;
+          this.readbackFailures = undefined;
           // R03 F02: drop any ref that might have raced in right at the
           // tail of playback (e.g. a late, unfiltered provider transcript
           // event arriving the instant `suppressProviderAudioForReadback`
@@ -2867,30 +3137,28 @@ export class NativeVoiceCallRoute {
         if (!this.completedReadback && this.echoReference === reference) {
           this.clearConfirmationReadback();
         }
-        try {
-          this.duplexSession.appendApplicationEvent?.({
-            event_ref: `evt_rb_${randomUUID().slice(0, 10)}`,
-            session_ref: this.options.sessionId,
-            event_sequence: 0,
-            event_type: completed
-              ? "confirmation_readback_completed"
-              : "confirmation_readback_interrupted",
-            public_projection: {
-              proposal_ref: result.data.proposal_ref ?? null,
-              confirmation_id: result.data.confirmation_id ?? null,
-              completed,
-            },
-            occurred_at: new Date().toISOString(),
-          });
-        } catch {
-          // Non-fatal if duplex session closed before event append.
-        }
+        const { reason } = readbackCancel.signal;
+        if (
+          completed ||
+          !this.guardsSilence ||
+          reason === READBACK_CALLER_SPOKE ||
+          reason === READBACK_SUPERSEDED ||
+          !this.dialogueActive ||
+          !this.ownsCall()
+        )
+          this.reportReadback(
+            completed,
+            result.data.proposal_ref ?? null,
+            result.data.confirmation_id ?? null,
+          );
+        else this.readbackFailed(event.proposal.args.proposal_ref);
       }
     };
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
         if (connection.aborted || !isConnectionCurrent()) return;
+        this.toolsEndedAt = Date.now();
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
         this.requestPendingResponse();
       });
@@ -2954,6 +3222,7 @@ export class NativeVoiceCallRoute {
       unclear ||
       (result.outcome === "rejected" &&
         REASKABLE_CONFIRMATION_ERRORS.has(result.error_code ?? ""));
+    if (!retry) this.promptedAt = Date.now();
     try {
       if (this.gemini) this.gemini.submitToolResult(callId, result, !retry);
       // The call is part of the main conversation there and needs its output.
@@ -2978,6 +3247,7 @@ export class NativeVoiceCallRoute {
   }
 
   private relayConfirmationResult(result: VoiceToolExecutionResult): void {
+    this.promptedAt = Date.now();
     try {
       this.duplexSession.relayConfirmationResult?.(result);
       this.speakAfterPrompt();
@@ -2986,20 +3256,344 @@ export class NativeVoiceCallRoute {
     }
   }
 
-  private announceConfirmationHandoff(requested: boolean): void {
+  /** A model that stayed silent is not asked again to tell the caller. */
+  private async announceHandoff(
+    cause: HandoffCause,
+    requested: boolean,
+  ): Promise<void> {
+    if (
+      cause === "silence" &&
+      (await this.speakNotice(
+        requested ? NOTICES.handoffRequested : NOTICES.handoffUnavailable,
+      ))
+    ) {
+      this.unannounced = undefined;
+      return;
+    }
+    this.promptModel(HANDOFFS[cause][requested ? "requested" : "unavailable"]);
+  }
+
+  /** A queued transfer invalidates the confirmation in the API. Without one,
+   * the API would wait for this readback until the proposal expires. Taking it
+   * back can only prevent a confirmation. No caller speech is attributed. */
+  private async withdrawUnplayed(
+    execute: NonNullable<NativeVoiceCallRouteOptions["executeToolCall"]>,
+  ): Promise<void> {
+    const proposalRef = this.unplayedProposalRef;
+    if (!proposalRef) return;
+    this.unplayedProposalRef = undefined;
+    const signal = AbortSignal.any([
+      this.left.signal,
+      AbortSignal.timeout(10_000),
+    ]);
+    await untilAborted(
+      execute(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "reject" },
+        },
+        `readback_withdrawn_${randomUUID()}`,
+        signal,
+        {
+          sourceUtteranceRefs: [],
+          playbackGeneration: this.fence.getGeneration(),
+          playbackSequence: this.readbackPlaybackSeq,
+        },
+      ),
+      signal,
+    ).catch(() => undefined);
+  }
+
+  private reportReadback(
+    completed: boolean,
+    proposalRef: unknown,
+    confirmationId: unknown = null,
+  ): void {
     try {
       this.duplexSession.appendApplicationEvent?.({
-        event_ref: `evt_handoff_${randomUUID().slice(0, 10)}`,
+        event_ref: `evt_rb_${randomUUID().slice(0, 10)}`,
         session_ref: this.options.sessionId,
         event_sequence: 0,
-        event_type: requested
-          ? "confirmation_handoff_requested"
-          : "confirmation_handoff_unavailable",
-        public_projection: {},
+        event_type: completed
+          ? "confirmation_readback_completed"
+          : "confirmation_readback_interrupted",
+        public_projection: {
+          proposal_ref: proposalRef,
+          confirmation_id: confirmationId,
+          completed,
+        },
         occurred_at: new Date().toISOString(),
       });
     } catch {
-      // Never replay a prompt on a replacement connection.
+      // Non-fatal if duplex session closed before event append.
+    }
+  }
+
+  /** Ends a readback once the line has been silent for too long: the synthesis
+   * hangs, the leg takes no packets, its marker or the API answer is lost. */
+  private abortStalledReadback(readback: AbortController): () => void {
+    const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      const left =
+        Math.max(
+          this.lastHeardAt() + CALL_SILENCE_LIMIT_MS,
+          startedAt + MIN_READBACK_START_MS,
+        ) - Date.now();
+      if (left <= 0) readback.abort(READBACK_STALLED);
+      else timer = setTimeout(check, left);
+    };
+    check();
+    return () => clearTimeout(timer);
+  }
+
+  /** The summary was not played in full, and not because the caller spoke.
+   * Present it once more, which arms a new confirmation in the API and retires
+   * this one. After that only a human can take the request further. */
+  private readbackFailed(proposalRef: string): void {
+    if (this.readbackFailures?.proposalRef !== proposalRef)
+      this.readbackFailures = { proposalRef, count: 0 };
+    if (++this.readbackFailures!.count > 1) {
+      this.readbackFailures = undefined;
+      this.handOver("readback");
+      return;
+    }
+    const askedAt = Date.now();
+    if (askedAt - this.lastHeardAt() < READBACK_HOLD_AFTER_MS)
+      return this.presentAgain(proposalRef);
+    // Let the model ask the caller to wait, and let it finish.
+    this.promptModel("confirmation_readback_retrying");
+    const retry: NonNullable<typeof this.readbackRetry> = {
+      proposalRef,
+      timer: undefined,
+    };
+    this.readbackRetry = retry;
+    const check = () => {
+      const now = Date.now();
+      const spoken = this.voiceEnd > askedAt;
+      if (
+        spoken
+          ? (now >= this.voiceEnd && !this.activeResponseId) ||
+            now >= askedAt + 2 * MODEL_REPLY_WAIT_MS
+          : now >= askedAt + MODEL_REPLY_WAIT_MS
+      )
+        this.presentAgain(proposalRef);
+      else retry.timer = setTimeout(check, SILENCE_POLL_MS);
+    };
+    check();
+  }
+
+  private cancelReadbackRetry(): void {
+    clearTimeout(this.readbackRetry?.timer);
+    this.readbackRetry = undefined;
+  }
+
+  private presentAgain(proposalRef: string): void {
+    this.cancelReadbackRetry();
+    const callId = `readback_retry_${randomUUID()}`;
+    this.enqueueToolProposal(
+      {
+        kind: "tool_proposal",
+        responseId: callId,
+        itemId: callId,
+        callId,
+        proposal: {
+          name: "present_confirmation",
+          args: { proposal_ref: proposalRef },
+        },
+      },
+      { retry: true },
+    );
+  }
+
+  private readbackNotPresented(
+    proposal: NativeVoiceToolProposalEvent["proposal"],
+    result: VoiceToolExecutionResult,
+  ): void {
+    if (proposal.name !== "present_confirmation") return;
+    // Only the model can prepare the task again.
+    if (result.error_code === "PROPOSAL_EXPIRED")
+      this.relayConfirmationResult(result);
+    else this.readbackFailed(proposal.args.proposal_ref);
+  }
+
+  private noteVoice(bytes: number): void {
+    this.voiceEnd = Math.max(Date.now(), this.voiceEnd) + bytes / 8;
+  }
+
+  /** The caller can hear the model. Nothing else ends a run of prompts. */
+  private noteModelVoice(bytes: number): void {
+    this.noteVoice(bytes);
+    this.silentPrompts = 0;
+    this.unannounced = undefined;
+  }
+
+  /** The end of our voice, which may lie ahead, or of the caller's. */
+  private lastHeardAt(): number {
+    return Math.max(this.voiceEnd, this.callerSpokeAt);
+  }
+
+  private ownsCall(): boolean {
+    const recovery = this.options.providerRecovery;
+    return (
+      !recovery?.signal.aborted &&
+      recovery?.isPbxAttached?.() !== false &&
+      this.fence.issueAccess(this.options.principalId)?.owner === "ai"
+    );
+  }
+
+  private scheduleSilenceCheck(delay = CALL_SILENCE_LIMIT_MS): void {
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = undefined;
+    if (!this.guardsSilence || this.closed) return;
+    this.silenceTimer = setTimeout(() => {
+      const wait = this.silenceWait();
+      if (!wait) this.breakSilence();
+      this.scheduleSilenceCheck(wait || SILENCE_POLL_MS);
+    }, delay);
+  }
+
+  /** Zero once it is up to this guard to act. It knows no causes, only who is
+   * still at work. Each of those has a deadline of its own. */
+  private silenceWait(): number {
+    const now = Date.now();
+    // Waiting for a human is no failure. Not having been told about it is.
+    if (!this.ownsCall() || (!this.dialogueActive && !this.unannounced))
+      return CALL_SILENCE_LIMIT_MS;
+    const heardAt = this.lastHeardAt();
+    if (now < heardAt + CALL_SILENCE_LIMIT_MS)
+      return heardAt + CALL_SILENCE_LIMIT_MS - now;
+    if (
+      this.activeToolExecutions ||
+      this.suppressProviderAudioForReadback ||
+      this.readbackRetry ||
+      this.notice ||
+      // It repeats the question by itself, unless the model did not ask it.
+      (this.confirmationWatch && !this.silentPrompts) ||
+      (this.callerSegment && !this.callerSegment.signal.aborted) ||
+      (this.confirmationDecision && !this.confirmationDecision.signal.aborted)
+    )
+      return SILENCE_POLL_MS;
+    const latest = heardAt + MAX_SILENCE_DEFERRAL_MS;
+    if (this.queuedVoice && now < latest) return SILENCE_POLL_MS;
+    const promptAt = Math.max(
+      this.promptedAt + MODEL_REPLY_WAIT_MS,
+      Math.min(this.toolsEndedAt + MODEL_REPLY_WAIT_MS, latest),
+    );
+    return Math.max(0, promptAt - now);
+  }
+
+  private breakSilence(): void {
+    if (!this.dialogueActive) {
+      const text = this.unannounced;
+      this.unannounced = undefined;
+      if (text) void this.speakNotice(text);
+      return;
+    }
+    if (!this.isConnected()) {
+      // The model cannot speak. Give the connection one more limit.
+      if (this.heldLine) return this.giveUp();
+      this.heldLine = true;
+      this.promptedAt = Date.now();
+      void this.speakNotice(NOTICES.hold);
+      return;
+    }
+    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
+      this.clearConfirmationReadback();
+      this.stopConfirmationWatch();
+      this.handOver("silence");
+      return;
+    }
+    this.expireStaleReadback();
+    const readback = this.completedReadback;
+    if (readback?.discardNotice) {
+      // Only the question itself may be asked while its answer can confirm.
+      this.retryConfirmation(readback);
+      return;
+    }
+    // Whatever the model says next may be another question.
+    if (readback) this.clearConfirmationReadback();
+    this.stopConfirmationWatch();
+    this.promptModel("call_silent");
+  }
+
+  /** True once the caller heard at least the beginning of it. */
+  private async speakNotice(text: string): Promise<boolean> {
+    const play = this.options.playConfirmationReadback;
+    if (!play) return false;
+    // A 好 after this sentence answers no summary.
+    if (this.completedReadback) this.clearConfirmationReadback();
+    this.notice?.abort();
+    const cancel = new AbortController();
+    this.notice = cancel;
+    const heard = await playNotice(
+      (signal, meta) => play(NOTICE_RESULT, signal, meta),
+      text,
+      AbortSignal.any([cancel.signal, this.left.signal]),
+      {
+        playbackGeneration: this.fence.getGeneration(),
+        playbackSequence: this.readbackPlaybackSeq,
+      },
+      (frame) => {
+        this.noteVoice(frame.length);
+        const history = this.recentOutput;
+        history?.recordSent(
+          "notice",
+          frame,
+          history.estimatePlayoutStart(frame.length),
+        );
+      },
+    );
+    if (this.notice === cancel) this.notice = undefined;
+    return heard;
+  }
+
+  /** The model is lost for good, but the caller is still on the line. */
+  private giveUp(): void {
+    if (this.closed) return;
+    const execute = this.options.executeToolCall;
+    const stranded =
+      this.guardsSilence && this.dialogueActive && this.ownsCall();
+    this.shutDown();
+    if (stranded && execute) void this.handOverStranded(execute);
+  }
+
+  private async handOverStranded(
+    execute: NonNullable<NativeVoiceCallRouteOptions["executeToolCall"]>,
+  ): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      const signal = AbortSignal.any([
+        this.left.signal,
+        AbortSignal.timeout(10_000),
+      ]);
+      const result = await untilAborted(
+        execute(
+          handoffRequest("silence"),
+          `provider_lost_${randomUUID()}`,
+          signal,
+          {
+            sourceUtteranceRefs: [],
+            playbackGeneration: this.fence.getGeneration(),
+            playbackSequence: this.readbackPlaybackSeq,
+          },
+        ),
+        signal,
+      ).catch(() => undefined);
+      // Someone else may have taken the call meanwhile.
+      if (
+        this.left.signal.aborted ||
+        !this.ownsCall() ||
+        result?.error_code === "OWNER_CHANGED"
+      )
+        return;
+      const requested = result?.outcome === "ok";
+      if (!requested) await this.withdrawUnplayed(execute);
+      await this.speakNotice(
+        requested ? NOTICES.handoffRequested : NOTICES.handoffUnavailable,
+      );
+      if (requested || attempt === MAX_STRANDED_HANDOFFS) return;
+      await pause(CALL_SILENCE_LIMIT_MS, this.left.signal);
+      if (this.left.signal.aborted || !this.ownsCall()) return;
     }
   }
 
@@ -3171,8 +3765,16 @@ export class NativeVoiceCallRoute {
   }
 
   close(): void {
+    this.left.abort();
+    this.shutDown();
+  }
+
+  private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = undefined;
+    this.cancelReadbackRetry();
     this.options.providerRecovery?.signal.removeEventListener(
       "abort",
       this.revoke,
@@ -3292,7 +3894,7 @@ export interface NativeVoiceCallBridgeOptions {
   beforeAttach?: (
     sessionId: string,
     bind?: (session: GetSessionResult["session"]) => void,
-  ) => Promise<void | "blocked"> | undefined;
+  ) => Promise<NativeAttachDecision> | undefined;
   providerRecovery?: NativeProviderRecoveryOptions;
   /** Builds this call's own native duplex session. Absent -- the
    * production default in every environment today, since no verified
@@ -3325,6 +3927,10 @@ export interface NativeVoiceCallBridgeOptions {
   expectedCarrierFormat?: string;
 }
 
+/** `blocked`: someone else answers this call. `unreachable`: nobody can tell
+ * who does, so this worker never will. */
+export type NativeAttachDecision = void | "blocked" | "unreachable";
+
 /** Bounded like `ExternalMediaSocket`'s own outbound queue -- inbound
  * audio arriving for a session this bridge has not yet confirmed BOTH
  * `media.ready` and `call.media_attached` for is held (never dropped
@@ -3338,31 +3944,41 @@ export function createPbxNativeAttachGate(
 ): (
   sessionId: string,
   bind?: (session: GetSessionResult["session"]) => void,
-) => Promise<void | "blocked"> {
+) => Promise<NativeAttachDecision> {
   return async (sessionId, bind) => {
-    const ownsMedia = async () => {
+    const checkOwner = async (): Promise<NativeAttachDecision> => {
       const signal = AbortSignal.timeout(6_000);
-      const session = await api
-        .getSession(sessionId, signal)
-        .then((result) => result.session)
-        .catch(() => undefined);
-      if (
-        !signal.aborted &&
-        session?.voiceSessionId === sessionId &&
-        session.controlOwner === "ai" &&
-        session.dialogState !== "closed" &&
-        session.mediaState !== "ended"
-      ) {
-        bind?.({ ...session });
-        return true;
+      // A failed read says nothing about the owner. Ask again until then.
+      for (let delay = 250; ; delay *= 2) {
+        const session = await untilAborted(
+          api.getSession(sessionId, signal),
+          signal,
+        ).then(
+          (result) => result.session,
+          () => undefined,
+        );
+        if (signal.aborted) return "unreachable";
+        if (session) {
+          if (
+            session.voiceSessionId !== sessionId ||
+            session.controlOwner !== "ai" ||
+            session.dialogState === "closed" ||
+            session.mediaState === "ended"
+          )
+            return "blocked";
+          bind?.({ ...session });
+          return;
+        }
+        await pause(delay, signal);
+        if (signal.aborted) return "unreachable";
       }
-      return false;
     };
-    if (!(await ownsMedia())) return "blocked";
+    const refused = await checkOwner();
+    if (refused) return refused;
     const notice = recordingNotice?.(sessionId);
     if (notice) {
       await notice.catch(() => undefined);
-      if (!(await ownsMedia())) return "blocked";
+      return checkOwner();
     }
   };
 }
@@ -3832,6 +4448,7 @@ export function attachNativeVoiceCallBridge(
   const routes = new Map<string, NativeVoiceCallRoute>();
   const pending = new Map<string, PendingAttach>();
   const blocked = new Set<string>();
+  const unanswered = new Map<string, AbortController>();
   const unsubscribe: (() => void)[] = [];
   let closed = false;
 
@@ -3865,6 +4482,7 @@ export function attachNativeVoiceCallBridge(
     // Invalidate the gate and detach before close() can synchronously emit
     // more events. A channel id alone cannot identify the voice session.
     discardPending(sessionId);
+    unanswered.get(sessionId)?.abort();
     const route = routes.get(sessionId);
     routes.delete(sessionId);
     // A closed socket can precede the ARI teardown. Keep the id blocked
@@ -3904,20 +4522,40 @@ export function attachNativeVoiceCallBridge(
     );
   }
 
+  /** Without the API nobody can be asked to take this call. Say so, instead
+   * of leaving the caller on a silent line. */
+  async function apologize(sessionId: string): Promise<void> {
+    const play = options.playConfirmationReadback;
+    if (!play) return;
+    const ended = new AbortController();
+    unanswered.set(sessionId, ended);
+    for (let i = 0; i < MAX_STRANDED_HANDOFFS; i++) {
+      if (closed || ended.signal.aborted || !carrierAttached(sessionId)) break;
+      await playNotice(
+        (signal, meta) => play(sessionId, NOTICE_RESULT, signal, meta),
+        NOTICES.handoffUnavailable,
+        ended.signal,
+      );
+      await pause(CALL_SILENCE_LIMIT_MS, ended.signal);
+    }
+    unanswered.delete(sessionId);
+  }
+
   function finishAttach(
     sessionId: string,
     state: PendingAttach,
-    decision?: void | "blocked",
+    decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
     if (!carrierAttached(sessionId)) return discardPending(sessionId);
     if (
-      decision === "blocked" ||
+      decision ||
       (options.providerRecovery &&
         (!state.binding || options.providerRecovery.signal.aborted))
     ) {
       discardPending(sessionId);
       blocked.add(sessionId);
+      if (decision === "unreachable") void apologize(sessionId);
       return;
     }
     const route = new NativeVoiceCallRoute({
@@ -4065,6 +4703,7 @@ export function attachNativeVoiceCallBridge(
       closed = true;
       for (const remove of unsubscribe) remove();
       for (const sessionId of pending.keys()) discardPending(sessionId);
+      for (const call of unanswered.values()) call.abort();
       for (const route of routes.values()) route.close();
       routes.clear();
       blocked.clear();

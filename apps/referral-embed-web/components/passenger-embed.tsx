@@ -28,6 +28,7 @@ import {
 import Link from "next/link";
 import { ExternalPaymentSim } from "./external-payment-sim";
 import {
+  type CSSProperties,
   type ChangeEvent,
   type ReactNode,
   useEffect,
@@ -618,7 +619,12 @@ function Pill({
       : tone === "success"
         ? { fg: theme.successFg, bg: theme.successBg, bd: theme.successBorder }
         : tone === "warn"
-          ? { fg: theme.warnFg, bg: theme.warnBg, bd: theme.warnBorder }
+          ? {
+              fg: theme.ink2,
+              bg: theme.warnBg,
+              bd: theme.warnBorder,
+              dotColor: theme.warnFg,
+            }
           : tone === "danger"
             ? { fg: theme.dangerFg, bg: theme.dangerBg, bd: theme.dangerBorder }
             : tone === "info"
@@ -651,7 +657,7 @@ function Pill({
             width: 6,
             height: 6,
             borderRadius: 999,
-            background: palette.fg,
+            background: "dotColor" in palette ? palette.dotColor : palette.fg,
             flexShrink: 0,
           }}
         />
@@ -754,7 +760,7 @@ function TokenRow({
           <div
             style={{
               fontSize: 9.5,
-              color: theme.faint,
+              color: theme.muted,
               fontFamily: theme.mono,
             }}
           >
@@ -880,6 +886,7 @@ function EditableField({
       >
         <Icon name={icon} size={15} />
         <input
+          className="referral-embed-input"
           aria-label={label}
           name={name}
           value={value}
@@ -888,17 +895,19 @@ function EditableField({
           type={type}
           inputMode={inputMode}
           autoComplete={autoComplete}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            border: "none",
-            outline: "none",
-            background: "transparent",
-            color: theme.ink,
-            fontFamily: theme.sans,
-            fontSize: 14,
-            padding: "11px 0",
-          }}
+          style={
+            {
+              flex: 1,
+              minWidth: 0,
+              border: "none",
+              background: "transparent",
+              color: theme.ink,
+              fontFamily: theme.sans,
+              fontSize: 14,
+              padding: "11px 0",
+              "--referral-focus-ring": theme.tenantFg,
+            } as CSSProperties & { "--referral-focus-ring": string }
+          }
         />
       </span>
     </label>
@@ -1128,7 +1137,9 @@ function AppShell({
             <Icon name="chevL" size={16} />
           </span>
           <div style={{ flex: 1, lineHeight: 1.2 }}>
-            <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("embed.chrome.title")}</div>
+            <h1 style={{ fontSize: 14.5, fontWeight: 700, margin: 0 }}>
+              {t("embed.chrome.title")}
+            </h1>
             <div style={{ fontSize: 10, opacity: 0.78 }}>
               {context.strings.appName} · {context.strings.displayName}
             </div>
@@ -1140,7 +1151,7 @@ function AppShell({
               gap: 4,
               fontSize: 9.5,
               fontFamily: theme.mono,
-              opacity: 0.78,
+              opacity: 0.9,
               background: "rgba(255,255,255,.14)",
               padding: "4px 8px",
               borderRadius: 999,
@@ -1178,7 +1189,7 @@ function AppShell({
             }}
           />
           <span style={{ fontFamily: theme.mono }}>webview</span>
-          <span style={{ color: theme.faint }}>
+          <span style={{ color: theme.muted }}>
             · embedded · /embed/{context.entry.entrySlug}
           </span>
         </div>
@@ -1534,7 +1545,7 @@ function ConsentScreen({ context }: { context: EmbedContext }) {
                 <span
                   style={{
                     fontSize: 9.5,
-                    color: theme.faint,
+                    color: theme.muted,
                     fontFamily: theme.mono,
                   }}
                 >
@@ -2489,7 +2500,12 @@ function ReferralBookingForm({
                   <div style={{ fontSize: 13.5, fontWeight: 700 }}>
                     {t(`embed.vehicle.${vehicle.code}.name`)}
                   </div>
-                  <div style={{ fontSize: 11, color: theme.muted }}>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: selected ? theme.ink2 : theme.muted,
+                    }}
+                  >
                     {t(`embed.vehicle.${vehicle.code}.note`)}
                   </div>
                 </div>
@@ -3167,7 +3183,7 @@ function TripScreen({
           <span
             style={{
               fontSize: 11,
-              color: theme.faint,
+              color: theme.muted,
               fontFamily: theme.mono,
               minWidth: 0,
               marginLeft: 10,
@@ -3215,7 +3231,7 @@ function TripScreen({
             >
               {trip.etaMin ?? t("referralLive.pending")}
             </div>
-            <div style={{ fontSize: 10, color: theme.muted, marginTop: 3 }}>
+            <div style={{ fontSize: 10, color: theme.ink2, marginTop: 3 }}>
               {t("embed.field.minuteUnit")} ·{" "}
               {t("embed.trip.estimateQualifier")}
             </div>
@@ -3344,7 +3360,7 @@ function TripScreen({
       <div
         style={{
           fontSize: 11,
-          color: theme.faint,
+          color: theme.muted,
           textAlign: "center",
           lineHeight: 1.5,
         }}
@@ -4476,7 +4492,7 @@ function FallbackProgressRail({
                 zIndex: 1,
                 background: done ? theme.primary : theme.surface,
                 border: `2px solid ${done ? theme.primary : theme.line}`,
-                color: done ? theme.surface : theme.faint,
+                color: done ? theme.surface : theme.muted,
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -4616,7 +4632,7 @@ function FallbackTripScreen({
               <div style={{ fontSize: 12.5, color: theme.muted }}>
                 預計上車 · ETA
               </div>
-              <div style={{ fontSize: 11, color: theme.faint }}>
+              <div style={{ fontSize: 11, color: theme.muted }}>
                 估計值，非保證
               </div>
             </div>
@@ -4640,7 +4656,7 @@ function FallbackTripScreen({
               >
                 {fallback.etaMin}
               </div>
-              <div style={{ fontSize: 10, color: theme.muted, marginTop: 3 }}>
+              <div style={{ fontSize: 10, color: theme.ink2, marginTop: 3 }}>
                 分鐘
               </div>
             </div>
@@ -4689,7 +4705,7 @@ function FallbackTripScreen({
       <div
         style={{
           fontSize: 10,
-          color: theme.faint,
+          color: theme.muted,
           textAlign: "center",
           lineHeight: 1.5,
         }}

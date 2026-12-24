@@ -37,6 +37,12 @@ const TIMING_INTERFACE_TO_MODULE = Object.freeze({
   kqueue: "res_timing_kqueue.so",
 });
 
+// Every start of the binary, remote CLI clients included, prints this to stdout
+// before its logger is up when the host has only a loopback interface, as an
+// isolated run does (main/utils.c, ast_set_default_eid).
+const NO_ETHERNET_NOTICE =
+  "No ethernet interface found for seeding global EID. You will have to set it manually.\n";
+
 const BINDABLE_TRANSPORT_TYPES = new Set(["udp", "tcp", "tls"]);
 
 // Module-level so a raw child process (including one already stopped via
@@ -629,7 +635,14 @@ export function createAsteriskDriver(config) {
     ) {
       return { ok: false };
     }
-    return { ok: true, stdout: settled.stdout, waitedMs };
+    const { stdout } = settled;
+    return {
+      ok: true,
+      stdout: stdout.startsWith(NO_ETHERNET_NOTICE)
+        ? stdout.slice(NO_ETHERNET_NOTICE.length)
+        : stdout,
+      waitedMs,
+    };
   }
 
   function spawn(authorizedIdentity) {

@@ -1,5 +1,15 @@
-import { ForbiddenException, ConflictException, NotFoundException } from "@nestjs/common";
-import { describe, beforeEach, it, expect } from "vitest";
+import {
+  ForbiddenException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common";
+import { randomUUID } from "node:crypto";
+
+import { afterEach, describe, beforeEach, it, expect, vi } from "vitest";
+
+import { OPS_JOB_ROLES, type IdentityContext } from "@drts/contracts";
+
+import { DatabaseService } from "../../src/common/db";
 
 import { AccessReviewService } from "../../src/modules/identity/access-review.service";
 import { AccessReviewController } from "../../src/modules/identity/access-review.controller";
@@ -15,7 +25,11 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
   beforeEach(() => {
     identityRepo = new IdentityRepository();
     securityEventsService = new SecurityEventsService();
-    service = new AccessReviewService(identityRepo, undefined, securityEventsService);
+    service = new AccessReviewService(
+      identityRepo,
+      undefined,
+      securityEventsService,
+    );
     controller = new AccessReviewController(service);
 
     // Seed test principal and membership into fallback repository
@@ -255,7 +269,10 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
       expect(summary.overdueItemCount).toBeGreaterThanOrEqual(1);
       expect(summary.remediatedItemCount).toBeGreaterThanOrEqual(1);
 
-      const detail = await service.getCampaign(campaign.campaignId, actor as any);
+      const detail = await service.getCampaign(
+        campaign.campaignId,
+        actor as any,
+      );
       expect(detail.campaign.status).toBe("overdue");
       expect(detail.items[0].status).toBe("removed");
       expect(detail.items[0].sessionRevoked).toBe(true);
@@ -312,7 +329,9 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
         actor as any,
       );
 
-      const item = items.find((i) => i.targetPrincipalId === targetPrincipalId)!;
+      const item = items.find(
+        (i) => i.targetPrincipalId === targetPrincipalId,
+      )!;
 
       await service.decideReviewItem(
         item.reviewId,
@@ -328,11 +347,16 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
       );
 
       // Verify session was revoked in identity repository
-      const targetSessions = await identityRepo.listSessionsByPrincipal(targetPrincipalId);
-      const revokedSession = targetSessions.find((s) => s.sessionId === session.sessionId);
+      const targetSessions =
+        await identityRepo.listSessionsByPrincipal(targetPrincipalId);
+      const revokedSession = targetSessions.find(
+        (s) => s.sessionId === session.sessionId,
+      );
       expect(revokedSession).toBeDefined();
       expect(revokedSession?.status).toBe("revoked");
-      expect(revokedSession?.revokeReason).toContain("ACCESS_REVIEW_REVOCATION");
+      expect(revokedSession?.revokeReason).toContain(
+        "ACCESS_REVIEW_REVOCATION",
+      );
     });
   });
 
@@ -385,5 +409,254 @@ describe("Privileged Access Review Campaigns Integration Tests (IAM-GOV-001)", (
       expect(record.afterState).toBeDefined();
       expect(record.createdAt).toBeDefined();
     });
+  });
+});
+
+// ACCESS-REVIEW-OPS-REALM-LISTING-20261224: with DATABASE_URL the service must
+// read iam.identity_memberships / iam.identity_role_bindings (the repository's
+// in-memory maps stay empty in that mode). Runs against real Postgres; it
+// fails (does not skip) when DATABASE_URL is missing.
+describe("Access review campaign listing against real Postgres (operations realm)", () => {
+  const DATABASE_URL = process.env.DATABASE_URL;
+  const runId = randomUUID().replace(/-/g, "").slice(0, 12);
+  const PAST = "2026-01-01T00:00:00.000Z";
+  const actor = {
+    actorType: "platform_admin",
+    actorId: "x",
+    realm: "platform",
+    tenantId: null,
+  } as unknown as IdentityContext;
+  const databases: DatabaseService[] = [];
+  const principalIds: string[] = [];
+  const campaignIds: string[] = [];
+  const tenantsToClean: string[] = [];
+
+  afterEach(async () => {
+    const cleanup = new DatabaseService();
+    try {
+      if (campaignIds.length) {
+        await cleanup.query(
+          `DELETE FROM iam.access_review_campaigns WHERE campaign_id = ANY($1::text[])`,
+          [campaignIds],
+        );
+      }
+      if (principalIds.length) {
+        await cleanup.query(
+          `DELETE FROM iam.identity_role_bindings WHERE membership_id IN (SELECT membership_id FROM iam.identity_memberships WHERE principal_id = ANY($1::text[]))`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_memberships WHERE principal_id = ANY($1::text[])`,
+          [principalIds],
+        );
+        await cleanup.query(
+          `DELETE FROM iam.identity_principals WHERE principal_id = ANY($1::text[])`,
+          [principalIds],
+        );
+      }
+    } finally {
+      campaignIds.length = 0;
+      principalIds.length = 0;
+      tenantsToClean.length = 0;
+      await cleanup.onModuleDestroy();
+      for (const db of databases.splice(0)) {
+        await db.onModuleDestroy();
+      }
+    }
+  });
+
+  function setup() {
+    const db = new DatabaseService();
+    databases.push(db);
+    const repo = new IdentityRepository(db);
+    const service = new AccessReviewService(repo, db);
+    return { db, repo, service };
+  }
+
+  async function seed(
+    repo: IdentityRepository,
+    key: string,
+    realm: string,
+    roles: Array<[string, string?, (string | null)?]>,
+    opts: { status?: string; tenantId?: string | null } = {},
+  ) {
+    const principalId = `p_${runId}_${key}`;
+    const membershipId = `m_${runId}_${key}`;
+    principalIds.push(principalId);
+    await repo.ensurePrincipalRecord({
+      principalId,
+      sourceRef: `src_p_${runId}_${key}`,
+      issuer: "test_issuer",
+      subject: `sub_${principalId}`,
+      principalType: "human",
+      email: `${principalId}@example.com`,
+      emailVerified: true,
+      displayName: key,
+      status: "active",
+      createdAt: PAST,
+      updatedAt: PAST,
+    } as never);
+    await repo.ensureMembershipRecord({
+      membershipId,
+      sourceRef: `src_m_${runId}_${key}`,
+      principalId,
+      realm,
+      scopeRef: realm === "ops" ? `ops:${runId}` : `${realm}:${runId}`,
+      tenantId: opts.tenantId ?? null,
+      partnerId: null,
+      status: opts.status ?? "active",
+      invitedByPrincipalId: null,
+      invitationId: null,
+      createdAt: PAST,
+      updatedAt: PAST,
+    } as never);
+    for (const [roleCode, validFrom, validTo] of roles) {
+      await repo.ensureRoleBindingRecord({
+        roleBindingId: `${membershipId}:${roleCode}`,
+        sourceRef: `src_b_${membershipId}:${roleCode}`,
+        membershipId,
+        roleCode,
+        grantedByPrincipalId: null,
+        approvalId: null,
+        validFrom: validFrom ?? PAST,
+        validTo: validTo ?? null,
+        createdAt: PAST,
+        updatedAt: PAST,
+      } as never);
+    }
+    return { principalId, membershipId };
+  }
+
+  const reviewerOf = async (repo: IdentityRepository) =>
+    (await seed(repo, "reviewer", "platform", [["platform_admin"]]))
+      .principalId;
+
+  it("requires DATABASE_URL for Postgres integration tests", () => {
+    expect(DATABASE_URL).toBeTruthy();
+  });
+
+  it("lists one persisted item per effective Ops role, excluding other realms, expired, future and inactive", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, service } = setup();
+    const reviewerId = await reviewerOf(repo);
+    const ops = await seed(repo, "ops", "ops", [
+      ["ops_user"],
+      ...OPS_JOB_ROLES.map((r): [string] => [r]),
+      ["expired_role", PAST, "2026-01-02T00:00:00.000Z"],
+      ["future_role", "2999-01-01T00:00:00.000Z"],
+    ]);
+    await seed(repo, "tenant", "tenant", [["tenant_admin"]]);
+    await seed(repo, "platform", "platform", [["platform_admin"]]);
+    await seed(repo, "suspended", "ops", [["ops_user"]], {
+      status: "suspended",
+    });
+
+    const { campaign, items } = await service.createCampaign(
+      {
+        title: "Ops review",
+        realm: "operations",
+        reviewerPrincipalId: reviewerId,
+        deadlineAt: "2999-01-01T00:00:00.000Z",
+      } as never,
+      actor,
+    );
+    campaignIds.push(campaign.campaignId);
+    expect(campaign.realm).toBe("operations");
+
+    const expectedRoles = ["ops_user", ...OPS_JOB_ROLES].sort();
+    const mine = items.filter((i) => i.targetPrincipalId === ops.principalId);
+    expect(mine.map((i) => i.roleCode).sort()).toEqual(expectedRoles);
+    expect(mine.map((i) => i.roleBindingId).sort()).toEqual(
+      expectedRoles.map((r) => `${ops.membershipId}:${r}`).sort(),
+    );
+    const fixtureItems = items.filter((i) =>
+      i.targetPrincipalId.startsWith(`p_${runId}_`),
+    );
+    expect(fixtureItems).toHaveLength(expectedRoles.length);
+
+    const persisted = await db.query<{
+      target_principal_id: string;
+      role_code: string;
+      role_binding_id: string | null;
+    }>(
+      `SELECT target_principal_id, role_code, role_binding_id FROM iam.access_review_items WHERE campaign_id = $1`,
+      [campaign.campaignId],
+    );
+    expect(persisted.rows).toHaveLength(items.length);
+    expect(
+      persisted.rows
+        .filter((r) => r.target_principal_id === ops.principalId)
+        .map((r) => r.role_code)
+        .sort(),
+    ).toEqual(expectedRoles);
+    const row = await db.query<{ realm: string }>(
+      `SELECT realm FROM iam.access_review_campaigns WHERE campaign_id = $1`,
+      [campaign.campaignId],
+    );
+    expect(row.rows[0]?.realm).toBe("operations");
+
+    // Readable back through the service.
+    const read = await service.getCampaign(campaign.campaignId, actor);
+    expect(
+      read.items.filter((i) => i.targetPrincipalId === ops.principalId),
+    ).toHaveLength(expectedRoles.length);
+  });
+
+  it("creates zero items and auto_revoke revokes nobody when nobody is in scope", async () => {
+    expect(DATABASE_URL).toBeTruthy();
+    const { db, repo, service } = setup();
+    const reviewerId = await reviewerOf(repo);
+    const other = await seed(repo, "other", "tenant", [["tenant_admin"]], {
+      tenantId: `tenant_${runId}`,
+    });
+    const revoke = vi.spyOn(repo, "revokeSessionsForPrincipal");
+
+    // A tenant with no members yields exactly zero items (no principal fallback).
+    const { campaign, items } = await service.createCampaign(
+      {
+        title: "Empty scope",
+        realm: "tenant",
+        tenantId: `tenant_empty_${runId}`,
+        reviewerPrincipalId: reviewerId,
+        deadlineAt: "2999-01-01T00:00:00.000Z",
+        overduePolicy: "auto_revoke",
+      } as never,
+      actor,
+    );
+    campaignIds.push(campaign.campaignId);
+    expect(items).toEqual([]);
+
+    // Operations scope with only out-of-scope fixtures: none of them is listed.
+    const ops = await service.createCampaign(
+      {
+        title: "Ops no fixtures",
+        realm: "operations",
+        reviewerPrincipalId: reviewerId,
+        deadlineAt: "2999-01-01T00:00:00.000Z",
+        overduePolicy: "auto_revoke",
+      } as never,
+      actor,
+    );
+    campaignIds.push(ops.campaign.campaignId);
+    expect(
+      ops.items.some((i) => i.targetPrincipalId.startsWith(`p_${runId}_`)),
+    ).toBe(false);
+
+    // Force both campaigns overdue and sweep.
+    await db.query(
+      `UPDATE iam.access_review_campaigns SET deadline_at = NOW() - interval '1 day' WHERE campaign_id = ANY($1::text[])`,
+      [[campaign.campaignId, ops.campaign.campaignId]],
+    );
+    await service.evaluateOverdueCampaigns();
+    expect(revoke).not.toHaveBeenCalledWith(
+      other.principalId,
+      expect.anything(),
+      expect.anything(),
+    );
+    const count = await db.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM iam.access_review_items WHERE campaign_id = $1`,
+      [campaign.campaignId],
+    );
+    expect(count.rows[0]?.n).toBe("0");
   });
 });
