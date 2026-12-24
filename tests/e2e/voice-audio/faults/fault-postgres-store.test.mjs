@@ -431,16 +431,19 @@ test("a store that never answers is a timeout, and its late grant cannot dispatc
 
 test("each connection bounds connecting, waiting and running on the server", async (t) => {
   const db = postgres(t);
-  const settings = [];
+  const pools = [];
   const { query } = Pool.prototype;
   t.mock.method(Pool.prototype, "query", function (...args) {
-    settings.push(this.options);
+    pools.push(this);
     return query.apply(this, args);
   });
   const store = await openFaultStore(run, { timeoutMs: 321 });
   await store.read("key");
-  assert.equal(settings.length, 3);
-  for (const options of settings) {
+  assert.equal(pools.length, 3);
+  for (const pool of pools) {
+    // Without a listener, losing an idle connection would end the process.
+    assert.equal(pool.emit("error", new Error("idle connection lost")), true);
+    const { options } = pool;
     assert.equal(options.connectionTimeoutMillis, 321);
     assert.equal(options.query_timeout, 321);
     assert.equal(options.statement_timeout, 321);
@@ -649,6 +652,18 @@ test("now is synchronous, never ahead of the database and never behind a reading
   await store.read("key");
   assert.equal(store.now(), epochMs + 37);
 
+  // A local clock that runs slow cannot place a confirmed write in the future.
+  db.atMs += 5;
+  assert.equal(store.now(), epochMs + 37);
+  await store.claim({
+    key: "stop",
+    claimId: randomUUID(),
+    trigger: scheduleOne("hangup"),
+    atMs: store.now(),
+    action: "cancelled",
+  });
+  assert.equal(store.now(), epochMs + 42);
+
   // An older reply that arrives last must not move the clock back.
   const release = Promise.withResolvers();
   db.around = async (_name, execute) => {
@@ -663,7 +678,7 @@ test("now is synchronous, never ahead of the database and never behind a reading
   await store.read("key");
   release.resolve();
   await slow;
-  assert.equal(store.now(), epochMs + 47);
+  assert.equal(store.now(), epochMs + 52);
 
   // A local clock that runs fast is corrected by the next reading.
   db.localMs += 100;
