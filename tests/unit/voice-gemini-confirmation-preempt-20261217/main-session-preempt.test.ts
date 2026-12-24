@@ -689,7 +689,9 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
 
   function prompts(primary: Wire) {
     return primary.sent.flatMap(({ clientContent }) => {
-      const content = clientContent as { turnComplete?: boolean } | undefined;
+      const content = clientContent as
+        | { turnComplete?: boolean; turns?: unknown }
+        | undefined;
       return content?.turnComplete ? [content] : [];
     });
   }

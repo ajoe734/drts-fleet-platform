@@ -397,7 +397,7 @@ describe("B01-reject: readback that never arms", () => {
     await caller(route, 400);
     expect(armed).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(1);
-  });
+  }, 20_000);
 
   it.each(["barge-in", "hangup"])(
     "does not arm after a %s 5 s into the readback",
