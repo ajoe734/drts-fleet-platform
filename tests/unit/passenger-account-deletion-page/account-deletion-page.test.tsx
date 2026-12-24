@@ -36,13 +36,15 @@ describe("AccountDeletionPage", () => {
     expect(text).toContain("確認刪除帳號");
     expect(text).toContain("保留帳號");
     expect(text).toContain("確定刪除帳號");
-    expect(text).toContain("/account");
+    expect(text).toContain("自動回到「我的帳號」");
+    expect(text).not.toContain("（/account）");
+    expect(text).not.toContain("導向叫車首頁");
 
     expect(
       screen
         .getByRole("link", { name: t("accountDeletionGoLogin") })
         .getAttribute("href"),
-    ).toBe("/login");
+    ).toBe("/login?returnTo=account");
     expect(
       screen
         .getByRole("link", { name: t("accountDeletionGoAccount") })

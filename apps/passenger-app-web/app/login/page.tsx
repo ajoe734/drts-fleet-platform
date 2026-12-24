@@ -1,17 +1,24 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import type { AuthProvider } from "@drts/passenger-client";
 import { createAuthClient } from "../../lib/auth/client";
 import { redirectToProvider } from "../../lib/auth/navigation";
 import { authError } from "../../lib/auth/otp-state";
+import {
+  clearAuthReturnTarget,
+  consumeAuthReturnPath,
+  readAuthReturnTarget,
+  saveAuthReturnTarget,
+} from "../../lib/auth/return-path";
 import { providerLabel, t } from "../../lib/auth/translations";
 import { AuthScreen, AuthAlert, P5Btn, P5 } from "../../components/auth/ui";
 import { OtpFlow } from "../../components/auth/otp-flow";
 import { ConsentGate } from "../../components/auth/consent-gate";
 
-export default function LoginPage() {
+function LoginContent() {
   const router = useRouter();
+  const search = useSearchParams();
   const [client] = useState(createAuthClient);
   const [providers, setProviders] = useState<AuthProvider[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -31,9 +38,15 @@ export default function LoginPage() {
     }
   }, [client]);
   useEffect(() => {
+    clearAuthReturnTarget();
+  }, []);
+  useEffect(() => {
     void load();
   }, [load]);
-  const accepted = useCallback(() => router.push("/"), [router]);
+  const accepted = useCallback(
+    () => router.push(consumeAuthReturnPath(search)),
+    [router, search],
+  );
   const oauth = async (provider: "google" | "facebook" | "line") => {
     if (busy.current || !providers.includes(provider)) return;
     busy.current = true;
@@ -45,8 +58,10 @@ export default function LoginPage() {
         redirectUri: `${window.location.origin}/auth/callback/${provider}`,
         purpose: "login",
       });
+      saveAuthReturnTarget(readAuthReturnTarget(search));
       redirectToProvider(response.authUrl);
     } catch (err) {
+      clearAuthReturnTarget();
       setError(authError(err));
       setRedirecting(null);
     } finally {
@@ -59,6 +74,7 @@ export default function LoginPage() {
         client={client}
         onAccepted={accepted}
         onRefused={() => {
+          clearAuthReturnTarget();
           setConsent(false);
           setMethod(null);
         }}
@@ -160,5 +176,19 @@ export default function LoginPage() {
         </>
       )}
     </AuthScreen>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <AuthScreen title={t("login")} entry>
+          <div role="status">{t("load")}</div>
+        </AuthScreen>
+      }
+    >
+      <LoginContent />
+    </Suspense>
   );
 }

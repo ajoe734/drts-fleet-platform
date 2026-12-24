@@ -97,7 +97,7 @@ const zhTW = {
   accountDeletionWebStep1:
     "點選下方「前往登入」，以您原本綁定的登入方式完成登入。",
   accountDeletionWebStep2:
-    "登入完成後系統會先導向叫車首頁；請接著前往「我的帳號」（/account），或回到本頁點選「前往我的帳號」。",
+    "登入並完成條款同意後，系統會自動回到「我的帳號」；若您已在瀏覽器登入，也可直接點選下方「前往我的帳號」。",
   accountDeletionWebStep3:
     "在「我的帳號」頁面最下方點選「刪除帳號」，閱讀說明後點選「確定刪除帳號」（亦可點選「取消」放棄操作）。",
   accountDeletionActionsTitle: "線上申請入口與客服協助",
