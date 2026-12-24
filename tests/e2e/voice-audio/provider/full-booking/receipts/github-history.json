@@ -310,6 +310,16 @@
       "headSha": "e5f1f576deb84f389dda65fe25b93ac4ffe7d5c4",
       "number": 31,
       "status": "completed"
+    },
+    {
+      "attempt": 1,
+      "conclusion": "failure",
+      "databaseId": 51658563376,
+      "event": "pull_request",
+      "headBranch": "claude2/voice-e2e-live-provider-001-dev-4",
+      "headSha": "401dba376f0864f2264e7dc1635da897465bee5f",
+      "number": 32,
+      "status": "completed"
     }
   ],
   "jobs": {

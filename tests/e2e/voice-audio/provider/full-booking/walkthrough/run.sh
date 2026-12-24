@@ -36,8 +36,8 @@ timeout --kill-after 10s 900s docker run --name "$name" --init \
   --tmpfs /ram:mode=1777,size=2g --env TMPDIR=/ram \
   --env PROJECT=drts-dev-devcc-20260825 --env REGION=us-central1 \
   --env RUNTIME_SA=walkthrough@drts-dev-devcc-20260825.iam.gserviceaccount.com \
-  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=29 \
-  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4390569}" \
+  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=33 \
+  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4493165}" \
   --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
   --env "WALKTHROUGH_RECEIPT=${WALKTHROUGH_RECEIPT:-}" \
   --env "WALKTHROUGH_TRANSCRIPT=${WALKTHROUGH_TRANSCRIPT:-}" \

@@ -9,7 +9,7 @@ import {
   ulawToPcm16Le,
 } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { callerProcess, recognize } from "../caller.mjs";
-import { answerQuestion, callerVoices } from "../policy.mjs";
+import { answerQuestion } from "../policy.mjs";
 import { heardText, scriptsFrom } from "./receipt-script.mjs";
 import { identityPort, receiptFile, speech, speechFolder } from "./shared.mjs";
 
@@ -38,11 +38,16 @@ const convert = (args, input) =>
 const questions = lines.filter(([, { answer }]) => answer);
 const synthesizer = callerProcess(python);
 const clips = {};
-// The other speaker. The worker drops an answer that sounds like what it played.
+// Only the caller's own synthesizer is understood well enough. The worker drops
+// an answer that it cannot tell from what it has played, and after a question
+// from about half of this synthesizer's other speakers it dropped the caller's
+// refusal. After this one it never did. What the real model's voice does to an
+// answer, only a real call can show. See the README.
+const asker = 52;
 for (const [name, { text }] of questions)
   clips[name] = await synthesizer.ask({
     text,
-    speaker: callerVoices.B,
+    speaker: asker,
     speed: 1,
     edges: false,
   });
@@ -50,12 +55,8 @@ synthesizer.stop();
 for (const [name, { text, answer, given }] of lines) {
   let pcm;
   if (answer) {
-    // Only the caller's own synthesizer is understood well enough. Higher than
-    // the caller: the worker drops an answer that it cannot tell from anything
-    // it has played on this call. At 6800 the pickup question alone made it
-    // drop every refusal.
     pcm = convert(
-      "-f wav -i - -ac 1 -f s16le -ar 24000 -af asetrate=9600,aresample=24000,atempo=0.83333",
+      "-f wav -i - -ac 1 -f s16le -ar 24000",
       encodeWavPcm16(ulawToPcm16Le(Buffer.from(clips[name], "base64"))),
     );
     // The caller must take each question for the one that is meant.

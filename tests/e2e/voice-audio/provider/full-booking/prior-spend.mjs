@@ -52,9 +52,9 @@ function hasNoSpendEvidence(jobs) {
 // a copy of those bytes, taken from a download made before expiry. A row
 // without one must still prove from GitHub's job data that no job was created.
 const authorized = Object.freeze({
-  number: 32,
+  number: 33,
   branch: "claude2/voice-e2e-live-provider-001-dev-4",
-  micros: 4_462_085,
+  micros: 4_493_165,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -319,6 +319,15 @@ const pinnedRuns = Object.freeze([
     conclusion: "failure",
     micros: 42099,
     receipt: "8d0b7039f71c685a24d2c6cfc24419fc9693f393153fbc76b8711f1400e56a46",
+  },
+  {
+    number: 32,
+    id: 51658563376,
+    sha: "401dba376f0864f2264e7dc1635da897465bee5f",
+    owner: "claude2",
+    conclusion: "failure",
+    micros: 31080,
+    receipt: "87f09966a62e5539a51ce1d5aec7bfad6d6c4acc017676f6c33cec855c5c4c31",
   },
 ]);
 

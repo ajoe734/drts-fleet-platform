@@ -33,7 +33,7 @@ export const nativeVoiceEnvironment = Object.freeze({
 // The committed choice of what a push runs. "transcription_probe" only asks
 // isolated judgments what they heard: no call, no booking, no database read,
 // and never a passed receipt. "full_booking" places both calls below.
-export const runMode = "transcription_probe";
+export const runMode = "full_booking";
 export const cases = Object.freeze(["B01", "B01-reject"]);
 export const maxCallMs = 235_000;
 export const maxTurns = 10;
