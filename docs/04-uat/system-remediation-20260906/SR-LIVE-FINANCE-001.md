@@ -38,12 +38,14 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 **工作目錄路徑的限制**：Playwright 用絕對路徑比對 `sr-live-finance-001`。工作目錄名稱若含這段文字（例如本卡的 worker 目錄），整個目錄的 spec 都會被選中，其他任務的 spec 在載入時就失敗，結果是 0 個案例。這種目錄請改用較精確的篩選字串 `sr-live-finance-001/live-finance.spec.ts`。
 
+**證據檔不可提交到版本庫**：在 GitHub Actions 的 PR 上執行時，Playwright 會把整份 PR 差異（最多 100,000 字元）寫進 JSON 報告的 `config.metadata.gitDiff`。證據檔若在 PR 裡，內容就會出現在報告中。
+
 **為何使用子程序**：`evidence.ts` 會載入 `payment-method.service.ts`。共用設定直接載入時，實際錯誤是 `Decorators cannot be used to decorate parameters. (40:4)`。因此 spec 以 tsx 子程序執行 `load-evidence.ts`，共用設定沒有修改。子程序若當掉，案例會以 `loader_process_failed` 失敗，不會被當成缺件。
 
 ## 3. 檢查結果
 
 - 基準：`origin/dev` `b92928433b229c2abcfcfc9257ff067a97c6010e`
-- 程式碼提交：`b9c2bff0922d4a497477e9a0d8d5b9c7957e38ad`。其後的提交只加入本文件，最終候選 SHA 以交審紀錄為準
+- 程式碼提交：`b9c2bff0922d4a497477e9a0d8d5b9c7957e38ad`。下表是這個版本的結果。其後的程式變更只有第 3.1 節的測試修正，最終候選 SHA 以交審紀錄為準
 - 環境：開發 VM，Node v22.23.2，2026-12-24。下表前三列在路徑不含任務名的獨立 checkout 執行，並把 `PLAYWRIGHT_BROWSERS_PATH` 指到不存在的目錄，確認不需要瀏覽器；該 checkout 也沒有 `packages/contracts/dist`
 
 | 指令                                                                                           | 輸入         | 結果                                              | 退出碼 |
@@ -72,6 +74,19 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 | 只通過離線關聯               | 四個案例都失敗，狀態 `offline_correlation_only`                 |
 
 另外暫時改壞程式三次，確認測試會失敗，之後已還原：改用證據檔內的 SHA（2 個測試失敗）、缺件時略過（1 個失敗）、把離線關聯當成通過（1 個失敗）。
+
+### 3.1 首個候選的 CI 失敗與修正
+
+| 項目     | 內容                                                                                                                                                                                                        |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 失敗     | 候選 `6826a6ec3ed62e38ec153a9a9914333058e9e834`，run `51528710541`，Unit tests shard 3/4（job `159255992673`）。`load-evidence.test.ts` 的三個入口案例失敗，同一次執行的其他測試檔都沒有失敗                |
+| 原因     | 測試檢查「輸出不得含某字串」，而 CI 的 JSON 報告附帶 PR 差異，差異裡有本測試自己的假資料。不是證據內容外洩，也不是偶發                                                                                      |
+| 重現     | 在獨立複本以 `GITHUB_ACTIONS=true` 與同格式的 PR 事件檔執行舊候選，同樣三個案例失敗                                                                                                                         |
+| 修正     | `e4d0e6ac9dc700a97322292795cbb103e4dc5087`：測試啟動的子程序不帶 `GITHUB_ACTIONS`，因此沒有 PR 差異，也不會執行 `git fetch`。輸出仍整份比對，另加斷言確認報告沒有 `gitDiff`。只改測試檔，入口與載入程式未改 |
+| 修正後   | 同一個模擬 CI 環境：`load-evidence.test.ts` 16 通過、`evidence.test.ts` 141 通過；本卡指令 4 失敗、0 略過、退出碼 1，只列代碼；eslint 與窄範圍型別檢查無錯誤                                                |
+| 反向檢查 | 讓 spec 印出證據檔內容，外洩案例失敗；拿掉這次修正，新斷言失敗。兩者都已還原                                                                                                                                |
+
+重現與修正後的輸出在開發 VM 的 `.local/sr-live-finance-001-dev-2-20261224/ci-fix/`。
 
 ## 4. 證據現況
 
