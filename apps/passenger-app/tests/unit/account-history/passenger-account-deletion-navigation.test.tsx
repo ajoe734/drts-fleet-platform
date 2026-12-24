@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   FetchOptions,
   FetchResponse,
+  NativePassengerPushRegistration,
   NativePassengerTokenPair,
 } from "@drts/passenger-client";
 vi.mock("react-native", () => ({
@@ -60,17 +61,30 @@ const accountB = {
 async function flush() {
   for (let i = 0; i < 40; ++i) await Promise.resolve();
 }
+const PUSH_APP_ID = "tw.smarttransport.passenger.fixture";
 function setup(
   deleteReply: { status: number; body: unknown } = {
     status: 200,
     body: { data: { success: true } },
   },
+  options: { withPush?: boolean } = {},
 ) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
   let stored: NativePassengerTokenPair | null = { ...PAIR };
+  let pushRecord: NativePassengerPushRegistration | null = null;
+  let deviceSeq = 0;
+  let unregisterConfirmed = true;
   let failClearRemaining = 0;
   const calls: string[] = [];
+  const pushRegisters: Array<{
+    authorization: string | undefined;
+    body: Record<string, unknown>;
+  }> = [];
+  const pushUnregisters: Array<{
+    url: string;
+    authorization: string | undefined;
+  }> = [];
   const store = {
     read: vi.fn(async () => stored),
     write: vi.fn(async (v: NativePassengerTokenPair) => {
@@ -84,7 +98,36 @@ function setup(
       stored = null;
     }),
   };
+  const pushStore = {
+    read: vi.fn(async () => (pushRecord ? { ...pushRecord } : null)),
+    write: vi.fn(async (v: NativePassengerPushRegistration) => {
+      pushRecord = { ...v };
+    }),
+    clear: vi.fn(async () => {
+      pushRecord = null;
+    }),
+  };
   const fetchFn = async (url: string, options?: FetchOptions) => {
+    if (url.endsWith("/push-devices") && options?.method === "POST") {
+      const body =
+        typeof options.body === "string"
+          ? (JSON.parse(options.body) as Record<string, unknown>)
+          : {};
+      pushRegisters.push({
+        authorization: options.headers?.Authorization,
+        body,
+      });
+      return reply(200, {
+        data: { deviceId: `fixture-device-${++deviceSeq}` },
+      });
+    }
+    if (url.includes("/push-devices/") && options?.method === "DELETE") {
+      pushUnregisters.push({
+        url,
+        authorization: options.headers?.Authorization,
+      });
+      return reply(200, { data: { success: unregisterConfirmed } });
+    }
     if (url.endsWith("/me") && options?.method === "DELETE") {
       calls.push("DELETE");
       await gate;
@@ -125,25 +168,64 @@ function setup(
       return reply(404, { error: { code: "not_found" } });
     return reply(404, { error: { code: "not_found" } });
   };
-  const runtime = new NativePassengerRuntime({
-    baseUrl: BASE,
-    mode: "demo",
-    callbackUri: "drtspassenger://auth/callback",
-    fetchFn,
-    store,
-    browser: { status: "unavailable" },
-    paymentFields: { status: "unavailable" },
-    paymentBrowser: { status: "unavailable" },
-    bookingMap: { status: "unavailable" },
-    newRequestId: () => "fixture-request",
-    now: () => Date.parse("2026-10-14T16:00:00.000Z"),
-  });
+  const createRuntime = () =>
+    new NativePassengerRuntime({
+      baseUrl: BASE,
+      mode: "demo",
+      callbackUri: "drtspassenger://auth/callback",
+      fetchFn,
+      store,
+      browser: { status: "unavailable" },
+      paymentFields: { status: "unavailable" },
+      paymentBrowser: { status: "unavailable" },
+      bookingMap: { status: "unavailable" },
+      ...(options.withPush
+        ? {
+            notifications: {
+              status: "ready" as const,
+              enabled: true,
+              platform: "ios" as const,
+              appId: PUSH_APP_ID,
+              appVersion: "1.0.0",
+              notificationConsentVersion: "2026-10-14",
+              fcm: {
+                status: "available" as const,
+                getToken: async () => ({
+                  provider: "fcm_v1" as const,
+                  token: "fixture-fcm-token-1",
+                }),
+                onTokenChanged: () => () => {},
+              },
+              permission: {
+                getStatus: async () => "granted" as const,
+                request: async () => "granted" as const,
+                subscribe: () => () => {},
+              },
+              clicks: {
+                subscribe: () => () => {},
+              },
+              store: pushStore,
+            },
+          }
+        : {}),
+      newRequestId: () => "fixture-request",
+      now: () => Date.parse("2026-10-14T16:00:00.000Z"),
+    });
+  const runtime = createRuntime();
   return {
     runtime,
+    createRuntime,
     store,
+    pushStore,
     calls,
+    pushRegisters,
+    pushUnregisters,
     release: () => release(),
     stored: () => stored,
+    pushStored: () => (pushRecord ? { ...pushRecord } : null),
+    setUnregisterConfirmed: (value: boolean) => {
+      unregisterConfirmed = value;
+    },
     failClear: () => {
       failClearRemaining = Number.POSITIVE_INFINITY;
     },
@@ -151,6 +233,13 @@ function setup(
       failClearRemaining = 1;
     },
   };
+}
+async function unmountApp(r: any) {
+  await act(() => {
+    r.unmount();
+  });
+  const index = rendered.indexOf(r);
+  if (index >= 0) rendered.splice(index, 1);
 }
 async function mount(runtime: NativePassengerRuntime) {
   let r: any;
@@ -272,6 +361,70 @@ describe.each([
       expect(s.stored()).toEqual(PAIR);
       expect(s.runtime.getSnapshot().phase).toBe("active");
       expect(present(r, "app-login")).toBe(false);
+    });
+
+    it("clears unconfirmed push registration after deletion while off-screen so a new account registers push after restart", async () => {
+      const s = setup(undefined, { withPush: true });
+      const r = await mount(s.runtime);
+      expect(s.pushRegisters).toHaveLength(1);
+      expect(s.pushRegisters[0]?.authorization).toBe(
+        `Bearer ${PAIR.accessToken}`,
+      );
+      expect(s.pushStored()).toEqual({
+        deviceId: "fixture-device-1",
+        accountId: "fixture-A",
+        appId: PUSH_APP_ID,
+      });
+
+      s.setUnregisterConfirmed(false);
+      const signedOut = vi.spyOn(s.runtime, "signedOut");
+      await startDeletion(r);
+      expect(s.pushUnregisters).toHaveLength(1);
+      expect(s.pushStored()?.accountId).toBe("fixture-A");
+
+      await press(r, nav);
+      expect(s.runtime.getSnapshot().route.kind).toBe(route);
+      await finish(s.release);
+
+      expect(s.calls).toEqual(["DELETE"]);
+      expect(s.stored()).toBeNull();
+      expect(signedOut).toHaveBeenCalledTimes(1);
+      expect(signedOut.mock.calls[0]![0]).toMatchObject({
+        reason: "deleted",
+        message: expect.stringContaining("帳號已刪除"),
+      });
+      expect(signedOut.mock.calls[0]![0].message).toContain(
+        "推播裝置註銷尚未確認",
+      );
+      expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+      expect(present(r, "app-login")).toBe(true);
+      expect(s.pushStored()).toBeNull();
+
+      await unmountApp(r);
+      const restartedRuntime = s.createRuntime();
+      const r2 = await mount(restartedRuntime);
+      expect(restartedRuntime.getSnapshot().phase).toBe("signed_out");
+      expect(present(r2, "app-login")).toBe(true);
+
+      await loginAsAccountB(r2);
+      await act(async () => {
+        await flush();
+      });
+
+      expect(restartedRuntime.getSnapshot().phase).toBe("active");
+      expect(restartedRuntime.getSnapshot().account?.drtsPassengerId).toBe(
+        "fixture-B",
+      );
+      expect(s.pushRegisters).toHaveLength(2);
+      expect(s.pushRegisters[1]?.authorization).toBe(
+        `Bearer ${PAIR_B.accessToken}`,
+      );
+      expect(s.pushRegisters[1]?.body.previousDeviceId).toBeUndefined();
+      expect(s.pushStored()).toEqual({
+        deviceId: "fixture-device-2",
+        accountId: "fixture-B",
+        appId: PUSH_APP_ID,
+      });
     });
   },
 );
