@@ -35,7 +35,7 @@ for (const [name, { answer }] of Object.entries(speech)) {
     "ffmpeg",
     [
       ..."-loglevel error -f wav -i - -ac 1 -f s16le -ar 24000 -af".split(" "),
-      "asetrate=6400,aresample=24000,atempo=1.25",
+      "asetrate=6800,aresample=24000,atempo=1.17647",
       "-",
     ],
     { input: encodeWavPcm16(ulawToPcm16Le(said)), maxBuffer: 4 * 1024 * 1024 },

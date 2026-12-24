@@ -3,6 +3,9 @@
 ARG BASE
 FROM ${BASE}
 USER root
+# The build context is this harness, for a base image built before its last
+# change. run.sh refuses any other difference.
+COPY . tests/e2e/voice-audio/provider/full-booking/
 RUN cd tests/e2e/voice-audio/provider/full-booking && \
     for name in provider-observation api-preload; do \
       mv "$name.mjs" "$name.real.mjs" && cp "walkthrough/$name.mjs" "$name.mjs" || exit 1; \

@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # Walk both calls through the paid job's image on this machine: no network, no
-# provider, no cost. Usage: run.sh NEW_EVIDENCE_DIRECTORY [IMAGE]
-# Without IMAGE the job's image is built first. The images stay until
+# provider, no cost. Usage: run.sh NEW_EVIDENCE_DIRECTORY [BUILT_COMMIT]
+# The job's image is built from this checkout, unless an earlier commit's image
+# is named and only this harness changed since. The images stay until
 # `docker image rm`. The container and its database are always removed.
 set -Eeuo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
 evidence=$1
-image=${2:-}
+built=${2:-$(git -C "$root" rev-parse HEAD)}
+image=drts-voice-full-booking:$built
 mkdir -- "$evidence"
 sha=$(git -C "$root" rev-parse HEAD)
-if [[ -z "$image" ]]; then
-  image=drts-voice-full-booking:$sha
+git -C "$root" diff --quiet "$built" -- . ":!${here#"$root"/}/.."
+if (( $# < 2 )); then
   timeout 1800 docker build --progress plain --tag "$image" \
     --file "$here/../Containerfile" "$root" >"$evidence/image-build.log" 2>&1
 fi
-docker build --quiet --tag "$image-walkthrough" --build-arg "BASE=$image" - \
-  <"$here/Containerfile" >"$evidence/image-id.txt"
+docker build --quiet --tag "$image-walkthrough" --build-arg "BASE=$image" \
+  --file "$here/Containerfile" "$here/.." >"$evidence/image-id.txt"
 
 # The paid job's own limits, arguments and spend figures.
 run_id=$(date +%s)

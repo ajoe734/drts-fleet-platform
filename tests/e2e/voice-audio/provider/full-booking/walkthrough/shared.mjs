@@ -1,6 +1,6 @@
 // Everything the model stand-in can say, and how the caller has to answer.
 export const speech = {
-  pickup: { text: "請問您要從哪裡上車？", answer: "pickup" },
+  pickup: { text: "請問您的上車地點是哪裡？", answer: "pickup" },
   dropoff: { text: "請問您要到哪裡下車？", answer: "dropoff" },
   again: { text: "請問剛才的內容您同意嗎？" },
   booked: { text: "已經幫您叫車，謝謝您。" },
