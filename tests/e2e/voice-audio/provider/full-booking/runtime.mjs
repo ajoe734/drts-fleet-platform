@@ -442,6 +442,7 @@ export function workerMessages({
       report.protocol_observed = true;
     }
     if (msg.socket === 1) onPrompt(msg);
+    if (msg.socket === 1 && msg.busy !== undefined) live.busy = msg.busy;
     if (msg.complete && msg.socket === 1) live.completed++;
     if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
     if (msg.stop) {
@@ -654,11 +655,17 @@ export async function exercise({ run, fixture, clips, report, principal }) {
     const {
       wavToMuLawCarrierFrames,
     } = require("../../../../../apps/voice-media-worker/dist/server/native-booking-output.js");
-    tts = await readbackSpeech((bytes) => {
-      const frames = wavToMuLawCarrierFrames(bytes);
-      if (!frames?.length) throw Error("readback_format");
-      live.readback = Buffer.concat(frames);
-    });
+    tts = await readbackSpeech(
+      (bytes) => {
+        const frames = wavToMuLawCarrierFrames(bytes);
+        if (!frames?.length) throw Error("readback_format");
+        live.readback = Buffer.concat(frames);
+      },
+      {
+        renders: (report.diagnostics.renders = []),
+        now: () => live.now?.() ?? null,
+      },
+    );
     const env = {
       ...common,
       VOICE_MEDIA_PORT: "13002",

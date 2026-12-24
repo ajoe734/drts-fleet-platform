@@ -31,6 +31,12 @@ const wav = (bytes) => encodeWavPcm16(ulawToPcm16Le(bytes));
 // `/^\+?\d{8,15}$/` caller-phone shape (VOICE-CALLER-NUMBER-ADMISSION-20261215).
 export const SYNTHETIC_CALLER_NUMBER = "+15555550199";
 
+// espeak-ng counts each Mandarin syllable as a word. At 155 it needed 10.2 s
+// for the caller's own route sentence, which the caller says in 4.7 s, and a
+// summary with the caller's road names on both stops passed the worker's 30 s
+// limit. 240 is still slower than the caller (6.5 s for that sentence).
+const readbackRate = "240";
+
 // The worker's authoritative readback retains its dedicated local renderer.
 // It has no access to caller clips and is never a caller synthesis fallback.
 function render(program, args, input) {
@@ -50,7 +56,7 @@ function render(program, args, input) {
 export async function renderReadback(text) {
   const pcm = await render(
     "espeak-ng",
-    ["-v", "cmn", "-s", "155", "-a", "95", "--stdin", "--stdout"],
+    ["-v", "cmn", "-s", readbackRate, "-a", "95", "--stdin", "--stdout"],
     text,
   );
   const bytes = await render(
@@ -77,8 +83,21 @@ export async function renderReadback(text) {
 
 // Gemini does not provide a programmatic duplex readback. Render only the
 // authoritative text requested by the worker through its TTS adapter.
-export async function readbackSpeech(onWav) {
+// `renders` gets one row for each request: lengths, times and a fixed result,
+// never the text. "format" is audio the worker itself would refuse to play.
+export async function readbackSpeech(
+  onWav,
+  { renders = [], now = () => null, render = renderReadback } = {},
+) {
   const server = createServer(async (req, res) => {
+    const row = {
+      at_ms: now(),
+      done_ms: null,
+      chars: null,
+      audio_ms: null,
+      result: "request",
+    };
+    renders.push(row);
     try {
       if (req.method !== "POST" || req.url !== "/synthesize") throw Error();
       const chunks = [];
@@ -86,13 +105,23 @@ export async function readbackSpeech(onWav) {
       const {
         input: { text },
       } = JSON.parse(Buffer.concat(chunks));
-      if (typeof text !== "string" || !text || text.length > 500) throw Error();
-      const bytes = await renderReadback(text);
+      if (typeof text !== "string" || !text) throw Error();
+      row.chars = [...text].length;
+      row.result = "text_limit";
+      if (text.length > 500) throw Error();
+      row.result = "synthesis";
+      const bytes = await render(text);
+      // 16-bit mono at 8 kHz behind a 44-byte header.
+      row.audio_ms = Math.round((bytes.length - 44) / 16);
+      row.result = "format";
       onWav(bytes);
+      row.result = "ok";
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ audioContent: bytes.toString("base64") }));
     } catch {
       res.writeHead(400).end();
+    } finally {
+      row.done_ms = now();
     }
   });
   server.listen(0, host);

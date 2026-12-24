@@ -56,7 +56,10 @@ import {
   checkChangeScope,
 } from "./change-scope.mjs";
 import { geocode } from "./maps.mjs";
-import { capture, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import { encodeWavPcm16 } from "../../sip-to-llm-sim/audio-synth.mjs";
+import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
+import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
 import { checkClips, intelligible } from "./caller.mjs";
 import {
   answerWaitMs,
@@ -90,6 +93,7 @@ import {
   ingressOptions,
   observeChild,
   projectLocationDiagnostics,
+  workerMessages,
 } from "./runtime.mjs";
 
 // The gate reads receipt bytes. Synthetic histories below build objects.
@@ -3856,11 +3860,11 @@ test("every main turn boundary and empty-turn prompt keeps its time, interruptio
   child.frame(audioFrame({ turnComplete: true }));
   await drain();
   assert.deepEqual(stats.turns, [
-    { ms: 200, interrupted: 0, output: 1 },
-    { ms: 320, interrupted: 1, output: 1 },
-    { ms: 400, interrupted: 0, output: 0 },
-    { ms: 3500, interrupted: 0, output: 0 },
-    { ms: 6700, interrupted: 0, output: 1 },
+    { ms: 200, interrupted: 0, output: 1, tools: 0 },
+    { ms: 320, interrupted: 1, output: 1, tools: 0 },
+    { ms: 400, interrupted: 0, output: 0, tools: 0 },
+    { ms: 3500, interrupted: 0, output: 0, tools: 0 },
+    { ms: 6700, interrupted: 0, output: 1, tools: 1 },
   ]);
   assert.deepEqual(stats.nudges, [
     { ms: 3400, output_ms: null },
@@ -3872,8 +3876,9 @@ test("every main turn boundary and empty-turn prompt keeps its time, interruptio
   assert.equal(formatSafeStructuredLog(stats), JSON.stringify(stats));
   assert(!JSON.stringify(stats).includes(privateMarker));
   for (const bad of [
-    { turns: [{ ms: 1, interrupted: 2, output: 0 }] },
-    { turns: [{ ms: 1, interrupted: 0, output: true }] },
+    { turns: [{ ms: 1, interrupted: 2, output: 0, tools: 0 }] },
+    { turns: [{ ms: 1, interrupted: 0, output: true, tools: 0 }] },
+    { turns: [{ ms: 1, interrupted: 0, output: 0 }] },
     { nudges: [{ ms: 1, output_ms: privateMarker }] },
     { nudges: [{ ms: 1 }] },
     { turns: Array(201).fill(stats.turns[0]) },
@@ -4456,4 +4461,229 @@ test("the caller stays silent without a heard re-ask of the open summary, and a 
     system.speak();
   };
   await stuck(["request already answered", once], 2);
+});
+
+// Run 27, B01: the model searched the drop-off in a turn of its own, and its
+// next turn had played for 0.34 s when playback ran dry. The caller took that
+// for the end of the question, recognized nothing and gave up.
+test("the caller waits for the end of the model's turn, not for a gap in playback or a turn with only a tool call", async (t) => {
+  const trace = diagnostics();
+  const { normal } = localVertex(t, trace.wrap);
+  const frames = [];
+  const loud = Buffer.alloc(160, 0x10);
+  const rx = {
+    get count() {
+      return frames.length;
+    },
+    since: (index) => Buffer.concat(frames.slice(index)),
+  };
+  const playback = { drained: true };
+  const abort = new AbortController();
+  const live = {
+    channel: "channel",
+    connection: "connection",
+    mediaSession: "session",
+    completed: 0,
+  };
+  const report = {
+    scenario: "B01",
+    api: [],
+    turns: [],
+    usage: [],
+    connections: 0,
+    diagnostics: {},
+  };
+  const receive = workerMessages({
+    live,
+    report,
+    trace: [],
+    judged: [],
+    abort,
+    collector: { observe() {} },
+  });
+  let read = 0;
+  const deliver = async () => {
+    await drain();
+    for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+  };
+  const hear = (packets) => frames.push(...Array(packets).fill(loud));
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const boundary = { serverContent: { turnComplete: true } };
+  await deliver();
+  const said = [];
+  const heard = [];
+  const queue = [];
+  const push = queue.push.bind(queue);
+  queue.push = (...packets) => {
+    push(...packets);
+    setImmediate(async () => {
+      queue.length = 0;
+      if (said.length === 1) {
+        normal.frame(audioFrame());
+        hear(104);
+        normal.frame(boundary);
+        return deliver();
+      }
+      if (said.length > 2) return abort.abort();
+      normal.calls(locationCall("search", complete));
+      normal.frame(boundary);
+      await deliver();
+      assert.equal(live.completed, 2);
+      await pause();
+      normal.frame(audioFrame());
+      await deliver();
+      hear(17);
+      await pause();
+      hear(200);
+      normal.frame(audioFrame());
+      normal.frame(boundary);
+      await deliver();
+    });
+  };
+  await assert.rejects(
+    converse({
+      run: {},
+      fixture: {},
+      bridge: { ariServer: { core: {} } },
+      clips: {
+        get(name) {
+          said.push(name);
+          return [loud];
+        },
+      },
+      live,
+      report,
+      rx,
+      playback,
+      queue,
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]),
+      store: {
+        publicState: db.publicState,
+        readSlot: async () => ({
+          ...pending.session,
+          voice_session_id: "session",
+          confirmation_state: "absent",
+          active_confirmation_id: null,
+          session_version: 1,
+        }),
+      },
+      listen: async (bytes) => {
+        const packets = bytes.length / 160;
+        heard.push(packets);
+        if (packets < 100) return "";
+        return heard.length === 1 ? "請問上車地點" : "請問目的地";
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(heard, [104, 217]);
+  assert.deepEqual(said, ["request", "pickup", "dropoff"]);
+  assert.equal(report.stall_code, undefined);
+});
+
+test("the model holds the floor from its first frame until a turn leaves no tool result unanswered", async (t) => {
+  const trace = diagnostics();
+  const { normal, confirmation } = localVertex(t, trace.wrap);
+  const live = { completed: 0 };
+  const receive = workerMessages({
+    live,
+    report: { diagnostics: {}, usage: [], connections: 0 },
+    trace: [],
+    judged: [],
+    abort: new AbortController(),
+    collector: { observe() {} },
+  });
+  let read = 0;
+  const busy = async (value) => {
+    normal.frame(value);
+    await drain();
+    for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+    return live.busy;
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  const call = {
+    toolCall: { functionCalls: [locationCall("a", complete)] },
+  };
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(boundary), false);
+  // Speech, then a call: what it found is still to be said.
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  // A second call in the next turn, then the result in the same turn.
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(boundary), false);
+  // The caller spoke over it, or it had nothing to say after all.
+  assert.equal(await busy(call), true);
+  assert.equal(await busy({ serverContent: { interrupted: true } }), true);
+  assert.equal(await busy(boundary), false);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  assert.equal(await busy(boundary), false);
+  // A judgment on its own socket never takes the floor.
+  const child = await confirmation();
+  child.frame(audioFrame());
+  await drain();
+  for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+  assert.equal(live.busy, false);
+  assert.equal(live.completed, 7);
+});
+
+// Run 27, B01-reject: not one packet of the summary was sent, and nothing in
+// the receipt said why.
+test("each summary synthesis leaves its lengths and a fixed result, and one over 30 s is refused by the worker's own adapter", async (t) => {
+  const renders = [];
+  let ms = 0;
+  const wav = (seconds) =>
+    encodeWavPcm16(new Uint8Array(Math.round(seconds * 16_000)).fill(1));
+  const lengths = { short: 24.387, long: 33.164 };
+  const tts = await readbackSpeech(
+    (bytes) => {
+      if (!output.wavToMuLawCarrierFrames(bytes)?.length) throw Error();
+    },
+    {
+      renders,
+      now: () => ++ms,
+      render: async (text) => {
+        if (!lengths[text]) throw Error(privateMarker);
+        return wav(lengths[text]);
+      },
+    },
+  );
+  t.after(() => tts.close());
+  const { adapter } = composition.composeConfirmationTtsProvider({
+    env: {
+      VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+      VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud_tts",
+      VOICE_CONFIRMATION_TTS_URL: tts.endpoint,
+      VOICE_CONFIRMATION_TTS_ACCESS_TOKEN: "unit",
+      VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+    },
+  });
+  const speak = (text) => adapter.synthesizeWav({ sessionId: "unit", text });
+  assert.equal((await speak("short")).length, 44 + 24_387 * 16);
+  await assert.rejects(speak("long"));
+  await assert.rejects(speak(privateMarker));
+  await assert.rejects(speak("字".repeat(501)));
+  assert.deepEqual(renders, [
+    { at_ms: 1, done_ms: 2, chars: 5, audio_ms: 24387, result: "ok" },
+    { at_ms: 3, done_ms: 4, chars: 4, audio_ms: 33164, result: "format" },
+    {
+      at_ms: 5,
+      done_ms: 6,
+      chars: privateMarker.length,
+      audio_ms: null,
+      result: "synthesis",
+    },
+    { at_ms: 7, done_ms: 8, chars: 501, audio_ms: null, result: "text_limit" },
+  ]);
+  assert.equal(formatSafeStructuredLog(renders), JSON.stringify(renders));
+  // The same audio is also what the worker's adapter itself refuses.
+  assert.throws(() => composition.normalizeWavToAsterisk8k(wav(33.164)), {
+    code: "VOICE_CONFIRMATION_TTS_AUDIO_TOO_LONG",
+  });
+  assert.equal(composition.normalizeWavToAsterisk8k(wav(30)).length, 480_044);
 });

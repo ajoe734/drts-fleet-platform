@@ -55,6 +55,7 @@ export async function converse({
   queue,
   signal,
   store = db,
+  listen = recognize,
 }) {
   const { readSlot, capturePresentation, offered, publicState } = store;
   let baseline = 0,
@@ -181,11 +182,15 @@ export async function converse({
       if (s.confirmation_state === "awaiting_answer") return answerToSummary(s);
       let question;
       if (s.confirmation_state === "absent" && history.length) {
-        if (live.completed <= completed || rx.count <= baseline) return;
+        // Playback can run dry in the middle of a sentence. The caller only
+        // takes the floor once the model has finished what it had to say.
+        if (live.busy || live.completed <= completed || rx.count <= baseline)
+          return;
         const count = rx.count;
-        question = await recognize(rx.since(baseline), turn);
+        question = await listen(rx.since(baseline), turn);
         if (
           (await read())?.session_version !== s.session_version ||
+          live.busy ||
           !playback.drained ||
           rx.count !== count
         )

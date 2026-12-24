@@ -187,8 +187,16 @@ export function observeVertex(
       // was already under way when the prompt left cannot be its answer.
       let prompt;
       let turn;
+      // A tool call ends its own turn, and what the model has to say about the
+      // result comes in a later one. `busy` stays true from the first frame of
+      // a turn until a turn ends that left no tool result unanswered.
       const followTurn = (seq, content, audio, called) => {
-        if (audio || called || content?.modelTurn) turn ??= { first: seq };
+        if (audio || called || content?.modelTurn) {
+          if (!turn) publish({ socket, busy: true });
+          turn ??= { first: seq };
+        }
+        if (called) turn.owed = true;
+        else if (audio) turn.owed = false;
         if (audio && !turn.audio) {
           turn.audio = true;
           if (prompt && turn.first > prompt.seq) {
@@ -199,10 +207,12 @@ export function observeVertex(
         if (content?.interrupted === true && turn) turn.interrupted = true;
         if (content?.turnComplete !== true) return;
         const heard = turn && !turn.interrupted ? turn.question : undefined;
+        const busy = turn?.owed === true && !turn.interrupted;
         turn = undefined;
         publish({
           socket,
           complete: true,
+          busy,
           ...(heard === undefined ? {} : { question: heard }),
         });
       };
@@ -253,6 +263,7 @@ export function observeVertex(
               at,
               content,
               produced: audio || !!frame.toolCall?.functionCalls?.length,
+              called: !!frame.toolCall?.functionCalls?.length,
             });
           if (counts) {
             if (content?.interrupted === true) counts.interrupted++;

@@ -14,7 +14,10 @@ const rowLists = {
       provider_frames: 0,
     },
   },
-  turns: { limit: 200, shape: { ms: 0, interrupted: isFlag, output: isFlag } },
+  turns: {
+    limit: 200,
+    shape: { ms: 0, interrupted: isFlag, output: isFlag, tools: isFlag },
+  },
   nudges: { limit: 40, shape: { ms: 0, output_ms: null } },
   attempts: {
     limit: 40,
@@ -306,6 +309,7 @@ export function observeReadback({
   // State of the provider turn in progress on the main socket.
   let interrupted = false;
   let output = false;
+  let tools = false;
   let waiting;
   const observation = {
     active,
@@ -314,7 +318,8 @@ export function observeReadback({
     // Output means audio or a tool call on the wire. Text and usage do not
     // count. seq is the frame's arrival order, so a frame that arrived before
     // a prompt but was decoded after it cannot count as its answer.
-    frame({ seq, at, produced, content }) {
+    frame({ seq, at, produced, called, content }) {
+      if (called) tools = true;
       if (produced) {
         output = true;
         if (waiting && seq > waiting.seq) {
@@ -329,8 +334,9 @@ export function observeReadback({
         ms: at,
         interrupted: Number(interrupted),
         output: Number(output),
+        tools: Number(tools),
       });
-      interrupted = output = false;
+      interrupted = output = tools = false;
       observation.onChange?.();
     },
     nudged(seq, at) {
