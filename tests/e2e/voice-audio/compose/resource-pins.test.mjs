@@ -11,10 +11,14 @@ import { createManualScheduler, runLifecycle } from "./lifecycle.mjs";
 import {
   compareResourcePins,
   createPinnedResourceStage,
+  dueFieldsByStage,
   FIELD_STATUSES,
+  PINNED_FIELDS,
   RESOURCE_PIN_FIELDS,
   ResourcePinDriftError,
 } from "./resource-pins.mjs";
+import { FIELD_STAGES } from "./resource-readback.mjs";
+import { REQUIRED_STAGE_IDS } from "./run-harness.mjs";
 
 // ---------------------------------------------------------------------------
 // Fixtures: a minimal valid frozen `run.scope`, matching the real
@@ -152,8 +156,14 @@ test("RESOURCE_PIN_FIELDS is exactly the brief's enumerated resource-identity fi
   ]);
   assert.deepEqual(
     [...FIELD_STATUSES].sort(),
-    ["cross_run", "match", "mismatch", "missing"].sort(),
+    ["cross_run", "match", "mismatch", "missing", "not_due"].sort(),
   );
+  assert.deepEqual(PINNED_FIELDS, [
+    "runNamespaceHash",
+    ...RESOURCE_PIN_FIELDS,
+    "pbxModuleManifest",
+    "audioProfile",
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -313,6 +323,137 @@ test("audioProfile drift in any one nested field is detected, and a missing audi
   assert.equal(
     compareResourcePins(approved, missing).fields.audioProfile.status,
     "missing",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Due fields: a field that is not due yet may be absent, and nothing else.
+// ---------------------------------------------------------------------------
+
+test("a field that is not due may only be absent, and is then never a match", () => {
+  const approved = validScope();
+  const baseline = observedFromScope(approved);
+  const drifted = {
+    ...Object.fromEntries(
+      RESOURCE_PIN_FIELDS.map((name) => [name, otherValidValue(name)]),
+    ),
+    pbxModuleManifest: artifactRef(id("other-modules")),
+    audioProfile: { ...approved.audioProfile, channels: 2 },
+  };
+  for (const name of PINNED_FIELDS.slice(1)) {
+    const due = PINNED_FIELDS.filter((other) => other !== name);
+    const verdict = (value) => {
+      const observed = { ...baseline, [name]: value };
+      const { consistent, reason, fields } = compareResourcePins(
+        approved,
+        observed,
+        due,
+      );
+      assert.equal(consistent, reason === null, name);
+      for (const other of due) assert.equal(fields[other].status, "match");
+      return [reason, fields[name].status];
+    };
+    assert.deepEqual(verdict(undefined), [null, "not_due"]);
+    assert.deepEqual(verdict(baseline[name]), [null, "match"]);
+    assert.deepEqual(verdict(drifted[name]), [`${name}_mismatch`, "mismatch"]);
+    // Present but unusable is not the same as not read yet.
+    for (const value of [null, "", 7]) {
+      assert.deepEqual(verdict(value), [`${name}_missing`, "missing"]);
+    }
+    assert.equal(
+      compareResourcePins(approved, { ...baseline, [name]: undefined }).reason,
+      `${name}_missing`,
+      "without dueFields every field is due",
+    );
+  }
+  assert.equal(
+    compareResourcePins(approved, null, ["runNamespaceHash"]).reason,
+    "no_observation",
+  );
+});
+
+test("dueFields must be pinned fields and always include runNamespaceHash", () => {
+  const approved = validScope();
+  for (const dueFields of [
+    null,
+    "runNamespaceHash",
+    [],
+    ["candidateSha"],
+    ["runNamespaceHash", "environment"],
+  ]) {
+    assert.throws(
+      () =>
+        createPinnedResourceStage({
+          id: "x",
+          timeoutMs: 1000,
+          approvedScope: approved,
+          acquireResource: async () => "resource",
+          releaseResource: async () => {},
+          observeResources: async () => observedFromScope(approved),
+          dueFields,
+        }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        compareResourcePins(approved, observedFromScope(approved), dueFields),
+      TypeError,
+    );
+  }
+});
+
+test("editing dueFields after construction cannot make a stage compare less", async () => {
+  const approved = validScope();
+  const dueFields = [...PINNED_FIELDS];
+  const observed = observedFromScope(approved);
+  delete observed.configSha256;
+  const stage = createPinnedResourceStage({
+    id: "x",
+    timeoutMs: 1000,
+    approvedScope: approved,
+    acquireResource: async () => "resource",
+    releaseResource: async () => {},
+    observeResources: async () => observed,
+    dueFields,
+  });
+  dueFields.length = 1;
+  await assert.rejects(stage.acquire({}), { reason: "configSha256_missing" });
+});
+
+test("a table that leaves out any field, or gives it no known stage, is refused", () => {
+  const due = dueFieldsByStage(REQUIRED_STAGE_IDS, FIELD_STAGES);
+  assert.deepEqual(Object.keys(due), [...REQUIRED_STAGE_IDS]);
+  assert.deepEqual(due.provider, [...PINNED_FIELDS]);
+  let earlier = [];
+  for (const stage of REQUIRED_STAGE_IDS) {
+    assert.deepEqual(
+      due[stage].filter((name) => !earlier.includes(name)),
+      PINNED_FIELDS.filter((name) => FIELD_STAGES[name] === stage),
+    );
+    assert.equal(
+      earlier.every((name) => due[stage].includes(name)),
+      true,
+    );
+    earlier = due[stage];
+  }
+  assert.equal(PINNED_FIELDS.length, 19);
+  for (const name of PINNED_FIELDS) {
+    const { [name]: _omitted, ...table } = FIELD_STAGES;
+    for (const bad of [table, { ...table, [name]: "later" }]) {
+      assert.throws(
+        () => dueFieldsByStage(REQUIRED_STAGE_IDS, bad),
+        TypeError,
+        name,
+      );
+    }
+  }
+  assert.throws(
+    () =>
+      dueFieldsByStage(REQUIRED_STAGE_IDS, {
+        ...FIELD_STAGES,
+        environment: "api_db",
+      }),
+    TypeError,
   );
 });
 

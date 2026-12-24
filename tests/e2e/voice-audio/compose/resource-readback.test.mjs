@@ -402,7 +402,8 @@ const DRIFT = {
   audioProfile: (world) => void (world.audio.packetizationMs = 40),
 };
 
-// What each field needs, taken away or made unusable. Several per field.
+// What each field needs, taken away or made unusable. Several per field. The
+// third item is the stage that notices, if that is not the field's own.
 const NOT_RUNNING = (stage) => (world) => {
   world.containers[stage].container.State.Running = false;
 };
@@ -422,6 +423,7 @@ const LOSS = {
       "built from two commits",
       (w) =>
         (w.containers.worker.image.Config.Labels[REVISION_LABEL] = otherSha),
+      "worker",
     ],
   ],
   apiImageDigest: [
@@ -549,9 +551,35 @@ const READER_OF = {
 test("FIELD_STAGES gives each of the 19 pinned fields the stage that first supplies it", () => {
   assert.equal(PINNED_FIELDS.length, 19);
   assert.deepEqual(Object.keys(FIELD_STAGES).sort(), [...PINNED_FIELDS].sort());
-  for (const stage of Object.values(FIELD_STAGES)) {
-    assert.equal(REQUIRED_STAGE_IDS.includes(stage), true);
-  }
+  const at = (stage) =>
+    PINNED_FIELDS.filter((name) => FIELD_STAGES[name] === stage);
+  assert.deepEqual(
+    Object.fromEntries(REQUIRED_STAGE_IDS.map((s) => [s, at(s)])),
+    {
+      api_db: [
+        "runNamespaceHash",
+        "candidateSha",
+        "apiImageDigest",
+        "schemaVersion",
+        "migrationSha256",
+        "fixtureSha256",
+        "dataSha256",
+      ],
+      asterisk: [
+        "pbxPackageDigest",
+        "corpusSha256",
+        "pbxModuleManifest",
+        "audioProfile",
+      ],
+      worker: [
+        "workerImageDigest",
+        "configSha256",
+        "promptSha256",
+        "toolSchemaSha256",
+      ],
+      provider: ["provider", "model", "region", "protocol"],
+    },
+  );
 });
 
 test("creating the readback reads nothing and gives one function per stage", () => {
@@ -854,9 +882,14 @@ class FakeWorker extends EventEmitter {
 }
 
 /**
- * One harness run. `readbackFor(stage)` gives that stage's `observeResources`.
+ * One harness run. `readbackFor(stage)` gives that stage's `observeResources`,
+ * and `wrap(stage, factory)` can replace the factory.
  */
-async function runFormal(world, readbackFor) {
+async function runFormal(
+  world,
+  readbackFor,
+  wrap = (_stage, factory) => factory,
+) {
   const events = [];
   const scope = makeScope();
   const input = { stasisApp: "media-spike", ariUsername: "media-spike" };
@@ -876,7 +909,10 @@ async function runFormal(world, readbackFor) {
         });
         events.push("released:api_db");
       },
-      startApi: async () => ({ baseUrl: "http://127.0.0.1:18080/api" }),
+      startApi: async () => {
+        events.push("started:api_db");
+        return { baseUrl: "http://127.0.0.1:18080/api" };
+      },
       stopApi: async () => {},
       observeResources: readbackFor("api_db"),
     }),
@@ -928,7 +964,12 @@ async function runFormal(world, readbackFor) {
     request: { candidateSha, profile },
     control: { event: "pull_request", candidateSha, checkoutSha: candidateSha },
     approvedScope: scope,
-    stageFactories,
+    stageFactories: Object.fromEntries(
+      Object.entries(stageFactories).map(([stage, factory]) => [
+        stage,
+        wrap(stage, factory),
+      ]),
+    ),
     driveCall: () => {
       events.push("call");
       return { status: "passed" };
@@ -943,20 +984,11 @@ async function runFormal(world, readbackFor) {
   return { result, events };
 }
 
-/**
- * The real readback at the provider stage only. The three stages before it
- * cannot give a complete one, see the last test, so theirs are stand-ins.
- */
-function lastStageOnly(world, readers = readersOf(world)) {
+/** The real readback at each of the four stages. */
+function realReadback(world, readers = readersOf(world)) {
   const readback = createResourceReadback(readers);
-  return (stage) => (stage === "provider" ? readback.provider : () => approved);
+  return (stage) => readback[stage];
 }
-const approved = Object.fromEntries(
-  PINNED_FIELDS.map((name) => [name, makeScope()[name]]),
-);
-const ALL_RELEASED = ["provider", "worker", "asterisk", "api_db"].map(
-  (stage) => `released:${stage}`,
-);
 
 function assertNoSecrets(...values) {
   for (const value of values) {
@@ -973,44 +1005,129 @@ function assertNoSecrets(...values) {
   }
 }
 
-test("runHarness reaches the call and releases once when all 19 fields match", async () => {
+/** Refused at `stage`: nothing later starts, no call, each stage released once. */
+function assertStoppedAt(stage, { result, events }, label) {
+  assert.equal(result.status, "failed", label);
+  const { phase, stageId, error } = result.firstFailure;
+  assert.deepEqual([phase, stageId], ["acquire", stage], label);
+  assert.equal(error.name, "ResourcePinDriftError", label);
+  assert.equal(error.releaseStatus, "released", label);
+  const acquired = REQUIRED_STAGE_IDS.slice(
+    0,
+    REQUIRED_STAGE_IDS.indexOf(stage) + 1,
+  );
+  assert.deepEqual(
+    events,
+    [
+      ...acquired.map((id) => `started:${id}`),
+      ...acquired.map((id) => `released:${id}`).reverse(),
+    ],
+    label,
+  );
+  assertNoSecrets(result, formatReport(result));
+  return error;
+}
+
+test("with the real readback at all four stages, a matching run makes its calls and releases once", async () => {
   const world = makeWorld();
-  const { result, events } = await runFormal(world, lastStageOnly(world));
+  const { result, events } = await runFormal(world, realReadback(world));
   assert.equal(result.status, "passed");
   assert.equal(result.livePasses, 0);
-  assert.equal(events.filter((event) => event === "call").length, 10);
-  assert.deepEqual(events.slice(-4), ALL_RELEASED);
+  assert.deepEqual(events, [
+    ...REQUIRED_STAGE_IDS.map((stage) => `started:${stage}`),
+    ...Array(10).fill("call"),
+    ...REQUIRED_STAGE_IDS.map((stage) => `released:${stage}`).reverse(),
+  ]);
 });
 
-test("runHarness makes no call after a drifted, missing or foreign field and releases once", async (t) => {
-  const losses = Object.entries(LOSS).map(([name, [[, change]]]) => [
-    `${name}: missing`,
-    change,
-  ]);
-  const foreign = makeWorld({ namespace: id("another run") });
-  for (const [label, change] of [
-    ...Object.entries(DRIFT),
-    ...losses,
-    ["cross run", (w) => (w.containers = foreign.containers)],
-  ]) {
-    await t.test(label, async () => {
+test("each drifted field stops runHarness at the stage where it is due", async (t) => {
+  for (const [name, change] of Object.entries(DRIFT)) {
+    await t.test(name, async () => {
       const world = makeWorld();
       change(world);
-      const { result, events } = await runFormal(world, lastStageOnly(world));
-      assert.equal(result.status, "failed");
-      assert.equal(result.firstFailure.phase, "acquire");
-      assert.equal(result.firstFailure.error.name, "ResourcePinDriftError");
-      // `api-db-stage.mjs` always supplies this one field itself.
-      const early = label.startsWith("migrationSha256");
-      assert.equal(result.firstFailure.stageId, early ? "api_db" : "provider");
-      assert.deepEqual(
-        events.filter((event) => !event.startsWith("started:")),
-        early ? ["released:api_db"] : ALL_RELEASED,
+      const error = assertStoppedAt(
+        FIELD_STAGES[name],
+        await runFormal(world, realReadback(world)),
       );
-      assert.equal(events.includes("started:asterisk"), !early);
-      assertNoSecrets(result, formatReport(result));
+      assert.equal(error.reason, `${name}_mismatch`);
+      const due = REQUIRED_STAGE_IDS.indexOf(FIELD_STAGES[name]);
+      for (const [other, { status }] of Object.entries(error.fields)) {
+        if (other === name) continue;
+        const later = REQUIRED_STAGE_IDS.indexOf(FIELD_STAGES[other]) > due;
+        assert.equal(status, later ? "not_due" : "match", other);
+      }
     });
   }
+});
+
+test("each missing field stops runHarness at the stage where it is due", async (t) => {
+  for (const [name, losses] of Object.entries(LOSS)) {
+    for (const [label, change, stage = FIELD_STAGES[name]] of losses) {
+      await t.test(`${name}: ${label}`, async () => {
+        const world = makeWorld();
+        change(world);
+        const error = assertStoppedAt(
+          stage,
+          await runFormal(world, realReadback(world)),
+        );
+        assert.match(error.reason, /_missing$/u);
+        assert.equal(error.fields[name].status, "missing");
+      });
+    }
+  }
+});
+
+test("a resource of another execution stops runHarness at its own stage", async (t) => {
+  const foreign = makeWorld({ namespace: id("another run") });
+  for (const [stage, reason] of [
+    ["api_db", "runNamespaceHash_cross_run"],
+    // Beside this run's own resources there is no single namespace to read.
+    ["asterisk", "runNamespaceHash_missing"],
+    ["worker", "runNamespaceHash_missing"],
+  ]) {
+    await t.test(stage, async () => {
+      const world = makeWorld();
+      world.containers[stage] = foreign.containers[stage];
+      const run = await runFormal(world, realReadback(world));
+      assert.equal(assertStoppedAt(stage, run).reason, reason);
+    });
+  }
+});
+
+test("every stage compares the earlier fields again", async (t) => {
+  const foreign = makeWorld({ namespace: id("another run") });
+  for (const [index, stage] of REQUIRED_STAGE_IDS.slice(1).entries()) {
+    for (const [name, reason, change] of [
+      [
+        "another namespace",
+        "runNamespaceHash_missing",
+        (world) => (world.containers.api_db = foreign.containers.api_db),
+      ],
+      ["a new migration", "schemaVersion_mismatch", DRIFT.schemaVersion],
+    ]) {
+      await t.test(`${name} after ${REQUIRED_STAGE_IDS[index]}`, async () => {
+        const world = makeWorld();
+        const readback = createResourceReadback(readersOf(world));
+        const run = await runFormal(world, (current) => (resource, ctx) => {
+          if (current === stage) change(world);
+          return readback[current](resource, ctx);
+        });
+        assert.equal(assertStoppedAt(stage, run).reason, reason);
+      });
+    }
+  }
+});
+
+test("a factory cannot choose which fields are due at its stage", async () => {
+  const world = makeWorld();
+  delete world.fixture;
+  const readback = realReadback(world);
+  const run = await runFormal(world, readback, (stage, factory) => (input) => {
+    assert.equal(Object.hasOwn(input, "dueFields"), false, stage);
+    return { ...factory(input), dueFields: ["runNamespaceHash"] };
+  });
+  const { reason } = assertStoppedAt("api_db", run);
+  assert.equal(reason, "fixtureSha256_missing");
 });
 
 test("errors, connection strings, tokens and the prompt stay out of the results", async () => {
@@ -1020,23 +1137,30 @@ test("errors, connection strings, tokens and the prompt stay out of the results"
     Object.keys(readersOf(world)).map((name) => [name, boom]),
   );
   world.ledger = null;
-  const { result } = await runFormal(world, lastStageOnly(world, broken));
-  assert.equal(result.firstFailure.reason, "acquire_rejected");
-  assertNoSecrets(result, formatReport(result));
+  const run = await runFormal(world, realReadback(world, broken));
+  assertStoppedAt("api_db", run);
 });
 
-// The blocker of this card, see resource-readback.md. `resource-pins.mjs`
-// compares all 19 fields at each stage, but a stage can only read what runs.
-test("today runHarness refuses a real readback at api_db, before the other stages start", async () => {
-  const world = makeWorld();
-  const readback = createResourceReadback(readersOf(world));
-  const { result, events } = await runFormal(world, (stage) => readback[stage]);
-  assert.equal(result.firstFailure.stageId, "api_db");
-  const { reason, fields } = result.firstFailure.error;
-  assert.equal(reason, "workerImageDigest_missing");
-  for (const [name, { status }] of Object.entries(fields)) {
-    const readable = FIELD_STAGES[name] === "api_db";
-    assert.equal(status, readable ? "match" : "missing", name);
-  }
-  assert.deepEqual(events, ["released:api_db"]);
+// What every stage of runHarness did before fields had a due stage, and still
+// the default: see "When each field is due" in resource-pins.md.
+test("without dueFields a stage compares all 19, so a real readback is refused at api_db", async () => {
+  const resources = resourcesOf(makeWorld());
+  const released = [];
+  const stage = createPinnedResourceStage({
+    id: "api_db",
+    timeoutMs: 5000,
+    approvedScope: makeScope(),
+    acquireResource: () => resources.get("api_db"),
+    observeResources: createResourceReadback(readersOf(makeWorld())).api_db,
+    releaseResource: (resource) => void released.push(resource),
+  });
+  await assert.rejects(stage.acquire({}), ({ reason, fields }) => {
+    assert.equal(reason, "workerImageDigest_missing");
+    for (const [name, { status }] of Object.entries(fields)) {
+      const readable = FIELD_STAGES[name] === "api_db";
+      assert.equal(status, readable ? "match" : "missing", name);
+    }
+    return true;
+  });
+  assert.deepEqual(released, [resources.get("api_db")]);
 });
