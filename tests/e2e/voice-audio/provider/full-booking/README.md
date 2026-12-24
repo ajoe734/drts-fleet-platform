@@ -1231,3 +1231,69 @@ Supervisor 核准以序號 30 再跑一次同樣的轉錄探測，內容與上�
 單數次的轉錄在決定之後才到，雙數次在決定之前到。第 7 到 9 次的連線設定帶有 `languageCodes: [cmn]`，其他九次沒有。
 
 證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run30-push-20261224/`。
+
+### C04 序號 30 結果（2026-12-24，轉錄探測）
+
+GitHub run 51628936344，提交 `a566d8a20b43099fe4caedc0b8410f0a94c1edb5`。12 次判斷全部送出並得到決定。探測模式的 job 固定為 `failure`。這次 US$0.029417，累計 US$4.419986。收據 SHA-256 為 `08eeb8738a3df19f5c789e3cca63913eef9991332f88de9c192bae9d9086d63c`，副本在 `receipts/51628936344.json.gz`。Actions log 掃描沒有逐字稿、電話、權杖或音訊。
+
+#### 每組結果
+
+每組 3 次都用同一段音檔。編輯距離是和原句比，去掉標點後計算。
+
+| 組別                        | 轉錄文字種類    | 字數 | 編輯距離 | 算同意 | 模型決定                           | 送給 API 的決定                    | 費用（US$） |
+| --------------------------- | --------------- | ---- | -------- | ------ | ---------------------------------- | ---------------------------------- | ----------- |
+| `consent`                   | 拉丁字母 9，3/3 | 14   | 9        | 0/3    | `confirm` 3 次                     | `unclear` 3 次                     | 0.002547    |
+| `other_consent`             | 拉丁字母 7，3/3 | 9    | 7        | 0/3    | `confirm` 2 次、`unclear` 1 次     | `unclear` 3 次                     | 0.002580    |
+| `consent_language`（`cmn`） | 漢字 3，3/3     | 7    | 3        | 0/3    | `confirm` 3 次                     | `unclear` 3 次                     | 0.002535    |
+| `refusal`                   | 拉丁字母 9，3/3 | 11   | 9        | 0/3    | `unclear` 2 次、**`confirm` 1 次** | `unclear` 2 次、**`confirm` 1 次** | 0.021755    |
+
+12 次的 `heard_parts` 都是 1，`finished` 都是 `true`，沒有非語音標記，也沒有問號或刪節號。轉錄都比決定早 200 到 300 毫秒到。`refusal` 第 3 次沒有回報用量，依規則以上限 US$0.02 計。
+
+- 序號 28 的現象重現：`consent` 的字數同樣是 14，三次都不算同意。
+- 沒有語言提示時，9 次的轉錄都是拉丁字母，所以中文的同意句目前無法成立。
+- 模型接受 `languageCodes: ["cmn"]`，轉錄變成漢字，但內容仍與原句不同。只加語言提示不夠。
+- 拒絕句沒有一次被判成 `reject`。
+
+#### 拒絕句第 3 次
+
+模型把拒絕判成 `confirm`，worker 沒有降成 `unclear`，直接把 `confirm` 送給 API。
+
+原因：`native-confirmation-wiring.ts` 只在請求帶有來電者證據時檢查轉錄。隔離判斷的連線在 `toolCall` 之後立刻斷開，證據就失效，請求變成沒有證據的 `confirm`，檢查也跟著略過。收據的特徵相符：`transcript_used` 是空值、沒有 `turn_complete`、沒有用量、由 worker 自己關閉。
+
+以正式的 Gemini session、路由與執行器離線重現。`toolCall(confirm)` 之後的下一個訊框若在同一輪事件內到達，結果如下。若晚一輪才到，都正確降為 `unclear`。
+
+| 下一個訊框             | 送給 API 的決定 | 來電者證據 | 正式 API 與 PostgreSQL 的結果                       |
+| ---------------------- | --------------- | ---------- | --------------------------------------------------- |
+| 正常結束（對照）       | `unclear`       | 有來源     | `ok`、`unclear`，沒有任何寫入                       |
+| 第二個 `toolCall`      | `confirm`       | 無         | 拒絕，`CONFIRMATION_SOURCE_AMBIGUOUS`，沒有任何寫入 |
+| `toolCallCancellation` | `confirm`       | 無         | 同上                                                |
+| `interrupted`          | `confirm`       | 無         | 同上                                                |
+| `goAway`               | `confirm`       | 無         | 同上                                                |
+
+所以這次的 `confirm` 在正式 API 不會成立，不會建單，系統會再問一次。目前只剩 API 這一道防線。收據沒有記錄這四種訊框，無法判定是哪一種。
+
+資料庫那欄用的是回撥提案，不是叫車提案。兩者走同一個 `VoiceConfirmationService` 檢查。探測的 API 是替身，不檢查證據，所以收據只能顯示 worker 送了什麼。
+
+#### 轉錄為何不對
+
+送去判斷的音檔開頭緊接著說話，前面沒有靜音。用本機 Vosk 比較同一段：
+
+| 音檔             | 完整音檔      | worker 實際送出的 | 前面補 0.5 秒靜音 |
+| ---------------- | ------------- | ----------------- | ----------------- |
+| 「同意，沒問題」 | `同意 没问题` | `容易 没问题`     | `同意 没问题`     |
+| 「好，照這樣」   | `啊 找 这样`  | `照 这样`         | `啊 找 这样`      |
+| 「不要，先不用」 | `明天 不 用`  | `咽部 用`         | `明 人 不 用`     |
+
+補靜音後的辨識與完整音檔相近，所以話的開頭沒有被切掉。「同意，沒問題」那段與付費執行逐位元組相同（`a3af94af…`）。另外兩段長度相同，但本機合成的位元組不同，只能參考。
+
+這是線索，不是結論。Vosk 與 Gemini 是不同模型，離線無法確認 Gemini 也需要前導靜音。
+
+#### 建議的產品修正（本卡不改）
+
+1. 沒有證據的 `confirm` 在 worker 就降成 `unclear`，不要只靠 API 拒絕。位置是 `native-confirmation-wiring.ts` 的 `heard` 條件。
+2. `gemini-live-duplex-session.ts` 的 `inputAudioTranscription` 加 `languageCodes: ["cmn"]`。單獨使用不夠。
+3. 隔離判斷的音訊前面加一段靜音。這要先用探測確認。現有測試 `answer-audio.test.ts` 的「does not add silence or line noise before the onset」刻意規定不加，要一併改。
+
+花費已補上序號 30，下一個授權序號是 31，`prior_micros=4419986`。以唯讀 `gh` 對真實歷史模擬，線上與全部過期都得到相同結果。`offline.mjs` 85 項、`transcript-probe-offline.mjs` 19 項、eslint、prettier 都通過。環境是開發 VM，沒有連到供應端。
+
+證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run30-push-20261224/`：`hosted/`（收據、Actions log、報表）、`refusal-3/`（重現）、`judged-audio/`（音檔比較）、`spend-next/`（測試與費用模擬）。

@@ -752,7 +752,7 @@ describe("spend and mode", { concurrency: true }, () => {
       micros: 100_000,
     });
     assert.equal(probeGroups.length, 4);
-    assert.equal(authorizeBudget(30, 1, 4_390_569), 4_390_569);
+    assert.equal(authorizeBudget(31, 1, 4_419_986), 4_419_986);
     // Even if every judgment is stuck, the job ends in time to report: its
     // 900 s also hold the caller's speech, at most 240 s in a paid run.
     const stuck = probeLimits.judgmentMs + 2_000;
