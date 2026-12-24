@@ -17,13 +17,15 @@ export type DriverPushOpenHref =
 export interface DriverPushOpen {
   /** Call after each identity sync; a tap opens nothing before the first one. */
   identitySynced(): void;
+  /** Opens a screen for a push that arrived in `session`, with a tap's rules. */
+  open(href: DriverPushOpenHref, session: DriverPushSession): void;
   dispose(): void;
 }
 
 type OpenedMessage = { messageId?: string; data?: unknown };
 
 /** A session epoch, `null` for nobody, `undefined` before the stored sign-in is read. */
-type TapSession = number | null | undefined;
+export type DriverPushSession = number | null | undefined;
 
 /** The API sends all of these with every driver push. */
 const REQUIRED_FIELDS = [
@@ -48,7 +50,7 @@ const PUSHED_INSTRUCTION_KINDS = new Set<unknown>(
 /** The trip screen puts the task id into request paths. */
 const TASK_ID_PATTERN = /^[^\s/\\?#%]+$/;
 
-function isText(value: unknown): value is string {
+export function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
@@ -91,6 +93,34 @@ export function resolveDriverPushOpenHref(
   return fields.platform_code ? "/platform-presence" : "/";
 }
 
+/** Follows who is signed in, so that a push is only used in its own session. */
+export function followDriverPushSession(onChange?: () => void) {
+  const signedInEpoch = () =>
+    isDriverIdentityProvisioned() ? getDriverSessionEpoch() : null;
+  let current: DriverPushSession =
+    signedInEpoch() ?? (isDriverIdentityHydrated() ? null : undefined);
+  let launch = current;
+  const stop = subscribeDriverSessionEpoch(() => {
+    current = signedInEpoch();
+    if (launch === undefined) {
+      launch = current;
+    }
+    onChange?.();
+  });
+
+  return {
+    current: () => current,
+    /** The session the app started with. */
+    launch: () => launch,
+    /** Whether the driver a push arrived for is still signed in. */
+    isCurrent(arrivedIn: DriverPushSession) {
+      const session = arrivedIn === undefined ? launch : arrivedIn;
+      return typeof session === "number" && session === current;
+    },
+    stop,
+  };
+}
+
 /**
  * Notifications already handled. Outlives the app root because Android keeps
  * the last tap and returns it again after it recreates the activity.
@@ -106,26 +136,17 @@ export function startDriverPushOpen(options: {
   navigate: (href: DriverPushOpenHref) => void;
 }): DriverPushOpen {
   if (!options.enabled) {
-    return { identitySynced: () => {}, dispose: () => {} };
+    return { identitySynced: () => {}, open: () => {}, dispose: () => {} };
   }
 
   let disposed = false;
   let identityConfirmed = false;
-  let waitingTap: { href: DriverPushOpenHref; session: TapSession } | null =
-    null;
+  let waitingTap: {
+    href: DriverPushOpenHref;
+    session: DriverPushSession;
+  } | null = null;
   let removeTapListener: (() => void) | undefined;
-
-  const signedInEpoch = () =>
-    isDriverIdentityProvisioned() ? getDriverSessionEpoch() : null;
-  let session: TapSession =
-    signedInEpoch() ?? (isDriverIdentityHydrated() ? null : undefined);
-  let launchSession = session;
-  const unsubscribeSession = subscribeDriverSessionEpoch(() => {
-    session = signedInEpoch();
-    if (launchSession === undefined) {
-      launchSession = session;
-    }
-  });
+  const session = followDriverPushSession();
 
   const openWaitingTap = () => {
     if (!identityConfirmed || !waitingTap) {
@@ -133,8 +154,7 @@ export function startDriverPushOpen(options: {
     }
     const tap = waitingTap;
     waitingTap = null;
-    const tapSession = tap.session === undefined ? launchSession : tap.session;
-    if (typeof tapSession !== "number" || tapSession !== session) {
+    if (!session.isCurrent(tap.session)) {
       return;
     }
     try {
@@ -144,9 +164,14 @@ export function startDriverPushOpen(options: {
     }
   };
 
+  const open = (href: DriverPushOpenHref, arrivedIn: DriverPushSession) => {
+    waitingTap = { href, session: arrivedIn };
+    openWaitingTap();
+  };
+
   const receiveTap = (
     message: OpenedMessage | null,
-    tapSession: TapSession,
+    tapSession: DriverPushSession,
   ) => {
     const href = message ? resolveDriverPushOpenHref(message.data) : null;
     if (disposed || !message || !href) {
@@ -158,8 +183,7 @@ export function startDriverPushOpen(options: {
       return;
     }
     handledNotifications.add(id);
-    waitingTap = { href, session: tapSession };
-    openWaitingTap();
+    open(href, tapSession);
   };
 
   const listen = async () => {
@@ -169,10 +193,10 @@ export function startDriverPushOpen(options: {
     }
     const messaging = sdk.getMessaging();
     removeTapListener = sdk.onNotificationOpenedApp(messaging, (message) =>
-      receiveTap(message, session),
+      receiveTap(message, session.current()),
     );
     // This tap started the app, however late native reports it.
-    receiveTap(await sdk.getInitialNotification(messaging), launchSession);
+    receiveTap(await sdk.getInitialNotification(messaging), session.launch());
   };
   void listen().catch(() => {
     // Push is optional: the app works without opening taps.
@@ -183,10 +207,11 @@ export function startDriverPushOpen(options: {
       identityConfirmed = true;
       openWaitingTap();
     },
+    open,
     dispose() {
       disposed = true;
       waitingTap = null;
-      unsubscribeSession();
+      session.stop();
       removeTapListener?.();
     },
   };

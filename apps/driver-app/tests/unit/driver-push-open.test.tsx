@@ -112,7 +112,8 @@ vi.mock("react-native-maps", () => ({
 }));
 vi.mock("react-native-reanimated", () => ({}));
 vi.mock("@expo/vector-icons", () => ({ Ionicons: "Ionicons" }));
-vi.mock("react-native-safe-area-context", () => ({
+vi.mock("react-native-safe-area-context", async () => ({
+  SafeAreaInsetsContext: (await import("react")).createContext(null),
   useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
 }));
 vi.mock("expo-status-bar", () => ({ StatusBar: "StatusBar" }));
@@ -149,6 +150,7 @@ async function loadApp() {
       registerDeviceForRemoteMessages: async () => undefined,
       getInitialNotification: native.getInitialNotification,
       onNotificationOpenedApp: native.onNotificationOpenedApp,
+      onMessage: () => () => undefined,
     };
   });
   const [layout, trip, api] = await Promise.all([
