@@ -19,15 +19,21 @@ import {
   type Call,
   type Wire,
 } from "../voice-confirm-reject-misheard-20261223/harness";
+import {
+  startOpenAiCall,
+  type OpenAiCall,
+} from "../voice-consent-guard-coverage-20261223/openai-call";
 import { LOSSES, REASK } from "./losses";
 
 const LIMIT = "CONFIRMATION_ANSWER_RETRY_LIMIT";
 const TRANSFER = "CONFIRMATION_HANDOFF_REQUESTED";
 
 let call: Call;
+let openAi: OpenAiCall | undefined;
 beforeEach(() => void useVoiceTimers());
 afterEach(() => {
-  call.close();
+  (openAi ?? call).close();
+  openAi = undefined;
   vi.useRealTimers();
 });
 
@@ -169,5 +175,24 @@ it("still tells the main dialogue how to present an unarmed confirmation", async
   expect(call.toolResponses().at(-1)?.response).toMatchObject({
     error_code: "CONFIRMATION_NOT_ARMED",
     error_message: guidance,
+  });
+});
+
+// Out of scope here: the API alone still refuses this one, as before.
+it("does not change what the OpenAI path sends without evidence", async () => {
+  const { api, calls } = fakeApi();
+  openAi = startOpenAiCall(api);
+  await openAi.present();
+  openAi.say();
+  const judgment = await openAi.judgment();
+  judgment.hear("不要");
+  const callId = judgment.decide("confirm");
+  // The caller goes on in the same tick, which withdraws the judged answer.
+  openAi.inbound(callerFrames(Array(3).fill(2_000)));
+  await pass(3_000);
+  expect(decisions(calls)).toEqual(["confirm"]);
+  expect(attested(calls)).toEqual([]);
+  expect(openAi.output(callId)).toMatchObject({
+    error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
   });
 });
