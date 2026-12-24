@@ -300,6 +300,63 @@ describe("the provider connection", () => {
   });
 });
 
+describe("the API, when the call is answered", () => {
+  function failing(times: number) {
+    const backend = fakeApi();
+    const { getSession } = backend.api;
+    let reads = 0;
+    backend.api.getSession = async (...args) => {
+      if (++reads <= times) throw new Error("unreachable");
+      return getSession(...args);
+    };
+    return backend;
+  }
+
+  it("fails twice: the call still gets its dialogue", async () => {
+    call = await startCall(failing(2).api, { connect: false });
+    await call.caller(1_000);
+    await call.connect();
+    await call.caller(15_000);
+    expect(call.spoken()[0]).toBe("CALL_SILENT");
+    expect(longest(0)).toBeLessThanOrEqual(LIMIT + 1_000);
+  });
+
+  it.each([
+    ["stays unreachable", () => failing(Infinity).api],
+    ["never answers", () => ({ ...fakeApi().api, getSession: () => never() })],
+  ])("%s: nobody else can speak, so the worker does", async (_name, api) => {
+    call = await startCall(api(), { connect: false });
+    await call.caller(60_000);
+    expect(call.wires).toEqual([]);
+    expect(call.syntheses.map(({ text }) => text)).toEqual(
+      Array(3).fill(expect.stringContaining("暫時無法轉接專人")),
+    );
+    expect(longest(0, 26_000)).toBeLessThanOrEqual(LIMIT);
+  });
+
+  it("names another owner: this worker stays out of the call", async () => {
+    const backend = fakeApi();
+    const { getSession } = backend.api;
+    backend.api.getSession = async (...args) => {
+      const { session } = await getSession(...args);
+      return { session: { ...session, controlOwner: "human" } } as never;
+    };
+    call = await startCall(backend.api, { connect: false });
+    await call.caller(30_000);
+    expect(call.wires).toEqual([]);
+    expect(call.syntheses).toEqual([]);
+  });
+
+  it("is of no interest once the caller has hung up", async () => {
+    call = await startCall(failing(Infinity).api, { connect: false });
+    await call.caller(7_000);
+    expect(call.syntheses).toHaveLength(1);
+    call.source.emit("call.ended", { sessionId: "silent-session" });
+    await call.caller(30_000);
+    expect(call.syntheses).toHaveLength(1);
+  });
+});
+
 describe("the judgment of an answer", () => {
   async function judging() {
     const backend = fakeApi();

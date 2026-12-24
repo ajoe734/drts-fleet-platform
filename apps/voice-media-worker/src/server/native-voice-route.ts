@@ -501,6 +501,27 @@ function handoffRequest(cause: HandoffCause) {
   };
 }
 
+/** What a notice is played for. It belongs to no tool call. */
+const NOTICE_RESULT: VoiceToolExecutionResult = {
+  tool: "request_handoff",
+  outcome: "ok",
+  data: {},
+  correlation_ref: "notice",
+};
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 /** Settles with `work`, or rejects as soon as `signal` aborts, even if the
  * work ignores that. */
 export function untilAborted<T>(
@@ -2118,7 +2139,7 @@ export class NativeVoiceCallRoute {
   }
 
   private handOver(cause: HandoffCause): void {
-    const callId = `confirmation_exhausted_${randomUUID()}`;
+    const callId = `handoff_${cause}_${randomUUID()}`;
     this.enqueueToolProposal(
       {
         kind: "tool_proposal",
@@ -3403,31 +3424,22 @@ export class NativeVoiceCallRoute {
     let heard = false;
     try {
       const played = await untilAborted(
-        play(
-          {
-            tool: "request_handoff",
-            outcome: "ok",
-            data: {},
-            correlation_ref: "notice",
+        play(NOTICE_RESULT, signal, {
+          notice: text,
+          playbackGeneration: this.fence.getGeneration(),
+          playbackSequence: this.readbackPlaybackSeq,
+          onReadbackFrameTransmitted: (frame) => {
+            clearTimeout(start);
+            heard = true;
+            this.noteVoice(frame.length);
+            const history = this.recentOutput;
+            history?.recordSent(
+              "notice",
+              frame,
+              history.estimatePlayoutStart(frame.length),
+            );
           },
-          signal,
-          {
-            notice: text,
-            playbackGeneration: this.fence.getGeneration(),
-            playbackSequence: this.readbackPlaybackSeq,
-            onReadbackFrameTransmitted: (frame) => {
-              clearTimeout(start);
-              heard = true;
-              this.noteVoice(frame.length);
-              const history = this.recentOutput;
-              history?.recordSent(
-                "notice",
-                frame,
-                history.estimatePlayoutStart(frame.length),
-              );
-            },
-          },
-        ),
+        }),
         signal,
       );
       return played || heard;
@@ -3483,17 +3495,7 @@ export class NativeVoiceCallRoute {
         requested ? NOTICES.handoffRequested : NOTICES.handoffUnavailable,
       );
       if (requested || attempt === MAX_STRANDED_HANDOFFS) return;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, CALL_SILENCE_LIMIT_MS);
-        this.left.signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          { once: true },
-        );
-      });
+      await pause(CALL_SILENCE_LIMIT_MS, this.left.signal);
       if (this.left.signal.aborted || !this.ownsCall()) return;
     }
   }
@@ -3795,7 +3797,7 @@ export interface NativeVoiceCallBridgeOptions {
   beforeAttach?: (
     sessionId: string,
     bind?: (session: GetSessionResult["session"]) => void,
-  ) => Promise<void | "blocked"> | undefined;
+  ) => Promise<NativeAttachDecision> | undefined;
   providerRecovery?: NativeProviderRecoveryOptions;
   /** Builds this call's own native duplex session. Absent -- the
    * production default in every environment today, since no verified
@@ -3828,6 +3830,10 @@ export interface NativeVoiceCallBridgeOptions {
   expectedCarrierFormat?: string;
 }
 
+/** `blocked`: someone else answers this call. `unreachable`: nobody can tell
+ * who does, so this worker never will. */
+export type NativeAttachDecision = void | "blocked" | "unreachable";
+
 /** Bounded like `ExternalMediaSocket`'s own outbound queue -- inbound
  * audio arriving for a session this bridge has not yet confirmed BOTH
  * `media.ready` and `call.media_attached` for is held (never dropped
@@ -3841,31 +3847,41 @@ export function createPbxNativeAttachGate(
 ): (
   sessionId: string,
   bind?: (session: GetSessionResult["session"]) => void,
-) => Promise<void | "blocked"> {
+) => Promise<NativeAttachDecision> {
   return async (sessionId, bind) => {
-    const ownsMedia = async () => {
+    const checkOwner = async (): Promise<NativeAttachDecision> => {
       const signal = AbortSignal.timeout(6_000);
-      const session = await api
-        .getSession(sessionId, signal)
-        .then((result) => result.session)
-        .catch(() => undefined);
-      if (
-        !signal.aborted &&
-        session?.voiceSessionId === sessionId &&
-        session.controlOwner === "ai" &&
-        session.dialogState !== "closed" &&
-        session.mediaState !== "ended"
-      ) {
-        bind?.({ ...session });
-        return true;
+      // A failed read says nothing about the owner. Ask again until then.
+      for (let delay = 250; ; delay *= 2) {
+        const session = await untilAborted(
+          api.getSession(sessionId, signal),
+          signal,
+        ).then(
+          (result) => result.session,
+          () => undefined,
+        );
+        if (signal.aborted) return "unreachable";
+        if (session) {
+          if (
+            session.voiceSessionId !== sessionId ||
+            session.controlOwner !== "ai" ||
+            session.dialogState === "closed" ||
+            session.mediaState === "ended"
+          )
+            return "blocked";
+          bind?.({ ...session });
+          return;
+        }
+        await pause(delay, signal);
+        if (signal.aborted) return "unreachable";
       }
-      return false;
     };
-    if (!(await ownsMedia())) return "blocked";
+    const refused = await checkOwner();
+    if (refused) return refused;
     const notice = recordingNotice?.(sessionId);
     if (notice) {
       await notice.catch(() => undefined);
-      if (!(await ownsMedia())) return "blocked";
+      return checkOwner();
     }
   };
 }
@@ -4292,6 +4308,7 @@ export function attachNativeVoiceCallBridge(
   const routes = new Map<string, NativeVoiceCallRoute>();
   const pending = new Map<string, PendingAttach>();
   const blocked = new Set<string>();
+  const unanswered = new Map<string, AbortController>();
   const unsubscribe: (() => void)[] = [];
   let closed = false;
 
@@ -4325,6 +4342,7 @@ export function attachNativeVoiceCallBridge(
     // Invalidate the gate and detach before close() can synchronously emit
     // more events. A channel id alone cannot identify the voice session.
     discardPending(sessionId);
+    unanswered.get(sessionId)?.abort();
     const route = routes.get(sessionId);
     routes.delete(sessionId);
     // A closed socket can precede the ARI teardown. Keep the id blocked
@@ -4364,20 +4382,47 @@ export function attachNativeVoiceCallBridge(
     );
   }
 
+  /** Without the API nobody can be asked to take this call. Say so, instead
+   * of leaving the caller on a silent line. */
+  async function apologize(sessionId: string): Promise<void> {
+    const play = options.playConfirmationReadback;
+    if (!play) return;
+    const ended = new AbortController();
+    unanswered.set(sessionId, ended);
+    for (let i = 0; i < MAX_STRANDED_HANDOFFS; i++) {
+      if (closed || ended.signal.aborted || !carrierAttached(sessionId)) break;
+      const signal = AbortSignal.any([
+        ended.signal,
+        AbortSignal.timeout(NOTICE_DEADLINE_MS),
+      ]);
+      await untilAborted(
+        play(sessionId, NOTICE_RESULT, signal, {
+          notice: NOTICES.handoffUnavailable,
+          playbackGeneration: 0,
+          playbackSequence: 0,
+        }),
+        signal,
+      ).catch(() => undefined);
+      await pause(CALL_SILENCE_LIMIT_MS, ended.signal);
+    }
+    unanswered.delete(sessionId);
+  }
+
   function finishAttach(
     sessionId: string,
     state: PendingAttach,
-    decision?: void | "blocked",
+    decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
     if (!carrierAttached(sessionId)) return discardPending(sessionId);
     if (
-      decision === "blocked" ||
+      decision ||
       (options.providerRecovery &&
         (!state.binding || options.providerRecovery.signal.aborted))
     ) {
       discardPending(sessionId);
       blocked.add(sessionId);
+      if (decision === "unreachable") void apologize(sessionId);
       return;
     }
     const route = new NativeVoiceCallRoute({
@@ -4525,6 +4570,7 @@ export function attachNativeVoiceCallBridge(
       closed = true;
       for (const remove of unsubscribe) remove();
       for (const sessionId of pending.keys()) discardPending(sessionId);
+      for (const call of unanswered.values()) call.abort();
       for (const route of routes.values()) route.close();
       routes.clear();
       blocked.clear();
