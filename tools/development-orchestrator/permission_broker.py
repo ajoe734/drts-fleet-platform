@@ -1575,7 +1575,12 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     if _moves_head_in_the_canonical_checkout(normalized):
         return "defer"
     if rewrites_shared_node_modules:
-        return "defer"
+        # Refused, not deferred, when the links are known to lead elsewhere. A
+        # worker in auto permission mode hands `ask` to Claude Code's own
+        # classifier instead of the approval queue, and on 2026-12-23 that
+        # classifier let this install through. Only an install whose target
+        # cannot be seen statically (`cd "$W"`) still goes to review.
+        return "deny" if _rewrites_shared_node_modules(normalized, through_links_only=True) else "defer"
     # A merge, a deploy dispatch, a rerun or a GitHub API write goes to review
     # on every line, including a plain one-line `gh pr merge` that the broad
     # `^gh` allow below would otherwise let through.
@@ -1873,6 +1878,8 @@ def _classify_status_command(shell_command: str, *, _depth: int) -> str:
         for form in _segment_forms(segment):
             if any(pattern.search(form) for pattern in DENY_BASH_PATTERNS):
                 return "deny"
+    if _rewrites_shared_node_modules(command, through_links_only=True):
+        return "deny"
     if _moves_head_in_the_canonical_checkout(command) or _rewrites_shared_node_modules(command):
         return "defer"
     cwd = worker_cwd()
@@ -2078,7 +2085,7 @@ _PACKAGE_MANAGER_VALUE_OPTIONS = PNPM_OPTION_TAKES_VALUE | {
 }
 
 
-def _rewrites_shared_node_modules(shell_command: str) -> bool:
+def _rewrites_shared_node_modules(shell_command: str, *, through_links_only: bool = False) -> bool:
     """Would this line run an install that writes another checkout's node_modules?
 
     The supervisor links each task worktree's `node_modules` -- the root one
@@ -2091,11 +2098,21 @@ def _rewrites_shared_node_modules(shell_command: str) -> bool:
     Judged by where the links really lead, so a worktree with node_modules of
     its own keeps installing without review. The line is walked carrying cwd,
     as in `_moves_head_in_the_canonical_checkout`.
+
+    `through_links_only` narrows the answer to installs known to write through
+    links into another checkout. It leaves out an install whose directory only
+    the shell would know (`cd "$W"`, often a fresh worktree with no links yet)
+    and one in the canonical checkout itself, which writes its own packages.
+    Those stay a reviewer's call; this narrower set is refused outright.
     """
-    return _line_rewrites_shared_node_modules(shell_command, worker_cwd(), depth=0)
+    return _line_rewrites_shared_node_modules(
+        shell_command, worker_cwd(), depth=0, through_links_only=through_links_only
+    )
 
 
-def _line_rewrites_shared_node_modules(shell_command: str, cwd: Path | None, *, depth: int) -> bool:
+def _line_rewrites_shared_node_modules(
+    shell_command: str, cwd: Path | None, *, depth: int, through_links_only: bool = False
+) -> bool:
     """`cwd` is None once a `cd` led somewhere only the shell would know."""
     segments = _split_shell_segments(shell_command)
     if segments is None:
@@ -2103,7 +2120,9 @@ def _line_rewrites_shared_node_modules(shell_command: str, cwd: Path | None, *, 
     for segment in segments:
         inner = _inline_shell_program(segment)
         if inner is not None:
-            if depth < 2 and _line_rewrites_shared_node_modules(inner, cwd, depth=depth + 1):
+            if depth < 2 and _line_rewrites_shared_node_modules(
+                inner, cwd, depth=depth + 1, through_links_only=through_links_only
+            ):
                 return True
             continue
         try:
@@ -2121,7 +2140,10 @@ def _line_rewrites_shared_node_modules(shell_command: str, cwd: Path | None, *, 
         starts = [0]
         if PurePosixPath(tokens[0]).name in _COMMAND_RUNNERS | {"npx", "corepack"}:
             starts = list(range(1, len(tokens)))
-        if any(_install_writes_shared_node_modules(tokens[start:], cwd) for start in starts):
+        if any(
+            _install_writes_shared_node_modules(tokens[start:], cwd, through_links_only=through_links_only)
+            for start in starts
+        ):
             return True
     return False
 
@@ -2136,7 +2158,9 @@ def _followed_directory(cwd: Path | None, target: str | None) -> Path | None:
     return None if cwd is None else _resolve_workspace_path(cwd, target)
 
 
-def _install_writes_shared_node_modules(tokens: list[str], cwd: Path | None) -> bool:
+def _install_writes_shared_node_modules(
+    tokens: list[str], cwd: Path | None, *, through_links_only: bool = False
+) -> bool:
     # `npx pnpm@10 install` names the version with the program.
     if PurePosixPath(tokens[0]).name.split("@", 1)[0] not in _PACKAGE_MANAGERS:
         return False
@@ -2147,7 +2171,9 @@ def _install_writes_shared_node_modules(tokens: list[str], cwd: Path | None) -> 
         return False
     if tokens[index] in ("exec", "dlx"):
         rest = tokens[index + 1 :]
-        return bool(rest) and _install_writes_shared_node_modules(rest, cwd)
+        return bool(rest) and _install_writes_shared_node_modules(
+            rest, cwd, through_links_only=through_links_only
+        )
     if tokens[index] not in _NODE_MODULES_WRITERS:
         return False
     directory = _option_value(tokens, _PACKAGE_MANAGER_DIR_OPTIONS)
@@ -2155,10 +2181,10 @@ def _install_writes_shared_node_modules(tokens: list[str], cwd: Path | None) -> 
         cwd = _followed_directory(cwd, directory.removeprefix("="))
     if cwd is None:
         # An install somewhere this cannot see is a reviewer's call.
-        return True
+        return not through_links_only
     root = _install_root(cwd)
     if root == workspace_root():
-        return True
+        return not through_links_only
     return "--lockfile-only" not in tokens and _has_foreign_node_modules(root)
 
 
@@ -2487,12 +2513,18 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
             "defer": "needs_review",
         }[decision]
         reason = f"{tool_name} command classified as {decision}: {shell_command}"
-        if decision == "defer" and rewrites_shared_node_modules:
+        if rewrites_shared_node_modules and decision in ("defer", "deny"):
             reason += (
                 " -- this install may rewrite the node_modules that every worker shares, which"
                 " breaks their vitest and tsc. Task worktrees link node_modules to the canonical"
                 " checkout; `--lockfile-only` updates the lockfile without touching it."
             )
+            if decision == "deny":
+                reason += (
+                    " To install for real, first give this worktree node_modules of its own: run"
+                    " `find . -maxdepth 3 -name node_modules -type l -delete` as one command, then"
+                    " the install as the next command."
+                )
         suggested_rule = f"{tool_name}({shell_command})" if shell_command else None
     elif tool_name in NETWORK_TOOLS:
         decision = "defer"
