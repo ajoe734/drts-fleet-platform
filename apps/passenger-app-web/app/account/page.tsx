@@ -234,9 +234,18 @@ export default function AccountPage() {
           onClick={() =>
             run(async () => {
               if (screen === "logout") {
-                await client.logout();
+                try {
+                  await client.logout();
+                } catch (err) {
+                  if (
+                    !(err instanceof PassengerApiError && err.status === 401)
+                  ) {
+                    throw err;
+                  }
+                }
                 clearOtpState();
                 clearAuthReturnTarget();
+                setOtp(null);
                 router.push(loginPath());
               } else {
                 await checkSubject();

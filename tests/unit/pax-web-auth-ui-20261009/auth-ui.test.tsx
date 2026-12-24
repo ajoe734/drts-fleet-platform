@@ -970,6 +970,60 @@ describe("post-login return destination", () => {
     await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
   });
 
+  it("redirects logout 401 (cookies already cleared in another tab) to /login without returnTo and next login returns to /", async () => {
+    await signedIn();
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    f.jar.clear();
+    click("登出");
+    await screen.findByText("確定要登出嗎？");
+    click("登出");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalled());
+    expect(navigation.push.mock.calls.map((c) => c[0])).toEqual(["/login"]);
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    navigation.push.mockClear();
+    navigation.query = new URLSearchParams();
+    cleanup();
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/"));
+  });
+
+  it("keeps /account on a second consent accept submit in OAuth callback while clearing stored target on first consume", async () => {
+    sessionStorage.setItem("pax.auth.return_to", "account");
+    const start = await f.client.oauthStart({
+      provider: "google",
+      purpose: "login",
+      redirectUri: `${origin}/auth/callback/google`,
+    });
+    navigation.provider = "google";
+    navigation.query = new URLSearchParams({
+      state: start.state,
+      code: "provider-code",
+    });
+    render(<CallbackPage />);
+    await screen.findByText("歡迎加入，請同意服務條款");
+    await acceptConsent();
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledTimes(1));
+    expect(navigation.push).toHaveBeenCalledWith("/account");
+    expect(sessionStorage.getItem("pax.auth.return_to")).toBeNull();
+
+    await waitFor(() =>
+      expect((button("繼續") as HTMLButtonElement).disabled).toBe(false),
+    );
+    click("繼續");
+    await waitFor(() =>
+      expect(
+        f.calls.filter((c) => c.path === "me" && c.method === "PATCH").length,
+      ).toBe(2),
+    );
+    await waitFor(() =>
+      expect((button("繼續") as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect([...new Set(navigation.push.mock.calls.map((c) => c[0]))]).toEqual([
+      "/account",
+    ]);
+  });
+
   it.each([
     "https://evil.example",
     "//evil.example",

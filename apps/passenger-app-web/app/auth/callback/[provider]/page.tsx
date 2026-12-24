@@ -27,6 +27,7 @@ function OAuthCallbackContent() {
   const search = useSearchParams();
   const [client] = useState(createAuthClient);
   const processed = useRef(false);
+  const acceptedReturnPath = useRef<string | null>(null);
   const [consent, setConsent] = useState(false);
   const [pending, setPending] = useState(true);
   const [error, setError] = useState("");
@@ -35,10 +36,12 @@ function OAuthCallbackContent() {
     params.provider,
     search,
   );
-  const accepted = useCallback(
-    () => router.push(consumeAuthReturnPath()),
-    [router],
-  );
+  const accepted = useCallback(() => {
+    if (acceptedReturnPath.current === null) {
+      acceptedReturnPath.current = consumeAuthReturnPath();
+    }
+    router.push(acceptedReturnPath.current);
+  }, [router]);
   useEffect(() => {
     if (processed.current) return;
     processed.current = true;
