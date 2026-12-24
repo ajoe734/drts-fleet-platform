@@ -26,6 +26,7 @@ import { setImmediate as drain } from "node:timers/promises";
 
 import {
   connectionCounts,
+  judgmentRows,
   observeVertex,
   providerDiagnostics,
 } from "./provider-trace.mjs";
@@ -42,8 +43,11 @@ import {
   usageSample,
   maxCallMs,
   maxTurns,
+  maxConnections,
+  maxRepeatedAnswers,
   stopMicros,
   pardonLimit,
+  unmeteredJudgmentMicros,
 } from "./policy.mjs";
 import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
 import {
@@ -54,7 +58,13 @@ import {
 import { geocode } from "./maps.mjs";
 import { capture, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
 import { checkClips, intelligible } from "./caller.mjs";
-import { verdict, until, stallCode } from "./conversation.mjs";
+import {
+  answerWaitMs,
+  converse,
+  verdict,
+  until,
+  stallCode,
+} from "./conversation.mjs";
 import db from "./database.ts";
 import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -70,10 +80,12 @@ import maps from "../../../../../apps/api/src/common/map-provider/map-provider-c
 import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
 import {
   answerStartObserver,
+  answerSummary,
   apiEnvironment,
   checkApiAuth,
   collectReadback,
   expireCall,
+  followPrompts,
   watchReadback,
   ingressOptions,
   observeChild,
@@ -731,7 +743,26 @@ test("measured usage covers every socket and Geo, including calls that fail", ()
     usage_upper_micros: 1620,
     cost_micros: 1745,
   });
+  // Only a socket known to be an isolated judgment has a bounded price.
+  const judged = (...sockets) => ({
+    diagnostics: { judgments: sockets.map((socket) => ({ socket })) },
+  });
+  assert.equal(
+    callCost({ ...paid, usage: [first], ...judged(2) }).cost_micros,
+    540 + unmeteredJudgmentMicros + 125,
+  );
+  assert.equal(callCost({ ...paid, ...judged(2) }).cost_micros, 1745);
+  assert.equal(
+    callCost({ ...paid, connections: maxConnections, ...judged(2, 3, 4) })
+      .cost_micros,
+    1745 + 2 * unmeteredJudgmentMicros,
+  );
   for (const change of [
+    { usage: [second], ...judged(2) },
+    { usage: [], ...judged(1, 2) },
+    { usage: [first], ...judged(3) },
+    { connections: 3, ...judged(2) },
+    { connections: maxConnections + 1, ...judged(2, 3, 4, 5) },
     { connections: 0 },
     { connections: 3 },
     { usage: [] },
@@ -1541,6 +1572,7 @@ test("only a successful decision arriving after caller speech can bind to this p
   };
   // In-process HTTP boundary only. No network, model, worker or tool execution.
   async function observe({
+    replaced = false,
     spoken = true,
     branch = "confirm",
     decision = branch,
@@ -1550,6 +1582,7 @@ test("only a successful decision arriving after caller speech can bind to this p
     context = {},
   } = {}) {
     const live = {
+      now: () => 77,
       answer: {
         armed: pending.armed,
         branch,
@@ -1567,6 +1600,8 @@ test("only a successful decision arriving after caller speech can bind to this p
       ingressOptions(live, report, async () => {
         // By response time the caller may have spoken even for an early request.
         spoken = true;
+        if (replaced)
+          live.answer = { ...live.answer, armed: { ...pending.armed } };
         return Response.json(
           {
             data: {
@@ -1622,11 +1657,35 @@ test("only a successful decision arriving after caller speech can bind to this p
     );
     if (live.decision)
       assert.equal(live.decision.callHash, report.api[0].call_id_sha256);
+    [observed] = report.diagnostics.decisions;
     return live.decision;
   }
+  let observed;
   const bound = await observe();
   assert.equal(bound.role, "confirmation");
   assert.deepEqual(bound.sourceUtteranceRefs, ["private-utterance"]);
+  assert.deepEqual(observed, {
+    ms: 77,
+    role: "confirmation",
+    decision: "confirm",
+    attested: true,
+    source_count: 1,
+    status: 201,
+    outcome: "ok",
+    error_code: null,
+  });
+  // The worker lowered the model's confirm. It is recorded, never credited.
+  assert.equal(
+    await observe({
+      decision: "unclear",
+      context: { confirmationUtterance: undefined },
+    }),
+    undefined,
+  );
+  assert.equal(observed.decision, "unclear");
+  assert.equal(observed.attested, false);
+  await observe({ outcome: "rejected" });
+  assert.equal(observed.error_code, "CONFIRMATION_SOURCE_AMBIGUOUS");
   const isolatedRejection = await observe({
     branch: "reject",
     context: { confirmationUtterance: undefined, sourceUtteranceRefs: [] },
@@ -1642,6 +1701,7 @@ test("only a successful decision arriving after caller speech can bind to this p
     "dialogue",
   );
   for (const bad of [
+    { replaced: true },
     { spoken: false },
     { spoken: false, branch: "reject", context: main },
     { outcome: "rejected" },
@@ -1842,6 +1902,8 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     protocol_observed: true,
     playback: { ...ids, received_frames: 6 },
     decision: { role: "confirmation", source_count: 1 },
+    answers: { given: 1, handoffs: 0, handoffs_unavailable: 0 },
+    final_session: { handoff_queued: false },
     connections: 2,
     diagnostics: {
       connections_by_role: { dialogue: 1, confirmation: 1 },
@@ -1869,7 +1931,50 @@ test("no booking, unlinked dispatch and silence can never pass", () => {
     counts,
   };
   assert.equal(verdict(r), true);
+  // The same answer again, settled by the judgment of the last one.
+  const again = {
+    turns: [
+      {},
+      { branch: "confirm", after_rx_packets: 3 },
+      { branch: "confirm", after_rx_packets: 6 },
+    ],
+    answers: { ...r.answers, given: 2 },
+    connections: 3,
+    diagnostics: {
+      ...r.diagnostics,
+      connections_by_role: { dialogue: 1, confirmation: 2 },
+      tool_calls: [
+        { ...confirmation, decision: "unclear" },
+        { ...confirmation, socket: 3 },
+      ],
+    },
+  };
+  assert.equal(verdict({ ...r, ...again }), true);
   for (const change of [
+    {
+      turns: [
+        {},
+        { branch: "reject", after_rx_packets: 3 },
+        { branch: "confirm", after_rx_packets: 6 },
+      ],
+    },
+    { answers: { ...again.answers, given: 1 } },
+    { answers: { ...again.answers, given: 2 + maxRepeatedAnswers } },
+    { answers: { ...again.answers, handoffs: 1 } },
+    { answers: { ...again.answers, handoffs_unavailable: 1 } },
+    { final_session: { handoff_queued: true } },
+    { connections: 2 },
+    {
+      diagnostics: {
+        ...again.diagnostics,
+        tool_calls: [confirmation, { ...confirmation, decision: "unclear" }],
+      },
+    },
+  ])
+    assert.equal(verdict({ ...r, ...again, ...change }), false);
+  for (const change of [
+    { answers: undefined },
+    { final_session: undefined },
     { booking: null },
     { booking: { ...ids, confirmation_sha256: "different" } },
     { booking: { ...ids, proposal_sha256: "different" } },
@@ -3583,6 +3688,12 @@ test("receipt counts only successful main wire recovery sends, including before 
   session.appendApplicationEvent({
     event_type: "confirmation_answer_retry_limit",
   });
+  session.appendApplicationEvent({
+    event_type: "confirmation_handoff_requested",
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_handoff_unavailable",
+  });
   const child = await confirmation();
   const reask = normal.sent.find((data) =>
     data.includes("[CONFIRMATION_ANSWER_DISCARDED]"),
@@ -3593,6 +3704,8 @@ test("receipt counts only successful main wire recovery sends, including before 
   assert.throws(() => normal.send(reask));
   assert.equal(stats.confirmation_reasks, 1);
   assert.equal(stats.confirmation_retry_limits, 1);
+  assert.equal(stats.confirmation_handoffs, 1);
+  assert.equal(stats.confirmation_handoffs_unavailable, 1);
   assert(validReadbackStats(stats));
   assert(!formatSafeStructuredLog(stats).includes(privateMarker));
 });
@@ -3809,4 +3922,451 @@ test("each readback keeps why it ended: deadline, cancellation or neither, witho
       }),
     );
   }
+});
+
+test("a prompt is answered only by a later, complete and audible turn of the main model", async (t) => {
+  let ms = 0;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  const { normal, session, confirmation } = localVertex(t, trace.wrap);
+  const live = { received: () => 7 };
+  const follow = followPrompts(live);
+  let read = 0;
+  const latest = async () => {
+    await drain();
+    for (; read < trace.messages.length; read++)
+      if (trace.messages[read].socket === 1) follow(trace.messages[read]);
+    return live.prompts.at(-1);
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  const send = (event_type) => session.appendApplicationEvent({ event_type });
+  normal.frame(audioFrame());
+  assert.equal(await latest(), undefined);
+  ms = 5;
+  send("confirmation_answer_discarded");
+  // Already speaking when it was asked. This turn is not the question.
+  normal.frame(audioFrame());
+  normal.frame(boundary);
+  assert.deepEqual(await latest(), {
+    id: 1,
+    kind: "reask",
+    ms: 5,
+    spoken_from: null,
+    spoken: false,
+  });
+  // Neither is an empty turn, text alone, or a question that was cut off.
+  normal.frame(boundary);
+  normal.frame({
+    serverContent: { modelTurn: { parts: [{ text: privateMarker }] } },
+  });
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken_from, null);
+  normal.frame(audioFrame());
+  normal.frame({ serverContent: { interrupted: true } });
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken, false);
+  // An empty-turn reminder still asks for the same question.
+  session.sendClientText("[EMPTY_TURN] " + privateMarker, true);
+  normal.frame(audioFrame());
+  assert.equal((await latest()).spoken_from, 7);
+  assert.equal((await latest()).spoken, false);
+  const child = await confirmation();
+  child.frame(audioFrame({ turnComplete: true }));
+  assert.equal((await latest()).spoken, false);
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken, true);
+  for (const [event, kind] of [
+    ["confirmation_answer_retry_limit", "last_prompt"],
+    ["confirmation_handoff_requested", "handoff"],
+    ["confirmation_handoff_unavailable", "handoff_unavailable"],
+  ]) {
+    send(event);
+    assert.equal((await latest()).kind, kind);
+  }
+  session.relayConfirmationResult({ outcome: "ok", data: { privateMarker } });
+  assert.equal((await latest()).kind, "result");
+  // Ordinary events do not ask the model to speak.
+  send("confirmation_readback_completed");
+  assert.equal(live.prompts.length, 5);
+  const summary = answerSummary(live);
+  assert.deepEqual(
+    [summary.given, summary.reasks, summary.last_prompts, summary.handoffs],
+    [0, 1, 1, 1],
+  );
+  assert(!JSON.stringify(trace.messages).includes(privateMarker));
+});
+
+test("each isolated judgment keeps its times, decision and transcription length, never the words", async (t) => {
+  let ms = 10;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  const { confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  const at = async (time, value) => {
+    ms = time;
+    child.frame(value);
+    await drain();
+  };
+  await at(20, { serverContent: { inputTranscription: { text: "不要" } } });
+  await at(30, {
+    toolCall: {
+      functionCalls: [
+        {
+          id: "d",
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_unit", decision: "confirm" },
+        },
+      ],
+    },
+  });
+  await at(40, { serverContent: { turnComplete: true } });
+  await at(50, {
+    inputTranscription: { text: privateMarker, finished: true },
+  });
+  ms = 60;
+  child.close();
+  await drain();
+  const judged = trace.messages.filter((msg) => msg.judgment);
+  const request = {
+    role: "confirmation",
+    decision: "unclear",
+    outcome: "ok",
+    error_code: null,
+  };
+  const row = {
+    socket: 2,
+    opened_ms: 10,
+    audio_start_ms: 10,
+    audio_end_ms: 10,
+    calls: [{ ms: 30, decision: "confirm" }],
+    transcriptions: [
+      { ms: 20, chars: 2, finished: false },
+      { ms: 50, chars: privateMarker.length, finished: true },
+    ],
+    transcriptions_dropped: 0,
+    turn_complete_ms: 40,
+    closed_ms: 60,
+    api: { ms: 55, decision: "unclear", outcome: "ok", error_code: null },
+    lowered: true,
+  };
+  assert.deepEqual(judgmentRows(judged, [{ ...request, ms: 55 }]), [row]);
+  // A main-session call or an earlier request is not this judgment's result.
+  for (const other of [
+    { ...request, ms: 55, role: "dialogue" },
+    { ...request, ms: 29 },
+  ])
+    assert.deepEqual(judgmentRows(judged, [other]), [
+      { ...row, api: null, lowered: null },
+    ]);
+  assert.equal(
+    judgmentRows(judged, [{ ...request, ms: 55, decision: "confirm" }])[0]
+      .lowered,
+    false,
+  );
+  // A request after the next judgment's call belongs to that one.
+  const later = [
+    ...judged,
+    { socket: 3, judgment: { kind: "opened", ms: 70 } },
+    { socket: 3, judgment: { kind: "call", ms: 80, decision: "reject" } },
+  ];
+  const [first, second] = judgmentRows(later, [
+    { ...request, ms: 85, decision: "reject" },
+  ]);
+  assert.equal(first.api, null);
+  assert.equal(second.api.decision, "reject");
+  assert.equal(second.lowered, false);
+  const many = Array.from({ length: 43 }, () => judged[3]);
+  assert.equal(judgmentRows(many, [])[0].transcriptions_dropped, 3);
+  assert(!JSON.stringify(trace.messages).includes(privateMarker));
+  assert(!JSON.stringify(trace.messages).includes("不要"));
+});
+
+test("one judgment socket is allowed for each answer and no more", async (t) => {
+  assert.equal(maxConnections, 2 + maxRepeatedAnswers);
+  const messages = [];
+  class Socket extends EventTarget {}
+  const Observed = observeVertex(Socket, {
+    endpoint,
+    contracts,
+    publish: (msg) => messages.push(msg),
+    stop: () => messages.push("stop"),
+  });
+  for (let i = 0; i < maxConnections; i++) new Observed(endpoint);
+  assert(!messages.includes("stop"));
+  new Observed(endpoint);
+  assert.equal(messages.filter((msg) => msg === "stop").length, 1);
+});
+
+// The caller alone, with every event of the system given by the test. The
+// same phase runs against the production route in answer-probe.mjs.
+function scriptedCall(scenario, onAnswer) {
+  const loud = Buffer.alloc(160, 0x10);
+  const quiet = Buffer.alloc(160, 0xff);
+  const frames = [];
+  const rx = {
+    get count() {
+      return frames.length;
+    },
+    since: (index) => Buffer.concat(frames.slice(index)),
+  };
+  const playback = { drained: true };
+  const queue = [];
+  const push = queue.push.bind(queue);
+  const said = [];
+  queue.push = (...clip) => {
+    push(...clip);
+    setImmediate(() => {
+      queue.length = 0;
+      said.push(clip.name);
+      if (said.length === 1) summary("first", 1);
+      else onAnswer(said.length - 1, system);
+    });
+  };
+  const live = {
+    ready: true,
+    completed: 0,
+    channel: "channel",
+    connection: "connection",
+    mediaSession: "session",
+    readback: Buffer.concat([loud, loud]),
+  };
+  const report = { scenario, api: [], turns: [], diagnostics: {} };
+  let markers = 0;
+  let ids = 0;
+  const base = {
+    ...pending.session,
+    voice_session_id: "session",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    session_version: 1,
+    handoff_queued: false,
+    proposal_ref: "proposal",
+    proposal_current: true,
+    order_id: null,
+  };
+  const slots = new Map();
+  const follow = followPrompts(live);
+  function summary(id, sequence, { audio = true, marker = true } = {}) {
+    if (audio) frames.push(loud, loud);
+    if (marker) markers++;
+    base.active_confirmation_id = id;
+    base.confirmation_state = "awaiting_answer";
+    slots.set(id, {
+      confirmation_id: id,
+      state: "awaiting_answer",
+      armed_after_playback_seq: String(sequence),
+      playback_generation: 1,
+      readback_playback_id: "playback-" + id,
+    });
+    live.armed = {
+      session: "session",
+      confirmation: id,
+      sequence,
+      generation: 1,
+    };
+  }
+  const system = {
+    summary,
+    live,
+    base,
+    prompt: (kind) => follow({ prompt: { id: ++ids, kind, ms: ids } }),
+    // What the caller hears after a prompt, up to the end of the turn.
+    speak({ audio = loud, complete = true } = {}) {
+      follow({ question: ids });
+      frames.push(audio);
+      if (complete) follow({ question: ids, complete: true });
+    },
+    settle(decision) {
+      const slot = slots.get(base.active_confirmation_id);
+      live.decision = {
+        role: "confirmation",
+        callHash: "hash",
+        sourceUtteranceRefs: ["utterance"],
+      };
+      report.api.push({
+        tool_name: "respond_to_confirmation",
+        session_sha256: db.publicState(base).session_sha256,
+        call_id_sha256: "hash",
+        outcome: "ok",
+      });
+      slot.decision = decision;
+      slot.state = decision === "confirm" ? "consumed" : "invalidated";
+      base.confirmation_state = slot.state;
+      base.active_confirmation_id = null;
+      base.receipt_status = "succeeded";
+      base.work_status = "completed";
+    },
+  };
+  const named = (name) => Object.assign([quiet, loud], { name });
+  const clips = new Map(
+    ["request", "confirm", "reject"].map((name) => [name, named(name)]),
+  );
+  // Spreading a clip loses its name. Keep the branch from the turn instead.
+  clips.get = function (name) {
+    const clip = Map.prototype.get.call(this, name);
+    queue.push = (...packets) => {
+      push(...packets);
+      setImmediate(() => {
+        queue.length = 0;
+        said.push(name);
+        if (said.length === 1) summary("first", 1);
+        else onAnswer(said.length - 1, system);
+      });
+    };
+    return clip;
+  };
+  const result = converse({
+    run: {},
+    fixture: {},
+    clips,
+    bridge: {
+      ariServer: {
+        core: {
+          getMediaAudioSummary: () => ({ buffering_markers_count: markers }),
+        },
+      },
+    },
+    live,
+    report,
+    rx,
+    playback,
+    queue,
+    signal: AbortSignal.timeout(10_000),
+    store: {
+      publicState: db.publicState,
+      readSlot: async (_run, _fixture, _channel, presented) => ({
+        ...base,
+        confirmation_id: null,
+        ...slots.get(presented ?? base.active_confirmation_id),
+      }),
+      capturePresentation: async (_run, s, armed) => ({
+        playbackId: s.readback_playback_id,
+        playbackGeneration: armed.generation,
+        playbackSequence: armed.sequence,
+        armedAtInputEpoch: 0,
+        proposal: { proposalRef: s.proposal_ref },
+      }),
+      offered: async () => ({ booked: true }),
+    },
+  });
+  return { result, report, live, said };
+}
+
+test("the caller answers once, repeats the same words only after a heard re-ask, and stops at a handoff", async () => {
+  const outcome = async (scenario, onAnswer) => {
+    const { result, report, live, said } = scriptedCall(scenario, onAnswer);
+    const error = await result.then(
+      () => null,
+      (reason) => reason.message,
+    );
+    const { given, repeated, reasks, last_prompts, handoffs } =
+      answerSummary(live);
+    return {
+      error,
+      said: said.slice(1),
+      stall: report.stall_code,
+      counts: [given, repeated, reasks, last_prompts, handoffs],
+      report,
+    };
+  };
+  const reask = (system) => {
+    system.prompt("reask");
+    system.speak();
+  };
+  const first = await outcome("B01", (n, system) => system.settle("confirm"));
+  assert.deepEqual(first.said, ["confirm"]);
+  assert.deepEqual(first.counts, [1, 0, 0, 0, 0]);
+  assert.equal(first.error, null);
+  assert.deepEqual(first.report.booking, { booked: true });
+
+  const second = await outcome("B01", (n, system) =>
+    n === 1 ? reask(system) : system.settle("confirm"),
+  );
+  assert.deepEqual(second.said, ["confirm", "confirm"]);
+  assert.deepEqual(second.counts, [2, 1, 1, 0, 0]);
+  assert.equal(second.error, null);
+  assert.equal(
+    second.report.playback.received_frames,
+    second.report.turns.at(-1).after_rx_packets,
+  );
+
+  const exhausted = await outcome("B01", (n, system) => {
+    if (n <= 2) return reask(system);
+    system.prompt("last_prompt");
+    system.speak();
+    setTimeout(() => {
+      system.base.handoff_queued = true;
+      system.prompt("handoff");
+    }, 400);
+  });
+  assert.deepEqual(exhausted.said, ["confirm", "confirm", "confirm"]);
+  assert.deepEqual(exhausted.counts, [3, 2, 2, 1, 1]);
+  assert.equal(exhausted.error, "handoff");
+  assert.equal(exhausted.stall, "handoff_wait");
+  assert.equal(exhausted.report.booking, undefined);
+
+  const refused = await outcome("B01-reject", (n, system) =>
+    n === 1 ? reask(system) : system.settle("reject"),
+  );
+  assert.deepEqual(refused.said, ["reject", "reject"]);
+  assert.deepEqual(refused.counts, [2, 1, 1, 0, 0]);
+  assert.equal(refused.error, null);
+  assert.equal(refused.report.rejection, true);
+
+  const replayed = await outcome("B01", (n, system) => {
+    if (n > 1) return system.settle("confirm");
+    system.prompt("reask");
+    system.summary("second", 2);
+  });
+  assert.deepEqual(replayed.said, ["confirm", "confirm"]);
+  assert.equal(replayed.error, null);
+  assert.deepEqual(
+    replayed.report.playback.confirmation_sha256 ===
+      first.report.playback.confirmation_sha256,
+    false,
+  );
+});
+
+test("the caller stays silent without a heard re-ask of the open summary, and a stuck call fails", async (t) => {
+  const cases = {
+    "nothing happens": () => {},
+    "prompt without speech": (system) => system.prompt("reask"),
+    "unfinished question": (system) => {
+      system.prompt("reask");
+      system.speak({ complete: false });
+    },
+    "inaudible question": (system) => {
+      system.prompt("reask");
+      system.speak({ audio: Buffer.alloc(160, 0xff) });
+    },
+    "offer of a human agent": (system) => {
+      system.prompt("last_prompt");
+      system.speak();
+    },
+    "expired proposal": (system) => {
+      system.base.proposal_current = false;
+      system.prompt("reask");
+      system.speak();
+    },
+    "summary not heard": (system) =>
+      system.summary("second", 2, { audio: false }),
+    "summary without its own marker": (system) =>
+      system.summary("second", 2, { marker: false }),
+  };
+  let ahead = 0;
+  const clock = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => clock() + ahead);
+  await Promise.all(
+    Object.entries(cases).map(async ([name, act]) => {
+      const { result, report, said } = scriptedCall("B01", (n, system) => {
+        act(system);
+        setTimeout(() => (ahead = answerWaitMs + 5_000), 700);
+      });
+      await assert.rejects(result, { name: "TimeoutError" }, name);
+      assert.deepEqual(said, ["request", "confirm"], name);
+      assert.equal(report.stall_code, "answer_unsettled", name);
+    }),
+  );
 });

@@ -397,6 +397,49 @@ function projectDecision(live, { toolCall, trustedContext: context } = {}) {
   };
 }
 
+// Everything the worker child reports about one call.
+export function workerMessages({
+  live,
+  report,
+  trace,
+  judged,
+  collector,
+  abort,
+}) {
+  const started = Date.now();
+  const onPrompt = followPrompts(live);
+  return (msg) => {
+    if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
+    if (msg.trace) trace.push(msg);
+    if (msg.judgment) judged.push(msg);
+    if (msg.socket)
+      report.connections = Math.max(report.connections, msg.socket);
+    if (msg.event)
+      collector.observe(msg.event, () => Math.max(0, Date.now() - started));
+    if (msg.ready && msg.socket === 1) {
+      live.ready = true;
+      report.protocol_observed = true;
+    }
+    if (msg.socket === 1) onPrompt(msg);
+    if (msg.complete && msg.socket === 1) live.completed++;
+    if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
+    if (msg.stop) {
+      report.budget_stop = true;
+      abort.abort();
+    }
+  };
+}
+
+export function describeCall({ live, report, trace, judged }) {
+  report.diagnostics.connections_by_role = connectionCounts(trace);
+  report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
+  report.diagnostics.judgments = judgmentRows(
+    judged,
+    report.diagnostics.decisions ?? [],
+  );
+  report.answers = answerSummary(live);
+}
+
 // VoiceApiClient sends root-absolute paths. Add Nest's global /api prefix
 // at the loopback ingress. Do not change credentials, bodies or outcomes.
 export function ingressOptions(live, report, upstream = fetch) {
@@ -425,8 +468,7 @@ export function ingressOptions(live, report, upstream = fetch) {
       const current = live.answer;
       const answer = request && observeAnswer(current, request);
       const decision = projectDecision(live, request);
-      if (decision)
-        (report.diagnostics.decisions ??= []).push(decision);
+      if (decision) (report.diagnostics.decisions ??= []).push(decision);
       const response = await upstream(
         api + "/api" + url.pathname + url.search,
         {
@@ -549,7 +591,6 @@ export async function exercise({ run, fixture, clips, report, principal }) {
   const collector = createNativeToolEvidenceCollector();
   const trace = [];
   const judged = [];
-  const onPrompt = followPrompts(live);
   let apiChild, media, bridge, proxy, tts, clock;
   let completed = false;
   try {
@@ -639,27 +680,10 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       report,
     );
     watchReadback(media, report.diagnostics);
-    const started = Date.now();
-    media.on("message", (msg) => {
-      if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
-      if (msg.trace) trace.push(msg);
-      if (msg.judgment) judged.push(msg);
-      if (msg.socket === 1) onPrompt(msg);
-      if (msg.socket)
-        report.connections = Math.max(report.connections, msg.socket);
-      if (msg.event)
-        collector.observe(msg.event, () => Math.max(0, Date.now() - started));
-      if (msg.ready && msg.socket === 1) {
-        live.ready = true;
-        report.protocol_observed = true;
-      }
-      if (msg.complete && msg.socket === 1) live.completed++;
-      if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
-      if (msg.stop) {
-        report.budget_stop = true;
-        abort.abort();
-      }
-    });
+    media.on(
+      "message",
+      workerMessages({ live, report, trace, judged, collector, abort }),
+    );
     await healthy(worker + "/ready", signal);
     await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
       bridge.isAriConnected(),
@@ -706,13 +730,7 @@ export async function exercise({ run, fixture, clips, report, principal }) {
       }
     }
     report.tools = collector.events;
-    report.diagnostics.connections_by_role = connectionCounts(trace);
-    report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
-    report.diagnostics.judgments = judgmentRows(
-      judged,
-      report.diagnostics.decisions ?? [],
-    );
-    report.answers = answerSummary(live);
+    describeCall({ live, report, trace, judged });
     report.collector_errors =
       collector.failures.length +
       Number(!!report.diagnostics.tool_trace_incomplete);
