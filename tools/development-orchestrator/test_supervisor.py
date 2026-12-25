@@ -15,8 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 from adapters.base import DeliveryResult
+from control_plane.infra import review_source
 from control_plane.runtime import supervisor_runtime as supervisor
 from orchestrator_test_support import EvidenceOutputIsolation
+from test_ai_status import ai_status
 from common import load_rotation_cooldowns
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
@@ -1830,19 +1832,46 @@ class ExecutionWorkspaceTests(unittest.TestCase):
 
         `mutates_canonical=false`, `candidate_sha`/`candidate_branch`
         `not_applicable` -- the `not_applicable` sentinel from
-        `candidate_required()` (bin/ai_status.py), not a Git ref.
+        `candidate_required()` (bin/ai_status.py), not a Git ref -- together
+        with a matching `candidate_review_handoff` record written by
+        `command_handoff`.
         """
         task = {
-            "owner": "gemini",
-            "reviewer": "codex2",
+            "owner": "Gemini",
+            "reviewer": "Codex2",
             "task_class": "report",
             "mutates_canonical": False,
             "candidate_sha": "not_applicable",
             "candidate_branch": "not_applicable",
+            "candidate_generation": "fixture-generation",
         }
         if extra_task:
             task.update(extra_task)
-        return self._start_review_dispatch(config, task)
+        if "candidate_review_handoff" not in (extra_task or {}):
+            task["candidate_review_handoff"] = {
+                key: task[key]
+                for key in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+            }
+        roster = {
+            **config,
+            "agents": {
+                **config.get("agents", {}),
+                "gemini": {
+                    "id": "gemini",
+                    "display_name": "Gemini",
+                    "provider": "gemini",
+                    "adapter": "gemini",
+                },
+                "codex2": {
+                    "id": "codex2",
+                    "display_name": "Codex2",
+                    "provider": "codex2",
+                    "adapter": "codex",
+                },
+            },
+        }
+        with mock.patch.object(review_source, "load_config", return_value=roster):
+            return self._start_review_dispatch(config, task)
 
     def test_report_review_without_owner_ref_still_delivers(self) -> None:
         """SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 R5-N1 regression.
@@ -4830,6 +4859,155 @@ class SupervisorTickContainmentTests(unittest.TestCase):
 
         self.assertEqual(calls, 1)
         self.assertEqual(code, 128 + 15)
+
+
+class ReportReviewEndToEndDispatchTests(unittest.TestCase):
+    """Exercise an isolated board from handoff -> dispatch_ready_tasks -> approve."""
+
+    def _isolated_env(self, root: Path) -> tuple[dict, dict]:
+        status_file = root / "ai-status.json"
+        log_file = root / "ai-activity-log.jsonl"
+        archive_file = root / "ai-task-archive.jsonl"
+        current_work = root / "current-work.md"
+        dashboard_dir = root / "dashboard"
+        event_queue = root / "event-queue.jsonl"
+        task_briefs_dir = root / "task-briefs"
+        evidence_dir = root / "evidence"
+        dashboard_dir.mkdir(exist_ok=True)
+        task_briefs_dir.mkdir(exist_ok=True)
+        evidence_dir.mkdir(exist_ok=True)
+        config = {
+            "paths": {
+                "status_file": str(status_file),
+                "activity_log": str(log_file),
+                "current_work": str(current_work),
+                "event_queue": str(event_queue),
+                "task_briefs_dir": str(task_briefs_dir),
+                "evidence_dir": str(evidence_dir),
+            },
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+            },
+            "ready_dispatcher": {"enabled": True},
+            "agents": {
+                "codex": {"id": "codex", "display_name": "Codex", "provider": "codex", "adapter": "codex"},
+                "claude2": {"id": "claude2", "display_name": "Claude2", "provider": "claude2", "adapter": "claude"},
+                "codex2": {"id": "codex2", "display_name": "Codex2", "provider": "codex2", "adapter": "codex"},
+            },
+            "providers": {
+                "codex": {"delivery_mode": "codex"},
+                "claude2": {"delivery_mode": "claude"},
+                "codex2": {"delivery_mode": "codex"},
+            },
+        }
+        ai_status_patches = {
+            "ROOT": root,
+            "STATUS_FILE": status_file,
+            "LOG_FILE": log_file,
+            "TASK_ARCHIVE_FILE": archive_file,
+            "CURRENT_WORK_FILE": current_work,
+            "DASHBOARD_DIR": dashboard_dir,
+        }
+        return config, ai_status_patches
+
+    def test_report_review_handoff_dispatches_once_and_approves(self) -> None:
+        for case_name, required_acceptance, expected_status in (
+            ("without_required_acceptance", [], "done"),
+            ("with_unmet_required_acceptance", ["external_smoke"], "acceptance"),
+        ):
+            with self.subTest(case_name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                config, ai_status_patches = self._isolated_env(root)
+                task_id = f"RPT-E2E-{expected_status.upper()}"
+                initial_state = ai_status.default_state()
+                initial_state["tasks"] = [
+                    {
+                        "id": task_id,
+                        "phase": "report-review-test",
+                        "title": "Noncanonical report review",
+                        "summary_zh": "Report review",
+                        "owner": "Codex",
+                        "reviewer": "Claude2",
+                        "status": "in_progress",
+                        "task_class": "report",
+                        "mutates_canonical": False,
+                        "depends_on": [],
+                        "required_acceptance": list(required_acceptance),
+                        "eligible_agents": {"owner": ["Codex"], "reviewer": ["Claude2"]},
+                    }
+                ]
+                initial_state["agents"] = []
+                initial_state["handoffs"] = []
+                initial_state["blockers"] = []
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(initial_state, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+                runtime_state: dict = {"workers": {}, "queue": {"events": {}}}
+                with (
+                    mock.patch.multiple(ai_status, **ai_status_patches),
+                    mock.patch.object(review_source, "load_config", return_value=config),
+                ):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORCH_STATUS_ROOT": str(root),
+                            "AI_STATUS_ROOT": str(root),
+                            "AI_NAME": "Codex",
+                            "CANDIDATE_SHA": "",
+                            "CANDIDATE_BRANCH": "",
+                        },
+                        clear=True,
+                    ):
+                        ai_status.execute_command("handoff", [task_id, "Claude2", "Report ready for review"])
+
+                    after_handoff = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    handed_task = after_handoff["tasks"][0]
+                    self.assertEqual(handed_task["status"], "review")
+                    self.assertEqual(handed_task["candidate_sha"], "not_applicable")
+                    self.assertEqual(handed_task["candidate_branch"], "not_applicable")
+                    self.assertEqual(
+                        handed_task["candidate_review_handoff"],
+                        {
+                            k: handed_task[k]
+                            for k in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+                        },
+                    )
+
+                    # Round 1 dispatches exactly once to the assigned reviewer.
+                    self.assertTrue(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    events = supervisor.load_event_queue(config)
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0]["task_id"], task_id)
+                    self.assertEqual(events[0]["target_agent"], "claude2")
+                    self.assertEqual(events[0]["target_display_name"], "Claude2")
+                    self.assertEqual(events[0]["reason"], "review_ready_dispatch")
+
+                    # Consecutive rounds do not re-dispatch the same review.
+                    self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    self.assertEqual(len(supervisor.load_event_queue(config)), 1)
+
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORCH_STATUS_ROOT": str(root),
+                            "AI_STATUS_ROOT": str(root),
+                            "AI_NAME": "Claude2",
+                            "REVIEWED_SHA": "not_applicable",
+                        },
+                        clear=True,
+                    ):
+                        ai_status.execute_command("approve", [task_id, "Verified noncanonical report"])
+
+                    after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    approved_task = after_approve["tasks"][0]
+                    self.assertEqual(approved_task["status"], expected_status)
+                    self.assertEqual(approved_task["reviewed_sha"], "not_applicable")
+                    self.assertEqual(approved_task["merge_sha"], "not_applicable")
 
 
 if __name__ == "__main__":
