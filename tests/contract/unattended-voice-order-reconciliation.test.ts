@@ -826,6 +826,25 @@ describe("unattended-voice-order-reconciliation", () => {
     expect(out).not.toContain("Voice Caller");
   });
 
+  it("accepts a readback that carries only fields the dispatch writers persist", async () => {
+    const fx = createFixture({ profiles: ["twm_llm_twm"] });
+    const rb = fx.makeReadback(fx.isolationManifest);
+    for (const call of rb.batches[0]!.calls as unknown as Array<
+      Record<string, unknown>
+    >) {
+      // Executor receipts live in process memory only, and DispatchJobRecord
+      // has no resource scope, so a real export can supply neither.
+      delete call.dispatchResults;
+      for (const job of call.dispatchJobs as Array<Record<string, unknown>>) {
+        delete job.resourceScopeId;
+      }
+    }
+    const res = await fx.runCli(fx.isolationManifest, rb);
+    expect(res.json.reason).toBeUndefined();
+    expect(res.json.status).toBe("consistent");
+    expect(res.code).toBe(0);
+  });
+
   it("keeps result unverified when call denominator is missing a call, has an extra call, duplicates a call, or drops a batch", async () => {
     const fx = createFixture({ profiles: ["twm_llm_twm", "openai_realtime"] });
 
