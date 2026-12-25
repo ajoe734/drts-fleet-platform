@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -2177,6 +2178,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             min_age_hours = float(os.environ["TASK_HELD_MIN_AGE_HOURS"])
         except (KeyError, ValueError):
             raise SystemExit("Held recheck requires its minimum age") from None
+        if not math.isfinite(min_age_hours) or min_age_hours <= 0:
+            raise SystemExit("Held recheck requires a positive finite minimum age")
         if (resume_status != "in_progress" or os.environ.get("TASK_RESUME_HELPER_ID")
                 or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
                 or os.environ.get("TASK_HELD_BLOCKER") != open_blocker_fingerprint(state.get("blockers"), task_id)[0]
