@@ -1169,7 +1169,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     expect(errConv.missingRefundFields).toContain("refundRecord.errorCode");
   });
 
-  it("keeps calls.08_capture_with_card_id.totalAmount missing when only TradeAmt/Amount are returned", () => {
+  it("accepts DEV-2 capture receipt fields (CardInfo.Amount,OrderInfo.TradeAmt) without renaming tradeAmt to totalAmount", () => {
     const receipt = recordedEdited((r) => {
       Object.assign(r.calls[0].fields, {
         responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
@@ -1179,48 +1179,271 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     });
 
     const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
-    expect(conv.missingScenarioFields).toEqual([
-      "calls.08_capture_with_card_id.totalAmount",
-    ]);
+    expect(conv.missingScenarioFields).toEqual([]);
     expect(conv.missingRefundFields).toEqual([]);
     const scenario = conv.bundle.scenarios[0] as unknown as Json;
     expect(scenario.calls[0].fields.totalAmount).toBeUndefined();
     expect(scenario.calls[0].fields.tradeAmt).toBe("85");
     expect(scenario.calls[0].fields.amount).toBe("85");
+    expect(scenario.calls[0].fields.responseAmountFieldNames).toBe(
+      "CardInfo.Amount,OrderInfo.TradeAmt",
+    );
 
     const loaded = load(receipt);
     expect(loaded.rejectionCodes).not.toContain(
       "deidentification_leak_detected",
     );
+    expect(loaded.rejectionCodes).not.toContain("ledger_amount_mismatch");
+    expect(loaded.missingEvidence).not.toContain(
+      gap("calls.08_capture_with_card_id.totalAmount"),
+    );
+    expect(loaded.items.scenarios.success).toEqual({
+      status: "correlated_offline",
+      codes: [],
+    });
+    expect(loaded.items.refund).toBe("stage_refund_receipt_recorded");
+    expectNothingAccepted(loaded);
+  });
+
+  it("accepts OrderInfo.TradeAmt alone as the capture response amount", () => {
+    const receipt = recordedEdited((r) => {
+      Object.assign(r.calls[0].fields, {
+        responseAmountFieldNames: "OrderInfo.TradeAmt",
+        tradeAmt: "85",
+      });
+    });
+
+    const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(conv.missingScenarioFields).toEqual([]);
+    expect(conv.missingRefundFields).toEqual([]);
+    const loaded = load(receipt);
+    expect(loaded.rejectionCodes).not.toContain("ledger_amount_mismatch");
+    expect(loaded.items.scenarios.success).toEqual({
+      status: "correlated_offline",
+      codes: [],
+    });
+    expectNothingAccepted(loaded);
+  });
+
+  it.each<[label: string, fields: Record<string, unknown>]>([
+    [
+      "OrderInfo.TradeAmt mismatched",
+      {
+        responseAmountFieldNames: "OrderInfo.TradeAmt",
+        tradeAmt: "99",
+      },
+    ],
+    [
+      "CardInfo.Amount and OrderInfo.TradeAmt both mismatched",
+      {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+        tradeAmt: "99",
+        amount: "99",
+      },
+    ],
+  ])("rejects mismatched capture amount: %s", (_label, fields) => {
+    const receipt = recordedEdited((r) => {
+      Object.assign(r.calls[0].fields, fields);
+    });
+    const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(conv.missingScenarioFields).toEqual([]);
+    const loaded = load(receipt);
     expect(loaded.items.scenarios.success.status).toBe("rejected");
     expect(loaded.items.scenarios.success.codes).toContain(
       "ledger_amount_mismatch",
     );
+    expectNothingAccepted(loaded);
+  });
+
+  it.each<[label: string, fields: Record<string, unknown>]>([
+    [
+      "tradeAmt vs amount conflict",
+      {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+        tradeAmt: "85",
+        amount: "99",
+      },
+    ],
+    [
+      "totalAmount vs tradeAmt conflict",
+      {
+        responseAmountFieldNames: "OrderInfo.TotalAmount,OrderInfo.TradeAmt",
+        totalAmount: "85",
+        tradeAmt: "99",
+      },
+    ],
+    [
+      "totalAmount vs amount conflict",
+      {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TotalAmount",
+        totalAmount: "85",
+        amount: "99",
+      },
+    ],
+  ])("rejects contradictory capture amount fields: %s", (_label, fields) => {
+    const receipt = recordedEdited((r) => {
+      Object.assign(r.calls[0].fields, fields);
+    });
+    const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(conv.missingScenarioFields).toEqual([]);
+    const loaded = load(receipt);
+    expect(loaded.items.scenarios.success.status).toBe("rejected");
     expect(loaded.items.scenarios.success.codes).toContain(
-      gap("calls.08_capture_with_card_id.totalAmount"),
+      "ledger_amount_mismatch",
     );
     expectNothingAccepted(loaded);
   });
 
-  it("correlates success and refund with zero missing fields once all recorded fields and totalAmount exist", () => {
+  it.each<[label: string, fields: Record<string, unknown>]>([
+    [
+      "tradeAmt decimal 85.5",
+      { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "85.5" },
+    ],
+    [
+      "tradeAmt text 85元",
+      { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "85元" },
+    ],
+    [
+      "tradeAmt text abc",
+      { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "abc" },
+    ],
+    [
+      "tradeAmt empty string",
+      { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "" },
+    ],
+    [
+      "amount decimal 85.5 alongside valid tradeAmt",
+      {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+        tradeAmt: "85",
+        amount: "85.5",
+      },
+    ],
+    [
+      "amount text abc alongside valid tradeAmt",
+      {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+        tradeAmt: "85",
+        amount: "abc",
+      },
+    ],
+  ])("rejects decimal or non-numeric capture amount: %s", (_label, fields) => {
     const receipt = recordedEdited((r) => {
-      r.calls[0].fields.totalAmount = "85";
-      r.calls[0].fields.responseAmountFieldNames = "OrderInfo.TotalAmount";
+      Object.assign(r.calls[0].fields, fields);
+    });
+    const loaded = load(receipt);
+    expect(loaded.items.scenarios.success.status).toBe("rejected");
+    expect(loaded.items.scenarios.success.codes).toContain(
+      "ledger_amount_mismatch",
+    );
+    expectNothingAccepted(loaded);
+  });
+
+  it.each<[label: string, responseAmountFieldNames: unknown]>([
+    ["undefined", undefined],
+    ["none", "none"],
+    ["CardInfo.Amount only", "CardInfo.Amount"],
+    ["Other.TradeAmt", "Other.TradeAmt"],
+    ["duplicate TradeAmt paths", "TradeAmt,OrderInfo.TradeAmt"],
+  ])(
+    "rejects tradeAmt without unique OrderInfo.TradeAmt provenance (%s)",
+    (_label, responseAmountFieldNames) => {
+      const receipt = recordedEdited((r) => {
+        r.calls[0].fields.tradeAmt = "85";
+        if (responseAmountFieldNames !== undefined) {
+          r.calls[0].fields.responseAmountFieldNames = responseAmountFieldNames;
+        }
+      });
+      const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+      expect(conv.missingScenarioFields).toContain(
+        "calls.08_capture_with_card_id.totalAmount",
+      );
+      const loaded = load(receipt);
+      expect(loaded.items.scenarios.success.status).toBe("rejected");
+      expect(loaded.items.scenarios.success.codes).toContain(
+        "ledger_amount_mismatch",
+      );
+      expect(loaded.items.scenarios.success.codes).toContain(
+        gap("calls.08_capture_with_card_id.totalAmount"),
+      );
+      expectNothingAccepted(loaded);
+    },
+  );
+
+  it.each<[label: string, responseAmountFieldNames: unknown]>([
+    ["CardInfo.Amount", "CardInfo.Amount"],
+    [
+      "ambiguous CardInfo.Amount,OrderInfo.Amount",
+      "CardInfo.Amount,OrderInfo.Amount",
+    ],
+    ["undefined", undefined],
+  ])(
+    "rejects capture call with only amount (%s)",
+    (_label, responseAmountFieldNames) => {
+      const receipt = recordedEdited((r) => {
+        r.calls[0].fields.amount = "85";
+        if (responseAmountFieldNames !== undefined) {
+          r.calls[0].fields.responseAmountFieldNames = responseAmountFieldNames;
+        }
+      });
+      const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+      expect(conv.missingScenarioFields).toContain(
+        "calls.08_capture_with_card_id.totalAmount",
+      );
+      const loaded = load(receipt);
+      expect(loaded.items.scenarios.success.status).toBe("rejected");
+      expect(loaded.items.scenarios.success.codes).toContain(
+        "ledger_amount_mismatch",
+      );
+      expect(loaded.items.scenarios.success.codes).toContain(
+        gap("calls.08_capture_with_card_id.totalAmount"),
+      );
+      expectNothingAccepted(loaded);
+    },
+  );
+
+  it("ignores ambiguous Amount when OrderInfo.TradeAmt uniquely verifies the capture amount", () => {
+    const receipt = recordedEdited((r) => {
+      Object.assign(r.calls[0].fields, {
+        responseAmountFieldNames:
+          "CardInfo.Amount,OrderInfo.Amount,OrderInfo.TradeAmt",
+        tradeAmt: "85",
+        amount: "99",
+      });
     });
     const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
     expect(conv.missingScenarioFields).toEqual([]);
-    expect(conv.missingRefundFields).toEqual([]);
+    const loaded = load(receipt);
+    expect(loaded.items.scenarios.success).toEqual({
+      status: "correlated_offline",
+      codes: [],
+    });
+    expectNothingAccepted(loaded);
+  });
 
-    const report = evaluateSrLiveFinanceEvidence(conv.bundle, {
-      expectedCandidateSha: CANDIDATE_SHA,
-    });
-    expect(report.scenarioResults.success).toMatchObject({
-      valid: true,
-      rejectionCodes: [],
-    });
-    expect(report.refundClassification.category).toBe(
-      "stage_refund_receipt_recorded",
-    );
-    expect(report.liveAcceptancePassed).toBe(false);
+  it("correlates success and refund with zero missing fields once all recorded fields and totalAmount exist", () => {
+    for (const withFieldNames of [true, false]) {
+      const receipt = recordedEdited((r) => {
+        r.calls[0].fields.totalAmount = "85";
+        if (withFieldNames) {
+          r.calls[0].fields.responseAmountFieldNames = "OrderInfo.TotalAmount";
+        }
+      });
+      const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+      expect(conv.missingScenarioFields).toEqual([]);
+      expect(conv.missingRefundFields).toEqual([]);
+
+      const report = evaluateSrLiveFinanceEvidence(conv.bundle, {
+        expectedCandidateSha: CANDIDATE_SHA,
+      });
+      expect(report.scenarioResults.success).toMatchObject({
+        valid: true,
+        rejectionCodes: [],
+      });
+      expect(report.refundClassification.category).toBe(
+        "stage_refund_receipt_recorded",
+      );
+      expect(report.liveAcceptancePassed).toBe(false);
+    }
   });
 });

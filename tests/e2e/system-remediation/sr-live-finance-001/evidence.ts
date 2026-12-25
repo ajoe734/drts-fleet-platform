@@ -5424,6 +5424,83 @@ function parseWholeTwdScalar(value: unknown): number | null {
   return null;
 }
 
+export interface CaptureResponseAmounts {
+  hasPrimaryAmount: boolean;
+  values: unknown[];
+}
+
+function hasPresentField(
+  fields: Record<string, unknown>,
+  key: string,
+): boolean {
+  return (
+    Object.hasOwn(fields, key) &&
+    fields[key] !== undefined &&
+    fields[key] !== null
+  );
+}
+
+function parseResponseAmountFieldNames(raw: unknown): string[] {
+  if (typeof raw !== "string") {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "none") {
+    return [];
+  }
+  return trimmed
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function fieldPathLeaf(fieldPath: string): string {
+  const dot = fieldPath.lastIndexOf(".");
+  return dot === -1 ? fieldPath : fieldPath.slice(dot + 1);
+}
+
+/**
+ * Extracts verifiable capture response amount values from masked
+ * `08_capture_with_card_id` call fields without renaming raw fields:
+ * - `totalAmount` is always accepted as a primary amount (legacy contract).
+ * - `tradeAmt` is primary only when `responseAmountFieldNames` uniquely maps
+ *   `TradeAmt` to `OrderInfo.TradeAmt`.
+ * - `amount` is cross-check only (never primary) when
+ *   `responseAmountFieldNames` uniquely maps `Amount` to `CardInfo.Amount`.
+ */
+export function extractCaptureResponseAmounts(
+  fields: Record<string, unknown>,
+): CaptureResponseAmounts {
+  const fieldNames = parseResponseAmountFieldNames(
+    fields.responseAmountFieldNames,
+  );
+  const tradeAmtPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "TradeAmt",
+  );
+  const amountPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "Amount",
+  );
+  const hasOrderInfoTradeAmt =
+    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt";
+  const hasUniqueCardInfoAmount =
+    amountPaths.length === 1 && amountPaths[0] === "CardInfo.Amount";
+
+  const values: unknown[] = [];
+  let hasPrimaryAmount = false;
+  if (hasPresentField(fields, "totalAmount")) {
+    hasPrimaryAmount = true;
+    values.push(fields.totalAmount);
+  }
+  if (hasOrderInfoTradeAmt && hasPresentField(fields, "tradeAmt")) {
+    hasPrimaryAmount = true;
+    values.push(fields.tradeAmt);
+  }
+  if (hasUniqueCardInfoAmount && hasPresentField(fields, "amount")) {
+    values.push(fields.amount);
+  }
+  return { hasPrimaryAmount, values };
+}
+
 function validateBindingCancelAttemptSequence(
   calls: readonly ParsedReceiptCall[],
   maxAttempts: number,
@@ -7075,16 +7152,19 @@ function validatePaxReceiptCalls(
       rejectionCodes.push("missing_or_invalid_trade_no_digest");
     }
 
+    const captureAmounts = extractCaptureResponseAmounts(c.fields);
+    const hasCaptureAmountMismatch = captureAmounts.values.some((rawValue) => {
+      const callTwd = parseWholeTwdScalar(rawValue);
+      return (
+        callTwd === null || expectedTwd === null || callTwd !== expectedTwd
+      );
+    });
     if (
-      Object.hasOwn(c.fields, "totalAmount") &&
-      c.fields.totalAmount !== undefined &&
-      c.fields.totalAmount !== null
+      hasCaptureAmountMismatch ||
+      (!captureAmounts.hasPrimaryAmount &&
+        isVerifiedOkEnvelope &&
+        c.rtnCode === 1)
     ) {
-      const callTwd = parseWholeTwdScalar(c.fields.totalAmount);
-      if (callTwd === null || expectedTwd === null || callTwd !== expectedTwd) {
-        rejectionCodes.push("ledger_amount_mismatch");
-      }
-    } else if (isVerifiedOkEnvelope && c.rtnCode === 1) {
       rejectionCodes.push("ledger_amount_mismatch");
     }
 

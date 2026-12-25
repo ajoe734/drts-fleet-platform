@@ -21900,4 +21900,162 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       );
     });
   });
+
+  describe("EE. PAX-PAYMENT-CORE-20261009-DEV-3 — ECPay capture response amount field extraction", () => {
+    const makeCaptureAmountBundle = (
+      captureFields: Record<string, unknown>,
+    ): SrLiveFinanceEvidenceBundle => {
+      const b = buildSyntheticBundle();
+      const s = b.scenarios[0]!;
+      s.calls = [
+        {
+          step: "08_capture_with_card_id",
+          endpoint: "/Merchant/CreatePaymentWithCardID",
+          host: new URL(ECPAY_STAGE_BASE_URL).host,
+          startedAt: "2026-12-24T22:16:12.629Z",
+          durationMs: 1365,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: "Success!",
+          rtnCode: 1,
+          rtnMsg: "Success!",
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: s.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: s.paymentOutcome.tradeNo_sha12,
+            tradeStatus: "1",
+            ...captureFields,
+          },
+          error: null,
+        },
+      ];
+      return b;
+    };
+
+    it("accepts OrderInfo.TradeAmt alone, CardInfo.Amount+OrderInfo.TradeAmt, and legacy totalAmount without field names", () => {
+      for (const fields of [
+        {
+          responseAmountFieldNames: "OrderInfo.TradeAmt",
+          tradeAmt: "85",
+        },
+        {
+          responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+          tradeAmt: "85",
+          amount: "85",
+        },
+        {
+          totalAmount: "85",
+        },
+      ]) {
+        const rep = evaluateSrLiveFinanceEvidence(
+          makeCaptureAmountBundle(fields),
+          { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+        );
+        expect(rep.offlineCorrelationPassed).toBe(true);
+        expect(rep.liveAcceptancePassed).toBe(false);
+        expect(rep.rejectionCodes).toEqual([
+          "synthetic_data_cannot_satisfy_live_acceptance",
+        ]);
+      }
+    });
+
+    it("rejects mismatched, contradictory, non-integer, unprovenanced, amount-only, and missing capture amounts with ledger_amount_mismatch", () => {
+      const negativeCases: Record<string, unknown>[] = [
+        { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "99" },
+        {
+          responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+          tradeAmt: "85",
+          amount: "99",
+        },
+        {
+          responseAmountFieldNames: "OrderInfo.TotalAmount,OrderInfo.TradeAmt",
+          totalAmount: "85",
+          tradeAmt: "99",
+        },
+        { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "85.5" },
+        { responseAmountFieldNames: "OrderInfo.TradeAmt", tradeAmt: "abc" },
+        { tradeAmt: "85" },
+        { responseAmountFieldNames: "none", tradeAmt: "85" },
+        {
+          responseAmountFieldNames: "TradeAmt,OrderInfo.TradeAmt",
+          tradeAmt: "85",
+        },
+        { responseAmountFieldNames: "CardInfo.Amount", amount: "85" },
+        {},
+      ];
+      for (const fields of negativeCases) {
+        const rep = evaluateSrLiveFinanceEvidence(
+          makeCaptureAmountBundle(fields),
+          { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+        );
+        expect(rep.offlineCorrelationPassed).toBe(false);
+        expect(rep.liveAcceptancePassed).toBe(false);
+        expect(rep.rejectionCodes).toContain("ledger_amount_mismatch");
+      }
+    });
+
+    it("keeps readback/refund totalAmount mismatch checks and deidentification leak scanning unrelaxed", () => {
+      const bRefund = buildSyntheticBundle();
+      const sRefund = bRefund.scenarios[0]!;
+      sRefund.calls = [
+        {
+          step: "08_capture_with_card_id",
+          endpoint: "/Merchant/CreatePaymentWithCardID",
+          host: new URL(ECPAY_STAGE_BASE_URL).host,
+          startedAt: "2026-12-24T22:16:12.629Z",
+          durationMs: 100,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: "Success!",
+          rtnCode: 1,
+          rtnMsg: "Success!",
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: sRefund.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: sRefund.paymentOutcome.tradeNo_sha12,
+            responseAmountFieldNames: "OrderInfo.TradeAmt",
+            tradeAmt: "85",
+          },
+          error: null,
+        },
+        {
+          step: "09_refund_attempt",
+          endpoint: "/1.0.0/Credit/DoAction",
+          host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+          startedAt: "2026-12-24T22:16:14.269Z",
+          durationMs: 100,
+          httpStatus: 200,
+          transCode: 1,
+          transMsg: "Success!",
+          rtnCode: 1,
+          rtnMsg: "更新訂單成功",
+          responseVerified: true,
+          fields: {
+            merchantTradeNo_sha12: sRefund.paymentOutcome.merchantTradeNo_sha12,
+            tradeNo_sha12: sRefund.paymentOutcome.tradeNo_sha12,
+            totalAmount: "99",
+          },
+          error: null,
+        },
+      ];
+      const repRefund = evaluateSrLiveFinanceEvidence(bRefund, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      });
+      expect(repRefund.offlineCorrelationPassed).toBe(false);
+      expect(repRefund.rejectionCodes).toContain("ledger_amount_mismatch");
+
+      const repLeak = evaluateSrLiveFinanceEvidence(
+        makeCaptureAmountBundle({
+          responseAmountFieldNames: "OrderInfo.TradeAmt",
+          tradeAmt: "85",
+          note: "4000 0000 0000 0002",
+        }),
+        { expectedCandidateSha: CURRENT_CANDIDATE_SHA },
+      );
+      expect(repLeak.offlineCorrelationPassed).toBe(false);
+      expect(repLeak.rejectionCodes).toContain(
+        "deidentification_leak_detected",
+      );
+    });
+  });
 });
