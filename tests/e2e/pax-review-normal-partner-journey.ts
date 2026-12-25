@@ -27,6 +27,11 @@ import { TENANT_SESSION_COOKIE_NAME } from "../../packages/tenant-auth/src/const
 import { TENANT_LOCALE_COOKIE } from "../../apps/tenant-console-web/lib/locale-config";
 import type { PartnerTravelPlan } from "../../apps/partner-booking-web/lib/partner-booking-form";
 import { createJourneyProgress } from "./pax-review-shared-order/progress";
+import {
+  pollForSubmillisecondGpsSample,
+  type PersistedGpsSamplePrecision,
+  type SkippedWholeMillisecondGpsSample,
+} from "./pax-review-gps-sample";
 import { createDispatchInOrdinaryWorkspace } from "./pax-review-shared-order/ordinary-ops-dispatch";
 import { readAssignedTripAndAccept } from "./pax-review-shared-order/additional-journey";
 import {
@@ -384,7 +389,9 @@ export async function runNormalPartnerJourney(
                 "/auth/driver/device/register",
               ) && response.request().method() === "POST",
           ),
-          driver.goto(`${DRIVER}/driver-activate#token=${encodeURIComponent(activationToken)}`),
+          driver.goto(
+            `${DRIVER}/driver-activate#token=${encodeURIComponent(activationToken)}`,
+          ),
         ]);
         expect(registered.status()).toBe(201);
         await expect(driver).not.toHaveURL(/\/driver-activate/);
@@ -1702,6 +1709,8 @@ export async function runNormalPartnerJourney(
         // API/SSR/current-row reads are independent and can advance normally.
         // The SQL current/event JOIN is exact at database precision in ONE read;
         // later API/SSR samples each match their own observed immutable event.
+        const skippedWholeMillisecondSamples: SkippedWholeMillisecondGpsSample[] =
+          [];
         const facts: Record<string, unknown> = {
           externalPosition: "existing explicit SIM track, not physical GPS",
           context: {
@@ -1713,6 +1722,7 @@ export async function runNormalPartnerJourney(
           },
           crossReadExactSampleEquality: false,
           noEtaInferred: true,
+          skippedWholeMillisecondSamples,
         };
         const acceptedObservation = (eventId: string) => {
           const observation = observedGps.get(eventId);
@@ -1727,6 +1737,7 @@ export async function runNormalPartnerJourney(
           const result = await fixture.fixture.db.query(
             `SELECT event_id, device_id, driver_id, vehicle_id, task_id,
                     sequence_no::text, lat, lng, accuracy_m, work_state,
+                    e.received_at::text AS received_at_database,
                     received_at <> date_trunc('milliseconds', received_at)
                       AS has_submillisecond_precision,
                     EXISTS (
@@ -1744,7 +1755,9 @@ export async function runNormalPartnerJourney(
              FROM telemetry.driver_location_events e WHERE event_id = $1`,
             [eventId],
           );
-          return result.rows[0];
+          return result.rows[0] as
+            | (PersistedGpsSamplePrecision & Record<string, unknown>)
+            | undefined;
         };
         const assertPersistedObservation = async (
           observation: NonNullable<ReturnType<typeof acceptedObservation>>,
@@ -1812,177 +1825,181 @@ export async function runNormalPartnerJourney(
               { timeout: 40_000, intervals: [1000] },
             )
             .toBe(true);
-          await expect
-            .poll(
-              async () => {
-                const actual = await fixture.fresh(
-                  scope,
-                  partnerUserRef,
-                  bookingId,
-                  exactOrderId,
-                );
-                const projected = actual.order.progress;
-                facts.apiLocation = projected.location;
-                expect(projected).toMatchObject({
-                  orderId: exactOrderId,
-                  orderStatus: "on_trip",
-                  availability: "available",
-                  currentTask: {
-                    taskId: assigned.taskId,
-                    driverId: supply.driverId,
-                    vehicleId: supply.vehicleId,
-                    status: "on_trip",
-                  },
-                });
-                if (projected.location.status !== "fresh") return false;
-                await pendingGpsObservation;
-                const observation = [...observedGps.values()].find(
-                  (item) =>
-                    acceptedObservation(item.event.eventId) &&
-                    item.event.recordedAt === projected.location.recordedAt &&
-                    item.ack.serverReceivedAt === projected.location.updatedAt,
-                );
-                if (!observation) return false;
-                const apiEvent = await assertPersistedObservation(observation);
-                expect(apiEvent.has_submillisecond_precision).toBe(true);
-                facts.apiEvent = apiEvent;
-                expect(projected.location.position).toEqual({
-                  lat: observation.event.lat,
-                  lng: observation.event.lng,
-                });
-                expect(projected.location.accuracyM).toBe(
-                  observation.event.accuracyM,
-                );
-                expect(Number.isFinite(projected.location.position.lat)).toBe(
-                  true,
-                );
-                expect(Number.isFinite(projected.location.position.lng)).toBe(
-                  true,
-                );
-                expect(
-                  Date.parse(projected.readAt) -
-                    Date.parse(projected.location.updatedAt),
-                ).toBeLessThanOrEqual(90_000);
-                if (projected.location.accuracyM !== null)
-                  expect(projected.location.accuracyM).toBeLessThanOrEqual(100);
-                facts.apiEventId = observation.event.eventId;
-                return true;
-              },
-              { timeout: 40_000, intervals: [1000] },
-            )
-            .toBe(true);
-          await expect
-            .poll(
-              async () => {
-                const panel = partner.getByTestId("partner-trip-progress");
-                const [navigation] = await Promise.all([
-                  partner.waitForResponse(
-                    (response) =>
-                      response.request().isNavigationRequest() &&
-                      new URL(response.url()).pathname === confirmationPath,
-                  ),
-                  panel
-                    .getByRole("link", { name: "Update trip", exact: true })
-                    .click(),
-                ]);
-                expect(navigation.status()).toBe(200);
-                await partner.waitForLoadState("domcontentloaded");
-                await expect(panel).toHaveAttribute(
-                  "data-order-id",
-                  exactOrderId,
-                );
-                await expect(panel).toHaveAttribute(
-                  "data-task-id",
-                  assigned.taskId,
-                );
-                await expect(panel).toHaveAttribute(
-                  "data-driver-id",
-                  supply.driverId,
-                );
-                await expect(panel).toHaveAttribute(
-                  "data-vehicle-id",
-                  supply.vehicleId,
-                );
-                const field = (label: string) =>
-                  panel
-                    .locator("dl > div")
-                    .filter({
-                      has: partner
-                        .locator("dt")
-                        .filter({ hasText: new RegExp(`^${label}$`) }),
-                    })
-                    .locator("dd");
-                await expect(field("Current trip stage")).toHaveText(
-                  "Passenger on board",
-                );
-                const availability = (
-                  await field("GPS sample availability").innerText()
-                ).trim();
-                const recordedAt = (
-                  await field("GPS sample recorded at").innerText()
-                ).trim();
-                facts.ssrSample = { availability, recordedAt };
-                if (
-                  availability !==
-                  "A fresh sample matches this task and vehicle"
-                )
-                  return false;
-                await pendingGpsObservation;
-                const observation = [...observedGps.values()].find(
-                  (item) =>
-                    acceptedObservation(item.event.eventId) &&
-                    item.event.recordedAt === recordedAt,
-                );
-                if (!observation) return false;
-                const ssrEvent = await assertPersistedObservation(observation);
-                expect(ssrEvent.has_submillisecond_precision).toBe(true);
-                const snapshot = panel.getByTestId("partner-position-snapshot");
-                await expect(snapshot).toHaveAttribute(
-                  "data-position-recorded-at",
-                  recordedAt,
-                );
-                await expect(snapshot).toHaveAttribute(
-                  "data-position-lat",
-                  String(observation.event.lat),
-                );
-                await expect(snapshot).toHaveAttribute(
-                  "data-position-lng",
-                  String(observation.event.lng),
-                );
-                await expect(
-                  snapshot.getByTestId("partner-driver-coordinate"),
-                ).toHaveText(
-                  `${observation.event.lat}, ${observation.event.lng}`,
-                );
-                await expect(
-                  snapshot.getByRole("img", {
-                    name: "Driver and trip point coordinate diagram",
-                    exact: true,
-                  }),
-                ).toBeVisible();
-                await expect(
-                  snapshot.locator('g[aria-label="Driver sample position"]'),
-                ).toHaveCount(1);
-                await expect(
-                  snapshot.getByText(
-                    "Coordinate diagram only; not a road route or an ETA.",
-                    { exact: true },
-                  ),
-                ).toBeVisible();
-                facts.ssrPositionDiagram = {
-                  recordedAt,
-                  lat: observation.event.lat,
-                  lng: observation.event.lng,
-                  sourceEventId: observation.event.eventId,
-                  externalGps: "SIM normal Driver producer",
-                };
-                facts.ssrEvent = ssrEvent;
-                facts.ssrEventId = observation.event.eventId;
-                return true;
-              },
-              { timeout: 40_000, intervals: [1000] },
-            )
-            .toBe(true);
+          await pollForSubmillisecondGpsSample({
+            stage: "api",
+            skippedSamples: skippedWholeMillisecondSamples,
+            readObservation: async () => {
+              const actual = await fixture.fresh(
+                scope,
+                partnerUserRef,
+                bookingId,
+                exactOrderId,
+              );
+              const projected = actual.order.progress;
+              facts.apiLocation = projected.location;
+              expect(projected).toMatchObject({
+                orderId: exactOrderId,
+                orderStatus: "on_trip",
+                availability: "available",
+                currentTask: {
+                  taskId: assigned.taskId,
+                  driverId: supply.driverId,
+                  vehicleId: supply.vehicleId,
+                  status: "on_trip",
+                },
+              });
+              if (projected.location.status !== "fresh") return null;
+              await pendingGpsObservation;
+              const observation = [...observedGps.values()].find(
+                (item) =>
+                  acceptedObservation(item.event.eventId) &&
+                  item.event.recordedAt === projected.location.recordedAt &&
+                  item.ack.serverReceivedAt === projected.location.updatedAt,
+              );
+              if (!observation) return null;
+              return { observation, projected };
+            },
+            assertPersistedObservation: ({ observation }) =>
+              assertPersistedObservation(observation),
+            assertMatchedSample: ({ observation, projected }, apiEvent) => {
+              facts.apiEvent = apiEvent;
+              expect(projected.location.position).toEqual({
+                lat: observation.event.lat,
+                lng: observation.event.lng,
+              });
+              expect(projected.location.accuracyM).toBe(
+                observation.event.accuracyM,
+              );
+              expect(Number.isFinite(projected.location.position.lat)).toBe(
+                true,
+              );
+              expect(Number.isFinite(projected.location.position.lng)).toBe(
+                true,
+              );
+              expect(
+                Date.parse(projected.readAt) -
+                  Date.parse(projected.location.updatedAt),
+              ).toBeLessThanOrEqual(90_000);
+              if (projected.location.accuracyM !== null)
+                expect(projected.location.accuracyM).toBeLessThanOrEqual(100);
+              facts.apiEventId = observation.event.eventId;
+            },
+          });
+          await pollForSubmillisecondGpsSample({
+            stage: "partner_ssr",
+            skippedSamples: skippedWholeMillisecondSamples,
+            readObservation: async () => {
+              const panel = partner.getByTestId("partner-trip-progress");
+              const [navigation] = await Promise.all([
+                partner.waitForResponse(
+                  (response) =>
+                    response.request().isNavigationRequest() &&
+                    new URL(response.url()).pathname === confirmationPath,
+                ),
+                panel
+                  .getByRole("link", { name: "Update trip", exact: true })
+                  .click(),
+              ]);
+              expect(navigation.status()).toBe(200);
+              await partner.waitForLoadState("domcontentloaded");
+              await expect(panel).toHaveAttribute(
+                "data-order-id",
+                exactOrderId,
+              );
+              await expect(panel).toHaveAttribute(
+                "data-task-id",
+                assigned.taskId,
+              );
+              await expect(panel).toHaveAttribute(
+                "data-driver-id",
+                supply.driverId,
+              );
+              await expect(panel).toHaveAttribute(
+                "data-vehicle-id",
+                supply.vehicleId,
+              );
+              const field = (label: string) =>
+                panel
+                  .locator("dl > div")
+                  .filter({
+                    has: partner
+                      .locator("dt")
+                      .filter({ hasText: new RegExp(`^${label}$`) }),
+                  })
+                  .locator("dd");
+              await expect(field("Current trip stage")).toHaveText(
+                "Passenger on board",
+              );
+              const availability = (
+                await field("GPS sample availability").innerText()
+              ).trim();
+              const recordedAt = (
+                await field("GPS sample recorded at").innerText()
+              ).trim();
+              facts.ssrSample = { availability, recordedAt };
+              if (
+                availability !== "A fresh sample matches this task and vehicle"
+              )
+                return null;
+              await pendingGpsObservation;
+              const observation = [...observedGps.values()].find(
+                (item) =>
+                  acceptedObservation(item.event.eventId) &&
+                  item.event.recordedAt === recordedAt,
+              );
+              if (!observation) return null;
+              return { observation, panel, recordedAt };
+            },
+            assertPersistedObservation: ({ observation }) =>
+              assertPersistedObservation(observation),
+            assertMatchedSample: async (
+              { observation, panel, recordedAt },
+              ssrEvent,
+            ) => {
+              const snapshot = panel.getByTestId("partner-position-snapshot");
+              await expect(snapshot).toHaveAttribute(
+                "data-position-recorded-at",
+                recordedAt,
+              );
+              await expect(snapshot).toHaveAttribute(
+                "data-position-lat",
+                String(observation.event.lat),
+              );
+              await expect(snapshot).toHaveAttribute(
+                "data-position-lng",
+                String(observation.event.lng),
+              );
+              await expect(
+                snapshot.getByTestId("partner-driver-coordinate"),
+              ).toHaveText(
+                `${observation.event.lat}, ${observation.event.lng}`,
+              );
+              await expect(
+                snapshot.getByRole("img", {
+                  name: "Driver and trip point coordinate diagram",
+                  exact: true,
+                }),
+              ).toBeVisible();
+              await expect(
+                snapshot.locator('g[aria-label="Driver sample position"]'),
+              ).toHaveCount(1);
+              await expect(
+                snapshot.getByText(
+                  "Coordinate diagram only; not a road route or an ETA.",
+                  { exact: true },
+                ),
+              ).toBeVisible();
+              facts.ssrPositionDiagram = {
+                recordedAt,
+                lat: observation.event.lat,
+                lng: observation.event.lng,
+                sourceEventId: observation.event.eventId,
+                externalGps: "SIM normal Driver producer",
+              };
+              facts.ssrEvent = ssrEvent;
+              facts.ssrEventId = observation.event.eventId;
+            },
+          });
         } finally {
           facts.observedSameContextEvents = observedGps.size;
           facts.safeObservationErrorNames = gpsObservationErrors;
