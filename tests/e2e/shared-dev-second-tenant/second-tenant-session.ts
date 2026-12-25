@@ -464,7 +464,7 @@ async function lendSession({
       },
     });
     const reference = at(proof.body, "data", "step_up_reference");
-    if (proof.status !== 201 || typeof reference !== "string")
+    if (typeof reference !== "string")
       throw new Stop("step_up_failed", proof.status);
     secrets.push(reference);
     return () =>

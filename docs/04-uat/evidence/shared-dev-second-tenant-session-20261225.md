@@ -14,12 +14,12 @@
 工單指定第二租戶為 `10000000-0000-0000-0000-000000000202`。從程式推論，
 **第一次現場執行很可能停在「讀回租戶」，此時還沒有寄信，也沒有建立任何資料。**
 
-| 依據                                                                   | 內容                                                                                        |
-| :--------------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
-| `infra/seeds/S0002__demo_operational_seed.sql:10`                      | 這個租戶只寫在種子檔的 `core.tenants`                                                       |
-| `Dockerfile.migrate:20`                                                | 部署用的遷移映像檔只複製 `infra/migrations/`，不執行種子檔                                  |
-| `apps/api/src/modules/platform-admin/platform-admin.repository.ts:95`  | 平台租戶目錄讀的是 `admin.phase1_platform_tenants`，不是 `core.tenants`                     |
-| `apps/api/src/modules/platform-admin/tenants.service.ts:860`           | 經 API 建立的租戶，ID 一律是 `tenant-<code>`，所以無法用既有 API 補建這個 ID                |
+| 依據                                                                  | 內容                                                                         |
+| :-------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| `infra/seeds/S0002__demo_operational_seed.sql:10`                     | 這個租戶只寫在種子檔的 `core.tenants`                                        |
+| `Dockerfile.migrate:20`                                               | 部署用的遷移映像檔只複製 `infra/migrations/`，不執行種子檔                   |
+| `apps/api/src/modules/platform-admin/platform-admin.repository.ts:95` | 平台租戶目錄讀的是 `admin.phase1_platform_tenants`，不是 `core.tenants`      |
+| `apps/api/src/modules/platform-admin/tenants.service.ts:860`          | 經 API 建立的租戶，ID 一律是 `tenant-<code>`，所以無法用既有 API 補建這個 ID |
 
 這是讀程式得到的推論，沒有查共享 dev 資料庫。若現場結果是 `tenant_not_found`，需要另外
 決定：把 0202 登錄進平台租戶目錄，或改用目錄裡已有的租戶。租戶 ID 集中在
@@ -72,14 +72,14 @@ GitHub 取消工作時大約只給十秒，不一定夠 `run` 自己收完，所
 
 ### 輸入
 
-| 環境變數                                | 必填 | 說明                                                                                     |
-| :-------------------------------------- | :--- | :--------------------------------------------------------------------------------------- |
-| `GITHUB_ACTIONS`                        | 是   | 必須是 `true`。信箱讀取也只接受 hosted runner                                            |
-| `DEV_GCP_PROJECT_ID`、`DEV_GCP_REGION`  | 是   | `drts-dev-devcc-20260825`、`us-central1`                                                 |
-| `EXPECTED_RUNTIME_SHA`                  | 是   | 預期部署版本，完整 40 碼                                                                 |
-| `SECOND_TENANT_API_ID_TOKEN`            | 是   | Google ID token，audience 為 API 的網址                                                  |
-| `SECOND_TENANT_ADMIN_ID_TOKEN`          | 是   | Google ID token，audience 為平台管理後台的網址                                           |
-| `SECOND_TENANT_TIME_LIMIT_SECONDS`      | 否   | 命令的時間上限，預設 1800，最多 2400。ID token 只有一小時，收尾還要用                    |
+| 環境變數                               | 必填 | 說明                                                                  |
+| :------------------------------------- | :--- | :-------------------------------------------------------------------- |
+| `GITHUB_ACTIONS`                       | 是   | 必須是 `true`。信箱讀取也只接受 hosted runner                         |
+| `DEV_GCP_PROJECT_ID`、`DEV_GCP_REGION` | 是   | `drts-dev-devcc-20260825`、`us-central1`                              |
+| `EXPECTED_RUNTIME_SHA`                 | 是   | 預期部署版本，完整 40 碼                                              |
+| `SECOND_TENANT_API_ID_TOKEN`           | 是   | Google ID token，audience 為 API 的網址                               |
+| `SECOND_TENANT_ADMIN_ID_TOKEN`         | 是   | Google ID token，audience 為平台管理後台的網址                        |
+| `SECOND_TENANT_TIME_LIMIT_SECONDS`     | 否   | 命令的時間上限，預設 1800，最多 2400。ID token 只有一小時，收尾還要用 |
 
 執行身分需要能讀 Cloud Run 服務與寄信、收信的 secret，和
 `shared-dev-password-journey.yml` 相同。兩個 ID token 不會傳給被執行的命令。
@@ -93,13 +93,13 @@ GitHub 取消工作時大約只給十秒，不一定夠 `run` 自己收完，所
 
 ### 常見停止原因
 
-| 代碼                       | 意思與處理                                                                                       |
-| :------------------------- | :----------------------------------------------------------------------------------------------- |
-| `tenant_not_found`         | 見上方「先決問題」。沒有寄信，也沒有建立資料                                                     |
-| `recipient_not_allowed`    | 別名不在 `drts-dev-smtp-recipient-allowlist`。訊息會列出要加的別名；本程式不修改白名單           |
-| `member_not_ours`          | 這個信箱在 0202 已有別人的成員紀錄，沒有修改                                                     |
-| `deployment_mismatch`      | 有回應缺少 `x-drts-candidate-sha`，或版本不同                                                    |
-| `cleanup_not_confirmed`    | 收尾沒有確認。執行 `cleanup`；若版本已換，`EXPECTED_RUNTIME_SHA` 填目前部署的版本                |
+| 代碼                    | 意思與處理                                                                             |
+| :---------------------- | :------------------------------------------------------------------------------------- |
+| `tenant_not_found`      | 見上方「先決問題」。沒有寄信，也沒有建立資料                                           |
+| `recipient_not_allowed` | 別名不在 `drts-dev-smtp-recipient-allowlist`。訊息會列出要加的別名；本程式不修改白名單 |
+| `member_not_ours`       | 這個信箱在 0202 已有別人的成員紀錄，沒有修改                                           |
+| `deployment_mismatch`   | 有回應缺少 `x-drts-candidate-sha`，或版本不同                                          |
+| `cleanup_not_confirmed` | 收尾沒有確認。執行 `cleanup`；若版本已換，`EXPECTED_RUNTIME_SHA` 填目前部署的版本      |
 
 收尾期間即使看到其他版本也會繼續停用成員，最後仍以非零結束。若此時停下，帳號會留在啟用狀態。
 
@@ -115,12 +115,12 @@ GitHub 取消工作時大約只給十秒，不一定夠 `run` 自己收完，所
 
 ## 查證結果
 
-| 問題                                       | 結論                                                             | 依據                                                                                                                                                                                                                                                                |
-| :----------------------------------------- | :--------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 同一信箱能否加入第二個租戶                 | 可以，且各有自己的密碼。不需要新增別名                           | 只擋同租戶同信箱：`tenant-partner.service.ts:8141-8149`。身分的 subject 含租戶：`identity.repository.ts:5366`。唯一鍵是 issuer 加 subject：`V0068__canonical_identity_authority.sql:16`。測試 `lets one address be a member of two tenants`、`does not touch the same mailbox's member in another tenant` |
-| `tenant_viewer` 是否走到預期的 404 與 403  | 會。帳單清單 200、他人帳單 404 `NOT_FOUND`、報表檔 403 `REPORT_JOB_TENANT_SCOPE_FORBIDDEN` | 角色含 `tenant:billing:read` 與 `reports:read`：`iam-policy-catalog.ts:1035`。拒絕點：`billing-settlement.service.ts:2135`、`reporting-filing.service.ts:3513`。測試經過真實的登入、後台代理、權限守門與服務                                                        |
-| 反例                                       | 少了那兩個讀取權限時，三個請求都提前變成 403 `AUTH_SCOPE_DENIED` | 測試 `would refuse a session without the two read scopes earlier`。目錄裡每個租戶角色都有這兩個權限，所以反例的工作階段是人造的                                                                                                                                    |
-| 為何不用管理者角色                         | 產品拒絕停用租戶最後一位管理者，可能留下無法清理的帳號           | `tenant-partner.service.ts:8804` `CANNOT_REMOVE_LAST_ADMIN`                                                                                                                                                                                                         |
+| 問題                                      | 結論                                                                                       | 依據                                                                                                                                                                                                                                                                                                      |
+| :---------------------------------------- | :----------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 同一信箱能否加入第二個租戶                | 可以，且各有自己的密碼。不需要新增別名                                                     | 只擋同租戶同信箱：`tenant-partner.service.ts:8141-8149`。身分的 subject 含租戶：`identity.repository.ts:5366`。唯一鍵是 issuer 加 subject：`V0068__canonical_identity_authority.sql:16`。測試 `lets one address be a member of two tenants`、`does not touch the same mailbox's member in another tenant` |
+| `tenant_viewer` 是否走到預期的 404 與 403 | 會。帳單清單 200、他人帳單 404 `NOT_FOUND`、報表檔 403 `REPORT_JOB_TENANT_SCOPE_FORBIDDEN` | 角色含 `tenant:billing:read` 與 `reports:read`：`iam-policy-catalog.ts:1035`。拒絕點：`billing-settlement.service.ts:2135`、`reporting-filing.service.ts:3513`。測試經過真實的登入、後台代理、權限守門與服務                                                                                              |
+| 反例                                      | 少了那兩個讀取權限時，三個請求都提前變成 403 `AUTH_SCOPE_DENIED`                           | 測試 `would refuse a session without the two read scopes earlier`。目錄裡每個租戶角色都有這兩個權限，所以反例的工作階段是人造的                                                                                                                                                                           |
+| 為何不用管理者角色                        | 產品拒絕停用租戶最後一位管理者，可能留下無法清理的帳號                                     | `tenant-partner.service.ts:8804` `CANNOT_REMOVE_LAST_ADMIN`                                                                                                                                                                                                                                               |
 
 ## 驗收條件與證據
 
@@ -129,17 +129,32 @@ API 的 controller、service、權限守門、二次驗證，以及租戶後台�
 替身只有資料庫（各 repository 的記憶體模式）、Nest 的 HTTP 路由、Google、`gcloud`、信箱與
 管理後台的登入。
 
-| 驗收條件                     | 測試                                                                                                                         |
-| :--------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
-| 租戶存在且啟用才開始         | `nothing is changed when`：不存在、已暫停、回傳其他租戶。確認沒有寫入、沒有寄信                                              |
-| 登入後讀回三項               | `the session is not handed over when the readback shows`：八種不符都不執行命令，並完成收尾                                   |
-| 只接手自己的測試成員         | 名稱不同、角色不同、兩筆同信箱都停止且不修改；邀請中、已停用、仍啟用的自有成員都能接手                                       |
-| 四種結束情境都收尾           | `the account is closed when`：命令失敗、無法啟動、逾時、執行中斷、等信中斷、請求途中中斷、信件不符、邀請沒有回應             |
-| 收尾未確認就非零結束         | `the result is a failure when the cleanup is not confirmed`：停用被拒、回應成功但沒存、工作階段仍有效、管理者工作階段未關閉  |
-| 每個回應都核對版本           | `the version of every response`：從實際執行收集全部請求，逐一拿掉或改錯版本，每一個都非零結束                                |
-| 日誌與收據不含秘密           | 每個測試結束後都檢查全部輸出與收據；另外讓命令、API、網路與信箱的錯誤主動帶出秘密值                                          |
+| 驗收條件             | 測試                                                                                                                         |
+| :------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| 租戶存在且啟用才開始 | `nothing is changed when`：不存在、已暫停、回傳其他租戶。確認沒有寫入、沒有寄信                                              |
+| 登入後讀回三項       | `the session is not handed over when the readback shows`：八種不符都不執行命令，並完成收尾                                   |
+| 只接手自己的測試成員 | 名稱不同、角色不同、兩筆同信箱都停止且不修改；邀請中、已停用、仍啟用的自有成員都能接手                                       |
+| 四種結束情境都收尾   | `the account is closed when`：命令失敗、無法啟動、逾時、執行中斷、等信中斷、請求途中中斷、信件不符、邀請沒有回應、各步驟被拒 |
+| 收尾未確認就非零結束 | `the result is a failure when the cleanup is not confirmed`：停用被拒、回應成功但沒存、工作階段仍有效、管理者工作階段未關閉  |
+| 每個回應都核對版本   | `the version of every response`：從實際執行收集全部請求，逐一拿掉或改錯版本，每一個都非零結束                                |
+| 日誌與收據不含秘密   | 每個測試結束後都檢查全部輸出與收據；另外讓命令、API、網路與信箱的錯誤主動帶出秘密值                                          |
 
-CHECK_RESULTS_PLACEHOLDER
+### 檢查結果
+
+全部在開發用 VM 上離線執行，沒有連到共享 dev。
+
+| 檢查                                                                                             | 結果                                                                   |
+| :----------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------- |
+| 新測試，對照只有空殼的模組                                                                       | 85 項中 84 項失敗；通過的 1 項是「同信箱可加入兩個租戶」，只驗產品行為 |
+| 新測試，正式模組：`vitest run tests/unit/shared-dev-second-tenant/second-tenant-session.test.ts` | 102 通過，0 失敗，0 略過；限制在兩個 CPU 核心重跑 3 次，結果相同       |
+| 四入口密碼走訪的兩個測試檔                                                                       | 204 通過，0 略過                                                       |
+| 文件驗收執行器的測試檔 `live-document-runner.test.ts`                                            | 131 通過，0 略過                                                       |
+| 逐一移除或改壞 85 處檢查                                                                         | 85 處都有測試失敗；未改壞的對照組全部通過                              |
+| 型別檢查，根目錄設定，只收這兩個檔案與其引用                                                     | 0 錯誤                                                                 |
+| 型別檢查，完整根目錄                                                                             | **沒有跑完**：超過本機工作程序的記憶體上限。以 CI 的結果為準           |
+| `eslint --max-warnings=0`、`prettier`、文件一致性檢查                                            | 通過                                                                   |
+
+其中一項測試照上面的呼叫方式真的啟動程式並送出 `SIGTERM`，確認它會自行結束並留下收據。
 
 ## 尚未驗證
 

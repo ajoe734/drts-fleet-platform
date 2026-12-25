@@ -4,10 +4,11 @@
  * Stood in for: the database (each repository's memory mode), Nest's HTTP
  * routing, Google, `gcloud`, the mailbox and the admin console's sign-in.
  */
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -18,6 +19,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -73,6 +75,9 @@ const { RouteParamsFactory } = createRequire(
   };
 };
 
+// Several cases start a real process, which is slow on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
 const OWN_TENANT = "10000000-0000-0000-0000-000000000201";
@@ -85,6 +90,8 @@ const ADMIN_ID_TOKEN = "invoker-id-token-for-the-admin-site";
 const API = liveOrigin("api");
 const TENANT = liveOrigin("tenant");
 const ADMIN = liveOrigin("admin");
+/** Part of every made-up error, and nothing the module could recognise. */
+const ERROR_WORDS = "words of a caught error";
 const METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"];
 
 type Answer = Response | Promise<Response>;
@@ -111,6 +118,7 @@ class World {
     MAILBOX,
     RECIPIENT,
     encodeURIComponent(RECIPIENT),
+    ERROR_WORDS,
   ]);
   readonly mails: { uid: number; request: TenantInvitationDeliveryRequest }[] =
     [];
@@ -916,6 +924,30 @@ describe("nothing is changed when", () => {
       "tenant_unreadable",
     ],
     [
+      "the second sign-in proof is refused",
+      (world) => {
+        world.tamper = async (route, answer) =>
+          route === "api POST /api/identity/step-up-proofs"
+            ? withSha(Response.json({}, { status: 403 }))
+            : answer();
+      },
+      "step_up_failed",
+    ],
+    ...["resolve", "baseline"].map(
+      (mode): [string, (world: World) => unknown, string] => [
+        `the mailbox fails at ${mode}`,
+        (world) => {
+          const ask = world.mailbox;
+          world.mailbox = async (request, timeoutMs) => {
+            if (request.mode === mode)
+              throw new MailboxHelperError("mailbox_helper_unavailable");
+            return ask(request, timeoutMs);
+          };
+        },
+        "mailbox_unavailable",
+      ],
+    ),
+    [
       "the address is not on the mail allowlist",
       (world) => world.allowed.clear(),
       "recipient_not_allowed",
@@ -962,6 +994,16 @@ describe("nothing is changed when", () => {
     expect(world.childEnv()).toBeNull();
     for (const token of world.adminTokens)
       expect(await world.sessionStatus(token)).toBe(401);
+  });
+
+  it("the deployment cannot be read", async () => {
+    const world = new World();
+    const describe = async () => {
+      throw new Error(ERROR_WORDS);
+    };
+    expect(await world.run("", { replace: { describe } })).toBe(1);
+    expect(world.receipt().failure?.code).toBe("deployment_unreadable");
+    expect(world.routes).toEqual([]);
   });
 
   it("names the alias to add, and only the alias", async () => {
@@ -1205,7 +1247,7 @@ describe("the account is closed when", () => {
     const ask = world.mailbox;
     world.mailbox = async (request, timeoutMs) => {
       if (request.mode !== "observe") return ask(request, timeoutMs);
-      interrupt.abort();
+      setTimeout(() => interrupt.abort(), 30);
       return new Promise(() => undefined);
     };
     expect(await world.run("", { interrupt: interrupt.signal })).toBe(1);
@@ -1256,7 +1298,7 @@ describe("the account is closed when", () => {
     world.tamper = async (route, answer) => {
       const response = await answer();
       if (route === "api POST /api/tenant/users")
-        throw new Error(`socket closed for ${RECIPIENT}`);
+        throw new Error(`${ERROR_WORDS}: ${RECIPIENT}`);
       return response;
     };
     expect(await world.run()).toBe(1);
@@ -1331,6 +1373,11 @@ describe("the account is closed when", () => {
     [
       "another recipient",
       (mail) => (mail.recipients = [MAILBOX]),
+      "mail_unexpected",
+    ],
+    [
+      "another subject",
+      (mail) => (mail.subject = "Reset your DRTS password"),
       "mail_unexpected",
     ],
     [
@@ -1487,7 +1534,7 @@ describe("the result is a failure when the cleanup is not confirmed:", () => {
   it("nobody knows whether the member was created", async () => {
     const world = new World();
     world.tamper = async (route, answer) => {
-      if (route === "api POST /api/tenant/users") throw new Error("no answer");
+      if (route === "api POST /api/tenant/users") throw new Error(ERROR_WORDS);
       return answer();
     };
     expect(await world.run()).toBe(1);
@@ -1507,6 +1554,18 @@ describe("the result is a failure when the cleanup is not confirmed:", () => {
     // Found out before anything is created.
     expect(world.writes).toEqual([]);
   });
+});
+
+it("a lost answer to the suspension is no failure once the list shows it", async () => {
+  const world = new World();
+  world.tamper = async (route, answer) => {
+    const response = await answer();
+    if (route === "api POST /api/tenant/users/:id/role")
+      throw new Error(ERROR_WORDS);
+    return response;
+  };
+  expect(await world.run()).toBe(0);
+  await expectClosed(world);
 });
 
 it("a refused sign-out alone is no failure once the API rejects the session", async () => {
@@ -1550,6 +1609,17 @@ describe("the separate cleanup command", () => {
     const writes = world.writes.length;
     expect(await world.command(["cleanup"])).toBe(0);
     expect(world.writes).toHaveLength(writes);
+  });
+
+  it("confirms nothing when it cannot tell whose account to look for", async () => {
+    const world = new World();
+    await world.addSignedInMember(SECOND_TENANT_ID);
+    world.allowed.clear();
+    expect(await world.command(["cleanup"])).toBe(1);
+    expect(world.receipt("cleanup.json")).toMatchObject({
+      failure: { code: "recipient_not_allowed" },
+      cleanup: { confirmed: false },
+    });
   });
 
   it("does not change another person's record, and says so", async () => {
@@ -1754,39 +1824,78 @@ describe("the program", () => {
       const { signal, stop } = listenForInterrupt(target);
       expect(signal.aborted).toBe(false);
       target.emit(name);
-      target.emit(name);
       expect(signal.aborted).toBe(true);
+      // Without a listener the next signal would end the process at once.
+      expect(target.listenerCount(name)).toBe(1);
       stop();
       expect(target.listenerCount(name)).toBe(0);
     }
   });
 
-  it("refuses to work outside the hosted workflow", () => {
-    const env = { ...process.env };
-    delete env.GITHUB_ACTIONS;
-    const result = spawnSync(
+  /** The way the guide calls it. `PATH` decides which `gcloud` it finds. */
+  function start(env: NodeJS.ProcessEnv, cwd: string) {
+    const repo = path.resolve(__dirname, "../../..");
+    const tsx = createRequire(path.join(repo, "package.json")).resolve("tsx");
+    const child = spawn(
       process.execPath,
       [
         "--import",
-        "tsx",
-        "tests/e2e/shared-dev-second-tenant/second-tenant-session.ts",
-        "run",
-        "--",
-        process.execPath,
-        "-e",
-        "console.log('started')",
+        pathToFileURL(tsx).href,
+        path.join(
+          repo,
+          "tests/e2e/shared-dev-second-tenant/second-tenant-session.ts",
+        ),
+        ...["run", "--", process.execPath, "-e", "console.log('started')"],
       ],
-      {
-        cwd: path.resolve(__dirname, "../../.."),
-        encoding: "utf8",
-        env,
-        timeout: 60_000,
-      },
+      { cwd, env, stdio: ["ignore", "pipe", "inherit"] },
     );
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe(
-      "GITHUB_ACTIONS: only the hosted workflow may run this.\n",
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (text) => (output += text));
+    const ended = new Promise<{ code: number | null; output: string }>(
+      (resolve) => child.on("close", (code) => resolve({ code, output })),
     );
-    expect(result.stderr).toBe("");
-  }, 60_000);
+    return { child, ended };
+  }
+
+  it("refuses to work outside the hosted workflow", async () => {
+    const env = { ...process.env };
+    delete env.GITHUB_ACTIONS;
+    const { ended } = start(env, new World().directory);
+    expect(await ended).toEqual({
+      code: 1,
+      output: "GITHUB_ACTIONS: only the hosted workflow may run this.\n",
+    });
+  });
+
+  it("ends by itself, with a receipt, when it is told to stop", async () => {
+    const world = new World();
+    const asked = path.join(world.directory, "asked");
+    const bin = path.join(world.directory, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "gcloud"),
+      `#!/bin/sh\necho x >> ${asked}\nexec sleep 5\n`,
+      { mode: 0o755 },
+    );
+    const { child, ended } = start(
+      { ...world.env, PATH: `${bin}:/usr/bin:/bin` },
+      world.directory,
+    );
+    await vi.waitFor(() => expect(existsSync(asked)).toBe(true), 20_000);
+    child.kill("SIGTERM");
+    const { code, output } = await ended;
+    expect(code).toBe(1);
+    expect(output).toContain("Stopped at deployment: interrupted.");
+    const saved = path.join(
+      world.directory,
+      ".artifacts/shared-dev-second-tenant/receipt.json",
+    );
+    expect(JSON.parse(readFileSync(saved, "utf8"))).toMatchObject({
+      // No stand-in was given to it, so this is the one test with this class.
+      evidenceClass: "shared_dev_run",
+      outcome: "failed",
+      failure: { step: "deployment", code: "interrupted" },
+      cleanup: { session: "not_opened", member: "not_touched" },
+    });
+  });
 });
