@@ -12,20 +12,25 @@ import { join } from "node:path";
 import { test } from "node:test";
 import * as format from "../evidence/format.mjs";
 import { createRunClock } from "./call-source.mjs";
-import { nativeBoundary } from "./isolated-seat.mjs";
+import { nativeBoundary, standInVoiceApi } from "./isolated-seat.mjs";
 import {
+  AI_TONE,
   CALLER_STAYS_MS,
   LATE_AI,
   SEAT_TONE,
   bindConnection,
   bridgeMembers,
   byesOf,
+  compareWithCases,
   decodeUlaw,
   findClip,
+  judgeFailedHandoff,
   judgeHangup,
   judgeTwoWay,
+  keepRecording,
   readRecording,
   rtpOf,
+  seatLegsOf,
   tone,
   toneMs,
 } from "./seat-audio.mjs";
@@ -592,6 +597,1019 @@ test("a BYE counts once and is answered only by the 200 of its own dialog", () =
 
 // ---- the seat UA ------------------------------------------------------------
 
+// ---- a handoff that failed --------------------------------------------------
+
+const heardTone = (what) => {
+  const pcm = toneOf(what);
+  return { pcm, sha256: digest(pcm) };
+};
+const at = (fromMs, what) => packets(toneOf(what), fromMs);
+const SILENT = { hz: 0, ms: 1_000 };
+const report = (action, atMs, reason = null, accepted = true) => ({
+  action,
+  accepted,
+  atMs,
+  attempt: 1,
+  reason,
+});
+const ENDED_LEG = {
+  invitedAtMs: 10_000,
+  rangAtMs: 10_010,
+  answeredAtMs: null,
+  endedAtMs: 30_000,
+  ended: "cancelled",
+};
+const PHASE = (fromMs) => ({
+  ai_said: { requestedAtMs: fromMs },
+  caller_heard: [heardTone(AI_TONE)],
+});
+const CALLER_BYE = { atMs: 60_000, from: "caller", to: "pbx", answered: true };
+
+/** What a clean call on each path leaves. Each mutation below breaks one part. */
+const CLEAN = {
+  no_answer: () => ({
+    path: "no_answer",
+    legs: [{ ...ENDED_LEG }],
+    conduct: {
+      reports: [
+        report("pbx-dial-origin", 9_990),
+        report("pbx-dial-failure", 30_001, "no_answer"),
+      ],
+      statuses: [
+        { atMs: 9_000, status: "ringing" },
+        { atMs: 9_990, status: "connecting" },
+        { atMs: 30_001, status: "queued" },
+      ],
+      seatChannels: [{ id: "seat-1", from_ms: 9_980, to_ms: 30_000 }],
+      relayBrokenAtMs: null,
+      withdrawal: null,
+    },
+    failure: {
+      in_call: {
+        channels: [
+          { name: "PJSIP/spike-endpoint-1", caller: true },
+          { name: "WebSocket/1", caller: false },
+        ],
+        bridges: [2],
+      },
+      with_ai: {
+        ...PHASE(31_000),
+        ai_heard: { pcm: CLIP.pcm, sha256: CLIP.sha256 },
+      },
+    },
+    seatHeard: null,
+    clip: CLIP,
+    wire: { toSeat: [], fromSeat: [], toCaller: at(31_050, AI_TONE) },
+    byes: [{ ...CALLER_BYE }],
+    remaining: { channels: 0, bridges: 0 },
+  }),
+  second_attempt() {
+    const evidence = CLEAN.no_answer();
+    const { conduct, failure } = evidence;
+    evidence.path = "second_attempt";
+    failure.over_at_ms = 35_000;
+    failure.late = {
+      at_ms: 40_100,
+      replies: [{ status: 409 }, { status: 409 }],
+    };
+    evidence.legs.push({
+      invitedAtMs: 40_000,
+      rangAtMs: 40_010,
+      answeredAtMs: 42_000,
+      endedAtMs: 60_010,
+      ended: "pbx_bye",
+    });
+    conduct.reports.push(
+      report("pbx-dial-origin", 39_990),
+      report("pbx-takeover", 42_010),
+      report("pbx-completion", 42_100),
+      report("pbx-media-ack", 42_200),
+    );
+    conduct.statuses.push({ atMs: 42_200, status: "connected" });
+    conduct.seatChannels.push({ id: "seat-2", from_ms: 39_980, to_ms: 60_010 });
+    evidence.wire.toSeat = at(43_000, SEAT_TONE);
+    // The caller may hear the seat now. That belongs to the second attempt.
+    evidence.wire.toCaller.push(...at(45_000, SEAT_TONE));
+    return evidence;
+  },
+  relay_lost() {
+    const evidence = CLEAN.no_answer();
+    evidence.path = "relay_lost";
+    Object.assign(evidence.legs[0], {
+      answeredAtMs: 11_000,
+      endedAtMs: 11_400,
+      ended: "pbx_bye",
+    });
+    Object.assign(evidence.conduct, {
+      reports: [
+        report("pbx-dial-origin", 9_990),
+        report("pbx-takeover", 11_020),
+        report("pbx-completion-prepare", 11_200),
+        report("pbx-completion", 11_210),
+        report("pbx-owner/verify", 11_250),
+        report("pbx-drop", 11_410, "agent"),
+      ],
+      relayBrokenAtMs: 11_220,
+    });
+    evidence.failure = {
+      in_call: evidence.failure.in_call,
+      late_ai: {
+        ...LATE_AI,
+        requestedAtMs: 12_000,
+        quietUntilMs: 13_700,
+        transmitted: 0,
+        discarded: 1,
+      },
+      caller_heard: [],
+    };
+    const silence = new Int16Array(8_000);
+    evidence.seatHeard = { pcm: silence, sha256: digest(silence) };
+    Object.assign(evidence.wire, {
+      toSeat: packets(silence, 11_300),
+      fromSeat: at(11_010, SEAT_TONE),
+      toCaller: [
+        ...at(10_120, AI_TONE), // Until 11 020, when the takeover began.
+        ...packets(silence, 12_000),
+      ],
+    });
+    return evidence;
+  },
+  withdrawn() {
+    const evidence = CLEAN.no_answer();
+    evidence.path = "withdrawn";
+    Object.assign(evidence.conduct, {
+      reports: [
+        report("pbx-dial-origin", 9_990),
+        report("pbx-dial-failure", 30_001, "no_answer", false),
+      ],
+      statuses: [
+        { atMs: 9_990, status: "connecting" },
+        { atMs: 12_000, status: "cancelled" },
+      ],
+      withdrawal: {
+        accepted: true,
+        queueStatus: "bridging",
+        seat_answered_before: false,
+        seat_ended_before: false,
+        at_ms: 12_000,
+      },
+    });
+    evidence.failure.with_ai.ai_said.requestedAtMs = 12_500;
+    evidence.failure.with_ai_afterwards = PHASE(31_000);
+    evidence.wire.toCaller.push(...at(12_550, AI_TONE));
+    return evidence;
+  },
+  withdrawn_answered() {
+    const evidence = CLEAN.withdrawn();
+    const { seatHeard, wire } = CLEAN.relay_lost();
+    evidence.path = "withdrawn_answered";
+    Object.assign(evidence.legs[0], {
+      answeredAtMs: 14_000,
+      endedAtMs: 14_100,
+      ended: "pbx_bye",
+    });
+    evidence.conduct.reports = [
+      report("pbx-dial-origin", 9_990),
+      report("pbx-takeover", 14_020, null, false),
+    ];
+    evidence.seatHeard = seatHeard;
+    Object.assign(evidence.wire, {
+      toSeat: wire.toSeat,
+      fromSeat: wire.fromSeat,
+    });
+    return evidence;
+  },
+};
+const effectsOf = (caseId) =>
+  JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../fixtures/voice-customer-service/cases-86.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ).cases.find(({ case_id }) => case_id === caseId).expected_effects;
+
+test("a handoff that failed cleanly passes on each path", () => {
+  for (const [path, clean] of Object.entries(CLEAN)) {
+    const verdict = judgeFailedHandoff(clean());
+    assert.deepEqual([path, verdict.reasons], [path, []]);
+    assert.equal(verdict.passed, true);
+  }
+  // A seat that picked up after the withdrawal can lose its call before it speaks.
+  const speechless = CLEAN.withdrawn_answered();
+  speechless.wire.fromSeat = [];
+  const { reasons, seat_spoke } = judgeFailedHandoff(speechless);
+  assert.deepEqual([reasons, seat_spoke], [[], false]);
+  // Only the time of the discarded AI audio has to be quiet.
+  const later = CLEAN.relay_lost();
+  later.wire.toCaller.push(...at(14_000, { hz: 300, ms: 200 }));
+  assert.deepEqual(judgeFailedHandoff(later).reasons, []);
+  const { withdrawal_to_leg_end_seconds, seat_legs } = judgeFailedHandoff(
+    CLEAN.withdrawn(),
+  );
+  assert.equal(withdrawal_to_leg_end_seconds, 18);
+  assert.equal(seat_legs[0].rang_seconds, 19.99);
+  assert.equal(
+    judgeFailedHandoff(CLEAN.relay_lost()).broken_relay_to_leg_end_seconds,
+    0.18,
+  );
+});
+
+const add = (list, ...more) => list.push(...more);
+const BROKEN = [
+  // The three that the task names.
+  [
+    "no_answer",
+    "the same failure is reported twice",
+    ({ conduct }) =>
+      add(conduct.reports, report("pbx-dial-failure", 30_002, "no_answer")),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "withdrawn_answered",
+    "the old seat leg is kept",
+    ({ legs, failure }) => {
+      Object.assign(legs[0], { endedAtMs: null, ended: null });
+      add(failure.in_call.channels, { name: "PJSIP/seat-2", caller: false });
+    },
+    ["seat_leg_remains", "seat_got_no_bye"],
+  ],
+  [
+    "relay_lost",
+    "an ACK follows the failure",
+    ({ conduct }) =>
+      add(conduct.reports, report("pbx-media-ack", 11_500, null, false)),
+    ["media_ack_after_failure"],
+  ],
+  // The seat.
+  [
+    "no_answer",
+    "the seat is never called",
+    (evidence) => (evidence.legs = []),
+    [
+      "wrong_number_of_seat_legs",
+      "seat_leg_remains",
+      "seat_not_withdrawn_while_ringing",
+    ],
+  ],
+  [
+    "no_answer",
+    "the seat is called twice",
+    ({ legs }) =>
+      add(legs, { ...ENDED_LEG, invitedAtMs: 31_000, endedAtMs: 32_000 }),
+    ["wrong_number_of_seat_legs"],
+  ],
+  [
+    "second_attempt",
+    "the first leg is still there when the second one begins",
+    ({ legs }) => (legs[0].endedAtMs = 40_001),
+    ["more_than_one_seat_leg"],
+  ],
+  [
+    "second_attempt",
+    "the PBX still holds the first channel, though its SIP leg is over",
+    ({ conduct }) => (conduct.seatChannels[0].to_ms = null),
+    ["more_than_one_seat_leg"],
+  ],
+  [
+    "no_answer",
+    "the seat's channel is still in the PBX",
+    ({ failure }) =>
+      add(failure.in_call.channels, { name: "PJSIP/seat-2", caller: false }),
+    ["seat_leg_remains"],
+  ],
+  [
+    "no_answer",
+    "the seat picked up",
+    ({ legs }) => (legs[0].answeredAtMs = 20_000),
+    ["seat_not_withdrawn_while_ringing"],
+  ],
+  [
+    "no_answer",
+    "the INVITE failed and nothing rang",
+    ({ legs }) => (legs[0].rangAtMs = null),
+    ["seat_not_withdrawn_while_ringing"],
+  ],
+  [
+    "no_answer",
+    "the call to the seat ended without a CANCEL",
+    ({ legs }) => (legs[0].ended = "pbx_bye"),
+    ["seat_not_withdrawn_while_ringing"],
+  ],
+  [
+    "relay_lost",
+    "the seat never picked up",
+    ({ legs }) => (legs[0].answeredAtMs = null),
+    ["seat_got_no_bye"],
+  ],
+  [
+    "relay_lost",
+    "the seat hung up itself",
+    ({ legs }) => (legs[0].ended = "seat_bye"),
+    ["seat_got_no_bye"],
+  ],
+  [
+    "no_answer",
+    "the seat got a packet",
+    ({ wire }) => (wire.toSeat = packets(new Int16Array(160), 20_000)),
+    ["seat_got_audio"],
+  ],
+  // The caller and the PBX.
+  [
+    "no_answer",
+    "the PBX hung up on the caller",
+    ({ byes }) => (byes[0] = { ...CALLER_BYE, from: "pbx", to: "caller" }),
+    ["caller_did_not_stay"],
+  ],
+  [
+    "no_answer",
+    "the PBX and the caller hung up on each other",
+    ({ byes }) => add(byes, { ...CALLER_BYE, from: "pbx", to: "caller" }),
+    ["caller_did_not_stay"],
+  ],
+  [
+    "no_answer",
+    "the caller was cut off without a BYE",
+    ({ byes }) => byes.pop(),
+    ["caller_did_not_stay"],
+  ],
+  [
+    "no_answer",
+    "the caller's channel is gone",
+    ({ failure }) => (failure.in_call.channels[0].caller = false),
+    ["caller_did_not_stay"],
+  ],
+  [
+    "relay_lost",
+    "the relay stays",
+    ({ failure }) =>
+      add(failure.in_call.channels, { name: "WebSocket/2", caller: false }),
+    ["relay_or_bridge_remains"],
+  ],
+  [
+    "relay_lost",
+    "the seat's bridge stays",
+    ({ failure }) => add(failure.in_call.bridges, 0),
+    ["relay_or_bridge_remains"],
+  ],
+  [
+    "no_answer",
+    "a channel outlives the call",
+    ({ remaining }) => (remaining.channels = 1),
+    ["pbx_resources_remain"],
+  ],
+  [
+    "no_answer",
+    "a bridge outlives the call",
+    ({ remaining }) => (remaining.bridges = 1),
+    ["pbx_resources_remain"],
+  ],
+  // What the Worker told the API.
+  [
+    "no_answer",
+    "the failure is not reported",
+    ({ conduct }) => conduct.reports.pop(),
+    ["failure_not_reported"],
+  ],
+  [
+    "no_answer",
+    "the report is refused",
+    ({ conduct }) => (conduct.reports[1].accepted = false),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "no_answer",
+    "the report names another reason",
+    ({ conduct }) => (conduct.reports[1].reason = "busy"),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "no_answer",
+    "a connected seat is reported as lost too",
+    ({ conduct }) => add(conduct.reports, report("pbx-drop", 30_002, "agent")),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "no_answer",
+    "a takeover without an answer",
+    ({ conduct }) =>
+      add(conduct.reports, report("pbx-takeover", 20_000, null, false)),
+    ["takeover_without_answer"],
+  ],
+  [
+    "relay_lost",
+    "it is published as connected for a moment",
+    ({ conduct }) =>
+      add(conduct.statuses, { atMs: 11_300, status: "connected" }),
+    ["published_as_connected"],
+  ],
+  [
+    "relay_lost",
+    "the bridge was never completed",
+    ({ conduct }) => conduct.reports.splice(3, 1),
+    ["bridge_was_not_prepared", "fault_not_injected"],
+  ],
+  [
+    "relay_lost",
+    "the fault came before the completion",
+    ({ conduct }) => (conduct.relayBrokenAtMs = 11_150),
+    ["fault_not_injected"],
+  ],
+  [
+    "relay_lost",
+    "the bridge was completed without its first half",
+    ({ conduct }) => conduct.reports.splice(2, 1),
+    ["bridge_was_not_prepared"],
+  ],
+  [
+    "relay_lost",
+    "the loss is reported twice",
+    ({ conduct }) => add(conduct.reports, report("pbx-drop", 11_420, "agent")),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "relay_lost",
+    "the report of the loss is refused",
+    ({ conduct }) => (conduct.reports.at(-1).accepted = false),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "relay_lost",
+    "the loss is reported as a failed call to the seat too",
+    ({ conduct }) =>
+      add(conduct.reports, report("pbx-dial-failure", 11_420, "agent_ended")),
+    ["failure_not_reported_once"],
+  ],
+  [
+    "relay_lost",
+    "the loss is reported for the caller",
+    ({ conduct }) => (conduct.reports.at(-1).reason = "caller"),
+    ["failure_not_reported_once"],
+  ],
+  // Who heard whom.
+  [
+    "relay_lost",
+    "the seat never spoke, so its silence proves nothing",
+    ({ wire }) => (wire.fromSeat = []),
+    ["seat_did_not_speak"],
+  ],
+  [
+    "relay_lost",
+    "the seat's recording holds the AI",
+    (evidence) => (evidence.seatHeard = heardTone(AI_TONE)),
+    ["seat_heard_somebody"],
+  ],
+  [
+    "relay_lost",
+    "the seat was sent the caller's words",
+    ({ wire }) => add(wire.toSeat, ...packets(CLIP.pcm, 11_300)),
+    ["seat_heard_somebody"],
+  ],
+  [
+    "withdrawn_answered",
+    "the caller was sent the seat's words",
+    ({ wire }) => add(wire.toCaller, ...at(14_010, { ...SEAT_TONE, ms: 100 })),
+    ["caller_heard_seat"],
+  ],
+  [
+    "relay_lost",
+    "the caller's recording holds the seat",
+    ({ failure }) => add(failure.caller_heard, heardTone(SEAT_TONE)),
+    ["caller_heard_seat"],
+  ],
+  [
+    "relay_lost",
+    "the AI goes on after the takeover",
+    ({ wire }) => add(wire.toCaller, ...at(11_020, { ...AI_TONE, ms: 400 })),
+    ["ai_audio_after_takeover"],
+  ],
+  [
+    "relay_lost",
+    "the AI was already silent when the takeover began",
+    ({ wire }) =>
+      (wire.toCaller = wire.toCaller.filter(({ atMs }) => atMs > 11_500)),
+    ["ai_was_not_speaking"],
+  ],
+  [
+    "relay_lost",
+    "the AI had stopped half a second before the takeover",
+    ({ wire }) =>
+      (wire.toCaller = wire.toCaller.filter(
+        ({ atMs }) => atMs < 10_520 || atMs > 11_500,
+      )),
+    ["ai_was_not_speaking"],
+  ],
+  [
+    "relay_lost",
+    "the AI began only after the takeover",
+    ({ wire }) =>
+      (wire.toCaller = [
+        ...at(11_030, { ...AI_TONE, ms: 200 }),
+        ...wire.toCaller.filter(({ atMs }) => atMs > 11_500),
+      ]),
+    ["ai_was_not_speaking"],
+  ],
+  [
+    "relay_lost",
+    "nobody waited until the AI audio would have been over",
+    ({ failure }) => (failure.late_ai.quietUntilMs = 12_500),
+    ["late_ai_not_sent"],
+  ],
+  [
+    "relay_lost",
+    "no AI audio was tried after the failure",
+    ({ failure }) => (failure.late_ai.requestedAtMs = 11_400),
+    ["late_ai_not_sent"],
+  ],
+  [
+    "relay_lost",
+    "AI audio is heard after the failure",
+    ({ failure }) => add(failure.caller_heard, heardTone(LATE_AI)),
+    ["caller_heard_late_ai"],
+  ],
+  [
+    "relay_lost",
+    "something else is sent while the AI audio is due",
+    ({ wire }) => add(wire.toCaller, ...at(12_500, { hz: 300, ms: 200 })),
+    ["sound_in_quiet_window"],
+  ],
+  [
+    "no_answer",
+    "the caller hears nothing of the AI",
+    ({ failure }) => (failure.with_ai.caller_heard = []),
+    ["caller_did_not_hear_ai"],
+  ],
+  [
+    "withdrawn",
+    "the caller hears nothing of the AI once the seat is gone",
+    ({ failure }) => (failure.with_ai_afterwards.caller_heard = []),
+    ["caller_did_not_hear_ai"],
+  ],
+  [
+    "no_answer",
+    "no packet carries the AI",
+    ({ wire }) => (wire.toCaller = []),
+    ["no_ai_packets"],
+  ],
+  [
+    "withdrawn",
+    "the caller hears nothing of the AI, neither time",
+    ({ failure }) => {
+      failure.with_ai.caller_heard = [];
+      failure.with_ai_afterwards.caller_heard = [];
+    },
+    ["caller_did_not_hear_ai"],
+  ],
+  [
+    "withdrawn",
+    "the AI's packets are all from before the seat was gone",
+    ({ wire }) =>
+      (wire.toCaller = wire.toCaller.filter(({ atMs }) => atMs < 30_000)),
+    ["no_ai_packets"],
+  ],
+  [
+    "withdrawn",
+    "the AI's packets are all from after the seat was gone",
+    ({ wire }) =>
+      (wire.toCaller = wire.toCaller.filter(({ atMs }) => atMs > 30_000)),
+    ["no_ai_packets"],
+  ],
+  [
+    "no_answer",
+    "the AI hears something else than the caller's words",
+    ({ failure }) => (failure.with_ai.ai_heard = heardTone(SEAT_TONE)),
+    ["ai_did_not_hear_caller"],
+  ],
+  [
+    "withdrawn",
+    "the AI's line was not recorded",
+    ({ failure }) => delete failure.with_ai.ai_heard,
+    ["ai_did_not_hear_caller"],
+  ],
+  // The withdrawal.
+  [
+    "withdrawn",
+    "the withdrawal was refused",
+    ({ conduct }) => (conduct.withdrawal.accepted = false),
+    ["not_withdrawn_while_ringing"],
+  ],
+  [
+    "withdrawn",
+    "the seat had picked up before",
+    ({ conduct }) => (conduct.withdrawal.seat_answered_before = true),
+    ["not_withdrawn_while_ringing"],
+  ],
+  [
+    "withdrawn",
+    "the seat had stopped ringing before",
+    ({ conduct }) => (conduct.withdrawal.seat_ended_before = true),
+    ["not_withdrawn_while_ringing"],
+  ],
+  [
+    "withdrawn_answered",
+    "the takeover is accepted",
+    ({ conduct }) => (conduct.reports[1].accepted = true),
+    ["takeover_after_withdrawal"],
+  ],
+  [
+    "withdrawn",
+    "the old attempt's failure still counts",
+    ({ conduct }) => (conduct.reports[1].accepted = true),
+    ["failure_accepted_after_withdrawal"],
+  ],
+  [
+    "withdrawn",
+    "it goes back to the queue",
+    ({ conduct }) => add(conduct.statuses, { atMs: 30_001, status: "queued" }),
+    ["not_published_as_cancelled"],
+  ],
+  // The first attempt during the second one.
+  [
+    "second_attempt",
+    "nothing of the first attempt came late",
+    ({ failure }) => delete failure.late,
+    ["late_report_not_sent", "late_report_counted"],
+  ],
+  [
+    "second_attempt",
+    "it came only after the seat had picked up",
+    ({ failure }) => (failure.late.at_ms = 42_000),
+    ["late_report_not_sent"],
+  ],
+  [
+    "second_attempt",
+    "only one of the two requests came late",
+    ({ failure }) => failure.late.replies.pop(),
+    ["late_report_not_sent"],
+  ],
+  [
+    "second_attempt",
+    "a late report is accepted",
+    ({ failure }) => (failure.late.replies[1].status = 201),
+    ["late_report_counted"],
+  ],
+  [
+    "second_attempt",
+    "the late event starts a takeover while the seat still rings",
+    ({ conduct }) => (conduct.reports[3].atMs = 41_000),
+    ["late_report_counted"],
+  ],
+];
+for (const [path, name, change, reasons] of BROKEN)
+  test(`${path}: ${name}`, () => {
+    const evidence = CLEAN[path]();
+    change(evidence);
+    const verdict = judgeFailedHandoff(evidence);
+    assert.deepEqual(verdict.reasons, reasons);
+    assert.equal(verdict.passed, false);
+  });
+
+test("each expectation is quoted from cases-86.json, and a difference is not hidden", () => {
+  const compare = (path, change = () => {}, connected) => {
+    const evidence = CLEAN[path]();
+    change(evidence);
+    return compareWithCases({
+      ...evidence,
+      verdict: judgeFailedHandoff(evidence),
+      effectsOf,
+      connected,
+    });
+  };
+  const seen = (rows) =>
+    rows.map(({ case_id, effect, met }) => `${case_id}.${effect}: ${met}`);
+  const connected = {
+    passed: true,
+    bridge_attempt: 2,
+    audio: { passed: true, reasons: [] },
+  };
+  for (const [path, rows] of [
+    [
+      "no_answer",
+      [
+        "VA-H01.domain_and_db_receipt: false",
+        "VA-H01.media_and_handoff: true",
+        "VA-H04.media_and_handoff: true",
+      ],
+    ],
+    [
+      "second_attempt",
+      [
+        "VA-H08.tool_and_session: true",
+        "VA-H08.dialogue_and_audio: true",
+        "VA-H08.domain_and_db_receipt: null",
+      ],
+    ],
+    [
+      "relay_lost",
+      [
+        "VA-H07.dialogue_and_audio: false",
+        "VA-H07.dialogue_and_audio: true",
+        "VA-H07.tool_and_session: false",
+        "VA-H07.tool_and_session: true",
+        "VA-H07.domain_and_db_receipt: null",
+        "VA-H07.media_and_handoff: true",
+      ],
+    ],
+    [
+      "withdrawn",
+      [
+        "VA-H05.tool_and_session: null",
+        "VA-H05.media_and_handoff: true",
+        "VA-H06.media_and_handoff: true",
+      ],
+    ],
+  ]) {
+    const found = compare(path, undefined, connected);
+    assert.deepEqual(seen(found), rows);
+    for (const { case_id, effect, expected } of found) {
+      assert.ok(expected.length > 0);
+      assert.equal(expected, effectsOf(case_id)[effect]);
+    }
+  }
+  // It follows from what happened: other facts give another row.
+  const [ringing] = compare("no_answer", ({ conduct }) =>
+    conduct.statuses.splice(1, 1),
+  );
+  assert.equal(ringing.met, true);
+  const recovered = compare("relay_lost", ({ conduct, failure }) => {
+    conduct.statuses = [{ atMs: 11_410, status: "recovering" }];
+    failure.caller_heard = [{ ...heardTone(SILENT), startedAtMs: 12_000 }];
+  });
+  assert.deepEqual(
+    recovered.map(({ met }) => met),
+    [true, true, true, true, null, true],
+  );
+  assert.deepEqual(
+    compare("withdrawn_answered", ({ conduct }) => {
+      conduct.reports[1].accepted = true;
+    }).map(({ met }) => met),
+    [null, false, false],
+  );
+});
+
+test("each call to the seat is read from its own SIP dialog", () => {
+  const PORTS = { pbx: 15060, caller: 15061, seat: 15071 };
+  const rows = [
+    [1, 15060, 15071, "INVITE", "", "a", "INVITE"],
+    [1.1, 15060, 15071, "INVITE", "", "a", "INVITE"], // Sent again.
+    [1.2, 15071, 15060, "", "180", "a", "INVITE"],
+    [21, 15060, 15071, "CANCEL", "", "a", "CANCEL"],
+    [21.01, 15071, 15060, "", "200", "a", "CANCEL"],
+    [21.02, 15071, 15060, "", "487", "a", "INVITE"],
+    [30, 15060, 15071, "INVITE", "", "b", "INVITE"],
+    [30.1, 15071, 15060, "", "180", "b", "INVITE"],
+    [32, 15071, 15060, "", "200", "b", "INVITE"],
+    [40, 15060, 15071, "BYE", "", "b", "BYE"],
+    [40.05, 15071, 15060, "", "100", "b", "BYE"], // Not yet over.
+    [40.1, 15071, 15060, "", "200", "b", "BYE"],
+    [50, 15060, 15071, "INVITE", "", "c", "INVITE"],
+    [51, 15071, 15060, "", "200", "c", "INVITE"],
+    [52, 15071, 15060, "BYE", "", "c", "BYE"],
+    [53, 15060, 15071, "OPTIONS", "", "d", "OPTIONS"],
+    [60, 15071, 15060, "INVITE", "", "e", "INVITE"], // The PBX did not call it.
+  ].map((row) => row.map(String));
+  assert.deepEqual(
+    seatLegsOf(rows, PORTS, (epochMs) => epochMs),
+    [
+      {
+        invitedAtMs: 1_000,
+        rangAtMs: 1_200,
+        answeredAtMs: null,
+        endedAtMs: 21_020,
+        ended: "cancelled",
+      },
+      {
+        invitedAtMs: 30_000,
+        rangAtMs: 30_100,
+        answeredAtMs: 32_000,
+        endedAtMs: 40_100,
+        ended: "pbx_bye",
+      },
+      // Nobody confirmed the end of this one.
+      {
+        invitedAtMs: 50_000,
+        rangAtMs: null,
+        answeredAtMs: 51_000,
+        endedAtMs: null,
+        ended: "seat_bye",
+      },
+    ],
+  );
+});
+
+/** Sends what the Worker sends, with the proofs of any attempt. */
+function workerOf(api) {
+  const send = (path, body, lease = api.session.lease, method = "POST") => {
+    const { status, reply } = api.handle(
+      `http://voice-api.stand-in/api/callcenter/voice/sessions/s-1/${path}`,
+      {
+        method,
+        headers: {
+          authorization: "Bearer worker",
+          "x-drts-voice-capability": `Bearer stand-in-capability-${lease}`,
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    return status < 300 ? reply : status;
+  };
+  const about = (action, body, lease) =>
+    send(`handoffs/h-1/${action}`, body, lease);
+  return {
+    about,
+    reserve: (agentChannelId) =>
+      send("pbx-handoff-reservation", {
+        carrierChannelId: "caller-1",
+        agentChannelId,
+      }).reservation,
+    recover: () =>
+      send("pbx-handoff-recovery", { carrierChannelId: "caller-1" }).binding,
+    leave: () =>
+      send("pbx-handoff-carrier-close", {
+        carrierLegId: "stand-in-caller-leg",
+      }),
+    origin: (reservation, lease) =>
+      about(
+        "pbx-dial-origin",
+        {
+          agentId: reservation.agentId,
+          expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+          expectedSessionVersion: reservation.expectedSessionVersion,
+          proof: {
+            carrierChannelId: "caller-1",
+            agentChannelId: reservation.agentChannelId,
+            endpointName: "seat",
+          },
+        },
+        lease,
+      ),
+    fail: (reservation, reason = "no_answer", evidence = {}) =>
+      about("pbx-dial-failure", {
+        ...evidence,
+        agentId: reservation.agentId,
+        expectedBridgeAttempt: reservation.expectedBridgeAttempt,
+        carrierChannelId: "caller-1",
+        reason,
+      }),
+    proof: ({ agentId, expectedBridgeAttempt, agentChannelId }) => ({
+      agentId,
+      expectedBridgeAttempt,
+      expectedSessionVersion: api.session.version,
+      proof: {
+        carrierChannelId: "caller-1",
+        agentChannelId,
+        endpointName: "seat",
+        relayChannelId: `relay-of-${agentChannelId}`,
+        bridgeId: `bridge-of-${agentChannelId}`,
+      },
+    }),
+  };
+}
+const waitingApi = () => {
+  const api = standInVoiceApi("s-1", "h-1");
+  api.handoffRequested();
+  return { api, worker: workerOf(api) };
+};
+
+test("the stand-in gives a second attempt, and then refuses the first one", () => {
+  const { api, worker } = waitingApi();
+  const first = worker.reserve("seat-1");
+  assert.equal(first.expectedBridgeAttempt, 1);
+  assert.deepEqual(worker.origin(first), { recorded: true });
+  // Nothing more to reserve while the first attempt is on.
+  assert.equal(worker.reserve("seat-x"), null);
+  assert.deepEqual(worker.fail(first), { status: "unanswered" });
+  // The API takes a repeated report without a second effect. It is counted.
+  assert.deepEqual(worker.fail(first), { status: "unanswered" });
+  assert.deepEqual(api.failures, ["no_answer", "no_answer"]);
+  assert.equal(worker.fail(first, "busy"), 409);
+  // Nobody is dialed until an operator claims the caller again.
+  assert.equal(worker.reserve("seat-x"), null);
+  api.claim();
+  const second = worker.reserve("seat-2");
+  assert.equal(second.expectedBridgeAttempt, 2);
+
+  assert.equal(worker.origin(first), 409);
+  assert.equal(worker.fail(first), 409);
+  assert.deepEqual(worker.origin(second), { recorded: true });
+  assert.equal(worker.origin(second, api.session.lease + 1), 409);
+  assert.equal(
+    worker.about("pbx-takeover", { agentId: second.agentId }).reboundLeaseEpoch,
+    2,
+  );
+  assert.equal(
+    worker.about("pbx-completion-prepare", worker.proof(first)),
+    409,
+  );
+  const proof = worker.proof(second);
+  // A completion needs its own preparation.
+  assert.equal(worker.about("pbx-completion", proof), 409);
+  assert.deepEqual(worker.about("pbx-completion-prepare", proof), {
+    prepared: true,
+  });
+  assert.equal(worker.about("pbx-media-ack", { mediaAckVersion: 1 }), 409);
+  assert.equal(worker.about("pbx-completion", proof).leaseEpoch, 3);
+  assert.notEqual(api.statuses.at(-1).status, "connected");
+  assert.equal(worker.about("pbx-completion", worker.proof(first)), 409);
+  // The lease of the time before the completion is over.
+  assert.equal(worker.about("pbx-media-ack", { mediaAckVersion: 1 }, 2), 409);
+  const { handoff } = worker.about("pbx-media-ack", { mediaAckVersion: 1 });
+  assert.equal(handoff.bridgeAttempts, 2);
+  assert.equal(api.statuses.at(-1).status, "connected");
+});
+
+test("the stand-in names an attempt that was left behind, so that it can be given up", () => {
+  const { worker } = waitingApi();
+  assert.equal(worker.recover(), null);
+  const reservation = worker.reserve("seat-1");
+  assert.equal(worker.recover(), null);
+  worker.origin(reservation);
+  const { state, sessionVersion, proof, expectedBridgeAttempt } =
+    worker.recover();
+  assert.deepEqual(
+    [state, proof.agentChannelId, expectedBridgeAttempt],
+    ["originated", "seat-1", 1],
+  );
+  const originated = { proof, sessionVersion };
+  const another = { proof: { ...proof, agentChannelId: "seat-2" } };
+  // Only its own record gives it up, and nobody knows why it ended.
+  for (const [reason, evidence] of [
+    ["no_answer", { originated }],
+    ["agent_ended", { originated: { ...originated, ...another } }],
+    ["agent_ended", { originated: { ...originated, sessionVersion: 1 } }],
+  ])
+    assert.equal(worker.fail(reservation, reason, evidence), 409);
+  assert.deepEqual(worker.fail(reservation, "agent_ended", { originated }), {
+    status: "unanswered",
+  });
+  assert.equal(worker.recover(), null);
+});
+
+test("the stand-in takes a withdrawal until the takeover, and nothing after it", () => {
+  const { api, worker } = waitingApi();
+  const reservation = worker.reserve("seat-1");
+  worker.origin(reservation);
+  assert.deepEqual(api.withdraw(), {
+    accepted: true,
+    queueStatus: "bridging",
+  });
+  assert.equal(api.statuses.at(-1).status, "cancelled");
+  for (const [action, body] of [
+    ["pbx-takeover", { agentId: reservation.agentId }],
+    ["pbx-completion-prepare", worker.proof(reservation)],
+    ["pbx-completion", worker.proof(reservation)],
+    ["pbx-media-ack", { mediaAckVersion: 1 }],
+  ])
+    assert.equal(worker.about(action, body), 409, action);
+  assert.equal(worker.fail(reservation), 409);
+  assert.equal(api.session.owner, "ai");
+  assert.deepEqual(worker.leave(), { sessionClosed: false });
+
+  const other = waitingApi();
+  const { agentId } = other.worker.reserve("seat-1");
+  other.worker.about("pbx-takeover", { agentId });
+  assert.equal(other.api.withdraw().accepted, false);
+  assert.notEqual(other.api.statuses.at(-1).status, "cancelled");
+});
+
+test("the stand-in puts the caller back into the queue when the seat is lost", () => {
+  const { api, worker } = waitingApi();
+  const reservation = worker.reserve("seat-1");
+  worker.origin(reservation);
+  worker.about("pbx-takeover", { agentId: reservation.agentId });
+  const proof = worker.proof(reservation);
+  worker.about("pbx-completion-prepare", proof);
+  worker.about("pbx-completion", proof);
+  const drop = { ...proof, leg: "agent" };
+  assert.deepEqual(worker.about("pbx-drop", drop), {
+    redispatched: true,
+    sessionClosed: false,
+  });
+  assert.equal(worker.about("pbx-drop", drop), 409);
+  assert.equal(worker.about("pbx-media-ack", { mediaAckVersion: 1 }), 409);
+  assert.deepEqual(
+    [api.item.status, api.item.agent, api.session.owner, api.session.dialog],
+    ["queued", null, "coordinator", "handoff_pending"],
+  );
+  assert.equal(
+    api.statuses.some(({ status }) => status === "connected"),
+    false,
+  );
+  // The caller who waits can still leave, once.
+  assert.deepEqual(worker.leave(), { sessionClosed: true });
+  assert.deepEqual(worker.leave(), { sessionClosed: false });
+});
+
+test("a kept recording is read back as it was, and never written over", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "kept-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const kept = keepRecording(directory, "ai-heard.wav", CLIP.pcm);
+  assert.deepEqual(readRecording(kept.path, kept.sha256), CLIP.pcm);
+  assert.throws(() => keepRecording(directory, "ai-heard.wav", CLIP.pcm));
+});
+
 // The real seat_ua.py runs here on a stand-in for the PJSUA2 library, which has
 // no wheel in CI. run-isolated.sh covers the same path with the real one.
 const PJSUA2 = String.raw`
@@ -608,7 +1626,8 @@ CallOpParam = lambda *_: SimpleNamespace(statusCode=0)
 Error = type("Error", (Exception,), {})
 # A frame, then one that never arrived, then another frame.
 HEARD = [(1, 1000), (0, 0), (1, -2000)]
-calls, ports, sent = [], [], open(os.environ["FAKE_SENT"], "wb")
+calls, ports, over, sent = [], [], [], open(os.environ["FAKE_SENT"], "wb")
+CALLS = int(os.environ["FAKE_CALLS"])
 
 class Buffer:
     def __init__(self, data): self.data = data
@@ -636,26 +1655,30 @@ class Call:
         return SimpleNamespace(state=self.state, lastStatusCode=200, callIdString="call", media=self.media)
     def getAudioMedia(self, _): return MagicMock()
     def isActive(self): return self.state != PJSIP_INV_STATE_DISCONNECTED
-    def hangup(self, _): self.state = PJSIP_INV_STATE_DISCONNECTED
+    def hangup(self, _):
+        self.state = PJSIP_INV_STATE_DISCONNECTED
+        over.extend(ports)
 
 class Endpoint:
     def __getattr__(self, _): return MagicMock()
     def libVersion(self): return SimpleNamespace(full="2.17")
     def codecEnum2(self): return [SimpleNamespace(codecId="PCMU/8000/1")]
     def libHandleEvents(self, _):
-        if not calls: return accounts[0].onIncomingCall(SimpleNamespace(callId=7))
-        calls[0].onCallState(None)
-        if ports and calls[0].isActive() and getattr(ports[0], "started", False):
+        # The PBX calls again once the call before has ended, and the id is the same.
+        if not calls or (len(calls) < CALLS and not calls[-1].isActive() and accounts[0].call is None):
+            return accounts[0].onIncomingCall(SimpleNamespace(callId=7))
+        calls[-1].onCallState(None)
+        if ports and calls[-1].isActive() and getattr(ports[-1], "started", False) and ports[-1] not in over:
             frame = SimpleNamespace(type=0, size=320, buf=Buffer(b""))
-            ports[0].onFrameRequested(frame)
+            ports[-1].onFrameRequested(frame)
             sent.write(frame.buf.data)
             kind, value = HEARD.pop(0) if HEARD else (1, 0)
             data = struct.pack("<160h", *[value] * 160)
-            ports[0].onFrameReceived(SimpleNamespace(type=kind, size=320, buf=Buffer(data)))
+            ports[-1].onFrameReceived(SimpleNamespace(type=kind, size=320, buf=Buffer(data)))
     def libDestroy(self): print("library noise", flush=True); sent.close()
 `;
 
-function startSeat(t, directory) {
+function startSeat(t, directory, calls = 1) {
   const library = mkdtempSync(join(tmpdir(), "seat-ua-"));
   t.after(() => rmSync(library, { recursive: true, force: true }));
   writeFileSync(join(library, "pjsua2.py"), PJSUA2);
@@ -663,6 +1686,7 @@ function startSeat(t, directory) {
   const variables = {
     PYTHONPATH: library,
     FAKE_SENT: join(library, "sent.pcm"),
+    FAKE_CALLS: String(calls),
   };
   const before = Object.keys(variables).map((name) => [
     name,
@@ -722,6 +1746,39 @@ test("the seat UA says the tone it is told to, and keeps all that it hears", asy
   for (let at = 0; at < pcm.length; at += 160)
     if (pcm.subarray(at, at + 160).some((sample) => sample !== 0)) audible++;
   assert.equal(audible, 5);
+});
+
+test("the seat UA takes one call after the other, and greets at once when told to", async (t) => {
+  const { seat, library } = startSeat(t, "kept", 2);
+  await seat.until("ringing");
+  seat.answer({ hz: SEAT_TONE.hz, ms: 100 });
+  // Nobody asked it to play: the tone came with the answer.
+  await seat.until("played");
+  seat.hangup();
+  await seat.until("ringing", 10_000, 2);
+  seat.answer();
+  await seat.until("answered", 10_000, 2);
+  seat.play({ hz: SEAT_TONE.hz, ms: 100 });
+  await seat.until("played", 10_000, 2);
+  seat.hangup();
+  await seat.until("ended", 10_000, 2);
+  // It has just stopped ringing for good. Picking up late is no mistake.
+  seat.answer();
+  assert.deepEqual(await seat.close(), { code: 0 });
+  const once = ["ringing", "answered", "played", "recorded", "ended"];
+  assert.deepEqual(
+    seat.frames.map(({ type }) => type),
+    ["listening", ...once, ...once],
+  );
+  const kept = seat.frames.filter(({ type }) => type === "recorded");
+  assert.deepEqual(
+    kept.map(({ path, call }) => [path, call]),
+    [
+      [join(library, "kept", "seat-heard.wav"), 1],
+      [join(library, "kept", "seat-heard-2.wav"), 2],
+    ],
+  );
+  for (const { path, sha256 } of kept) readRecording(path, sha256);
 });
 
 test("without a directory the seat UA answers and keeps nothing", async (t) => {

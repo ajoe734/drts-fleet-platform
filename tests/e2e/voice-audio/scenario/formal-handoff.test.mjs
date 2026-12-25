@@ -5,12 +5,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createCallSource, createRunClock } from "./call-source.mjs";
-import { PbxGateway, VoiceApiClient } from "./formal-worker.mjs";
+import { AriHttpClient, PbxGateway, VoiceApiClient } from "./formal-worker.mjs";
 import { formalReply } from "./formal-wire.mjs";
 import { formalHandoff } from "./isolated-seat.mjs";
-import { decodeUlaw, isLoud, reportCall, tone } from "./seat-audio.mjs";
+import {
+  decodeUlaw,
+  isLoud,
+  reportCall,
+  reportFailedCall,
+  tone,
+} from "./seat-audio.mjs";
 import { compileCase, indexPlaybackAssets } from "./timeline.mjs";
-import { executeAndVerifyCase } from "./verification.mjs";
+import {
+  executeAndVerifyCase,
+  verifyHandoffLifecycle,
+} from "./verification.mjs";
 
 // Offline. The formal PbxGateway, StasisCallController, PbxAgentLegs,
 // AriHttpClient, VoiceApiClient and attachPbxHandoffWorker run, loaded from
@@ -43,11 +52,15 @@ function socket(url) {
     closes: 0,
     send(data) {
       self.sent.push(data);
-      if (typeof data !== "string") self.onAudio?.(Buffer.from(data));
+      if (typeof data === "string") self.onText?.(data);
+      else self.onAudio?.(Buffer.from(data));
     },
     close() {
-      self.closes++;
+      if (self.closes++ > 0) return;
       self.onClose?.();
+      setImmediate(() =>
+        listeners.get("close")?.forEach((listen) => listen({})),
+      );
     },
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
@@ -61,13 +74,18 @@ function socket(url) {
 
 /**
  * @param seat "answers", "no_answer" or "silent": what the seat does once the
- * PBX dials it.
+ * PBX dials it. "rings" leaves that to the seat, for up to `ringMs`.
  * @param relay "after_media_connect" (Asterisk's order) or "never".
  */
-function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
+function createPbx({
+  seat = "answers",
+  relay = "after_media_connect",
+  ringMs = 1500,
+} = {}) {
   const timeline = [];
   const requests = []; // { by, method, path }
   const byes = []; // [from, to, when], as the SIP legs would show them
+  const legs = []; // Each INVITE to a seat that rings, and how it ended
   const bridges = new Map();
   const channels = new Map();
   const sockets = [];
@@ -92,6 +110,41 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     );
   const channelOf = (id) => (id === CARRIER ? carrier : channels.get(id));
 
+  /** A seat that rings until it picks up, or the ring time is over. */
+  function ring(agent) {
+    const leg = {
+      id: agent.id,
+      invitedAtMs: Date.now(),
+      rangAtMs: Date.now(),
+      answeredAtMs: null,
+      endedAtMs: null,
+      ended: null,
+    };
+    legs.push(leg);
+    leg.timer = setTimeout(() => endLeg(agent, "cancelled", 19), ringMs);
+    api.seatDialed(() => {
+      if (leg.ended || leg.answeredAtMs) return false;
+      clearTimeout(leg.timer);
+      leg.answeredAtMs = Date.now();
+      agent.state = "Up";
+      setImmediate(() =>
+        event({ type: "ChannelStateChange", channel: { ...agent } }),
+      );
+      return true;
+    });
+  }
+  function endLeg(agent, ended, cause = 16) {
+    const leg = legs.find(({ id }) => id === agent.id);
+    if (!leg || leg.ended) return;
+    clearTimeout(leg.timer);
+    Object.assign(leg, { ended, endedAtMs: Date.now() });
+    channels.delete(agent.id);
+    api.seatEnded?.();
+    // Whoever ended it, the Worker reads the first of these.
+    for (const type of ["ChannelDestroyed", "StasisEnd"])
+      event({ type, channel: agent, cause });
+  }
+
   function http(by) {
     return async (input, init = {}) => {
       const url = new URL(String(input));
@@ -107,9 +160,15 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
         if (kind === "bridges") bridges.delete(id);
         else {
           // Asterisk ends the SIP dialog of a seat channel it hangs up.
-          if (channels.get(id)?.name.startsWith("PJSIP/seat")) {
-            byes.push(["pbx", "seat", Date.now()]);
-            api.seatEnded?.();
+          const channel = channels.get(id);
+          if (channel?.name.startsWith("PJSIP/seat")) {
+            const leg = legs.find((each) => each.id === id);
+            if (leg && leg.answeredAtMs === null) endLeg(channel, "cancelled");
+            else {
+              byes.push(["pbx", "seat", Date.now()]);
+              if (leg) endLeg(channel, "pbx_bye");
+              else api.seatEnded?.();
+            }
           }
           channels.delete(id);
         }
@@ -180,7 +239,9 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
         const agent = channels.get(path.split("/")[2]);
         timeline.push("seat dialed");
         setImmediate(() => {
-          if (seat !== "no_answer") {
+          if (seat === "rings") {
+            ring(agent);
+          } else if (seat !== "no_answer") {
             api.seatDialed(() => {
               if (seat !== "answers") return false;
               agent.state = "Up";
@@ -189,7 +250,7 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
               );
               return true;
             });
-          } else if (seat === "no_answer") {
+          } else {
             event({ type: "ChannelDestroyed", channel: agent, cause: 19 });
           }
         });
@@ -222,7 +283,11 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     const connection = pathname.replace("/media/", "");
     const isRelay = connection === "agent-relay";
     // What the Worker sends into a leg is what that party hears.
-    made.onAudio = (bytes) => api.heard?.(isRelay ? "seat" : "caller", bytes);
+    const hearer = isRelay ? "seat" : "caller";
+    made.onAudio = (bytes) => api.heard?.(hearer, bytes);
+    made.onText = (text) => {
+      if (text === "FLUSH_MEDIA") api.flushed?.(hearer);
+    };
     made.onClose = () => {
       for (const [id, { name }] of channels)
         if (name.startsWith(`WebSocket/${connection}/`)) channels.delete(id);
@@ -276,10 +341,26 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     onHeard(listener) {
       api.heard = listener;
     },
+    /** `listener(party)` when the Worker throws away what is not played yet. */
+    onFlushed(listener) {
+      api.flushed = listener;
+    },
+    /** The same view that isolated-call.mjs reads over ARI. */
+    inventory: () => ({
+      channels: [...(callerGone ? [] : [carrier]), ...channels.values()].map(
+        ({ id, name, state = "Up" }) => ({
+          name,
+          state,
+          caller: id === CARRIER,
+        }),
+      ),
+      bridges: [...bridges.values()].map(({ size }) => size),
+    }),
     /** What a party says reaches the Worker as 20 ms frames on its own leg. */
     says(party, bytes) {
       const leg = party === "seat" ? "agent-relay" : "carrier-media";
-      const [media] = sockets.filter(({ url }) => url.endsWith(leg));
+      const media = sockets.findLast(({ url }) => url.endsWith(leg));
+      if (!media || media.closes > 0) return;
       for (let at = 0; at < bytes.length; at += 160)
         media.receive(bytes.subarray(at, at + 160));
     },
@@ -295,6 +376,7 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     timeline,
     requests,
     byes,
+    legs,
     sockets,
     bridges,
     channels,
@@ -341,16 +423,23 @@ function fakeSeat(clock) {
   setImmediate(() => emit("listening"));
   const self = {
     frames,
-    seen: (type) => frames.some((frame) => frame.type === type),
-    async until(type, ms = 10_000) {
-      if (this.seen(type)) return;
+    seen: (type, nth = 1) =>
+      frames.filter((frame) => frame.type === type).length >= nth,
+    async until(type, ms = 10_000, nth = 1) {
+      while (!self.seen(type, nth)) await self.next(type, ms);
+    },
+    async next(type, ms) {
       const { promise, resolve, reject } = Promise.withResolvers();
       waiting.push({ type, resolve });
       const timer = setTimeout(() => reject(new Error(`No ${type}`)), ms);
       timer.unref();
       await promise.finally(() => clearTimeout(timer));
     },
-    answer: () => self.pick?.() && emit("answered"),
+    answer(tone) {
+      if (!self.pick?.()) return;
+      emit("answered");
+      if (tone) self.play(tone);
+    },
     ring: () => emit("ringing"),
     end() {
       self.keep?.();
@@ -371,6 +460,9 @@ async function run({
   afterHandoffAsked,
   timeoutMs = 20_000,
   first,
+  path,
+  directory,
+  observedRingMs,
 } = {}) {
   const clock = createRunClock();
   let seat;
@@ -390,7 +482,9 @@ async function run({
       return seat;
     },
   };
-  const script = formalHandoff(edges, { first });
+  const script = formalHandoff(edges, { first, path });
+  // A real seat rings for 20 s. The stand-in PBX is not that patient.
+  if (observedRingMs) script.handoff.ringTimeoutMs = observedRingMs;
   const controller = new AbortController();
   const ua = { hangups: 0, dialed: Promise.withResolvers() };
   const line = createCallSource({
@@ -435,6 +529,7 @@ async function run({
   const rawEvents = [];
   const peer = await script.createPeer({
     app: APP,
+    directory,
     ariConfig: {
       baseUrl: "http://ari.invalid",
       ariUsername: APP,
@@ -448,7 +543,7 @@ async function run({
       rawEvents.push(message);
       line.observeAri(message);
     },
-    tone: (_hz, ms) => new Uint8Array(ms * 8),
+    tone: (hz, ms) => (path ? tone(hz, ms) : new Uint8Array(ms * 8)),
     hear: () => {},
   });
   const done = executeAndVerifyCase(
@@ -483,6 +578,7 @@ async function run({
     app: APP,
     carrierId,
     clock,
+    inventory: async () => pbx.inventory(),
     seen: (type) => line.recording().some((entry) => entry.type === type),
     sessionId: SESSION,
     tool,
@@ -505,8 +601,9 @@ async function run({
   script.callerSpoke(peer);
   await afterHandoffAsked?.({ pbx, seat: () => seat, line });
 
-  const finish = async (caller, clip) => {
-    controller.abort();
+  /** @param leaves The number of things that a broken Worker leaves behind. */
+  const finish = async (caller, clip, leaves = 0) => {
+    if (!path) controller.abort();
     const { execution, verification } = await done;
     const seen = await script.finish(caller, clip);
     pbx.callerHangsUp();
@@ -522,9 +619,9 @@ async function run({
     await waitFor(
       () => live().length === 0,
       "the clean-up of the Worker",
-      5000,
+      leaves > 0 ? 1000 : 5000,
     ).catch(() => {});
-    assert.deepEqual(live(), [], "left by the Worker");
+    assert.equal(live().length, leaves, `left by the Worker: ${live()}`);
     const closed = await script.closed(seen);
     await peer.release();
     return { execution, verification, seat: closed };
@@ -611,7 +708,12 @@ test("the script transfers through PbxGateway and the handoff Worker, not PbxAge
     callSource,
     /call\(\s*"formal-handoff-seat-hangs-up",\s*"VA-H08",\s*formalHandoff\(nativeBoundary\(\), \{ first: "seat" \}\),\s*\)/u,
   );
-  assert.equal(callSource.match(/formalHandoff\(/gu).length, 2);
+  // The third place makes the five handoffs that have to fail, one for each path.
+  assert.equal(callSource.match(/formalHandoff\(/gu).length, 3);
+  assert.match(
+    callSource,
+    /call\(name, "VA-H08", formalHandoff\(nativeBoundary\(\), \{ path \}\)\)/u,
+  );
   assert.match(callSource, /process\.exitCode = 3/u);
   const runner = readFileSync(
     new URL("run-isolated.sh", import.meta.url),
@@ -849,23 +951,24 @@ const clip = {
   pcm: decodeUlaw(clipBytes),
 };
 
+/** A private directory that the test removes again. */
+function privateDirectory(t) {
+  const directory = mkdtempSync(join(tmpdir(), "formal-talk-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 /**
- * One call with both UAs talking, and its report. The audio itself goes through
+ * Lets both UAs talk and keeps what each heard. The audio itself goes through
  * the formal PbxGateway: what a party hears is what the Worker sent to its leg.
  *
  * @param deaf The party that the PBX sends no audio to.
  * @param echo The PBX returns each party its own audio and nothing else.
+ * @param paced The PBX plays 20 ms of the Worker's audio every 20 ms, and
+ * forgets the rest when the Worker says so. Without it all is played at once.
  */
-async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), "formal-talk-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const run1 = await run({ first });
+function letThemTalk(t, run1, directory, { deaf, echo, paced } = {}) {
   const { pbx, clock, script, line } = run1;
-  await waitFor(
-    () => line.recording().some(({ type }) => type === "handoff_media_ack"),
-    "handoff_media_ack",
-  );
-
   function keep(name, frames) {
     const pcm = Buffer.concat(frames.map((frame) => Buffer.from(frame.buffer)));
     const path = join(directory, name);
@@ -892,14 +995,32 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
     }
     if (!stretch) return;
     clearTimeout(stretch.timer);
-    stretch.timer = setTimeout(() => {
-      const audio = keep(`heard-${stretch.id}.wav`, stretch.frames);
-      const ended = { type: "speech_ended", id: stretch.id, audio };
-      stretch = undefined;
-      deliver({ ...ended, atMs: clock.now() });
-    }, 30);
+    stretch.timer = setTimeout(
+      () => {
+        const audio = keep(`heard-${stretch.id}.wav`, stretch.frames);
+        const ended = { type: "speech_ended", id: stretch.id, audio };
+        stretch = undefined;
+        deliver({ ...ended, atMs: clock.now() });
+      },
+      paced ? 200 : 30,
+    );
   }
-  pbx.onHeard(hears);
+  const waiting = { seat: [], caller: [] };
+  if (paced) {
+    const timer = setInterval(() => {
+      for (const party of ["seat", "caller"]) {
+        const frame = waiting[party].shift();
+        if (frame) hears(party, frame);
+      }
+    }, 20);
+    t.after(() => clearInterval(timer));
+    pbx.onFlushed((party) => (waiting[party].length = 0));
+  }
+  pbx.onHeard((party, bytes) => {
+    if (!paced) return hears(party, bytes);
+    for (let at = 0; at < bytes.length; at += 160)
+      waiting[party].push(Buffer.from(bytes.subarray(at, at + 160)));
+  });
   const says = (party, bytes) =>
     echo ? hears(party, bytes) : pbx.says(party, bytes);
 
@@ -912,11 +1033,20 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
     },
   };
   const seat = run1.seat();
-  seat.play = ({ hz, ms }) => {
-    says("seat", tone(hz, ms));
+  seat.play = async ({ hz, ms }) => {
+    const bytes = tone(hz, ms);
+    if (!paced) says("seat", bytes);
+    for (let at = 0; paced && at < bytes.length; at += 160) {
+      if (pbx.legs.at(-1)?.ended) return;
+      const frame = bytes.subarray(at, at + 160);
+      rtp.fromSeat.push({ atMs: clock.now(), pcm: decodeUlaw(frame) });
+      says("seat", frame);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     seat.frames.push({ type: "played", hz, atMs: clock.now() });
   };
   seat.keep = () => {
+    if (!seat.seen("answered")) return;
     const frames = rtp.toSeat.map(({ pcm }) => pcm);
     seat.frames.push({ type: "recorded", ...keep("seat-heard.wav", frames) });
     delete seat.keep;
@@ -925,6 +1055,19 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
     pbx.seatHangsUp();
     seat.end();
   };
+  return { caller, rtp };
+}
+
+/** One call with both UAs talking, and its report. */
+async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
+  const directory = privateDirectory(t);
+  const run1 = await run({ first });
+  const { pbx, clock, script, line } = run1;
+  await waitFor(
+    () => line.recording().some(({ type }) => type === "handoff_media_ack"),
+    "handoff_media_ack",
+  );
+  const { caller, rtp } = letThemTalk(t, run1, directory, { deaf, echo });
 
   const result = await run1.finish(caller, clip);
   const epoch = Date.now() - clock.now();
@@ -1189,3 +1332,301 @@ test(
     assert.equal(seat.missing, "media_ack");
   },
 );
+
+// ---- a handoff that fails --------------------------------------------------
+
+const { cases } = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../fixtures/voice-customer-service/cases-86.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const effectsOf = (caseId) =>
+  cases.find(({ case_id }) => case_id === caseId).expected_effects;
+
+/**
+ * One formal call on a failing path, judged the way isolated-call.mjs does.
+ *
+ * @param ringMs How long the PBX lets the seat ring. The Worker's own limit is
+ * 20 s, and only the withdrawn call has that patience here.
+ */
+async function failingCall(t, path, { ringMs = 2500, leaves, watch } = {}) {
+  const directory = privateDirectory(t);
+  const pbx = createPbx({ seat: "rings", ringMs });
+  watch?.(pbx);
+  const run1 = await run({
+    path,
+    directory,
+    timeoutMs: path === "relay_lost" ? 4000 : 15_000,
+    observedRingMs: path.startsWith("withdrawn") ? undefined : ringMs,
+    pbx,
+  });
+  const { clock, script, line } = run1;
+  const { caller, rtp } = letThemTalk(t, run1, directory, { paced: true });
+  const result = await run1.finish(caller, clip, leaves);
+  const epoch = Date.now() - clock.now();
+  const at = (epochMs) => (epochMs === null ? null : epochMs - epoch);
+  const wire = {
+    rtp,
+    byes: pbx.byes.map(([from, to, when]) => {
+      return { atMs: at(when), from, to, answered: true };
+    }),
+    legs: pbx.legs.map((leg) => ({
+      invitedAtMs: at(leg.invitedAtMs),
+      rangAtMs: at(leg.rangAtMs),
+      answeredAtMs: at(leg.answeredAtMs),
+      endedAtMs: at(leg.endedAtMs),
+      ended: leg.ended,
+    })),
+    remaining: { channels: pbx.channels.size, bridges: pbx.bridges.size },
+  };
+  const conduct = script.conduct();
+  const recording = line.recording();
+  const first = hashId("handoff_attempt", `${conduct.handoffId}/1`);
+  const connected =
+    result.seat.talk &&
+    reportCall({
+      first: "caller",
+      seat: result.seat,
+      attempt: script.attempt(),
+      recording: recording.filter((event) => event.attemptIdHash !== first),
+      hashId,
+      clip,
+      ...wire,
+    });
+  if (connected)
+    connected.bridge_attempt = script.attempt().completion?.bridgeAttempt;
+  const report = reportFailedCall({
+    path,
+    seat: result.seat,
+    conduct,
+    clip,
+    ...wire,
+    effectsOf,
+    connected,
+  });
+  assert.equal(report.human_agents, 0);
+  assert.equal(result.seat.ari_event_connections, 1);
+  assert.deepEqual(result.seat.unexpected_requests, []);
+  return { ...result, report, connected, conduct, recording, run: run1 };
+}
+
+const reportsOf = ({ conduct }, action) =>
+  conduct.reports.filter((report) => report.action === action);
+/** The parts of cases-86.json that were not so in this call. */
+const differs = ({ report }) =>
+  report.expectations
+    .filter(({ met }) => met === false)
+    .map(({ case_id, effect }) => `${case_id}.${effect}`);
+const RINGING_IS_NOT_PUBLISHED = "VA-H01.domain_and_db_receipt";
+
+describe(
+  "a handoff that does not connect, through the formal gateway",
+  { concurrency: true },
+  () => {
+    test("nobody answers: reported once, and the caller is still with the AI", async (t) => {
+      const run1 = await failingCall(t, "no_answer");
+      const { report, seat, recording } = run1;
+      assert.deepEqual(report.reasons, []);
+      assert.equal(run1.execution.reason, "no_answer");
+      assert.deepEqual(handoffVerdict(run1.verification), {
+        passed: true,
+        state: "expired",
+        human: false,
+      });
+      assert.deepEqual(
+        run1.conduct.reports.map(({ action, accepted, reason }) => [
+          action,
+          accepted,
+          reason,
+        ]),
+        [
+          ["pbx-dial-origin", true, null],
+          ["pbx-dial-failure", true, "no_answer"],
+          ["pbx-handoff-carrier-close", true, null],
+        ],
+      );
+      assert.equal(report.rtp_packets_to_seat, 0);
+      assert.equal(seat.dial_status, "no_answer");
+      assert.equal(
+        recording.some(({ type }) => type === "handoff_media_ack"),
+        false,
+      );
+      // Known difference: the API publishes "connecting" while a phone rings.
+      assert.deepEqual(differs(run1), [RINGING_IS_NOT_PUBLISHED]);
+    });
+
+    test("called again: the second attempt gets the ACK, and the first one no more", async (t) => {
+      const run1 = await failingCall(t, "second_attempt");
+      const { report, connected, conduct, seat, recording } = run1;
+      assert.deepEqual(report.reasons, []);
+      assert.equal(run1.execution.reason, "no_answer");
+      const { audio, connection_reasons, hangup } = connected;
+      assert.deepEqual(
+        [...audio.reasons, ...connection_reasons, ...hangup.reasons],
+        [],
+      );
+      assert.equal(connected.bridge_attempt, 2);
+      const attemptHash = (number) =>
+        hashId("handoff_attempt", `${conduct.handoffId}/${number}`);
+      assert.equal(connected.attempt_id_hash, attemptHash(2));
+      const second = verifyHandoffLifecycle({
+        events: recording,
+        callIdHash: recording[0].callIdHash,
+        attemptIdHash: attemptHash(2),
+        expectedOutcome: "connected",
+        caseId: "VA-H08",
+      });
+      assert.deepEqual(
+        [second.passed, second.observedState, second.reasons],
+        [true, "connected", []],
+      );
+      // An "Up" of the first channel and both of its requests came late.
+      assert.deepEqual(
+        seat.failure.late.replies.map(({ status }) => status),
+        [409, 409],
+      );
+      assert.deepEqual(
+        recording
+          .filter(({ type }) =>
+            ["handoff_connected", "handoff_media_ack"].includes(type),
+          )
+          .map(({ attemptIdHash }) => attemptIdHash),
+        [attemptHash(2), attemptHash(2)],
+      );
+      assert.deepEqual(differs(run1), []);
+    });
+
+    test("VA-H07: a relay that breaks after the completion gets no ACK", async (t) => {
+      const run1 = await failingCall(t, "relay_lost");
+      const { report, conduct, seat, recording } = run1;
+      assert.deepEqual(report.reasons, []);
+      assert.equal(run1.execution.reason, "event_timeout");
+      assert.equal(run1.verification.handoff.passed, false);
+      assert.equal(seat.missing, "media_ack");
+      const [completion] = reportsOf(run1, "pbx-completion");
+      const [drop, ...others] = reportsOf(run1, "pbx-drop");
+      assert.ok(completion.accepted && drop.accepted);
+      assert.ok(completion.atMs <= conduct.relayBrokenAtMs);
+      assert.ok(conduct.relayBrokenAtMs <= drop.atMs);
+      assert.deepEqual([drop.reason, others], ["agent", []]);
+      // The owner check itself was accepted. Only the media had gone.
+      assert.equal(reportsOf(run1, "pbx-owner/verify")[0].accepted, true);
+      assert.equal(
+        recording.some(({ type }) => type === "handoff_media_ack"),
+        false,
+      );
+      assert.deepEqual(
+        [seat.failure.late_ai.transmitted, seat.failure.late_ai.discarded],
+        [0, 1],
+      );
+      // Known differences: silence for the caller, and "queued" is published.
+      assert.deepEqual(differs(run1), [
+        "VA-H07.dialogue_and_audio",
+        "VA-H07.tool_and_session",
+      ]);
+    });
+
+    test("withdrawn while it rings: the seat rings on until the ring time is over", async (t) => {
+      const run1 = await failingCall(t, "withdrawn", { ringMs: 60_000 });
+      const { report, conduct } = run1;
+      assert.deepEqual(report.reasons, []);
+      assert.equal(run1.execution.reason, "handoff_withdrawn");
+      assert.deepEqual(handoffVerdict(run1.verification), {
+        passed: true,
+        state: "cancelled",
+        human: false,
+      });
+      assert.equal(conduct.withdrawal.queueStatus, "bridging");
+      // The Worker does not look at the session again before its 20 s are over.
+      assert.ok(report.withdrawal_to_leg_end_seconds > 17);
+      assert.ok(report.withdrawal_to_leg_end_seconds < 19);
+      const failures = reportsOf(run1, "pbx-dial-failure");
+      assert.ok(failures.length > 0);
+      assert.ok(failures.every(({ accepted }) => !accepted));
+    });
+
+    test("withdrawn and then picked up: the takeover is refused and nobody is heard", async (t) => {
+      const run1 = await failingCall(t, "withdrawn_answered", {
+        ringMs: 10_000,
+      });
+      const { report } = run1;
+      assert.deepEqual(report.reasons, []);
+      assert.equal(run1.execution.reason, "handoff_withdrawn");
+      assert.deepEqual(
+        reportsOf(run1, "pbx-takeover").map(({ accepted }) => accepted),
+        [false],
+      );
+      assert.equal(report.seat_legs[0].ended, "pbx_bye");
+    });
+  },
+);
+
+// A formal class that is broken on purpose, for the length of one call.
+describe("a Worker that fails in the wrong way is found", () => {
+  function broken(t, { prototype }, method, replace) {
+    const original = prototype[method];
+    prototype[method] = replace(original);
+    t.after(() => (prototype[method] = original));
+  }
+
+  test("a failure that is reported twice", async (t) => {
+    broken(t, VoiceApiClient, "reportPbxDialFailure", (original) => {
+      return async function (...args) {
+        await original.apply(this, args);
+        return original.apply(this, args);
+      };
+    });
+    const run1 = await failingCall(t, "no_answer");
+    // The API takes the same report again, so only the count can tell.
+    assert.deepEqual(
+      reportsOf(run1, "pbx-dial-failure").map(({ accepted }) => accepted),
+      [true, true],
+    );
+    assert.deepEqual(run1.report.reasons, ["failure_not_reported_once"]);
+  });
+
+  test("an old seat leg that is kept", async (t) => {
+    let made;
+    broken(t, AriHttpClient, "hangupChannel", (original) => {
+      return async function (channelId, ...args) {
+        if (channelId === made.legs[0].id) return;
+        return original.call(this, channelId, ...args);
+      };
+    });
+    const run1 = await failingCall(t, "withdrawn_answered", {
+      ringMs: 10_000,
+      leaves: 1,
+      watch: (pbx) => (made = pbx),
+    });
+    assert.deepEqual(run1.report.reasons, [
+      "seat_leg_remains",
+      "pbx_resources_remain",
+      "seat_got_no_bye",
+    ]);
+    assert.equal(run1.seat.cleanup.left_behind.length, 1);
+  });
+
+  test("an ACK after the failure", async (t) => {
+    broken(t, PbxGateway, "activateHumanHandoffMedia", (original) => {
+      return async function (...args) {
+        await original.apply(this, args);
+        return true;
+      };
+    });
+    const run1 = await failingCall(t, "relay_lost");
+    assert.ok(run1.report.reasons.includes("media_ack_after_failure"));
+    assert.deepEqual(
+      run1.report.reasons.filter(
+        (reason) =>
+          !["media_ack_after_failure", "published_as_connected"].includes(
+            reason,
+          ),
+      ),
+      [],
+    );
+  });
+});

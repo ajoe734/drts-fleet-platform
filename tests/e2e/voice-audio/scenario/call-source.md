@@ -96,22 +96,24 @@ COMPOSE 負責把下列輸入接上。每個入口只能產生自己看得到的
 ## 執行檢查
 
 ```sh
-timeout 120s node --unhandled-rejections=strict --test tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 300s node --unhandled-rejections=strict --test tests/e2e/voice-audio/scenario/*.test.mjs
 tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE
 ```
 
 離線測試以可推進的時鐘及原始格式訊框執行正式模組。`ua-caller.test.mjs` 與 `seat-audio.test.mjs` 實際執行 `ua_caller.py` 與 `seat_ua.py`，只替代 PJSUA2 函式庫。
 
-`run-isolated.sh` 在只有 loopback 的容器內，用真 PJSUA2 與固定版 PBX 撥九通，2026-12-25 在本 VM 全程實測 2 分 33 秒，時限維持 270 秒。解包前先以 [`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 核對套件，結果寫入證據目錄的 `pbx-package.json`。它的固定值跟著現行模組清單更新，其他版本的套件一律拒絕，本目錄不另存雜湊。前四通是兩輪對話、C04 的 1150 ms 插話、R05 在進度播報中插話、對端掛斷。另以封包獨立核對兩種插話的位置並確認通道清空。R05 沒有編造收據，因此預期停在第 3 步 `event_timeout`。assistant 是測試音，Voice API 與 provider 回應是替身，因此只證明 SIP、bridge、RTP、播音與掛斷的接線，不計任何案例通過。候選 SHA、結果與證據雜湊記在本卡 handoff。
+`run-isolated.sh` 在只有 loopback 的容器內，用真 PJSUA2 與固定版 PBX 依序撥十四通。2026-12-25 在本 VM 全程實測 5 分 55 秒，當時另有工作在跑，負載平均 20 至 35。原有九通約 2 分半，新增的五通約 3 分鐘，因為正式響鈴為 20 秒，其中三通要等它走完。時限因此由 270 秒調為 540 秒（PBX 530 秒、通話腳本 480 秒）。十四通放在同一次執行，任何一通失敗或沒有撥出，整次就失敗，不分組。解包前先以 [`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 核對套件，結果寫入證據目錄的 `pbx-package.json`。它的固定值跟著現行模組清單更新，其他版本的套件一律拒絕，本目錄不另存雜湊。前四通是兩輪對話、C04 的 1150 ms 插話、R05 在進度播報中插話、對端掛斷。另以封包獨立核對兩種插話的位置並確認通道清空。R05 沒有編造收據，因此預期停在第 3 步 `event_timeout`。assistant 是測試音，Voice API 與 provider 回應是替身，因此只證明 SIP、bridge、RTP、播音與掛斷的接線，不計任何案例通過。候選 SHA、結果與證據雜湊記在本卡 handoff。
 
-後五通是 VA-H08，由 PBX 呼叫另一支隔離的 PJSUA2 席位 UA，兩種撥法分開列結果：
+後十通是 VA-H08，由 PBX 呼叫另一支隔離的 PJSUA2 席位 UA，三種撥法分開列結果：
 
 - **單次 originate**（`seat-answers`、`seat-does-not-answer`、`handoff-withdrawn`）：只證明席位 UA 與觀測層。正式 `PbxGateway` 不這樣撥，不能當作交接已接通。
 - **正式流程**（`formal-handoff` 由乘客先掛斷，`formal-handoff-seat-hangs-up` 由席位先掛斷）：由正式 `PbxGateway` 受理來電、建橋、收送音訊並開啟中繼，`attachPbxHandoffWorker` 預約、撥接、接管、完成並送出 `pbx-media-ack`。兩者直接從候選的 Worker 原始碼載入，腳本不呼叫 `PbxAgentLegs`，也沒有自己的 ARI 用戶端。`summary.json` 的 `formal_handoff` 列出第一通走到哪一步、第一個缺少的步驟、ARI 事件連線數，以及正式程式建立的通道與橋接如何結束：`deleted_by_worker` 由 Worker 刪除，`already_gone` 在 Worker 刪除時已不存在（PBX 回 404），`left_behind` 兩者皆非。中繼通道會隨 Worker 先關閉的媒體連線結束，因此列在 `already_gone`。
 
+- **正式流程的失敗路徑**（五通，名稱見「[正式轉接的失敗路徑](#正式轉接的失敗路徑)」）：接線與上一項相同，轉接則必須失敗，或到第二次才接通。
+
 正式流程只有一條 ARI 事件連線，就是 `PbxGateway` 自己的。腳本包住它的連線工廠，把原始訊息交給 `observeAri`，因此同名應用不會另開連線，也不會出現 `ari_stream_replaced`。Voice API 仍是替身，涵蓋 `processHandoff` 實際呼叫的讀取、預約、接管、完成與權限核發，並跟著租約世代拒絕不符的請求。`pbx-media-ack` 的替身只回覆正式 Worker 送來的請求，腳本與替身都沒有送出它的路徑。因此 ACK 只能由正式 Worker 經 `VoiceApiClient` 送出，沒有送出時交接判讀不通過。席位 UA 不計真人服務。有效 ACK 也不是雙向互聽，VA-H08 仍停在 `evt_h08_two_way`。
 
-離開碼 0 表示九通都如預期，兩通正式流程都取得 ACK 且雙向互聽。3 表示其他通話如預期，但有正式流程沒有接通。其他值表示有通話失敗，包括正式流程出現第二條 ARI 事件連線、沒有替身的請求、`left_behind` 不為空、取得 ACK 後沒有互聽、掛斷處理不符，或 PBX 留下通道或橋接。
+離開碼 0 表示十四通都如預期：兩通正式流程都取得 ACK 且雙向互聽，五通失敗路徑都符合下節的判定。3 表示其他通話如預期，但 `formal-handoff` 或 `formal-handoff-seat-hangs-up` 沒有接通。其他值表示有通話失敗，包括正式流程出現第二條 ARI 事件連線、沒有替身的請求、`left_behind` 不為空、取得 ACK 後沒有互聽、掛斷處理不符、失敗路徑不符判定，或 PBX 留下通道或橋接。與 `cases-86.json` 不符的項目印成 `DIFFERS`，不影響離開碼，也不會被當成通過。
 
 ### 轉接後的互聽
 
@@ -137,9 +139,53 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 | 席位先掛斷         | 之後至少 4 秒乘客沒有收到 BYE，乘客自己的 BYE 仍得到 200，Worker 只回報一次 `agent`                                                                                                              | `caller_did_not_stay`、`caller_left_early`、`hangup_not_reported_once`                |
 | 沒有殘留           | 每通結束後、Worker 停止前，PBX 的通道與橋接都是 0                                                                                                                                                | `pbx_resources_remain`                                                                |
 
-- **席位先掛斷不代表已轉給下一位客服**。替身 API 的 `pbx-drop` 只回覆，不改通話狀態，因此只核對乘客仍在線、回報次數與資源清理。
+- **席位先掛斷不代表已轉給下一位客服**。替身 API 收到 `pbx-drop` 後照正式 API 把交接退回排隊，但這通沒有下一位客服認領，因此只核對乘客仍在線、回報次數與資源清理。
 - 每通的交接識別各自隨機產生，別通的 ACK 或完成請求不會相符。
 - 兩通的乘客錄音雜湊可能相同，因為播放的是同一段固定波形，路徑沒有改動任何取樣。
+
+### 正式轉接的失敗路徑
+
+五通都由正式 `PbxGateway` 與 `attachPbxHandoffWorker` 預約、撥號與收尾，腳本只決定席位何時接聽、何時斷線或撤回，不呼叫任何清理。
+
+| 通話                             | 席位與故障                                                                                     | 結果                                                                                                                   |
+| -------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `formal-no-answer`               | 響鈴，沒有人接                                                                                 | 響 20 秒後席位收到 CANCEL。`no_answer` 回報一次，沒有接管。席位沒有收到任何封包，乘客之後聽到 AI 測試音，AI 也聽到乘客 |
+| `formal-second-attempt`          | 第一次沒有人接，替身客服再次認領，第二次響 2 秒後接聽。響鈴期間重送第一次 attempt 的事件與請求 | ACK 屬於第二次 attempt，之後照「轉接後的互聽」雙向互聽。晚到的兩個請求都得到 409，席位接聽前沒有接管                   |
+| `formal-relay-lost`              | 響 1 秒後接聽並立刻說話，AI 也正在說話。中繼的媒體連線在完成橋接之後、啟用之前斷線             | 沒有 `pbx-media-ack`，席位在數十毫秒內收到 BYE，中繼與橋接都清除。兩端都沒有聽到對方，接管後線路上沒有 AI 語音         |
+| `formal-withdrawn`               | 響 2 秒後乘客撤回，沒有人接                                                                    | 席位**又響了約 18 秒**才停，沒有接管。乘客在響鈴期間與之後都與 AI 相通                                                 |
+| `formal-withdrawn-then-answered` | 響 2 秒後乘客撤回，再 2 秒後有人接聽並立刻說話                                                 | 接管得到 409，席位在接聽後數十毫秒內收到 BYE，兩端都沒有聽到對方                                                       |
+
+**媒體啟用失敗的注入點**：測試包住中繼的 WebSocket，收到 `pbx-owner/verify` 時關閉它，等它真的結束，再照常回覆 200。另一種作法是拒絕 `pbx-owner/verify`，離線測試已有。選斷線是因為 VA-H07 要的是「橋接證明已完成，媒體卻沒有啟用」：實際故障是媒體連線中斷，API 並不知情，權限檢查仍會通過，只有正式 Worker 自己看得到媒體不在了。
+
+**替身 Voice API** 保留一份交接與通話狀態，依 `voice-handoff.service.ts` 與 `voice-handoff-queue.service.ts` 的規則移動：重複回報相同失敗照收但不再改變狀態，再次認領後給第二次 attempt，並拒絕第一次的識別、舊租約與舊證明。對外狀態由正式 API 的 `deriveHandoffStatus` 與 `resolvePublicHandoffStatus` 算出，兩者直接從原始碼載入。只有一處與正式 API 不同：**撤回**。[契約](../../../../docs/02-architecture/target-voice-dialogue-and-tool-contracts.md) §8.2 與 §8.3 規定接管前都能撤回，替身照契約接受。目前的正式 API 從 Worker 預約起就回 `TOO_LATE_CONNECTING`，照它回覆就沒有「響鈴中撤回」可測。因此這兩通證明的是撤回成立後 Worker 與 PBX 的行為，不是正式 API 會接受撤回。
+
+`seat-audio.mjs` 的 `judgeFailedHandoff` 依封包、錄音、ARI 查詢與 Worker 送出的請求判定，`summary.json` 的 `failed_handoffs` 是摘要：
+
+| 判定           | 不成立時的理由                                                                                                                                            |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 席位腿         | `wrong_number_of_seat_legs`、`more_than_one_seat_leg`、`seat_leg_remains`、`seat_not_withdrawn_while_ringing`、`seat_got_no_bye`                          |
+| 乘客與資源     | `caller_did_not_stay`、`relay_or_bridge_remains`、`pbx_resources_remain`                                                                                  |
+| 沒有假接通     | `media_ack_after_failure`、`published_as_connected`、`takeover_without_answer`、`takeover_after_withdrawal`                                               |
+| 失敗回報       | `failure_not_reported`、`failure_not_reported_once`、`failure_accepted_after_withdrawal`                                                                  |
+| 故障確實發生   | `bridge_was_not_prepared`、`fault_not_injected`、`not_withdrawn_while_ringing`、`not_published_as_cancelled`、`seat_did_not_speak`、`ai_was_not_speaking` |
+| 誰聽到誰       | `seat_got_audio`、`seat_heard_somebody`、`caller_heard_seat`、`caller_did_not_hear_ai`、`no_ai_packets`、`ai_did_not_hear_caller`                         |
+| AI 沒有晚到    | `ai_audio_after_takeover`（容許接管前已送出的 300 ms）、`late_ai_not_sent`、`caller_heard_late_ai`、`sound_in_quiet_window`                               |
+| 第一次 attempt | `late_report_not_sent`、`late_report_counted`                                                                                                             |
+
+- 每一項理由在 `seat-audio.test.mjs` 都有只壞那一處的反例。`formal-handoff.test.mjs` 讓改壞的正式類別跑完整通話：重複回報失敗、保留舊席位腿、失敗後仍送 ACK，各以對應理由失敗。同樣三種改壞的 Worker 也在隔離 PBX 實撥過。
+- 這裡沒有接回撥詢問（`VOICE_PBX_CALLBACK_NOTICE_DIR`），無人接聽後 Worker 直接回到等待。
+- **無人接聽目前會間歇失敗，原因在產品**。響鈴期滿後，正式 Worker 刪除席位通道並得到 204，接著只查一次通道是否消失（`pbx-gateway.ts` 的 `verifyHandoffChannelGone`）。PBX 若還沒銷毀它，查詢得到 200，Worker 就不回報 `no_answer`，之後的輪詢也不會補報，交接停在 `connecting`。同一支程式連撥 `formal-no-answer` 8 次，2 次如此：失敗的兩次都查到 200，通過的六次都查到 404。這時判定為 `failure_not_reported`，整次執行失敗，不重試也不放寬。`formal-second-attempt` 的第一次撥號走同一條路，也會受影響。每次查詢的狀態與時間記在 `failed_handoff.conduct.seatRequests`。
+- 席位是模擬端，Voice API 與供應商是替身，真人客服數為 0。五通都不登錄原卡驗收鍵，也不宣稱任何 VA-H 案例通過。
+
+**與 `cases-86.json` 的對照**：每通的 `failed_handoff.expectations` 引用原文並列出實際結果。`met` 為 `null` 表示這裡沒有涵蓋，例如資料庫與客服畫面。2026-12-25 實撥有下列不符，預期沒有改動，已附最小重現回報：
+
+| 案例與欄位                            | 實際結果                                                                                                                                                                                                                            |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| VA-H01 `domain_and_db_receipt`        | 席位只是在響鈴，對外狀態已是 `connecting`，不是 `ringing`                                                                                                                                                                           |
+| VA-H07 `dialogue_and_audio`           | 故障後到乘客掛斷的約 12 秒，乘客沒有聽到任何等待或恢復說明。AI 仍被隔離，這段期間送出的 AI 語音被 Worker 丟棄                                                                                                                       |
+| VA-H07 `tool_and_session`             | 故障後對外狀態是 `queued`，不是 `unavailable` 或 `recovering`                                                                                                                                                                       |
+| VA-H05 `tool_and_session`（正式 API） | 響鈴中撤回得到 `TOO_LATE_CONNECTING`，見上文替身的差異                                                                                                                                                                              |
+| VA-H05、VA-H06（撤回成立後的 Worker） | 席位腿最後會清除，但 Worker 等待接聽時不會重新讀取通話狀態，席位要響到有人接聽或 20 秒期滿。期滿後它的失敗回報被拒，這通電話的輪詢就此結束。以正式 Worker 離線重現：乘客再次請求真人，12 秒內 Worker 沒有再讀取通話狀態，也沒有撥號 |
 
 ### 缺陷與修正
 
@@ -163,7 +209,7 @@ tests/e2e/voice-audio/scenario/run-isolated.sh NEW_PRIVATE_EVIDENCE_DIRECTORY PB
 真實 provider 通話數為 0。下列條件齊備前不宣稱案例通過：
 
 1. 真 provider 通話的費用授權，以及同時具備正式 API、Worker、DB、PBX 與憑證的隔離 hosted runner。
-2. COMPOSE 接線。ARI 訊息須取自正式連線的原始訊息，若用相同應用名稱另開連線，Asterisk 會中斷 Worker 的事件，本模組以 `ari_stream_replaced` 停止。隔離通話中的兩通正式流程已照此接線。
+2. COMPOSE 接線。ARI 訊息須取自正式連線的原始訊息，若用相同應用名稱另開連線，Asterisk 會中斷 Worker 的事件，本模組以 `ari_stream_replaced` 停止。隔離通話中的正式流程已照此接線。
 3. `selectTurn` 的語音判讀器。儲存庫目前沒有。R05 還需要它能從未說完的語音判讀，並在播報結束前回覆。
 4. `readReceipt` 接 [`readback.ts`](../api-db/readback.ts)，以及固定的交接佇列與響鈴期限（Worker 預設 20 秒）。
 5. 「VA-H08 停止點」列出的條件。正式 `pbx-media-ack` 與模擬席位的雙向互聽已在隔離環境實撥取得，但那不是真人席位。`no_oracle_injection_and_handoff` 由原卡負責人登錄，再由 Claude2 核對，本文件不代為判定。
