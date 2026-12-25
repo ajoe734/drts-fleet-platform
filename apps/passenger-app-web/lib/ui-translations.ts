@@ -1,3 +1,4 @@
+import { PASSENGER_APP_FEE_POLICY_ROWS } from "@drts/contracts";
 import type { LocalizedResource } from "./locale-config";
 
 export const UI_T = {
@@ -179,7 +180,8 @@ export const UI_T = {
   farePolicyBooking: "預約費",
   farePolicyNone: "不另收取",
   farePolicyCancellation: "取消費",
-  farePolicyCancellationBasis: "不收取（指派前取消不收費）",
+  // The filed policy owns this wording; the App keeps no second copy of it.
+  farePolicyCancellationBasis: PASSENGER_APP_FEE_POLICY_ROWS[2][1],
   farePolicyWait: "等待費",
   farePolicyWaitBasis: "不另收取（車資依核定運價含延滯計時計收）",
   farePolicyLost: "遺失物返還補償金",

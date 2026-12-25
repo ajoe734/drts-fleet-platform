@@ -122,10 +122,13 @@ describe("normal passenger locale resources", () => {
       expect(localizePassengerText(row, "en-US")).not.toMatch(
         /\p{Script=Han}/u,
       );
-    expect(PASSENGER_APP_FEE_POLICY_ROWS[2]).toEqual([
-      "取消費",
-      "不收取（指派前取消不收費）",
-    ]);
+    expect(PASSENGER_APP_FEE_POLICY_ROWS[2][0]).toBe("取消費");
+    expect(PASSENGER_APP_FEE_POLICY_ROWS[2][1]).toMatch(
+      /^不收取（.+不收費）$/u,
+    );
+    expect(uiZh.farePolicyCancellationBasis).toBe(
+      PASSENGER_APP_FEE_POLICY_ROWS[2][1],
+    );
   });
   it("translates known presentation copy without translating user data or codes", () => {
     expect(localizePassengerText("付款已授權，尚未扣款", "en-US")).toBe(

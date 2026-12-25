@@ -1,5 +1,6 @@
 "use client";
-import { usePassengerMessages } from "../../lib/i18n";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -17,6 +18,7 @@ const client = new PassengerClient({
 
 export default function ReviewEntry() {
   const { review: t } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
 
   const enabled = useReviewDemo();
   const opsUrl = useReviewOpsUrl();
@@ -62,7 +64,7 @@ export default function ReviewEntry() {
       >
         {t.enterShared}
       </button>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{localizePassengerText(error, locale)}</p>}
       {enabled && (
         <section>
           <h2>{t.passengerAccount}</h2>

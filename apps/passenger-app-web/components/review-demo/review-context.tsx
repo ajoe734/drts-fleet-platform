@@ -1,5 +1,5 @@
 "use client";
-import { usePassengerMessages } from "../../lib/i18n";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
 
 import {
   createContext,
@@ -34,6 +34,7 @@ const stripLink = {
  * to go next. The app's own screens stay as the plan draws them. */
 function TrialStrip() {
   const { trial: trialT } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
 
   return (
     <aside
@@ -57,7 +58,8 @@ function TrialStrip() {
         <strong style={{ color: passengerChrome.text }}>
           {trialT.bannerTitle}
         </strong>
-        ：{trialT.bannerBody}
+        {locale === "en-US" ? ": " : "："}
+        {trialT.bannerBody}
       </span>
       <nav style={{ display: "flex", gap: 10, marginLeft: "auto" }}>
         <Link href="/" style={stripLink}>

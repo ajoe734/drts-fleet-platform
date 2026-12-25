@@ -225,9 +225,11 @@ export function BureauReviewContent({
         <p>{t.historicalScopeNote}</p>
         <p>
           {t.sourceSnapshotLabel}
-          <code>{BUREAU_REVIEW_SOURCE.release}</code>（
+          <code>{BUREAU_REVIEW_SOURCE.release}</code>
+          {locale === "en-US" ? " (" : "（"}
           <code>{BUREAU_REVIEW_SOURCE.sourceSha}</code>
-          {t.sourceSnapshotSeparator} {BUREAU_REVIEW_SOURCE.checkedAtUtc}。
+          {t.sourceSnapshotSeparator} {BUREAU_REVIEW_SOURCE.checkedAtUtc}
+          {locale === "en-US" ? "." : "。"}
         </p>
         <table>
           <thead>
