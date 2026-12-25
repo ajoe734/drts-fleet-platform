@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { SupplyDocumentRecord } from "@drts/contracts";
+import type { FleetPartnerRecord, SupplyDocumentRecord } from "@drts/contracts";
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { FleetPartnerService } from "../../../apps/api/src/modules/fleet-partner/fleet-partner.service";
 import { SupplyReadinessService } from "../../../apps/api/src/modules/fleet-partner/supply-readiness.service";
 import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import { SupplySubmissionRepository } from "../../../apps/api/src/modules/fleet-partner/supply-submission.repository";
@@ -35,39 +36,22 @@ export function createRenewalTestContext() {
     registry,
     audit,
   );
-  const reviewService = new SupplyReviewService(registry, submissionRepository);
-  const fleetPartnerServiceStub = {
-    getFleetPartner: async (fleetPartnerId: string) => ({
-      fleetPartnerId,
-      active: true,
-    }),
-    listCanonicalFleetPartnerDrivers: async (fleetPartnerId: string) => {
-      const state = await submissionRepository.loadState();
-      return state.submissions
-        .filter(
-          (s) =>
-            s.fleetPartnerId === fleetPartnerId &&
-            s.status === "approved" &&
-            s.canonicalDriverId,
-        )
-        .map((s) => ({
-          affiliationId: `aff-${s.canonicalDriverId}`,
-          driverId: s.canonicalDriverId!,
-          fleetPartnerId,
-          affiliationType: "employed_by" as const,
-          effectiveFrom: "2025-01-01T00:00:00.000Z",
-          effectiveUntil: null,
-          status: "active" as const,
-          createdAt: "2025-01-01T00:00:00.000Z",
-          updatedAt: "2025-01-01T00:00:00.000Z",
-        }));
-    },
-  };
+  const fleetPartnerService = new FleetPartnerService(
+    {} as never,
+    {} as never,
+    registry,
+  );
+  const reviewService = new SupplyReviewService(
+    registry,
+    submissionRepository,
+    undefined,
+    fleetPartnerService,
+  );
   const vehicleEligibilityServiceStub = {
     resolveRuntimeVehicleCapability: () => ({ trainingRequired: false }),
   };
   const readinessService = new SupplyReadinessService(
-    fleetPartnerServiceStub as never,
+    fleetPartnerService,
     registry,
     vehicleEligibilityServiceStub as never,
     submissionRepository,
@@ -77,6 +61,7 @@ export function createRenewalTestContext() {
     audit,
     registry,
     registryRepository,
+    fleetPartnerService,
     submissionRepository,
     submissionService,
     reviewService,
@@ -101,6 +86,27 @@ export async function onboardAndApproveFleetSupply(
   const driverLicenseNo = options?.driverLicenseNo ?? "PDL-REN-8801";
   const driverRegNo = options?.driverRegNo ?? "REG-REN-8801";
   const exclusiveOperatorId = options?.exclusiveOperatorId ?? fleetPartnerId;
+
+  if (
+    !ctx.fleetPartnerService
+      .listCachedFleetPartners()
+      .some((partner) => partner.fleetPartnerId === fleetPartnerId)
+  ) {
+    (
+      ctx.fleetPartnerService as unknown as {
+        upsertCachedFleetPartner: (record: FleetPartnerRecord) => void;
+      }
+    ).upsertCachedFleetPartner({
+      fleetPartnerId,
+      legalName: `Test Fleet ${fleetPartnerId}`,
+      displayName: `Test Fleet ${fleetPartnerId}`,
+      businessRegistrationNo: "24567890",
+      contactName: "Fleet Test Ops",
+      contactPhone: "+886-2-5550-0099",
+      active: true,
+      partnershipType: "fleet_management",
+    });
+  }
 
   await ctx.submissionService.onModuleInit();
   await ctx.reviewService.onModuleInit();
@@ -1320,5 +1326,98 @@ describe("BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025: approved supply rene
         .find((v) => v.vehicleId === seeded.canonicalVehicleId)!
         .insuranceStatus,
     ).toBe("expired");
+  });
+
+  it("reads real approval-provisioned driver affiliation and does not duplicate on any renewal type", async () => {
+    const ctx = createRenewalTestContext();
+    const seeded = await onboardAndApproveFleetSupply(ctx);
+
+    const initialAffiliations = (
+      await ctx.fleetPartnerService.listCanonicalFleetPartnerDrivers(
+        seeded.fleetPartnerId,
+      )
+    ).filter((aff) => aff.driverId === seeded.canonicalDriverId);
+    expect(initialAffiliations).toHaveLength(1);
+    expect(initialAffiliations[0]).toMatchObject({
+      driverId: seeded.canonicalDriverId,
+      fleetPartnerId: seeded.fleetPartnerId,
+      affiliationType: "contracted_under",
+      effectiveUntil: null,
+    });
+    expect(
+      ctx.fleetPartnerService
+        .listPortalDrivers(seeded.fleetPartnerId)
+        .some((driver) => driver.driverId === seeded.canonicalDriverId),
+    ).toBe(true);
+
+    const approveRenewal = async (
+      submissionType:
+        | "profile_correction"
+        | "insurance_update"
+        | "contract_update",
+      docType: SupplyDocumentRecord["documentType"],
+    ) => {
+      const created = await ctx.submissionService.createRenewalDraft(
+        seeded.fleetPartnerId,
+        "fleet-manager-1",
+        submissionType === "profile_correction"
+          ? {
+              submissionType,
+              subjectDriverId: seeded.canonicalDriverId,
+              driverDraft: {
+                professionalDriverLicenseExpiry: "2031-12-31",
+                taxiDriverRegistrationExpiry: "2031-12-31",
+              },
+            }
+          : {
+              submissionType,
+              subjectVehicleId: seeded.canonicalVehicleId,
+            },
+      );
+      const subId = created.submission.submissionId;
+      await seeded.addVerifiedDoc(subId, docType, "2026-01-01", "2031-12-31");
+      const beforeSubmit =
+        await ctx.submissionService.getSupplySubmissionDetail(
+          seeded.fleetPartnerId,
+          subId,
+        );
+      await ctx.submissionService.submitSupplySubmission(
+        seeded.fleetPartnerId,
+        subId,
+        "fleet-manager-1",
+        { expectedRevisionNo: beforeSubmit.submission.revisionNo },
+      );
+      const submitted = await ctx.submissionService.getSupplySubmissionDetail(
+        seeded.fleetPartnerId,
+        subId,
+      );
+      const inReview = await ctx.reviewService.startSubmissionReview(
+        subId,
+        {
+          expectedRevisionNo: submitted.submission.revisionNo,
+          reasonCode: "manual_screening",
+        },
+        "platform-reviewer-ren",
+      );
+      return ctx.reviewService.approveSubmission(
+        subId,
+        {
+          expectedRevisionNo: inReview.revisionNo,
+          reasonCode: "all_documents_valid",
+        },
+        "platform-reviewer-ren",
+      );
+    };
+
+    await approveRenewal("profile_correction", "professional_driver_license");
+    await approveRenewal("insurance_update", "insurance_policy");
+    await approveRenewal("contract_update", "fleet_participation_contract");
+
+    const afterRenewals = (
+      await ctx.fleetPartnerService.listCanonicalFleetPartnerDrivers(
+        seeded.fleetPartnerId,
+      )
+    ).filter((aff) => aff.driverId === seeded.canonicalDriverId);
+    expect(afterRenewals).toEqual(initialAffiliations);
   });
 });

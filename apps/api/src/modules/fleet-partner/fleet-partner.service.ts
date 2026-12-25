@@ -76,8 +76,9 @@ function currentFleetStaffRoleBinding(
   return (
     bindings
       .filter((binding) => getIamFleetRoleScopes(binding.roleCode))
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ??
-    null
+      .sort((left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt),
+      )[0] ?? null
   );
 }
 
@@ -492,7 +493,10 @@ export class FleetPartnerService implements OnModuleInit {
           expiresAt: issued.invitation.expiresAt,
           rawToken,
         })
-      : { status: "unavailable" as const, attemptedAt: new Date().toISOString() };
+      : {
+          status: "unavailable" as const,
+          attemptedAt: new Date().toISOString(),
+        };
     const invitation =
       (await this.identityRepository!.setFleetStaffInvitationDeliveryStatus(
         issued.invitation.invitationId,
@@ -663,7 +667,11 @@ export class FleetPartnerService implements OnModuleInit {
       reasonCode: null,
       approvalId: null,
       beforeSummary: null,
-      afterSummary: { fleetPartnerId, entrySlug: slug, status: disabled.status },
+      afterSummary: {
+        fleetPartnerId,
+        entrySlug: slug,
+        status: disabled.status,
+      },
     });
     const principal = await this.identityRepository!.findPrincipalById(
       disabled.principalId,
@@ -2164,6 +2172,15 @@ export class FleetPartnerService implements OnModuleInit {
     return this.driverAffiliations.map((affiliation) =>
       this.cloneAffiliation(affiliation),
     );
+  }
+
+  publishCommittedDriverAffiliation(
+    affiliation: DriverFleetAffiliationRecord | null,
+  ): void {
+    if (!affiliation) {
+      return;
+    }
+    this.upsertCachedDriverAffiliation(affiliation);
   }
 
   private upsertCachedDriverAffiliation(
