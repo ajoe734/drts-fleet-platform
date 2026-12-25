@@ -220,15 +220,22 @@ function harness(rows: Snapshot[]) {
           timestamp: new Date().toISOString(),
         });
       }
+      const unitIdentity = {
+        realm: "ops",
+        actorType: "ops_user",
+        actorId: "ops-terminal-unit",
+        tenantId: null,
+        roleFamilies: ["ops"],
+        roles: [],
+        scopes: [],
+      };
       if (url.pathname === "/api/identity/context") {
+        return apiWireResponse(unitIdentity);
+      }
+      if (url.pathname === "/api/auth/session") {
         return apiWireResponse({
-          realm: "ops",
-          actorType: "ops_user",
-          actorId: "ops-terminal-unit",
-          tenantId: null,
-          roleFamilies: ["ops"],
-          roles: [],
-          scopes: [],
+          active: true,
+          identity: unitIdentity,
         });
       }
       // The unrelated observability provider is explicitly unavailable; the real

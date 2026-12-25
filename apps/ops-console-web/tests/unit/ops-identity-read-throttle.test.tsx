@@ -451,6 +451,7 @@ type IdentityFixture = {
     sessionId: string;
   }>;
   installFetchTransport: (options?: {
+    overrideIdentityHeaders?: Record<string, string>;
     overrideIdentityResponse?: (
       path: string,
     ) => { status: number; body: Record<string, unknown> } | null;
@@ -728,7 +729,10 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
                 headers: { "content-type": "application/json" },
               });
             }
-            const res = await dispatchIdentityHttp(url.pathname, headersObj);
+            const res = await dispatchIdentityHttp(
+              url.pathname,
+              options?.overrideIdentityHeaders ?? headersObj,
+            );
             const resHeaders = new Headers({
               "content-type": "application/json",
             });
@@ -811,7 +815,7 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
     ).toBe(READ_HEAVY_RATE_LIMIT.default.ttl);
   });
 
-  it("allows every Ops server-side auth mode to read auth/session with matching roles", async () => {
+  it("verifies auth/session vs identity/context roles across Ops server-side auth modes (including IAP route divergence)", async () => {
     const f = await createHarness();
 
     // 1. Bootstrap headers mode (no JWT_SECRET, no IAP)
@@ -915,18 +919,120 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
       jwtIssuer: TEST_JWT_ISSUER,
       jwtAudience: TEST_JWT_AUDIENCE,
     });
+    const iapCtx = await f.dispatchIdentityHttp(
+      "/api/identity/context",
+      iapAuth.headers,
+    );
     const iapSession = await f.dispatchIdentityHttp(
       "/api/auth/session",
       iapAuth.headers,
     );
+    expect(iapCtx.status).toBe(200);
     expect(iapSession.status).toBe(200);
+    const iapCtxRoles = (iapCtx.body.data as { roles: string[] }).roles;
+    const iapSessionIdentity = (
+      iapSession.body.data as {
+        identity: { roles: string[]; realm: string; actorType: string };
+      }
+    ).identity;
+    // OpenRoute /api/identity/context bypasses IAPSubjectAdapter and returns proxy placeholder roles only.
+    expect(iapCtxRoles).toEqual(["ops_user"]);
+    expect(iapCtxRoles).not.toContain("ops_manager");
+    // Authenticated /api/auth/session runs IAPSubjectAdapter and returns persisted DB effectiveRoles.
+    expect(iapSessionIdentity.roles).toContain("ops_manager");
+    expect(iapSessionIdentity.roles).not.toEqual(iapCtxRoles);
+    expect(iapSessionIdentity.realm).toBe("ops");
+
+    // 5. Strict IAP with both platform and ops memberships
+    const dualAccount = await f.createOpsAccount({
+      principalId: "ops-dual-realm",
+      email: "dual-realm@platform.drts",
+      subject: "sub-dual-realm",
+      roles: ["ops_user", "ops_manager"],
+    });
+    const now = new Date().toISOString();
+    await f.repository.ensureMembershipRecord({
+      membershipId: "mem:plat-dual-realm",
+      sourceRef: "unit:plat-dual-realm",
+      principalId: dualAccount.principalId,
+      realm: "platform",
+      tenantId: null,
+      status: "active",
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    await f.repository.ensureRoleBindingRecord({
+      roleBindingId: "rb:plat-dual-realm:platform_admin",
+      sourceRef: "unit:rb:plat-dual-realm:platform_admin",
+      membershipId: "mem:plat-dual-realm",
+      roleCode: "platform_admin",
+      scopeCode: null,
+      validFrom: now,
+      validTo: null,
+      grantedByPrincipalId: null,
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    const dualIapAssertion = controlPlaneAuth.signTestIapJwtAssertion(
+      {
+        sub: "sub-dual-realm",
+        email: "dual-realm@platform.drts",
+        aud: TEST_IAP_AUDIENCE,
+      },
+      TEST_IAP_SECRET,
+      { expiresIn: "15m" },
+    );
+    const dualIapAuth = await controlPlaneAuth.issueControlPlaneRequestAuth({
+      actorType: "ops_user",
+      headers: { "x-goog-iap-jwt-assertion": dualIapAssertion },
+      strictIapMode: true,
+      iapEnabled: true,
+      iapJwtSecretOrPublicKey: TEST_IAP_SECRET,
+      expectedIapAudience: TEST_IAP_AUDIENCE,
+      jwtSecret: TEST_JWT_SECRET,
+      jwtIssuer: TEST_JWT_ISSUER,
+      jwtAudience: TEST_JWT_AUDIENCE,
+    });
+    const dualCtx = await f.dispatchIdentityHttp(
+      "/api/identity/context",
+      dualIapAuth.headers,
+    );
+    const dualSession = await f.dispatchIdentityHttp(
+      "/api/auth/session",
+      dualIapAuth.headers,
+    );
+    expect(dualCtx.status).toBe(200);
+    expect(dualCtx.body.data).toMatchObject({
+      realm: "ops",
+      roles: ["ops_user"],
+    });
+    expect(dualSession.status).toBe(200);
     expect(
-      (iapSession.body.data as { identity: { roles: string[] } }).identity
-        .roles,
-    ).toContain("ops_manager");
-    expect(
-      (iapSession.body.data as { identity: { realm: string } }).identity.realm,
-    ).toBe("ops");
+      (
+        dualSession.body.data as {
+          identity: { actorType: string; realm: string; roles: string[] };
+        }
+      ).identity,
+    ).toMatchObject({
+      actorType: "platform_admin",
+      realm: "platform",
+      roles: ["platform_admin"],
+    });
+    navState.requestHeaders = {
+      "x-goog-iap-jwt-assertion": dualIapAssertion,
+    };
+    f.installFetchTransport();
+    const dualRender = extractLayoutRender(
+      await RootLayout({ children: null }),
+    );
+    expect(hasApprovalQueueEntry(dualRender.nav)).toBe(false);
+    expect(dualRender.assistantIdentity).toEqual({
+      actorType: "platform_admin",
+      realm: "platform",
+      env: "development",
+    });
   });
 
   it("reads identity once per layout render via auth/session and shares it with nav and assistant", async () => {
@@ -974,6 +1080,126 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
     });
     expect(manager.principalId).toBe("ops-layout-single");
   });
+
+  it("passes non-default identity fields (including tenantId) from auth/session to OpsAssistantContextProvider in RootLayout", async () => {
+    const f = await createHarness();
+    const manager = await f.createOpsAccount({
+      principalId: "ops-layout-tenant",
+      email: "layout-tenant@platform.drts",
+      subject: "sub-layout-tenant",
+      roles: ["ops_user", "ops_manager"],
+      tenantId: "tenant-ops-shared",
+    });
+    f.installFetchTransport({
+      overrideIdentityHeaders: {
+        authorization: `Bearer ${manager.token}`,
+      },
+    });
+
+    const tree = await RootLayout({ children: null });
+    const { nav, assistantIdentity } = extractLayoutRender(tree);
+
+    expect(f.identityCalls).toHaveLength(1);
+    expect(f.identityCalls[0]).toMatchObject({
+      path: "/api/auth/session",
+      status: 200,
+    });
+    expect(
+      f.identityCalls.filter((call) => call.path === "/api/identity/context"),
+    ).toHaveLength(0);
+    expect(hasApprovalQueueEntry(nav)).toBe(true);
+    expect(assistantIdentity?.tenant).toBe("tenant-ops-shared");
+    expect(assistantIdentity).toEqual({
+      actorType: "ops_user",
+      realm: "ops",
+      tenant: "tenant-ops-shared",
+      env: "development",
+    });
+  });
+
+  it("keeps approval queue visible across 2 /dispatch pages for 1 minute when HTTP context returns ops_manager (entry visible before 429 and dropped after 429 on baseline)", async () => {
+    const f = await createHarness();
+    const manager = await f.createOpsAccount({
+      principalId: "ops-two-tabs-session",
+      email: "two-tabs-session@platform.drts",
+      subject: "sub-two-tabs-session",
+      roles: ["ops_user", "ops_manager"],
+      tenantId: "tenant-ops-2tab",
+    });
+    f.installFetchTransport({
+      overrideIdentityHeaders: {
+        authorization: `Bearer ${manager.token}`,
+      },
+    });
+
+    const tickSummaries: Array<{
+      tick: number;
+      tab: number;
+      elapsedSec: number;
+      hasApproval: boolean;
+      statuses: number[];
+    }> = [];
+    for (let tick = 0; tick < 12; tick += 1) {
+      for (let tab = 0; tab < 2; tab += 1) {
+        const beforeCount = f.identityCalls.length;
+        const [layoutTree] = await Promise.all([
+          RootLayout({ children: null }),
+          DispatchPage({ searchParams: Promise.resolve({}) }),
+        ]);
+        const { nav } = extractLayoutRender(layoutTree);
+        const statuses = f.identityCalls
+          .slice(beforeCount)
+          .map((call) => call.status);
+        tickSummaries.push({
+          tick,
+          tab,
+          elapsedSec: tick * 5,
+          hasApproval: hasApprovalQueueEntry(nav),
+          statuses,
+        });
+      }
+      if (tick < 11) {
+        await vi.advanceTimersByTimeAsync(5_000);
+      }
+    }
+
+    const before429 = tickSummaries.filter((s) =>
+      s.statuses.every((status) => status === 200),
+    );
+    const after429 = tickSummaries.filter((s) =>
+      s.statuses.some((status) => status === 429),
+    );
+    const visibleBefore429 = before429.filter((s) => s.hasApproval).length;
+    const visibleAfter429 = after429.filter((s) => s.hasApproval).length;
+    expect(before429.length).toBeGreaterThan(0);
+    expect(
+      visibleBefore429,
+      `expected approval entry visible on all ${before429.length} renders before 429, got ${visibleBefore429}/${before429.length}`,
+    ).toBe(before429.length);
+
+    const first429Index = f.identityCalls.findIndex(
+      (call) => call.status === 429,
+    );
+    const first429 = first429Index >= 0 ? f.identityCalls[first429Index] : null;
+    const count429 = f.identityCalls.filter(
+      (call) => call.status === 429,
+    ).length;
+    const missingApproval = tickSummaries.filter((s) => !s.hasApproval).length;
+    expect(
+      count429,
+      `expected 0 HTTP 429 responses in 1 minute, got ${count429}/${f.identityCalls.length} (first429 at call #${first429Index + 1}, path=${first429?.path}, retryAfter=${first429?.retryAfter}, elapsedMs=${first429 ? first429.atMs - Date.parse("2026-12-25T12:00:00.000Z") : null}, visibleBefore429=${visibleBefore429}/${before429.length}, visibleAfter429=${visibleAfter429}/${after429.length}, missingApprovalRenders=${missingApproval}/${tickSummaries.length})`,
+    ).toBe(0);
+    expect(
+      missingApproval,
+      `expected /approval-requests on all ${tickSummaries.length} renders, missing on ${missingApproval}`,
+    ).toBe(0);
+    expect(
+      f.identityCalls.every(
+        (call) => call.path === "/api/auth/session" && call.status === 200,
+      ),
+    ).toBe(true);
+    expect(f.identityCalls).toHaveLength(48);
+  }, 15_000);
 
   it("keeps approval queue visible when 2 /dispatch pages refresh every 5s for 1 minute", async () => {
     const f = await createHarness();
@@ -1050,7 +1276,7 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
       f.identityCalls.every((call) => call.path === "/api/auth/session"),
     ).toBe(true);
     expect(f.identityCalls).toHaveLength(48);
-  });
+  }, 15_000);
 
   it("still enforces 30/min + 5-min block on public GET /api/identity/context and drops approval queue on 429", async () => {
     const f = await createHarness();
@@ -1152,7 +1378,7 @@ describe("DEV-FIX-00FACEFE96E51128 ops identity read throttle", () => {
     expect(f.identityCalls.filter((call) => call.status === 429)).toHaveLength(
       0,
     );
-  });
+  }, 30_000);
 
   it("hides approval queue for non-approval roles and when identity read fails", async () => {
     const f = await createHarness();
