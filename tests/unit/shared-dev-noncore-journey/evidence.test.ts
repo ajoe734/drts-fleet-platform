@@ -1,6 +1,14 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   caseProblems,
@@ -13,7 +21,7 @@ import {
   safeStop,
   SecretGuard,
   UNVERIFIED,
-  ZERO_FARES,
+  zeroFares,
   type CaseId,
   type CaseReceipt,
   type OrderReceipt,
@@ -202,6 +210,12 @@ describe("verdict", () => {
           },
         }).reasons,
       ).toEqual(["CLEANUP_INCOMPLETE"]);
+  });
+
+  it("fails when one case was recorded twice", () => {
+    const value = input();
+    value.cases!.push(passing("travel_single"));
+    expect(evaluate(value).reasons).toEqual(["travel_single:CASE_DUPLICATED"]);
   });
 
   it("fails when two orders share an identity", () => {
@@ -488,10 +502,15 @@ describe("receipt on disk", () => {
     ).toEqual(JSON.parse(JSON.stringify(receipt)));
   });
 
-  it("says that a run with only zero fares proves no fare amount", async () => {
+  it.each([
+    ["every case", [...REQUIRED_CASES]],
+    ["Travel only", ["travel_single", "travel_group"] as CaseId[]],
+  ])("names %s when its fares were all zero", async (_name, expected) => {
     await complete();
     const zero = input().cases!;
-    for (const { fare, invoice } of zero.flatMap((item) => item.orders))
+    for (const { fare, invoice } of zero
+      .filter(({ caseId }) => expected.includes(caseId))
+      .flatMap((item) => item.orders))
       for (const amount of [
         fare.quoted,
         fare.actual,
@@ -502,7 +521,7 @@ describe("receipt on disk", () => {
     await put("journey.json", { cases: zero, stop: null });
     const receipt = await run();
     expect(receipt.result).toBe("passed");
-    expect(receipt.unverified).toEqual([...UNVERIFIED, ZERO_FARES]);
+    expect(receipt.unverified).toEqual([...UNVERIFIED, zeroFares(expected)]);
   });
 
   it("fails from an empty directory instead of passing", async () => {
@@ -551,6 +570,47 @@ describe("receipt on disk", () => {
       ).not.toContain(value);
     },
   );
+
+  it("gives the workflow step the result as its exit code", async () => {
+    const command = (env: Record<string, string>) =>
+      spawnSync(
+        resolve("node_modules/.bin/tsx"),
+        [resolve("tests/e2e/shared-dev-noncore-journey/evidence.ts")],
+        {
+          cwd: root,
+          encoding: "utf8",
+          timeout: 60_000,
+          env: { PATH: process.env.PATH!, HOME: root, ...env },
+        },
+      );
+    const root = directory;
+    const env = {
+      NONCORE_LEDGER_PATH: join(root, "ledger.json"),
+      EXPECTED_RUNTIME_SHA: SHA,
+      EXPECTED_DEFINITION_SHA: OTHER,
+    };
+    directory = join(root, ".artifacts/shared-dev-noncore-journey");
+    try {
+      await mkdir(directory, { recursive: true });
+      await complete();
+      expect(command(env)).toMatchObject({
+        status: 0,
+        stdout: "[noncore] result=passed\n",
+      });
+      await rm(join(directory, "cleanup.json"));
+      expect(command(env)).toMatchObject({
+        status: 1,
+        stdout: "[noncore] result=failed\n[noncore] CLEANUP_NOT_RUN\n",
+      });
+      expect(command({ ...env, EXPECTED_RUNTIME_SHA: "" })).toMatchObject({
+        status: 1,
+        stderr:
+          "[noncore] ENVIRONMENT_MISSING finalize missing=EXPECTED_RUNTIME_SHA\n",
+      });
+    } finally {
+      directory = root;
+    }
+  }, 120_000);
 
   it("refuses to write a file that holds a secret", async () => {
     const guard = new SecretGuard(() => undefined);

@@ -437,12 +437,13 @@ export const UNVERIFIED = [
   },
 ] as const;
 
-/** Added only when every fare of the run was zero. */
-export const ZERO_FARES = {
+/** Added for the cases whose every fare was zero. */
+export const zeroFares = (cases: CaseId[]) => ({
   code: "NON_ZERO_FARE",
+  cases,
   detail:
-    "本次訂單、任務與帳單讀回的金額全為 0（合作方結算的產品不由平台報價）。讀回一致，但非零車資的計算與開帳未驗",
-} as const;
+    "所列案例的訂單、任務與帳單讀回金額全為 0（合作方結算的產品不由平台報價）。讀回一致，但這些案例的非零車資計算與開帳未驗",
+});
 
 export const CROSS_PERIOD_ALLOCATION = {
   status: "pending_verification",
@@ -455,6 +456,11 @@ export function buildReceipt(
   input: VerdictInput & { definitionSha: string; runUrl: string | null },
 ) {
   const verdict = evaluate(input);
+  const zero = (input.cases ?? [])
+    .filter(({ orders }) =>
+      orders.every(({ fare }) => !(fare.actual.amountMinor > 0)),
+    )
+    .map(({ caseId }) => caseId);
   return {
     schema: "shared-dev-noncore-journey/1",
     result: verdict.result,
@@ -476,14 +482,7 @@ export function buildReceipt(
     stop: input.stop,
     cleanup: input.cleanup,
     crossPeriodAllocation: CROSS_PERIOD_ALLOCATION,
-    unverified: [
-      ...UNVERIFIED,
-      ...((input.cases ?? []).some(({ orders }) =>
-        orders.some(({ fare }) => fare.actual.amountMinor > 0),
-      )
-        ? []
-        : [ZERO_FARES]),
-    ],
+    unverified: [...UNVERIFIED, ...(zero.length ? [zeroFares(zero)] : [])],
     simulated: SIMULATED,
     notClaimed: NOT_CLAIMED,
   };

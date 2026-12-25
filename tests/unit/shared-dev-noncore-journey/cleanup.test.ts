@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clientFromEnvironment,
   emptyLedger,
   LedgerStore,
   runCleanup,
@@ -365,6 +366,28 @@ describe("failed cleanup", () => {
     }
   });
 
+  it("reports every Admin step when Admin cannot sign in again", async () => {
+    const left = new LeftBehind();
+    left.active.delete("admin-token");
+    left.faults["POST /control-plane-proxy/auth/token"] = () => ({
+      status: 403,
+      code: "ACCESS_DENIED",
+    });
+    const { receipt, problems, result } = await clean(left);
+    expect(receipt.result).toBe("incomplete");
+    expect(problems.map(({ step, code }) => `${step} ${code}`)).toEqual([
+      "session-ready ACCESS_DENIED",
+      "driver-offline CLEANUP_SESSION_MISSING",
+      ...["fleet", "travel"].flatMap(() => [
+        "credentials-revoked CLEANUP_SESSION_MISSING",
+        "entry-deactivated CLEANUP_SESSION_MISSING",
+      ]),
+    ]);
+    // What does not need Admin is still done.
+    expect(result("order-terminal", "order-open")).toBe("done");
+    expect(result("device-revoked", "device-one")).toBe("done");
+  });
+
   it("does not repeat a refusal", async () => {
     const left = new LeftBehind();
     const cancel = "POST /api/orders/order-open/cancel";
@@ -468,6 +491,37 @@ describe("private ledger and command", () => {
     expect((await LedgerStore.load(path))!.state).toEqual(store.state);
     await writeFile(path, JSON.stringify({ schema: "other" }));
     await expect(LedgerStore.load(path)).rejects.toThrow("LEDGER_UNREADABLE");
+    // A ledger that exists but cannot be read is not an empty run.
+    await expect(LedgerStore.load(directory)).rejects.toThrow("EISDIR");
+  });
+
+  it("names every missing variable; only cleanup works without a version", () => {
+    const guard = new SecretGuard(() => undefined);
+    const names = ["ORIGIN", "ID_TOKEN"].flatMap((suffix) =>
+      ROLES.map((role) => `NONCORE_${role.toUpperCase()}_${suffix}`),
+    );
+    try {
+      for (const name of [...names, "EXPECTED_RUNTIME_SHA"])
+        vi.stubEnv(name, "");
+      expect(() => clientFromEnvironment(guard, "journey")).toThrow(
+        `ENVIRONMENT_MISSING missing=${[...names, "EXPECTED_RUNTIME_SHA"].join(",")}`,
+      );
+      for (const role of ROLES) {
+        vi.stubEnv(`NONCORE_${role.toUpperCase()}_ORIGIN`, site(role));
+        vi.stubEnv(`NONCORE_${role.toUpperCase()}_ID_TOKEN`, `id-${role}`);
+      }
+      expect(() => clientFromEnvironment(guard, "journey")).toThrow(
+        "ENVIRONMENT_MISSING missing=EXPECTED_RUNTIME_SHA",
+      );
+      const client = clientFromEnvironment(guard, "cleanup");
+      expect(client.runtimeSha).toBeNull();
+      expect(client.origins).toEqual(perRole(site));
+      expect(client.headersFor("tenant")).toEqual({
+        "X-Serverless-Authorization": "Bearer id-tenant",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   const command = (env: Record<string, string>) =>

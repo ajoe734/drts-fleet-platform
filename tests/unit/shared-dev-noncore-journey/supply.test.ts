@@ -25,6 +25,7 @@ import {
   buildGroupPlan,
   DriverDevice,
   openSession,
+  PartnerReader,
   requirePrerequisites,
   routeOf,
   runTravelGroup,
@@ -54,7 +55,7 @@ const ID_TOKENS = {
 const TAIPEI = { lat: 25.0375, lng: 121.5637 };
 const AIRPORT = { lat: 25.0797, lng: 121.2342 };
 
-type Reply = { status?: number; data?: unknown; error?: string; raw?: Buffer };
+type Reply = { status?: number; data?: any; error?: string; raw?: Buffer };
 type Call = { role: string; method: string; path: string; headers: Data };
 
 /**
@@ -97,9 +98,12 @@ class FakeSharedDev {
   readonly submissions = new Map<string, Data>();
   readonly affiliations: Data[] = [];
   readonly orders = new Map<string, Data>();
+  readonly tasks = new Map<string, Data>();
   readonly devices: Data[] = [];
   readonly workStates = new Map<string, string>();
   readonly driverBodies: Data[] = [];
+  /** Changes one correct answer on its way out; the state stays correct. */
+  tamper: ((route: string, reply: Reply) => unknown) | null = null;
   private dispatches = 0;
   private server: Server | null = null;
   private readonly files = new Map<string, Buffer>();
@@ -115,7 +119,11 @@ class FakeSharedDev {
         const role = String(request.headers["x-fake-role"]);
         const method = request.method!;
         this.calls.push({ role, method, path, headers: request.headers });
-        const reply = this.answer(role, method, path, request.headers, body);
+        let reply = this.answer(role, method, path, request.headers, body);
+        if (this.tamper) {
+          reply = { ...reply, data: structuredClone(reply.data) };
+          this.tamper(`${method} ${path.split("?")[0]}`, reply);
+        }
         const snake = (value: unknown): unknown =>
           Array.isArray(value)
             ? value.map(snake)
@@ -470,6 +478,34 @@ class FakeSharedDev {
         },
       };
     }
+    if ((m = path.match(/^\/api\/partner\/(orders|bookings)\/([^/]+)/)))
+      return {
+        data: [...this.orders.values()].find(
+          (item) =>
+            item[m![1] === "orders" ? "orderId" : "bookingId"] === m![2],
+        ),
+      };
+    if (on("POST", /^\/api\/driver\/location-heartbeats\/batch$/))
+      return {
+        data: {
+          items: (body.items as Data[]).map(({ eventId }) => ({
+            eventId,
+            accepted: true,
+            currentLocationUpdated: true,
+          })),
+        },
+      };
+    if ((m = path.match(/^\/api\/driver\/tasks\/([^/]+)(?:\/(.*))?$/))) {
+      const task = this.tasks.get(m[1]!)!;
+      if (m[2] === "start") task.status = "on_trip";
+      const waypoint = (task.waypoints as Data[]).find(
+        ({ sequence }) => sequence === body.waypointSequence,
+      );
+      if (waypoint && m[2] === "arrived_pickup")
+        waypoint.arrivedAt = body.arrivedAt;
+      if (waypoint && m[2] === "depart") waypoint.departedAt = body.departedAt;
+      return { data: task };
+    }
     if ((m = path.match(/^\/api\/orders\/([^/]+)(\/cancel)?$/))) {
       const order = this.orders.get(m[1]!)!;
       if (m[2]) order.status = "cancelled";
@@ -611,6 +647,15 @@ describe("prerequisites are read, never set", () => {
         fake.mapMode = "disabled";
       },
       ["MAP_PROVIDER_UNAVAILABLE"],
+    ],
+    [
+      "an address the map does not know",
+      () => {
+        fake.tamper = (route, reply) => {
+          if (route.endsWith("/geo/search")) reply.data.candidates = [];
+        };
+      },
+      ["AIRPORT_ADDRESS_NOT_FOUND"],
     ],
     [
       "routes outside the area",
@@ -784,6 +829,253 @@ describe("SIM supply", () => {
       expect(Date.parse(expiresAt) - Date.now()).toBeLessThanOrEqual(
         2 * 3_600_000,
       );
+  });
+});
+
+describe("answers that do not match the request", () => {
+  /** Every HTTP step of one vehicle, in the order the journey takes them. */
+  const walk = async (client: SharedDevClient) => {
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    await openSession(client, ledger, "tenant", {
+      tenantId: TENANT,
+      actorId: "fake-actor",
+      assertion: "fake-google-assertion",
+    });
+    const supply = new SupplyBuilder(client, ledger, admin, {
+      runId: "sim-run",
+      tenantId: TENANT,
+    });
+    const fleet = await supply.fleet();
+    const scope = await supply.bookingEntry("travel");
+    const pair = await supply.pair(fleet, "travel_agency_transfer");
+    const device = new DriverDevice(client, ledger, admin, pair);
+    await device.register();
+    await device.position(TAIPEI, "available");
+    fake.tasks.set("task-1", {
+      taskId: "task-1",
+      driverId: pair.driverId,
+      vehicleId: pair.vehicleId,
+      status: "arrived_pickup",
+      waypoints: [
+        { sequence: 1, arrivedAt: null, departedAt: null },
+        { sequence: 2, arrivedAt: null, departedAt: null },
+      ],
+    });
+    await device.act("task-1", "start", {}, { status: "on_trip" });
+    await device.visit("task-1", 1, "arrive");
+    await device.visit("task-1", 1, "leave");
+    fake.orders.set("order-1", { orderId: "order-1", bookingId: "booking-1" });
+    const reader = new PartnerReader(client, scope, "SIM-rider", TENANT);
+    await reader.read("booking-1", "order-1");
+    return reader.bookings();
+  };
+
+  it("walks through while every answer matches", async () => {
+    await expect(walk(await start())).resolves.toHaveLength(1);
+  });
+
+  const other = "somebody-else";
+  const SUBMISSION = /^GET .*supply-submissions\/submission-[a-f0-9-]+$/;
+  const TASK = /^GET .*tasks\/task-1$/;
+  type Row = [string, RegExp, (reply: Reply) => unknown];
+  it.each<Row>([
+    ["RESPONSE_NOT_JSON", /auth\/token$/, (r) => (r.raw = Buffer.from("<p>"))],
+    [
+      "RESPONSE_TOO_LARGE",
+      /auth\/token$/,
+      (r) => (r.raw = Buffer.alloc(8 * 1024 * 1024 + 1)),
+    ],
+    ["SESSION_NOT_ISSUED", /auth\/token$/, ({ data }) => delete data.token],
+    ...[
+      (data: Data) => (data.active = false),
+      (data: Data) => delete data.identity,
+      (data: Data) => (data.identity.realm = other),
+      (data: Data) => (data.identity.actorType = other),
+      (data: Data) => delete data.identity.sessionId,
+      // Only the Tenant session has one.
+      (data: Data) =>
+        data.identity.tenantId && (data.identity.tenantId = other),
+    ].map(
+      (change) =>
+        [
+          "SESSION_IDENTITY_MISMATCH",
+          /^GET .*auth\/session$/,
+          ({ data }: Reply) => change(data),
+        ] as Row,
+    ),
+    ["STEP_UP_NOT_ISSUED", /proofs$/, ({ data }) => (data.required = false)],
+    ["STEP_UP_NOT_ISSUED", /proofs$/, ({ data }) => (data.actionId = other)],
+    [
+      "STEP_UP_NOT_ISSUED",
+      /proofs$/,
+      ({ data }) => delete data.stepUpReference,
+    ],
+    ["FLEET_NOT_CREATED", /fleet-partners$/, (r) => (r.data = {})],
+    [
+      "ENTRY_READBACK_MISMATCH",
+      /partner-entries$/,
+      ({ data }) => (data.entrySlug = other),
+    ],
+    [
+      "ENTRY_READBACK_MISMATCH",
+      /partner-entries$/,
+      ({ data }) => (data.tenantId = other),
+    ],
+    ["CREDENTIAL_NOT_ISSUED", /issue$/, ({ data }) => delete data.plaintextKey],
+    ["CREDENTIAL_NOT_ISSUED", /issue$/, ({ data }) => delete data.credential],
+    [
+      "FLEET_ENTRY_BINDING",
+      /partner-entries$/,
+      ({ data }) => (data.partnerId = other),
+    ],
+    [
+      "FLEET_SESSION_BINDING",
+      /bootstrap-session$/,
+      ({ data }) => delete data.accessToken,
+    ],
+    [
+      "FLEET_SESSION_BINDING",
+      /bootstrap-session$/,
+      ({ data }) => (data.partnerEntry.partnerId = other),
+    ],
+    ["SUBMISSION_NOT_CREATED", /submissions\/drivers$/, (r) => (r.data = {})],
+    [
+      "SUBMISSION_BINDING",
+      SUBMISSION,
+      ({ data }) => (data.submission.submissionId = other),
+    ],
+    [
+      "SUBMISSION_BINDING",
+      SUBMISSION,
+      ({ data }) => (data.submission.fleetPartnerId = other),
+    ],
+    [
+      "UPLOAD_ORIGIN_UNSUPPORTED",
+      /upload-url$/,
+      ({ data }) => (data.uploadUrl = "https://files.example.test/file"),
+    ],
+    ["DOCUMENT_NOT_CLEAN", /\/file$/, ({ data }) => (data.scanState = "held")],
+    [
+      "DOCUMENT_READBACK_MISMATCH",
+      /download$/,
+      (r) => (r.raw = Buffer.from("another file")),
+    ],
+    [
+      "SUBMISSION_NOT_APPROVED",
+      SUBMISSION,
+      ({ data }) => (data.submission.status = "in_review"),
+    ],
+    [
+      "DRIVER_NOT_REGISTERED",
+      SUBMISSION,
+      ({ data }) => delete data.submission.canonicalDriverId,
+    ],
+    ...["canonicalVehicleId", "canonicalContractId", "canonicalPolicyId"].map(
+      (key) =>
+        [
+          "VEHICLE_NOT_REGISTERED",
+          SUBMISSION,
+          ({ data }: Reply) => delete data.submission[key],
+        ] as Row,
+    ),
+    ["SUPPLY_NOT_READY", /readiness/, ({ data }) => (data.state = "blocked")],
+    [
+      "SUPPLY_NOT_READY",
+      /readiness\/vehicles/,
+      ({ data }) => (data.reasonCodes = ["DOCUMENT_EXPIRED"]),
+    ],
+    ["DEVICE_NOT_INVITED", /invite$/, (r) => (r.data = {})],
+    ["DEVICE_NOT_REGISTERED", /register$/, ({ data }) => delete data.bindingId],
+    [
+      "DEVICE_NOT_REGISTERED",
+      /register$/,
+      ({ data }) => delete data.accessToken,
+    ],
+    ...["driverId", "driverSurname", "updatedAt"].map(
+      (key) =>
+        [
+          "DRIVER_PROFILE_READBACK",
+          /^GET .*driver\/profile$/,
+          ({ data }: Reply) => (data[key] = other),
+        ] as Row,
+    ),
+    ["POSITION_NOT_ACCEPTED", /heartbeats/, ({ data }) => (data.items = [])],
+    ...["accepted", "currentLocationUpdated"].map(
+      (key) =>
+        [
+          "POSITION_NOT_ACCEPTED",
+          /heartbeats/,
+          ({ data }: Reply) => (data.items[0][key] = false),
+        ] as Row,
+    ),
+    ...["taskId", "driverId", "vehicleId", "status"].map(
+      (key) =>
+        [
+          "DRIVER_ACTION_READBACK",
+          TASK,
+          ({ data }: Reply) => (data[key] = other),
+        ] as Row,
+    ),
+    [
+      "DRIVER_ACTION_READBACK",
+      /^POST .*start$/,
+      ({ data }) => (data.status = "arrived_pickup"),
+    ],
+    [
+      "WAYPOINT_READBACK",
+      TASK,
+      ({ data }) => (data.waypoints[1].arrivedAt = data.waypoints[0].arrivedAt),
+    ],
+    ...(
+      [
+        ["realm", other],
+        ["actorType", other],
+        ["tenantId", other],
+        ["partnerEntrySlug", other],
+      ] as const
+    ).map(
+      ([key, value]) =>
+        [
+          "PARTNER_SESSION_BINDING",
+          /ingress\/handoff$/,
+          ({ data }: Reply) => (data.identity[key] = value),
+        ] as Row,
+    ),
+    ...["orders/order-1", "bookings/booking-1", "orders/order-1/receipt"].map(
+      (path, index) =>
+        [
+          "PARTNER_READBACK_BINDING",
+          new RegExp(`partner/${path}$`),
+          ({ data }: Reply) =>
+            (data[index === 1 ? "orderId" : "bookingId"] = other),
+        ] as Row,
+    ),
+    [
+      "BOOKING_LIST_INCOMPLETE",
+      /partner\/bookings$/,
+      ({ data }) => (data.pagination.totalItems = 2),
+    ],
+  ])("stops with %s after %s (%#)", async (code, route, change) => {
+    const client = await start();
+    fake.tamper = (path, reply) => {
+      if (route.test(path)) change(reply);
+    };
+    expect((await stopOf(walk(client))).code).toBe(code);
+  });
+
+  it("needs a full version and a Tenant authority before the first request", async () => {
+    const client = await start();
+    expect(
+      () =>
+        new SharedDevClient(ORIGINS, SHA.slice(1), ID_TOKENS, {
+          secrets: guard,
+        }),
+    ).toThrow("FULL_RUNTIME_SHA_REQUIRED");
+    expect(
+      (await stopOf(openSession(client, memoryLedger(), "tenant"))).code,
+    ).toBe("TENANT_AUTHORITY_REQUIRED");
+    expect(fake.calls).toEqual([]);
   });
 });
 

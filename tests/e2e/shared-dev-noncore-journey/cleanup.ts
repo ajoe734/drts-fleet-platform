@@ -79,7 +79,8 @@ export class LedgerStore {
     let content: string;
     try {
       content = await readFile(path, "utf8");
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return null; // The run stopped before it created anything.
     }
     const state = JSON.parse(content) as Ledger;
