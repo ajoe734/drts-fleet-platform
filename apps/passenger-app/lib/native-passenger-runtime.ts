@@ -184,6 +184,7 @@ export class NativePassengerRuntime {
         promise: Promise<void>;
       }
     | undefined;
+  private sessionEndingEpoch: number | undefined;
   private verifiedPendingBind: {
     passengerId: string;
     identityVersion: number;
@@ -779,6 +780,7 @@ export class NativePassengerRuntime {
     this.push = null;
     this.closeRide();
     ++this.epoch;
+    this.sessionEndingEpoch = undefined;
     const nextVersion = this.state.identityVersion + 1;
     this.verifiedPendingBind =
       reconciled.status === "same"
@@ -899,7 +901,7 @@ export class NativePassengerRuntime {
       this.publish({ pushMessage: "推播裝置設定尚未完成，請重試。" });
     }
   }
-  async beforeSessionEnd(): Promise<string> {
+  private async teardownPushBeforeSessionEnd(): Promise<string> {
     try {
       const result = await this.push?.beforeLogout();
       return result?.status === "unregister_unconfirmed"
@@ -909,7 +911,14 @@ export class NativePassengerRuntime {
       return "推播裝置註銷尚未確認。";
     }
   }
+  async beforeSessionEnd(): Promise<string> {
+    this.sessionEndingEpoch = this.epoch;
+    return this.teardownPushBeforeSessionEnd();
+  }
   async sessionEndFailed() {
+    if (this.sessionEndingEpoch === this.epoch) {
+      this.sessionEndingEpoch = undefined;
+    }
     await this.startPush();
   }
   updateAccount(account: PassengerAccount, expectedVersion: number) {
@@ -927,6 +936,7 @@ export class NativePassengerRuntime {
       this.state.phase === "signed_out"
     )
       return;
+    this.sessionEndingEpoch = expectedEpoch;
     this.discardInitialRouteIntent();
     const previousPassengerId = this.state.account?.drtsPassengerId ?? null;
     const initialSnapshot = await this.session.snapshot();
@@ -994,19 +1004,37 @@ export class NativePassengerRuntime {
     if (this.disposed || !expectedOwnerId) return false;
     try {
       const ports = this.options.notifications;
-      const hadOwnerRecord =
-        ports && ports.status === "ready"
-          ? (await retryStorageOp(() => ports.store.read(), 2))?.accountId ===
-            expectedOwnerId
-          : false;
       if (push) {
+        let preRead:
+          | Awaited<ReturnType<NativePassengerPushRegistrationStore["read"]>>
+          | undefined;
+        if (ports && ports.status === "ready") {
+          try {
+            preRead = await ports.store.read();
+          } catch {
+            preRead = undefined;
+          }
+        }
         await retryStorageOp(
           () => push.clearAfterAccountDeleted(expectedOwnerId),
           3,
         );
-        return hadOwnerRecord;
+        if (preRead !== undefined) {
+          return preRead?.accountId === expectedOwnerId;
+        }
+        if (ports && ports.status === "ready") {
+          try {
+            return (await ports.store.read()) === null;
+          } catch {
+            return false;
+          }
+        }
+        return false;
       }
-      if (!ports || ports.status !== "ready" || !hadOwnerRecord) return false;
+      if (!ports || ports.status !== "ready") return false;
+      const existing = await retryStorageOp(() => ports.store.read(), 3);
+      if (this.disposed || existing?.accountId !== expectedOwnerId)
+        return false;
       await retryStorageOp(() => ports.store.clear(), 3);
       return true;
     } catch {
@@ -1061,7 +1089,7 @@ export class NativePassengerRuntime {
       );
     }
     const expectedGeneration = initialSnapshot.generation;
-    const pushMessage = await this.beforeSessionEnd();
+    const pushMessage = await this.teardownPushBeforeSessionEnd();
     const beforeDelete = await this.session.snapshot();
     if (
       this.disposed ||
@@ -1143,7 +1171,8 @@ export class NativePassengerRuntime {
       if (
         !this.disposed &&
         expectedEpoch === this.epoch &&
-        this.state.phase === "active"
+        this.state.phase === "active" &&
+        this.sessionEndingEpoch !== expectedEpoch
       ) {
         await this.sessionEndFailed();
       }
@@ -1177,6 +1206,7 @@ export class NativePassengerRuntime {
       this.state.phase === "active" &&
       this.push &&
       this.push !== capturedPush &&
+      this.sessionEndingEpoch !== this.epoch &&
       this.accountDeletionFlight?.epoch !== this.epoch
     ) {
       await this.startPush();
@@ -1644,6 +1674,7 @@ export class NativePassengerRuntime {
     this.verifiedPendingBind = null;
     this.pendingLocalCleanup = null;
     this.accountDeletionFlight = undefined;
+    this.sessionEndingEpoch = undefined;
     this.disposed = true;
     ++this.epoch;
     this.listeners.clear();

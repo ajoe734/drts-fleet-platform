@@ -32,6 +32,10 @@ const PAIR_B: NativePassengerTokenPair = {
   accessToken: "fixture-access-B",
   refreshToken: "fixture-refresh-B",
 };
+const PAIR_C: NativePassengerTokenPair = {
+  accessToken: "fixture-access-C",
+  refreshToken: "fixture-refresh-C",
+};
 const rendered: any[] = [];
 afterEach(async () => {
   await act(() => {
@@ -58,6 +62,15 @@ const accountB = {
   fee_acknowledgement_version: "fixture-fare",
   status: "active",
   created_at: "2026-10-14T01:00:00Z",
+};
+const accountC = {
+  drts_passenger_id: "fixture-C",
+  display_name: "示意丙",
+  contact_phone: "+886900000002",
+  contact_phone_verified: false,
+  fee_acknowledgement_version: "fixture-fare",
+  status: "active",
+  created_at: "2026-10-14T02:00:00Z",
 };
 async function flush() {
   for (let i = 0; i < 40; ++i) await Promise.resolve();
@@ -92,6 +105,12 @@ function setup(
     failWrites: 0,
     failAccountBRead: false,
     deleteAuth: [] as string[],
+    holdLogout: null as Promise<void> | null,
+    verifyPair: PAIR_B,
+    bDeleteReply: {
+      status: 200,
+      body: { data: { success: true } } as unknown,
+    },
   };
   const calls: string[] = [];
   const pushRegisters: Array<{
@@ -165,10 +184,14 @@ function setup(
       knobs.deleteAuth.push(String(options2.headers?.Authorization));
       if (options2.headers?.Authorization === `Bearer ${PAIR_B.accessToken}`) {
         if (options.holdBDelete) await gateB;
-        return reply(200, { data: { success: true } });
+        return reply(knobs.bDeleteReply.status, knobs.bDeleteReply.body);
       }
       await gate;
       return reply(deleteReply.status, deleteReply.body);
+    }
+    if (url.endsWith("/auth/logout")) {
+      if (knobs.holdLogout) await knobs.holdLogout;
+      return reply(200, { data: { success: true } });
     }
     if (url.endsWith("/me/identities"))
       return reply(200, { data: { identities: [] } });
@@ -178,7 +201,12 @@ function setup(
         return reply(503, { error: { code: "unavailable" } });
       return reply(200, {
         data: {
-          account: auth === `Bearer ${PAIR_B.accessToken}` ? accountB : account,
+          account:
+            auth === `Bearer ${PAIR_C.accessToken}`
+              ? accountC
+              : auth === `Bearer ${PAIR_B.accessToken}`
+                ? accountB
+                : account,
         },
       });
     }
@@ -203,8 +231,8 @@ function setup(
       return reply(200, {
         data: {
           result: "logged_in",
-          access_token: PAIR_B.accessToken,
-          refresh_token: PAIR_B.refreshToken,
+          access_token: knobs.verifyPair.accessToken,
+          refresh_token: knobs.verifyPair.refreshToken,
         },
       });
     if (url.endsWith("/fares") || url.endsWith("/settings"))
@@ -722,5 +750,98 @@ describe("switching identity during deletion", () => {
     expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
     expect(present(r, "app-login")).toBe(false);
     expect(s.stored()).toEqual(PAIR_B);
+  });
+
+  it("does not re-register Account B's push when Account A's delayed deletion completes while B is logging out, allowing Account C to register push", async () => {
+    const s = setup(undefined, { withPush: true });
+    const r = await mount(s.runtime);
+    expect(s.pushStored()?.accountId).toBe("fixture-A");
+    expect(s.pushRegisters).toHaveLength(1);
+    s.setUnregisterConfirmed(false);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.pushStored()?.accountId).toBe("fixture-A");
+    expect(s.pushRegisters).toHaveLength(1);
+    s.setUnregisterConfirmed(true);
+    await press(r, "app-nav-account");
+    let releaseLogout!: () => void;
+    s.knobs.holdLogout = new Promise<void>(
+      (resolve) => (releaseLogout = resolve),
+    );
+    await act(async () => {
+      void r.root.findByProps({ testID: "account-logout" }).props.onPress();
+      await flush();
+    });
+    const registersBefore = s.pushRegisters.length;
+    await finish(s.release);
+    expect(s.pushRegisters).toHaveLength(registersBefore);
+    expect(s.pushStored()).toBeNull();
+    await finish(releaseLogout);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.stored()).toBeNull();
+    expect(s.pushStored()).toBeNull();
+    s.knobs.verifyPair = PAIR_C;
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-C");
+    expect(s.pushStored()?.accountId).toBe("fixture-C");
+    expect(s.runtime.getSnapshot().pushMessage).toContain("推播裝置已登錄");
+  });
+
+  it("restores Account B's push when B's deletion is refused after Account A's delayed deletion", async () => {
+    const s = setup(undefined, { withPush: true });
+    const r = await mount(s.runtime);
+    s.setUnregisterConfirmed(false);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    await finish(s.release);
+    expect(s.pushStored()?.accountId).toBe("fixture-B");
+    s.knobs.bDeleteReply = {
+      status: 200,
+      body: { data: { success: false } },
+    };
+    s.setUnregisterConfirmed(true);
+    await startDeletion(r);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.stored()).toEqual(PAIR_B);
+    expect(s.pushStored()?.accountId).toBe("fixture-B");
+  });
+
+  it("still clears the deleted account's push registration after two transient push-store read failures", async () => {
+    const s = setup(undefined, { withPush: true });
+    s.setUnregisterConfirmed(false);
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    s.pushStore.read
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockRejectedValueOnce(new Error("busy"));
+    await finish(s.release);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.stored()).toBeNull();
+    expect(s.pushStored()).toBeNull();
+  });
+
+  it("still clears Account A's push record and auto-registers Account B after two transient push-store read failures", async () => {
+    const s = setup(undefined, { withPush: true });
+    s.setUnregisterConfirmed(false);
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    s.pushStore.read
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockRejectedValueOnce(new Error("busy"));
+    await finish(s.release);
+    expect(s.pushStored()?.accountId).toBe("fixture-B");
+    expect(s.runtime.getSnapshot().pushMessage).toContain("推播裝置已登錄");
   });
 });
