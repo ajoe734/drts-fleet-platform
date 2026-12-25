@@ -210,6 +210,7 @@ class ChangeScopeTest(unittest.TestCase):
             "apps/api/src/index.ts",
             "packages/contracts/src/index.ts",
             "infra/migrations/0001.sql",
+            "package.json",
             "pnpm-lock.yaml",
             "playwright.passenger-demo.config.ts",
             "playwright.pax-psp-sandbox.config.ts",
@@ -307,7 +308,6 @@ class E2eReferenceTest(unittest.TestCase):
         for path in cls.tracked:
             for parent in Path(path).parents:
                 cls.directories.setdefault(str(parent), set()).add(path)
-        cls.root_scripts = json.loads((cls.ROOT / "package.json").read_text())["scripts"]
         cls.excludes: dict[str, re.Pattern[str]] = {}
         cls.unedited: dict[str, set[str]] = {}
 
@@ -424,6 +424,7 @@ class E2eReferenceTest(unittest.TestCase):
         return found
 
     def consumed(self) -> dict[str, str]:
+        self.root_scripts = json.loads(self.read("package.json"))["scripts"]
         via: dict[str, str] = {}
         for name in self.JOBS:
             for item in self.references("", self.job(name)):
@@ -489,10 +490,15 @@ class E2eReferenceTest(unittest.TestCase):
              "tests/e2e/pax-native-ios-return/local-service.mjs"),
             (spec, "", 'readFileSync(".github/workflows/live-document-acceptance.yml");\n',
              ".github/workflows/live-document-acceptance.yml"),
+            (spec, "", 'readFileSync("apps/api/tests/unit/driver-onboarding-delivery.pg.test.ts");\n', api_test),
             (spec, "", 'readdirSync(join(root, ".github", "workflows"));\n',
              ".github/workflows/voice-d2-live-provider-probe.yml"),
+            (spec, "", 'readFileSync(join(__dirname, "pax-psp-sandbox", "harness.ts"));\n',
+             "tests/e2e/pax-psp-sandbox/harness.ts"),
             (spec, "", 'readdirSync(resolve(__dirname, "../d2/voice-customer-service"));\n',
              "tests/d2/voice-customer-service/dry-run-verdict.test.mjs"),
+            ("package.json", '"db:migrate": "', '"db:migrate": "node tests/e2e/voice-audio/scenario/execution.mjs && ',
+             "tests/e2e/voice-audio/scenario/execution.mjs"),
             ("tests/e2e/run-e2e.sh", "", 'source "${SCRIPT_DIR}/driver-native-ios-map/run-simulator.sh"\n',
              "tests/e2e/driver-native-ios-map/run-simulator.sh"),
             ("tools/dev-ops-enablement/start-hosted-ops.ts", "",
