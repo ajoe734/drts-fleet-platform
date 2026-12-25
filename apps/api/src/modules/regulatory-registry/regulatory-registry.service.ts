@@ -37,6 +37,8 @@ import type {
   DriverDeclaredSurnameSnapshot,
   DriverEligibilityBlockReason,
   DriverEtaResponse,
+  DriverFleetAffiliationRecord,
+  DriverFleetAffiliationType,
   DriverLocationHeartbeatAck,
   DriverLocationHeartbeatBatchRequest,
   DriverLocationHeartbeatBatchResponse,
@@ -152,6 +154,7 @@ export type ProvisionedCanonicalRecordIds = {
 };
 
 export type SubmissionProvisioningResult = ProvisionedCanonicalRecordIds & {
+  driverAffiliation: DriverFleetAffiliationRecord | null;
   vehicleAffiliation: VehicleFleetAffiliationRecord | null;
   supplyPair: RegulatorySupplyPair | null;
   stagedChanges?: PersistRegulatoryRegistryChanges | undefined;
@@ -1245,6 +1248,7 @@ export class RegulatoryRegistryService
         canonicalVehicleId: current.canonicalVehicleId,
         canonicalContractId: current.canonicalContractId,
         canonicalPolicyId: current.canonicalPolicyId,
+        driverAffiliation: null,
         vehicleAffiliation: null,
         supplyPair,
       };
@@ -1379,6 +1383,15 @@ export class RegulatoryRegistryService
       }
     }
 
+    const driverAffiliation =
+      current.submissionType === "driver_onboarding" && canonicalDriver
+        ? this.createDriverFleetAffiliation(
+            canonicalDriver.driverId,
+            command,
+            command.approvedAt,
+          )
+        : null;
+
     const vehicleAffiliation = resolvedCanonicalVehicleId
       ? this.createVehicleFleetAffiliation(
           resolvedCanonicalVehicleId,
@@ -1425,6 +1438,7 @@ export class RegulatoryRegistryService
       canonicalVehicleId: resolvedCanonicalVehicleId,
       canonicalContractId: contract?.contractId ?? null,
       canonicalPolicyId: policy?.policyId ?? null,
+      driverAffiliation,
       vehicleAffiliation,
       supplyPair,
       ...(stageDriverOnboarding ? { stagedChanges: changes } : {}),
@@ -1606,6 +1620,7 @@ export class RegulatoryRegistryService
           current.canonicalVehicleId ?? current.subjectVehicleId ?? null,
         canonicalContractId: current.canonicalContractId ?? null,
         canonicalPolicyId: current.canonicalPolicyId ?? null,
+        driverAffiliation: null,
         vehicleAffiliation: null,
         supplyPair: null,
       };
@@ -1768,6 +1783,7 @@ export class RegulatoryRegistryService
         canonicalVehicleId: null,
         canonicalContractId: null,
         canonicalPolicyId: null,
+        driverAffiliation: null,
         vehicleAffiliation: null,
         supplyPair: null,
         stagedChanges: stageInMemoryUpdates ? changes : undefined,
@@ -2130,6 +2146,7 @@ export class RegulatoryRegistryService
       canonicalVehicleId: vehicleId,
       canonicalContractId: primaryContractId,
       canonicalPolicyId: primaryPolicyId,
+      driverAffiliation: null,
       vehicleAffiliation,
       supplyPair: null,
       stagedChanges: stageInMemoryUpdates ? changes : undefined,
@@ -2211,6 +2228,30 @@ export class RegulatoryRegistryService
         }
       }
     }
+  }
+
+  recordDriverFleetAffiliationCreated(
+    affiliation: DriverFleetAffiliationRecord,
+    sourceSubmissionId: string,
+    reviewerId: string,
+    requestId?: string,
+  ) {
+    this.recordAudit(
+      {
+        actorId: reviewerId,
+        actorType: "platform_admin",
+        tenantId: null,
+        moduleName: "regulatory-registry",
+        actionName: "create_driver_fleet_affiliation",
+        resourceType: "driver_fleet_affiliation",
+        resourceId: affiliation.affiliationId,
+        newValuesSummary: this.buildDriverFleetAffiliationAuditSummary(
+          affiliation,
+          sourceSubmissionId,
+        ),
+      },
+      requestId,
+    );
   }
 
   recordVehicleFleetAffiliationCreated(
@@ -4869,6 +4910,28 @@ export class RegulatoryRegistryService
     return policy;
   }
 
+  private createDriverFleetAffiliation(
+    driverId: string,
+    command: ProvisionFromSubmissionCommand,
+    approvedAt: string,
+  ): DriverFleetAffiliationRecord {
+    const affiliationType: DriverFleetAffiliationType = command.documents.some(
+      (document) => document.documentType === "driver_management_contract",
+    )
+      ? "managed_by"
+      : "contracted_under";
+
+    return {
+      affiliationId: `fleet-aff-${randomUUID()}`,
+      driverId,
+      fleetPartnerId: command.submission.fleetPartnerId,
+      affiliationType,
+      effectiveFrom: approvedAt,
+      effectiveUntil: null,
+      driverGroupId: null,
+    };
+  }
+
   private createVehicleFleetAffiliation(
     vehicleId: string,
     command: ProvisionFromSubmissionCommand,
@@ -4949,6 +5012,21 @@ export class RegulatoryRegistryService
 
   private dateOnlyToInclusiveIso(value: string | null): string | null {
     return value ? `${value}T23:59:59.000Z` : null;
+  }
+
+  private buildDriverFleetAffiliationAuditSummary(
+    affiliation: DriverFleetAffiliationRecord,
+    sourceSubmissionId: string,
+  ) {
+    return {
+      driverId: affiliation.driverId,
+      fleetPartnerId: affiliation.fleetPartnerId,
+      affiliationType: affiliation.affiliationType,
+      effectiveFrom: affiliation.effectiveFrom,
+      effectiveUntil: affiliation.effectiveUntil,
+      driverGroupId: affiliation.driverGroupId ?? null,
+      sourceSubmissionId,
+    };
   }
 
   private buildVehicleFleetAffiliationAuditSummary(

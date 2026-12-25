@@ -2,6 +2,7 @@ import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 import type { PoolClient, QueryResult, QueryResultRow } from "pg";
 
 import type {
+  DriverFleetAffiliationRecord,
   DriverSupplyDraft,
   SupplyDocumentRecord,
   SupplySubmissionRecord,
@@ -12,6 +13,7 @@ import type {
 
 import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
+import { upsertDriverFleetAffiliation } from "./fleet-partner.repository";
 
 type SupplySubmissionRow = {
   submission_id: string;
@@ -158,6 +160,7 @@ export type PersistSupplySubmissionChanges = {
   vehicleDrafts?: readonly VehicleSupplyDraft[];
   documents?: readonly SupplyDocumentRecord[];
   reviewEvents?: readonly SupplyReviewEventRecord[];
+  driverAffiliations?: readonly DriverFleetAffiliationRecord[];
   vehicleAffiliations?: readonly VehicleFleetAffiliationRecord[];
 };
 
@@ -879,11 +882,24 @@ export class SupplySubmissionRepository {
     await this.persistDriverDrafts(executor, changes.driverDrafts ?? []);
     await this.persistVehicleDrafts(executor, changes.vehicleDrafts ?? []);
     await this.persistDocuments(executor, changes.documents ?? []);
+    await this.persistDriverAffiliations(
+      executor,
+      changes.driverAffiliations ?? [],
+    );
     await this.persistReviewEvents(executor, changes.reviewEvents ?? []);
     await this.persistVehicleAffiliations(
       executor,
       changes.vehicleAffiliations ?? [],
     );
+  }
+
+  private async persistDriverAffiliations(
+    executor: SupplySubmissionQueryExecutor,
+    affiliations: readonly DriverFleetAffiliationRecord[],
+  ) {
+    for (const affiliation of affiliations) {
+      await upsertDriverFleetAffiliation(executor, affiliation);
+    }
   }
 
   private async persistSubmissions(
