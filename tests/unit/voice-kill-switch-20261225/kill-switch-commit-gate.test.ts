@@ -33,8 +33,8 @@ import {
   VOICE_ADMISSION_STOP_FLAG,
   VoicePolicyService,
 } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
-import { rebookRefs } from "../../../apps/api/src/modules/voice-booking/voice-rebook-preflight";
 import { captureR03CallerEvidence } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import { fixture as rebookFixture } from "../voice-w7-rebook-preflight-20261212/fixture";
 import type {
   TrustedExecutionContext,
   VoiceProposalEffect,
@@ -74,11 +74,6 @@ function makeHarness(options: {
   flagQueryThrows?: boolean;
   scopedQueryThrows?: boolean;
   missingGlobalFlag?: boolean;
-  payloadOverride?: Record<string, unknown>;
-  proposalStatus?: string;
-  resourceRefs?: string[];
-  operationRef?: string;
-  taskRef?: string;
 }) {
   const sid = `sess_${randomUUID().slice(0, 8)}`;
   const brandId = options.brandId ?? "brand-alpha";
@@ -89,9 +84,9 @@ function makeHarness(options: {
   const expiresAt = new Date(Date.now() + 300_000).toISOString();
   const proposalRef = `prop_${randomUUID().slice(0, 8)}`;
   const intentId = `intent_${proposalRef}`;
-  const operationRef = options.operationRef ?? `op_${proposalRef}`;
-  const taskRef = options.taskRef ?? `task_${proposalRef}`;
-  const payload = options.payloadOverride ?? { pickup: "Taipei 101" };
+  const operationRef = `op_${proposalRef}`;
+  const taskRef = `task_${proposalRef}`;
+  const payload = { pickup: "Taipei 101" };
 
   const flags = new Map<
     string,
@@ -143,7 +138,7 @@ function makeHarness(options: {
     operation_ref: operationRef,
     proposal_version: 1,
     effect,
-    resource_refs: options.resourceRefs ?? [],
+    resource_refs: [],
     payload,
     payload_hash: computePayloadHash(payload),
     resource_versions: {},
@@ -156,7 +151,7 @@ function makeHarness(options: {
     authoritative_readback: "請確認本次叫車。",
     readback_version: "zh-TW-v1",
     confirmation_purpose: effect,
-    status: options.proposalStatus ?? "prepared",
+    status: "prepared",
     expires_at: expiresAt,
     created_at: now,
     updated_at: now,
@@ -164,8 +159,6 @@ function makeHarness(options: {
 
   const confirmations: Array<Record<string, unknown>> = [];
   const ordersCreated: string[] = [];
-  const appEvents: Array<Record<string, unknown>> = [];
-  let intentStatus = "drafting";
   const receipts = new Map<string, Record<string, unknown>>();
   const stateFlags = {
     flagQueryThrows: options.flagQueryThrows ?? false,
@@ -173,6 +166,9 @@ function makeHarness(options: {
     lineBindingMissing: options.lineBindingMissing ?? false,
   };
 
+  // Like PostgreSQL: a failed read fails every later statement until the
+  // transaction or its savepoint is rolled back.
+  let aborted = false;
   const client = {
     query: vi.fn(async (sql: string, values: unknown[] = []) => {
       const text = sql.replace(/\s+/g, " ").trim();
@@ -180,7 +176,16 @@ function makeHarness(options: {
         text === "BEGIN" ||
         text === "COMMIT" ||
         text === "ROLLBACK" ||
-        text.startsWith("SET LOCAL")
+        text === "ROLLBACK TO SAVEPOINT voice_kill_switch_check"
+      ) {
+        aborted = false;
+        return { rows: [], rowCount: 0 };
+      }
+      if (aborted) throw new Error("current transaction is aborted");
+      if (
+        text.startsWith("SET LOCAL") ||
+        text === "SAVEPOINT voice_kill_switch_check" ||
+        text === "RELEASE SAVEPOINT voice_kill_switch_check"
       ) {
         return { rows: [], rowCount: 0 };
       }
@@ -204,6 +209,7 @@ function makeHarness(options: {
         text.includes("flag_key = $1 AND tenant_id IS NULL FOR SHARE")
       ) {
         if (stateFlags.flagQueryThrows) {
+          aborted = true;
           throw new Error("secret-db-connection-string");
         }
         const row = flags.get(String(values[0]));
@@ -217,6 +223,7 @@ function makeHarness(options: {
         text.includes("flag_key = ANY($1::text[])")
       ) {
         if (stateFlags.scopedQueryThrows) {
+          aborted = true;
           throw new Error("secret-scoped-db-connection-string");
         }
         const keys = (values[0] as string[]) ?? [];
@@ -401,31 +408,6 @@ function makeHarness(options: {
   vi.spyOn(repo, "findOperationReceiptByExecutionRef").mockImplementation(
     async (_sid, ref) => (receipts.get(ref) as never) ?? null,
   );
-  vi.spyOn(repo, "bindIntentResource").mockImplementation(async (input) => {
-    intentStatus = input.status;
-    receipts.set(operationRef, {
-      operationRef,
-      taskRef,
-      effect,
-      state: input.status,
-      resourceType: "order",
-      resourceRef: null,
-      receiptVersion: 1,
-      actionKey: operationRef,
-      updatedAt: now,
-    });
-    return { intentId, status: intentStatus } as never;
-  });
-  vi.spyOn(repo, "appendApplicationEvent").mockImplementation(async (input) => {
-    const evt = {
-      applicationEventId: `aevt_${appEvents.length + 1}`,
-      eventSequence: appEvents.length + 1,
-      ...input,
-      createdAt: now,
-    };
-    appEvents.push(evt);
-    return evt as never;
-  });
 
   const policy =
     options.policy === null
@@ -484,8 +466,6 @@ function makeHarness(options: {
     confirmations,
     ordersCreated,
     receipts,
-    appEvents,
-    getIntentStatus: () => intentStatus,
     presentAndArm,
   };
 }
@@ -676,12 +656,12 @@ describe("UV-EXEC-029-DEV-2 VoiceConfirmationService kill-switch commit gate", (
   );
 
   it.each([
-    ["brand", () => "brand-alpha"],
-    ["line", () => "line-alpha-1"],
-    ["line", () => "0255501001"],
+    ["brand", "brand-alpha"],
+    ["line", "line-alpha-1"],
+    ["line", "0255501001"],
   ] as const)(
     "blocks by %s scope (%s) and recovers immediately when replica B clears it",
-    async (scope, getScopeId) => {
+    async (scope, scopeId) => {
       const h = makeHarness({
         effect: "create_booking",
         brandId: "brand-alpha",
@@ -690,7 +670,6 @@ describe("UV-EXEC-029-DEV-2 VoiceConfirmationService kill-switch commit gate", (
       });
       const replicaB = new VoicePolicyService();
       const armed = await h.presentAndArm();
-      const scopeId = getScopeId();
 
       await h.policy.setKillSwitchDurable(h.tx, {
         scope,
@@ -791,118 +770,83 @@ describe("UV-EXEC-029-DEV-2 VoiceConfirmationService kill-switch commit gate", (
     expect(onConfirmed).toHaveBeenCalledTimes(1);
     expect(h.ordersCreated).toEqual(["order-once"]);
   });
+});
 
-  it("rebook step 1 (cancel_booking with rebook) under kill switch rejects before cancelling original order", async () => {
-    const attemptRef = `rebook_${randomUUID().slice(0, 8)}`;
-    const refs = rebookRefs(attemptRef);
-    const binding = {
-      attemptRef,
-      bookingRef: "ord-orig-1",
-      callId: "unused",
-      lease: 1,
-      identityGrantRef: "grant-1",
-      originalVersion: 1,
-      originalStatus: "created",
-      originalHash: "h-orig",
-      dispatchHash: null,
-      qualificationHash: "h-qual",
-      product: "taxi_reservation",
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    };
-    const h = makeHarness({
-      effect: "cancel_booking",
-      globalStopped: true,
-      operationRef: refs.cancelOp,
-      taskRef: `task_${attemptRef}`,
-      payloadOverride: { rebook: binding },
-    });
-    const rebookConf =
-      await import("../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation");
-    const spy = vi
-      .spyOn(rebookConf, "canConfirmRebookStep")
-      .mockResolvedValue(true);
-    try {
-      const armed = await h.presentAndArm();
-      const res = await h.confirmation.respondToProposalConfirmation({
-        voiceSessionId: h.sid,
-        proposalRef: h.proposalRef,
-        decision: "confirm",
-        trustedContext: armed.trustedWithEvidence,
-        onConfirmed: async () => {
-          h.ordersCreated.push("cancelled-should-not-run");
-          return { cancelled: true };
-        },
-      });
-      expect(res.ok).toBe(false);
-      if (!res.ok) {
-        expect(res.errorCode).toBe("CAPABILITY_UNAVAILABLE");
-        expect(res.message).toMatch(/真人|回撥/);
-      }
-      expect(h.ordersCreated).toHaveLength(0);
-      expect(h.proposal.status).toBe("awaiting_confirmation");
-      expect(h.confirmations[0]?.state).toBe("awaiting_answer");
-    } finally {
-      spy.mockRestore();
-    }
-  });
+// Both steps run through the real tool ports and the real rebook check. That
+// check refuses with the same error code, so the reply text tells them apart.
+describe("UV-EXEC-029-DEV-2 two-step rebook under the kill switch", () => {
+  const modes = ["stopped", "unreadable"] as const;
 
-  it("rebook step 2 under kill switch consumes confirmation without creating new order and records failed intent/event", async () => {
-    const attemptRef = `rebook_${randomUUID().slice(0, 8)}`;
-    const refs = rebookRefs(attemptRef);
-    const binding = {
-      attemptRef,
-      bookingRef: "ord-orig-1",
-      callId: "unused",
-      lease: 1,
-      identityGrantRef: "grant-1",
-      originalVersion: 1,
-      originalStatus: "created",
-      originalHash: "h-orig",
-      dispatchHash: null,
-      qualificationHash: "h-qual",
-      product: "taxi_reservation",
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    };
-    const h = makeHarness({
-      effect: "create_booking",
-      globalStopped: true,
-      operationRef: refs.createOp,
-      taskRef: `task_${attemptRef}`,
-      payloadOverride: { rebook: binding },
-    });
-    // Bypass canConfirmRebookStep's DB lookup in this isolated unit test by
-    // spying only on the preflight helpers' DB read queries.
-    const rebookConf =
-      await import("../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation");
-    const spy = vi
-      .spyOn(rebookConf, "canConfirmRebookStep")
-      .mockResolvedValue(true);
-    try {
-      const armed = await h.presentAndArm();
-      const res = await h.confirmation.respondToProposalConfirmation({
-        voiceSessionId: h.sid,
-        proposalRef: h.proposalRef,
-        decision: "confirm",
-        trustedContext: armed.trustedWithEvidence,
-        onConfirmed: async () => {
-          h.ordersCreated.push("replacement-should-not-exist");
-          return { orderId: "replacement-should-not-exist" };
-        },
+  it.each(modes)(
+    "step 1 keeps the original order while the switch is %s and cancels once it clears",
+    async (mode) => {
+      const h = rebookFixture();
+      const { oldRef, newRef } = await h.pair();
+      const slot = await h.arm(oldRef);
+
+      h.killSwitch[mode] = true;
+      expect(await h.confirm(oldRef)).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message: expect.stringMatching(
+          /^目前已暫停自動語音服務.*真人客服.*回撥/,
+        ),
       });
-      expect(res.ok).toBe(false);
-      if (!res.ok) {
-        expect(res.errorCode).toBe("CAPABILITY_UNAVAILABLE");
-        expect(res.failedReplacement?.proposalRef).toBe(h.proposalRef);
-        expect(res.message).toMatch(/真人|回撥/);
-      }
-      expect(h.ordersCreated).toHaveLength(0);
-      expect(h.proposal.status).toBe("consumed");
-      expect(h.getIntentStatus()).toBe("failed");
+      expect(h.cancel).not.toHaveBeenCalled();
+      expect(h.order).toMatchObject({ status: "created", aggregateVersion: 3 });
+      expect(slot.state).toBe("awaiting_answer");
+      expect(h.proposals.get(oldRef)?.status).toBe("awaiting_confirmation");
+      expect(h.proposals.get(newRef)?.status).toBe("prepared");
+
+      h.killSwitch[mode] = false;
+      expect((await h.confirm(oldRef)).data).toMatchObject({
+        status: "cancelled",
+        receipt_status: "succeeded",
+      });
+      expect(h.cancel).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(modes)(
+    "step 2 creates no order and records the failure while the switch is %s",
+    async (mode) => {
+      const h = rebookFixture();
+      const { oldRef, newRef } = await h.pair();
+      await h.arm(oldRef);
+      expect((await h.confirm(oldRef)).data.status).toBe("cancelled");
+      const slot = await h.arm(newRef, ["request", "yes-cancel"]);
+      const { intentId, operationRef } = h.proposals.get(newRef)!;
+
+      h.killSwitch[mode] = true;
+      expect(await h.confirm(newRef, "yes-create")).toMatchObject({
+        outcome: "rejected",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message: expect.stringMatching(
+          /原訂單已取消.*暫停自動語音建單.*真人客服.*回撥/,
+        ),
+      });
+      expect(slot.state).toBe("consumed");
+      expect(h.proposals.get(newRef)?.status).toBe("consumed");
+      expect(h.intents.get(intentId)?.status).toBe("failed");
       expect(
-        h.appEvents.some((evt) => evt.eventType === "create_booking_failed"),
-      ).toBe(true);
-    } finally {
-      spy.mockRestore();
-    }
-  });
+        h.events.filter((e) => e.eventType === "create_booking_failed"),
+      ).toMatchObject([
+        {
+          operationRef,
+          publicProjection: {
+            error_code: "CAPABILITY_UNAVAILABLE",
+            receipt_status: "failed",
+            original_booking_ref: "original",
+            original_status: "cancelled",
+          },
+        },
+      ]);
+
+      // Clearing the switch must not revive the consumed answer.
+      h.killSwitch[mode] = false;
+      await h.confirm(newRef, "yes-create");
+      expect(h.create).not.toHaveBeenCalled();
+      expect(h.commands).toHaveLength(0);
+    },
+  );
 });

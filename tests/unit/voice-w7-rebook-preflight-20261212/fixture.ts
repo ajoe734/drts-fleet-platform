@@ -104,9 +104,20 @@ export function fixture({ withMatrix = true } = {}) {
     licenseType: "taxi" as string | null,
     licenseClass: "taxi",
   };
+  // `stopped` turns the global stop on. `unreadable` makes that read fail and,
+  // like PostgreSQL, fails every later statement until a savepoint rollback.
+  const killSwitch = { stopped: false, unreadable: false };
+  let aborted = false;
   let savedOrder: typeof order;
   const query = async (sql: string, v: unknown[] = []) => {
     const rows = (...rows: unknown[]) => ({ rows });
+    if (sql === "ROLLBACK TO SAVEPOINT voice_kill_switch_check") {
+      aborted = false;
+      return rows();
+    }
+    if (aborted) throw new Error("current transaction is aborted");
+    if (/^(RELEASE )?SAVEPOINT voice_kill_switch_check$/.test(sql))
+      return rows();
     if (sql.includes("FROM reg.phase1_registry_vehicles"))
       return rows({ license_type: registration.licenseType });
     if (sql.includes("FROM reg.vehicles"))
@@ -266,7 +277,13 @@ export function fixture({ withMatrix = true } = {}) {
         brand_id: scope.brandId,
       });
     } else if (sql.includes("FROM admin.feature_flags")) {
-      return sql.includes("ANY($1") ? rows() : rows({ enabled: false });
+      if (killSwitch.unreadable) {
+        aborted = true;
+        throw new Error('relation "admin.feature_flags" does not exist');
+      }
+      return sql.includes("ANY($1")
+        ? rows()
+        : rows({ enabled: killSwitch.stopped });
     } else if (
       !/FROM voice\.(session|resource_scope)|INTO voice\.(draft_revision|booking_audit_intent)|FROM crm\.phase1_call_sessions/.test(
         sql,
@@ -293,6 +310,7 @@ export function fixture({ withMatrix = true } = {}) {
   Object.assign(repo, {
     withTransaction: async (work: (client: typeof tx) => Promise<unknown>) => {
       if (access.revokeAtTransaction) access.active = false;
+      aborted = false;
       const before = structuredClone({
         slots,
         proposals,
@@ -318,6 +336,8 @@ export function fixture({ withMatrix = true } = {}) {
         for (const [id, value] of before.slots) slots.set(id, value);
         for (const [id, value] of before.proposals) proposals.set(id, value);
         throw error;
+      } finally {
+        aborted = false;
       }
     },
     findSessionById: async () => session,
@@ -702,6 +722,7 @@ export function fixture({ withMatrix = true } = {}) {
     intents,
     commands,
     faults,
+    killSwitch,
     registration,
     enqueue,
     repo,

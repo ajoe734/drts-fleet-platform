@@ -24,6 +24,7 @@ import {
   vi,
 } from "vitest";
 
+import type { VoiceToolExecutionResult } from "@drts/contracts";
 import type { DatabaseService } from "../../../apps/api/src/common/db";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
 import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
@@ -47,14 +48,15 @@ import { VoiceConfirmationService } from "../../../apps/api/src/modules/voice-bo
 import { VoiceDomainToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
 import { VoicePolicyService } from "../../../apps/api/src/modules/voice-booking/voice-policy.service";
-import * as rebookConf from "../../../apps/api/src/modules/voice-booking/voice-rebook-confirmation";
-import {
-  rebookRefs,
-  type RebookBinding,
-} from "../../../apps/api/src/modules/voice-booking/voice-rebook-preflight";
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { voiceCommandFixture } from "../../support/voice-booking-command-fixture";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
+import {
+  prepareAssignedRebook,
+  ref,
+  type OriginalTaxi,
+} from "./w7-rebook/assigned-taxi";
 
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -392,30 +394,18 @@ describe.skipIf(!connectionString)(
         | "append_customer_case"
         | "submit_refund_review",
       payload: Record<string, unknown>,
-      options?: {
-        intentId?: string;
-        taskRef?: string;
-        operationRef?: string;
-        proposalRef?: string;
-        confirmationPurpose?: string;
-        identityGrantRef?: string | null;
-        resourceRefs?: string[];
-        resourceVersions?: Record<string, string>;
-        status?: string;
-      },
     ) {
-      const intentId = options?.intentId ?? randomUUID();
-      const taskRef = options?.taskRef ?? `task_${intentId}`;
-      const operationRef = options?.operationRef ?? `op_${intentId}`;
-      const proposalRef = options?.proposalRef ?? `prop_${intentId}`;
+      const intentId = randomUUID();
+      const taskRef = `task_${intentId}`;
+      const operationRef = `op_${intentId}`;
+      const proposalRef = `prop_${intentId}`;
       const proposalId = randomUUID();
       const confirmationId = randomUUID();
-      const confirmationPurpose = options?.confirmationPurpose ?? effect;
       const expiresAt = new Date(Date.now() + 600_000).toISOString();
       const scope = await repository.findResourceScopeById(session.scopeId);
       if (!scope) throw new Error("Missing resource scope");
       const proposalPayload =
-        effect === "create_booking" && !payload.rebook
+        effect === "create_booking"
           ? {
               ...payload,
               qualificationScope: {
@@ -425,7 +415,7 @@ describe.skipIf(!connectionString)(
             }
           : payload;
       const locationEvidenceRefs: string[] = [];
-      if (effect === "create_booking" && !payload.rebook) {
+      if (effect === "create_booking") {
         for (const field of ["pickup", "dropoff"] as const) {
           const locationRef = `locref_${field}_${randomUUID()}`;
           await pool.query(
@@ -481,16 +471,16 @@ describe.skipIf(!connectionString)(
           taskRef,
           operationRef,
           effect,
-          JSON.stringify(options?.resourceRefs ?? []),
+          "[]",
           JSON.stringify(proposalPayload),
           computePayloadHash(proposalPayload),
-          JSON.stringify(options?.resourceVersions ?? {}),
+          "{}",
           effect === "create_booking" ? `scope-v${scope.version}` : "policy-v1",
-          confirmationPurpose,
-          options?.status ?? "awaiting_confirmation",
+          effect,
+          "awaiting_confirmation",
           expiresAt,
           JSON.stringify(locationEvidenceRefs),
-          options?.identityGrantRef ?? null,
+          null,
         ],
       );
       await pool.query(
@@ -517,7 +507,7 @@ describe.skipIf(!connectionString)(
           }),
           expiresAt,
           proposalId,
-          confirmationPurpose,
+          effect,
           JSON.stringify(["utt_1"]),
         ],
       );
@@ -1017,283 +1007,6 @@ describe.skipIf(!connectionString)(
       }
     });
 
-    it("handles two-step rebook: blocks before cancel when stopped early, and records queryable failure + follow-up when stopped between cancel and create", async () => {
-      // Seed an original order belonging to this session's brand/phone
-      const s = await seedSession();
-      const origProposal = await seedArmedProposal(
-        s,
-        "create_booking",
-        createBookingPayload(),
-      );
-      const origRes = await portsA.executeToolCall(
-        {
-          name: "respond_to_confirmation",
-          args: { proposal_ref: origProposal.proposalRef, decision: "confirm" },
-        },
-        makeCtx(s, "rebook_orig_create", origProposal),
-      );
-      expect(origRes.outcome).toBe("ok");
-      const origOrderId = String(origRes.data.booking_ref);
-
-      const authz = new VoiceBookingAuthorizationService(repository, orders);
-      const resolved =
-        await authz.resolveAuthorizedHistoricalOrdersForVerifiedPhone({
-          voiceSessionId: s.sid,
-          resourceScopeId: s.scopeId,
-          verifiedPhone: "0912345678",
-          purpose: "booking_access",
-        });
-      const matched = resolved.entries.find((e) => e.orderId === origOrderId);
-      expect(matched).toBeDefined();
-      const grant = await repository.createIdentityGrant({
-        grantRef: `grant_rebook_${randomUUID()}`,
-        voiceSessionId: s.sid,
-        purpose: "booking_access",
-        subjectRef: "phone:0912345678",
-        actorRole: matched!.actorRole,
-        contactRef: null,
-        maskedDestination: "0912-***-678",
-        verifiedMethod: "otp",
-        accountVerified: false,
-        allowedResourceRefs: [origOrderId],
-        expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      });
-
-      const attemptRef = `rebook_${randomUUID().slice(0, 8)}`;
-      const rebookTaskRef = `task_${attemptRef}`;
-      const refs = rebookRefs(attemptRef);
-      const origOrder = (await orders.findOrderById(origOrderId))!;
-      const binding: RebookBinding = {
-        attemptRef,
-        bookingRef: origOrderId,
-        callId: s.callId,
-        lease: 1,
-        identityGrantRef: grant.grantRef,
-        originalVersion: origOrder.aggregateVersion ?? 1,
-        originalStatus: origOrder.status,
-        originalHash: "orig-hash-r03",
-        dispatchHash: null,
-        qualificationHash: "qual-hash-r03",
-        product: "taxi_reservation",
-        expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      };
-
-      // Case A: Kill switch active before Step 1 (cancel_booking with rebook)
-      await policyA.setKillSwitchDurable(undefined, {
-        scope: "global",
-        active: true,
-        reason: "rebook-step1-stop",
-        actorId: "ops-a",
-      });
-      const cancelPropA = await seedArmedProposal(
-        s,
-        "cancel_booking",
-        { bookingRef: origOrderId, rebook: binding },
-        {
-          taskRef: rebookTaskRef,
-          operationRef: refs.cancelOp,
-          proposalRef: refs.cancel,
-          identityGrantRef: grant.grantRef,
-          resourceRefs: [origOrderId],
-          resourceVersions: { [origOrderId]: String(binding.originalVersion) },
-        },
-      );
-      const step1Blocked = await confirmationA.respondToProposalConfirmation({
-        voiceSessionId: s.sid,
-        proposalRef: cancelPropA.proposalRef,
-        decision: "confirm",
-        trustedContext: makeCtx(s, "rebook_step1_blocked", cancelPropA, [
-          origOrderId,
-        ]).trustedContext,
-        authorizedOrderIds: [origOrderId],
-        onConfirmed: async () => {
-          throw new Error("must not cancel original order under kill switch");
-        },
-      });
-      expect(step1Blocked.ok).toBe(false);
-      if (!step1Blocked.ok) {
-        expect(step1Blocked.errorCode).toBe("CAPABILITY_UNAVAILABLE");
-      }
-      expect((await orders.findOrderById(origOrderId))?.status).toBe("created");
-
-      // Case B: Step 1 succeeds BEFORE kill switch, then kill switch turns ON before Step 2
-      // Direct DB transition simulates committed cancellation + armed replacement slot
-      // so we isolate VoiceConfirmationService's real Step 2 kill-switch failure record
-      // and independent rebook_followup_pending persistence without modifying voice-domain-tool-ports.ts.
-      await policyB.setKillSwitchDurable(undefined, {
-        scope: "global",
-        active: false,
-        reason: "clear-for-case-b",
-        actorId: "ops-b",
-      });
-      await pool.query(
-        "UPDATE voice.confirmation SET state = 'consumed', decision = 'confirm', confirmed_at = now() WHERE confirmation_id = $1",
-        [cancelPropA.confirmationId],
-      );
-      await pool.query(
-        "UPDATE voice.proposal SET status = 'consumed' WHERE proposal_id = $1",
-        [cancelPropA.proposalId],
-      );
-      await pool.query(
-        `UPDATE voice.intent
-         SET status = 'committed', bound_order_id = $2, target_resource_type = 'order', target_resource_ref = $2
-         WHERE intent_id = $1`,
-        [cancelPropA.intentId, origOrderId],
-      );
-
-      // Insert create proposal matching rebookRefs + update cancel proposal's replacementHash
-      const createPayload = { rebook: binding };
-      const createHash = computePayloadHash(createPayload);
-      await pool.query(
-        `UPDATE voice.proposal
-         SET payload = payload || $2::jsonb, payload_hash = $3
-         WHERE proposal_id = $1`,
-        [
-          cancelPropA.proposalId,
-          JSON.stringify({ replacementHash: createHash }),
-          computePayloadHash({
-            bookingRef: origOrderId,
-            rebook: binding,
-            replacementHash: createHash,
-          }),
-        ],
-      );
-      const createProp = await seedArmedProposal(
-        s,
-        "create_booking",
-        createPayload,
-        {
-          taskRef: rebookTaskRef,
-          operationRef: refs.createOp,
-          proposalRef: refs.create,
-          identityGrantRef: grant.grantRef,
-          resourceRefs: [origOrderId],
-          resourceVersions: { [origOrderId]: String(binding.originalVersion) },
-        },
-      );
-      // Update cancel confirmation's snapshot_hash and prior utterance evidence for independent answer check
-      const cancelUpdated = (await repository.findProposalByRef(refs.cancel))!;
-      await pool.query(
-        "UPDATE voice.confirmation SET snapshot_hash = $2, evidence = $3::jsonb WHERE confirmation_id = $1",
-        [
-          cancelPropA.confirmationId,
-          cancelUpdated.payloadHash,
-          JSON.stringify({
-            proposalRef: cancelUpdated.proposalRef,
-            proposalVersion: 1,
-            effect: "cancel_booking",
-            readbackVersion: "v1",
-            authoritativeReadback: "readback",
-            armedAtInputEpoch: 0,
-            priorUtteranceRefs: [],
-            confirmationUtterance: {
-              ...cancelPropA.callerEvidence.confirmationUtterance,
-              confirmationId: cancelPropA.confirmationId,
-              sourceUtteranceRef: `utt_${s.sid}_1`,
-              requestId: randomUUID(),
-              providerItemId: "item-cancel-1",
-              providerResponseId: "resp-cancel-1",
-              providerCallId: "pcall-cancel-1",
-            },
-          }),
-        ],
-      );
-      await pool.query(
-        "UPDATE voice.confirmation SET source_utterance_refs = $2::jsonb WHERE confirmation_id = $1",
-        [cancelPropA.confirmationId, JSON.stringify([`utt_${s.sid}_1`])],
-      );
-
-      // Update create confirmation's priorUtteranceRefs & caller utterance so it is strictly independent
-      const createArmedUtterance = {
-        ...createProp.callerEvidence.confirmationUtterance,
-        confirmationId: createProp.confirmationId,
-        sourceUtteranceRef: `utt_${s.sid}_2`,
-        requestId: randomUUID(),
-        providerItemId: "item-create-2",
-        providerResponseId: "resp-create-2",
-        providerCallId: "pcall-create-2",
-      };
-      await pool.query(
-        "UPDATE voice.confirmation SET evidence = evidence || $2::jsonb WHERE confirmation_id = $1",
-        [
-          createProp.confirmationId,
-          JSON.stringify({ priorUtteranceRefs: [`utt_${s.sid}_1`] }),
-        ],
-      );
-
-      // Re-engage kill switch before Step 2.
-      // Isolate VoiceConfirmationService's kill-switch gate + real PG recordRebookFailure
-      // and independent syncRebookFollowupAfterCreation commit by stubbing only the
-      // preflight-event verifier (`canConfirmRebookStep`).
-      await policyA.setKillSwitchDurable(undefined, {
-        scope: "global",
-        active: true,
-        reason: "rebook-step2-stop",
-        actorId: "ops-a",
-      });
-
-      const spy = vi
-        .spyOn(rebookConf, "canConfirmRebookStep")
-        .mockResolvedValue(true);
-      let step2Res: Awaited<
-        ReturnType<VoiceConfirmationService["respondToProposalConfirmation"]>
-      >;
-      try {
-        step2Res = await confirmationA.respondToProposalConfirmation({
-          voiceSessionId: s.sid,
-          proposalRef: createProp.proposalRef,
-          decision: "confirm",
-          trustedContext: {
-            ...makeCtx(s, "rebook_step2_stopped", createProp, [origOrderId])
-              .trustedContext,
-            sourceUtteranceRefs: [`utt_${s.sid}_2`],
-            confirmationEvidenceRef: `utt_${s.sid}_2`,
-            providerResponseId: "resp-create-2",
-            providerCallId: "pcall-create-2",
-            confirmationUtterance: createArmedUtterance,
-          },
-          authorizedOrderIds: [origOrderId],
-          onConfirmed: async () => {
-            throw new Error(
-              "must not create replacement order under kill switch",
-            );
-          },
-        });
-      } finally {
-        spy.mockRestore();
-      }
-      expect(step2Res.ok).toBe(false);
-      if (!step2Res.ok) {
-        expect(step2Res.errorCode).toBe("CAPABILITY_UNAVAILABLE");
-        expect(step2Res.failedReplacement?.proposalRef).toBe(refs.create);
-        expect(step2Res.message).toMatch(/真人|回撥/);
-      }
-
-      const ordersAfter = await pool.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM ops.phase1_owned_orders",
-      );
-      expect(ordersAfter.rows[0]!.n).toBe(1); // Only original order
-
-      const failedIntent = await pool.query<{ status: string }>(
-        "SELECT status FROM voice.intent WHERE intent_id = $1",
-        [createProp.intentId],
-      );
-      expect(failedIntent.rows[0]!.status).toBe("failed");
-
-      const events = await pool.query<{ event_type: string }>(
-        `SELECT event_type FROM voice.application_event
-         WHERE voice_session_id = $1
-         ORDER BY event_sequence`,
-        [s.sid],
-      );
-      expect(events.rows.map((r) => r.event_type)).toContain(
-        "create_booking_failed",
-      );
-      expect(events.rows.map((r) => r.event_type)).toContain(
-        "rebook_followup_pending",
-      );
-    });
-
     it("serializes kill-switch toggle and confirmation atomically across two PostgreSQL connections (FOR SHARE)", async () => {
       // Direction 1: kill-switch UPDATE holds row lock -> confirmation waits -> sees true -> rejects
       const s1 = await seedSession();
@@ -1399,5 +1112,292 @@ describe.skipIf(!connectionString)(
       expect(res2.ok).toBe(true);
       expect((await readCounts("conc_dir2_after")).orders).toBe(1);
     });
+  },
+);
+
+type Journey = ReturnType<typeof createJourneyHarness>;
+
+// Every step below runs through the production tool ports and the real rebook
+// check. That check refuses with the same error code as the kill switch, so
+// each case also proves the same answer is accepted once the switch clears.
+describe.skipIf(!connectionString)(
+  "VOICE-R03 UV-EXEC-029-DEV-2 two-step rebook under the kill switch (PostgreSQL)",
+  () => {
+    let h: Journey;
+    let policy: VoicePolicyService;
+
+    beforeEach(async () => {
+      h = createJourneyHarness();
+      await h.open();
+      policy = new VoicePolicyService(h.repository, h.database);
+    }, 60_000);
+
+    afterEach(async () => {
+      await h.close();
+    });
+
+    async function bookOriginalTaxi(): Promise<OriginalTaxi> {
+      const session = await h.seedSession();
+      const { sid, scopeId } = session;
+      const authorization = new VoiceBookingAuthorizationService(
+        h.repository,
+        h.orders,
+      );
+      const context = async () => {
+        const current = (await h.repository.findSessionById(sid))!;
+        const ctx: Parameters<Journey["ports"]["executeToolCall"]>[1] =
+          h.makeCtx(session, randomUUID());
+        ctx.trustedContext.sessionVersion = current.sessionVersion;
+        ctx.trustedContext.inputEpoch = current.inputEpoch;
+        ctx.authorizedOrderIds = await authorization.listAuthorizedOrderIds(
+          sid,
+          scopeId,
+        );
+        return ctx;
+      };
+      const taskRef = randomUUID();
+      const stop = async (
+        field: "pickup" | "dropoff",
+        lat: number,
+        lng: number,
+      ) => {
+        const place = h.place(`Synthetic ${field}`, lat, lng);
+        const saved = await h.repository.upsertLocationTask({
+          voiceSessionId: sid,
+          taskRef,
+          field,
+          locationTaskRef: randomUUID(),
+          resolutionState: "operationally_validated",
+          currentClues: [],
+          rejectedCandidateRefs: [],
+          candidates: [],
+          selectedCandidateRef: place.selectedCandidateId,
+          locationRef: randomUUID(),
+          locationKind: "street_address",
+          resolvedLocation: place,
+          pickupPlan: null,
+          operationalStatus: "eligible",
+          expiresAt: place.validUntil,
+        });
+        return ref(saved?.locationRef);
+      };
+      const stops = {
+        pickup_location_ref: await stop("pickup", 25.055, 121.525),
+        dropoff_location_ref: await stop("dropoff", 25.0375, 121.5637),
+      };
+      const prepared = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking",
+          args: {
+            task_ref: taskRef,
+            ...stops,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+            product_preference: "ordinary_taxi",
+          },
+        },
+        await context(),
+      );
+      const proposalRef = ref(prepared.data.proposal_ref);
+      const presented = await h.ports.executeToolCall(
+        { name: "present_confirmation", args: { proposal_ref: proposalRef } },
+        await context(),
+      );
+      const confirmationId = ref(presented.data.confirmation_id);
+      const answer = await captureR03CallerEvidence(
+        sid,
+        confirmationId,
+        (playback) =>
+          h.confirmation.markProposalReadbackCompleted({
+            voiceSessionId: sid,
+            confirmationId,
+            ...playback,
+          }),
+      );
+      const ctx = await context();
+      Object.assign(ctx.trustedContext, answer);
+      const created = await h.ports.executeToolCall(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposalRef, decision: "confirm" },
+        },
+        ctx,
+      );
+      expect(created.outcome, created.error_message).toBe("ok");
+      const original = (await h.repository.findProposalByRef(proposalRef))!;
+      return {
+        keys: {
+          session,
+          original: {
+            intentId: original.intentId,
+            operationRef: original.operationRef,
+          },
+          originalOrderId: ref(created.data.booking_ref),
+          leaseEpoch: ctx.claims.leaseEpoch,
+        },
+        stops,
+        context,
+      };
+    }
+
+    async function committed(sid: string) {
+      const { rows } = await h.read().query<{
+        orders: { id: string; status: string }[];
+        proposals: Record<string, string>;
+        intents: Record<string, string>;
+        confirmations: Record<string, string>;
+        receipts: number;
+        dispatch: number;
+        events: string[];
+      }>(
+        `SELECT
+           (SELECT jsonb_agg(jsonb_build_object('id',order_id,'status',status) ORDER BY created_at)
+              FROM ops.phase1_owned_orders) AS orders,
+           (SELECT jsonb_object_agg(proposal_ref,status) FROM voice.proposal WHERE voice_session_id=$1) AS proposals,
+           (SELECT jsonb_object_agg(operation_ref,status) FROM voice.intent WHERE voice_session_id=$1) AS intents,
+           (SELECT jsonb_object_agg(p.proposal_ref,c.state) FROM voice.confirmation c
+              JOIN voice.proposal p USING (proposal_id) WHERE c.voice_session_id=$1) AS confirmations,
+           (SELECT count(*)::int FROM voice.command_receipt WHERE status='succeeded') AS receipts,
+           (SELECT count(*)::int FROM voice.work_item WHERE work_type='request_dispatch') AS dispatch,
+           (SELECT jsonb_agg(event_type ORDER BY event_sequence) FROM voice.application_event WHERE voice_session_id=$1) AS events`,
+        [sid],
+      );
+      return rows[0]!;
+    }
+
+    const setGlobal = (active: boolean) =>
+      policy.setKillSwitchDurable(undefined, {
+        scope: "global",
+        active,
+        reason: `rebook-${active ? "stop" : "clear"}`,
+        actorId: "ops-rebook",
+      });
+
+    it.each([
+      {
+        state: "stopped",
+        engage: () => setGlobal(true),
+        clear: () => setGlobal(false),
+      },
+      {
+        // A real SQL error aborts the surrounding PostgreSQL transaction.
+        state: "unreadable",
+        engage: () =>
+          h
+            .read()
+            .query("ALTER TABLE admin.feature_flags RENAME TO flags_hidden"),
+        clear: () =>
+          h
+            .read()
+            .query("ALTER TABLE admin.flags_hidden RENAME TO feature_flags"),
+      },
+    ])(
+      "keeps the original order at step 1 and records a queryable failure at step 2 while the switch is $state",
+      async ({ state, engage, clear }) => {
+        const taxi = await bookOriginalTaxi();
+        const { originalOrderId, session } = taxi.keys;
+
+        // prepareAssignedRebook presents and confirms step 1. Try that exact
+        // confirmation under the switch first, then let it through unchanged.
+        const execute = h.ports.executeToolCall.bind(h.ports);
+        let step1: VoiceToolExecutionResult | undefined;
+        const spy = vi
+          .spyOn(h.ports, "executeToolCall")
+          .mockImplementation(async (call, ctx) => {
+            if (!step1 && call.name === "respond_to_confirmation") {
+              const before = await committed(session.sid);
+              expect(before.orders).toEqual([
+                { id: originalOrderId, status: "assigned" },
+              ]);
+              expect(before.confirmations[call.args.proposal_ref]).toBe(
+                "awaiting_answer",
+              );
+              await engage();
+              step1 = await execute(call, ctx);
+              await clear();
+              expect(await committed(session.sid)).toEqual(before);
+            }
+            return execute(call, ctx);
+          });
+        const rebook = await prepareAssignedRebook(h, taxi).finally(() =>
+          spy.mockRestore(),
+        );
+        expect(step1).toMatchObject({
+          outcome: "rejected",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          error_message: expect.stringMatching(
+            /^目前已暫停自動語音服務.*真人客服.*回撥/,
+          ),
+        });
+        expect(rebook.trace.cancelled.data.status).toBe("cancelled");
+
+        const { proposal_ref } = rebook.pair.replacement.proposal;
+        const createOp = rebook.keys.replacement.operationRef;
+        const beforeStep2 = await committed(session.sid);
+        const confirmCreate = async () =>
+          h.ports.executeToolCall(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref, decision: "confirm" },
+            },
+            await rebook.answer(),
+          );
+        await engage();
+        const step2 = await confirmCreate();
+        await clear();
+
+        expect(step2).toMatchObject({
+          outcome: "rejected",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          error_message: expect.stringMatching(
+            /原訂單已取消.*已登記後續追蹤.*暫停自動語音建單.*真人客服.*回撥/,
+          ),
+        });
+        const afterStep2 = await committed(session.sid);
+        expect(afterStep2).toMatchObject({
+          orders: [{ id: originalOrderId, status: "cancelled" }],
+          receipts: beforeStep2.receipts,
+          dispatch: beforeStep2.dispatch,
+          events: [
+            ...beforeStep2.events,
+            "create_booking_failed",
+            "rebook_followup_pending",
+          ],
+        });
+        expect(afterStep2.proposals[proposal_ref]).toBe("consumed");
+        expect(afterStep2.confirmations[proposal_ref]).toBe("consumed");
+        expect(afterStep2.intents[createOp]).toBe("failed");
+        const status = await h.ports.executeToolCall(
+          { name: "get_operation_status", args: { operation_ref: createOp } },
+          await rebook.context(),
+        );
+        expect(status).toMatchObject({
+          outcome: "ok",
+          data: {
+            status: "failed",
+            resource_ref: null,
+            original_status: "cancelled",
+            followup_status: "pending",
+          },
+        });
+
+        // Clearing the switch must not revive the consumed answer.
+        expect(await confirmCreate()).toMatchObject({
+          outcome: "rejected",
+          error_code: "CAPABILITY_UNAVAILABLE",
+          data: { replacement_status: "failed", followup_status: "pending" },
+        });
+        expect(await committed(session.sid)).toEqual(afterStep2);
+        console.log(
+          `UV_EXEC_029_DEV_2_REBOOK_${state.toUpperCase()}=${JSON.stringify({
+            step1: step1?.error_message,
+            step2: step2.error_message,
+            before: beforeStep2,
+            after: afterStep2,
+          })}`,
+        );
+      },
+      60_000,
+    );
   },
 );

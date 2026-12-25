@@ -333,6 +333,13 @@ export class VoiceConfirmationService {
     private readonly policy: VoicePolicyService = new VoicePolicyService(),
   ) {}
 
+  /**
+   * The read runs inside its own savepoint. A failed statement aborts the
+   * whole PostgreSQL transaction, so swallowing the error alone would leave
+   * every later write failing with "current transaction is aborted" and lose
+   * the durable replacement-failure record after the original was cancelled.
+   * RELEASE keeps the FOR SHARE locks until the confirmation commits.
+   */
   private async checkConfirmationKillSwitch(
     tx: VoiceQueryExecutor,
     session: VoiceSessionRecord,
@@ -343,57 +350,62 @@ export class VoiceConfirmationService {
     ) {
       return { allowed: false };
     }
+    await tx.query("SAVEPOINT voice_kill_switch_check");
     try {
-      const lineId = session.lineBindingId?.trim();
-      if (!lineId) {
-        return { allowed: false };
-      }
-      const scope = await this.repository.findResourceScopeById(
-        session.resourceScopeId,
-        tx,
-      );
-      const lineResult = await tx.query<{
-        line_binding_id: unknown;
-        dnis: unknown;
-        brand_id: unknown;
-      }>(
-        `SELECT line_binding_id, dnis, brand_id
-         FROM voice.line_binding
-         WHERE line_binding_id = $1 FOR SHARE`,
-        [lineId],
-      );
-      const lineRow = lineResult.rows[0];
-      if (!lineRow) {
-        return { allowed: false };
-      }
-      const dnis =
-        typeof lineRow.dnis === "string" && lineRow.dnis.trim()
-          ? lineRow.dnis.trim()
-          : "";
-      const lineBrandId =
-        typeof lineRow.brand_id === "string" && lineRow.brand_id.trim()
-          ? lineRow.brand_id.trim()
-          : "";
-      const scopeBrandId =
-        typeof scope?.brandId === "string" && scope.brandId.trim()
-          ? scope.brandId.trim()
-          : "";
-      if (!dnis || (!scopeBrandId && !lineBrandId)) {
-        return { allowed: false };
-      }
-      if (scopeBrandId && lineBrandId && scopeBrandId !== lineBrandId) {
-        return { allowed: false };
-      }
-      const brandId = scopeBrandId || lineBrandId;
-      await this.policy.assertCommandMutationAllowed(tx, {
-        brandId,
-        lineId,
-        dnis,
-      });
-      return { allowed: true };
+      const allowed = await this.readConfirmationKillSwitch(tx, session);
+      await tx.query("RELEASE SAVEPOINT voice_kill_switch_check");
+      return { allowed };
     } catch {
+      await tx.query("ROLLBACK TO SAVEPOINT voice_kill_switch_check");
+      await tx.query("RELEASE SAVEPOINT voice_kill_switch_check");
       return { allowed: false };
     }
+  }
+
+  // Throws when a switch is active or its state cannot be read.
+  private async readConfirmationKillSwitch(
+    tx: VoiceQueryExecutor,
+    session: VoiceSessionRecord,
+  ): Promise<boolean> {
+    const lineId = session.lineBindingId?.trim();
+    if (!lineId) return false;
+    const scope = await this.repository.findResourceScopeById(
+      session.resourceScopeId,
+      tx,
+    );
+    const lineResult = await tx.query<{
+      line_binding_id: unknown;
+      dnis: unknown;
+      brand_id: unknown;
+    }>(
+      `SELECT line_binding_id, dnis, brand_id
+       FROM voice.line_binding
+       WHERE line_binding_id = $1 FOR SHARE`,
+      [lineId],
+    );
+    const lineRow = lineResult.rows[0];
+    if (!lineRow) return false;
+    const dnis =
+      typeof lineRow.dnis === "string" && lineRow.dnis.trim()
+        ? lineRow.dnis.trim()
+        : "";
+    const lineBrandId =
+      typeof lineRow.brand_id === "string" && lineRow.brand_id.trim()
+        ? lineRow.brand_id.trim()
+        : "";
+    const scopeBrandId =
+      typeof scope?.brandId === "string" && scope.brandId.trim()
+        ? scope.brandId.trim()
+        : "";
+    if (!dnis || (!scopeBrandId && !lineBrandId)) return false;
+    if (scopeBrandId && lineBrandId && scopeBrandId !== lineBrandId)
+      return false;
+    await this.policy.assertCommandMutationAllowed(tx, {
+      brandId: scopeBrandId || lineBrandId,
+      lineId,
+      dnis,
+    });
+    return true;
   }
 
   private async authority(credential: string, fence: ConfirmationFence) {
