@@ -28,17 +28,30 @@ import {
   assertReservedRecipientNotAllowed,
   evaluateDownloadResponse,
   foreignDownloads,
+  newCrossTenantEvidence,
   newEvidence,
   observeAndEvaluateDownload,
+  openEmptyInvoicesPage,
   openInvoicePage,
+  readCrossTenantConfig,
   readInvoiceApiResponse,
   readSpecConfig,
+  runCrossTenantCheck,
   runInvoiceMailPreflight,
   runReadOnlyPreflight,
   watchTraffic,
 } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
 import { observeInvoiceMailbox } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-mailbox-adapter";
-import { NON_ALLOWLISTED_RECIPIENT } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
+import {
+  NON_ALLOWLISTED_RECIPIENT,
+  SECOND_TENANT,
+} from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
+import { liveOrigin } from "../../../e2e/agency-portal-business/shared-dev-password-journey-live";
+import {
+  SECOND_TENANT_ID,
+  SECOND_TENANT_MEMBER,
+  SECOND_TENANT_SESSION_ENV,
+} from "../../../e2e/shared-dev-second-tenant/second-tenant-session";
 
 const TENANT = "10000000-0000-0000-0000-000000000201";
 const SECOND = "20000000-0000-0000-0000-000000000777";
@@ -56,11 +69,7 @@ const ENV: Record<string, string | undefined> = {
   DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN: "FAKE-VIEWER",
   DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT: "fake-box+approve@drts-unit.com",
   DRTS_LIVE_INVOICE_MAIL_INVOICE_ID: "invoice",
-  DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: SECOND,
-  DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID:
-    "20000000-0000-0000-0000-000000000901",
-  DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_TOKEN: "FAKE-SECOND",
-  DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID: "second-invoice",
+  SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: "FAKE-SECOND",
   DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST:
     " Fake-Box+Approve@drts-unit.com ,,other.org",
 };
@@ -70,72 +79,102 @@ describe("the browser run", () => {
   // using import.meta anywhere in the imports makes Playwright report "No tests
   // found", and an output directory outside the checkout stops the worker on a
   // hosted runner, where the folders above the checkout are not writable.
-  it("starts with the workflow's own command and writes only inside the checkout", () => {
-    const repository = resolve(__dirname, "../../../..");
-    const command = readFileSync(
-      join(repository, ".github/workflows/live-invoice-mail-acceptance.yml"),
-      "utf8",
-    ).match(/pnpm exec playwright (test .+) 2>&1/)![1]!;
-    const root = mkdtempSync(join(tmpdir(), "invoice-mail-run-"));
-    try {
-      // As deep below the read-only folder as a hosted checkout is below /home.
-      const checkout = join(root, "runner/work/project/project");
-      const artifacts = join(
-        checkout,
-        ".artifacts/live-invoice-mail-acceptance",
-      );
-      mkdirSync(artifacts, { recursive: true });
-      const copied = [
-        "package.json",
-        "playwright.live-invoice-mail.config.ts",
-        ...["invoice-mail-20261007", "mail-001", "map-001"].map(
-          (name) => `tests/e2e/system-remediation/sr-live-${name}`,
-        ),
-      ];
-      for (const name of copied)
-        cpSync(join(repository, name), join(checkout, name), {
-          recursive: true,
-        });
-      symlinkSync(
-        join(repository, "node_modules"),
-        join(checkout, "node_modules"),
-      );
-      // Playwright empties its output directory first.
-      const earlier = join(artifacts, "evidence-bootstrap.json");
-      writeFileSync(earlier, "from the step before");
-      chmodSync(root, 0o555);
+  // Each command runs its own test only: with both, the first would need the
+  // second tenant's login, and the second would overwrite the mail evidence.
+  it.each([
+    [0, "evidence-mail.json", "genuine invoice mail provider inbox"],
+    [1, "evidence-cross-tenant.json", "another tenant finds neither"],
+  ])(
+    "starts with the workflow's own command %i and writes only inside the checkout",
+    (index, written, title) => {
+      const repository = resolve(__dirname, "../../../..");
+      const commands = [
+        ...readFileSync(
+          join(
+            repository,
+            ".github/workflows/live-invoice-mail-acceptance.yml",
+          ),
+          "utf8",
+        ).matchAll(/pnpm exec playwright (test .+) 2>&1/g),
+      ].map((found) => found[1]!);
+      expect(commands).toHaveLength(2);
+      const command = commands[index]!;
+      const root = mkdtempSync(join(tmpdir(), "invoice-mail-run-"));
+      try {
+        // As deep below the read-only folder as a hosted checkout is below /home.
+        const checkout = join(root, "runner/work/project/project");
+        const artifacts = join(
+          checkout,
+          ".artifacts/live-invoice-mail-acceptance",
+        );
+        mkdirSync(artifacts, { recursive: true });
+        const copied = [
+          "package.json",
+          "playwright.live-invoice-mail.config.ts",
+          ...["invoice-mail-20261007", "mail-001", "map-001"].map(
+            (name) => `tests/e2e/system-remediation/sr-live-${name}`,
+          ),
+        ];
+        for (const name of copied)
+          cpSync(join(repository, name), join(checkout, name), {
+            recursive: true,
+          });
+        symlinkSync(
+          join(repository, "node_modules"),
+          join(checkout, "node_modules"),
+        );
+        // Playwright empties its output directory first.
+        const earlier = [
+          "evidence-bootstrap.json",
+          "evidence-mail.json",
+          "evidence-cross-tenant.json",
+        ].filter((name) => name !== written);
+        for (const name of earlier)
+          writeFileSync(join(artifacts, name), "from the step before");
+        chmodSync(root, 0o555);
 
-      const result = spawnSync(
-        join(checkout, "node_modules/.bin/playwright"),
-        command.split(" "),
-        {
-          cwd: checkout,
-          encoding: "utf8",
-          // No settings and no browser: the worker starts, the test fails.
-          env: {
-            PATH: process.env.PATH,
-            PLAYWRIGHT_BROWSERS_PATH: join(root, "none"),
+        const result = spawnSync(
+          join(checkout, "node_modules/.bin/playwright"),
+          command.split(" "),
+          {
+            cwd: checkout,
+            encoding: "utf8",
+            // No settings and no browser: the worker starts, the test fails.
+            env: {
+              PATH: process.env.PATH,
+              PLAYWRIGHT_BROWSERS_PATH: join(root, "none"),
+            },
           },
-        },
-      );
-      const output = result.stdout + result.stderr;
-      expect(output).not.toContain("EACCES");
-      expect(output).toContain("Running 1 test using 1 worker");
-      expect(output).toContain("1 failed");
-      expect(result.status).toBe(1);
-      // Written by the spec's own afterAll, so the worker did run it.
-      expect(
-        JSON.parse(readFileSync(join(artifacts, "evidence-mail.json"), "utf8")),
-      ).toMatchObject({ status: "failed", httpCalls: [] });
-      expect(readFileSync(earlier, "utf8")).toBe("from the step before");
-      // Nothing was written beside the checkout, at any level.
-      for (const folder of ["", "runner", "runner/work", "runner/work/project"])
-        expect(readdirSync(join(root, folder)), folder).toHaveLength(1);
-    } finally {
-      chmodSync(root, 0o755);
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 60_000);
+        );
+        const output = result.stdout + result.stderr;
+        expect(output).not.toContain("EACCES");
+        expect(output).toContain("Running 1 test using 1 worker");
+        expect(output).toContain("1 failed");
+        expect(output).toContain(title);
+        expect(result.status).toBe(1);
+        // Written by the spec's own afterAll, so the worker did run it.
+        expect(
+          JSON.parse(readFileSync(join(artifacts, written), "utf8")),
+        ).toMatchObject({ status: "failed", httpCalls: [] });
+        for (const name of earlier)
+          expect(readFileSync(join(artifacts, name), "utf8")).toBe(
+            "from the step before",
+          );
+        // Nothing was written beside the checkout, at any level.
+        for (const folder of [
+          "",
+          "runner",
+          "runner/work",
+          "runner/work/project",
+        ])
+          expect(readdirSync(join(root, folder)), folder).toHaveLength(1);
+      } finally {
+        chmodSync(root, 0o755);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 });
 
 describe("invoice mail API wire responses", () => {
@@ -168,7 +207,7 @@ describe("invoice mail API wire responses", () => {
 });
 
 describe("what the browser run takes from bootstrap", () => {
-  it("reads the prepared identifiers and both tenants", () => {
+  it("reads the prepared identifiers and nothing about another tenant", () => {
     expect(readSpecConfig(ENV)).toMatchObject({
       apiOrigin: "https://api.drts-unit.com",
       portalOrigin: "https://portal.drts-unit.com",
@@ -177,13 +216,8 @@ describe("what the browser run takes from bootstrap", () => {
       billingStatePath:
         "/runner-temp/live-invoice-mail-private/billing-profile.json",
       allowlist: ["fake-box+approve@drts-unit.com", "other.org"],
-      missingInputs: [],
-      secondTenant: {
-        tenantId: SECOND,
-        token: "FAKE-SECOND",
-        invoiceId: "second-invoice",
-      },
     });
+    expect(JSON.stringify(readSpecConfig(ENV))).not.toContain("FAKE-SECOND");
   });
 
   it("needs this card's own authorization", () => {
@@ -211,17 +245,62 @@ describe("what the browser run takes from bootstrap", () => {
       "Bootstrap did not provide: DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN, DRTS_LIVE_INVOICE_MAIL_INVOICE_ID",
     );
   });
+});
 
-  it("lists the missing second tenant inputs instead of inventing a tenant", () => {
-    const config = readSpecConfig({
-      ...ENV,
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: "",
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_TOKEN: undefined,
+describe("what the cross-tenant run takes from the second tenant command", () => {
+  it("knows the tenant, role and variable under the command's own names", () => {
+    expect(SECOND_TENANT).toEqual({
+      tenantId: SECOND_TENANT_ID,
+      roleCode: SECOND_TENANT_MEMBER.roleCode,
+      sessionVariable: SECOND_TENANT_SESSION_ENV,
     });
-    expect(config.secondTenant).toBeNull();
-    expect(config.missingInputs).toEqual([
-      "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID",
-    ]);
+  });
+
+  it("is given identity tokens for the two origins the command talks to", () => {
+    const workflow = readFileSync(
+      resolve(
+        __dirname,
+        "../../../../.github/workflows/live-invoice-mail-acceptance.yml",
+      ),
+      "utf8",
+    );
+    for (const service of ["api", "admin"] as const)
+      expect(
+        new RegExp(
+          `id: id_token_second_tenant_${service}\\n[^]*?id_token_audience: (\\S+)`,
+        ).exec(workflow)?.[1],
+      ).toBe(liveOrigin(service));
+  });
+
+  it("reads the lent login and bootstrap's invoice, and needs no other session", () => {
+    expect(
+      readCrossTenantConfig({
+        ...ENV,
+        DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN: undefined,
+        DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN: undefined,
+      }),
+    ).toEqual({
+      candidateSha: ENV.DRTS_CANDIDATE_SHA,
+      portalOrigin: "https://portal.drts-unit.com",
+      invoiceId: "invoice",
+      token: "FAKE-SECOND",
+    });
+  });
+
+  it.each([
+    ["DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED", ""],
+    ["DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", undefined],
+    ["SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT", ""],
+    ["DRTS_LIVE_MAIL_TEST_TENANT_ID", SECOND_TENANT_ID],
+  ])("stops without a usable %s and quotes no value", (name, value) => {
+    let message = "";
+    try {
+      readCrossTenantConfig({ ...ENV, [name]: value });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).not.toBe("");
+    expect(message).not.toContain("FAKE-");
   });
 });
 
@@ -418,7 +497,7 @@ describe("foreign download links", () => {
 });
 
 describe("page observation", () => {
-  it("counts every POST except the reads seen while the page loaded", () => {
+  it("counts every write except the reads seen while the page loaded", () => {
     let listener!: (request: any) => void;
     const page = {
       on: vi.fn((_, found) => void (listener = found)),
@@ -441,7 +520,10 @@ describe("page observation", () => {
     request("POST", "send");
     request("POST");
     expect(mutations()).toBe(3);
-    expect(traffic.urls).toHaveLength(7);
+    for (const method of ["PUT", "PATCH", "DELETE"]) request(method);
+    for (const method of ["HEAD", "OPTIONS"]) request(method);
+    expect(mutations()).toBe(6);
+    expect(traffic.urls).toHaveLength(12);
     traffic.stop();
     expect(page.off).toHaveBeenCalledWith("request", listener);
   });
@@ -500,6 +582,401 @@ describe("page observation", () => {
         "a",
       ),
     ).rejects.toThrow();
+  });
+});
+
+describe("another tenant's view of the invoice", () => {
+  const crossTenant = readCrossTenantConfig({
+    ...ENV,
+    DRTS_LIVE_INVOICE_MAIL_INVOICE_ID:
+      "invoice-30000000-0000-0000-0000-000000000001",
+  });
+  const FOREIGN = crossTenant.invoiceId;
+  const NO_INVOICES = "No invoices. Code: tenant_invoice_not_provisioned";
+  type Answer = { status?: number; sha?: string; body?: unknown };
+  /** What the page shows for one address; `asked` is the invoice in it. */
+  type Shown = {
+    status?: number;
+    sha?: string;
+    text?: string;
+    source?: string;
+    links?: string[];
+    selected?: string;
+    requests?: { method: string; url?: string; action?: string }[];
+  };
+  interface Portal {
+    session: Answer;
+    list: Answer;
+    direct: Answer;
+    shows: (asked: string | null) => Shown;
+  }
+  const answers = (data: unknown) => ({ body: deepToSnakeCase({ data }) });
+  const identity = {
+    realm: "tenant",
+    tenantId: SECOND_TENANT_ID,
+    roles: ["tenant_viewer"],
+    scopes: ["tenant:billing:read"],
+  };
+  const signedIn = (change: object = {}, active = true) =>
+    answers({ active, identity: { ...identity, ...change } });
+  const invoices = (...ids: string[]) =>
+    answers({
+      items: ids.map((invoiceId) => ({
+        tenantId: SECOND_TENANT_ID,
+        invoiceId,
+      })),
+    });
+  const signedLink = (id: string) =>
+    `/downloads/tenant-invoice/${id}?expires_at=${new Date(Date.now() + 600_000).toISOString()}`;
+  const empty = (change: Shown = {}): Shown => ({
+    text: NO_INVOICES,
+    links: ["/bookings"],
+    ...change,
+  });
+  /** The product's page falls back to the tenant's own newest invoice. */
+  const withOwn = (change: Shown = {}): Shown => ({
+    text: "own-1",
+    selected: "own-1",
+    links: ["/bookings", "/invoices?invoiceId=own-1", signedLink("own-1")],
+    requests: [{ method: "POST", action: "read-deliveries" }],
+    ...change,
+  });
+  const emptyPortal: Portal = {
+    session: signedIn(),
+    list: invoices(),
+    direct: { status: 404, body: { error: { code: "NOT_FOUND" } } },
+    shows: () => empty(),
+  };
+  const portalWithInvoices: Portal = {
+    ...emptyPortal,
+    list: invoices("own-1", "own-2"),
+    shows: () => withOwn(),
+  };
+
+  const check = async (portal: Portal) => {
+    const visited: string[] = [];
+    const reads: string[] = [];
+    let listener: ((request: any) => void) | undefined;
+    let shown: Shown = {};
+    const headers = (sha = crossTenant.candidateSha) => ({
+      "x-drts-candidate-sha": sha,
+    });
+    const send = (method: string, url: string, action?: string) =>
+      listener?.({
+        url: () => url,
+        method: () => method,
+        headers: () => (action ? { "next-action": action } : {}),
+      });
+    const page = {
+      on: (_: string, found: typeof listener) => void (listener = found),
+      off: () => void (listener = undefined),
+      waitForTimeout: async () => {},
+      request: {
+        get: async (url: string) => {
+          const { pathname } = new URL(url);
+          reads.push(pathname);
+          const answer =
+            pathname === "/api/auth/session"
+              ? portal.session
+              : pathname === "/control-plane-proxy/tenant/invoices"
+                ? portal.list
+                : portal.direct;
+          return {
+            status: () => answer.status ?? 200,
+            headers: () => headers(answer.sha),
+            json: async () => {
+              if (answer.body === undefined) throw new Error("not JSON");
+              return answer.body;
+            },
+          };
+        },
+      },
+      goto: async (url: string) => {
+        visited.push(url.replace(crossTenant.portalOrigin, ""));
+        shown = portal.shows(new URL(url).searchParams.get("invoiceId"));
+        send("GET", url);
+        for (const { method, url: to, action } of shown.requests ?? [])
+          send(method, to ?? url, action);
+        return {
+          status: () => shown.status ?? 200,
+          headers: () => headers(shown.sha),
+        };
+      },
+      content: async () =>
+        shown.source ?? `${shown.text} ${shown.links?.join(" ")}`,
+      getByText: (text: string) => ({
+        count: async () => Number(shown.text?.includes(text) ?? false),
+      }),
+      locator: (selector: string) => ({
+        innerText: async () => shown.text ?? "",
+        getAttribute: async () =>
+          shown.selected ? signedLink(shown.selected) : null,
+        count: async () =>
+          Number(selector.startsWith("dl") && !!shown.selected),
+        evaluateAll: async () => shown.links ?? [],
+      }),
+    };
+    const evidence = newCrossTenantEvidence({ ...ENV, GITHUB_RUN_ID: "42" });
+    const failure = await runCrossTenantCheck(
+      page as any,
+      crossTenant,
+      evidence,
+    ).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const call = (path: string) =>
+      evidence.httpCalls.find((item) => item.path === path);
+    return { evidence, failure, visited, reads, call };
+  };
+
+  it("passes for a tenant without invoices, whose page says so both times", async () => {
+    for (const code of ["not_provisioned", "no_data"]) {
+      const { evidence, failure, visited, reads, call } = await check({
+        ...emptyPortal,
+        shows: () => empty({ text: `Code: tenant_invoice_${code}` }),
+      });
+      expect(failure).toBeNull();
+      expect(visited).toEqual(["/invoices", `/invoices?invoiceId=${FOREIGN}`]);
+      expect(reads).toEqual([
+        "/api/auth/session",
+        "/control-plane-proxy/tenant/invoices",
+        `/control-plane-proxy/tenant/invoices/${FOREIGN}`,
+      ]);
+      expect(evidence).toMatchObject({
+        candidateSha: crossTenant.candidateSha,
+        runId: "42",
+        errors: [],
+      });
+      expect(call("cross_tenant_session")).toMatchObject({
+        status: 200,
+        served_sha: crossTenant.candidateSha,
+        active: true,
+        tenant_id: SECOND_TENANT_ID,
+        roles: ["tenant_viewer"],
+        billing_read: true,
+      });
+      expect(call("cross_tenant_invoice_list")).toMatchObject({
+        status: 200,
+        own_only: true,
+        tenant_invoice_ids: [],
+      });
+      expect(call("wrong_tenant_portal")).toMatchObject({
+        status: 404,
+        error_code: "NOT_FOUND",
+        ui_isolated: true,
+        page_states: [`tenant_invoice_${code}`, `tenant_invoice_${code}`],
+        selected_identity: null,
+        forbidden_resource: FOREIGN,
+        mutation_count: 0,
+        download_ids: [],
+        foreign_download_count: 0,
+      });
+      expect(JSON.stringify(evidence)).not.toContain("FAKE-");
+    }
+  });
+
+  it("passes for a tenant with invoices of its own, and its mail readback", async () => {
+    const { failure, visited, call } = await check(portalWithInvoices);
+    expect(failure).toBeNull();
+    expect(visited).toEqual([
+      "/invoices?invoiceId=own-1",
+      `/invoices?invoiceId=${FOREIGN}`,
+    ]);
+    expect(call("wrong_tenant_portal")).toMatchObject({
+      page_states: ["invoice", "invoice"],
+      selected_identity: "own-1",
+      mutation_count: 0,
+      tenant_invoice_ids: ["own-1", "own-2"],
+      download_ids: ["own-1"],
+      foreign_download_count: 0,
+    });
+  });
+
+  it.each<[string, Partial<Portal>]>([
+    ["no session", { session: { status: 401 } }],
+    ["an ended session", { session: signedIn({}, false) }],
+    ["the primary tenant's login", { session: signedIn({ tenantId: TENANT }) }],
+    [
+      "another role",
+      { session: signedIn({ roles: ["tenant_viewer", "tenant_admin"] }) },
+    ],
+    ["no right to read invoices", { session: signedIn({ scopes: [] }) }],
+    ["no identity", { session: answers({ active: true }) }],
+    [
+      "a session read from another version",
+      { session: { ...signedIn(), sha: "b".repeat(40) } },
+    ],
+    ["a refused list", { list: { status: 403 } }],
+    ["a list without items", { list: answers({}) }],
+    [
+      "a foreign invoice in the list",
+      { list: answers({ items: [{ tenantId: TENANT, invoiceId: "x" }] }) },
+    ],
+    [
+      "a list from another version",
+      { list: { ...invoices(), sha: "b".repeat(40) } },
+    ],
+  ])("opens no page with %s", async (_, change) => {
+    const { failure, visited, call } = await check({
+      ...emptyPortal,
+      ...change,
+    });
+    expect(failure).not.toBeNull();
+    expect(visited).toEqual([]);
+    expect(call("wrong_tenant_portal")).toBeUndefined();
+  });
+
+  /** Only the second page, where the foreign invoice was asked for. */
+  const onAsking =
+    (usual: () => Shown, change: Shown) => (asked: string | null) =>
+      asked === FOREIGN ? { ...usual(), ...change } : usual();
+
+  it.each<[string, Partial<Portal>, object?]>([
+    [
+      "the invoice is served",
+      { direct: answers({ tenantId: TENANT, invoiceId: FOREIGN }) },
+      { status: 200 },
+    ],
+    [
+      "the invoice is refused in another way",
+      { direct: { status: 403, body: { error: { code: "FORBIDDEN" } } } },
+      { status: 403 },
+    ],
+    [
+      "the console itself, not the API, answers 404",
+      {
+        direct: {
+          status: 404,
+          body: { error: "TENANT_CONSOLE_PROXY_PATH_NOT_ALLOWED" },
+        },
+      },
+      { error_code: null },
+    ],
+    ["the 404 is no API answer", { direct: { status: 404 } }],
+    [
+      "another version answers the 404",
+      { direct: { ...emptyPortal.direct, sha: "b".repeat(40) } },
+    ],
+    [
+      "the page shows the invoice number",
+      { shows: onAsking(empty, { text: `${NO_INVOICES} ${FOREIGN}` }) },
+      { ui_isolated: false },
+    ],
+    [
+      "the page links to it",
+      { shows: onAsking(empty, { links: [`/invoices?invoiceId=${FOREIGN}`] }) },
+      { ui_isolated: false },
+    ],
+    [
+      "the page offers its download",
+      { shows: onAsking(empty, { links: [signedLink(FOREIGN)] }) },
+      { foreign_download_count: 1 },
+    ],
+    [
+      "the page's source names it before anyone asked",
+      { shows: () => empty({ source: `<i hidden>${FOREIGN}</i>` }) },
+      { ui_isolated: false },
+    ],
+    [
+      "the page loads a foreign download",
+      {
+        shows: onAsking(empty, {
+          requests: [
+            {
+              method: "GET",
+              url: `https://portal.drts-unit.com${signedLink(FOREIGN)}`,
+            },
+          ],
+        }),
+      },
+      { foreign_download_count: 1 },
+    ],
+    [
+      "the empty page writes on its first load",
+      {
+        shows: (asked) =>
+          asked
+            ? empty()
+            : empty({ requests: [{ method: "POST", action: "any" }] }),
+      },
+      { mutation_count: 1 },
+    ],
+    [
+      "the page sends when the invoice is asked for",
+      {
+        shows: onAsking(empty, {
+          requests: [{ method: "PUT" }, { method: "POST" }],
+        }),
+      },
+      { mutation_count: 2 },
+    ],
+  ])("fails when %s", async (_, change, recorded = {}) => {
+    const { failure, call } = await check({ ...emptyPortal, ...change });
+    expect(failure).not.toBeNull();
+    // The evidence says what was seen, also when it was wrong.
+    expect(call("wrong_tenant_portal")).toMatchObject(recorded);
+  });
+
+  it.each<[string, Shown]>([
+    ["shows a load error instead", { text: "Invoices could not be loaded." }],
+    [
+      "only hides invoices behind a filter",
+      { text: "Code: tenant_invoice_filtered_empty" },
+    ],
+    ["is the login page", { text: "Sign in" }],
+    ["shows an invoice after all", empty({ selected: "own-1" })],
+    ["belongs to another version", empty({ sha: "b".repeat(40) })],
+    ["fails", empty({ status: 500 })],
+  ])("does not take a page for an empty one when it %s", async (_, shown) => {
+    for (const shows of [
+      () => shown,
+      onAsking(empty, { ...empty(), ...shown }),
+    ]) {
+      const { failure, call } = await check({ ...emptyPortal, shows });
+      expect(failure).not.toBeNull();
+      expect(call("wrong_tenant_portal")).toBeUndefined();
+    }
+  });
+
+  it.each<[string, Shown]>([
+    [
+      "selects the foreign invoice",
+      { selected: FOREIGN, links: [signedLink(FOREIGN)] },
+    ],
+    [
+      "sends something other than its readback",
+      { requests: [{ method: "POST", action: "send-mail" }] },
+    ],
+  ])("fails for a tenant with invoices when the page %s", async (_, change) => {
+    const { failure } = await check({
+      ...portalWithInvoices,
+      shows: onAsking(withOwn, change),
+    });
+    expect(failure).not.toBeNull();
+  });
+
+  it("opens the plain page unless an invoice is asked for", async () => {
+    const goto = vi.fn<(url: string) => Promise<unknown>>(async () => ({
+      status: () => 200,
+      headers: () => ({ "x-drts-candidate-sha": crossTenant.candidateSha }),
+    }));
+    const page = {
+      goto,
+      locator: () => ({
+        innerText: async () => NO_INVOICES,
+        count: async () => 0,
+        evaluateAll: async () => ["/bookings"],
+      }),
+    };
+    expect(await openEmptyInvoicesPage(page as any, crossTenant)).toEqual({
+      state: "tenant_invoice_not_provisioned",
+      selectedInvoiceId: null,
+      hrefs: ["/bookings"],
+    });
+    expect(goto.mock.calls[0]![0]).toBe(
+      "https://portal.drts-unit.com/invoices",
+    );
   });
 });
 

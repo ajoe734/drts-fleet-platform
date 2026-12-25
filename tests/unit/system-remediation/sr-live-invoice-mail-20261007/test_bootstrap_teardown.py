@@ -1,5 +1,10 @@
 """The hosted workflow gives preparation and cleanup what they need, always."""
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -9,9 +14,12 @@ FLOW = REPO / 'tests/e2e/system-remediation/sr-live-invoice-mail-20261007'
 TEXT = (WORKFLOWS / 'live-invoice-mail-acceptance.yml').read_text()
 MAIL_TEXT = (WORKFLOWS / 'live-mail-acceptance.yml').read_text()
 
+SECOND_TENANT_TOOL = 'tests/e2e/shared-dev-second-tenant/second-tenant-session.ts'
+# The mailbox alias and the dedicated tenant of the cross-tenant check.
+SECOND_TENANT_GROUP = 'shared-dev-password-journey'
+
 # Everything a person still has to provide; all other values are prepared.
-OWN_VARIABLES = {'DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED', 'DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID',
-                 'DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID'}
+OWN_VARIABLES = {'DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED'}
 SHARED_VARIABLES = {'DRTS_LIVE_MAIL_API_ORIGIN', 'DRTS_LIVE_MAIL_ALLOWED_TARGETS', 'DRTS_LIVE_MAIL_TEST_TENANT_ID',
                     'DRTS_LIVE_MAIL_TENANT_ACTOR_ID', 'DEV_TENANT_CONSOLE_ORIGIN', 'DEV_GCP_PROJECT_ID',
                     'DEV_GCP_REGION'}
@@ -41,18 +49,44 @@ def limit(text):
     return int(re.search(r'(?m)^ +timeout-minutes: (\d+)$', text)[1])
 
 
-def group(text):
-    return re.search(r'(?m)^concurrency:\n  group: (\S+)\n  cancel-in-progress: (\S+)$', without_comments(text)).groups()
+def groups(text):
+    """Every concurrency group of a workflow, at both levels, with its rule."""
+    found = re.findall(r'(?m)^( *)concurrency:\n\1  group: (.+)\n\1  cancel-in-progress: (\S+)$', without_comments(text))
+    if len(found) != len(re.findall(r'(?m)^ *concurrency:', without_comments(text))):
+        raise AssertionError('unreadable concurrency')
+    return [(name, cancel) for _, name, cancel in found]
+
+
+def names():
+    return [re.match(r'(?:name|uses): ([^\n]+)', item)[1] for item in parts()[1]]
 
 
 class WorkflowContractTest(unittest.TestCase):
-    def test_never_runs_beside_the_mail_acceptance(self):
-        """Both use the one mailbox and the one +approve account."""
-        self.assertEqual(group(TEXT), group(MAIL_TEXT))
-        self.assertEqual(group(TEXT)[1], 'false')
-        self.assertNotIn('${{', group(TEXT)[0])
+    def test_never_runs_beside_another_user_of_its_accounts(self):
+        """The mail acceptance: the +approve account. The two others: the
+        +pwd-tenant alias, and with it the second tenant's one account."""
+        self.assertEqual(groups(TEXT), [('live-mail-authorized-aliases', 'false'), (SECOND_TENANT_GROUP, 'false')])
+        self.assertEqual(groups(MAIL_TEXT), [('live-mail-authorized-aliases', 'false')])
+        journey = groups((WORKFLOWS / 'shared-dev-password-journey.yml').read_text())
+        self.assertEqual(journey, [(SECOND_TENANT_GROUP, 'false')])
+        documents = groups((WORKFLOWS / 'live-document-acceptance.yml').read_text())
+        self.assertEqual([cancel for _, cancel in documents], ['false'])
+        # Its live mode is the one with a target origin; other modes sign in nowhere.
+        self.assertRegex(documents[0][0], r"^\$\{\{ github\.event\.inputs\.live_target_origin != '' && '"
+                         + SECOND_TENANT_GROUP + "' \\|\\| ")
 
-    def test_needs_only_its_authorization_and_the_second_tenant(self):
+    def test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them(self):
+        """Two workflows that take both groups in turn could wait for each other."""
+        for path in sorted(WORKFLOWS.glob('*.yml')):
+            if path.name == 'live-invoice-mail-acceptance.yml':
+                continue
+            text = without_comments(path.read_text())
+            with self.subTest(workflow=path.name):
+                self.assertFalse('live-mail-authorized-aliases' in text and SECOND_TENANT_GROUP in text)
+                if SECOND_TENANT_TOOL in text:
+                    self.assertIn(SECOND_TENANT_GROUP, text)
+
+    def test_needs_only_its_authorization_from_a_person(self):
         self.assertEqual(set(re.findall(r'vars\.(\w+)', TEXT)), OWN_VARIABLES | SHARED_VARIABLES)
         for name in SHARED_VARIABLES - {'DEV_TENANT_CONSOLE_ORIGIN'}:
             self.assertIn(f'{name}: ${{{{ vars.{name} }}}}', MAIL_TEXT)
@@ -68,8 +102,7 @@ class WorkflowContractTest(unittest.TestCase):
         used = set(re.findall(r'\b(?:DRTS_LIVE_INVOICE_MAIL|DEV)_[A-Z_]+[A-Z]\b', code))
         # Exported by an earlier step of the same run.
         prepared = {f'DRTS_LIVE_INVOICE_MAIL_{name}' for name in (
-            'ROLE_SESSION_TOKEN', 'READ_ONLY_TOKEN', 'SECOND_TENANT_TOKEN', 'AUTHORIZED_RECIPIENT', 'INVOICE_ID',
-            'SECOND_TENANT_INVOICE_ID', 'EFFECTIVE_ALLOWLIST')}
+            'ROLE_SESSION_TOKEN', 'READ_ONLY_TOKEN', 'AUTHORIZED_RECIPIENT', 'INVOICE_ID', 'EFFECTIVE_ALLOWLIST')}
         given = set(re.findall(r'(?m)^ +(\w+): ', without_comments(TEXT)))
         self.assertEqual(used - prepared - given, set())
         self.assertEqual({name for name in given if name.startswith('DRTS_LIVE_INVOICE_MAIL')} - used, set())
@@ -81,7 +114,8 @@ class WorkflowContractTest(unittest.TestCase):
         for name in ('+invoice', 'NON_ALLOWLISTED_TENANT', 'NON_ALLOWLISTED_INVOICE', 'NON_ALLOWLISTED_ACTOR',
                      'NON_ALLOWLISTED_TOKEN', 'READ_ONLY_TENANT', 'READ_ONLY_INVOICE', 'READ_ONLY_ACTOR',
                      'READ_ONLY_RECIPIENT', 'TEST_INVOICE_ID', 'INVOICE_MAIL_PORTAL_ORIGIN', 'INVOICE_MAIL_API_ORIGIN',
-                     'INVOICE_MAIL_ALLOWED_TARGETS', 'INVOICE_MAIL_TEST_TENANT_ID', 'INVOICE_MAIL_TENANT_ACTOR_ID'):
+                     'INVOICE_MAIL_ALLOWED_TARGETS', 'INVOICE_MAIL_TEST_TENANT_ID', 'INVOICE_MAIL_TENANT_ACTOR_ID',
+                     'INVOICE_MAIL_SECOND_TENANT', 'second_tenant_invoice"', 'missing_inputs', 'missingInputs'):
             with self.subTest(name=name):
                 self.assertNotIn(name, code)
 
@@ -104,20 +138,76 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertLess(position('sessions'), position('runner'))
         self.assertLess(position('runner'), position('teardown'))
 
-    def test_a_hanging_step_leaves_time_for_the_cleanup(self):
-        limits = [limit(step(name)) for name in ('sessions', 'runner', 'teardown')]
+    def test_the_second_login_is_closed_whatever_happens(self):
+        cleanup = step('cross_tenant_cleanup')
+        self.assertIn("        if: always() && steps.install.outcome == 'success'\n", cleanup)
+        self.assertIn(f'        run: node --import tsx {SECOND_TENANT_TOOL} cleanup\n', cleanup)
+        # The primary tenant is restored first: its cleanup never waits for this.
+        self.assertEqual([position('teardown') + 1, position('cross_tenant') + 1],
+                         [position('cross_tenant'), position('cross_tenant_cleanup')])
+        # Without a condition of its own it is skipped after a failure, so that
+        # a cancelled run has cleanups left to do and nothing else.
+        self.assertNotIn('        if:', step('cross_tenant'))
+
+    def test_the_second_login_comes_from_the_shared_command_only(self):
+        """Its tokens go nowhere else; spec-guards.test.ts compares the audiences."""
+        check, cleanup = step('cross_tenant'), step('cross_tenant_cleanup')
+        self.assertIn(f'          node --import tsx {SECOND_TENANT_TOOL} run -- \\\n            pnpm exec playwright test ',
+                      check)
+        for name in ('api', 'admin'):
+            minted = step(f'id_token_second_tenant_{name}')
+            for line in ('uses: google-github-actions/auth@v2', 'token_format: id_token',
+                         'id_token_include_email: true',
+                         'create_credentials_file: false', 'export_environment_variables: false'):
+                self.assertIn(line + '\n', minted)
+            given = (f'          SECOND_TENANT_{name.upper()}_ID_TOKEN: '
+                     f'${{{{ steps.id_token_second_tenant_{name}.outputs.id_token }}}}\n')
+            self.assertEqual([text.count(given) for text in (check, cleanup, TEXT)], [1, 1, 2])
+            # Before the first change, so the cleanup has it in every case.
+            self.assertLess(position('auth'), position(f'id_token_second_tenant_{name}'))
+            self.assertLess(position(f'id_token_second_tenant_{name}'), position('session_guard'))
+        for text in (check, cleanup):
+            self.assertIn('          EXPECTED_RUNTIME_SHA: ${{ inputs.candidate_sha }}\n', text)
+        self.assertEqual(TEXT.count('outputs.id_token'), 4)
+
+    def test_every_limit_fits_into_the_hour_of_the_google_tokens(self):
+        """Preparation has no step limits; session_guard ends a slow one before
+        anything shared is changed. Every step after it has its own limit."""
+        items = parts()[1]
+        later = items[position('session_guard') + 1:]
+        self.assertEqual(len(later), 7)
+        guard = re.search(r'PREPARATION_STARTED_AT > (\d+) \)\)', step('session_guard'))
+        preparation = int(guard[1]) / 60
+        self.assertIn('PREPARATION_STARTED_AT=$(date +%s)', items[0])
         job = limit(parts()[0])
-        self.assertGreaterEqual(job - sum(limits), 20)
-        # The browser test must reach its own limit first and write evidence.
-        config = (REPO / 'playwright.live-invoice-mail.config.ts').read_text()
-        test_minutes = int(re.search(r'timeout: (\d+)_000', config)[1]) / 60
-        self.assertGreater(limits[1], test_minutes)
+        self.assertLess(preparation + sum(map(limit, later)), job)
+        self.assertLess(job, 60)
+
+    def test_each_test_ends_before_its_step_and_writes_evidence(self):
+        def test_minutes(name):
+            return int(re.search(r'--timeout (\d+)000 ', step(name))[1]) / 60
+        self.assertGreater(limit(step('runner')), test_minutes('runner'))
+        command = int(re.search(r'SECOND_TENANT_TIME_LIMIT_SECONDS: "(\d+)"', step('cross_tenant'))[1]) / 60
+        self.assertGreater(command, test_minutes('cross_tenant'))
+        # Invitation, mail, password and login take up to about 7 minutes.
+        self.assertGreater(limit(step('cross_tenant')), 7 + command + 1)
+
+    def test_preparation_that_took_too_long_stops_before_the_sessions(self):
+        script = textwrap.dedent(step('session_guard').split('        run: |\n')[1])
+        with tempfile.TemporaryDirectory() as folder:
+            guard = Path(folder) / 'python3'
+            for guard_code, age, expected in ((0, 0, 0), (0, 590, 0), (0, 620, 1), (3, 0, 3)):
+                guard.write_text(f'#!/bin/sh\nexit {guard_code}\n')
+                guard.chmod(0o755)
+                with self.subTest(guard=guard_code, age=age):
+                    result = subprocess.run(['bash', '-e', '-c', script], capture_output=True, text=True, env={
+                        'PATH': f'{folder}:{os.environ["PATH"]}', 'PREPARATION_STARTED_AT': str(int(time.time()) - age)})
+                    self.assertEqual(result.returncode, expected)
 
     def test_nothing_slow_runs_while_the_sessions_are_open(self):
-        names = [re.match(r'(?:name|uses): ([^\n]+)', item)[1] for item in parts()[1]]
-        self.assertLess(names.index('Install Playwright browsers'), position('session_guard'))
-        self.assertEqual([position('session_guard') + 1, position('sessions') + 1],
-                         [position('sessions'), position('runner')])
+        self.assertLess(names().index('Install Playwright browsers'), position('session_guard'))
+        self.assertEqual([position('session_guard') + 1, position('sessions') + 1, position('runner') + 1],
+                         [position('sessions'), position('runner'), position('teardown')])
 
     def test_the_gate_judges_every_step_and_runs_last(self):
         items = parts()[1]
@@ -130,14 +220,15 @@ class WorkflowContractTest(unittest.TestCase):
             self.assertEqual(name, identifier.upper() + '_OUTCOME')
             self.assertLess(position(identifier), gate)
 
-    def test_only_the_five_evidence_files_are_uploaded(self):
+    def test_only_the_eight_evidence_files_are_uploaded(self):
         upload = parts()[1][-1]
         self.assertIn('actions/upload-artifact@v4', upload)
         paths = re.search(r'path: \|\n((?: {12}\S+\n)+)', upload)[1].split()
         folder = '.artifacts/live-invoice-mail-acceptance/'
         self.assertEqual(paths, [folder + name for name in (
             'evidence-mail.json', 'evidence-provider.json', 'evidence-bootstrap.json', 'evidence-teardown.json',
-            'run-status.json')])
+            'evidence-cross-tenant.json', 'run-status.json')] + [
+                f'.artifacts/shared-dev-second-tenant/{name}.json' for name in ('receipt', 'cleanup')])
         self.assertNotIn('RUNNER_TEMP', upload)
 
 

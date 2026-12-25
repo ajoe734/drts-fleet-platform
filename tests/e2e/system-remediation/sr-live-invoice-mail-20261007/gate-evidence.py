@@ -107,13 +107,12 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return (matches("[0-9a-f]{40}", sha)
                 and all(value == sha for value in (mail["candidateSha"], mail["headSha"], bootstrap["candidateSha"],
                                                    teardown["candidateSha"], teardown["deployed_sha"],
-                                                   provider["candidate_sha"], cross["candidateSha"],
-                                                   receipt["expectedSha"], closing["expectedSha"]))
+                                                   provider["candidate_sha"]))
                 and provider["alias_revision_fresh"] is True)
 
     def same_run():
         run_id = env.get("GITHUB_RUN_ID")
-        return bool(run_id) and all(found["runId"] == run_id for found in (bootstrap, teardown, cross))
+        return bool(run_id) and bootstrap["runId"] == run_id and teardown["runId"] == run_id
 
     def bootstrap_completed():
         return bootstrap["completed"] is True and bootstrap["failure"] is None
@@ -141,25 +140,13 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
                 and all(isinstance(scopes, list) and READ in scopes and WRITE not in scopes
                         for scopes in (found["observed_scopes"], viewer["scopes"])))
 
-    def second_tenant_ids():
-        """Its own invoices, read from its list: none is an answer, unread is not."""
-        listed = observed("cross_tenant_invoice_list")
-        ids = listed["tenant_invoice_ids"]
-        if not (listed["status"] == 200 and listed["own_only"] is True and isinstance(ids, list)
-                and all(isinstance(found, str) and found for found in ids)):
-            raise ValueError("the second tenant's list was not read")
-        return ids
-
     def selected_invoices():
-        """The two tenants' lists must never share an invoice, at any time."""
         chosen = selection()
-        primary = set(chosen["tenant_invoice_ids"]) | set(request("GET", path="read_only_portal")["tenant_invoice_ids"])
-        return (bool(tenant) and tenant != SECOND_TENANT and chosen["tenant_id"] == tenant
+        return (bool(tenant) and chosen["tenant_id"] == tenant
                 and matches("(?:invoice-)?" + UUID, chosen["invoice_id"])
                 and chosen["invoice_id"] in chosen["tenant_invoice_ids"]
                 and is_hash(chosen["manifest_hash"])
-                and chosen["source"] in ("existing", "generated")
-                and not primary & set(second_tenant_ids()))
+                and chosen["source"] in ("existing", "generated"))
 
     def primary_invoice():
         chosen = selection()
@@ -256,27 +243,43 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
                 and own_links_only(page, selection()["tenant_invoice_ids"], [invoice_id()])
                 and downloaded(page["download_proof"]))
 
+    # From here to second_tenant_closed: the second tenant only. A login that
+    # fails there leaves the verdict on every check above as it is.
     def cross_tenant_run_completed():
         return (cross["status"] == "passed" and is_count(cross["exitCode"]) and cross["exitCode"] == 0
-                and cross["errors"] == [])
+                and cross["errors"] == [] and cross["candidateSha"] == sha
+                and bool(cross["runId"]) and cross["runId"] == env.get("GITHUB_RUN_ID"))
+
+    def from_command(found, name):
+        return (found["schema"] == RECEIPT_SCHEMA and found["command"] == name
+                and found["evidenceClass"] == "shared_dev_run" and found["expectedSha"] == sha
+                and found["outcome"] == "passed" and found["failure"] is None
+                and found["tenantCode"] == SECOND_TENANT_CODE and found["tenantId"] == SECOND_TENANT)
 
     def second_tenant_session():
         """The command's receipt, and what its login answered in the browser run."""
         seen = observed("cross_tenant_session")
-        return (receipt["schema"] == RECEIPT_SCHEMA and receipt["command"] == "run"
-                and receipt["evidenceClass"] == "shared_dev_run"
-                and receipt["outcome"] == "passed" and receipt["failure"] is None
-                and receipt["completedSteps"] == RECEIPT_STEPS
+        return (from_command(receipt, "run") and receipt["completedSteps"] == RECEIPT_STEPS
                 and is_count(receipt["commandExitCode"]) and receipt["commandExitCode"] == 0
-                and receipt["tenantCode"] == SECOND_TENANT_CODE
-                and receipt["tenantId"] == seen["tenant_id"] == SECOND_TENANT != tenant
                 and receipt["tenant"] in ("created", "reused") and receipt["member"] in ("created", "taken_over")
-                and receipt["role"] == "tenant_viewer" and seen["roles"] == ["tenant_viewer"]
+                and receipt["role"] == "tenant_viewer"
                 and receipt["readBack"] == {"tenant": True, "role": True, "billingRead": True}
-                and seen["status"] == 200 and seen["active"] is True and seen["billing_read"] is True)
+                and seen["status"] == 200 and seen["active"] is True and seen["billing_read"] is True
+                and seen["tenant_id"] == SECOND_TENANT != tenant and seen["roles"] == ["tenant_viewer"])
+
+    def second_tenant_invoices():
+        """Its own list: having none is an answer, an unread list is not."""
+        listed = observed("cross_tenant_invoice_list")
+        ids = listed["tenant_invoice_ids"]
+        primary = set(selection()["tenant_invoice_ids"]) | set(
+            request("GET", path="read_only_portal")["tenant_invoice_ids"])
+        return (listed["status"] == 200 and listed["own_only"] is True and isinstance(ids, list)
+                and all(isinstance(found, str) and found for found in ids)
+                # The two tenants' lists must never share an invoice, at any time.
+                and invoice_id() in primary and not primary & set(ids))
 
     def second_tenant_portal():
-        page, own = observed("wrong_tenant_portal"), second_tenant_ids()
+        page, own = observed("wrong_tenant_portal"), observed("cross_tenant_invoice_list")["tenant_invoice_ids"]
         if own:
             shown = page["page_states"] == ["invoice", "invoice"] and page["selected_identity"] in own
         else:
@@ -293,14 +296,9 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
     def second_tenant_closed():
         """By the command itself, and again by the step that always runs."""
         closed, again = receipt["cleanup"], closing["cleanup"]
-        return (closed["confirmed"] is True and closed["session"] == "revoked"
-                and closed["member"] == "suspended" and closed["adminSessions"] == "closed"
-                and closing["schema"] == RECEIPT_SCHEMA and closing["command"] == "cleanup"
-                and closing["evidenceClass"] == "shared_dev_run"
-                and closing["outcome"] == "passed" and closing["failure"] is None
-                and closing["tenantId"] == SECOND_TENANT
-                and again["confirmed"] is True and again["member"] == "suspended"
-                and again["adminSessions"] == "closed")
+        return (closed["session"] == "revoked" and from_command(closing, "cleanup")
+                and all(found["confirmed"] is True and found["member"] == "suspended"
+                        and found["adminSessions"] == "closed" for found in (closed, again)))
 
     def restored():
         profile, account = teardown["billing_profile"], teardown["approve_account"]
@@ -322,8 +320,8 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
     return (candidate, same_run, bootstrap_completed, browser_run_completed, sessions, read_only_account,
             selected_invoices, primary_invoice, recipient, refused_sends, non_allowlisted_send,
             normal_send_and_resend, idempotent_retry, durable_history, mailbox, primary_download,
-            read_only_portal, cross_tenant_run_completed, second_tenant_session, second_tenant_portal,
-            second_tenant_closed, restored, sessions_revoked)
+            read_only_portal, cross_tenant_run_completed, second_tenant_session, second_tenant_invoices,
+            second_tenant_portal, second_tenant_closed, restored, sessions_revoked)
 
 
 def evaluate(env, *evidence):

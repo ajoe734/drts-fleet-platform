@@ -525,6 +525,7 @@ export async function bootstrapInvoiceMail(
     const primaryInvoice = await selectInvoice(primary, deps.now);
     evidence.primary_invoice = publicSelection(primaryInvoice);
     exportValue("DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", primaryInvoice.invoiceId);
+    writeEvidence();
 
     // Last: it is the first change this run makes to a shared account.
     stage = "read-only-account";
