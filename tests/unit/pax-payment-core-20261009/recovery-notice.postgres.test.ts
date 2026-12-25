@@ -706,6 +706,76 @@ describe.skipIf(!hostedPaymentEnabled)(
       expect(await ledger(orderId)).toEqual(after);
     });
 
+    it.each([
+      { state: "off", flag: "false" },
+      { state: "not set", flag: undefined },
+    ])(
+      "a request kept while first-party push was $state is scanned once and pushed once after it is turned on",
+      async ({ flag }) => {
+        enablePush();
+        vi.stubEnv(FLAG, flag);
+        const deadline = testDeadline();
+        const { owner, orderId, after } = await exhaustDeclines(
+          payments(deadline),
+        );
+        const target = await activeDevice(owner);
+        const d = delivery();
+        expect(await notices(orderId)).toEqual([]);
+        expect(await sequence(orderId)).toEqual([]);
+        expect(await h.taxi.listDuePartnerNotifications()).toEqual([]);
+
+        // Changing the setting restarts the API, so a new worker finds the
+        // request in the database; nothing here writes the notice for it.
+        vi.stubEnv(FLAG, "true");
+        const restarted = payments(deadline);
+        const scan = vi.spyOn(restarted.charges, "listRecoveryNoticeOrders");
+        restarted.worker.onApplicationBootstrap();
+        await vi.waitFor(
+          async () => expect(await notices(orderId)).toHaveLength(1),
+          { timeout: 15000, interval: 50 },
+        );
+        const written = await notices(orderId);
+        const seen = scan.mock.calls.length;
+        await vi.waitFor(
+          () => expect(scan.mock.calls.length).toBeGreaterThanOrEqual(seen + 2),
+          { timeout: 15000, interval: 50 },
+        );
+        await restarted.worker.onModuleDestroy();
+        expect(await notices(orderId)).toEqual(written);
+        expect(written[0]!.record).toMatchObject({
+          outbox_id: noticeId(orderId),
+          passenger_subject_ref: owner,
+          payload: { expiresAt: deadline, eventSequence: 1 },
+          status: "pending",
+          attempt_count: 0,
+        });
+        expect(await ledger(orderId)).toEqual(after);
+
+        expect(
+          await d.service.deliverPassengerNotification(
+            await dueNotice(orderId),
+          ),
+        ).toMatchObject({ status: "delivered", receiptId: RECEIPT });
+        expect(d.network).toHaveBeenCalledTimes(1);
+        expect(
+          JSON.parse(String(d.network.mock.calls[0]![1]!.body)).message,
+        ).toMatchObject({
+          token: target.token,
+          data: { notification_id: noticeId(orderId), event_sequence: "1" },
+        });
+        expect(await receipts(orderId)).toEqual([
+          expect.objectContaining({
+            provider_ack_state: "provider_acknowledged",
+            provider_message_ref: RECEIPT,
+          }),
+        ]);
+        expect(await h.taxi.listDuePartnerNotifications()).toEqual([]);
+        expect(d.partnerSend).not.toHaveBeenCalled();
+        expect(await ledger(orderId)).toEqual(after);
+      },
+      45000,
+    );
+
     /** Fixture only: no production path settles a manual_recovery charge yet,
      * so this writes the three rows a settled capture would leave. */
     async function settleFixture(orderId: string) {
