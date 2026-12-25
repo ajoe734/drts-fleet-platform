@@ -105,9 +105,21 @@ export class NativePassengerSession {
       throw new NativePassengerSessionChangedError();
     }
   }
-  async clear(): Promise<void> {
+  async clear(expectedGeneration: number): Promise<void> {
     await this.hydrate();
-    if (!(await this.commit(null, ++this.generation))) {
+    if (expectedGeneration !== this.generation) {
+      throw new NativePassengerSessionChangedError();
+    }
+    const cleared = await this.serialize(async () => {
+      if (expectedGeneration !== this.generation) return false;
+      await this.store.clear();
+      // An adoption/logout queued while storage was pending owns the next generation.
+      if (expectedGeneration !== this.generation) return false;
+      this.tokens = null;
+      ++this.generation;
+      return true;
+    });
+    if (!cleared) {
       throw new NativePassengerSessionChangedError();
     }
   }

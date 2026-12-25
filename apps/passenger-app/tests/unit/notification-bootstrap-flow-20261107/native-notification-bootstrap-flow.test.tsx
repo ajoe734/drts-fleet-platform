@@ -280,6 +280,9 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
     deviceSequence: 0,
     unregisterSuccess: true,
     deleteAccountStatus: 200,
+    beforeDeleteAccount: undefined as (() => Promise<void>) | undefined,
+    ridesStatus: 200,
+    refreshInvalidGrant: false,
     unexpected: [] as string[],
   };
   const calls: HttpCall[] = [];
@@ -334,6 +337,11 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
           });
         if (path === "/api/passenger-app/payment-methods")
           return success({ methods: [] });
+        if (path.startsWith("/api/passenger-app/rides?")) {
+          if (state.ridesStatus === 401)
+            return response({ error: { code: "unauthorized" } }, 401);
+          return success({ rides: [] });
+        }
         if (path.startsWith("/api/passenger-app/rides/")) {
           const id = decodeURIComponent(
             path.slice("/api/passenger-app/rides/".length),
@@ -348,13 +356,39 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
         return success({ deviceId: `sim-device-${++state.deviceSequence}` });
       if (call.method === "DELETE" && path.startsWith(`${DEVICES}/`))
         return success({ success: state.unregisterSuccess });
-      if (call.method === "DELETE" && path === "/api/passenger-app/me")
+      if (call.method === "DELETE" && path === "/api/passenger-app/me") {
+        if (state.beforeDeleteAccount) await state.beforeDeleteAccount();
         return state.deleteAccountStatus === 200
           ? success({ success: true })
           : response(
               { error: { code: "pending_payment_block" } },
               state.deleteAccountStatus,
             );
+      }
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/refresh"
+      ) {
+        if (state.refreshInvalidGrant)
+          return response({ error: { code: "invalid_grant" } }, 401);
+      }
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/otp/request"
+      )
+        return success({
+          success: true,
+          challenge: "sim-challenge-b",
+          message: "示意驗證碼",
+        });
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/otp/verify"
+      )
+        return success({
+          result: "logged_in",
+          ...PAIR_B,
+        });
       if (call.method === "POST" && path === "/api/passenger-app/auth/logout")
         return success({ success: true });
     }
@@ -1101,6 +1135,169 @@ describe("configured native notifications with actual bootstrap, owner clients a
       accountId: ACCOUNT_A.drtsPassengerId,
       appId: external.appId,
     });
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("clears deleted account push registration even when a 401 signs out before the delete response arrives so a new account can register push", async () => {
+    external.iosStatus = 1;
+    const deleteGate = deferred<void>();
+    const deleteStarted = deferred<void>();
+    const f = httpBoundary();
+    f.state.beforeDeleteAccount = async () => {
+      deleteStarted.resolve();
+      await deleteGate.promise;
+    };
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_A.drtsPassengerId,
+      appId: external.appId,
+    });
+
+    f.state.unregisterSuccess = false;
+    f.state.ridesStatus = 401;
+    f.state.refreshInvalidGrant = true;
+
+    await press(tree, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await nativeWork(async () => {
+      deletePress = (
+        tree.root.findByProps({ testID: "account-confirm-delete" }).props as {
+          onPress(): Promise<void>;
+        }
+      ).onPress();
+      await deleteStarted.promise;
+    });
+
+    // Navigate to history to trigger a concurrent 401 + invalid_grant before DELETE /me returns.
+    await press(tree, "app-nav-history");
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(tree, "app-login")).toBe(true);
+    expect(ack()).toMatchObject({ accountId: ACCOUNT_A.drtsPassengerId });
+
+    // Release Account A's confirmed DELETE /me response.
+    f.state.ridesStatus = 200;
+    f.state.refreshInvalidGrant = false;
+    await nativeWork(async () => {
+      deleteGate.resolve();
+      await deletePress;
+    });
+
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(external.stored.has(ACK_KEY)).toBe(false);
+
+    // Sign in as Account B on the login screen; push registration must succeed cleanly.
+    await press(tree, "auth-channel-email");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-target" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("member-b@example.invalid");
+      await flush();
+    });
+    await press(tree, "auth-request-otp");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-code" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("123456");
+      await flush();
+    });
+    await press(tree, "auth-verify-otp");
+
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    expect(f.posts()).toHaveLength(2);
+    expect(f.posts()[1]?.authorization).toBe(`Bearer ${PAIR_B.accessToken}`);
+    expect(JSON.parse(f.posts()[1]!.body!).previousDeviceId).toBeUndefined();
+    expect(ack()).toEqual({
+      deviceId: "sim-device-2",
+      accountId: ACCOUNT_B.drtsPassengerId,
+      appId: external.appId,
+    });
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("does not clear Account B's push registration when Account A's delayed deletion confirms after Account B logs in", async () => {
+    external.iosStatus = 1;
+    const deleteGate = deferred<void>();
+    const deleteStarted = deferred<void>();
+    const f = httpBoundary();
+    f.state.beforeDeleteAccount = async () => {
+      deleteStarted.resolve();
+      await deleteGate.promise;
+    };
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toMatchObject({ accountId: ACCOUNT_A.drtsPassengerId });
+
+    f.state.unregisterSuccess = false;
+    f.state.ridesStatus = 401;
+    f.state.refreshInvalidGrant = true;
+
+    await press(tree, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await nativeWork(async () => {
+      deletePress = (
+        tree.root.findByProps({ testID: "account-confirm-delete" }).props as {
+          onPress(): Promise<void>;
+        }
+      ).onPress();
+      await deleteStarted.promise;
+    });
+
+    await press(tree, "app-nav-history");
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+
+    // Sign in as Account B and register B's push record BEFORE Account A's DELETE resolves.
+    f.state.ridesStatus = 200;
+    f.state.refreshInvalidGrant = false;
+    await press(tree, "auth-channel-email");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-target" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("member-b@example.invalid");
+      await flush();
+    });
+    await press(tree, "auth-request-otp");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-code" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("123456");
+      await flush();
+    });
+    await press(tree, "auth-verify-otp");
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    const recordB = {
+      deviceId: "sim-device-B",
+      accountId: ACCOUNT_B.drtsPassengerId,
+      appId: external.appId,
+    };
+    external.stored.set(ACK_KEY, JSON.stringify(recordB));
+
+    // Now release Account A's delayed DELETE /me response.
+    await nativeWork(async () => {
+      deleteGate.resolve();
+      await deletePress;
+    });
+
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    expect(ack()).toEqual(recordB);
     expect(f.state.unexpected).toEqual([]);
   });
 });

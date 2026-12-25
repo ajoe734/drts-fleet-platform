@@ -309,6 +309,23 @@ function ApplicationBody() {
   if (state.phase === "signed_out")
     return (
       <View testID="app-login" style={styles.screen}>
+        {state.localCleanupPending && (
+          <View testID="app-local-cleanup-pending" style={styles.cleanupBanner}>
+            <Text
+              testID="app-local-cleanup-message"
+              accessibilityRole="alert"
+              style={styles.cleanupMessage}
+            >
+              {state.message}
+            </Text>
+            <Action
+              id="app-retry-local-cleanup"
+              label="重試清除本機登入"
+              disabled={state.localCleanupBusy}
+              onPress={() => runtime.retryLocalCleanup()}
+            />
+          </View>
+        )}
         <PassengerLoginScreen
           key={state.identityVersion}
           auth={runtime.auth}
@@ -319,7 +336,7 @@ function ApplicationBody() {
             : {})}
           callbackUri={options.callbackUri}
           mode={options.mode}
-          sessionMessage={state.message}
+          sessionMessage={state.localCleanupPending ? "" : state.message}
           {...(options.telephone
             ? { onSupport: () => runtime.contactSupport() }
             : {})}
@@ -400,7 +417,7 @@ function ApplicationBody() {
             passenger={runtime.passenger}
             session={runtime.session}
             beforeSessionEnd={() => runtime.beforeSessionEnd()}
-            onSessionEndFailed={() => runtime.sessionEndFailed()}
+            onDeleteAccount={() => runtime.deleteAccount(state.identityVersion)}
             {...(options.browser.status === "ready"
               ? {
                   oauth: {
@@ -527,6 +544,17 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: p5.bg },
   startupContent: { padding: 16, gap: 12 },
   startupMessage: { color: p5.ink, fontSize: 15 },
+  cleanupBanner: {
+    margin: 16,
+    marginBottom: 0,
+    padding: 12,
+    gap: 10,
+    backgroundColor: p5.dangerBg,
+    borderColor: p5.dangerBd,
+    borderWidth: 1,
+    borderRadius: 10,
+  },
+  cleanupMessage: { color: p5.danger, fontSize: 14 },
   accountActions: { gap: 8 },
   routeContent: { flex: 1 },
   action: {
