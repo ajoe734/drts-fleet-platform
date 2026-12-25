@@ -276,3 +276,36 @@ force push。上列完整回歸及 typechecks 均在合併後實作執行。
 
 本輪沒有修改產品碼／UI／部署設定，沒有啟動本機服務、瀏覽器或 Docker，
 沒有建立 OAuth client 或部署。修正以普通 commit／push 保留已發布歷史。
+
+## 登入失敗改導回說明頁（ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2）
+
+基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`。原卡的候選、獨審與三項待驗不變。
+
+租戶後台、企業派車與銀行後台共用 `packages/tenant-auth/src/route-handlers.ts`。
+Google 登入失敗時看到回應的是人，所以登入發起與回呼的每一種失敗都用 `307`
+導回該入口的失敗頁，不再回 JSON。失敗頁仍由 `createTenantAuthHandlers` 的參數決定：
+租戶與銀行是 `/login`，企業派車是 `/auth-required`。
+
+| 情境                                                       | 代碼                           | 頁面說明的重點                               |
+| ---------------------------------------------------------- | ------------------------------ | -------------------------------------------- |
+| Google 回 `error=access_denied`                            | `AUTH_LOGIN_CANCELLED`         | 已取消，可重新登入                           |
+| 其他沒有 `code` 的回呼；沒有邀請權杖時 API 以 4xx 拒絕發起 | `AUTH_LOGIN_FAILED`            | 一般失敗說明                                 |
+| 沒有 `state`，或狀態 cookie 缺少、過期、被竄改             | `AUTH_STATE_EXPIRED`           | 登入已逾時                                   |
+| `state` 與 cookie 不符                                     | `AUTH_STATE_MISMATCH`          | 登入狀態不符                                 |
+| API 以 4xx 拒絕換取工作階段，或拒絕以邀請權杖發起登入      | `AUTH_SESSION_EXCHANGE_DENIED` | 請用受邀帳號；邀請連結失效時請管理員重新寄送 |
+| 連線失敗、5xx、429，或 API 回成功但缺必要欄位              | `AUTH_CALLBACK_UNAVAILABLE`    | 服務暫時無法使用                             |
+
+- 網址只帶上表的代碼。API 的代碼與訊息、授權碼、`state`、邀請權杖都不寫入網址。
+  API 回的任何 4xx 代碼（含 `IAM_MEMBERSHIP_NOT_ACTIVE`）都換成同一個代碼，
+  所以畫面不會透露帳號是否存在。API 的錯誤代碼與狀態碼沒有改。
+- 失敗回應不發工作階段或 CSRF cookie，並帶 `Cache-Control: no-store` 與
+  `Referrer-Policy: no-referrer`。回呼失敗另外清除 `drts_tenant_oidc_state`，
+  同一組授權碼與 `state` 再送一次會得到 `AUTH_STATE_EXPIRED`，不會再呼叫 API。
+- 頁面只用網址的 `error` 查固定清單，查不到就顯示一般說明，不顯示網址帶入的文字。
+  租戶登入頁不再讀 `message`。
+- API 在發起登入時不檢查邀請是否有效（`generateLoginParameters` 只存雜湊），
+  失效的邀請要到回呼才被拒絕，因此「請管理員重新寄送」寫在
+  `AUTH_SESSION_EXCHANGE_DENIED` 的說明裡，兩個時點都看得到。
+- 畫面沿用現有元件與色彩：企業派車用 `EBanner`，租戶與銀行用原有的提示框樣式。
+  企業派車沒有 `error` 時的畫面不變，`kind` 仍是字面值 `auth-required`。
+- 機關與機隊入口有自己的處理程式，本次沒有改動。

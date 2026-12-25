@@ -132,3 +132,48 @@
 | 輸出與文件不含 `state`、`nonce`、`cookie` 或 `code` 原值                             | `assertNoSensitiveValuesLeaked`；本文件去識別審視                                       | 工具驗證 `21` 項敏感原值皆未出現在輸出或收據 JSON；測試以高熵 canary 驗證零外洩                          | `rawSecretsIncluded: false`；單元測試 `assertZeroCanaryLeak`                                                                                                                                                                                   | 無                                                                                                                                                                            |
 | 文件明列真人登入與邀請綁定及未綁定帳號拒絕仍待驗                                     | 本文件第 1 節與第 4 節                                                                  | 明列 4 項待驗項目、24 小時邀請有效期與 5 步真人操作與留證清單                                            | 本文件 `docs/04-uat/evidence/entry-tenant-google-login-entry-shared-dev.md`                                                                                                                                                                    | 真人實測須待操作者執行後交回原卡                                                                                                                                              |
 | 同 SHA 獨審與 CI 通過後合併 `dev`                                                    | 草稿 PR → handoff `Claude` 獨審與 hosted CI                                             | 本輪交付候選後交由 `Claude` 獨審與 GitHub bus 啟動完整 CI                                                | 待 commit / push / draft PR / handoff                                                                                                                                                                                                          | 獨審、CI 與 merge 均尚未完成，本文件不宣告結案                                                                                                                                |
+
+---
+
+## 6. 登入失敗改導回說明頁後的核對方式（ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2）
+
+本節只補充，不改寫第 1 至 5 節。原卡 `ENTRY-TENANT-GOOGLE-OIDC-20261005` 的三項真人登入驗收與未綁定帳號實測仍待驗。本卡未部署、未寄信、未使用 Google 帳號，也未在本機啟動服務、瀏覽器或 Docker。代碼與情境對照見 `docs/02-architecture/entry-tenant-google-oidc-20261005.md` 的「登入失敗改導回說明頁」。
+
+### 6.1 工具適用版本
+
+第 3.3 節記錄的「缺 `code` 與缺 cookie 回 `400`」是修正前的行為。更新後的 `verify-tenant-google-login-entry.mjs` 改要求三種回呼負例都以 `302`／`307` 導回該入口的失敗頁，網址只能有一個 `error` 參數，且沒有工作階段 cookie：
+
+| 負例                              | 預期代碼              | 租戶後台 | 企業派車         |
+| --------------------------------- | --------------------- | -------- | ---------------- |
+| 缺 `code`                         | `AUTH_LOGIN_FAILED`   | `/login` | `/auth-required` |
+| 有 `code` 與 `state` 但缺 cookie  | `AUTH_STATE_EXPIRED`  | `/login` | `/auth-required` |
+| 帶本次狀態 cookie 但 `state` 不符 | `AUTH_STATE_MISMATCH` | `/login` | `/auth-required` |
+
+**新工具只適用於含本修正的部署版。** 對較早的部署版執行會以退出碼 `1` 結束，那是工具正確指出該版本仍回 JSON，不是新的故障。要核對較早的版本，請用該版本 SHA 裡的工具。
+
+### 6.2 修改工具前的共享 dev 唯讀核對（基準版工具）
+
+- 工具版本：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，檔案 sha256 `87318ebc1ef47f9bb947b285083938631c75db21596b1679afd1cfa7f5a2eac2`。
+- 執行區間：`2026-12-25T14:39:41.426Z` 至 `2026-12-25T14:39:45.821Z`，Node `v22.23.2`，參數同第 3 節，退出碼 `0`。
+- 部署版：兩個入口執行前後皆為 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`，未換版。最近一次部署 run `51767835731` 已於 `2026-12-25T13:35:32Z` 成功結束。
+- 收據：`.local/entry-tenant-google-oidc-20261005-dev-2/baseline-live-receipt.json`，sha256 `a3afbbe81d573f79c6ad57b60aea6f6c938568e9a1416cdc8608db319ba8d1b2`。
+
+| 入口         | 登入發起 | 缺 `code` | 缺 cookie | `state` 不符                                       | 工作階段 cookie | Google 端  |
+| ------------ | -------- | --------- | --------- | -------------------------------------------------- | --------------- | ---------- |
+| `tenant`     | `307`    | `400`     | `400`     | `307` → `/login?error=AUTH_STATE_MISMATCH`         | 無              | `accepted` |
+| `enterprise` | `307`    | `400`     | `400`     | `307` → `/auth-required?error=AUTH_STATE_MISMATCH` | 無              | `accepted` |
+
+兩個 `400` 就是本卡要消除的 JSON 畫面。含本修正的版本部署後，以新工具重跑的結果尚未取得。
+
+### 6.3 更新後的真人操作步驟
+
+第 4 節的步驟 1、3、4 不變。下列兩步改用含本修正的部署版執行，先以 `x-drts-candidate-sha` 確認版本。
+
+| 步驟 | 改變之處                                                                                                                                                                                                                                                                                                                    | 應留存之去識別證據                                                                                                                |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 2    | 綁定成功後再次使用同一邀請連結時，Google 登入結束會回到租戶後台 `/login?error=AUTH_SESSION_EXCHANGE_DENIED`，畫面說明請管理員重新寄送邀請，不再是 JSON。                                                                                                                                                                    | UTC 時間、完整部署 SHA、畫面截圖（遮蔽權杖與帳號）、確認沒有新的 `drts_tenant_session` cookie。                                   |
+| 5    | 未受邀且未綁定的帳號從租戶後台登入會回到 `/login?error=AUTH_SESSION_EXCHANGE_DENIED`，從企業派車登入會回到 `/auth-required?error=AUTH_SESSION_EXCHANGE_DENIED`。兩頁都顯示「無法完成 Google 登入…」的說明，且不說明帳號是否存在。可另在 Google 同意畫面按取消，確認回到同一頁並顯示已取消（`error=AUTH_LOGIN_CANCELLED`）。 | 兩個入口各自的 UTC 時間、完整部署 SHA、回呼回應的 `307` 與網址代碼、沒有 `drts_tenant_session` cookie、中文與英文各一張說明畫面。 |
+
+### 6.4 接回
+
+合併後把完整 SHA、新工具對共享 dev 的唯讀核對結果與上述步驟，回報原卡 `ENTRY-TENANT-GOOGLE-OIDC-20261005` 與 `SR-LIVE-ENTRY-001`。
