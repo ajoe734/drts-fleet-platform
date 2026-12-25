@@ -91,6 +91,7 @@ from control_plane.infra.review_source import task_is_dispatch_eligible_for_agen
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
+    _task_is_open,
     build_dispatch_event,
     current_dispatch_event_key,
     dispatch_reason_priority,
@@ -8855,7 +8856,9 @@ def open_unblock_task_for_parent(status: dict[str, Any], parent_task_id: str, un
             continue
         if str(task.get("helper_kind") or "") != unblock_kind:
             continue
-        if str(task.get("status") or "").lower() == "done":
+        # A superseded helper is never archived, so counting it as open would
+        # hide its parent from the chair and from the recheck for good.
+        if not _task_is_open(task):
             continue
         return task
     return None
