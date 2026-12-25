@@ -69,7 +69,7 @@ if (result.allPassed !== true) throw new Error("candidate_receipts_failed");
 2. **選案**：以 `git ls-tree` 讀取候選的完整檔案清單，交給 `discoverOfflineFiles`。
 3. **收集**：[offline-collector.mjs](offline-collector.mjs) 為每份 Node 檔、每份 Python 檔及 Vitest 各開一個程序，只登錄案例，不執行案例本體。Node 檔仍是該程序的主程式，與 `node --test` 相同。
 4. **固定計畫**：`buildOfflinePlan` 的摘要先寫入 `plan.json` 與 `pins.json` 並印出，之後才開始實跑。
-5. **實跑**：另開新程序，依序執行 Python、Vitest、Node。Node 同時執行 4 個檔案，每檔各有自己的程序。Node 依檔案順序交出結果，逾時時排在停住檔案後面的案例會列為未發現。子程序只繼承 `PATH`、`TMPDIR`、語系與時區，`HOME` 換成空目錄，因此拿不到供應商憑證。入口本身不封鎖對外連線，隔離網路仍由執行環境負責。
+5. **實跑**：另開新程序，依序執行 Python、Vitest、Node。Node 同時執行 4 個檔案，每檔各有自己的程序。Node 依檔案順序交出結果，逾時時排在停住檔案後面的案例會列為未發現。子程序只繼承 `PATH`、`TMPDIR`、語系與時區，`HOME` 換成空目錄，因此拿不到供應商憑證。`TMPDIR` 路徑最長 17 個字元，超過時 `sip-ua-spike` 的一個案例會因 baresip 路徑上限失敗，未設定時使用 `/tmp`。入口本身不封鎖對外連線，隔離網路仍由執行環境負責。
 6. **收據**：重新量測來源後，由 `encodeOfflineReceipt` 產生收據，再以 `verifyOfflineReceipt` 對照固定的計畫核對。
 
 只有 `offlinePassed` 為 true 時退出碼才是 0。輸出目錄保留以下內容，失敗時也會寫出 `summary.json`：
@@ -440,6 +440,7 @@ Claude2 退回候選 `cefa78597397548476d3049d8ec00d039d49aef2`，必修一項�
 | 可用 ref 的紀錄過期            | 12/15 記載 main 沒有 `voice-audio-d1` 與兩個語音工作流，現在都有                                                                                                                                                          | 更新 [hosted-plan.md](hosted-plan.md#基線與可用-ref)                                                                                                                                                                     |
 | 完整清單在 dev 不通過          | 候選 `20d0b8f4a` 的 4,557 案全數通過，另多出 149 個計畫外案例，入口以 `unexpected_test` 拒絕。全部來自 [resource-readback.test.mjs](../compose/resource-readback.test.mjs)（COMPOSE DEV-25）在案例本體內呼叫的 `t.test()` | 該檔改用 `describe` 與 `it`，斷言不變，收集與實跑由 25 對 174 變成 170 對 170。入口的檢查沒有放寬                                                                                                                        |
 | 完整清單跑不進 600 秒          | 同一次實跑共 672 秒（Python 59、Vitest 32、Node 581），超過入口與工作流提案的時限。`run()` 預設一次只跑一個檔案                                                                                                           | Node 階段同時執行 4 個檔案，時限不變。[回歸測試](run-offline.test.mjs)要求四個檔案互相等到對方，同時 1 檔或 3 檔都會失敗                                                                                                 |
+| 高負載時本模組兩案誤判失敗     | 開發 VM 負載 46 時，一案只給子程序 600 毫秒、另一案只給三個執行器 4 秒，時限在檔案開始執行前就到，沒有事件可核對                                                                                                          | [node-terminal-accounting.test.mjs](node-terminal-accounting.test.mjs) 與 [run-offline.test.mjs](run-offline.test.mjs) 先確認檔案已執行到停住的位置，否則換更長的時限重跑。斷言不變，時限故意設得太短時仍會重試並通過    |
 
 ### 用真實資料核對三個函式
 
