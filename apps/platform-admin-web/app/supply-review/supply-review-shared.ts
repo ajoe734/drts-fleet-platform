@@ -568,9 +568,11 @@ export function buildSideBySideDiff(
   return [];
 }
 
-function formatBrandModel(
-  vehicle: Pick<VehicleSupplyDraft, "brand" | "model" | "modelYear">,
-): string {
+function formatBrandModel(vehicle: {
+  brand?: string | null;
+  model?: string | null;
+  modelYear?: number | null;
+}): string {
   return `${vehicle.brand || ""} ${vehicle.model || ""} (${vehicle.modelYear || EMPTY_VALUE})`.trim();
 }
 
