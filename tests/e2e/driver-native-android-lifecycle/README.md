@@ -61,17 +61,20 @@ from Android, and each screen the driver saw. A scenario passes only when its st
 the log shows what it must. A scenario that was not run, or a screen that says one thing while the requests say another,
 fails the receipt. The offline tests play one complete run and then change one thing at a time.
 
-| Scenario                        | Passes only if                                                                                                                                    |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `background_permission_missing` | The shift screen asks for background location, the button does nothing, no shift starts, no position says `available`                             |
-| `on_duty`                       | The same driver with the permission starts a shift and is reported as `available`                                                                 |
-| `background_on_duty`            | A position arrives from each of 3 places while another app is in front; all are marked `background`                                               |
-| `background_on_trip`            | The same for 4 places, with the trip's number                                                                                                     |
-| `offline_in_background`         | No request gets out while offline; every position the phone kept arrives later, without opening the App                                           |
-| `response_lost`                 | The service takes a position, the answer is lost; the App sends the same `eventId` again after its own waiting time, and it counts once           |
-| `system_ended_offline`          | Android reports the end of the process; the positions are still on the phone after opening the App offline, and arrive once there is a network    |
-| `force_stopped`                 | Between the stop and the next opening there is no request and no position of the App; what was waiting before arrives afterwards                  |
-| `sos_offline`                   | The screen says `尚未送達` before and after the process ended; the first answer is lost; one case is opened, and then the screen shows its number |
+| Scenario                        | Passes only if                                                                                                                                       |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `background_permission_missing` | The shift screen asks for background location, the button does nothing although it is ready for a tap, no shift starts, no position says `available` |
+| `on_duty`                       | The same driver with the permission starts a shift and is reported as `available`                                                                    |
+| `background_on_duty`            | A position arrives from each of 3 places while another app is in front; all are marked `background`                                                  |
+| `background_on_trip`            | The same for 4 places, with the trip's number                                                                                                        |
+| `offline_in_background`         | No request gets out while offline; every position the phone kept arrives later, without opening the App                                              |
+| `response_lost`                 | The service takes a position, the answer is lost; the App sends the same `eventId` again after its own waiting time, and it counts once              |
+| `system_ended_offline`          | Android reports the end of the process; the positions are still on the phone after opening the App offline, and arrive once there is a network       |
+| `force_stopped`                 | Between the stop and the next opening there is no request and no position of the App; what was waiting before arrives afterwards                     |
+| `sos_offline`                   | The screen says `尚未送達` before and after the process ended; the first answer is lost; one case is opened, and then the screen shows its number    |
+
+The button to go on duty takes no tap while the App looks for the phone's place, whatever the permission is, so both
+steps that tap it wait for its label first.
 
 For the whole run: every number the App gave a position arrived exactly once, and the App gave up on none.
 

@@ -46,7 +46,16 @@ name: driver-native-android-lifecycle
           visible: 需要背景定位
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/gate_shown')}
-      - tapOn: 上線打卡
+      # While the App looks for the phone's place, this button turns and takes no
+      # tap whatever the permission is. Only then is its label not on the screen.
+      - extendedWaitUntil:
+          visible:
+            text: 上線打卡
+            enabled: true
+          timeout: 120000
+      - tapOn:
+          text: 上線打卡
+          enabled: true
       - evalScript: ${http.get(CONTROL + '/mark/clock_in_tapped')}
       - waitForAnimationToEnd
       - assertVisible: 需要背景定位
@@ -63,7 +72,15 @@ name: driver-native-android-lifecycle
           visible: 已符合上線條件，可開始上線打卡。
           timeout: 60000
       - assertNotVisible: 需要背景定位
-      - tapOn: 上線打卡
+      # As above: it takes a tap only once its label is there.
+      - extendedWaitUntil:
+          visible:
+            text: 上線打卡
+            enabled: true
+          timeout: 120000
+      - tapOn:
+          text: 上線打卡
+          enabled: true
       - extendedWaitUntil:
           visible: 已完成上線打卡。
           timeout: 90000

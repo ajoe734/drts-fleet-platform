@@ -1865,6 +1865,28 @@ describe("run-emulator.sh", () => {
     expect(text).not.toContain("launchApp");
   });
 
+  // While it looks for the phone's place, the App draws a turning button that has
+  // this name but no label and takes no tap: in run 51762955279 nobody went on
+  // duty, and "nothing happened without the permission" said nothing.
+  it("taps the button to go on duty only once it can be tapped", () => {
+    const ready = { text: "上線打卡", enabled: true };
+    for (const step of ["gate", "clock_in"]) {
+      const { commands } = flow
+        .flat()
+        .find((command) =>
+          JSON.stringify(command).includes(`STEP == '${step}'`),
+        ).runFlow;
+      const taps = commands.flatMap((command: unknown, index: number) =>
+        /"tapOn".*上線打卡/.test(JSON.stringify(command)) ? [index] : [],
+      );
+      expect(taps).toHaveLength(1);
+      expect(commands[taps[0]]).toEqual({ tapOn: ready });
+      expect(commands[taps[0] - 1]).toEqual({
+        extendedWaitUntil: { visible: ready, timeout: 120000 },
+      });
+    }
+  });
+
   it("goes on after a failed scenario, and restores the network", () => {
     const { status, text, directory, calls } = run(
       `mkdir -p "$OUT/screens"
@@ -1887,6 +1909,35 @@ describe("run-emulator.sh", () => {
     ).toBe("one\tfailed\ntwo\tpassed\n");
     expect(calls.filter((call) => call.includes("airplane-mode"))).toHaveLength(
       1,
+    );
+  });
+
+  it("keeps Android's log from before Maestro empties it", () => {
+    const { status, text, directory } = run(
+      `mkdir -p "$OUT/screens"
+      scenario_one() {
+        for _ in {1..100}; do
+          [[ ! -s "$OUT/logcat-one.log" ]] || break
+          /bin/sleep 0.1
+        done
+        touch "$HOME/emptied"
+      }
+      run_scenario one
+      gunzip -c "$OUT/logcat-one.log.gz"
+      echo end`,
+      {
+        adb: `case "$*" in
+          *airplane_mode_on*) echo 0 ;;
+          "logcat -b all") echo "a line of the first minute"; exec /bin/sleep 50 ;;
+          *"logcat"*" -d") [[ -e "$HOME/emptied" ]] || echo "a line of the first minute" ;;
+        esac`,
+        curl: noted,
+      },
+    );
+    expect(text).toMatch(/a line of the first minute\nend\n$/);
+    expect(status).toBe(0);
+    expect(readdirSync(path.join(directory, "evidence"))).toContain(
+      "logcat-one.log.gz",
     );
   });
 

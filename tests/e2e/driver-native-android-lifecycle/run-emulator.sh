@@ -429,10 +429,13 @@ scenario_finish() {
 
 run_scenario() { # name
   SCENARIO="$1"
-  local status
+  local status logcat
   echo "::group::$SCENARIO"
   control "scenario/$SCENARIO"
   adb logcat -b all -c || true
+  # Written along the way: Maestro empties Android's log each time it starts.
+  adb logcat -b all > "$OUT/logcat-$SCENARIO.log" &
+  logcat=$!
   # Not `if (...)`: that would let a scenario go on after a failed command.
   set +e
   (
@@ -446,7 +449,9 @@ run_scenario() { # name
     adb shell dumpsys activity services "$APP_ID" > "$OUT/services-$SCENARIO.txt" || true
     note_queue after_failure || true
   fi
-  adb logcat -b all -d | gzip > "$OUT/logcat-$SCENARIO.log.gz" || true
+  kill "$logcat" 2> /dev/null || true
+  wait "$logcat" || true
+  gzip -f "$OUT/logcat-$SCENARIO.log"
   adb shell dumpsys location > "$OUT/location-$SCENARIO.txt" || true
   # The next one starts with a network whatever happened here.
   [[ "$(adb shell settings get global airplane_mode_on)" == 0 ]] || go_online || true
