@@ -8,17 +8,65 @@
 name: Voice audio E2E
 
 "on":
-  # Drafts are checked too, so the result exists before the review starts.
+  # Drafts are checked too, so the result exists before the review starts. The
+  # paths are what the list was measured to read, plus what the install reads.
+  # Both lists have to be the same. See tests/e2e/voice-audio/ci/hosted-plan.md.
   pull_request:
     branches: [dev, main]
     paths:
       - ".github/workflows/voice-audio-e2e.yml"
       - "tests/e2e/voice-audio/**"
+      - "tests/fixtures/voice-audio-e2e/**"
+      - "tests/fixtures/voice-customer-service/**"
+      - "tools/voice-d2-live-provider/**"
+      - "apps/voice-media-worker/**"
+      - "apps/api/src/**"
+      - "apps/api/package.json"
+      - "apps/api/tsconfig.json"
+      - "packages/contracts/**"
+      - "packages/control-plane-auth/**"
+      - "packages/tsconfig/**"
+      - "infra/gcp/voice-pbx/lib/**"
+      - "operations/verification/voice-pbx-release-build/**"
+      - "docs/03-runbooks/target-voice-customer-service-task-manifest.json"
+      - "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/fleet-source-resolver.ts"
+      - "vitest.config.ts"
+      - "tsconfig.json"
+      - "tsconfig.base.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "patches/**"
+      - ".npmrc"
+      - ".gitignore"
   push:
     branches: [dev]
     paths:
       - ".github/workflows/voice-audio-e2e.yml"
       - "tests/e2e/voice-audio/**"
+      - "tests/fixtures/voice-audio-e2e/**"
+      - "tests/fixtures/voice-customer-service/**"
+      - "tools/voice-d2-live-provider/**"
+      - "apps/voice-media-worker/**"
+      - "apps/api/src/**"
+      - "apps/api/package.json"
+      - "apps/api/tsconfig.json"
+      - "packages/contracts/**"
+      - "packages/control-plane-auth/**"
+      - "packages/tsconfig/**"
+      - "infra/gcp/voice-pbx/lib/**"
+      - "operations/verification/voice-pbx-release-build/**"
+      - "docs/03-runbooks/target-voice-customer-service-task-manifest.json"
+      - "tests/unit/fleet-portal-verified-principal-canonical-caller-flow-20261015/fleet-source-resolver.ts"
+      - "vitest.config.ts"
+      - "tsconfig.json"
+      - "tsconfig.base.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "patches/**"
+      - ".npmrc"
+      - ".gitignore"
 
 permissions:
   contents: read

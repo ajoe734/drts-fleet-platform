@@ -169,10 +169,15 @@ is intended.
 | --------------------------------------------------------------------------------------- | -------: | -----: | -----: | ------: | ---: |
 | The readback and three stage suites as they are now, with the comparison at `3dd1cb202` |      246 |    180 |     66 |       0 |    1 |
 | The same suites with the comparison as it is now                                        |      246 |    246 |      0 |       0 |    0 |
-| `compose/resource-readback.test.mjs`                                                    |      174 |    174 |      0 |       0 |    0 |
+| `compose/resource-readback.test.mjs`                                                    |      170 |    170 |      0 |       0 |    0 |
 | `compose/resource-pins.test.mjs` (13 existing + 4 new)                                  |       17 |     17 |      0 |       0 |    0 |
-| `compose/*.test.mjs`                                                                    |    1,406 |  1,406 |      0 |       0 |    0 |
+| `compose/*.test.mjs`                                                                    |    1,402 |  1,402 |      0 |       0 |    0 |
 | `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`                               |       99 |     99 |      0 |       0 |    0 |
+
+The first two rows were counted at `7890ac50e`, when the readback suite had 174 cases.
+[#4587](https://github.com/ajoe734/drts-fleet-platform/pull/4587) then declared its
+subtests with `describe` and `it`. The assertions are the same and four wrappers no
+longer count as cases. The other rows are from `4e0fce4b9`.
 
 Single faults were put into a scratch copy, one at a time: 42 into the readback and
 26 into the comparison, the harness and the table. Each made the suites fail, and the
@@ -200,8 +205,10 @@ its daemon was replaced. The tool catalog gave the same digest from
 `buildProviderToolCatalog` and `getRealtimeVoiceTools`. The schema query was not run
 against PostgreSQL. It uses the table and column that `postgres-run.ts` reads.
 
-Pull request CI does not run `compose/*.test.mjs` yet, so the review has to run them
-again. These offline results count toward neither hosted nor live acceptance.
+Pull request CI did not run `compose/*.test.mjs` at that time, so the review had to run
+them again. It does since
+[`DEV-26`](./README.md#pull-request-check-voice-e2e-compose-001-dev-26). These offline
+results count toward neither hosted nor live acceptance.
 
 ## Handback to `VOICE-E2E-COMPOSE-001`
 
