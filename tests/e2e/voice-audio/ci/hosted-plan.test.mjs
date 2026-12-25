@@ -443,13 +443,20 @@ test("the workflow has one job, read access only and no way to reach a paid chec
   assert.deepEqual(Object.keys(jobsOf(workflow)), ["offline"]);
   assert.match(workflow, /^permissions:\n {2}contents: read\n\n/mu);
   assert.equal(workflow.match(/permissions:/gu).length, 1);
+  // Every key is listed, so `types` or an ignore filter cannot be added unseen.
+  // With `types: [labeled]` a push to a pull request would start no run.
   const triggers = workflow.split('\n"on":\n')[1].split(/^\S/mu)[0];
-  assert.deepEqual(triggers.match(/^ {2}[a-z_]+(?=:)/gmu), [
-    "  pull_request",
-    "  push",
-  ]);
-  assert.match(triggers, /pull_request:\n {4}branches: \[dev, main\]\n/u);
-  assert.match(triggers, /push:\n {4}branches: \[dev\]\n/u);
+  assert.deepEqual(
+    triggers.split("\n").filter((line) => /^ {2,4}[^\s#]/u.test(line)),
+    [
+      "  pull_request:",
+      "    branches: [dev, main]",
+      "    paths:",
+      "  push:",
+      "    branches: [dev]",
+      "    paths:",
+    ],
+  );
   // A condition, a tolerated failure or a second command could turn a list that
   // did not run or did not pass into a green check.
   assert.doesNotMatch(
@@ -508,14 +515,16 @@ test("a pull request is checked at its head and dev at the merged commit", () =>
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-  // The checkout and the entry both use that one commit.
-  assert.match(
-    offlineJob,
-    /^ {10}ref: \$\{\{ steps\.source\.outputs\.sha \}\}$/mu,
-  );
-  assert.match(
-    offlineJob,
-    /^ {10}CANDIDATE_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}$/mu,
+  // The step above got its values from this test. These are the ones GitHub puts
+  // in: the pull request head, then that one commit for the checkout and the
+  // entry. No other line of the job takes a value from GitHub.
+  assert.deepEqual(
+    offlineJob.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),
+    [
+      "PR_HEAD: ${{ github.event.pull_request.head.sha }}",
+      "ref: ${{ steps.source.outputs.sha }}",
+      "CANDIDATE_SHA: ${{ steps.source.outputs.sha }}",
+    ],
   );
   assert.match(offlineJob, /persist-credentials: false/u);
 });

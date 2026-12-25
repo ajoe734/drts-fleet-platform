@@ -174,10 +174,16 @@ is intended.
 | `compose/*.test.mjs`                                                                    |    1,402 |  1,402 |      0 |       0 |    0 |
 | `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`                               |       99 |     99 |      0 |       0 |    0 |
 
-The first two rows were counted at `7890ac50e`, when the readback suite had 174 cases.
+The first two rows and the last one were counted at `7890ac50e`, when the readback
+suite had 174 cases.
 [#4587](https://github.com/ajoe734/drts-fleet-platform/pull/4587) then declared its
 subtests with `describe` and `it`. The assertions are the same and four wrappers no
-longer count as cases. The other rows are from `4e0fce4b9`.
+longer count as cases. The three `compose/` rows are from `4e0fce4b9`.
+
+At `4e0fce4b9` the suites of the last row did not all pass: 99 executed, 98 passed,
+1 failed, exit 1. The missing-module list still named `FAULT`, which #4619 had
+delivered. `DEV-26` corrects the list and adds cases for the workflow. With it the same
+suites give 108 executed, 108 passed, exit 0.
 
 Single faults were put into a scratch copy, one at a time: 42 into the readback and
 26 into the comparison, the harness and the table. Each made the suites fail, and the
