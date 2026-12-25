@@ -6,7 +6,7 @@
  * commands of the Android image that are used here. The hosted workflow covers
  * the App itself.
  *
- * The scenarios and request checks are tested with the iPhone ones, in
+ * The request checks, those of Android's own scenarios too, are tested in
  * tests/unit/pax-native-ios-return-20261224.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -47,6 +47,8 @@ interface LocalServiceModule {
   HOSTS: Record<string, string>;
   REFUSED_HOSTS: string[];
   SCENARIOS: Record<string, { acceptance: string }>;
+  ANDROID_SCENARIOS: Record<string, { acceptance: string }>;
+  scenariosOf(platform?: string): string[];
   buildReceipt(input: {
     build: object;
     ui: Record<string, string>;
@@ -65,9 +67,17 @@ const IPHONE = "tests/e2e/pax-native-ios-return";
 const WORKFLOW = ".github/workflows/passenger-android-return-emulator.yml";
 const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
 const script = read(`${ANDROID}/run-emulator.sh`);
-const { HOSTS, REFUSED_HOSTS, SCENARIOS, buildReceipt } = (await import(
+const {
+  HOSTS,
+  REFUSED_HOSTS,
+  SCENARIOS,
+  ANDROID_SCENARIOS,
+  scenariosOf,
+  buildReceipt,
+} = (await import(
   "../../e2e/pax-native-ios-return/local-service.mjs" as string
 )) as LocalServiceModule;
+const ANDROID_NAMES = scenariosOf("android");
 const NAMES = [...Object.values(HOSTS), ...REFUSED_HOSTS];
 
 let work: string;
@@ -176,6 +186,11 @@ case "$last" in
     address=10.0.2.2
     if [[ "$name" == "\${OUTSIDE:-}" ]]; then address=203.0.113.9; fi
     if [[ "$name" == "\${UNKNOWN:-}" ]]; then echo "ping: unknown host $name"; exit 2; fi
+    # The first answers after a start, before Android is connected.
+    if [[ "$(cat "${work}/pings" 2>/dev/null | wc -l)" -lt "\${NOT_CONNECTED_FOR:-0}" ]]; then
+      echo "$name" >> "${work}/pings"
+      echo "connect: Network is unreachable"; exit 2
+    fi
     echo "PING $name ($address) 56(84) bytes of data."
     exit 1 ;;
   "nc "*" 443")
@@ -198,7 +213,7 @@ esac`,
     expect(text).toContain("Every host name answers from this runner.");
     expect(status).toBe(0);
     expect(asked().split("\n")).toEqual(NAMES);
-  });
+  }, 30_000);
 
   it.each(NAMES)("does not build the App when %s is elsewhere", (name) => {
     const { status, text } = run("build_app", { OUTSIDE: name });
@@ -218,8 +233,50 @@ esac`,
     };
     const name = HOSTS.cardSdk!;
     refuses({ UNKNOWN: name }, `${name} resolves to nothing instead`);
+    refuses({ UNKNOWN: name }, `(ping: unknown host ${name})`);
     refuses({ SILENT: name }, `${name} does not answer over HTTPS`);
     refuses({ APPS_DO_NOT_SEE_IT: "1" }, "do not get the host names");
+  });
+
+  it("waits until the emulator is connected before it asks for a name", () => {
+    const env = { NOT_CONNECTED_FOR: "2" };
+    // Asked too early, a name in the hosts file has no address either.
+    expect(run("check_host_names", env).text).toContain(
+      "resolves to nothing instead of this runner (connect: Network is unreachable)",
+    );
+    rmSync(path.join(work, "pings"));
+    const wait = `wait_for "the emulator's network"`;
+    const { status, text } = run(
+      `${wait} 5 is_connected && check_host_names`,
+      env,
+    );
+    expect(text).toContain("Every host name answers from this runner.");
+    expect(status).toBe(0);
+    rmSync(path.join(work, "pings"));
+    expect(run(`${wait} 1 is_connected`, env).text).toContain(
+      "the emulator's network did not become ready",
+    );
+    // The start itself waits, before anything asks for a name.
+    expect(
+      readFileSync(path.join(ROOT, ANDROID, "run-emulator.sh"), "utf8"),
+    ).toMatch(
+      /is_root\n +wait_for "the emulator's network" 60 is_connected\n\}/,
+    );
+  }, 30_000);
+
+  it("starts Chrome again after telling it to skip its welcome screens", () => {
+    stub(
+      "adb",
+      `echo "$*" >> "${work}/adb"
+if [[ "$*" == *resolve-activity* ]]; then echo com.android.chrome/.Main; fi`,
+    );
+    expect(run("prepare_phone")).toMatchObject({ status: 0 });
+    const log = readFileSync(path.join(work, "adb"), "utf8");
+    const written = log.indexOf("> /data/local/tmp/chrome-command-line");
+    expect(written).toBeGreaterThan(-1);
+    expect(
+      log.indexOf("shell am force-stop com.android.chrome"),
+    ).toBeGreaterThan(written);
   });
 
   it("does not build when a server without this run's certificate answers", () => {
@@ -234,6 +291,101 @@ esac`,
     const { status, text } = run("", { PAX_ANDROID_RETURN_ALLOW_LOCAL: "" });
     expect(status).toBe(2);
     expect(text).toContain("PAX_ANDROID_RETURN_ALLOW_LOCAL=1");
+  });
+});
+
+describe("the services start whatever else runs on the runner", () => {
+  const rules = () =>
+    readFileSync(path.join(work, "sudo"), "utf8").trim().split("\n");
+  /** The real service and web server program; only `sudo` is replaced. */
+  async function startServices(settings = "") {
+    const web = path.join(work, "repo/apps/passenger-app-web/.next/standalone");
+    mkdirSync(path.join(web, "apps/passenger-app-web"), { recursive: true });
+    writeFileSync(
+      path.join(web, "apps/passenger-app-web/server.js"),
+      `require("node:http").createServer((_, answer) => answer.end())
+        .listen(process.env.PORT, process.env.HOSTNAME);`,
+    );
+    stub("sudo", `echo "$*" >> "${work}/sudo"`);
+    const [webPort, upstream, control, tls] = await Promise.all(
+      [0, 0, 0, 0].map(freePort),
+    );
+    return run(`
+      export PAX_IOS_WEB_PORT=${webPort} PAX_IOS_UPSTREAM_PORT=${upstream}
+      export PAX_IOS_CONTROL_PORT=${control}
+      # Without a port of its own the service would take 443.
+      [[ -z "\${PAX_IOS_TLS_PORT:-}" ]] || export PAX_IOS_TLS_PORT=${tls}
+      CONTROL="http://127.0.0.1:${control}"
+      make_certificates
+      REPO="${work}/repo"
+      ${settings}
+      start_services`);
+  }
+  // Stops what was started, also when a test failed.
+  afterEach(() => run("stop"));
+
+  it("sends the emulator's port 443 to a port of its own", async () => {
+    // An ordinary user cannot open 443, as when another program has it.
+    expect(await startServices()).toMatchObject({ status: 0 });
+    const [rule] = rules();
+    expect(rules()).toHaveLength(1);
+    // Only this machine's connections to itself; downloads keep their port.
+    expect(rule).toMatch(
+      /^iptables -w -t nat -I OUTPUT -o lo -d 127\.0\.0\.1 -p tcp --dport 443 -j REDIRECT --to-ports \d+$/,
+    );
+    const port = Number(rule!.split(" ").at(-1));
+    const trusted = await new Promise((resolve) => {
+      const socket = connect(
+        {
+          host: "127.0.0.1",
+          port,
+          servername: HOSTS.api,
+          ca: readFileSync(path.join(work, "tls/app-ca.pem")),
+        },
+        () => resolve(socket.authorized),
+      );
+      socket.on("error", (error) => resolve(error.message));
+    });
+    expect(trusted).toBe(true);
+
+    const stop = `export PAX_IOS_TLS_PORT=${port}; stop`;
+    expect(run(stop)).toMatchObject({ status: 0 });
+    expect(rules()).toEqual([rule, rule!.replace(" -I ", " -D ")]);
+    // Nothing is left to undo.
+    expect(run(stop)).toMatchObject({ status: 0 });
+    expect(rules()).toHaveLength(2);
+  }, 60_000);
+
+  it("shows why a service did not start", async () => {
+    const taken = createServer();
+    await new Promise<void>((resolve) => taken.listen(0, "::", resolve));
+    const { port } = taken.address() as AddressInfo;
+    const { status, text } = await startServices(
+      `export PAX_IOS_TLS_PORT=${port}; sleep() { :; }`,
+    );
+    taken.close();
+    expect(status).not.toBe(0);
+    expect(text).toContain("local service did not become ready");
+    expect(text).toContain(`address already in use :::${port}`);
+  }, 60_000);
+
+  it("keeps Android's log of the start, with or without the return page", () => {
+    stub(
+      "adb",
+      `if [[ "$*" == "logcat -b events -d" ]]; then
+  echo "I am_proc_start: [0,7,10190,com.android.chrome,broadcast,{x}]"
+fi`,
+    );
+    stub("sleep", "");
+    for (const served of [true, false]) {
+      stub("curl", `echo '{"served":${served}}'`);
+      const { status, text } = run("check_browser");
+      expect(status === 0).toBe(served);
+      if (!served) expect(text).toContain("Chrome did not open the return");
+      const log = path.join(work, "evidence/processes-start.log");
+      expect(readFileSync(log, "utf8")).toContain("com.android.chrome");
+      rmSync(log);
+    }
   });
 });
 
@@ -289,14 +441,26 @@ describe("a cold start needs Android's own word that the App ended", () => {
     `12-25 01:02:03.004  612  640 I ${tag}: [0,4242,10190,${name},next-top-activity,{${app}/${app}.MainActivity}]`;
   const start = line("am_proc_start");
   const kill = `12-25 01:02:04.004  612  640 I am_kill : [0,4242,${app},700,stop ${app} due to from pid 5151]`;
-  const restarted = (...lines: string[]) =>
-    run("was_restarted", {}, `${lines.join("\n")}\n`).status === 0;
+  const activity = (tag: string, name = app, rest = "") =>
+    `12-25 01:02:05.004  612  640 I ${tag}: [0,137,12,${name}/.MainActivity${rest}]`;
+  const create = activity(
+    "wm_create_activity",
+    app,
+    ",android.intent.action.MAIN,NULL,NULL,268435456",
+  );
+  // Android writes this for a new screen as well as for an old one.
+  const resume = activity("wm_restart_activity");
+  const says = (question: string, lines: string[]) =>
+    run(question, {}, `${lines.join("\n")}\n`).status === 0;
+  const restarted = (...lines: string[]) => says("was_restarted", lines);
+  const kept = (...lines: string[]) => says("kept_its_place", lines);
 
   it("accepts only started, ended and started again, in this order", () => {
     expect(restarted(start, kill, start)).toBe(true);
     expect(restarted(kill, start, kill, start)).toBe(true);
     expect(restarted(start)).toBe(false);
     expect(restarted(start, kill)).toBe(false);
+    expect(restarted(start, start)).toBe(false);
     // Ending the App left by the scenario before is not enough.
     expect(restarted(kill, start)).toBe(false);
     expect(restarted("")).toBe(false);
@@ -306,19 +470,51 @@ describe("a cold start needs Android's own word that the App ended", () => {
     const other = line("am_proc_start", `${app}:background`);
     expect(restarted(start, kill, other)).toBe(false);
   });
+
+  it("tells the App's old place from a new one", () => {
+    const first = [create, start, resume];
+    expect(kept(...first, kill, start, resume)).toBe(true);
+    // Force-stopped: Android makes a new screen.
+    expect(kept(...first, kill, create, start, resume)).toBe(false);
+    // Only the last end counts, and it must be followed by a start.
+    expect(
+      kept(...first, kill, create, start, resume, kill, start, resume),
+    ).toBe(true);
+    expect(
+      kept(...first, kill, start, resume, kill, create, start, resume),
+    ).toBe(false);
+    expect(kept(...first, kill, start, resume, kill)).toBe(false);
+    expect(kept(...first)).toBe(false);
+    const other = activity("wm_restart_activity", "com.android.chrome");
+    expect(kept(...first, kill, start, other)).toBe(false);
+  });
+
+  it("keeps processes and screens in the log, but nothing a link carries", () => {
+    const link = (path: string) =>
+      activity(
+        "wm_new_intent",
+        app,
+        `,android.intent.action.VIEW,NULL,drtspassenger://${path}?code=secret&state=other,335544320`,
+      );
+    const log = [start, link("oauth/callback"), kill, line("wm_task_moved")];
+    writeFileSync(path.join(work, "events"), `${log.join("\n")}\n`);
+    stub("adb", `cat "${work}/events"`);
+    const { text } = run("activity_log");
+    expect(text).toContain("drtspassenger://oauth/callback,335544320]");
+    expect(text).not.toMatch(/secret|state=/);
+    expect(text.trim().split("\n")).toHaveLength(3);
+  });
 });
 
 describe("the receipt of an Android run", () => {
-  const ui = Object.fromEntries(
-    Object.keys(SCENARIOS).map((name) => [name, "passed"]),
-  );
+  const ui = Object.fromEntries(ANDROID_NAMES.map((name) => [name, "passed"]));
   const build = { commit: "b".repeat(40), android: { release: "13" } };
   const receipt = (events: Event[] = []) =>
     buildReceipt({ build, ui, events, platform: "android" });
 
   it("never claims a phone, a store signature or ECPay", () => {
     expect(receipt()).toMatchObject({
-      task: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6",
+      task: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-7",
       parentTask: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123",
       environment: "android_emulator",
       ...build,
@@ -335,10 +531,16 @@ describe("the receipt of an Android run", () => {
     });
   });
 
-  it("lists every shared scenario and none as skipped", () => {
+  it("lists every shared scenario and Android's own, and none as skipped", () => {
     const { scenarios } = receipt();
     expect(scenarios.map((one: { scenario: string }) => one.scenario)).toEqual(
-      Object.keys(SCENARIOS),
+      ANDROID_NAMES,
+    );
+    expect(ANDROID_NAMES).toEqual(
+      expect.arrayContaining([
+        ...Object.keys(SCENARIOS),
+        ...Object.keys(ANDROID_SCENARIOS),
+      ]),
     );
     const missing = buildReceipt({
       build,
@@ -350,22 +552,10 @@ describe("the receipt of an Android run", () => {
       expect(one).toMatchObject({ screen: "not_run", passed: false });
   });
 
-  it("says where the App opened only when Android ended it", () => {
-    const observed = (...marks: string[]) =>
-      receipt(
-        marks.map((mark, index) => ({
-          seq: index + 1,
-          scenario: "observe_system_ended_app",
-          caller: "flow",
-          path: mark,
-        })),
-      ).observations.afterAndroidEndedTheApp;
-    expect(observed()).toBe("not_observed");
-    expect(observed("system_ended_home")).toBe("not_observed");
-    expect(observed("system_ended_home", "app_restarted")).toBe("home");
-    expect(observed("system_ended_payment", "app_restarted")).toBe(
-      "payment_methods",
-    );
+  it("has no place for a home screen that counts as good enough", () => {
+    expect(receipt().observations).toEqual({
+      coldLoginLinkShowsUnmatchedRoute: false,
+    });
   });
 
   it("leaves the iPhone receipt as it was", () => {
@@ -377,6 +567,7 @@ describe("the receipt of an Android run", () => {
         task: "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV",
       },
     });
+    expect(iphone.scenarios).toHaveLength(11);
     expect(iphone.observations).toEqual({
       coldLoginLinkShowsUnmatchedRoute: false,
     });
@@ -414,6 +605,9 @@ function stepsOf(file: string, scenario: string): Step[] {
   return pick(commands);
 }
 
+/** What reopened_from_recents does after the App is opened again. */
+const HOME_PART = "reopened_from_recents_home";
+
 describe("the Android flow asks for the same results as the iPhone flow", () => {
   const android = (name: string) =>
     stepsOf(`${ANDROID}/return-flow.yaml`, name);
@@ -439,7 +633,7 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
   it("answers no iPhone question and makes no step optional", () => {
     const flow = read(`${ANDROID}/return-flow.yaml`);
     expect(flow).not.toMatch(/optional:/);
-    for (const name of [...Object.keys(SCENARIOS), "observe_cold_login_link"])
+    for (const name of [...ANDROID_NAMES, HOME_PART, "observe_cold_login_link"])
       for (const { kind, value } of android(name))
         if (kind === "tapOn")
           expect(["Open", "Continue", "Cancel"]).not.toContain(value);
@@ -460,15 +654,183 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
     );
     expect(after[1]).toEqual({ kind: "tapOn", value: "完成驗證" });
     expect(after.map(({ kind }) => kind)).not.toContain("launchApp");
-    const observed = android("observe_system_ended_app").map(
-      ({ kind }) => kind,
+  });
+
+  it("asks the same of the App when Android ended only its process", () => {
+    const steps = android("system_ended_payment");
+    const forced = android("cold_start_signed_in");
+    const named = (list: Step[], name: string) =>
+      JSON.parse(JSON.stringify(list).replaceAll(name, "NAME"));
+    expect(named(steps, "stopApp")).not.toEqual(named(forced, "stopApp"));
+    expect(named(steps, "killApp")).toEqual(named(forced, "stopApp"));
+    expect(judged(steps)).toContainEqual({
+      kind: "assertVisible",
+      value: { id: "payment-pending" },
+    });
+  });
+
+  it("reads the home screen after the App is opened from the recent apps", () => {
+    // The link must have started the App: that is the one Android keeps.
+    const first = android("reopened_from_recents").map(({ kind }) => kind);
+    expect(first).toContain("stopApp");
+    expect(first).not.toContain("killApp");
+    const steps = android(HOME_PART);
+    expect(steps.map(({ kind }) => kind)).not.toContain("launchApp");
+    expect(steps.map(({ kind }) => kind)).not.toContain("openLink");
+    const at = (step: Partial<Step>) => {
+      const index = steps.findIndex(
+        ({ kind, value }) =>
+          kind === step.kind &&
+          JSON.stringify(value) === JSON.stringify(step.value),
+      );
+      expect(index, JSON.stringify(step)).toBeGreaterThan(-1);
+      return index;
+    };
+    const notPayment = at({
+      kind: "assertNotVisible",
+      value: { id: "payment-refresh" },
+    });
+    const leaves = at({ kind: "tapOn", value: { id: "app-nav-payment" } });
+    expect(notPayment).toBeLessThan(leaves);
+    expect(steps[leaves - 1]!.value).toContain("/mark/open_payment_screen");
+    expect(leaves).toBeLessThan(
+      at({ kind: "assertNotVisible", value: { id: "payment-success" } }),
     );
-    expect(observed).toContain("killApp");
-    expect(observed).not.toContain("stopApp");
+  });
+
+  it("signs out, ends the App during a sign-in and signs in again", () => {
+    const steps = android("system_ended_login");
+    const index = (kind: string, text = "") =>
+      steps.findIndex(
+        (step) =>
+          step.kind === kind && JSON.stringify(step.value).includes(text),
+      );
+    const ended = index("killApp");
+    expect(index("tapOn", "account-logout")).toBeLessThan(ended);
+    expect(index("evalScript", "/wait/login_page")).toBeLessThan(ended);
+    const after = steps.slice(ended + 1);
+    expect(after.slice(0, 2)).toEqual([
+      expect.objectContaining({ kind: "evalScript" }),
+      { kind: "tapOn", value: "以測試帳號登入" },
+    ]);
+    expect(after[0]!.value).toContain("/mark/cold_start");
+    const text = JSON.stringify(after);
+    expect(text.indexOf('"payment-refresh"')).toBeLessThan(
+      text.indexOf("/wait/login_page"),
+    );
+    expect(text.indexOf("/wait/login_page")).toBeLessThan(
+      text.indexOf("app-nav-account"),
+    );
+    expect(after.map(({ kind }) => kind)).not.toContain("launchApp");
+  });
+});
+
+describe("one scenario in the emulator", () => {
+  /** Maestro and the emulator's answers; the script's own steps are real. */
+  function scenario(name: string, env: Record<string, string> = {}) {
+    const app = "com.cctechsupport.drts.passenger";
+    const own = `[0,42,10190,${app},x]`;
+    const place = `[0,137,12,${app}/.MainActivity]`;
+    mkdirSync(path.join(work, "evidence/screens"), { recursive: true });
+    mkdirSync(path.join(work, "maestro/bin"), { recursive: true });
+    stub(
+      "maestro",
+      `for word; do case "$word" in SCENARIO=*) step="\${word#*=}" ;; esac; done
+echo "flow $step" >> "${work}/calls"
+[[ "$step" != "\${FAILS:-}" ]]`,
+    );
+    symlinkSync(
+      path.join(work, "bin/maestro"),
+      path.join(work, "maestro/bin/maestro"),
+    );
+    stub("curl", `echo "control \${*: -1}" >> "${work}/calls"`);
+    stub("sleep", "");
+    stub(
+      "adb",
+      `case "$*" in
+  "logcat -b events -d")
+    echo "I am_proc_start: ${own}"; echo "I am_kill : ${own}"
+    echo "I am_proc_start: ${own}"
+    if [[ -n "\${NEW_PLACE:-}" ]]; then echo "I wm_create_activity: ${place}"; fi
+    echo "I wm_restart_activity: ${place}" ;;
+  "shell am kill "*) touch "${work}/ended"; echo "$*" >> "${work}/calls" ;;
+  "shell pidof "*)
+    # Still there once more after it was told to end; back after the tap.
+    if [[ -e "${work}/tapped" ]]; then echo 43
+    elif [[ -e "${work}/ended" ]]; then exit 1
+    else echo 42; fi ;;
+  "shell wm size") echo "Physical size: 1080x2400" ;;
+  "shell input tap "*)
+    echo "$*" >> "${work}/calls"
+    if [[ -z "\${NOTHING_OPENS:-}" ]]; then touch "${work}/tapped"; fi ;;
+  "shell input "*) echo "$*" >> "${work}/calls" ;;
+esac`,
+    );
+    const { text } = run(`run_scenario ${name}`, env);
+    const calls = readFileSync(path.join(work, "calls"), "utf8")
+      .trim()
+      .split("\n")
+      .map((call) => call.replace(/http:\S+?\/(?=scenario|mark)/, ""));
+    const results = readFileSync(
+      path.join(work, "evidence/screen-results.tsv"),
+      "utf8",
+    );
+    for (const file of ["calls", "ended", "tapped"])
+      rmSync(path.join(work, file), { force: true });
+    rmSync(path.join(work, "maestro"), { recursive: true });
+    return { text, calls, result: results.trim().split("\n").at(-1) };
+  }
+
+  it("ends the App behind another one and opens it from the recent apps", () => {
+    const name = "reopened_from_recents";
+    const { calls, result } = scenario(name);
+    expect(result).toBe(`${name}\tpassed`);
+    expect(calls).toEqual([
+      `control scenario/${name}`,
+      `flow ${name}`,
+      "shell input keyevent KEYCODE_HOME",
+      "shell am kill com.cctechsupport.drts.passenger",
+      "shell input keyevent KEYCODE_APP_SWITCH",
+      "control mark/reopened",
+      "shell input tap 540 1200",
+      `flow ${HOME_PART}`,
+    ]);
+  });
+
+  it("fails when either part fails or the App does not open", () => {
+    const name = "reopened_from_recents";
+    const first = scenario(name, { FAILS: name });
+    expect(first.result).toBe(`${name}\tfailed`);
+    expect(first.calls).not.toContain(`flow ${HOME_PART}`);
+    expect(scenario(name, { FAILS: HOME_PART }).result).toBe(`${name}\tfailed`);
+    const closed = scenario(name, { NOTHING_OPENS: "1" });
+    expect(closed.result).toBe(`${name}\tfailed`);
+    expect(closed.calls).not.toContain(`flow ${HOME_PART}`);
+  });
+
+  it("does not take a forced stop for what Android does by itself", () => {
+    for (const name of Object.keys(ANDROID_SCENARIOS)) {
+      const { result, text } = scenario(name, { NEW_PLACE: "1" });
+      expect(result).toBe(`${name}\tfailed`);
+      expect(text).toContain("does not show that it kept the App's place");
+      expect(scenario(name).result).toBe(`${name}\tpassed`);
+    }
+    expect(scenario("cold_start_signed_in", { NEW_PLACE: "1" }).result).toBe(
+      "cold_start_signed_in\tpassed",
+    );
   });
 });
 
 describe("the workflow and the script", () => {
+  it("runs Android's own scenarios as conditions, not as observations", () => {
+    expect(script).toContain('$(node "$SERVICE" scenarios android)');
+    const flow = read(`${ANDROID}/return-flow.yaml`);
+    expect([...flow.matchAll(/'(observe_\w+)'/g)].map((m) => m[1])).toEqual([
+      "observe_cold_login_link",
+    ]);
+    expect(flow + script).not.toMatch(/system_ended_app/);
+  });
+
   it("runs on a standard Linux runner without secrets, EAS or loose versions", () => {
     const settings = read(WORKFLOW).replace(/^\s*#.*$/gm, "");
     expect(settings).toMatch(/^on:\n {2}pull_request:\n {4}paths:$/m);

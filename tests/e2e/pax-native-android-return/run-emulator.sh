@@ -8,11 +8,12 @@
 #   run-emulator.sh test        run every scenario and write the receipt
 #   run-emulator.sh stop        undo everything `start` and `test` set up
 #
-# The scenarios, the simulated services and the checks are the iPhone ones, in
-# tests/e2e/pax-native-ios-return/local-service.mjs. Its names keep "ios".
+# The simulated services, the scenarios and the checks are shared with the iPhone
+# and are in tests/e2e/pax-native-ios-return/local-service.mjs. Its names keep
+# "ios". Three of the scenarios are Android's own.
 #
-# It opens port 443 to ordinary users and starts an emulator, so it only runs on
-# a GitHub runner unless told otherwise.
+# It redirects port 443 of this machine's loopback address and starts an
+# emulator, so it only runs on a GitHub runner unless told otherwise.
 set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${PAX_ANDROID_RETURN_ALLOW_LOCAL:-}" != 1 ]]; then
@@ -46,6 +47,7 @@ MAESTRO_SHA256=ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff
 export PAX_IOS_WEB_PORT=3909
 export PAX_IOS_UPSTREAM_PORT=3910
 export PAX_IOS_CONTROL_PORT=3911
+export PAX_IOS_TLS_PORT=3912
 export PAX_IOS_TLS_CERT="$WORK/tls/app-server.pem"
 export PAX_IOS_TLS_KEY="$WORK/tls/app-server.key"
 export PAX_IOS_TLS_BROWSER_CERT="$WORK/tls/browser-server.pem"
@@ -118,11 +120,19 @@ CONFIG
   cat app-ca.pem browser-ca.pem > both-ca.pem
 }
 
+# What the emulator sends to port 443 of the runner arrives at 127.0.0.1:443.
+# Another program of the runner may have that port, so the service listens on its
+# own. Only connections from this machine to itself are redirected.
+redirect_port_443() { # -I adds the rule, -D removes it
+  sudo iptables -w -t nat "$1" OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 \
+    -j REDIRECT --to-ports "$PAX_IOS_TLS_PORT"
+}
+
 start_services() {
-  if [[ ! -f "$WORK/port-start" ]]; then
-    sysctl -n net.ipv4.ip_unprivileged_port_start > "$WORK/port-start"
+  if [[ ! -f "$WORK/port-443-redirected" ]]; then
+    redirect_port_443 -I
+    touch "$WORK/port-443-redirected"
   fi
-  sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
 
   cd "$REPO/apps/passenger-app-web/.next/standalone"
   DRTS_API_URL="http://127.0.0.1:$PAX_IOS_UPSTREAM_PORT" NODE_ENV=production \
@@ -131,13 +141,20 @@ start_services() {
   echo $! > "$WORK/web.pid"
   nohup node "$SERVICE" serve > "$OUT/service.log" 2>&1 < /dev/null &
   echo $! > "$WORK/service.pid"
-  wait_for "local service" 30 curl --fail --silent "$CONTROL/health"
+  wait_for "local service" 30 curl --fail --silent "$CONTROL/health" ||
+    { tail -n 30 "$OUT/service.log"; return 1; }
   wait_for "passenger web site" 60 curl --fail --silent \
-    "http://127.0.0.1:$PAX_IOS_WEB_PORT/account/payment-methods"
+    "http://127.0.0.1:$PAX_IOS_WEB_PORT/account/payment-methods" ||
+    { tail -n 30 "$OUT/web.log"; return 1; }
 }
 
 is_booted() { [[ "$(adb shell getprop sys.boot_completed)" == 1 ]]; }
 is_root() { [[ "$(adb shell id -u)" == 0 ]]; }
+# `ping` names the address first; whether it gets a reply does not matter.
+ping_in_emulator() { adb shell "ping -c 1 -w 1 $1 2>&1" || true; }
+# Android may report its start before it is connected. `ping` then names no
+# address, not even for a name in the hosts file.
+is_connected() { [[ "$(ping_in_emulator "$RUNNER_ADDRESS")" == "PING "* ]]; }
 
 start_emulator() {
   [[ -n "$SDK" ]] || fail "ANDROID_HOME is not set"
@@ -164,6 +181,7 @@ start_emulator() {
   wait_for "the emulator" 300 is_booted || { tail -n 30 "$OUT/emulator.log"; return 1; }
   adb root
   wait_for "root in the emulator" 60 is_root
+  wait_for "the emulator's network" 60 is_connected
 }
 
 # Everything a person would tap away the first time is settled here, before any
@@ -176,6 +194,8 @@ prepare_phone() {
   adb shell settings put global verifier_verify_adb_installs 0
   adb shell "echo 'chrome --disable-fre --no-default-browser-check' > /data/local/tmp/chrome-command-line &&
     chmod 644 /data/local/tmp/chrome-command-line"
+  # Chrome reads that file only when it starts, and Android may have started it.
+  adb shell am force-stop "$BROWSER_ID"
   adb shell pm grant "$BROWSER_ID" android.permission.POST_NOTIFICATIONS ||
     echo "This Chrome does not ask for permission to notify."
 
@@ -274,15 +294,14 @@ check_host_names() {
     cmp \$seen/security/cacerts/$(cat "$WORK/app-ca-name") $PHONE_FILES/app-ca.pem" ||
     fail "apps in the emulator do not get the host names or the certificate" || return 1
 
-  local names name address
+  local names name answer address
   names="$(node "$SERVICE" hosts)"
   [[ -n "$names" ]] || fail "there is no host name to check" || return 1
   for name in $names; do
-    # `ping` names the address first; whether it gets a reply does not matter.
-    address="$(adb shell "ping -c 1 -w 1 $name 2>&1" |
-      sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' || true)"
+    answer="$(ping_in_emulator "$name")"
+    address="$(sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' <<< "$answer")"
     [[ "$address" == "$RUNNER_ADDRESS" ]] ||
-      fail "$name resolves to ${address:-nothing} instead of this runner" || return 1
+      fail "$name resolves to ${address:-nothing} instead of this runner (${answer%%$'\n'*})" || return 1
   done
   # Connect only now that no name leads anywhere else.
   for name in $names; do
@@ -299,6 +318,8 @@ check_browser() {
   served="$(curl --fail --silent "$CONTROL/wait/return_page" | jq -r .served)"
   sleep 5
   adb exec-out screencap -p > "$OUT/chrome-first-page.png"
+  # Shows whether Android had started Chrome before prepare_phone stopped it.
+  activity_log > "$OUT/processes-start.log" || true
   adb shell am force-stop "$BROWSER_ID"
   [[ "$served" == true ]] || fail "Chrome did not open the return page"
 }
@@ -370,7 +391,15 @@ install_maestro() {
   rm -f maestro.zip
 }
 
-# Reads Android's own process log: the App ran, was ended, and started again.
+# Android's own log of processes and screens. A link may carry a one-time code,
+# so nothing after its question mark is kept.
+activity_log() {
+  adb logcat -b events -d |
+    grep -E 'am_(proc_start|kill|proc_died)|wm_(new_intent|create_activity|restart_activity)' |
+    sed 's/?[^], ]*//g'
+}
+
+# Reads that log: the App ran, was ended, and started again.
 was_restarted() {
   awk -v app=",$APP_ID," '
     index($0, app) && /am_proc_start/ { if (ended) again = 1; ran = 1 }
@@ -378,26 +407,68 @@ was_restarted() {
     END { exit !again }'
 }
 
+# Reads that log: after the last time the App was ended, Android opened its old
+# screen again. A new screen would be the other kind of cold start.
+kept_its_place() {
+  awk -v app=",$APP_ID," -v screen=",$APP_ID/.MainActivity" '
+    index($0, app) && /am_kill/ { ended = 1; kept = 0 }
+    index($0, screen) && /wm_create_activity/ { ended = 0; kept = 0 }
+    index($0, screen) && /wm_restart_activity/ { if (ended) kept = 1 }
+    END { exit !kept }'
+}
+
+# Ends the App as Android does when memory is short: only while another app is in
+# front, and only the process.
+app_has_ended() {
+  adb shell am kill "$APP_ID"
+  ! adb shell pidof "$APP_ID"
+}
+app_is_running() { adb shell pidof "$APP_ID"; }
+# The recent apps show the last one in the middle of the screen.
+reopen_from_recents() {
+  adb shell input keyevent KEYCODE_HOME
+  wait_for "the end of the App" 30 app_has_ended || return 1
+  adb shell input keyevent KEYCODE_APP_SWITCH
+  sleep 3
+  adb exec-out screencap -p > "$OUT/screens/recent_apps.png"
+  curl --fail --silent --show-error --output /dev/null "$CONTROL/mark/reopened"
+  local width height
+  IFS='x ' read -r width height < <(adb shell wm size | sed -n 's/^Physical size: //p')
+  adb shell input tap $((width / 2)) $((height / 2))
+  wait_for "the App from the recent apps" 30 app_is_running
+}
+
+run_flow() { # scenario, or a part of one
+  (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test \
+    -e "SCENARIO=$1" -e "CONTROL=$CONTROL" \
+    --debug-output "$OUT/maestro/$1" --flatten-debug-output \
+    "$HERE/return-flow.yaml")
+}
+
 run_scenario() { # name
   local name="$1" result=failed
   echo "::group::$name"
   curl --fail --silent --show-error --output /dev/null "$CONTROL/scenario/$name"
   adb logcat -b all -c || true
-  if (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test \
-    -e "SCENARIO=$name" -e "CONTROL=$CONTROL" \
-    --debug-output "$OUT/maestro/$name" --flatten-debug-output \
-    "$HERE/return-flow.yaml"); then
-    result=passed
+  if run_flow "$name"; then result=passed; fi
+  if [[ "$name" == reopened_from_recents && "$result" == passed ]]; then
+    result=failed
+    if reopen_from_recents && run_flow reopened_from_recents_home; then result=passed; fi
   fi
   case "$name" in
-    cold_start_signed_in | observe_system_ended_app)
+    cold_start_signed_in | reopened_from_recents | system_ended_*)
       # Without this, returning to an App that never ended would look the same.
-      adb logcat -b events -d | grep -E 'am_(proc_start|kill|proc_died)' \
-        > "$OUT/processes-$name.log" || true
-      if was_restarted < "$OUT/processes-$name.log"; then
-        curl --fail --silent --output /dev/null "$CONTROL/mark/app_restarted"
-      else
+      activity_log > "$OUT/processes-$name.log" || true
+      if ! was_restarted < "$OUT/processes-$name.log"; then
         echo "::error::$name: Android's log does not show that the App ended and started again"
+        result=failed
+      fi
+      ;;
+  esac
+  case "$name" in
+    reopened_from_recents | system_ended_*)
+      if ! kept_its_place < "$OUT/processes-$name.log"; then
+        echo "::error::$name: Android's log does not show that it kept the App's place"
         result=failed
       fi
       ;;
@@ -474,13 +545,7 @@ run_tests() {
 
   # One failure must not hide the others; see the iPhone script.
   local name
-  for name in $(node "$SERVICE" scenarios); do
-    run_scenario "$name"
-    # Needs the shared LINE sign-in, which the Google scenarios end.
-    if [[ "$name" == cold_start_signed_in ]]; then
-      run_scenario observe_system_ended_app
-    fi
-  done
+  for name in $(node "$SERVICE" scenarios android); do run_scenario "$name"; done
   run_scenario observe_cold_login_link
 
   curl --fail --silent --show-error --output "$OUT/requests.json" "$CONTROL/events"
@@ -502,9 +567,9 @@ stop() {
   stop_process "$WORK/service.pid"
   stop_process "$WORK/web.pid"
   rm -rf "$WORK/tls"
-  if [[ -f "$WORK/port-start" ]]; then
-    sudo sysctl -q -w "net.ipv4.ip_unprivileged_port_start=$(cat "$WORK/port-start")"
-    rm -f "$WORK/port-start"
+  if [[ -f "$WORK/port-443-redirected" ]]; then
+    redirect_port_443 -D
+    rm -f "$WORK/port-443-redirected"
   fi
 }
 
