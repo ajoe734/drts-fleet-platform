@@ -1,11 +1,12 @@
 # Payment and sign-in returns to the passenger App in an Android emulator
 
 Builds the real passenger App for an Android emulator, opens its payment and sign-in browser, and checks where the App
-lands and what it asks the server for afterwards. Eleven scenarios, the simulated services and the request checks are
+lands and what it asks the server for afterwards. Thirteen scenarios, the simulated services and the request checks are
 shared with the [iPhone check](../pax-native-ios-return/README.md); this page covers only what Android adds or changes,
 including three scenarios of its own.
 
-- Tasks: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6` (this check) and `-DEV-7` (Android ends the App)
+- Tasks: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6` (this check), `-DEV-7` (Android ends the App) and
+  `-DEV-8` (another passenger, closing an unconfirmed check)
 - Parent, which owns the outside checks: `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123`
 
 **A pass proves none of these: an Android phone, a store-signed App, ECPay Stage, Google's own registration,
@@ -122,7 +123,7 @@ whether it had.
 
 ## Scenarios
 
-Android runs fourteen: the eleven shared ones, none left out, and three of its own. Each needs both the screen (Maestro)
+Android runs sixteen: the thirteen shared ones, none left out, and three of its own. Each needs both the screen (Maestro)
 and the request order (`checkScenario`) to pass, as on the iPhone. `local-service.mjs scenarios android` lists them in
 the order they run. The steps of the shared ones differ here:
 
@@ -132,7 +133,10 @@ the order they run. The steps of the shared ones differ here:
   same page and returns from there. On the iPhone the browser ends with the App, and Safari opens the page instead. When
   the return page is missing, the shared check calls it "opened in Safari" here too.
 
-`cold_start_signed_in` ends the App with `am force-stop`.
+- `account_switch_pending`: Android hands the App the link that brings A back, so the App knows it as used. B opens it
+  again and gets the home screen. On the iPhone the browser keeps that link to itself, and payment methods may open.
+
+`cold_start_signed_in`, `account_switch_pending` and `pending_dismissed` end the App with `am force-stop`.
 
 ### Only on Android
 
