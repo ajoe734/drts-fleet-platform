@@ -413,13 +413,13 @@ export const ttsSeeds = Object.freeze(
       caseId: "VA-L02",
       turnId: "utt_l02_03",
       source: "cases_86",
-      kokoroVoice: 100,
+      kokoroVoice: 3,
       inputSha256:
         "2a08521cf7d1302db3f10f913af4a8109da66c055a14d5a41e0e7bb4cf8cb865",
       wavSha256:
-        "703d9d75e1bc92adabdf91026d27acf0f1c809584770bc2df868112b434f12a2",
+        "fdddb602c0e484862c5d7c94a2bc70550e99e1af967b31283a52074b8e28a59f",
       pcmuSha256:
-        "d0cc6e15cd59c5d9885bb22ea39465769e88d9c7006b7f2cd40df51bfd45b1d2",
+        "701ba080ee6c51d68fc9222caa8cdf44e3e4f6333e8c37d821a4dafced33ca25",
       semanticTags: [],
     },
     {
@@ -435,20 +435,6 @@ export const ttsSeeds = Object.freeze(
       pcmuSha256:
         "c65505ca46b1c8010614a4a1032fcfe9eefc14f8cd1ecfb9faa1f3bf03101712",
       semanticTags: ["date", "time", "negation"],
-    },
-    {
-      name: "l03-confirm",
-      caseId: "VA-L03",
-      turnId: "utt_l03_02",
-      source: "cases_86",
-      kokoroVoice: 19,
-      inputSha256:
-        "b198b8c7997da92e1ad7bdc7d040e9d7c72d6a7ea7097615c93d7a3b95ae9c7e",
-      wavSha256:
-        "8baad805fc4ab2790672a2fbf9f735e70474085c35406c1105e7fcdb3e14a630",
-      pcmuSha256:
-        "a3093c59397b4756c52186138c2a85771f988a446868b433ff3518cf8c6d6ff0",
-      semanticTags: ["time", "confirmation"],
     },
     {
       name: "l05-change-time",
@@ -469,13 +455,13 @@ export const ttsSeeds = Object.freeze(
       caseId: "VA-L05",
       turnId: "utt_l05_02",
       source: "cases_86",
-      kokoroVoice: 29,
+      kokoroVoice: 28,
       inputSha256:
         "482c41866a6f8af23cd2466323037c45a7a025caf880d0ebf20263de5cff25a4",
       wavSha256:
-        "9e2c1dbb98eb962100086844dae7b51af5c4340fb3064b72ea5938f389d63180",
+        "b89cab196c3298597c0e82996637f4a0c70534b1b0c965fa91aaa0ed5429b1d4",
       pcmuSha256:
-        "7a2f6f9a7a911458e8c045078f4c41965e01f464007eae65c7590f22e3ab2640",
+        "40d0985f638af281c5e99c89b472072f2af364b31745c1136f45e0ab3764bbb2",
       semanticTags: ["date"],
     },
     {
@@ -553,13 +539,13 @@ export const ttsSeeds = Object.freeze(
       caseId: "VA-L08",
       turnId: "utt_l08_01",
       source: "cases_86",
-      kokoroVoice: 68,
+      kokoroVoice: 100,
       inputSha256:
         "1dd5334c25b1e209d2bfedaf2fb1c3a936823324cedc5f0e0d43b9ee0dfacd66",
       wavSha256:
-        "aafa050bc9c3461c745a2d68159d43e5a3a1dafd14853371fc322c8ca4aa1d17",
+        "563221f536d8493f8e2ac018d356ee9412cd3caa4452f588b4ebb9bbce60a058",
       pcmuSha256:
-        "7eca9698653202f3d3a4bb38e78055020970d575616de40caa1bb256cb9c8668",
+        "6f62d0aa6ca4fcd79cd520e44a30e0a4fb293caaa2fb11a65e325527a62be161",
       semanticTags: ["progress_inquiry"],
     },
     {

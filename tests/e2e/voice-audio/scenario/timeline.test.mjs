@@ -117,7 +117,6 @@ for (const [caseId, ...turns] of [
   ["VA-B02", "utt_b02_01", "utt_b02_02"],
   ["VA-B04", "utt_b04_01", "utt_b04_02"],
   ["VA-L01", "utt_l01_01", "utt_l01_02", "utt_l01_03"],
-  ["VA-L03", "utt_l03_01", "utt_l03_02"],
   ["VA-L05", "utt_l05_01", "utt_l05_02", "utt_l05_03", "utt_l05_04"],
   ["VA-L06", "utt_l06_01", "utt_l06_02"],
   ["VA-L07", "utt_l07_01"],
@@ -162,6 +161,7 @@ test("VA-B03 keeps its covered turns but stays blocked on the unscripted negativ
 // Recognisers wrote these turns down as other words, so no clip is registered.
 for (const [caseId, gaps, ...turns] of [
   ["VA-L02", { utt_l02_01: 1 }, "utt_l02_02", "utt_l02_03"],
+  ["VA-L03", { utt_l03_02: 3 }, "utt_l03_01"],
   ["VA-L04", { utt_l04_01: 1, utt_l04_02: 3, utt_l04_03: 5 }],
   ["VA-L09", { utt_l09_01: 1, utt_l09_02: 2 }, "utt_l09_03"],
 ]) {

@@ -19,12 +19,11 @@ const checkedIn = () =>
   JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
 const bucket = "voice-corpus-unit-test";
 const license = "voice_e2e_internal_evaluation";
-// Kokoro recordings that both offline recognisers heard correctly.
+// Kokoro recordings that both offline recognisers heard at most silence offsets.
 const kokoroTurns = [
   "utt_l02_02",
   "utt_l02_03",
   "utt_l03_01",
-  "utt_l03_02",
   "utt_l05_01",
   "utt_l05_02",
   "utt_l05_03",
