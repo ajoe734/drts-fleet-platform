@@ -15,10 +15,22 @@
  */
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
+import type { expect as playwrightExpect, Page } from "@playwright/test";
 import {
   ECPAY_JQUERY_URL,
   ECPAY_WEB_SDK_URLS,
 } from "../../../apps/passenger-app-web/components/payment/ecpay-csp";
+import {
+  completeStageThreeD,
+  fillStageCard,
+  pageShowsFullCardNumber,
+} from "./ecpay-browser";
+import { EVIDENCE_DIR, STAGE_TEST_CARD, digest12 } from "./evidence";
+import { forwardOrderResult, type StageFlow } from "./product-order-harness";
+
+const ORDER_RESULT_PATH =
+  /\/api\/passenger-app\/payment-methods\/ecpay\/order-result(?:[?#]|$)/;
 
 export interface HarnessServer {
   origin: string;
@@ -336,4 +348,294 @@ export async function startHarness(
         server.close(() => resolve());
       }),
   };
+}
+
+/**
+ * Steps 01 to 06 in a real browser: opens the binding session, types the Stage
+ * test card into ECPay's form, passes the Stage 3DS page and hands the signed
+ * result to the product controller.
+ */
+export async function bindStageCardInBrowser(
+  flow: StageFlow,
+  params: {
+    page: Page;
+    expect: typeof playwrightExpect;
+    /** Keeps the screenshots of several flows apart. */
+    screenshotPrefix?: string;
+  },
+): Promise<void> {
+  const { page, expect } = params;
+  const { ctx, facts, productFindings, recorder, redactor, screenshots } = flow;
+
+  async function screenshot(name: string): Promise<void> {
+    const file = `screenshots/${params.screenshotPrefix ?? ""}${name}.png`;
+    if (await pageShowsFullCardNumber(page)) {
+      screenshots.push(
+        `${file} (withheld: full card number or unreadable frame)`,
+      );
+      return;
+    }
+    await page.screenshot({
+      path: path.join(EVIDENCE_DIR, file),
+      fullPage: true,
+      mask: [
+        page.locator("input"),
+        page.locator("iframe"),
+        page.locator("select"),
+      ],
+      maskColor: "#000000",
+    });
+    screenshots.push(file);
+  }
+
+  const harness = await startHarness(flow.provider.serverType, {
+    apiOrigin: ctx.apiOrigin,
+  });
+  try {
+    // Never let the browser reach a real DRTS origin; the OrderResultURL
+    // navigation is captured locally below and forwarded unmodified to the
+    // mounted NestJS PaymentMethodController.
+    await page.route(/^https:\/\/[^/]*smarttransport\.tw\//, (route) =>
+      route.abort("blockedbyclient"),
+    );
+
+    const sessionMount: HarnessSessionMountResult = await recorder.step(
+      "01_create_binding_session",
+      async (outcome) => {
+        await page.goto(harness.origin);
+        await page.waitForFunction(
+          () =>
+            (
+              window as unknown as {
+                __drtsHarness?: { sdkLoaded(): boolean };
+              }
+            ).__drtsHarness?.sdkLoaded() === true,
+          undefined,
+          { timeout: 30_000 },
+        );
+        const mounted = await page.evaluate(
+          (token) =>
+            (
+              window as unknown as {
+                __drtsHarness: {
+                  requestSessionAndMount(
+                    accessToken: string,
+                  ): Promise<HarnessSessionMountResult>;
+                };
+              }
+            ).__drtsHarness.requestSessionAndMount(token),
+          ctx.accessToken,
+        );
+        redactor.add(mounted.merchantToken);
+        outcome.controllerEndpoint =
+          "GET /api/passenger-app/payment-methods?binding_session=1";
+        outcome.httpStatus = mounted.httpStatus;
+        outcome.provider = mounted.provider;
+        outcome.serverType = mounted.serverType;
+        outcome.sandbox = mounted.sandbox;
+        outcome.merchantToken_present =
+          typeof mounted.merchantToken === "string" &&
+          mounted.merchantToken.length > 0;
+        outcome.tokenExpireDate = mounted.tokenExpireDate
+          ? redactor.text(mounted.tokenExpireDate, 40)
+          : null;
+        outcome.rawSnakeCaseMerchantTokenPresent =
+          mounted.rawSnakeCaseMerchantTokenPresent;
+        outcome.rawCamelCaseMerchantTokenPresent =
+          mounted.rawCamelCaseMerchantTokenPresent;
+
+        if (
+          mounted.rawSnakeCaseMerchantTokenPresent &&
+          !mounted.rawCamelCaseMerchantTokenPresent
+        ) {
+          productFindings.push({
+            id: "FINDING-PAX-PAYMENT-CLIENT-BINDING-SESSION-SNAKE-CASE",
+            component:
+              "packages/passenger-client/src/payment/client.ts :: PassengerPaymentClient.getBindingSession",
+            normalUseCase:
+              "Native passenger app or direct API consumer calling GET /api/passenger-app/payment-methods?binding_session=1 against NestJS SnakeCaseInterceptor",
+            symptom:
+              "PassengerPaymentClient.getBindingSession reads data.merchantToken / data.serverType directly without snake_case fallback and throws 502 invalid_payment_response when the API returns merchant_token / server_type",
+            rootCause:
+              "getBindingSession did not use the field(data, 'merchantToken', 'merchant_token') helper used by decodePassengerPaymentMethod and decodeMethodResponse in the same file",
+            recommendedFixScope:
+              "packages/passenger-client/src/payment/client.ts",
+          });
+        }
+
+        expect(mounted.httpStatus).toBe(200);
+        expect(outcome.merchantToken_present).toBe(true);
+        return mounted;
+      },
+    );
+
+    await recorder.step("02_mount_web_js_sdk", async (outcome) => {
+      outcome.mount = sessionMount.mountResult;
+      expect(sessionMount.mountResult).toBe("ready");
+      await screenshot("01-sdk-mounted-empty");
+    });
+
+    await recorder.step(
+      "03_enter_stage_card_in_ecpay_iframe",
+      async (outcome) => {
+        const filled = await fillStageCard(page, redactor);
+        outcome.frameHost = filled.frameHost;
+        outcome.layout = filled.layout;
+        outcome.card_last4 = STAGE_TEST_CARD.last4;
+        outcome.holderNameFilled = filled.holderNameFilled;
+        await screenshot("02-card-entered-masked");
+      },
+    );
+
+    const orderResult: {
+      captured: { body: string; method: string; url: string } | null;
+    } = { captured: null };
+    await page.route(ORDER_RESULT_PATH, async (route) => {
+      const request = route.request();
+      orderResult.captured = {
+        method: request.method(),
+        url: request.url(),
+        body:
+          request.postData() ??
+          new URL(request.url()).search.replace(/^\?/, ""),
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: "<!doctype html><title>order result captured</title><p id=done>OrderResultURL captured by the hosted-runner harness and forwarded to PaymentMethodController.</p>",
+      });
+    });
+
+    const bindFlow: HarnessBindFlowResult = await recorder.step(
+      "04_get_bind_card_pay_token",
+      async (outcome) => {
+        await page.locator("#drts-bind-card-btn").click();
+        const flow = await expect
+          .poll(
+            () =>
+              page.evaluate(() =>
+                (
+                  window as unknown as {
+                    __drtsHarness: {
+                      awaitLastBindFlow(): Promise<HarnessBindFlowResult | null>;
+                    };
+                  }
+                ).__drtsHarness.awaitLastBindFlow(),
+              ),
+            { timeout: 60_000, intervals: [500] },
+          )
+          .toBeTruthy()
+          .then(() =>
+            page.evaluate(() =>
+              (
+                window as unknown as {
+                  __drtsHarness: {
+                    awaitLastBindFlow(): Promise<HarnessBindFlowResult>;
+                  };
+                }
+              ).__drtsHarness.awaitLastBindFlow(),
+            ),
+          );
+
+        const result = flow.payTokenResult;
+        redactor.add(result.payToken);
+        redactor.add(result.merchantTradeNo);
+        outcome.triggeredByButton = "綁定卡片 (#drts-bind-card-btn)";
+        outcome.rtnCode = result.rtnCode;
+        outcome.rtnMsg = result.rtnMsg ? redactor.text(result.rtnMsg) : null;
+        outcome.sdkError = result.errorMessage
+          ? redactor.text(result.errorMessage)
+          : null;
+        outcome.payToken_length = result.payToken?.length ?? 0;
+        if (result.merchantTradeNo)
+          outcome.merchantTradeNo_sha12 = digest12(result.merchantTradeNo);
+        const accepted = acceptedPayToken(result);
+        outcome.accepted = accepted !== null;
+        if (!accepted) throw new Error("ecpay_pay_token_not_accepted");
+        return flow;
+      },
+    );
+
+    await recorder.step("05_create_bind_card", async (outcome) => {
+      outcome.controllerEndpoint = "POST /api/passenger-app/payment-methods";
+      outcome.httpStatus = bindFlow.bindHttpStatus;
+      const bindResp = bindFlow.bindResponse;
+      const status = bindResp?.status ?? null;
+      const actionUrl =
+        bindResp?.next_action_url ?? bindResp?.nextActionUrl ?? null;
+      const opKey = bindResp?.operation_key ?? bindResp?.operationKey ?? null;
+      facts.bindOperationKey = opKey;
+      outcome.status = status;
+      outcome.operationKey_present =
+        typeof opKey === "string" && opKey.length > 0;
+
+      if (actionUrl) {
+        redactor.add(actionUrl);
+        const threeDHost = new URL(actionUrl).host;
+        const threeDOrigin = new URL(actionUrl).origin;
+        outcome.threeDUrl_host = threeDHost;
+        const originAllowedByDefault =
+          sessionMount.approvedActionOrigins.includes(threeDOrigin);
+        outcome.threeDOrigin_in_default_approvedActionOrigins =
+          originAllowedByDefault;
+        if (!originAllowedByDefault) {
+          productFindings.push({
+            id: "FINDING-ECPAY-3DS-CC-STAGE-ORIGIN-ALLOWLIST",
+            component:
+              "apps/api/src/modules/passenger-app/payment/ecpay-payment-provider.ts & apps/passenger-app-web/components/payment/ecpay-csp.js",
+            normalUseCase:
+              "Passenger clicking '綁定卡片' and '前往付款商安全驗證' on Web/Native when ECPay Stage CreateBindCard returns ThreeDURL on https://cc-stage.ecpay.com.tw",
+            symptom:
+              "approvedPaymentActionUrl rejects https://cc-stage.ecpay.com.tw/... unless NEXT_PUBLIC_PAYMENT_3DS_ORIGINS is explicitly configured to include https://cc-stage.ecpay.com.tw",
+            rootCause:
+              "approvedActionOrigins in EcpayPaymentProvider and ECPAY_ACTION_ORIGINS in ecpay-csp.js list ecpg-stage.ecpay.com.tw and payment-stage.ecpay.com.tw but omit cc-stage.ecpay.com.tw (and cc.ecpay.com.tw)",
+            recommendedFixScope:
+              "apps/api/src/modules/passenger-app/payment/ecpay-payment-provider.ts, apps/passenger-app-web/components/payment/ecpay-csp.js",
+          });
+        }
+      }
+
+      const dbAfterCreateBind = await ctx.inspectDatabaseState();
+      const bindJournal = dbAfterCreateBind.idempotencyKeys.find(
+        (row) => row.operation === "bind",
+      );
+      outcome.db_bind_journal_outcome = bindJournal?.outcome ?? null;
+      outcome.db_psp_tokens_count_before_3ds =
+        dbAfterCreateBind.pspTokens.length;
+
+      expect(bindFlow.bindHttpStatus).toBe(201);
+      expect(status).toBe("action_required");
+      expect(bindJournal?.outcome).toBe("action_required");
+      expect(dbAfterCreateBind.pspTokens).toHaveLength(0);
+      if (!actionUrl) throw new Error("missing_three_d_action_url");
+      return actionUrl;
+    });
+
+    await recorder.step("06_three_d_verification", async (outcome) => {
+      const verifyLink = page.locator("#drts-3ds-verify-link");
+      await expect(verifyLink).toBeVisible();
+      outcome.triggeredByLink = "前往付款商安全驗證 (#drts-3ds-verify-link)";
+      await verifyLink.click();
+      await page.waitForLoadState("domcontentloaded").catch(() => undefined);
+      await page.waitForLoadState("load").catch(() => undefined);
+      await screenshot("03-three-d-page");
+
+      const entered = await completeStageThreeD(page, redactor);
+      outcome.otpFrameHost = entered.frameHost;
+      outcome.sentOtpRequest = entered.sentOtpRequest;
+      await expect
+        .poll(() => orderResult.captured !== null, {
+          timeout: 120_000,
+          intervals: [1_000],
+        })
+        .toBe(true);
+      await screenshot("04-order-result-captured");
+      outcome.orderResultMethod = orderResult.captured!.method;
+      facts.threeDPerformed = true;
+
+      await forwardOrderResult(flow, outcome, orderResult.captured!);
+    });
+  } finally {
+    await harness.close();
+  }
 }

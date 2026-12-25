@@ -4,11 +4,14 @@
  * and service-level bind -> 3DS callback -> capture -> receipt -> refund ->
  * unbind lifecycle.
  */
-import { readFileSync } from "node:fs";
+import { randomInt, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   decryptEcpayData,
+  deriveEcpayMerchantTradeNo,
   encryptEcpayData,
 } from "../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
 import { EcpayPaymentProvider } from "../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
@@ -24,18 +27,34 @@ import {
   syntheticPolicy,
 } from "../../unit/pax-qa-20261009/payment-postgres-harness";
 import {
+  scanDeidentifiedPayloadForLeaks,
+  validatePaymentScenarioReceipt,
+  type PaymentScenarioReceipt,
+} from "../system-remediation/sr-live-finance-001/evidence";
+import {
   EVIDENCE_SCHEMA,
   Redactor,
+  STAGE_SCENARIOS,
   STAGE_TEST_CARD,
+  StageStepRecorder,
   createRecordingFetch,
+  createScenarioTransport,
+  crossCheckStageReceipts,
   describeCallbackBodyShape,
   diagnoseEnvelopeVerification,
   digest12,
+  evaluateStageScenario,
   extractCallbackBindCardIdAndRegister,
+  findMissingScenarioFields,
   maskedResponseFields,
+  renderScenarioSummaryMarkdown,
   renderSummaryMarkdown,
+  writeScenarioReceipt,
   type EcpayCallRecord,
   type SandboxEvidence,
+  type StageScenario,
+  type StageScenarioReceipt,
+  type StageTransport,
 } from "./evidence";
 import type {
   MoneyResult,
@@ -44,8 +63,13 @@ import type {
 import { acceptedPayToken, harnessHtml } from "./harness";
 import {
   PLATFORM_BILLING_HEADERS,
+  forwardOrderResult,
   observeProviderCapture,
+  openStageFlow,
+  runStageScenario,
+  stageRunSettingsFromEnv,
   startProductOrderStageContext,
+  type StageFlow,
 } from "./product-order-harness";
 
 const TEST_MERCHANT_ID = "3002607";
@@ -574,6 +598,17 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
       ),
       "utf8",
     );
+    const browserSource = readFileSync(
+      path.resolve(process.cwd(), "tests/e2e/pax-psp-sandbox/harness.ts"),
+      "utf8",
+    );
+    const scenariosSource = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "tests/e2e/pax-psp-sandbox/ecpay-stage-scenarios.spec.ts",
+      ),
+      "utf8",
+    );
     const v0115Sql = readFileSync(
       path.resolve(
         process.cwd(),
@@ -596,10 +631,10 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
     expect(consumerInfo.Phone).toBeUndefined();
 
     // 2. PassengerBookingController.createRide expects CreatePassengerRideCommand camelCase fields
-    expect(specSource).toContain("scheduledAt: quote.scheduledAt");
-    expect(specSource).toContain("fareSnapshotId: quote.fareSnapshotId");
-    expect(specSource).toContain("paymentMethodId,");
-    expect(specSource).toContain("passengerConfirmedAt:");
+    expect(harnessSource).toContain("scheduledAt: quote.scheduledAt");
+    expect(harnessSource).toContain("fareSnapshotId: quote.fareSnapshotId");
+    expect(harnessSource).toContain("paymentMethodId: facts.paymentMethodId,");
+    expect(harnessSource).toContain("passengerConfirmedAt:");
 
     // 3. product-order-harness.ts SQL and completion currency align with V0115 and V0056
     expect(v0115Sql).toContain("provider text NOT NULL");
@@ -619,42 +654,54 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
     expect(harnessSource).toContain(
       'fare: { amountMinor: fareMinor, currency: "TWD" }',
     );
-    expect(specSource).toContain("currency: chargeRow.currency");
-    expect(specSource).toContain("bindingCallbackReplayCount");
-    expect(specSource).toContain(
-      "evidence.callbackDelivery!.replayCount = bindingCallbackReplayCount",
+    expect(harnessSource).toContain("currency: chargeRow.currency");
+    expect(harnessSource).toContain(
+      "flow.sections.callbackDelivery.replayCount = bindingCallbackReplayCount;",
     );
-    expect(specSource).toContain("evidence.paymentOutcome = {");
-    expect(specSource).toContain("ctx.observedCaptures");
-    expect(specSource).toContain("chargeRowAfterReplay.readback_count");
-    expect(specSource).toContain("chargeRowAfterReplay.next_operation");
-    expect(specSource).toContain(
-      'row.operation === "refund" && row.entity_id === productOrderId',
+    expect(harnessSource).toContain("flow.sections.paymentOutcome = {");
+    expect(harnessSource).toContain("ctx.observedCaptures");
+    expect(harnessSource).toContain("chargeRowAfterReplay.readback_count");
+    expect(harnessSource).toContain("chargeRowAfterReplay.next_operation");
+    expect(harnessSource).toContain(
+      'row.operation === "refund" && row.entity_id === facts.productOrderId',
     );
 
-    // 4. FINDING-01..04 regression checks on spec assertions & passenger-scoped DB inspection
-    expect(specSource).toContain(
+    // 4. FINDING-01..04 regression checks on step assertions & passenger-scoped DB inspection
+    expect(browserSource).toContain(
       "expect(outcome.merchantToken_present).toBe(true);",
     );
-    expect(specSource).not.toContain("mounted.merchantToken_present");
-    expect(specSource).not.toContain('expect(listed.status).toBe("active")');
-    expect(specSource).toContain(
+    expect(browserSource).not.toContain("mounted.merchantToken_present");
+    expect(harnessSource).not.toContain('expect(listed.status).toBe("active")');
+    expect(harnessSource).toContain(
       "expect(tokenRow.payment_method_id).toBe(listed.payment_method_id);",
     );
-    expect(specSource).toContain('expect(tokenRow.status).toBe("active");');
-    expect(specSource).toContain(
+    expect(harnessSource).toContain('expect(tokenRow.status).toBe("active");');
+    expect(harnessSource).toContain(
       "await ctx.pg.chargeService.processOrder(orderId!);",
     );
-    expect(specSource).not.toContain("replayProcessResult");
-    expect(specSource).toContain(
+    expect(harnessSource).not.toContain("replayProcessResult");
+    expect(harnessSource).toContain(
       "expect(getRideResp.body?.data?.ride?.payment?.amount?.amount_minor).toBe(",
     );
-    expect(specSource).toContain(
-      "expect(downloads?.html_url).toBe(\n        `/api/passenger-app/rides/${orderId}/receipt/artifacts/html`,\n      );",
+    expect(harnessSource).toContain(
+      "expect(downloads?.html_url).toBe(\n    `/api/passenger-app/rides/${orderId}/receipt/artifacts/html`,\n  );",
     );
-    expect(specSource).toContain(
-      "expect(downloads?.pdf_url).toBe(\n        `/api/passenger-app/rides/${orderId}/receipt/artifacts/pdf`,\n      );",
+    expect(harnessSource).toContain(
+      "expect(downloads?.pdf_url).toBe(\n    `/api/passenger-app/rides/${orderId}/receipt/artifacts/pdf`,\n  );",
     );
+
+    // 5. Both Stage specs run the shared steps instead of holding a copy.
+    for (const step of [
+      "bindStageCardInBrowser(",
+      "stageRunSettingsFromEnv()",
+      "openStageFlow({",
+    ]) {
+      expect(specSource).toContain(step);
+      expect(scenariosSource).toContain(step);
+    }
+    expect(scenariosSource).toContain("runStageScenario(flow, scenario,");
+    for (const source of [specSource, scenariosSource])
+      expect(source).not.toMatch(/requestJson|requestRaw|observedCaptures/);
     expect(harnessSource).toContain(
       "FROM passenger.payment_idempotency_keys\n         WHERE drts_passenger_id = $1",
     );
@@ -1313,6 +1360,1012 @@ describe.skipIf(!hostedPaymentEnabled)(
       } finally {
         await ctx.close();
       }
+    }, 240_000);
+  },
+);
+
+const SCENARIO_ENV = {
+  PAX_PSP_SANDBOX_CANDIDATE_SHA: "a".repeat(40),
+  PSP_SANDBOX: "true",
+  PSP_MERCHANT_ID: TEST_MERCHANT_ID,
+  PSP_HASH_KEY: TEST_HASH_KEY,
+  PSP_HASH_IV: TEST_HASH_IV,
+  PSP_TOKEN_ENCRYPTION_KEY_NAME: TEST_KEY_RING,
+  GITHUB_SERVER_URL: "https://github.com",
+  GITHUB_REPOSITORY: "example/repository",
+  GITHUB_RUN_ID: "50000000001",
+  GITHUB_RUN_ATTEMPT: "1",
+};
+
+/**
+ * Stands in for ECPay in the offline checks. It answers in ECPay's documented
+ * shapes (amounts as `TradeAmt` / `Amount`) and remembers what it charged.
+ */
+class SimulatedEcpay {
+  readonly requests: string[] = [];
+  readonly charged = new Map<string, string>();
+  readonly returned = new Set<string>();
+  /** Unique as at ECPay: the product cancels each binding trade only once. */
+  readonly bindingTrade = {
+    MerchantTradeNo: `SIMBIND${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+    TradeNo: `2612${String(randomInt(1e11, 1e12))}`,
+  };
+  readonly bindCardId = `SIM_BIND_CARD_${randomUUID()}`;
+  private readonly removedCards = new Set<string>();
+
+  constructor(
+    private readonly behaviour: {
+      readbackAnswers?: boolean;
+      chargesRemovedCards?: boolean;
+      returnsMoney?: boolean;
+    } = {},
+  ) {}
+
+  readonly transport: StageTransport = async (url, init) => {
+    const { pathname } = new URL(url);
+    this.requests.push(pathname);
+    const request = decryptEcpayData(
+      (JSON.parse(String(init.body)) as { Data: string }).Data,
+      TEST_HASH_KEY,
+      TEST_HASH_IV,
+    );
+    const data = this.answer(pathname, request);
+    return data === null
+      ? new Response("unavailable", { status: 503 })
+      : new Response(JSON.stringify(buildSignedEcpayEnvelope(data)), {
+          status: 200,
+        });
+  };
+
+  private answer(
+    pathname: string,
+    request: Record<string, unknown>,
+  ): Record<string, unknown> | null {
+    const order = (request.OrderInfo ?? {}) as Record<string, unknown>;
+    const cardId = String(request.BindCardID ?? "");
+    const success = { RtnCode: 1, RtnMsg: "Success" };
+    if (pathname.endsWith("/Merchant/GetTokenbyBindingCard"))
+      return {
+        ...success,
+        Token: "SIMULATED_MERCHANT_TOKEN_123456",
+        TokenExpireDate: "2026/12/25 12:00:00",
+      };
+    if (pathname.endsWith("/Merchant/CreateBindCard"))
+      return {
+        ...success,
+        OrderInfo: { MerchantTradeNo: this.bindingTrade.MerchantTradeNo },
+        ThreeDInfo: {
+          ThreeDURL: "https://cc-stage.ecpay.com.tw/ThreeD/Verify?token=sim3ds",
+        },
+      };
+    if (pathname.endsWith("/Merchant/CreatePaymentWithCardID")) {
+      const merchantTradeNo = String(order.MerchantTradeNo);
+      if (
+        this.removedCards.has(cardId) &&
+        this.behaviour.chargesRemovedCards !== true
+      )
+        return { RtnCode: 10100252, RtnMsg: "交易失敗" };
+      const tradeNo = `2612${String(randomInt(1e11, 1e12))}`;
+      this.charged.set(merchantTradeNo, tradeNo);
+      return {
+        ...success,
+        OrderInfo: {
+          MerchantTradeNo: merchantTradeNo,
+          TradeNo: tradeNo,
+          TradeAmt: order.TotalAmount,
+          TradeStatus: "1",
+        },
+        CardInfo: { Amount: order.TotalAmount, Card4No: "2222" },
+      };
+    }
+    if (pathname.endsWith("/Cashier/QueryTrade")) {
+      if (this.behaviour.readbackAnswers === false) return null;
+      const merchantTradeNo = String(request.MerchantTradeNo);
+      return {
+        ...success,
+        OrderInfo: {
+          MerchantTradeNo: merchantTradeNo,
+          TradeNo: this.charged.get(merchantTradeNo),
+          TradeAmt: 85,
+          TradeStatus: "1",
+        },
+      };
+    }
+    if (pathname.endsWith("/CreditDetail/QueryTrade"))
+      return {
+        ...success,
+        RtnValue: { status: "Authorized", amount: 85, close_data: [] },
+      };
+    if (pathname.endsWith("/Credit/DoAction")) {
+      const merchantTradeNo = String(request.MerchantTradeNo);
+      if (this.charged.has(merchantTradeNo)) {
+        if (this.behaviour.returnsMoney === false)
+          return { RtnCode: 10200123, RtnMsg: "取消失敗" };
+        this.returned.add(merchantTradeNo);
+      }
+      return { ...success, MerchantTradeNo: merchantTradeNo };
+    }
+    if (pathname.endsWith("/Merchant/DeleteMemberBindCard")) {
+      this.removedCards.add(cardId);
+      return success;
+    }
+    return null;
+  }
+
+  /** The signed form body ECPay's 3DS page posts to OrderResultURL. */
+  signedOrderResult(merchantMemberId: string): string {
+    return new URLSearchParams({
+      ResultData: JSON.stringify(
+        buildSignedEcpayEnvelope({
+          RtnCode: 1,
+          RtnMsg: "綁定成功",
+          MerchantID: TEST_MERCHANT_ID,
+          MerchantMemberID: merchantMemberId,
+          BindCardID: this.bindCardId,
+          CardInfo: {
+            Card4No: "2222",
+            Card6No: "431195",
+            CardValidYY: "29",
+            CardValidMM: "12",
+          },
+          OrderInfo: { ...this.bindingTrade, TotalAmount: 5 },
+        }),
+      ),
+    }).toString();
+  }
+}
+
+/** Steps 01 to 06 without a browser; everything after them is the real flow. */
+async function rehearseBinding(flow: StageFlow, ecpay: SimulatedEcpay) {
+  const { ctx, facts, recorder } = flow;
+  const headers = {
+    authorization: `Bearer ${ctx.accessToken}`,
+    "content-type": "application/json",
+  };
+  await recorder.step("01_create_binding_session", async (outcome) => {
+    const session = await ctx.requestJson(
+      "/api/passenger-app/payment-methods?binding_session=1",
+      { headers },
+    );
+    outcome.httpStatus = session.status;
+    expect(session.status).toBe(200);
+  });
+  await recorder.step("04_get_bind_card_pay_token", async (outcome) => {
+    const bound = await ctx.requestJson("/api/passenger-app/payment-methods", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider_token: "SIM_PAY_TOKEN_1234567890" }),
+    });
+    outcome.accepted = bound.status === 201;
+    expect(bound.status).toBe(201);
+  });
+  await recorder.step("06_three_d_verification", async (outcome) => {
+    facts.threeDPerformed = true;
+    await forwardOrderResult(flow, outcome, {
+      body: ecpay.signedOrderResult(flow.merchantMemberId),
+      method: "POST",
+      url: "https://ride-dev.smarttransport.tw/api/passenger-app/payment-methods/ecpay/order-result",
+    });
+  });
+}
+
+async function rehearseScenario(
+  scenario: StageScenario,
+  ecpay: SimulatedEcpay,
+) {
+  const flow = await openStageFlow({
+    taskId: "SR-LIVE-FINANCE-001-DEV-4",
+    settings: stageRunSettingsFromEnv(SCENARIO_ENV),
+    passengerEmail: `pax-psp-sandbox-${scenario.replaceAll("_", "-")}@example.com`,
+    expect,
+    runStep: (_name, body) => body(),
+    scenario,
+    network: ecpay.transport,
+  });
+  const result = await runStageScenario(flow, scenario, () =>
+    rehearseBinding(flow, ecpay),
+  );
+  return { ...result, flow };
+}
+
+const ORDER_ID = "0d9f1c52-6a37-4c1e-9b64-3f2a7d5e8c10";
+const CAPTURE_PATH = "/Merchant/CreatePaymentWithCardID";
+const READBACK_PATH = "/1.0.0/Cashier/QueryTrade";
+const CAPTURE_MTN = digest12(
+  deriveEcpayMerchantTradeNo(`pax:capture:${ORDER_ID}`),
+);
+const TRADE_NO = digest12("simulated-trade");
+const CAPTURE_REF = digest12("simulated-capture-reference");
+
+function recordedCall(
+  step: string,
+  endpoint: string,
+  values: Partial<EcpayCallRecord> = {},
+): EcpayCallRecord {
+  return {
+    step,
+    host: "ecpg-stage.ecpay.com.tw",
+    endpoint,
+    startedAt: "2026-12-25T00:00:10.000Z",
+    durationMs: 900,
+    httpStatus: 200,
+    transCode: 1,
+    transMsg: "Success",
+    responseVerified: true,
+    rtnCode: 1,
+    rtnMsg: "Success!",
+    fields: {},
+    error: null,
+    ...values,
+  };
+}
+
+/** A receipt that shows its scenario; the negative cases each break one part. */
+function validReceipt(scenario: StageScenario): StageScenarioReceipt {
+  const captured = scenario !== "declined";
+  const step = "08_capture_with_card_id";
+  const answered = {
+    merchantTradeNo_sha12: CAPTURE_MTN,
+    tradeNo_sha12: TRADE_NO,
+    tradeAmt: "85",
+    amount: "85",
+  };
+  const calls: Record<StageScenario, EcpayCallRecord[]> = {
+    declined: [
+      recordedCall(step, CAPTURE_PATH, {
+        rtnCode: 10100252,
+        rtnMsg: "交易失敗",
+      }),
+    ],
+    timeout: [
+      recordedCall(step, CAPTURE_PATH, {
+        httpStatus: null,
+        transCode: null,
+        transMsg: null,
+        responseVerified: false,
+        rtnCode: null,
+        rtnMsg: null,
+        error: "injected_test_fault_capture_response_discarded",
+      }),
+      recordedCall(step, READBACK_PATH, { fields: answered }),
+    ],
+    duplicate_callback: [
+      recordedCall(step, CAPTURE_PATH, { fields: answered }),
+    ],
+  };
+  const ledger = {
+    orderId: ORDER_ID,
+    paymentId: `pax-payment:${ORDER_ID}`,
+    status: captured ? "refunded" : "manual_recovery",
+    amountMinor: 8500,
+    rowCount: 1,
+  };
+  return {
+    schema: EVIDENCE_SCHEMA,
+    taskId: "SR-LIVE-FINANCE-001-DEV-4",
+    scenario,
+    timeoutResolution:
+      scenario === "timeout" ? "resolved_captured_via_readback" : null,
+    candidateSha: SCENARIO_ENV.PAX_PSP_SANDBOX_CANDIDATE_SHA,
+    runUrl:
+      "https://github.com/example/repository/actions/runs/50000000001/attempts/1",
+    runId: "50000000001",
+    runAttempt: "1",
+    startedAt: "2026-12-25T00:00:00.000Z",
+    finishedAt: "2026-12-25T00:00:30.000Z",
+    environment: {
+      runner: "github-hosted",
+      passengerId: `drts_passenger_${scenario}`,
+    },
+    capturePolicy: syntheticPolicy,
+    callbackDelivery: {
+      mode: "runner_intercepted_browser_order_result_forwarded_to_mounted_controller",
+      fabricatedCallbackUsed: false,
+      verifiedByProductController: true,
+      forwardedControllerHttpStatus: 200,
+      diagDecryptOk: true,
+      diagMerchantIdMatches: true,
+      merchantMemberIdMatches: true,
+      replayCount: 3,
+      bindingCallbackReplayIdempotent: true,
+      pspTokensRowCountAfterReplay: 1,
+      captureReplayZeroExtraPspCalls: true,
+    },
+    productOrder: {
+      orderId: ORDER_ID,
+      paymentId: `pax-payment:${ORDER_ID}`,
+      paymentMethodId: "3b1f0a86-52c4-4f0b-8f0e-7a6d5c4b3a21",
+      cardLast4: "2222",
+      currency: "TWD",
+      amountMinor: 8500,
+      amountTwd: 85,
+      captureIdempotencyKey: `pax:capture:${ORDER_ID}`,
+    },
+    paymentOutcome: {
+      status: captured ? "completed" : "failed",
+      errorCode: captured ? null : "invalid_method",
+      merchantTradeNo_sha12: CAPTURE_MTN,
+      tradeNo_sha12: captured ? TRADE_NO : null,
+      providerCaptureRef_sha12: captured ? CAPTURE_REF : null,
+      attemptCount: 1,
+      readbackCount: scenario === "timeout" ? 1 : 0,
+      nextOperation: null,
+    },
+    dualLedger: {
+      chargeRecord: {
+        ...ledger,
+        providerCaptureRef_sha12: captured ? CAPTURE_REF : null,
+        idempotencyKey: `pax:capture:${ORDER_ID}`,
+        idempotencyOutcome: captured ? "completed" : "failed",
+      },
+      billingPayment: {
+        ...ledger,
+        providerPaymentRef_sha12: captured ? CAPTURE_REF : null,
+      },
+      electronicReceipt: {
+        orderId: ORDER_ID,
+        verified: captured,
+        receiptHtmlContainsMaskedCard: captured ? true : null,
+        receiptPdfMagicHeader: captured ? "%PDF-1.7" : null,
+      },
+    },
+    refund: {},
+    decline:
+      scenario === "declined"
+        ? {
+            isIssuerDecline: false,
+            cardRemovalConfirmed: true,
+            ledgerErrorCode: "invalid_method",
+          }
+        : null,
+    faultInjection:
+      scenario === "timeout"
+        ? {
+            injected: true,
+            kind: "capture_response_discarded_after_receipt",
+            injectedBy: "test_transport",
+            endpoint: CAPTURE_PATH,
+            host: "ecpg-stage.ecpay.com.tw",
+            requestSentAt: "2026-12-25T00:00:10.000Z",
+            requestDelivered: true,
+            responseReceivedAt: "2026-12-25T00:00:11.000Z",
+            upstreamHttpStatus: 200,
+            upstreamResponseBytes: 900,
+            errorGivenToProduct: "TimeoutError",
+          }
+        : null,
+    duplicateDelivery:
+      scenario === "duplicate_callback"
+        ? {
+            signedBody_sha12: digest12("signed-body"),
+            sameSignedBody: true,
+            orderResultReplays: 2,
+            callbackReplays: 2,
+            tripCompletedEventReplays: 2,
+            extraEcpayCalls: 0,
+            databaseRowsUnchanged: true,
+            boundCardRowCount: 1,
+          }
+        : null,
+    captureRequests: [
+      {
+        sentAt: "2026-12-25T00:00:10.000Z",
+        host: "ecpg-stage.ecpay.com.tw",
+        endpoint: CAPTURE_PATH,
+        merchantTradeNo_sha12: CAPTURE_MTN,
+        totalAmount: 85,
+        need3D: 0,
+      },
+    ],
+    steps: [
+      {
+        name: step,
+        status: captured ? "passed" : "failed",
+        startedAt: "2026-12-25T00:00:09.000Z",
+        finishedAt: "2026-12-25T00:00:12.000Z",
+        outcome: {},
+        error: captured ? null : "capture_failed:invalid_method",
+      },
+    ],
+    calls: calls[scenario],
+    testInitiatedCalls: [],
+    screenshots: [],
+    productFindings: [],
+    cleanup: {
+      cardBinding: "removed",
+      cardRemovedBy: captured ? "product_controller" : "test_direct_call",
+      cardRemovedInStep: captured
+        ? "10_unbind_stage_card"
+        : "07c_remove_card_at_ecpay",
+      bindingAuthorizationCancelled: true,
+      capturedAmount: captured ? "returned" : "nothing_captured",
+      capturedAmountReturnedInStep: captured ? "09_refund_attempt" : null,
+      errors: [],
+    },
+    acceptance: {},
+    missingFields: [],
+    scenarioFailures: [],
+  };
+}
+
+describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
+  it("refuses to run unless PSP_SANDBOX is exactly true and the candidate is a full SHA", () => {
+    expect(stageRunSettingsFromEnv(SCENARIO_ENV)).toMatchObject({
+      candidateSha: "a".repeat(40),
+      runId: "50000000001",
+      runUrl:
+        "https://github.com/example/repository/actions/runs/50000000001/attempts/1",
+    });
+    for (const value of ["false", "TRUE", "1", ""])
+      expect(() =>
+        stageRunSettingsFromEnv({ ...SCENARIO_ENV, PSP_SANDBOX: value }),
+      ).toThrow("refusing_non_sandbox_psp");
+    const withoutSandbox: NodeJS.ProcessEnv = { ...SCENARIO_ENV };
+    delete withoutSandbox.PSP_SANDBOX;
+    expect(() => stageRunSettingsFromEnv(withoutSandbox)).toThrow(
+      "refusing_non_sandbox_psp",
+    );
+    expect(() =>
+      stageRunSettingsFromEnv({
+        ...SCENARIO_ENV,
+        PAX_PSP_SANDBOX_CANDIDATE_SHA: "abc1234",
+      }),
+    ).toThrow("candidate_sha_must_be_a_full_commit_sha");
+    expect(() =>
+      stageRunSettingsFromEnv({ ...SCENARIO_ENV, PSP_HASH_KEY: " " }),
+    ).toThrow("missing_required_env:PSP_HASH_KEY");
+  });
+
+  function providerThrough(
+    ecpay: SimulatedEcpay,
+    discardFirstCaptureResponse: boolean,
+  ) {
+    const redactor = new Redactor([TEST_MERCHANT_ID]);
+    const calls: EcpayCallRecord[] = [];
+    const secrets = {
+      merchantId: TEST_MERCHANT_ID,
+      hashKey: TEST_HASH_KEY,
+      hashIv: TEST_HASH_IV,
+      redactor,
+    };
+    const observed = createScenarioTransport({
+      ...secrets,
+      discardFirstCaptureResponse,
+      transport: ecpay.transport,
+    });
+    const provider = new EcpayPaymentProvider({
+      merchantId: TEST_MERCHANT_ID,
+      hashKey: TEST_HASH_KEY,
+      hashIv: TEST_HASH_IV,
+      sandbox: true,
+      fetchFn: createRecordingFetch({
+        ...secrets,
+        records: calls,
+        currentStep: () => "08_capture_with_card_id",
+        transport: observed.transport,
+      }),
+    });
+    const capture = (idempotencyKey: string, token: string) =>
+      provider.capture({
+        idempotencyKey,
+        token,
+        amountMinor: 8_500,
+        currency: "TWD",
+        passengerId: "drts_passenger_offline",
+      });
+    return { provider, calls, observed, redactor, capture };
+  }
+
+  it("timeout: delivers the charge, drops the answer, and lets the provider read it back", async () => {
+    const ecpay = new SimulatedEcpay();
+    const stage = providerThrough(ecpay, true);
+    const key = `pax:capture:${ORDER_ID}`;
+
+    expect(await stage.capture(key, "SIM_CARD_TIMEOUT")).toEqual({
+      status: "unknown",
+    });
+    expect(ecpay.charged.size).toBe(1);
+    expect(stage.calls[0]).toMatchObject({
+      httpStatus: null,
+      transCode: null,
+      rtnCode: null,
+      responseVerified: false,
+      fields: {},
+      error: expect.stringContaining("injected_test_fault"),
+    });
+    expect(stage.observed.fault()).toMatchObject({
+      injected: true,
+      injectedBy: "test_transport",
+      requestDelivered: true,
+      upstreamHttpStatus: 200,
+      errorGivenToProduct: "TimeoutError",
+    });
+
+    expect((await stage.provider.readCapture(key)).status).toBe("completed");
+    expect(stage.calls[1]).toMatchObject({
+      endpoint: READBACK_PATH,
+      responseVerified: true,
+      rtnCode: 1,
+      fields: { merchantTradeNo_sha12: CAPTURE_MTN, tradeAmt: "85" },
+    });
+    expect(ecpay.requests.filter((p) => p === CAPTURE_PATH)).toHaveLength(1);
+    expect(stage.observed.captureRequests).toMatchObject([
+      { merchantTradeNo_sha12: CAPTURE_MTN, totalAmount: 85, need3D: 0 },
+    ]);
+
+    // The trade number of the dropped answer stays in memory and is masked.
+    const trade = stage.observed.authorizedTrade()!;
+    expect(stage.redactor.findLeak(trade.tradeNo)).toBe("registered_secret");
+    expect(
+      stage.redactor.findLeak(
+        JSON.stringify([stage.calls, stage.observed.fault()]),
+      ),
+    ).toBeNull();
+  });
+
+  it("timeout: does not claim delivery when the request never reached ECPay", async () => {
+    const stage = providerThrough(
+      {
+        transport: () => Promise.reject(new TypeError("fetch failed")),
+      } as unknown as SimulatedEcpay,
+      true,
+    );
+    expect(await stage.capture("pax:capture:lost", "SIM_CARD_LOST")).toEqual({
+      status: "unknown",
+    });
+    expect(stage.observed.fault()).toMatchObject({
+      requestDelivered: false,
+      upstreamHttpStatus: null,
+    });
+    expect(stage.observed.authorizedTrade()).toBeNull();
+  });
+
+  it("declined: a card removed at ECPay is refused with the provider's own code", async () => {
+    const ecpay = new SimulatedEcpay();
+    const stage = providerThrough(ecpay, false);
+    expect(await stage.provider.unbind("SIM_CARD_REMOVED")).toBe(true);
+    expect(
+      await stage.capture(`pax:capture:${ORDER_ID}`, "SIM_CARD_REMOVED"),
+    ).toMatchObject({ status: "failed", error: "invalid_method" });
+    expect(stage.calls.at(-1)).toMatchObject({
+      endpoint: CAPTURE_PATH,
+      httpStatus: 200,
+      responseVerified: true,
+      rtnCode: 10100252,
+    });
+    expect(stage.observed.fault()).toBeNull();
+    expect(stage.observed.authorizedTrade()).toBeNull();
+    expect(ecpay.charged.size).toBe(0);
+  });
+
+  it("records an expected refusal as a failed step and still returns its value", async () => {
+    const recorder = new StageStepRecorder(new Redactor(), (_name, body) =>
+      body(),
+    );
+    expect(
+      await recorder.step(
+        "refused",
+        async () => "refusal",
+        (value) => `expected:${value}`,
+      ),
+    ).toBe("refusal");
+    await recorder.step(
+      "completed",
+      async () => "ok",
+      () => null,
+    );
+    await expect(
+      recorder.step("broken", () => Promise.reject(new Error("boom"))),
+    ).rejects.toThrow("boom");
+    recorder.skipped("not_run", "nothing to do");
+    expect(
+      recorder.steps.map(({ name, status, error }) => [name, status, error]),
+    ).toEqual([
+      ["refused", "failed", "expected:refusal"],
+      ["completed", "passed", null],
+      ["broken", "failed", "boom"],
+      ["not_run", "skipped", null],
+    ]);
+  });
+
+  it.each(STAGE_SCENARIOS)(
+    "%s: a complete receipt passes every check and carries no identifier",
+    (scenario) => {
+      const receipt = validReceipt(scenario);
+      expect(evaluateStageScenario(receipt)).toEqual([]);
+      expect(findMissingScenarioFields(receipt)).toEqual(
+        scenario === "duplicate_callback"
+          ? ["calls.08_capture_with_card_id.totalAmount"]
+          : [],
+      );
+      expect(scanDeidentifiedPayloadForLeaks(receipt)).toEqual([]);
+    },
+  );
+
+  type Breakage = [
+    scenario: StageScenario,
+    failure: string,
+    mutate: (receipt: StageScenarioReceipt) => void,
+  ];
+  const BREAKAGES: Breakage[] = [
+    [
+      "declined",
+      "decline_is_not_a_verified_provider_refusal",
+      (r) => (r.calls[0]!.responseVerified = false),
+    ],
+    [
+      "declined",
+      "decline_is_not_a_verified_provider_refusal",
+      (r) => (r.calls[0]!.rtnCode = 10300066),
+    ],
+    [
+      "declined",
+      "capture_not_sent_exactly_once",
+      (r) => {
+        r.calls = [];
+        r.captureRequests = [];
+      },
+    ],
+    [
+      "declined",
+      "decline_error_code_unexpected",
+      (r) => (r.paymentOutcome.errorCode = "unavailable"),
+    ],
+    [
+      "declined",
+      "uncaptured_payment_has_capture_reference",
+      (r) => {
+        r.dualLedger!.chargeRecord.providerCaptureRef_sha12 = CAPTURE_REF;
+        r.dualLedger!.billingPayment.providerPaymentRef_sha12 = CAPTURE_REF;
+      },
+    ],
+    [
+      "declined",
+      "decline_ledger_state_unexpected",
+      (r) => (r.dualLedger!.chargeRecord.idempotencyOutcome = "unknown"),
+    ],
+    [
+      "declined",
+      "decline_cause_not_recorded",
+      (r) => (r.decline!.isIssuerDecline = true),
+    ],
+    [
+      "timeout",
+      "timeout_request_not_delivered",
+      (r) => (r.faultInjection!.requestDelivered = false),
+    ],
+    [
+      "timeout",
+      "timeout_capture_recorded_as_answered",
+      (r) => {
+        r.calls[0]!.httpStatus = 200;
+        r.calls[0]!.rtnCode = 1;
+        r.calls[0]!.responseVerified = true;
+      },
+    ],
+    [
+      "timeout",
+      "capture_not_sent_exactly_once",
+      (r) => r.captureRequests.push(r.captureRequests[0]!),
+    ],
+    [
+      "timeout",
+      "timeout_result_not_from_readback",
+      (r) => r.calls.splice(1, 1),
+    ],
+    [
+      "timeout",
+      "timeout_not_captured_via_readback:unresolved_readback_pending",
+      (r) => (r.timeoutResolution = "unresolved_readback_pending"),
+    ],
+    [
+      "duplicate_callback",
+      "duplicate_callback_not_delivered_twice",
+      (r) => (r.duplicateDelivery!.callbackReplays = 1),
+    ],
+    [
+      "duplicate_callback",
+      "duplicate_callback_not_delivered_twice",
+      (r) => (r.duplicateDelivery!.sameSignedBody = false),
+    ],
+    [
+      "duplicate_callback",
+      "duplicate_callback_changed_state",
+      (r) => (r.duplicateDelivery!.extraEcpayCalls = 1),
+    ],
+    [
+      "duplicate_callback",
+      "trip_completion_not_replayed",
+      (r) => (r.duplicateDelivery!.tripCompletedEventReplays = 0),
+    ],
+    [
+      "duplicate_callback",
+      "ledger_row_count_not_one",
+      (r) => (r.dualLedger!.billingPayment.rowCount = 2),
+    ],
+    [
+      "duplicate_callback",
+      "ledgers_disagree",
+      (r) => (r.dualLedger!.billingPayment.status = "captured"),
+    ],
+    [
+      "duplicate_callback",
+      "unexpected_fault_injection",
+      (r) => (r.faultInjection = validReceipt("timeout").faultInjection),
+    ],
+    [
+      "duplicate_callback",
+      "cleanup_captured_amount_not_returned",
+      (r) => (r.cleanup.capturedAmount = "not_returned"),
+    ],
+    [
+      "duplicate_callback",
+      "cleanup_card_binding_not_removed",
+      (r) => (r.cleanup.cardBinding = "not_removed"),
+    ],
+    [
+      "timeout",
+      "cleanup_error:refund:refund_not_confirmed:captured",
+      (r) => r.cleanup.errors.push("refund:refund_not_confirmed:captured"),
+    ],
+    [
+      "timeout",
+      "capture_request_does_not_match_order",
+      (r) => (r.captureRequests[0]!.totalAmount = 5),
+    ],
+    [
+      "duplicate_callback",
+      "step_failed:09_refund_attempt",
+      (r) =>
+        r.steps.push({
+          ...r.steps[0]!,
+          name: "09_refund_attempt",
+          status: "failed",
+        }),
+    ],
+  ];
+  it.each(BREAKAGES)("%s: reports %s", (scenario, failure, mutate) => {
+    const receipt = validReceipt(scenario);
+    mutate(receipt);
+    expect(evaluateStageScenario(receipt)).toContain(failure);
+  });
+
+  it("lists fields the product did not provide and leaves them empty", () => {
+    const receipt = validReceipt("declined");
+    delete receipt.paymentOutcome.nextOperation;
+    receipt.callbackDelivery.diagDecryptOk = null;
+    receipt.calls[0]!.rtnCode = null;
+    receipt.dualLedger!.electronicReceipt = {};
+    expect(findMissingScenarioFields(receipt)).toEqual([
+      "callbackDelivery.diagDecryptOk",
+      "dualLedger.electronicReceipt.orderId",
+      "dualLedger.electronicReceipt.verified",
+      "paymentOutcome.nextOperation",
+      "calls.08_capture_with_card_id.rtnCode",
+    ]);
+    expect(receipt.callbackDelivery.diagDecryptOk).toBeNull();
+    expect(receipt.paymentOutcome).not.toHaveProperty("nextOperation");
+  });
+
+  it("writes a failing receipt with its reasons and withholds a leaking one", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "stage-scenario-"));
+    try {
+      const redactor = new Redactor(["SECRET_BIND_CARD_ID"]);
+      const failing = validReceipt("timeout");
+      failing.cleanup.capturedAmount = "not_returned";
+      expect(
+        writeScenarioReceipt(
+          redactor,
+          failing,
+          "stopped with SECRET_BIND_CARD_ID",
+          directory,
+        ),
+      ).toEqual([
+        "flow_error:stopped with [REDACTED]",
+        "cleanup_captured_amount_not_returned",
+      ]);
+      const read = (file: string) =>
+        readFileSync(path.join(directory, file), "utf8");
+      const written = JSON.parse(read("evidence-timeout.json"));
+      expect(written.scenarioFailures).toHaveLength(2);
+      expect(written.acceptance.scenario_checks_passed).toBe(false);
+      expect(written.acceptance).not.toHaveProperty("satisfied");
+      expect(read("summary-timeout.md")).toContain(
+        "scenario checks passed: **false**",
+      );
+
+      const leaking = validReceipt("duplicate_callback");
+      leaking.productOrder.note = "SECRET_BIND_CARD_ID";
+      expect(
+        writeScenarioReceipt(redactor, leaking, null, directory),
+      ).toContain("receipt_withheld_leak_detected");
+      for (const file of readdirSync(directory))
+        expect(read(file)).not.toContain("SECRET_BIND_CARD_ID");
+      expect(JSON.parse(read("evidence-duplicate-callback.json"))).toEqual({
+        error: "artifact_withheld_leak_detected",
+        kind: "registered_secret",
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("requires separate payments, one candidate and one run across the receipts", () => {
+    const expected = { candidateSha: "a".repeat(40), runId: "50000000001" };
+    const separate = (scenario: StageScenario, digit: string) => {
+      const receipt = validReceipt(scenario);
+      const orderId = `${digit}d9f1c52-6a37-4c1e-9b64-3f2a7d5e8c10`;
+      receipt.productOrder.orderId = orderId;
+      receipt.productOrder.paymentId = `pax-payment:${orderId}`;
+      receipt.productOrder.paymentMethodId = `method-${digit}`;
+      return receipt;
+    };
+    const receipts: Record<string, unknown> = {
+      "evidence.json": {
+        ...separate("duplicate_callback", "0"),
+        environment: { passengerId: "drts_passenger_success" },
+      },
+      "evidence-timeout.json": separate("timeout", "1"),
+      "evidence-duplicate-callback.json": separate("duplicate_callback", "2"),
+      "evidence-declined.json": separate("declined", "3"),
+    };
+    expect(crossCheckStageReceipts(receipts, expected)).toEqual([]);
+
+    const copied = {
+      ...separate("declined", "1"),
+      candidateSha: "b".repeat(40),
+      runId: "50000000002",
+    };
+    expect(
+      crossCheckStageReceipts(
+        {
+          ...receipts,
+          "evidence-duplicate-callback.json": null,
+          "evidence-declined.json": copied,
+        },
+        expected,
+      ),
+    ).toEqual([
+      "receipt_missing_or_withheld:evidence-duplicate-callback.json",
+      "candidate_sha_differs:evidence-declined.json",
+      "run_id_differs:evidence-declined.json",
+      "productOrder.orderId_shared:evidence-timeout.json,evidence-declined.json",
+      "productOrder.paymentId_shared:evidence-timeout.json,evidence-declined.json",
+      "productOrder.paymentMethodId_shared:evidence-timeout.json,evidence-declined.json",
+    ]);
+  });
+});
+
+describe.skipIf(!hostedPaymentEnabled)(
+  "SR-LIVE-FINANCE-001-DEV-4 scenario rehearsal: real product and PostgreSQL, simulated ECPay",
+  () => {
+    function expectClean(flow: StageFlow, receipt: StageScenarioReceipt): void {
+      const summary = renderScenarioSummaryMarkdown(receipt);
+      expect(flow.redactor.findLeak(JSON.stringify(receipt))).toBeNull();
+      expect(flow.redactor.findLeak(summary)).toBeNull();
+      expect(scanDeidentifiedPayloadForLeaks(receipt)).toEqual([]);
+    }
+
+    function financeEvaluation(receipt: StageScenarioReceipt) {
+      return validatePaymentScenarioReceipt(
+        receipt as unknown as PaymentScenarioReceipt,
+        receipt.candidateSha,
+      );
+    }
+
+    it("declined: the product records ECPay's refusal in both ledgers and charges nothing", async () => {
+      const ecpay = new SimulatedEcpay();
+      const { receipt, flowError, flow } = await rehearseScenario(
+        "declined",
+        ecpay,
+      );
+      expect(flowError).toBeNull();
+      expect(evaluateStageScenario(receipt)).toEqual([]);
+      expect(findMissingScenarioFields(receipt)).toEqual([]);
+      expect(receipt.paymentOutcome).toMatchObject({
+        status: "failed",
+        errorCode: "invalid_method",
+        attemptCount: 1,
+        readbackCount: 0,
+      });
+      expect(ecpay.charged.size).toBe(0);
+      expect(receipt.testInitiatedCalls.map((call) => call.endpoint)).toEqual([
+        "/Merchant/DeleteMemberBindCard",
+      ]);
+      expect(financeEvaluation(receipt).rejectionCodes).toEqual([]);
+      expectClean(flow, receipt);
+    }, 240_000);
+
+    it("timeout: the product's own schedule finds the charge and never charges again", async () => {
+      const ecpay = new SimulatedEcpay();
+      const { receipt, flowError, flow } = await rehearseScenario(
+        "timeout",
+        ecpay,
+      );
+      expect(flowError).toBeNull();
+      expect(evaluateStageScenario(receipt)).toEqual([]);
+      expect(findMissingScenarioFields(receipt)).toEqual([]);
+      expect(receipt.timeoutResolution).toBe("resolved_captured_via_readback");
+      expect(ecpay.requests.filter((p) => p === CAPTURE_PATH)).toHaveLength(1);
+      expect(ecpay.returned.size).toBe(1);
+      expect(receipt.cleanup).toMatchObject({
+        cardRemovedBy: "product_controller",
+        capturedAmountReturnedInStep: "09_refund_attempt",
+      });
+      expect(financeEvaluation(receipt).rejectionCodes).toEqual([]);
+      expectClean(flow, receipt);
+    }, 240_000);
+
+    it("duplicate_callback: repeated signed results and trip events change nothing", async () => {
+      const ecpay = new SimulatedEcpay();
+      const { receipt, flowError, flow } = await rehearseScenario(
+        "duplicate_callback",
+        ecpay,
+      );
+      expect(flowError).toBeNull();
+      expect(evaluateStageScenario(receipt)).toEqual([]);
+      expect(receipt.duplicateDelivery).toMatchObject({
+        orderResultReplays: 2,
+        callbackReplays: 2,
+        extraEcpayCalls: 0,
+        databaseRowsUnchanged: true,
+      });
+      expect(ecpay.returned.size).toBe(1);
+      expect(findMissingScenarioFields(receipt)).toEqual([
+        "calls.08_capture_with_card_id.totalAmount",
+      ]);
+      // Known gap: ECPay answers with TradeAmt, the evaluator reads TotalAmount.
+      expect(financeEvaluation(receipt).rejectionCodes).toEqual([
+        "ledger_amount_mismatch",
+      ]);
+      expectClean(flow, receipt);
+    }, 240_000);
+
+    it("timeout without a readable result stays unresolved, fails, and the money is returned", async () => {
+      const ecpay = new SimulatedEcpay({ readbackAnswers: false });
+      const { receipt, flowError, flow } = await rehearseScenario(
+        "timeout",
+        ecpay,
+      );
+      expect(flowError).toBeNull();
+      expect(receipt.timeoutResolution).toBe("unresolved_readback_pending");
+      expect(receipt.paymentOutcome).toMatchObject({
+        status: "unknown",
+        errorCode: "unknown",
+        readbackCount: 2,
+        providerCaptureRef_sha12: null,
+      });
+      expect(evaluateStageScenario(receipt)).toContain(
+        "timeout_not_captured_via_readback:unresolved_readback_pending",
+      );
+      expect(ecpay.charged.size).toBe(1);
+      expect(ecpay.returned.size).toBe(1);
+      expect(receipt.cleanup).toMatchObject({
+        cardBinding: "removed",
+        cardRemovedBy: "test_direct_call",
+        capturedAmount: "returned",
+        capturedAmountReturnedInStep: "09b_void_charge_at_ecpay",
+        errors: [],
+      });
+      expect(financeEvaluation(receipt).rejectionCodes).toEqual([]);
+      expectClean(flow, receipt);
+    }, 240_000);
+
+    it("a charge that should have been refused, and cannot be refunded, fails with both reasons", async () => {
+      const ecpay = new SimulatedEcpay({
+        chargesRemovedCards: true,
+        returnsMoney: false,
+      });
+      const { receipt, flowError, flow } = await rehearseScenario(
+        "declined",
+        ecpay,
+      );
+      expect(flowError).toBe("capture_completed_although_card_was_removed");
+      const failures = evaluateStageScenario(receipt);
+      expect(failures).toContain("cleanup_captured_amount_not_returned");
+      expect(failures).toContain("decline_is_not_a_verified_provider_refusal");
+      expect(receipt.cleanup.errors.join()).toContain("refund_not_confirmed");
+      expectClean(flow, receipt);
     }, 240_000);
   },
 );
