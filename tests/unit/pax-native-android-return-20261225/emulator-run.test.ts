@@ -3,8 +3,9 @@
  *
  * REAL: run-emulator.sh's own functions, the certificates it makes, the local
  * service answering over TLS, and the receipt. SIMULATED: `adb`, with the few
- * commands of the Android image that are used here. The hosted workflow covers
- * the App itself.
+ * commands of the Android image that are used here. What the script asks about
+ * /proc runs as written, in this machine's shell and on files made here. The
+ * hosted workflow covers the App itself.
  *
  * The request checks, those of Android's own scenarios too, are tested in
  * tests/unit/pax-native-ios-return-20261224.
@@ -172,15 +173,74 @@ describe("nothing leaves the runner", () => {
 process.stdin.pipe(s).pipe(process.stdout);`;
   const asked = () => readFileSync(path.join(work, "asked"), "utf8").trim();
 
+  const PUSHED = "10.0.2.2 every.name.test\n";
+  const IMAGE_OWN = "127.0.0.1 localhost\n";
+  interface Process {
+    pid: number;
+    parent: number;
+    hosts?: string;
+    certificate?: string | null;
+  }
+  // A number that starts with 1, as init's own does.
+  const zygote: Process = { pid: 1301, parent: 1 };
+  // A new app until it gets its own name. It sees what it must not be asked for.
+  const newApp: Process = {
+    pid: 4242,
+    parent: zygote.pid,
+    hosts: IMAGE_OWN,
+    certificate: null,
+  };
+  /** What `pidof zygote64` returns, in this order, and what each of them sees. */
+  function zygotes(...processes: Process[]) {
+    const proc = path.join(work, "proc");
+    rmSync(proc, { recursive: true, force: true });
+    for (const { pid, parent, hosts, certificate } of processes) {
+      const seen = path.join(proc, `${pid}/root/system/etc`);
+      mkdirSync(path.join(seen, "security/cacerts"), { recursive: true });
+      writeFileSync(
+        path.join(proc, `${pid}/status`),
+        `Name:\tzygote64\nTgid:\t${pid}\nPid:\t${pid}\nPPid:\t${parent}\nTracerPid:\t0\n`,
+      );
+      writeFileSync(path.join(seen, "hosts"), hosts ?? PUSHED);
+      if (certificate !== null)
+        writeFileSync(
+          path.join(seen, "security/cacerts/0a1b2c3d.0"),
+          certificate ?? readFileSync(path.join(work, "tls/app-ca.pem")),
+        );
+    }
+    writeFileSync(
+      path.join(work, "pids"),
+      processes.map(({ pid }) => pid).join(" "),
+    );
+  }
+
   beforeEach(() => {
     writeFileSync(path.join(work, "app-ca-name"), "0a1b2c3d.0\n");
     symlinkSync(path.join(own.directory, "tls"), path.join(work, "tls"));
+    mkdirSync(path.join(work, "phone"));
+    writeFileSync(path.join(work, "phone/hosts"), PUSHED);
+    writeFileSync(
+      path.join(work, "phone/app-ca.pem"),
+      readFileSync(path.join(work, "tls/app-ca.pem")),
+    );
+    zygotes(zygote);
+    // As in Android: all numbers on one line, and a failure when there is none.
+    stub(
+      "pidof",
+      `[[ "$*" == zygote64 && -s "${work}/pids" ]] && echo "$(cat "${work}/pids")"`,
+    );
     // Android 13's image has no curl, wget or openssl.
     stub(
       "adb",
       `last="\${*: -1}"
 case "$last" in
-  *zygote64*) exit "\${APPS_DO_NOT_SEE_IT:-0}" ;;
+  *"pidof "* | */proc/*)
+    if [[ -n "\${APPS_DO_NOT_SEE_IT:-}" ]]; then
+      echo "${IMAGE_OWN.trim()}" > "${work}/proc/${zygote.pid}/root/system/etc/hosts"
+    fi
+    # Only the two directories are replaced; the rest runs as the script sent it.
+    last="\${last//"/proc/"/"${work}/proc/"}"
+    exec sh -c "\${last//"/data/local/tmp/pax/"/"${work}/phone/"}" ;;
   "ping "*)
     name="\${last% 2>&1}"; name="\${name##* }"
     address=10.0.2.2
@@ -236,6 +296,62 @@ esac`,
     refuses({ UNKNOWN: name }, `(ping: unknown host ${name})`);
     refuses({ SILENT: name }, `${name} does not answer over HTTPS`);
     refuses({ APPS_DO_NOT_SEE_IT: "1" }, "do not get the host names");
+  });
+
+  it.each([
+    ["before", [newApp, zygote]],
+    ["after", [zygote, newApp]],
+  ])(
+    "asks zygote itself when a new app is listed %s it",
+    (_, processes) => {
+      zygotes(...processes);
+      const { status, text } = run("check_host_names");
+      expect(text).toContain("Every host name answers from this runner.");
+      expect(status).toBe(0);
+    },
+    30_000,
+  );
+
+  it("does not mind a new app that is gone before it is looked at", () => {
+    zygotes(newApp, zygote);
+    rmSync(path.join(work, "proc", String(newApp.pid)), { recursive: true });
+    const { status, text } = run("check_host_names");
+    expect(text).toContain("Every host name answers from this runner.");
+    expect(status).toBe(0);
+  }, 30_000);
+
+  it.each<[string, Process[], string]>([
+    ["nothing is called zygote64", [], "found: none"],
+    ["only a new app is", [newApp], "found: none"],
+    [
+      "init started two",
+      [zygote, { pid: 1302, parent: 1 }],
+      "found: 1301 1302",
+    ],
+  ])("does not build the App when %s", (_, processes, found) => {
+    zygotes(...processes);
+    const { status, text } = run("build_app");
+    expect(status).not.toBe(0);
+    expect(text).toContain(`one zygote64 started by init, ${found}`);
+    expect(existsSync(path.join(work, "built"))).toBe(false);
+    expect(existsSync(path.join(work, "asked"))).toBe(false);
+  });
+
+  it.each<[string, Partial<Process>]>([
+    ["other host names", { hosts: IMAGE_OWN }],
+    ["another certificate", { certificate: "another\n" }],
+    ["no certificate", { certificate: null }],
+  ])("does not build the App when zygote sees %s", (_, seen) => {
+    // What the new app sees is right, and does not count.
+    zygotes({ pid: 4242, parent: zygote.pid }, { ...zygote, ...seen });
+    const { status, text } = run("build_app");
+    expect(status).not.toBe(0);
+    expect(text).toContain(
+      "apps in the emulator do not get the host names or the certificate",
+    );
+    expect(text).not.toContain("started by init");
+    expect(existsSync(path.join(work, "built"))).toBe(false);
+    expect(existsSync(path.join(work, "asked"))).toBe(false);
   });
 
   it("waits until the emulator is connected before it asks for a name", () => {
