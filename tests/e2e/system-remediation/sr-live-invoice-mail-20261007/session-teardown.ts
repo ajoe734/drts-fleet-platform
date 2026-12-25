@@ -147,7 +147,6 @@ export async function teardownInvoiceMail(
     });
   });
 
-  await logout(SESSION_KEYS.secondTenant, env[SESSION_KEYS.secondTenant]);
   await logout(SESSION_KEYS.primary, env[SESSION_KEYS.primary]);
   for (const token of cleanupTokens) await logout("cleanup", token);
 

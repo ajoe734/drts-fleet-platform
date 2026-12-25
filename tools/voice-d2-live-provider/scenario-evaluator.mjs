@@ -199,6 +199,22 @@ const READ_ONLY_RECONCILIATION_TOOL_NAMES = new Set([
   "get_booking",
   "list_bookings",
 ]);
+// Preparing/presenting a draft or resolving a location does NOT commit a
+// domain mutation. Re-preparing an uncommitted draft after reconnect (e.g.
+// VA-R06's expired second booking) must not false-fail
+// old_operation_not_redispatched_after_reconnect.
+const PREPARATION_ONLY_TOOL_NAMES = new Set([
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "prepare_customer_case",
+  "prepare_refund",
+  "prepare_callback",
+  "present_confirmation",
+  "resolve_location",
+]);
+const NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
 
 const SUCCESSFUL_DISPATCH_OUTCOMES = new Set([
   "ok",
@@ -1979,12 +1995,32 @@ export function evaluateAllCases({
       const r06ToolObservations = apiObservations.filter(
         (o) => o.case_id === caseId && o.kind === "tool_execution",
       );
+      const taskByOperation = new Map();
+      for (const obs of r06ToolObservations) {
+        const opHash = isHexDigest(obs.operation_ref_sha256)
+          ? obs.operation_ref_sha256
+          : isHexDigest(obs.receipt_sha256)
+            ? obs.receipt_sha256
+            : null;
+        if (opHash && isHexDigest(obs.task_ref_sha256)) {
+          taskByOperation.set(opHash, obs.task_ref_sha256);
+        }
+      }
       const completedReceiptsBeforeDisconnect = new Set();
+      const completedTasksBeforeDisconnect = new Set();
       for (const obs of r06ToolObservations) {
         if (
           READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
+          PREPARATION_ONLY_TOOL_NAMES.has(obs.tool_name) ||
           !isSuccessfulDispatchObservation(obs) ||
           !isHexDigest(obs.receipt_sha256)
+        ) {
+          continue;
+        }
+        if (
+          obs.tool_name === "respond_to_confirmation" &&
+          (NON_COMMIT_DECISIONS.has(obs.confirmation_decision) ||
+            NON_COMMIT_STATUSES.has(obs.decision_status))
         ) {
           continue;
         }
@@ -2004,23 +2040,33 @@ export function evaluateAllCases({
           continue;
         }
         completedReceiptsBeforeDisconnect.add(obs.receipt_sha256);
+        const opHash = isHexDigest(obs.operation_ref_sha256)
+          ? obs.operation_ref_sha256
+          : obs.receipt_sha256;
+        completedReceiptsBeforeDisconnect.add(opHash);
+        const taskHash = isHexDigest(obs.task_ref_sha256)
+          ? obs.task_ref_sha256
+          : taskByOperation.get(opHash);
+        if (taskHash) completedTasksBeforeDisconnect.add(taskHash);
       }
       let oldOperationRedispatched = false;
       if (reconnected) {
         for (const obs of r06ToolObservations) {
-          if (
-            READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name) ||
-            !isHexDigest(obs.receipt_sha256) ||
-            !completedReceiptsBeforeDisconnect.has(obs.receipt_sha256)
-          ) {
+          if (READ_ONLY_RECONCILIATION_TOOL_NAMES.has(obs.tool_name)) {
             continue;
           }
-          // Checks every tool_dispatched row sharing this call's
-          // correlation, not just the FIRST -- a call_id_sha256 genuinely
-          // reused across two dispatches (never possible on the real wire,
-          // but never trusted either) must never hide a later, post-
-          // reconnect redispatch behind an earlier, pre-reconnect one that
-          // `.find()` would have returned first.
+          const matchesReceipt =
+            isHexDigest(obs.receipt_sha256) &&
+            completedReceiptsBeforeDisconnect.has(obs.receipt_sha256);
+          const matchesOp =
+            isHexDigest(obs.operation_ref_sha256) &&
+            completedReceiptsBeforeDisconnect.has(obs.operation_ref_sha256);
+          const matchesTask =
+            isHexDigest(obs.task_ref_sha256) &&
+            completedTasksBeforeDisconnect.has(obs.task_ref_sha256);
+          if (!matchesReceipt && !matchesOp && !matchesTask) {
+            continue;
+          }
           const dispatchRows = caseEvents.filter(
             (e) =>
               e.event_type === "tool_dispatched" &&
@@ -2034,11 +2080,6 @@ export function evaluateAllCases({
           }
         }
       }
-      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](b): a
-      // case with ZERO genuine pre-disconnect completed MUTATING operations
-      // has nothing to prove "not redone" against -- this subcheck must
-      // never vacuously count as satisfied just because the redispatch loop
-      // above never ran.
       const oldOperationNotRedone =
         completedReceiptsBeforeDisconnect.size > 0 && !oldOperationRedispatched;
 
@@ -2048,6 +2089,12 @@ export function evaluateAllCases({
         proposalRevalidated &&
         staleRejected &&
         oldOperationNotRedone;
+      const missingProductStaleObs =
+        reconnected &&
+        snapshotLoaded &&
+        proposalRevalidated &&
+        oldOperationNotRedone &&
+        !staleRejected;
       results[caseId] = {
         status: ok ? "pass" : "fail",
         reason: ok
@@ -2056,7 +2103,9 @@ export function evaluateAllCases({
             ? "runtime_did_not_reconnect_after_provider_disconnect"
             : !oldOperationNotRedone
               ? "old_operation_redispatched_after_reconnect"
-              : "missing_snapshot_revalidation_or_stale_generation_fence",
+              : missingProductStaleObs
+                ? "missing_product_stale_generation_observation"
+                : "missing_snapshot_revalidation_or_stale_generation_fence",
         subchecks: [
           { name: "provider_disconnected", passed: disconnected },
           {
@@ -2065,7 +2114,16 @@ export function evaluateAllCases({
           },
           { name: "authoritative_snapshot_loaded", passed: snapshotLoaded },
           { name: "expired_proposal_revalidated", passed: proposalRevalidated },
-          { name: "stale_generation_rejected", passed: staleRejected },
+          {
+            name: "stale_generation_rejected",
+            passed: staleRejected,
+            ...(!staleRejected
+              ? {
+                  required_product_observation:
+                    "apps/voice-media-worker/src/server/native-voice-route.ts silent stale-generation drop emits no external observation",
+                }
+              : {}),
+          },
           {
             name: "old_operation_not_redispatched_after_reconnect",
             passed: oldOperationNotRedone,

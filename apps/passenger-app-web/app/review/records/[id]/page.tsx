@@ -1,5 +1,6 @@
 "use client";
-import { t } from "../../../../components/review-demo/translations";
+import { localizePassengerText } from "../../../../lib/locale-presentation";
+import { usePassengerLocale, usePassengerMessages } from "../../../../lib/i18n";
 
 import { useEffect, useState, use } from "react";
 import {
@@ -14,6 +15,9 @@ export default function ReviewRecordPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
+  const { review: t } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const { id } = use(params);
   const enabled = useReviewDemo();
   const [record, setRecord] = useState<PassengerReviewRecord>();
@@ -43,7 +47,7 @@ export default function ReviewRecordPage({
         {t.recordOrderId}
         {id}
       </p>
-      <p role="alert">{error}</p>
+      <p role="alert">{localizePassengerText(error, locale)}</p>
       {record && (
         <>
           <p>{record.notice}</p>
@@ -62,7 +66,7 @@ export default function ReviewRecordPage({
           <button
             onClick={() => {
               const url = URL.createObjectURL(
-                new Blob([renderPassengerReviewRecord(record)], {
+                new Blob([renderPassengerReviewRecord(record, locale)], {
                   type: "text/html;charset=utf-8",
                 }),
               );

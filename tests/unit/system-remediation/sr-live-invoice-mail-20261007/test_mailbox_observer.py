@@ -33,11 +33,12 @@ SECRETS = {
 ALIAS = 'fake%25box+approve@drts-unit.com'
 PRIVATE = {*SECRETS.values(), ALIAS}
 
-AUTH = 'uses: google-github-actions/auth@v2'
+AUTH = 'name: Authenticate with existing dev WIF'
 SETUP = 'uses: google-github-actions/setup-gcloud@v2'
 MASK = 'name: Register mailbox secret masks before any test output'
-SESSIONS = 'name: Prepare sessions, invoices and the read-only account'
+SESSIONS = 'name: Prepare sessions, the invoice and the read-only account'
 RUNNER = 'name: Run invoice mail, mailbox and browser observations'
+CROSS_TENANT = 'name: Check from another tenant that the invoice is out of reach'
 
 
 def fake_gcloud(args, **_):
@@ -261,25 +262,36 @@ class PlaywrightOutputTest(unittest.TestCase):
              '<a href="/downloads/tenant-invoice/i?sig_v=1&amp;sig=FAKESIG04">',
              'location: /login?next=%2Fdownloads%2Fi%3Fsig%3DFAKESIG05%26sig_v%3D1')
 
-    def run_step(self, code):
+    PLAYWRIGHT = 'exec playwright test -c playwright.live-invoice-mail.config.ts '
+    # step -> its command, and the arguments that command gets
+    COMMANDS = {
+        RUNNER: ('pnpm', PLAYWRIGHT + '--grep-invert @cross-tenant --timeout 600000 '
+                         '--output .artifacts/live-invoice-mail-acceptance/playwright'),
+        CROSS_TENANT: ('node', '--import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run -- pnpm '
+                               + PLAYWRIGHT + '--grep @cross-tenant --timeout 120000 '
+                               '--output .artifacts/live-invoice-mail-acceptance/playwright-cross-tenant')}
+
+    def run_step(self, step, code):
         steps = workflow_steps(WORKFLOW.read_text())
         lines = ''.join(f'printf "%s\\n" "$L{index}" >&{1 + index % 2}\n' for index in range(len(self.LEAKS)))
-        return run_step(step_script(steps[step_index(steps, RUNNER)]), 'pnpm',
-                        f'echo "args: $*"\n{lines}echo "1 failed"\nexit {code}\n',
+        return run_step(step_script(steps[step_index(steps, step)]), self.COMMANDS[step][0],
+                        f'echo "args: $*"\n{lines}echo "::add-mask::FAKE-SESSION"\necho "1 failed"\nexit {code}\n',
                         {f'L{index}': line for index, line in enumerate(self.LEAKS)})
 
     def test_signature_is_removed_and_the_exit_code_is_kept(self):
-        for code in (0, 1, 3):
-            with self.subTest(code=code):
-                result = self.run_step(code)
-                log = result.stdout + result.stderr
-                self.assertEqual(result.returncode, code)
-                self.assertNotIn('FAKESIG', log)
-                self.assertEqual(log.count('REDACTED'), len(self.LEAKS))
-                self.assertIn('args: exec playwright test -c playwright.live-invoice-mail.config.ts '
-                              '--output .artifacts/live-invoice-mail-acceptance/playwright\n', log)
-                self.assertIn('key_id=k&sig=REDACTED&sig_v=1', log)
-                self.assertIn('1 failed\n', log)
+        for step, (_, arguments) in self.COMMANDS.items():
+            for code in (0, 1, 3):
+                with self.subTest(step=step, code=code):
+                    result = self.run_step(step, code)
+                    log = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, code)
+                    self.assertNotIn('FAKESIG', log)
+                    self.assertEqual(log.count('REDACTED'), len(self.LEAKS))
+                    self.assertIn(f'args: {arguments}\n', log)
+                    self.assertIn('key_id=k&sig=REDACTED&sig_v=1', log)
+                    self.assertIn('1 failed\n', log)
+                    # A mask that the command registers still reaches Actions.
+                    self.assertEqual(parse_actions_log(log)[0], {'FAKE-SESSION'})
 
 
 if __name__ == '__main__':

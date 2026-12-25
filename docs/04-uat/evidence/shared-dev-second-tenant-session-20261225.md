@@ -186,6 +186,8 @@ API 的 controller、service、權限守門、二次驗證，以及租戶後台�
 - `SR-LIVE-INVOICE-MAIL-20261007` 也缺第二租戶，但它需要第二租戶的 `tenant_admin`
   （見[該卡說明](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md)）。
   本程式的角色固定為 `tenant_viewer`，不能直接拿去用。
+  （後續：該流程已改用本程式的 `tenant_viewer` 登入，見下方「能否供
+  `SR-LIVE-INVOICE-MAIL-20261007` 沿用」。）
 
 ## DEV-7 更新：專用測試租戶與正式工作流接線（2026-12-25）
 
@@ -250,16 +252,15 @@ API 的 controller、service、權限守門、二次驗證，以及租戶後台�
 
 ### 能否供 `SR-LIVE-INVOICE-MAIL-20261007` 沿用
 
-**結論：目前不能直接沿用。** 三個具體原因：
+**結論：可以，已由 `SR-LIVE-INVOICE-MAIL-20261007-DEV-3` 接線（2026-12-25）。** 該流程的跨租戶檢查
+改用本程式 `run` 借出的 `tenant_viewer` 登入與同一個專用租戶。它不再需要人工提供第二租戶的編號或
+管理者，也不要求第二租戶有自己的帳單。與原本要求的差異、理由和限制見
+[SR-LIVE-INVOICE-MAIL-20261007.md](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md)
+的「跨租戶檢查改用流程自建的唯讀帳號」一節。該流程也使用 `shared-dev-password-journey` 群組，
+不會和本流程的正式模式同時執行。
 
-1. **ID 格式不相容：** `tests/e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture.ts:171,202-210`
-   要求 `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID` 符合小寫 UUID 格式；新租戶 ID 為
-   `tenant-sr-live-doc-second-tenant`，不是 UUID。
-2. **角色與 WIF 授權不同：** 郵件驗收需要該租戶啟用中的 `tenant_admin`，且必須登記於 dev WIF 的
-   `ciTenantActorGrants`（見 [SR-LIVE-INVOICE-MAIL-20261007.md](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md) 第 442 行）；
-   本流程只建立臨時 `tenant_viewer` 並在結束時停用。
-3. **帳單前提不同：** 郵件驗收要求第二租戶已有可下載帳單，或過去 12 個已結束月份內有合格行程
-   （同文件第 441、457 行）；本專用測試租戶只用於驗證讀他人資源時回傳 404／403，沒有帳單與行程資料。
+DEV-7 當時的結論是不能沿用，因為該流程只接受 UUID 格式的租戶編號，需要登記於 dev WIF 的
+`tenant_admin`，並要求第二租戶有可下載的帳單或合格行程。這三項要求都已移除。
 
 ### DEV-7 離線檢查結果
 

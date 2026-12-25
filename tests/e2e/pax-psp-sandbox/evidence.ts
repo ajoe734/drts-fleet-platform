@@ -284,21 +284,77 @@ function collectAmountFieldNames(data: Record<string, unknown>): string[] {
   return [...names].sort();
 }
 
+const MAX_CLOSE_DATA_ENTRIES = 20;
+
+function isNonNullish(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
+function isSafeMaskedStatusScalar(
+  value: string,
+  allowLeadingMinus = false,
+): boolean {
+  const pattern = allowLeadingMinus
+    ? /^-?[A-Za-z0-9_一-鿿]{1,24}$/
+    : /^[A-Za-z0-9_一-鿿]{1,24}$/;
+  return pattern.test(value) && !/\d{10,}/.test(value);
+}
+
+function maskedNonNegativeInt(value: unknown): string | "invalid" {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 && value <= 999_999_999
+      ? String(value)
+      : "invalid";
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{1,9}$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (
+        Number.isSafeInteger(parsed) &&
+        parsed >= 0 &&
+        parsed <= 999_999_999
+      ) {
+        return String(parsed);
+      }
+    }
+  }
+  return "invalid";
+}
+
+function firstNonNullishEntry(
+  candidates: ReadonlyArray<{
+    source: string;
+    value: unknown;
+  }>,
+): { source: string; value: unknown } | null {
+  for (const candidate of candidates) {
+    if (isNonNullish(candidate.value)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 /** Extracts only masked/non-sensitive response facts from a decrypted Data. */
 export function maskedResponseFields(
   data: Record<string, unknown>,
   redactor?: Redactor,
-  options?: { includeCaptureAmountFields?: boolean },
+  options?: {
+    includeCaptureAmountFields?: boolean;
+    includeReadbackStatusSource?: boolean;
+    includeCreditLifecycleFields?: boolean;
+  },
 ): Record<string, Scalar> {
   registerDecryptedSecrets(data, redactor);
   const fields: Record<string, Scalar> = {};
-  const scopes = [
-    data,
-    asRecord(data.OrderInfo),
-    asRecord(data.CardInfo),
-    asRecord(data.ConsumerInfo),
-    asRecord(data.RtnValue),
-  ].filter((scope): scope is Record<string, unknown> => scope !== null);
+  const orderInfo = asRecord(data.OrderInfo);
+  const cardInfo = asRecord(data.CardInfo);
+  const consumerInfo = asRecord(data.ConsumerInfo);
+  const rtnValue = asRecord(data.RtnValue);
+  const scopes = [data, orderInfo, cardInfo, consumerInfo, rtnValue].filter(
+    (scope): scope is Record<string, unknown> => scope !== null,
+  );
   const digestKeys: Record<string, string> = {
     BindCardID: "bindCardId_sha12",
     MerchantMemberID: "merchantMemberId_sha12",
@@ -307,16 +363,16 @@ export function maskedResponseFields(
   };
   const includeCaptureAmountFields =
     options?.includeCaptureAmountFields === true;
-  const scalarKeys = includeCaptureAmountFields
-    ? [
-        "TradeStatus",
-        "Status",
-        "CloseStatus",
-        "TotalAmount",
-        "TradeAmt",
-        "Amount",
-      ]
-    : ["TradeStatus", "Status", "CloseStatus", "TotalAmount"];
+  const includeReadbackStatusSource =
+    options?.includeReadbackStatusSource === true;
+  const includeCreditLifecycleFields =
+    options?.includeCreditLifecycleFields === true;
+  const scalarKeys = [
+    ...(includeReadbackStatusSource ? [] : ["TradeStatus"]),
+    ...(includeCreditLifecycleFields ? [] : ["Status", "CloseStatus"]),
+    "TotalAmount",
+    ...(includeCaptureAmountFields ? ["TradeAmt", "Amount"] : []),
+  ];
   for (const scope of scopes) {
     for (const [key, outKey] of Object.entries(digestKeys)) {
       const value = stringField(scope[key]);
@@ -328,10 +384,196 @@ export function maskedResponseFields(
       fields.card_last4 = card4;
     for (const key of scalarKeys) {
       const value = stringField(scope[key]);
-      if (value && /^[A-Za-z0-9_一-鿿]{1,24}$/.test(value)) {
+      if (value && isSafeMaskedStatusScalar(value)) {
         const outKey = `${key.charAt(0).toLowerCase()}${key.slice(1)}`;
         if (fields[outKey] === undefined) fields[outKey] = value;
       }
+    }
+  }
+  if (includeReadbackStatusSource) {
+    // Match EcpayPaymentProvider.readCapture precedence exactly:
+    // OrderInfo.TradeStatus ?? data.TradeStatus (do not fall back on non-nullish "").
+    const hit = firstNonNullishEntry([
+      { source: "OrderInfo.TradeStatus", value: orderInfo?.TradeStatus },
+      { source: "TradeStatus", value: data.TradeStatus },
+    ]);
+    if (hit) {
+      const val = stringField(hit.value);
+      if (val && isSafeMaskedStatusScalar(val, true)) {
+        fields.tradeStatus = val;
+        fields.tradeStatusSource = hit.source;
+      }
+    }
+  }
+  if (includeCreditLifecycleFields) {
+    let hasLifecycleProvenance = rtnValue !== null;
+
+    // Status: RtnValue.Status ?? RtnValue.status, else top-level Status.
+    // Never fall back from a non-nullish RtnValue.Status/status to top-level Status.
+    const rtnStatusHit = rtnValue
+      ? firstNonNullishEntry([
+          { source: "RtnValue.Status", value: rtnValue.Status },
+          { source: "RtnValue.status", value: rtnValue.status },
+        ])
+      : null;
+    const statusHit =
+      rtnStatusHit ??
+      (isNonNullish(data.Status)
+        ? { source: "Status", value: data.Status }
+        : null);
+    if (statusHit) {
+      const val = stringField(statusHit.value);
+      if (val && isSafeMaskedStatusScalar(val)) {
+        fields.status = val;
+        fields.statusSource = statusHit.source;
+        hasLifecycleProvenance = true;
+      }
+    }
+
+    if (rtnValue !== null) {
+      const rtnAmountHit = firstNonNullishEntry([
+        { source: "RtnValue.amount", value: rtnValue.amount },
+        { source: "RtnValue.Amount", value: rtnValue.Amount },
+      ]);
+      if (rtnAmountHit) {
+        fields.rtnValueAmount = maskedNonNegativeInt(rtnAmountHit.value);
+        fields.rtnValueAmountSource = rtnAmountHit.source;
+      }
+
+      const hasUpperCloseData = isNonNullish(rtnValue.CloseData);
+      const hasLowerCloseData =
+        !hasUpperCloseData && isNonNullish(rtnValue.close_data);
+      const closeDataRaw = hasUpperCloseData
+        ? rtnValue.CloseData
+        : hasLowerCloseData
+          ? rtnValue.close_data
+          : undefined;
+      const closeEntries = Array.isArray(closeDataRaw)
+        ? closeDataRaw.filter(
+            (entry): entry is Record<string, unknown> =>
+              asRecord(entry) !== null,
+          )
+        : [];
+      fields.rtnValueCloseDataCount = closeEntries.length;
+      if (closeEntries.length > 0) {
+        fields.rtnValueCloseDataSource = hasUpperCloseData
+          ? "RtnValue.CloseData"
+          : "RtnValue.close_data";
+        const capped =
+          closeEntries.length > MAX_CLOSE_DATA_ENTRIES
+            ? closeEntries.slice(0, MAX_CLOSE_DATA_ENTRIES)
+            : closeEntries;
+        if (closeEntries.length > MAX_CLOSE_DATA_ENTRIES) {
+          fields.rtnValueCloseDataTruncated = true;
+        }
+        const statuses: string[] = [];
+        const amounts: string[] = [];
+        for (const entry of capped) {
+          const entryStatusHit = firstNonNullishEntry([
+            { source: "status", value: entry.status },
+            { source: "Status", value: entry.Status },
+          ]);
+          if (!entryStatusHit) {
+            statuses.push("none");
+          } else {
+            const rawStatus = stringField(entryStatusHit.value);
+            if (!rawStatus) {
+              statuses.push("none");
+            } else if (isSafeMaskedStatusScalar(rawStatus)) {
+              statuses.push(rawStatus);
+            } else {
+              statuses.push("unrecognized");
+            }
+          }
+          const entryAmountHit = firstNonNullishEntry([
+            { source: "amount", value: entry.amount },
+            { source: "Amount", value: entry.Amount },
+          ]);
+          amounts.push(
+            entryAmountHit
+              ? maskedNonNegativeInt(entryAmountHit.value)
+              : "inherit",
+          );
+        }
+        fields.rtnValueCloseDataStatuses = statuses.join(",");
+        fields.rtnValueCloseDataAmounts = amounts.join(",");
+      }
+    }
+
+    // CloseStatus precedence matches parseCreditLifecycle (ecpay-payment-provider.ts:1462-1467).
+    // When any product CloseStatus is non-nullish it shadows TradeState; do not emit TradeState.
+    // When absent, record tagged RtnValue.CloseStatus (ignored by product) and TradeState separately.
+    const productCloseStatusHit = firstNonNullishEntry([
+      { source: "CardInfo.CloseStatus", value: cardInfo?.CloseStatus },
+      { source: "OrderInfo.CloseStatus", value: orderInfo?.CloseStatus },
+      { source: "CloseStatus", value: data.CloseStatus },
+    ]);
+    if (productCloseStatusHit) {
+      const val = stringField(productCloseStatusHit.value);
+      if (val && isSafeMaskedStatusScalar(val)) {
+        fields.closeStatus = val;
+        fields.closeStatusSource = productCloseStatusHit.source;
+      } else {
+        fields.closeStatus = "unrecognized";
+        fields.closeStatusSource = productCloseStatusHit.source;
+      }
+      hasLifecycleProvenance = true;
+    } else {
+      if (isNonNullish(rtnValue?.CloseStatus)) {
+        const val = stringField(rtnValue?.CloseStatus);
+        if (val && isSafeMaskedStatusScalar(val)) {
+          fields.closeStatus = val;
+          fields.closeStatusSource = "RtnValue.CloseStatus";
+          hasLifecycleProvenance = true;
+        }
+      }
+      const tradeStateHit = firstNonNullishEntry([
+        { source: "OrderInfo.TradeState", value: orderInfo?.TradeState },
+        { source: "TradeState", value: data.TradeState },
+      ]);
+      if (tradeStateHit) {
+        const val = stringField(tradeStateHit.value);
+        if (val && isSafeMaskedStatusScalar(val)) {
+          fields.tradeState = val;
+          fields.tradeStateSource = tradeStateHit.source;
+          hasLifecycleProvenance = true;
+        }
+      }
+    }
+
+    const refundStatusHit = firstNonNullishEntry([
+      { source: "OrderInfo.RefundStatus", value: orderInfo?.RefundStatus },
+      { source: "CardInfo.RefundStatus", value: cardInfo?.RefundStatus },
+      { source: "RefundStatus", value: data.RefundStatus },
+      { source: "OrderInfo.CancelStatus", value: orderInfo?.CancelStatus },
+      { source: "CardInfo.CancelStatus", value: cardInfo?.CancelStatus },
+      { source: "CancelStatus", value: data.CancelStatus },
+      { source: "OrderInfo.BackStatus", value: orderInfo?.BackStatus },
+      { source: "CardInfo.BackStatus", value: cardInfo?.BackStatus },
+      { source: "BackStatus", value: data.BackStatus },
+    ]);
+    if (refundStatusHit) {
+      const val = stringField(refundStatusHit.value);
+      if (val && isSafeMaskedStatusScalar(val, true)) {
+        fields.refundStatus = val;
+        fields.refundStatusSource = refundStatusHit.source;
+        hasLifecycleProvenance = true;
+      }
+    }
+
+    if (hasLifecycleProvenance) {
+      const refundAmountHit = firstNonNullishEntry([
+        { source: "OrderInfo.RefundAmount", value: orderInfo?.RefundAmount },
+        { source: "CardInfo.RefundAmount", value: cardInfo?.RefundAmount },
+        { source: "RefundAmount", value: data.RefundAmount },
+        { source: "OrderInfo.TotalAmount", value: orderInfo?.TotalAmount },
+        { source: "TotalAmount", value: data.TotalAmount },
+      ]);
+      if (refundAmountHit) {
+        fields.refundAmount = maskedNonNegativeInt(refundAmountHit.value);
+        fields.refundAmountSource = refundAmountHit.source;
+      }
+      fields.rtnValuePresent = rtnValue !== null;
     }
   }
   if (includeCaptureAmountFields) {
@@ -530,6 +772,7 @@ export type StageTransport = (
 
 const CAPTURE_ENDPOINT = "/Merchant/CreatePaymentWithCardID";
 const CAPTURE_READBACK_ENDPOINT = "/1.0.0/Cashier/QueryTrade";
+const CREDIT_DETAIL_QUERY_ENDPOINT = "/1.0.0/CreditDetail/QueryTrade";
 
 export function createRecordingFetch(params: {
   merchantId: string;
@@ -600,6 +843,10 @@ export function createRecordingFetch(params: {
             includeCaptureAmountFields:
               target.pathname.endsWith(CAPTURE_ENDPOINT) ||
               target.pathname === CAPTURE_READBACK_ENDPOINT,
+            includeReadbackStatusSource:
+              target.pathname === CAPTURE_READBACK_ENDPOINT,
+            includeCreditLifecycleFields:
+              target.pathname === CREDIT_DETAIL_QUERY_ENDPOINT,
           });
         } catch {
           record.error = record.error ?? "response_envelope_unverifiable";
@@ -972,6 +1219,83 @@ function callsTo(
   return calls.filter((call) => call.endpoint === endpoint);
 }
 
+export interface CaptureResponseAmounts {
+  hasPrimaryAmount: boolean;
+  values: unknown[];
+}
+
+function hasPresentField(
+  fields: Record<string, unknown>,
+  key: string,
+): boolean {
+  return (
+    Object.hasOwn(fields, key) &&
+    fields[key] !== undefined &&
+    fields[key] !== null
+  );
+}
+
+function parseResponseAmountFieldNames(raw: unknown): string[] {
+  if (typeof raw !== "string") {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "none") {
+    return [];
+  }
+  return trimmed
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function fieldPathLeaf(fieldPath: string): string {
+  const dot = fieldPath.lastIndexOf(".");
+  return dot === -1 ? fieldPath : fieldPath.slice(dot + 1);
+}
+
+/**
+ * Extracts verifiable capture response amount values from masked
+ * `08_capture_with_card_id` call fields without renaming raw fields:
+ * - `totalAmount` is always accepted as a primary amount (legacy contract).
+ * - `tradeAmt` is primary only when `responseAmountFieldNames` uniquely maps
+ *   `TradeAmt` to `OrderInfo.TradeAmt`.
+ * - `amount` is cross-check only (never primary) when
+ *   `responseAmountFieldNames` uniquely maps `Amount` to `CardInfo.Amount`.
+ */
+export function extractCaptureResponseAmounts(
+  fields: Record<string, unknown>,
+): CaptureResponseAmounts {
+  const fieldNames = parseResponseAmountFieldNames(
+    fields.responseAmountFieldNames,
+  );
+  const tradeAmtPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "TradeAmt",
+  );
+  const amountPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "Amount",
+  );
+  const hasOrderInfoTradeAmt =
+    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt";
+  const hasUniqueCardInfoAmount =
+    amountPaths.length === 1 && amountPaths[0] === "CardInfo.Amount";
+
+  const values: unknown[] = [];
+  let hasPrimaryAmount = false;
+  if (hasPresentField(fields, "totalAmount")) {
+    hasPrimaryAmount = true;
+    values.push(fields.totalAmount);
+  }
+  if (hasOrderInfoTradeAmt && hasPresentField(fields, "tradeAmt")) {
+    hasPrimaryAmount = true;
+    values.push(fields.tradeAmt);
+  }
+  if (hasUniqueCardInfoAmount && hasPresentField(fields, "amount")) {
+    values.push(fields.amount);
+  }
+  return { hasPrimaryAmount, values };
+}
+
 /** Lists absent evaluator fields. It never fills one in. */
 export function findMissingScenarioFields(
   receipt: StageScenarioReceipt,
@@ -987,8 +1311,13 @@ export function findMissingScenarioFields(
     if (readPath(receipt, field) === undefined) missing.add(field);
 
   const capture = callsTo(receipt.calls, CAPTURE_ENDPOINT)[0];
-  if (receipt.scenario === "duplicate_callback" && !capture?.fields.totalAmount)
-    // ECPay answers with TradeAmt/Amount; the evaluator reads TotalAmount.
+  if (
+    receipt.scenario === "duplicate_callback" &&
+    !(
+      capture?.fields &&
+      extractCaptureResponseAmounts(capture.fields).hasPrimaryAmount
+    )
+  )
     missing.add("calls.08_capture_with_card_id.totalAmount");
   if (receipt.scenario === "declined") {
     if ((capture?.rtnCode ?? null) === null)

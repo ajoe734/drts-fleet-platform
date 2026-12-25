@@ -190,7 +190,7 @@ describe("invoice selection", () => {
       ...pdf("good"),
       ...pdf("later"),
     });
-    expect(await selectInvoice(api, "primary", NOW)).toEqual({
+    expect(await selectInvoice(api, NOW)).toEqual({
       tenantId: TENANT,
       invoiceId: "good",
       manifestHash: hash("%PDF-good"),
@@ -211,7 +211,7 @@ describe("invoice selection", () => {
       },
       ...pdf("new"),
     });
-    expect(await selectInvoice(api, "primary", NOW)).toMatchObject({
+    expect(await selectInvoice(api, NOW)).toMatchObject({
       invoiceId: "new",
       source: "generated",
       tenantInvoiceIds: ["new"],
@@ -221,24 +221,18 @@ describe("invoice selection", () => {
     );
   });
 
-  it.each(["primary", "second_tenant"] as const)(
-    "ends with a fixed code when no closed month has trips (%s)",
-    async (scope) => {
-      serve({
-        "GET tenant/invoices": { data: { items: [] } },
-        [GENERATE]: noTrips,
-      });
-      await fails(
-        selectInvoice(api, scope, NOW),
-        `${scope}_invoice_no_eligible_trips`,
-      );
-      // It only ever read the list and asked for the twelve closed months.
-      expect(new Set(calls.map(({ route }) => route))).toEqual(
-        new Set(["GET tenant/invoices", GENERATE]),
-      );
-      expect(sentTo(GENERATE)).toHaveLength(12);
-    },
-  );
+  it("ends with a fixed code when no closed month has trips", async () => {
+    serve({
+      "GET tenant/invoices": { data: { items: [] } },
+      [GENERATE]: noTrips,
+    });
+    await fails(selectInvoice(api, NOW), "primary_invoice_no_eligible_trips");
+    // It only ever read the list and asked for the twelve closed months.
+    expect(new Set(calls.map(({ route }) => route))).toEqual(
+      new Set(["GET tenant/invoices", GENERATE]),
+    );
+    expect(sentTo(GENERATE)).toHaveLength(12);
+  });
 
   it.each([
     [{ status: 500, code: "INTERNAL_ERROR" }, "generate_failed", 1],
@@ -258,10 +252,7 @@ describe("invoice selection", () => {
         [GENERATE]: answer,
         ...pdf("foreign"),
       });
-      await fails(
-        selectInvoice(api, "primary", NOW),
-        `primary_invoice_${code}`,
-      );
+      await fails(selectInvoice(api, NOW), `primary_invoice_${code}`);
       expect(sentTo(GENERATE)).toHaveLength(tries);
     },
   );
@@ -285,10 +276,7 @@ describe("invoice selection", () => {
       [GENERATE]: { status: 201, data: invoice("unlisted") },
       ...pdf("unlisted"),
     });
-    await fails(
-      selectInvoice(api, "primary", NOW),
-      "primary_invoice_not_listed",
-    );
+    await fails(selectInvoice(api, NOW), "primary_invoice_not_listed");
   });
 
   it("stops when another version answers", async () => {
