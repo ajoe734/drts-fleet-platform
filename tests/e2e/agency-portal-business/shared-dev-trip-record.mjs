@@ -635,6 +635,7 @@ const SAFE_CHECK_LABEL_RE = /^[A-Za-z0-9:/_-]{1,160}$/;
 
 export const PROBE_FAILURE_CODES = Object.freeze({
   NAVIGATION_TIMEOUT: "navigation-timeout",
+  REQUEST_TIMEOUT: "request-timeout",
   ELEMENT_NOT_FOUND: "element-not-found",
   TEXT_MISMATCH: "text-mismatch",
   CONNECTION_FAILED: "connection-failed",
@@ -649,7 +650,26 @@ const INTERNAL_NON_CHECK_REASON_PATTERNS = [
   /^narrow-[a-z0-9-]+-restore-failed$/,
   /^unknown-public-route-[a-z0-9-]+$/,
   /^(?:invalid|unsupported|operation)-[a-z0-9-]+$/,
+  /^(?:observed-viewer-refusal-required|viewer-refusal-persistence-override-not-allowed|api-error-envelope-unexpected-data)$/,
 ];
+
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+const CALL_LOG_SPLIT_RE =
+  /\r?\n(?:Call log:|=========================== logs ===========================)/;
+
+function stripAnsi(text) {
+  return typeof text === "string" ? text.replace(ANSI_ESCAPE_RE, "") : "";
+}
+
+function splitBeforeCallLog(text) {
+  if (typeof text !== "string" || !text) return { head: "", callLog: "" };
+  const match = CALL_LOG_SPLIT_RE.exec(text);
+  if (!match) return { head: text, callLog: "" };
+  return {
+    head: text.slice(0, match.index),
+    callLog: text.slice(match.index),
+  };
+}
 
 const PREREQUISITE_CHECK_CODES = new Set([
   "detail-prerequisite",
@@ -662,7 +682,17 @@ function extractObservedHttpStatus(error) {
 }
 
 function readErrorTextParts(error) {
-  if (!error) return { name: "", code: "", message: "", combined: "" };
+  if (!error) {
+    return {
+      name: "",
+      code: "",
+      message: "",
+      causeName: "",
+      causeCode: "",
+      causeMessage: "",
+      combined: "",
+    };
+  }
   const name = typeof error.name === "string" ? error.name : "";
   const code = typeof error.code === "string" ? error.code : "";
   const message =
@@ -685,7 +715,7 @@ function readErrorTextParts(error) {
   const combined = [name, code, message, causeName, causeCode, causeMessage]
     .filter(Boolean)
     .join("\n");
-  return { name, code, message, combined };
+  return { name, code, message, causeName, causeCode, causeMessage, combined };
 }
 
 export function classifyProbeFailureReason(error) {
@@ -700,95 +730,185 @@ export function classifyProbeFailureReason(error) {
     return trustedCode;
   }
 
-  const { message, combined } = readErrorTextParts(error);
+  const { name, code, message, causeName, causeCode, causeMessage } =
+    readErrorTextParts(error);
+  const plainName = stripAnsi(name);
+  const plainCode = stripAnsi(code);
+  const plainMessage = stripAnsi(message);
+  const plainCauseName = stripAnsi(causeName);
+  const plainCauseCode = stripAnsi(causeCode);
+  const plainCauseMessage = stripAnsi(causeMessage);
+  const { head: messageHead, callLog } = splitBeforeCallLog(plainMessage);
+  const firstLine =
+    messageHead
+      .split(/\r?\n/)
+      .find((line) => line.trim().length > 0)
+      ?.trim() ?? "";
+  const nonExpectCombined = [
+    plainName,
+    plainCode,
+    messageHead,
+    plainCauseName,
+    plainCauseCode,
+    splitBeforeCallLog(plainCauseMessage).head,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-  if (combined) {
-    // 1. HTTP status mismatch (must precede connection errors for ERR_HTTP_RESPONSE_CODE_FAILURE).
+  if (nonExpectCombined) {
+    // 1. Playwright expect(...) matchers: classify strictly from the headline
+    // matcher and structured error lines before Call log:, never from page
+    // content or waiting-for lines inside the call log.
+    const expectMatcher = /\bexpect\([^)\n]*\)\.(not\.)?(to[A-Za-z]+)\b/.exec(
+      firstLine,
+    );
+    if (expectMatcher) {
+      const isNegated = Boolean(expectMatcher[1]);
+      const matcherName = expectMatcher[2];
+      const hasClosedLine =
+        /^(?:Error:\s*)?(?:Target\s+(?:page,\s*context\s+or\s+browser|closed)|Browser|Page|Context)\b[^\n]*has\s+been\s+closed\b/im.test(
+          messageHead,
+        );
+      const hasStrictModeLine = /^Error:\s*strict\s+mode\s+violation:/im.test(
+        messageHead,
+      );
+      if (hasClosedLine || hasStrictModeLine) {
+        return PROBE_FAILURE_CODES.UNKNOWN;
+      }
+      if (matcherName === "toBeOK") {
+        return PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH;
+      }
+      const hasElementNotFoundLine =
+        /^(?:Error:\s*element\(s\)\s+not\s+found|Received:\s*<element\(s\)\s+not\s+found>)\b/im.test(
+          messageHead,
+        );
+      if (hasElementNotFoundLine) {
+        return PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND;
+      }
+      if (
+        /^(?:toHaveText|toContainText|toHaveAttribute|toHaveValue|toHaveTitle)$/.test(
+          matcherName,
+        )
+      ) {
+        return PROBE_FAILURE_CODES.TEXT_MISMATCH;
+      }
+      if (
+        /^(?:toBeVisible|toBeAttached|toBeEnabled|toBeEditable|toBeInViewport)$/.test(
+          matcherName,
+        )
+      ) {
+        return isNegated
+          ? PROBE_FAILURE_CODES.UNKNOWN
+          : PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND;
+      }
+      if (matcherName === "toHaveCount") {
+        return !isNegated && /^Received:\s*0\s*$/im.test(messageHead)
+          ? PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND
+          : PROBE_FAILURE_CODES.UNKNOWN;
+      }
+      return PROBE_FAILURE_CODES.UNKNOWN;
+    }
+
+    // 2. Closed targets and strict mode violations are not missing elements.
     if (
-      /\bnet::ERR_HTTP_RESPONSE_CODE_FAILURE\b/i.test(combined) ||
-      /\bexpect\([^)]*\)\.toBeOK\b/i.test(combined) ||
+      /\bhas\s+been\s+closed\b/i.test(messageHead) ||
+      /\bstrict\s+mode\s+violation:/i.test(messageHead)
+    ) {
+      return PROBE_FAILURE_CODES.UNKNOWN;
+    }
+
+    // 3. HTTP status mismatch (must precede connection errors for ERR_HTTP_RESPONSE_CODE_FAILURE).
+    if (
+      /\bnet::ERR_HTTP_RESPONSE_CODE_FAILURE\b/i.test(nonExpectCombined) ||
       /\b(?:unexpected\s+)?http(?:\s+response)?\s+status(?:\s+code)?(?:\s+mismatch|\s+error|\s*[:=]?\s*[1-5]\d{2})\b/i.test(
-        combined,
+        nonExpectCombined,
       ) ||
       /\b(?:received|got|returned|expected)\s+(?:http\s+)?status(?:\s+code)?\s+[1-5]\d{2}\b/i.test(
-        combined,
+        nonExpectCombined,
       ) ||
-      /\bhttp\s+[45]\d{2}\b/i.test(combined) ||
-      /\bstatus\s+code\s+[1-5]\d{2}\b/i.test(combined)
+      /\bhttp\s+[45]\d{2}\b/i.test(nonExpectCombined) ||
+      /\bstatus\s+code\s+[1-5]\d{2}\b/i.test(nonExpectCombined)
     ) {
       return PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH;
     }
 
-    // 2. Connection / network failure.
+    // 4. Connection / network failure.
     if (
-      /\bnet::ERR_[A-Z0-9_]+\b/.test(combined) ||
+      /\bnet::ERR_[A-Z0-9_]+\b/.test(nonExpectCombined) ||
       /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ESOCKETTIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/.test(
-        combined,
+        nonExpectCombined,
       ) ||
       /\b(?:fetch failed|socket hang up|connection refused|connection reset|connection closed|network error|dns lookup failed|unable to connect|failed to fetch)\b/i.test(
-        combined,
+        nonExpectCombined,
       )
     ) {
       return PROBE_FAILURE_CODES.CONNECTION_FAILED;
     }
 
-    // 3. Navigation timeout.
+    // 5. Navigation timeout.
     if (
-      /(?:page|frame)\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
-        combined,
+      /(?:page|frame)\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        nonExpectCombined,
       ) ||
-      /\b(?:timeout|timed\s+out|exceeded)\b[\s\S]*\b(?:navigating\s+to|navigation|page\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)|waiting\s+for\s+(?:navigation|load\s+state|url))\b/i.test(
-        combined,
+      /\b(?:timeout|timed\s+out|exceeded)\b[^\n]*\b(?:navigating\s+to|navigation|page\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)|waiting\s+for\s+(?:navigation|load\s+state|url))\b/i.test(
+        nonExpectCombined,
       ) ||
-      /\b(?:navigation|page\s+load|load\s+state)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
-        combined,
+      /\b(?:navigation|page\s+load|load\s+state)\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        nonExpectCombined,
       ) ||
-      /^wait-for-url-timeout$/.test(message)
+      /^wait-for-url-timeout$/.test(plainMessage)
     ) {
       return PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT;
     }
 
-    // 4. Element not found (must precede text mismatch because toHaveText reports <element(s) not found>).
+    // 6. Request / response wait timeout.
     if (
-      /element\(s\)\s+not\s+found/i.test(combined) ||
-      /locator\s+resolved\s+to\s+0\s+elements/i.test(combined) ||
-      /\bexpect\([^)]*\)\.(?:toBeVisible|toBeAttached|toBeEnabled|toBeEditable|toBeInViewport)\b/i.test(
-        combined,
+      /\bapiRequestContext\.(?:get|post|put|patch|delete|head|fetch)\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        nonExpectCombined,
       ) ||
-      /\bexpect\([^)]*\)\.toHaveCount\b[\s\S]*\bReceived:\s*0\b/i.test(
-        combined,
+      /\b(?:page|frame)\.waitForResponse\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        nonExpectCombined,
       ) ||
-      /\b(?:locator|page|frame)\.(?:click|fill|focus|waitFor|textContent|innerText|getAttribute|hover|check|uncheck|selectOption|press|tap|type)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
-        combined,
+      /\b(?:timeout|timed\s+out|exceeded)\b[^\n]*\b(?:apiRequestContext\.(?:get|post|put|patch|delete|head|fetch)|(?:page|frame)\.waitForResponse|waiting\s+for\s+event\s+"response")\b/i.test(
+        nonExpectCombined,
+      )
+    ) {
+      return PROBE_FAILURE_CODES.REQUEST_TIMEOUT;
+    }
+
+    // 7. Element not found (from headline/body only; never blindly match call log waiting lines).
+    if (
+      /^(?:Error:\s*element\(s\)\s+not\s+found|Received:\s*<element\(s\)\s+not\s+found>)\b/im.test(
+        messageHead,
       ) ||
-      /\bwaiting\s+for\s+(?:locator|selector|getByRole|getByText|getByLabel|getByTestId|element)\b/i.test(
-        combined,
-      ) ||
-      (!/\bexpect\([^)]*\)\.(?:toHaveText|toContainText|toHaveAttribute|toHaveValue|toHaveTitle)\b/i.test(
-        combined,
-      ) &&
-        /\b(?:timeout|timed\s+out|exceeded)\b[\s\S]*\b(?:locator|selector|getByRole|getByText|getByLabel|getByTestId|toBeVisible|visible|attached)\b/i.test(
-          combined,
-        )) ||
-      /\b(?:element|node|heading|button|link|input|selector|locator)\b[\s\S]*\b(?:not\s+found|not\s+visible|not\s+attached|detached|hidden)\b/i.test(
-        combined,
-      ) ||
+      /\blocator\s+resolved\s+to\s+0\s+elements\b/i.test(messageHead) ||
       /^(?:heading-not-visible-or-mismatched|text-node-not-visible|element-not-visible)$/.test(
-        message,
+        plainMessage,
       )
     ) {
       return PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND;
     }
-
-    // 5. Text / attribute / value mismatch.
     if (
-      /\bexpect\([^)]*\)\.(?:toHaveText|toContainText|toHaveAttribute|toHaveValue|toHaveTitle)\b/i.test(
-        combined,
+      /\b(?:locator|page|frame)\.(?:click|fill|focus|waitFor|textContent|innerText|getAttribute|hover|check|uncheck|selectOption|press|tap|type)\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        messageHead,
+      )
+    ) {
+      if (
+        /-\s*(?:element is not enabled|element is not editable|element is outside of the viewport|subtree intercepts pointer events|intercepts pointer events)\b/i.test(
+          callLog,
+        )
+      ) {
+        return PROBE_FAILURE_CODES.UNKNOWN;
+      }
+      return PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND;
+    }
+
+    // 8. Non-expect text / attribute / value mismatch.
+    if (
+      /\bexpected\s+(?:string|substring|pattern|text|alert\s+text|lang|attr|attribute|title|heading|value)\b[^\n]*\b(?:received|to\s+equal|to\s+contain|to\s+be|got)\b/i.test(
+        messageHead,
       ) ||
-      /\bexpected\s+(?:string|substring|pattern|text|alert\s+text|lang|attr|attribute|title|heading|value)\b[\s\S]*\b(?:received|to\s+equal|to\s+contain|to\s+be|got)\b/i.test(
-        combined,
-      ) ||
-      /\b(?:text|content)\s+mismatch\b/i.test(combined)
+      /\b(?:text|content)\s+mismatch\b/i.test(messageHead)
     ) {
       return PROBE_FAILURE_CODES.TEXT_MISMATCH;
     }
@@ -2135,9 +2255,9 @@ export async function dailyDispatch(page, cfg, row) {
       second: "2-digit",
       hour12: false,
     }).format(new Date(value));
+  check(Boolean(row), "detail-prerequisite");
   check(
-    Boolean(row) &&
-      typeof row.order_no_masked === "string" &&
+    typeof row.order_no_masked === "string" &&
       row.order_no_masked.trim().length > 0 &&
       validTime(row.pickup_at) &&
       validTime(row.dropoff_at) &&
@@ -2529,8 +2649,13 @@ export async function main() {
             retainUntil: row.retain_until,
           };
         });
-        await record(`${role}:R13-dated-daily-dispatch`, () =>
-          dailyDispatch(opened.page, cfg, row),
+        await record(
+          `${role}:R13-dated-daily-dispatch`,
+          async () => {
+            check(row, "detail-prerequisite");
+            return dailyDispatch(opened.page, cfg, row);
+          },
+          { prerequisiteChecks: [`${role}:R11-detail-refresh`] },
         );
         const exportFacts = await record(
           `${role}:R11-controlled-export`,
@@ -2574,8 +2699,15 @@ export async function main() {
               };
             },
           );
-          await record(`${role}:R13-second-fixture-dated-daily-dispatch`, () =>
-            dailyDispatch(opened.page, secondCfg, secondRow),
+          await record(
+            `${role}:R13-second-fixture-dated-daily-dispatch`,
+            async () => {
+              check(secondRow, "second-detail-prerequisite");
+              return dailyDispatch(opened.page, secondCfg, secondRow);
+            },
+            {
+              prerequisiteChecks: [`${role}:R11-second-fixture-detail-refresh`],
+            },
           );
         }
         if (role === "exporter") {
@@ -3370,7 +3502,7 @@ export async function selfTest() {
     }).reason,
     "native-browser-or-contract-check-failed",
   );
-  // Socket-free probe failure classification controls.
+  // Socket-free probe failure classification controls (real Playwright 1.59.1 Call log shapes).
   assert.equal(
     classifyProbeFailureReason(
       new Error(
@@ -3382,7 +3514,23 @@ export async function selfTest() {
   assert.equal(
     classifyProbeFailureReason(
       new Error(
-        "Error: expect(locator).toBeVisible() failed\nExpected: visible\nReceived: <element(s) not found>",
+        "apiRequestContext.get: Timeout 1500ms exceeded.\nCall log:\n  - → GET http://127.0.0.1:45227/slow",
+      ),
+    ),
+    PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        'page.waitForResponse: Timeout 1500ms exceeded while waiting for event "response"\n=========================== logs ===========================\nwaiting for response "**/never"\n============================================================',
+      ),
+    ),
+    PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toBeVisible() failed\n\nLocator: getByRole('heading', { name: 'Trips', exact: true })\nExpected: visible\nTimeout: 1200ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for getByRole('heading', { name: 'Trips', exact: true })",
       ),
     ),
     PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
@@ -3390,7 +3538,7 @@ export async function selfTest() {
   assert.equal(
     classifyProbeFailureReason(
       new Error(
-        'Error: expect(locator).toHaveText(expected)\nExpected: "Trips"\nReceived: <element(s) not found>',
+        "expect(locator).toHaveText(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: \"Trips\"\nTimeout:  1200ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.have.text\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
       ),
     ),
     PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
@@ -3398,10 +3546,58 @@ export async function selfTest() {
   assert.equal(
     classifyProbeFailureReason(
       new Error(
-        'Error: expect(locator).toHaveText(expected)\nExpected string: "Trips"\nReceived string: "Wrong"',
+        'expect(locator).toHaveText(expected) failed\n\nLocator:  locator(\'h1\')\nExpected: "Trips"\nReceived: "Wrong Heading"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'h1\')\n    5 × locator resolved to <h1>Wrong Heading</h1>\n      - unexpected value "Wrong Heading"',
       ),
     ),
     PROBE_FAILURE_CODES.TEXT_MISMATCH,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toHaveText(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: \"Expected copy\"\nReceived: \"Request failed with status code 404\"\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.text\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
+      ),
+    ),
+    PROBE_FAILURE_CODES.TEXT_MISMATCH,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: 2\nReceived: 0\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
+      ),
+    ),
+    PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main tbody tr')\nExpected: 1\nReceived: 2\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main tbody tr')",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: 0\nReceived: 1\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "expect(locator).toBeVisible() failed\n\nLocator: getByRole('heading', { name: 'Trips', exact: true })\nExpected: visible\nError: strict mode violation: getByRole('heading', { name: 'Trips', exact: true }) resolved to 2 elements:\n    1) <h1>Trips</h1>\n    2) <h1>Trips</h1>\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for getByRole('heading', { name: 'Trips', exact: true })",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "locator.click: Target page, context or browser has been closed\nCall log:\n  - waiting for locator('nope')",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
   );
   assert.equal(
     classifyProbeFailureReason(
@@ -3415,6 +3611,21 @@ export async function selfTest() {
     ),
     PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
   );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        `${String.fromCharCode(27)}[2mexpect(${String.fromCharCode(27)}[22m${String.fromCharCode(27)}[31mapiResponse${String.fromCharCode(27)}[39m${String.fromCharCode(27)}[2m).${String.fromCharCode(27)}[22mtoBeOK${String.fromCharCode(27)}[2m()${String.fromCharCode(27)}[22m failed`,
+      ),
+    ),
+    PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+  );
+  for (const preserved of [
+    "observed-viewer-refusal-required",
+    "viewer-refusal-persistence-override-not-allowed",
+    "api-error-envelope-unexpected-data",
+  ]) {
+    assert.equal(classifyProbeFailureReason(new Error(preserved)), preserved);
+  }
   assert.equal(
     classifyProbeFailureReason(new Error("synth-viewer-secret-value")),
     PROBE_FAILURE_CODES.UNKNOWN,

@@ -6131,7 +6131,7 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
         });
         await record("exporter:matrix:operations:en", async () => {
           throw new Error(
-            'Error: Timed out 5000ms waiting for expect(locator).toHaveText(expected)\nLocator: getByRole("heading")\nExpected string: "Monthly Complaint Statistics"\nReceived string: "Wrong Heading"',
+            'expect(locator).toHaveText(expected) failed\n\nLocator:  locator(\'h1\')\nExpected: "Monthly Complaint Statistics"\nReceived: "Wrong Heading"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'h1\')\n    5 × locator resolved to <h1>Wrong Heading</h1>\n      - unexpected value "Wrong Heading"',
           );
         });
       },
@@ -6149,7 +6149,8 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
     expect(operations?.reason).toBe("text-mismatch");
   });
 
-  it("classifies all five fixed failure codes and falls back to the generic code only for unclassifiable or untrusted errors", async () => {
+  it("classifies real Playwright 1.59.1 Chromium error messages accurately and falls back to the generic code only for unclassifiable, non-mapped, or untrusted errors", async () => {
+    const ESC = String.fromCharCode(27);
     const cases: Array<{ label: string; error: unknown; expected: string }> = [
       {
         label: "nav-goto-timeout",
@@ -6169,46 +6170,130 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
         expected: PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT,
       },
       {
-        label: "elem-to-be-visible",
+        label: "req-page-request-timeout",
         error: new Error(
-          "Error: expect(locator).toBeVisible() failed\nExpected: visible\nReceived: <element(s) not found>",
+          "apiRequestContext.get: Timeout 1500ms exceeded.\nCall log:\n  - → GET http://127.0.0.1:45227/slow\n    - user-agent: HeadlessChrome",
+        ),
+        expected: PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
+      },
+      {
+        label: "req-wait-for-response-timeout",
+        error: new Error(
+          'page.waitForResponse: Timeout 1500ms exceeded while waiting for event "response"\n=========================== logs ===========================\nwaiting for response "**/never"\n============================================================',
+        ),
+        expected: PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
+      },
+      {
+        label: "elem-to-be-visible-missing",
+        error: new Error(
+          "expect(locator).toBeVisible() failed\n\nLocator: getByRole('heading', { name: 'Trips', exact: true })\nExpected: visible\nTimeout: 1200ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for getByRole('heading', { name: 'Trips', exact: true })",
         ),
         expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
       },
       {
-        label: "elem-click-timeout",
+        label: "elem-to-be-visible-hidden",
         error: new Error(
-          'locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for getByRole("button", { name: "Sign out" })',
+          "expect(locator).toBeVisible() failed\n\nLocator: locator('h1')\nExpected: visible\nReceived: hidden\nTimeout: 1200ms\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for locator('h1')",
         ),
         expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "elem-strict-mode-duplicate",
+        error: new Error(
+          "expect(locator).toBeVisible() failed\n\nLocator: getByRole('heading', { name: 'Trips', exact: true })\nExpected: visible\nError: strict mode violation: getByRole('heading', { name: 'Trips', exact: true }) resolved to 2 elements:\n    1) <h1>Trips</h1> aka getByRole('heading', { name: 'Trips' }).first()\n    2) <h1>Trips</h1> aka getByRole('heading', { name: 'Trips' }).nth(1)\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for getByRole('heading', { name: 'Trips', exact: true })",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "elem-click-missing-timeout",
+        error: new Error(
+          'locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for getByRole("button", { name: "Sign out" })',
+        ),
+        expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "elem-click-disabled-timeout",
+        error: new Error(
+          "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'Go' })\n    - locator resolved to <button disabled>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is not enabled",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
       },
       {
         label: "elem-to-have-text-missing",
         error: new Error(
-          'Error: expect(locator).toHaveText(expected)\nExpected: "Trip Records"\nReceived: <element(s) not found>',
+          "expect(locator).toHaveText(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: \"Expected copy\"\nTimeout:  1200ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.have.text\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
         ),
         expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
       },
       {
-        label: "text-to-have-text",
+        label: "text-to-have-text-alert-with-call-log",
         error: new Error(
-          'Error: expect(locator).toHaveText(expected)\nExpected string: "Trip Records"\nReceived string: "Wrong Title"',
+          'expect(locator).toHaveText(expected) failed\n\nLocator:  locator(\'main\').getByRole(\'alert\')\nExpected: "Expected copy"\nReceived: "Other text"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'main\').getByRole(\'alert\')\n    5 × locator resolved to <p role="alert">Other text</p>\n      - unexpected value "Other text"',
         ),
         expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
       },
       {
-        label: "text-to-contain-text",
+        label: "text-to-have-text-css-with-call-log",
         error: new Error(
-          'Error: expect(locator).toContainText(expected)\nExpected substring: "250 TWD"\nReceived string: "Not provided"',
+          'expect(locator).toHaveText(expected) failed\n\nLocator:  locator(\'h1\')\nExpected: "Trips"\nReceived: "Wrong Heading"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'h1\')\n    5 × locator resolved to <h1>Wrong Heading</h1>\n      - unexpected value "Wrong Heading"',
         ),
         expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
       },
       {
-        label: "text-to-have-attribute",
+        label: "text-to-contain-text-with-call-log",
         error: new Error(
-          'Error: expect(locator).toHaveAttribute(expected)\nExpected string: "en"\nReceived string: "zh-Hant"',
+          'expect(locator).toContainText(expected) failed\n\nLocator: locator(\'dd\')\nExpected substring: "0 TWD!"\nReceived string:    "9 TWD"\nTimeout: 1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'dd\')\n    5 × locator resolved to <dd>9 TWD</dd>\n      - unexpected value "9 TWD"',
         ),
         expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "text-not-to-contain-text-with-call-log",
+        error: new Error(
+          'expect(locator).not.toContainText(expected) failed\n\nLocator: locator(\'dd\')\nExpected substring: not "TWD"\nReceived string: "9 TWD"\nTimeout: 1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'dd\')\n    5 × locator resolved to <dd>9 TWD</dd>\n      - unexpected value "9 TWD"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "text-to-have-attribute-with-call-log",
+        error: new Error(
+          'expect(locator).toHaveAttribute(expected) failed\n\nLocator:  locator(\'html\')\nExpected: "en"\nReceived: "zh-Hant"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.attribute.value" with timeout 1200ms\n  - waiting for locator(\'html\')\n    5 × locator resolved to <html lang="zh-Hant">…</html>\n      - unexpected value "zh-Hant"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "text-page-says-status-code-404",
+        error: new Error(
+          'expect(locator).toHaveText(expected) failed\n\nLocator:  locator(\'main\').getByRole(\'alert\')\nExpected: "Expected copy"\nReceived: "Request failed with status code 404"\nTimeout:  1200ms\n\nCall log:\n  - Expect "to.have.text" with timeout 1200ms\n  - waiting for locator(\'main\').getByRole(\'alert\')\n    5 × locator resolved to <p role="alert">Request failed with status code 404</p>\n      - unexpected value "Request failed with status code 404"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "count-expected-2-received-0",
+        error: new Error(
+          "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: 2\nReceived: 0\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')",
+        ),
+        expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "count-expected-1-received-2",
+        error: new Error(
+          "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main tbody tr')\nExpected: 1\nReceived: 2\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main tbody tr')\n    5 × locator resolved to 2 elements\n      - unexpected value \"2\"",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "count-expected-0-received-1",
+        error: new Error(
+          "expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('main').getByRole('alert')\nExpected: 0\nReceived: 1\nTimeout:  1200ms\n\nCall log:\n  - Expect \"to.have.count\" with timeout 1200ms\n  - waiting for locator('main').getByRole('alert')\n    5 × locator resolved to 1 element\n      - unexpected value \"1\"",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "page-closed-mid-check",
+        error: new Error(
+          "locator.click: Target page, context or browser has been closed\nCall log:\n  - waiting for locator('nope')",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
       },
       {
         label: "conn-refused",
@@ -6248,9 +6333,31 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
         expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
       },
       {
+        label: "http-to-be-ok-ansi-colored",
+        error: new Error(
+          `${ESC}[2mexpect(${ESC}[22m${ESC}[31mapiResponse${ESC}[39m${ESC}[2m).${ESC}[22mtoBeOK${ESC}[2m()${ESC}[22m failed`,
+        ),
+        expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      },
+      {
         label: "http-unexpected-status",
         error: new Error("Unexpected HTTP status 502 (expected 200)"),
         expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      },
+      {
+        label: "preserved-observed-viewer-refusal-required",
+        error: new Error("observed-viewer-refusal-required"),
+        expected: "observed-viewer-refusal-required",
+      },
+      {
+        label: "preserved-viewer-refusal-persistence-override-not-allowed",
+        error: new Error("viewer-refusal-persistence-override-not-allowed"),
+        expected: "viewer-refusal-persistence-override-not-allowed",
+      },
+      {
+        label: "preserved-api-error-envelope-unexpected-data",
+        error: new Error("api-error-envelope-unexpected-data"),
+        expected: "api-error-envelope-unexpected-data",
       },
       {
         label: "unknown-unclassifiable",
