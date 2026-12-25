@@ -268,18 +268,19 @@ force push。上列完整回歸及 typechecks 均在合併後實作執行。
   轉成 `delivered`。本次只修 fixture 使用相同 canonical 值，保留正式 schema、
   production repository 及原本三項交易斷言，沒有新增／放寬 migration 或 mock DB。
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與證據 | 未驗項與具體限制 |
-| --- | --- | --- | --- | --- |
-| F4：PG 邀請 fixture 在交易前違反 delivery status constraint | `apps/api/tests/unit/tenant-google-invitation.pg.test.ts:fixture`；migration V0068、canonical invitation contract、`issueTenantInvitation` | 舊候選 hosted 3 fail 均停在 fixture；修正後須由新 SHA hosted CI 驗證 | `pnpm --filter @drts/api test -- --no-file-parallelism --maxConcurrency=1`；舊 run 完整結果已讀；本機 `.local/entry-tenant-google-oidc/ci-37330026292-{failed,product}.log` | 本 VM 無 PG 且禁止啟動服務；本機 skip 不算通過，hosted 結果另記 PR／machine truth |
-| 外部 Google 帳號依邀請綁定：並發一次性、錯 email／tenant 不耗 proof、subject 衝突全回滾 | `IdentityRepository.acceptTenantOidcInvitation`、正式 migrations、原三個 PG tests | 原斷言全部保留；等待正式 PG 環境執行結果 | 新候選完整 SHA 由 PR head 與 handoff 鎖定 | 真實 OAuth、跨主機 browser acceptance 仍待 operator／共享 dev |
-| 同候選 SHA CI／獨立 review | 前候選 Claude2 approval；CI failure 已讀 | 新 fixture commit 必須重新取得同 SHA CI 與 Claude2 review | PR #2320，禁止沿用舊 SHA approval 當新候選證據 | draft integration 37330026268 跳過產品 gates，不列驗收；owner 不結案 |
+| Finding／驗收項                                                                         | 原始碼依據與修改位置                                                                                                                       | 舊版重現 → 修正版結果                                                | 命令、版本與證據                                                                                                                                                            | 未驗項與具體限制                                                                  |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| F4：PG 邀請 fixture 在交易前違反 delivery status constraint                             | `apps/api/tests/unit/tenant-google-invitation.pg.test.ts:fixture`；migration V0068、canonical invitation contract、`issueTenantInvitation` | 舊候選 hosted 3 fail 均停在 fixture；修正後須由新 SHA hosted CI 驗證 | `pnpm --filter @drts/api test -- --no-file-parallelism --maxConcurrency=1`；舊 run 完整結果已讀；本機 `.local/entry-tenant-google-oidc/ci-37330026292-{failed,product}.log` | 本 VM 無 PG 且禁止啟動服務；本機 skip 不算通過，hosted 結果另記 PR／machine truth |
+| 外部 Google 帳號依邀請綁定：並發一次性、錯 email／tenant 不耗 proof、subject 衝突全回滾 | `IdentityRepository.acceptTenantOidcInvitation`、正式 migrations、原三個 PG tests                                                          | 原斷言全部保留；等待正式 PG 環境執行結果                             | 新候選完整 SHA 由 PR head 與 handoff 鎖定                                                                                                                                   | 真實 OAuth、跨主機 browser acceptance 仍待 operator／共享 dev                     |
+| 同候選 SHA CI／獨立 review                                                              | 前候選 Claude2 approval；CI failure 已讀                                                                                                   | 新 fixture commit 必須重新取得同 SHA CI 與 Claude2 review            | PR #2320，禁止沿用舊 SHA approval 當新候選證據                                                                                                                              | draft integration 37330026268 跳過產品 gates，不列驗收；owner 不結案              |
 
 本輪沒有修改產品碼／UI／部署設定，沒有啟動本機服務、瀏覽器或 Docker，
 沒有建立 OAuth client 或部署。修正以普通 commit／push 保留已發布歷史。
 
 ## 登入失敗改導回說明頁（ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2）
 
-基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`。原卡的候選、獨審與三項待驗不變。
+基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，交審前以一般合併同步到
+`517f13c8f561bc1d08b4e4c4cbefe7c33e8a6f46`。原卡的候選、獨審與三項待驗不變。
 
 租戶後台、企業派車與銀行後台共用 `packages/tenant-auth/src/route-handlers.ts`。
 Google 登入失敗時看到回應的是人，所以登入發起與回呼的每一種失敗都用 `307`
@@ -308,4 +309,8 @@ Google 登入失敗時看到回應的是人，所以登入發起與回呼的每�
   `AUTH_SESSION_EXCHANGE_DENIED` 的說明裡，兩個時點都看得到。
 - 畫面沿用現有元件與色彩：企業派車用 `EBanner`，租戶與銀行用原有的提示框樣式。
   企業派車沒有 `error` 時的畫面不變，`kind` 仍是字面值 `auth-required`。
+- 銀行後台的 `proxy.ts` 會把登出過的瀏覽器導回 `/login?signedOut=1`，原本連帶丟掉
+  `error`，登出後再登入失敗的人只看得到「已登出」。現在路徑正好是 `/login` 且帶 `error`
+  時直接顯示登入頁：不建立工作階段，也不清除登出標記。其他路徑帶 `error` 仍導回登入頁，
+  `signedOut=1` 的行為不變。
 - 機關與機隊入口有自己的處理程式，本次沒有改動。
