@@ -328,13 +328,19 @@ function hasMatchingConfirmedEndedTask(
   );
 }
 
-function pruneEndedTasksForOtherTargets(
-  currentTaskId: string | null,
-  keepTaskId?: string | null,
+function recordConfirmedEndedTask(
+  taskId: string,
+  observedMutationEpoch: number | null,
 ): void {
-  for (const taskId of Array.from(confirmedEndedTasks.keys())) {
-    if (taskId !== currentTaskId && taskId !== keepTaskId) {
-      confirmedEndedTasks.delete(taskId);
+  confirmedEndedTasks.delete(taskId);
+  confirmedEndedTasks.set(taskId, {
+    endedAtDecisionSeq: ++trackingDecisionSeq,
+    observedMutationEpoch,
+  });
+  if (confirmedEndedTasks.size > 64) {
+    const oldestKey = confirmedEndedTasks.keys().next().value;
+    if (oldestKey !== undefined) {
+      confirmedEndedTasks.delete(oldestKey);
     }
   }
 }
@@ -423,10 +429,7 @@ export function observeDriverTaskListForTracking(
         !existing ||
         existing.observedMutationEpoch !== afterSnapshot.mutationEpoch
       ) {
-        confirmedEndedTasks.set(trackedBefore, {
-          endedAtDecisionSeq: ++trackingDecisionSeq,
-          observedMutationEpoch: afterSnapshot.mutationEpoch,
-        });
+        recordConfirmedEndedTask(trackedBefore, afterSnapshot.mutationEpoch);
       }
       trackedTaskEnded = true;
     }
@@ -444,8 +447,11 @@ export function observeDriverTaskListForTracking(
  * 1. Signed-out / unprovisioned / invalid device binding -> stop immediately.
  * 2. Active tasks (minus confirmed-ended tasks) -> track the active task
  *    (preserving the currently tracked/pending task if still active).
- * 3. Task list lookup failure -> preserve current tracking state, keep ended
- *    markers, and signal `shouldRetry: true`.
+ * 3. Task list lookup failure -> if shift is known and no live task owns
+ *    tracking, apply the known shift immediately (stop when off-shift; start
+ *    `available` when on-shift unless already `available` on `shift_refresh`),
+ *    keeping `shouldRetry: true`; otherwise preserve current tracking state
+ *    and ended markers with `shouldRetry: true`.
  * 4. Confirmed no active task -> apply shift status: active -> `available`,
  *    none -> stop, lookup failure -> preserve current state and retry.
  */
@@ -461,7 +467,6 @@ export async function reconcileDriverTracking(
     knownShift,
     confirmedEndedTaskId = null,
     allowTransitionFromTask = false,
-    expectedMutationEpoch = null,
     expectedAvailabilityEpoch = null,
     evaluateTrackingRecovery,
     onTaskLookupError,
@@ -469,6 +474,7 @@ export async function reconcileDriverTracking(
     bestEffort = false,
     deps = {},
   } = options;
+  let expectedMutationEpoch = options.expectedMutationEpoch ?? null;
 
   const isShiftAction = trigger === "clock_in" || trigger === "clock_out";
   if (isShiftAction) {
@@ -548,17 +554,53 @@ export async function reconcileDriverTracking(
     const initialMutationEpoch =
       expectedMutationEpoch ?? initialSnapshot.mutationEpoch;
 
-    if (useSharedEndedState) {
-      if (confirmedEndedTaskId != null) {
-        confirmedEndedTasks.set(confirmedEndedTaskId, {
-          endedAtDecisionSeq: ++trackingDecisionSeq,
-          observedMutationEpoch: initialSnapshot.mutationEpoch,
-        });
-      }
-      pruneEndedTasksForOtherTargets(
-        initialSnapshot.trackedOrPendingTaskId,
+    if (useSharedEndedState && confirmedEndedTaskId != null) {
+      recordConfirmedEndedTask(
         confirmedEndedTaskId,
+        initialSnapshot.mutationEpoch,
       );
+    }
+
+    // A known shift answer does not have to wait for the task list unless a task
+    // that may still be in progress owns tracking.
+    const noLiveTaskTracked = () => {
+      const snap = readSnapshotFromDeps(resolvedDeps);
+      return (
+        ((snap.workState === null || snap.workState === "available") &&
+          snap.trackedOrPendingTaskId === null) ||
+        (useSharedEndedState &&
+          hasMatchingConfirmedEndedTask(
+            snap.trackedOrPendingTaskId,
+            snap.mutationEpoch,
+          ))
+      );
+    };
+    const mutationEpochMatches = () => {
+      const { mutationEpoch } = readSnapshotFromDeps(resolvedDeps);
+      return (
+        expectedMutationEpoch === null ||
+        mutationEpoch === null ||
+        mutationEpoch === expectedMutationEpoch
+      );
+    };
+    let stoppedBeforeTaskList = false;
+    if (
+      listTasks &&
+      knownShift === null &&
+      initialSnapshot.workState !== null &&
+      noLiveTaskTracked() &&
+      mutationEpochMatches()
+    ) {
+      const stopping = resolvedDeps.stopHeartbeat?.();
+      stoppedBeforeTaskList = true;
+      if (expectedMutationEpoch !== null) {
+        expectedMutationEpoch =
+          readSnapshotFromDeps(resolvedDeps).mutationEpoch;
+      }
+      await stopping;
+      if (availabilityStateEpoch !== myAvailabilityEpoch) {
+        return discardedStale();
+      }
     }
 
     let taskBaselineSnapshot = initialSnapshot;
@@ -585,13 +627,34 @@ export async function reconcileDriverTracking(
           return discardedStale();
         }
         await onTaskLookupError?.(error);
+        if (knownShift && noLiveTaskTracked() && mutationEpochMatches()) {
+          const currentSnap = readSnapshotFromDeps(resolvedDeps);
+          if (
+            trigger !== "shift_refresh" ||
+            currentSnap.workState !== "available"
+          ) {
+            const trackingResult =
+              (await resolvedDeps.syncOnlineAvailableHeartbeat?.()) ?? null;
+            return {
+              outcome: "synced_available",
+              targetWorkState:
+                trackingResult?.status === "permission_denied"
+                  ? null
+                  : "available",
+              targetTaskId: null,
+              shouldRetry: true,
+              activeShift: knownShift,
+              trackingResult,
+            };
+          }
+        }
         const snap = readSnapshotFromDeps(resolvedDeps);
         return {
           outcome: "preserved_on_task_error",
           targetWorkState: snap.workState,
           targetTaskId: snap.trackedOrPendingTaskId,
           shouldRetry: true,
-          activeShift: null,
+          activeShift: knownShift ?? null,
           trackingResult: null,
         };
       }
@@ -675,17 +738,15 @@ export async function reconcileDriverTracking(
           afterSnap.trackedOrPendingTaskId !== null &&
           afterSnap.trackedOrPendingTaskId !== selectedTask.taskId &&
           (!useSharedEndedState ||
-            !confirmedEndedTasks.has(afterSnap.trackedOrPendingTaskId));
+            !hasMatchingConfirmedEndedTask(
+              afterSnap.trackedOrPendingTaskId,
+              afterSnap.mutationEpoch,
+            ));
         if (anotherTaskTookOver) {
           return concurrentChangeResult();
         }
 
         if (useSharedEndedState) {
-          for (const taskId of Array.from(confirmedEndedTasks.keys())) {
-            if (taskId !== confirmedEndedTaskId) {
-              confirmedEndedTasks.delete(taskId);
-            }
-          }
           confirmedEndedTasks.delete(selectedTask.taskId);
         }
 
@@ -831,9 +892,6 @@ export async function reconcileDriverTracking(
     }
 
     if (activeShift) {
-      if (useSharedEndedState) {
-        confirmedEndedTasks.clear();
-      }
       const trackingResult =
         (await resolvedDeps.syncOnlineAvailableHeartbeat?.()) ?? null;
       return {
@@ -847,13 +905,11 @@ export async function reconcileDriverTracking(
       };
     }
 
-    if (useSharedEndedState) {
-      confirmedEndedTasks.clear();
-    }
     if (
-      listTasks !== undefined ||
-      allowTransitionFromTask ||
-      finalSnap.workState !== null
+      (!stoppedBeforeTaskList || finalSnap.workState !== null) &&
+      (listTasks !== undefined ||
+        allowTransitionFromTask ||
+        finalSnap.workState !== null)
     ) {
       await resolvedDeps.stopHeartbeat?.();
     }

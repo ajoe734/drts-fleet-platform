@@ -705,18 +705,24 @@ export default function ShiftScreen() {
       setActiveShift(null);
       setScreenError(null);
       clearShiftTrackingRetry();
-      const reconciliation = await reconcileDriverTracking({
+      const reconciling = reconcileDriverTracking({
         trigger: "clock_out",
         knownShift: null,
         listTasks: resolveShiftListTasks(client),
         bestEffort: true,
         isProvisioned: isDriverIdentityProvisioned,
       });
-      if (reconciliation.outcome === "stopped_unprovisioned") {
+      const clockOutEpoch = getDriverAvailabilityStateEpoch();
+      void reconciling.then((reconciliation) => {
+        if (
+          reconciliation.shouldRetry &&
+          getDriverAvailabilityStateEpoch() === clockOutEpoch
+        ) {
+          scheduleShiftTrackingRetry(null, clockOutEpoch);
+        }
+      });
+      if (!isDriverIdentityProvisioned()) {
         return;
-      }
-      if (reconciliation.shouldRetry) {
-        scheduleShiftTrackingRetry(null, getDriverAvailabilityStateEpoch());
       }
       Alert.alert(driverMessage("m0615"), driverMessage("m0132"));
     } catch (error: unknown) {

@@ -2099,6 +2099,13 @@ export default function TripScreen() {
     cancelled?: () => boolean;
   }) {
     const confirmedEndedTaskId = options?.confirmedEndedTaskId ?? null;
+    if (!isDriverIdentityProvisioned()) {
+      pendingTrackingRetryRef.current = false;
+      pendingTrackingRetryEpochRef.current = null;
+      trackedTripTaskIdRef.current = null;
+      await stopDriverLocationHeartbeat();
+      return;
+    }
     const token = {
       cancelled: options?.cancelled ?? (() => false),
     };
