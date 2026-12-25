@@ -39,6 +39,7 @@ timeout --kill-after 10s 1800s docker run --name "$name" --init \
   --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=35 \
   --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-0}" \
   --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
+  --env "WALKTHROUGH_INTER_CALL_DELAY_MS=${WALKTHROUGH_INTER_CALL_DELAY_MS:-0}" \
   --env "WALKTHROUGH_RECEIPT=${WALKTHROUGH_RECEIPT:-}" \
   --env "WALKTHROUGH_TRANSCRIPT=${WALKTHROUGH_TRANSCRIPT:-}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \

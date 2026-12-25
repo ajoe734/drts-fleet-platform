@@ -9,7 +9,7 @@ import {
   ulawToPcm16Le,
 } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { callerProcess, recognize } from "../caller.mjs";
-import { answerQuestion } from "../policy.mjs";
+import { answerQuestion, evaluateCancelFeeAnswer } from "../policy.mjs";
 import { heardText, scriptsFrom } from "./receipt-script.mjs";
 import { identityPort, receiptFile, speech, speechFolder } from "./shared.mjs";
 
@@ -35,7 +35,7 @@ const convert = (args, input) =>
     input,
     maxBuffer: 4 * 1024 * 1024,
   });
-const questions = lines.filter(([, { answer }]) => answer);
+const questions = lines.filter(([, { answer, feeAnswer }]) => answer || feeAnswer);
 const synthesizer = callerProcess(python);
 const clips = {};
 // Only the caller's own synthesizer is understood well enough. The worker drops
@@ -51,9 +51,12 @@ for (const [name, { text }] of questions)
     edges: false,
   });
 synthesizer.stop();
-for (const [name, { text, answer, given, scenario, otpAvailable }] of lines) {
+for (const [
+  name,
+  { text, answer, feeAnswer, given, scenario, otpAvailable },
+] of lines) {
   let pcm;
-  if (answer) {
+  if (answer || feeAnswer) {
     pcm = convert(
       "-f wav -i - -ac 1 -f s16le -ar 24000",
       encodeWavPcm16(ulawToPcm16Le(Buffer.from(clips[name], "base64"))),
@@ -62,7 +65,10 @@ for (const [name, { text, answer, given, scenario, otpAvailable }] of lines) {
     const heard = await recognize(
       convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm),
     );
-    if (
+    if (feeAnswer) {
+      if (!evaluateCancelFeeAnswer(heard).fee_answer_verified)
+        throw Error(`The caller did not hear cancel fee answer ${name}: ${heard}`);
+    } else if (
       answerQuestion(heard, given ?? ["request"], { scenario, otpAvailable }) !==
       answer
     )

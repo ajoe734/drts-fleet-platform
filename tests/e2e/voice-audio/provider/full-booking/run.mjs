@@ -3,12 +3,14 @@ import { writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "../../api-db/postgres-run.ts";
 import fixtures from "../../api-db/run-fixture.ts";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   B02_PICKUP_TIME,
   B03_PICKUP_TIME,
+  assertTaipeiMidnightMargin,
   authorizeBudget,
   callCost,
   cases,
@@ -22,6 +24,7 @@ import {
   tomorrowTaipeiSlot,
 } from "./policy.mjs";
 import { corpus, createOtpSynthesizer } from "./caller.mjs";
+import db from "./database.ts";
 import { exercise } from "./runtime.mjs";
 import { renderReadback, writeNotice } from "./media.mjs";
 import { noticeDigit } from "./settlement.mjs";
@@ -64,6 +67,11 @@ async function main() {
   );
   summary.run_micros = 0;
   summary.cumulative_micros = summary.prior_micros;
+  const nowMs = Date.now();
+  if (runMode === "full_booking") {
+    summary.stage = "midnight_guard";
+    assertTaipeiMidnightMargin(nowMs);
+  }
   summary.stage = "synthesis";
   if (runMode === "transcription_probe") return probe();
   if (runMode !== "full_booking") throw Error();
@@ -73,7 +81,13 @@ async function main() {
   );
   const notice = await writeNotice(noticeFolder);
   const otpSpeaker = createOtpSynthesizer();
-  const nowMs = Date.now();
+  const rawInterCallDelayMs = Number(env.WALKTHROUGH_INTER_CALL_DELAY_MS ?? 0);
+  const interCallDelayMs =
+    Number.isSafeInteger(rawInterCallDelayMs) &&
+    rawInterCallDelayMs > 0 &&
+    rawInterCallDelayMs <= 120_000
+      ? rawInterCallDelayMs
+      : 0;
   let lifecycle = {
     b02PickupAt: tomorrowTaipeiSlot(nowMs, B02_PICKUP_TIME).iso,
     b03PickupAt: tomorrowTaipeiSlot(nowMs, B03_PICKUP_TIME).iso,
@@ -92,6 +106,7 @@ async function main() {
           expectedDigit: noticeDigit,
         },
       });
+      await db.enableReservationSupply(run, fixture);
       for (const scenario of cases) {
         const report = {
           ...profile,
@@ -147,6 +162,10 @@ async function main() {
           return;
         }
         if (!report.passed) break;
+        if (scenario === "B02" && interCallDelayMs > 0) {
+          summary.inter_call_delay_ms = interCallDelayMs;
+          await sleep(interCallDelayMs);
+        }
       }
     });
   } finally {

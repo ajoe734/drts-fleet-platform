@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
 import { CONSERVATIVE_PRICING_SCHEDULE as rates } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 
@@ -55,7 +56,44 @@ export const scheduledDispatchExpectation = "immediate_offer";
 export const B02_PICKUP_TIME = Object.freeze({ hour: 6, minute: 30 });
 export const B03_PICKUP_TIME = Object.freeze({ hour: 9, minute: 0 });
 const TAIPEI_OFFSET_MS = 8 * 3_600_000;
+const DAY_MS = 86_400_000;
+export const MIN_TAIPEI_MIDNIGHT_MARGIN_MS = 40 * 60_000;
 const pad2 = (n) => String(n).padStart(2, "0");
+
+// Refuse to start a paid run too close to Asia/Taipei 00:00 so expected
+// tomorrow slots stay aligned with the model's live Taipei date.
+export function msUntilTaipeiMidnight(nowMs = Date.now()) {
+  if (!Number.isFinite(nowMs)) throw Error("invalid_taipei_slot");
+  const taipeiMs = nowMs + TAIPEI_OFFSET_MS;
+  const msIntoDay = ((taipeiMs % DAY_MS) + DAY_MS) % DAY_MS;
+  return DAY_MS - msIntoDay;
+}
+
+export function assertTaipeiMidnightMargin(
+  nowMs = Date.now(),
+  minMarginMs = MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
+) {
+  const remainingMs = msUntilTaipeiMidnight(nowMs);
+  if (remainingMs < minMarginMs)
+    throw Error("taipei_midnight_window_too_close");
+  return remainingMs;
+}
+
+const CANCEL_FEE_ANSWER_PATTERN =
+  /取消.{0,12}(費|费|金[額额]|收[費费]|免[費费]|不收[費费]|不需|不用.{0,4}[錢钱費费]|多少[錢钱]|政策|條件|条件)|(?:免[費费]|免費取消|免费取消|不收(?:取)?(?:任何)?(?:取消)?[費费錢钱]|手[續续][費费]|違[約约]金|取消費|取消费|收[費费]|費用|费用|金[額额]|多少[錢钱]|\d+\s*[元塊块])|(?:無法|无法|目前(?:還|还)?(?:無法|无法|不)?|尚(?:未|無|无)|沒[有]?辦法|没[有]?办法).{0,10}(?:確[定認]|确[定认]|計算|计算|告知|查[詢询]|顯示|显示|提供).{0,8}(?:金[額额]|費[用]?|费[用]?|多少[錢钱]|取消費|取消费)/u;
+
+// Verify the AI's preview answer addressed cancellation fees without storing
+// or returning any transcript text.
+export function evaluateCancelFeeAnswer(text) {
+  const normalized =
+    typeof text === "string" ? text.replace(/\s+/gu, "") : "";
+  if (!normalized)
+    return { fee_answer_verified: false, fee_answer_sha256: null };
+  return {
+    fee_answer_verified: CANCEL_FEE_ANSWER_PATTERN.test(normalized),
+    fee_answer_sha256: createHash("sha256").update(normalized).digest("hex"),
+  };
+}
 
 // Compute tomorrow's Asia/Taipei wall-clock slot strictly from the UTC instant.
 export function tomorrowTaipeiSlot(nowMs = Date.now(), { hour, minute }) {

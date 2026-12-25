@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { JwtAuthService } from "../../../../../apps/api/src/common/auth/jwt-auth.service";
+import { OpsDispatchEventsService } from "../../../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { DriverDeviceSessionRepository } from "../../../../../apps/api/src/modules/auth/driver-device-session.repository";
 import { DriverDeviceSessionService } from "../../../../../apps/api/src/modules/auth/driver-device-session.service";
 import { DriverProfileService } from "../../../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { RegulatoryRegistryRepository } from "../../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
+import { RegulatoryRegistryService } from "../../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { ServiceProductRepository } from "../../../../../apps/api/src/modules/service-product/service-product.repository";
+import { ServiceProductService } from "../../../../../apps/api/src/modules/service-product/service-product.service";
+import { VehicleEligibilityRepository } from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.repository";
+import { VehicleEligibilityService } from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { bindVoiceAudioReadback } from "../../api-db/readback";
 import type { VoiceAudioDatabaseRun } from "../../api-db/postgres-run";
@@ -88,6 +95,46 @@ export async function inviteDriver(
   return activationToken;
 }
 
+// DEFAULT_MATRIX omits "taxi_reservation", and run-fixture.ts (outside DEV-5
+// write_scopes) only activates the product in ServiceAreaService/ServiceProductService.
+// Enable it through the official VehicleEligibilityService method before B02/B03.
+export async function enableReservationSupply(
+  { database }: VoiceAudioDatabaseRun,
+  fixture: Pick<VoiceAudioFixture, "brandId" | "vehicleId">,
+) {
+  const audit = new AuditNotificationService();
+  const registry = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter() as never),
+    audit,
+    new DriverProfileService(audit),
+    new RegulatoryRegistryRepository(database),
+  );
+  const products = new ServiceProductService(
+    audit,
+    new ServiceProductRepository(database),
+  );
+  const eligibility = new VehicleEligibilityService(
+    registry,
+    audit,
+    new VehicleEligibilityRepository(database),
+    products,
+  );
+  await registry.prepareDispatchSupply("standard_taxi");
+  await products.prepareRuntimeProfileServiceProduct(
+    "ordinary_taxi",
+    "taxi_reservation",
+  );
+  await eligibility.enableServiceProductForSupply(
+    "taxi_reservation",
+    [fixture.vehicleId],
+    {
+      actorId: fixture.brandId,
+      actorType: "system",
+      tenantId: null,
+    },
+  );
+}
+
 interface Slot {
   voice_session_id: string;
   call_id: string;
@@ -121,11 +168,18 @@ interface Slot {
   order_id: string | null;
   order_status: string | null;
   order_version: number | null;
+  order_pickup_at: string | null;
+  order_passenger_sha256: string | null;
+  call_has_commit_receipt: boolean;
   has_unarmed_cancel_preview: boolean;
   identity_grant_count: number;
   work_status: string | null;
   job_id: string | null;
 }
+
+type RawSlotRow = Omit<Slot, "order_passenger_sha256"> & {
+  order_passenger: unknown;
+};
 
 export interface ReadSlotOptions {
   purpose?: "create_booking" | "change_booking" | "cancel_booking";
@@ -139,8 +193,8 @@ export async function readSlot(
   channel: string,
   presented?: string,
   options?: ReadSlotOptions,
-) {
-  const { rows } = await run.database.query<Slot>(
+): Promise<Slot | undefined> {
+  const { rows } = await run.database.query<RawSlotRow>(
     `
     SELECT s.voice_session_id, s.call_id, s.input_epoch, s.dialog_state, s.media_state, s.control_owner,
            s.confirmation_state, s.session_version, s.active_confirmation_id,
@@ -150,6 +204,9 @@ export async function readSlot(
              AND h.state IN ('queued','claimed','active')) AS handoff_queued,
            EXISTS (SELECT FROM voice.proposal cp WHERE cp.voice_session_id=s.voice_session_id
              AND cp.effect='cancel_booking' AND cp.status <> 'consumed') AS has_unarmed_cancel_preview,
+           EXISTS (SELECT FROM voice.command_receipt mr WHERE mr.call_id=s.call_id
+             AND mr.action IN ('create_owned_order','change_booking','cancel_booking')
+             AND mr.status='succeeded') AS call_has_commit_receipt,
            (SELECT count(*)::int FROM voice.identity_grant ig
              WHERE ig.voice_session_id=s.voice_session_id
                AND ig.revoked_at IS NULL
@@ -168,6 +225,8 @@ export async function readSlot(
            r.status AS receipt_status,r.order_id,
            target_o.status AS order_status,
            (target_o.record->>'aggregateVersion')::int AS order_version,
+           coalesce(target_o.record->>'reservationWindowStart', target_o.record#>>'{bookingQualification,requestedAt}') AS order_pickup_at,
+           target_o.record->'passenger' AS order_passenger,
            w.status AS work_status,j.dispatch_job_id AS job_id
     FROM voice.session s
     JOIN crm.phase1_call_sessions crm ON crm.call_id=s.call_id
@@ -195,7 +254,14 @@ export async function readSlot(
     ],
   );
   if (rows.length > 1) throw Error("ambiguous_binding");
-  return rows[0];
+  const row = rows[0];
+  if (!row) return undefined;
+  const { order_passenger, ...rest } = row;
+  return {
+    ...rest,
+    order_passenger_sha256:
+      order_passenger != null ? hash(JSON.stringify(order_passenger)) : null,
+  };
 }
 
 // The two background jobs of a call that has ended, and what they left behind.
@@ -542,7 +608,7 @@ async function readDispatchSummary(tx: Tx, orderId: string) {
   return { jobs, assignments, tasks };
 }
 
-function assertHoldForDispatchExpectation(
+export function assertHoldForDispatchExpectation(
   orderRecord: Record<string, unknown>,
   expectedPickupAt: string,
   dispatchExpectation: "immediate_offer" | "deferred_hold",
@@ -556,6 +622,7 @@ function assertHoldForDispatchExpectation(
     typeof holdId !== "string" ||
     !holdId ||
     typeof holdExpiresAt !== "string" ||
+    !Number.isFinite(Date.parse(holdExpiresAt)) ||
     !matchesTaipeiSlot(String(windowStart ?? ""), expectedPickupAt) ||
     typeof windowEnd !== "string" ||
     !Number.isFinite(Date.parse(windowEnd))
@@ -567,7 +634,10 @@ function assertHoldForDispatchExpectation(
       !matchesTaipeiSlot(holdExpiresAt, windowEnd)
     )
       throw Error("unexpected_hold_status");
-  } else if (holdStatus !== "released" && holdStatus !== "requested") {
+  } else if (holdStatus !== "released") {
+    // Immediate offer transitions reservationHoldStatus requested -> released
+    // inside createDispatchAssignment (owned-mobility.service.ts:16041-16054)
+    // and keeps released through driver acceptance and dispatched edits.
     throw Error("unexpected_hold_status");
   }
   return {
@@ -575,6 +645,46 @@ function assertHoldForDispatchExpectation(
     has_hold_id: true,
     hold_expires_matches_window_end: matchesTaipeiSlot(holdExpiresAt, windowEnd),
   };
+}
+
+export async function readOrderBaseline(
+  run: VoiceAudioDatabaseRun,
+  orderId: string,
+) {
+  return withRepeatableReadOnly(run, async (tx) => {
+    const { rows: orders } = await tx.query<OrderRow>(
+      `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
+      [orderId],
+    );
+    const [order] = orders;
+    if (!order || orders.length !== 1) throw Error("missing_order");
+    const rec = order.record;
+    const { jobs, assignments, tasks } = await readDispatchSummary(tx, orderId);
+    const activeAssignment =
+      assignments.find(
+        (a) => a.status === "accepted" || a.status === "assigned",
+      ) ?? null;
+    const activeTask =
+      tasks.find(
+        (t) => t.status === "accepted" || t.status === "pending_acceptance",
+      ) ?? null;
+    return {
+      orderId: order.order_id,
+      orderStatus: order.status,
+      orderVersion: Number(rec.aggregateVersion ?? 0),
+      pickupAt:
+        typeof rec.reservationWindowStart === "string"
+          ? rec.reservationWindowStart
+          : null,
+      passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      holdStatus: String(rec.reservationHoldStatus ?? ""),
+      jobs: jobs.length,
+      assignments: assignments.length,
+      tasks: tasks.length,
+      activeAssignmentStatus: activeAssignment?.status ?? null,
+      activeTaskStatus: activeTask?.status ?? null,
+    };
+  });
 }
 
 export async function readScheduledBooking(
@@ -701,6 +811,9 @@ export async function readScheduledBooking(
       orderVersion,
       orderStatus: order.status,
       proposalRef: slot.proposal_ref!,
+      taskId: tasks[0]?.task_id ?? null,
+      pickupAt: String(rec.reservationWindowStart),
+      passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
     };
   });
 }
@@ -799,10 +912,17 @@ export async function readChangedBooking(
       tx,
       previousOrderId,
     );
-    const activeAssignments = assignments.filter((a) => a.status === "assigned");
+    const activeAssignments = assignments.filter(
+      (a) => a.status === "assigned" || a.status === "accepted",
+    );
     const activeTasks = tasks.filter(
       (t) => t.status === "pending_acceptance" || t.status === "accepted",
     );
+    if (
+      dispatchExpectation === "immediate_offer" &&
+      (activeAssignments.length !== 1 || activeTasks.length !== 1)
+    )
+      throw Error("dispatch_link");
     const assignmentMatches = activeAssignments.every((a) =>
       matchesTaipeiSlot(
         String(
@@ -847,6 +967,8 @@ export async function readChangedBooking(
       orderVersion,
       orderStatus: order.status,
       proposalRef: slot.proposal_ref!,
+      pickupAt: String(rec.reservationWindowStart),
+      passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
     };
   });
 }

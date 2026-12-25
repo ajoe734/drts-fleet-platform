@@ -8,6 +8,7 @@ export const speech = {
   cancelled: { text: "已經幫您取消預約單，謝謝您。" },
   c01_fee_answer: {
     text: "已為您查詢取消費用條件，目前僅預覽尚未取消。",
+    feeAnswer: true,
   },
   b02_timing: {
     text: "請問您要預約什麼時間上車？",

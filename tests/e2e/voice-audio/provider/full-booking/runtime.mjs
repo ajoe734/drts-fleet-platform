@@ -15,7 +15,13 @@ import contracts from "../../../../../packages/contracts/src/voice-agent-tools.t
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
-import { profile, maxCallMs, nativeVoiceEnvironment } from "./policy.mjs";
+import {
+  matchesTaipeiSlot,
+  maxCallMs,
+  nativeVoiceEnvironment,
+  profile,
+  scheduledDispatchExpectation,
+} from "./policy.mjs";
 import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
 import {
@@ -691,6 +697,7 @@ export async function exercise({
   let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock, phone;
   let completed = false;
   let lifecycleDelta = null;
+  let activeLifecycle = lifecycle;
   try {
     report.stage = "api_boot";
     const apiEnv = apiEnvironment({
@@ -723,6 +730,39 @@ export async function exercise({
     await healthy(api + "/api/health", signal, report.candidate_sha);
     if (!lifecycle?.orderId && Object.values(await effects(run)).some((n) => n !== 0))
       throw Error("dirty_fixture");
+    if (isDev5 && lifecycle?.orderId) {
+      report.stage = "baseline_readback";
+      const baseline = await db.readOrderBaseline(run, lifecycle.orderId);
+      const unauthorizedBaselineDrift =
+        baseline.orderStatus === "cancelled" ||
+        (lifecycle.pickupAt &&
+          (!baseline.pickupAt ||
+            !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
+        (lifecycle.passengerHash &&
+          baseline.passengerHash !== lifecycle.passengerHash);
+      if (unauthorizedBaselineDrift) {
+        report.unauthorized_mutation = true;
+        report.stall_code = "unauthorized_mutation";
+        throw Error("unauthorized_mutation");
+      }
+      if (
+        (lifecycle.orderVersion != null &&
+          baseline.orderVersion !== lifecycle.orderVersion) ||
+        (lifecycle.orderStatus != null &&
+          baseline.orderStatus !== lifecycle.orderStatus)
+      ) {
+        report.dispatch_state_changed = true;
+        report.stall_code = "dispatch_state_changed";
+        throw Error("dispatch_state_changed");
+      }
+      activeLifecycle = {
+        ...lifecycle,
+        orderVersion: baseline.orderVersion,
+        orderStatus: baseline.orderStatus,
+        pickupAt: baseline.pickupAt,
+        passengerHash: baseline.passengerHash,
+      };
+    }
     report.stage = "driver_app";
     phone = await startDriverApp({
       api,
@@ -843,7 +883,7 @@ export async function exercise({
             playback,
             queue,
             signal,
-            lifecycle,
+            lifecycle: activeLifecycle,
             synthesizeOtp,
           });
         },
@@ -865,8 +905,46 @@ export async function exercise({
       answer: Buffer.concat(clips.get(answerFor(report.scenario))),
       signal,
       store: db,
-      lifecycle,
+      lifecycle: activeLifecycle,
     });
+    if (
+      report.scenario === "B02" &&
+      scheduledDispatchExpectation === "immediate_offer"
+    ) {
+      report.stage = "driver_acceptance";
+      if (!lifecycleDelta?.taskId) throw Error("missing_driver_task");
+      await phone.acceptTask(lifecycleDelta.taskId);
+      const acceptedBaseline = await until(
+        AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        async () => {
+          const snap = await db.readOrderBaseline(run, lifecycleDelta.orderId);
+          return snap.orderStatus === "driver_accepted" ? snap : null;
+        },
+      );
+      if (
+        acceptedBaseline.orderStatus !== "driver_accepted" ||
+        acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
+        acceptedBaseline.activeAssignmentStatus !== "accepted" ||
+        acceptedBaseline.activeTaskStatus !== "accepted" ||
+        acceptedBaseline.holdStatus !== "released"
+      )
+        throw Error("driver_acceptance_mismatch");
+      report.driver_acceptance = {
+        accepted: true,
+        order_status: acceptedBaseline.orderStatus,
+        order_version: acceptedBaseline.orderVersion,
+        assignment_status: acceptedBaseline.activeAssignmentStatus,
+        task_status: acceptedBaseline.activeTaskStatus,
+        hold_status: acceptedBaseline.holdStatus,
+      };
+      lifecycleDelta = {
+        ...lifecycleDelta,
+        orderVersion: acceptedBaseline.orderVersion,
+        orderStatus: acceptedBaseline.orderStatus,
+        pickupAt: acceptedBaseline.pickupAt,
+        passengerHash: acceptedBaseline.passengerHash,
+      };
+    }
   } finally {
     delete live.otpCode;
     try {
@@ -906,5 +984,7 @@ export async function exercise({
   if (!completed || !report.api_sha_match || !verdict(report))
     throw Error("verdict");
   report.stage = "cleanup";
-  return lifecycleDelta ? { ...(lifecycle ?? {}), ...lifecycleDelta } : lifecycle;
+  return lifecycleDelta
+    ? { ...(activeLifecycle ?? {}), ...lifecycleDelta }
+    : activeLifecycle;
 }

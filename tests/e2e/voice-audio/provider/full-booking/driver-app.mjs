@@ -83,6 +83,18 @@ export async function startDriverApp({
   // Never keeps a finished run alive.
   const timer = setInterval(() => (last = last.then(beat)), everyMs).unref();
   return {
+    async acceptTask(taskId) {
+      if (typeof taskId !== "string" || !taskId)
+        throw Error("driver_app_refused");
+      const accepted = await post(
+        `/api/driver/tasks/${encodeURIComponent(taskId)}/accept`,
+        { acceptedAt: new Date().toISOString() },
+        access_token,
+      );
+      if (accepted?.status !== "accepted" || accepted?.task_id !== taskId)
+        throw Error("driver_app_refused");
+      return accepted;
+    },
     async stop() {
       clearInterval(timer);
       await last;

@@ -76,11 +76,19 @@ jobs:
           node --input-type=module -e '
             import { appendFileSync } from "node:fs";
             const { checkHistory } = await import("./"+process.env.FOLDER+"/prior-spend.mjs");
+            const { assertTaipeiMidnightMargin } = await import("./"+process.env.FOLDER+"/policy.mjs");
+            const known = new Set([
+              "budget_exhausted",
+              "budget_run_unauthorized",
+              "budget_spend_mismatch",
+              "taipei_midnight_window_too_close",
+            ]);
             try {
               const spent = checkHistory(process.env);
+              assertTaipeiMidnightMargin();
               appendFileSync(process.env.GITHUB_OUTPUT, "prior_micros=" + spent + "\n");
             } catch (error) {
-              console.error(error.message === "budget_exhausted" ? "budget_exhausted" : "budget_unverified");
+              console.error(known.has(error.message) ? error.message : "budget_unverified");
               process.exitCode = 1;
             }
           '

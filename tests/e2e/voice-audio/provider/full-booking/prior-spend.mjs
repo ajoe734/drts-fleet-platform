@@ -77,6 +77,13 @@ const authorized = Object.freeze({
   branch: "claude2/voice-e2e-live-provider-001-dev-4",
   micros: 4_493_165,
 });
+// DEV-5 authorizes exactly one run number, full branch name and prior spend
+// before cloud authentication. Any merge push or subsequent run stops here.
+export const dev5Authorized = Object.freeze({
+  number: 35,
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  micros: 0,
+});
 const pinnedRuns = Object.freeze([
   {
     number: 1,
@@ -493,7 +500,11 @@ function validateDynamicReceipt(
   // the same zero-cost guarantee hasNoSpendEvidence gives a missing
   // receipt, so this stays the only pre-dial shortcut; every other stage
   // (including "calls" and "budget_stop") still requires a full receipt.
-  if (receipt.stage === "synthesis" || receipt.stage === "caller_check") {
+  if (
+    receipt.stage === "midnight_guard" ||
+    receipt.stage === "synthesis" ||
+    receipt.stage === "caller_check"
+  ) {
     if (
       !Array.isArray(receipt.calls) ||
       receipt.calls.length !== 0 ||
@@ -525,6 +536,7 @@ export function priorSpend(
   receiptFor,
   jobsFor,
   savedFor = savedReceipt,
+  { dev5Auth = dev5Authorized } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -539,14 +551,24 @@ export function priorSpend(
   const isDev4 = suffix === DEV4_BRANCH_SUFFIX;
   const isDev5 = suffix === DEV5_BRANCH_SUFFIX;
   const branchPattern = new RegExp(`^[a-z0-9]+/${suffix}$`);
-  const history = runs
-    .filter((r) => r.number < number)
-    .sort((a, b) => a.number - b.number);
-  if (history.length !== number - 1) throw Error("budget_history_missing");
 
   if (isDev5) {
-    if (!Number.isSafeInteger(number) || number <= DEV4_ARCHIVED_LAST_RUN)
-      throw Error("budget_history_invalid");
+    if (
+      !Number.isSafeInteger(number) ||
+      number <= DEV4_ARCHIVED_LAST_RUN ||
+      !dev5Auth ||
+      !Number.isSafeInteger(dev5Auth.number) ||
+      dev5Auth.number <= DEV4_ARCHIVED_LAST_RUN ||
+      !Number.isSafeInteger(dev5Auth.micros) ||
+      dev5Auth.micros < 0 ||
+      number !== dev5Auth.number ||
+      env.GITHUB_HEAD_REF !== dev5Auth.branch
+    )
+      throw Error("budget_run_unauthorized");
+    const history = runs
+      .filter((r) => r.number < number)
+      .sort((a, b) => a.number - b.number);
+    if (history.length !== number - 1) throw Error("budget_history_missing");
     // DEV-5's own ledger starts from 0 after DEV-4's archived run 34.
     let spent = 0;
     for (const [index, run] of history.entries()) {
@@ -572,8 +594,14 @@ export function priorSpend(
         allowPrefix: true,
       });
     }
+    if (spent !== dev5Auth.micros) throw Error("budget_spend_mismatch");
     return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
   }
+
+  const history = runs
+    .filter((r) => r.number < number)
+    .sort((a, b) => a.number - b.number);
+  if (history.length !== number - 1) throw Error("budget_history_missing");
 
   const authorizedRun =
     number === authorized.number && env.GITHUB_HEAD_REF === authorized.branch;
@@ -613,7 +641,11 @@ export function priorSpend(
       receipt.candidate_sha !== run.headSha
     )
       throw Error("budget_receipt_invalid");
-    if (receipt.stage === "synthesis" || receipt.stage === "caller_check") {
+    if (
+    receipt.stage === "midnight_guard" ||
+    receipt.stage === "synthesis" ||
+    receipt.stage === "caller_check"
+  ) {
       if (
         !Array.isArray(receipt.calls) ||
         receipt.calls.length !== 0 ||
@@ -676,6 +708,13 @@ function attempt(read) {
 // Run only on the hosted runner, before cloud auth. Never echo artifact data
 // or gh output to the public log. Download by exact run ID and head SHA.
 export function checkHistory(env, gh = runGh) {
+  const headRef = String(env.GITHUB_HEAD_REF ?? "");
+  if (
+    headRef.endsWith(`/${DEV5_BRANCH_SUFFIX}`) &&
+    (Number(env.GITHUB_RUN_NUMBER) !== dev5Authorized.number ||
+      headRef !== dev5Authorized.branch)
+  )
+    throw Error("budget_run_unauthorized");
   const actions = `repos/${env.GITHUB_REPOSITORY}/actions/runs`;
   const runs = attempt(() =>
     JSON.parse(

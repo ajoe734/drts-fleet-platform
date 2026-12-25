@@ -254,6 +254,9 @@ export async function settle({
       orderVersion: result.orderVersion,
       orderStatus: result.orderStatus,
       b02ProposalRef: result.proposalRef,
+      taskId: result.taskId,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
     };
   }
   if (scenario === "B03") {
@@ -278,6 +281,8 @@ export async function settle({
     return {
       orderVersion: result.orderVersion,
       orderStatus: result.orderStatus,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
     };
   }
   if (scenario === "C01-B04") {
@@ -299,6 +304,8 @@ export async function settle({
     return {
       orderVersion: result.orderVersion,
       orderStatus: result.orderStatus,
+      pickupAt: result.pickupAt,
+      passengerHash: result.passengerHash,
     };
   }
 }

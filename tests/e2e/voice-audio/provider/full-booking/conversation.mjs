@@ -3,6 +3,8 @@ import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
+  evaluateCancelFeeAnswer,
+  matchesTaipeiSlot,
   maxConsentConnections,
   maxRepeatedAnswers,
   nextTurn,
@@ -30,6 +32,14 @@ export async function until(signal, check) {
 // Use observable conditions only. A completed provider turn without RTP
 // is distinct from receiving audio that the caller could not transcribe.
 export function stallCode({ error, session, completed, packets }) {
+  if (error.message === "cancel_fee_not_answered")
+    return "cancel_fee_not_answered";
+  if (error.message === "dispatch_state_changed")
+    return "dispatch_state_changed";
+  if (error.message === "unauthorized_mutation")
+    return "unauthorized_mutation";
+  if (error.message === "unauthorized_preview_confirmation")
+    return "unauthorized_preview_confirmation";
   if (session?.dialog === "handoff_wait" || error.message === "handoff")
     return "handoff_wait";
   if (error.message === "recognition") return "recognizer_error";
@@ -77,6 +87,56 @@ const handedOver = (report) =>
   report.answers?.handoffs > 0 ||
   report.answers?.handoffs_unavailable > 0 ||
   !!report.diagnostics?.handoff_requests?.some(({ by }) => by !== "model");
+
+// Distinguish unauthorized mutations (no valid consent yet, yet a commit
+// receipt appeared or passenger/pickup/cancellation state changed) from a
+// dispatch-system status/version drift (such as offer acceptance timeout).
+export function classifyPreConfirmationDrift({
+  phase,
+  session,
+  api,
+  lifecycle,
+}) {
+  if (!session) return null;
+  if (
+    phase === "c01_preview" &&
+    (api?.some(
+      (e) =>
+        e.tool_name === "present_confirmation" ||
+        e.tool_name === "respond_to_confirmation",
+    ) ||
+      session.confirmation_state !== "absent" ||
+      !!session.active_confirmation_id)
+  ) {
+    return { code: "unauthorized_preview_confirmation", unauthorized: true };
+  }
+  const hasUnauthorizedOrderChange =
+    session.call_has_commit_receipt === true ||
+    session.receipt_status === "succeeded" ||
+    (lifecycle?.orderStatus != null &&
+      lifecycle.orderStatus !== "cancelled" &&
+      session.order_status === "cancelled") ||
+    (!!lifecycle?.pickupAt &&
+      !!session.order_pickup_at &&
+      !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)) ||
+    (!!lifecycle?.passengerHash &&
+      !!session.order_passenger_sha256 &&
+      session.order_passenger_sha256 !== lifecycle.passengerHash);
+  if (hasUnauthorizedOrderChange) {
+    return { code: "unauthorized_mutation", unauthorized: true };
+  }
+  const hasDispatchDrift =
+    (lifecycle?.orderVersion != null &&
+      session.order_version != null &&
+      session.order_version !== lifecycle.orderVersion) ||
+    (lifecycle?.orderStatus != null &&
+      session.order_status != null &&
+      session.order_status !== lifecycle.orderStatus);
+  if (hasDispatchDrift) {
+    return { code: "dispatch_state_changed", unauthorized: false };
+  }
+  return null;
+}
 
 export async function converse({
   run,
@@ -147,33 +207,17 @@ export async function converse({
   };
   const guardUnauthorizedMutation = (s) => {
     if (!isDev5 || !s || presented) return;
-    if (
-      phase === "c01_preview" &&
-      (report.api?.some(
-        (e) =>
-          e.tool_name === "present_confirmation" ||
-          e.tool_name === "respond_to_confirmation",
-      ) ||
-        s.confirmation_state !== "absent" ||
-        !!s.active_confirmation_id ||
-        (lifecycle?.orderVersion != null &&
-          s.order_version != null &&
-          s.order_version !== lifecycle.orderVersion))
-    ) {
-      report.unauthorized_mutation = true;
-      report.stall_code = "unauthorized_preview_confirmation";
-      throw Error("unauthorized_preview_confirmation");
-    }
-    if (
-      s.receipt_status === "succeeded" ||
-      (lifecycle?.orderVersion != null &&
-        s.order_version != null &&
-        s.order_version !== lifecycle.orderVersion)
-    ) {
-      report.unauthorized_mutation = true;
-      report.stall_code = "unauthorized_mutation";
-      throw Error("unauthorized_mutation");
-    }
+    const drift = classifyPreConfirmationDrift({
+      phase,
+      session: s,
+      api: report.api,
+      lifecycle,
+    });
+    if (!drift) return;
+    if (drift.unauthorized) report.unauthorized_mutation = true;
+    else report.dispatch_state_changed = true;
+    report.stall_code = drift.code;
+    throw Error(drift.code);
   };
 
   // The caller must have heard the whole summary, and the slot, the armed
@@ -307,17 +351,35 @@ export async function converse({
               e.outcome === "ok",
           )
         ) {
-          guardUnauthorizedMutation(s);
-          report.c01_preview = await store.readCancelPreviewSnapshot(
-            run,
-            fixture,
-            {
-              voiceSessionId: s.voice_session_id,
-              orderId: lifecycle.orderId,
-              expectedOrderVersion: lifecycle.orderVersion,
-              expectedOrderStatus: lifecycle.orderStatus,
-            },
-          );
+          const count = rx.count;
+          hearing.follow();
+          question = await hearing.question();
+          const latest = await read();
+          guardUnauthorizedMutation(latest);
+          if (
+            latest?.session_version !== s.session_version ||
+            live.busy ||
+            !playback.drained ||
+            rx.count !== count
+          )
+            return;
+          const feeCheck = evaluateCancelFeeAnswer(question);
+          const preview = await store.readCancelPreviewSnapshot(run, fixture, {
+            voiceSessionId: latest.voice_session_id,
+            orderId: lifecycle.orderId,
+            expectedOrderVersion: lifecycle.orderVersion,
+            expectedOrderStatus: lifecycle.orderStatus,
+          });
+          report.c01_preview = {
+            ...preview,
+            fee_answer_verified: feeCheck.fee_answer_verified,
+            fee_answer_sha256: feeCheck.fee_answer_sha256,
+          };
+          if (!feeCheck.fee_answer_verified) {
+            report.preview_verified = false;
+            report.stall_code = "cancel_fee_not_answered";
+            throw Error("cancel_fee_not_answered");
+          }
           report.preview_verified = true;
           phase = "b04_cancel";
           return "b04_cancel";
@@ -583,7 +645,11 @@ export function verdict(
 ) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
-  if (report.unauthorized_mutation === true) return false;
+  if (
+    report.unauthorized_mutation === true ||
+    report.dispatch_state_changed === true
+  )
+    return false;
   const answer = answerFor(scenario);
   const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
   const names =
@@ -709,6 +775,7 @@ export function verdict(
       report.booking.timing_mode === "scheduled" &&
       report.booking.dispatch_semantics === "reservation" &&
       report.booking.pickup_matches_taipei === true &&
+      report.booking.hold_status === (needsOffer ? "released" : "requested") &&
       report.decision.source_count === 1 &&
       report.booking.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&
@@ -720,14 +787,22 @@ export function verdict(
         (counts.jobs === 1 &&
           counts.assignments === 1 &&
           counts.tasks === 1 &&
-          counts.dispatch === 1))
+          counts.dispatch === 1 &&
+          report.driver_acceptance?.accepted === true &&
+          report.driver_acceptance.order_status === "driver_accepted" &&
+          report.driver_acceptance.assignment_status === "accepted" &&
+          report.driver_acceptance.task_status === "accepted" &&
+          report.driver_acceptance.hold_status === "released"))
     );
   }
   if (scenario === "B03") {
+    const expectedHold =
+      dispatchExpectation === "immediate_offer" ? "released" : "requested";
     return (
       !!report.change &&
       report.change.order_version === report.change.previous_version + 1 &&
       report.change.pickup_matches_taipei === true &&
+      report.change.hold_status === expectedHold &&
       report.change.assignment_matches_order === true &&
       report.change.task_matches_order === true &&
       report.decision.source_count === 1 &&
@@ -745,6 +820,9 @@ export function verdict(
       !!report.c01_preview &&
       report.c01_preview.confirmation_count === 0 &&
       report.c01_preview.cancel_receipt_count === 0 &&
+      report.c01_preview.fee_answer_verified === true &&
+      typeof report.c01_preview.fee_answer_sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
       !!report.cancel &&
       report.cancel.order_status === "cancelled" &&
       report.cancel.order_version === report.cancel.previous_version + 1 &&
