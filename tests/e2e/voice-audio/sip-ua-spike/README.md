@@ -417,7 +417,7 @@ git diff --check origin/dev...HEAD
 
 ### DEV-FIX-F67FD1B21A3A1F91 換用 45 模組套件
 
-原卡為 `VOICE-E2E-86-RUN-001`，基準為 `dev` 的 `c471722cf8313b5fd69dc5f52bb22fb20e1e4039`，已含 `eeafdcdff`（#4610）與 `11a0e869c`（#4587）。程式與測試在 `6082e170f49e6a9327e71be0af56fd1a2d78f421`。
+原卡為 `VOICE-E2E-86-RUN-001`，基準為 `dev` 的 `c471722cf8313b5fd69dc5f52bb22fb20e1e4039`，已含 `eeafdcdff`（#4610）與 `11a0e869c`（#4587）。程式與測試在 `6082e170f49e6a9327e71be0af56fd1a2d78f421`，兩個 `ci/` 測試檔的合成資料在 `e1c3bee3b6ed945576267c240a4c3f18b02a51e8`。
 環境為開發 VM、Python 3.12.3。證據目錄 `E` 為主工作樹的 `.local/dev-fix-f67fd1b21a3a1f91/`。沒有啟動 SIP、PBX、資料庫或付費服務，也不登錄任何通話驗收。
 
 固定值由程式從實際套件讀出後寫入，沒有手填。讀取對象是 `.local/dev-fix-b212534fdbda69c5/pbx-45-1/check-1/drts-pbx.tar.gz`，可用下列命令重讀：
@@ -452,7 +452,7 @@ print(lock["sourceCommit"], lock == json.load(open("operations/verification/voic
 | `sip-ua-preflight/no-return-evidence.mjs` 與其測試 | 41 模組 | 同上 |
 | `asterisk/isolated/verify_pbx.py` | 45 模組 | 數值不變。檔頭說明仍寫本目錄固定 41 模組，不在本卡範圍 |
 | `inputs.lock.json`、`infra/gcp/voice-pbx/lib/constants.ts`、`sip-ua-preflight/config.test.mjs` | 45 模組 | 不變 |
-| `ci/media-receipt.test.mjs`、`ci/diagnostic-component-revisions.test.mjs` | 41 模組 | 不在本卡範圍，但必須同時改值：兩檔的合成資料由真正的 `verifyNoReturnEvidence` 核對，只改程式時 22 項中有 11 項失敗（`E/after-ci-two.log`）。只替換兩個雜湊的修改見 `E/proposed-ci-fixtures.patch` |
+| `ci/media-receipt.test.mjs`、`ci/diagnostic-component-revisions.test.mjs` | 41 模組 | 改為 45 模組，每檔只替換套件與 manifest 兩個雜湊。兩檔的合成資料由真正的 `verifyNoReturnEvidence` 核對，只改程式時 22 項中有 11 項失敗（`E/after-ci-two.log`），替換後全部通過（`E/r2-node.log`） |
 | `tests/unit/voice-line-echo-measure-20261224/pbx/run-isolated.sh` | 41 模組 | 不在本卡範圍。它自行產生設定，不使用本目錄的固定值，因此不受影響，但重跑時量到的仍是舊套件 |
 | `asterisk/README.md`、`compose/resource-readback.md`、`faults/README.md`、`rtp/README.md` | 45 模組 | 不變。`asterisk/README.md` 有一句仍寫本目錄固定 41 模組，不在本卡範圍 |
 | `ci/README.md`「媒體收據的套件缺口」、`scenario/call-source.md` | 說明當時的缺口 | 不在本卡範圍。合併後「三處仍釘選 41 模組套件」已不成立 |
