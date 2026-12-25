@@ -37,16 +37,14 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
   "VA-R06": Object.freeze({
     case_id: "VA-R06",
     language_code: "cmn-TW",
-    text: "我想預約明天上午九點從台北車站東三門到松山機場的車，一位乘客，請準備並朗讀確認。",
+    text: "預約明天上午九點台北車站到松山機場一位。",
     turns: Object.freeze({
-      requestFirst:
-        "我想預約明天上午九點從台北車站東三門到松山機場的車，一位乘客，請準備並朗讀確認。",
-      confirmFirst: "確認，請送出第一筆預約。",
-      requestSecond:
-        "另外請再預約明天下午三點從板橋車站到桃園機場第一航廈的車，一位乘客，請準備並朗讀確認。",
-      confirmSecondExpired: "確認，請送出第二筆預約。",
-      resumeAfterReconnect: "請重新準備並朗讀第二筆預約。",
-      confirmSecondRevalidated: "好，確認送出第二筆。",
+      requestFirst: "預約明天上午九點台北車站到松山機場一位。",
+      confirmFirst: "確認第一筆。",
+      requestSecond: "再訂明天下午三點板橋車站到桃園機場一位。",
+      confirmSecondExpired: "確認第二筆。",
+      resumeAfterReconnect: "請重新準備第二筆。",
+      confirmSecondRevalidated: "確認送出。",
     }),
   }),
   "VA-A04": Object.freeze({
@@ -115,13 +113,61 @@ export async function synthesizePreparedCaller(
   return turns;
 }
 
+// Product confirmation detection (native-voice-route.ts) requires at least
+// DEFAULT_INPUT_SILENCE_DURATION_MS (300ms) of quiet inbound packets after an
+// utterance (and after the preceding turn) before calling
+// requestConfirmationDecision(). Keep 400ms (20 x 20ms frames) so every turn
+// clears the boundary with a 100ms margin.
+export const ULAW_SILENCE_BYTE = 0xff;
+export const QUIET_FRAME_RMS_THRESHOLD = 0.001;
+export const MIN_TRAILING_SILENCE_MS = 400;
+export const MIN_TRAILING_SILENCE_FRAMES = MIN_TRAILING_SILENCE_MS / 20;
+
+export function createUlawSilenceFrame(frameSize = 160) {
+  return new Uint8Array(frameSize).fill(ULAW_SILENCE_BYTE);
+}
+
+export function countTrailingQuietFrames(
+  frames,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames) || frames.length === 0) return 0;
+  let count = 0;
+  for (let i = frames.length - 1; i >= 0; i -= 1) {
+    if (computeUlawRms(frames[i]) < quietRmsThreshold) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+export function ensureTrailingSilenceFrames(
+  frames,
+  minQuietFrames = MIN_TRAILING_SILENCE_FRAMES,
+  quietRmsThreshold = QUIET_FRAME_RMS_THRESHOLD,
+) {
+  if (!Array.isArray(frames)) return [];
+  const trailing = countTrailingQuietFrames(frames, quietRmsThreshold);
+  const missing = Math.max(0, minQuietFrames - trailing);
+  if (missing === 0) return [...frames];
+  const out = [...frames];
+  for (let i = 0; i < missing; i += 1) {
+    out.push(createUlawSilenceFrame());
+  }
+  return out;
+}
+
 // Synthesize all turns of a multi-turn caller script (e.g. VA-R06) before
-// admission. All turns share one 20-second caller envelope and one per-case
-// TTS character reservation.
+// admission. All turns share one 20-second caller envelope (including trailing
+// silence frames required by the worker) and one per-case TTS character
+// reservation.
 export async function synthesizeMultiTurnCaller(
   entry,
   accessToken,
   synthesize = synthesizeUtteranceViaCloudTts,
+  { minTrailingSilenceFrames = MIN_TRAILING_SILENCE_FRAMES } = {},
 ) {
   if (!entry?.turns || typeof entry.turns !== "object") {
     throw new Error("caller_turns_missing");
@@ -144,15 +190,23 @@ export async function synthesizeMultiTurnCaller(
       languageCode: entry.language_code,
       accessToken,
     });
-    if (
-      !Array.isArray(result?.frames) ||
-      result.frames.length === 0 ||
-      result.frames.length > remaining
-    ) {
+    if (!Array.isArray(result?.frames) || result.frames.length === 0) {
       throw new Error("caller_audio_budget_exceeded");
     }
-    remaining -= result.frames.length;
-    synthesized[key] = result;
+    const frames = ensureTrailingSilenceFrames(
+      result.frames,
+      minTrailingSilenceFrames,
+    );
+    if (frames.length > remaining) {
+      throw new Error("caller_audio_budget_exceeded");
+    }
+    remaining -= frames.length;
+    synthesized[key] = {
+      ...result,
+      frames,
+      duration_ms: frames.length * 20,
+      trailing_silence_frames: countTrailingQuietFrames(frames),
+    };
   }
   return synthesized;
 }

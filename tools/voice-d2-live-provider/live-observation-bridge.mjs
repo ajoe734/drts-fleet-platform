@@ -1056,6 +1056,10 @@ export function createLiveObservationBridge({
       return caseState.get(caseId)?.sessionOpened === true;
     },
 
+    hasProviderDisconnected(caseId) {
+      return caseState.get(caseId)?.providerDisconnectedOnce === true;
+    },
+
     hasSessionReconnected(caseId) {
       return caseState.get(caseId)?.reconnectEmitted === true;
     },

@@ -15,11 +15,29 @@ import {
   MAX_DISPATCH_BUDGET_USD,
   reserveRunBudget,
 } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
-import { requestProviderDisconnect } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
+import {
+  AriLoopbackProtocolCore,
+} from "../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
+import {
+  createVaR06SignalRouter,
+  requestProviderDisconnect,
+  runVaR06ReactiveCaller,
+  sendAbortableAudioFrames,
+} from "../../../tools/voice-d2-live-provider/job-runner.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
 import { D2_CASE_IDS } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
+import { createR06Fixture } from "../../../tools/voice-d2-live-provider/r06-fixture.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
-import { SYNTHETIC_UTTERANCES } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
+import {
+  computeUlawRms,
+  countTrailingQuietFrames,
+  ensureTrailingSilenceFrames,
+  linear16SampleToUlaw,
+  MIN_TRAILING_SILENCE_FRAMES,
+  QUIET_FRAME_RMS_THRESHOLD,
+  SYNTHETIC_UTTERANCES,
+  synthesizeMultiTurnCaller,
+} from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const WORKFLOW_PATH = resolve(
@@ -223,7 +241,40 @@ function triggerSingleDisconnectAndReconnect(bridge) {
   return sent;
 }
 
-test("VA-R06 Gap 1: synthetic script covers two bookings, expired confirm, and post-reconnect revalidation within budgets", async () => {
+function estimateProductReadbackMs(text) {
+  let syllables = 0;
+  let pauses = 0;
+  for (const [part] of text.matchAll(/\d+|[a-z]+|\s+|\S/giu)) {
+    if (/^\d/.test(part))
+      syllables += part.length * 2 - (part.length > 4 ? 0 : 1);
+    else if (/^[a-z]/i.test(part))
+      syllables +=
+        part.length > 2 && /[a-z]/.test(part)
+          ? Math.ceil(part.length / 2)
+          : part.length;
+    else if (/^\s/.test(part)) pauses += 60;
+    else if (/[。？！；?!;…]/u.test(part)) pauses += 600;
+    else if (/[，、：（）／,:()/]/u.test(part)) pauses += 250;
+    else syllables += 1;
+  }
+  return syllables * 230 + pauses;
+}
+
+function hanSyllables(text) {
+  return [...text].filter((c) => /\p{Script=Han}/u.test(c)).length;
+}
+
+function makeLoudFrame() {
+  const frame = new Uint8Array(160);
+  for (let i = 0; i < 160; i += 1) {
+    frame[i] = linear16SampleToUlaw(
+      Math.round(12_000 * Math.sin((2 * Math.PI * 440 * i) / 8_000)),
+    );
+  }
+  return frame;
+}
+
+test("VA-R06 Gap 1 (F1+F2): shortened script fits 20s cap at realistic speeds WITH 400ms trailing silence per turn", async () => {
   const entry = SYNTHETIC_UTTERANCES["VA-R06"];
   assert.ok(entry?.turns, "VA-R06 must define multi-turn caller script");
   for (const key of [
@@ -242,48 +293,97 @@ test("VA-R06 Gap 1: synthetic script covers two bookings, expired confirm, and p
     totalChars <= CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case,
     `total chars ${totalChars} exceeds TTS cap`,
   );
+  assert.equal(EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds, 20);
+  assert.ok(MIN_TRAILING_SILENCE_FRAMES >= 15, "must exceed worker 300ms gate");
 
-  const syntheticAudio = await import(
-    "../../../tools/voice-d2-live-provider/synthetic-audio.mjs"
-  );
-  assert.equal(typeof syntheticAudio.synthesizeMultiTurnCaller, "function");
+  const loudFrame = makeLoudFrame();
+  assert.ok(computeUlawRms(loudFrame) > 0.1);
 
-  const frame = new Uint8Array(160).fill(0x55);
-  const turns = await syntheticAudio.synthesizeMultiTurnCaller(
+  // ensureTrailingSilenceFrames does not mutate input and pads to >=20 quiet frames.
+  const rawTurn = [loudFrame, loudFrame];
+  const paddedTurn = ensureTrailingSilenceFrames(rawTurn);
+  assert.equal(rawTurn.length, 2);
+  assert.equal(paddedTurn.length, 2 + MIN_TRAILING_SILENCE_FRAMES);
+  assert.ok(countTrailingQuietFrames(paddedTurn) >= MIN_TRAILING_SILENCE_FRAMES);
+  for (const f of paddedTurn.slice(-MIN_TRAILING_SILENCE_FRAMES)) {
+    assert.ok(computeUlawRms(f) < QUIET_FRAME_RMS_THRESHOLD);
+  }
+
+  // Realistic speed #1: product's own conservative estimateReadbackMs (230ms/syll + 600ms pause).
+  const conservativeTurns = await synthesizeMultiTurnCaller(
     entry,
     "fake-token",
-    async ({ text }) => ({
-      frames: Array.from({ length: 10 }, () => frame),
-      duration_ms: 200,
-      ulaw_sha256: digest(text),
-      rms: 0.2,
-    }),
+    async ({ text }) => {
+      const count = Math.ceil(estimateProductReadbackMs(text) / 20);
+      return {
+        frames: Array.from({ length: count }, () => loudFrame),
+        duration_ms: count * 20,
+        ulaw_sha256: digest(text),
+        rms: computeUlawRms(loudFrame),
+      };
+    },
   );
-  assert.equal(Object.keys(turns).length, Object.keys(entry.turns).length);
+  const conservativeFrames = Object.values(conservativeTurns).reduce(
+    (sum, t) => sum + t.frames.length,
+    0,
+  );
+  assert.ok(
+    conservativeFrames <= 1000,
+    `conservative estimate + trailing silence (${conservativeFrames} frames) must fit 1000-frame cap`,
+  );
+  for (const [k, t] of Object.entries(conservativeTurns)) {
+    assert.ok(
+      countTrailingQuietFrames(t.frames) >= MIN_TRAILING_SILENCE_FRAMES,
+      `turn ${k} missing trailing silence`,
+    );
+  }
+
+  // Realistic speed #2: 5.0 Han syll/s + 150ms per punctuation.
+  const normalTurns = await synthesizeMultiTurnCaller(
+    entry,
+    "fake-token",
+    async ({ text }) => {
+      const syll = hanSyllables(text);
+      const durMs = (syll / 5.0) * 1000 + 150 * (text.length - syll);
+      const count = Math.ceil(durMs / 20);
+      return {
+        frames: Array.from({ length: count }, () => loudFrame),
+        duration_ms: count * 20,
+        ulaw_sha256: digest(text),
+        rms: computeUlawRms(loudFrame),
+      };
+    },
+  );
+  const normalFrames = Object.values(normalTurns).reduce(
+    (sum, t) => sum + t.frames.length,
+    0,
+  );
+  assert.ok(
+    normalFrames <= 900,
+    `normal speed + trailing silence (${normalFrames} frames) should keep >=2s headroom`,
+  );
 
   // Exceeding 400-char TTS budget fails closed.
   await assert.rejects(
     () =>
-      syntheticAudio.synthesizeMultiTurnCaller(
+      synthesizeMultiTurnCaller(
         {
           case_id: "VA-R06",
           language_code: "cmn-TW",
           turns: { a: "長".repeat(401) },
         },
         "fake-token",
-        async () => ({ frames: [frame] }),
+        async () => ({ frames: [loudFrame] }),
       ),
     /caller_text_budget_exceeded/,
   );
 
-  // Exceeding 20s (1000-frame) caller audio budget fails closed.
+  // Exceeding 20s (1000-frame) caller audio budget fails closed (including trailing silence).
   await assert.rejects(
     () =>
-      syntheticAudio.synthesizeMultiTurnCaller(
-        entry,
-        "fake-token",
-        async () => ({ frames: Array.from({ length: 200 }, () => frame) }),
-      ),
+      synthesizeMultiTurnCaller(entry, "fake-token", async () => ({
+        frames: Array.from({ length: 160 }, () => loudFrame),
+      })),
     /caller_audio_budget_exceeded/,
   );
 });
@@ -578,39 +678,32 @@ test("VA-R06 Gap 2: r06-fixture expires ONLY the second proposal of this call af
   assert.equal(negFixture.isExpiredStaged(), false);
 });
 
-test("VA-R06 Gap 3: reactive caller drives turns purely from events and stops on handoff, hangup, timeout, or unstaged expiry", async () => {
-  const { runVaR06ReactiveCaller } = await import(
-    "../../../tools/voice-d2-live-provider/job-runner.mjs"
-  );
-  assert.equal(typeof runVaR06ReactiveCaller, "function");
-
-  const makeTurn = (label) => ({
+test("VA-R06 Gap 3 (F3+F4+F5): reactive caller buffers mid-turn events, aborts immediately on stop, enforces 60s+60s per-session timeouts, and routes prompts separately from readbacks", async () => {
+  const makeTurn = (label, frameCount = 2) => ({
     label,
-    frames: [new Uint8Array(160).fill(0x55)],
+    frames: Array.from({ length: frameCount }, () => makeLoudFrame()),
   });
-  const makeTurns = () => ({
-    requestFirst: makeTurn("requestFirst"),
-    confirmFirst: makeTurn("confirmFirst"),
-    requestSecond: makeTurn("requestSecond"),
-    confirmSecondExpired: makeTurn("confirmSecondExpired"),
-    resumeAfterReconnect: makeTurn("resumeAfterReconnect"),
-    confirmSecondRevalidated: makeTurn("confirmSecondRevalidated"),
+  const makeTurns = (frameCount = 2) => ({
+    requestFirst: makeTurn("requestFirst", frameCount),
+    confirmFirst: makeTurn("confirmFirst", frameCount),
+    requestSecond: makeTurn("requestSecond", frameCount),
+    confirmSecondExpired: makeTurn("confirmSecondExpired", frameCount),
+    resumeAfterReconnect: makeTurn("resumeAfterReconnect", frameCount),
+    confirmSecondRevalidated: makeTurn("confirmSecondRevalidated", frameCount),
   });
 
-  // Clean labeled happy path run.
+  // Clean labeled happy path run (both with and without post-reconnect prompt).
   const emitHappy = async ({ withPromptBeforeReprepare }) => {
     const s = new EventTarget();
     const order = [];
-    const framesMap = new WeakMap();
     const t = makeTurns();
-    for (const [k, v] of Object.entries(t)) framesMap.set(v.frames, k);
     let staged = false;
     const p = runVaR06ReactiveCaller({
       turns: t,
       signals: s,
       r06Fixture: { isExpiredStaged: () => staged },
-      sendFrames: async (frames) => {
-        order.push(framesMap.get(frames));
+      sendFrames: async (_frames, meta) => {
+        if (meta.frameIndex === 0) order.push(meta.turnKey);
       },
       maxCallerFrames: 1000,
       caseTimeoutMs: 5_000,
@@ -632,7 +725,7 @@ test("VA-R06 Gap 3: reactive caller drives turns purely from events and stops on
       outcome: "ok",
       has_receipt: true,
     });
-    await fire("provider_prompt_ready");
+    await fire("provider_prompt_completed");
     assert.deepEqual(order, ["requestFirst", "confirmFirst", "requestSecond"]);
 
     staged = true;
@@ -648,7 +741,7 @@ test("VA-R06 Gap 3: reactive caller drives turns purely from events and stops on
     await fire("session_reconnected");
     await fire("snapshot_loaded");
     if (withPromptBeforeReprepare) {
-      await fire("provider_prompt_ready");
+      await fire("provider_prompt_completed");
       assert.equal(order.at(-1), "resumeAfterReconnect");
     }
     await fire("readback_completed", { confirmation_id_sha256: "c".repeat(64) });
@@ -680,43 +773,313 @@ test("VA-R06 Gap 3: reactive caller drives turns purely from events and stops on
     "confirmSecondRevalidated",
   ]);
 
-  // Negative: stops immediately on handoff_observed.
+  // F3: per-session 60s + 60s = 120s timeout handles ~78s call (46s Conn 1 + 32s Conn 2).
+  {
+    const S = 40;
+    const waitScaled = (ms) => new Promise((r) => setTimeout(r, ms / S));
+    const s = new EventTarget();
+    let staged = false;
+    const t = makeTurns(1);
+    const p = runVaR06ReactiveCaller({
+      turns: t,
+      signals: s,
+      r06Fixture: { isExpiredStaged: () => staged },
+      preDisconnectTimeoutMs: 60_000 / S,
+      postDisconnectTimeoutMs: 60_000 / S,
+      minTrailingSilenceFrames: 0,
+      sendFrames: async (_frames, meta) => {
+        if (meta.turnKey === "requestFirst") {
+          setTimeout(() => {
+            s.dispatchEvent(new CustomEvent("readback_completed"));
+          }, 18_000 / S);
+        } else if (meta.turnKey === "confirmFirst") {
+          setTimeout(() => {
+            s.dispatchEvent(
+              new CustomEvent("tool_observation", {
+                detail: {
+                  kind: "tool_execution",
+                  tool_name: "respond_to_confirmation",
+                  status_code: 201,
+                  outcome: "ok",
+                  has_receipt: true,
+                },
+              }),
+            );
+            setTimeout(() => {
+              s.dispatchEvent(new CustomEvent("provider_prompt_completed"));
+            }, 3_000 / S);
+          }, 2_000 / S);
+        } else if (meta.turnKey === "requestSecond") {
+          setTimeout(() => {
+            staged = true;
+            s.dispatchEvent(new CustomEvent("readback_completed"));
+          }, 18_000 / S);
+        } else if (meta.turnKey === "confirmSecondExpired") {
+          setTimeout(() => {
+            s.dispatchEvent(new CustomEvent("provider_disconnected"));
+            setTimeout(() => {
+              s.dispatchEvent(new CustomEvent("session_reconnected"));
+              s.dispatchEvent(new CustomEvent("snapshot_loaded"));
+              setTimeout(() => {
+                s.dispatchEvent(new CustomEvent("provider_prompt_completed"));
+              }, 2_000 / S);
+            }, 3_000 / S);
+          }, 3_000 / S);
+        } else if (meta.turnKey === "resumeAfterReconnect") {
+          setTimeout(() => {
+            s.dispatchEvent(new CustomEvent("readback_completed"));
+          }, 18_000 / S);
+        } else if (meta.turnKey === "confirmSecondRevalidated") {
+          setTimeout(() => {
+            s.dispatchEvent(new CustomEvent("proposal_revalidated"));
+          }, 2_000 / S);
+        }
+        await waitScaled(1_500);
+      },
+    });
+    const out = await p;
+    assert.equal(out.status, "completed");
+    assert.equal(out.sent_turns.length, 6);
+  }
+
+  // F3 negative: stalling past preDisconnectTimeoutMs times out before disconnect.
   {
     const s = new EventTarget();
-    const order = [];
-    const framesMap = new WeakMap();
-    const t = makeTurns();
-    for (const [k, v] of Object.entries(t)) framesMap.set(v.frames, k);
+    const out = await runVaR06ReactiveCaller({
+      turns: makeTurns(1),
+      signals: s,
+      r06Fixture: { isExpiredStaged: () => true },
+      sendFrames: async () => {},
+      preDisconnectTimeoutMs: 40,
+      postDisconnectTimeoutMs: 500,
+    });
+    assert.equal(out.status, "timeout");
+  }
+
+  // F4: signal router suppresses readback audio, waits for prompt playout+quiet,
+  // and ignores Gemini confirmation-judgment side-connection disconnects.
+  {
+    const bridge = createLiveObservationBridge({
+      startedAtMs: 1_000,
+      expectedWireProvider: "gemini_vertex",
+    });
+    bridge.beginCase("VA-R06");
+    wire(bridge, MAIN_CONN, "provider_connected");
+    const router = createVaR06SignalRouter({
+      bridge,
+      promptQuietMs: 60,
+    });
+    const seen = [];
+    for (const ev of [
+      "readback_completed",
+      "provider_prompt_completed",
+      "provider_disconnected",
+      "session_reconnected",
+    ]) {
+      router.signals.addEventListener(ev, () => seen.push(ev));
+    }
+    try {
+      // Readback starts -> audible frames during readback MUST NOT emit prompt.
+      router.onApiRequest({
+        case_id: "VA-R06",
+        kind: "tool_execution",
+        tool_name: "present_confirmation",
+      });
+      router.onApiObservation({
+        case_id: "VA-R06",
+        kind: "tool_execution",
+        tool_name: "present_confirmation",
+        status_code: 201,
+        outcome: "ok",
+      });
+      router.onAriOutboundAudio({ bytes: 160, rms: 0.2 });
+      router.onAriOutboundAudio({ bytes: 160, rms: 0.2 });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.deepEqual(seen, []);
+
+      // Readback arms -> emits readback_completed only.
+      router.onApiObservation({
+        case_id: "VA-R06",
+        kind: "confirmation_readback",
+        status_code: 201,
+        readback_armed: true,
+        confirmation_id_sha256: digest("conf-r06"),
+      });
+      assert.deepEqual(seen, ["readback_completed"]);
+
+      // Gemini side connection opens and closes -> NO provider_disconnected.
+      const SIDE_CONN = "9".repeat(64);
+      bridge.onProviderWireObservation({
+        provider: "gemini_vertex",
+        connection_sha256: SIDE_CONN,
+        event_type: "provider_connected",
+      });
+      router.onProviderWireObservation({
+        provider: "gemini_vertex",
+        connection_sha256: SIDE_CONN,
+        event_type: "provider_connected",
+      });
+      bridge.onProviderWireObservation({
+        provider: "gemini_vertex",
+        connection_sha256: SIDE_CONN,
+        event_type: "provider_disconnected",
+        termination: "close",
+      });
+      router.onProviderWireObservation({
+        provider: "gemini_vertex",
+        connection_sha256: SIDE_CONN,
+        event_type: "provider_disconnected",
+        termination: "close",
+      });
+      assert.equal(seen.includes("provider_disconnected"), false);
+
+      // Spoken provider prompt after commit -> emits ONLY after quiet settle.
+      router.onAriOutboundAudio({ bytes: 160, rms: 0.2 });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(seen.includes("provider_prompt_completed"), false);
+      router.onAriOutboundAudio({ bytes: 160, rms: 0.2 });
+      await new Promise((r) => setTimeout(r, 120));
+      assert.deepEqual(seen, [
+        "readback_completed",
+        "provider_prompt_completed",
+      ]);
+
+      // response_done without any audible speech MUST NOT emit prompt_completed.
+      const before = seen.length;
+      router.onProviderWireObservation({
+        provider: "openai",
+        connection_sha256: MAIN_CONN,
+        event_type: "response_done",
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(seen.length, before);
+    } finally {
+      router.dispose();
+    }
+  }
+
+  // F5A: commit, readback_completed, and provider_disconnected arriving while
+  // frames of the preceding turn are still being sent are NOT lost.
+  {
+    const s = new EventTarget();
+    const fire = (type, detail) => s.dispatchEvent(new CustomEvent(type, { detail }));
+    const t = makeTurns(4);
+    const out = await runVaR06ReactiveCaller({
+      turns: t,
+      signals: s,
+      r06Fixture: { isExpiredStaged: () => true },
+      minTrailingSilenceFrames: 0,
+      caseTimeoutMs: 1_500,
+      sendFrames: async (_frames, meta) => {
+        if (meta.frameIndex === 0) {
+          if (meta.turnKey === "requestFirst") {
+            fire("readback_completed");
+          } else if (meta.turnKey === "confirmFirst") {
+            fire("tool_observation", {
+              kind: "tool_execution",
+              tool_name: "respond_to_confirmation",
+              status_code: 201,
+              outcome: "ok",
+              has_receipt: true,
+            });
+            setTimeout(() => fire("provider_prompt_completed"), 30);
+          } else if (meta.turnKey === "requestSecond") {
+            fire("readback_completed");
+          } else if (meta.turnKey === "confirmSecondExpired") {
+            fire("provider_disconnected");
+            fire("snapshot_loaded");
+            fire("session_reconnected");
+            fire("readback_completed");
+          } else if (meta.turnKey === "confirmSecondRevalidated") {
+            fire("proposal_revalidated");
+          }
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      },
+    });
+    assert.equal(out.status, "completed");
+    assert.deepEqual(out.sent_turns, [
+      "requestFirst",
+      "confirmFirst",
+      "requestSecond",
+      "confirmSecondExpired",
+      "confirmSecondRevalidated",
+    ]);
+  }
+
+  // F5B: handoff, call_ended, and timeout mid-turn stop immediately (0 extra frames).
+  for (const stopEvent of ["handoff_observed", "call_ended", "timeout"]) {
+    const s = new EventTarget();
+    let stoppedFlag = false;
+    let sentTotal = 0;
+    let sentAfterStop = 0;
+    const t = makeTurns(100);
     const p = runVaR06ReactiveCaller({
       turns: t,
       signals: s,
       r06Fixture: { isExpiredStaged: () => true },
-      sendFrames: async (frames) => {
-        order.push(framesMap.get(frames));
+      minTrailingSilenceFrames: 0,
+      caseTimeoutMs: stopEvent === "timeout" ? 30 : 5_000,
+      preDisconnectTimeoutMs: stopEvent === "timeout" ? 30 : 5_000,
+      sendFrames: async (_frames, meta) => {
+        sentTotal += 1;
+        if (stoppedFlag) sentAfterStop += 1;
+        if (stopEvent !== "timeout" && meta.frameIndex === 14) {
+          stoppedFlag = true;
+          s.dispatchEvent(new CustomEvent(stopEvent));
+        }
+        await new Promise((r) => setTimeout(r, 2));
       },
-      caseTimeoutMs: 5_000,
     });
-    await new Promise((r) => setImmediate(r));
-    s.dispatchEvent(new CustomEvent("handoff_observed"));
-    s.dispatchEvent(new CustomEvent("readback_completed"));
-    const outcome = await p;
-    assert.equal(outcome.status, "handoff_stopped");
-    assert.deepEqual(order, ["requestFirst"]);
+    const out = await p;
+    assert.equal(
+      out.status,
+      stopEvent === "handoff_observed" ? "handoff_stopped" : stopEvent,
+    );
+    assert.equal(sentAfterStop, 0, `${stopEvent} must send 0 frames after stop`);
+    assert.ok(sentTotal < 100, `${stopEvent} must abort mid-turn`);
+  }
+
+  // sendAbortableAudioFrames stops immediately when AbortSignal fires.
+  {
+    const sent = [];
+    const fakeWs = {
+      closed: false,
+      sendBinary(frame) {
+        sent.push(frame);
+      },
+    };
+    const fakeAri = {
+      core: { mediaSockets: new Map([["conn-abort", fakeWs]]) },
+    };
+    const ac = new AbortController();
+    const frames = Array.from({ length: 20 }, () => makeLoudFrame());
+    const task = sendAbortableAudioFrames(
+      fakeAri,
+      "conn-abort",
+      frames,
+      10,
+      ac.signal,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    ac.abort();
+    const countAtAbort = sent.length;
+    await task;
+    assert.equal(sent.length, countAtAbort);
+    assert.ok(countAtAbort > 0 && countAtAbort < 20);
   }
 
   // Negative: stops with fixture_unavailable when second proposal is not expired.
   {
     const s = new EventTarget();
     const order = [];
-    const framesMap = new WeakMap();
-    const t = makeTurns();
-    for (const [k, v] of Object.entries(t)) framesMap.set(v.frames, k);
+    const t = makeTurns(1);
     const p = runVaR06ReactiveCaller({
       turns: t,
       signals: s,
       r06Fixture: { isExpiredStaged: () => false },
-      sendFrames: async (frames) => {
-        order.push(framesMap.get(frames));
+      sendFrames: async (_frames, meta) => {
+        if (meta.frameIndex === 0) order.push(meta.turnKey);
       },
       caseTimeoutMs: 5_000,
     });
@@ -734,41 +1097,493 @@ test("VA-R06 Gap 3: reactive caller drives turns purely from events and stops on
         },
       }),
     );
-    s.dispatchEvent(new CustomEvent("provider_prompt_ready"));
+    s.dispatchEvent(new CustomEvent("provider_prompt_completed"));
     await new Promise((r) => setImmediate(r));
     s.dispatchEvent(new CustomEvent("readback_completed"));
     const outcome = await p;
     assert.equal(outcome.status, "fixture_unavailable");
     assert.deepEqual(order, ["requestFirst", "confirmFirst", "requestSecond"]);
   }
+});
 
-  // Negative: stops on call_ended and timeout.
-  {
-    const s = new EventTarget();
-    const t = makeTurns();
-    const p = runVaR06ReactiveCaller({
-      turns: t,
-      signals: s,
-      r06Fixture: { isExpiredStaged: () => true },
-      sendFrames: async () => {},
-      caseTimeoutMs: 5_000,
+test("VA-R06 F6: integrated single-call offline simulator wires caller, router, ARI loopback, proxy, r06-fixture, bridge, single disconnect, and evaluator", async () => {
+  const runIntegratedCall = async ({ withPromptBeforeReprepare }) => {
+    const SCALE = 40;
+    const scaleSleep = (ms) => new Promise((r) => setTimeout(r, ms / SCALE));
+    const entry = SYNTHETIC_UTTERANCES["VA-R06"];
+    const loudFrame = makeLoudFrame();
+    const turns = await synthesizeMultiTurnCaller(
+      entry,
+      "fake-token",
+      async ({ text }) => {
+        const count = Math.ceil(estimateProductReadbackMs(text) / 20);
+        return {
+          frames: Array.from({ length: count }, () => loudFrame),
+          duration_ms: count * 20,
+          ulaw_sha256: digest(text),
+          rms: computeUlawRms(loudFrame),
+        };
+      },
+    );
+
+    const sessionId = "sess-r06-sim";
+    const channelId = "chan-r06-sim";
+    const dnis = "dnis-synthetic-r06";
+    const account = "drts-d2-synthetic";
+    const futureIso = new Date(Date.now() + 180_000).toISOString();
+    const proposals = new Map();
+    const dbQueries = [];
+
+    const bridge = createLiveObservationBridge({
+      startedAtMs: Date.now(),
+      expectedWireProvider: "gemini_vertex",
     });
-    await new Promise((r) => setImmediate(r));
-    s.dispatchEvent(new CustomEvent("call_ended"));
-    assert.equal((await p).status, "call_ended");
-  }
-  {
-    const s = new EventTarget();
-    const t = makeTurns();
-    const p = runVaR06ReactiveCaller({
-      turns: t,
-      signals: s,
-      r06Fixture: { isExpiredStaged: () => true },
-      sendFrames: async () => {},
-      caseTimeoutMs: 40,
+    bridge.beginCase("VA-R06");
+    const router = createVaR06SignalRouter({
+      bridge,
+      promptQuietMs: 25,
     });
-    assert.equal((await p).status, "timeout");
-  }
+    router.setChannelId(channelId);
+
+    const ariCore = new AriLoopbackProtocolCore({
+      ariUsername: "u",
+      ariPassword: "p",
+      stasisAppName: "stasis",
+      carrierEndpointName: account,
+    });
+    const mediaCreated = ariCore.handleAriHttpRequest({
+      method: "POST",
+      path: "/ari/channels/externalMedia",
+      query: { data: sessionId },
+      authHeader: `Basic ${Buffer.from("u:p").toString("base64")}`,
+    });
+    const connectionId = mediaCreated.body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+    ariCore.on("observation", (obs) => {
+      bridge.onAriObservation(obs);
+      router.onAriObservation(obs);
+    });
+    ariCore.on("outbound_audio", (payload) => {
+      bridge.onAriOutboundAudio(payload);
+      router.onAriOutboundAudio(payload);
+    });
+    bridge.onMediaConnected({ caseId: "VA-R06", connectionId });
+
+    const closeRequests = [];
+    const workerBoot = { provider_disconnect: "not_requested" };
+    let workerClosedMain = false;
+    const worker = {
+      send(msg, cb) {
+        closeRequests.push(msg);
+        cb?.();
+        setTimeout(() => {
+          if (msg.connection_sha256 === MAIN_CONN && !workerClosedMain) {
+            workerClosedMain = true;
+            workerBoot.provider_disconnect = "closed";
+            wireEvent(MAIN_CONN, "provider_disconnected", {
+              termination: "close",
+            });
+            // Product self-reconnects on generation 2 and restores snapshot.
+            setTimeout(async () => {
+              wireEvent(RECONNECT_CONN, "provider_connected");
+              await proxy.handleRequest({
+                method: "GET",
+                url: `/callcenter/voice/sessions/${sessionId}/dialogue-snapshot`,
+                body: "",
+              });
+              await callTool(
+                "get_operation_status",
+                { operation_ref: "op-sim-1" },
+                2,
+                "g2-reconcile",
+              );
+              if (withPromptBeforeReprepare) {
+                await streamPrompt(2_000);
+              } else {
+                await runReprepareAndReadback();
+              }
+            }, 2_000 / SCALE);
+          }
+        }, 10);
+      },
+    };
+
+    const wireEvent = (connection, eventType, extra = {}) => {
+      const ev = {
+        provider: "gemini_vertex",
+        connection_sha256: connection,
+        event_type: eventType,
+        ...extra,
+      };
+      bridge.onProviderWireObservation(ev);
+      router.onProviderWireObservation(ev);
+    };
+
+    const fixture = createR06Fixture({
+      dnis,
+      account,
+      query: async (sql, bindings) => {
+        dbQueries.push({ sql, bindings });
+        const row = proposals.get(bindings.proposal);
+        if (!row) return null;
+        if (
+          row.status === "awaiting_confirmation" &&
+          row.task_ref === bindings.task &&
+          row.operation_ref === bindings.operation &&
+          row.expires_at === bindings.expires
+        ) {
+          row.expires_at = new Date(Date.now() - 2_000).toISOString();
+          return {
+            proposal_ref: row.proposal_ref,
+            task_ref: row.task_ref,
+            operation_ref: row.operation_ref,
+            expires_at: row.expires_at,
+          };
+        }
+        return null;
+      },
+    });
+    fixture.bindChannel(channelId);
+
+    const proxy = createApiObserverCore({
+      upstreamBaseUrl: "https://api.example.invalid",
+      expectedCandidateSha: CANDIDATE_SHA,
+      requireExactShaMatch: true,
+      onRequest: (reqMeta) => {
+        bridge.onApiRequest(reqMeta);
+        router.onApiRequest(reqMeta);
+      },
+      onObservation: (obs) => {
+        bridge.onApiObservation(obs);
+        requestProviderDisconnect({ bridge, worker, workerBoot });
+        router.onApiObservation(obs);
+      },
+      fetchImpl: async (url, init) => {
+        const pathname = new URL(url).pathname;
+        if (pathname.endsWith("/pbx/admissions")) {
+          return makeJsonResponse({ data: { sessionId } });
+        }
+        if (pathname.endsWith("/dialogue-snapshot")) {
+          return makeJsonResponse({ data: { restored: true } }, 200);
+        }
+        if (pathname.endsWith("/readback-completed")) {
+          const confirmationId = pathname
+            .split("/confirmations/")[1]
+            .split("/")[0];
+          return makeJsonResponse({ data: { armed: true, confirmationId } });
+        }
+        const req = JSON.parse(Buffer.from(init.body).toString("utf8"));
+        const name = req.toolCall.name;
+        const args = req.toolCall.args ?? {};
+        if (name === "prepare_booking") {
+          const isJob2 = args.task_ref === "task-sim-2" || args.leg === 2;
+          const isReprepare = Boolean(args.reprepare);
+          const propRef = isJob2
+            ? isReprepare
+              ? "prop-sim-2-new"
+              : "prop-sim-2-old"
+            : "prop-sim-1";
+          const taskRef = isJob2 ? "task-sim-2" : "task-sim-1";
+          const opRef = isJob2 ? "op-sim-2" : "op-sim-1";
+          proposals.set(propRef, {
+            proposal_ref: propRef,
+            task_ref: taskRef,
+            operation_ref: opRef,
+            status: "awaiting_confirmation",
+            expires_at: futureIso,
+          });
+          return makeJsonResponse({
+            data: {
+              tool: name,
+              outcome: "ok",
+              data: {
+                task_ref: taskRef,
+                operation_ref: opRef,
+                proposal_ref: propRef,
+                expires_at: futureIso,
+              },
+            },
+          });
+        }
+        if (name === "present_confirmation") {
+          return makeJsonResponse({
+            data: {
+              tool: name,
+              outcome: "ok",
+              data: {
+                proposal_ref: args.proposal_ref,
+                confirmation_id: `conf-${args.proposal_ref}`,
+              },
+            },
+          });
+        }
+        if (name === "get_operation_status") {
+          return makeJsonResponse({
+            data: {
+              tool: name,
+              outcome: "ok",
+              data: {
+                task_ref: "task-sim-1",
+                operation_ref: "op-sim-1",
+                status: "succeeded",
+              },
+            },
+          });
+        }
+        if (name === "respond_to_confirmation") {
+          const row = proposals.get(args.proposal_ref);
+          if (row && Date.parse(row.expires_at) <= Date.now()) {
+            return makeJsonResponse({
+              data: {
+                tool: name,
+                outcome: "rejected",
+                error_code: "PROPOSAL_EXPIRED",
+                data: {},
+              },
+            });
+          }
+          if (row) row.status = "committed";
+          return makeJsonResponse({
+            data: {
+              tool: name,
+              outcome: "ok",
+              data: {
+                task_ref: row?.task_ref,
+                operation_ref: row?.operation_ref,
+                receipt_status: "succeeded",
+                booking_id: `bk-${row?.operation_ref}`,
+              },
+            },
+          });
+        }
+        return makeJsonResponse({ data: { tool: name, outcome: "ok", data: {} } });
+      },
+    });
+    proxy.setActiveCase("VA-R06", { r06Fixture: fixture });
+
+    const callTool = (toolName, args, generation, callId) =>
+      proxy.handleRequest({
+        method: "POST",
+        url: `/callcenter/voice/sessions/${sessionId}/tool-executions`,
+        body: JSON.stringify({
+          toolCall: { name: toolName, args },
+          trustedContext: {
+            voiceSessionId: sessionId,
+            providerCallId: `${generation}:${callId}`,
+            providerConnectionGeneration: generation,
+          },
+        }),
+      });
+
+    // Worker substitute state tracking F1 (quiet gap), F4 (readback barge-in),
+    // and Gemini side connections.
+    let sideSeq = 0;
+    let activeReadback = false;
+    let readbackAborted = false;
+    let currentTurn = null;
+    let consecutiveQuiet = 0;
+    let job1CommitStarted = false;
+    const turnQuietAtEnd = {};
+
+    const runGeminiJudgment = async () => {
+      const sideConn = `a${String(++sideSeq).padStart(63, "0")}`;
+      wireEvent(sideConn, "provider_connected");
+      await scaleSleep(400);
+      wireEvent(sideConn, "provider_disconnected", { termination: "close" });
+    };
+
+    const streamReadback = async (proposalRef, durationMs, generation) => {
+      await callTool(
+        "present_confirmation",
+        { proposal_ref: proposalRef },
+        generation,
+        `pres-${proposalRef}`,
+      );
+      activeReadback = true;
+      readbackAborted = false;
+      const ticks = Math.max(3, Math.round(durationMs / 3_000));
+      for (let i = 0; i < ticks; i += 1) {
+        ariCore.handleWorkerMediaFrame(connectionId, loudFrame);
+        await scaleSleep(durationMs / ticks);
+        if (readbackAborted) {
+          activeReadback = false;
+          throw new Error(`caller_barged_into_readback:${proposalRef}`);
+        }
+      }
+      activeReadback = false;
+      await proxy.handleRequest({
+        method: "POST",
+        url: `/callcenter/voice/sessions/${sessionId}/confirmations/conf-${proposalRef}/readback-completed`,
+        body: JSON.stringify({ playbackSequence: sideSeq + 1, playbackGeneration: generation }),
+      });
+    };
+
+    const streamPrompt = async (durationMs) => {
+      const ticks = Math.max(3, Math.round(durationMs / 500));
+      for (let i = 0; i < ticks; i += 1) {
+        ariCore.handleWorkerMediaFrame(connectionId, loudFrame);
+        await scaleSleep(durationMs / ticks);
+      }
+    };
+
+    const runReprepareAndReadback = async () => {
+      await callTool(
+        "prepare_booking",
+        { task_ref: "task-sim-2", leg: 2, reprepare: true },
+        2,
+        "prep-2-new",
+      );
+      await streamReadback("prop-sim-2-new", 14_840, 2);
+    };
+
+    // Start session & admission.
+    wireEvent(MAIN_CONN, "provider_connected");
+    await proxy.handleRequest({
+      method: "POST",
+      url: "/callcenter/voice/pbx/admissions",
+      body: JSON.stringify({
+        dnis,
+        providerAccountId: account,
+        providerCallId: channelId,
+      }),
+    });
+
+    const onTurnFinished = async (turnKey, quietFrames) => {
+      turnQuietAtEnd[turnKey] = quietFrames;
+      if (turnKey === "requestFirst") {
+        await callTool("prepare_booking", { leg: 1 }, 1, "prep-1");
+        await streamReadback("prop-sim-1", 15_300, 1);
+      } else if (turnKey === "confirmFirst") {
+        assert.ok(quietFrames >= 15, "F1: confirmFirst must end with >=300ms quiet");
+        if (!job1CommitStarted) {
+          job1CommitStarted = true;
+          await runGeminiJudgment();
+          await callTool(
+            "respond_to_confirmation",
+            { proposal_ref: "prop-sim-1", decision: "confirm" },
+            1,
+            "resp-1",
+          );
+        }
+        await streamPrompt(2_500);
+      } else if (turnKey === "requestSecond") {
+        await callTool("prepare_booking", { leg: 2 }, 1, "prep-2-old");
+        await streamReadback("prop-sim-2-old", 14_840, 1);
+      } else if (turnKey === "confirmSecondExpired") {
+        assert.ok(
+          quietFrames >= 15,
+          "F1: confirmSecondExpired must end with >=300ms quiet",
+        );
+        await runGeminiJudgment();
+        await callTool(
+          "respond_to_confirmation",
+          { proposal_ref: "prop-sim-2-old", decision: "confirm" },
+          1,
+          "resp-2-old",
+        );
+      } else if (turnKey === "resumeAfterReconnect") {
+        await runReprepareAndReadback();
+      } else if (turnKey === "confirmSecondRevalidated") {
+        assert.ok(
+          quietFrames >= 15,
+          "F1: confirmSecondRevalidated must end with >=300ms quiet",
+        );
+        await runGeminiJudgment();
+        await callTool(
+          "respond_to_confirmation",
+          { proposal_ref: "prop-sim-2-new", decision: "confirm" },
+          2,
+          "resp-2-new",
+        );
+      }
+    };
+
+    try {
+      let virtualNextFrameMs = performance.now();
+      const outcome = await runVaR06ReactiveCaller({
+        turns,
+        signals: router.signals,
+        r06Fixture: fixture,
+        preDisconnectTimeoutMs: 60_000 / SCALE,
+        postDisconnectTimeoutMs: 60_000 / SCALE,
+        sendFrames: async (frames, meta) => {
+          const frame = frames[0];
+          const isQuiet = computeUlawRms(frame) < QUIET_FRAME_RMS_THRESHOLD;
+          if (!isQuiet && activeReadback) {
+            readbackAborted = true;
+          }
+          if (currentTurn !== meta.turnKey) {
+            currentTurn = meta.turnKey;
+            consecutiveQuiet = 0;
+            virtualNextFrameMs = performance.now();
+          }
+          consecutiveQuiet = isQuiet ? consecutiveQuiet + 1 : 0;
+
+          // F5: trigger Job 1 commit while confirmFirst's trailing quiet frames are still going out.
+          if (
+            meta.turnKey === "confirmFirst" &&
+            !job1CommitStarted &&
+            meta.frameIndex === meta.frameCount - 10
+          ) {
+            job1CommitStarted = true;
+            void callTool(
+              "respond_to_confirmation",
+              { proposal_ref: "prop-sim-1", decision: "confirm" },
+              1,
+              "resp-1-midturn",
+            );
+          }
+
+          if (meta.frameIndex === meta.frameCount - 1) {
+            const q = consecutiveQuiet;
+            void onTurnFinished(meta.turnKey, q);
+          }
+          virtualNextFrameMs += 20 / SCALE;
+          const remainingMs = virtualNextFrameMs - performance.now();
+          if (remainingMs >= 1) {
+            await new Promise((r) => setTimeout(r, remainingMs));
+          }
+        },
+      });
+
+      assert.equal(outcome.status, "completed");
+      assert.equal(outcome.frames_sent <= 1000, true);
+      assert.equal(dbQueries.length, 1);
+      assert.equal(dbQueries[0].bindings.proposal, "prop-sim-2-old");
+      assert.equal(proposals.get("prop-sim-1").status, "committed");
+      assert.equal(proposals.get("prop-sim-2-new").status, "committed");
+      assert.equal(fixture.isExpiredStaged(), true);
+      assert.equal(closeRequests.length, 1, "controlled disconnect must fire exactly once");
+      assert.equal(closeRequests[0].connection_sha256, MAIN_CONN);
+      assert.equal(workerBoot.provider_disconnect, "closed");
+      assert.equal(
+        outcome.sent_turns.includes("resumeAfterReconnect"),
+        withPromptBeforeReprepare,
+      );
+      for (const [k, q] of Object.entries(turnQuietAtEnd)) {
+        assert.ok(q >= MIN_TRAILING_SILENCE_FRAMES, `turn ${k} ended with only ${q} quiet frames`);
+      }
+
+      const verdict = evaluateR06(bridge);
+      assert.equal(subcheckPassed(verdict, "provider_disconnected"), true);
+      assert.equal(
+        subcheckPassed(verdict, "runtime_self_reconnected_generation_plus_1"),
+        true,
+      );
+      assert.equal(subcheckPassed(verdict, "authoritative_snapshot_loaded"), true);
+      assert.equal(subcheckPassed(verdict, "expired_proposal_revalidated"), true);
+      assert.equal(
+        subcheckPassed(verdict, "old_operation_not_redispatched_after_reconnect"),
+        true,
+      );
+      assert.equal(subcheckPassed(verdict, "stale_generation_rejected"), false);
+      assert.equal(verdict.reason, "missing_product_stale_generation_observation");
+    } finally {
+      router.dispose();
+    }
+  };
+
+  await runIntegratedCall({ withPromptBeforeReprepare: false });
+  await runIntegratedCall({ withPromptBeforeReprepare: true });
 });
 
 test("VA-R06 Gap 4: budget counts Gemini confirmation-judgment connections, rejects >8 sessions, and keeps US$5 / 8-session caps", async () => {
