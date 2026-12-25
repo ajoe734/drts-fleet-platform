@@ -68,7 +68,14 @@ type PbxHandoffApi = Pick<VoiceApiClient, "verifyPbxHandoffOwner"> &
     "getSession" | "issueCapability" | "reportPbxDialFailure" | "reportPbxHandoffDrop" | "verifyPbxAgentDrop" | "closePbxHandoffCarrier" | "bindPbxCarrierRecovery" | "listPbxCarrierRecovery">>;
 
 type ReservedHumanHandoffDial = (PbxAgentDialResult & { reservation?: PbxHandoffReservation }) |
-  { status: "unassigned" };
+  { status: "unassigned" } | { status: "withdrawn" };
+
+/** How long one round waits for an ended agent channel to leave the PBX. */
+const AGENT_CHANNEL_RETIRE_MS = 5_000;
+/** Usually it has gone by then, and the outcome of a dial is reported at once. */
+const AGENT_CHANNEL_GONE_SOON_MS = 300;
+/** How often a ringing phone checks that the caller still waits for it. */
+const WAITING_CALLER_CHECK_MS = 1_000;
 
 export interface PbxHandoffOwnerBinding {
   handoffId: string;
@@ -161,6 +168,11 @@ export class PbxGateway extends EventEmitter {
   private readonly callbackEligibleAttempts = new WeakSet<PbxHandoffReservation>();
   private readonly handoffLifetime = new AbortController();
   private readonly pendingRetiredHandoffs = new Set<HandoffRelay>();
+  /** Agent channels this gateway has ended and ARI may still list, by session.
+   * Until they are gone a fenced AI stays fenced and no phone is dialled. */
+  private readonly retiringAgentChannels = new Map<string, Set<string>>();
+  /** The outcome of a dial whose channel has not gone yet, by session. */
+  private readonly heldDials = new Map<string, ReservedHumanHandoffDial>();
   private readonly pendingCarrierClosures = new Set<string>();
   private readonly carrierRecoveryTracked = new Set<string>();
   private carrierRecoveryRunning = false;
@@ -311,6 +323,8 @@ export class PbxGateway extends EventEmitter {
           this.carrierRecoveryTracked.delete(connectionId);
           this.mediaSockets.delete(connectionId);
           this.sessionToConnection.delete(sessionId);
+          this.heldDials.delete(sessionId);
+          this.retiringAgentChannels.delete(sessionId);
           this.emit("media.closed", { sessionId, reason });
         },
       },
@@ -329,6 +343,8 @@ export class PbxGateway extends EventEmitter {
     this.carrierRecoveryTracked.delete(connectionId);
     this.mediaSockets.delete(connectionId);
     this.sessionToConnection.delete(sessionId);
+    this.heldDials.delete(sessionId);
+    this.retiringAgentChannels.delete(sessionId);
   }
 
   private closeHandoffMediaForCarrier(connectionId: string): void {
@@ -500,6 +516,49 @@ export class PbxGateway extends EventEmitter {
     }
   }
 
+  /** Opens the AI's audio again after the API returned the waiting call to
+   * it. Returns false while a phone or relay of the failed attempt is left. */
+  async reopenWaitingCallAudio(sessionId: string): Promise<boolean> {
+    const connectionId = this.sessionToConnection.get(sessionId);
+    if (connectionId === undefined || !this.carrierHandoff.has(connectionId)) return true;
+    const clear = () => this.carrierHandoff.get(connectionId) === null && !this.hasLocalHandoffRelay(connectionId);
+    if (!clear() || !await this.retireAgentChannels(sessionId) || !clear()) return false;
+    this.carrierHandoff.delete(connectionId);
+    return true;
+  }
+
+  private hasLocalHandoffRelay(connectionId: string): boolean {
+    return [...this.handoffMedia.values(), ...this.pendingRetiredHandoffs]
+      .some((relay) => relay.carrierConnectionId === connectionId);
+  }
+
+  private noteRetiringAgentChannel(sessionId: string, channelId: string): Set<string> {
+    const channels = this.retiringAgentChannels.get(sessionId) ?? new Set<string>();
+    this.retiringAgentChannels.set(sessionId, channels.add(channelId));
+    return channels;
+  }
+
+  /** Waits, for a limited time, until ARI no longer lists an agent channel
+   * that was ended. A channel that stays is remembered for the next round. */
+  private async retireAgentChannel(
+    sessionId: string, channelId: string, limitMs = AGENT_CHANNEL_RETIRE_MS,
+  ): Promise<boolean> {
+    const channels = this.noteRetiringAgentChannel(sessionId, channelId);
+    const gone = await this.controller.retireHandoffChannel(
+      channelId, AbortSignal.any([this.handoffLifetime.signal, AbortSignal.timeout(limitMs)]),
+    );
+    if (gone) channels.delete(channelId);
+    if (channels.size === 0 || !this.sessionToConnection.has(sessionId)) this.retiringAgentChannels.delete(sessionId);
+    return gone;
+  }
+
+  private async retireAgentChannels(sessionId: string): Promise<boolean> {
+    for (const channelId of this.retiringAgentChannels.get(sessionId) ?? []) {
+      if (!await this.retireAgentChannel(sessionId, channelId)) return false;
+    }
+    return true;
+  }
+
   /** Recover the persisted owner of a carrier admitted by this gateway.
    * An unattached carrier or an inconclusive ARI result cannot release it. */
   async recoverDetachedPbxHandoff(
@@ -515,10 +574,11 @@ export class PbxGateway extends EventEmitter {
     if ((state === "connected" && !api.reportPbxHandoffDrop) ||
         (state === "pending" && !api.reportPbxDialFailure)) return "finished";
 
-    const hasLocalRelay = () => [...this.handoffMedia.values(), ...this.pendingRetiredHandoffs]
-      .some((relay) => relay.carrierConnectionId === connectionId);
+    // A caller who waits with the AI is not fenced: `undefined` is as good as
+    // `null` there. Only a connected relay rules out recovery.
     const current = () => this.sessionToConnection.get(sessionId) === connectionId &&
-      this.carrierHandoff.get(connectionId) === null && !hasLocalRelay();
+      (state === "pending" ? !this.carrierHandoff.get(connectionId) : this.carrierHandoff.get(connectionId) === null) &&
+      !this.hasLocalHandoffRelay(connectionId);
     if (!current()) return "wait";
     const deadline = AbortSignal.any([signal, this.handoffLifetime.signal, AbortSignal.timeout(6_000)]);
     const { binding } = await api.readRecoverablePbxHandoff(sessionId, capabilityToken, carrierChannelId, deadline);
@@ -549,7 +609,12 @@ export class PbxGateway extends EventEmitter {
       }
       return "wait";
     }
-    if (!await this.controller.verifyHandoffChannelGone(binding.proof.agentChannelId, deadline) ||
+    const { agentChannelId } = binding.proof;
+    const gone = this.retiringAgentChannels.get(sessionId)?.has(agentChannelId)
+      ? await this.retireAgentChannel(sessionId, agentChannelId)
+      : await this.controller.verifyHandoffChannelGone(agentChannelId, deadline);
+    // The next poll reports a dial with its own outcome, such as `no_answer`.
+    if (!gone || this.heldDials.has(sessionId) ||
         !await this.controller.verifyHandoffCarrierConnected(sessionId, carrierChannelId, deadline) ||
         !current() || deadline.aborted) return "wait";
     if (binding.state === "connected") {
@@ -578,6 +643,12 @@ export class PbxGateway extends EventEmitter {
         // A caller who waits with the AI still has the lease of admission: 0.
         !Number.isSafeInteger(authority.leaseEpoch) || authority.leaseEpoch < 0) return { status: "unavailable" };
 
+    if (!await this.retireAgentChannels(sessionId) || signal.aborted) return { status: "unavailable" };
+    const held = this.heldDials.get(sessionId);
+    if (held) {
+      this.heldDials.delete(sessionId);
+      return held;
+    }
     const recordOrigin = api.recordPbxDialOrigin;
     const agentChannelId = recordOrigin ? randomUUID() : undefined;
     let reservation: PbxHandoffReservation | null;
@@ -601,8 +672,12 @@ export class PbxGateway extends EventEmitter {
     }
     const boundReservation = Object.freeze({ ...reservation });
     let originatedChannelId: string | undefined;
+    const dialled = new AbortController();
+    const withdrawn = new AbortController();
+    void this.awaitWithdrawal(boundReservation, authority.capabilityToken, AbortSignal.any([signal, dialled.signal]))
+      .then((found) => { if (found) withdrawn.abort(); });
     const dial = await this.controller.dialHumanHandoff(
-      sessionId, signal, timeoutSeconds, boundReservation,
+      sessionId, AbortSignal.any([signal, withdrawn.signal]), timeoutSeconds, boundReservation,
       recordOrigin && agentChannelId ? {
         channelId: agentChannelId,
         async recordOrigin(origin, deadline) {
@@ -621,17 +696,53 @@ export class PbxGateway extends EventEmitter {
         },
       } : undefined,
     );
+    dialled.abort();
     if (dial.status === "answered") {
       this.reservedAnswers.set(dial.leg, boundReservation);
-    } else if (dial.status !== "caller_ended" && originatedChannelId &&
-        !await this.controller.verifyHandoffChannelGone(
-          originatedChannelId, AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
-        )) {
-      // Keep the reservation in flight while the recorded agent remains.
-      return { status: "unassigned" };
+      return { ...dial, reservation: boundReservation };
     }
     if (dial.status === "busy" || dial.status === "no_answer") this.callbackEligibleAttempts.add(boundReservation);
-    return { ...dial, reservation: boundReservation };
+    const outcome: ReservedHumanHandoffDial = withdrawn.signal.aborted
+      ? { status: "withdrawn" }
+      : { ...dial, reservation: boundReservation };
+    if (dial.status === "caller_ended" || !originatedChannelId ||
+        await this.retireAgentChannel(sessionId, originatedChannelId, AGENT_CHANNEL_GONE_SOON_MS) ||
+        outcome.status === "withdrawn") return outcome;
+    // Keep the reservation in flight, and its outcome, while the recorded
+    // agent remains. A later poll reports it once the channel has gone.
+    this.heldDials.set(sessionId, outcome);
+    return { status: "unassigned" };
+  }
+
+  /** Resolves true once the caller no longer waits for this reserved attempt.
+   * The AI keeps the call while a phone rings, so a withdrawal is visible in
+   * the API only. A read that fails or has nothing new proves nothing. */
+  private async awaitWithdrawal(
+    reservation: PbxHandoffReservation, capabilityToken: string, signal: AbortSignal,
+  ): Promise<boolean> {
+    const api = this.handoffApi;
+    const { voiceSessionId, carrierChannelId, handoffId, expectedBridgeAttempt } = reservation;
+    let seenVersion = reservation.expectedSessionVersion;
+    while (api?.getSession && !signal.aborted) {
+      try {
+        await delay(WAITING_CALLER_CHECK_MS, undefined, { signal, ref: false });
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+        const { session } = await api.getSession(voiceSessionId, deadline);
+        if (session.voiceSessionId !== voiceSessionId || session.sessionVersion === seenVersion) continue;
+        if (!isWaitingOrPendingHandoffSession(session) || session.leaseEpoch !== reservation.leaseEpoch) return !signal.aborted;
+        // The caller spoke, or withdrew and asked again since the last look.
+        if (reservation.agentChannelId && api.readRecoverablePbxHandoff) {
+          const { binding } = await api.readRecoverablePbxHandoff(
+            voiceSessionId, capabilityToken, carrierChannelId, deadline,
+          );
+          if (binding?.handoffId !== handoffId || binding.expectedBridgeAttempt !== expectedBridgeAttempt) return !signal.aborted;
+        }
+        seenVersion = session.sessionVersion;
+      } catch {
+        // Look again: the phone keeps ringing until its own time is over.
+      }
+    }
+    return false;
   }
 
   /**
@@ -1191,8 +1302,7 @@ export class PbxGateway extends EventEmitter {
   private async reconcileLostHandoffRelay(relay: HandoffRelay, cleanup: Promise<void>): Promise<void> {
     try {
       await cleanup;
-      if (this.sessionToConnection.get(relay.leg.sessionId) !== relay.carrierConnectionId ||
-          !await this.controller.verifyHandoffAgentGone(relay.leg, AbortSignal.timeout(4_000))) return;
+      if (this.sessionToConnection.get(relay.leg.sessionId) !== relay.carrierConnectionId) return;
       await this.publishHandoffDrop(relay, "agent");
     } catch (error) {
       this.emit("handoff.drop_error", error);
@@ -1296,9 +1406,12 @@ export class PbxGateway extends EventEmitter {
     if (!reservation || !relay.completion || !api?.reportPbxHandoffDrop || !api.getSession || !api.issueCapability) return;
     const { leg, prepared } = relay;
     if (deadline.aborted) return;
-    if (endedLeg === "agent" &&
-        !await this.controller.verifyHandoffCarrierConnected(leg.sessionId, leg.carrierChannelId, deadline)) return;
+    let redispatched = false;
     try {
+      // This report gives the caller back to the AI or to the queue, so the
+      // phone must have gone even if only its relay was lost.
+      if (endedLeg === "agent" && (!await this.retireHumanHandoffLeg(leg) ||
+          !await this.controller.verifyHandoffCarrierConnected(leg.sessionId, leg.carrierChannelId, deadline))) return;
       const { session } = await api.getSession(leg.sessionId, deadline);
       if (session.voiceSessionId !== leg.sessionId || session.controlOwner !== "human" ||
           session.leaseEpoch !== relay.completion.leaseEpoch) return;
@@ -1314,10 +1427,18 @@ export class PbxGateway extends EventEmitter {
       );
       if (result?.redispatched && this.sessionToConnection.get(leg.sessionId) === relay.carrierConnectionId &&
           await this.controller.verifyHandoffCarrierConnected(leg.sessionId, leg.carrierChannelId, deadline)) {
+        redispatched = true;
         this.emit("handoff.redispatched", { sessionId: leg.sessionId });
       }
     } catch (error) {
       this.emit("handoff.drop_error", error);
+    } finally {
+      // Polling stopped when this call connected. Without a report the caller
+      // is left with nobody, so the owner has to be read again.
+      if (endedLeg === "agent" && !redispatched &&
+          this.sessionToConnection.get(leg.sessionId) === relay.carrierConnectionId) {
+        this.emit("handoff.recovery_needed", { sessionId: leg.sessionId });
+      }
     }
   }
 
@@ -1350,8 +1471,7 @@ export class PbxGateway extends EventEmitter {
     const { session } = await api.getSession(reservation.voiceSessionId, signal);
     if (
       session.voiceSessionId !== reservation.voiceSessionId ||
-      (session.controlOwner !== "coordinator" && session.controlOwner !== "handoff") ||
-      session.dialogState !== "handoff_pending" || session.mediaState !== "active" ||
+      !isWaitingOrPendingHandoffSession(session) || session.mediaState !== "active" ||
       session.leaseEpoch !== priorLeaseEpoch + 1 || signal.aborted
     ) return false;
     const capability = await api.issueCapability({
@@ -1363,7 +1483,15 @@ export class PbxGateway extends EventEmitter {
   }
 
   discardHumanHandoffLeg(leg: PbxAnsweredAgentLeg): Promise<void> {
+    if (this.sessionToConnection.has(leg.sessionId)) this.noteRetiringAgentChannel(leg.sessionId, leg.agentChannelId);
     return this.controller.discardHumanHandoffLeg(leg);
+  }
+
+  /** Ends this attempt's phone, relay and bridge. Resolves false if ARI still
+   * lists the phone after the time one round may take. */
+  async retireHumanHandoffLeg(leg: PbxAnsweredAgentLeg): Promise<boolean> {
+    await this.discardHumanHandoffLeg(leg);
+    return this.retireAgentChannel(leg.sessionId, leg.agentChannelId);
   }
 
   get status(): PbxGatewayStatus {
