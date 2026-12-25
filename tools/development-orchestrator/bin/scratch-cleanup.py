@@ -18,8 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     Sweep,
+    SweepLogWriter,
+    prune_sweep_logs,
     scratch_cleanup_settings,
-    write_sweep_log,
 )
 
 
@@ -47,6 +48,7 @@ def main() -> int:
         parser.error("scratch_cleanup is disabled; refusing --apply")
 
     lock = None
+    log_writer: SweepLogWriter | None = None
     sweep: Sweep | None = None
     try:
         if args.report_dir:
@@ -56,6 +58,7 @@ def main() -> int:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0  # The previous sweep is still going.
+            log_writer = SweepLogWriter(args.report_dir, applied=args.apply)
         try:
             os.nice(10)
         except OSError:
@@ -70,6 +73,7 @@ def main() -> int:
                 state=json.loads(state_text),
                 documents=(state_text, status_text),
                 apply=args.apply,
+                on_entry=log_writer.write if log_writer is not None else None,
             )
             report = sweep.run()
         except Exception as exc:
@@ -85,13 +89,16 @@ def main() -> int:
                 "errors": errors,
             }
             if args.report_dir:
-                if sweep is not None and sweep.entries:
-                    write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
+                if log_writer is not None:
+                    log_writer.close()
+                prune_sweep_logs(args.report_dir, float(args.settings["log_retention_days"]))
                 atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
             print(json.dumps(report), file=sys.stderr)
             return 1
         if args.report_dir:
-            write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
+            if log_writer is not None:
+                log_writer.close()
+            prune_sweep_logs(args.report_dir, float(args.settings["log_retention_days"]))
             atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
         else:
             for entry in sweep.entries:
@@ -99,6 +106,8 @@ def main() -> int:
         print(json.dumps(report, sort_keys=True))
         return 0
     finally:
+        if log_writer is not None:
+            log_writer.close()
         if lock is not None:
             lock.close()
 

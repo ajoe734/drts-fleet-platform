@@ -33,13 +33,16 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
+_CJK_FULLWIDTH_PUNCT = re.compile(
+    r"[\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]"
+)
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or the worktree maintenance in this package.
@@ -248,12 +251,14 @@ class Sweep:
         documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
+        on_entry: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self._on_entry = on_entry
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
         self._name = re.compile(re.escape(str(self.root)) + r"/([^/\s\"'`:,;)\]}>\\\x00]+)")
@@ -263,8 +268,7 @@ class Sweep:
         self.mentioned = {
             name
             for text in documents
-            for pattern in (self._name, self._run_name)
-            for name in pattern.findall(text)
+            for name in self._extract_names(text)
         }
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
@@ -281,6 +285,27 @@ class Sweep:
         self.truncated = False
 
     # -- evidence that something still needs an entry
+
+    def _extract_names(self, text: str) -> set[str]:
+        """Extract entry and pytest-run names, keeping raw matches and punctuation-trimmed forms."""
+        names: set[str] = set()
+        for match in self._name.findall(text):
+            names.add(match)
+            stripped = match.rstrip(".")
+            if stripped:
+                names.add(stripped)
+            trimmed = _CJK_FULLWIDTH_PUNCT.split(match, 1)[0]
+            if trimmed:
+                names.add(trimmed)
+                trimmed_stripped = trimmed.rstrip(".")
+                if trimmed_stripped:
+                    names.add(trimmed_stripped)
+        names.update(self._run_name.findall(text))
+        return names
+
+    def _emit_entry(self, entry: dict[str, Any]) -> None:
+        if self._on_entry is not None:
+            self._on_entry(entry)
 
     def busy(self) -> set[str]:
         """Names under the root that a live process refers to, at most 30s old."""
@@ -313,8 +338,7 @@ class Sweep:
                     # A real path, so unlike free text it may contain spaces.
                     names.add(target[len(str(self.root)) + 1:].split("/", 1)[0])
             for text in texts:
-                names.update(self._name.findall(text))
-                names.update(self._run_name.findall(text))
+                names.update(self._extract_names(text))
         names |= self._registered_worktrees()
         self._busy = (time.monotonic(), names)
         return names
@@ -357,9 +381,9 @@ class Sweep:
         repos: list[Path] = []
         if not stat.S_ISDIR(info.st_mode):
             return newest, size, repos, False
-        pending = [(path, 0)]
+        pending = [path]
         while pending and newest <= cutoff:
-            directory, depth = pending.pop()
+            directory = pending.pop()
             try:
                 children = list(os.scandir(directory))
             except FileNotFoundError:
@@ -373,10 +397,10 @@ class Sweep:
                     return newest, size, repos, True
                 newest = max(newest, child_info.st_mtime, child_info.st_ctime)
                 size += child_info.st_blocks * 512
-                if child.name == ".git" and depth < 4:
+                if child.name == ".git":
                     repos.append(Path(child.path))
                 if stat.S_ISDIR(child_info.st_mode):
-                    pending.append((Path(child.path), depth + 1))
+                    pending.append(Path(child.path))
         return newest, size, repos, False
 
     def linked_worktree(self, git_entry: Path, entry: Path) -> bool:
@@ -443,14 +467,18 @@ class Sweep:
                 return self.keep("unsaved_git")
         if name in self.busy():
             return self.keep("in_use")
+        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
         if self.apply:
+            self._emit_entry(entry)
             self._remove(path)
             if os.path.lexists(path):
                 self.errors.append(f"{name}: not fully removed")
                 return self.keep("failed")
+        else:
+            self._emit_entry(entry)
         self.removed += 1
         self.bytes += size
-        self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        self.entries.append(entry)
 
     @staticmethod
     def _remove(path: Path) -> None:
@@ -556,13 +584,47 @@ class Sweep:
         }
 
 
+class SweepLogWriter:
+    """Append-only unbuffered JSONL writer so entries survive SIGTERM/SIGKILL."""
+
+    def __init__(self, report_dir: Path, *, applied: bool) -> None:
+        self.report_dir = report_dir
+        self.applied = applied
+        self._day: str | None = None
+        self._handle: Any = None
+
+    def write(self, entry: dict[str, Any]) -> None:
+        day = f"{datetime.now(timezone.utc):%Y%m%d}"
+        if self._handle is None or self._day != day:
+            self.close()
+            self._day = day
+            self._handle = (self.report_dir / f"{day}.jsonl").open("ab", buffering=0)
+        payload = (json.dumps({"ts": utc_now(), "applied": self.applied, **entry}) + "\n").encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = self._handle.write(view)
+            view = view[written:]
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
+def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
+    cutoff = time.time() - retention_days * 86400.0
+    for old in report_dir.glob("[0-9]*.jsonl"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+
+
 def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
     """One JSON line per removed entry, so a missing file can be explained later."""
     log = report_dir / f"{datetime.now(timezone.utc):%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
         for entry in sweep.entries:
             handle.write(json.dumps({"ts": utc_now(), "applied": sweep.apply, **entry}) + "\n")
-    cutoff = time.time() - retention_days * 86400.0
-    for old in report_dir.glob("[0-9]*.jsonl"):
-        if old.stat().st_mtime < cutoff:
-            old.unlink(missing_ok=True)
+    prune_sweep_logs(report_dir, retention_days)
