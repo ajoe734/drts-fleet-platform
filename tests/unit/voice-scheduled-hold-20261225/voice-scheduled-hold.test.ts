@@ -113,6 +113,7 @@ function makeOwnedMobility(withSupply: boolean) {
         etaMinutes: 5,
         operatingArea: "taipei",
         serviceBuckets: ["standard_taxi"],
+        currentLocation: null,
       },
     ];
     registry.getVehicleDispatchability = () => true;
@@ -633,7 +634,7 @@ describe("DEV-FIX-2F622F45761AA8DE: OwnedMobilityService dispatch & cancel on vo
               : item,
           ),
         },
-        { actorId: "admin-hold-test", actorType: "platform_admin" },
+        { actorId: "admin-hold-test", actorType: "platform_admin", tenantId: null },
       );
     }
     const contextResolver = new EligibilityContextResolver(
@@ -894,7 +895,7 @@ describe("DEV-FIX-2F622F45761AA8DE: OwnedMobilityService dispatch & cancel on vo
         runtimeProfileCode: "multi_taxi_direct",
         bookingQualification: {
           ...sched.bookingQualification!,
-          runtimeProfileCode: "multi_taxi_direct",
+          runtimeProfileCode: "multi_taxi_direct" as unknown as "ordinary_taxi",
         },
       },
     ];

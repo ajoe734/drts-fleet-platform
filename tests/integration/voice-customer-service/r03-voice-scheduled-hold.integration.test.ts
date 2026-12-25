@@ -257,7 +257,7 @@ describe.skipIf(!connectionString)(
                 : item,
             ),
           },
-          { actorId: "admin-pg-test", actorType: "platform_admin" },
+          { actorId: "admin-pg-test", actorType: "platform_admin", tenantId: null },
         );
       }
       const contextResolver = new EligibilityContextResolver(
@@ -422,6 +422,16 @@ describe.skipIf(!connectionString)(
       if (!current) throw new Error("Missing seeded session");
       const scope = await h.bookingRepo.findResourceScopeById(session.scopeId);
       if (!scope) throw new Error("Missing seeded resource scope");
+      const controlOwner =
+        current.controlOwner === "ai" ||
+        current.controlOwner === "human" ||
+        current.controlOwner === "coordinator"
+          ? current.controlOwner
+          : (() => {
+              throw new Error(
+                `Unexpected controlOwner in test session: ${current.controlOwner}`,
+              );
+            })();
       const nowSec = Math.floor(Date.now() / 1000);
       return {
         claims: VoiceCapabilityTokenClaimsSchema.parse({
@@ -442,7 +452,7 @@ describe.skipIf(!connectionString)(
           leaseEpoch: current.leaseEpoch,
           lastProcessedInputSequence: current.lastAppliedControlSequence,
           routeProfileVersion: current.routeProfileVersion,
-          controlOwner: current.controlOwner,
+          controlOwner,
           ...(answer ?? {}),
         }),
         authorizedOrderIds: await h.authorizationService.listAuthorizedOrderIds(
