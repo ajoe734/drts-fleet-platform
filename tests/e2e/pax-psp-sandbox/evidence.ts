@@ -399,7 +399,7 @@ export function maskedResponseFields(
     ]);
     if (hit) {
       const val = stringField(hit.value);
-      if (val && isSafeMaskedStatusScalar(val)) {
+      if (val && isSafeMaskedStatusScalar(val, true)) {
         fields.tradeStatus = val;
         fields.tradeStatusSource = hit.source;
       }
@@ -500,33 +500,44 @@ export function maskedResponseFields(
       }
     }
 
-    // CloseStatus precedence matches parseCreditLifecycle, plus tagged RtnValue.CloseStatus
-    // so the evaluator knows the product ignores RtnValue.CloseStatus.
-    const closeStatusHit = firstNonNullishEntry([
+    // CloseStatus precedence matches parseCreditLifecycle (ecpay-payment-provider.ts:1462-1467).
+    // When any product CloseStatus is non-nullish it shadows TradeState; do not emit TradeState.
+    // When absent, record tagged RtnValue.CloseStatus (ignored by product) and TradeState separately.
+    const productCloseStatusHit = firstNonNullishEntry([
       { source: "CardInfo.CloseStatus", value: cardInfo?.CloseStatus },
       { source: "OrderInfo.CloseStatus", value: orderInfo?.CloseStatus },
       { source: "CloseStatus", value: data.CloseStatus },
-      { source: "RtnValue.CloseStatus", value: rtnValue?.CloseStatus },
     ]);
-    if (closeStatusHit) {
-      const val = stringField(closeStatusHit.value);
+    if (productCloseStatusHit) {
+      const val = stringField(productCloseStatusHit.value);
       if (val && isSafeMaskedStatusScalar(val)) {
         fields.closeStatus = val;
-        fields.closeStatusSource = closeStatusHit.source;
-        hasLifecycleProvenance = true;
+        fields.closeStatusSource = productCloseStatusHit.source;
+      } else {
+        fields.closeStatus = "unrecognized";
+        fields.closeStatusSource = productCloseStatusHit.source;
       }
-    }
-
-    const tradeStateHit = firstNonNullishEntry([
-      { source: "OrderInfo.TradeState", value: orderInfo?.TradeState },
-      { source: "TradeState", value: data.TradeState },
-    ]);
-    if (tradeStateHit) {
-      const val = stringField(tradeStateHit.value);
-      if (val && isSafeMaskedStatusScalar(val)) {
-        fields.tradeState = val;
-        fields.tradeStateSource = tradeStateHit.source;
-        hasLifecycleProvenance = true;
+      hasLifecycleProvenance = true;
+    } else {
+      if (isNonNullish(rtnValue?.CloseStatus)) {
+        const val = stringField(rtnValue?.CloseStatus);
+        if (val && isSafeMaskedStatusScalar(val)) {
+          fields.closeStatus = val;
+          fields.closeStatusSource = "RtnValue.CloseStatus";
+          hasLifecycleProvenance = true;
+        }
+      }
+      const tradeStateHit = firstNonNullishEntry([
+        { source: "OrderInfo.TradeState", value: orderInfo?.TradeState },
+        { source: "TradeState", value: data.TradeState },
+      ]);
+      if (tradeStateHit) {
+        const val = stringField(tradeStateHit.value);
+        if (val && isSafeMaskedStatusScalar(val)) {
+          fields.tradeState = val;
+          fields.tradeStateSource = tradeStateHit.source;
+          hasLifecycleProvenance = true;
+        }
       }
     }
 
@@ -550,20 +561,18 @@ export function maskedResponseFields(
       }
     }
 
-    const refundAmountHit = firstNonNullishEntry([
-      { source: "OrderInfo.RefundAmount", value: orderInfo?.RefundAmount },
-      { source: "CardInfo.RefundAmount", value: cardInfo?.RefundAmount },
-      { source: "RefundAmount", value: data.RefundAmount },
-      { source: "OrderInfo.TotalAmount", value: orderInfo?.TotalAmount },
-      { source: "TotalAmount", value: data.TotalAmount },
-    ]);
-    if (refundAmountHit) {
-      fields.refundAmount = maskedNonNegativeInt(refundAmountHit.value);
-      fields.refundAmountSource = refundAmountHit.source;
-      hasLifecycleProvenance = true;
-    }
-
     if (hasLifecycleProvenance) {
+      const refundAmountHit = firstNonNullishEntry([
+        { source: "OrderInfo.RefundAmount", value: orderInfo?.RefundAmount },
+        { source: "CardInfo.RefundAmount", value: cardInfo?.RefundAmount },
+        { source: "RefundAmount", value: data.RefundAmount },
+        { source: "OrderInfo.TotalAmount", value: orderInfo?.TotalAmount },
+        { source: "TotalAmount", value: data.TotalAmount },
+      ]);
+      if (refundAmountHit) {
+        fields.refundAmount = maskedNonNegativeInt(refundAmountHit.value);
+        fields.refundAmountSource = refundAmountHit.source;
+      }
       fields.rtnValuePresent = rtnValue !== null;
     }
   }

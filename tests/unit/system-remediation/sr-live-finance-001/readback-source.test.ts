@@ -724,6 +724,41 @@ describe("DEV-FIX-C314F8B6B2595BE1 — Capture readback TradeStatus provenance",
     ).toContain("timeout_unresolved_contract_violation");
   });
 
+  it("records negative OrderInfo.TradeStatus with tradeStatusSource and evaluates as failed", async () => {
+    const mtn = deriveEcpayMerchantTradeNo(`pax:capture:${TIMEOUT_ORDER_ID}`);
+    const run = await runRecordedReadback([
+      {
+        RtnCode: 1,
+        MerchantTradeNo: mtn,
+        OrderInfo: { TradeStatus: -1 },
+      },
+    ]);
+    expect(run.results[0]).toEqual({
+      status: "failed",
+      error: "card_declined",
+      retryable: false,
+    });
+    expect(run.records[0]!.fields.tradeStatus).toBe("-1");
+    expect(run.records[0]!.fields.tradeStatusSource).toBe(
+      "OrderInfo.TradeStatus",
+    );
+
+    const okFailed = buildBaseReceipt("timeout");
+    makeTimeoutFailed(
+      okFailed,
+      [
+        makeBaseTimeoutCall(okFailed),
+        run.records[0] as unknown as Record<string, unknown>,
+      ],
+      1,
+    );
+    const okV = validatePaymentScenarioReceipt(okFailed, CURRENT_CANDIDATE_SHA);
+    expect(okV.rejectionCodes).toEqual([]);
+    expect(okV.missingEvidence).not.toContain(
+      "capture_readback_trade_status_source_unrecorded_by_masker",
+    );
+  });
+
   it("does not fall back to top-level TradeStatus when OrderInfo.TradeStatus is empty string", async () => {
     const mtn = deriveEcpayMerchantTradeNo(`pax:capture:${TIMEOUT_ORDER_ID}`);
     const run = await runRecordedReadback([
@@ -1257,6 +1292,126 @@ describe("DEV-FIX-C314F8B6B2595BE1 — Refund CreditDetail/QueryTrade provenance
     ).toBe(true);
   });
 
+  it("shadows TradeState when CardInfo.CloseStatus is empty string and rejects forged CLOSED claim", async () => {
+    const shadowedRun = await runRecordedRefund({
+      RtnCode: 1,
+      CardInfo: { CloseStatus: "" },
+      OrderInfo: { TradeState: "1" },
+    });
+    expect(shadowedRun.result).toEqual({ status: "unknown" });
+    expect(shadowedRun.records).toHaveLength(1);
+    expect(shadowedRun.records[0]!.fields).toMatchObject({
+      rtnValuePresent: false,
+      closeStatus: "unrecognized",
+      closeStatusSource: "CardInfo.CloseStatus",
+    });
+    expect(shadowedRun.records[0]!.fields.tradeState).toBeUndefined();
+    expect(shadowedRun.records[0]!.fields.tradeStateSource).toBeUndefined();
+
+    const bUnknown = buildBundle();
+    attachRefund(bUnknown, shadowedRun, {
+      classification: "stage_refund_not_supported_or_unconfirmed_in_stage",
+      httpStatus: 503,
+      dbStatus: "captured",
+      journal: "unknown",
+      errorCode: "payment_processing_pending",
+    });
+    const repUnknown = evaluateSrLiveFinanceEvidence(bUnknown, {
+      expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+    });
+    expect(repUnknown.offlineCorrelationPassed).toBe(true);
+    expect(repUnknown.missingEvidence).not.toContain(
+      "refund_query_trade_lifecycle_unrecorded_by_masker",
+    );
+
+    // Forged receipt claiming CLOSED + DoAction against the shadowed query must be rejected.
+    const bForged = buildBundle();
+    const sForged = bForged.scenarios[0]!;
+    const forgedRef = digest12(`forged-shadowed:${PRIMARY_ORDER_ID}`);
+    sForged.dualLedger.chargeRecord.status = "refunded";
+    sForged.dualLedger.billingPayment.status = "refunded";
+    (
+      sForged.dualLedger.chargeRecord as Record<string, unknown>
+    ).providerRefundRef_sha12 = forgedRef;
+    (
+      sForged.dualLedger.billingPayment as Record<string, unknown>
+    ).providerRefundRef_sha12 = forgedRef;
+    bForged.refundRecord = {
+      candidateSha: CURRENT_CANDIDATE_SHA,
+      orderId: PRIMARY_ORDER_ID,
+      paymentId: PRIMARY_PAYMENT_ID,
+      controllerEndpoint: REFUND_ENDPOINT,
+      refundIdempotencyKey: `pax:refund:${PRIMARY_ORDER_ID}`,
+      controllerHttpStatus: 201,
+      refundReplayHttpStatus: 201,
+      dbChargeStatusAfterRefund: "refunded",
+      dbBillingStatusAfterRefund: "refunded",
+      dbRefundJournalOutcome: "completed",
+      providerRefundRef_sha12: forgedRef,
+      errorCode: null,
+      classification: "stage_refund_succeeded_via_product_controller",
+    };
+    sForged.refund = {
+      classification: "stage_refund_succeeded_via_product_controller",
+      controllerEndpoint: REFUND_ENDPOINT,
+      controllerHttpStatus: 201,
+      postRefundDbStatus: "refunded",
+      queryTradeHttp: 200,
+      queryTradeRtnCode: 1,
+      queryTradeCloseStatus: "CLOSED",
+      doActionAttempted: true,
+      doActionHttp: 200,
+      doActionRtnCode: 1,
+      providerRefundRef_sha12: forgedRef,
+    };
+    sForged.steps = [
+      {
+        name: "09_refund_attempt",
+        status: "passed",
+        startedAt: "2026-12-13T00:00:01.000Z",
+        finishedAt: "2026-12-13T00:00:03.000Z",
+        outcome: {
+          controllerEndpoint: REFUND_ENDPOINT,
+          controllerHttpStatus: 201,
+          refundReplayHttpStatus: 201,
+          dbChargeStatusAfterRefund: "refunded",
+          dbBillingStatusAfterRefund: "refunded",
+          dbRefundJournalOutcome: "completed",
+          providerRefundRef_sha12: forgedRef,
+          errorCode: null,
+        },
+        error: null,
+      },
+    ];
+    sForged.calls = [
+      makeCaptureCall(sForged),
+      shadowedRun.records[0] as unknown as Record<string, unknown>,
+      {
+        step: "09_refund_attempt",
+        endpoint: "/1.0.0/Credit/DoAction",
+        host: new URL(ECPAY_STAGE_PAYMENT_BASE_URL).host,
+        startedAt: "2026-12-13T00:00:02.000Z",
+        durationMs: 10,
+        httpStatus: 200,
+        transCode: 1,
+        transMsg: null,
+        rtnCode: 1,
+        rtnMsg: "OK",
+        responseVerified: true,
+        fields: {
+          merchantTradeNo_sha12: sForged.paymentOutcome.merchantTradeNo_sha12,
+          tradeNo_sha12: sForged.paymentOutcome.tradeNo_sha12,
+        },
+        error: null,
+      },
+    ];
+    expect(
+      evaluateSrLiveFinanceEvidence(bForged, {
+        expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+      }).rejectionCodes,
+    ).toContain("pax_source_call_mismatch");
+  });
+
   it("keeps legacy refund query receipts without provenance flagged and rejects invalid provenance", () => {
     const legacy = buildBundle();
     const s = legacy.scenarios[0]!;
@@ -1388,6 +1543,10 @@ describe("DEV-FIX-C314F8B6B2595BE1 — Refund CreditDetail/QueryTrade provenance
         rtnValueCloseDataAmounts: "85",
       },
       { status: "Authorized", statusSource: "RtnValue.Status" },
+      { rtnValuePresent: false, status: "Authorized" },
+      { rtnValuePresent: false, Status: "Authorized" },
+      { rtnValuePresent: false, closeStatus: "1" },
+      { rtnValuePresent: false, CloseStatus: "1" },
     ];
     for (const fields of invalidSets) {
       const bad = structuredClone(legacy);
@@ -1622,6 +1781,31 @@ describe("DEV-FIX-C314F8B6B2595BE1 — Empty responses, leak scan, and findMissi
     expect(records[1]!.fields).toEqual({});
     expect(records[2]!.fields.tradeStatus).toBeUndefined();
     expect(records[2]!.fields.tradeStatusSource).toBeUndefined();
+
+    // CreditDetail/QueryTrade with only OrderInfo.TotalAmount (no query status)
+    // must not emit refundAmount, refundAmountSource, or rtnValuePresent.
+    const amountOnlyRecords: EcpayCallRecord[] = [];
+    const amountOnlyFetch = createRecordingFetch({
+      merchantId: MERCHANT_ID,
+      hashKey: HASH_KEY,
+      hashIv: HASH_IV,
+      redactor: new Redactor([MERCHANT_ID, HASH_KEY, HASH_IV]),
+      records: amountOnlyRecords,
+      currentStep: () => "amount-only-check",
+      transport: async () =>
+        makeSignedResponse(
+          { RtnCode: 1, OrderInfo: { TotalAmount: 100 } },
+          now,
+        ),
+    });
+    await amountOnlyFetch(
+      `${ECPAY_STAGE_PAYMENT_BASE_URL}/1.0.0/CreditDetail/QueryTrade`,
+      { method: "POST", body: "{}" },
+    );
+    expect(amountOnlyRecords[0]!.fields).toEqual({ totalAmount: "100" });
+    expect(amountOnlyRecords[0]!.fields.refundAmount).toBeUndefined();
+    expect(amountOnlyRecords[0]!.fields.refundAmountSource).toBeUndefined();
+    expect(amountOnlyRecords[0]!.fields.rtnValuePresent).toBeUndefined();
   });
 
   it("never leaks sensitive identifiers or card PAN in recorded provenance fields", async () => {

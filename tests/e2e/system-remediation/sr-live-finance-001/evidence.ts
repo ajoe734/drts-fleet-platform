@@ -2649,6 +2649,11 @@ function parseCreditLifecycleWithProvenance(
       return { kind: "invalid" };
     }
     statusVal = String(rawStatus).trim();
+  } else if (
+    hasOwnDefined(fields, "status") ||
+    hasOwnDefined(fields, "Status")
+  ) {
+    return { kind: "invalid" };
   }
 
   // Validate rtnValueAmount / rtnValueCloseData*
@@ -2742,6 +2747,11 @@ function parseCreditLifecycleWithProvenance(
       return { kind: "invalid" };
     }
     closeStatusVal = String(rawClose).trim();
+  } else if (
+    hasOwnDefined(fields, "closeStatus") ||
+    hasOwnDefined(fields, "CloseStatus")
+  ) {
+    return { kind: "invalid" };
   }
 
   // Validate tradeState / tradeStateSource
