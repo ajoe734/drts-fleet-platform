@@ -242,24 +242,31 @@ This producer only makes `UV-EXEC-029` _checkable_. It does not and cannot estab
 
 ### 8.2 隔離 PostgreSQL 七步急停與回退演練紀錄
 
-合併 `origin/dev`（`42c4ed865`）後執行命令：`UV_BOOKING_TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:32865/postgres" timeout 300s pnpm exec vitest run tests/integration/voice-customer-service/r03-kill-switch-drill.integration.test.ts tests/integration/voice-customer-service/r03-confirm-tx-dispatch.integration.test.ts`（環境：本機 Docker `postgis/postgis:16-3.4` 容器 `uv029-pg-1657947`，正式 migrations，日誌 `.local/uv-exec-029-dev-2/verify-pg-drill.log`；`r03-kill-switch-drill.integration.test.ts` `4/4`、`r03-confirm-tx-dispatch.integration.test.ts` `14/14`，合計 `18/18` 通過、`0` 略過；驗證結束後已停止並移除臨時容器 `uv029-pg-1657947`）。Hosted `ci-integ` 的 `VOICE-R03` 關卡於交接後執行。
+在隔離本機 Docker `postgis/postgis:16-3.4` 容器 `uv029-pg-sweep`（搭配臨時 `psql` shim 供 `operations/database/db-apply.sh` 執行正式 migrations；全部驗證完成後已停止並移除容器與 `/tmp/uv029-psql-shim`）依 CI 相同參數 `--no-file-parallelism --maxConcurrency=1` 執行完整隔離 PostgreSQL 回歸掃描，七步演練（`.local/uv-exec-029-dev-2/sweep-group-a.log`）筆數與時間如下；Hosted `ci-integ` 的 `VOICE-R03` 關卡於交接後執行。
 
 | 步驟                                | UTC 時間                   | `orders` | `succeededReceipts` | `dispatchWorkItems` | 說明                                                                                                                       |
 | ----------------------------------- | -------------------------- | -------: | ------------------: | ------------------: | -------------------------------------------------------------------------------------------------------------------------- |
-| `0_initial`                         | `2026-12-25T11:58:26.506Z` |        0 |                   0 |                   0 | 初始空白資料庫                                                                                                             |
-| `1_normal_booking_created`          | `2026-12-25T11:58:26.857Z` |        1 |                   1 |                   1 | 正常透過 `VoiceDomainToolPorts` 建單（並預先接受一筆 pending 命令供 Step 4）                                               |
-| `2_global_kill_switch_enabled`      | `2026-12-25T11:58:26.984Z` |        1 |                   1 |                   1 | 由實例 A 開啟全域急停                                                                                                      |
-| `3_new_mutations_rejected`          | `2026-12-25T11:58:27.362Z` |        1 |                   1 |                   1 | 拒絕 `create_booking`、`change_booking`、`execute_policy_refund`；同時確認取消／回撥／客訴建案與補件／退款人工審查仍可使用 |
-| `4_pending_command_completed`       | `2026-12-25T11:58:27.889Z` |        2 |                   2 |                   2 | 急停前已接受的待處理命令由正式 `VoiceCommandRunnerService` 完成                                                            |
-| `5_old_confirmation_replayed`       | `2026-12-25T11:58:27.901Z` |        2 |                   2 |                   2 | 重送 Step 1 舊確認回傳原收據，未產生第二筆訂單                                                                             |
-| `6_global_kill_switch_cleared_by_b` | `2026-12-25T11:58:27.905Z` |        2 |                   2 |                   2 | 由實例 B 解除全域急停                                                                                                      |
-| `7_booking_resumed_on_a`            | `2026-12-25T11:58:28.027Z` |        3 |                   3 |                   3 | 實例 A 無重啟立即恢復建單                                                                                                  |
+| `0_initial`                         | `2026-12-25T13:25:24.629Z` |        0 |                   0 |                   0 | 初始空白資料庫                                                                                                             |
+| `1_normal_booking_created`          | `2026-12-25T13:25:24.781Z` |        1 |                   1 |                   1 | 正常透過 `VoiceDomainToolPorts` 建單（並預先接受一筆 pending 命令供 Step 4）                                               |
+| `2_global_kill_switch_enabled`      | `2026-12-25T13:25:24.832Z` |        1 |                   1 |                   1 | 由實例 A 開啟全域急停                                                                                                      |
+| `3_new_mutations_rejected`          | `2026-12-25T13:25:25.000Z` |        1 |                   1 |                   1 | 拒絕 `create_booking`、`change_booking`、`execute_policy_refund`；同時確認取消／回撥／客訴建案與補件／退款人工審查仍可使用 |
+| `4_pending_command_completed`       | `2026-12-25T13:25:25.273Z` |        2 |                   2 |                   2 | 急停前已接受的待處理命令由正式 `VoiceCommandRunnerService` 完成                                                            |
+| `5_old_confirmation_replayed`       | `2026-12-25T13:25:25.279Z` |        2 |                   2 |                   2 | 重送 Step 1 舊確認回傳原收據，未產生第二筆訂單                                                                             |
+| `6_global_kill_switch_cleared_by_b` | `2026-12-25T13:25:25.282Z` |        2 |                   2 |                   2 | 由實例 B 解除全域急停                                                                                                      |
+| `7_booking_resumed_on_a`            | `2026-12-25T13:25:25.360Z` |        3 |                   3 |                   3 | 實例 A 無重啟立即恢復建單                                                                                                  |
+
+完整隔離 PostgreSQL 掃描結果（`--no-file-parallelism --maxConcurrency=1`，**零項急停相關失敗**）：
+
+- **Group A — `tests/integration/voice-customer-service/*r03-*.integration.test.ts`（23 檔）**：`.local/uv-exec-029-dev-2/sweep-group-a.json`（`451` passed、`3` failed、`4` skipped）。其中 `21` 檔全數通過且零略過，包含 `r03-kill-switch-drill`（`4/4`）、`r03-confirm-tx-dispatch`（`14/14`）、`r03-prepare-booking-task-binding-20261216`（`14/14`；其確認決定未觸發急停阻擋）、`r03-handoff-enqueue-atomicity-20261217`（`12/12`）、`w7-r03-handoff-pending-proof`（`16/16`）等。非通過項目皆為既有的 hosted CI 守衛（未改動）：`w7-r03-journey-geo.integration.test.ts`（`22` 過、`3` 敗，皆拋出第 830 行 `Refund PostgreSQL probes require GitHub-hosted execution`）與 `w7-r03-rebook.integration.test.ts`（`4` 略過，`GITHUB_ACTIONS !== "true"`）。
+- **Group B — 同目錄非 `r03` 整合測試（4 檔）**：`.local/uv-exec-029-dev-2/sweep-group-b.json`（`56/56` passed、`0` failed、`0` skipped）— `compose`（`3/3`）、`confirm-repeat-after-commit`（`25/25`）、`dbqa-v0147`（`5/5`）、`wait-replacement-reply-lost`（`23/23`）。
+- **Group C — 頂層語音整合測試（2 檔）**：`.local/uv-exec-029-dev-2/sweep-group-c.json`（`47/47` passed、`0` failed、`0` skipped）— `unattended-voice-postgres`（`32/32`）、`uv-exec-015.integration`（`15/15`）。
+- **Group D — 語音確認相關 `tests/unit/**/\*.postgres.test.ts`（5 檔）**：`.local/uv-exec-029-dev-2/sweep-group-d.json`（`114/114` passed、`0` failed、`0`skipped）—`voice-confirm-lost-evidence-20261224/api-evidence`（`7/7`）、`voice-confirm-reject-misheard-20261223/api-evidence`（`50/50`）、`voice-location-select-missed-20261223/missed-select`（`45/45`）、`voice-readback-length-20261224/readback`（`6/6`）、`voice-silent-call-guard-20261224/api-evidence`（`6/6`）。
 
 ### 8.3 `VoiceConfirmationService` 直接建構測試與範圍狀態
 
-正式模組 `VoiceBookingModule` 透過 `@Inject(VoicePolicyService)` 強制注入 `VoicePolicyService`（缺失時 `NestFactory.createApplicationContext` 拒絕啟動；執行期缺失亦 fail-closed）。既有真實 PostgreSQL 整合測試（含未修改的 `w7-journey-geo/postgres-harness.ts`）直接相容。
+正式模組 `VoiceBookingModule` 透過 `@Inject(VoicePolicyService)` 強制注入 `VoicePolicyService`（缺失時 `NestFactory.createApplicationContext` 拒絕啟動；執行期缺失亦 fail-closed）。既有真實 PostgreSQL 整合測試（含未修改的 `w7-journey-geo/postgres-harness.ts` 與 `w7-rebook/replacement-fault-observation.ts`）直接相容。
 
-前輪請求擴充的 9 個記憶體 mock 測試／fixture 檔案皆已納入 `write_scopes`，在不放寬正式 fail-closed 規則的前提下補齊 `admin.feature_flags`、`voice.line_binding` 與 `lineBindingId`／`brandId` mock 資料並全數通過（`12/12` 檔案、`1429/1429` 案例通過，日誌 `.local/uv-exec-029-dev-2/verify-9-files.log`）：
+納入 `write_scopes` 的 10 個記憶體 mock 測試／fixture 檔案已全數在不放寬正式 fail-closed 規則與斷言的前提下補齊 `admin.feature_flags`、`voice.line_binding` 與 `lineBindingId`／`brandId` mock 資料並通過：
 
 1. `tests/unit/voice-confirmation-readback-wiring-20261209/main-confirmation-readback-wiring.test.ts`
 2. `tests/unit/voice-customer-service/confirm.test.ts`
@@ -270,12 +277,13 @@ This producer only makes `UV-EXEC-029` _checkable_. It does not and cannot estab
 7. `tests/unit/voice-w7-provider-recovery-20261212/recovery.test.ts`
 8. `tests/unit/voice-w7-rebook-preflight-20261212/fixture.ts`
 9. `tests/unit/voice-w7-sip-replay-prep/seams.ts`
+10. `tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts`（`45/45` passed、`0` failed、`0` skipped；保留 `tracking.query` 僅 `["BEGIN", "COMMIT"]`、`pool.query` 次數、`ROLLBACK` 為最後一筆與 `INSERT INTO voice.command_receipt` 故障注入斷言）
 
-隨後執行完整 272 支非 PostgreSQL 語音單元測試掃描（`.local/uv-exec-029-dev-2/verify-full-voice-unit.log`：`260` 過、`5` 略過、`7` 敗）及 4 支 `tests/e2e/voice-audio/api-db/*.test.ts` 離線測試（`336/336` 過），僅剩 1 支範圍外記憶體 mock 測試因本卡 fail-closed 急停檢查而失敗，另透過 `--scope` blocker 請求擴充寫入範圍（不放寬正式規則）：
+核心與非語音確認服務呼叫端回歸驗證：
 
-- `tests/unit/voice-w7-rebook-pg-20261212/replacement-fault-observation.test.ts`（`24` 敗：`findSessionById` 缺 `lineBindingId` 且 `client().query` 對 `voice.line_binding`／`admin.feature_flags` 回傳空列，導致 `checkConfirmationKillSwitch` fail-closed）。
-
-其餘 6 支與本卡急停改動無關：4 支證據驗證測試因工作樹與主目錄 `node_modules` 皆缺 `ajv/dist/2020`（`reconcile.test.ts`、`callback-due-evidence.test.ts`、`coverage.test.ts`、`callback-null-deadline-verifier-bridge.test.ts`）；1 支並行負載逾時單跑已通過（`callback-null-deadline.test.tsx`，`2/2`）；1 支受 shell `umask 0077` 影響、`umask 0022` 已通過（`uv-ci-dependency-archive-compat.test.ts`，`9/9`）。
+- 6 支核心範圍內單元測試：`.local/uv-exec-029-dev-2/verify-core-unit.json`（`161/161` passed、`0` failed、`0` skipped）— `uv-exec-015`（`18`）、`uv-exec-021`（`25`）、`uv-exec-022`（`42`）、`kill-switch-commit-gate`（`31`）、`uv-pbx-004-admission-kill-switch`（`41`）、`voice-governance-api`（`4`）。
+- 24 支非語音／跨模組確認服務呼叫端測試（含 `uv-exec-014` `73/73`、`uv-exec-020` `10/10`、`audit-voice-application-regression-20261018` 10 檔、`callcenter-ai-assist-20261111` 7 檔、`api-receipt` `58/58`、`change-missing-qualification` `27/27`、`f02-confirmation-readback-wiring` `5/5`、`confirm-utterance-evidence` `143/143`、`replacement-fault-observation` `45/45`）：`.local/uv-exec-029-dev-2/verify-non-voice-unit.json`（`549` passed、`0` failed、`6` skipped；僅 hosted-only `callcenter-ai-assist-20261111/assist-postgres.hosted.test.ts` 略過 `6`）。
+- 前輪 272 支非 PostgreSQL 語音單元測試掃描（`.local/uv-exec-029-dev-2/verify-full-voice-unit.log`）之其餘 6 項皆與急停無關：4 支證據驗證測試因本機缺 `ajv/dist/2020`（`reconcile.test.ts`、`callback-due-evidence.test.ts`、`coverage.test.ts`、`callback-null-deadline-verifier-bridge.test.ts`）；1 支並行負載逾時單跑已過（`callback-null-deadline.test.tsx`，`2/2`）；1 支受 shell `umask 0077` 影響、`umask 0022` 已過（`uv-ci-dependency-archive-compat.test.ts`，`9/9`）。
 
 ### 8.4 接回位置
 
