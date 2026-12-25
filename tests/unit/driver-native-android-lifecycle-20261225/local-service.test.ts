@@ -1752,6 +1752,34 @@ describe("run-emulator.sh", () => {
     );
   });
 
+  it("receives what the emulator sends to port 443, and undoes that", () => {
+    const { status, calls, directory } = run(
+      `start_service
+      wait
+      start_service
+      wait
+      stop
+      stop`,
+      {
+        node: 'echo "${DRIVER_ANDROID_TLS_PORT:-443} $DRIVER_ANDROID_CONTROL_PORT" >> "$HOME/ports"',
+      },
+    );
+    expect(status).toBe(0);
+    const starts = readFileSync(path.join(directory, "ports"), "utf8")
+      .trim()
+      .split("\n");
+    expect(starts).toHaveLength(2);
+    expect(new Set(starts).size).toBe(1);
+    const [port, control] = starts[0]!.split(" ");
+    expect(control).not.toBe(port);
+    const rule = (change: string) =>
+      `sudo iptables -w -t nat ${change} OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-ports ${port}`;
+    expect(calls.filter((call) => call.startsWith("sudo "))).toEqual([
+      rule("-I"),
+      rule("-D"),
+    ]);
+  });
+
   it("has steps for every scenario, and a screen for every mark", () => {
     const functions = [...script.matchAll(/^scenario_(\w+)\(\)/gm)].map(
       ([, name]) => name!,

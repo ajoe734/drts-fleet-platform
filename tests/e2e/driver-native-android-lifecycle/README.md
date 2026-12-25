@@ -89,8 +89,8 @@ recording time as the driver's position whatever arrives later. The receipt coun
 Open a pull request that touches one of the workflow's paths. The job uses GitHub's standard `ubuntu-24.04` runner,
 which is free only for a public repository, so it is skipped if this one becomes private.
 
-On your own Linux machine with KVM, Java 17 and the Android SDK (this changes the lowest port an ordinary user may open;
-`stop` restores it):
+On your own Linux machine with KVM, Java 17 and the Android SDK (this redirects port 443 of the machine's loopback
+address to the simulated service; `stop` ends that):
 
 ```bash
 export DRIVER_ANDROID_ALLOW_LOCAL=1 ANDROID_HOME=~/Android/Sdk

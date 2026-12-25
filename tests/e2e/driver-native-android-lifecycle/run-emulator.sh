@@ -11,8 +11,8 @@
 # The emulator, its certificates and that check are the passenger App's, loaded
 # from tests/e2e/pax-native-android-return/run-emulator.sh.
 #
-# It opens port 443 to ordinary users and starts an emulator, so it only runs on
-# a GitHub runner unless told otherwise.
+# It redirects port 443 of this machine's loopback address and starts an
+# emulator, so it only runs on a GitHub runner unless told otherwise.
 set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${DRIVER_ANDROID_ALLOW_LOCAL:-}" != 1 ]]; then
@@ -35,7 +35,9 @@ PHONE_FILES=/data/local/tmp/driver
 API=https://api.driver-android.test
 QUEUE=drts-driver-location-queue.db
 
-export DRIVER_ANDROID_CONTROL_PORT=3912
+# redirect_port_443 sends what the emulator asks of port 443 to this one.
+export DRIVER_ANDROID_TLS_PORT="$PAX_IOS_TLS_PORT"
+export DRIVER_ANDROID_CONTROL_PORT=3913
 export DRIVER_ANDROID_TLS_CERT="$WORK/tls/app-server.pem"
 export DRIVER_ANDROID_TLS_KEY="$WORK/tls/app-server.key"
 CONTROL="http://127.0.0.1:$DRIVER_ANDROID_CONTROL_PORT"
@@ -47,13 +49,15 @@ LONGEST_RETRY=420
 # ---------------------------------------------------------------- start and build
 
 start_service() {
-  if [[ ! -f "$WORK/port-start" ]]; then
-    sysctl -n net.ipv4.ip_unprivileged_port_start > "$WORK/port-start"
+  # `stop` of the passenger script undoes this when it finds that file.
+  if [[ ! -f "$WORK/port-443-redirected" ]]; then
+    redirect_port_443 -I
+    touch "$WORK/port-443-redirected"
   fi
-  sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
   nohup node "$SERVICE" serve > "$OUT/service.log" 2>&1 < /dev/null &
   echo $! > "$WORK/service.pid"
-  wait_for "local service" 30 curl --fail --silent "$CONTROL/health"
+  wait_for "local service" 30 curl --fail --silent "$CONTROL/health" ||
+    { tail -n 30 "$OUT/service.log"; return 1; }
 }
 
 prepare_phone() {
