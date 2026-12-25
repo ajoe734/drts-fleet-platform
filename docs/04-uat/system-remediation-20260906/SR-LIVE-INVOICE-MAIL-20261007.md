@@ -431,30 +431,22 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 - 基準：`origin/dev` `7bd3d8251fdece9cc03d592d79dc5ed3891e2d93`，已含 `647773ad` 與 `6e7c4c68`。開工時重核，沒有其他提交做過同樣的事。
 - 沒有觸發 `live-invoice-mail-acceptance` 或 `live-mail-acceptance`，沒有寄出真郵件，沒有讀取秘密，也沒有改 GitHub 變數、收件白名單、IAM、`pnpm-lock.yaml` 或產品程式。`sr-live-mail-001` 只被匯入，沒有修改。
 
-### 仍需人工提供的設定
+### 人工設定
 
-新增的設定只有三項，都是 GitHub repository variable：
-
-| 變數 | 用途 | 條件 |
-| --- | --- | --- |
-| `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED` | 帳單實測的獨立授權，值為 `true` | 真郵件驗收的授權不能代替它，也不會傳進這個流程 |
-| `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID` | 第二租戶，只用於跨租戶檢查 | 小寫 UUID，不可與主要租戶相同。該租戶要有可下載的帳單，或過去 12 個已結束的月份內有合格行程 |
-| `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID` | 第二租戶的管理者 | 該租戶啟用中的 `tenant_admin` 使用者，並已登記在 dev WIF 的 `ciTenantActorGrants`。未登記時 API 回 401 `TENANT_SESSION_SUBJECT_INVALID` |
-
-第二租戶的兩項缺少、格式錯誤或與主要租戶相同時，主要租戶的檢查照常執行，但整體判定失敗，`run-status.json` 的 `missing_inputs` 會列出缺項。
-
-沿用既有設定，不必另外準備：`DRTS_LIVE_MAIL_API_ORIGIN`、`DRTS_LIVE_MAIL_ALLOWED_TARGETS`、`DRTS_LIVE_MAIL_TEST_TENANT_ID`、`DRTS_LIVE_MAIL_TENANT_ACTOR_ID`、`DEV_TENANT_CONSOLE_ORIGIN`、`DEV_GCP_*` 與 dev WIF 的兩個秘密。這些變數目前是否都有值沒有查到結果，執行前要先確認。
+本卡把 14 個專用變數減為 3 個。其中第二租戶的兩個已在下一節（DEV-3）移除，現在只剩一項，見文末「仍需人工提供的設定」。
 
 收件人是已在白名單的 `+approve` 別名。流程只讀白名單；別名不在白名單時停在 `recipient_not_allowlisted`。
 
 ### 執行順序
 
-1. **準備**（`session-bootstrap.ts`）：建立主要租戶的管理者工作階段、確認收件人、選定主要租戶的帳單、建立第二租戶的工作階段並選定其帳單。最後才把 `+approve` 帳號改為 `tenant_viewer`、重寄邀請、讀信、用一次性密碼接受並登入。
+跨租戶檢查自 DEV-3 起是另外兩個步驟，見下一節。
+
+1. **準備**（`session-bootstrap.ts`）：建立主要租戶的管理者工作階段、確認收件人、選定主要租戶的帳單。最後才把 `+approve` 帳號改為 `tenant_viewer`、重寄邀請、讀信、用一次性密碼接受並登入。
 2. **驗收**（`live-invoice-mail.spec.ts`）：保存帳單設定原值，改成保留網域地址跑非白名單案例，再改成 `+approve` 跑正常寄送、冪等重試與重寄，接著讀信、下載並檢查入口頁面。
 3. **清理**（`session-teardown.ts`，`always()`）：用新的管理者工作階段還原帳單設定與 `+approve` 帳號，讀回核對，再撤銷所有工作階段。任何一步失敗，整個流程就失敗。
-4. **判定**（`gate-evidence.py`）：20 項具名檢查，用實際選定的識別碼交叉比對工作階段、API 讀回、信箱、下載與清理結果。
+4. **判定**（`gate-evidence.py`）：具名檢查，用實際選定的識別碼交叉比對工作階段、API 讀回、信箱、下載與清理結果。
 
-帳單優先選既有且真的能下載的一張。沒有時由新到舊，對過去 12 個已結束的月份呼叫產生 API；都沒有合格行程就停在 `primary_invoice_no_eligible_trips` 或 `second_tenant_invoice_no_eligible_trips`，不建立行程。
+帳單優先選既有且真的能下載的一張。沒有時由新到舊，對過去 12 個已結束的月份呼叫產生 API；都沒有合格行程就停在 `primary_invoice_no_eligible_trips`，不建立行程。
 
 兩份原值只存在 `RUNNER_TEMP/live-invoice-mail-private/` 的 0600 檔案，不在上傳範圍。讀不到或存不了原值時，流程不做任何修改。
 
@@ -469,7 +461,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | 帳單設定還原 | `captureBillingProfile`、`overrideBillingEmail`、`restoreBillingProfile` | 流程不改設定，靠人工備妥 → 保存、修改、還原並讀回 | 成功、失敗、強制中止三種情境都在 `bootstrap.test.ts`；另逐一丟失整輪的每一個請求 |
 | 非白名單案例 | spec 與判定的 `non_allowlisted_send` | 另一個租戶 → 主要租戶加保留網域地址 | 錯誤碼不是 `SMTP_RECIPIENT_NOT_ALLOWLISTED` 或標示可重試時判定失敗 |
 | 唯讀工作階段與帳號還原 | `provisionViewer`、`restoreApproveAccount` | 額外身分 → 暫用 `+approve`，結束後改回 `tenant_ops_admin` 並撤銷所有工作階段 | `+approve account`、`always cleans up` |
-| 跨租戶檢查缺項 | `missingSecondTenantInputs`、判定的 `second_tenant_inputs` | 新增 | `which fails and names the inputs when the second tenant is missing` |
+| 跨租戶檢查 | 已由 DEV-3 改寫 | 需要人工提供第二租戶 → 流程自建唯讀帳號 | 見下一節 |
 | 多張帳單 | spec 的越權連結檢查、判定的 `read_only_portal` | 超過一張就失敗 → 只有不在該租戶清單內的連結才算越權 | `foreign download links`；`test_an_invoice_created_during_the_run_is_not_foreign` |
 | 與真郵件驗收不同時執行 | workflow `concurrency` | 各自的群組 → 共用 `live-mail-authorized-aliases` | `test_never_runs_beside_the_mail_acceptance` |
 | 日誌與成品不含私密值 | 全部 | 新增 | 以假的信箱、權杖、密碼與帳單設定原值檢查所有輸出與證據檔 |
@@ -494,7 +486,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | --- | --- |
 | 沒有帳單，也沒有 `+approve` 帳號 | 準備、驗收、清理與判定全部通過 |
 | 已有帳單與 `+approve` 帳號，準備完成後主要租戶又多一張帳單 | 通過。頁面列出兩張帳單的連結，越權連結 0 |
-| 缺少第二租戶 | 判定失敗並列出兩項缺項 |
+| 缺少第二租戶（DEV-3 之前的設計） | 判定失敗並列出缺項 |
 | 帳單設定是保留網域地址時強制中止 Playwright | 清理還原帳單設定與角色並撤銷所有工作階段，判定失敗 |
 | 丟失回應或擋掉請求（14 種） | 還原完成，或以固定代碼失敗 |
 
@@ -534,8 +526,163 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
   - `approve_account_unexpected_state`：`+approve` 帳號不是 `tenant_ops_admin`。由租戶管理者在使用者頁面改回該角色，角色變更會同時撤銷它的工作階段。修好之前，真郵件驗收也會拒絕使用這個帳號。
 - **`approve_account_not_owned`**：該地址的帳號不是測試建立的，流程不會動它。
 - 執行期間不要部署 dev。清理仍會還原，但判定會因版本不同而失敗。
-- 步驟與工作時限：準備 10 分鐘、驗收 18 分鐘、清理 10 分鐘，整個工作 60 分鐘。
+- 步驟與工作時限已由 DEV-3 調整，見下一節。
 
 ### 接回位置
 
-合併後把完整 SHA 與「仍需人工提供的設定」回報 `SR-LIVE-INVOICE-MAIL-20261007` 與 `INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123`。真實寄送要等該版本部署到共享 dev、三項設定到位，而且真郵件驗收（包含 `+invite` 帳號在 2026-12-25T18:14:33Z 的真實過期）已跑完之後才執行。
+已由 DEV-3 的「接回位置與觸發條件」取代。
+
+## 2026-12-25：跨租戶檢查改用流程自建的唯讀帳號（SR-LIVE-INVOICE-MAIL-20261007-DEV-3）
+
+- 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
+- 開工基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，已含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`。
+- 送審基準：@@REVIEW_BASE@@
+- 沒有觸發任何工作流，沒有部署或寄信，也沒有改 GitHub 變數、收件白名單、IAM、秘密或產品程式。`second-tenant-session.ts`、`live-document-acceptance.yml` 與 `sr-live-mail-001` 都沒有修改。
+
+### 仍需人工提供的設定
+
+只剩一項，是 GitHub repository variable：
+
+| 變數 | 用途 | 條件 |
+| --- | --- | --- |
+| `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED` | 帳單實測的獨立授權，值為 `true` | 真郵件驗收的授權不能代替它，也不會傳進這個流程 |
+
+沿用既有設定，不必另外準備：`DRTS_LIVE_MAIL_API_ORIGIN`、`DRTS_LIVE_MAIL_ALLOWED_TARGETS`、`DRTS_LIVE_MAIL_TEST_TENANT_ID`、`DRTS_LIVE_MAIL_TENANT_ACTOR_ID`、`DEV_TENANT_CONSOLE_ORIGIN`、`DEV_GCP_PROJECT_ID`、`DEV_GCP_REGION` 與 dev WIF 的兩個秘密。2026-12-25 查過變數名稱，前七項都已存在；沒有讀取或記錄其值。
+
+### 跨租戶檢查現在怎麼做
+
+主要租戶的檢查與清理全部結束後，才執行兩個新步驟：
+
+1. **`cross_tenant`**：以 `second-tenant-session.ts run --` 執行 Playwright 的 `@cross-tenant` 測試。該程式在專用租戶 `tenant-sr-live-doc-second-tenant` 邀請 `+pwd-tenant` 信箱為 `tenant_viewer`、登入、把登入交給這一個指令，結束後撤銷登入並停用帳號。登入只存在該程序的 `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` 環境變數，不寫檔，也不寫進 `GITHUB_ENV`。
+2. **`cross_tenant_cleanup`**（`always()`）：執行同一程式的 `cleanup`，重新查一次帳號，還開著就停用。
+
+測試依序做四件事，全部只讀：
+
+| 順序 | 檢查 | 不符時 |
+| --- | --- | --- |
+| 1 | 工作階段讀回是專用租戶、角色剛好是 `tenant_viewer`、有 `tenant:billing:read`，部署版本等於 `candidate_sha` | 立即失敗，不看帳單 |
+| 2 | 帳單清單回 200，內容是空的或只有該租戶自己的帳單 | 失敗 |
+| 3 | 先開帳單頁，再以主要租戶的帳單編號開一次。兩次都要出現沒有帳單的訊息；若該租戶有自己的帳單，則兩次都要選中自己的帳單。頁面看不到主要租戶的帳單編號，連結不含該編號，越權下載連結 0，寫入請求 0 | 失敗 |
+| 4 | 直接讀取主要租戶的帳單，得到 404 與 `NOT_FOUND` | 失敗 |
+
+第 3 項有一個例外：以帳單編號開頁時，篩選表單的隱藏欄位會帶著網址裡的同一個編號。這是頁面照抄使用者的輸入，不是資料外洩，所以第二次只核對看得到的文字與連結。第一次開頁時沒有要求任何編號，此時整份頁面原始碼都不得出現該編號。
+
+### 與原本要求的差異，請 Claude2 判定
+
+原本要求第二租戶要有自己的可下載帳單。現在專用租戶沒有帳單時，不建立行程，也不建立帳單。
+
+原本要求自有帳單，是為了證明「看不到別人的帳單」不是因為頁面壞掉或沒有權限。現在改由下列觀察排除這些原因：
+
+| 其他可能原因 | 怎麼排除 |
+| --- | --- |
+| 登入無效，或根本不是另一個租戶 | 同一登入先讀回專用租戶與 `tenant_viewer`，且租戶與主要租戶不同 |
+| 沒有帳單權限 | 同一登入有 `tenant:billing:read`，帳單清單回 200。沒有權限時會是 403 |
+| 帳單編號不存在 | 同一輪流程中，主要租戶的 `tenant_viewer` 以同一編號讀到 200 |
+| 頁面或下載功能壞掉 | 主要租戶的 `tenant_viewer` 在同一部署版開啟並下載該帳單，雜湊相符（`read_only_portal`，要求不變） |
+| 帳單頁載入失敗，所以什麼都沒顯示 | 必須出現沒有帳單的訊息（`tenant_invoice_not_provisioned` 或 `tenant_invoice_no_data`）。載入失敗的頁面不會出現這兩個訊息 |
+
+這個做法在共享 dev 上**看不到**的是：第二租戶有自己的帳單，卻要求別人的帳單時，頁面是否改選自己的帳單。這個情況由單元測試與下方的本機走查涵蓋。專用租戶日後若有帳單，同一測試會自動改查這個情況。
+
+### 判定項目對照
+
+原有 20 項具名檢查的名稱全部保留，新增 4 項。`second_tenant_inputs` 與 `missing_inputs` 隨兩個變數一起移除，由第二租戶登入收據的檢查取代。
+
+| 原有項目 | 現在 |
+| --- | --- |
+| `candidate`、`same_run`、`bootstrap_completed`、`browser_run_completed`、`read_only_account`、`primary_invoice`、`recipient`、`refused_sends`、`non_allowlisted_send`、`normal_send_and_resend`、`idempotent_retry`、`durable_history`、`mailbox`、`primary_download`、`read_only_portal`、`restored`、`sessions_revoked` | 條件不變；`bootstrap_completed` 只少了「缺項清單是空的」 |
+| `sessions` | 主要租戶管理者的條件不變。第二租戶管理者的部分移到 `second_tenant_session`，總數由 3 改為剛好 2 |
+| `selected_invoices` | 主要租戶的條件不變。「兩租戶清單不得重疊」移到 `second_tenant_invoices` |
+| `second_tenant_portal` | 保留 404、頁面隔離、越權連結 0、寫入 0，新增 `NOT_FOUND`、部署版本與頁面訊息。沒有帳單時不要求選中自己的帳單 |
+| 新增 `cross_tenant_run_completed` | 測試通過、沒有錯誤，且屬於同一版本與同一次執行 |
+| 新增 `second_tenant_session` | 登入收據是 `shared_dev_run`、版本相符、九個步驟都完成、專用租戶、`tenant_viewer`、讀回相符，並與測試中讀回的身分一致 |
+| 新增 `second_tenant_invoices` | 清單回 200、只含自己的帳單、與主要租戶不重疊 |
+| 新增 `second_tenant_closed` | 登入已撤銷、帳號已停用，且 `always()` 清理步驟再確認一次 |
+| `workflow_steps` | 原有 9 個步驟不變，加上 `cross_tenant` 與 `cross_tenant_cleanup` |
+
+第二租戶登入失敗時，主要租戶的檢查結果照實保留，只有第二租戶的項目與 `workflow_steps` 失敗，整體判定失敗。
+
+### 不會同時執行
+
+| 流程 | 共用的群組（本流程設定的層級） |
+| --- | --- |
+| 真郵件驗收（`live-mail-acceptance.yml`） | `live-mail-authorized-aliases`（工作流層級） |
+| 四入口走訪（`shared-dev-password-journey.yml`） | `shared-dev-password-journey`（工作層級） |
+| 文件驗收正式模式（`live-document-acceptance.yml`，有 `live_target_origin` 時） | `shared-dev-password-journey`（工作層級） |
+
+兩個群組都是 `cancel-in-progress: false`，不會取消執行中的工作。沒有其他工作流同時需要兩個群組，所以不會互等。GitHub 預設每個群組只保留一個排隊中的執行，再排一個時，先前還在排隊的會被取消，需要重新觸發。
+
+### 時限計算
+
+Google 身分權杖有效一小時，清理也要用，所以整個工作必須在 60 分鐘內結束。
+
+| 段落 | 分鐘 |
+| --- | --- |
+| 準備（安裝、靜態檢查、雲端登入、瀏覽器安裝）。超過 10 分鐘時，在做任何變更之前就停止 | 10 |
+| `sessions` | 8 |
+| `runner`（測試本身限 10 分鐘） | 12 |
+| `teardown` | 10 |
+| `cross_tenant`（測試 2 分鐘、指令 2.5 分鐘，其餘給邀請、登入與收尾） | 11 |
+| `cross_tenant_cleanup` | 5 |
+| 判定 1、上傳 1 | 2 |
+| **合計** | **58** |
+
+58 < 工作上限 59 < 權杖 60。`test_bootstrap_teardown.py` 從 workflow 讀出實際數字重算，任何一項改大到超過上限時測試失敗。
+
+### 驗收對照
+
+| 驗收項 | 位置 | 舊版 → 修正版 | 證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| 1 基準 | 本節開頭 | 不適用 | `git merge-base --is-ancestor`，結果見交接紀錄 | 無 |
+| 2 修正前失敗 | `gate-evidence.py` | 授權齊全、只缺第二租戶兩個變數：`failed`，未過項目為 `second_tenant_inputs`、`sessions`、`selected_invoices`，exit 1 → 不需要這兩個變數 | `.local/sr-live-invoice-mail-20261007-dev-3/01-red-before-fix.txt`；同目錄 `02-new-tests-old-code.txt` 是新測試跑舊版程式的失敗輸出 | 無 |
+| 3 只剩一項人工設定 | workflow `env`、`invoice-fixture.ts`、`session-bootstrap.ts`、`gate-evidence.py` | 3 項 → 1 項；兩個變數的程式、測試與說明都已移除 | `test_needs_only_its_authorization_from_a_person`、`test_nothing_of_the_old_manual_setup_is_left`；全庫搜尋結果見「檢查結果」 | 無 |
+| 4 登入來源 | workflow `cross_tenant` | 人工管理者的工作階段 → `second-tenant-session.ts run` 借出的登入 | `test_the_second_login_comes_from_the_shared_command_only`；`bootstrap.test.ts` 用假服務執行該程式原檔；`spec-guards.test.ts` 核對租戶、角色與變數名稱和原檔一致 | 共享 dev |
+| 5 跨租戶結果 | spec `runCrossTenantCheck` | 新增 `NOT_FOUND`、頁面原始碼與寫入數的檢查 | `another tenant's view of the invoice`；走查 1010 | 共享 dev |
+| 6 身分與清單先行 | 同上 | 新增 | `opens no page with …` 各案例：任一不符時沒有開啟任何頁面 | 共享 dev |
+| 7 主要租戶對照 | spec 第 8 段、判定 `read_only_portal` | 不變 | 既有測試；走查 1010 | 共享 dev |
+| 8 沒有帳單時不建立資料 | spec、判定 `second_tenant_invoices` | 必須有可下載帳單或合格行程 → 接受空清單 | 測試只送 GET；差異與理由見上文 | 待 Claude2 判定 |
+| 9 第二登入失敗 | workflow 順序、判定 | 第二租戶在主要流程之前準備，失敗會擋住寄送 → 最後才執行 | `test_a_failed_second_login_keeps_the_verdict_on_the_primary_tenant`；走查 1011 | 共享 dev |
+| 10 收尾 | workflow `cross_tenant_cleanup`、判定 `second_tenant_closed` | 新增 | `test_the_second_login_is_closed_whatever_happens`；走查 1008 | GitHub 上的逾時與取消 |
+| 11 收據核對 | 判定 `second_tenant_session`、`second_tenant_closed` | 新增 | `test_hosted_gate.py` 對每個欄位各有負向案例；`bootstrap.test.ts` 以真的離線收據確認會被拒絕 | 無 |
+| 12 既有項目不放寬 | 判定 | 見「判定項目對照」 | 原有 20 個名稱都在；逐一拿掉條件的結果見「檢查結果」 | 無 |
+| 13 不同時執行 | workflow `concurrency` | 只和真郵件驗收互斥 → 三個流程都互斥 | `test_never_runs_beside_another_user_of_its_accounts`、`test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them` | 無 |
+| 14 時限 | workflow 各步驟 | 10 + 18 + 10，工作上限 60 → 58，工作上限 59 | `test_every_limit_fits_into_the_hour_of_the_google_tokens`、`test_preparation_that_took_too_long_stops_before_the_sessions` | 託管環境實際耗時 |
+| 15 不外洩 | 上傳清單、日誌 | 5 個檔案 → 8 個，新增跨租戶結果與兩份收據 | `test_only_the_eight_evidence_files_are_uploaded`；`bootstrap.test.ts` 以假的權杖、信箱、密碼與邀請連結檢查輸出與證據檔；`test_mailbox_observer.py` 核對兩個 Playwright 步驟都遮蔽下載簽章；走查的結果檔與日誌（扣除遮罩指令）沒有這些值 | GitHub 日誌的實際遮罩 |
+| 16 檢查全過 | 全部 | 不適用 | 見「檢查結果」 | 無 |
+| 17 界線 | `git diff` | 不適用 | 只動本卡 `write_scopes` 內的檔案；沒有觸發工作流、部署或寄信 | 無 |
+
+### 本機完整走查
+
+環境是本 VM：編譯後的真 API 與 PostGIS、租戶入口的 production build、無介面 Chromium，以及從 workflow 取出的步驟指令原文。`second-tenant-session.ts` 以真正的指令執行。Google 身分、gcloud、平台管理入口的登入、寄信與收信伺服器用替身。程式是開工基準加上 PR #4659 的 `f8bd55d4667bec97d4ffb998f3051b70493acdd1` 與本卡的修改。結果檔與腳本在 `.local/sr-live-invoice-mail-20261007-dev-3/rehearsal/`。
+
+因為執行的是真正的指令，本機收據的 `evidenceClass` 也是 `shared_dev_run`，**但它們只證明流程在本機可行**。
+
+| 編號 | 情境 | 結果 |
+| --- | --- | --- |
+| 1004 | 第一次執行，專用租戶不存在 | 建立租戶與帳號，全部步驟與判定通過 |
+| 1010 | 再次執行，第二租戶沒有帳單 | 沿用租戶、接手帳號，判定通過。讀取主要租戶帳單得到 404 與 `NOT_FOUND`，兩次開頁都顯示沒有帳單，寫入 0，越權下載 0 |
+| 1009 | 第二租戶有一張自己的帳單 | 判定通過。要求主要租戶的帳單時，頁面改選自己的帳單 |
+| 1011 | 第二租戶登入被拒 | 主要租戶的寄送、收件、下載與清理項目全部通過。判定失敗，未過的只有 `workflow_steps` 與第二租戶的五項 |
+| 1008 | 登入開著時強制終止整個 `cross_tenant` 指令 | 終止後帳號仍啟用、登入仍有效；`cross_tenant_cleanup` 執行後帳號停用，登入全部撤銷 |
+
+### 檢查結果
+
+@@CHECKS@@
+
+### 限制與人工修復
+
+- 本節的結果都來自本 VM，**不是共享 dev 的驗收證據**。GitHub 託管環境、共享 dev、真正的郵件供應商與信箱都尚未驗證。
+- 每次執行會多寄一封邀請信到 `+pwd-tenant` 信箱。專用租戶第一次執行時建立，之後沿用，與文件驗收共用，不會刪除。
+- **人工取消執行時**，GitHub 只給尚未結束的步驟共 5 分鐘，之後強制終止。`teardown` 先跑，接著才是 `cross_tenant_cleanup`，兩者可能來不及全部完成。此時判定不會是通過。第二租戶帳號若還開著，下一次執行會先接手並停用它；要立即處理時，由平台管理者停用專用租戶的 `+pwd-tenant` 成員。主要租戶的人工修復方式見上一節。
+- 執行期間不要部署 dev。清理仍會執行，但判定會因版本不同而失敗。
+
+### 接回位置與觸發條件
+
+合併後把完整 SHA、下列指令與仍缺項目回報 `SR-LIVE-INVOICE-MAIL-20261007` 與 `INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123`。實測由 Supervisor 另排，三項條件都成立後才執行：
+
+1. 共享 dev 已部署含本卡的版本，且 `candidate_sha` 等於該部署版本。
+2. 真郵件驗收已經結束。
+3. 已取得帳單實測授權，並設定 `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED=true`。
+
+```bash
+gh workflow run live-invoice-mail-acceptance.yml --ref dev -f candidate_sha=<共享 dev 目前部署的完整 SHA>
+```

@@ -311,7 +311,7 @@ WRONG = {
         *((SEEN + 'cross_tenant_invoice_list.' + field, value) for field, value in (
             ('status', 403), ('served_sha', OTHER_SHA), ('own_only', False), ('own_only', DROP),
             ('tenant_invoice_ids', None), ('tenant_invoice_ids', DROP), ('tenant_invoice_ids', ''),
-            ('tenant_invoice_ids', ['']), ('tenant_invoice_ids', [None]),
+            ('tenant_invoice_ids', ['']), ('tenant_invoice_ids', [None]), ('tenant_invoice_ids', [7]),
             # One invoice listed by both tenants, now or later.
             ('tenant_invoice_ids', [SECOND_INVOICE, OLDER]), ('tenant_invoice_ids', [INVOICE]))),
         (CALLS + 'read_only_portal.tenant_invoice_ids', [INVOICE, OLDER, SECOND_OLDER])],
@@ -325,7 +325,7 @@ WRONG = {
             ('foreign_download_count', 1), ('foreign_download_count', None),
             ('download_ids', [SECOND_INVOICE, SECOND_OLDER, INVOICE]), ('download_ids', [SECOND_INVOICE]),
             ('tenant_invoice_ids', [SECOND_INVOICE, SECOND_OLDER, INVOICE]), ('tenant_invoice_ids', [SECOND_OLDER]),
-            ('tenant_invoice_ids', []))],
+            ('tenant_invoice_ids', [*OWN, UNRELATED]), ('tenant_invoice_ids', []))],
     'second_tenant_closed': [
         *((name + '.cleanup.' + field, value) for name in ('receipt', 'closing') for field, value in (
             ('confirmed', False), ('confirmed', 'true'), ('confirmed', DROP), ('member', 'still_active'),
@@ -440,6 +440,11 @@ class HostedGateTest(unittest.TestCase):
                                   CALLS + 'read_only_portal.download_ids': [INVOICE]}),
             ('sessions', {'bootstrap.issued_sessions': documents()['bootstrap']['issued_sessions'] + [
                 session('OTHER', 'tenant_admin', TENANT, ADMIN, [READ, WRITE])]}),
+            ('second_tenant_portal', {
+                SEEN + 'cross_tenant_invoice_list.tenant_invoice_ids': [INVOICE],
+                **{SEEN + 'wrong_tenant_portal.' + field: value for field, value in (
+                    ('tenant_invoice_ids', [INVOICE]), ('download_ids', [INVOICE]), ('selected_identity', INVOICE),
+                    ('page_states', ['invoice'] * 2))}}),
             *((check, {place + '.manifestHash': 'e' * 64, place + '.downloadedHash': 'e' * 64})
               for place, check in (('mail.downloadProof', 'primary_download'),
                                    (CALLS + 'read_only_portal.download_proof', 'read_only_portal')))]

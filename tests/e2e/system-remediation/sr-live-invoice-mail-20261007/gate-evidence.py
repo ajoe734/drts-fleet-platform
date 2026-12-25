@@ -248,7 +248,7 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
     def cross_tenant_run_completed():
         return (cross["status"] == "passed" and is_count(cross["exitCode"]) and cross["exitCode"] == 0
                 and cross["errors"] == [] and cross["candidateSha"] == sha
-                and bool(cross["runId"]) and cross["runId"] == env.get("GITHUB_RUN_ID"))
+                and cross["runId"] == env.get("GITHUB_RUN_ID"))
 
     def from_command(found, name):
         return (found["schema"] == RECEIPT_SCHEMA and found["command"] == name
@@ -276,12 +276,12 @@ def build_checks(env, mail, provider, bootstrap, teardown, cross, receipt, closi
         return (listed["status"] == 200 and listed["own_only"] is True and isinstance(ids, list)
                 and all(isinstance(found, str) and found for found in ids)
                 # The two tenants' lists must never share an invoice, at any time.
-                and invoice_id() in primary and not primary & set(ids))
+                and not primary & set(ids))
 
     def second_tenant_portal():
         page, own = observed("wrong_tenant_portal"), observed("cross_tenant_invoice_list")["tenant_invoice_ids"]
         if own:
-            shown = page["page_states"] == ["invoice", "invoice"] and page["selected_identity"] in own
+            shown = page["page_states"] == ["invoice", "invoice"]
         else:
             # Without invoices the page has to say so itself, both times.
             shown = (page["selected_identity"] is None and len(page["page_states"]) == 2

@@ -681,7 +681,6 @@ export async function runCrossTenantCheck(
     return {
       status: response.status(),
       version: response.headers()["x-drts-candidate-sha"],
-
       body: (await readInvoiceApiResponse(response).catch(() => null)) as any,
     };
   };

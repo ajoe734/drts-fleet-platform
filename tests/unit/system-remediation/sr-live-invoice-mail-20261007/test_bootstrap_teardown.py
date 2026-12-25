@@ -168,7 +168,10 @@ class WorkflowContractTest(unittest.TestCase):
             self.assertLess(position(f'id_token_second_tenant_{name}'), position('session_guard'))
         for text in (check, cleanup):
             self.assertIn('          EXPECTED_RUNTIME_SHA: ${{ inputs.candidate_sha }}\n', text)
+            self.assertNotIn('GITHUB_ENV', text)
         self.assertEqual(TEXT.count('outputs.id_token'), 4)
+        # The login itself exists inside that command only.
+        self.assertNotIn('LIVE_SESSION_COOKIE', TEXT)
 
     def test_every_limit_fits_into_the_hour_of_the_google_tokens(self):
         """Preparation has no step limits; session_guard ends a slow one before

@@ -807,11 +807,24 @@ describe("another tenant's view of the invoice", () => {
       "a session read from another version",
       { session: { ...signedIn(), sha: "b".repeat(40) } },
     ],
+    [
+      "a failed session read, whatever it says",
+      { session: { ...signedIn(), status: 500 } },
+    ],
     ["a refused list", { list: { status: 403 } }],
+    [
+      "a failed list, whatever it says",
+      { list: { ...invoices(), status: 500 } },
+    ],
     ["a list without items", { list: answers({}) }],
     [
       "a foreign invoice in the list",
       { list: answers({ items: [{ tenantId: TENANT, invoiceId: "x" }] }) },
+    ],
+    ["the invoice listed as its own", { list: invoices(FOREIGN) }],
+    [
+      "a listed invoice without a number",
+      { list: answers({ items: [{ tenantId: SECOND_TENANT_ID }] }) },
     ],
     [
       "a list from another version",
@@ -837,6 +850,11 @@ describe("another tenant's view of the invoice", () => {
       "the invoice is served",
       { direct: answers({ tenantId: TENANT, invoiceId: FOREIGN }) },
       { status: 200 },
+    ],
+    [
+      "an answer only calls itself not found",
+      { direct: { ...emptyPortal.direct, status: 200 } },
+      { status: 200, error_code: "NOT_FOUND" },
     ],
     [
       "the invoice is refused in another way",
@@ -944,6 +962,7 @@ describe("another tenant's view of the invoice", () => {
       "selects the foreign invoice",
       { selected: FOREIGN, links: [signedLink(FOREIGN)] },
     ],
+    ["selects an invoice it never listed", { selected: "own-9" }],
     [
       "sends something other than its readback",
       { requests: [{ method: "POST", action: "send-mail" }] },
