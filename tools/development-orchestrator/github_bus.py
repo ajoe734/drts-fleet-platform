@@ -41,6 +41,9 @@ from control_plane.domain.dispatch_policy import claim_snapshot, material_task_f
 from control_plane.domain.task_records import _task_branch
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
+from control_plane.infra.worktree_maintenance import (
+    _worktree_archive_path, _worktree_root_stat, worktree_cleanup_settings,
+)
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
 
@@ -2343,10 +2346,48 @@ def _has_active_worker(runtime_state: dict[str, Any], task_id: str) -> bool:
                for w in runtime_state.get("workers", {}).values())
 
 
+def _has_archived_work(config: dict[str, Any], branches: dict[str, set[str]], since: float) -> bool:
+    """Did cleanup save uncommitted work from these checkouts after `since`?
+
+    Cleanup finishes a snapshot before it removes a dirty worktree. The
+    snapshot records the path and, unless detached, the branch. Match either:
+    a supervisor restart drops the finished worker that names the path.
+    """
+    # Without overrides this call would consume the disk guard's reservations.
+    settings = worktree_cleanup_settings(config, {})
+    roots = {_worktree_archive_path(settings)}
+    if "_disk_guard_archive_root" in settings:
+        roots.add(_worktree_archive_path({"archive_root": settings["_disk_guard_archive_root"]}))
+    # The default root is named after the running release, so snapshots from
+    # before a release switch are in a sibling directory.
+    with os.scandir(tempfile.gettempdir()) as entries:
+        roots.update(Path(entry.path) for entry in entries if entry.name.endswith("-worktree-archive"))
+    paths = {os.path.realpath(path) for recorded in branches.values() for path in recorded}
+    names = {os.fsencode(branch) for branch in branches}
+    for root in roots:
+        try:
+            snapshots = list(os.scandir(root))
+        except FileNotFoundError:
+            continue
+        for snapshot in snapshots:
+            if snapshot.stat(follow_symlinks=False).st_mtime < since:
+                continue
+            try:
+                manifest = json.loads(Path(snapshot.path, "manifest.json").read_bytes())
+                header = Path(snapshot.path, "git-status.txt").read_bytes().partition(b"\n")[0]
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # Not a finished snapshot, so it did not remove a worktree.
+            # "## branch...upstream [ahead 1]"; a branch name cannot contain "..".
+            if manifest["worktree_path"] in paths or header.removeprefix(b"## ").partition(b"...")[0] in names:
+                return True
+    return False
+
+
 def _retry_has_local_work(
     config: dict[str, Any], task: dict[str, Any], runtime_state: dict[str, Any],
 ) -> bool:
-    """Check both the published branch and where the owner actually worked."""
+    """Check the published branch, where the owner actually worked, and what
+    cleanup archived from there. Anything that cannot be confirmed counts."""
     if not config.get("paths", {}).get("status_file"):
         return False
     root = config_path(config, "status_file").parent
@@ -2374,32 +2415,42 @@ def _retry_has_local_work(
             if workspace:
                 paths.add(workspace)
 
+    committed = 0.0
     try:
         for branch, paths in branches.items():
             ref = f"refs/heads/{branch}"
             result = subprocess.check_output(
-                ["git", "for-each-ref", "--format=%(refname)%00%(objectname)%00%(worktreepath)", ref],
+                ["git", "for-each-ref",
+                 "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(worktreepath)", ref],
                 cwd=root, stderr=subprocess.PIPE, timeout=5,
             )
             if not result.startswith(ref.encode() + b"\0"):
                 if paths or branch == override:
                     return True
                 continue  # No local ref for a remote candidate or unused default.
-            _, tip, workspace = result.removesuffix(b"\n").split(b"\0", 2)
+            _, tip, date, workspace = result.removesuffix(b"\n").split(b"\0", 3)
             if tip != task["candidate_sha"].encode():
                 return True
+            committed = float(date)
             # Never run Git in an arbitrary worker-supplied directory. A
             # detached or switched workspace is not evidence of a clean retry.
-            if any(os.fsencode(path) != workspace for path in paths):
+            # Cleanup removes an idle worktree but keeps its branch, so a path
+            # that is certainly absent (ENOENT, nothing else) holds no work.
+            if any(
+                os.fsencode(path) != workspace
+                and (workspace or not os.path.isabs(path) or _worktree_root_stat(Path(path)) is not None)
+                for path in paths
+            ):
                 return True
             if workspace and subprocess.check_output(
                 ["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal"],
                 cwd=workspace, stderr=subprocess.PIPE, timeout=5,
             ):
                 return True
-    except (OSError, ValueError, subprocess.SubprocessError):
+        # Work archived before the candidate commit predates this candidate.
+        return _has_archived_work(config, branches, since=committed)
+    except (OSError, LookupError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
         return True
-    return False
 
 
 def release_ui_e2e(
