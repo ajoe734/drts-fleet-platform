@@ -1,0 +1,353 @@
+# One step per run; run-emulator.sh passes STEP, SHOT, and CONTROL.
+# Request order, intent captures, and UI hierarchies are judged by
+# local-service.mjs, not here.
+#
+# No `launchApp` with clearState: permissions are granted via `adb install -g`
+# and registration state persists across scenarios.
+appId: com.cctechsupport.drts.driver
+name: driver-native-android-trip-map
+---
+# --- 0. Verify Chrome opens our simulated www.google.com page ----------------
+- runFlow:
+    when:
+      true: ${STEP == 'prepare_browser'}
+    commands:
+      - openLink: https://www.google.com/_driver-browser-check
+      - evalScript: ${http.get(CONTROL + '/wait/browser_check')}
+      - extendedWaitUntil:
+          visible: DRTS 模擬瀏覽器就緒（非 Google）
+          timeout: 60000
+      - takeScreenshot: prepare_browser
+      - stopApp: com.android.chrome
+
+# --- 1. Formal device registration and opening the Trip screen ---------------
+- runFlow:
+    when:
+      true: ${STEP == 'driver_register_and_open_trip'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible: 登記手機號碼
+          timeout: 120000
+      - scrollUntilVisible:
+          element: "0912 345 678"
+          centerElement: true
+          timeout: 30000
+      - tapOn: "0912 345 678"
+      - inputText: "0900000123"
+      - hideKeyboard
+      - scrollUntilVisible:
+          element: 裝置註冊碼
+          centerElement: true
+          timeout: 30000
+      - tapOn: 裝置註冊碼
+      - inputText: "654321"
+      - hideKeyboard
+      - scrollUntilVisible:
+          element: 註冊此裝置
+          centerElement: true
+          timeout: 30000
+      - tapOn: 註冊此裝置
+      - evalScript: ${http.get(CONTROL + '/wait/registered')}
+      - extendedWaitUntil:
+          notVisible: 裝置未啟用
+          timeout: 60000
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 60000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 行程地圖
+          timeout: 60000
+      - takeScreenshot: driver_register_and_open_trip
+
+# --- 2. No Google Maps key: addresses, coordinates, no map component ---------
+- runFlow:
+    when:
+      true: ${STEP == 'no_key_trip_without_map'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 請用下方按鈕開啟導航
+          timeout: 60000
+      - assertNotVisible: Google 地圖
+      - assertNotVisible: Apple 地圖
+      - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
+      - takeScreenshot: no_key_trip_top
+      - scrollUntilVisible:
+          element: 台北市信義區市府路 45 號（模擬上車點）
+          timeout: 30000
+      - assertVisible: 25.033964, 121.564468
+      - assertVisible: 座標可導航
+      - scrollUntilVisible:
+          element: 用 Google 導航到上車點
+          timeout: 30000
+      - assertVisible: 用系統導航到上車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*系統導航.*"
+      - scrollUntilVisible:
+          element: 台北市中正區北平西路 3 號（模擬下車點）
+          timeout: 30000
+      - assertVisible: 25.047924, 121.517081
+      - scrollUntilVisible:
+          element: 用 Google 導航到下車點
+          timeout: 30000
+      - assertVisible: 用系統導航到下車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*系統導航.*"
+      - evalScript: ${http.get(CONTROL + '/mark/no_key_addresses_and_coords_visible')}
+      - takeScreenshot: no_key_trip_stops
+      # Scroll back to the top so the post-scenario hierarchy dump captures the
+      # preview panel without any map component.
+      - scrollUntilVisible:
+          element: 請用下方按鈕開啟導航
+          direction: UP
+          timeout: 30000
+      - assertNotVisible: Google 地圖
+      - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
+
+# --- 3. No google.navigation: handler -> web fallback for all 4 taps ---------
+- runFlow:
+    when:
+      true: ${STEP == 'navigation_web_fallback_all_four'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 請用下方按鈕開啟導航
+          timeout: 60000
+
+      # 3a. Pickup - Google navigation
+      - scrollUntilVisible:
+          element: 用 Google 導航到上車點
+          centerElement: true
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_web_pickup_google')}
+      - tapOn: 用 Google 導航到上車點
+      - evalScript: ${http.get(CONTROL + '/wait/web_nav_1')}
+      - extendedWaitUntil:
+          visible: ".*25\\.033964,121\\.564468.*"
+          timeout: 60000
+      - takeScreenshot: web_pickup_google
+      - stopApp: com.android.chrome
+      - launchApp:
+          stopApp: false
+
+      # 3b. Pickup - System navigation
+      - scrollUntilVisible:
+          element: 用系統導航到上車點
+          centerElement: true
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_web_pickup_system')}
+      - tapOn: 用系統導航到上車點
+      - evalScript: ${http.get(CONTROL + '/wait/web_nav_2')}
+      - extendedWaitUntil:
+          visible: ".*25\\.033964,121\\.564468.*"
+          timeout: 60000
+      - takeScreenshot: web_pickup_system
+      - stopApp: com.android.chrome
+      - launchApp:
+          stopApp: false
+
+      # 3c. Dropoff - Google navigation
+      - scrollUntilVisible:
+          element: 用 Google 導航到下車點
+          centerElement: true
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_web_dropoff_google')}
+      - tapOn: 用 Google 導航到下車點
+      - evalScript: ${http.get(CONTROL + '/wait/web_nav_3')}
+      - extendedWaitUntil:
+          visible: ".*25\\.047924,121\\.517081.*"
+          timeout: 60000
+      - takeScreenshot: web_dropoff_google
+      - stopApp: com.android.chrome
+      - launchApp:
+          stopApp: false
+
+      # 3d. Dropoff - System navigation
+      - scrollUntilVisible:
+          element: 用系統導航到下車點
+          centerElement: true
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_web_dropoff_system')}
+      - tapOn: 用系統導航到下車點
+      - evalScript: ${http.get(CONTROL + '/wait/web_nav_4')}
+      - extendedWaitUntil:
+          visible: ".*25\\.047924,121\\.517081.*"
+          timeout: 60000
+      - takeScreenshot: web_dropoff_system
+      - stopApp: com.android.chrome
+
+# --- 4. google.navigation: handler present + return trip action --------------
+- runFlow:
+    when:
+      true: ${STEP == 'scheme_open_trip'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 請用下方按鈕開啟導航
+          timeout: 60000
+
+- runFlow:
+    when:
+      true: ${STEP == 'tap_scheme_pickup_google'}
+    commands:
+      - scrollUntilVisible:
+          element: 用 Google 導航到上車點
+          centerElement: true
+          timeout: 30000
+      - tapOn: 用 Google 導航到上車點
+
+- runFlow:
+    when:
+      true: ${STEP == 'tap_scheme_pickup_system'}
+    commands:
+      - scrollUntilVisible:
+          element: 用系統導航到上車點
+          centerElement: true
+          timeout: 30000
+      - tapOn: 用系統導航到上車點
+
+- runFlow:
+    when:
+      true: ${STEP == 'tap_scheme_dropoff_google'}
+    commands:
+      - scrollUntilVisible:
+          element: 用 Google 導航到下車點
+          centerElement: true
+          timeout: 30000
+      - tapOn: 用 Google 導航到下車點
+
+- runFlow:
+    when:
+      true: ${STEP == 'tap_scheme_dropoff_system'}
+    commands:
+      - scrollUntilVisible:
+          element: 用系統導航到下車點
+          centerElement: true
+          timeout: 30000
+      - tapOn: 用系統導航到下車點
+
+- runFlow:
+    when:
+      true: ${STEP == 'return_trip_action'}
+    commands:
+      - extendedWaitUntil:
+          visible: 前往接送點
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/returned_from_nav_tap_depart')}
+      - tapOn: 前往接送點
+      - evalScript: ${http.get(CONTROL + '/wait/departed')}
+      - extendedWaitUntil:
+          visible: 成功
+          timeout: 30000
+      - tapOn: OK|好|確定
+      - extendedWaitUntil:
+          visible: 抵達上車點
+          timeout: 30000
+      - takeScreenshot: return_trip_action
+
+# --- 5. Missing coordinates hide nav buttons and keep trip action working ----
+- runFlow:
+    when:
+      true: ${STEP == 'trip_missing_coordinates'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 上下車點還沒有座標
+          timeout: 60000
+      - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
+      - assertNotVisible: Google 地圖
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*系統導航.*"
+      - scrollUntilVisible:
+          element: 新北市板橋區縣民大道二段 7 號（模擬缺座標上車點）
+          timeout: 30000
+      - scrollUntilVisible:
+          element: 這個地點沒有座標，請聯絡派車台。
+          timeout: 30000
+      - assertVisible: 缺少座標
+      - scrollUntilVisible:
+          element: 新北市中和區中山路二段 291 號（模擬缺座標下車點）
+          timeout: 30000
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*系統導航.*"
+      - extendedWaitUntil:
+          visible: 前往接送點
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_missing_coords_depart')}
+      - tapOn: 前往接送點
+      - evalScript: ${http.get(CONTROL + '/wait/departed')}
+      - extendedWaitUntil:
+          visible: 成功
+          timeout: 30000
+      - tapOn: OK|好|確定
+      - extendedWaitUntil:
+          visible: 抵達上車點
+          timeout: 30000
+      - takeScreenshot: trip_missing_coordinates
+
+# --- 6. Synthetic Google Maps test key shows Google Map component ------------
+- runFlow:
+    when:
+      true: ${STEP == 'test_key_shows_google_map'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: Google 地圖
+          timeout: 60000
+      - extendedWaitUntil:
+          visible: "Google Map|停靠點地圖"
+          timeout: 60000
+      - assertNotVisible: 請用下方按鈕開啟導航
+      - assertNotVisible: Apple 地圖
+      - waitForAnimationToEnd:
+          timeout: 5000
+      - takeScreenshot: test_key_shows_google_map
