@@ -51,7 +51,8 @@ const API_ORIGIN = "https://drts-dev-api-r6ykdme3wa-uc.a.run.app";
 const SCHEDULER_SA_EMAIL =
   "drts-dev-scheduler@drts-dev-devcc-20260825.iam.gserviceaccount.com";
 
-const MAIL_OUTBOX_ROUTE_SCOPE = "POST internal/scheduled-tasks/mail-outbox/drain";
+const MAIL_OUTBOX_ROUTE_SCOPE =
+  "POST internal/scheduled-tasks/mail-outbox/drain";
 const APPROVAL_REMINDER_ROUTE_SCOPE =
   "POST internal/scheduled-tasks/approval-timeout-reminders/run";
 const REGULATORY_EXPIRY_ROUTE_SCOPE =
@@ -115,7 +116,8 @@ const jsonFences = parseJsonFences(registryDocText);
 
 /** §8.1's standalone single-object entry C. */
 const standaloneEntryC = jsonFences.find(
-  (parsed): parsed is RegistryEntry => !Array.isArray(parsed) && isEntryC(parsed),
+  (parsed): parsed is RegistryEntry =>
+    !Array.isArray(parsed) && isEntryC(parsed),
 );
 
 /** §8.2's full three-entry array, and entry C as it appears inside it. */
@@ -202,11 +204,14 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
     const kid = `sr-mail-scheduler-test-key-${++keyCounter}`;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({ keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }] }),
-          { status: 200 },
-        ),
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }],
+            }),
+            { status: 200 },
+          ),
       ),
     );
     const now = Math.floor(Date.now() / 1000);
@@ -248,7 +253,8 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
     const resolved = await adapter.verifyServicePrincipal(
       { "x-drts-google-id-token": token },
       {
-        requestPath: "/api/internal/scheduled-tasks/approval-timeout-reminders/run",
+        requestPath:
+          "/api/internal/scheduled-tasks/approval-timeout-reminders/run",
         requestMethod: "POST",
       },
     );
@@ -541,7 +547,9 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: runbook sequences deploy, regist
   it("documents that BootstrapAuthGuard falls through to JWT_INVALID but logs the adapter's rejection reason code first", () => {
     const runbook = readFileSync(runbookPath, "utf8");
     expect(runbook).toContain("JWT_INVALID");
-    expect(runbook).toContain("AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED");
+    expect(runbook).toContain(
+      "AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED",
+    );
     expect(runbook).toContain("AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED");
     expect(runbook).toContain("WORKLOAD_ASSERTION_REPLAYED");
   });
@@ -641,7 +649,12 @@ function runConfirmJobAttempt(
   try {
     const stdout = execFileSync(
       "bash",
-      [confirmJobAttemptScriptPath, jobName, routeSubstring, String(timeoutSeconds)],
+      [
+        confirmJobAttemptScriptPath,
+        jobName,
+        routeSubstring,
+        String(timeoutSeconds),
+      ],
       {
         env: {
           ...process.env,
@@ -893,16 +906,10 @@ describe("DEV-FIX-B65A58A40C8EB615: a confirmed failure also shows why the API r
   const IN_WINDOW = "2099-01-01T00:00:00.905532Z";
 
   /** Copied from a live line (2026-12-24T10:45:00Z), colour codes included. */
-  const denialLine = (
-    reason: string,
-    url = `/api/${ROUTE}`,
-  ): string =>
+  const denialLine = (reason: string, url = `/api/${ROUTE}`): string =>
     `\u001b[33m[Nest] 1  - \u001b[39m12/24/2026, 10:45:00 AM \u001b[33m   WARN\u001b[39m \u001b[38;5;3m[BootstrapAuthGuard] \u001b[39m\u001b[33m[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] reason=${reason} route=POST ${url}\u001b[39m`;
 
-  const finished = (
-    status: string,
-    httpStatus: string,
-  ): FakeGcloudRecord => ({
+  const finished = (status: string, httpStatus: string): FakeGcloudRecord => ({
     type: "scheduler",
     jobId: JOB,
     timestamp: FINISHED_AT,
@@ -1020,10 +1027,7 @@ describe("DEV-FIX-B65A58A40C8EB615: a confirmed failure also shows why the API r
   });
 
   it("does not let a rejection code change a success or an unconfirmed result", () => {
-    const denial = denied(
-      IN_WINDOW,
-      denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"),
-    );
+    const denial = denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"));
     const success = run([finished("OK", "201"), denial]);
     expect(success.exitCode).toBe(0);
     expect(success.output).not.toContain("AUXILIARY");
@@ -1164,11 +1168,7 @@ describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry ins
   }
 
   it("adds the missing route and scope and keeps every other live entry, route, scope and field", () => {
-    const result = runUpdate([
-      otherEntries[0],
-      liveScheduler,
-      otherEntries[1],
-    ]);
+    const result = runUpdate([otherEntries[0], liveScheduler, otherEntries[1]]);
     expect(result.exitCode, result.output).toBe(0);
     expect(result.added).toEqual([
       otherEntries[0],
@@ -1222,7 +1222,10 @@ describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry ins
   it("gives a completion check for each of the three jobs and a read-only denial query for regulatory expiry", () => {
     for (const [job, route] of [
       ["drts-dev-mail-outbox-drain", MAIL_OUTBOX_ROUTE_SCOPE],
-      ["drts-dev-approval-timeout-reminders-run", APPROVAL_REMINDER_ROUTE_SCOPE],
+      [
+        "drts-dev-approval-timeout-reminders-run",
+        APPROVAL_REMINDER_ROUTE_SCOPE,
+      ],
       ["drts-dev-regulatory-expiry-run", REGULATORY_EXPIRY_ROUTE_SCOPE],
     ] as const) {
       expect(runbook).toContain(
