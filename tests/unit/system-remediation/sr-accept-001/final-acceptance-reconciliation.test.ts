@@ -110,6 +110,7 @@ type SharedDevReceiptExpectation = {
   forbidMigrationSuccess: boolean;
   operationalConclusion: "success" | "failure";
   quoteExpiryConclusion: "success" | "failure";
+  artifactTokens?: readonly string[];
 };
 
 const EXPECTED_SHARED_DEV_DEPLOY_RECEIPTS: readonly SharedDevReceiptExpectation[] =
@@ -177,6 +178,16 @@ const EXPECTED_SHARED_DEV_DEPLOY_RECEIPTS: readonly SharedDevReceiptExpectation[
       forbidMigrationSuccess: false,
       operationalConclusion: "success",
       quoteExpiryConclusion: "success",
+      artifactTokens: [
+        "24/24",
+        "15 項入口檢查",
+        "`17760625833`，17/17 過",
+        "`17760859769`，3/3 過",
+        "`17762530743`，1/1 過",
+        "`17762855263`，1/1 過",
+        "`17762861502`，1/1 過",
+        "`17760223146`，1/1 過",
+      ],
     },
   ];
 
@@ -513,6 +524,57 @@ function validateFinalAcceptanceDocument(
           errors.push(`p_empty_col:${pid}`);
         }
       }
+      if (pid === "P02") {
+        const statusCol = row["對應原任務與現況"] ?? "";
+        const prCol = row["候選／合併與 PR 狀態"] ?? "";
+        if (
+          !statusCol.includes(
+            "`DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209` (`done`, 1/1",
+          ) ||
+          !prCol.includes("f315fbe141cc543dca44b3efaf5b68dedc52a6e2")
+        ) {
+          errors.push("p02_archived_status_mismatch");
+        }
+      }
+      if (pid === "P05") {
+        const statusCol = row["對應原任務與現況"] ?? "";
+        const prCol = row["候選／合併與 PR 狀態"] ?? "";
+        if (
+          !statusCol.includes("`SR-LIVE-DRIVER-001-DEV` (`done`") ||
+          !statusCol.includes(
+            "`DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209` (`done`, 1/1",
+          ) ||
+          !statusCol.includes("`SR-LIVE-DRIVER-001` (`blocked`, 0/4)") ||
+          !statusCol.includes(
+            "`NATIVE-SIGNED-BUILD-READBACK-20261123` (`blocked`, 0/1)",
+          ) ||
+          !statusCol.includes("`PAX-NATIVE-STORE-20261009` (`blocked`, 0/1)") ||
+          !statusCol.includes(
+            "`PAX-NATIVE-PRODUCTION-CONNECTION-READBACK-20261123` (`blocked`, 0/1)",
+          ) ||
+          !prCol.includes("ecb0b823607dd84f787a83fad339f98d5f7a04be") ||
+          !prCol.includes("4580909b4f6cdf6459e843719a3c6aa075f701d3")
+        ) {
+          errors.push("p05_archived_status_mismatch");
+        }
+      }
+      if (pid === "P08") {
+        const statusCol = row["對應原任務與現況"] ?? "";
+        const prCol = row["候選／合併與 PR 狀態"] ?? "";
+        if (
+          !statusCol.includes(
+            "`BUREAU-R11-EXISTING-TRIP-RECORD-SOURCE-FOLLOWTHROUGH-20261025` (`done`, 4/4",
+          ) ||
+          !statusCol.includes(
+            "`BUREAU-R13-AGENCY-PORTAL-DEPLOY-WIRING-20261025` (`done`, 3/3",
+          ) ||
+          !prCol.includes("f8c4ecadffebffb98e4e7a73b8528eceaf0f4e8a") ||
+          !prCol.includes("a8bf713947fdc2fb1267559f0a62bcea676824cd") ||
+          /非現行[^）]*直接祖先/.test(prCol)
+        ) {
+          errors.push("p08_archived_status_mismatch");
+        }
+      }
       if (pid === "P04" || pid === "P10") {
         const conclusion = row["對帳結論與未解缺口"] ?? "";
         const statusCol = row["對應原任務與現況"] ?? "";
@@ -722,6 +784,17 @@ function validateFinalAcceptanceDocument(
           );
         }
 
+        if (expected.artifactTokens) {
+          const artifactCell = row["Artifact 涵蓋角色與案例數"] ?? "";
+          if (
+            !expected.artifactTokens.every((tok) => artifactCell.includes(tok))
+          ) {
+            errors.push(
+              `shared_dev_receipt_artifact_mismatch:${expected.runId}`,
+            );
+          }
+        }
+
         const checkTimeCell = row["查核時間（UTC）"] ?? "";
         if (
           !/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z/.test(checkTimeCell) &&
@@ -784,14 +857,6 @@ function validateFinalAcceptanceDocument(
       ["role-journey-evidence-reconciliation.ts", "dev12_missing_recon_tool"],
       ["17760625833", "dev12_missing_recon_artifact"],
       ["1e57a54869ea6a17f5418d46a9ce986a2087b65e", "dev12_missing_target_sha"],
-      ["passed", "dev12_missing_verdict"],
-      ["17", "dev12_missing_test_count"],
-      ["94", "dev12_missing_check_count"],
-      ["not-concluded", "dev12_missing_not_concluded"],
-      ["51641455383", "dev12_missing_failure_51641455383"],
-      ["51659619007", "dev12_missing_failure_51659619007"],
-      ["51691883768", "dev12_missing_failure_51691883768"],
-      ["159685377428", "dev12_missing_separate_job_159685377428"],
       ["Travel", "dev12_missing_travel_gap"],
       ["機場雙向", "dev12_missing_airport_gap"],
       ["跨月客訴", "dev12_missing_cross_month_gap"],
@@ -806,6 +871,158 @@ function validateFinalAcceptanceDocument(
       !s10Section.includes("不以部署全綠抵銷")
     ) {
       errors.push("dev12_missing_non_offset_statement");
+    }
+
+    const s102Section = tryExtractSection(s10Section, "### 10.2");
+    if (!s102Section) {
+      errors.push("dev12_s102_missing");
+    } else {
+      const s102Lines = s102Section.split(/\r?\n/);
+      const exitCodeLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*退出碼\*\*：/.test(l),
+      );
+      if (
+        !exitCodeLine ||
+        !/^\s*-\s*\*\*退出碼\*\*：`0`\s*$/.test(exitCodeLine)
+      ) {
+        errors.push("dev12_s102_exit_code_mismatch");
+      }
+
+      const verdictLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*判定（`verdict`）\*\*：/.test(l),
+      );
+      if (
+        !verdictLine ||
+        !/^\s*-\s*\*\*判定（`verdict`）\*\*：`passed`\s*$/.test(verdictLine)
+      ) {
+        errors.push("dev12_s102_verdict_mismatch");
+      }
+
+      const problemsLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*問題／原因碼（`problems`）\*\*：/.test(l),
+      );
+      if (
+        !problemsLine ||
+        !/^\s*-\s*\*\*問題／原因碼（`problems`）\*\*：`\[\]`\s*$/.test(
+          problemsLine,
+        )
+      ) {
+        errors.push("dev12_s102_problems_mismatch");
+      }
+
+      const testCountsLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*`counts\.tests`\*\*：/.test(l),
+      );
+      if (
+        !testCountsLine ||
+        ![
+          "`declared=17`",
+          "`executed=17`",
+          "`passed=17`",
+          "`failed=0`",
+          "`skipped=0`",
+          "`missing=0`",
+        ].every((tok) => testCountsLine.includes(tok))
+      ) {
+        errors.push("dev12_s102_test_counts_mismatch");
+      }
+
+      const checkCountsLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*`counts\.checks`\*\*：/.test(l),
+      );
+      if (
+        !checkCountsLine ||
+        ![
+          "`declared=94`",
+          "`executed=94`",
+          "`passed=94`",
+          "`failed=0`",
+          "`skipped=0`",
+          "`missing=0`",
+        ].every((tok) => checkCountsLine.includes(tok))
+      ) {
+        errors.push("dev12_s102_check_counts_mismatch");
+      }
+
+      const parentAcceptanceLine = s102Lines.find((l) =>
+        /^\s*-\s*\*\*`parentAcceptance`\*\*：/.test(l),
+      );
+      if (
+        !parentAcceptanceLine ||
+        ![
+          '`full_system_role_journey_evidence: "not-concluded"`',
+          '`full_system_candidate_sha: "not-concluded"`',
+        ].every((tok) => parentAcceptanceLine.includes(tok))
+      ) {
+        errors.push("dev12_s102_parent_acceptance_mismatch");
+      }
+    }
+
+    const s103Section = tryExtractSection(s10Section, "### 10.3");
+    if (!s103Section) {
+      errors.push("dev12_s103_missing");
+    } else {
+      const s103Tables = extractTables(s103Section);
+      const table = s103Tables[0];
+      if (s103Tables.length !== 1 || !table || table.rows.length !== 3) {
+        errors.push("dev12_s103_table_invalid");
+      } else {
+        const expectedFailures = [
+          {
+            runId: "51641455383",
+            jobId: "159624911760",
+            artifactId: "17789713518",
+          },
+          {
+            runId: "51659619007",
+            jobId: "159685377430",
+            artifactId: "17798387426",
+          },
+          {
+            runId: "51691883768",
+            jobId: "159792053316",
+            artifactId: "17811174601",
+          },
+        ] as const;
+
+        for (const expected of expectedFailures) {
+          const row = table.rows.find(
+            (r) =>
+              (r["Run ID"] ?? "").replace(/`/g, "").trim() === expected.runId,
+          );
+          if (!row) {
+            errors.push(`dev12_missing_failure_${expected.runId}`);
+            continue;
+          }
+          const conclusionCell = row["結論"] ?? "";
+          const conclusionLead = stripLeadingTicks(conclusionCell)
+            .match(/^(success|failure)\b/i)?.[1]
+            ?.toLowerCase();
+          if (
+            conclusionLead !== "failure" ||
+            /\bsuccess\b|成功|通過/i.test(conclusionCell)
+          ) {
+            errors.push(`dev12_s103_conclusion_mismatch:${expected.runId}`);
+          }
+          if (!(row["工作流／Job"] ?? "").includes(expected.jobId)) {
+            errors.push(`dev12_s103_job_mismatch:${expected.runId}`);
+          }
+          if (!(row["成品 ID"] ?? "").includes(expected.artifactId)) {
+            errors.push(`dev12_s103_artifact_mismatch:${expected.runId}`);
+          }
+          if (expected.runId === "51659619007") {
+            const summaryCell = row["摘要與分離說明"] ?? "";
+            if (!summaryCell.includes("159685377428")) {
+              errors.push("dev12_missing_separate_job_159685377428");
+            } else if (
+              !summaryCell.includes("17800133084") ||
+              !/159685377428[^。；;]*`?success`?/.test(summaryCell)
+            ) {
+              errors.push("dev12_s103_separate_job_mismatch:159685377428");
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1274,4 +1491,146 @@ describe("SR-ACCEPT-001-DEV-12 1e57a548 deploy, role-journey, and P02/P04/P05/P0
       );
     },
   );
+
+  it("rejects changing §10.2 verdict from passed to failed", () => {
+    const sources = loadCanonicalInputs();
+    const s10Start = sources.finalAcceptanceMd.indexOf("### 10.2");
+    expect(s10Start).toBeGreaterThan(-1);
+    const mutated =
+      sources.finalAcceptanceMd.slice(0, s10Start) +
+      sources.finalAcceptanceMd
+        .slice(s10Start)
+        .replace(
+          "**判定（`verdict`）**：`passed`",
+          "**判定（`verdict`）**：`failed`",
+        );
+    expect(mutated).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+      "dev12_s102_verdict_mismatch",
+    );
+  });
+
+  it("rejects changing §10.2 counts.tests to 16/17 or counts.checks to 90/94", () => {
+    const sources = loadCanonicalInputs();
+    const s10Start = sources.finalAcceptanceMd.indexOf("### 10.2");
+    expect(s10Start).toBeGreaterThan(-1);
+    const badTests =
+      sources.finalAcceptanceMd.slice(0, s10Start) +
+      sources.finalAcceptanceMd
+        .slice(s10Start)
+        .replace(
+          "`executed=17`、`passed=17`、`failed=0`",
+          "`executed=17`、`passed=16`、`failed=1`",
+        );
+    expect(badTests).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(badTests, sources)).toContain(
+      "dev12_s102_test_counts_mismatch",
+    );
+
+    const badChecks =
+      sources.finalAcceptanceMd.slice(0, s10Start) +
+      sources.finalAcceptanceMd
+        .slice(s10Start)
+        .replace(
+          "`executed=94`、`passed=94`、`failed=0`",
+          "`executed=94`、`passed=90`、`failed=4`",
+        );
+    expect(badChecks).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(badChecks, sources)).toContain(
+      "dev12_s102_check_counts_mismatch",
+    );
+  });
+
+  it.each(["full_system_candidate_sha", "full_system_role_journey_evidence"])(
+    "rejects changing §10.2 parentAcceptance %s to concluded",
+    (key) => {
+      const sources = loadCanonicalInputs();
+      const s10Start = sources.finalAcceptanceMd.indexOf("### 10.2");
+      expect(s10Start).toBeGreaterThan(-1);
+      const mutated =
+        sources.finalAcceptanceMd.slice(0, s10Start) +
+        sources.finalAcceptanceMd
+          .slice(s10Start)
+          .replace(`${key}: "not-concluded"`, `${key}: "concluded"`);
+      expect(mutated).not.toBe(sources.finalAcceptanceMd);
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        "dev12_s102_parent_acceptance_mismatch",
+      );
+    },
+  );
+
+  it.each(["51641455383", "51659619007", "51691883768"])(
+    "rejects flipping §10.3 failure run %s conclusion to success",
+    (runId) => {
+      const sources = loadCanonicalInputs();
+      const mutated = mutateReceiptRow(
+        sources.finalAcceptanceMd,
+        runId,
+        (cells) => {
+          const next = [...cells];
+          next[2] = "`success`";
+          return next;
+        },
+      );
+      expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+        `dev12_s103_conclusion_mismatch:${runId}`,
+      );
+    },
+  );
+
+  it("rejects changing §9.1 51560880604 artifact case count from 17/17 to 16/17", () => {
+    const sources = loadCanonicalInputs();
+    const mutated = sources.finalAcceptanceMd.replace(
+      "`17760625833`，17/17 過",
+      "`17760625833`，16/17 過",
+    );
+    expect(mutated).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(mutated, sources)).toContain(
+      "shared_dev_receipt_artifact_mismatch:51560880604",
+    );
+  });
+
+  it("rejects reverting §3 P02/P05/P08 archived statuses or restoring false P08 ancestor note", () => {
+    const sources = loadCanonicalInputs();
+
+    const badP02 = sources.finalAcceptanceMd.replace(
+      "`DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209` (`done`, 1/1",
+      "`DRIVER-AUTO-ACCEPT-RADIUS-IN-DISPATCH-20261209` (`blocked`, 0/1",
+    );
+    expect(badP02).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(badP02, sources)).toContain(
+      "p02_archived_status_mismatch",
+    );
+
+    const badP05 = sources.finalAcceptanceMd.replace(
+      "`DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209` (`done`, 1/1",
+      "`DRIVER-OPS-INSTRUCTION-AND-ACTION-RECEIPTS-20261209` (`blocked`, 0/1",
+    );
+    expect(badP05).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(badP05, sources)).toContain(
+      "p05_archived_status_mismatch",
+    );
+
+    const badP08Status = sources.finalAcceptanceMd.replace(
+      "`BUREAU-R11-EXISTING-TRIP-RECORD-SOURCE-FOLLOWTHROUGH-20261025` (`done`, 4/4",
+      "`BUREAU-R11-EXISTING-TRIP-RECORD-SOURCE-FOLLOWTHROUGH-20261025` (`blocked`, 0/4",
+    );
+    expect(badP08Status).not.toBe(sources.finalAcceptanceMd);
+    expect(validateFinalAcceptanceDocument(badP08Status, sources)).toContain(
+      "p08_archived_status_mismatch",
+    );
+
+    const badP08Row = mutateReceiptRow(
+      sources.finalAcceptanceMd,
+      "P08",
+      (cells) => {
+        const next = [...cells];
+        next[4] = `${next[4] ?? ""}（註：本機淺層／歷史檢查顯示該二舊合併 SHA 非現行 \`origin/dev\` \`297b68ab\` 之直接祖先）`;
+        return next;
+      },
+    );
+    expect(validateFinalAcceptanceDocument(badP08Row, sources)).toContain(
+      "p08_archived_status_mismatch",
+    );
+  });
 });
