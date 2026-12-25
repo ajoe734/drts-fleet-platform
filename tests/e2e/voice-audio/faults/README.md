@@ -72,21 +72,21 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 
 ### 實跑結果
 
-2026-12-25 在開發 VM 的隔離容器執行，程式為 `d91c3e6ea410084890c80eb6bdd55df9eae7655e`，之後只改本檔。PBX 封裝為 Asterisk 22.12.0，SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`，Node.js 22.23.2。同一程式連續跑兩輪，每輪 11 案都通過，沒有殘留。
+2026-12-25 在開發 VM 的隔離容器執行。前兩輪的程式為 `d91c3e6ea410084890c80eb6bdd55df9eae7655e`。dev 隨後併入 [#4563](https://github.com/ajoe734/drts-fleet-platform/pull/4563)，它改到 Worker 的斷線恢復，所以合併後以 `1ac24d71d78841df61f32dff5b1d780715b0da72` 再跑第三輪，之後只改本檔。PBX 封裝為 Asterisk 22.12.0，SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`，Node.js 22.23.2。三輪各 11 案都通過，沒有殘留。
 
-| 案例                  | 第一輪恢復（ms）                        | 第二輪恢復（ms） | 最後成功階段 |
-| --------------------- | --------------------------------------- | ---------------- | ------------ |
-| `hangup`              | 153                                     | 236              | 清場         |
-| `provider_disconnect` | 1504                                    | 1619             | 清場         |
-| `api_timeout`         | 7487                                    | 7562             | 清場         |
-| `worker_restart`      | 18285                                   | 17865            | 清場         |
-| `barge_in`            | 4688                                    | 4669             | 清場         |
-| `echo`                | 9605                                    | 9614             | 清場         |
-| `rtp_loss`            | 8368                                    | 8261             | 清場         |
-| `rtp_jitter`          | 8282                                    | 8343             | 清場         |
-| `rtp_reorder`         | 8342                                    | 8282             | 清場         |
-| `booked`              | 無故障，一張訂單                        | 同左             | 不適用       |
-| `late_confirmation`   | API 回覆 `rejected`，沒有訂單與任何寫入 | 同左             | 不適用       |
+| 案例                  | 第一輪恢復（ms）                        | 第二輪恢復（ms） | 第三輪恢復（ms） | 最後成功階段 |
+| --------------------- | --------------------------------------- | ---------------- | ---------------- | ------------ |
+| `hangup`              | 153                                     | 236              | 245              | 清場         |
+| `provider_disconnect` | 1504                                    | 1619             | 1562             | 清場         |
+| `api_timeout`         | 7487                                    | 7562             | 7690             | 清場         |
+| `worker_restart`      | 18285                                   | 17865            | 17764            | 清場         |
+| `barge_in`            | 4688                                    | 4669             | 4676             | 清場         |
+| `echo`                | 9605                                    | 9614             | 9565             | 清場         |
+| `rtp_loss`            | 8368                                    | 8261             | 8283             | 清場         |
+| `rtp_jitter`          | 8282                                    | 8343             | 8282             | 清場         |
+| `rtp_reorder`         | 8342                                    | 8282             | 8301             | 清場         |
+| `booked`              | 無故障，一張訂單                        | 同左             | 同左             | 不適用       |
+| `late_confirmation`   | API 回覆 `rejected`，沒有訂單與任何寫入 | 同左             | 同左             | 不適用       |
 
 `barge_in`、`echo` 與三個 RTP 案例要等來電者在故障後的話被完整聽到才算恢復，所以數字包含說話的時間。
 
@@ -94,6 +94,9 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 
 - 第一輪 `full-3`：`18888b378ea9f30a3b26155b1385a4173e710a78829c433527cc898dbecab0c8`
 - 第二輪 `full-4`：`ccf6edfcfce8d71d875cb24b45fec177fa627e0a6719030635e301816c123fe7`
+- 第三輪 `full-6`：`3579cb7dcbf0250ffb3b641ef10dedbb4c437127c144773ee2d97055f175062e`
+
+`full-5` 與第三輪同一程式，執行的 session 中途結束而沒有跑完，不列入結果。
 
 先前兩輪各有兩案失敗，原因都已修正並補上測試：
 
@@ -104,11 +107,11 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 | `full-2`（`fd58cc269`） | `rtp_jitter`          | 故障     | 觸發前一個遲到封包被當成第二套時鐘                                                             |
 | `full-2`（`fd58cc269`） | `echo`                | 故障     | 偵測器把來電者的兩個單獨語音框當成回音                                                         |
 
-同一程式的其他檢查：
+`1ac24d71d` 的其他檢查：
 
 - 離線測試 17 檔 579 項全部通過，沒有略過。
 - [run-rtp-controls-isolated.sh](./run-rtp-controls-isolated.sh) 以真實的 nft 與 tc 執行 11 項，全部通過。
-- 對放寬的判定與新的觀測函式做 22 項突變，每項都使測試失敗。
+- 對放寬的判定與新的觀測函式做 22 項突變，每項都使測試失敗。突變在 `d91c3e6ea` 執行，本目錄的程式與測試之後沒有改變。
 
 目前沒有任何 GitHub 工作流執行本目錄的測試或實機，以上結果都來自開發 VM。
 
@@ -121,7 +124,7 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 3. Worker 的 [checkOperation](../../../../apps/voice-media-worker/src/server/native-provider-recovery.ts) 認為本機狀態仍是等待中，不接受 `drafting`，於是結束對話。
 4. OpenAI Realtime 這條路徑沒有靜默保護（`guardsSilence` 只對 Gemini 為真），來電者聽不到任何回應，也沒有轉接真人。
 
-實跑記錄為 `late: { status: "drafting", dialogue: "ended" }`，四輪都相同。
+實跑記錄為 `late: { status: "drafting", dialogue: "ended" }`，跑完的五輪都相同，包含併入 #4563 之後。
 
 ## C06 工具事件的來源
 
