@@ -101,10 +101,10 @@ class LeftBehind {
       this.active.add("admin-token-2");
       return { data: { token: "admin-token-2" } };
     }
-    if (key === "POST /api/auth/sessions/revoke") {
-      this.active.delete(bearer);
-      return {};
-    }
+    if (key === "POST /api/auth/sessions/revoke")
+      return this.active.delete(bearer)
+        ? {}
+        : { status: 401, code: "SESSION_REVOKED" };
     if (key === "POST /api/auth/driver/device/invite/revoke") {
       this.active.delete("device-token");
       this.refreshable = false;
@@ -469,6 +469,24 @@ describe("failed cleanup", () => {
         ref: "order-open",
         result: "failed",
         code: "CLEANUP_ORDER_STILL_OPEN",
+      },
+    ]);
+  });
+
+  it("does not take an unused invitation for revoked", async () => {
+    const left = new LeftBehind();
+    left.faults["POST /api/auth/driver/device/invite/revoke"] = () => ({
+      data: { revoked: false },
+    });
+    const unused = ledger((state) => {
+      Object.assign(state.devices[0]!, { token: null, refreshToken: null });
+    });
+    expect((await clean(left, unused)).problems).toEqual([
+      {
+        step: "device-revoked",
+        ref: "device-one",
+        result: "failed",
+        code: "CLEANUP_DEVICE_STILL_ACTIVE",
       },
     ]);
   });
