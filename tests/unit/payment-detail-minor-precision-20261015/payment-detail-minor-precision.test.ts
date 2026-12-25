@@ -29,6 +29,7 @@ type PaymentDbRow = {
   amount_minor: string | number | null;
   currency: string;
   attempt_count: number;
+  pending_operation: "capture" | "readback" | null;
   available_actions: unknown;
   recovery_state?: "processing" | "accepted" | "completed" | "failed" | null;
   last_recovery_action?: "retry_capture" | "begin_manual_recovery" | null;
@@ -45,18 +46,9 @@ function buildPaymentRow(overrides: Partial<PaymentDbRow> = {}): PaymentDbRow {
     amount_minor: "1250",
     currency: "TWD",
     attempt_count: 2,
+    pending_operation: null,
+    // Stale column content: the server decides the actions and must ignore it.
     available_actions: [
-      {
-        action: "retry_capture",
-        enabled: true,
-        riskLevel: "medium",
-      },
-      {
-        action: "begin_manual_recovery",
-        enabled: true,
-        requiresReason: true,
-        riskLevel: "high",
-      },
       {
         action: "mark_paid",
         enabled: true,
@@ -123,7 +115,7 @@ function createHarness(options?: {
   row?: PaymentDbRow | null;
   dbEnabled?: boolean;
   actorHeaders?: Record<string, string>;
-  recoverImpl?: PaymentRecoveryPort["recover"];
+  recoveryPort?: Partial<PaymentRecoveryPort>;
 }) {
   const state = {
     row: options?.row === undefined ? buildPaymentRow() : options.row,
@@ -284,11 +276,12 @@ function createHarness(options?: {
   const auditService = new AuditNotificationService();
   const recoveryPort: PaymentRecoveryPort = {
     isAvailable: () => true,
-    recover:
-      options?.recoverImpl ??
-      (async (action) => ({
-        status: action === "retry_capture" ? "completed" : "accepted",
-      })),
+    policyHoldReasonCode: () => null,
+    runsPendingOperations: () => false,
+    recover: async (action) => ({
+      status: action === "retry_capture" ? "completed" : "accepted",
+    }),
+    ...options?.recoveryPort,
   };
   const service = new BillingSettlementService(
     auditService,
@@ -412,10 +405,7 @@ function createHarness(options?: {
 
   const modules = loadPaymentDetailModules();
 
-  const flush = async (
-    container?: HTMLElement,
-    waitUntilNotLoading = true,
-  ) => {
+  const flush = async (container?: HTMLElement, waitUntilNotLoading = true) => {
     for (let i = 0; i < 30; i += 1) {
       await modules.React.act(async () => {
         await new Promise((r) => setTimeout(r, 5));
@@ -851,15 +841,37 @@ describe("PAYMENT-DETAIL-MINOR-PRECISION-20261015: canonical minor-unit amount p
         amount_minor: 1250,
         currency: "TWD",
       }),
-      recoverImpl: async (action) => {
-        recoverCallCount += 1;
-        if (recoverCallCount === 1) {
-          throw new Error("Simulated transient provider error");
-        }
-        return {
-          status: action === "retry_capture" ? "completed" : "accepted",
-        };
+      recoveryPort: {
+        recover: async (action) => {
+          recoverCallCount += 1;
+          if (recoverCallCount === 1) {
+            throw new Error("Simulated transient provider error");
+          }
+          return {
+            status: action === "retry_capture" ? "completed" : "accepted",
+          };
+        },
       },
+    });
+    // The server asks for no reason today; the page must still honour a
+    // descriptor that does, so mark this one read's manual recovery as such.
+    const readFromController = h.fetchMock.getMockImplementation()!;
+    h.fetchMock.mockImplementationOnce(async (input, init) => {
+      const response = await readFromController(input, init);
+      const envelope = (await response.json()) as {
+        data: { availableActions: { action: string }[] };
+      };
+      for (const descriptor of envelope.data.availableActions) {
+        if (descriptor.action === "begin_manual_recovery")
+          Object.assign(descriptor, {
+            requiresReason: true,
+            riskLevel: "high",
+          });
+      }
+      return new Response(JSON.stringify(envelope), {
+        status: response.status,
+        headers: { "content-type": "application/json" },
+      });
     });
 
     const view = await h.mountDetail("ORD-C074-1250", "en");
