@@ -45,6 +45,25 @@ export function isSafeErrorCode(value) {
   return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value);
 }
 
+const ALLOWED_CONFIRMATION_DECISIONS = new Set([
+  "confirm",
+  "reject",
+  "correct",
+  "unclear",
+]);
+const ALLOWED_DECISION_STATUSES = new Set([
+  "accepted",
+  "rejected",
+  "corrected",
+  "unclear",
+]);
+
+function hashIfNonEmpty(value) {
+  return typeof value === "string" && value.length > 0
+    ? hashOpaqueId(value)
+    : undefined;
+}
+
 /** Hash of one id inside a JSON body; undefined when it is absent. */
 function hashIdFromBody(bodyText, readId) {
   try {
@@ -105,13 +124,14 @@ export function classifyVoiceApiEndpoint(method, requestPathname) {
     };
   }
   const readbackMatch =
-    /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/[^/]+\/readback-completed$/.exec(
+    /^\/callcenter\/voice\/sessions\/([^/]+)\/confirmations\/([^/]+)\/readback-completed$/.exec(
       pathname,
     );
   if (normalizedMethod === "POST" && readbackMatch) {
     return {
       kind: "confirmation_readback",
       session_id: decodeURIComponent(readbackMatch[1]),
+      confirmation_id: decodeURIComponent(readbackMatch[2]),
     };
   }
   const snapMatch =
@@ -164,6 +184,9 @@ export function projectToolExecutionRequest({
   let providerTurnHash;
   let generation;
   let proposalRefHash;
+  let taskRefHash;
+  let operationRefHash;
+  let confirmationDecision;
   try {
     const reqJson = JSON.parse(requestBodyText);
     const candidateName = reqJson?.toolCall?.name ?? reqJson?.name;
@@ -173,24 +196,22 @@ export function projectToolExecutionRequest({
     ) {
       toolName = candidateName;
     }
-    // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a):
-    // present_confirmation/respond_to_confirmation/prepare_booking_change/
-    // prepare_booking_cancellation/get_operation_status's own args schema
-    // (packages/contracts/src/voice-agent-tools.ts) carries a stable
-    // proposal_ref/task_ref/operation_ref on the REQUEST, independent of
-    // providerCallId (which the real worker regenerates on every retry).
-    // A genuinely rejected PROPOSAL_EXPIRED response's own body carries NO
-    // receipt (voice-confirmation.service.ts returns `data: {}`), so this
-    // request-side ref is the only stable key that can correlate an
-    // expired-proposal rejection to its own LATER retry of the SAME
-    // proposal. Only hashed, never the raw opaque ref.
+    // Keep proposal_ref, task_ref, and operation_ref hashed in SEPARATE
+    // fields so VA-R06 can correlate a re-prepared proposal (new proposal_ref,
+    // same task_ref/operation_ref) to the expired proposal of the same job
+    // without ever conflating distinct identifiers.
     const toolArgs = reqJson?.toolCall?.args;
-    const rawProposalRef =
-      toolArgs && typeof toolArgs === "object"
-        ? (toolArgs.proposal_ref ?? toolArgs.task_ref ?? toolArgs.operation_ref)
-        : undefined;
-    if (typeof rawProposalRef === "string" && rawProposalRef.length > 0) {
-      proposalRefHash = hashOpaqueId(rawProposalRef);
+    if (toolArgs && typeof toolArgs === "object") {
+      proposalRefHash = hashIfNonEmpty(toolArgs.proposal_ref);
+      taskRefHash = hashIfNonEmpty(toolArgs.task_ref);
+      operationRefHash = hashIfNonEmpty(toolArgs.operation_ref);
+      if (
+        toolName === "respond_to_confirmation" &&
+        typeof toolArgs.decision === "string" &&
+        ALLOWED_CONFIRMATION_DECISIONS.has(toolArgs.decision)
+      ) {
+        confirmationDecision = toolArgs.decision;
+      }
     }
     const trusted = reqJson?.trustedContext;
     const rawCallId =
@@ -241,6 +262,11 @@ export function projectToolExecutionRequest({
     ...(providerTurnHash ? { provider_turn_sha256: providerTurnHash } : {}),
     ...(generation !== undefined ? { generation } : {}),
     ...(proposalRefHash ? { proposal_ref_sha256: proposalRefHash } : {}),
+    ...(taskRefHash ? { task_ref_sha256: taskRefHash } : {}),
+    ...(operationRefHash ? { operation_ref_sha256: operationRefHash } : {}),
+    ...(confirmationDecision
+      ? { confirmation_decision: confirmationDecision }
+      : {}),
   };
 }
 
@@ -269,6 +295,10 @@ export function projectToolExecutionObservation({
   let operation;
   let hasReceipt = false;
   let receiptHash;
+  let responseProposalRefHash;
+  let responseTaskRefHash;
+  let responseOperationRefHash;
+  let decisionStatus;
   try {
     const resJson = JSON.parse(responseBodyText);
     const payload =
@@ -307,6 +337,19 @@ export function projectToolExecutionObservation({
 
     const nestedData =
       payload?.data && typeof payload.data === "object" ? payload.data : null;
+    if (nestedData) {
+      responseProposalRefHash = hashIfNonEmpty(nestedData.proposal_ref);
+      responseTaskRefHash = hashIfNonEmpty(nestedData.task_ref);
+      responseOperationRefHash = hashIfNonEmpty(
+        nestedData.operation_ref ?? nestedData.operation_id,
+      );
+      if (
+        typeof nestedData.decision_status === "string" &&
+        ALLOWED_DECISION_STATUSES.has(nestedData.decision_status)
+      ) {
+        decisionStatus = nestedData.decision_status;
+      }
+    }
     const receiptId =
       payload?.receipt?.receiptId ??
       payload?.receipt?.receipt_id ??
@@ -343,8 +386,22 @@ export function projectToolExecutionObservation({
     // Keep sanitized fallback without exposing response text.
   }
 
+  const mergedProposalRefHash =
+    reqMeta.proposal_ref_sha256 ?? responseProposalRefHash;
+  const mergedTaskRefHash = reqMeta.task_ref_sha256 ?? responseTaskRefHash;
+  const mergedOperationRefHash =
+    reqMeta.operation_ref_sha256 ?? responseOperationRefHash;
+
   return {
     ...reqMeta,
+    ...(mergedProposalRefHash
+      ? { proposal_ref_sha256: mergedProposalRefHash }
+      : {}),
+    ...(mergedTaskRefHash ? { task_ref_sha256: mergedTaskRefHash } : {}),
+    ...(mergedOperationRefHash
+      ? { operation_ref_sha256: mergedOperationRefHash }
+      : {}),
+    ...(decisionStatus ? { decision_status: decisionStatus } : {}),
     ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),
@@ -434,6 +491,7 @@ export function createApiObserverCore({
   let activeOnBeforeDelayed = onBeforeDelayedResponse;
   let activeG08Fixture = null;
   let activeC07Fixture = null;
+  let activeR06Fixture = null;
   let activeG11Descriptions = null;
   let inFlightCount = 0;
   const idleWaiters = new Set();
@@ -456,6 +514,7 @@ export function createApiObserverCore({
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
     const requestG08Fixture = activeG08Fixture;
     const requestC07Fixture = activeC07Fixture;
+    const requestR06Fixture = activeR06Fixture;
     const requestG11Descriptions = activeG11Descriptions;
     const startedAt = Date.now();
 
@@ -581,6 +640,8 @@ export function createApiObserverCore({
 
       let admittedSessionHash;
       let admissionErrorCode;
+      let readbackConfirmationHash;
+      let readbackArmed;
       if (classification.kind === "pbx_admission") {
         const resBodyText = resBytes.toString("utf8");
         if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
@@ -590,6 +651,18 @@ export function createApiObserverCore({
           );
         } else {
           admissionErrorCode = errorCodeFromBody(resBodyText);
+        }
+      } else if (classification.kind === "confirmation_readback") {
+        readbackConfirmationHash = hashIfNonEmpty(
+          classification.confirmation_id,
+        );
+        if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+          try {
+            const parsed = JSON.parse(resBytes.toString("utf8"));
+            readbackArmed = parsed?.data?.armed === true;
+          } catch {
+            readbackArmed = false;
+          }
         }
       }
 
@@ -624,6 +697,12 @@ export function createApiObserverCore({
                 ? { admitted_session_sha256: admittedSessionHash }
                 : {}),
               ...(admissionErrorCode ? { error_code: admissionErrorCode } : {}),
+              ...(readbackConfirmationHash
+                ? { confirmation_id_sha256: readbackConfirmationHash }
+                : {}),
+              ...(readbackArmed !== undefined
+                ? { readback_armed: readbackArmed }
+                : {}),
             };
 
       const fixture =
@@ -643,6 +722,25 @@ export function createApiObserverCore({
           if (evidence)
             obs[requestCaseId === "VA-C07" ? "c07_readback" : "g08_readback"] =
               evidence;
+        } catch {
+          // Keep the upstream response intact and the fixture unverified.
+        }
+      }
+      if (
+        requestCaseId === "VA-R06" &&
+        requestR06Fixture &&
+        (obs.kind === "pbx_admission" ||
+          obs.kind === "tool_execution" ||
+          obs.kind === "confirmation_readback")
+      ) {
+        try {
+          const evidence = await requestR06Fixture.observe({
+            observation: obs,
+            requestBodyText: reqBodyText,
+            responseBodyText: resBytes.toString("utf8"),
+            startedAt,
+          });
+          if (evidence) obs.r06_fixture = evidence;
         } catch {
           // Keep the upstream response intact and the fixture unverified.
         }
@@ -696,6 +794,7 @@ export function createApiObserverCore({
         onBeforeDelayedResponse: nextHook = null,
         g08Fixture = null,
         c07Fixture = null,
+        r06Fixture = null,
         g11Descriptions = null,
       } = {},
     ) {
@@ -705,6 +804,7 @@ export function createApiObserverCore({
       activeOnBeforeDelayed = nextHook;
       activeG08Fixture = g08Fixture;
       activeC07Fixture = c07Fixture;
+      activeR06Fixture = r06Fixture;
       activeG11Descriptions = g11Descriptions;
     },
     getActiveCase: () => activeCaseId,

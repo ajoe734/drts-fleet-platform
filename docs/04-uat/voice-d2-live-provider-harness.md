@@ -180,3 +180,49 @@ pnpm exec vitest run tests/unit/voice-w7-provider-wire-20261212 tests/unit/voice
 #### 接回
 
 合併後把完整 SHA 回報 `VCS-INTEGRATION-001`。`VOICE-E2E-FAULT-001` 的 `provider_disconnect` 可沿用 `closeObservedNativeProviderConnection()`，以觀測到的 `connection_sha256` 指定連線。以上都是離線結果，不算 VA-R06 通過。八案實測與授權仍由原卡處理。
+
+### 7.4 VA-R06 多輪腳本、逾期資料準備、關聯判讀與 VA-R05 現況核對
+
+`VCS-INTEGRATION-001-DEV-6`，原卡 `VCS-INTEGRATION-001`。基準為 `origin/dev` 的 `4e0fce4b9ed494d1f464df6245fc6531e2a43dd2`（已以 `git merge-base --is-ancestor` 驗證包含 `29945c40b99ff87fd79ef605d33f11226ea41008` 與 `b90c9cad6a487ee05959a01d69b4ed8999927281`）。PR #4597（`29945c40b99ff87fd79ef605d33f11226ea41008`）只修改 workflow log 隱私與測試；於基準版重核後，§7.3 所列 6 項 VA-R06 缺口與 VA-R05 疑點皆**尚未修正**。本卡不修改 `apps/` 或 `packages/` 產品碼，不觸發 workflow，不連供應商，不部署，不使用付費額度；離線通過不算 VA-R05 或 VA-R06 實測通過。
+
+#### 缺口重核與修正摘要
+
+| 缺口 | 基準（`4e0fce4b9ed494d1f464df6245fc6531e2a43dd2`） | 修正內容 |
+| --- | --- | --- |
+| VA-R06 #1 多輪腳本 | `synthetic-audio.mjs` 僅一句查詢，不會成立工作或產生提案 | 直接替換為 `turns`（`requestFirst` / `confirmFirst` / `requestSecond` / `confirmSecondExpired` / `resumeAfterReconnect` / `confirmSecondRevalidated`），合計 129 字（<= 400 字），並新增 `synthesizeMultiTurnCaller` 強制檢查 400 字與 20 秒（1000 frames）上限 |
+| VA-R06 #2 逾期資料準備 | 訂車提案效期 180 秒（`voice-domain-tool-ports.ts:4177`），無逾期準備 | 新增 `tools/voice-d2-live-provider/r06-fixture.mjs`（參考 `g08-fixture.mjs`）：僅在第一筆已同意成立、第二筆已準備並完成 `readback-completed`（`armed: true`）後，以 compare-and-set `UPDATE voice.proposal` 只讓本通的第二筆提案逾期，不碰第一筆或其他資料 |
+| VA-R06 #3 事件驅動等待 | `job-runner.mjs` 送完語音固定等 8 秒即掛斷 | 新增 `runVaR06ReactiveCaller`（純事件驅動，無固定等待）；依 `readback_completed`、`tool_observation`、`provider_prompt_ready`、`provider_disconnected`、`session_reconnected`、`snapshot_loaded`、`proposal_revalidated` 依序送出下一句；轉人工、掛斷、逾時或未成功逾期即停止不再作答；工具不自行重連或注入快照 |
+| VA-R06 #4 連線預算 | `budget-and-privacy.mjs` 將 VA-R06 計為 2 條，未計入 Gemini 判讀短連線 | 新增 `plannedProviderSessionsForCase`：Gemini Live 的 VA-R06 計 5 條（2 條對話 + 3 條確認判讀），VA-R05 計 2 條（1 條對話 + 1 條確認判讀）；上限維持 **US$5** 與 **8 條連線**不提高；全八案 Gemini 計為 12 條並拒絕執行（`budget_exhausted` / `session_count_exceeds_envelope`） |
+| VA-R06 #5 舊代次證據 | `live-observation-bridge.mjs` 只認產品不存在的 `STALE_GENERATION` 與 `VOICE_GENERATION_STALE` | 移除兩個不存在的錯誤碼判斷；不再由它們發出 `stale_generation_rejected`。`stale_generation_rejected` 維持不通過（`reason: "missing_product_stale_generation_observation"`），並附 `required_product_observation` |
+| VA-R06 #6 新舊提案關聯 | `api-observer-proxy.mjs` 把 `proposal_ref`/`task_ref`/`operation_ref` 併成一欄，且判讀要求同一個 `proposal_ref` 之後成功 | Proxy 改為分開記錄 `proposal_ref_sha256`、`task_ref_sha256`、`operation_ref_sha256`、`confirmation_decision`、`decision_status` 及 `confirmation_readback` 的 `confirmation_id_sha256`/`readback_armed`。Bridge 與 evaluator 改以同一筆工作的 `task_ref`/`operation_ref` 關聯重連後 `prepare_*` 產生的**新** `proposal_ref`，且須獲明確同意成立；不同工作、僅重備、僅覆誦或 reject/unclear/correct 皆不計入；重連後重備未成交的第二筆不會誤判為重做舊工作 |
+| VA-R05 疑點 | 腳本從未同意，判讀卻認非契約值 `"accepted"` 與 `"pending"` | 核對 `packages/contracts/src/voice-agent-tools.ts:1382-1390`：`voiceToolOutcomeSchema` 不含 `"accepted"`。一般訂車於 DB transaction 內同步回 `"ok"`，API 唯一回 `"pending"` 處為 `voice-domain-tool-ports.ts:6042`（換車 savepoint 失敗且拋錯）；Worker 端 `"pending"`（`native-confirmation-wiring.ts:217-233`、`native-voice-route.ts:3004-3020`）僅於執行途中被取消時在本地回傳，不經過 API proxy。本卡移除 `"accepted"`，並在 `job-runner.mjs` live 模式將 `VA-R05` 維持 `not_run: fixture_unavailable`（不開付費連線） |
+
+#### 需要的產品觀測點與外部資料（本卡未修改 `apps/` 或 `packages/`）
+
+1. **VA-R06 `stale_generation_rejected`**：`apps/voice-media-worker/src/server/native-voice-route.ts:2697-2712`（`enqueueToolProposal`）及 `:2810-2814,2836,3033,3093,3335`（`isConnectionCurrent()`）在舊代次被攔截時靜默 `return`，不呼叫 API，也不經 `subscribeNativeProviderObservation` 發出任何事件；`native-confirmation-wiring.ts:122-126` 拋出的內部錯誤也被靜默吞掉。需要產品在 `native-provider-observation.ts` / `native-voice-route.ts` 補發 digest-only 的舊代次攔截觀測事件，此子項才能誠實判定通過。
+2. **VA-R05 `pending` 與 durable event**：一般訂車不會從 `apps/api` 回傳 `outcome: "pending"`，且 `native-provider-observation.ts` 未揭露 Worker 本地 `pending` 或 `appendApplicationEvent` 終態回寫。需要專屬的隔離 `pending` 產生機制（或改用可觸發之換車不確定情境）以及 durable application event 的可觀測介面，才可實跑 VA-R05。
+
+#### Gemini Live 分批執行清單（上限維持 US$5 / 8 條連線）
+
+| Provider / 批次 | `cases` 參數 | 規劃連線數 | 保守預留金額（USD） | 結果 |
+| --- | --- | --- | --- | --- |
+| Gemini Live 全八案 | `VA-R01,VA-R03,VA-R05,VA-R06,VA-A01,VA-A02,VA-A04,VA-A05` | 12 | 拒跑（超 8 條上限） | `budget_exhausted`（`session_count_exceeds_envelope`） |
+| Gemini Live 第 1 批 | `VA-R01,VA-R03,VA-R05,VA-A01,VA-A02,VA-A04,VA-A05` | 7 | `$0.36633` | 允許（<= US$5，<= 8 條） |
+| Gemini Live 第 2 批 | `VA-R06` | 5 | `$0.24745` | 允許（<= US$5，<= 8 條） |
+| OpenAI Realtime 全八案 | `VA-R01,VA-R03,VA-R05,VA-R06,VA-A01,VA-A02,VA-A04,VA-A05` | 8 | `$1.58865` | 允許（<= US$5，<= 8 條） |
+
+#### 仍缺的環境設定（本卡未自行建立）
+
+- Repository variable：`VOICE_D2_R06_PGSERVICE_SECRET_VERSION`
+  - 用途：指定掛載至 `/var/run/drts-d2-r06/pg_service.conf` 的 Secret Manager 版本（格式 `<secret_name>:<numeric_version>`），供 `r06-fixture.mjs` 以 PostgreSQL service `voice_d2_r06` 執行 scoped compare-and-set `UPDATE voice.proposal`（僅讓本通第二筆未確認提案逾期）。
+  - Workflow 行為：live 模式選到 `VA-R06` 且缺少或格式不符時，於 `preflight` 拒絕並標記 `fixture_unavailable`；`dry_run` 不要求此設定。
+- 既有 secret：`VOICE_D2_SYNTHETIC_DNIS`（見 PR #4597，live 模式必要，未設時拒跑）。
+
+#### §0.7 驗證紀錄與接回
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| VA-R06 缺口 #1–#6、反向案例、VA-R05、workflow 保護 | `tools/voice-d2-live-provider/{synthetic-audio,r06-fixture,job-runner,budget-and-privacy,api-observer-proxy,live-observation-bridge,scenario-evaluator}.mjs`、`.github/workflows/voice-d2-live-provider-probe.yml`、`tests/d2/voice-customer-service/r06-recovery-scenario.test.mjs` | 基準 `4e0fce4b9ed494d1f464df6245fc6531e2a43dd2` 跑新測試：0 通過 / 8 失敗（exit 1）→ 修正版：8 通過 / 0 失敗（exit 0） | `timeout 60 node --test tests/d2/voice-customer-service/r06-recovery-scenario.test.mjs`；基準輸出 `.local/vcs-integration-001-dev-6/baseline-fail.log` | 離線替身測試，不算 live 實測 |
+| D2 整體回歸與既有六案不變 | `tests/d2/voice-customer-service/*.test.mjs`（僅更新舊 `accepted`、`STALE_GENERATION`/`VOICE_GENERATION_STALE`、同 `proposal_ref` 及 8 案 Gemini 預算斷言，未動 `dry-run-verdict` 等範圍外測試） | 基準 409/409 → 修正版 418 通過 / 0 失敗 / 0 略過（exit 0） | `timeout 90 node --test tests/d2/voice-customer-service/*.test.mjs`、`node --check`、`pnpm exec eslint`；Node.js `v22.23.2`；輸出 `.local/vcs-integration-001-dev-6/d2-tests-pass.log` | 未連供應商、未部署、未觸發 workflow；VA-R06 `stale_generation_rejected` 與 VA-R05 待產品補觀測點／fixture |
+
+接回：合併後把完整 merge SHA、測試結果、上述 Gemini 分批清單與仍缺設定（`VOICE_D2_R06_PGSERVICE_SECRET_VERSION`）及產品觀測點需求回報 `VCS-INTEGRATION-001`。**離線通過不算 VA-R05 或 VA-R06 實測通過。**

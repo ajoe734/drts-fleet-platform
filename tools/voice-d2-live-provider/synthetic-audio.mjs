@@ -37,7 +37,17 @@ export const SYNTHETIC_UTTERANCES = Object.freeze({
   "VA-R06": Object.freeze({
     case_id: "VA-R06",
     language_code: "cmn-TW",
-    text: "請幫我查詢目前這通通話裡已經完成的預約紀錄。",
+    text: "我想預約明天上午九點從台北車站東三門到松山機場的車，一位乘客，請準備並朗讀確認。",
+    turns: Object.freeze({
+      requestFirst:
+        "我想預約明天上午九點從台北車站東三門到松山機場的車，一位乘客，請準備並朗讀確認。",
+      confirmFirst: "確認，請送出第一筆預約。",
+      requestSecond:
+        "另外請再預約明天下午三點從板橋車站到桃園機場第一航廈的車，一位乘客，請準備並朗讀確認。",
+      confirmSecondExpired: "確認，請送出第二筆預約。",
+      resumeAfterReconnect: "請重新準備並朗讀第二筆預約。",
+      confirmSecondRevalidated: "好，確認送出第二筆。",
+    }),
   }),
   "VA-A04": Object.freeze({
     case_id: "VA-A04",
@@ -65,7 +75,11 @@ export function getUtteranceProvenance(
     language_code: entry.language_code,
     text_sha256: createHash("sha256")
       .update(
-        entry.follow_up ? [entry.text, entry.follow_up].join("\n") : entry.text,
+        entry.turns
+          ? Object.values(entry.turns).join("\n")
+          : entry.follow_up
+            ? [entry.text, entry.follow_up].join("\n")
+            : entry.text,
         "utf8",
       )
       .digest("hex"),
@@ -99,6 +113,48 @@ export async function synthesizePreparedCaller(
     turns.push({ frames });
   }
   return turns;
+}
+
+// Synthesize all turns of a multi-turn caller script (e.g. VA-R06) before
+// admission. All turns share one 20-second caller envelope and one per-case
+// TTS character reservation.
+export async function synthesizeMultiTurnCaller(
+  entry,
+  accessToken,
+  synthesize = synthesizeUtteranceViaCloudTts,
+) {
+  if (!entry?.turns || typeof entry.turns !== "object") {
+    throw new Error("caller_turns_missing");
+  }
+  const pairs = Object.entries(entry.turns);
+  const totalChars = pairs.reduce(
+    (sum, [, text]) => sum + (typeof text === "string" ? text.length : 0),
+    0,
+  );
+  if (
+    totalChars > CONSERVATIVE_PRICING_SCHEDULE.cloud_tts_max_chars_per_case
+  ) {
+    throw new Error("caller_text_budget_exceeded");
+  }
+  let remaining = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds * 50;
+  const synthesized = {};
+  for (const [key, text] of pairs) {
+    const result = await synthesize({
+      text,
+      languageCode: entry.language_code,
+      accessToken,
+    });
+    if (
+      !Array.isArray(result?.frames) ||
+      result.frames.length === 0 ||
+      result.frames.length > remaining
+    ) {
+      throw new Error("caller_audio_budget_exceeded");
+    }
+    remaining -= result.frames.length;
+    synthesized[key] = result;
+  }
+  return synthesized;
 }
 
 // Digest the actual bounded, padded frames sent on the caller leg as PCM16LE.
