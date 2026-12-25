@@ -57,8 +57,11 @@ class LeftBehind {
       status: "created",
     },
   ];
+  /** As in production once a booking is too close to its trip. */
+  closedForCancel: "no" | "waiting" | "accepted" = "no";
   /** Lives 30 days, so it can outlast the device's access token. */
   refreshable = true;
+  offline = false;
   calls: string[] = [];
   faults: Record<string, Handler> = {};
 
@@ -111,7 +114,10 @@ class LeftBehind {
       return this.refreshable
         ? { data: { accessToken: "device-token-2" } }
         : { status: 401, code: "DRIVER_DEVICE_REFRESH_INVALID" };
-    if (/work-state$/.test(key)) return {};
+    if (/work-state$/.test(key)) {
+      this.offline = body.workState === "offline";
+      return {};
+    }
     if (key === "POST /api/identity/step-up-proofs")
       return {
         data: {
@@ -159,10 +165,18 @@ class LeftBehind {
         },
       };
     if (
-      (m = key.match(/orders\/([^/]+?)(\/cancel|\/resolve-exception-hold)?$/))
+      (m = key.match(
+        /orders\/([^/]+?)(\/cancel|\/redispatch|\/resolve-exception-hold)?$/,
+      ))
     ) {
       const order = this.orders.find((item) => item.orderId === m![1])!;
-      if (m[2]) order.status = "cancelled";
+      if (m[2] === "/cancel" && this.closedForCancel !== "no")
+        return { status: 409, code: "ORDER_NOT_CANCELABLE" };
+      if (m[2] === "/redispatch") {
+        if (this.closedForCancel === "accepted")
+          return { status: 409, code: "INVALID_HOLD_TRANSITION" };
+        order.status = this.offline ? "exception_hold" : "preassigned";
+      } else if (m[2]) order.status = "cancelled";
       return { data: order };
     }
     return undefined;
@@ -343,6 +357,21 @@ describe("complete cleanup", () => {
     expect(left.calls).toContain(
       "POST /api/orders/order-open/resolve-exception-hold",
     );
+    expect(left.calls).not.toContain("POST /api/orders/order-open/cancel");
+  });
+
+  it("takes back the vehicle of a booking too late to cancel", async () => {
+    const left = new LeftBehind();
+    left.closedForCancel = "waiting";
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(result("order-terminal", "order-open")).toBe("done");
+    expect(left.orders[1]!.status).toBe("cancelled");
+    // The run's own driver must be gone, or the order finds the vehicle again.
+    const at = (call: string) =>
+      left.calls.findIndex((item) => item.endsWith(call));
+    expect(at("/work-state")).toBeGreaterThan(-1);
+    expect(at("/work-state")).toBeLessThan(at("/redispatch"));
   });
 });
 
@@ -408,21 +437,52 @@ describe("failed cleanup", () => {
     expect(result("session-revoked", "ops")).toBe("done");
   });
 
-  it("does not repeat a refusal", async () => {
+  it("names an accepted order, which the API cannot end, once", async () => {
     const left = new LeftBehind();
-    const cancel = "POST /api/orders/order-open/cancel";
-    left.faults[cancel] = () => ({ status: 409, code: "ORDER_NOT_CANCELABLE" });
-    const { receipt, problems } = await clean(left);
+    left.closedForCancel = "accepted";
+    const { receipt, problems, result } = await clean(left);
     expect(receipt.result).toBe("incomplete");
     expect(problems).toEqual([
       {
         step: "order-terminal",
         ref: "order-open",
         result: "failed",
-        code: "ORDER_NOT_CANCELABLE",
+        code: "INVALID_HOLD_TRANSITION",
       },
     ]);
-    expect(left.calls.filter((call) => call === cancel)).toHaveLength(1);
+    // A refusal is not repeated, and it keeps nothing else alive.
+    expect(
+      left.calls.filter((call) => /\/(cancel|redispatch)$/.test(call)),
+    ).toHaveLength(2);
+    expect(result("device-revoked", "device-one")).toBe("done");
+    expect([...left.active]).toEqual([]);
+  });
+
+  it("leaves an order that another vehicle could take to its owner", async () => {
+    const left = new LeftBehind();
+    left.closedForCancel = "waiting";
+    left.faults["POST /api/regulatory-registry/drivers/driver-one/work-state"] =
+      () => ({});
+    expect((await clean(left)).problems).toEqual([
+      {
+        step: "order-terminal",
+        ref: "order-open",
+        result: "failed",
+        code: "CLEANUP_ORDER_STILL_OPEN",
+      },
+    ]);
+  });
+
+  it("tries no other route after a different refusal", async () => {
+    const left = new LeftBehind();
+    left.faults["POST /api/orders/order-open/cancel"] = () => ({
+      status: 409,
+      code: "REDISPATCH_ASSIGNMENT_ALREADY_CLOSED",
+    });
+    expect((await clean(left)).problems[0]!.code).toBe(
+      "REDISPATCH_ASSIGNMENT_ALREADY_CLOSED",
+    );
+    expect(left.calls.some((call) => call.endsWith("/redispatch"))).toBe(false);
   });
 
   it.each([

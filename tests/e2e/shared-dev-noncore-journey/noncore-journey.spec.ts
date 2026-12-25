@@ -130,11 +130,17 @@ const required = (name: string) => {
  * A page script can arrive after the load event. React then clears a field
  * that was filled too early, and the browser keeps back the submit without a
  * word. Wait until React holds every control; reading a page needs no such care.
+ * Hidden inputs do not count: React never takes over those it adds to a form
+ * that posts to the server.
  */
 async function interactive(page: Page) {
   await page.waitForFunction(
     () =>
-      [...document.querySelectorAll("button, input, select, textarea")].every(
+      [
+        ...document.querySelectorAll(
+          "button, input:not([type=hidden]), select, textarea",
+        ),
+      ].every(
         (control) =>
           Object.keys(control).some((key) => key.startsWith("__reactProps$")),
       ),

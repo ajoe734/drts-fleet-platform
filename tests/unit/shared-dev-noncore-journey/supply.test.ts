@@ -616,6 +616,11 @@ describe("prerequisites are read, never set", () => {
     expect(writes()).toEqual([]);
   });
 
+  it("stops on a lead time that is not a number", async () => {
+    const stop = await stopOf(check(await start(), Number("one")));
+    expect(stop.facts.missing).toEqual(["BOOKING_LEAD_TIME_TOO_LONG"]);
+  });
+
   it.each([
     [
       "a Travel product that nobody saved",
@@ -628,6 +633,13 @@ describe("prerequisites are read, never set", () => {
       "a product for immediate trips",
       () => {
         fake.products[0]!.timing = "realtime";
+      },
+      ["SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer"],
+    ],
+    [
+      "two records of one product",
+      () => {
+        fake.products.push(fake.products[0]!);
       },
       ["SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer"],
     ],
@@ -667,6 +679,15 @@ describe("prerequisites are read, never set", () => {
       "no map provider",
       () => {
         fake.mapMode = "disabled";
+      },
+      ["MAP_PROVIDER_UNAVAILABLE"],
+    ],
+    [
+      "a map provider that refuses every route",
+      () => {
+        fake.tamper = (route, reply) => {
+          if (route.endsWith("/geo/health")) reply.data.failClosed = true;
+        };
       },
       ["MAP_PROVIDER_UNAVAILABLE"],
     ],
@@ -942,12 +963,15 @@ describe("answers that do not match the request", () => {
   type Row = [string, RegExp, (reply: Reply) => unknown];
   it.each<Row>([
     ["RESPONSE_NOT_JSON", /auth\/token$/, (r) => (r.raw = Buffer.from("<p>"))],
+    ["RESPONSE_NOT_JSON", /auth\/token$/, (r) => (r.raw = Buffer.from('"ok"'))],
     [
       "RESPONSE_TOO_LARGE",
       /auth\/token$/,
       (r) => (r.raw = Buffer.alloc(8 * 1024 * 1024 + 1)),
     ],
     ["SESSION_NOT_ISSUED", /auth\/token$/, ({ data }) => delete data.token],
+    ["SESSION_NOT_ISSUED", /auth\/token$/, ({ data }) => (data.token = "")],
+    ["SESSION_NOT_ISSUED", /auth\/token$/, ({ data }) => (data.token = 1)],
     ...[
       (data: Data) => (data.active = false),
       (data: Data) => delete data.identity,

@@ -129,11 +129,9 @@ export class SharedDevClient {
     const method = options.method ?? "GET";
     const stage = `${method} ${role}:${routeOf(path)}`;
     const target = new URL(path, this.origins[role]);
-    demand(
-      path.startsWith("/") && target.origin === this.origins[role],
-      "FOREIGN_ORIGIN_REFUSED",
-      { stage },
-    );
+    demand(target.origin === this.origins[role], "FOREIGN_ORIGIN_REFUSED", {
+      stage,
+    });
     await this.pace(
       `${options.bearer ?? "anonymous"} ${stage}`,
       !options.bearer && path.startsWith("/api/auth/")
