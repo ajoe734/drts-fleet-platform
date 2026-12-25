@@ -256,6 +256,7 @@ WRONG = {
         (CALLS + 'read_only_portal.' + field, value) for field, value in (
             ('status', 403), ('send_disabled', False), ('selected_identity', OLDER), ('selected_identity', ''),
             ('mutation_count', 1), ('mutation_count', None), ('mutation_count', False), ('foreign_download_count', 1),
+            ('foreign_download_count', False),
             ('download_ids', [INVOICE, UNRELATED]), ('download_ids', []), ('tenant_invoice_ids', [INVOICE]),
             ('download_proof', DROP))],
     'second_tenant_portal': [
@@ -269,7 +270,8 @@ WRONG = {
         ('teardown.billing_profile.status', 'failed'), ('teardown.billing_profile.status', 'not_changed'),
         ('teardown.billing_profile.storedBefore', True), ('teardown.billing_profile.storedBefore', DROP),
         ('teardown.approve_account.status', 'not_changed'), ('teardown.approve_account.role', 'tenant_viewer'),
-        ('teardown.approve_account.activeSessions', 1), ('teardown.approve_account.activeSessions', None)],
+        ('teardown.approve_account.activeSessions', 1), ('teardown.approve_account.activeSessions', None),
+        ('teardown.approve_account.activeSessions', False)],
     'sessions_revoked': [
         *(('teardown.sessions.' + key + '.status', status)
           for key in (gate.PRIMARY, gate.READ_ONLY, gate.SECOND, 'cleanup') for status in ('failed', 'not_issued')),
@@ -318,6 +320,45 @@ class HostedGateTest(unittest.TestCase):
                 with self.subTest(name=name, value=value):
                     self.assertEqual(judge(documents(), {**environment(), name: value})['status'], 'failed')
 
+    def test_files_that_agree_on_an_unusable_value_still_fail(self):
+        """Agreement between the files is needed, but is no proof by itself."""
+        def rewritten(old, new):
+            env = {key: value.replace(old, new) for key, value in environment().items()}
+            return json.loads(json.dumps(documents()).replace(old, new)), env
+
+        for check, old, new in (
+                ('candidate', SHA, 'latest'), ('same_run', 'run-1', ''), ('sessions', ADMIN, ''),
+                ('sessions', SECOND_ADMIN, ''), ('sessions', TENANT, ''), ('selected_invoices', TENANT, ''),
+                ('read_only_account', VIEWER, SECOND_ADMIN), ('selected_invoices', INVOICE, 'latest'),
+                ('selected_invoices', HASH, 'x'), ('recipient', 'd' * 64, 'x'), ('non_allowlisted_send', REFUSED, 'd3'),
+                ('normal_send_and_resend', FIRST, 'd1'), ('mailbox', AGAIN, 'd2'),
+                ('normal_send_and_resend', AGAIN, REFUSED), ('primary_download', PORTAL, 'http://portal.drts-unit.com'),
+                ('read_only_portal', PORTAL, '')):
+            with self.subTest(check=check, old=old, new=new):
+                evidence, env = rewritten(old, new)
+                self.assertIn(check, judge(evidence, env)['failed_checks'])
+
+        both = [
+            ('restored', {'teardown.billing_profile.storedBefore': None, 'mail.billingProfile.stored_before': None}),
+            ('idempotent_retry', {CALLS + 'idempotent_retry.delivery_id': AGAIN,
+                                  STORED + 'idempotent_retry.deliveryId': AGAIN}),
+            *(('idempotent_retry', {STORED + 'idempotent_retry.initialAttemptsCount': value,
+                                    STORED + 'idempotent_retry.afterRetryAttemptsCount': value})
+              for value in (0, True)),
+            ('read_only_portal', {CALLS + 'read_only_portal.tenant_invoice_ids': [INVOICE],
+                                  CALLS + 'read_only_portal.download_ids': [INVOICE]}),
+            ('sessions', {'bootstrap.issued_sessions': documents()['bootstrap']['issued_sessions'] + [
+                session('OTHER', 'tenant_admin', TENANT, ADMIN, [READ, WRITE])]}),
+            *((check, {place + '.manifestHash': 'e' * 64, place + '.downloadedHash': 'e' * 64})
+              for place, check in (('mail.downloadProof', 'primary_download'),
+                                   (CALLS + 'read_only_portal.download_proof', 'read_only_portal')))]
+        for check, changes in both:
+            with self.subTest(check=check, changes=list(changes)):
+                evidence = documents()
+                for path, value in changes.items():
+                    evidence = changed(path, value, evidence)
+                self.assertIn(check, judge(evidence)['failed_checks'])
+
     def test_an_invoice_created_during_the_run_is_not_foreign(self):
         evidence = documents()
         page = next(call for call in evidence['mail']['httpCalls'] if call['path'] == 'read_only_portal')
@@ -347,7 +388,7 @@ class HostedGateTest(unittest.TestCase):
 
     def test_download_proof_fields_are_checked_for_both_sessions(self):
         cases = [('matched', False), ('browserObserved', False), ('status', 302), ('manifestHash', 'e' * 64),
-                 ('downloadedHash', 'e' * 64), ('downloadedBytes', 0), ('downloadedBytes', None),
+                 ('downloadedHash', 'e' * 64), ('downloadedBytes', 0), ('downloadedBytes', None), ('downloadedBytes', True),
                  ('contentType', 'text/html'), ('candidateSha', OTHER_SHA), ('origin', 'https://other.drts-unit.com'),
                  ('path', f'/downloads/tenant-invoice/{OLDER}'), ('invoiceId', OLDER), ('tenantId', SECOND)]
         for place, check in (('mail.downloadProof', 'primary_download'),
@@ -438,7 +479,7 @@ class HostedGateTest(unittest.TestCase):
                 for place, check in places.items():
                     proof = {**genuine['proof'], 'query': '?' + urlencode(pairs)}
                     self.assertEqual(judge(with_proof(place, proof))['failed_checks'], [check])
-        for query in (urlencode(QUERY), '?' + urlencode({**QUERY, 'sig': 'valid'}), None,
+        for query in (urlencode(QUERY), 'x' + urlencode(QUERY), '?' + urlencode({**QUERY, 'sig': 'valid'}), None,
                       '?' + urlencode({**QUERY, 'manifest_hash': 'e' * 64}),
                       '?' + urlencode({**QUERY, 'token': 'x'})):
             with self.subTest(query=query):
