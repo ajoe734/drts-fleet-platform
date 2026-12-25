@@ -1,0 +1,791 @@
+// VOICE-E2E-COMPOSE-001-DEV-27 under VOICE-E2E-COMPOSE-001. What the `api_db`,
+// `asterisk` and `worker` stage factories need to run in Docker on one loopback
+// interface: how each process is started and stopped, and the readers that say
+// what is running.
+//
+// Importing this module and calling a factory start nothing and read no setting.
+// The deadlines, the order and the verdicts stay with the three stage modules.
+// The settings, limits and sources are in README.md, "Isolated wiring".
+
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createAsteriskDriver } from "../asterisk/asterisk-driver.mjs";
+import { prepareStaging } from "../asterisk/isolated/staging.mjs";
+import { PINS } from "../asterisk/readiness.mjs";
+import { digestBytes, fixtureSha256 } from "../evidence/format.mjs";
+import { createApiDbStageFactory } from "./api-db-stage.mjs";
+import { createAsteriskStageFactory } from "./asterisk-stage.mjs";
+import {
+  createResourceReadback,
+  RUN_NAMESPACE_LABEL,
+} from "./resource-readback.mjs";
+import { createWorkerStageFactory } from "./worker-stage.mjs";
+
+const here = (path) => fileURLToPath(new URL(path, import.meta.url));
+const API_PACKAGE = here("../../../../apps/api/package.json");
+const API_TSCONFIG = here("../../../../apps/api/tsconfig.json");
+const PRODUCT = here("../asterisk/isolated/database.ts");
+const VERIFY_PBX = here("../asterisk/isolated/verify_pbx.py");
+const FIXTURE = here("../../../fixtures/voice-customer-service/cases-86.json");
+const CORPUS = here("../../../fixtures/voice-audio-e2e/manifest.json");
+
+// Names and ports of the PBX as sip-ua-preflight/config.mjs writes them, and the
+// two service ports that asterisk/isolated/run.mjs uses beside them.
+const APP = "media-spike";
+const ENDPOINT = "spike-endpoint";
+const PORTS = Object.freeze({ api: 18080, ari: 18088, worker: 18091 });
+const at = (port) => `127.0.0.1:${port}`;
+
+export const STAGE_LABEL = "drts.voice-e2e.stage";
+
+/** Reasons in README.md, "Time limits". All in milliseconds. */
+export const LIMITS = Object.freeze({
+  // 180 s for the migration in api-db/postgres-run.ts and 20 s for the API.
+  apiDbStage: 200_000,
+  apiStart: 20_000,
+  // With DROP DATABASE's own 20 s these stay below `releaseMs` in ../run.mjs.
+  apiStopGrace: 10_000,
+  apiKillGrace: 3_000,
+  asteriskStage: 40_000,
+  asteriskStop: 15_000,
+  asteriskStopGrace: 5_000,
+  workerStage: 25_000,
+  // One Docker command, HTTP request or package check.
+  command: 5_000,
+  packageCheck: 20_000,
+  poll: 100,
+});
+
+const SETTINGS = Object.freeze({
+  apiImage: "VOICE_COMPOSE_API_IMAGE",
+  workerImage: "VOICE_COMPOSE_WORKER_IMAGE",
+  pbxImage: "VOICE_COMPOSE_PBX_IMAGE",
+  pbxPackage: "VOICE_COMPOSE_PBX_PACKAGE",
+  network: "VOICE_COMPOSE_NETWORK",
+  work: "VOICE_COMPOSE_WORK",
+  logs: "VOICE_COMPOSE_LOGS",
+});
+// A digest from a registry on this host, so a tag cannot move under the run.
+const LOOPBACK_IMAGE =
+  /^127\.0\.0\.1:\d+\/[a-z0-9]+(?:[._/-][a-z0-9]+)*@sha256:[a-f0-9]{64}$/u;
+const LOOPBACK_REGISTRY = /^127\.0\.0\.1:\d+\//u;
+
+const run = promisify(execFile);
+
+/** The outside world. Tests replace single entries. */
+export const isolatedSystem = Object.freeze({
+  limits: LIMITS,
+  environment: process.env,
+  spawn,
+  /** Runs a program to its end and resolves with `{ stdout, stderr }`. */
+  command: (file, args, options) =>
+    run(file, args, { maxBuffer: 64 * 1024 * 1024, ...options }),
+  commandSync: (file, args, options) =>
+    execFileSync(file, args, {
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...options,
+    }),
+  fetch: (...args) => globalThis.fetch(...args),
+  sleep: (ms, options) => delay(ms, undefined, options),
+  now: () => performance.now(),
+  secret: (encoding = "hex") => randomBytes(32).toString(encoding),
+  /** Rejects if anything already listens there. */
+  async claimPort(port) {
+    const server = createServer().listen(port, "127.0.0.1");
+    await once(server, "listening");
+    server.close();
+    await once(server, "close");
+  },
+  /**
+   * The product's TypeScript, through the tsx of apps/api and only for this
+   * call. Loaded when a run needs it, so a refused request needs no install.
+   */
+  loadProduct() {
+    process.env.TSX_TSCONFIG_PATH ??= API_TSCONFIG;
+    const requireApi = createRequire(API_PACKAGE);
+    // Its services log to stdout, which belongs to the report of ../run.mjs.
+    requireApi("@nestjs/common").Logger.overrideLogger(false);
+    const { require: requireTs } = requireApi("tsx/cjs/api");
+    return requireTs(PRODUCT, fileURLToPath(import.meta.url));
+  },
+});
+
+function readSettings(environment) {
+  const settings = Object.fromEntries(
+    Object.entries(SETTINGS).map(([key, name]) => {
+      if (!environment[name]) throw new Error(`Missing ${name}`);
+      return [key, environment[name]];
+    }),
+  );
+  // Where Docker finds `work`, if this process sees it under another path.
+  settings.workSource = environment.VOICE_COMPOSE_WORK_SOURCE || settings.work;
+  for (const key of ["apiImage", "workerImage"]) {
+    if (!LOOPBACK_IMAGE.test(settings[key])) {
+      throw new Error(`${SETTINGS[key]} must be a loopback registry digest`);
+    }
+  }
+  // The Worker listens on every interface, so the network namespace has to be a
+  // private one: that of the container in which this process runs.
+  if (!/^container:[\w.-]+$/u.test(settings.network)) {
+    throw new Error(`${SETTINGS.network} must be container:<name or ID>`);
+  }
+  // api-db/postgres-run.ts reads the migrations relative to the checkout.
+  if (!existsSync("operations/database/db-apply.sh")) {
+    throw new Error("Expected to run in the root of the checkout");
+  }
+  return settings;
+}
+
+/**
+ * One container in the foreground of its `docker run`, in the shape of a
+ * ChildProcess. `exit` means that the container is gone, not only its client.
+ */
+class ContainerProcess extends EventEmitter {
+  exitCode = null;
+  signalCode = null;
+  #system;
+  #name;
+  #client;
+  #requested = null;
+
+  constructor(system, name, client, onGone) {
+    super();
+    this.#system = system;
+    this.#name = name;
+    this.#client = client;
+    client.on("error", (error) => {
+      // Without a process ID nothing was started, and no `exit` follows.
+      if (client.pid === undefined) onGone?.();
+      this.emit("error", error);
+    });
+    client.once("exit", async (code, signal) => {
+      // `--rm` has removed the container before a client ends on its own.
+      const alone = await this.#removed();
+      if (!alone && !(await this.#removeLeftover())) return;
+      onGone?.();
+      this.exitCode = alone ? code : null;
+      this.signalCode = alone ? signal : "SIGKILL";
+      this.emit("exit", this.exitCode, this.signalCode);
+    });
+  }
+
+  get pid() {
+    return this.#client.pid;
+  }
+
+  get ended() {
+    return this.exitCode !== null || this.signalCode !== null;
+  }
+
+  /** Repeats until Docker took the signal: the container may not run yet. */
+  kill(signal) {
+    this.#requested = signal;
+    void this.#deliver(signal);
+    return true;
+  }
+
+  async #deliver(signal) {
+    const args =
+      signal === "SIGKILL"
+        ? ["rm", "--force", this.#name]
+        : ["kill", "--signal", signal, this.#name];
+    const client = this.#client;
+    while (
+      (client.exitCode ?? client.signalCode) === null &&
+      this.#requested === signal
+    ) {
+      if (await this.#docker(args)) return;
+      await this.#system.sleep(this.#system.limits.poll);
+    }
+  }
+
+  async #docker(args) {
+    try {
+      return await docker(this.#system, args);
+    } catch {
+      return null;
+    }
+  }
+
+  async #removed() {
+    const found = await this.#docker([
+      ...["container", "ls", "--all", "--quiet"],
+      ...["--filter", `name=^/${this.#name}$`],
+    ]);
+    return found !== null && found.stdout.trim() === "";
+  }
+
+  async #removeLeftover() {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await this.#docker(["rm", "--force", this.#name]);
+      if (await this.#removed()) return true;
+      await this.#system.sleep(this.#system.limits.poll);
+    }
+    return false;
+  }
+}
+
+const docker = (system, args, options) =>
+  system.command("docker", args, {
+    timeout: system.limits.command,
+    ...options,
+  });
+
+/**
+ * Starts one stage's container. `environment` is passed by name, so that no
+ * value shows in a command line.
+ */
+function startContainer(
+  system,
+  { settings, runNamespaceHash },
+  { name, stage, image, environment = {}, options = [], command = [], onGone },
+) {
+  const output = openSync(`${settings.logs}/${name}.log`, "ax", 0o600);
+  try {
+    const client = system.spawn(
+      "docker",
+      [
+        ...["run", "--rm", "--init", "--pull", "never", "--name", name],
+        ...["--label", `${RUN_NAMESPACE_LABEL}=${runNamespaceHash}`],
+        ...["--label", `${STAGE_LABEL}=${stage}`],
+        ...["--network", settings.network, "--no-healthcheck"],
+        ...["--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL"],
+        ...["--security-opt", "no-new-privileges"],
+        ...["--user", `${process.getuid()}:${process.getgid()}`],
+        ...["--memory", "2g", "--pids-limit", "512"],
+        ...Object.keys(environment).flatMap((key) => ["--env", key]),
+        ...options,
+        image,
+        ...command,
+      ],
+      {
+        env: { ...system.environment, ...environment },
+        stdio: ["ignore", output, output],
+        // A Ctrl-C belongs to run.mjs, which then stops the container itself.
+        detached: true,
+      },
+    );
+    return new ContainerProcess(system, name, client, onGone);
+  } finally {
+    closeSync(output);
+  }
+}
+
+async function ended(system, container, timeoutMs) {
+  const deadline = system.now() + timeoutMs;
+  while (!container.ended && system.now() < deadline) {
+    await system.sleep(system.limits.poll);
+  }
+  return container.ended;
+}
+
+/** SIGTERM, then removal. Throws unless the API ran until now and ended well. */
+async function stopApi(system, container) {
+  const early = container.ended;
+  if (!early) container.kill("SIGTERM");
+  if (!(await ended(system, container, system.limits.apiStopGrace))) {
+    container.kill("SIGKILL");
+    if (!(await ended(system, container, system.limits.apiKillGrace))) {
+      throw new Error("The API container is still there");
+    }
+  }
+  // Nest closes the application on SIGTERM and then repeats the signal. After a
+  // removal the exit code is another one.
+  if (early || ![0, 143].includes(container.exitCode)) {
+    throw new Error("The API did not shut down on request");
+  }
+}
+
+const apiEnvironment = (system, connectionString, fixture) => ({
+  NODE_ENV: "test",
+  AUTH_MODE: "test",
+  API_HOST: "127.0.0.1",
+  API_PORT: String(PORTS.api),
+  DATABASE_URL: connectionString,
+  JWT_KEY_RING_JSON: JSON.stringify([
+    {
+      kid: "isolated-voice",
+      status: "active",
+      algorithm: "HS256",
+      privateKey: system.secret(),
+    },
+  ]),
+  CONTROLLED_DOWNLOAD_SIGNING_SECRET: system.secret(),
+  // Without a key the API answers 503 once a call has a caller's number.
+  VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: "isolated",
+  VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: system.secret("base64"),
+  REPORTING_SNAPSHOT_SCHEDULER_ENABLED: "false",
+  VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
+  VOICE_PBX_ROUTE_PROFILE_VERSION: String(fixture.routeProfileVersion),
+  VOICE_PBX_HANDOFF_OPERATOR_ENDPOINTS: JSON.stringify([
+    {
+      brandId: fixture.brandId,
+      operatorId: fixture.agentId,
+      endpointName: fixture.agentEndpoint,
+    },
+  ]),
+});
+
+async function apiAnswers(system) {
+  try {
+    const answer = await system.fetch(`http://${at(PORTS.api)}/api/health`, {
+      signal: AbortSignal.timeout(system.limits.command),
+    });
+    await answer.arrayBuffer();
+    return answer.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Seeds the run's own database and starts the API on it. */
+async function startApi(
+  system,
+  current,
+  { dbRunId, database, connectionString, ctx },
+) {
+  const deadline = system.now() + system.limits.apiStart;
+  // An answer from another process could otherwise pass for this run's.
+  for (const port of Object.values(PORTS)) await system.claimPort(port);
+  const { seedVoiceAudioRun, VoicePolicyService } = system.loadProduct();
+  const fixture = await seedVoiceAudioRun({ runId: dbRunId, database });
+  // The Worker reports its PJSIP endpoint as the provider account.
+  await database.withTransaction((tx) =>
+    new VoicePolicyService(undefined, database).upsertLineBindingDurable(tx, {
+      providerAccountId: ENDPOINT,
+      dnis: fixture.dnis,
+      brandId: fixture.brandId,
+      operatingProfileId: "ordinary_taxi",
+      queueId: fixture.queueId,
+    }),
+  );
+
+  const container = startContainer(system, current, {
+    name: current.nameOf("api_db"),
+    stage: "api_db",
+    image: current.settings.apiImage,
+    environment: apiEnvironment(system, connectionString, fixture),
+  });
+  // A failed spawn has no process ID. It shows as no answer below.
+  container.on("error", () => {});
+  for (;;) {
+    const healthy = await apiAnswers(system);
+    const stopped = container.ended || container.pid === undefined;
+    if (healthy && !stopped && !ctx?.cancelled?.()) break;
+    if (stopped || ctx?.cancelled?.() || system.now() >= deadline) {
+      if (container.pid !== undefined && !container.ended) {
+        await stopApi(system, container);
+      }
+      throw new Error("The API did not start");
+    }
+    await system.sleep(system.limits.poll);
+  }
+  current.api = container;
+  return Object.freeze({
+    baseUrl: `http://${at(PORTS.api)}/api`,
+    fixture: Object.freeze({ ...fixture }),
+  });
+}
+
+/** The checked package's bytes. verify_pbx.py checks every file in it. */
+function checkedPackage(system, path) {
+  const report = JSON.parse(
+    system.commandSync("python3", ["-B", VERIFY_PBX, path], {
+      timeout: system.limits.packageCheck,
+    }),
+  );
+  const archive = readFileSync(path);
+  if (digestBytes(archive) !== report.archive_sha256) {
+    throw new Error("The PBX package changed after its check");
+  }
+  return archive;
+}
+
+function buildOf(runNamespaceHash) {
+  return {
+    runNamespaceHash,
+    sourceCommit: PINS.sourceCommit,
+    asteriskVersion: PINS.asteriskVersion,
+    pjprojectVersion: PINS.pjprojectVersion,
+    srtpVersion: PINS.srtpVersion,
+    requiredTimingModule: PINS.requiredTimingModule,
+    preflightExitCode: 0,
+  };
+}
+
+/** The caller's recordings, held for the call driver. */
+function loadCorpus() {
+  const manifest = JSON.parse(readFileSync(CORPUS, "utf8"));
+  const files = Object.fromEntries(
+    manifest.utterances
+      .flatMap(({ original, transcoded }) => [original, transcoded])
+      .map(({ location }) => [
+        location,
+        readFileSync(new URL(location, `file://${CORPUS}`)),
+      ]),
+  );
+  return { manifest, files };
+}
+
+/** Unpacks and configures the PBX in `stage`, which must not exist yet. */
+function stagePbx(system, stage, archive, dnis, password) {
+  mkdirSync(stage, { mode: 0o700 });
+  system.commandSync("tar", ["-xzf", "-", "-C", stage], {
+    input: archive,
+    timeout: system.limits.packageCheck,
+  });
+  // The one way that sip-ua-preflight/apply-config.mjs takes the password.
+  process.env.VOICE_SPIKE_ARI_PASSWORD = password;
+  try {
+    prepareStaging(stage, { dnis });
+  } finally {
+    delete process.env.VOICE_SPIKE_ARI_PASSWORD;
+  }
+}
+
+function pbxDriver(system, current, dnis) {
+  const { settings } = current;
+  const stage = `${settings.work}/pbx`;
+  const name = current.nameOf("asterisk");
+  const discard = () => rmSync(stage, { recursive: true, force: true });
+  const libraries = ({ env }) =>
+    Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+
+  return createAsteriskDriver({
+    stagingRoot: stage,
+    clock: { now: system.now, sleep: system.sleep },
+    commandTimeoutMs: system.limits.command,
+    timingTestTimeoutMs: system.limits.command,
+    stopGraceMs: system.limits.asteriskStopGrace,
+    spawnProcess(binary, args, options) {
+      if (existsSync(stage)) throw new Error("The PBX stage is in use");
+      try {
+        stagePbx(system, stage, current.archive, dnis, current.ariPassword);
+        return startContainer(system, current, {
+          name,
+          stage: "asterisk",
+          image: settings.pbxImage,
+          options: [
+            ...["--volume", `${settings.workSource}/pbx:${stage}`],
+            ...["--workdir", options.cwd, ...libraries(options)],
+          ],
+          command: [binary, ...args],
+          onGone: discard,
+        });
+      } catch (error) {
+        discard();
+        throw error;
+      }
+    },
+    async runCommand(binary, args, options) {
+      try {
+        const { stdout, stderr } = await docker(
+          system,
+          ["exec", ...libraries(options), name, binary, ...args],
+          { timeout: options.timeoutMs, signal: options.signal },
+        );
+        return { exitCode: 0, signal: null, stdout, stderr };
+      } catch (error) {
+        return {
+          exitCode: typeof error.code === "number" ? error.code : null,
+          signal: error.signal ?? null,
+          stdout: "",
+          stderr: "",
+          timedOut: error.killed === true,
+        };
+      }
+    },
+  });
+}
+
+async function getJson(system, url, { headers, signal }) {
+  const answer = await system.fetch(url, {
+    headers,
+    signal: AbortSignal.any([
+      signal,
+      AbortSignal.timeout(system.limits.command),
+    ]),
+  });
+  if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+  return answer.json();
+}
+
+/** What the Worker says about its event stream, and what the PBX registered. */
+async function probeWorker(system, current, { ari, stasisApp, signal }) {
+  const login = Buffer.from(`${APP}:${current.ariPassword}`).toString("base64");
+  const [status, application] = await Promise.all([
+    getJson(system, `http://${at(PORTS.worker)}/status`, { signal }),
+    getJson(system, `${ari.httpBaseUrl}/ari/applications/${stasisApp}`, {
+      headers: { authorization: `Basic ${login}` },
+      signal,
+    }),
+  ]);
+  return {
+    ariSubscribed: status.pbx?.ariConnected === true,
+    stasisApplication: application.name,
+  };
+}
+
+// The rows that seedVoiceAudioRun and startApi write, by the keys they used.
+const SEEDED_ROWS = Object.freeze({
+  "core.tenants": ["tenant_id = $1", "tenantId"],
+  "voice.resource_scope": ["scope_id = $1", "scopeId"],
+  "voice.line_binding": ["brand_id = $1", "brandId"],
+  "voice.route_profile": ["profile_id = $1", "routeProfileId"],
+  "ops.service_area_boundaries": ["service_area_id = $1", "serviceAreaId"],
+  "reg.phase1_registry_vehicles": ["vehicle_id = $1", "vehicleId"],
+  "reg.phase1_registry_drivers": ["driver_id = $1", "driverId"],
+  "reg.phase1_registry_supply_pairs": ["vehicle_id = $1", "vehicleId"],
+  "reg.phase1_registry_contracts": ["vehicle_id = $1", "vehicleId"],
+  "reg.phase1_registry_policies": ["vehicle_id = $1", "vehicleId"],
+  "reg.phase1_registry_exclusivities": ["vehicle_id = $1", "vehicleId"],
+  "ops.phase1_driver_locations": ["driver_id = $1", "driverId"],
+  "ops.phase1_service_products": [
+    "service_product_type IN ('taxi_realtime', 'taxi_reservation')",
+  ],
+  "ops.runtime_profile_service_product_policies": [
+    "runtime_profile_code = 'ordinary_taxi' AND service_product_code IN ('taxi_realtime', 'taxi_reservation')",
+  ],
+  // The global voice kill switch.
+  "admin.feature_flags": [
+    "tenant_id IS NULL AND description LIKE '[' || $1 || ']%'",
+    "brandId",
+  ],
+});
+
+/**
+ * The readers of resource-readback.mjs for one run. They ask Docker, the
+ * processes in the run's containers and the run's database. They never see the
+ * approved scope. `readAudioProfile`, `readWorkerContent` and `readProvider` are
+ * absent because nothing that runs reports those values, see
+ * resource-readback.md, "Fields without a source".
+ */
+function createReaders(system, current) {
+  const inContainer = (stage, script, ...args) =>
+    docker(
+      system,
+      // The stage's process is the only child of Docker's init.
+      [
+        ...["exec", current.nameOf(stage), "sh", "-euc"],
+        `pid=$(cut -d " " -f 1 /proc/1/task/1/children); ${script}`,
+        ...["sh", ...args],
+      ],
+    ).then(({ stdout }) => stdout);
+
+  return {
+    async inspectContainer(_resource, { stage }) {
+      const inspect = async (kind, id) =>
+        JSON.parse((await docker(system, [kind, "inspect", id])).stdout)[0];
+      const container = await inspect("container", current.nameOf(stage));
+      const image = await inspect("image", container.Image);
+      // The full entry quotes the environment. Pass on only what is read.
+      return {
+        container: {
+          Image: container.Image,
+          State: { Running: container.State.Running },
+          Config: { Labels: container.Config.Labels ?? {} },
+        },
+        image: {
+          Id: image.Id,
+          Config: { Labels: image.Config.Labels ?? {} },
+          // Docker also gives an image that no registry holds a digest.
+          RepoDigests: (image.RepoDigests ?? []).filter((name) =>
+            LOOPBACK_REGISTRY.test(name),
+          ),
+        },
+      };
+    },
+
+    readFixture() {
+      const bytes = readFileSync(FIXTURE);
+      // evidence/format.mjs loaded the cases at the start of this process.
+      if (digestBytes(bytes) !== fixtureSha256) {
+        throw new Error("The fixture changed after it was loaded");
+      }
+      return bytes;
+    },
+
+    async readData({ database, api }) {
+      const tables = {};
+      for (const [table, [where, key]] of Object.entries(SEEDED_ROWS)) {
+        const { rows } = await database.query(
+          `SELECT * FROM ${table} WHERE ${where}`,
+          key ? [api.fixture[key]] : [],
+        );
+        tables[table] = rows;
+      }
+      return tables;
+    },
+
+    async readPbxPackage() {
+      const root = `${current.settings.work}/pbx`;
+      const maps = await inContainer("asterisk", 'cat "/proc/$pid/maps"');
+      const loadedFiles = {};
+      for (const line of maps.split("\n")) {
+        // address perms offset dev inode path
+        const [, inode, path] =
+          /^\S+ \S+ \S+ \S+ (\d+) +(\/.+)$/u.exec(line) ?? [];
+        if (!path?.startsWith(`${root}/`)) continue;
+        // A file that was replaced since it was loaded has another inode.
+        if (String(statSync(path).ino) !== inode) {
+          throw new Error("A loaded PBX file was replaced");
+        }
+        loadedFiles[path.slice(root.length + 1)] ??= readFileSync(path);
+      }
+      const manifest = "opt/drts-pbx/share/drts-build.json";
+      return {
+        loadedFiles,
+        manifest: readFileSync(`${root}/${manifest}`),
+        archive: current.archive,
+        archivedManifest: system.commandSync("tar", ["-xzOf", "-", manifest], {
+          input: current.archive,
+          timeout: system.limits.packageCheck,
+        }),
+      };
+    },
+
+    readCorpus: () => current.corpus,
+
+    async readSettings(_resource, { stage }) {
+      const pairs = (text) => text.split("\0").slice(0, -1);
+      if (stage !== "asterisk") {
+        const text = await inContainer(stage, 'cat "/proc/$pid/environ"');
+        return Object.fromEntries(
+          pairs(text).map((entry) => {
+            const split = entry.indexOf("=");
+            return [entry.slice(0, split), entry.slice(split + 1)];
+          }),
+        );
+      }
+      const args = pairs(await inContainer(stage, 'cat "/proc/$pid/cmdline"'));
+      const directory = args[args.indexOf("-C") + 1].replace(/\/[^/]+$/u, "");
+      const files = pairs(
+        await inContainer(
+          stage,
+          'for file in "$1"/*; do printf "%s\\0" "${file##*/}"; cat "$file"; printf "\\0"; done',
+          directory,
+        ),
+      );
+      return Object.fromEntries(
+        files.flatMap((name, index) =>
+          index % 2 === 0 ? [[`etc/${name}`, files[index + 1]]] : [],
+        ),
+      );
+    },
+  };
+}
+
+/** What one run holds between its stages. */
+function openRun(system, { runId, approvedScope }) {
+  const current = {
+    // The only value taken from the scope: the run puts it on what it starts.
+    runNamespaceHash: approvedScope.runNamespaceHash,
+    nameOf: (stage) => `drts-voice-e2e-${stage.replace("_", "-")}-${runId}`,
+    settings: null,
+    api: null,
+    archive: null,
+    corpus: null,
+    ariPassword: null,
+  };
+  current.readback = createResourceReadback(createReaders(system, current));
+  return current;
+}
+
+/**
+ * Returns the `api_db`, `asterisk` and `worker` entries of `stageFactories`.
+ * Every run gets its own containers, database, credentials and readers.
+ */
+export function createIsolatedStageFactories({
+  system: replacements = {},
+} = {}) {
+  const system = { ...isolatedSystem, ...replacements };
+  const runs = new Map();
+  const forRun = (createFactory) => (input) => {
+    if (!runs.has(input.runId)) runs.set(input.runId, openRun(system, input));
+    return createFactory(runs.get(input.runId))(input);
+  };
+
+  return {
+    api_db: forRun((current) =>
+      createApiDbStageFactory({
+        env() {
+          current.settings = readSettings(system.environment);
+          return system.environment;
+        },
+        withDatabase: (env, use) =>
+          system.loadProduct().withVoiceAudioDatabase(env, use),
+        startApi: (request) => startApi(system, current, request),
+        stopApi: () => stopApi(system, current.api),
+        observeResources: current.readback.api_db,
+        timeoutMs: system.limits.apiDbStage,
+      }),
+    ),
+
+    asterisk: forRun((current) =>
+      createAsteriskStageFactory({
+        ari: {
+          httpBaseUrl: `http://${at(PORTS.ari)}`,
+          wsBaseUrl: `ws://${at(PORTS.ari)}`,
+        },
+        build({ runNamespaceHash }) {
+          const { pbxPackage } = current.settings;
+          current.archive = checkedPackage(system, pbxPackage);
+          return buildOf(runNamespaceHash);
+        },
+        driver({ resources }) {
+          current.ariPassword = system.secret();
+          current.corpus = loadCorpus();
+          const { fixture } = resources.get("api_db").api;
+          return pbxDriver(system, current, fixture.dnis);
+        },
+        observeResources: current.readback.asterisk,
+        timeoutMs: system.limits.asteriskStage,
+        stopTimeoutMs: system.limits.asteriskStop,
+      }),
+    ),
+
+    worker: forRun((current) =>
+      createWorkerStageFactory({
+        stasisApp: APP,
+        ariUsername: APP,
+        env: {
+          NODE_ENV: "test",
+          VOICE_MEDIA_PORT: String(PORTS.worker),
+          VOICE_PBX_CARRIER_ENDPOINT_NAME: ENDPOINT,
+          VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+        },
+        secrets: () => ({
+          ariPassword: current.ariPassword,
+          internalKey: system.secret(),
+        }),
+        // The image's own command is the built server.js that `entry` names.
+        startWorker: ({ env }) =>
+          startContainer(system, current, {
+            name: current.nameOf("worker"),
+            stage: "worker",
+            image: current.settings.workerImage,
+            environment: env,
+          }),
+        probeReady: (request) => probeWorker(system, current, request),
+        observeResources: current.readback.worker,
+        timeoutMs: system.limits.workerStage,
+      }),
+    ),
+  };
+}
