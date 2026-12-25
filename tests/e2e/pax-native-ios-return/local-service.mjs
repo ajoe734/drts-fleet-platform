@@ -945,7 +945,6 @@ const PLATFORMS = Object.freeze({
       appleCertificate: false,
       note: "Ad-hoc simulator signature only; it cannot be installed on a phone.",
     },
-    notVerified: {},
   },
   android: {
     task: ANDROID_TASK_ID,
@@ -956,7 +955,6 @@ const PLATFORMS = Object.freeze({
       googlePlay: false,
       note: "Signed with the public debug key of Expo's project template, which Google Play refuses.",
     },
-    notVerified: { releaseSigning: "unverified" },
   },
 });
 const wasMarked = (events, label) =>
@@ -1008,8 +1006,8 @@ export function buildReceipt({ build, ui, events, platform = "ios" }) {
       ),
     },
     notVerified: {
-      ...phone.notVerified,
       physicalDevice: "unverified",
+      releaseSigning: "unverified",
       ecpayStage: "unverified",
       googleRegistration: "unverified",
       production: "unverified",

@@ -1726,12 +1726,6 @@ describe("the receipt", () => {
       commit: build.commit,
       parentTask: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123",
       signing: { signed: false, appleCertificate: false },
-      notVerified: {
-        physicalDevice: "unverified",
-        ecpayStage: "unverified",
-        googleRegistration: "unverified",
-        production: "unverified",
-      },
       google: {
         parentTask: "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123",
         automaticReturn: "not_tested",
@@ -1740,6 +1734,13 @@ describe("the receipt", () => {
       observations: { coldLoginLinkShowsUnmatchedRoute: false },
       // Screens alone are not enough: the server saw nothing here.
       passed: false,
+    });
+    expect(receipt.notVerified).toEqual({
+      physicalDevice: "unverified",
+      releaseSigning: "unverified",
+      ecpayStage: "unverified",
+      googleRegistration: "unverified",
+      production: "unverified",
     });
   });
 

@@ -11,8 +11,8 @@ lands and what it asks the server for afterwards.
 `PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-8` added the two scenarios about an unconfirmed 3DS check, on both
 platforms: `account_switch_pending` and `pending_dismissed`.
 
-**A pass proves none of these: a phone, ECPay Stage, Google's own registration, production.** The receipt always lists
-all four as `unverified`.
+**A pass proves none of these: a phone, release signing, ECPay Stage, Google's own registration, production.** The
+receipt always lists all five as `unverified`.
 
 | File                | Purpose                                                                                       |
 | ------------------- | --------------------------------------------------------------------------------------------- |

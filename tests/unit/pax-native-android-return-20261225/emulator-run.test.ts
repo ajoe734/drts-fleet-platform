@@ -558,7 +558,7 @@ describe("the receipt of an Android run", () => {
     });
   });
 
-  it("leaves the iPhone receipt as it was", () => {
+  it("lists the same unverified items as the iPhone receipt and leaves the rest of it as it was", () => {
     const iphone = buildReceipt({ build: {}, ui, events: [] });
     expect(iphone).toMatchObject({
       task: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-5",
@@ -571,12 +571,7 @@ describe("the receipt of an Android run", () => {
     expect(iphone.observations).toEqual({
       coldLoginLinkShowsUnmatchedRoute: false,
     });
-    expect(Object.keys(iphone.notVerified)).toEqual([
-      "physicalDevice",
-      "ecpayStage",
-      "googleRegistration",
-      "production",
-    ]);
+    expect(iphone.notVerified).toEqual(receipt().notVerified);
     expect(() =>
       buildReceipt({ build: {}, ui, events: [], platform: "windows" }),
     ).toThrow("unknown platform");
