@@ -245,6 +245,26 @@ describe("driver location heartbeat transport", () => {
     });
   });
 
+  it("saves the next position and stops while the queue is still sending", async () => {
+    flushDriverLocationQueue.mockReturnValue(new Promise(() => {}));
+    const heartbeatModule = await import("../../lib/driver-location-heartbeat");
+    await heartbeatModule.syncDriverLocationHeartbeat({
+      taskId: "task-001",
+      driverId: "driver-001",
+    });
+
+    await taskHandler?.({ data: { locations: [createLocation(1_000)] } });
+    await flushHeartbeatQueue();
+    await taskHandler?.({ data: { locations: [createLocation(16_000)] } });
+    await flushHeartbeatQueue();
+
+    expect(
+      enqueueDriverLocationEvent.mock.calls.map(([event]) => event.recordedAt),
+    ).toEqual([new Date(1_000).toISOString(), new Date(16_000).toISOString()]);
+    await heartbeatModule.stopDriverLocationHeartbeat();
+    expect(heartbeatModule.getActiveDriverHeartbeatTaskId()).toBeNull();
+  });
+
   it("uses a throttled foreground fallback when background permission is unavailable", async () => {
     getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
     requestBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
