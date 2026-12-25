@@ -6042,6 +6042,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             onConfirmedResult = { ...effectOutcome, data };
             return onConfirmedResult;
           }
+          await repo.appendApplicationEvent(
+            {
+              eventRef: `evt_${randomUUID().slice(0, 12)}`,
+              voiceSessionId: context.claims.voiceSessionId,
+              taskRef: proposal.taskRef,
+              operationRef: proposal.operationRef,
+              resourceVersion: effectOutcome.resourceVersion ?? "1",
+              causationRef: corr,
+              eventType: `${proposal.effect}_completed`,
+              publicProjection: effectOutcome.data,
+              occurredAt: new Date().toISOString(),
+            },
+            tx,
+          );
           onConfirmedResult = effectOutcome;
           return effectOutcome;
         },
@@ -6189,7 +6203,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const p = res.proposal;
     const executed = onConfirmedResult;
     const tracking = replacement && (await syncReplacement(replacement));
     if (!executed.ok) {
@@ -6206,25 +6219,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
     // `respondToProposalConfirmation` above has already returned, which
-    // means the transaction wrapping `onConfirmed` (including this effect)
-    // has durably committed -- only now is it safe to run work that must
-    // never apply on a rolled-back attempt (in-memory projection, quota
-    // release; see `cancelOwnedOrder`'s `finalize`).
+    // means the transaction wrapping `onConfirmed` (including this effect
+    // and its `<effect>_completed` application event) has durably committed
+    // -- only now is it safe to run work that must never apply on a
+    // rolled-back attempt (in-memory projection, quota release; see
+    // `cancelOwnedOrder`'s `finalize`).
     if (typeof executed.finalize === "function") {
       await executed.finalize();
     }
     const data = { ...executed.data, ...tracking?.data };
-    await repo.appendApplicationEvent({
-      eventRef: `evt_${randomUUID().slice(0, 12)}`,
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef: p.taskRef,
-      operationRef: p.operationRef,
-      resourceVersion: executed.resourceVersion ?? "1",
-      causationRef: corr,
-      eventType: `${p.effect}_completed`,
-      publicProjection: data,
-      occurredAt: new Date().toISOString(),
-    });
     return this.ok("respond_to_confirmation", data, corr);
   }
 
