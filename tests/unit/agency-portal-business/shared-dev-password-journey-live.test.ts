@@ -1085,6 +1085,7 @@ describe("commands", () => {
     function openPortal(portal: JourneyPortal): PortalSession {
       const log = (event: string) => events.push(`${portal}:${event}`);
       let withCode = false;
+      let totpEnrolled = false;
       let replaced = "";
       let current = "";
       return {
@@ -1107,14 +1108,17 @@ describe("commands", () => {
         async login({ password, totpCode }) {
           log("login");
           current ||= password;
-          const refused =
-            password === replaced || (portal !== "enterprise" && !totpCode);
+          const refused = password === replaced || (totpEnrolled && !totpCode);
           withCode = Boolean(totpCode);
           return world.loginStatus(portal, refused ? 401 : 200);
         },
         async beginTotpEnrollment() {
           log("totp-enroll");
-          const value = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+          const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+          const value = Array.from(
+            { length: 32 },
+            (_, index) => letters[(index * 7 + ++count) % 32],
+          ).join("");
           return {
             status: 201,
             secret: secret(value),
@@ -1123,10 +1127,13 @@ describe("commands", () => {
         },
         async confirmTotpEnrollment() {
           log("totp-confirm");
+          totpEnrolled = true;
+          const batch = "ABCDEFGHJKLMNPQRSTUVWXYZ"[++count % 24]!;
+          const tail = "23456789AB";
           return {
             status: 201,
             recoveryCodes: Array.from({ length: 10 }, (_, index) =>
-              secret(`ABCD-EFGH-JKLM-NP${22 + index}`),
+              secret(`ABCD-${batch}F2${tail[index]}-KLMN-PQRS`),
             ),
           };
         },
@@ -1269,8 +1276,15 @@ describe("commands", () => {
       },
     });
     expect(receipt.portals.map((row) => row.steps.length)).toEqual([
-      11, 6, 12, 11,
+      11, 10, 12, 11,
     ]);
+    expect(world.events).toContain("enterprise:totp-enroll");
+    expect(world.events).toContain("enterprise:totp-confirm");
+    expect(
+      world.events.filter(
+        (event) => event === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(2);
     expect(receipt.cleanup.every((row) => row.reusable)).toBe(true);
     expect(JSON.parse(read("runtime-after.json"))).toEqual(
       JSON.parse(read("runtime-before.json")),
@@ -1346,6 +1360,26 @@ describe("commands", () => {
     expect(world.events).not.toContain("api:/api/auth/agency/password-login");
     expect(printed).toContain(
       "agency account: member disabled, TOTP not_attempted; next run needs a new alias",
+    );
+  });
+
+  it("stops enterprise and reports still_enrolled when tenant TOTP removal fails", async () => {
+    const { replace, printed, run } = offlineSharedDev();
+    const original = replace.api!.fetch;
+    replace.api!.fetch = (async (input: URL, init: RequestInit) =>
+      input.pathname === "/api/auth/tenant/password-login"
+        ? Response.json(
+            { error: { code: "REFUSED" } },
+            { status: 409, headers: { "x-drts-candidate-sha": SHA } },
+          )
+        : original(input, init)) as typeof fetch;
+    await run("before");
+    expect(await run("run")).toBe(1);
+    expect(printed).toContain(
+      "enterprise-dispatch-web: failed, 0 steps after no step: totp_removal_failed (HTTP 409)",
+    );
+    expect(printed).toContain(
+      "tenant account: member disabled, TOTP still_enrolled; next run needs a new alias",
     );
   });
 

@@ -193,6 +193,8 @@ function createOfflineWorld() {
     submitTextOf: (() => ENGLISH_SUBMIT) as (portal: JourneyPortal) => string,
     /** Null lets the request through; tests refuse one here. */
     refuseApi: (() => null) as (path: string) => number | null,
+    enrollStatus: (() => null) as (portal: JourneyPortal) => number | null,
+    confirmStatus: (() => null) as (portal: JourneyPortal) => number | null,
     async waitForMail(request: {
       recipient: string;
       subject: string;
@@ -271,6 +273,9 @@ function createOfflineWorld() {
       },
       async beginTotpEnrollment() {
         log("totp-enroll");
+        const refused = world.enrollStatus(portal);
+        if (refused !== null)
+          return { status: refused, secret: "", otpauthUri: "" };
         const value = secret(
           Array.from(
             { length: 32 },
@@ -286,11 +291,14 @@ function createOfflineWorld() {
       },
       async confirmTotpEnrollment(code) {
         log("totp-confirm");
+        const refused = world.confirmStatus(portal);
+        if (refused !== null) return { status: refused, recoveryCodes: [] };
         const account = accounts.get(current!.email)!;
         if (!(await verifyCode(account, code)))
           return { status: 400, recoveryCodes: [] };
+        const batch = secretLetters[++tokens % secretLetters.length]!;
         account.recoveryCodes = Array.from({ length: 10 }, (_, index) =>
-          secret(`ABCD-EF2${index + 2 > 9 ? "Z" : index + 2}-KLMN-PQRS`),
+          secret(`ABCD-${batch}F2${index + 2 > 9 ? "Z" : index + 2}-KLMN-PQRS`),
         );
         return { status: 201, recoveryCodes: account.recoveryCodes };
       },
@@ -727,9 +735,16 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     const stepUp = "api:/api/identity/step-up-proofs";
     expect(world.calls).toEqual([
       ...invitedPortal("tenant", "/api/tenant/users"),
+      // Tenant's TOTP is removed before Enterprise signs in and enrolls its own.
+      "api:/api/auth/tenant/password-login",
       ...[
         "open",
         "gate",
+        "login",
+        "totp-enroll",
+        "totp-confirm",
+        "logout",
+        "login",
         "login+totp",
         "logout",
         "reset-request",
@@ -757,6 +772,16 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
       stepUp,
       `api:/api/admin/fleet-partners/fleet-dev-001/members/${idOf("fleet")}/deactivate?entrySlug=fleet-dev-entry`,
     ]);
+    // Pre-enterprise removal and final cleanup use distinct passwords & recovery codes.
+    const tenantRemovals = world.requests.filter(
+      (request) => request.path === "/api/auth/tenant/password-login",
+    );
+    expect(tenantRemovals).toHaveLength(2);
+    const [firstRemoval, secondRemoval] = tenantRemovals.map(
+      (request) => request.body as { password: string; recoveryCode: string },
+    );
+    expect(firstRemoval!.recoveryCode).not.toBe(secondRemoval!.recoveryCode);
+    expect(firstRemoval!.password).not.toBe(secondRemoval!.password);
     expect(receipt.runtimeUnchanged).toBe(true);
     // Never two failed logins in a row on one account.
     expect(world.logins.map((login) => login.status).join(",")).not.toContain(
@@ -768,7 +793,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     ).toEqual(
       [1, 2, 3, 4].map((number) =>
         (number === 2
-          ? ["a", "b", "c", "d", "d2", "e"]
+          ? ["a", "b", "c", "d", "d2", "e", "e2", "f", "f2", "g"]
           : [
               "_invite",
               ...(number === 3 ? ["_page"] : []),
@@ -790,7 +815,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
         status: "passed",
       });
       for (const step of row.steps) {
-        const hidden = /^[134](_invite|a|c)$/.test(step.step);
+        const hidden = /^([134](_invite|a)|[1-4]c)$/.test(step.step);
         expect(step.screenshot).toBe(
           hidden
             ? null
@@ -835,7 +860,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     expect(receipt.generatedAt).toBe(new Date(world.now()).toISOString());
 
     // One save per step, one per portal and the final one.
-    expect(saved).toHaveLength(40 + 4 + 1);
+    expect(saved).toHaveLength(44 + 4 + 1);
     expect(JSON.parse(saved.at(-1)!)).toEqual(receipt);
     expect(world.secrets.length).toBeGreaterThan(40);
     expect(world.mailSentinels.length).toBe(7);
@@ -1238,7 +1263,7 @@ describe("PWD-LOGIN-012-DEV: failures", () => {
       status: null,
     });
     expect(
-      world.calls.filter((call) => call === "enterprise:login+totp"),
+      world.calls.filter((call) => call === "enterprise:login"),
     ).toHaveLength(1);
     expect(saved.join("")).not.toContain("timed out");
   });
@@ -1538,5 +1563,272 @@ describe("PWD-LOGIN-012-DEV-2: screenshots", () => {
     expect(masks).toContain("input, textarea, img, svg, canvas, code, pre");
     expect(masks.some((mask) => String(mask).includes("@"))).toBe(true);
     expect(masks.includes("main")).toBe(hidden);
+  });
+});
+
+describe("DEV-FIX-D8E8758D8B9024CA: enterprise TOTP enrollment", () => {
+  it("removes tenant TOTP and enrolls TOTP on /account/security/totp for enterprise", async () => {
+    const { world, options, saved } = createOfflineWorld();
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("passed");
+    expect(world.calls).toContain("enterprise:totp-enroll");
+    expect(world.calls).toContain("enterprise:totp-confirm");
+    expect(
+      rowOf(receipt, "enterprise").steps.find((s) => s.step === "2c"),
+    ).toMatchObject({
+      step: "2c",
+      path: "/account/security/totp",
+      status: 201,
+      outcome: "totp_enrolled_confirmed_and_recovery_codes_issued",
+      screenshot: null,
+      totpSource: SIMULATED_AUTHENTICATOR_DEVICE_LABEL,
+    });
+    expect(rowOf(receipt, "enterprise").steps.map((s) => s.step)).toEqual([
+      "2a",
+      "2b",
+      "2c",
+      "2d",
+      "2d2",
+      "2e",
+      "2e2",
+      "2f",
+      "2f2",
+      "2g",
+    ]);
+    expect(rowOf(receipt, "enterprise").steps.map((s) => s.outcome)).toEqual([
+      "auth_required_gate_navigated_to_login",
+      "shared_tenant_member_password_login",
+      "totp_enrolled_confirmed_and_recovery_codes_issued",
+      "session_inventory_verified_and_signed_out",
+      "enrolled_second_factor_is_required",
+      "password_and_totp_login",
+      "session_inventory_verified_and_signed_out",
+      "shared_tenant_password_reset_confirmed_on_tenant_portal",
+      "replaced_password_rejected_with_a_valid_code",
+      "reauthenticated_with_new_password_and_totp",
+    ]);
+    const removals = world.requests.filter(
+      (request) => request.path === "/api/auth/tenant/password-login",
+    );
+    expect(removals).toHaveLength(2);
+    const [tenantRemoval, enterpriseRemoval] = removals.map(
+      (request) => request.body as { recoveryCode: string },
+    );
+    expect(tenantRemoval!.recoveryCode).not.toBe(
+      enterpriseRemoval!.recoveryCode,
+    );
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "removed",
+      reusable: true,
+    });
+    for (const text of saved) {
+      for (const value of world.secrets) expect(text).not.toContain(value);
+    }
+  });
+
+  it("stops enterprise before opening the portal when tenant TOTP removal fails with HTTP 409", async () => {
+    const { world, options } = createOfflineWorld();
+    world.refuseApi = (path) =>
+      path === "/api/auth/tenant/password-login" ? 409 : null;
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "tenant").status).toBe("passed");
+    expect(rowOf(receipt, "enterprise")).toMatchObject({
+      status: "failed",
+      steps: [],
+      failure: { after: null, code: "totp_removal_failed", status: 409 },
+    });
+    expect(world.calls).not.toContain("enterprise:open");
+    expect(rowOf(receipt, "agency").status).toBe("passed");
+    expect(rowOf(receipt, "fleet").status).toBe("passed");
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "still_enrolled",
+      reusable: false,
+    });
+  });
+
+  it("stops enterprise and keeps still_enrolled when tenant TOTP removal throws", async () => {
+    const { world, options } = createOfflineWorld();
+    const originalSend = options.api.send;
+    options.api.send = async (request) => {
+      if (request.path === "/api/auth/tenant/password-login") {
+        world.calls.push(`api:${request.path}`);
+        throw new Error("network reset");
+      }
+      return originalSend(request);
+    };
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "tenant").status).toBe("passed");
+    expect(rowOf(receipt, "enterprise")).toMatchObject({
+      status: "failed",
+      steps: [],
+      failure: { after: null, code: "totp_removal_failed", status: null },
+    });
+    expect(world.calls).not.toContain("enterprise:open");
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "still_enrolled",
+      reusable: false,
+    });
+  });
+
+  it("fails honestly without retrying removal when enterprise beginTotpEnrollment fails", async () => {
+    const { world, options } = createOfflineWorld();
+    world.enrollStatus = (portal) => (portal === "enterprise" ? 500 : null);
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2b",
+      code: "totp_enrollment_failed",
+      status: 500,
+    });
+    expect(rowOf(receipt, "agency").status).toBe("passed");
+    expect(rowOf(receipt, "fleet").status).toBe("passed");
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "not_attempted",
+      reusable: false,
+    });
+  });
+
+  it("fails honestly and redacts secrets when enterprise confirmTotpEnrollment fails", async () => {
+    const { world, options, saved } = createOfflineWorld();
+    world.confirmStatus = (portal) => (portal === "enterprise" ? 400 : null);
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2b",
+      code: "totp_enrollment_failed",
+      status: 400,
+    });
+    expect(rowOf(receipt, "agency").status).toBe("passed");
+    expect(rowOf(receipt, "fleet").status).toBe("passed");
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "not_attempted",
+      reusable: false,
+    });
+    for (const text of saved) {
+      for (const value of world.secrets) expect(text).not.toContain(value);
+    }
+  });
+
+  it("cleans up with enterprise's new recovery code when enterprise fails after confirm", async () => {
+    const { world, options } = createOfflineWorld();
+    const originalReset = world.sendResetMail;
+    world.sendResetMail = (email, body) => {
+      if (!world.calls.includes("enterprise:reset-request"))
+        originalReset(email, body);
+    };
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2e2",
+      code: "mail_timeout",
+      status: null,
+    });
+    const removals = world.requests.filter(
+      (request) => request.path === "/api/auth/tenant/password-login",
+    );
+    expect(removals).toHaveLength(2);
+    const [first, second] = removals.map(
+      (request) => request.body as { recoveryCode: string },
+    );
+    expect(first!.recoveryCode).not.toBe(second!.recoveryCode);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "removed",
+      reusable: true,
+    });
+  });
+
+  it("reports still_enrolled when cleanup fails after enterprise confirmed TOTP", async () => {
+    const { world, options } = createOfflineWorld();
+    const originalReset = world.sendResetMail;
+    world.sendResetMail = (email, body) => {
+      if (world.calls.includes("enterprise:reset-request")) {
+        world.refuseApi = (path) =>
+          path === "/api/auth/tenant/password-login" ? 500 : null;
+        return;
+      }
+      originalReset(email, body);
+    };
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2e2",
+      code: "mail_timeout",
+      status: null,
+    });
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "still_enrolled",
+      reusable: false,
+    });
+  });
+
+  it("reports not_attempted without retrying when enterprise fails during post-enrollment login", async () => {
+    const { world, options } = createOfflineWorld();
+    const originalLogin = world.login;
+    world.login = async (portal, email, password, code) =>
+      portal === "enterprise" && code
+        ? { status: 401, otp: false }
+        : originalLogin(portal, email, password, code);
+    const receipt = await runSharedDevPasswordJourney(options);
+
+    expect(receipt.outcome).toBe("failed");
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2d2",
+      code: "login_failed",
+      status: 401,
+    });
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toEqual({
+      account: "tenant",
+      member: "disabled",
+      totp: "not_attempted",
+      reusable: false,
+    });
   });
 });

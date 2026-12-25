@@ -429,6 +429,7 @@ export type JourneyFailureCode =
   | "second_factor_not_enforced"
   | "replaced_password_accepted"
   | "totp_enrollment_failed"
+  | "totp_removal_failed"
   | "session_auth_method_mismatch"
   | "logout_failed"
   | "session_alive_after_logout"
@@ -645,7 +646,7 @@ interface JourneyAccount {
   recoveryCodes: string[];
   member: "not_created" | "created" | "unknown";
   memberId: string;
-  totp: "not_enrolled" | "enrolled" | "unknown";
+  totp: "not_enrolled" | "enrolled" | "still_enrolled" | "unknown";
   /**
    * False while a sign-in or a password change has no expected answer yet, so
    * it stays false after one that failed. Cleanup then signs in no more.
@@ -1190,78 +1191,7 @@ export async function runSharedDevPasswordJourney(
       );
     }
 
-    try {
-      if (portal === "enterprise") {
-        await record(
-          "a",
-          "/ -> /login",
-          await session.openLoginFromGate(),
-          "auth_required_gate_navigated_to_login",
-        );
-        await login(account.password, await totpCode("login"), 200);
-        await record(
-          "b",
-          "/login",
-          200,
-          "shared_tenant_member_password_and_totp_login",
-          { totp: true },
-        );
-        await signOut("c", true);
-        await resetAndSignIn("d", "e");
-        return;
-      }
-
-      const invitation = await invite(portal, account);
-      await record(
-        "_invite",
-        "/invite?token=[REDACTED_TOKEN]",
-        invitation.status,
-        "invitation_issued_and_new_mail_received",
-        { screenshot: false },
-      );
-      const accepted = await session.acceptInvitation({
-        url: invitation.url,
-        email: account.email,
-        password: account.password,
-        ...(ENGLISH_PORTALS.has(portal)
-          ? {
-              onFormReady: async ({ status, submitText }) =>
-                record(
-                  "_page",
-                  "/invite?token=[REDACTED_TOKEN]",
-                  status,
-                  "invitation_page_shown_in_english",
-                  { page: await englishPage(submitText) },
-                ),
-            }
-          : {}),
-      });
-      requireStep(
-        accepted.acceptStatus >= 200 && accepted.acceptStatus < 300,
-        "invitation_accept_failed",
-        accepted.acceptStatus,
-      );
-      await record(
-        "a",
-        "/invite?token=[REDACTED_TOKEN]",
-        accepted.acceptStatus,
-        "invitation_accepted_and_password_persisted",
-        { screenshot: false },
-      );
-      requireStep(
-        accepted.loginStatus === 200,
-        "login_failed",
-        accepted.loginStatus,
-      );
-      account.signInKnown = true;
-      await record(
-        "b",
-        "/login",
-        200,
-        "initial_password_login",
-        ENGLISH_PORTALS.has(portal) ? { page: await englishPage() } : {},
-      );
-
+    async function enrollAndVerifyTotp() {
       account.totp = "unknown";
       const enrollment = await session.beginTotpEnrollment();
       forbidden.push(enrollment.secret, enrollment.otpauthUri);
@@ -1306,6 +1236,72 @@ export async function runSharedDevPasswordJourney(
       });
       await signOut("e2", true);
       await resetAndSignIn("f", "g");
+    }
+
+    try {
+      if (portal === "enterprise") {
+        await record(
+          "a",
+          "/ -> /login",
+          await session.openLoginFromGate(),
+          "auth_required_gate_navigated_to_login",
+        );
+        await login(account.password, undefined, 200);
+        await record("b", "/login", 200, "shared_tenant_member_password_login");
+      } else {
+        const invitation = await invite(portal, account);
+        await record(
+          "_invite",
+          "/invite?token=[REDACTED_TOKEN]",
+          invitation.status,
+          "invitation_issued_and_new_mail_received",
+          { screenshot: false },
+        );
+        const accepted = await session.acceptInvitation({
+          url: invitation.url,
+          email: account.email,
+          password: account.password,
+          ...(ENGLISH_PORTALS.has(portal)
+            ? {
+                onFormReady: async ({ status, submitText }) =>
+                  record(
+                    "_page",
+                    "/invite?token=[REDACTED_TOKEN]",
+                    status,
+                    "invitation_page_shown_in_english",
+                    { page: await englishPage(submitText) },
+                  ),
+              }
+            : {}),
+        });
+        requireStep(
+          accepted.acceptStatus >= 200 && accepted.acceptStatus < 300,
+          "invitation_accept_failed",
+          accepted.acceptStatus,
+        );
+        await record(
+          "a",
+          "/invite?token=[REDACTED_TOKEN]",
+          accepted.acceptStatus,
+          "invitation_accepted_and_password_persisted",
+          { screenshot: false },
+        );
+        requireStep(
+          accepted.loginStatus === 200,
+          "login_failed",
+          accepted.loginStatus,
+        );
+        account.signInKnown = true;
+        await record(
+          "b",
+          "/login",
+          200,
+          "initial_password_login",
+          ENGLISH_PORTALS.has(portal) ? { page: await englishPage() } : {},
+        );
+      }
+
+      await enrollAndVerifyTotp();
     } finally {
       await session.close().catch(() => undefined);
     }
@@ -1315,16 +1311,24 @@ export async function runSharedDevPasswordJourney(
   async function removeTotp(
     owner: AccountOwner,
     account: JourneyAccount,
-  ): Promise<CleanupReceipt["totp"]> {
-    if (account.totp === "not_enrolled") return "not_enrolled";
+  ): Promise<{
+    outcome: CleanupReceipt["totp"];
+    status: number | null;
+    candidateSha: string | null;
+  }> {
+    if (account.totp === "not_enrolled")
+      return { outcome: "not_enrolled", status: null, candidateSha: null };
+    if (account.totp === "still_enrolled")
+      return { outcome: "still_enrolled", status: null, candidateSha: null };
     const [recoveryCode] = account.recoveryCodes;
     if (account.totp !== "enrolled" || !account.signInKnown || !recoveryCode)
-      return "not_attempted";
+      return { outcome: "not_attempted", status: null, candidateSha: null };
     const scope = {
       tenant: { tenantId: config.tenantId },
       agency: { agencyId: config.agencyId },
       fleet: { partnerId: config.fleetPartnerId },
     }[owner];
+    account.signInKnown = false;
     const response = await api
       .send({
         method: "POST",
@@ -1339,9 +1343,23 @@ export async function runSharedDevPasswordJourney(
         anonymous: true,
       })
       .catch(() => null);
-    return response && isSuccess(response.status)
-      ? "removed"
-      : "still_enrolled";
+    if (response && isSuccess(response.status)) {
+      account.signInKnown = true;
+      account.totp = "not_enrolled";
+      account.totpSecret = "";
+      account.recoveryCodes = [];
+      return {
+        outcome: "removed",
+        status: response.status,
+        candidateSha: response.candidateSha,
+      };
+    }
+    account.totp = "still_enrolled";
+    return {
+      outcome: "still_enrolled",
+      status: response?.status ?? null,
+      candidateSha: response?.candidateSha ?? null,
+    };
   }
 
   async function disableMember(
@@ -1387,7 +1405,7 @@ export async function runSharedDevPasswordJourney(
 
   async function cleanUp(owner: AccountOwner) {
     const account = accounts[owner];
-    const totpState = await removeTotp(owner, account);
+    const { outcome: totpState } = await removeTotp(owner, account);
     const member = await disableMember(owner, account);
     receipt.cleanup.push({
       account: owner,
@@ -1462,6 +1480,21 @@ export async function runSharedDevPasswordJourney(
     }
     try {
       if (index > 0) await checkDeployment(portal, row);
+      if (portal === "enterprise") {
+        // Enterprise signs in with the tenant member, which must enroll its
+        // own TOTP on Enterprise after Tenant's TOTP is removed.
+        const removed = await removeTotp("tenant", accounts.tenant);
+        requireStep(
+          removed.outcome === "removed",
+          "totp_removal_failed",
+          removed.status,
+        );
+        requireStep(
+          removed.candidateSha === config.services.api.sha,
+          "deployment_mismatch",
+          removed.status,
+        );
+      }
       await runPortal(
         portal,
         row,
