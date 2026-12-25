@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -26,6 +28,7 @@ const { load } = createRequire(require.resolve("eslint/package.json"))(
 type Step = {
   id?: string;
   name?: string;
+  uses?: string;
   if?: string;
   run?: string;
   env?: Record<string, string>;
@@ -821,5 +824,486 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
       mode: "live_acceptance",
       status: "passed",
     });
+  });
+});
+
+describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs from reviewed tool version", () => {
+  const EXPECTED_REF_EXPR =
+    "${{ github.event.inputs.shared_dev_bank_check_origin != '' && github.sha || github.event.inputs.candidate_sha || github.sha }}";
+  const BANK_CHECK_SCRIPT =
+    "tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs";
+  const VERIFY_ARTIFACT_PATH =
+    "tests/unit/system-remediation/sr-bank-003/verify_artifact.py";
+
+  const stepIndex = (predicate: (step: Step) => boolean) =>
+    steps.findIndex(predicate);
+  const checkoutStep = steps.find(
+    (step) => step.uses === "actions/checkout@v4",
+  )!;
+  const verifyCheckoutStep = steps.find(
+    (step) =>
+      step.id === "verify_checkout" || step.name?.startsWith("Verify checkout"),
+  )!;
+  const statusStep = steps.find((step) => step.name === "Record run status")!;
+
+  function runGit(cwd: string, args: string[]): string {
+    const res = spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    if (res.status !== 0) {
+      throw new Error(
+        `git ${args.join(" ")} failed (exit ${res.status}): ${res.stderr || res.stdout}`,
+      );
+    }
+    return res.stdout.trim();
+  }
+
+  function createTempGitFixture() {
+    const root = realpathSync(
+      mkdtempSync(path.join(tmpdir(), "bank-check-tool-")),
+    );
+    const originDir = path.join(root, "origin.git");
+    const work = path.join(root, "work");
+    const verifyArtifactBody =
+      "#!/usr/bin/env python3\n# fixture verify_artifact.py\nprint('ok')\n";
+    const verifyArtifactSha256 = createHash("sha256")
+      .update(verifyArtifactBody)
+      .digest("hex");
+
+    try {
+      mkdirSync(originDir, { recursive: true });
+      runGit(originDir, ["init", "--bare"]);
+
+      mkdirSync(work, { recursive: true });
+      runGit(work, ["init", "-b", "dev"]);
+      runGit(work, ["config", "user.name", "Test Bot"]);
+      runGit(work, ["config", "user.email", "test@example.invalid"]);
+      runGit(work, ["remote", "add", "origin", originDir]);
+
+      // Commit A: deployed candidate SHA (lacks shared-dev-bank-check.mjs).
+      mkdirSync(path.join(work, path.dirname(VERIFY_ARTIFACT_PATH)), {
+        recursive: true,
+      });
+      writeFileSync(path.join(work, VERIFY_ARTIFACT_PATH), verifyArtifactBody);
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "deployed base without bank check"]);
+      const deployedSha = runGit(work, ["rev-parse", "HEAD"]);
+
+      // Commit B: reviewed tool SHA on origin/dev (contains shared-dev-bank-check.mjs).
+      mkdirSync(path.join(work, path.dirname(BANK_CHECK_SCRIPT)), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(work, BANK_CHECK_SCRIPT),
+        "export async function runSharedDevBankCheck() { return 0; }\n",
+      );
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "add shared-dev-bank-check.mjs"]);
+      const toolSha = runGit(work, ["rev-parse", "HEAD"]);
+      runGit(work, ["push", "origin", "dev"]);
+
+      // Commit C: unmerged commit branched off A (NOT in origin/dev history).
+      runGit(work, ["checkout", "-b", "unmerged", deployedSha]);
+      mkdirSync(path.join(work, path.dirname(BANK_CHECK_SCRIPT)), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(work, BANK_CHECK_SCRIPT),
+        "export async function runSharedDevBankCheck() { return 0; } // unmerged\n",
+      );
+      runGit(work, ["add", "."]);
+      runGit(work, ["commit", "-m", "unmerged bank check commit"]);
+      const unmergedToolSha = runGit(work, ["rev-parse", "HEAD"]);
+
+      runGit(work, ["fetch", "origin"]);
+      runGit(work, ["checkout", "--detach", deployedSha]);
+
+      return {
+        root,
+        work,
+        deployedSha,
+        toolSha,
+        unmergedToolSha,
+        verifyArtifactSha256,
+        cleanup: () => rmSync(root, { recursive: true, force: true }),
+      };
+    } catch (error) {
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  function resolveCheckoutRef(
+    refExpr: string,
+    values: {
+      sharedDevBankCheckOrigin: string;
+      candidateSha: string;
+      githubSha: string;
+    },
+  ): string {
+    const inner = refExpr
+      .trim()
+      .replace(/^\$\{\{\s*/, "")
+      .replace(/\s*\}\}$/, "");
+    const lookup = (token: string): string => {
+      switch (token.trim()) {
+        case "github.event.inputs.shared_dev_bank_check_origin":
+          return values.sharedDevBankCheckOrigin;
+        case "github.event.inputs.candidate_sha":
+          return values.candidateSha;
+        case "github.sha":
+          return values.githubSha;
+        default:
+          throw new Error(`Unsupported token in checkout ref: ${token}`);
+      }
+    };
+
+    for (const branch of inner.split("||")) {
+      const parts = branch
+        .trim()
+        .split("&&")
+        .map((part) => part.trim());
+      if (parts.length === 1) {
+        const value = lookup(parts[0]!);
+        if (value) return value;
+      } else if (parts.length === 2) {
+        const match = /^(.+?)\s*!=\s*''$/.exec(parts[0]!);
+        if (!match) {
+          throw new Error(`Unsupported guard in checkout ref: ${parts[0]}`);
+        }
+        if (lookup(match[1]!) !== "") {
+          const value = lookup(parts[1]!);
+          if (value) return value;
+        }
+      } else {
+        throw new Error(`Unsupported branch in checkout ref: ${branch}`);
+      }
+    }
+    return "";
+  }
+
+  function runVerifyCheckout(cwd: string, env: Record<string, string>) {
+    const result = spawnSync("bash", ["-e", "-c", verifyCheckoutStep.run!], {
+      cwd,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, ...env },
+      timeout: 10_000,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
+  }
+
+  function runRecordStatus(
+    cwd: string,
+    env: Record<string, string>,
+    receipt?: Record<string, unknown>,
+  ) {
+    const evidenceDir = path.join(cwd, ".artifacts/live-document-acceptance");
+    mkdirSync(evidenceDir, { recursive: true });
+    writeFileSync(path.join(evidenceDir, "test-report.json"), "{}");
+    if (receipt) {
+      writeFileSync(
+        path.join(evidenceDir, "shared-dev-bank-check.json"),
+        JSON.stringify(receipt),
+      );
+    }
+    const result = spawnSync("bash", ["-e", "-c", statusStep.run!], {
+      cwd,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, ...env },
+      timeout: 10_000,
+    });
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    return JSON.parse(
+      readFileSync(path.join(evidenceDir, "run-status.json"), "utf8"),
+    );
+  }
+
+  it("checks out github.sha (with shared-dev-bank-check.mjs) when targeting a deployed SHA that lacks the script", () => {
+    const fixture = createTempGitFixture();
+    try {
+      const refExpr = String(checkoutStep.with?.ref ?? "");
+      const refToCheckout = resolveCheckoutRef(refExpr, {
+        sharedDevBankCheckOrigin: "https://bank.example.invalid",
+        candidateSha: fixture.deployedSha,
+        githubSha: fixture.toolSha,
+      });
+      runGit(fixture.work, ["checkout", "--detach", refToCheckout]);
+
+      expect(
+        existsSync(path.join(fixture.work, BANK_CHECK_SCRIPT)),
+        `checkout resolved ${refToCheckout}, which does not contain ${BANK_CHECK_SCRIPT}`,
+      ).toBe(true);
+
+      const verify = runVerifyCheckout(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN:
+          "https://bank.example.invalid",
+      });
+      expect(verify.stdout + verify.stderr).toContain("origin/dev");
+      expect(verify.status, verify.stdout + verify.stderr).toBe(0);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("uses the exact tool-version checkout expression, places verify_checkout before auth, and adds no dispatch toggle", () => {
+    expect(checkoutStep.uses).toBe("actions/checkout@v4");
+    expect(checkoutStep.with?.["fetch-depth"]).toBe(0);
+    const refExpr = String(checkoutStep.with?.ref ?? "");
+    expect(refExpr).toBe(EXPECTED_REF_EXPR);
+
+    expect(
+      resolveCheckoutRef(refExpr, {
+        sharedDevBankCheckOrigin: "https://bank.example.invalid",
+        candidateSha: "a".repeat(40),
+        githubSha: "b".repeat(40),
+      }),
+    ).toBe("b".repeat(40));
+    expect(
+      resolveCheckoutRef(refExpr, {
+        sharedDevBankCheckOrigin: "",
+        candidateSha: "a".repeat(40),
+        githubSha: "b".repeat(40),
+      }),
+    ).toBe("a".repeat(40));
+    expect(
+      resolveCheckoutRef(refExpr, {
+        sharedDevBankCheckOrigin: "",
+        candidateSha: "c".repeat(40),
+        githubSha: "b".repeat(40),
+      }),
+    ).toBe("c".repeat(40));
+    expect(
+      resolveCheckoutRef(refExpr, {
+        sharedDevBankCheckOrigin: "",
+        candidateSha: "",
+        githubSha: "b".repeat(40),
+      }),
+    ).toBe("b".repeat(40));
+
+    expect(verifyCheckoutStep.id).toBe("verify_checkout");
+    const checkoutIdx = stepIndex(
+      (step) => step.uses === "actions/checkout@v4",
+    );
+    const verifyIdx = stepIndex((step) => step.id === "verify_checkout");
+    const authIdx = stepIndex((step) => step.id === "auth");
+    expect(verifyIdx).toBe(checkoutIdx + 1);
+    expect(verifyIdx).toBeLessThan(authIdx);
+
+    expect(Object.keys(triggers.workflow_dispatch.inputs)).toHaveLength(9);
+  });
+
+  it("rejects mismatched HEAD, unmerged tool SHA, missing origin/dev ref, and invalid WORKFLOW_SHA in bank-check mode", () => {
+    const fixture = createTempGitFixture();
+    try {
+      const bankEnv = (workflowSha: string) => ({
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: workflowSha,
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN:
+          "https://bank.example.invalid",
+      });
+
+      // HEAD != WORKFLOW_SHA
+      runGit(fixture.work, ["checkout", "--detach", fixture.deployedSha]);
+      const mismatch = runVerifyCheckout(
+        fixture.work,
+        bankEnv(fixture.toolSha),
+      );
+      expect(mismatch.status).toBe(1);
+
+      // Invalid WORKFLOW_SHA
+      const invalidSha = runVerifyCheckout(fixture.work, bankEnv("not-a-sha"));
+      expect(invalidSha.status).toBe(1);
+
+      // WORKFLOW_SHA not in origin/dev history
+      runGit(fixture.work, ["checkout", "--detach", fixture.unmergedToolSha]);
+      const unmerged = runVerifyCheckout(
+        fixture.work,
+        bankEnv(fixture.unmergedToolSha),
+      );
+      expect(unmerged.status).toBe(1);
+      expect(unmerged.stdout + unmerged.stderr).toContain("origin/dev");
+
+      // Missing refs/remotes/origin/dev
+      runGit(fixture.work, ["update-ref", "-d", "refs/remotes/origin/dev"]);
+      runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+      const missingRef = runVerifyCheckout(
+        fixture.work,
+        bankEnv(fixture.toolSha),
+      );
+      expect(missingRef.status).toBe(1);
+      expect(missingRef.stdout + missingRef.stderr).toContain("origin/dev");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps non-bank-check checkout verification bound to CANDIDATE_SHA without requiring origin/dev ancestry", () => {
+    const fixture = createTempGitFixture();
+    try {
+      // Matches deployedSha even when WORKFLOW_SHA differs.
+      runGit(fixture.work, ["checkout", "--detach", fixture.deployedSha]);
+      const matching = runVerifyCheckout(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+      });
+      expect(matching.status, matching.stdout + matching.stderr).toBe(0);
+
+      // Unmerged candidate SHA still works in non-bank-check modes.
+      runGit(fixture.work, ["checkout", "--detach", fixture.unmergedToolSha]);
+      const unmergedCandidate = runVerifyCheckout(fixture.work, {
+        CANDIDATE_SHA: fixture.unmergedToolSha,
+        WORKFLOW_SHA: fixture.unmergedToolSha,
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+      });
+      expect(
+        unmergedCandidate.status,
+        unmergedCandidate.stdout + unmergedCandidate.stderr,
+      ).toBe(0);
+
+      // Rejects HEAD != CANDIDATE_SHA.
+      runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+      const mismatched = runVerifyCheckout(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+      });
+      expect(mismatched.status).toBe(1);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("separates candidate_sha, tool_sha, offline_tests_subject, and verify_artifact_sha256 in run-status.json", () => {
+    const fixture = createTempGitFixture();
+    try {
+      // Bank check mode: offline tests belong to tool_version, not candidate_sha.
+      runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+      const bankStatus = runRecordStatus(
+        fixture.work,
+        {
+          CANDIDATE_SHA: fixture.deployedSha,
+          WORKFLOW_SHA: fixture.toolSha,
+          VALIDATE_INPUTS_OUTCOME: "success",
+          VERIFY_CHECKOUT_OUTCOME: "success",
+          INSTALL_OUTCOME: "success",
+          HARNESS_OUTCOME: "success",
+          GATE_OUTCOME: "success",
+          TENANT_SESSION_OUTCOME: "skipped",
+          TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+          SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+          SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+          SHARED_DEV_BANK_CHECK_ENABLED: "true",
+          SHARED_DEV_BANK_CHECK_OUTCOME: "success",
+          LIVE_TARGET_SUPPLIED: "false",
+        },
+        { status: "passed" },
+      );
+      expect(bankStatus).toMatchObject({
+        candidate_sha: fixture.deployedSha,
+        workflow_sha: fixture.toolSha,
+        tool_sha: fixture.toolSha,
+        checkout_target: "workflow_sha",
+        checked_out_sha: fixture.toolSha,
+        offline_tests_subject: "tool_version",
+        offline_tests_sha: fixture.toolSha,
+        verify_artifact_path: VERIFY_ARTIFACT_PATH,
+        verify_artifact_sha256: fixture.verifyArtifactSha256,
+        verify_checkout_outcome: "success",
+        mode: "shared_dev_bank_check",
+        status: "passed",
+      });
+
+      // Runner-validation mode: offline tests belong to candidate_version.
+      runGit(fixture.work, ["checkout", "--detach", fixture.deployedSha]);
+      const validationStatus = runRecordStatus(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        VALIDATE_INPUTS_OUTCOME: "success",
+        VERIFY_CHECKOUT_OUTCOME: "success",
+        INSTALL_OUTCOME: "success",
+        HARNESS_OUTCOME: "success",
+        GATE_OUTCOME: "success",
+        TENANT_SESSION_OUTCOME: "skipped",
+        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+        SHARED_DEV_BANK_CHECK_ENABLED: "false",
+        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        LIVE_TARGET_SUPPLIED: "false",
+      });
+      expect(validationStatus).toMatchObject({
+        candidate_sha: fixture.deployedSha,
+        workflow_sha: fixture.toolSha,
+        tool_sha: fixture.toolSha,
+        checkout_target: "candidate_sha",
+        checked_out_sha: fixture.deployedSha,
+        offline_tests_subject: "candidate_version",
+        offline_tests_sha: fixture.deployedSha,
+        verify_artifact_path: VERIFY_ARTIFACT_PATH,
+        verify_artifact_sha256: fixture.verifyArtifactSha256,
+        verify_checkout_outcome: "success",
+        mode: "runner_validation",
+        status: "passed",
+      });
+
+      // verify_checkout failure produces status=failed (never not_run).
+      const failedVerify = runRecordStatus(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        VALIDATE_INPUTS_OUTCOME: "success",
+        VERIFY_CHECKOUT_OUTCOME: "failure",
+        INSTALL_OUTCOME: "skipped",
+        HARNESS_OUTCOME: "skipped",
+        GATE_OUTCOME: "failure",
+        TENANT_SESSION_OUTCOME: "skipped",
+        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+        SHARED_DEV_BANK_CHECK_ENABLED: "true",
+        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        LIVE_TARGET_SUPPLIED: "false",
+      });
+      expect(failedVerify).toMatchObject({
+        status: "failed",
+        verify_checkout_outcome: "failure",
+      });
+
+      // rejected_inputs leaves checkout_target and offline_tests_* null.
+      const rejected = runRecordStatus(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        VALIDATE_INPUTS_OUTCOME: "failure",
+        VERIFY_CHECKOUT_OUTCOME: "skipped",
+        INSTALL_OUTCOME: "skipped",
+        HARNESS_OUTCOME: "skipped",
+        GATE_OUTCOME: "failure",
+        TENANT_SESSION_OUTCOME: "skipped",
+        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+        SHARED_DEV_BANK_CHECK_ENABLED: "true",
+        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        LIVE_TARGET_SUPPLIED: "true",
+      });
+      expect(rejected).toMatchObject({
+        mode: "rejected_inputs",
+        status: "failed",
+        checkout_target: null,
+        offline_tests_subject: null,
+        offline_tests_sha: null,
+      });
+    } finally {
+      fixture.cleanup();
+    }
   });
 });

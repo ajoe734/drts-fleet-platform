@@ -146,10 +146,53 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.candidate_sha || github.sha }}
+          ref: ${{ github.event.inputs.shared_dev_bank_check_origin != '' && github.sha || github.event.inputs.candidate_sha || github.sha }}
           fetch-depth: 0
+
+      - name: Verify checkout resolved the expected immutable commit
+        id: verify_checkout
+        # In standalone shared-dev bank check mode, checkout uses the reviewed
+        # tool version (github.sha, required to be in origin/dev history) so
+        # shared-dev-bank-check.mjs can verify an older deployed candidate_sha.
+        # Every other mode checks out candidate_sha and verifies HEAD == CANDIDATE_SHA.
+        run: |
+          resolved="$(git rev-parse HEAD)"
+          echo "Resolved HEAD: $resolved"
+          if [ -n "${SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN:-}" ]; then
+            expected="$WORKFLOW_SHA"
+            echo "Checkout target: workflow_sha"
+            echo "Expected workflow SHA: $expected"
+            echo "Target candidate SHA (verified via x-drts-candidate-sha): $CANDIDATE_SHA"
+            if ! [[ "$expected" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::WORKFLOW_SHA must be a full 40-character commit SHA, got: $expected"
+              exit 1
+            fi
+            if [ "$resolved" != "$expected" ]; then
+              echo "::error::Checked-out HEAD ($resolved) does not match the workflow SHA ($expected)."
+              exit 1
+            fi
+            if ! git rev-parse --verify --quiet refs/remotes/origin/dev >/dev/null; then
+              echo "::error::refs/remotes/origin/dev is missing; cannot verify that tool SHA ($resolved) is in origin/dev history."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$resolved" refs/remotes/origin/dev; then
+              echo "::error::Checked-out workflow SHA ($resolved) is not in origin/dev history; refusing standalone bank check from an unmerged commit."
+              exit 1
+            fi
+            echo "Verified workflow SHA $resolved is in origin/dev history."
+          else
+            expected="$CANDIDATE_SHA"
+            echo "Checkout target: candidate_sha"
+            echo "Expected candidate: $expected"
+            if [ "$resolved" != "$expected" ]; then
+              echo "::error::Checked-out HEAD ($resolved) does not match the requested candidate ($expected)."
+              exit 1
+            fi
+          fi
 
       - name: Authenticate to Google Cloud for live testing
         id: auth
@@ -233,23 +276,6 @@ jobs:
           id_token_include_email: true
           create_credentials_file: false
           export_environment_variables: false
-
-      - name: Verify checkout resolved the exact immutable candidate
-        # actions/checkout resolves `ref` at fetch time; a moving branch name
-        # would silently substitute a newer commit. This stands in for "verify
-        # the deployed candidate SHA before fetching bytes" (SR-LIVE-DOC-001's
-        # integration_notes) until a real deployed target exists for this
-        # still-blocked parent (SR-RELEASE-001) -- there is no live host today
-        # whose running SHA could be queried instead.
-        run: |
-          resolved="$(git rev-parse HEAD)"
-          expected="$CANDIDATE_SHA"
-          echo "Resolved HEAD: $resolved"
-          echo "Expected candidate: $expected"
-          if [ "$resolved" != "$expected" ]; then
-            echo "::error::Checked-out HEAD ($resolved) does not match the requested candidate ($expected)."
-            exit 1
-          fi
 
       - name: Inject ID tokens into environment
         if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
@@ -474,6 +500,7 @@ jobs:
           SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE: ${{ steps.shared_dev_bank_check.outputs.bank_finance }}
           SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER: ${{ steps.shared_dev_bank_check.outputs.bank_ops_viewer }}
           VALIDATE_INPUTS_OUTCOME: ${{ steps.validate_inputs.outcome }}
+          VERIFY_CHECKOUT_OUTCOME: ${{ steps.verify_checkout.outcome }}
           BANK_LOGIN_OUTCOME: ${{ steps.bank_login.outcome }}
           TENANT_SESSION_OUTCOME: ${{ steps.tenant_session.outcome }}
           TENANT_SESSION_REVOKE_OUTCOME: ${{ steps.tenant_session_revoke.outcome }}
@@ -488,8 +515,10 @@ jobs:
           LIVE_TARGET_SUPPLIED: ${{ github.event.inputs.live_target_origin != '' && 'true' || 'false' }}
         run: |
           python3 - <<'PY_STATUS'
+          import hashlib
           import json
           import os
+          import subprocess
           from pathlib import Path
 
           report_path = Path(".artifacts/live-document-acceptance/test-report.json")
@@ -594,6 +623,7 @@ jobs:
                   artifact_file.write_text(sanitized, encoding="utf-8")
 
           validate_inputs_outcome = os.environ.get("VALIDATE_INPUTS_OUTCOME", "unknown")
+          verify_checkout_outcome = os.environ.get("VERIFY_CHECKOUT_OUTCOME", "unknown")
           install_outcome = os.environ.get("INSTALL_OUTCOME", "unknown")
           harness_outcome = os.environ.get("HARNESS_OUTCOME", "unknown")
           gate_outcome = os.environ.get("GATE_OUTCOME", "unknown")
@@ -642,7 +672,11 @@ jobs:
               or (roundtrip_outcome == "success" and roundtrip_path.exists())
           )
 
-          if validate_inputs_outcome == "failure" or (live_target_supplied and bank_check_enabled):
+          if (
+              validate_inputs_outcome == "failure"
+              or verify_checkout_outcome == "failure"
+              or (live_target_supplied and bank_check_enabled)
+          ):
               status = "failed"
           elif (
               install_outcome == "success"
@@ -659,6 +693,44 @@ jobs:
           else:
               status = "failed"
 
+          candidate_sha = os.environ.get("CANDIDATE_SHA", "")
+          workflow_sha = os.environ.get("WORKFLOW_SHA", "")
+          if mode == "rejected_inputs":
+              checkout_target = None
+              offline_tests_subject = None
+              offline_tests_sha = None
+          elif bank_check_enabled:
+              checkout_target = "workflow_sha"
+              offline_tests_subject = "tool_version"
+              offline_tests_sha = workflow_sha
+          else:
+              checkout_target = "candidate_sha"
+              offline_tests_subject = "candidate_version"
+              offline_tests_sha = candidate_sha
+
+          checked_out_sha = None
+          try:
+              rev = subprocess.run(
+                  ["git", "rev-parse", "HEAD"],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+                  timeout=10,
+              )
+              candidate_head = rev.stdout.strip()
+              if rev.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", candidate_head):
+                  checked_out_sha = candidate_head
+          except (OSError, subprocess.SubprocessError):
+              checked_out_sha = None
+
+          verify_artifact_path = "tests/unit/system-remediation/sr-bank-003/verify_artifact.py"
+          verify_artifact_file = Path(verify_artifact_path)
+          verify_artifact_sha256 = (
+              hashlib.sha256(verify_artifact_file.read_bytes()).hexdigest()
+              if verify_artifact_file.is_file()
+              else None
+          )
+
           roundtrip_data = {}
           if roundtrip_path.exists():
               try:
@@ -668,10 +740,19 @@ jobs:
           roundtrip_recorded_status = roundtrip_data.get("status") if isinstance(roundtrip_data, dict) else None
 
           status_path.write_text(json.dumps({
-              "candidate_sha": os.environ.get("CANDIDATE_SHA", ""),
-              "workflow_sha": os.environ.get("WORKFLOW_SHA", ""),
+              "candidate_sha": candidate_sha,
+              "workflow_sha": workflow_sha,
+              "tool_sha": workflow_sha,
+              "checkout_target": checkout_target,
+              "checked_out_sha": checked_out_sha,
+              "offline_tests_subject": offline_tests_subject,
+              "offline_tests_sha": offline_tests_sha,
+              "verify_artifact_path": verify_artifact_path,
+              "verify_artifact_sha256": verify_artifact_sha256,
               "mode": mode,
               "status": status,
+              "validate_inputs_outcome": validate_inputs_outcome,
+              "verify_checkout_outcome": verify_checkout_outcome,
               "install_outcome": install_outcome,
               "harness_outcome": harness_outcome,
               "gate_outcome": gate_outcome,
