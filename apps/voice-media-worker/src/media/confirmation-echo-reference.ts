@@ -1094,6 +1094,10 @@ const MIN_TURN_AGREEMENT = 0.15;
 const APART_AGREEMENT = [
   1, 1, 1, 0.25, 0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.06,
 ];
+// An answer right after the readback can have the end of that on the line. A
+// quiet caller may then be weaker than our own voice where it is whitened, but
+// it is hardly any of what is heard: 10 % of what we sent, so 0.03 here.
+const MIN_HEARD_SHARE = 0.05;
 const MAX_TURN_PACKETS = 64; // An echo shows long before 1.3 seconds.
 // What we said is not more than 30 dB louder when it comes back.
 const MAX_ECHO_GAIN = 1_000;
@@ -1528,9 +1532,17 @@ class AnswerEchoScan {
       const agreed = turns.map(({ filter, samples }) =>
         this.#agreement(samples, whitenedCarrier(this.pcm, filter, a, size)),
       );
+      let sent = 0;
+      for (const at of packets) {
+        const start = Math.min(a + at * FRAME, end);
+        sent +=
+          this.#power[Math.min(start + FRAME, end)]! - this.#power[start]!;
+      }
+      const heard = MIN_HEARD_SHARE * this.#own[0]!;
       return (
-        agreed.every(({ all }) => all >= MIN_TURN_AGREEMENT) ||
-        agreed.every((shares) => shares.apart >= apart)
+        agreed.every(({ gain }) => gain * gain * sent >= heard) &&
+        (agreed.every(({ all }) => all >= MIN_TURN_AGREEMENT) ||
+          agreed.every((shares) => shares.apart >= apart))
       );
     });
     for (const { samples } of turns) samples.fill(0);
@@ -1538,7 +1550,8 @@ class AnswerEchoScan {
   }
 
   /** The share of the turn that its voiced packets have in common with a copy:
-   * by all pairs of them, and by those that do not follow each other. */
+   * by all pairs of them, and by those that do not follow each other. And how
+   * loud that copy is in it. */
   #agreement(samples: Float64Array, copy: Float64Array) {
     let energy = 0;
     let power = 0;
@@ -1560,8 +1573,10 @@ class AnswerEchoScan {
     }
     const n = this.#turnPackets.length;
     const pairs = sum * sum - own;
-    const whole = energy * Math.max(power, energy / MAX_ECHO_GAIN);
+    const most = Math.max(power, energy / MAX_ECHO_GAIN);
+    const whole = energy * most;
     return {
+      gain: sum / most,
       all: (pairs * n) / (n - 1) / whole,
       apart: ((pairs - next) * n * n) / ((n - 1) * (n - 2)) / whole,
     };

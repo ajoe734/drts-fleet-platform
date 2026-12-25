@@ -19,6 +19,12 @@ const readback = joined(recording("b03-change"), recording("g01-intersection"));
 // The questions as far as the call still remembers them, and the readback.
 const said = [questions[1]!.subarray(-24_000), readback];
 const hear = startCall(questions, readback);
+// One packet more, and there is no reference at all.
+const longest = joined(readback, recording("b01-instant-booking")).subarray(
+  0,
+  1_346 * 160,
+);
+const hearLongest = startCall(questions, longest);
 
 const verdicts = (
   sounds: Iterable<{ pcm: Int16Array; delay: number; lead: number }>,
@@ -80,6 +86,19 @@ describe("what we said coming back", () => {
     },
   );
 
+  it("is no answer when it is the first that we still remember", () => {
+    const back = returned({
+      source: said[0]!,
+      start: 40,
+      samples: 800,
+      delays: [0, 31],
+      gains: [0.8, -0.5],
+    });
+    const { verdict, voiced } = hear(back);
+    expect(voiced).toBeGreaterThan(3);
+    expect(["kept", "silent"]).not.toContain(verdict);
+  });
+
   it("does not count against the answer that follows it, nor for it", () => {
     const answer = otherVoice("c03-confirm", 0.72, 2_400);
     const alone = [hear(answer).verdict, hear(word(20_520, 960)).verdict];
@@ -117,6 +136,23 @@ describe("somebody else's answer", () => {
         }),
       );
       expect(dropped).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  // As much as a call can remember: 30 seconds, of which three are questions.
+  // What the comparison may cost is all but used up then, and an answer that
+  // could not be compared would be dropped. One is longer than we compare.
+  it.each([
+    ["c03-confirm", 0.72, 6],
+    ["l01-pickup", 0.66, 64],
+    ["h05-withdraw-handoff", 0.66, 90],
+  ])(
+    "is kept after the longest readback: %s at %f, %i packets",
+    (name, speed, length) => {
+      const answer = otherVoice(name, speed, length * 160);
+      expect(answer.length).toBeGreaterThanOrEqual((length - 1) * 160);
+      expect(hearLongest(answer).verdict).toBe("kept");
     },
     TIMEOUT,
   );
