@@ -5,6 +5,7 @@ import {
   recording,
   returned,
   returns,
+  rms,
   startCall,
   type Verdict,
 } from "./signals";
@@ -50,7 +51,20 @@ describe("what we said coming back", () => {
     TIMEOUT,
   );
 
-  // Before, 12 of these 60 did. Some still do: see the README.
+  // Before, 27 of these 40 did. Some still do: see the README.
+  it(
+    "is rarely an answer when 60 to 100 ms of it are sent back",
+    () => {
+      const all = verdicts(
+        returns(said, { count: 40, seed: 7, packets: [3, 4] }),
+      );
+      expect(count(all, "silent")).toBe(0);
+      expect(count(all, "kept")).toBeLessThanOrEqual(3);
+    },
+    TIMEOUT,
+  );
+
+  // Before, 12 of these 60 did. Some still do.
   it(
     "is rarely an answer out of a room that echoes more than it lets through",
     () => {
@@ -139,6 +153,34 @@ describe("somebody else's answer", () => {
     },
     TIMEOUT,
   );
+
+  // Its packets are alike if they follow each other. That does not count.
+  it.each([4, 6])("is kept when it is one long sound: %i packets", (length) => {
+    const answer = otherVoice("c03-confirm", 0.8, length * 160);
+    expect(hear(answer).verdict).toBe("kept");
+  });
+
+  // A quiet caller, 60 ms after a readback of which the last 500 ms are still
+  // on the line, 13 dB below the answer.
+  it.each([
+    ["b01-confirm", 0.55],
+    ["b03-confirm", 0.55],
+    ["b04-confirm", 0.66],
+    ["c02-confirm", 0.55],
+    ["c03-confirm", 0.55],
+    ["c04-correction", 0.55],
+    ["h05-withdraw-handoff", 0.55],
+    ["l01-pickup", 0.66],
+    ["r05-barge-in", 0.55],
+  ])("is kept over the end of our readback: %s at %f", (name, speed) => {
+    const answer = otherVoice(name, speed, 12 * 160);
+    const rest = readback.subarray(readback.length - 4_000);
+    const echo = 10 ** (-13 / 20) / rms(rest);
+    const line = answer.map((sample, i) =>
+      Math.round(900 * (sample / rms(answer) + echo * rest[i]!)),
+    );
+    expect(hear(line).verdict).toBe("kept");
+  });
 
   // As much as a call can remember: 30 seconds, of which three are questions.
   // What the comparison may cost is all but used up then, and an answer that

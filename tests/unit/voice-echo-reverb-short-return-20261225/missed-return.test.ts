@@ -19,8 +19,8 @@ import {
 import { joined, packets, recording, returned, rms } from "./signals";
 
 // Some returns are too short or too blurred to be recognized as our own. The
-// real route, session and executor must then still not take one for a yes,
-// even if the model that judges the sound calls it a confirmation.
+// real route, session and executor then only take one for a yes if the model
+// that judges the sound calls it a confirmation and it is also heard as a yes.
 let call: Call;
 beforeEach(useVoiceTimers);
 afterEach(() => {
@@ -141,6 +141,22 @@ describe("a short return that is not recognized as our own", () => {
     expect(line.evidence()).toBe(0);
     expect(call.spoken()).not.toContain("CONFIRMATION_RESULT");
   });
+
+  // The gap that is left. Words cannot tell our own voice from the caller's if
+  // a piece of it sounds like a yes. The README says how often that happens.
+  it.each(["好", "對"])(
+    "is taken for a yes when it is judged so and heard as %j",
+    async (words) => {
+      const line = await dial();
+      missEveryEcho();
+      await line.inbound(shortReturn());
+      await line.quiet(400);
+      await line.judge(words);
+
+      expect(decisions(line.calls)).toEqual(["confirm"]);
+      expect(line.evidence()).toBe(1);
+    },
+  );
 
   it("leaves the caller's own yes to confirm after we asked again", async () => {
     const line = await dial();

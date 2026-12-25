@@ -1080,7 +1080,9 @@ const MAX_FITS_PER_PACKET = 12;
 // same group, because they are alike anyway.
 const GROUPED_PACKETS = 2;
 const MIN_GROUP_AGREEMENT = 0.04;
-const AGREEMENT_COST = 16; // raw products per delay
+// Raw products per delay. A packet may cost 8 million. This one takes 7,989,152
+// at most: 30 seconds of reference, 64 packets and four delays to verify.
+const AGREEMENT_COST = 16;
 const KEPT_DELAYS = 4;
 const DELAY_PEAK = 6; // samples to either side that belong to the same peak
 // Then see how much of the turn each delay explains, counting only what two
@@ -1088,15 +1090,16 @@ const DELAY_PEAK = 6; // samples to either side that belong to the same peak
 // takes the formants away that two voices share, a short one leaves the loud
 // part of the spectrum in place. A return passes both.
 const TURN_PREDICTOR_ORDERS = [2, 16];
-const MIN_TURN_AGREEMENT = 0.15;
-// The same without the pairs that follow each other, by the number of voiced
-// packets. Nearly 9,000 real answers stayed below 0.7 of either limit.
+// The limits go by the number of voiced packets, and the second ones are for
+// the pairs that do not follow each other. Of 8,692 real answers, whole or cut
+// short, none came closer than to three quarters of either.
+const TURN_AGREEMENT = [1, 1, 1, 0.15, 0.11, 0.105, 0.105, 0.105, 0.15];
 const APART_AGREEMENT = [
-  1, 1, 1, 0.25, 0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.06,
+  1, 1, 1, 0.21, 0.12, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.05,
 ];
-// An answer right after the readback can have the end of that on the line. A
-// quiet caller may then be weaker than our own voice where it is whitened, but
-// it is hardly any of what is heard: 10 % of what we sent, so 0.03 here.
+// An answer right after the readback can have the end of that on the line. Our
+// voice may then outweigh a quiet caller where both are whitened. But of what
+// is heard, an echo of 10 % is no more than 0.03.
 const MIN_HEARD_SHARE = 0.05;
 const MAX_TURN_PACKETS = 64; // An echo shows long before 1.3 seconds.
 // What we said is not more than 30 dB louder when it comes back.
@@ -1516,9 +1519,10 @@ class AnswerEchoScan {
   /** Whether what we said explains the turn so far, from one delay on. */
   #turnReturns(end: number): boolean | undefined {
     const packets = this.#turnPackets;
-    const apart =
-      APART_AGREEMENT[Math.min(packets.length, APART_AGREEMENT.length - 1)]!;
-    if (apart >= 1) return false;
+    const [least, apart] = [TURN_AGREEMENT, APART_AGREEMENT].map(
+      (limits) => limits[Math.min(packets.length, limits.length - 1)]!,
+    ) as [number, number];
+    if (least >= 1) return false;
     const delays = this.#likelyDelays(end);
     if (!delays?.length) return delays && false;
     const size = (packets.at(-1)! + 1) * FRAME;
@@ -1541,7 +1545,7 @@ class AnswerEchoScan {
       const heard = MIN_HEARD_SHARE * this.#own[0]!;
       return (
         agreed.every(({ gain }) => gain * gain * sent >= heard) &&
-        (agreed.every(({ all }) => all >= MIN_TURN_AGREEMENT) ||
+        (agreed.every(({ all }) => all >= least) ||
           agreed.every((shares) => shares.apart >= apart))
       );
     });
