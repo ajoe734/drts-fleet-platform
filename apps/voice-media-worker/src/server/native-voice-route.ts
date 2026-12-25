@@ -545,6 +545,8 @@ const NOTICE_START_MS = 5_000;
 /** After its last sound. A lost marker must not hold back the next sentence. */
 const NOTICE_MARKER_WAIT_MS = 2_000;
 const MAX_STRANDED_HANDOFFS = 3;
+/** Between two looks for a callback whose confirm lost its reply. */
+const REPLACEMENT_LOOK_MS = 1_000;
 
 /** Abort reasons of a readback. Anything else is a failure to retry too. */
 const READBACK_CALLER_SPOKE = "confirmation_readback_caller_spoke";
@@ -804,6 +806,7 @@ export class NativeVoiceCallRoute {
   /** Set only where this route can prompt the model and reach the API. */
   private readonly guardsSilence: boolean;
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private replacementTimer: ReturnType<typeof setTimeout> | undefined;
   /** On the clock of `Date.now()`: the estimated end of our voice on the leg,
    * and when the caller was last heard. */
   private voiceEnd = Date.now();
@@ -1062,6 +1065,8 @@ export class NativeVoiceCallRoute {
           if (this.guardsSilence) this.promptModel("connection_restored");
         },
         () => this.giveUp(),
+        // The caller waits for nobody any more, so silence is ours again.
+        () => (this.dialogueActive = true),
       );
       recovery.signal.addEventListener("abort", this.revoke, { once: true });
     }
@@ -3084,8 +3089,31 @@ export class NativeVoiceCallRoute {
             waitingForHandoff,
           );
           if (changed) {
-            await this.recovery.persistTask(changed, signal);
+            const settled = await this.recovery.persistTask(changed, signal);
             if (!isConnectionCurrent()) return;
+            // A repeated receipt is told like any other result.
+            if (settled && result.outcome !== "ok") {
+              if (requestedDecision && this.repeatsQuestions) {
+                this.finishRequestedDecision(
+                  callId,
+                  judgedReadback,
+                  decision,
+                  settled,
+                  false,
+                );
+                return;
+              }
+              if (!workerCall) {
+                try {
+                  this.duplexSession.submitToolResult?.(callId, result);
+                } catch {
+                  // Ignore if session closed while waiting for tool execution.
+                }
+              }
+              this.tellStored(String(settled.data.proposal_ref), settled);
+              return;
+            }
+            this.followReplacement();
             if (
               changed.status === "prepared" &&
               event.proposal.name !== "resolve_location" &&
@@ -3123,14 +3151,12 @@ export class NativeVoiceCallRoute {
         return;
       }
       if (workerCall && "otherwise" in workerCall) {
-        if (receipt) {
-          this.confirmationFailures = undefined;
-          if (
-            this.completedReadback?.proposalRef === answered?.args.proposal_ref
-          )
-            this.clearConfirmationReadback();
-          this.relayConfirmationResult(mainDialogueResult(result));
-        } else {
+        if (receipt && answered)
+          this.tellStored(
+            answered.args.proposal_ref,
+            mainDialogueResult(result),
+          );
+        else {
           // The prompt or the transfer decides what is said.
           this.responseTriggerPending = false;
           workerCall.otherwise();
@@ -3472,6 +3498,35 @@ export class NativeVoiceCallRoute {
     } else if (live) this.watchConfirmation(readback, true);
   }
 
+  /** The reply to a confirm that replaces the wait was lost, and the API may
+   * still be storing it. The caller waits for the result in silence, and the
+   * model is not prompted during a wait, so nobody else will ask. */
+  private followReplacement(): void {
+    clearTimeout(this.replacementTimer);
+    const { recovery } = this;
+    if (!recovery?.looksForReplacement) return;
+    this.replacementTimer = setTimeout(() => {
+      const looked = this.toolMutationTail.then(async () => {
+        const settled = await recovery.lookAgain();
+        if (settled)
+          this.tellStored(String(settled.data.proposal_ref), settled);
+        else this.followReplacement();
+      });
+      this.toolMutationTail = looked.catch(() => this.giveUp());
+    }, REPLACEMENT_LOOK_MS);
+  }
+
+  /** The request is stored, but its own reply never told the model. */
+  private tellStored(
+    proposalRef: string,
+    result: VoiceToolExecutionResult,
+  ): void {
+    this.confirmationFailures = undefined;
+    if (this.completedReadback?.proposalRef === proposalRef)
+      this.clearConfirmationReadback();
+    this.relayConfirmationResult(result);
+  }
+
   private relayConfirmationResult(result: VoiceToolExecutionResult): void {
     this.promptedAt = Date.now();
     try {
@@ -3779,7 +3834,9 @@ export class NativeVoiceCallRoute {
     if (this.closed) return;
     const execute = this.options.executeToolCall;
     const stranded =
-      this.guardsSilence && this.dialogueActive && this.ownsCall();
+      this.guardsSilence &&
+      (this.dialogueActive || this.recovery?.waitOver) &&
+      this.ownsCall();
     this.shutDown();
     if (stranded && execute) void this.handOverStranded(execute);
   }
@@ -4000,6 +4057,7 @@ export class NativeVoiceCallRoute {
     this.closed = true;
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;
+    clearTimeout(this.replacementTimer);
     this.cancelReadbackRetry();
     this.options.providerRecovery?.signal.removeEventListener(
       "abort",
