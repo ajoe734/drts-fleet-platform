@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as apiClient from "../../../packages/api-client/src/index";
+import * as contracts from "@drts/contracts";
 import * as canvas from "../../../packages/ui-web/src/index";
 import { createUiModuleLoader } from "../system-remediation/sr-wire-001/ui-module-loader";
 
@@ -112,6 +113,7 @@ function harness(
   const load = createUiModuleLoader(appRoot, {
     react: React,
     "react/jsx-runtime": jsxRuntime,
+    "@drts/contracts": contracts,
     "@drts/ui-web": canvas,
     "@drts/api-client": apiClient,
     "./runtime-config": {
