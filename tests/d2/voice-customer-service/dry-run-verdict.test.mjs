@@ -310,7 +310,7 @@ function runJobStepWithStubs({
     "steps.inputs.outputs.dry_run": String(dryRun),
     "github.run_id": RUN_50642240561.run_id,
     "steps.inputs.outputs.run_url": RUN_50642240561.run_url,
-    "steps.target.outputs.runtime_principal_sha256": "2".repeat(64),
+    "steps.runtime_identity.outputs.runtime_principal_sha256": "2".repeat(64),
   };
   const script = extractRunJobScript(workflow, templateValues);
   const binDir = join(workDir, "bin");
