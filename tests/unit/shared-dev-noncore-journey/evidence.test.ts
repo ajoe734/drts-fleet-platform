@@ -13,6 +13,7 @@ import {
   safeStop,
   SecretGuard,
   UNVERIFIED,
+  ZERO_FARES,
   type CaseId,
   type CaseReceipt,
   type OrderReceipt,
@@ -24,7 +25,12 @@ const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
 
 let next = 0;
-const order = (caseId: CaseId, slot: string = caseId): OrderReceipt => {
+const order = (
+  caseId: CaseId,
+  slot: string = caseId,
+  invoiceId = `invoice-${next + 1}`,
+  lineCount = 1,
+): OrderReceipt => {
   const id = `${++next}`;
   const travel = caseId.startsWith("travel_");
   const fare = { currency: "TWD", amountMinor: 120_000 };
@@ -63,10 +69,11 @@ const order = (caseId: CaseId, slot: string = caseId): OrderReceipt => {
       partnerPage: travel ? "included_in_tour" : "amount_shown",
     },
     invoice: {
-      invoiceId: `invoice-${id}`,
+      invoiceId,
       lineAmount: fare,
       invoiceAmount: fare,
-      lineCount: 1,
+      lineCount,
+      otherLineCount: 0,
       linesSumToTotal: true,
       tenantPageRead: true,
       opsPageRead: true,
@@ -81,14 +88,17 @@ const SLOTS = [
   "back/B/A",
   "back/B/B",
 ];
-const passing = (caseId: CaseId): CaseReceipt => ({
-  caseId,
-  status: "completed",
-  orders:
-    caseId === "travel_group"
-      ? SLOTS.map((slot) => order(caseId, slot))
-      : [order(caseId)],
-});
+const passing = (caseId: CaseId): CaseReceipt => {
+  const invoiceId = `invoice-group-${next}`;
+  return {
+    caseId,
+    status: "completed",
+    orders:
+      caseId === "travel_group"
+        ? SLOTS.map((slot) => order(caseId, slot, invoiceId, SLOTS.length))
+        : [order(caseId)],
+  };
+};
 const runtime = (sha = SHA, revision = "1"): RuntimeSnapshot =>
   Object.fromEntries(
     RUNTIME_SERVICES.map((role) => [
@@ -299,6 +309,17 @@ describe("one case", () => {
     expect(change("airport_pickup", edit)).toEqual([problem]);
   });
 
+  it("explains every line of the invoice", () => {
+    const extra = passing("airport_dropoff");
+    extra.orders[0]!.invoice.lineCount = 2;
+    expect(caseProblems(extra)).toEqual(["INVOICE_LINES"]);
+    extra.orders[0]!.invoice.otherLineCount = 1;
+    expect(caseProblems(extra)).toEqual([]);
+    const split = passing("travel_group");
+    split.orders[3]!.invoice.invoiceId = "invoice-another";
+    expect(caseProblems(split)).toEqual(["INVOICE_LINES"]);
+  });
+
   it("needs the selected stops of a Travel trip", () => {
     expect(
       change("travel_single", (o) => (o.completion.stopCount = 2)),
@@ -308,7 +329,11 @@ describe("one case", () => {
   it("needs all six vehicles in three departures of two legs", () => {
     const five = passing("travel_group");
     five.orders.pop();
-    expect(caseProblems(five)).toEqual(["ORDER_COUNT", "GROUP_SHAPE"]);
+    expect(caseProblems(five)).toEqual([
+      "ORDER_COUNT",
+      "INVOICE_LINES",
+      "GROUP_SHAPE",
+    ]);
     const oneLeg = passing("travel_group");
     oneLeg.orders.forEach(
       (item, index) => (item.slot = `out/${index % 3}/${index}`),
@@ -453,6 +478,23 @@ describe("receipt on disk", () => {
     expect(
       JSON.parse(await readFile(join(directory, "receipt.json"), "utf8")),
     ).toEqual(JSON.parse(JSON.stringify(receipt)));
+  });
+
+  it("says that a run with only zero fares proves no fare amount", async () => {
+    await complete();
+    const zero = input().cases!;
+    for (const { fare, invoice } of zero.flatMap((item) => item.orders))
+      for (const amount of [
+        fare.quoted,
+        fare.actual,
+        invoice.lineAmount,
+        invoice.invoiceAmount,
+      ])
+        amount.amountMinor = 0;
+    await put("journey.json", { cases: zero, stop: null });
+    const receipt = await run();
+    expect(receipt.result).toBe("passed");
+    expect(receipt.unverified).toEqual([...UNVERIFIED, ZERO_FARES]);
   });
 
   it("fails from an empty directory instead of passing", async () => {

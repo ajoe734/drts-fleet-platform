@@ -174,6 +174,8 @@ export type OrderReceipt = {
     lineAmount: Money;
     invoiceAmount: Money;
     lineCount: number;
+    /** Lines of the same invoice that belong to other work on this tenant. */
+    otherLineCount: number;
     linesSumToTotal: boolean;
     tenantPageRead: boolean;
     opsPageRead: boolean;
@@ -251,6 +253,7 @@ function orderProblems(order: OrderReceipt): string[] {
     !money(bill.invoiceAmount) ||
     bill.lineAmount.amountMinor !== order.fare?.actual?.amountMinor ||
     !(bill.lineCount > 0) ||
+    !(bill.otherLineCount >= 0) ||
     bill.linesSumToTotal !== true ||
     bill.tenantPageRead !== true ||
     bill.opsPageRead !== true
@@ -289,6 +292,15 @@ export function caseProblems(receipt: CaseReceipt | undefined): string[] {
     if (!airport && !(order.completion?.stopCount >= 4))
       problems.push("STOPS_MISSING");
   }
+  // One invoice carries exactly this case's orders plus the declared others.
+  if (
+    new Set(orders.map((order) => order.invoice?.invoiceId)).size !== 1 ||
+    orders.some(
+      ({ invoice }) =>
+        invoice?.lineCount !== orders.length + invoice?.otherLineCount,
+    )
+  )
+    problems.push("INVOICE_LINES");
   if (group) {
     const parts = orders.map((order) => order.slot.split("/"));
     if (
@@ -419,6 +431,13 @@ export const UNVERIFIED = [
   },
 ] as const;
 
+/** Added only when every fare of the run was zero. */
+export const ZERO_FARES = {
+  code: "NON_ZERO_FARE",
+  detail:
+    "機場接送與 Travel 都由合作方結算，本次訂單、任務與帳單讀回的金額全為 0。讀回一致，但非零車資的計算與開帳未驗",
+} as const;
+
 export const CROSS_PERIOD_ALLOCATION = {
   status: "pending_verification",
   samples: 0,
@@ -451,7 +470,14 @@ export function buildReceipt(
     stop: input.stop,
     cleanup: input.cleanup,
     crossPeriodAllocation: CROSS_PERIOD_ALLOCATION,
-    unverified: UNVERIFIED,
+    unverified: [
+      ...UNVERIFIED,
+      ...((input.cases ?? []).some(({ orders }) =>
+        orders.some(({ fare }) => fare.actual.amountMinor > 0),
+      )
+        ? []
+        : [ZERO_FARES]),
+    ],
     simulated: SIMULATED,
     notClaimed: NOT_CLAIMED,
   };

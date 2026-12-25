@@ -135,6 +135,8 @@ class Journey {
   fleet!: FleetAuthority;
   ops!: Page;
   private image = "";
+  /** Orders this run already put on an invoice. */
+  readonly billed = new Set<string>();
 
   constructor(
     private readonly browser: Browser,
@@ -1088,13 +1090,19 @@ async function complete(
   return completed;
 }
 
-/** One ordinary tenant invoice for these orders, read back on both sites. */
+/**
+ * One ordinary tenant invoice for these orders, read back on both sites. The
+ * period starts at the first completion, not at a rounded minute: an earlier
+ * case would otherwise be billed a second time.
+ */
 async function invoice(
   journey: Journey,
   orders: { slot: string; done: Completed }[],
-  periodStart: number,
 ): Promise<OrderReceipt[]> {
   const { origins } = journey.client;
+  const periodStart = Math.min(
+    ...orders.map(({ done }) => Date.parse(done.task.completedAt)),
+  );
   const issued = await journey.step(
     "tenant generates the invoice",
     async () => {
@@ -1175,6 +1183,15 @@ async function invoice(
     },
   );
   const lines = issued.lines as Data[];
+  demand(
+    !lines.some((line) => journey.billed.has(line.orderId)),
+    "ORDER_BILLED_TWICE",
+  );
+  for (const { done } of orders) journey.billed.add(done.orderId);
+  // Other work may finish on the same tenant meanwhile; say so, never hide it.
+  const otherLineCount = lines.filter(
+    (line) => !orders.some(({ done }) => done.orderId === line.orderId),
+  ).length;
   const linesSumToTotal =
     lines.reduce((sum, line) => sum + line.amount.amountMinor, 0) ===
       issued.amount.amountMinor &&
@@ -1251,6 +1268,7 @@ async function invoice(
         lineAmount: asMoney(own[0]!.amount),
         invoiceAmount: asMoney(issued.amount),
         lineCount: lines.length,
+        otherLineCount,
         linesSumToTotal,
         tenantPageRead: true,
         opsPageRead: true,
@@ -1310,7 +1328,6 @@ async function runSingle(
   caseId: Exclude<CaseId, "travel_group">,
   scope: BookingScope,
 ): Promise<Pick<CaseReceipt, "orders" | "facts">> {
-  const startedAt = Math.floor(Date.now() / MINUTE) * MINUTE;
   const airport = caseId !== "travel_single";
   const device = await newDevice(
     journey,
@@ -1346,7 +1363,7 @@ async function runSingle(
   await drive(journey, page, active);
   const done = await complete(journey, page, active);
   if (!airport) await outsideCardSettlement(journey, [done]);
-  const orders = await invoice(journey, [{ slot: caseId, done }], startedAt);
+  const orders = await invoice(journey, [{ slot: caseId, done }]);
   return { orders, facts: { affiliation: device.pair.affiliation } };
 }
 
@@ -1354,7 +1371,6 @@ async function runGroup(
   journey: Journey,
   scope: BookingScope,
 ): Promise<Pick<CaseReceipt, "orders" | "facts">> {
-  const startedAt = Math.floor(Date.now() / MINUTE) * MINUTE;
   const reader = await newRider(journey, scope, "group");
   const referenceToken = `SIM-group-roster-${randomUUID()}`;
   const planned = nextWindow(journey.leadMinutes);
@@ -1453,7 +1469,6 @@ async function runGroup(
   const orders = await invoice(
     journey,
     done.map((item, index) => ({ slot: allocations[index]!.slot, done: item })),
-    startedAt,
   );
   return {
     orders,
