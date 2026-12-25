@@ -838,7 +838,7 @@ export function classifyProbeFailureReason(error) {
       /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ESOCKETTIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/.test(
         nonExpectCombined,
       ) ||
-      /\b(?:fetch failed|socket hang up|connection refused|connection reset|connection closed|network error|dns lookup failed|unable to connect|failed to fetch)\b/i.test(
+      /\b(?:fetch failed|socket hang up|apiRequestContext\.(?:get|post|put|patch|delete|head|fetch):\s*aborted|connection refused|connection reset|connection closed|network error|dns lookup failed|unable to connect|failed to fetch)\b/i.test(
         nonExpectCombined,
       )
     ) {
@@ -863,13 +863,13 @@ export function classifyProbeFailureReason(error) {
 
     // 6. Request / response wait timeout.
     if (
-      /\bapiRequestContext\.(?:get|post|put|patch|delete|head|fetch)\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+      /\bapiRequestContext\.(?:get|post|put|patch|delete|head|fetch):\s*(?:timeout\b|[^\n]*\btimed\s+out\b)/i.test(
         nonExpectCombined,
       ) ||
       /\b(?:page|frame)\.waitForResponse\b[^\n]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
         nonExpectCombined,
       ) ||
-      /\b(?:timeout|timed\s+out|exceeded)\b[^\n]*\b(?:apiRequestContext\.(?:get|post|put|patch|delete|head|fetch)|(?:page|frame)\.waitForResponse|waiting\s+for\s+event\s+"response")\b/i.test(
+      /\b(?:timeout|timed\s+out)\b[^\n]*\b(?:apiRequestContext\.(?:get|post|put|patch|delete|head|fetch)|(?:page|frame)\.waitForResponse|waiting\s+for\s+event\s+"response")\b/i.test(
         nonExpectCombined,
       )
     ) {
@@ -894,7 +894,7 @@ export function classifyProbeFailureReason(error) {
       )
     ) {
       if (
-        /-\s*(?:element is not enabled|element is not editable|element is outside of the viewport|subtree intercepts pointer events|intercepts pointer events)\b/i.test(
+        /^\s*-\s*(?:element is not (?:enabled|editable|stable)|element is outside of the viewport|(?:<[^\n]*\s+|subtree\s+)?intercepts pointer events)\s*$/im.test(
           callLog,
         )
       ) {
@@ -3526,6 +3526,46 @@ export async function selfTest() {
       ),
     ),
     PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "apiRequestContext.get: Max redirect count exceeded\nCall log:\n  21 × → GET http://127.0.0.1:37355/loop\n    - ← 302 Found",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "apiRequestContext.get: aborted\nCall log:\n  - → GET http://127.0.0.1:37355/partial\n  - ← 200 OK\n    - content-length: 999",
+      ),
+    ),
+    PROBE_FAILURE_CODES.CONNECTION_FAILED,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for getByRole('button')\n    - locator resolved to <button>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div>cover</div> intercepts pointer events\n    - retrying click action",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('button')\n    - locator resolved to <button>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is not stable\n    - retrying click action",
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        'locator.fill: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator(\'input[name=a]\')\n    - locator resolved to <input name="a" readonly/>\n    - fill("a")\n  - attempting fill action\n    2 × waiting for element to be visible, enabled and editable\n      - element is not editable\n    - retrying fill action',
+      ),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
   );
   assert.equal(
     classifyProbeFailureReason(

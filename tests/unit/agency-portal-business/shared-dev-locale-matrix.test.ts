@@ -433,6 +433,7 @@ const {
   CASCADING_FAILURE_REASON: string;
   PROBE_FAILURE_CODES: {
     NAVIGATION_TIMEOUT: string;
+    REQUEST_TIMEOUT: string;
     ELEMENT_NOT_FOUND: string;
     TEXT_MISMATCH: string;
     CONNECTION_FAILED: string;
@@ -6184,6 +6185,13 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
         expected: PROBE_FAILURE_CODES.REQUEST_TIMEOUT,
       },
       {
+        label: "req-redirect-loop",
+        error: new Error(
+          "apiRequestContext.get: Max redirect count exceeded\nCall log:\n  21 × → GET http://127.0.0.1:37355/loop\n    - ← 302 Found",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
         label: "elem-to-be-visible-missing",
         error: new Error(
           "expect(locator).toBeVisible() failed\n\nLocator: getByRole('heading', { name: 'Trips', exact: true })\nExpected: visible\nTimeout: 1200ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.be.visible\" with timeout 1200ms\n  - waiting for getByRole('heading', { name: 'Trips', exact: true })",
@@ -6215,6 +6223,27 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
         label: "elem-click-disabled-timeout",
         error: new Error(
           "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'Go' })\n    - locator resolved to <button disabled>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is not enabled",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "elem-click-covered-timeout",
+        error: new Error(
+          "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for getByRole('button')\n    - locator resolved to <button>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is visible, enabled and stable\n      - scrolling into view if needed\n      - done scrolling\n      - <div>cover</div> intercepts pointer events\n    - retrying click action",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "elem-click-moving-timeout",
+        error: new Error(
+          "locator.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('button')\n    - locator resolved to <button>Go</button>\n  - attempting click action\n    2 × waiting for element to be visible, enabled and stable\n      - element is not stable\n    - retrying click action",
+        ),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "elem-fill-readonly-timeout",
+        error: new Error(
+          'locator.fill: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator(\'input[name=a]\')\n    - locator resolved to <input name="a" readonly/>\n    - fill("a")\n  - attempting fill action\n    2 × waiting for element to be visible, enabled and editable\n      - element is not editable\n    - retrying fill action',
         ),
         expected: PROBE_FAILURE_CODES.UNKNOWN,
       },
@@ -6318,6 +6347,13 @@ describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading
       {
         label: "conn-socket-hang-up",
         error: new Error("socket hang up"),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "conn-request-aborted",
+        error: new Error(
+          "apiRequestContext.get: aborted\nCall log:\n  - → GET http://127.0.0.1:37355/partial\n  - ← 200 OK\n    - content-length: 999",
+        ),
         expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
       },
       {
