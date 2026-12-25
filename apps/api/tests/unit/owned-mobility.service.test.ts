@@ -10535,3 +10535,296 @@ describe("owned travel canonical waypoint visits", () => {
     expect(result.data.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
   });
 });
+
+describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_taxi vs multi_taxi_direct and enterprise_dispatch", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeScheduledOrderFixture(overrides: Partial<OwnedOrderRecord>) {
+    const startMs = Date.now() + 10 * 60_000;
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(startMs + 30 * 60_000).toISOString();
+    return {
+      ...buildOrderFixture({
+        orderId: `ord-win-${Math.random().toString(36).slice(2)}`,
+        orderSource: "phone",
+        dispatchSemantics: "reservation",
+        timingMode: "scheduled",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_reservation",
+        reservationWindowStart: startIso,
+        reservationWindowEnd: endIso,
+        reservationHoldStatus: "requested",
+        reservationHoldId: "hold-win-test",
+        reservationHoldExpiresAt: endIso,
+        recordingId: "rec-win-test",
+        complianceFlags: ["recording_bound"],
+        status: "ready_for_dispatch",
+      }),
+      ...overrides,
+    } as OwnedOrderRecord;
+  }
+
+  it("escalates ordinary_taxi taxi_reservation at <= 30m and keeps multi_taxi_direct in redispatch_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const ordinaryInside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-inside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    const ordinaryExact = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-exact",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 30 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 60 * 60_000,
+      ).toISOString(),
+    });
+    const ordinaryOutside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-outside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 45 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 75 * 60_000,
+      ).toISOString(),
+    });
+    const multiTaxiInside = makeScheduledOrderFixture({
+      orderId: "ord-multi-inside",
+      runtimeProfileCode: "multi_taxi_direct",
+      serviceProductCode: "taxi_reservation",
+      operatingAuthorizationId: "auth-multi-test",
+    });
+    const enterpriseInside = makeScheduledOrderFixture({
+      orderId: "ord-enterprise-inside",
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      runtimeProfileCode: "business_dispatch",
+      serviceProductCode: "enterprise_dispatch",
+      businessDispatchSubtype: "enterprise_dispatch",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [
+      ordinaryInside,
+      ordinaryExact,
+      ordinaryOutside,
+      multiTaxiInside,
+      enterpriseInside,
+    ];
+
+    try {
+      await service.dispatchOrder(ordinaryInside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryExact.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryExact.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryOutside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(multiTaxiInside.orderId, { mode: "auto" });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(enterpriseInside.orderId, { mode: "auto" });
+      expect(service.getOrder(enterpriseInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      // Advance so ordinaryOutside is 20m before pickup; multiTaxiInside stays unescalated.
+      vi.setSystemTime(baseNow.getTime() + 25 * 60_000);
+      const sweep = await service.runDispatchSchedulerSweep();
+      expect(sweep.reservationHoldEscalations).toBe(1);
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        exceptionHold: expect.objectContaining({
+          reasonCode: "confirmation_window_expired",
+        }),
+      });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it("releases reservationHoldStatus from exception_hold on cancel and clears exception_hold_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-cancel-exception-hold",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        queueFamily: "exception_hold_queue",
+      });
+
+      const cancelled = await service.cancelOwnedOrder(order.orderId, {
+        reason: "passenger cancelled exception_hold reservation",
+      });
+      expect(cancelled).toMatchObject({
+        status: "cancelled",
+        reservationHoldStatus: "released",
+      });
+      expect(cancelled.queueFamily).not.toBe("exception_hold_queue");
+      expect(service.listDispatchTrace(order.orderId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventType: "reservation.hold.released",
+            details: expect.objectContaining({
+              reservationHoldId: order.reservationHoldId,
+              reason: "order_cancelled",
+            }),
+          }),
+        ]),
+      );
+      await expect(async () =>
+        service.dispatchOrder(order.orderId, { mode: "auto" }),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+
+  it("drains pendingWorkflowWrites in prepareOrderAction before reloading an order after resolveExceptionHold", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-prepare-drain-race",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      let persistedOrder: OwnedOrderRecord = structuredClone(
+        service.getOrder(order.orderId)!,
+      );
+      let releasePersist!: () => void;
+      let loadCalledBeforePersistSettled = false;
+      let persistSettled = false;
+      const persistStarted = new Promise<void>((resolveStarted) => {
+        const mockRepo = {
+          isEnabled: () => true,
+          persistChanges: (changes: { orders?: readonly OwnedOrderRecord[] }) => {
+            resolveStarted();
+            return new Promise<void>((resolvePersist) => {
+              releasePersist = () => {
+                if (changes.orders?.[0]) {
+                  persistedOrder = structuredClone(changes.orders[0]);
+                }
+                persistSettled = true;
+                resolvePersist();
+              };
+            });
+          },
+          reportPersistenceFailure: vi.fn(),
+          loadOrderActionContext: vi.fn(async () => {
+            if (!persistSettled) {
+              loadCalledBeforePersistSettled = true;
+            }
+            return {
+              orders: [structuredClone(persistedOrder)],
+              dispatchJobs: [],
+              dispatchAttempts: [],
+              dispatchAssignments: [],
+              driverTasks: [],
+              dispatchTraceLogs: [],
+              passengerDisclosureSnapshots: [],
+            };
+          }),
+        };
+        (
+          service as unknown as { ownedMobilityRepository: unknown }
+        ).ownedMobilityRepository = mockRepo;
+      });
+
+      service.resolveExceptionHold(
+        order.orderId,
+        {
+          resolution: "release_to_dispatch",
+          operatorId: "ops-1",
+          reason: "manual supply ready",
+          traceId: "trace-drain-race",
+        },
+        {
+          authMode: "bootstrap_headers",
+          actorType: "ops_user",
+          actorId: "ops-1",
+          realm: "ops",
+          tenantId: null,
+          roleFamilies: ["ops"],
+          roles: ["ops_dispatcher"],
+          scopes: [],
+          requestId: "req-drain-race",
+        },
+      );
+
+      await persistStarted;
+      const prepPromise = service.prepareOrderAction({
+        orderId: order.orderId,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(loadCalledBeforePersistSettled).toBe(false);
+
+      releasePersist();
+      await prepPromise;
+
+      expect(loadCalledBeforePersistSettled).toBe(false);
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "ready_for_dispatch",
+        reservationHoldStatus: "requested",
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+});

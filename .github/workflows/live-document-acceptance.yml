@@ -7,9 +7,9 @@ name: Live Document Acceptance (SR-LIVE-DOC-RUNNER-001)
 # genuinely downloaded bytes, and separately exercises the real
 # ControlledDownloadController for tenant-invoice/report/placard coverage.
 #
-# This checks out one immutable candidate SHA (except in standalone
-# shared-dev bank check mode, which checks out the reviewed workflow SHA
-# on origin/dev while still binding the target deployment via
+# This checks out one immutable candidate SHA (except in live acceptance mode
+# and standalone shared-dev bank check mode, which check out the reviewed
+# workflow SHA on origin/dev while still binding the target deployment via
 # candidate_sha), proves the checkout did not move, runs the
 # runner-validation suite (test doubles only -- an ephemeral loopback HTTP
 # listener standing in for the still-blocked live deployment; see
@@ -81,7 +81,10 @@ permissions:
   id-token: write
 
 concurrency:
-  group: live-document-acceptance-${{ github.event.inputs.candidate_sha || github.sha }}
+  # Live acceptance shares the pwd-tenant mailbox alias with
+  # shared-dev-password-journey.yml, so both use the same group without
+  # cancelling a run in progress. Other modes keep per-SHA isolation.
+  group: ${{ github.event.inputs.live_target_origin != '' && 'shared-dev-password-journey' || format('live-document-acceptance-{0}', github.event.inputs.candidate_sha || github.sha) }}
   cancel-in-progress: false
 
 env:
@@ -90,12 +93,15 @@ env:
 jobs:
   acceptance:
     runs-on: ubuntu-latest
-    # 20 minutes for the work itself, plus the longest wait allowed for the
-    # sampled links to expire (MAX_WAIT_MS in live-document-samples.mjs, 20
-    # minutes). Keep the total under 60: the Google ID tokens minted at the
-    # start are valid for one hour and are used again after the wait. The Tenant
-    # session is valid for eight.
-    timeout-minutes: 40
+    # Time budget (must stay under 60 min so Google ID tokens minted at start
+    # stay valid through cleanup):
+    # - prep (checkout, install, auth, bank login, tenant session): ~4 min
+    # - MAX_WAIT_MS in live-document-samples.mjs: 20 min
+    # - second-tenant setup (tenant check/create, invite, mail, login): ~7 min
+    # - SECOND_TENANT_TIME_LIMIT_SECONDS (vitest under wrapper): 8 min (480 s)
+    # - cleanup, revoke, status record, artifact upload: ~4 min
+    # Total: 43 min <= timeout-minutes (45) < 60 min (ID token lifetime).
+    timeout-minutes: 45
     env:
       # Routed through env rather than interpolated directly into a `run:`
       # script: a workflow_dispatch input is attacker-controllable text, and
@@ -127,7 +133,6 @@ jobs:
       DEV_REMITTANCE_PROOF_GCS_BUCKET: ${{ vars.DEV_REMITTANCE_PROOF_GCS_BUCKET }}
       DEV_DOCUMENT_ARTIFACT_GCS_BUCKET: ${{ vars.DEV_DOCUMENT_ARTIFACT_GCS_BUCKET }}
       DEV_REMITTANCE_PROOF_SCANNER_URL: ${{ vars.DEV_REMITTANCE_PROOF_SCANNER_URL }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN }}
       SR_LIVE_DOC_LIVE_BANK_CODE: ${{ github.event.inputs.live_bank_code }}
       SR_LIVE_DOC_LIVE_STATEMENT_PATH: ${{ github.event.inputs.live_statement_path }}
@@ -153,19 +158,20 @@ jobs:
         id: checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.shared_dev_bank_check_origin != '' && github.sha || github.event.inputs.candidate_sha || github.sha }}
+          ref: ${{ (github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '') && github.sha || github.event.inputs.candidate_sha || github.sha }}
           fetch-depth: 0
 
       - name: Verify checkout resolved the expected immutable commit
         id: verify_checkout
-        # In standalone shared-dev bank check mode, checkout uses the reviewed
-        # tool version (github.sha, required to be in origin/dev history) so
-        # shared-dev-bank-check.mjs can verify an older deployed candidate_sha.
-        # Every other mode checks out candidate_sha and verifies HEAD == CANDIDATE_SHA.
+        # In live acceptance and standalone shared-dev bank check modes,
+        # checkout uses the reviewed tool version (github.sha, required to be in
+        # origin/dev history) so older deployed candidate_sha revisions can be
+        # verified with the latest reviewed tools. Every other mode checks out
+        # candidate_sha and verifies HEAD == CANDIDATE_SHA.
         run: |
           resolved="$(git rev-parse HEAD)"
           echo "Resolved HEAD: $resolved"
-          if [ -n "${SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN:-}" ]; then
+          if [ -n "${SR_LIVE_DOC_LIVE_TARGET_ORIGIN:-}" ] || [ -n "${SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN:-}" ]; then
             expected="$WORKFLOW_SHA"
             echo "Checkout target: workflow_sha"
             echo "Expected workflow SHA: $expected"
@@ -183,7 +189,7 @@ jobs:
               exit 1
             fi
             if ! git merge-base --is-ancestor "$resolved" refs/remotes/origin/dev; then
-              echo "::error::Checked-out workflow SHA ($resolved) is not in origin/dev history; refusing standalone bank check from an unmerged commit."
+              echo "::error::Checked-out workflow SHA ($resolved) is not in origin/dev history; refusing live acceptance or standalone bank check from an unmerged commit."
               exit 1
             fi
             echo "Verified workflow SHA $resolved is in origin/dev history."
@@ -280,6 +286,39 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
 
+      # Dedicated Cloud Run invoker ID tokens for second-tenant-session.ts.
+      # Audiences match liveOrigin("api") and liveOrigin("admin") in
+      # shared-dev-password-journey-live.ts. They are sent only in
+      # x-serverless-authorization (never x-drts-google-id-token) and are not
+      # exported to GITHUB_ENV or passed to the vitest child process.
+      - name: Mint identity token — second-tenant API origin
+        id: id_token_second_tenant_api
+        if: ${{ github.event.inputs.live_target_origin != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-api-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Mint identity token — second-tenant platform admin origin
+        id: id_token_second_tenant_admin
+        if: ${{ github.event.inputs.live_target_origin != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Inject ID tokens into environment
         if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
         run: |
@@ -370,19 +409,33 @@ jobs:
         id: harness
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          EXPECTED_RUNTIME_SHA: ${{ github.event.inputs.candidate_sha || github.sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_second_tenant_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_second_tenant_admin.outputs.id_token }}
+          SECOND_TENANT_TIME_LIMIT_SECONDS: "480"
           # A stored cookie is read only when it is the chosen source. Then the
           # outputs of bank_login are empty, so neither source replaces the other.
           SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE || steps.bank_login.outputs.bank_finance }}
           SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
         run: |
           set -o pipefail
-          pnpm exec vitest run \
-            tests/unit/system-remediation/sr-live-doc-001/ \
-            tests/e2e/system-remediation/sr-live-doc-001/ \
-            --no-file-parallelism --maxConcurrency=1 \
-            --reporter=default --reporter=json \
-            --outputFile.json=.artifacts/live-document-acceptance/test-report.json \
-            2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
+          vitest_cmd=(
+            pnpm exec vitest run
+            tests/unit/system-remediation/sr-live-doc-001/
+            tests/e2e/system-remediation/sr-live-doc-001/
+            --no-file-parallelism --maxConcurrency=1
+            --reporter=default --reporter=json
+            --outputFile.json=.artifacts/live-document-acceptance/test-report.json
+          )
+          if [ -n "${SR_LIVE_DOC_LIVE_TARGET_ORIGIN:-}" ]; then
+            node --import tsx \
+              tests/e2e/shared-dev-second-tenant/second-tenant-session.ts \
+              run -- "${vitest_cmd[@]}" \
+              2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
+          else
+            "${vitest_cmd[@]}" \
+              2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
+          fi
 
       - name: Gate on the five named live cases and every other executed test
         id: gate
@@ -485,6 +538,23 @@ jobs:
           node tests/e2e/system-remediation/sr-live-doc-001/shared-dev-artifact-roundtrip.mjs \
             2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
 
+      # Runs after failures, timeouts, and cancellation so a leftover temporary
+      # second-tenant member is always suspended and verified.
+      - name: Clean up second-tenant temporary member
+        id: second_tenant_cleanup
+        if: ${{ always() && github.event.inputs.live_target_origin != '' && steps.install.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          EXPECTED_RUNTIME_SHA: ${{ github.event.inputs.candidate_sha || github.sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_second_tenant_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_second_tenant_admin.outputs.id_token }}
+        run: |
+          set -o pipefail
+          node --import tsx \
+            tests/e2e/shared-dev-second-tenant/second-tenant-session.ts \
+            cleanup \
+            2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
+
       # Also runs when the session failed its check, or a later step failed.
       - name: Revoke tenant acceptance session
         id: tenant_session_revoke
@@ -502,6 +572,9 @@ jobs:
           SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
           SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE: ${{ steps.shared_dev_bank_check.outputs.bank_finance }}
           SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER: ${{ steps.shared_dev_bank_check.outputs.bank_ops_viewer }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_second_tenant_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_second_tenant_admin.outputs.id_token }}
+          SECOND_TENANT_CLEANUP_OUTCOME: ${{ steps.second_tenant_cleanup.outcome }}
           VALIDATE_INPUTS_OUTCOME: ${{ steps.validate_inputs.outcome }}
           VERIFY_CHECKOUT_OUTCOME: ${{ steps.verify_checkout.outcome }}
           BANK_LOGIN_OUTCOME: ${{ steps.bank_login.outcome }}
@@ -531,6 +604,8 @@ jobs:
           tenant_session_path = Path(".artifacts/live-document-acceptance/tenant-session.json")
           bank_login_path = Path(".artifacts/live-document-acceptance/bank-login.json")
           bank_check_path = Path(".artifacts/live-document-acceptance/shared-dev-bank-check.json")
+          second_tenant_receipt_path = Path(".artifacts/shared-dev-second-tenant/receipt.json")
+          second_tenant_cleanup_path = Path(".artifacts/shared-dev-second-tenant/cleanup.json")
           status_path = Path(".artifacts/live-document-acceptance/run-status.json")
           status_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -542,9 +617,10 @@ jobs:
               "SR_LIVE_DOC_ID_TOKEN_API",
               "SR_LIVE_DOC_ID_TOKEN_TENANT",
               "SR_LIVE_DOC_ID_TOKEN_PLATFORM",
+              "SECOND_TENANT_API_ID_TOKEN",
+              "SECOND_TENANT_ADMIN_ID_TOKEN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
               "SR_LIVE_DOC_TENANT_SESSION_TOKEN",
-              "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
               "SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE",
@@ -598,9 +674,46 @@ jobs:
                   "[REDACTED_REGISTRATION_CODE]",
                   content,
               )
+              content = re.sub(
+                  r"((?:drts_tenant_session|drts_bank_console_session)=)(?!\[REDACTED)[^\s;\"'<>]+",
+                  r"\1[REDACTED]",
+                  content,
+              )
+              content = re.sub(
+                  r"https?://[^\s\"'<>]+/invite\?[^\s\"'<>]+",
+                  "[REDACTED_INVITE_LINK]",
+                  content,
+              )
+              content = re.sub(
+                  r"([?&](?:token|invitationToken|invitation_token)=)(?!\[REDACTED)[^&\s\"'<>]+",
+                  r"\1[REDACTED]",
+                  content,
+              )
+              content = re.sub(
+                  r"\bti_[A-Za-z0-9._~-]{8,}\b",
+                  "[REDACTED_INVITE_TOKEN]",
+                  content,
+              )
+              content = re.sub(
+                  r'(\\?"(?:password|newPassword|temporaryPassword)\\?"\s*:\s*\\?")[^"\\]+(\\?")',
+                  r"\1[REDACTED]\2",
+                  content,
+              )
+              content = re.sub(
+                  r"((?:^|[\s&;,])password=)(?!\[REDACTED)[^\s&;,\"'<>]+",
+                  r"\1[REDACTED]",
+                  content,
+                  flags=re.IGNORECASE,
+              )
+              content = re.sub(
+                  r"(?:[\w.+-]|%[0-9A-Fa-f]{2})+(?:@|%40)(?:[\w-]+\.)+[A-Za-z]{2,}",
+                  "[REDACTED_ADDRESS]",
+                  content,
+                  flags=re.IGNORECASE,
+              )
               return content
 
-          for artifact_file in [exec_log_path, roundtrip_path]:
+          for artifact_file in [exec_log_path]:
               if artifact_file.exists():
                   sanitized = redact_artifact_text(artifact_file.read_text(encoding="utf-8", errors="replace"))
                   artifact_file.write_text(sanitized, encoding="utf-8")
@@ -616,7 +729,7 @@ jobs:
                   return {key: redact_json(item) for key, item in value.items()}
               return value
 
-          for artifact_file in [report_path, evidence_path, tenant_session_path, bank_login_path, bank_check_path]:
+          for artifact_file in [report_path, evidence_path, roundtrip_path, tenant_session_path, bank_login_path, bank_check_path, second_tenant_receipt_path, second_tenant_cleanup_path]:
               if artifact_file.exists():
                   raw = artifact_file.read_text(encoding="utf-8", errors="replace")
                   try:
@@ -675,6 +788,31 @@ jobs:
               or (roundtrip_outcome == "success" and roundtrip_path.exists())
           )
 
+          second_tenant_cleanup_outcome = os.environ.get("SECOND_TENANT_CLEANUP_OUTCOME", "unknown")
+
+          def read_cleanup_confirmed(path: Path):
+              if not path.exists():
+                  return None
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+              except Exception:
+                  return False
+              cleanup_block = data.get("cleanup") if isinstance(data, dict) else None
+              return cleanup_block.get("confirmed") is True if isinstance(cleanup_block, dict) else False
+
+          second_tenant_receipt_confirmed = read_cleanup_confirmed(second_tenant_receipt_path)
+          second_tenant_cleanup_confirmed = read_cleanup_confirmed(second_tenant_cleanup_path)
+          second_tenant_ok = (
+              (not live_target_supplied)
+              or (
+                  second_tenant_cleanup_outcome == "success"
+                  and second_tenant_receipt_path.exists()
+                  and second_tenant_receipt_confirmed is True
+                  and second_tenant_cleanup_path.exists()
+                  and second_tenant_cleanup_confirmed is True
+              )
+          )
+
           if (
               validate_inputs_outcome == "failure"
               or verify_checkout_outcome == "failure"
@@ -688,6 +826,7 @@ jobs:
               and tenant_session_ok
               and bank_check_ok
               and roundtrip_ok
+              and second_tenant_ok
               and report_path.exists()
           ):
               status = "passed"
@@ -703,7 +842,7 @@ jobs:
               checkout_target = None
               offline_tests_subject = None
               offline_tests_sha = None
-          elif bank_check_enabled:
+          elif bank_check_enabled or live_target_supplied:
               tool_sha = workflow_sha
               checkout_target = "workflow_sha"
               offline_tests_subject = "tool_version"
@@ -775,6 +914,11 @@ jobs:
               "shared_dev_roundtrip_outcome": roundtrip_outcome,
               "shared_dev_roundtrip_status": roundtrip_recorded_status,
               "shared_dev_roundtrip_evidence_present": roundtrip_path.exists(),
+              "second_tenant_cleanup_outcome": second_tenant_cleanup_outcome,
+              "second_tenant_receipt_present": second_tenant_receipt_path.exists(),
+              "second_tenant_receipt_cleanup_confirmed": second_tenant_receipt_confirmed,
+              "second_tenant_cleanup_evidence_present": second_tenant_cleanup_path.exists(),
+              "second_tenant_cleanup_confirmed": second_tenant_cleanup_confirmed,
               "report_present": report_path.exists(),
           }, indent=2) + "\n")
           print(f"Run status recorded: {status} (mode={mode})")
@@ -793,6 +937,8 @@ jobs:
             .artifacts/live-document-acceptance/tenant-session.json
             .artifacts/live-document-acceptance/bank-login.json
             .artifacts/live-document-acceptance/run-status.json
+            .artifacts/shared-dev-second-tenant/receipt.json
+            .artifacts/shared-dev-second-tenant/cleanup.json
           if-no-files-found: warn
 
       - name: Upload shared-dev bank check receipt

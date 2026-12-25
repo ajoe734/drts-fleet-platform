@@ -232,6 +232,7 @@ function createRealConfirmationApiClient(
     voiceSessionId: SESSION_ID,
     callId: "call-wire-1",
     resourceScopeId: SCOPE_ID,
+    lineBindingId: "line-wire-1",
     providerAccountId: "acct-1",
     callerPhone: "0912345678",
     routeProfileVersion: 1,
@@ -408,6 +409,23 @@ function createRealConfirmationApiClient(
         }
         return { rows: [], rowCount: 1 };
       }
+      if (sql.includes("FROM voice.line_binding")) {
+        return {
+          rows: [
+            {
+              line_binding_id: String(params[0] ?? "line-wire-1"),
+              dnis: "0255501999",
+              brand_id: "brand-wire",
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM admin.feature_flags")) {
+        return sql.includes("ANY($1")
+          ? { rows: [], rowCount: 0 }
+          : { rows: [{ enabled: false }], rowCount: 1 };
+      }
       return { rows: [], rowCount: 0 };
     },
   };
@@ -418,6 +436,10 @@ function createRealConfirmationApiClient(
       fn(tx),
     findSessionById: async (sid: string) =>
       sid === sessionState.voiceSessionId ? sessionState : null,
+    findResourceScopeById: async () => ({
+      scopeId: SCOPE_ID,
+      brandId: "brand-wire",
+    }),
     findProposalByRef: async (ref: string) =>
       proposalList.find((p) => p.proposalRef === ref) ?? null,
     findIntentById: async () => ({

@@ -6,6 +6,10 @@ import { readFileSync } from "node:fs";
 export const PREPARED_CASE_IDS = Object.freeze(["VA-C07", "VA-G08", "VA-G11"]);
 const SCENARIOS = "tests/fixtures/voice-no-pbx-acceptance/scenario-inputs.json";
 const CATALOG = "tests/fixtures/voice-customer-service/cases-86.json";
+const CURRENT_CANDIDATE_URL = new URL(
+  "./current-candidate.json",
+  import.meta.url,
+);
 const PREPARED_SHA256 =
   "89d9d3e1caab240335a4df04dfbcdd3c7956fecfe661bf6b039e2e000d0d4f94";
 
@@ -90,14 +94,52 @@ export function preparedScenario(caseId) {
   return loadPreparedCases([caseId])[0]?.input;
 }
 
-// This receipt is read from protected dev configuration, never from the
-// dispatch input. One dispatch must match its entire approved case set.
-// The Geo cap reserves the pre-enforced sandbox quota. Keep the grant's
-// caller text private and expose only preparedBudget to public reports.
-export function readPreparedGrant(candidateSha, cases, env = process.env) {
-  const denied = () => {
-    throw new Error("separate_case_authorization_required");
-  };
+function denied() {
+  throw new Error("separate_case_authorization_required");
+}
+
+function validateCurrentCandidate(candidate) {
+  if (
+    !candidate ||
+    typeof candidate !== "object" ||
+    Array.isArray(candidate) ||
+    Object.getPrototypeOf(candidate) !== Object.prototype ||
+    Object.keys(candidate).length !== 2 ||
+    !Object.hasOwn(candidate, "release") ||
+    !Object.hasOwn(candidate, "candidate_sha") ||
+    typeof candidate.release !== "string" ||
+    !/^F(?:[1-9]\d*)?$/.test(candidate.release) ||
+    typeof candidate.candidate_sha !== "string" ||
+    !/^[0-9a-f]{40}$/.test(candidate.candidate_sha)
+  )
+    denied();
+  return Object.freeze({
+    release: candidate.release,
+    candidate_sha: candidate.candidate_sha,
+  });
+}
+
+// Always read the checked-in candidate registry beside this module.
+export function readCurrentCandidate() {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(CURRENT_CANDIDATE_URL, "utf8"));
+  } catch {
+    denied();
+  }
+  return validateCurrentCandidate(parsed);
+}
+
+// Pure grant validation helper so tests can exercise candidate transitions
+// without mutating or overriding the official registry entrypoint.
+export function validatePreparedGrant(
+  candidateSha,
+  cases,
+  registeredCandidate,
+  env = process.env,
+) {
+  const candidate = validateCurrentCandidate(registeredCandidate);
+  if (!Array.isArray(cases)) denied();
   const encoded = env.D2_PREPARED_GRANT_BASE64;
   if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) denied();
   let receipt;
@@ -110,8 +152,11 @@ export function readPreparedGrant(candidateSha, cases, env = process.env) {
   const geo = cases.some((id) => id === "VA-G08" || id === "VA-G11");
   if (
     !receipt ||
-    receipt.release !== "F4" ||
-    receipt.candidate_sha !== candidateSha ||
+    typeof receipt !== "object" ||
+    Array.isArray(receipt) ||
+    receipt.release !== candidate.release ||
+    candidateSha !== candidate.candidate_sha ||
+    receipt.candidate_sha !== candidate.candidate_sha ||
     !/^[0-9a-f]{40}$/.test(env.TOOL_SHA ?? "") ||
     receipt.tool_sha !== env.TOOL_SHA ||
     !Array.isArray(receipt.cases) ||
@@ -151,6 +196,19 @@ export function readPreparedGrant(candidateSha, cases, env = process.env) {
   )
     denied();
   return receipt;
+}
+
+// This receipt is read from protected dev configuration, never from the
+// dispatch input. One dispatch must match its entire approved case set.
+// The Geo cap reserves the pre-enforced sandbox quota. Keep the grant's
+// caller text private and expose only preparedBudget to public reports.
+export function readPreparedGrant(candidateSha, cases, env = process.env) {
+  return validatePreparedGrant(
+    candidateSha,
+    cases,
+    readCurrentCandidate(),
+    env,
+  );
 }
 
 function validGeoDescription(value) {

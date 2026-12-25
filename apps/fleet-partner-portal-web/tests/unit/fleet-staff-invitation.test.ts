@@ -125,7 +125,7 @@ describe("fleet auth BFF /api/auth/login?token= (FLEET-ONB-008 invitation branch
     expect(body.partnerId).toBe("fleet-demo-001");
   });
 
-  it("surfaces the real upstream error code/message when invitation-login fails", async () => {
+  it("returns a refused invitation to the login page with INVITATION_INVALID and no upstream message", async () => {
     delete process.env[FLEET_PARTNER_ID_ENV];
     const fetchMock = vi.fn().mockResolvedValueOnce(
       jsonResponse(
@@ -145,14 +145,16 @@ describe("fleet auth BFF /api/auth/login?token= (FLEET-ONB-008 invitation branch
       authContext("login"),
     );
 
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toMatchObject({
-      error: "INVITATION_INVALID",
-      message: "This invitation has expired.",
-    });
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(
+      `${ORIGIN}/login?error=INVITATION_INVALID`,
+    );
+    expect(await response.text()).toBe("");
+    expect(response.cookies.get("drts_session")).toBeUndefined();
+    expect(response.cookies.get("drts_csrf")).toBeUndefined();
   });
 
-  it("still returns 503 FLEET_SELECTOR_REQUIRED for the ordinary (no-token) login path when unset", async () => {
+  it("still refuses the ordinary (no-token) login path with FLEET_SELECTOR_REQUIRED when unset", async () => {
     delete process.env[FLEET_PARTNER_ID_ENV];
     const fetchMock = vi.fn();
     global.fetch = fetchMock;
@@ -162,10 +164,12 @@ describe("fleet auth BFF /api/auth/login?token= (FLEET-ONB-008 invitation branch
       authContext("login"),
     );
 
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({
-      error: "FLEET_SELECTOR_REQUIRED",
-    });
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(
+      `${ORIGIN}/login?error=FLEET_SELECTOR_REQUIRED`,
+    );
+    expect(response.cookies.get("drts_session")).toBeUndefined();
+    expect(response.cookies.get("drts_csrf")).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

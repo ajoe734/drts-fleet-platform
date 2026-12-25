@@ -3,6 +3,7 @@ import type { Page, Request, Response, Route } from "@playwright/test";
 import type {
   SupplyDispatchBlockReason,
   SupplyDocumentType,
+  SupplyReadinessReasonCode,
   SupplyRenewalSubmissionType,
 } from "@drts/contracts";
 import {
@@ -1007,7 +1008,132 @@ export type R14StageBPorts = {
     dispatchJobId: string,
   ): Promise<{ orderStatus: string; jobStatus: string }>;
   readPostRenewalCandidates(): Promise<ObjectData[]>;
+  onReadinessObserved?: (observation: R14ReadinessObservation) => void;
 };
+
+export const R14_ALLOWLISTED_READINESS_REASON_CODES: ReadonlySet<string> =
+  new Set<SupplyReadinessReasonCode>([
+    "DRIVER_LICENSE_MISSING",
+    "DRIVER_LICENSE_EXPIRED",
+    "DRIVER_REGISTRATION_MISSING",
+    "DRIVER_REGISTRATION_EXPIRED",
+    "VEHICLE_DOCUMENT_MISSING",
+    "INSURANCE_MISSING",
+    "INSURANCE_EXPIRED",
+    "CONTRACT_MISSING",
+    "CONTRACT_INACTIVE",
+    "DRIVER_REGISTRY_MISSING",
+    "VEHICLE_REGISTRY_MISSING",
+    "DRIVER_AFFILIATION_MISSING",
+    "VEHICLE_AFFILIATION_MISSING",
+    "SERVICE_PRODUCT_NOT_SUPPORTED",
+    "TRAINING_REQUIRED",
+    "FLEET_PARTNER_INACTIVE",
+    "MANUALLY_SUSPENDED",
+  ]);
+
+export type R14ReadinessObservation = Readonly<{
+  phase: "stage-a" | "stage-b-pre-renewal" | "stage-b-post-renewal";
+  subjectType: "driver" | "vehicle";
+  subjectId: string;
+  code: string;
+}>;
+
+export function formatR14AllowlistedReadinessCode(
+  readiness: ObjectData,
+): string {
+  const state =
+    readiness.state === "ready" ||
+    readiness.state === "not_ready" ||
+    readiness.state === "suspended"
+      ? readiness.state
+      : "unknown";
+  if (!Array.isArray(readiness.reasonCodes)) {
+    return `${state}:INVALID`;
+  }
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  let sawUnallowlisted = false;
+  for (const raw of readiness.reasonCodes) {
+    if (
+      typeof raw === "string" &&
+      R14_ALLOWLISTED_READINESS_REASON_CODES.has(raw)
+    ) {
+      if (!seen.has(raw)) {
+        seen.add(raw);
+        parts.push(raw);
+      }
+    } else {
+      sawUnallowlisted = true;
+    }
+  }
+  if (sawUnallowlisted) {
+    parts.push("UNALLOWLISTED");
+  }
+  return `${state}:${parts.length > 0 ? parts.join(",") : "NONE"}`;
+}
+
+export function assertR14DriverFleetAffiliationUniqueActive(
+  affiliationList: ObjectData,
+  expected: Readonly<{
+    driverId: string;
+    fleetPartnerId: string;
+    asOf: string;
+  }>,
+): ObjectData {
+  const asOfMs = Date.parse(expected.asOf);
+  requireFact(
+    SAFE_ID_RE.test(expected.driverId) &&
+      SAFE_ID_RE.test(expected.fleetPartnerId) &&
+      Number.isFinite(asOfMs),
+    "r14-stage-a:driver-affiliation-expected-invalid",
+  );
+  const items = records(
+    affiliationList.items,
+    "r14-stage-a:driver-affiliation-list-invalid",
+  );
+  const activeMatches = items.filter((item) => {
+    if (
+      item.driverId !== expected.driverId ||
+      item.fleetPartnerId !== expected.fleetPartnerId
+    ) {
+      return false;
+    }
+    if (typeof item.effectiveFrom !== "string") {
+      return false;
+    }
+    const effectiveFromMs = Date.parse(item.effectiveFrom);
+    if (!Number.isFinite(effectiveFromMs) || effectiveFromMs > asOfMs) {
+      return false;
+    }
+    if (item.effectiveUntil == null) {
+      return true;
+    }
+    if (typeof item.effectiveUntil !== "string") {
+      return false;
+    }
+    const effectiveUntilMs = Date.parse(item.effectiveUntil);
+    return Number.isFinite(effectiveUntilMs) && effectiveUntilMs >= asOfMs;
+  });
+  requireFact(
+    activeMatches.length > 0,
+    "r14-stage-a:driver-affiliation-missing",
+  );
+  requireFact(
+    activeMatches.length === 1,
+    "r14-stage-a:driver-affiliation-duplicate",
+  );
+  const affiliation = activeMatches[0];
+  requireFact(
+    affiliation !== undefined &&
+      typeof affiliation.affiliationId === "string" &&
+      SAFE_ID_RE.test(affiliation.affiliationId) &&
+      (affiliation.affiliationType === "contracted_under" ||
+        affiliation.affiliationType === "managed_by"),
+    "r14-stage-a:driver-affiliation-shape-invalid",
+  );
+  return affiliation;
+}
 
 const ALLOWED_EXPIRED_DRIVER_READINESS_REASONS = new Set([
   "DRIVER_LICENSE_EXPIRED",
@@ -1031,6 +1157,46 @@ const REUSABLE_ORDER_STATUSES = new Set([
   "preassigned",
   "redispatch_required",
 ]);
+
+export function assertR14StageAReadinessReady(
+  driverReadiness: ObjectData,
+  vehicleReadiness: ObjectData,
+  expected: Readonly<{ driverId: string; vehicleId: string }>,
+  options?: Readonly<{
+    onReadinessObserved?: (observation: R14ReadinessObservation) => void;
+  }>,
+): void {
+  options?.onReadinessObserved?.({
+    phase: "stage-a",
+    subjectType: "driver",
+    subjectId: expected.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadiness),
+  });
+  options?.onReadinessObserved?.({
+    phase: "stage-a",
+    subjectType: "vehicle",
+    subjectId: expected.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadiness),
+  });
+  const driverReasons = Array.isArray(driverReadiness.reasonCodes)
+    ? driverReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    driverReadiness.subjectId === expected.driverId &&
+      driverReadiness.state === "ready" &&
+      driverReasons.length === 0,
+    "r14-stage-a:driver-readiness-not-ready",
+  );
+  const vehicleReasons = Array.isArray(vehicleReadiness.reasonCodes)
+    ? vehicleReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    vehicleReadiness.subjectId === expected.vehicleId &&
+      vehicleReadiness.state === "ready" &&
+      vehicleReasons.length === 0,
+    "r14-stage-a:vehicle-readiness-not-ready",
+  );
+}
 
 export async function runR14StageBRenewalLifecycle(
   ports: R14StageBPorts,
@@ -1238,6 +1404,18 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:vehicle-affiliation-expiry-provenance-invalid",
   );
 
+  ports.onReadinessObserved?.({
+    phase: "stage-b-pre-renewal",
+    subjectType: "driver",
+    subjectId: target.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadinessBefore),
+  });
+  ports.onReadinessObserved?.({
+    phase: "stage-b-pre-renewal",
+    subjectType: "vehicle",
+    subjectId: target.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadinessBefore),
+  });
   const driverReadinessReasonsBefore = Array.isArray(
     driverReadinessBefore.reasonCodes,
   )
@@ -1728,6 +1906,18 @@ export async function runR14StageBRenewalLifecycle(
     "r14-stage-b:vehicle-post-renewal-registry-state-invalid",
   );
 
+  ports.onReadinessObserved?.({
+    phase: "stage-b-post-renewal",
+    subjectType: "driver",
+    subjectId: target.driverId,
+    code: formatR14AllowlistedReadinessCode(driverReadinessAfter),
+  });
+  ports.onReadinessObserved?.({
+    phase: "stage-b-post-renewal",
+    subjectType: "vehicle",
+    subjectId: target.vehicleId,
+    code: formatR14AllowlistedReadinessCode(vehicleReadinessAfter),
+  });
   const driverReadinessReasonsAfter = Array.isArray(
     driverReadinessAfter.reasonCodes,
   )

@@ -1781,6 +1781,51 @@ class SchedulerRestartAssessmentTest(unittest.TestCase):
         self.assertEqual(res_post_empty["jobs"][self.MAIL_JOB]["restart_status"], "restart_not_established")
         self.assertIn("missing_post_restart_success", res_post_empty["jobs"][self.MAIL_JOB]["restart_reasons"])
 
+    def test_restart_type_is_echoed_and_never_changes_the_verdict(self):
+        clean = self._baseline_scheduler()
+        only_failures_before = [
+            self._sched_entry(e["insertId"], e["timestamp"], self.MAIL_JOB, rpc_status="UNAUTHENTICATED", http_status=401)
+            if e["resource"]["labels"]["job_id"] == self.MAIL_JOB and e["timestamp"] < self.RESTARTED_AT
+            else e
+            for e in clean
+        ]
+
+        def assess(records, restart_type):
+            return scheduler_restart.assess(
+                scheduler_records=records,
+                run_records=self._baseline_runs(revisions=[self.REV_A, self.REV_B]),
+                schedules=self._schedules(),
+                revision_map=self._revision_map(),
+                window_start=self.WINDOW_START,
+                window_end=self.WINDOW_END,
+                scheduler_limit=100,
+                run_limit=100,
+                restart_receipt=self._restart_receipt(restart_type=restart_type),
+            )
+
+        for records, verdict in (
+            (clean, "restart_continuity_observed"),
+            (only_failures_before, "restart_not_established"),
+        ):
+            outcomes = []
+            for restart_type in (
+                "controlled_restart",
+                "controlled_revision_restart",
+                "controlled_instance_restart",
+                "deployment_rollout",
+            ):
+                with self.subTest(verdict=verdict, restart_type=restart_type):
+                    result = assess(records, restart_type)
+                    self.assertEqual(result["verdict"], verdict)
+                    self.assertEqual(result["restart_receipt"].pop("restart_type"), restart_type)
+                    outcomes.append(result)
+            self.assertEqual(len(outcomes), 4)
+            self.assertTrue(all(outcome == outcomes[0] for outcome in outcomes))
+
+        for unknown in ("deploy", "deployment", "DEPLOYMENT_ROLLOUT", "", None):
+            with self.subTest(unknown=unknown), self.assertRaisesRegex(drill.DrillError, "invalid_restart_type"):
+                assess(clean, unknown)
+
     def test_stale_output_removed_on_cli_failure_and_grace_and_region_guards(self):
         sched = self._baseline_scheduler()
         runs = self._baseline_runs(revisions=[self.REV_A, self.REV_B])
@@ -2592,7 +2637,10 @@ class SchedulerRestartExportTest(unittest.TestCase):
         self.assertEqual(assessment["candidate_binding"], "candidate_bound")
         self.assertEqual(assessment["cloud_run"]["revision_corroboration"]["status"], "corroborated")
         self.assertEqual(assessment["restart_receipt"]["receipt_id"], f"deploy-run-{self.DEPLOY_RUN_ID}")
-        self.assertEqual(assessment["restart_receipt"]["restart_type"], "controlled_revision_restart")
+        # A receipt built from a deployment run is a rollout, not a controlled restart.
+        receipt = json.loads((self.out_dir / "restart-receipt.json").read_text())
+        self.assertEqual(receipt["restart_type"], "deployment_rollout")
+        self.assertEqual(assessment["restart_receipt"]["restart_type"], "deployment_rollout")
         self.assertEqual(assessment["live_acceptance_status"], "not_live_acceptance")
         for job_id in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
             job = assessment["jobs"][job_id]
@@ -2861,6 +2909,47 @@ class SchedulerRestartExportTest(unittest.TestCase):
         mail = failed_assessment["jobs"][self.MAIL_JOB]
         self.assertEqual(mail["failed_count"], 1)
         self.assertEqual([a["insert_id"] for a in mail["failed_attempts"]], [failed_id])
+
+    def test_rollout_with_any_job_lacking_success_on_either_side_is_not_established(self):
+        # "before" with the expiry job is the deployment that first loads a repaired
+        # registry: the job succeeds afterwards but had only 401s before the switch.
+        for job_id in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
+            for side, reason in (
+                ("before", "missing_pre_restart_success"),
+                ("after", "missing_post_restart_success"),
+            ):
+                with self.subTest(job=job_id, side=side):
+                    state = self._base_state()
+                    for record in state["scheduler_logs"]["stdout"]:
+                        is_before = record["timestamp"] < self.RESTARTED_AT
+                        if record["resource"]["labels"]["job_id"] == job_id and is_before == (side == "before"):
+                            record["jsonPayload"]["status"] = "UNAUTHENTICATED"
+                            record["httpRequest"]["status"] = 401
+                    self._write_state(state)
+                    rc, _, stderr = self._run_export()
+                    self.assertEqual(rc, 0, msg=stderr)
+                    manifest = json.loads((self.out_dir / "export-manifest.json").read_text())
+                    result = scheduler_restart.assess_files(
+                        scheduler_export=self.out_dir / "scheduler-attempts.json",
+                        run_export=self.out_dir / "run-requests.json",
+                        schedules_file=self.out_dir / "schedules.json",
+                        revision_map_file=self.out_dir / "revision-map.json",
+                        restart_receipt_file=self.out_dir / "restart-receipt.json",
+                        window_start=manifest["window_start"],
+                        window_end=manifest["window_end"],
+                        scheduler_limit=manifest["scheduler_limit"],
+                        run_limit=manifest["run_limit"],
+                    )
+                    self.assertEqual(result["restart_receipt"]["restart_type"], "deployment_rollout")
+                    self.assertEqual(result["verdict"], "restart_not_established")
+                    self.assertIn("insufficient_before_or_after_success", result["verdict_reasons"])
+                    for other in (self.MAIL_JOB, self.REMINDER_JOB, self.EXPIRY_JOB):
+                        job = result["jobs"][other]
+                        if other == job_id:
+                            self.assertEqual(job["restart_reasons"], [reason])
+                            self.assertEqual(job["restart_status"], "restart_not_established")
+                        else:
+                            self.assertEqual(job["restart_status"], "restart_continuity_observed")
 
     def test_command_failure_malformed_json_and_disallowed_command_fail_closed(self):
         # Non-permission exit 1

@@ -9,6 +9,13 @@ import {
   attachPbxHandoffWorker,
   createNativePbxWebSocketFactory,
 } from "./formal-worker.mjs";
+import {
+  CALLER_STAYS_MS,
+  LATE_AI,
+  SEAT_TONE,
+  bridgeMembers,
+  tone,
+} from "./seat-audio.mjs";
 
 // VA-H08 against a real isolated seat UA, as scripts for isolated-call.mjs.
 //
@@ -18,7 +25,9 @@ import {
 // - `formalHandoff` runs the formal PbxGateway and attachPbxHandoffWorker. They
 //   admit the call, bridge it, and move the caller to the seat. The script only
 //   starts the seat UA, asks for the handoff as the caller would, and reports
-//   how far the Worker's own code got.
+//   how far the Worker's own code got. After the media ACK it lets the AI, the
+//   caller and the seat say one thing each, and one of the parties hangs up.
+//   seat-audio.mjs judges from the recordings and the capture what was heard.
 //
 // The Voice API replies are stand-ins. They answer what the Worker sends and
 // start nothing: there is no path in this file that makes a `pbx-media-ack`,
@@ -44,11 +53,14 @@ function within(promise, ms, what) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-function startSeat(clock) {
+/** @param directory Where the seat keeps what it heard. Without it, nothing. */
+function startSeat(clock, directory) {
   const script = fileURLToPath(new URL("seat_ua.py", import.meta.url));
-  const child = spawn("python3", ["-B", script], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const child = spawn(
+    "python3",
+    ["-B", script, ...(directory ? [directory] : [])],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
   let stderr = "";
   child.stderr.on("data", (chunk) => (stderr += chunk));
   const frames = [];
@@ -60,8 +72,12 @@ function startSeat(clock) {
     ),
   );
   createInterface({ input: child.stdout }).on("line", (text) => {
-    const { at_us: atUs, ...frame } = JSON.parse(text);
-    frames.push({ ...frame, atMs: clock.fromMonotonicUs(atUs) });
+    const { at_us: atUs, started_us: startedUs, ...frame } = JSON.parse(text);
+    frames.push({
+      ...frame,
+      ...(startedUs && { startedAtMs: clock.fromMonotonicUs(startedUs) }),
+      atMs: clock.fromMonotonicUs(atUs),
+    });
     for (const { type, resolve } of waiting)
       if (type === frame.type) resolve(frame);
   });
@@ -75,6 +91,8 @@ function startSeat(clock) {
       await within(promise, ms, `"${type}" from the seat UA`);
     },
     answer: () => child.stdin.write("answer\n"),
+    play: ({ hz, ms }) => child.stdin.write(`play ${hz} ${ms}\n`),
+    hangup: () => child.stdin.write("hangup\n"),
     close() {
       child.stdin.end();
       return within(exited, 10_000, "exit of the seat UA");
@@ -234,6 +252,12 @@ const CARRIER_ENDPOINT = "spike-endpoint"; // The caller's PJSIP endpoint.
 const AGENT = "stand-in-agent";
 const WORKER_RING_SECONDS = 20; // The Worker's own ring time for a seat.
 const CAPABILITY = /^Bearer stand-in-capability-(\d+)$/u;
+const SETTLE_MS = 800; // For the jitter buffers, and the UA's 700 ms of quiet.
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function eventually(condition, ms) {
+  const deadline = AbortSignal.timeout(ms);
+  while (!condition() && !deadline.aborted) await pause(50);
+}
 
 /** The real network edges. A test passes its own for the same three. */
 export const nativeBoundary = () => ({
@@ -253,7 +277,7 @@ const refused = (status = 409) => ({
  * capability, attempt or proof does not fit, as the API would. It answers
  * requests and starts none: `pbx-media-ack` is only ever a reply here.
  */
-function standInVoiceApi(sessionId) {
+function standInVoiceApi(sessionId, handoffId) {
   const session = { owner: "ai", dialog: "ai_speaking", lease: 1, version: 4 };
   const requests = [];
   const failures = [];
@@ -323,7 +347,7 @@ function standInVoiceApi(sessionId) {
       if (reservation || failures.length > 0)
         return ["pbx-handoff-reservation", { reply: { reservation: null } }];
       state.reservation = {
-        handoffId: HANDOFF,
+        handoffId,
         voiceSessionId: sessionId,
         carrierChannelId: body?.carrierChannelId,
         agentChannelId: body?.agentChannelId,
@@ -340,7 +364,7 @@ function standInVoiceApi(sessionId) {
     }
     if (seg[2] === "pbx-handoff-recovery")
       return [seg[2], current ? { reply: { binding: null } } : refused()];
-    if (seg[2] !== "handoffs" || seg[3] !== HANDOFF || !state.reservation)
+    if (seg[2] !== "handoffs" || seg[3] !== handoffId || !state.reservation)
       return [null, null];
     const { reservation } = state;
     const action = seg.slice(4).join("/");
@@ -477,7 +501,7 @@ function standInVoiceApi(sessionId) {
                   sessionVersion: session.version,
                 },
                 handoff: {
-                  handoffId: HANDOFF,
+                  handoffId,
                   handoffStatus: "connected",
                   bridgeAttempts: 1,
                   assignedAgentId: AGENT,
@@ -541,23 +565,39 @@ function observedSocket(socket, onMessage, onOpen) {
   };
 }
 
-export function formalHandoff(boundary = nativeBoundary()) {
+/** @param first Who hangs up after the talk: "caller" or "seat". */
+export function formalHandoff(
+  boundary = nativeBoundary(),
+  { first = "caller" } = {},
+) {
   let call;
   let seat;
   let gateway;
   let detachWorker;
   let dialing;
+  // Its own for each call, so no evidence of another call can fit this one.
+  const handoffId = `${HANDOFF}-${randomUUID()}`;
   const standIn = { api: null };
   const ari = []; // Every request of the Worker's own ARI client.
   const sockets = []; // Every WebSocket the Worker opened.
   const events = []; // Raw ARI messages of the Worker's one event connection.
   const gatewayErrors = [];
+  // What the caller said and heard after the ACK. The case has stopped by then,
+  // so this is kept apart from what the case played and heard.
+  const afterwards = { stretches: new Map(), played: [], heard: [] };
+  let talkClip;
+  let callerLeftAtMs = null;
 
   const answeredBy = (action) =>
     standIn.api.requests.some(
       (request) => request.action === action && request.status < 300,
     );
   const agentChannelId = () => standIn.api?.state.origin?.agentChannelId;
+  const acknowledged = () => call?.seen("handoff_media_ack") ?? false;
+  const drops = () =>
+    standIn.api.requests
+      .filter(({ action }) => action === "pbx-drop")
+      .map(({ body, status }) => ({ leg: body.leg, accepted: status < 300 }));
   const created = () => {
     const query = (path, name) =>
       new URL(`http://x${path}`).searchParams.get(name);
@@ -617,14 +657,14 @@ export function formalHandoff(boundary = nativeBoundary()) {
 
   async function createPeer(options) {
     const { app, ariConfig, wsBaseUrl, sessionId, clock } = options;
-    seat = boundary.startSeat(clock);
+    seat = boundary.startSeat(clock, options.directory);
     await seat.until("listening");
     // The seat answers when it rings, as a person at a desk phone would.
     seat.until("ringing", 60_000).then(
       () => seat.answer(),
       () => {}, // Never called. The steps say so.
     );
-    standIn.api = standInVoiceApi(sessionId);
+    standIn.api = standInVoiceApi(sessionId, handoffId);
     const api = new VoiceApiClient(
       {
         baseUrl: "http://voice-api.stand-in/api",
@@ -675,8 +715,10 @@ export function formalHandoff(boundary = nativeBoundary()) {
           events.push(message);
           options.onEvent(message);
           const event = JSON.parse(message);
-          if (event.type === "StasisEnd" && event.channel?.id === carrierId)
+          if (event.type === "StasisEnd" && event.channel?.id === carrierId) {
+            callerLeftAtMs ??= clock.now();
             left.resolve();
+          }
         },
         () => opened.resolve(),
       );
@@ -729,7 +771,51 @@ export function formalHandoff(boundary = nativeBoundary()) {
     };
   }
 
+  /**
+   * One after the other, so that each sound on a line has one possible source.
+   * A step that does not happen is left for the judgement to find.
+   */
+  async function talk(ua, clip) {
+    const { clock, sessionId } = call;
+    talkClip = clip.sha256;
+    // AI audio that is late: it takes the way of the prompt that the caller did
+    // hear before the handoff. Nobody else speaks until it would be over.
+    const late = {
+      ...LATE_AI,
+      requestedAtMs: clock.now(),
+      transmitted: 0,
+      discarded: 0,
+    };
+    gateway.sendAudio(
+      sessionId,
+      tone(LATE_AI.hz, LATE_AI.ms),
+      () => late.transmitted++,
+      () => late.discarded++,
+    );
+    await pause(LATE_AI.ms + SETTLE_MS);
+    late.quietUntilMs = clock.now();
+    ua.play({ transcoded_sha256: clip.sha256, overlays: [] });
+    await eventually(() => afterwards.played.length > 0, clip.ms + 5000);
+    await pause(SETTLE_MS);
+    // Something heard before the seat speaks must not cut the seat's turn.
+    const before = afterwards.heard.length;
+    seat.play(SEAT_TONE);
+    await seat.until("played", SEAT_TONE.ms + 5000).catch(() => {});
+    await eventually(() => afterwards.heard.length > before, 3 * SETTLE_MS);
+    return late;
+  }
+
+  /** The caller says and does nothing while the Worker deals with it. */
+  async function seatLeaves() {
+    seat.hangup();
+    await seat.until("ended");
+    const { atMs } = seat.frames.find(({ type }) => type === "ended");
+    await eventually(() => drops().length > 0, 8000);
+    await pause(atMs + CALLER_STAYS_MS + SETTLE_MS - call.clock.now());
+  }
+
   const self = {
+    first,
     prompts: { utt_h08_01: 450 },
     handoff: {
       queueId: "stand-in-queue",
@@ -745,14 +831,43 @@ export function formalHandoff(boundary = nativeBoundary()) {
       // What the caller's request does: the tool result moves the session. The
       // Worker finds it on its next poll and does everything after that.
       dialing ??= call
-        .tool("request_handoff", { handoff_ref: HANDOFF })
+        .tool("request_handoff", { handoff_ref: handoffId })
         .then(() => standIn.api.handoffRequested());
       dialing.catch(() => {}); // `finish` reports it.
     },
-    /** After the case stopped. The Worker still owns every resource. */
-    async finish() {
+    /** Takes a frame of the caller UA that is about the time after the ACK. */
+    overheard(frame) {
+      const { stretches, played, heard } = afterwards;
+      if (frame.type === "played" && frame.sha256 === talkClip) {
+        const { sha256, startedAtMs, atMs } = frame;
+        played.push({ sha256, startedAtMs, endedAtMs: atMs });
+        return true;
+      }
+      if (frame.type === "speech_started" && acknowledged())
+        stretches.set(frame.id, frame.atMs);
+      const startedAtMs = stretches.get(frame.id);
+      if (startedAtMs === undefined) return false;
+      if (frame.type === "speech_ended")
+        heard.push({ ...frame.audio, startedAtMs, endedAtMs: frame.atMs });
+      return true;
+    },
+    /**
+     * After the case stopped. The Worker still owns every resource.
+     * @param clip `{ sha256, ms }` of a corpus clip for the caller to say.
+     * Without it nobody talks and nobody but the caller hangs up.
+     */
+    async finish(ua, clip) {
       await dialing;
-      return facts();
+      if (!acknowledged() || !clip) return facts();
+      const late = await talk(ua, clip);
+      if (first === "seat") await seatLeaves();
+      const talked = {
+        late_ai: late,
+        caller_played: afterwards.played,
+        caller_heard: afterwards.heard,
+        caller_still_there: !call.seen("sip_bye"),
+      };
+      return { ...facts(), talk: talked };
     },
     /** After the caller hung up: the Worker's cleanup, then the seat's end. */
     async closed(seen) {
@@ -781,13 +896,35 @@ export function formalHandoff(boundary = nativeBoundary()) {
         };
       };
       while (cleanup().left_behind.length > 0 && !deadline.aborted)
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await pause(50);
+      if (seen.talk) {
+        await eventually(() => drops().length > 0, 8000);
+        await pause(SETTLE_MS); // Long enough to see a second report.
+      }
       if (seat.seen("ringing")) await seat.until("ended").catch(() => {});
       return {
         ...seen,
+        drops: drops(),
         cleanup: cleanup(),
         exit: await seat.close(),
         frames: seat.frames,
+      };
+    },
+    /** What the Worker's own requests and ARI messages say about the attempt. */
+    attempt() {
+      const completion = standIn.api.requests.find(
+        ({ action, status }) => action === "pbx-completion" && status < 300,
+      );
+      return {
+        completion: completion && {
+          handoffId: decodeURIComponent(completion.path.split("/").at(-2)),
+          bridgeAttempt: completion.body.expectedBridgeAttempt,
+          agentId: completion.body.agentId,
+          proof: completion.body.proof,
+        },
+        callerChannelId: call.carrierId,
+        members: bridgeMembers(events),
+        callerLeftAtMs,
       };
     },
   };

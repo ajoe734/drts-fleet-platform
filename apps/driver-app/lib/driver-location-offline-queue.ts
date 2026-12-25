@@ -12,6 +12,7 @@ import {
   getDriverId,
   recoverDriverSessionFromApiError,
 } from "@/lib/api-client";
+import { abortOverdueDriverRequests } from "./driver-fetch";
 
 const DRIVER_LOCATION_QUEUE_DB = "drts-driver-location-queue.db";
 const FLUSH_INTERVAL_MS = 10_000;
@@ -198,7 +199,7 @@ async function ensureInitialized(): Promise<void> {
       await compressQueueIfNeeded();
       if (!flushTimer) {
         flushTimer = setInterval(() => {
-          void flushDriverLocationQueue();
+          startFlush();
         }, FLUSH_INTERVAL_MS);
       }
     })();
@@ -282,7 +283,13 @@ export async function initializeDriverLocationOfflineQueue(): Promise<void> {
   await ensureInitialized();
 }
 
+/**
+ * Sends one batch after the sends already under way. Timers do not run while
+ * the App is in the background, so each call also ends requests that have had
+ * no answer for too long; their batch then goes back to waiting for a retry.
+ */
 export function flushDriverLocationQueue(): Promise<void> {
+  abortOverdueDriverRequests();
   flushLoop = flushLoop
     .catch(() => undefined)
     .then(async () => {
@@ -317,6 +324,16 @@ export function flushDriverLocationQueue(): Promise<void> {
   return flushLoop;
 }
 
+function startFlush(): void {
+  flushDriverLocationQueue().catch((error: unknown) => {
+    console.error(
+      "Driver location queue flush failed",
+      formatQueueError(error),
+    );
+  });
+}
+
+/** Resolves once the event is stored on the phone; sending goes on without it. */
 export async function enqueueDriverLocationEvent(
   draft: QueueEventDraft,
 ): Promise<DriverLocationHeartbeatEnvelope> {
@@ -339,7 +356,7 @@ export async function enqueueDriverLocationEvent(
 
   await store.enqueue(toQueueRow(payload, draft.preserveKeyEvent === true));
   await compressQueueIfNeeded();
-  void flushDriverLocationQueue();
+  startFlush();
 
   return payload;
 }

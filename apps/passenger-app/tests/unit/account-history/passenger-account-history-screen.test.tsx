@@ -119,12 +119,24 @@ function fixture(
     baseUrl: origin,
     fetchFn: createNativePassengerFetch({ baseUrl: origin, fetchFn, session }),
   });
+  const onSignedOut = vi.fn();
+  const onDeleteAccount = vi.fn(async () => {
+    const before = await session.snapshot();
+    const result = await passenger.deleteAccount();
+    if (!result.success) throw new Error("服務尚未確認帳號刪除，請重試。");
+    if (before) await session.clear(before.generation);
+    await onSignedOut({
+      reason: "deleted",
+      message: "帳號已刪除，本機登入資料已清除。",
+    });
+  });
   return {
     calls,
     store,
     session,
     passenger,
-    onSignedOut: vi.fn(),
+    onSignedOut,
+    onDeleteAccount,
     onAccountChanged: vi.fn(),
     stored: () => stored,
     clearStored: () => {
@@ -144,6 +156,7 @@ async function mountAccount(
         session={f.session}
         mode="configured"
         onSignedOut={f.onSignedOut}
+        onDeleteAccount={f.onDeleteAccount}
         onAccountChanged={f.onAccountChanged}
         {...props}
       />,
@@ -613,7 +626,7 @@ describe("Native account rendered actions through actual account/raw-session cli
     expect(present(r, "account-delete-confirmation")).toBe(false);
     expect(f.store.clear).not.toHaveBeenCalled();
   });
-  it("awaits actual deletion then local storage cleanup before signed-out navigation", async () => {
+  it("awaits runtime-owned deletion delegation before signed-out navigation and hides retry button on account screen", async () => {
     const started = deferred();
     const release = deferred();
     const f = fixture();
@@ -634,8 +647,9 @@ describe("Native account rendered actions through actual account/raw-session cli
     expect(f.calls.find((call) => call.options?.method === "DELETE")?.url).toBe(
       `${origin}/api/passenger-app/me`,
     );
+    expect(f.onDeleteAccount).toHaveBeenCalledTimes(1);
     expect(f.onSignedOut).not.toHaveBeenCalled();
-    expect(present(r, "account-save")).toBe(false);
+    expect(present(r, "account-retry-cleanup")).toBe(false);
     await act(async () => {
       release.resolve();
       await operation;
@@ -686,24 +700,16 @@ describe("Native account rendered actions through actual account/raw-session cli
     expect(f.store.clear).not.toHaveBeenCalled();
     expect(f.onSignedOut).not.toHaveBeenCalled();
   });
-  it("retries storage cleanup after acknowledged deletion without deleting the account twice", async () => {
+  it("surfaces deletion error when runtime-owned cleanup fails and omits account-retry-cleanup", async () => {
     const f = fixture();
-    f.store.clear.mockRejectedValueOnce(new Error("storage unavailable"));
+    f.onDeleteAccount.mockRejectedValueOnce(new Error("storage unavailable"));
     const r = await mountAccount(f);
     await press(r, "account-open-delete");
     await press(r, "account-confirm-delete");
-    expect(text(r, "account-notice")).toContain(
-      "帳號已刪除；本機登入資料尚未清除",
-    );
+    expect(text(r, "account-error")).toContain("storage unavailable");
+    expect(present(r, "account-retry-cleanup")).toBe(false);
     expect(f.onSignedOut).not.toHaveBeenCalled();
-    expect(present(r, "account-save")).toBe(false);
-    await press(r, "account-retry-cleanup");
-    expect(
-      f.calls.filter((call) => call.options?.method === "DELETE"),
-    ).toHaveLength(1);
-    expect(f.store.clear).toHaveBeenCalledTimes(2);
-    expect(f.onSignedOut).toHaveBeenCalledTimes(1);
-    expect(f.stored()).toBeNull();
+    expect(f.store.clear).not.toHaveBeenCalled();
   });
   it("posts the actual raw refresh-token logout command and clears local session", async () => {
     const f = fixture();

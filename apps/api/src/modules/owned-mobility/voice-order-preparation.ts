@@ -1,8 +1,122 @@
+import { randomUUID } from "node:crypto";
 import type { OwnedOrderRecord } from "@drts/contracts";
 import {
   applyVoiceBookingQualification,
   type QualifiedVoiceBookingSnapshot,
 } from "./voice-booking-qualification";
+
+/** Matches assertValidScheduledWindowIso and OwnedMobilityService.getReservationWindowMinutes(). */
+export const VOICE_RESERVATION_WINDOW_MINUTES = 30;
+
+export type VoiceReservationHoldFields = Pick<
+  OwnedOrderRecord,
+  "reservationHoldStatus" | "reservationHoldId" | "reservationHoldExpiresAt"
+>;
+
+/** Derives the reservation pickup window from a server-confirmed timing snapshot. */
+export function resolveVoiceReservationWindow(
+  timingMode: "on_demand" | "scheduled",
+  requestedAt: string | null | undefined,
+): {
+  reservationWindowStart: string | null;
+  reservationWindowEnd: string | null;
+} {
+  if (timingMode !== "scheduled" || !requestedAt) {
+    return {
+      reservationWindowStart: null,
+      reservationWindowEnd: null,
+    };
+  }
+  const startMs = Date.parse(requestedAt);
+  if (!Number.isFinite(startMs)) {
+    return {
+      reservationWindowStart: null,
+      reservationWindowEnd: null,
+    };
+  }
+  return {
+    reservationWindowStart: new Date(startMs).toISOString(),
+    reservationWindowEnd: new Date(
+      startMs + VOICE_RESERVATION_WINDOW_MINUTES * 60_000,
+    ).toISOString(),
+  };
+}
+
+/**
+ * Shared pure helper determining reservation hold state across
+ * `prepareVoiceOrder`, `create_booking` (including rebook), and `change_booking`.
+ *
+ * Uses `reservationWindowEnd` (falling back to `reservationWindowStart`) to
+ * match the `taxi_reservation` creation path (`owned-mobility.service.ts:1440-1442`)
+ * while leaving `RESERVATION_HOLD_VALID_TRANSITIONS` and status guards intact.
+ *
+ * When an already-dispatched `on_demand` order (`reservationHoldStatus === "none"`)
+ * is changed to `scheduled`, it receives a `released` hold with a hold ID and
+ * release timestamp so subsequent driver rejection and no-supply redispatch stay
+ * valid instead of failing with `INVALID_HOLD_TRANSITION` (`none -> redispatch_queue`).
+ */
+export function resolveVoiceReservationHold(input: {
+  timingMode: "on_demand" | "scheduled";
+  reservationWindowStart: string | null;
+  reservationWindowEnd: string | null;
+  existing?: VoiceReservationHoldFields | null;
+  dispatched?: boolean;
+  timingChanged?: boolean;
+  createHoldId?: () => string;
+  releasedAt?: string;
+}): VoiceReservationHoldFields {
+  const existing = input.existing ?? null;
+  if (input.dispatched && existing) {
+    if (
+      input.timingMode === "scheduled" &&
+      existing.reservationHoldStatus === "none"
+    ) {
+      const createHoldId = input.createHoldId ?? randomUUID;
+      return {
+        reservationHoldStatus: "released",
+        reservationHoldId: existing.reservationHoldId ?? createHoldId(),
+        reservationHoldExpiresAt: input.releasedAt ?? new Date().toISOString(),
+      };
+    }
+    return {
+      reservationHoldStatus: existing.reservationHoldStatus,
+      reservationHoldId: existing.reservationHoldId,
+      reservationHoldExpiresAt: existing.reservationHoldExpiresAt,
+    };
+  }
+  if (!input.timingChanged && existing) {
+    return {
+      reservationHoldStatus: existing.reservationHoldStatus,
+      reservationHoldId: existing.reservationHoldId,
+      reservationHoldExpiresAt: existing.reservationHoldExpiresAt,
+    };
+  }
+  if (input.timingMode !== "scheduled") {
+    return {
+      reservationHoldStatus: "none",
+      reservationHoldId: null,
+      reservationHoldExpiresAt: null,
+    };
+  }
+  const createHoldId = input.createHoldId ?? randomUUID;
+  const expiresAt =
+    input.reservationWindowEnd ?? input.reservationWindowStart ?? null;
+  if (existing && existing.reservationHoldStatus !== "none") {
+    return {
+      reservationHoldStatus: existing.reservationHoldStatus,
+      reservationHoldId: existing.reservationHoldId ?? createHoldId(),
+      reservationHoldExpiresAt:
+        existing.reservationHoldStatus === "released"
+          ? existing.reservationHoldExpiresAt
+          : expiresAt,
+    };
+  }
+  return {
+    reservationHoldStatus: "requested",
+    reservationHoldId: createHoldId(),
+    reservationHoldExpiresAt: expiresAt,
+  };
+}
 
 /** Each phone order owns its own mutable approval and proof state. */
 export function newVoiceOrderDefaults() {
@@ -69,8 +183,19 @@ export function prepareVoiceOrder(input: {
   const now = new Date().toISOString();
   const qualification = input.snapshot.bookingQualification;
   const isScheduledReservation = qualification.timingMode === "scheduled";
+  const { reservationWindowStart, reservationWindowEnd } =
+    resolveVoiceReservationWindow(
+      qualification.timingMode,
+      qualification.requestedAt,
+    );
+  const reservationHold = resolveVoiceReservationHold({
+    timingMode: qualification.timingMode,
+    reservationWindowStart,
+    reservationWindowEnd,
+  });
   const order: OwnedOrderRecord = {
     ...newVoiceOrderDefaults(),
+    ...reservationHold,
     orderId: `voice-${input.commandId}`,
     orderNo: `VOICE-${input.commandId}`,
     orderSource: "phone",
@@ -92,8 +217,8 @@ export function prepareVoiceOrder(input: {
     voiceIntentId: input.intentId,
     aggregateVersion: 1,
     recordingId: input.recordingId,
-    reservationWindowStart: null,
-    reservationWindowEnd: null,
+    reservationWindowStart,
+    reservationWindowEnd,
     luggageCount: null,
     notes: input.snapshot.pickupNotes ?? null,
     complianceFlags: ["recording_bound"],
