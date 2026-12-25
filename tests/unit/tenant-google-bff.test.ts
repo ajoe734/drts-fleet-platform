@@ -205,7 +205,9 @@ describe.each([
       name: "an API outage that carries a code",
       answer: () =>
         Response.json(
-          { error: { code: "AUTH_OIDC_UNAVAILABLE", message: CANARY.upstream } },
+          {
+            error: { code: "AUTH_OIDC_UNAVAILABLE", message: CANARY.upstream },
+          },
           { status: 503 },
         ),
       code: "AUTH_CALLBACK_UNAVAILABLE",

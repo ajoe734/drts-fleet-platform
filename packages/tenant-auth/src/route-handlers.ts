@@ -378,8 +378,7 @@ async function postAuth(
       typeof body?.invitationToken === "string"
         ? body.invitationToken.trim()
         : "";
-    const password =
-      typeof body?.password === "string" ? body.password : "";
+    const password = typeof body?.password === "string" ? body.password : "";
     if (!invitationToken || invitationToken.length > 512 || !password) {
       return NextResponse.json(
         {
@@ -439,7 +438,11 @@ async function postAuth(
   // 0e. /api/auth/sessions/:sid/revoke (self-service, not realm-prefixed)
   const revokeMatch = actionPath.match(/^sessions\/([^/]+)\/revoke$/);
   if (revokeMatch && revokeMatch[1]) {
-    return handleRevokeSession(request, revokeMatch[1], tenantCredentialConfig());
+    return handleRevokeSession(
+      request,
+      revokeMatch[1],
+      tenantCredentialConfig(),
+    );
   }
 
   // 1. /api/auth/logout
