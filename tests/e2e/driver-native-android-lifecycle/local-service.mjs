@@ -684,7 +684,7 @@ export const SCENARIOS = Object.freeze({
   },
   background_on_duty: {
     acceptance: "上線待命時 App 退到背景，定位仍持續送達並標示 background",
-    check: (run) => checkBackground(run, "available", null, 2),
+    check: (run) => checkBackground(run, "available", null, 3),
   },
   background_on_trip: {
     acceptance: "行程中 App 退到背景，定位仍持續送達並標示 background",

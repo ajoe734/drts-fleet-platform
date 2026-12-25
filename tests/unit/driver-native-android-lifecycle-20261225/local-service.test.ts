@@ -800,6 +800,12 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     (log, own) => without(log, own.filter((e) => e.fact === "point")[1]!),
   ],
   [
+    "background_on_duty",
+    "too few places",
+    "the emulator moved 2 times in the background, not 3",
+    (log, own) => without(log, own.filter((e) => e.fact === "point")[1]!),
+  ],
+  [
     "background_on_trip",
     "no location service",
     "Android does not list the App's location service",
