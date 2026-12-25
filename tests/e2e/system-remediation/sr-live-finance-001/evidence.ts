@@ -1337,7 +1337,7 @@ function scanNestedValueForLeaks(
       digitsOnly.includes(STAGE_TEST_CARD.number) ||
       (!skipHashPatterns && PAN_DIGIT_RUN_REGEX.test(withoutUuids)) ||
       TW_NATIONAL_ID_REGEX.test(withoutUuids) ||
-      TW_MOBILE_REGEX.test(withoutUuids) ||
+      (!skipHashPatterns && TW_MOBILE_REGEX.test(withoutUuids)) ||
       (!skipHashPatterns && TW_PHONE_REGEX.test(withoutUuids)) ||
       NON_EXAMPLE_EMAIL_REGEX.test(value)
     ) {
@@ -1623,7 +1623,7 @@ export function scanDeidentifiedPayloadForLeaks(
     }
     if (
       TW_NATIONAL_ID_REGEX.test(withoutUuids) ||
-      TW_MOBILE_REGEX.test(withoutUuids) ||
+      (!skipPanRegex && TW_MOBILE_REGEX.test(withoutUuids)) ||
       (!skipPanRegex && TW_PHONE_REGEX.test(withoutUuids)) ||
       NON_EXAMPLE_EMAIL_REGEX.test(text)
     ) {
