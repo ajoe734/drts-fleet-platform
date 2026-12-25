@@ -187,11 +187,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertLess(job, 60)
 
     def test_each_test_ends_before_its_step_and_writes_evidence(self):
-        def test_minutes(name):
+        def playwright_minutes(name):
             return int(re.search(r'--timeout (\d+)000 ', step(name))[1]) / 60
-        self.assertGreater(limit(step('runner')), test_minutes('runner'))
+        self.assertGreater(limit(step('runner')), playwright_minutes('runner'))
         command = int(re.search(r'SECOND_TENANT_TIME_LIMIT_SECONDS: "(\d+)"', step('cross_tenant'))[1]) / 60
-        self.assertGreater(command, test_minutes('cross_tenant'))
+        self.assertGreater(command, playwright_minutes('cross_tenant'))
         # Invitation, mail, password and login take up to about 7 minutes.
         self.assertGreater(limit(step('cross_tenant')), 7 + command + 1)
 

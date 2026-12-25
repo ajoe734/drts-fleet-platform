@@ -463,7 +463,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | 唯讀工作階段與帳號還原 | `provisionViewer`、`restoreApproveAccount` | 額外身分 → 暫用 `+approve`，結束後改回 `tenant_ops_admin` 並撤銷所有工作階段 | `+approve account`、`always cleans up` |
 | 跨租戶檢查 | 已由 DEV-3 改寫 | 需要人工提供第二租戶 → 流程自建唯讀帳號 | 見下一節 |
 | 多張帳單 | spec 的越權連結檢查、判定的 `read_only_portal` | 超過一張就失敗 → 只有不在該租戶清單內的連結才算越權 | `foreign download links`；`test_an_invoice_created_during_the_run_is_not_foreign` |
-| 與真郵件驗收不同時執行 | workflow `concurrency` | 各自的群組 → 共用 `live-mail-authorized-aliases` | `test_never_runs_beside_the_mail_acceptance` |
+| 與真郵件驗收不同時執行 | workflow `concurrency` | 各自的群組 → 共用 `live-mail-authorized-aliases` | `test_never_runs_beside_another_user_of_its_accounts` |
 | 日誌與成品不含私密值 | 全部 | 新增 | 以假的信箱、權杖、密碼與帳單設定原值檢查所有輸出與證據檔 |
 
 ### 開工後發現的四個既有缺陷
@@ -536,7 +536,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 - 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
 - 開工基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，已含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`。
-- 送審基準：@@REVIEW_BASE@@
+- 送審基準：待 SR-LIVE-DOC-001-DEV-7 合併後填入
 - 沒有觸發任何工作流，沒有部署或寄信，也沒有改 GitHub 變數、收件白名單、IAM、秘密或產品程式。`second-tenant-session.ts`、`live-document-acceptance.yml` 與 `sr-live-mail-001` 都沒有修改。
 
 ### 仍需人工提供的設定
@@ -600,6 +600,18 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | `workflow_steps` | 原有 9 個步驟不變，加上 `cross_tenant` 與 `cross_tenant_cleanup` |
 
 第二租戶登入失敗時，主要租戶的檢查結果照實保留，只有第二租戶的項目與 `workflow_steps` 失敗，整體判定失敗。
+
+`test_hosted_gate.py` 的單欄位負向案例由 201 個增為 282 個，另有 20 個針對空清單的案例。逐項比較如下，左右數字是舊版與修正版：
+
+| 項目 | 案例數 | 說明 |
+| --- | --- | --- |
+| 與第二租戶無關的 15 項 | 141 → 141 | 每項數量都相同 |
+| `bootstrap_completed` | 4 → 3 | 少了「缺項清單」2 個，多了 1 個移除 `failure` 欄位的案例 |
+| `sessions` | 14 → 8 | 第二租戶管理者的案例由 `second_tenant_session` 的 39 個取代 |
+| `selected_invoices` | 18 → 8 | 第二租戶自選帳單的案例隨該功能移除；清單重疊的案例移到 `second_tenant_invoices`，共 13 個 |
+| `sessions_revoked` | 13 → 11 | 第二租戶工作階段的案例由 `second_tenant_closed` 的 27 個取代 |
+| `second_tenant_portal` | 11 → 24 | 舊的 11 個都有相同欄位與值的對應案例 |
+| `cross_tenant_run_completed` | 0 → 8 | 新增 |
 
 ### 不會同時執行
 
@@ -666,7 +678,30 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 
 ### 檢查結果
 
-@@CHECKS@@
+在本 VM 執行。程式是開工基準加上 PR #4659 的 `c5d4bbf62a4109860482745d410cfd040ac5f905` 與本卡的修改；該版七個檔案與走查所用的 `f8bd55d46` 內容相同。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `vitest run tests/unit/system-remediation/sr-live-invoice-mail-20261007` | 231 個通過，零略過 |
+| `python3 -m unittest`：`test_hosted_gate.py`、`test_bootstrap_teardown.py`、`test_mailbox_observer.py` | 15、16、11，共 42 個通過，零略過 |
+| `tsc`：`tsconfig.live.json`，以及用根目錄設定檢查本卡的程式與測試 | 0 個錯誤 |
+| `eslint --max-warnings=0` | 通過 |
+| `prettier --check`：workflow、程式與測試 | 通過。本文件的表格在基準版就沒有套用 prettier，沿用原寫法 |
+| workflow：YAML 解析、25 個步驟的 `bash -n`、`tools/ci` 的 workflow、測試涵蓋與文件一致性規則（7 個檔案） | 通過 |
+
+另外逐一拿掉條件，確認測試會失敗：
+
+| 對象 | 改動數 | 被測出 | 沒被測出的 |
+| --- | --- | --- | --- |
+| `gate-evidence.py` 全部條件 | 200 | 198 | 2 個在基準版就有，拿掉後結果相同（後面的檢查仍會拒絕） |
+| spec 的跨租戶檢查 | 35 | 34 | 1 個與下一行的 `Array.isArray` 判斷重複 |
+| workflow 的群組、時限、清理、指令、權杖與上傳清單 | 34 | 34 | 無 |
+
+全庫搜尋 `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT|SECOND_TENANT_INPUTS|missingSecondTenantInputs|second_tenant_inputs|missing_inputs`：
+
+- 修改前 10 個檔案、67 行。修改後，工作流、程式與說明都沒有引用。
+- 剩下兩類：本節的對照文字，以及 `test_bootstrap_teardown.py` 與 `bootstrap.test.ts` 用來確認舊設定不會回來的檢查。
+- SR-LIVE-DOC-001-DEV-7 的兩份文件（`shared-dev-second-tenant-session-20261225.md`、`live-document-acceptance-runner.md`）各有一段說明本流程「目前不能沿用」專用租戶，並提到第二租戶編號的變數。那是 DEV-7 當時的狀況，已由本節取代。兩檔不在本卡的寫入範圍。
 
 ### 限制與人工修復
 
