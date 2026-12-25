@@ -1250,6 +1250,15 @@ describe("the phone", () => {
     expect(commands.join("\n")).not.toContain("set-app-links");
   });
 
+  it("reads the screen again while it still moves", async () => {
+    let tries = 0;
+    const { phone } = recorded(() =>
+      (tries += 1) < 3 ? "" : "<hierarchy></hierarchy>",
+    );
+    expect(await phone.texts()).toBe("<hierarchy></hierarchy>");
+    expect(tries).toBe(3);
+  });
+
   it("does not take a failed clearing or installing for done", async () => {
     const { phone } = recorded(() => "Failed");
     await expect(phone.become("cleared")).rejects.toThrow("clearing the App");

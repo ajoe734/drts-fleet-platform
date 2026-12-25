@@ -665,11 +665,12 @@ export function createPhone({ adb = adbOf(), apk, pause = 500 } = {}) {
       await shell("dumpsys activity activities"),
     )?.[1] ?? null;
   async function until(isDone, seconds = 30) {
-    for (let left = (seconds * 1000) / pause; left > 0; left -= 1) {
-      if (await isDone()) return true;
+    const end = Date.now() + seconds * 1000;
+    while (!(await isDone())) {
+      if (Date.now() > end) return false;
       await sleep(pause);
     }
-    return false;
+    return true;
   }
   const isInstalled = async () =>
     String(await shell(`pm path ${APP} || true`)).includes("package:");
@@ -720,7 +721,20 @@ export function createPhone({ adb = adbOf(), apk, pause = 500 } = {}) {
     },
     closeBrowser: () => shell(`am force-stop ${BROWSER}`),
     type: (text) => shell(`input text '${text}'`),
-    texts: () => adb(["exec-out", "uiautomator", "dump", "/dev/tty"]),
+    /** Everything written on the screen; it can only be read once it is still. */
+    async texts() {
+      const file = "/data/local/tmp/driver-activation-screen.xml";
+      let texts = "";
+      await until(async () => {
+        texts = String(
+          await shell(
+            `rm -f ${file}; uiautomator dump ${file} > /dev/null 2>&1; cat ${file}; rm -f ${file}`,
+          ).catch(() => ""),
+        );
+        return texts.includes("</hierarchy>");
+      });
+      return texts;
+    },
     picture: () => adb(["exec-out", "screencap", "-p"], { encoding: "buffer" }),
   };
 }

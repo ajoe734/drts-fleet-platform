@@ -299,6 +299,9 @@ run_scenario() { # name
   if "$CHECK/run-emulator.sh" scenario "$name"; then result=passed; fi
   if [[ "$result" == failed ]]; then
     picture failed
+    # The texts on that screen; `publish` removes the secrets among them.
+    adb shell "uiautomator dump $PHONE_FILES/screen.xml > /dev/null; cat $PHONE_FILES/screen.xml" \
+      > "$OUT/screen-$name.log" || true
     adb logcat -d -t 5000 > "$OUT/logcat-$name.log" || true
   fi
   # The passenger's version keeps what follows a "#", which is a link's secret.
