@@ -1245,11 +1245,28 @@ class AnswerEchoScan {
 
   // The 160 ms window moves on by one packet. So its products at a delay are
   // those at one packet less before, without the oldest and with the newest.
-  // They are exact, and three arrays are read instead of eight.
-  #slide(newest: Float64Array, oldest: Float64Array | undefined) {
+  // They are exact, and three arrays are read instead of eight. In the same
+  // pass, the newest join a group that counts from the start of the turn.
+  #slide(
+    newest: Float64Array,
+    oldest: Float64Array | undefined,
+    group: { products: Float64Array; since: number } | undefined,
+  ) {
     const far = this.#far;
     const ahead = TURN_SAMPLES - FRAME;
-    for (let i = newest.length - ahead - 1; i >= FRAME; i--)
+    let i = newest.length - ahead - 1;
+    if (group) {
+      const { products, since } = group;
+      const first = Math.max(FRAME, since - ahead);
+      for (; i >= first; i--) {
+        const product = newest[i + ahead]!;
+        far[i] = far[i - FRAME]! - (oldest ? oldest[i - FRAME]! : 0) + product;
+        products[i + ahead - since]! += product;
+      }
+      for (let k = since; k < first + ahead; k++)
+        products[k - since]! += newest[k]!;
+    }
+    for (; i >= FRAME; i--)
       far[i] =
         far[i - FRAME]! -
         (oldest ? oldest[i - FRAME]! : 0) +
@@ -1392,12 +1409,11 @@ class AnswerEchoScan {
     this.#dots.unshift(dots);
     this.#spare = this.#dots[FAR_FRAMES];
     this.#dots.length = Math.min(this.#dots.length, FAR_FRAMES);
-    this.#slide(dots, this.#spare);
+    this.#slide(dots, this.#spare, voiced ? this.#join(input) : undefined);
 
     if (voiced) {
       const variance = power - (sum * sum) / FRAME;
       if (variance < FRAME * MIN_VARIANCE) return undefined;
-      this.#group(dots);
     } else if (
       this.#compared < this.#turnPackets.length &&
       (quietPacketsLeft <= 0 || (this.#voiced & (2 ** PAUSE_PACKETS - 1)) === 0)
@@ -1416,25 +1432,22 @@ class AnswerEchoScan {
     return this.#drainFits();
   }
 
-  /** Adds the newest packet, which is voiced, to the turn and its group. */
-  #group(dots: Float64Array) {
+  /** Adds a voiced packet to the turn, and names the group it belongs to. */
+  #join(packet: Int16Array) {
     if (this.#speech === 1) this.#turnStart = this.#count;
     const at = this.#count - this.#turnStart;
-    if (at >= MAX_TURN_PACKETS) return;
+    if (at >= MAX_TURN_PACKETS) return undefined;
     const nth = Math.floor(this.#turnPackets.length / GROUPED_PACKETS);
-    const group = this.#groups[nth % 2]!;
-    const start = at * FRAME;
-    this.#remaining -= dots.length;
-    for (let i = start; i < dots.length; i++) group[i - start]! += dots[i]!;
-    const packet = this.#input.subarray(TURN_SAMPLES - FRAME);
+    const since = at * FRAME;
     const turn = this.#turn;
-    turn.set(packet, start);
+    turn.set(packet, since);
     // Across the start of the packet only if the one before it is voiced, too.
-    const first = this.#turnPackets.at(-1) === at - 1 ? start : start + 2;
+    const first = this.#turnPackets.at(-1) === at - 1 ? since : since + 2;
     for (let k = 0; k < 3; k++)
-      for (let i = k ? first : start; i < start + FRAME; i++)
+      for (let i = k ? first : since; i < since + FRAME; i++)
         this.#own[k]! += turn[i]! * (turn[i - k] ?? 0);
     this.#turnPackets.push(at);
+    return { products: this.#groups[nth % 2]!, since };
   }
 
   /** The delays at which both groups of the turn agree best with what we sent.
