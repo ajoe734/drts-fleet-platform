@@ -5,6 +5,7 @@ import argparse
 import atexit
 import hashlib
 import json
+import math
 import os
 import socket
 import random
@@ -72,6 +73,7 @@ from control_plane.domain.unblock_resolution import (
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
     has_unfinished_unblock_helper,
+    held_recheck_clock,
     held_recheck_due,
     acceptance_review_request_blocks_resume,
     merged_acceptance_resume_identity,
@@ -10049,13 +10051,24 @@ def resume_approved_scopes(config: dict[str, Any], board: dict[str, Any], busy: 
     return False
 
 
+def _positive_finite_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) and parsed > 0 else default
+
+
 def held_recheck_settings(config: dict[str, Any]) -> dict[str, Any]:
-    settings = dict(ready_dispatch_settings(config).get("held_recheck") or {})
-    settings.setdefault("enabled", True)
+    raw = ready_dispatch_settings(config).get("held_recheck")
+    settings = dict(raw) if isinstance(raw, dict) else {}
+    settings["enabled"] = True if settings.get("enabled") is None else bool(settings.get("enabled"))
     # How long a recorded hold stands before its owner looks again, and the
     # minimum gap between two rechecks across the whole board.
-    settings.setdefault("min_age_hours", 72)
-    settings.setdefault("interval_minutes", 120)
+    settings["min_age_hours"] = _positive_finite_float(settings.get("min_age_hours"), 72.0)
+    settings["interval_minutes"] = _positive_finite_float(settings.get("interval_minutes"), 120.0)
     return settings
 
 
@@ -10091,10 +10104,27 @@ def resume_held_task_for_recheck(
             and chair_unblock_helper_reserved(board, task_map, task_id, record["kind"])
         ):
             continue
-        if is_agent_dispatch_paused(config, state, record["owner"], provider_report=provider_report):
+        owner_id = normalize_agent_id(record["owner"])
+        owner_agent = (config.get("agents") or {}).get(owner_id)
+        owner_name = display_name_for(config, owner_id) if owner_id else ""
+        if (
+            not owner_agent
+            or not owner_name
+            or display_name_is_legacy_alias(owner_name)
+            or lane_dispatch_disabled(config, owner_id)
+            or is_agent_dispatch_paused(
+                config,
+                state,
+                owner_id,
+                provider_report=provider_report,
+                request_metadata=_new_request_metadata(config, agent_config_for(config, owner_id)),
+            )
+        ):
             continue
-        stamps = [str(row.get("created_at") or "") for row in open_task_blockers(board.get("blockers"), task_id)]
-        due.append((max(stamps, default=str(task.get("last_update") or "")), task_id, task))
+        clock = held_recheck_clock(board, task)
+        if clock is None:
+            continue
+        due.append((clock, task_id, task))
     if not due:
         return False
     _, task_id, task = min(due, key=lambda item: item[:2])

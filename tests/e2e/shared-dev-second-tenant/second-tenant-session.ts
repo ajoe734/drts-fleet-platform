@@ -45,8 +45,19 @@ const PROJECT = "drts-dev-devcc-20260825";
 const REGION = "us-central1";
 const EVIDENCE_DIR = ".artifacts/shared-dev-second-tenant";
 
-/** The second tenant of the seed data. Never created here. */
-export const SECOND_TENANT_ID = "10000000-0000-0000-0000-000000000202";
+/**
+ * Fixed code, display name, and reserved-domain contact email for the
+ * dedicated second test tenant created once via POST /api/platform-admin/tenants
+ * and reused on subsequent runs.
+ */
+export const SECOND_TENANT_SPEC = {
+  code: "sr_live_doc_second_tenant",
+  name: "SR Live Doc Second Tenant (Test Only)",
+  contactEmail: "second-tenant-test@sr-live-doc.invalid",
+} as const;
+
+/** Expected ID produced by POST /api/platform-admin/tenants (`tenant-` + code with `_` -> `-`). */
+export const SECOND_TENANT_ID = `tenant-${SECOND_TENANT_SPEC.code.replace(/_/g, "-")}`;
 
 /**
  * Both values must match before an existing record is taken over. The role is
@@ -98,7 +109,9 @@ export interface SecondTenantReceipt {
   evidenceClass: "offline_test" | "shared_dev_run";
   formalAcceptance: "not_decided_here";
   expectedSha: string;
+  tenantCode: string;
   tenantId: string;
+  tenant: "not_touched" | "created" | "reused" | "unknown";
   role: string;
   startedAt: string;
   finishedAt: string | null;
@@ -310,7 +323,9 @@ export async function runSecondTenantCommand(
           : "shared_dev_run",
       formalAcceptance: "not_decided_here",
       expectedSha: inputs.expectedSha,
+      tenantCode: SECOND_TENANT_SPEC.code,
       tenantId: SECOND_TENANT_ID,
+      tenant: "not_touched",
       role: SECOND_TENANT_MEMBER.roleCode,
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -401,7 +416,8 @@ async function lendSession({
   interrupt: AbortSignal | undefined;
 }): Promise<void> {
   const { cleanup } = receipt;
-  const tenantHeaders = { "x-tenant-id": SECOND_TENANT_ID };
+  let tenantId: string = SECOND_TENANT_ID;
+  const tenantHeaders = () => ({ "x-tenant-id": tenantId });
   const tenantOrigin = liveOrigin("tenant");
   let step: Step = "deployment";
   let recipient = "";
@@ -452,7 +468,11 @@ async function lendSession({
   };
 
   /** Gets the proof for one action, then sends that action. */
-  const sendPrivileged = async (pathname: string, body: unknown) => {
+  const sendPrivileged = async (
+    pathname: string,
+    body: unknown,
+    extraHeaders: Record<string, string> = tenantHeaders(),
+  ) => {
     const proof = await send({
       method: "POST",
       path: "/api/identity/step-up-proofs",
@@ -471,7 +491,7 @@ async function lendSession({
       send({
         method: "POST",
         path: pathname,
-        headers: { ...tenantHeaders, "x-drts-step-up-reference": reference },
+        headers: { ...extraHeaders, "x-drts-step-up-reference": reference },
         body,
       });
   };
@@ -569,19 +589,84 @@ async function lendSession({
     recipient = address;
   };
 
-  const requireTenant = async () => {
+  /** Looks up the dedicated test tenant without modifying anything. */
+  const findTenant = async (): Promise<
+    { id: string; status: unknown } | "none"
+  > => {
     const { status, body } = await send({
       method: "GET",
-      path: `/api/platform-admin/tenants/${SECOND_TENANT_ID}`,
+      path: "/api/platform-admin/tenants",
       headers: {},
       body: undefined,
     });
-    if (status === 404) throw new Stop("tenant_not_found", status);
-    if (status !== 200) throw new Stop("tenant_unreadable", status);
-    if (at(body, "data", "id") !== SECOND_TENANT_ID)
+    const items = at(body, "data", "items");
+    if (status !== 200 || !Array.isArray(items))
+      throw new Stop("tenant_unreadable", status);
+    const matches = items.filter(
+      (item) =>
+        at(item, "code") === SECOND_TENANT_SPEC.code ||
+        at(item, "id") === SECOND_TENANT_ID,
+    );
+    if (matches.length === 0) return "none";
+    if (matches.length > 1) throw new Stop("tenant_mismatch", status);
+    const row = matches[0];
+    const id = at(row, "id");
+    const code = at(row, "code");
+    const name = at(row, "name");
+    if (
+      typeof id !== "string" ||
+      id !== SECOND_TENANT_ID ||
+      code !== SECOND_TENANT_SPEC.code
+    )
       throw new Stop("tenant_mismatch", status);
-    if (at(body, "data", "status") !== "active")
-      throw new Stop("tenant_not_active", status);
+    if (name !== SECOND_TENANT_SPEC.name)
+      throw new Stop("tenant_name_mismatch", status);
+    return { id, status: at(row, "status") };
+  };
+
+  const ensureTenant = async () => {
+    const existing = await findTenant();
+    if (existing !== "none") {
+      if (existing.status !== "active")
+        throw new Stop("tenant_not_active", 200);
+      tenantId = existing.id;
+      receipt.tenantId = tenantId;
+      receipt.tenant = "reused";
+      return;
+    }
+    const create = await sendPrivileged(
+      "/api/platform-admin/tenants",
+      {
+        code: SECOND_TENANT_SPEC.code,
+        name: SECOND_TENANT_SPEC.name,
+        status: "active",
+        enabledModules: ["enterprise_dispatch", "billing", "reporting"],
+        bootstrapAdminEmail: SECOND_TENANT_SPEC.contactEmail,
+      },
+      {},
+    );
+    receipt.tenant = "unknown";
+    const created = await create();
+    if (created.status >= 400 && created.status < 500)
+      receipt.tenant = "not_touched";
+    if (created.status !== 201)
+      throw new Stop("tenant_create_failed", created.status);
+    const createdId = at(created.body, "data", "id");
+    const createdCode = at(created.body, "data", "code");
+    const createdName = at(created.body, "data", "name");
+    const createdStatus = at(created.body, "data", "status");
+    if (
+      typeof createdId !== "string" ||
+      createdId !== SECOND_TENANT_ID ||
+      createdCode !== SECOND_TENANT_SPEC.code ||
+      createdName !== SECOND_TENANT_SPEC.name
+    )
+      throw new Stop("tenant_mismatch", created.status);
+    if (createdStatus !== "active")
+      throw new Stop("tenant_not_active", created.status);
+    tenantId = createdId;
+    receipt.tenantId = tenantId;
+    receipt.tenant = "created";
   };
 
   /** The one record with this address, and only when it is this module's own. */
@@ -591,7 +676,7 @@ async function lendSession({
     const { status, body } = await send({
       method: "GET",
       path: "/api/tenant/users",
-      headers: tenantHeaders,
+      headers: tenantHeaders(),
       body: undefined,
     });
     const items = at(body, "data", "items");
@@ -644,7 +729,7 @@ async function lendSession({
     const { status, body } = await send({
       method: "POST",
       path: `/api/tenant/users/${existing.userId}/invitation/resend`,
-      headers: tenantHeaders,
+      headers: tenantHeaders(),
       body: {},
     });
     if (!succeeded(status)) throw new Stop("invitation_refused", status);
@@ -727,7 +812,7 @@ async function lendSession({
     const response = await askConsole("/api/auth/tenant/password-login", {
       // Without the tenant, the API picks whichever member of this address
       // changed last, which may be the one of the four-portal journey.
-      body: { email: recipient, password, tenantId: SECOND_TENANT_ID },
+      body: { email: recipient, password, tenantId },
     });
     const cookie = response.headers
       .getSetCookie()
@@ -759,7 +844,7 @@ async function lendSession({
       tenant:
         at(data, "active") === true &&
         at(identity, "realm") === "tenant" &&
-        at(identity, "tenant_id") === SECOND_TENANT_ID,
+        at(identity, "tenant_id") === tenantId,
       role:
         Array.isArray(roles) &&
         roles.length === 1 &&
@@ -802,6 +887,12 @@ async function lendSession({
   const closeMember = async () => {
     if (receipt.command === "run" && receipt.member === "not_touched")
       return "not_touched";
+    if (receipt.command === "cleanup") {
+      const existing = await findTenant();
+      if (existing === "none") return "not_found";
+      tenantId = existing.id;
+      receipt.tenantId = tenantId;
+    }
     const found = await findMember();
     // After an unanswered request the member may still be on its way.
     if (found === "none")
@@ -861,7 +952,7 @@ async function lendSession({
     const revision = await perform("deployment", readDeployment);
     await perform("recipient", () => resolveRecipient(revision));
     if (receipt.command === "run") {
-      await perform("tenant", requireTenant);
+      await perform("tenant", ensureTenant);
       const invitation = await perform("member", invite);
       const token = await perform("mail", () => readInvitation(invitation));
       const password = await perform("password", () => setPassword(token));

@@ -457,6 +457,19 @@ the driver must keep their own controlled diagnostics.
 
 ## Offline verification
 
+### Pull request check (`VOICE-E2E-COMPOSE-001-DEV-26`)
+
+[`voice-audio-e2e.yml`](../../../../.github/workflows/voice-audio-e2e.yml) runs the
+whole offline list, `compose/*.test.mjs` included, on pull requests to `dev` and
+`main` and on every merge to `dev` that touches a file the list reads. The check is
+called **Voice audio offline list**. Its only command is
+[`ci/run-offline.mjs`](../ci/run-offline.mjs). When it runs, what it reads and what
+stays unconnected are in [`ci/hosted-plan.md`](../ci/hosted-plan.md#已接線的離線工作).
+
+It never calls `run.mjs`, whose `stageFactories` are still empty, so `COMPOSE` stays
+in the list of missing modules. It is the offline part of `dedicated_ci_wiring` only.
+That key and every call acceptance stay open in `VOICE-E2E-COMPOSE-001`.
+
 ### Readback and staged comparison (`VOICE-E2E-COMPOSE-001-DEV-25`)
 
 Each pinned field is compared from the first stage that can read it, and all 19 are
@@ -526,7 +539,8 @@ No process was left behind, and the Worker's logs held neither credential.
 | `run.mjs` unchanged                                    | None                                             | The command line still exits 2 with `missing_stage`                                                                                                                            |                                     |
 | Independent review, CI and merge                       | Pull request to `dev`                            |                                                                                                                                                                                | Pending `Claude2`, CI and merge     |
 
-Pull request CI does not run `compose/*.test.mjs` yet. These offline results
+Pull request CI did not run `compose/*.test.mjs` at that time. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26). These offline results
 count toward neither hosted nor live acceptance. `VOICE-E2E-COMPOSE-001` keeps
 the `provider` stage, the call driver, the wiring in `run.mjs`, the real readback
 sources, the hosted run and its five acceptance keys.
@@ -687,9 +701,10 @@ Neither side was modified. `VOICE-E2E-COMPOSE-001` must freeze
 #### Offline verification results (`VOICE-E2E-COMPOSE-001-DEV-23`)
 
 Node v22.23.2, offline (both test files guard `globalThis.fetch` and
-`Socket.prototype.connect` and assert zero calls). Pull request CI does not run
-`compose/*.test.mjs` yet; `Claude2` should re-run these commands during
-independent review.
+`Socket.prototype.connect` and assert zero calls). Pull request CI did not run
+`compose/*.test.mjs` at that time, so `Claude2` had to re-run these commands
+during independent review. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -744,7 +759,8 @@ These offline results grant zero hosted or live acceptance credit.
    [sources that do not exist yet](./resource-readback.md#handback-to-voice-e2e-compose-001).
 2. Real `provider` stage factory and `driveCall`. `DEV-24` delivered `worker`.
 3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
-   budget above) and the dedicated hosted voice-audio E2E workflow.
+   budget above) and the hosted jobs that call it. `DEV-26` connected only the
+   [offline list](#pull-request-check-voice-e2e-compose-001-dev-26).
 4. Hosted execution and external acceptance.
 
 ### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
@@ -770,9 +786,10 @@ of COMPOSE 1,156/1,156 (1,094 before this card), and case map, hosted plan and
 discovery 85/85, each with exit 0 and zero skips. Before the implementation the
 new file failed to load. Each of 27 single faults put into a copy of
 `run.mjs` or `run-harness.mjs` then failed at least one test, while the unchanged
-copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI does not
-run any `compose/*.test.mjs` yet, because no workflow calls
-[`run-offline.mjs`](../ci/run-offline.mjs).
+copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI did not
+run any `compose/*.test.mjs` at that time, because no workflow called
+[`run-offline.mjs`](../ci/run-offline.mjs). One does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -783,8 +800,9 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
 `wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
-ready, connects `voice-audio-e2e.yml` and runs the ten smoke steps. These
-offline results count toward neither hosted nor live acceptance.
+ready, adds the PostGIS, media and D2 jobs to `voice-audio-e2e.yml` and runs the
+ten smoke steps. These offline results count toward neither hosted nor live
+acceptance.
 
 ### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
 

@@ -1,8 +1,11 @@
 # 共享 dev 第二租戶的臨時唯讀登入
 
-- 工單：`SR-LIVE-DOC-001-DEV-6`（原卡 `SR-LIVE-DOC-001`）
-- 開發基準：`origin/dev` `eed842335b53e4a2df575f59b594ae375a54830d`，已確認含
+- 工單：`SR-LIVE-DOC-001-DEV-6`、`SR-LIVE-DOC-001-DEV-7`（原卡 `SR-LIVE-DOC-001`）
+- DEV-6 開發基準：`origin/dev` `eed842335b53e4a2df575f59b594ae375a54830d`，已確認含
   `02ccf46a00fad4f343230f20ddfb7a10898e80b2`
+- DEV-7 開發基準：`origin/dev` `b718227c787f91354d122c4a2d816116ba573ee7`，已確認含
+  `462719e06c1fad64707eaf0fd32915a2b3bd7c15`（DEV-6）與
+  `31566ea94eb642e1497478f5bbeb253a187d9b25`（`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6`）
 - 日期：2026-12-25
 
 **狀態：程式與離線測試完成，尚未在共享 dev 執行過。離線測試不等於現場驗收。**
@@ -183,3 +186,99 @@ API 的 controller、service、權限守門、二次驗證，以及租戶後台�
 - `SR-LIVE-INVOICE-MAIL-20261007` 也缺第二租戶，但它需要第二租戶的 `tenant_admin`
   （見[該卡說明](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md)）。
   本程式的角色固定為 `tenant_viewer`，不能直接拿去用。
+  （後續：該流程已改用本程式的 `tenant_viewer` 登入，見下方「能否供
+  `SR-LIVE-INVOICE-MAIL-20261007` 沿用」。）
+
+## DEV-7 更新：專用測試租戶與正式工作流接線（2026-12-25）
+
+本節記錄 `SR-LIVE-DOC-001-DEV-7` 對 DEV-6 的更新；DEV-6 原文保留於上以供追溯。
+**狀態：程式、工作流接線與離線測試完成，尚未在共享 dev 執行過。** 本卡沒有觸發工作流、
+寄信、部署，也沒有改產品程式、IAM、密鑰、變數、寄信白名單、
+`shared-dev-password-journey.yml`、`live-invoice-mail-acceptance.yml` 或原卡驗收鍵。
+
+### 專用測試租戶（取代種子租戶 0202）
+
+直接以固定規格取代 `SECOND_TENANT_ID` 舊值（不保留兩套、不寫 SQL、不改種子檔或遷移）：
+
+| 欄位           | 值                                                                                                                                                                                             |
+| :------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code`         | `sr_live_doc_second_tenant`                                                                                                                                                                    |
+| `name`         | `SR Live Doc Second Tenant (Test Only)`                                                                                                                                                        |
+| `id`           | `tenant-sr-live-doc-second-tenant`（以 API 回傳 `data.id` 為準；`_` 會轉為 `-`）                                                                                                               |
+| 聯絡信箱       | `second-tenant-test@sr-live-doc.invalid`（RFC 2606 保留網域，不寫入日誌或收據）                                                                                                                |
+| 建立與生命週期 | `GET /api/platform-admin/tenants` 不存在時經 `sendPrivileged`（`POST /api/identity/step-up-proofs`）呼叫 `POST /api/platform-admin/tenants` 建立一次；之後沿用且不刪除，每次執行只停用臨時成員 |
+
+- **相符檢查：** 已存在且 `id`、`code`、`name` 相符且 `status === "active"` 才沿用。
+- **不修改直接停止：** 同代碼但名稱不同（`tenant_name_mismatch`）、停用／暫停（`tenant_not_active`）、
+  多筆相符或 API 回傳其他 ID／代碼（`tenant_mismatch`）、建立失敗（`tenant_create_failed`）
+  都停止且不邀請成員到任何既有租戶。
+- **不寄信：** `TenantsService.create`（`apps/api/src/modules/platform-admin/tenants.service.ts:199-259,1166`）
+  只寫稽核紀錄（`auditNotificationService.recordAuditLog`），完全不寄信；由產品原始碼測試確認。
+
+### 工作流接線（`.github/workflows/live-document-acceptance.yml`）
+
+- **移除靜態跨租戶密鑰：** 不再讀取 `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`，
+  也不保留任何備用來源。`SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` 只由
+  `second-tenant-session.ts run --` 注入 `vitest` 子程序環境變數。
+- **工具版本與部署版本分離：** 正式模式（`live_target_origin != ''`）與獨立銀行檢查模式一樣
+  取出 `github.sha`（必須位於 `refs/remotes/origin/dev` 歷史中），讓共享 dev 上較早的
+  `publish/v2026.12.25.0`（`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`）也能用最新已審工具驗收。
+  受測版本仍由 `EXPECTED_RUNTIME_SHA=candidate_sha` 與每個回應的 `x-drts-candidate-sha` 綁定。
+  `run-status.json` 在正式模式分開記錄 `candidate_sha`（部署版本）、`workflow_sha`／`tool_sha`（工具版本）、
+  `checkout_target: "workflow_sha"`、`offline_tests_subject: "tool_version"`。
+- **包裝與收尾：** `harness` 步驟在正式模式用
+  `node --import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run -- "${vitest_cmd[@]}"`
+  包住 `vitest`，`tee` 留在外面；另加 `if: always() && github.event.inputs.live_target_origin != '' && steps.install.outcome == 'success'`
+  的 `second_tenant_cleanup` 步驟（無 `continue-on-error`）。`Record run status` 確認
+  `second_tenant_cleanup` 成功，且 `receipt.json` 與 `cleanup.json` 的 `cleanup.confirmed` 皆為 `true`
+  才允許整體 `passed`。
+- **專用 ID token：** 另行簽發 `id_token_second_tenant_api`（audience 為
+  `https://drts-dev-api-r6ykdme3wa-uc.a.run.app`）與 `id_token_second_tenant_admin`
+  （audience 為 `https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app`），不寫入 `GITHUB_ENV`。
+  兩者僅放進 `x-serverless-authorization` 給 Cloud Run IAM，不會送入 `x-drts-google-id-token`，
+  也不會觸發 `WORKLOAD_ASSERTION_REPLAYED`。
+- **時間上限：** `SECOND_TENANT_TIME_LIMIT_SECONDS=480`（8 分鐘），工作上限 `timeout-minutes: 45`。
+  總計：準備 ~4m + `MAX_WAIT_MS` 20m + 第二租戶準備 ~7m + 測試 8m + 收尾 ~4m = 43m ≤ 45m < 60m（Google ID token 效期）。
+- **去識別與上傳：** `.artifacts/shared-dev-second-tenant/receipt.json` 與 `cleanup.json`
+  納入 `Record run status` 去識別並與既有 7 份檔案一起上傳（共 9 份）。去識別規則涵蓋工作階段、
+  `drts_tenant_session=`／`drts_bank_console_session=`、JWT、ID token、信箱（含 `%40`／`%2B` 編碼）、
+  密碼（含 JSON 跳脫引號）與邀請連結／`ti_` token。
+- **依序執行與 `concurrency`：** 正式模式與 `shared-dev-password-journey.yml` 共用
+  `concurrency.group: shared-dev-password-journey`（`cancel-in-progress: false`）；其他模式維持
+  `live-document-acceptance-<candidate_sha || github.sha>`。
+  **因為共用測試信箱，以下流程必須依序執行，不可重疊：**
+  `shared-dev-password-journey.yml`、`live-invoice-mail-acceptance.yml`、
+  `live-mail-acceptance.yml`、`deploy-dev.yml` 與正式模式的 `live-document-acceptance.yml`。
+
+### 能否供 `SR-LIVE-INVOICE-MAIL-20261007` 沿用
+
+**結論：可以，已由 `SR-LIVE-INVOICE-MAIL-20261007-DEV-3` 接線（2026-12-25）。** 該流程的跨租戶檢查
+改用本程式 `run` 借出的 `tenant_viewer` 登入與同一個專用租戶。它不再需要人工提供第二租戶的編號或
+管理者，也不要求第二租戶有自己的帳單。與原本要求的差異、理由和限制見
+[SR-LIVE-INVOICE-MAIL-20261007.md](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md)
+的「跨租戶檢查改用流程自建的唯讀帳號」一節。該流程也使用 `shared-dev-password-journey` 群組，
+不會和本流程的正式模式同時執行。
+
+DEV-7 當時的結論是不能沿用，因為該流程只接受 UUID 格式的租戶編號，需要登記於 dev WIF 的
+`tenant_admin`，並要求第二租戶有可下載的帳單或合格行程。這三項要求都已移除。
+
+### DEV-7 離線檢查結果
+
+全部在開發用 VM 執行，未連線至共享 dev、未觸發工作流、未啟動服務／瀏覽器／Docker：
+
+| 檢查                                                                                                           | 結果                                                                  |
+| :------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
+| TDD 紅燈（修改前跑 DEV-7 測試）                                                                                | exit 1，存於 `.local/sr-live-doc-001-dev-7/01-tdd-red.log`            |
+| `second-tenant-session.test.ts`                                                                                | 110 通過，0 失敗，0 略過                                              |
+| 完整 9 檔（`second-tenant-session.test.ts` + `sr-live-doc-001/` unit 與 e2e）                                  | 490 通過，5 略過（僅五個正式案例），0 失敗                            |
+| 根目錄設定 scoped `tsc --noEmit`（4 個修改的 TS 檔）                                                           | exit 0，0 錯誤                                                        |
+| `eslint --max-warnings=0`（4 個修改的 TS 檔）                                                                  | exit 0                                                                |
+| `prettier --check`、YAML（`yaml.safe_load` + `js-yaml`）、`bash -n`、`py_compile`、`test_workflow_timeouts.py` | exit 0（33 個步驟全部通過）                                           |
+| 全庫搜尋 `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`                                                | 工作流與程式 0 筆（僅 `live-document-runner.test.ts` 的負向斷言字串） |
+
+### 接回位置（DEV-7）
+
+- 合併後將完整合併 SHA、正式模式 `--ref dev` 觸發指令與仍缺項目回報
+  `SR-LIVE-DOC-001` 與 `DOC-LIVE-RUNNER-UPGRADE-20261005`。
+- 詳見 [live-document-acceptance-runner.md](../system-remediation-20260906/live-document-acceptance-runner.md)
+  的 DEV-7 更新與觸發指令。

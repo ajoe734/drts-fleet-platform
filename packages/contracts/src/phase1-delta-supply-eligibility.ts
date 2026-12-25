@@ -5,8 +5,11 @@
 //   docs/02-architecture/phase1_delta_sd_supply_eligibility_mobile_reporting_20260619.md
 //   §2 Contracts 設計
 //
-// This module only declares the contract shapes. Service logic, command wiring,
-// and persistence are implemented by the downstream execution waves.
+// This module declares the contract shapes and the pure rules that several apps
+// must share. Service logic, command wiring, and persistence are implemented by
+// the downstream execution waves.
+
+import type { Phase1ServiceBucket } from "./index";
 
 // ---------------------------------------------------------------------------
 // §2.1 Supply Submission
@@ -37,6 +40,25 @@ export function isSupplyRenewalSubmissionType(
     typeof value === "string" &&
     (SUPPLY_RENEWAL_SUBMISSION_TYPES as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Service category that approving a submission writes to the official driver,
+ * vehicle and contract records. This is the only copy of the rule: approval and
+ * the review page's comparison must keep calling it so they cannot disagree.
+ */
+export function mapServiceProductCodesToBuckets(
+  serviceProductCodes: readonly string[],
+): Phase1ServiceBucket[] {
+  if (
+    serviceProductCodes.some((code) =>
+      /business|airport|premium|dispatch/i.test(code),
+    )
+  ) {
+    return ["business_dispatch"];
+  }
+
+  return ["standard_taxi"];
 }
 
 export type SupplySubmissionStatus =

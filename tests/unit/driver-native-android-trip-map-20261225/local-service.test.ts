@@ -1,0 +1,1325 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import {
+  createServer,
+  request as httpRequest,
+  type RequestListener,
+  type Server,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createDriverBearerClient, createPublicClient } from "@drts/api-client";
+import type {
+  DriverTaskRecord,
+  OwnedOrderRecord,
+  PlatformPresenceSummary,
+  UnifiedDriverTaskListResponse,
+} from "@drts/contracts";
+import {
+  buildDriverTripNavigationModel,
+  openDriverNavigation,
+} from "../../../apps/driver-app/lib/driver-navigation";
+
+interface RecordedEvent {
+  seq: number;
+  at: string;
+  scenario: string;
+  caller: string;
+  method: string;
+  host: string;
+  path: string;
+  status: number | null;
+  query?: Record<string, string>;
+  note?: Record<string, unknown>;
+}
+
+interface ParsedNavigationUri {
+  valid: boolean;
+  uri: string;
+  coordinate?: string;
+  latitude?: number;
+  longitude?: number;
+  mode?: string;
+  reason?: string;
+}
+
+interface SchemeCapture {
+  captured: boolean;
+  source: string;
+  action: string | null;
+  uri: string | null;
+  coordinate: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  mode: string | null;
+  handlerPackage: string | null;
+  reason?: string;
+}
+
+interface HierarchyReport {
+  format: string;
+  nodeCount: number;
+  hasMapAccessibilityNode: boolean;
+  mapAccessibilityLabel: string | null;
+  hasNativeMapClass: boolean;
+  hasMapComponent: boolean;
+  hasGoogleMapLabel: boolean;
+  hasAppleMapLabel: boolean;
+  hasNoMapPrompt: boolean;
+  mapBounds: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null;
+}
+
+interface ScenarioCheck {
+  scenario: string;
+  acceptance: string;
+  passed: boolean;
+  problems: string[];
+  sequence: Record<string, number | null>;
+}
+
+interface Receipt {
+  schemaVersion: number;
+  task: string;
+  parentTask: string;
+  baselineOriginDevSha: string;
+  requiredAncestors: readonly string[];
+  environment: string;
+  signing: { signed: boolean; playStoreSigning: boolean; easBuild: boolean };
+  simulated: string[];
+  hierarchies: {
+    noKey: HierarchyReport | null;
+    testKey: HierarchyReport | null;
+  };
+  notVerified: {
+    physicalDevice: string;
+    releaseSigning: string;
+    realGoogleMapsKey: string;
+    googleMapsTiles: string;
+    realGoogleMaps: string;
+  };
+  buildProblems: string[];
+  scenarios: Array<{
+    scenario: string;
+    screen: string;
+    server: string;
+    problems: string[];
+    passed: boolean;
+  }>;
+  passed: boolean;
+}
+
+interface LocalServiceInstance {
+  events: RecordedEvent[];
+  handlePublic: RequestListener;
+  handleControl: RequestListener;
+}
+
+interface NavigationTarget {
+  readonly key: string;
+  readonly stop: "pickup" | "dropoff";
+  readonly provider: "google" | "system";
+  readonly coordinate: string;
+  readonly expectedLat: number;
+  readonly expectedLng: number;
+}
+
+interface LocalServiceModule {
+  TASK_ID: string;
+  PARENT_TASK_ID: string;
+  BASELINE_ORIGIN_DEV_SHA: string;
+  REQUIRED_ANCESTOR_SHAS: readonly string[];
+  TEST_GOOGLE_MAPS_KEY: string;
+  TEST_NAV_RECEIVER_PACKAGE: string;
+  HOSTS: { api: string; googleNav: string };
+  API_HOSTS: readonly string[];
+  BROWSER_HOSTS: readonly string[];
+  ALL_HOSTS: readonly string[];
+  REFUSED_HOSTS: readonly string[];
+  EXPECTED_COORDINATES: { pickup: string; dropoff: string };
+  NAVIGATION_TARGETS: readonly NavigationTarget[];
+  SIM_DRIVER: {
+    driverId: string;
+    vehicleId: string;
+    registrationContact: string;
+    registrationCode: string;
+    bindingId: string;
+  };
+  FIXTURES: {
+    withCoords: {
+      taskId: string;
+      orderId: string;
+      orderNo: string;
+      pickup: { address: string; lat: number; lng: number };
+      dropoff: { address: string; lat: number; lng: number };
+    };
+    missingCoords: {
+      taskId: string;
+      orderId: string;
+      orderNo: string;
+      pickup: { address: string; lat: number | null; lng: number | null };
+      dropoff: { address: string; lat: number | null; lng: number | null };
+    };
+  };
+  SCENARIOS: Record<string, { acceptance: string }>;
+  parseAndroidNavigationUri(rawUri: string): ParsedNavigationUri;
+  parseSchemeIntentCapture(input?: {
+    receiverTsv?: string;
+    dumpsysText?: string;
+    handlerPackage?: string;
+  }): SchemeCapture;
+  inspectAndroidMapHierarchy(rawText: string): HierarchyReport;
+  createLocalService(options?: {
+    now?: () => Date;
+    waitMs?: number;
+  }): LocalServiceInstance;
+  checkScenario(
+    name: string,
+    events: RecordedEvent[],
+    options?: {
+      build?: Record<string, unknown>;
+      hierarchies?: {
+        noKey?: HierarchyReport | null;
+        testKey?: HierarchyReport | null;
+      };
+    },
+  ): ScenarioCheck;
+  buildReceipt(input: {
+    build: Record<string, unknown>;
+    ui?: Record<string, string>;
+    events?: RecordedEvent[];
+    hierarchies?: {
+      noKey?: HierarchyReport | null;
+      testKey?: HierarchyReport | null;
+    };
+  }): Receipt;
+}
+
+const ROOT = path.resolve(__dirname, "../../..");
+const readRepo = (relPath: string) =>
+  readFileSync(path.join(ROOT, relPath), "utf8");
+
+const localService = (await import(
+  "../../e2e/driver-native-android-trip-map/local-service.mjs" as string
+)) as LocalServiceModule;
+
+const iosLocalService = (await import(
+  "../../e2e/driver-native-ios-map/local-service.mjs" as string
+)) as {
+  FIXTURES: LocalServiceModule["FIXTURES"];
+  SIM_DRIVER: LocalServiceModule["SIM_DRIVER"];
+  REFUSED_HOSTS: readonly string[];
+};
+
+const {
+  ALL_HOSTS,
+  API_HOSTS,
+  BASELINE_ORIGIN_DEV_SHA,
+  BROWSER_HOSTS,
+  EXPECTED_COORDINATES,
+  FIXTURES,
+  HOSTS,
+  NAVIGATION_TARGETS,
+  PARENT_TASK_ID,
+  REFUSED_HOSTS,
+  REQUIRED_ANCESTOR_SHAS,
+  SCENARIOS,
+  SIM_DRIVER,
+  TASK_ID,
+  TEST_GOOGLE_MAPS_KEY,
+  TEST_NAV_RECEIVER_PACKAGE,
+  buildReceipt,
+  checkScenario,
+  createLocalService,
+  inspectAndroidMapHierarchy,
+  parseAndroidNavigationUri,
+  parseSchemeIntentCapture,
+} = localService;
+
+const NO_KEY_APK_SHA = "a".repeat(64);
+const TEST_KEY_APK_SHA = "b".repeat(64);
+
+const NO_KEY_HIERARCHY_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="" bounds="[0,0][1080,2400]">
+    <node index="0" text="行程地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,300][400,360]" />
+    <node index="1" text="請用下方按鈕開啟導航" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,370][700,430]" />
+    <node index="2" text="台北市信義區市府路 45 號（模擬上車點）" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,600][900,660]" />
+    <node index="3" text="25.033964, 121.564468" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,670][700,720]" />
+  </node>
+</hierarchy>`;
+
+const TEST_KEY_HIERARCHY_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="" bounds="[0,0][1080,2400]">
+    <node index="0" text="行程地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,300][400,360]" />
+    <node index="1" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[48,370][400,430]" />
+    <node index="2" text="" resource-id="" class="com.rnmaps.maps.MapView" content-desc="停靠點地圖" bounds="[48,450][1032,1170]" />
+  </node>
+</hierarchy>`;
+
+const NO_KEY_HIERARCHY = inspectAndroidMapHierarchy(NO_KEY_HIERARCHY_XML);
+const TEST_KEY_HIERARCHY = inspectAndroidMapHierarchy(TEST_KEY_HIERARCHY_XML);
+
+function makeBuild(overrides: Record<string, unknown> = {}) {
+  const base = {
+    commit: BASELINE_ORIGIN_DEV_SHA,
+    runId: "123456789",
+    runAttempt: "1",
+    runner: "ubuntu-24.04",
+    android: { release: "13", api: "33", fingerprint: "google/sdk" },
+    builds: {
+      noKey: {
+        googleMapsKeyEmpty: true,
+        manifestMetaDataLinked: true,
+        googleMapsKeyMode: "absent",
+        apkSha256: NO_KEY_APK_SHA,
+        bundleSha256: "c".repeat(64),
+      },
+      testKey: {
+        googleMapsKeyMode: "synthetic_test_key",
+        googleMapsKeyMatchesSynthetic: true,
+        manifestMetaDataLinked: true,
+        apkSha256: TEST_KEY_APK_SHA,
+        bundleSha256: "d".repeat(64),
+      },
+    },
+    googleNavigationPaths: {
+      preinstalledHandlerPresent: false,
+      webFallbackHandlerDisabledOrAbsent: true,
+    },
+    googleNavigationHandler: {
+      activePackage: TEST_NAV_RECEIVER_PACKAGE,
+      resolvedActivity: `${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity`,
+      testOnlyReceiverInstalled: true,
+      preinstalledHandlerPresent: false,
+    },
+  };
+  return { ...base, ...overrides };
+}
+
+function makeAllPassedUi(): Record<string, string> {
+  return Object.fromEntries(
+    Object.keys(SCENARIOS).map((name) => [name, "passed"]),
+  );
+}
+
+let servers: Server[] = [];
+let publicPort = 0;
+let controlPort = 0;
+let service: LocalServiceInstance;
+
+async function startServer(handler: RequestListener): Promise<number> {
+  const server = createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  return (server.address() as AddressInfo).port;
+}
+
+function sendRaw(
+  url: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    hostHeader?: string;
+  } = {},
+): Promise<{ status: number; text: string }> {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: publicPort,
+        method: options.method ?? "GET",
+        path: `${target.pathname}${target.search}`,
+        headers: {
+          ...options.headers,
+          Host: options.hostHeader ?? target.host,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end(options.body);
+  });
+}
+
+async function control(
+  actionPath: string,
+  body?: Record<string, unknown>,
+): Promise<unknown> {
+  const init: RequestInit = body
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    : { method: "GET" };
+  const res = await fetch(`http://127.0.0.1:${controlPort}${actionPath}`, init);
+  return res.json();
+}
+
+function makeApiFetch(hostHeader: string): typeof fetch {
+  return async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      new Headers(init.headers).forEach((value, key) => {
+        headers[key] = value;
+      });
+    }
+    const bodyText = typeof init?.body === "string" ? init.body : undefined;
+    const rawOpts: {
+      method: string;
+      headers: Record<string, string>;
+      body?: string;
+      hostHeader: string;
+    } = {
+      method: init?.method ?? "GET",
+      headers,
+      hostHeader,
+    };
+    if (bodyText !== undefined) rawOpts.body = bodyText;
+    const response = await sendRaw(rawUrl, rawOpts);
+    return new Response(response.text, {
+      status: response.status,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+}
+
+const originalFetch = globalThis.fetch;
+
+async function runFullHappyPath(): Promise<{
+  events: RecordedEvent[];
+  accessToken: string;
+}> {
+  const apiBase = `https://${HOSTS.api}`;
+  const routedFetch = makeApiFetch(HOSTS.api);
+  const publicClient = createPublicClient(apiBase);
+
+  try {
+    // Scenario 1: driver_register_and_open_trip
+    await control("/scenario/driver_register_and_open_trip");
+    globalThis.fetch = routedFetch;
+    const regResult = await publicClient.registerDriverDevice({
+      registrationContact: SIM_DRIVER.registrationContact,
+      registrationCode: SIM_DRIVER.registrationCode,
+      deviceId: "emulator-device-1",
+      deviceLabel: "Android Emulator",
+    });
+    const accessToken = regResult.accessToken;
+    const driverClient = createDriverBearerClient(apiBase, accessToken);
+
+    const tasks = await driverClient.listDriverTasksWithMeta();
+    const firstTask = tasks.items[0] as DriverTaskRecord;
+    expect(firstTask.taskId).toBe(FIXTURES.withCoords.taskId);
+    const views =
+      (await driverClient.listUnifiedDriverTasksWithMeta()) as UnifiedDriverTaskListResponse;
+    expect(views.items[0]?.taskId).toBe(FIXTURES.withCoords.taskId);
+    const order = (await driverClient.getDriverTaskOrder(
+      firstTask.taskId,
+    )) as OwnedOrderRecord;
+    expect(order.pickup.lat).toBe(FIXTURES.withCoords.pickup.lat);
+    const presence =
+      (await driverClient.getPlatformPresence()) as PlatformPresenceSummary;
+    expect(presence.driverId).toBe(SIM_DRIVER.driverId);
+    globalThis.fetch = originalFetch;
+
+    const model = buildDriverTripNavigationModel({ task: firstTask, order });
+    expect(model.hasPickupCoordinate).toBe(true);
+    expect(model.hasDropoffCoordinate).toBe(true);
+
+    // Scenario 2: no_key_trip_without_map
+    await control("/scenario/no_key_trip_without_map");
+    globalThis.fetch = routedFetch;
+    await driverClient.getDriverTaskOrder(FIXTURES.withCoords.taskId);
+    globalThis.fetch = originalFetch;
+    await control("/mark/no_key_addresses_and_coords_visible");
+
+    // Scenario 3: navigation_web_fallback_all_four (no google.navigation: handler)
+    await control("/scenario/navigation_web_fallback_all_four");
+    for (const target of NAVIGATION_TARGETS) {
+      await control(`/mark/tap_web_${target.key}`);
+      const stop =
+        target.stop === "pickup" ? model.stops.pickup : model.stops.dropoff;
+      const navResult = await openDriverNavigation({
+        stop,
+        provider: target.provider,
+        platform: "android",
+        linking: {
+          canOpenURL: async () => false,
+          openURL: async (url: string) => {
+            const parsed = new URL(url);
+            expect(parsed.host).toBe(HOSTS.googleNav);
+            const res = await sendRaw(url, { hostHeader: HOSTS.googleNav });
+            expect(res.status).toBe(200);
+          },
+        },
+      });
+      expect(navResult.status).toBe("opened");
+      if (navResult.status === "opened") {
+        expect(navResult.fallback).toBe(true);
+      }
+    }
+
+    // Scenario 4: navigation_scheme_handler_and_return_action
+    await control("/scenario/navigation_scheme_handler_and_return_action");
+    for (const target of NAVIGATION_TARGETS) {
+      await control(`/mark/tap_scheme_${target.key}`);
+      const stop =
+        target.stop === "pickup" ? model.stops.pickup : model.stops.dropoff;
+      let openedUri = "";
+      const navResult = await openDriverNavigation({
+        stop,
+        provider: target.provider,
+        platform: "android",
+        linking: {
+          canOpenURL: async (url: string) =>
+            url.startsWith("google.navigation:"),
+          openURL: async (url: string) => {
+            openedUri = url;
+          },
+        },
+      });
+      expect(navResult.status).toBe("opened");
+      if (navResult.status === "opened") {
+        expect(navResult.fallback).toBe(false);
+      }
+      const captured = parseSchemeIntentCapture({
+        receiverTsv: `android.intent.action.VIEW\t${openedUri}\n`,
+        handlerPackage: TEST_NAV_RECEIVER_PACKAGE,
+      });
+      expect(captured.captured).toBe(true);
+      await control("/observe/scheme_nav", {
+        ...captured,
+        stop: target.stop,
+        provider: target.provider,
+        resolvedActivity: `${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity`,
+      });
+    }
+    await control("/mark/returned_from_nav_tap_depart");
+    globalThis.fetch = routedFetch;
+    await driverClient.departTask(FIXTURES.withCoords.taskId, {
+      departedAt: "2026-12-25T01:00:00.000Z",
+    });
+    const afterReturnTasks = await driverClient.listDriverTasksWithMeta();
+    expect(afterReturnTasks.items[0]?.status).toBe("enroute_pickup");
+    globalThis.fetch = originalFetch;
+
+    // Scenario 5: trip_missing_coordinates
+    await control("/scenario/trip_missing_coordinates");
+    globalThis.fetch = routedFetch;
+    const missingTasks = await driverClient.listDriverTasksWithMeta();
+    const missingTask = missingTasks.items[0] as DriverTaskRecord;
+    expect(missingTask.taskId).toBe(FIXTURES.missingCoords.taskId);
+    const missingOrder = (await driverClient.getDriverTaskOrder(
+      missingTask.taskId,
+    )) as OwnedOrderRecord;
+    globalThis.fetch = originalFetch;
+    const missingModel = buildDriverTripNavigationModel({
+      task: missingTask,
+      order: missingOrder,
+    });
+    expect(missingModel.hasPickupCoordinate).toBe(false);
+    expect(missingModel.hasDropoffCoordinate).toBe(false);
+    await control("/mark/tap_missing_coords_depart");
+    globalThis.fetch = routedFetch;
+    await driverClient.departTask(FIXTURES.missingCoords.taskId, {
+      departedAt: "2026-12-25T02:00:00.000Z",
+    });
+    const afterMissingDepart = await driverClient.listDriverTasksWithMeta();
+    expect(afterMissingDepart.items[0]?.status).toBe("enroute_pickup");
+    globalThis.fetch = originalFetch;
+
+    // Scenario 6: test_key_shows_google_map
+    await control("/scenario/test_key_shows_google_map");
+    globalThis.fetch = routedFetch;
+    await driverClient.getDriverTaskOrder(FIXTURES.withCoords.taskId);
+    globalThis.fetch = originalFetch;
+
+    const events = (await control("/events")) as RecordedEvent[];
+    return { events, accessToken };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+beforeEach(async () => {
+  service = createLocalService({ waitMs: 500 });
+  publicPort = await startServer(service.handlePublic);
+  controlPort = await startServer(service.handleControl);
+});
+
+afterEach(async () => {
+  globalThis.fetch = originalFetch;
+  for (const server of servers) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  servers = [];
+});
+
+describe("metadata and shared fixtures", () => {
+  it("records task metadata, verified ancestors, host lists, and shared iOS fixtures", () => {
+    expect(TASK_ID).toBe(
+      "DRIVER-TRIP-NATIVE-MAP-AND-NAVIGATION-20261123-DEV-2",
+    );
+    expect(PARENT_TASK_ID).toBe(
+      "DRIVER-TRIP-NATIVE-MAP-AND-NAVIGATION-20261123",
+    );
+    expect(BASELINE_ORIGIN_DEV_SHA).toMatch(/^[0-9a-f]{40}$/);
+    expect(REQUIRED_ANCESTOR_SHAS).toEqual([
+      "897540401c6ec0c6f245bce4bf05b276bc19fa97",
+      "4e0fce4b9ed494d1f464df6245fc6531e2a43dd2",
+    ]);
+    expect(API_HOSTS).toEqual([HOSTS.api]);
+    expect(BROWSER_HOSTS).toEqual([HOSTS.googleNav]);
+    expect(ALL_HOSTS).toContain("api.driver-android-map.test");
+    expect(ALL_HOSTS).toContain("www.google.com");
+    expect(ALL_HOSTS).toContain("api.smarttransport.tw");
+    expect(ALL_HOSTS).toContain("drts-api-kdhu6wzufa-uc.a.run.app");
+    expect(TEST_GOOGLE_MAPS_KEY.startsWith("AIza")).toBe(false);
+    expect(FIXTURES).toEqual(iosLocalService.FIXTURES);
+    expect(SIM_DRIVER).toEqual(iosLocalService.SIM_DRIVER);
+    expect(REFUSED_HOSTS).toEqual(iosLocalService.REFUSED_HOSTS);
+    expect(EXPECTED_COORDINATES.pickup).toBe("25.033964,121.564468");
+    expect(EXPECTED_COORDINATES.dropoff).toBe("25.047924,121.517081");
+    expect(NAVIGATION_TARGETS).toHaveLength(4);
+  });
+});
+
+describe("end-to-end contract and navigation logic", () => {
+  it("passes all 6 scenarios with real @drts/api-client and driver-navigation", async () => {
+    const { events, accessToken } = await runFullHappyPath();
+    const receipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: TEST_KEY_HIERARCHY,
+      },
+    });
+
+    expect(receipt.passed).toBe(true);
+    expect(receipt.buildProblems).toEqual([]);
+    expect(receipt.signing).toMatchObject({
+      signed: false,
+      playStoreSigning: false,
+      easBuild: false,
+    });
+    expect(receipt.notVerified).toEqual({
+      physicalDevice: "unverified",
+      releaseSigning: "unverified",
+      realGoogleMapsKey: "unverified",
+      googleMapsTiles: "unverified",
+      realGoogleMaps: "unverified",
+    });
+    expect(
+      receipt.simulated.some((line) => line.includes("receiver APK")),
+    ).toBe(true);
+    // Ensure no secrets leak into events or receipt.
+    const serialized = JSON.stringify({ events, receipt });
+    expect(serialized).not.toContain(accessToken);
+    expect(serialized).not.toContain(SIM_DRIVER.registrationCode);
+    expect(serialized).not.toContain(SIM_DRIVER.registrationContact);
+  });
+
+  it("supports preinstalled google.navigation: handler mode without mentioning test receiver", async () => {
+    const { events } = await runFullHappyPath();
+    const receipt = buildReceipt({
+      build: makeBuild({
+        googleNavigationPaths: {
+          preinstalledHandlerPresent: true,
+          webFallbackHandlerDisabledOrAbsent: true,
+        },
+        googleNavigationHandler: {
+          activePackage: TEST_NAV_RECEIVER_PACKAGE,
+          resolvedActivity: `${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity`,
+          testOnlyReceiverInstalled: false,
+          preinstalledHandlerPresent: true,
+        },
+      }),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: TEST_KEY_HIERARCHY,
+      },
+    });
+    expect(receipt.passed).toBe(true);
+    expect(
+      receipt.simulated.some((line) => line.includes("receiver APK")),
+    ).toBe(false);
+  });
+
+  it("serves /_driver-browser-check as probe (not counted as /maps/dir/) and refuses unknown hosts outside setup", async () => {
+    await control("/scenario/prepare_browser");
+    const probe = await sendRaw(
+      `http://${HOSTS.googleNav}/_driver-browser-check`,
+      { hostHeader: HOSTS.googleNav },
+    );
+    expect(probe.status).toBe(200);
+    expect(probe.text).toContain("DRTS 模擬瀏覽器就緒（非 Google）");
+
+    await control("/scenario/no_key_trip_without_map");
+    const refused = await sendRaw("http://api.smarttransport.tw/health", {
+      hostHeader: "api.smarttransport.tw",
+    });
+    expect(refused.status).toBe(421);
+    const events = (await control("/events")) as RecordedEvent[];
+    expect(
+      events.find((e) => e.path === "/_driver-browser-check")?.caller,
+    ).toBe("probe");
+    expect(events.find((e) => e.host === "api.smarttransport.tw")?.caller).toBe(
+      "refused",
+    );
+  });
+});
+
+describe("negative tests (座標錯誤、少開一次、情境未執行、畫面與紀錄不符)", () => {
+  it("fails on wrong destination coordinate in web fallback (座標錯誤)", async () => {
+    const { events } = await runFullHappyPath();
+    const mutated = events.map((event) =>
+      event.scenario === "navigation_web_fallback_all_four" &&
+      event.caller === "browser" &&
+      event.path === "/maps/dir/" &&
+      event.query?.destination === EXPECTED_COORDINATES.dropoff
+        ? {
+            ...event,
+            query: {
+              ...event.query,
+              destination: "25.999999,121.999999",
+            },
+          }
+        : event,
+    );
+    const result = checkScenario("navigation_web_fallback_all_four", mutated, {
+      build: makeBuild(),
+    });
+    expect(result.passed).toBe(false);
+    expect(
+      result.problems.some((p) => p.includes("25.999999,121.999999")),
+    ).toBe(true);
+  });
+
+  it("fails on wrong coordinate in google.navigation: scheme observation (座標錯誤)", async () => {
+    const { events } = await runFullHappyPath();
+    const mutated = events.map((event) =>
+      event.scenario === "navigation_scheme_handler_and_return_action" &&
+      event.caller === "emulator" &&
+      event.note?.stop === "pickup" &&
+      event.note?.provider === "google"
+        ? {
+            ...event,
+            note: {
+              ...event.note,
+              uri: "google.navigation:q=25.000000,121.000000&mode=d",
+              coordinate: "25.000000,121.000000",
+            },
+          }
+        : event,
+    );
+    const result = checkScenario(
+      "navigation_scheme_handler_and_return_action",
+      mutated,
+      { build: makeBuild() },
+    );
+    expect(result.passed).toBe(false);
+    expect(
+      result.problems.some((p) => p.includes("25.000000,121.000000")),
+    ).toBe(true);
+  });
+
+  it("fails on redacted google.navigation:... URI in dumpsys", () => {
+    const captured = parseSchemeIntentCapture({
+      dumpsysText: `Intent { act=android.intent.action.VIEW dat=google.navigation:... cmp=${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity }`,
+      handlerPackage: TEST_NAV_RECEIVER_PACKAGE,
+    });
+    expect(captured.captured).toBe(false);
+    expect(captured.reason).toBe("redacted_or_empty_query");
+  });
+
+  it("fails when pickup_google web fallback misses one open even though pickup_system has the same coordinates (少開一次)", async () => {
+    const { events } = await runFullHappyPath();
+    // Drop only the FIRST web /maps/dir/ request (between tap_web_pickup_google and tap_web_pickup_system).
+    const firstWeb = events.find(
+      (event) =>
+        event.scenario === "navigation_web_fallback_all_four" &&
+        event.caller === "browser" &&
+        event.path === "/maps/dir/",
+    );
+    expect(firstWeb).toBeDefined();
+    const mutated = events.filter((event) => event.seq !== firstWeb?.seq);
+    const result = checkScenario("navigation_web_fallback_all_four", mutated, {
+      build: makeBuild(),
+    });
+    expect(result.passed).toBe(false);
+    expect(result.problems.some((p) => p.includes("pickup_google"))).toBe(true);
+    expect(result.problems.some((p) => p.includes("expected exactly 4"))).toBe(
+      true,
+    );
+  });
+
+  it("fails when google.navigation: scheme scenario misses one open (少開一次)", async () => {
+    const { events } = await runFullHappyPath();
+    const dropoffSys = events.find(
+      (event) =>
+        event.scenario === "navigation_scheme_handler_and_return_action" &&
+        event.caller === "emulator" &&
+        event.note?.stop === "dropoff" &&
+        event.note?.provider === "system",
+    );
+    expect(dropoffSys).toBeDefined();
+    const mutated = events.filter((event) => event.seq !== dropoffSys?.seq);
+    const result = checkScenario(
+      "navigation_scheme_handler_and_return_action",
+      mutated,
+      { build: makeBuild() },
+    );
+    expect(result.passed).toBe(false);
+    expect(result.problems.some((p) => p.includes("dropoff_system"))).toBe(
+      true,
+    );
+    expect(result.problems.some((p) => p.includes("expected exactly 4"))).toBe(
+      true,
+    );
+  });
+
+  it("fails when any scenario is not executed (情境未執行)", async () => {
+    const { events } = await runFullHappyPath();
+    const ui = makeAllPassedUi();
+    delete ui.test_key_shows_google_map;
+    const receipt = buildReceipt({
+      build: makeBuild(),
+      ui,
+      events,
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: TEST_KEY_HIERARCHY,
+      },
+    });
+    expect(receipt.passed).toBe(false);
+    const missing = receipt.scenarios.find(
+      (s) => s.scenario === "test_key_shows_google_map",
+    );
+    expect(missing?.screen).toBe("not_run");
+    expect(missing?.passed).toBe(false);
+  });
+
+  it("fails when events are empty even if all screens report passed (情境未執行)", () => {
+    const receipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events: [],
+      hierarchies: {
+        noKey: NO_KEY_HIERARCHY,
+        testKey: TEST_KEY_HIERARCHY,
+      },
+    });
+    expect(receipt.passed).toBe(false);
+    expect(receipt.scenarios.every((s) => s.server === "failed")).toBe(true);
+  });
+
+  it("fails on screen vs record mismatches (畫面與紀錄不符)", async () => {
+    const { events } = await runFullHappyPath();
+
+    // 1. Screen passed, server failed due to duplicate depart on missing-coords task.
+    const dupEvents: RecordedEvent[] = [
+      ...events,
+      {
+        seq: events.length + 10,
+        at: "2026-12-25T02:01:00.000Z",
+        scenario: "trip_missing_coordinates",
+        caller: "app",
+        method: "POST",
+        host: HOSTS.api,
+        path: `/api/driver/tasks/${FIXTURES.missingCoords.taskId}/depart`,
+        status: 409,
+        note: { authenticated: true, duplicate: true },
+      },
+    ];
+    expect(
+      buildReceipt({
+        build: makeBuild(),
+        ui: makeAllPassedUi(),
+        events: dupEvents,
+        hierarchies: { noKey: NO_KEY_HIERARCHY, testKey: TEST_KEY_HIERARCHY },
+      }).passed,
+    ).toBe(false);
+
+    // 2. Stray nav during missing-coords scenario.
+    const strayMissingEvents: RecordedEvent[] = [
+      ...events,
+      {
+        seq: events.length + 11,
+        at: "2026-12-25T02:02:00.000Z",
+        scenario: "trip_missing_coordinates",
+        caller: "browser",
+        method: "GET",
+        host: HOSTS.googleNav,
+        path: "/maps/dir/",
+        status: 200,
+        query: {
+          api: "1",
+          destination: EXPECTED_COORDINATES.pickup,
+          travelmode: "driving",
+        },
+      },
+    ];
+    expect(
+      checkScenario("trip_missing_coordinates", strayMissingEvents).passed,
+    ).toBe(false);
+
+    // 3. Stray web fallback during scheme scenario.
+    const strayWebEvents: RecordedEvent[] = [
+      ...events,
+      {
+        seq: events.length + 12,
+        at: "2026-12-25T01:02:00.000Z",
+        scenario: "navigation_scheme_handler_and_return_action",
+        caller: "browser",
+        method: "GET",
+        host: HOSTS.googleNav,
+        path: "/maps/dir/",
+        status: 200,
+        query: {
+          api: "1",
+          destination: EXPECTED_COORDINATES.pickup,
+          travelmode: "driving",
+        },
+      },
+    ];
+    expect(
+      checkScenario(
+        "navigation_scheme_handler_and_return_action",
+        strayWebEvents,
+        { build: makeBuild() },
+      ).passed,
+    ).toBe(false);
+
+    // 4. Refused host contacted outside setup.
+    const refusedEvents: RecordedEvent[] = [
+      ...events,
+      {
+        seq: events.length + 13,
+        at: "2026-12-25T01:03:00.000Z",
+        scenario: "no_key_trip_without_map",
+        caller: "refused",
+        method: "GET",
+        host: "api.smarttransport.tw",
+        path: "/health",
+        status: 421,
+      },
+    ];
+    const refusedReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: makeAllPassedUi(),
+      events: refusedEvents,
+      hierarchies: { noKey: NO_KEY_HIERARCHY, testKey: TEST_KEY_HIERARCHY },
+    });
+    expect(refusedReceipt.passed).toBe(false);
+    expect(
+      refusedReceipt.buildProblems.some((p) => p.includes("refused host")),
+    ).toBe(true);
+
+    // 5. Unexpected MapView in noKey hierarchy.
+    const badNoKey = inspectAndroidMapHierarchy(TEST_KEY_HIERARCHY_XML);
+    expect(
+      checkScenario("no_key_trip_without_map", events, {
+        build: makeBuild(),
+        hierarchies: { noKey: badNoKey },
+      }).passed,
+    ).toBe(false);
+
+    // 6. Missing Google Map label or MapView in testKey hierarchy.
+    const badTestKey = inspectAndroidMapHierarchy(NO_KEY_HIERARCHY_XML);
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: badTestKey },
+      }).passed,
+    ).toBe(false);
+
+    // 7. Identical APK SHA-256 hashes between noKey and testKey builds.
+    const sameShaReceipt = buildReceipt({
+      build: makeBuild({
+        builds: {
+          noKey: {
+            googleMapsKeyEmpty: true,
+            manifestMetaDataLinked: true,
+            googleMapsKeyMode: "absent",
+            apkSha256: NO_KEY_APK_SHA,
+          },
+          testKey: {
+            googleMapsKeyMode: "synthetic_test_key",
+            googleMapsKeyMatchesSynthetic: true,
+            manifestMetaDataLinked: true,
+            apkSha256: NO_KEY_APK_SHA,
+          },
+        },
+      }),
+      ui: makeAllPassedUi(),
+      events,
+      hierarchies: { noKey: NO_KEY_HIERARCHY, testKey: TEST_KEY_HIERARCHY },
+    });
+    expect(sameShaReceipt.passed).toBe(false);
+    expect(
+      sameShaReceipt.buildProblems.some((p) => p.includes("distinct")),
+    ).toBe(true);
+
+    // 8. Server passed, screen failed.
+    const uiFailed = makeAllPassedUi();
+    uiFailed.no_key_trip_without_map = "failed";
+    const screenFailedReceipt = buildReceipt({
+      build: makeBuild(),
+      ui: uiFailed,
+      events,
+      hierarchies: { noKey: NO_KEY_HIERARCHY, testKey: TEST_KEY_HIERARCHY },
+    });
+    expect(screenFailedReceipt.passed).toBe(false);
+    expect(
+      screenFailedReceipt.scenarios.find(
+        (s) => s.scenario === "no_key_trip_without_map",
+      )?.passed,
+    ).toBe(false);
+  });
+});
+
+describe("parseAndroidNavigationUri and parseSchemeIntentCapture", () => {
+  it("parses valid google.navigation URIs with comma and encoded comma", () => {
+    expect(
+      parseAndroidNavigationUri(
+        "google.navigation:q=25.033964,121.564468&mode=d",
+      ),
+    ).toEqual({
+      valid: true,
+      uri: "google.navigation:q=25.033964,121.564468&mode=d",
+      coordinate: "25.033964,121.564468",
+      latitude: 25.033964,
+      longitude: 121.564468,
+      mode: "d",
+    });
+    expect(
+      parseAndroidNavigationUri(
+        "google.navigation:q=25.047924%2C121.517081&mode=d",
+      ),
+    ).toMatchObject({
+      valid: true,
+      coordinate: "25.047924,121.517081",
+    });
+  });
+
+  it("rejects wrong mode, out-of-range coordinates, and non-google.navigation scheme", () => {
+    expect(
+      parseAndroidNavigationUri(
+        "google.navigation:q=25.033964,121.564468&mode=w",
+      ).valid,
+    ).toBe(false);
+    expect(
+      parseAndroidNavigationUri("google.navigation:q=95.0,121.5&mode=d").valid,
+    ).toBe(false);
+    expect(
+      parseAndroidNavigationUri("https://www.google.com/maps/dir/?api=1").valid,
+    ).toBe(false);
+  });
+
+  it("extracts valid intent from dumpsys matching handler package and rejects wrong package", () => {
+    const dumpsys = `
+      ActivityRecord{abc u0 ${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity t10}
+      Intent { act=android.intent.action.VIEW dat=google.navigation:q=25.047924,121.517081&mode=d cmp=${TEST_NAV_RECEIVER_PACKAGE}/.NavReceiverActivity }
+    `;
+    expect(
+      parseSchemeIntentCapture({
+        dumpsysText: dumpsys,
+        handlerPackage: TEST_NAV_RECEIVER_PACKAGE,
+      }),
+    ).toMatchObject({
+      captured: true,
+      source: "dumpsys_activity",
+      coordinate: "25.047924,121.517081",
+    });
+    expect(
+      parseSchemeIntentCapture({
+        dumpsysText: dumpsys,
+        handlerPackage: "com.other.unrelated.app",
+      }).captured,
+    ).toBe(false);
+  });
+});
+
+describe("inspectAndroidMapHierarchy", () => {
+  it("supports uiautomator XML and Maestro JSON and fails closed on empty/corrupt input", () => {
+    expect(NO_KEY_HIERARCHY).toMatchObject({
+      format: "uiautomator_xml",
+      hasMapComponent: false,
+      hasGoogleMapLabel: false,
+      hasAppleMapLabel: false,
+      hasNoMapPrompt: true,
+      mapBounds: null,
+    });
+    expect(TEST_KEY_HIERARCHY).toMatchObject({
+      format: "uiautomator_xml",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      hasNativeMapClass: true,
+      hasGoogleMapLabel: true,
+      hasAppleMapLabel: false,
+      hasNoMapPrompt: false,
+      mapBounds: { left: 48, top: 450, right: 1032, bottom: 1170 },
+    });
+
+    const jsonTree = JSON.stringify({
+      attributes: { text: "", bounds: "[0,0][1080,2400]" },
+      children: [
+        { attributes: { text: "Google 地圖", bounds: "[48,370][400,430]" } },
+        {
+          attributes: {
+            accessibilityText: "停靠點地圖",
+            bounds: "[48,450][1032,1170]",
+          },
+        },
+      ],
+    });
+    expect(inspectAndroidMapHierarchy(jsonTree)).toMatchObject({
+      format: "maestro_json",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      hasGoogleMapLabel: true,
+    });
+
+    const jsonWithPreamble = `Checking device status...\n${jsonTree}`;
+    expect(inspectAndroidMapHierarchy(jsonWithPreamble)).toMatchObject({
+      format: "maestro_json",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      hasGoogleMapLabel: true,
+    });
+    expect(
+      inspectAndroidMapHierarchy("Checking device status...\n{not json"),
+    ).toMatchObject({
+      format: "invalid_json",
+      nodeCount: 0,
+      hasMapComponent: false,
+    });
+
+    expect(inspectAndroidMapHierarchy("")).toMatchObject({
+      nodeCount: 0,
+      hasMapComponent: false,
+    });
+    expect(inspectAndroidMapHierarchy("{not json")).toMatchObject({
+      format: "invalid_json",
+      nodeCount: 0,
+      hasMapComponent: false,
+    });
+  });
+
+  it("accepts Android Google Maps SDK Google Map accessibility node and rejects TextView spoofing", async () => {
+    const { events } = await runFullHappyPath();
+
+    const sdkMaestroJson = JSON.stringify({
+      attributes: { class: "android.widget.FrameLayout", bounds: "[0,0][1080,2400]" },
+      children: [
+        {
+          attributes: {
+            class: "android.widget.TextView",
+            text: "Google 地圖",
+            bounds: "[126,835][954,877]",
+          },
+        },
+        {
+          attributes: {
+            class: "android.widget.FrameLayout",
+            bounds: "[126,904][954,1534]",
+          },
+          children: [
+            {
+              attributes: {
+                class: "android.view.View",
+                text: "",
+                accessibilityText: "Google Map",
+                bounds: "[126,904][954,1534]",
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const sdkJsonReport = inspectAndroidMapHierarchy(sdkMaestroJson);
+    expect(sdkJsonReport).toMatchObject({
+      format: "maestro_json",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      mapAccessibilityLabel: "Google Map",
+      hasGoogleMapLabel: true,
+      mapBounds: { left: 126, top: 904, right: 954, bottom: 1534 },
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: sdkJsonReport },
+      }).passed,
+    ).toBe(true);
+
+    const sdkXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="" bounds="[0,0][1080,2400]">
+    <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+    <node index="1" text="" resource-id="" class="android.view.View" content-desc="Google Map" bounds="[126,904][954,1534]" />
+  </node>
+</hierarchy>`;
+    const sdkXmlReport = inspectAndroidMapHierarchy(sdkXml);
+    expect(sdkXmlReport).toMatchObject({
+      format: "uiautomator_xml",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      mapAccessibilityLabel: "Google Map",
+      hasGoogleMapLabel: true,
+      mapBounds: { left: 126, top: 904, right: 954, bottom: 1534 },
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: sdkXmlReport },
+      }).passed,
+    ).toBe(true);
+
+    // Label only (no map view) must fail test_key_shows_google_map.
+    const labelOnlyXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+</hierarchy>`;
+    const labelOnlyReport = inspectAndroidMapHierarchy(labelOnlyXml);
+    expect(labelOnlyReport.hasMapComponent).toBe(false);
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: labelOnlyReport },
+      }).passed,
+    ).toBe(false);
+
+    // TextView with text="Google Map" or content-desc="Google Map" must NOT satisfy map node.
+    const textSpoofXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+  <node index="1" text="Google Map" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,904][954,1534]" />
+</hierarchy>`;
+    const textSpoofReport = inspectAndroidMapHierarchy(textSpoofXml);
+    expect(textSpoofReport).toMatchObject({
+      hasMapAccessibilityNode: false,
+      mapAccessibilityLabel: null,
+      hasMapComponent: false,
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: textSpoofReport },
+      }).passed,
+    ).toBe(false);
+
+    const contentDescSpoofXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+  <node index="1" text="" resource-id="" class="android.widget.TextView" content-desc="Google Map" bounds="[126,904][954,1534]" />
+</hierarchy>`;
+    const contentDescSpoofReport =
+      inspectAndroidMapHierarchy(contentDescSpoofXml);
+    expect(contentDescSpoofReport).toMatchObject({
+      hasMapAccessibilityNode: false,
+      mapAccessibilityLabel: null,
+      hasMapComponent: false,
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: contentDescSpoofReport },
+      }).passed,
+    ).toBe(false);
+
+    // no_key_trip_without_map must fail if a Google Map android.view.View appears.
+    expect(
+      checkScenario("no_key_trip_without_map", events, {
+        build: makeBuild(),
+        hierarchies: { noKey: sdkXmlReport },
+      }).passed,
+    ).toBe(false);
+  });
+});
+
+describe("structural guardrails for workflow, script, flow, and README", () => {
+  const workflowRel = ".github/workflows/driver-android-trip-map-emulator.yml";
+  const scriptRel = "tests/e2e/driver-native-android-trip-map/run-emulator.sh";
+  const flowRel = "tests/e2e/driver-native-android-trip-map/trip-map-flow.yaml";
+  const readmeRel = "tests/e2e/driver-native-android-trip-map/README.md";
+
+  it("checks syntax and key invariants when files are present", () => {
+    if (existsSync(path.join(ROOT, scriptRel))) {
+      execFileSync("bash", ["-n", scriptRel], { cwd: ROOT });
+      const script = readRepo(scriptRel);
+      const nonCommentScript = script
+        .split("\n")
+        .filter((line) => !line.trimStart().startsWith("#"))
+        .join("\n");
+      expect(script).toContain("pax-native-android-return/run-emulator.sh");
+      expect(nonCommentScript).not.toContain("expo prebuild");
+      expect(script).toContain("AIza*");
+      expect(script).toContain("check_host_names()");
+      expect(script).toContain("pidof zygote64");
+      expect(script).toContain("PPid:");
+      expect(script).toContain(
+        'cmp \\"\\$seen/hosts\\" \\"$PHONE_FILES/hosts\\"',
+      );
+      expect(script).toContain("app-no-key.apk");
+      expect(script).toContain("app-test-key.apk");
+      expect(script).toContain("inspect-resources.txt");
+      expect(script).toContain("inspect-manifest.txt");
+      expect(script).not.toContain('node - "$resources"');
+    }
+    if (existsSync(path.join(ROOT, workflowRel))) {
+      const workflow = readRepo(workflowRel);
+      expect(workflow).toContain("!github.event.repository.private");
+      expect(workflow).toContain("contents: read");
+      expect(workflow).toContain("ubuntu-24.04");
+      expect(workflow).not.toMatch(/uses:\s+[^@\s]+@v\d+/);
+    }
+    if (existsSync(path.join(ROOT, flowRel))) {
+      const flow = readRepo(flowRel);
+      expect(flow).toContain("用 Google 導航到上車點");
+      expect(flow).toContain("用系統導航到上車點");
+      expect(flow).toContain("用 Google 導航到下車點");
+      expect(flow).toContain("用系統導航到下車點");
+      expect(flow).toContain(".*Google 導航.*");
+      expect(flow).toContain(".*系統導航.*");
+      expect(flow).toContain("Google Map|停靠點地圖");
+      expect(flow).toContain("assertNotVisible: Google Map");
+    }
+    if (existsSync(path.join(ROOT, readmeRel))) {
+      const readme = readRepo(readmeRel);
+      expect(readme).toContain(PARENT_TASK_ID);
+      expect(readme).toContain(BASELINE_ORIGIN_DEV_SHA);
+      expect(readme).toContain("unverified");
+    }
+  });
+});

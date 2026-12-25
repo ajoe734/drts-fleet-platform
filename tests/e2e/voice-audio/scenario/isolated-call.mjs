@@ -6,7 +6,17 @@ import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { createCallSource, createRunClock } from "./call-source.mjs";
 import { formalReply } from "./formal-wire.mjs";
-import { formalHandoff, seatCall } from "./isolated-seat.mjs";
+import { formalHandoff, nativeBoundary, seatCall } from "./isolated-seat.mjs";
+import {
+  BYE_FIELDS,
+  RTP_FIELDS,
+  byesOf,
+  decodeUlaw,
+  isLoud,
+  reportCall,
+  rtpOf,
+  tone,
+} from "./seat-audio.mjs";
 import { indexPlaybackAssets } from "./timeline.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
 import { executeAndVerifyCase } from "./verification.mjs";
@@ -16,9 +26,10 @@ import { executeAndVerifyCase } from "./verification.mjs";
 // replies are stand-ins written below. This proves the SIP, bridge, RTP,
 // playback and hangup wiring. It is not a provider call and not a case pass.
 //
-// Exit 0: every call did what is expected and the formal handoff reached its
-// media ACK. Exit 3: the calls are fine and the formal handoff did not. Any
-// other status: a call failed.
+// Exit 0: every call did what is expected, both formal handoffs reached their
+// media ACK, and the caller and the seat UA then heard each other. Exit 3: the
+// calls are fine and a formal handoff did not reach it. Any other status: a
+// call failed.
 
 const PBX = "127.0.0.1:18088";
 const APP = "media-spike";
@@ -26,7 +37,10 @@ const LINE = "http://voice-api.stand-in/api/callcenter/voice";
 const SESSION = "stand-in";
 const CALLER_RTP = 16000;
 const SEAT_SIP = 15071;
+const SIP_PORTS = { pbx: 15060, caller: 15061, seat: SEAT_SIP };
+const RTP_PORTS = { caller: CALLER_RTP, seat: 16004 };
 const PROGRESS_MS = 3000;
+const TWO_WAY_STEP = "evt_h08_two_way"; // VA-H08 stops here, whatever is heard.
 const assert = (condition, message) => {
   if (!condition) throw new Error(message);
 };
@@ -46,30 +60,16 @@ const { playbackAssets } = await validateCorpus(
 );
 const playbackIndex = indexPlaybackAssets(playbackAssets);
 const hashId = createCorrelationHasher(randomBytes(32));
+// What the caller says to the seat. No step of VA-H08 plays this clip.
+const { transcoded: talk } = playbackAssets.find(
+  ({ turn_id }) => turn_id === "utt_c04_01",
+);
+const talkClip = {
+  sha256: talk.sha256,
+  ms: talk.duration_ms,
+  pcm: decodeUlaw(readFileSync(new URL(talk.location, assetRoot))),
+};
 
-// ---- G.711 mu-law tones and levels ----------------------------------------
-
-function toUlaw(sample) {
-  const biased = Math.min(Math.abs(sample), 32635) + 132;
-  const exponent = 31 - Math.clz32(biased) - 7;
-  const mantissa = (biased >> (exponent + 3)) & 15;
-  return ~((sample < 0 ? 128 : 0) | (exponent << 4) | mantissa) & 255;
-}
-function fromUlaw(byte) {
-  const code = ~byte & 255;
-  const magnitude = (((code & 15) << 3) + 132) << ((code >> 4) & 7);
-  return code & 128 ? 132 - magnitude : magnitude - 132;
-}
-const tone = (hz, ms) =>
-  Buffer.from(
-    Array.from({ length: ms * 8 }, (_, i) =>
-      toUlaw(Math.round(9000 * Math.sin((2 * Math.PI * hz * i) / 8000))),
-    ),
-  );
-const isLoud = (ulaw) =>
-  Math.sqrt(
-    ulaw.reduce((sum, byte) => sum + fromUlaw(byte) ** 2, 0) / ulaw.length,
-  ) >= 300;
 // Zero crossings are enough to tell the two prompt tones apart.
 function pitch(wavPath) {
   const pcm = readFileSync(wavPath).subarray(44);
@@ -97,6 +97,19 @@ async function ari(method, path, query = {}) {
   );
   const text = await response.text();
   return text ? JSON.parse(text) : null;
+}
+/** What the PBX still holds once it has had time to let go of a call. */
+async function remains() {
+  const deadline = AbortSignal.timeout(5000);
+  for (;;) {
+    const [channels, bridges] = await Promise.all([
+      ari("GET", "channels"),
+      ari("GET", "bridges"),
+    ]);
+    const left = { channels: channels.length, bridges: bridges.length };
+    if (left.channels + left.bridges === 0 || deadline.aborted) return left;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 const opened = (socket) =>
   new Promise((resolve, reject) => {
@@ -128,7 +141,7 @@ function createListener(onCallerSpeechEnded) {
 
 /**
  * Answers one call and carries both directions of its assistant audio. Only
- * the first seven calls use it. The formal handoff has no such stand-in: the
+ * the first seven calls use it. A formal handoff has no such stand-in: the
  * Worker's PbxGateway answers it (see formalHandoff in isolated-seat.mjs).
  */
 async function createPeer(onEvent, onCallerSpeechEnded) {
@@ -226,7 +239,8 @@ function captured(file, decodeAs, filter, fields) {
   const rows = execFileSync(
     "tshark",
     [
-      ...["-r", file, "-d", decodeAs, "-Y", filter, "-T", "fields"],
+      ...["-r", file, "-Y", filter, "-T", "fields"],
+      ...[decodeAs].flat().flatMap((port) => ["-d", port]),
       ...fields.flatMap((field) => ["-e", field]),
     ],
     {
@@ -247,6 +261,28 @@ const seatSip = (file) =>
     "sip.Method",
     "sip.Status-Code",
   ]).map(([method, status]) => method || status);
+
+/** What the PBX and both UAs sent each other in a formal call. */
+function talkOnTheWire(file, toRunMs) {
+  const sip = Object.values(SIP_PORTS).map((port) => `udp.port==${port},sip`);
+  return {
+    rtp: rtpOf(
+      captured(
+        file,
+        "udp.port==16000-16019,rtp",
+        `rtp.p_type==0 && (udp.port==${RTP_PORTS.caller} || udp.port==${RTP_PORTS.seat})`,
+        RTP_FIELDS,
+      ),
+      RTP_PORTS,
+      toRunMs,
+    ),
+    byes: byesOf(
+      captured(file, sip, 'sip.CSeq.method=="BYE"', BYE_FIELDS),
+      SIP_PORTS,
+      toRunMs,
+    ),
+  };
+}
 
 /** When each side began to be loud again after at least 300 ms of quiet. */
 function speechOnTheWire(file) {
@@ -277,6 +313,7 @@ async function call(name, caseId, script) {
   mkdirSync(directory, { mode: 0o700 });
   const stopCapture = await startCapture(join(directory, "call.pcap"));
   const clock = createRunClock();
+  const startedAt = Date.now() - clock.now(); // The capture has epoch time.
   let line;
   let peer;
   const ua = createUaCaller({
@@ -285,6 +322,8 @@ async function call(name, caseId, script) {
     assetRoot,
     clock,
     onFrame(frame) {
+      // What follows the ACK is no part of the case. The script keeps it apart.
+      if (script.overheard?.(frame)) return;
       line.observeUa(frame);
       if (frame.type === "speech_ended") script.heard?.(frame.id, peer, api);
     },
@@ -322,6 +361,7 @@ async function call(name, caseId, script) {
   peer = await (script.createPeer
     ? script.createPeer({
         app: APP,
+        directory,
         ariConfig: {
           baseUrl: `http://${PBX}`,
           ariUsername: APP,
@@ -379,15 +419,29 @@ async function call(name, caseId, script) {
     });
     const { execution: result, verification } = await done;
     await ua.spoken();
-    let seat = await script.finish?.();
+    let seat = await script.finish?.(ua, talkClip);
     ua.hangup();
     const exit = await ua.exited;
     assert(exit.code === 0, `${name}: the UA failed: ${exit.stderr}`);
     await left;
     // What the caller's hangup left to clean up is the Worker's to clean.
     if (script.closed) seat = await script.closed(seat);
+    // The Worker still runs, so this is what it cleaned up for this one call.
+    const remaining = seat?.talk && (await remains());
     await stopCapture();
     const pcap = join(directory, "call.pcap");
+    const twoWay =
+      seat?.talk &&
+      reportCall({
+        first: script.first,
+        seat,
+        attempt: script.attempt(),
+        recording: line.recording(),
+        hashId,
+        clip: talkClip,
+        ...talkOnTheWire(pcap, (epochMs) => epochMs - startedAt),
+        remaining,
+      });
     const { packets, starts } = speechOnTheWire(pcap);
     const [answeredAt] = starts.caller;
     const askedAt = starts.assistant.findLast((at) => at < answeredAt);
@@ -411,6 +465,7 @@ async function call(name, caseId, script) {
       caller_after_assistant_ms: Math.round((answeredAt - askedAt) * 10) / 10,
       ...(seat && {
         seat: { ...seat, sip: seatSip(pcap) },
+        ...(twoWay && { two_way: twoWay }),
         handoff: {
           passed: verification.handoff.passed,
           observed_state: verification.handoff.observedState,
@@ -520,12 +575,20 @@ const calls = [
   await call("seat-answers", "VA-H08", seatCall("connected")),
   await call("seat-does-not-answer", "VA-H08", seatCall("no_answer")),
   await call("handoff-withdrawn", "VA-H08", seatCall("withdrawn")),
-  // The formal PbxGateway and handoff Worker admit, bridge and transfer this
-  // call. This one decides the exit status.
+  // The formal PbxGateway and handoff Worker admit, bridge and transfer these
+  // calls. They decide the exit status. The caller hangs up the first one.
   await call("formal-handoff", "VA-H08", formalHandoff()),
+  await call(
+    "formal-handoff-seat-hangs-up",
+    "VA-H08",
+    formalHandoff(nativeBoundary(), { first: "seat" }),
+  ),
 ];
-const formal = calls.at(-1);
-const formalReached = formal.seat.missing === null && formal.handoff.passed;
+const formalCalls = calls.slice(-2);
+const [formal] = formalCalls;
+const reachedAck = ({ seat, handoff }) =>
+  seat.missing === null && handoff.passed;
+const formalReached = formalCalls.every(reachedAck);
 
 writeFileSync(
   join(evidence, "summary.json"),
@@ -536,13 +599,39 @@ writeFileSync(
       live_provider_calls: 0,
       human_agents: 0,
       formal_handoff: {
-        status: formalReached ? "media_ack_observed" : "blocked",
+        status: reachedAck(formal) ? "media_ack_observed" : "blocked",
         reached: formal.seat.reached,
         missing: formal.seat.missing,
         dial_status: formal.seat.dial_status,
         ari_event_connections: formal.seat.ari_event_connections,
         cleanup: formal.seat.cleanup,
         seat_sip: formal.seat.sip,
+      },
+      // Heard by a seat UA behind a stand-in Voice API. It is no D3 evidence,
+      // and it does not finish VA-H08.
+      two_way_audio: {
+        seat: "simulator",
+        voice_api: "stand_in",
+        human_agents: 0,
+        case_completed: false,
+        unsupported_step: TWO_WAY_STEP,
+        calls: formalCalls.map(({ name, two_way: report }) => ({
+          name,
+          passed: report?.passed ?? false,
+          reasons: report
+            ? [
+                ...report.audio.reasons,
+                ...report.connection_reasons,
+                ...report.hangup.reasons,
+              ]
+            : ["no_media_ack"],
+          seat_recording_sha256:
+            report?.audio.seat_heard.recording_sha256 ?? null,
+          caller_recording_sha256:
+            report?.audio.caller_heard.recording_sha256 ?? null,
+          callerToAgentPackets: report?.audio.callerToAgentPackets ?? 0,
+          agentToCallerPackets: report?.audio.agentToCallerPackets ?? 0,
+        })),
       },
       calls,
     },
@@ -595,12 +684,13 @@ console.log(`Barge-in on the wire after ${wireMs} ms, R05 after ${overMs} ms`);
 
 // One application name has one event connection, and it is the Worker's. A
 // second one would have replaced it. The Worker leaves nothing of its own.
-assert(
-  formal.seat.ari_event_connections === 1 &&
-    formal.seat.unexpected_requests.length === 0 &&
-    formal.seat.cleanup.left_behind.length === 0,
-  `formal-handoff: ${JSON.stringify(formal.seat)}`,
-);
+for (const { name, seat } of formalCalls)
+  assert(
+    seat.ari_event_connections === 1 &&
+      seat.unexpected_requests.length === 0 &&
+      seat.cleanup.left_behind.length === 0,
+    `${name}: ${JSON.stringify(seat)}`,
+  );
 // A seat that answered is not connected: nobody reported the media ACK.
 for (const [{ name, seat, handoff }, state, reasons, sip, connected] of [
   [
@@ -628,9 +718,30 @@ assert(
 console.log(
   "Seat UA by single originate (UA and observation only): answered, unanswered and withdrawn as expected",
 );
-if (!formalReached) {
-  console.log(
-    `Formal handoff BLOCKED before ${formal.seat.missing}. Reached: ${formal.seat.reached.join(", ") || "nothing"}`,
+for (const item of formalCalls.filter(reachedAck)) {
+  const { name, two_way: report, seat, reason, gaps } = item;
+  // Both heard each other, and the case still stops before its two-way step:
+  // that one needs a person at the seat and the agent's screen.
+  assert(
+    reason === "unsupported_event_ref" && gaps[0]?.event_ref === TWO_WAY_STEP,
+    `${name}: ${reason} ${JSON.stringify(gaps)}`,
   );
+  assert(
+    report?.passed &&
+      seat.exit.code === 0 &&
+      seat.talk.caller_still_there &&
+      seat.talk.caller_played.map(({ sha256 }) => sha256).join() ===
+        talkClip.sha256,
+    `${name}: ${JSON.stringify({ report, talk: seat.talk })}`,
+  );
+  console.log(
+    `${name}: caller to seat ${report.audio.callerToAgentPackets} packets, seat to caller ${report.audio.agentToCallerPackets}, ${report.first_to_hang_up} hung up first`,
+  );
+}
+if (!formalReached) {
+  for (const { name, seat } of formalCalls.filter((item) => !reachedAck(item)))
+    console.log(
+      `${name} BLOCKED before ${seat.missing}. Reached: ${seat.reached.join(", ") || "nothing"}`,
+    );
   process.exitCode = 3;
 }

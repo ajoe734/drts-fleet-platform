@@ -17,24 +17,43 @@ NON_PRODUCT_PREFIXES = (
 
 # Product paths that none of ci-integ's five E2E jobs reads. A diff made only
 # of these (plus non-product paths) keeps every other product check: lint,
-# typecheck, build, integration, and the root unit suite that runs the
-# *.test.ts files in these same directories.
+# typecheck, build, integration, and the unit suites that run the *.test.ts
+# files in these same directories.
 #
 # On 2026-12-14, 58 of the 127 PR runs that started the E2E jobs changed
 # nothing else, and their E2E jobs held 4,273 of that day's 19,450 runner
-# minutes.
+# minutes. On 2026-12-25 the workflow, API test, native device, PSP and voice
+# entries were added for the same reason.
+#
+# Playwright configs, and test directories not listed here, keep the E2E jobs.
 E2E_INERT_PREFIXES = (
+    ".github/workflows/",
+    "apps/api/tests/",
     "support/unblock/",
+    "tests/d2/voice-customer-service/",
+    "tests/e2e/driver-native-",
+    "tests/e2e/pax-native-",
+    "tests/e2e/pax-psp-sandbox/",
+    "tests/e2e/shared-dev-second-tenant/",
     "tests/e2e/system-remediation/",
     "tests/e2e/voice-audio/",
+    "tests/fixtures/voice-audio-e2e/",
     "tests/integration/",
     "tests/unit/",
 )
 
-# Exceptions inside the prefixes above: the E2E jobs do read these.
+# The two workflows that decide what a PR runs always get the full check.
+CI_WORKFLOWS = (".github/workflows/ci-integ.yml", ".github/workflows/ci.yml")
+
+# Exceptions inside the prefixes above: the E2E jobs read these, or they start
+# a web app whose TypeScript project includes a test that imports them.
 # test_classify_change_scope.py follows the references from the E2E jobs and
 # fails, naming the missing entry, when this list falls behind.
 E2E_CONSUMED_PREFIXES = (
+    ".github/workflows/deploy-prod.yml",
+    ".github/workflows/deploy-staging.yml",
+    ".github/workflows/shared-dev-password-journey.yml",
+    "apps/api/tests/integration/voice-order-fixture.ts",
     "tests/e2e/system-remediation/sr-driver-web-001/",
     "tests/e2e/system-remediation/sr-partner-notify-qa-20260917/",
     "tests/e2e/system-remediation/sr-qa-tenant-001/",
@@ -52,6 +71,7 @@ E2E_CONSUMED_PREFIXES = (
     "tests/unit/sr-prod-full-surface-rail-20261012/",
     "tests/unit/staging-release-rail-20261130/",
     "tests/unit/system-remediation/sr-qa-dispatch-001/",
+    "tests/unit/system-remediation/sr-wire-001/ui-module-loader.ts",
 )
 
 
@@ -71,7 +91,7 @@ def is_orchestrator_path(path: str) -> bool:
 
 def is_e2e_inert_path(path: str) -> bool:
     normalized = path.strip().removeprefix("./")
-    if normalized.startswith(E2E_CONSUMED_PREFIXES):
+    if normalized in CI_WORKFLOWS or normalized.startswith(E2E_CONSUMED_PREFIXES):
         return False
     return normalized.startswith(E2E_INERT_PREFIXES)
 

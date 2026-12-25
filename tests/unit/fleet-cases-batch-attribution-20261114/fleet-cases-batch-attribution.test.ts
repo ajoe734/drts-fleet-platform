@@ -219,6 +219,7 @@ describe("prepareOrderAction prepares each service bucket's supply once per batc
         }),
       },
       regulatoryRegistryService: { prepareDispatchSupply },
+      pendingWorkflowWrites: new Set<Promise<void>>(),
       orders: [],
       dispatchJobs: [],
       dispatchAttempts: [],

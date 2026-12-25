@@ -179,9 +179,17 @@ describe("SR-TENANT-LOGIN-001: tenant login callback + error recovery", () => {
       params: Promise.resolve({ auth: ["tenant", "callback"] }),
     });
 
-    expect(replayResponse.status).toBe(400);
-    const replayData = await replayResponse.json();
-    expect(replayData.error).toBe("AUTH_SESSION_EXCHANGE_DENIED");
+    expect(replayResponse.status).toBe(307);
+    expect(replayResponse.headers.get("location")).toBe(
+      `${origin}/login?error=AUTH_STATE_EXPIRED`,
+    );
+    expect(
+      replayResponse.headers
+        .getSetCookie()
+        .some((c) => c.startsWith(`${TENANT_SESSION_COOKIE_NAME}=`)),
+    ).toBe(false);
+    // Only the first use reached the API.
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a forged/guessed state parameter without exchanging a session", async () => {
@@ -291,7 +299,9 @@ describe("SR-TENANT-LOGIN-001: tenant login callback + error recovery", () => {
     expect(response.status).toBe(200);
     const cookies = response.headers.getSetCookie();
     expect(
-      cookies.some((c: string) => c.startsWith(`${TENANT_SESSION_COOKIE_NAME}=;`)),
+      cookies.some((c: string) =>
+        c.startsWith(`${TENANT_SESSION_COOKIE_NAME}=;`),
+      ),
     ).toBe(true);
     expect(
       cookies.some((c: string) => c.startsWith(`${TENANT_CSRF_COOKIE_NAME}=;`)),

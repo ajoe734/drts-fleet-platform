@@ -100,7 +100,8 @@ deployed target (once one exists), supply:
 
 ```
 gh workflow run live-document-acceptance.yml \
-  -f candidate_sha=<40-char candidate SHA> \
+  --ref dev \
+  -f candidate_sha=<40-char deployed candidate SHA> \
   -f live_target_origin=https://<authorized bank-console origin> \
   -f live_api_origin=https://<API origin> \
   -f live_tenant_console_origin=https://<tenant console origin> \
@@ -110,10 +111,14 @@ gh workflow run live-document-acceptance.yml \
   -f bank_login_source=<stored_cookie or shared_dev_demo_login>
 ```
 
+`--ref dev` is required because the repository's default branch is `main`, while
+the reviewed live-mode runner and `second-tenant-session.ts` live on `dev`.
 with `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank signing public key --
-never a private key) and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`
-configured as repository secrets. The invoice, placard and report are not inputs.
-See "Document samples" below.
+never a private key) configured as a repository secret. The cross-tenant session
+is no longer stored as a GitHub secret: live mode wraps `vitest` with
+`tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run --` (dedicated
+test tenant `sr_live_doc_second_tenant` / `tenant-sr-live-doc-second-tenant`).
+The invoice, placard and report are not inputs. See "Document samples" below.
 
 ### Bank login source
 
@@ -160,22 +165,25 @@ gh workflow run live-document-acceptance.yml \
 `--ref dev` is required because the repository's default branch is `main`, while
 the reviewed standalone bank-check tool lives on `dev`.
 
-- **Reviewed tool checkout (replaces deploy-first limitation):** in standalone
-  bank check mode, `actions/checkout` checks out `github.sha` (the workflow's
-  own reviewed commit) instead of `candidate_sha`, and `verify_checkout`
-  requires `HEAD == WORKFLOW_SHA` and that `WORKFLOW_SHA` is an ancestor of
-  `refs/remotes/origin/dev` before authenticating to GCP or calling shared dev.
-  This directly replaces the previous limitation that required waiting for
-  shared dev to be redeployed with `shared-dev-bank-check.mjs`. The tested
-  deployment is still bound by `CANDIDATE_SHA`: every HTTP response must report
+- **Reviewed tool checkout (replaces deploy-first limitation):** in both
+  standalone bank check mode (`shared_dev_bank_check_origin != ''`) and live
+  acceptance mode (`live_target_origin != ''`), `actions/checkout` checks out
+  `github.sha` (the workflow's own reviewed commit) instead of `candidate_sha`,
+  and `verify_checkout` requires `HEAD == WORKFLOW_SHA` and that `WORKFLOW_SHA`
+  is an ancestor of `refs/remotes/origin/dev` before authenticating to GCP or
+  calling shared dev. This replaces the previous limitation that required
+  waiting for shared dev to be redeployed with `shared-dev-bank-check.mjs` or
+  `second-tenant-session.ts`. The tested deployment is still bound by
+  `CANDIDATE_SHA`: every HTTP response must report
   `x-drts-candidate-sha == CANDIDATE_SHA`, and missing or mismatched headers
-  (including reporting `WORKFLOW_SHA`) exit non-zero. All other modes still
-  check out `candidate_sha` (or `github.sha` on push) and keep
-  `HEAD == CANDIDATE_SHA` unchanged. No toggle switch was added to
-  `workflow_dispatch.inputs`.
+  (including reporting `WORKFLOW_SHA`) exit non-zero. Runner-validation and
+  `shared_dev_artifact_roundtrip` modes (and `push` runs) still check out
+  `candidate_sha` (or `github.sha` on push) and keep `HEAD == CANDIDATE_SHA`
+  unchanged. No toggle switch was added to `workflow_dispatch.inputs`.
 - **Separated version records and offline-test attribution:** in standalone bank
-  check mode (`shared_dev_bank_check`), both `shared-dev-bank-check.json` and
-  `run-status.json` record `candidate_sha` (deployed version under test),
+  check mode (`shared_dev_bank_check`) and live acceptance mode
+  (`live_acceptance`), `run-status.json` (and `shared-dev-bank-check.json` for
+  bank check) record `candidate_sha` (deployed version under test),
   `workflow_sha` and `tool_sha` (both equal to the reviewed workflow commit
   checked out and executed), `verify_artifact_path`, and
   `verify_artifact_sha256` separately; the tool SHA is never written into
@@ -183,11 +191,10 @@ the reviewed standalone bank-check tool lives on `dev`.
   suite from the checked-out commit, `run-status.json` explicitly records
   `checkout_target: "workflow_sha"`, `checked_out_sha`,
   `offline_tests_subject: "tool_version"`, and
-  `offline_tests_sha: <workflow_sha>` in standalone bank check mode. In other
-  modes (`live_acceptance`, `runner_validation`,
-  `shared_dev_artifact_roundtrip`), `run-status.json` records
-  `tool_sha: <candidate_sha>` (matching the checked-out commit whose tools and
-  tests actually ran), `checkout_target: "candidate_sha"`,
+  `offline_tests_sha: <workflow_sha>` in both modes. In
+  `runner_validation` and `shared_dev_artifact_roundtrip`, `run-status.json`
+  records `tool_sha: <candidate_sha>` (matching the checked-out commit whose
+  tools and tests actually ran), `checkout_target: "candidate_sha"`,
   `offline_tests_subject: "candidate_version"`, and
   `offline_tests_sha: <candidate_sha>`, while `workflow_sha` still records
   `github.sha`. In `rejected_inputs`, `run-status.json` records `tool_sha: null`
@@ -388,11 +395,11 @@ During the upgrade for DOC-LIVE-RUNNER-UPGRADE-20261005 against current candidat
 
 A run without any of these exits non-zero, and none of them may be made up. The Tenant session above replaces none of them:
 
-| Session                                                                       | Status on 2026-12-24                                                                                                          |
-| :---------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Missing.** The repository has no such secret, and no way to issue one was found. See "A second tenant on shared dev" below. |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                            |
-| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                     |
+| Session                                                                       | Status on 2026-12-24                                                                                                                                                                                                                                               |
+| :---------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Issued ephemerally at runtime since SR-LIVE-DOC-001-DEV-7.** No longer read from GitHub secrets; `harness` wraps `vitest` with `second-tenant-session.ts run --` against dedicated test tenant `sr_live_doc_second_tenant` (`tenant-sr-live-doc-second-tenant`). |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                                                                                                                                                                 |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                                                                                                                                                          |
 
 Only the names of the repository's secrets were listed, never a value.
 
@@ -684,7 +691,7 @@ found.** Nothing was added.
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
 | Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
-| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. The variable for a second tenant in `live-invoice-mail-acceptance.yml` is not set. |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. At that time, `live-invoice-mail-acceptance.yml` did not have a second tenant yet. |
 | Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
 | Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
 
@@ -837,3 +844,125 @@ was triggered, no deployment or data creation occurred, and no local service,
 browser, or Docker container was started for this card. The three real role
 sessions, five official live acceptance cases, and four acceptance keys on
 `DOC-LIVE-RUNNER-UPGRADE-20261005` / `SR-LIVE-DOC-001` remain pending.
+
+### Update 2026-12-25: Wire second-tenant temporary login and dedicated test tenant into live mode (SR-LIVE-DOC-001-DEV-7)
+
+**Base & gap check.** Base is `origin/dev`
+`b718227c787f91354d122c4a2d816116ba573ee7`. Verified ancestors in `origin/dev`:
+`462719e06c1fad64707eaf0fd32915a2b3bd7c15` (`SR-LIVE-DOC-001-DEV-6`) and
+`31566ea94eb642e1497478f5bbeb253a187d9b25`
+(`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6`). Zero intervening commits touched
+`.github/workflows/live-document-acceptance.yml`,
+`tests/e2e/shared-dev-second-tenant/`, or `tests/unit/shared-dev-second-tenant/`
+(no duplicate wiring).
+
+**Full-repo secret grep.**
+`git grep -n "secrets\.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT"` returns
+**0 matches** in workflows or product/runner code (the only match is the
+negative assertion string in
+`tests/unit/system-remediation/sr-live-doc-001/live-document-runner.test.ts:2862`).
+`SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` remains only as the child-process
+environment variable name passed by `second-tenant-session.ts run --` to
+`vitest` (and read by `live-document-acceptance.test.ts`,
+`live-document-runner.ts`, `local-stack-acceptance.mjs`, and
+`shared-dev-bank-check.mjs`).
+
+**Time budget (job `timeout-minutes: 45`, Google ID token TTL: 60 min).**
+
+| Phase                                                           | Budget                               |
+| :-------------------------------------------------------------- | :----------------------------------- |
+| Prep (checkout, install, WIF auth, bank login, tenant session)  | ~4 min                               |
+| Wait for sampled document links to expire (`MAX_WAIT_MS`)       | 20 min                               |
+| Second-tenant setup (check/create tenant, invite, mail, login)  | ~7 min                               |
+| `vitest` under wrapper (`SECOND_TENANT_TIME_LIMIT_SECONDS=480`) | 8 min                                |
+| Cleanup, revoke, status record, artifact upload                 | ~4 min                               |
+| **Total**                                                       | **43 min <= 45 min < 60 min ID TTL** |
+
+**ID token replay safety.** Live mode mints dedicated tokens
+`id_token_second_tenant_api` (audience
+`https://drts-dev-api-r6ykdme3wa-uc.a.run.app`, matching `liveOrigin("api")`)
+and `id_token_second_tenant_admin` (audience
+`https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app`, matching
+`liveOrigin("admin")`). Neither is written to `GITHUB_ENV` or passed to the
+`vitest` child process. They cannot trigger `WORKLOAD_ASSERTION_REPLAYED`:
+
+- `tests/e2e/agency-portal-business/shared-dev-password-journey-live.ts:363`
+  sends the invoker tokens solely in `x-serverless-authorization` (for Cloud Run
+  IAM ingress), never in `x-drts-google-id-token`.
+- `apps/api/src/modules/auth/google-workload-identity.adapter.ts:27,302-322`
+  reads only `x-drts-google-id-token` and calls
+  `consumeWorkloadIdentityAssertion` there.
+- `apps/api/src/modules/auth/auth.controller.ts:2306,2593` performs the one-shot
+  exchange assertion check only on `POST /api/auth/token`.
+- `apps/api/src/common/auth/bootstrap-auth.guard.ts:879-902` runs the Google
+  ID token fallback only when `policy.allowedRealms` is strictly `["system"]`;
+  all tenant/platform routes ignore it.
+- `apps/platform-admin-web/app/control-plane-proxy/[...path]/route.ts:116-196`
+  strips incoming auth headers via blocklist and mints its own metadata identity
+  token when proxying to the API.
+
+**Sequential execution policy.** Live mode shares
+`concurrency.group: shared-dev-password-journey` (`cancel-in-progress: false`)
+with `.github/workflows/shared-dev-password-journey.yml` and
+`.github/workflows/live-invoice-mail-acceptance.yml`; all other modes keep
+`live-document-acceptance-<candidate_sha || github.sha>`. Because the test
+mailbox is shared, **`shared-dev-password-journey.yml`,
+`live-invoice-mail-acceptance.yml`, `live-mail-acceptance.yml`,
+`deploy-dev.yml`, and live `live-document-acceptance.yml` must execute
+sequentially (never concurrently).**
+
+**`SR-LIVE-INVOICE-MAIL-20261007` reuse.** `SR-LIVE-INVOICE-MAIL-20261007-DEV-3`
+(2026-12-25) wired the invoice mail acceptance to the same dedicated test tenant
+(`tenant-sr-live-doc-second-tenant`) and to the temporary `tenant_viewer` login
+from `second-tenant-session.ts run --`. When DEV-7 was delivered, that workflow
+could not reuse either: it accepted only a UUID tenant ID, needed a
+`tenant_admin` registered in dev WIF, and required the second tenant to have a
+downloadable invoice or eligible trips. All three requirements have been removed.
+See `SR-LIVE-INVOICE-MAIL-20261007.md` for the replacement checks and limits.
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+| Finding / Acceptance item                                                   | Source & modification                                                                                                         | Before (TDD red) -> After                                                                                                                                                   | Command, exit code, env & evidence                                                                  | Unverified / external limit                          |
+| :-------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+| Base SHA `b718227c`, ancestors `462719e0` & `31566ea9`, no duplicate wiring | `git merge-base --is-ancestor`, `git log`                                                                                     | Confirmed ancestors; 0 intervening commits on workflow or second-tenant files                                                                                               | `git rev-parse`, `git merge-base --is-ancestor`, exit 0 (development VM)                            | None                                                 |
+| TDD red before fix: live mode lacks cross-tenant login                      | `live-document-runner.test.ts` (`SR-LIVE-DOC-001-DEV-7`)                                                                      | Failed on unmodified workflow: `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` present, no wrapper, `listMissingLiveInputs` returned cross-tenant -> green           | `.local/sr-live-doc-001-dev-7/01-tdd-red.log` (exit 1) -> `vitest run`, exit 0 (development VM)     | None                                                 |
+| Ephemeral cross-tenant session via `run --`, child env only                 | `.github/workflows/live-document-acceptance.yml` (`harness`), `live-document-runner.test.ts`                                  | Wraps `vitest` with `second-tenant-session.ts run --`, `tee` outside; parent env has no session, child env has `listMissingLiveInputs == []`                                | `vitest run .../live-document-runner.test.ts` (136 passed), exit 0 (development VM)                 | Real shared dev run pending                          |
+| Zero reads of `secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`        | `.github/workflows/live-document-acceptance.yml` (env & redaction list removed)                                               | Removed secret mapping with no fallback; full-repo grep returns 0 workflow/code secret reads                                                                                | `git grep -n "secrets\.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT"` (test assertion only), exit 0 | None                                                 |
+| `always()` cleanup step & fail-closed status gating                         | `.github/workflows/live-document-acceptance.yml` (`second_tenant_cleanup`, `Record run status`), `live-document-gate.test.ts` | Runs on failure/timeout/cancel (`always()`), no `continue-on-error`; `run-status.json` fails if step non-success or either receipt missing/unconfirmed                      | `vitest run .../live-document-gate.test.ts` (61 passed), exit 0 (development VM)                    | Actual GitHub cancellation grace window untested     |
+| Dedicated test tenant create-once/reuse, no 0202, no SQL/seed/migration     | `tests/e2e/shared-dev-second-tenant/second-tenant-session.ts` (`SECOND_TENANT_SPEC`, `findTenant`, `ensureTenant`)            | Replaced `0202` with `sr_live_doc_second_tenant` (`tenant-sr-live-doc-second-tenant`, `.invalid` email); creates once via `sendPrivileged`, reuses on rerun, 0 emails       | `vitest run .../second-tenant-session.test.ts` (110 passed), exit 0 (development VM)                | Real shared dev tenant creation pending              |
+| Stops without modification on name mismatch, inactive, or wrong ID/code     | `second-tenant-session.ts`, `second-tenant-session.test.ts`                                                                   | Tested `tenant_name_mismatch`, `tenant_not_active`, `tenant_mismatch`, `tenant_create_failed`, duplicate match, and cleanup edge cases -> 0 member writes, 0 emails         | `vitest run .../second-tenant-session.test.ts`, exit 0 (development VM)                             | None                                                 |
+| New tenant `tenant_viewer` gets 404 invoice / 403 report                    | `second-tenant-session.test.ts` (`new World({ createTenant: false })`)                                                        | Freshly created dedicated tenant returns `200 []`, `404 NOT_FOUND`, `403 REPORT_JOB_TENANT_SCOPE_FORBIDDEN` (counterexample without scopes returns `403 AUTH_SCOPE_DENIED`) | `vitest run .../second-tenant-session.test.ts`, exit 0 (development VM)                             | Live deployed check pending                          |
+| Live mode checks out `origin/dev` tool SHA; separate `run-status.json`      | `.github/workflows/live-document-acceptance.yml` (`checkout`, `verify_checkout`, `Record run status`)                         | Live mode checks `HEAD == WORKFLOW_SHA` + `origin/dev` ancestry; `candidate_sha` stays deployed SHA, `tool_sha` & `offline_tests_sha` record `workflow_sha`                 | `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                                | Hosted checkout pending                              |
+| Offline & standalone bank-check modes unchanged; negative cases kept        | `live-document-gate.test.ts`, `shared-dev-bank-check.test.ts`, `live-document-samples.test.ts`                                | All existing modes and negative cases remain green; `runner_validation` keeps `tool_sha == candidate_sha`                                                                   | Full 9-file suite (`490 passed, 5 skipped, 0 failed`), exit 0 (development VM)                      | None                                                 |
+| Shared concurrency group in live mode only                                  | `.github/workflows/live-document-acceptance.yml` (`concurrency`)                                                              | Matches `shared-dev-password-journey` (`cancel-in-progress: false`) in live mode; per-SHA group otherwise                                                                   | `vitest run .../live-document-gate.test.ts`, exit 0 (development VM)                                | Hosted queue serialization untested                  |
+| Budget < job timeout < 60m ID token lifetime; replay-safe tokens            | Workflow `timeout-minutes: 45`, `SECOND_TENANT_TIME_LIMIT_SECONDS=480`, `id_token_second_tenant_api/admin`                    | 43m <= 45m < 60m; real `GoogleWorkloadIdentityAdapter` + `BootstrapAuthGuard` test proves one-shot replay rejection and zero collision with `x-serverless-authorization`    | `vitest run .../live-document-runner.test.ts` + source citations above, exit 0 (development VM)     | Hosted token minting pending                         |
+| All 9 uploaded files redact sessions/tokens/emails/passwords/invites        | Workflow `Record run status` (fixed escaped-JSON password & `%2B` email regex; moved `roundtrip_path` into JSON redaction)    | Counterexample confirms opaque ID tokens survive without env vars; with full env all 9 uploaded files contain 0 planted secrets                                             | `vitest run .../live-document-runner.test.ts`, exit 0 (development VM)                              | GitHub Actions `::add-mask::` rendering untested     |
+| Five live cases unchanged; gate, types, lint, prettier, workflow syntax     | `live-document-acceptance.test.ts` & `gate` untouched; 7 files inside `write_scopes`                                          | 15 passed / 5 skipped (only the 5 live cases); scoped `tsc`, `eslint --max-warnings=0`, `prettier --check`, YAML/`bash -n`/`py_compile`, `test_workflow_timeouts.py` all 0  | All checks executed on development VM, exit 0                                                       | Full-repo `typecheck` & hosted CI pending after push |
+| No trigger/deploy/mail/acceptance keys; Claude2 review & CI before merge    | Offline dev only; draft PR against `dev`                                                                                      | Not triggered, not deployed, no mail sent, 0 formal acceptance keys recorded                                                                                                | Pending push, draft PR, CI, and Claude2 review                                                      | Hosted CI + Claude2 review + merge to `dev`          |
+
+**Return to original cards (`SR-LIVE-DOC-001` and `DOC-LIVE-RUNNER-UPGRADE-20261005`).**
+After Claude2 review, CI, and merge to `dev`, record the full merge SHA back on
+both cards. When no deployment or other shared-mailbox workflow is running, the
+Supervisor triggers live mode with:
+
+```sh
+gh workflow run live-document-acceptance.yml \
+  --ref dev \
+  -f candidate_sha=a8a8440a91ed3a017dd55e4f47660e9f7bf948ef \
+  -f live_target_origin=https://drts-dev-bank-console-web-r6ykdme3wa-uc.a.run.app \
+  -f live_api_origin=https://drts-dev-api-r6ykdme3wa-uc.a.run.app \
+  -f live_tenant_console_origin=https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app \
+  -f live_platform_admin_origin=https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app \
+  -f live_bank_code=<authorized bank tenant code> \
+  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf \
+  -f bank_login_source=<stored_cookie or shared_dev_demo_login>
+```
+
+(Replace `candidate_sha` if shared dev has moved beyond `publish/v2026.12.25.0`.)
+Still missing before formal acceptance on `SR-LIVE-DOC-001` /
+`DOC-LIVE-RUNNER-UPGRADE-20261005`: one approved hosted live run, verification
+that `pwd-tenant` is in `drts-dev-smtp-recipient-allowlist`, shared dev document
+sample availability (invoice, placard, report), confirmation that
+`SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` matches the deployed bank signing key, and
+Claude2's decision on `shared_dev_demo_login` vs two stored bank cookies. No
+formal acceptance key is recorded by this card.

@@ -1,6 +1,7 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import math
 import subprocess
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -11,6 +12,26 @@ from .dispatch_policy import acceptance_review_snapshot
 
 
 HELD_RECHECK = "held_recheck"
+
+
+def _archived_task_ids(board: dict[str, Any]) -> set[str]:
+    raw = board.get("archived_task_ids") or []
+    if isinstance(raw, dict):
+        return {str(task_id) for task_id, archived in raw.items() if task_id and archived}
+    if isinstance(raw, (list, tuple, set)):
+        return {str(task_id) for task_id in raw if task_id}
+    return set()
+
+
+def held_recheck_clock(board: dict[str, Any], task: dict[str, Any]) -> datetime | None:
+    """Newest open blocker timestamp (or task last_update when none exist), normalized to UTC."""
+    from .chair_policy import open_task_blockers
+
+    rows = open_task_blockers(board.get("blockers"), task["id"])
+    stamps = [_timestamp(row.get("created_at")) for row in rows] or [_timestamp(task.get("last_update"))]
+    if any(stamp is None for stamp in stamps):
+        return None
+    return max(stamp.astimezone(timezone.utc) for stamp in stamps if stamp is not None)
 
 
 def held_recheck_due(
@@ -28,6 +49,9 @@ def held_recheck_due(
     """
     from .chair_policy import open_task_blockers
 
+    if (isinstance(min_age_hours, bool) or not isinstance(min_age_hours, (int, float))
+            or not math.isfinite(min_age_hours) or min_age_hours <= 0):
+        return False
     if (task.get("status") != "blocked" or task.get("external_gate") or task.get("merge_sha")
             or task.get("helper_parent") or task.get("auto_generated")
             or task.get("task_class") in ("unblock", "release")
@@ -35,15 +59,21 @@ def held_recheck_due(
             or has_unfinished_unblock_helper(board.get("tasks"), task["id"])):
         return False
     by_id = {row["id"]: row for row in board.get("tasks", []) if isinstance(row, dict) and row.get("id")}
-    if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on") or []):
-        return False
+    archived_ids = _archived_task_ids(board)
+    for dep in task.get("depends_on") or []:
+        if dep in by_id:
+            if str(by_id[dep].get("status") or "").lower() != "done":
+                return False
+        elif dep not in archived_ids:
+            return False
     rows = open_task_blockers(board.get("blockers"), task["id"])
     if any(row.get("kind") == "scope" for row in rows):
         return False
-    stamps = [_timestamp(row.get("created_at")) for row in rows] or [_timestamp(task.get("last_update"))]
-    if any(stamp is None for stamp in stamps):
+    clock = held_recheck_clock(board, task)
+    if clock is None:
         return False
-    return (now - max(stamps)).total_seconds() >= min_age_hours * 3600
+    now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    return (now_utc - clock).total_seconds() >= min_age_hours * 3600
 
 
 def has_unfinished_unblock_helper(tasks: Any, parent_id: str) -> bool:
