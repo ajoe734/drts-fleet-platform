@@ -425,14 +425,13 @@ async function revokeViewerSessions(
 
 // --------------------------------------------------------------- bootstrap
 
-export interface InvoiceBootstrapDeps {
-  mask: (value: string) => void;
+export interface InvoiceBootstrapDeps extends Omit<
+  ViewerDeps,
+  "onSessionIssued"
+> {
   appendEnvironment: (path: string, value: string) => void;
   readMailbox: (config: MailSessionConfig) => string;
   assertions: (config: MailSessionConfig) => AssertionSource;
-  observeMailbox?: ViewerDeps["observeMailbox"];
-  pollReceipt?: ViewerDeps["pollReceipt"];
-  wait?: ViewerDeps["wait"];
   now?: Date;
 }
 
@@ -472,7 +471,7 @@ export async function bootstrapInvoiceMail(
     await verifyDeployedCandidate(config.apiOrigin, config.candidateSha);
     if (preflightOnly) return;
 
-    stage = "environment-path";
+    stage = "runner-environment";
     const envPath = env.GITHUB_ENV;
     if (!envPath) throw new Error("GITHUB_ENV is required");
     const approveState = privateStatePath(env, "approve-account");
@@ -484,16 +483,14 @@ export async function bootstrapInvoiceMail(
       );
     const exportValue = (name: string, value: string) =>
       deps.appendEnvironment(envPath, `${name}=${value}\n`);
-    // Exported before any later check, so cleanup always knows the token.
+    // Exported before any later check, so cleanup always knows the token. The
+    // evidence is also kept here, in case the step is killed later on.
     const recordSession = (exportKey: string) => (token: string) => {
       exportValue(exportKey, token);
       evidence.issued_sessions.push(observedSession(exportKey, token));
       writeEvidence();
     };
     evidence.missing_inputs = missingSecondTenantInputs(env, config.tenantId);
-    writeEvidence();
-
-    stage = "assertion-configuration";
     const assertions = deps.assertions(config);
     const admin = async (
       name: string,
@@ -535,13 +532,11 @@ export async function bootstrapInvoiceMail(
       throw new InvoiceFixtureError("recipient_not_allowlisted");
     exportValue("DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT", recipient);
     evidence.recipient_sha256 = sha256(recipient);
-    writeEvidence();
 
     stage = "primary-invoice";
     const primaryInvoice = await selectInvoice(primary, "primary", deps.now);
     evidence.primary_invoice = publicSelection(primaryInvoice);
     exportValue("DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", primaryInvoice.invoiceId);
-    writeEvidence();
 
     if (evidence.missing_inputs.length === 0) {
       const second = await admin(
@@ -564,17 +559,13 @@ export async function bootstrapInvoiceMail(
         "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID",
         secondInvoice.invoiceId,
       );
-      writeEvidence();
     }
 
     // Last: it is the first change this run makes to a shared account.
     stage = "read-only-account";
     const viewer = await provisionViewer(primary, approveState, recipient, {
-      mask: deps.mask,
+      ...deps,
       onSessionIssued: recordSession(SESSION_KEYS.readOnly),
-      ...(deps.observeMailbox ? { observeMailbox: deps.observeMailbox } : {}),
-      ...(deps.pollReceipt ? { pollReceipt: deps.pollReceipt } : {}),
-      ...(deps.wait ? { wait: deps.wait } : {}),
     });
     evidence.viewer = {
       user_id: viewer.userId,

@@ -115,7 +115,7 @@ async function call(
   } | null;
   return {
     status: response.status,
-    data: response.ok ? (envelope?.data ?? null) : null,
+    data: response.ok ? envelope?.data : null,
     errorCode:
       typeof envelope?.error?.code === "string" ? envelope.error.code : null,
   };

@@ -418,6 +418,7 @@ class FakeApi {
     const url = new URL(String(input));
     const route = `${init.method ?? "GET"} ${url.pathname}`;
     const headers = new Headers(init.headers);
+    expect([...headers.values()]).not.toContain("undefined");
     const body = init.body ? JSON.parse(String(init.body)) : null;
     const fault = this.faults.find(
       (item) => item.times > 0 && item.match.test(route),
@@ -785,7 +786,15 @@ describe("live invoice mail preparation and cleanup", () => {
       expect(api.calls.map(({ route }) => route)).toEqual(["GET /health"]);
     });
 
-    it.each([[INVITE], [`${MAILBOX},other.org`], [""]])(
+    it.each([
+      ["GITHUB_ENV", "stage_failed"],
+      ["RUNNER_TEMP", "private_state_folder_missing"],
+    ])("when the runner has no %s", async (name, code) => {
+      await fails("runner-environment", code, { [name]: undefined });
+      expect(api.calls.map(({ route }) => route)).toEqual(["GET /health"]);
+    });
+
+    it.each([[INVITE], [`${MAILBOX},other.org`], [""], [undefined]])(
       "when +approve is not in the deployed allowlist: %s",
       async (allowlist) => {
         await fails("recipient", "recipient_not_allowlisted", {
@@ -1464,6 +1473,15 @@ setInterval(() => {}, 1_000);
       const { code } = await step(main("session-bootstrap"), [], waiting);
       expect(code).toBeNull();
       expect(account.roleCode).toBe("tenant_viewer");
+      expect(evidence("bootstrap")).toMatchObject({
+        completed: false,
+        issued_sessions: [
+          { exportKey: SESSION_KEYS.primary },
+          { exportKey: SESSION_KEYS.secondTenant },
+        ],
+        primary_invoice: { source: "generated" },
+        viewer: null,
+      });
       expect((await step(main("session-teardown"))).code).toBe(0);
       expect(account.roleCode).toBe("tenant_ops_admin");
       expect(api.activeSessions()).toEqual([]);

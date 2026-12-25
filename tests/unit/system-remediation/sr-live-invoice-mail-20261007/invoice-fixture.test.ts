@@ -548,11 +548,13 @@ describe("+approve account", () => {
         { sessionId: "s-3", principalId: "principal_1", status: "revoked" },
       ],
     );
-    expect(await restoreApproveAccount(api, state(), viewer, wait)).toEqual({
+    const retried = vi.fn(wait);
+    expect(await restoreApproveAccount(api, state(), viewer, retried)).toEqual({
       status: "restored",
       role: "tenant_ops_admin",
       activeSessions: 0,
     });
+    expect(retried).not.toHaveBeenCalled();
     expect(changed().map(({ route }) => route)).toEqual([
       ROLE,
       "POST tenant/sessions/s-1/revoke",
@@ -620,6 +622,32 @@ describe("+approve account", () => {
       expect(changed()).toEqual([]);
     },
   );
+
+  it("is not used when creating it names no account", async () => {
+    serve({
+      [USERS]: { data: { items: [] } },
+      "POST tenant/users": { data: { invitation: { deliveryId: DELIVERY } } },
+    });
+    await fails(
+      provisionViewer(api, join(folder, "new.json"), APPROVE, deps),
+      "viewer_invitation_failed",
+    );
+  });
+
+  it("only counts as signed out when no session of its own is active", async () => {
+    const own = { sessionId: "s-1", principalId: "principal_1" };
+    serve({
+      [USERS]: {
+        data: { items: [{ ...account, roleCode: "tenant_ops_admin" }] },
+      },
+      [SESSIONS]: { data: { items: [{ ...own, status: "active" }] } },
+      "POST tenant/sessions/s-1/revoke": { data: { revoked: true } },
+    });
+    await fails(
+      restoreApproveAccount(api, state(), viewer, wait),
+      "approve_sessions_still_active",
+    );
+  });
 
   it("only counts as restored when the directory shows the role", async () => {
     server([account]);
