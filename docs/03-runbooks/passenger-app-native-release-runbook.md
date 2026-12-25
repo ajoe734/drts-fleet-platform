@@ -66,7 +66,7 @@ reuse an old Driver hostname or an example value as a passenger target:
 | Existing variable                                    | Meaning                                                                            |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `EXPO_PUBLIC_PASSENGER_API_BASE_URL`                 | Intended direct passenger API base URL                                             |
-| `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI`           | Actual registered callback for the existing app scheme                             |
+| `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI`           | Login callback for the existing app scheme, one of the four listed below           |
 | `EXPO_PUBLIC_PASSENGER_TERMS_URL`                    | HTTPS page with the terms of service that the app opens                            |
 | `EXPO_PUBLIC_PASSENGER_PRIVACY_URL`                  | HTTPS page with the privacy policy that the app opens                              |
 | `EXPO_PUBLIC_PASSENGER_TERMS_VERSION`                | Version of those terms, stored with each passenger's consent                       |
@@ -75,6 +75,10 @@ reuse an old Driver hostname or an example value as a passenger target:
 | `PASSENGER_GOOGLE_SERVICES_ANDROID_FILE`             | EAS file-variable path to the real Android Firebase services file, when configured |
 | `PASSENGER_GOOGLE_SERVICES_IOS_FILE`                 | EAS file-variable path to the real iOS Firebase services file, when configured     |
 | `GOOGLE_MAPS_ANDROID_KEY`                            | Real provisioned Android Maps key, when configured                                 |
+
+The App and the API support four login callbacks: `drtspassenger://auth/callback`,
+`drtspassenger://oauth/callback`, `drtspassenger://auth` and
+`drtspassenger://oauth`.
 
 The two policy URLs and two versions are needed before a `production` build.
 The release owner decides all four; this runbook gives no values. Each setting
@@ -105,11 +109,13 @@ this is not an APNs credential or a promise of delivery.
 The Actions workflow checks the required API URL, callback and policy settings in
 the selected EAS environment before queuing a configured build. The EAS
 pre-install hook checks the same inputs on the remote builder. A missing API URL
-or callback, or an API URL that is not HTTPS, fails packaging for both configured
-profiles; the policy settings follow the table above. Messages identify the
-variable name and never print its value. Already installed packages with
-missing connection settings still show the unavailable screen. Absent service
-files leave the existing corresponding notification metadata unavailable. Missing
+or callback, an API URL that is not HTTPS, or a callback that is not one of the
+four below fails packaging for both configured profiles; the policy settings
+follow the table above. A `production` build also reads the API, as described in
+the next section. Messages identify the variable name and never print its value.
+Already installed packages with missing connection settings still show the
+unavailable screen. Absent service files leave the existing corresponding
+notification metadata unavailable. Missing
 optional providers do not become successful providers. The owner supplies real
 Firebase/APNs setup, Maps provisioning, backend/provider configuration and OAuth
 registrations for the functions being demonstrated. For Google sign-in with the
@@ -127,6 +133,40 @@ bound `state`) so the HTTPS `/auth/callback/google` page returns control to the
 exact requesting `drtspassenger://` mobile session without consuming Web BFF
 cookies or mixing with payment return routes. This proposal adds no new
 backend activation flag or security gate.
+
+### Production connection check
+
+For `production` only, the same check then reads the API before anything is
+built: once in the Actions workflow before the build is queued, and once more in
+the EAS pre-install hook. It sends two requests, `GET /health` and
+`GET /api/passenger-app/auth/providers`, and never starts a login.
+`configured-preview` and the demo profiles send no request.
+
+The provider answer lists the native callbacks that every configured Google,
+Facebook and LINE login accepts (`native_callback_uris`). When the API offers
+any of these three logins, the callback of the App must be in that list. An API
+that offers only email or phone login needs no callback.
+
+| The check says that                                                      | What to do before building again                                                                                                                        |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI` is not a login callback       | Correct it in the EAS environment. The payment return address and web addresses are not login callbacks                                                 |
+| `/health` does not report an environment, or reports another one         | Set `EXPO_PUBLIC_PASSENGER_API_BASE_URL` to the production API, which must run with `DRTS_ENV=production`                                               |
+| the provider answer does not report the native login callbacks           | Deploy an API version that reports them, then build the App                                                                                             |
+| `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI` is not accepted by the logins | Add the missing entries below to the `OAUTH_REDIRECT_ALLOWLIST` of the API (`PROD_OAUTH_REDIRECT_ALLOWLIST` in the release settings) and deploy the API |
+
+The allowlist is a comma-separated list of complete addresses. It needs two kinds
+of entry for the native App:
+
+1. The exact value of `EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI`, for every login.
+2. For Google also `https://<passenger-web-origin>/auth/callback/google`, the
+   address registered with Google.
+
+The production release checks only the web callbacks, so a missing native entry
+first shows up here.
+
+A passing check shows only that these settings agree with the API that answered.
+It does not show that a provider has the address registered or that anyone can
+log in; login on the signed App is still accepted separately.
 
 ## Manual hosted caller and evidence
 
@@ -160,9 +200,10 @@ only changes the process status for errored builds. The
 redirects ordinary CLI output to stderr and emits the final JSON separately to
 stdout. Explicit `--wait` and the JSON flag are supported by the
 [pinned build command](https://github.com/expo/eas-cli/blob/v21.4.0/packages/eas-cli/src/commands/build/index.ts#L72-L129).
-No latest-version behavior is assumed. No extra approval, network-health,
-permission or security gate is added. The profiles pin remote Node 22.23.2 and
-pnpm 10.33.0 to the already used toolchain.
+No latest-version behavior is assumed. Apart from the production connection check
+above, no extra approval, network-health, permission or security gate is added.
+The profiles pin remote Node 22.23.2 and pnpm 10.33.0 to the already used
+toolchain.
 
 A successful build step now establishes a completed remote native build with an
 artifact URL. It does not establish artifact download integrity, installation,
