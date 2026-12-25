@@ -41,10 +41,11 @@ exactly as they already exist, as read dependencies.
 Two independent runner scripts, each pure/injectable for unit testing and
 only touching the network/subprocess when executed directly by the workflow:
 
-| File                                                                        | Profile | What it does                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts` | entry   | Fail-closed input validation, then invokes the existing `verify-iam-staging-live.mjs` unmodified, then runs an additional positive/negative realm-role HTTP boundary check using a deployment-issued role session (never a fixture/demo persona), then verifies the deployed target's `x-drts-candidate-sha` response header matches the requested candidate SHA. |
-| `tests/e2e/system-remediation/sr-live-map-001/map-acceptance-runner.ts`     | map     | Fail-closed input validation (including an explicit `DRTS_LIVE_MAP_TEST_AUTHORIZED=true` gate so zero billed provider calls happen without explicit authorization), then invokes the existing `verify-google-map-provider-live.mjs` unmodified (live Geocoding, Routes, and Maps JS checks), then records exit status and total call latency.                     |
+| File                                                                        | Profile | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tests/e2e/system-remediation/sr-live-entry-001/entry-session.ts`           | entry   | Preflights inputs, checks that `deploy-dev.yml`, `live-mail-acceptance.yml`, `live-invoice-mail-acceptance.yml`, and `live-document-acceptance.yml` have no active/scheduled runs, validates the WIF service account (forbidding `drts-dev-live-map-observer` / `drts-dev-live-map`), mints a fresh Google ID token via IAM Credentials `generateIdToken`, exchanges it for the pre-registered shared-dev `tenant_admin` session strictly in-process (never writing `GITHUB_ENV`), and guarantees revocation via `POST /api/auth/logout` in `finally`. |
+| `tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts` | entry   | Fail-closed input validation, then invokes the existing `verify-iam-staging-live.mjs` unmodified, then runs positive, unauthenticated, and authenticated forbidden (`403`) realm-role HTTP boundary checks using the per-run short-lived WIF `tenant_admin` session from `entry-session.ts` (never a static secret or fixture/demo persona), verifies `x-drts-candidate-sha`, and fails closed if session revocation is unconfirmed. Proves API authorization boundaries ONLY (not human/Google/IAP login).                                            |
+| `tests/e2e/system-remediation/sr-live-map-001/map-acceptance-runner.ts`     | map     | Fail-closed input validation (including an explicit `DRTS_LIVE_MAP_TEST_AUTHORIZED=true` gate so zero billed provider calls happen without explicit authorization), then invokes the existing `verify-google-map-provider-live.mjs` unmodified (live Geocoding, Routes, and Maps JS checks), then records exit status and total call latency.                                                                                                                                                                                                          |
 
 Both scripts:
 
@@ -115,25 +116,55 @@ passing or falling back to a weaker check:
 - **Wrong target** — any origin not present in the explicit
   `DRTS_LIVE_*_ALLOWED_TARGETS` allowlist is rejected, including origins that
   look like the verifiers' own historical staging defaults.
-- **Absent authorization** — entry profile: missing
-  `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN` is rejected. Map profile: missing any
+- **Absent authorization / wrong grant** — entry profile: missing or out-of-grant
+  `DEV_GCP_PROJECT_ID`, `DRTS_LIVE_ENTRY_TEST_TENANT_ID`,
+  `DRTS_LIVE_ENTRY_TENANT_ACTOR_ID`, or `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`
+  (must be `"tenant_admin"` for the pre-registered shared-dev WIF grant) is
+  rejected before any network call. No static session secret is accepted or
+  used. `drts-dev-live-map-observer` and `drts-dev-live-map` service accounts
+  are explicitly forbidden. Map profile: missing any
   of the three Google Maps provider keys, or `DRTS_LIVE_MAP_TEST_AUTHORIZED`
   not being exactly `"true"`, is rejected before any billed call is made.
+- **Concurrent overlap refusal & guaranteed revocation (`SR-LIVE-ENTRY-001-DEV-3`)** —
+  re-issuing the shared test `tenant_admin` (`10000000-0000-0000-0000-000000000901`)
+  invalidates any other active session for that identity. `entry-session.ts`
+  refuses to start whenever `deploy-dev.yml`, `live-mail-acceptance.yml`,
+  `live-invoice-mail-acceptance.yml`, or `live-document-acceptance.yml` has an
+  active or scheduled run. The issued token stays strictly in-process (never
+  written to `GITHUB_ENV`), is revoked via `POST /api/auth/logout` on success,
+  failure, timeout, and partial bootstrap failure, and forces a non-zero exit
+  whenever revocation is not explicitly confirmed (`revoked: true` and
+  `logged_out: true`).
+- **Evidence boundary (`SR-LIVE-ENTRY-001-DEV-3`)** — the short-lived WIF
+  session proves API authorization boundaries ONLY and MUST NOT be counted as
+  human browser, Google OIDC, or Cloud Run IAP workforce login evidence.
+  Login evidence comes from journey receipts; Google OIDC and IAP login remain
+  missing gaps in `SR-LIVE-ENTRY-001`.
+- **Remaining gap in unmodified `verify-iam-staging-live.mjs`** — lines
+  `220-223` (Check 6) send an anonymous raw `fetch` to private `platformOrigin`
+  (bypassing `request()`/`iapToken` at lines `60`, `92-106`), and line `226`
+  accepts `200`/`403`; lines `149-152`, `173-177`, `199-207`, and `236-239`
+  send anonymous raw `fetch` to `tenantOrigin` (currently public in dev, but
+  conflicting with the 2026-10-05 ruling for any private URL); lines `54-58`
+  parse `--ops-origin` without querying it. This runner does not modify that
+  script.
 - **Wrong role** — entry profile: the supplied `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`
   must both appear in an explicit `DRTS_LIVE_ENTRY_AUTHORIZED_ROLES`
   allowlist for the run _and_ not match any known UAT fixture/demo persona
   name or contain a fixture-like marker (`demo`, `fixture`, `mock`, `sample`,
   `sandbox`) — a fixture persona used in live mode is rejected even if
   someone adds it to the allowlist by mistake.
-- **Authenticated privilege-escalation boundary (hardened by `SR-LIVE-ENTRY-001-DEV`)** —
-  entry profile: reuses the existing `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN`
-  (no new secret) against `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` and requires HTTP
+- **Authenticated privilege-escalation boundary (hardened by `SR-LIVE-ENTRY-001-DEV`, migrated to short-lived session by `SR-LIVE-ENTRY-001-DEV-3`)** —
+  entry profile: reuses the per-run in-process short-lived `tenant_admin`
+  session (no static secret, no new IAM/SA) against
+  `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` and requires HTTP
   `403`. Any other status (including `200`, `204`, or `401`) fails the run.
   Evidence records the unauthenticated rejection (`actorRole: "unauthenticated"`)
   and authenticated forbidden rejection
   (`actorRole: "<authorizedRole>:forbidden"`) as separate HTTP calls and
-  separate console lines, and redacts both `Bearer <token>` and bare token
-  occurrences from logs, errors, and serialized evidence JSON.
+  separate console lines, and redacts tracked secrets, JWTs, `Bearer` headers,
+  all email addresses, passwords, and `::add-mask::` directives from logs,
+  errors, and serialized evidence JSON.
 - **Partial / skipped / zero-assertion results** — both runners require every
   expected section marker from the underlying verifier's own stdout to be
   present (seven `verify-iam-staging-live.mjs` check sections; all three
@@ -191,14 +222,17 @@ Required repository configuration before a real run can produce evidence
   `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` (new in `SR-LIVE-ENTRY-001-DEV`; required
   single-slash same-origin route that the configured role must receive HTTP
   `403` on; missing value fails closed, never skipped),
+  `DEV_GCP_PROJECT_ID` (`drts-dev-devcc-20260825`),
+  `DRTS_LIVE_ENTRY_TEST_TENANT_ID` (defaults to `vars.DRTS_LIVE_MAIL_TEST_TENANT_ID` in workflow),
+  `DRTS_LIVE_ENTRY_TENANT_ACTOR_ID` (defaults to `vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID` in workflow),
   `DRTS_LIVE_MAP_TEST_AUTHORIZED`, `DRTS_LIVE_MAP_ALLOWED_TARGETS`,
   `DRTS_LIVE_MAP_TEST_ORIGIN`, `DRTS_LIVE_MAP_AUTHORIZED_ROUTE_LABELS`,
   `DRTS_LIVE_MAP_AUTHORIZED_ROUTE_LABEL`.
 - Optional override (no workflow env entry needed): `DRTS_LIVE_ENTRY_FORBIDDEN_EXPECTED_STATUS`
   defaults to `403` when omitted and rejects any value other than `403`.
-- Secrets: `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN` (a real deployment-issued
-  session, not a UAT fixture; reused for both the positive check and the
-  authenticated forbidden-route check — no new secret added),
+- Secrets: existing `DEV_WIF_PROVIDER` and `DEV_WIF_SERVICE_ACCOUNT` (used by
+  `entry-acceptance` to mint a per-run short-lived `tenant_admin` session
+  in-process; the retired static entry session secret has been removed),
   `GOOGLE_MAPS_GEOCODING_API_KEY`, `GOOGLE_MAPS_ROUTES_API_KEY`,
   `GOOGLE_MAPS_BROWSER_KEY`.
 
@@ -215,11 +249,19 @@ must still provide:
 2. Existing entry repository variables (`DRTS_LIVE_ENTRY_ALLOWED_TARGETS`,
    `DRTS_LIVE_ENTRY_API_ORIGIN`, `DRTS_LIVE_ENTRY_TENANT_ORIGIN`,
    `DRTS_LIVE_ENTRY_PLATFORM_ORIGIN`, `DRTS_LIVE_ENTRY_OPS_ORIGIN`,
-   `DRTS_LIVE_ENTRY_AUTHORIZED_ROLES`, `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`,
+   `DRTS_LIVE_ENTRY_AUTHORIZED_ROLES`, `DRTS_LIVE_ENTRY_AUTHORIZED_ROLE`
+   (must be `tenant_admin` for the existing pre-registered WIF grant),
    `DRTS_LIVE_ENTRY_POSITIVE_ROUTE`, `DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS`,
-   `DRTS_LIVE_ENTRY_NEGATIVE_ROUTE`, `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS`).
-3. Existing secret `DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN` issued by the target
-   deployment (never a UAT fixture/demo persona).
+   `DRTS_LIVE_ENTRY_NEGATIVE_ROUTE`, `DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS`,
+   `DEV_GCP_PROJECT_ID` (`drts-dev-devcc-20260825`),
+   `DRTS_LIVE_ENTRY_TEST_TENANT_ID` (or `DRTS_LIVE_MAIL_TEST_TENANT_ID`),
+   `DRTS_LIVE_ENTRY_TENANT_ACTOR_ID` (or `DRTS_LIVE_MAIL_TENANT_ACTOR_ID`).
+3. Ensure no `deploy-dev.yml`, `live-mail-acceptance.yml`,
+   `live-invoice-mail-acceptance.yml`, or `live-document-acceptance.yml` run
+   is active/scheduled during `entry-acceptance` (re-issuing the shared
+   `tenant_admin` session invalidates concurrent sessions). No static session
+   secret is needed; existing `DEV_WIF_PROVIDER` / `DEV_WIF_SERVICE_ACCOUNT`
+   are reused.
 4. The parent card `SR-LIVE-ENTRY-001`'s four external evidence items and
    Google login prerequisite remain pending; hand back the merged full SHA and
    `DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE` to `SR-LIVE-ENTRY-001` after merge.

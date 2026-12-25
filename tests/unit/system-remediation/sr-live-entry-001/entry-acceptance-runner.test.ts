@@ -2,18 +2,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   EntryRunnerInputError,
+  assertEvidenceHasNoSecrets,
   realCheckRoleBoundary,
+  redactEntrySecrets,
   runEntryAcceptance,
   validateEntryRunnerInputs,
   type EntryRunnerConfig,
   type EntryRunnerEnv,
+  type EntrySessionExecutor,
   type RoleBoundaryResult,
   type VerifierRunResult,
 } from "../../../e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner";
+import {
+  AUTHORIZED_DEV_GCP_PROJECT_ID,
+  AUTHORIZED_ENTRY_ROLE,
+  AUTHORIZED_TENANT_ACTOR_ID,
+  AUTHORIZED_TEST_TENANT_ID,
+  EntrySessionOverlapError,
+} from "../../../e2e/system-remediation/sr-live-entry-001/entry-session";
 import { UatEvidenceRecorder } from "../../../e2e/system-remediation/shared";
 
 const VALID_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
+const SYNTHETIC_SESSION_TOKEN = "synthetic-short-lived-session-token-98765";
 
 function baseEnv(overrides: Partial<EntryRunnerEnv> = {}): EntryRunnerEnv {
   return {
@@ -26,14 +37,16 @@ function baseEnv(overrides: Partial<EntryRunnerEnv> = {}): EntryRunnerEnv {
     DRTS_LIVE_ENTRY_PLATFORM_ORIGIN:
       "https://platform.dev.drts-fleet.example.com",
     DRTS_LIVE_ENTRY_OPS_ORIGIN: "https://ops.dev.drts-fleet.example.com",
-    DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN: "real-deployment-issued-session-token",
-    DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: "ops_dispatcher_live,tenant_admin_live",
-    DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: "ops_dispatcher_live",
-    DRTS_LIVE_ENTRY_POSITIVE_ROUTE: "/ops/dispatch/board",
+    DEV_GCP_PROJECT_ID: AUTHORIZED_DEV_GCP_PROJECT_ID,
+    DRTS_LIVE_ENTRY_TEST_TENANT_ID: AUTHORIZED_TEST_TENANT_ID,
+    DRTS_LIVE_ENTRY_TENANT_ACTOR_ID: AUTHORIZED_TENANT_ACTOR_ID,
+    DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: AUTHORIZED_ENTRY_ROLE,
+    DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: AUTHORIZED_ENTRY_ROLE,
+    DRTS_LIVE_ENTRY_POSITIVE_ROUTE: "/api/tenant/users",
     DRTS_LIVE_ENTRY_POSITIVE_EXPECTED_STATUS: "200",
-    DRTS_LIVE_ENTRY_NEGATIVE_ROUTE: "/ops/dispatch/board",
+    DRTS_LIVE_ENTRY_NEGATIVE_ROUTE: "/api/tenant/users",
     DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS: "401",
-    DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE: "/platform/admin/tenants",
+    DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE: "/api/platform-admin/tenants",
     ...overrides,
   };
 }
@@ -62,13 +75,36 @@ function passingBoundaryResult(candidateSha: string): RoleBoundaryResult {
   };
 }
 
+function successfulSessionExecutor(
+  token: string = SYNTHETIC_SESSION_TOKEN,
+): EntrySessionExecutor {
+  return async (_cfg, work) => {
+    const controller = new AbortController();
+    const value = await work(token, controller.signal);
+    return {
+      value,
+      sessionIssued: true,
+      revocationConfirmed: true,
+      timedOut: false,
+      workError: null,
+      revocationError: null,
+      trackedSecrets: [token],
+    };
+  };
+}
+
 describe("validateEntryRunnerInputs", () => {
-  it("accepts a fully valid configuration", () => {
+  it("accepts a fully valid configuration without any static session secret", () => {
     const config = validateEntryRunnerInputs(baseEnv());
     expect(config.candidateSha).toBe(VALID_SHA);
     expect(config.apiOrigin).toBe("https://api.dev.drts-fleet.example.com");
-    expect(config.forbiddenRoute).toBe("/platform/admin/tenants");
+    expect(config.authorizedRole).toBe("tenant_admin");
+    expect(config.tenantId).toBe(AUTHORIZED_TEST_TENANT_ID);
+    expect(config.actorId).toBe(AUTHORIZED_TENANT_ACTOR_ID);
+    expect(config.gcpProjectId).toBe(AUTHORIZED_DEV_GCP_PROJECT_ID);
+    expect(config.forbiddenRoute).toBe("/api/platform-admin/tenants");
     expect(config.forbiddenExpectedStatus).toBe(403);
+    expect("roleSessionToken" in config).toBe(false);
   });
 
   it("accepts valid 2xx positive, 401/403 negative, and explicit 403 forbidden expected status codes", () => {
@@ -121,23 +157,37 @@ describe("validateEntryRunnerInputs", () => {
     expect(() => validateEntryRunnerInputs(env)).toThrow(EntryRunnerInputError);
   });
 
-  it("fails closed when the role session token is absent (absent authorization)", () => {
-    const env = baseEnv({ DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN: undefined });
-    expect(() => validateEntryRunnerInputs(env)).toThrow(
-      /DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN/,
+  it.each([
+    ["missing project", { DEV_GCP_PROJECT_ID: undefined }],
+    ["wrong project", { DEV_GCP_PROJECT_ID: "other-project" }],
+    ["missing tenant", { DRTS_LIVE_ENTRY_TEST_TENANT_ID: undefined }],
+    ["wrong tenant", { DRTS_LIVE_ENTRY_TEST_TENANT_ID: "other-tenant" }],
+    ["missing actor", { DRTS_LIVE_ENTRY_TENANT_ACTOR_ID: undefined }],
+    ["wrong actor", { DRTS_LIVE_ENTRY_TENANT_ACTOR_ID: "other-actor" }],
+    [
+      "non-tenant_admin role",
+      {
+        DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: "ops_user",
+        DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: "ops_user",
+      },
+    ],
+  ])("fails closed on unauthorized grant input: %s", (_label, overrides) => {
+    expect(() => validateEntryRunnerInputs(baseEnv(overrides))).toThrow(
+      EntryRunnerInputError,
     );
   });
 
   it("rejects a role not present in the explicit authorized-role allowlist (wrong role)", () => {
     const env = baseEnv({
-      DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: "platform_admin_live",
+      DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: "tenant_viewer",
+      DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: "tenant_admin",
     });
     expect(() => validateEntryRunnerInputs(env)).toThrow(/allowlist/);
   });
 
   it("rejects a fixture/demo persona role even if it were placed in the allowlist (wrong role)", () => {
     const env = baseEnv({
-      DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: "ops_dispatcher_live,demo_admin",
+      DRTS_LIVE_ENTRY_AUTHORIZED_ROLES: "tenant_admin,demo_admin",
       DRTS_LIVE_ENTRY_AUTHORIZED_ROLE: "demo_admin",
     });
     expect(() => validateEntryRunnerInputs(env)).toThrow(
@@ -250,7 +300,7 @@ describe("runEntryAcceptance", () => {
     fetchSpy.mockRestore();
   });
 
-  it("passes when the checked-out SHA, verifier, and role boundary are all fully correct", async () => {
+  it("passes when SHA, verifier, role boundary, and session revocation all succeed, and records human login caveat", async () => {
     const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
     const checkRoleBoundary = vi
       .fn()
@@ -259,26 +309,38 @@ describe("runEntryAcceptance", () => {
     const result = await runEntryAcceptance(config, {
       invokeVerifier,
       checkRoleBoundary,
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
     expect(result.status).toBe("passed");
     expect(result.reasons).toEqual([]);
     expect(invokeVerifier).toHaveBeenCalledWith(config);
-    expect(checkRoleBoundary).toHaveBeenCalledWith(config);
+    expect(checkRoleBoundary).toHaveBeenCalledWith(
+      config,
+      SYNTHETIC_SESSION_TOKEN,
+      expect.any(AbortSignal),
+    );
+    expect(
+      result.evidence.unimplementedLiveSurfaces.some(
+        (s) =>
+          s.surface === "human_browser_login" &&
+          /API authorization boundaries/i.test(s.reason) &&
+          /Google OIDC/i.test(s.reason) &&
+          /IAP/i.test(s.reason),
+      ),
+    ).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("fails when the checked-out workflow SHA does not match the candidate SHA (wrong SHA)", async () => {
     const drifted: EntryRunnerConfig = { ...config, workflowSha: OTHER_SHA };
-    const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(drifted.candidateSha));
-
     const result = await runEntryAcceptance(drifted, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(drifted.candidateSha)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -289,18 +351,16 @@ describe("runEntryAcceptance", () => {
   });
 
   it("fails when verify-iam-staging-live.mjs exits non-zero", async () => {
-    const invokeVerifier = vi.fn().mockResolvedValue({
-      exitCode: 1,
-      stdout: PASSING_VERIFIER_STDOUT,
-      stderr: "boom",
-    });
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(config.candidateSha));
-
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi.fn().mockResolvedValue({
+        exitCode: 1,
+        stdout: PASSING_VERIFIER_STDOUT,
+        stderr: "boom",
+      }),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -310,16 +370,14 @@ describe("runEntryAcceptance", () => {
 
   it("fails on a partial verifier result missing required check sections (partial/skip)", async () => {
     const partialStdout = PASSING_VERIFIER_STDOUT.split("[5/7]")[0] as string;
-    const invokeVerifier = vi
-      .fn()
-      .mockResolvedValue({ exitCode: 0, stdout: partialStdout, stderr: "" });
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(config.candidateSha));
-
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi
+        .fn()
+        .mockResolvedValue({ exitCode: 0, stdout: partialStdout, stderr: "" }),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -332,16 +390,14 @@ describe("runEntryAcceptance", () => {
       "Live Staging Verification Complete: 12 assertions passed, 0 failures.",
       "Live Staging Verification Complete: 10 assertions passed, 2 failures.",
     );
-    const invokeVerifier = vi
-      .fn()
-      .mockResolvedValue({ exitCode: 1, stdout: failingStdout, stderr: "" });
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(config.candidateSha));
-
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi
+        .fn()
+        .mockResolvedValue({ exitCode: 1, stdout: failingStdout, stderr: "" }),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -349,18 +405,16 @@ describe("runEntryAcceptance", () => {
     expect(result.reasons.join(" ")).toMatch(/2 failing assertion/);
   });
 
-  it("fails when the authorized role does not receive the expected positive status (wrong role boundary)", async () => {
-    const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
-    const checkRoleBoundary = vi.fn().mockResolvedValue({
-      positiveStatus: 403,
-      negativeStatus: 401,
-      forbiddenStatus: 403,
-      deployedCandidateSha: config.candidateSha,
-    });
-
+  it("fails when the authorized role does not receive the expected positive status", async () => {
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi.fn().mockResolvedValue({
+        positiveStatus: 403,
+        negativeStatus: 401,
+        forbiddenStatus: 403,
+        deployedCandidateSha: config.candidateSha,
+      }),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -368,18 +422,16 @@ describe("runEntryAcceptance", () => {
     expect(result.reasons.join(" ")).toMatch(/received HTTP 403/);
   });
 
-  it("fails when the negative boundary is not rejected as expected (wrong role escalation)", async () => {
-    const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
-    const checkRoleBoundary = vi.fn().mockResolvedValue({
-      positiveStatus: 200,
-      negativeStatus: 200,
-      forbiddenStatus: 403,
-      deployedCandidateSha: config.candidateSha,
-    });
-
+  it("fails when the unauthenticated negative boundary is not rejected as expected", async () => {
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi.fn().mockResolvedValue({
+        positiveStatus: 200,
+        negativeStatus: 200,
+        forbiddenStatus: 403,
+        deployedCandidateSha: config.candidateSha,
+      }),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -387,15 +439,13 @@ describe("runEntryAcceptance", () => {
     expect(result.reasons.join(" ")).toMatch(/negative-boundary request/);
   });
 
-  it("fails when the deployed candidate SHA header does not match the requested candidate (wrong target/deploy)", async () => {
-    const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(OTHER_SHA));
-
+  it("fails when the deployed candidate SHA header does not match", async () => {
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(OTHER_SHA)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -405,37 +455,110 @@ describe("runEntryAcceptance", () => {
     );
   });
 
-  it("records redacted evidence and never leaks the raw role session token into evidence", async () => {
-    const secretToken = config.roleSessionToken;
+  it("fails closed when session revocation is not confirmed even if all HTTP checks passed", async () => {
+    const result = await runEntryAcceptance(config, {
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: async () => ({
+        value: passingBoundaryResult(config.candidateSha),
+        sessionIssued: true,
+        revocationConfirmed: false,
+        timedOut: false,
+        workError: null,
+        revocationError: new Error("revocation failed"),
+        trackedSecrets: [SYNTHETIC_SESSION_TOKEN],
+      }),
+      recorder,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.reasons.join(" ")).toMatch(/revocation was not confirmed/i);
+  });
+
+  it("fails closed on role-boundary timeout and overlap refusal", async () => {
+    const timeoutResult = await runEntryAcceptance(config, {
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi.fn(),
+      withSession: async () => ({
+        value: undefined,
+        sessionIssued: true,
+        revocationConfirmed: true,
+        timedOut: true,
+        workError: new Error("timed out"),
+        revocationError: null,
+        trackedSecrets: [SYNTHETIC_SESSION_TOKEN],
+      }),
+      recorder,
+    });
+    expect(timeoutResult.status).toBe("failed");
+    expect(timeoutResult.reasons.join(" ")).toMatch(/timed out/i);
+
+    const overlapRecorder = new UatEvidenceRecorder({
+      taskId: "sr-live-entry-001",
+      candidateSha: config.candidateSha,
+    });
+    const overlapResult = await runEntryAcceptance(config, {
+      invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+      checkRoleBoundary: vi.fn(),
+      withSession: async () => ({
+        value: undefined,
+        sessionIssued: false,
+        revocationConfirmed: false,
+        timedOut: false,
+        workError: new EntrySessionOverlapError(
+          'Conflicting workflow "deploy-dev.yml" has active run(s).',
+        ),
+        revocationError: null,
+        trackedSecrets: [],
+      }),
+      recorder: overlapRecorder,
+    });
+    expect(overlapResult.status).toBe("failed");
+    expect(overlapResult.reasons.join(" ")).toMatch(/deploy-dev\.yml/);
+  });
+
+  it("redacts fake tokens, fake JWTs, fake emails, and fake passwords from evidence and logs", async () => {
+    const fakeJwtToken = [
+      "eyJhbGciOiJSUzI1NiJ9",
+      "eyJzdWIiOiJmYWtlLXVzZXIifQ",
+      "fake_signature_value_12345",
+    ].join(".");
+    const fakeEmail = ["fake", "person"].join(".") + "@" + "example.invalid";
+    const fakePassword = "FakePassword!2026Secret";
     const invokeVerifier = vi.fn().mockResolvedValue({
       exitCode: 0,
-      stdout: `${PASSING_VERIFIER_STDOUT}\nBearer ${secretToken}\nraw=${secretToken}`,
-      stderr: `stderr leak ${secretToken}`,
+      stdout: `${PASSING_VERIFIER_STDOUT}\nBearer ${SYNTHETIC_SESSION_TOKEN}\njwt=${fakeJwtToken}\nemail=${fakeEmail}\npassword=${fakePassword}\n::add-mask::${SYNTHETIC_SESSION_TOKEN}`,
+      stderr: `stderr leak ${SYNTHETIC_SESSION_TOKEN} ${fakeEmail} password=${fakePassword}`,
     });
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(config.candidateSha));
 
     const result = await runEntryAcceptance(config, {
       invokeVerifier,
-      checkRoleBoundary,
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: successfulSessionExecutor(SYNTHETIC_SESSION_TOKEN),
       recorder,
     });
 
     const serialized = JSON.stringify(result.evidence);
-    expect(serialized).not.toContain(secretToken);
+    expect(serialized).not.toContain(SYNTHETIC_SESSION_TOKEN);
+    expect(serialized).not.toContain(fakeJwtToken);
+    expect(serialized).not.toContain(fakeEmail);
+    expect(serialized).not.toContain("example.invalid");
+    expect(serialized).not.toContain(fakePassword);
+    expect(serialized).not.toContain("::add-mask::");
+    expect(() =>
+      assertEvidenceHasNoSecrets(serialized, [SYNTHETIC_SESSION_TOKEN]),
+    ).not.toThrow();
+
     expect(result.evidence.httpCalls).toHaveLength(3);
     expect(result.evidence.httpCalls[0]?.actorRole).toBe(config.authorizedRole);
     expect(result.evidence.httpCalls[1]?.actorRole).toBe("unauthenticated");
-    expect(result.evidence.httpCalls[1]?.url).toBe(
-      `${config.apiOrigin}${config.negativeRoute}`,
-    );
     expect(result.evidence.httpCalls[1]?.statusCode).toBe(401);
     expect(result.evidence.httpCalls[2]?.actorRole).toBe(
       `${config.authorizedRole}:forbidden`,
-    );
-    expect(result.evidence.httpCalls[2]?.url).toBe(
-      `${config.apiOrigin}${config.forbiddenRoute}`,
     );
     expect(result.evidence.httpCalls[2]?.statusCode).toBe(403);
     const consoleMessages = result.evidence.consoleLogs
@@ -443,6 +566,18 @@ describe("runEntryAcceptance", () => {
       .join("\n");
     expect(consoleMessages).toMatch(/Unauthenticated rejection check:/);
     expect(consoleMessages).toMatch(/Authenticated forbidden check/);
+
+    expect(
+      redactEntrySecrets(`token=${SYNTHETIC_SESSION_TOKEN}`, [
+        SYNTHETIC_SESSION_TOKEN,
+      ]),
+    ).not.toContain(SYNTHETIC_SESSION_TOKEN);
+    expect(() =>
+      assertEvidenceHasNoSecrets(`{"x":"${fakeEmail}"}`, []),
+    ).toThrow(/email address/);
+    expect(() =>
+      assertEvidenceHasNoSecrets(`{"x":"${fakeJwtToken}"}`, []),
+    ).toThrow(/JWT/);
   });
 
   it("fails when verifier summary reports 0 assertions passed, 0 failures", async () => {
@@ -450,16 +585,14 @@ describe("runEntryAcceptance", () => {
       "Live Staging Verification Complete: 12 assertions passed, 0 failures.",
       "Live Staging Verification Complete: 0 assertions passed, 0 failures.",
     );
-    const invokeVerifier = vi
-      .fn()
-      .mockResolvedValue({ exitCode: 0, stdout: zeroPassStdout, stderr: "" });
-    const checkRoleBoundary = vi
-      .fn()
-      .mockResolvedValue(passingBoundaryResult(config.candidateSha));
-
     const result = await runEntryAcceptance(config, {
-      invokeVerifier,
-      checkRoleBoundary,
+      invokeVerifier: vi
+        .fn()
+        .mockResolvedValue({ exitCode: 0, stdout: zeroPassStdout, stderr: "" }),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      withSession: successfulSessionExecutor(),
       recorder,
     });
 
@@ -473,17 +606,15 @@ describe("runEntryAcceptance", () => {
         taskId: "sr-live-entry-001",
         candidateSha: config.candidateSha,
       });
-      const invokeVerifier = vi.fn().mockResolvedValue(passingVerifierResult());
-      const checkRoleBoundary = vi.fn().mockResolvedValue({
-        positiveStatus: 200,
-        negativeStatus: 401,
-        forbiddenStatus,
-        deployedCandidateSha: config.candidateSha,
-      });
-
       const result = await runEntryAcceptance(config, {
-        invokeVerifier,
-        checkRoleBoundary,
+        invokeVerifier: vi.fn().mockResolvedValue(passingVerifierResult()),
+        checkRoleBoundary: vi.fn().mockResolvedValue({
+          positiveStatus: 200,
+          negativeStatus: 401,
+          forbiddenStatus,
+          deployedCandidateSha: config.candidateSha,
+        }),
+        withSession: successfulSessionExecutor(),
         recorder: localRecorder,
       });
 
@@ -501,6 +632,7 @@ describe("runEntryAcceptance", () => {
     const checkRoleBoundary = vi
       .fn()
       .mockResolvedValue(passingBoundaryResult(config.candidateSha));
+    const withSession = vi.fn();
 
     const forgedConfigs: EntryRunnerConfig[] = [
       { ...config, positiveRoute: "https://attacker.example.com/steal" },
@@ -516,6 +648,7 @@ describe("runEntryAcceptance", () => {
         runEntryAcceptance(forged, {
           invokeVerifier,
           checkRoleBoundary,
+          withSession,
           recorder,
         }),
       ).rejects.toThrow(EntryRunnerInputError);
@@ -523,6 +656,7 @@ describe("runEntryAcceptance", () => {
 
     expect(invokeVerifier).not.toHaveBeenCalled();
     expect(checkRoleBoundary).not.toHaveBeenCalled();
+    expect(withSession).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
@@ -541,7 +675,11 @@ describe("realCheckRoleBoundary", () => {
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(new Response(null, { status: 403 }));
 
-    const result = await realCheckRoleBoundary(config, fetchMock);
+    const result = await realCheckRoleBoundary(
+      config,
+      SYNTHETIC_SESSION_TOKEN,
+      fetchMock,
+    );
 
     expect(result).toEqual({
       positiveStatus: 200,
@@ -553,27 +691,27 @@ describe("realCheckRoleBoundary", () => {
 
     const [positiveUrl, positiveInit] = fetchMock.mock.calls[0]!;
     expect(String(positiveUrl)).toBe(
-      "https://api.dev.drts-fleet.example.com/ops/dispatch/board",
+      "https://api.dev.drts-fleet.example.com/api/tenant/users",
     );
     expect(positiveInit?.redirect).toBe("manual");
     expect(positiveInit?.headers).toEqual({
-      authorization: `Bearer ${config.roleSessionToken}`,
+      authorization: `Bearer ${SYNTHETIC_SESSION_TOKEN}`,
     });
 
     const [negativeUrl, negativeInit] = fetchMock.mock.calls[1]!;
     expect(String(negativeUrl)).toBe(
-      "https://api.dev.drts-fleet.example.com/ops/dispatch/board",
+      "https://api.dev.drts-fleet.example.com/api/tenant/users",
     );
     expect(negativeInit?.redirect).toBe("manual");
     expect(negativeInit?.headers).toBeUndefined();
 
     const [forbiddenUrl, forbiddenInit] = fetchMock.mock.calls[2]!;
     expect(String(forbiddenUrl)).toBe(
-      "https://api.dev.drts-fleet.example.com/platform/admin/tenants",
+      "https://api.dev.drts-fleet.example.com/api/platform-admin/tenants",
     );
     expect(forbiddenInit?.redirect).toBe("manual");
     expect(forbiddenInit?.headers).toEqual({
-      authorization: `Bearer ${config.roleSessionToken}`,
+      authorization: `Bearer ${SYNTHETIC_SESSION_TOKEN}`,
     });
   });
 
@@ -589,9 +727,9 @@ describe("realCheckRoleBoundary", () => {
     ];
 
     for (const badConfig of badConfigs) {
-      await expect(realCheckRoleBoundary(badConfig, fetchMock)).rejects.toThrow(
-        EntryRunnerInputError,
-      );
+      await expect(
+        realCheckRoleBoundary(badConfig, SYNTHETIC_SESSION_TOKEN, fetchMock),
+      ).rejects.toThrow(EntryRunnerInputError);
     }
 
     expect(fetchMock).not.toHaveBeenCalled();
