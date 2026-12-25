@@ -17,7 +17,7 @@
 tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE" "$BUILD" [案例 ...]
 ```
 
-不列案例時，11 案分四組，每組一個容器，同時執行兩組，約 12 分鐘。須先提交候選。PBX 封裝由 [verify_pbx.py](../asterisk/isolated/verify_pbx.py) 核對。只有建置映像與候選時會連外，通話所在的容器只有 loopback。任何一案不符、有殘留程序、監聽埠、封包規則或帳密寫進證據，指令都回傳非零。`summary.json` 是各案結果，`*.debug.json`、封包與日誌含原始識別，只能留在私有證據目錄。
+不列案例時，11 案分四組，每組一個容器，同時執行兩組，約 12 至 17 分鐘，視主機負載而定。須先提交候選。PBX 封裝由 [verify_pbx.py](../asterisk/isolated/verify_pbx.py) 核對。只有建置映像與候選時會連外，通話所在的容器只有 loopback。任何一案不符、有殘留程序、監聽埠、封包規則或帳密寫進證據，指令都回傳非零。`summary.json` 是各案結果，`*.debug.json`、封包與日誌含原始識別，只能留在私有證據目錄。
 
 ### 哪些是真的
 
@@ -69,6 +69,59 @@ tests/e2e/voice-audio/faults/isolated/run-isolated.sh "$EVIDENCE" "$PBX_PACKAGE"
 | [掛斷重送](./fault-policy.mjs)               | 沒有轉接的通話掛斷後，產品保留語音 session                                | API 明確回覆 `session_closed: false` 時，重送須為 `idempotent_replay` 且訂單相同。讀到已關閉的 session（`closed`）時仍用原本的 `voice_session_not_owner` 規則，兩種觀測都沒有就拒絕 |
 | [插話與回音](./fault-conversation-media.mjs) | Worker 的偵測器對少數語音框無法判定                                       | 只接受偵測器在同一份擷取上也無法判定的框，且須少於一半。能判定卻未檢查的框仍然拒絕                                                                                                  |
 | [殘留回音](./fault-conversation-media.mjs)   | Worker 的偵測器約每一百個語音框把一個來電者自己的框當成回音，都是單獨一框 | 只有緊接在三個已確認不是回音的框之後的單獨一框不算，且須在語音框的 5% 以內。連續兩框就是殘留回音                                                                                    |
+
+### 實跑結果
+
+2026-12-25 在開發 VM 的隔離容器執行，程式為 `d91c3e6ea410084890c80eb6bdd55df9eae7655e`，之後只改本檔。PBX 封裝為 Asterisk 22.12.0，SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`，Node.js 22.23.2。同一程式連續跑兩輪，每輪 11 案都通過，沒有殘留。
+
+| 案例                  | 第一輪恢復（ms）                        | 第二輪恢復（ms） | 最後成功階段 |
+| --------------------- | --------------------------------------- | ---------------- | ------------ |
+| `hangup`              | 153                                     | 236              | 清場         |
+| `provider_disconnect` | 1504                                    | 1619             | 清場         |
+| `api_timeout`         | 7487                                    | 7562             | 清場         |
+| `worker_restart`      | 18285                                   | 17865            | 清場         |
+| `barge_in`            | 4688                                    | 4669             | 清場         |
+| `echo`                | 9605                                    | 9614             | 清場         |
+| `rtp_loss`            | 8368                                    | 8261             | 清場         |
+| `rtp_jitter`          | 8282                                    | 8343             | 清場         |
+| `rtp_reorder`         | 8342                                    | 8282             | 清場         |
+| `booked`              | 無故障，一張訂單                        | 同左             | 不適用       |
+| `late_confirmation`   | API 回覆 `rejected`，沒有訂單與任何寫入 | 同左             | 不適用       |
+
+`barge_in`、`echo` 與三個 RTP 案例要等來電者在故障後的話被完整聽到才算恢復，所以數字包含說話的時間。
+
+原始證據留在私有目錄 `.local/voice-e2e-fault-001/`，以 `SHA256SUMS` 的 SHA-256 識別：
+
+- 第一輪 `full-3`：`18888b378ea9f30a3b26155b1385a4173e710a78829c433527cc898dbecab0c8`
+- 第二輪 `full-4`：`ccf6edfcfce8d71d875cb24b45fec177fa627e0a6719030635e301816c123fe7`
+
+先前兩輪各有兩案失敗，原因都已修正並補上測試：
+
+| 輪次（程式）            | 失敗案例              | 首敗階段 | 原因                                                                                           |
+| ----------------------- | --------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `full-1`（`e6c72d127`） | `provider_disconnect` | 收據寫入 | 觀測紀錄含未定義欄位，收據庫拒絕寫入                                                           |
+| `full-1`（`e6c72d127`） | `rtp_jitter`          | 故障     | 四個容器同時跑，線路自身的抖動太大，40 ms 的注入分不出來。改為 80 ms、兩組。另有下列的對時問題 |
+| `full-2`（`fd58cc269`） | `rtp_jitter`          | 故障     | 觸發前一個遲到封包被當成第二套時鐘                                                             |
+| `full-2`（`fd58cc269`） | `echo`                | 故障     | 偵測器把來電者的兩個單獨語音框當成回音                                                         |
+
+同一程式的其他檢查：
+
+- 離線測試 17 檔 579 項全部通過，沒有略過。
+- [run-rtp-controls-isolated.sh](./run-rtp-controls-isolated.sh) 以真實的 nft 與 tc 執行 11 項，全部通過。
+- 對放寬的判定與新的觀測函式做 22 項突變，每項都使測試失敗。
+
+目前沒有任何 GitHub 工作流執行本目錄的測試或實機，以上結果都來自開發 VM。
+
+### 發現的產品缺陷
+
+`late_confirmation` 沒有錯單，但暴露一個產品問題，不在本目錄的修改範圍：
+
+1. 來電者說「好」，請求卻沒有到達 API。Worker 等 10 秒後告訴模型結果未定。
+2. 模型查詢狀態，API 據實回答 `drafting`，也就是沒有受理。
+3. Worker 的 [checkOperation](../../../../apps/voice-media-worker/src/server/native-provider-recovery.ts) 認為本機狀態仍是等待中，不接受 `drafting`，於是結束對話。
+4. OpenAI Realtime 這條路徑沒有靜默保護（`guardsSilence` 只對 Gemini 為真），來電者聽不到任何回應，也沒有轉接真人。
+
+實跑記錄為 `late: { status: "drafting", dialogue: "ended" }`，四輪都相同。
 
 ## C06 工具事件的來源
 
