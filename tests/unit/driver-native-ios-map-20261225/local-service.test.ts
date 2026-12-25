@@ -221,11 +221,14 @@ async function control(
   actionPath: string,
   body?: Record<string, unknown>,
 ): Promise<unknown> {
-  const res = await fetch(`http://127.0.0.1:${controlPort}${actionPath}`, {
-    method: body ? "POST" : "GET",
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const init: RequestInit = body
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    : { method: "GET" };
+  const res = await fetch(`http://127.0.0.1:${controlPort}${actionPath}`, init);
   expect(res.status).toBe(200);
   return res.json();
 }
@@ -247,7 +250,7 @@ function makeRoutedFetch(): typeof fetch {
     const reply = await sendRaw(url, {
       method: init?.method ?? "GET",
       headers,
-      body: rawBody,
+      ...(rawBody !== undefined ? { body: rawBody } : {}),
       hostHeader: target.hostname,
     });
     return new Response(reply.text, {
@@ -858,6 +861,9 @@ describe("workflow, script, flow, and README invariants", () => {
     expect(flow).not.toContain("hideKeyboard");
     expect(flow).toContain('tapOn: "0912 345 678"');
     expect(flow).toContain('assertVisible: "0900000123"');
+    expect(flow).toContain('tapOn: "請輸入六位數註冊碼"');
+    expect(flow).toContain('tapOn: "六位數註冊碼"');
+    expect(flow).toContain("centerElement: true");
     expect(flow).toContain("notVisible: 裝置未啟用");
     expect(flow).toContain("visible: Allow");
   });

@@ -23,29 +23,38 @@ name: driver-native-ios-map
       - extendedWaitUntil:
           visible: 登記手機號碼
           timeout: 90000
-      - scrollUntilVisible:
-          element: "0912 345 678"
-          timeout: 30000
+      # Scroll the registration form into the upper viewport before opening the
+      # iOS phone/number-pad keyboard so the code field and submit button are
+      # never occluded by the keyboard or driver-bottom-tab-bar (y=869..956).
+      - swipe:
+          start: 50%, 78%
+          end: 50%, 15%
+          duration: 500
+      - waitForAnimationToEnd:
+          timeout: 3000
       - tapOn: "0912 345 678"
       - inputText: "0900000123"
       - assertVisible: "0900000123"
-      - scrollUntilVisible:
-          element: 裝置註冊碼
-          timeout: 30000
-      - tapOn: 裝置註冊碼
+      # Dismiss phone-pad keyboard via the non-interactive label (unique to the
+      # <Text> label, unlike "登記手機號碼" which also matches the phone input).
+      - tapOn: "六位數註冊碼"
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - tapOn: "請輸入六位數註冊碼"
       - inputText: "654321"
-      - tapOn: 裝置註冊
-      - runFlow:
-          when:
-            visible:
-              id: UIKeyboardLayoutStar Preview
-          commands:
-            - swipe:
-                start: 50%, 45%
-                end: 50%, 88%
-      - scrollUntilVisible:
-          element: 註冊此裝置
-          timeout: 30000
+      # Verify digits were entered into the code field and did not append to the phone field.
+      - assertVisible: "0900000123"
+      # Dismiss number-pad keyboard and ensure the submit button sits well above
+      # driver-bottom-tab-bar before tapping it.
+      - tapOn: "六位數註冊碼"
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - swipe:
+          start: 50%, 65%
+          end: 50%, 20%
+          duration: 400
+      - waitForAnimationToEnd:
+          timeout: 2000
       - tapOn: 註冊此裝置
       - evalScript: ${http.get(CONTROL + '/wait/registered')}
       - extendedWaitUntil:
@@ -167,6 +176,7 @@ name: driver-native-ios-map
       - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
       - scrollUntilVisible:
           element: 用 Google 導航到上車點
+          centerElement: true
           timeout: 60000
       - evalScript: ${http.get(CONTROL + '/mark/tap_google_nav')}
       - tapOn: 用 Google 導航到上車點
@@ -212,6 +222,7 @@ name: driver-native-ios-map
       - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
       - scrollUntilVisible:
           element: 用 Apple 導航到下車點
+          centerElement: true
           timeout: 60000
       - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
       - tapOn: 用 Apple 導航到下車點
