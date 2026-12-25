@@ -146,6 +146,7 @@ import {
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
   installR14FleetPageRoute,
@@ -1253,6 +1254,26 @@ test(journeyName, async ({ browser, request }) => {
           ),
           revisionNo: integer(approvedDriver.revisionNo),
         };
+        const driverAffiliationEffectiveEnd = `${future()}T23:59:59.000Z`;
+        const driverAffiliation = await adminControl(
+          `/admin/drivers/${encodeURIComponent(driverId)}/fleet-affiliations`,
+          {
+            method: "POST",
+            body: {
+              fleetPartnerId: FLEET,
+              affiliationType: "contracted_under",
+              effectiveFrom: `${effectiveFromDate}T00:00:00.000Z`,
+              effectiveUntil: driverAffiliationEffectiveEnd,
+              driverGroupId: null,
+            },
+          },
+        );
+        requireFact(
+          driverAffiliation.driverId === driverId &&
+            driverAffiliation.fleetPartnerId === FLEET &&
+            driverAffiliation.affiliationType === "contracted_under",
+          "own-driver-fleet-affiliation-created",
+        );
         const ownPlateNo =
           (supply.plateNo = `SIM-${randomUUID().slice(0, 8).toUpperCase()}`);
         const vehicleDraft = await call(
@@ -1380,10 +1401,31 @@ test(journeyName, async ({ browser, request }) => {
               todayUtc() === currentUtcDate,
               "r14-stage-a:utc-day-changed-before-approval",
             );
-            const [contracts, policies] = await Promise.all([
+            const [
+              contracts,
+              policies,
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+            ] = await Promise.all([
               adminControl("/regulatory-registry/contracts"),
               adminControl("/regulatory-registry/policies"),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(text(firstSupply.driverId))}`,
+              ),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(text(firstSupply.vehicleId))}`,
+              ),
             ]);
+            assertR14StageAReadinessReady(
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+              {
+                driverId: text(firstSupply.driverId),
+                vehicleId: text(firstSupply.vehicleId),
+              },
+            );
             const ownContract = records(contracts.items).find(
               (c) => c.contractId === firstSupply.canonicalContractId,
             );

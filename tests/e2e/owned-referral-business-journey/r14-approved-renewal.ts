@@ -1032,6 +1032,31 @@ const REUSABLE_ORDER_STATUSES = new Set([
   "redispatch_required",
 ]);
 
+export function assertR14StageAReadinessReady(
+  driverReadiness: ObjectData,
+  vehicleReadiness: ObjectData,
+  expected: Readonly<{ driverId: string; vehicleId: string }>,
+): void {
+  const driverReasons = Array.isArray(driverReadiness.reasonCodes)
+    ? driverReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    driverReadiness.subjectId === expected.driverId &&
+      driverReadiness.state === "ready" &&
+      driverReasons.length === 0,
+    "r14-stage-a:driver-readiness-not-ready",
+  );
+  const vehicleReasons = Array.isArray(vehicleReadiness.reasonCodes)
+    ? vehicleReadiness.reasonCodes.map((r) => String(r))
+    : ["invalid"];
+  requireFact(
+    vehicleReadiness.subjectId === expected.vehicleId &&
+      vehicleReadiness.state === "ready" &&
+      vehicleReasons.length === 0,
+    "r14-stage-a:vehicle-readiness-not-ready",
+  );
+}
+
 export async function runR14StageBRenewalLifecycle(
   ports: R14StageBPorts,
 ): Promise<R14StageBProjection> {
