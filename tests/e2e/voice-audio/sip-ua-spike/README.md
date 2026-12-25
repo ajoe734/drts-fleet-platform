@@ -3,17 +3,35 @@
 本模組原由 `VOICE-E2E-SIP-UA-SPIKE-001`（[#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850)，`origin/codex/voice-e2e-sip-ua-spike-001` @ `087da476a1594412a99c144c5063897f8ea428ee`）交付，規格使用 [PR #3847 的 35e4cfa5](https://github.com/ajoe734/drts-fleet-platform/tree/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad) 內的架構 §4.2–4.3、執行計畫 §2–5 和 UAT §2、§5。
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-4` 以專用工作區草稿（SHA-256 `3217c6b1680e6b52c9d1e8f46d1fc1953bcd51db14b618a9df9cc0794597905d`）與 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 為準，保留原卡與 [#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850) 分支歷史，將七檔完整模組接回 `dev` 候選，並落地固定 PBX 套件預檢與離線負例。`VOICE-E2E-SIP-UA-SPIKE-001-DEV-5` 以包含 `9a6cd06880da7dddfb2ba5689400dd4b17a3e670` 的 `dev` 為基準，新增 `comparison_inputs.py` 並擴充 `test_spike.py` 與本頁，將 SIPp 與 baresip 同條件比較所需的隔離設定、合成音訊與離線重跑解析補齊；原卡 `VOICE-E2E-SIP-UA-SPIKE-001` 與 [#3850](https://github.com/ajoe734/drts-fleet-platform/pull/3850) 保留不變。`VOICE-E2E-SIP-UA-SPIKE-001-DEV-6` 以包含 `f4d59f777d8d` 的 `dev` 為基準，新增 `comparison_results.py` 補齊 SIPp 與 baresip 的雙向媒體「比較收據」（post-run 證據驗證），並擴充 `verify_capture.py`、`test_spike.py` 與本頁；`comparison_inputs.py`（DEV-5 既有離線輸入產生器/驗證器）維持不變，不在本輪寫入範圍。相關 UAT 與前序文件、配置預檢、no-return 離線檢查見 `docs/04-uat/evidence/voice-sip-ua-preflight.md` 與 `tests/e2e/voice-audio/sip-ua-preflight/README.md`（DEV / DEV-2 / DEV-3）。
 
+## 固定套件
+
+目前固定的是 45 個模組的 PBX 套件，與其他隔離實測共用，由 [`build-pbx.sh`](../asterisk/isolated/build-pbx.sh) 產生，建置紀錄見 [Asterisk README](../asterisk/README.md#45-module-package)。
+來源鎖定為 `d510477491d437356659a01b5a8e8e7acea1af24`，版本為 Asterisk `22.12.0`、pjproject `2.17`、libsrtp `2.6.0`。執行前逐一比對下列大小與 SHA-256，任一不符即停止：
+
+- `drts-pbx.tar.gz`（19,235,898 bytes）`778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`
+- `opt/drts-pbx/share/drts-build.json`（57,222 bytes）`be4d453789ac736f162260d6fea869b48a1819c2fe47137fa64c8c924a122958`
+- `opt/drts-pbx/lib/asterisk/modules/res_timing_timerfd.so`（257,224 bytes）`6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9`
+
+固定值寫在 `verify_capture.py` 的 `PINNED_PBX_PACKAGE`，`run-hosted.sh` 直接讀取它。[`verify_pbx.py`](../asterisk/isolated/verify_pbx.py) 與 [`no-return-evidence.mjs`](../sip-ua-preflight/no-return-evidence.mjs) 各有一份，由 `test_spike.py` 的 `test_every_tool_pins_the_same_package` 核對一致。
+更換套件時，數值須從實際套件讀出，見[換用 45 模組套件的紀錄](#dev-fix-f67fd1b21a3a1f91-換用-45-模組套件)。
+
+### 先前的套件（歷史紀錄）
+
+以下是舊套件的原始紀錄。兩個舊套件現在都會在大小核對時被拒絕。
+
 使用 #3813 的 Asterisk 22.12.0 與雙向錄音補丁，以及
 [#3821 的 release package、來源 lock 和 module manifest](../../../../operations/verification/voice-pbx-release-build/README.md)。
-#3821 舊包（`codex-check-5b/drts-pbx.tar.gz`，18,532,088 bytes，SHA-256 `662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22`）內的 `opt/drts-pbx/share/drts-build.json` 不含 `requiredTimingModule` 鍵，且包內與 `elf` 清單皆無 timing module ELF；按下方正式預檢命令實跑時，首個拒絕點在 archive 大小核對（`verify_capture.py:139`，`18,532,088 ≠ 18,636,049`，退出 1 並回報 `PBX package archive size mismatch`，尚未讀取 manifest）；`test_spike.py` 另以合成負例驗證 `requiredTimingModule: null`（`old_none_declaration`、`test_pkg_version_alone_cannot_supply_duplex_timing`）與缺鍵（`omitted_required_timing`）等 manifest 層拒絕路徑（`verify_capture.py:171`）。改用 [#3866 的受控套件](../../../../operations/verification/voice-pbx-release-build/EVIDENCE.md)
+#3821 舊包（`codex-check-5b/drts-pbx.tar.gz`，18,532,088 bytes，SHA-256 `662c63b8675dad27c4eb462ab34a42bfe07247d30e83673aa9afc5d734472b22`）內的 `opt/drts-pbx/share/drts-build.json` 不含 `requiredTimingModule` 鍵，且包內與 `elf` 清單皆無 timing module ELF；當時按正式預檢命令實跑，首個拒絕點在 archive 大小核對（`verify_capture.py:139`，`18,532,088 ≠ 18,636,049`，退出 1 並回報 `PBX package archive size mismatch`，尚未讀取 manifest）；`test_spike.py` 另以合成負例驗證 `requiredTimingModule: null`（`old_none_declaration`、`test_pkg_version_alone_cannot_supply_duplex_timing`）與缺鍵（`omitted_required_timing`）等 manifest 層拒絕路徑（`verify_capture.py:171`）。之後改用 [#3866 的 41 模組受控套件](../../../../operations/verification/voice-pbx-release-build/EVIDENCE.md)
 （dev 合併版 `dce9c63a4f461d7fd38538232772bb1991a515c1`，來源鎖定 `6336b2b94982e5adbe4b02c24221d53a7b130d8c`，Asterisk `22.12.0` / pjproject `2.17` / libsrtp `2.6.0`）。
-以下大小與 SHA-256 來自兩輪離線建置紀錄（`check-fixed-1` 與 `check-fixed-2`），並鎖定於 `verify_capture.py` 的 `PINNED_PBX_PACKAGE` 與 `run-hosted.sh`。執行前逐一比對，任一不符即停止：
+以下大小與 SHA-256 來自兩輪離線建置紀錄（`check-fixed-1` 與 `check-fixed-2`），固定到 `DEV-FIX-F67FD1B21A3A1F91` 為止：
 
 - `drts-pbx.tar.gz`（18,636,049 bytes）`77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`
 - `opt/drts-pbx/share/drts-build.json`（51,399 bytes）`38b941471bc23900be82f14260be7a832360c8ea822aad417d6a07eb173dbdbb`
 - `opt/drts-pbx/lib/asterisk/modules/res_timing_timerfd.so`（257,224 bytes）`6f23b7da49173766de39cfb99009ea89a4f59ba22091501624fef0b0b4d2ada9`
 
-`check-fixed-1` 與 `check-fixed-2` 均通過離線預檢。載入、`timing test`、雙向媒體與 no-return 的結果見[隔離實測與驗收](#隔離實測與驗收)。
+`check-fixed-1` 與 `check-fixed-2` 當時均通過離線預檢。這個 41 模組套件的載入、`timing test`、雙向媒體與 no-return 結果見[隔離實測與驗收](#隔離實測與驗收)。
+
+### 為何需要 timing module
 
 [Asterisk 22.12.0 的 WebSocket channel driver](https://github.com/asterisk/asterisk/blob/22.12.0/channels/chan_websocket.c#L1689-L1695)
 在配置雙向媒體時開啟 timer。[Timing core](https://github.com/asterisk/asterisk/blob/22.12.0/main/timing.c#L115-L143)
@@ -27,7 +45,7 @@
 **選定 PJSUA2 2.17** 作為媒體 driver。三者都能完成雙向通話。PJSUA2 在同一程序內逐 frame 收送音訊，實測證明能依收到的回程決定何時送出下一段。
 SIPp 保留給 signaling 與負載，baresip 保留作替代媒體 UA。
 
-下表是同一候選、同一 PBX 套件、同一對端與同一擷取條件的實測。數字與證據位置見[隔離實測與驗收](#隔離實測與驗收)。
+下表是同一候選、同一 PBX 套件（#3866 的 41 模組套件）、同一對端與同一擷取條件的實測。數字與證據位置見[隔離實測與驗收](#隔離實測與驗收)。
 
 | 比較項 | PJSUA2 / PJSIP 2.17 | SIPp 3.8.0 | baresip 4.14.0 |
 | --- | --- | --- | --- |
@@ -107,7 +125,7 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py validate "$CO
   ExternalMedia 作合成對端。它在 PBX bridge 實際讀到 caller 450 Hz 後才回送獨立
   的 950 Hz 音訊，並同步檢查接下來的 700 Hz。
   [Asterisk chan_websocket](https://docs.asterisk.org/Configuration/Channel-Drivers/WebSocket/)
-- `verify_capture.py` 的 `inspect_package` 與 `summarize_run` 共用同一固定套件驗證路徑（`_verify_package`），核對受控 archive 大小／SHA-256、`opt/drts-pbx/share/drts-build.json` 大小／SHA-256、Asterisk/pjproject/libsrtp 版本、`buildoptSum`、`runtimeExecuted: false`、`#3866` `inputs.lock.json` 來源鎖定、`requiredTimingModule == res_timing_timerfd.so`，以及所有內含 ELF（含 `res_timing_timerfd.so` 的魔數、大小與 SHA-256）。其 `validate_trace`／`summarize_run` 對齊 UA Call-ID hash、SIP 方向和 CSeq、SDP RTP 埠、ACK–BYE 視窗及兩個 RTP 五元組。要求方向各自單一 SSRC、無 sequence 缺口、160 timestamp step（SIPp 與 baresip 去程依[停送規則](#停送規則)例外），並檢查第二段 caller WAV 與回程有至少六個 tone packets 重疊；從 wire 重建兩軌 WAV，查 PBX ingress 與 UA RX callback WAV 的 marker，輸出封包數、到達 jitter 估計及 WAV、PCAP、PBX package／manifest SHA-256。
+- `verify_capture.py` 的 `inspect_package` 與 `summarize_run` 共用同一固定套件驗證路徑（`_verify_package`），核對受控 archive 大小／SHA-256、`opt/drts-pbx/share/drts-build.json` 大小／SHA-256、Asterisk/pjproject/libsrtp 版本、`buildoptSum`、`runtimeExecuted: false`、`inputs.lock.json` 來源鎖定、`requiredTimingModule == res_timing_timerfd.so`，以及所有內含 ELF（含 `res_timing_timerfd.so` 的魔數、大小與 SHA-256）。其 `validate_trace`／`summarize_run` 對齊 UA Call-ID hash、SIP 方向和 CSeq、SDP RTP 埠、ACK–BYE 視窗及兩個 RTP 五元組。要求方向各自單一 SSRC、無 sequence 缺口、160 timestamp step（SIPp 與 baresip 去程依[停送規則](#停送規則)例外），並檢查第二段 caller WAV 與回程有至少六個 tone packets 重疊；從 wire 重建兩軌 WAV，查 PBX ingress 與 UA RX callback WAV 的 marker，輸出封包數、到達 jitter 估計及 WAV、PCAP、PBX package／manifest SHA-256。
 
 `summarize_run` 保留 `evidence_class: sip_pbx_media_spike`（原始欄位）。合成測試對端屬於確定性媒體驗證，live D2 通過數為 0；Live provider、DB、業務工具、真人與 PSTN 另由相應驗收項處理，不得將本離線測試或媒體試驗列為 live D2 驗收。
 
@@ -123,7 +141,7 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/comparison_inputs.py validate "$CO
 tests/e2e/voice-audio/sip-ua-spike/run-isolated.sh "$NEW_EVIDENCE_DIR" "$PBX_PACKAGE"
 ```
 
-- 候選須已提交。證據目錄須尚未存在，放在 `.local/`。第二個參數是上述 18,636,049 bytes 的受控套件。
+- 候選須已提交。證據目錄須尚未存在，放在 `.local/`。第二個參數是上述 19,235,898 bytes 的 45 模組套件。
 - 只有建置映像時使用網路。工具來源鎖定 SHA-256，見 `Dockerfile.isolated-tools`。
 - PBX、UA 與擷取都在同一個 `--network none` 的唯讀容器內，只有 `lo`，沒有路由，也不對外開埠。容器結束時全部程序一併結束。
   候選由唯讀掛載的 git 目錄取出，不使用工作樹檔案。`NET_RAW` 只給 `tcpdump`，`NET_ADMIN` 只給 `nft`，且只作用於該容器。
@@ -131,7 +149,7 @@ tests/e2e/voice-audio/sip-ua-spike/run-isolated.sh "$NEW_EVIDENCE_DIR" "$PBX_PAC
 
 以下是各步驟的內容，供改用其他 runner 時對照。
 
-1. 解包前僅先以唯讀純預檢命令 `python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only`（同下方「離線回歸與驗收」命令；`verify_capture.py:413–416` 驗證成功即返回 0，不建立執行目錄、不要求 ARI 環境也不啟動任何擷取或程序）核對受控原包：確認 archive（18,636,049 bytes，SHA-256 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`）、`opt/drts-pbx/share/drts-build.json`（51,399 bytes）、來源鎖定（`sourceCommit: 6336b2b94982e5adbe4b02c24221d53a7b130d8c`）、`requiredTimingModule` 為 `res_timing_timerfd.so` 且實際 `res_timing_timerfd.so` ELF（257,224 bytes）與全體內含 ELF 皆符合 `#3866` manifest。純預檢通過後才以 read-only 原件解包到 runner 的私有 staging，確認相容 library closure，用同一份 package 內的 binary 與 module 路徑配置 Asterisk 的 `asterisk.conf`，config／run／log／spool／DB 目錄指向該次私有目錄；只在該 staging 的 module 目錄 autoload。載入後保存 `core show version`、`module show`、成功的 `timing test` 及 package、manifest digest 供比對。待步驟 2–3 的 PBX 與工具皆就緒後，才於步驟 4 由 `run-hosted.sh` 重驗受控原包（`run-hosted.sh:40–50`）並建立執行目錄執行 `baseline`／`no-return`（毋須新增腳本模式）。
+1. 解包前僅先以唯讀純預檢命令 `python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only`（同下方「離線回歸與驗收」命令；驗證成功即返回 0，不建立執行目錄、不要求 ARI 環境也不啟動任何擷取或程序）核對受控原包：確認 archive（19,235,898 bytes，SHA-256 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`）、`opt/drts-pbx/share/drts-build.json`（57,222 bytes）、來源鎖定（`sourceCommit: d510477491d437356659a01b5a8e8e7acea1af24`）、`requiredTimingModule` 為 `res_timing_timerfd.so` 且實際 `res_timing_timerfd.so` ELF（257,224 bytes）與全體內含 ELF 皆符合套件內的 manifest。純預檢通過後才以 read-only 原件解包到 runner 的私有 staging，確認相容 library closure，用同一份 package 內的 binary 與 module 路徑配置 Asterisk 的 `asterisk.conf`，config／run／log／spool／DB 目錄指向該次私有目錄；只在該 staging 的 module 目錄 autoload。載入後保存 `core show version`、`module show`、成功的 `timing test` 及 package、manifest digest 供比對。待步驟 2–3 的 PBX 與工具皆就緒後，才於步驟 4 由 `run-hosted.sh` 重驗受控原包並建立執行目錄執行 `baseline`／`no-return`（毋須新增腳本模式）。
 2. 設定以下測試內容，並以該 runner 的既定操作啟動／停止固定版 PBX。以
    專用短期 ARI credential 置入 mode 0600 的 `ari.conf`，並交給測試程序環境
    `VOICE_SPIKE_ARI_PASSWORD`。以下區塊按檔名分別配置。
@@ -191,8 +209,8 @@ read_only=no
    在 runner 專用 Python 環境安裝產出的 wheel。保留實際 archive、wheel 及
    工具版本。runner capture 權限僅限私有 namespace 的 loopback。
 4. 步驟 2–3 的 PBX 與工具皆就緒後，從乾淨的候選 checkout 執行。runner 提供完整
-   `VOICE_SPIKE_CANDIDATE_SHA`、核准的 `VOICE_SPIKE_PBX_PACKAGE_SHA256`（必須等於 `77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7`）、
-   `VOICE_SPIKE_ARI_PASSWORD`、`PBX_PACKAGE` 與既有受控目錄 `SPIKE_EVIDENCE`。`run-hosted.sh` 會先重驗乾淨 checkout、archive 大小／SHA-256 與 `verify_capture.py --preflight-package-only`（`run-hosted.sh:27–50`），再建立新執行目錄並啟動擷取、peer 與 UA（`:75–209`）。
+   `VOICE_SPIKE_CANDIDATE_SHA`、核准的 `VOICE_SPIKE_PBX_PACKAGE_SHA256`（必須等於 `778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6`）、
+   `VOICE_SPIKE_ARI_PASSWORD`、`PBX_PACKAGE` 與既有受控目錄 `SPIKE_EVIDENCE`。`run-hosted.sh` 會先重驗乾淨 checkout、archive 大小／SHA-256 與 `verify_capture.py --preflight-package-only`，再建立新執行目錄並啟動擷取、peer 與 UA。
 
 ```bash
 spike=tests/e2e/voice-audio/sip-ua-spike
@@ -308,6 +326,8 @@ python3 -B tests/e2e/voice-audio/sip-ua-spike/loss_report.py "$EVIDENCE" --candi
 
 ## 隔離實測與驗收
 
+**本節各表與雜湊都來自 #3866 的 41 模組套件（`77a9f65f…`），不能當作目前 45 模組套件的證據。** 45 模組套件還沒有用本工具跑過通話，須由母卡或 `VOICE-E2E-86-RUN-001` 另行實測。
+
 環境為開發 VM 上 `run-isolated.sh` 啟動的隔離容器，不是 GitHub hosted runner。程式版本 `203f4ef3db4c064a4b8866fba84fc76572b8bb21`，
 之後的提交只改本頁。交審 SHA 另以同一指令重跑，結果見母卡 handoff。
 證據目錄 `E` 為主工作樹的 `.local/voice-e2e-sip-ua-spike-001/`，權限 `0700`。原始擷取與 Call-ID 只留在該處，本頁只列計數與雜湊。
@@ -394,6 +414,51 @@ timeout 30s python3 -B tests/e2e/voice-audio/sip-ua-spike/verify_capture.py /tmp
   --candidate-sha "$(git rev-parse HEAD)" --pbx-package "$PBX_PACKAGE" --preflight-package-only
 git diff --check origin/dev...HEAD
 ```
+
+### DEV-FIX-F67FD1B21A3A1F91 換用 45 模組套件
+
+原卡為 `VOICE-E2E-86-RUN-001`，基準為 `dev` 的 `c471722cf8313b5fd69dc5f52bb22fb20e1e4039`，已含 `eeafdcdff`（#4610）與 `11a0e869c`（#4587）。程式與測試在 `6082e170f49e6a9327e71be0af56fd1a2d78f421`。
+環境為開發 VM、Python 3.12.3。證據目錄 `E` 為主工作樹的 `.local/dev-fix-f67fd1b21a3a1f91/`。沒有啟動 SIP、PBX、資料庫或付費服務，也不登錄任何通話驗收。
+
+固定值由程式從實際套件讀出後寫入，沒有手填。讀取對象是 `.local/dev-fix-b212534fdbda69c5/pbx-45-1/check-1/drts-pbx.tar.gz`，可用下列命令重讀：
+
+```bash
+stat -c %s "$PBX_PACKAGE"; sha256sum "$PBX_PACKAGE"
+for member in share/drts-build.json lib/asterisk/modules/res_timing_timerfd.so; do
+  tar -xOzf "$PBX_PACKAGE" "opt/drts-pbx/$member" | tee >(wc -c >&2) | sha256sum
+done
+tar -xOzf "$PBX_PACKAGE" opt/drts-pbx/share/drts-build.json | python3 -c '
+import json, sys
+lock = json.load(sys.stdin)["lock"]
+print(lock["sourceCommit"], lock == json.load(open("operations/verification/voice-pbx-release-build/inputs.lock.json")))'
+```
+
+輸出在 `E/package-readback.log`：大小與三個雜湊如[固定套件](#固定套件)所列，來源提交為 `d510477491d437356659a01b5a8e8e7acea1af24`，來源鎖定與 repo 的 `inputs.lock.json` 完全相同（`True`）。套件內有 45 個模組。
+
+| 驗收項 | 修正前（基準） | 修正後 | 證據 |
+| --- | --- | --- | --- |
+| 目前套件通過 | 45 模組實檔被 `verify_capture.py` 以 `archive size mismatch` 拒絕，退出 1。`no-return-evidence.mjs` 以 `Missing or wrong pbx_package_sha256` 拒絕 | 兩份獨立建置都通過，退出 0 | `E/before-real-packages.log`、`E/before-no-return.log`、`E/after-real-packages.log` |
+| 舊套件被拒 | 41 模組實檔通過，退出 0 | 41、43、44 模組與 #3821 的實檔都退出 1 | 同上 |
+| 測試先失敗再通過 | 新測試在舊程式上失敗：`PackageTests` 12 項中有 5 項失敗，no-return 84 項全部失敗 | `test_spike.py` 116 項、no-return 84 項全部通過，略過 0 | `E/before-spike.log`、`E/after-spike.log`、`E/after-no-return.log` |
+| 各工具固定同一套件 | `run-hosted.sh` 自留一份，沒有測試核對 | `run-hosted.sh` 改讀 `verify_capture.py`，其餘兩份由測試核對。17 種單一改動都使測試失敗，對照組通過 | `E/mutations-6082e170f.log` |
+
+離線測試沒有套件實檔，因此以相同大小的空檔與固定雜湊代替。只存在 `verify_capture.py` 一處的 timerfd 大小、版本與 `buildoptSum` 由上述實檔預檢核對。
+
+基準版固定套件雜湊、大小或模組數的位置：
+
+| 位置 | 固定的套件 | 本卡處理 |
+| --- | --- | --- |
+| 本目錄 `verify_capture.py`、`run-hosted.sh`、`test_spike.py` | 41 模組 | 改為 45 模組。`test_spike.py` 只在拒絕案例保留舊雜湊 |
+| `sip-ua-preflight/no-return-evidence.mjs` 與其測試 | 41 模組 | 同上 |
+| `asterisk/isolated/verify_pbx.py` | 45 模組 | 數值不變。檔頭說明仍寫本目錄固定 41 模組，不在本卡範圍 |
+| `inputs.lock.json`、`infra/gcp/voice-pbx/lib/constants.ts`、`sip-ua-preflight/config.test.mjs` | 45 模組 | 不變 |
+| `ci/media-receipt.test.mjs`、`ci/diagnostic-component-revisions.test.mjs` | 41 模組 | 不在本卡範圍，但必須同時改值：兩檔的合成資料由真正的 `verifyNoReturnEvidence` 核對，只改程式時 22 項中有 11 項失敗（`E/after-ci-two.log`）。只替換兩個雜湊的修改見 `E/proposed-ci-fixtures.patch` |
+| `tests/unit/voice-line-echo-measure-20261224/pbx/run-isolated.sh` | 41 模組 | 不在本卡範圍。它自行產生設定，不使用本目錄的固定值，因此不受影響，但重跑時量到的仍是舊套件 |
+| `asterisk/README.md`、`compose/resource-readback.md`、`faults/README.md`、`rtp/README.md` | 45 模組 | 不變。`asterisk/README.md` 有一句仍寫本目錄固定 41 模組，不在本卡範圍 |
+| `ci/README.md`「媒體收據的套件缺口」、`scenario/call-source.md` | 說明當時的缺口 | 不在本卡範圍。合併後「三處仍釘選 41 模組套件」已不成立 |
+| `docs/04-uat/evidence/voice-sip-ua-preflight.md`、`voice-pbx-release-build/EVIDENCE.md`、`voice-line-echo-measure-20261224/README.md` | 41 模組的歷史紀錄 | 保留原值 |
+
+接回：合併後把完整 SHA 與測試結果回報 `VOICE-E2E-86-RUN-001` 與 `VOICE-E2E-COMPOSE-001`。使用 45 模組套件的實際通話與新收據仍由原卡完成。
 
 ### DEV-10 SIPp／baresip 執行入口與 run report 離線驗收
 
