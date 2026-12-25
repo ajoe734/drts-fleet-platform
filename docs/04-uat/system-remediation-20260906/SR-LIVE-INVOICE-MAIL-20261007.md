@@ -678,7 +678,9 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 
 ### 檢查結果
 
-在本 VM 執行。程式是開工基準加上 PR #4659 的 `c5d4bbf62a4109860482745d410cfd040ac5f905` 與本卡的修改；該版七個檔案與走查所用的 `f8bd55d46` 內容相同。
+在本 VM 對併入送審基準後的 `420f27c0e0a5c0cde11323d785b280cfd34cf605` 執行，工作副本以 git 逐檔核對與該提交相同。之後的提交只改文件；送審的完整 SHA 會再跑一次，結果寫在交接紀錄。併入前以 `c5d4bbf62` 試合併的結果與下表相同。
+
+本機走查沒有重跑：走查用到的 API 帳務與租戶程式、租戶入口、第二租戶登入程式，在送審基準與走查版本之間沒有任何差異。
 
 | 檢查 | 結果 |
 | --- | --- |
@@ -687,7 +689,8 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 | `tsc`：`tsconfig.live.json`，以及用根目錄設定檢查本卡的程式與測試 | 0 個錯誤 |
 | `eslint --max-warnings=0` | 通過 |
 | `prettier --check`：workflow、程式與測試 | 通過。本文件的表格在基準版就沒有套用 prettier，沿用原寫法 |
-| workflow：YAML 解析、25 個步驟的 `bash -n`、`tools/ci` 的 workflow、測試涵蓋與文件一致性規則（7 個檔案） | 通過 |
+| `vitest run tests/unit/shared-dev-second-tenant`（本卡借用的登入程式，未修改） | 110 個通過，零略過 |
+| workflow：YAML 解析、`bash -n`（25 個步驟中有指令的 17 個）、`tools/ci` 的 workflow、測試涵蓋與文件一致性規則（6 個檔案，75 個測試） | 通過 |
 
 另外逐一拿掉條件，確認測試會失敗：
 
@@ -699,8 +702,8 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 
 全庫搜尋 `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT|SECOND_TENANT_INPUTS|missingSecondTenantInputs|second_tenant_inputs|missing_inputs`：
 
-- 修改前 10 個檔案、67 行。修改後，工作流、程式與說明都沒有引用。
-- 剩下兩類：本節的對照文字，以及 `test_bootstrap_teardown.py` 與 `bootstrap.test.ts` 用來確認舊設定不會回來的檢查。
+- 送審基準 12 個檔案、69 行。修改後，工作流與程式都沒有引用。
+- 本卡檔案剩下兩類：本節的對照文字，以及 `test_bootstrap_teardown.py` 與 `bootstrap.test.ts` 用來確認舊設定不會回來的檢查。
 - SR-LIVE-DOC-001-DEV-7 的兩份文件（`shared-dev-second-tenant-session-20261225.md`、`live-document-acceptance-runner.md`）各有一段說明本流程「目前不能沿用」專用租戶，並提到第二租戶編號的變數。那是 DEV-7 當時的狀況，已由本節取代。兩檔不在本卡的寫入範圍。
 
 ### 限制與人工修復
