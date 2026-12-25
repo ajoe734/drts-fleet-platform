@@ -1,14 +1,16 @@
 /**
- * SR-LIVE-INVOICE-MAIL-20261007-DEV-2: prepares and restores the invoices, the
- * billing profile and the read-only account of the live invoice mail run.
+ * SR-LIVE-INVOICE-MAIL-20261007-DEV-2: this run's settings, invoices, private
+ * state files and billing profile.
+ *
+ * The browser run imports this file. Playwright cannot load a module that uses
+ * `import.meta`, nor one that imports such a module, so everything that needs
+ * SR-LIVE-MAIL-001's session and mailbox code is in session-bootstrap.ts.
  *
  * Only existing product APIs are used, and every failure is one fixed code:
  * response bodies, addresses and profile values never leave this file. The two
  * original states (billing profile, +approve account) are written to 0600
  * files in the runner's temporary folder before the first change, so the
  * workflow's always-run cleanup can restore them after a crash or a timeout.
- *
- * The +invite account belongs to SR-LIVE-MAIL-001. No function here accepts it.
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -20,19 +22,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import {
-  APPROVER_DISPLAY_NAME,
-  APPROVER_ROLE_CODE,
-  generateEphemeralPassword,
-} from "../sr-live-mail-001/approval-profile";
-import {
-  realPollDeliveryReceipt,
-  type MailRunnerConfig,
-} from "../sr-live-mail-001/mail-acceptance-runner";
-import { observeMailbox } from "../sr-live-mail-001/mailbox-observer";
+import { validateTarget } from "../sr-live-mail-001/preflight";
 import { normalizeApiResponse } from "../sr-live-map-001/wire-response";
 
-export const VIEWER_ROLE_CODE = "tenant_viewer";
 /** Reserved TLD: the deployed transport must refuse it before any provider. */
 export const NON_ALLOWLISTED_RECIPIENT =
   "sr-live-invoice-mail-negative@reserved.invalid";
@@ -50,7 +42,7 @@ export class InvoiceFixtureError extends Error {
   }
 }
 
-function check(condition: unknown, code: string): asserts condition {
+export function check(condition: unknown, code: string): asserts condition {
   if (!condition) throw new InvoiceFixtureError(code);
 }
 
@@ -130,7 +122,7 @@ async function call(
 }
 
 /** A call that must succeed; `code` names the step for the operator. */
-async function must(
+export async function must(
   api: FixtureApi,
   path: string,
   code: string,
@@ -141,7 +133,10 @@ async function must(
   return data;
 }
 
-async function stepUpProof(api: FixtureApi, actionId: string): Promise<string> {
+export async function stepUpProof(
+  api: FixtureApi,
+  actionId: string,
+): Promise<string> {
   const proof = await must(api, "identity/step-up-proofs", "step_up_refused", {
     body: { actionId },
   });
@@ -153,6 +148,63 @@ async function stepUpProof(api: FixtureApi, actionId: string): Promise<string> {
     "step_up_refused",
   );
   return proof.stepUpReference;
+}
+
+// ---------------------------------------------------------------- settings
+
+export type InvoiceMailEnv = Record<string, string | undefined>;
+
+export const SESSION_KEYS = {
+  primary: "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN",
+  readOnly: "DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN",
+  secondTenant: "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_TOKEN",
+} as const;
+
+/** The only two inputs besides authorization that a person has to provide. */
+export const SECOND_TENANT_INPUTS = [
+  "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID",
+  "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID",
+] as const;
+
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/**
+ * Reuses SR-LIVE-MAIL-001's target variables, but the authorization is always
+ * this card's own: a mail authorization must never allow invoice mail.
+ */
+export const asMailEnv = (env: InvoiceMailEnv): InvoiceMailEnv => ({
+  ...env,
+  DRTS_LIVE_MAIL_TEST_AUTHORIZED: env.DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED,
+  DRTS_LIVE_MAIL_STEP_UP_ACTION_ID: "tenant:billing:profile:update",
+});
+
+/** validateTarget only accepts the one authorized primary tenant. */
+export function invoiceMailTarget(env: InvoiceMailEnv) {
+  const { origin, sha } = validateTarget(asMailEnv(env));
+  return {
+    apiOrigin: origin,
+    candidateSha: sha,
+    tenantId: env.DRTS_LIVE_MAIL_TEST_TENANT_ID!,
+  };
+}
+
+export function portalOrigin(env: InvoiceMailEnv): string {
+  const value = (env.DEV_TENANT_CONSOLE_ORIGIN ?? "").replace(/\/$/, "");
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.origin !== value)
+    throw new Error("DEV_TENANT_CONSOLE_ORIGIN must be an HTTPS origin");
+  return value;
+}
+
+/** A malformed or repeated tenant is as unusable as a missing one. */
+export function missingSecondTenantInputs(
+  env: InvoiceMailEnv,
+  primaryTenantId: string,
+): string[] {
+  return SECOND_TENANT_INPUTS.filter((name) => {
+    const value = env[name]?.trim() ?? "";
+    return !UUID.test(value) || value === primaryTenantId;
+  });
 }
 
 // ---------------------------------------------------------------- invoices
@@ -318,7 +370,11 @@ export function privateStatePath(
  * Creates the file in one step and never replaces one. A second capture in the
  * same run would otherwise record the already changed value as the original.
  */
-function savePrivateState(path: string, state: object, code: string): void {
+export function savePrivateState(
+  path: string,
+  state: object,
+  code: string,
+): void {
   const partial = `${path}.${randomUUID()}`;
   try {
     mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
@@ -331,7 +387,7 @@ function savePrivateState(path: string, state: object, code: string): void {
   }
 }
 
-function readPrivateState<T extends { tenantId: string }>(
+export function readPrivateState<T extends { tenantId: string }>(
   path: string,
   tenantId: string,
   code: string,
@@ -346,7 +402,8 @@ function readPrivateState<T extends { tenantId: string }>(
   return state;
 }
 
-const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+export const sleep = (ms: number) =>
+  new Promise<void>((done) => setTimeout(done, ms));
 
 /** Runs a repeatable step again after a lost response or a short API fault. */
 export async function retry<T>(
@@ -495,332 +552,4 @@ export async function restoreBillingProfile(
     if (writing) await writeBillingProfile(api, profile);
   }, wait);
   return { status: "restored", storedBefore };
-}
-
-// -------------------------------------------------------- read-only account
-
-interface TenantUser {
-  userId: string;
-  tenantId: string;
-  email: string;
-  displayName: string;
-  roleCode: string;
-  status: string;
-}
-
-interface ApproveState {
-  tenantId: string;
-  email: string;
-  /** null: the account did not exist and may or may not have been created. */
-  userId: string | null;
-}
-
-function checkApproveAlias(email: string): void {
-  check(/^[^@+\s]+\+approve@[^@\s]+$/.test(email), "approve_alias_invalid");
-}
-
-/** The only lookup here, so every later change is bound to the +approve row. */
-async function findApproveAccount(
-  api: FixtureApi,
-  email: string,
-  roles: string[],
-): Promise<TenantUser | null> {
-  checkApproveAlias(email);
-  const { items } = await must(
-    api,
-    "tenant/users",
-    "approve_directory_unavailable",
-  );
-  check(Array.isArray(items), "approve_directory_unavailable");
-  const matches = (items as TenantUser[]).filter(
-    (user) => user?.email?.toLowerCase() === email.toLowerCase(),
-  );
-  check(matches.length <= 1, "approve_account_ambiguous");
-  const user = matches[0];
-  if (!user) return null;
-  check(
-    user.tenantId === api.tenantId &&
-      user.displayName === APPROVER_DISPLAY_NAME &&
-      /^tenant_user_[a-f0-9-]{36}$/.test(user.userId),
-    "approve_account_not_owned",
-  );
-  check(
-    roles.includes(user.roleCode) &&
-      ["active", "invited"].includes(user.status),
-    "approve_account_unexpected_state",
-  );
-  return user;
-}
-
-async function updateRole(
-  api: FixtureApi,
-  userId: string,
-  change: { roleCode: string; status?: string },
-): Promise<void> {
-  const stepUp = await stepUpProof(api, "tenant:users:role:update");
-  const updated = await must(
-    api,
-    `tenant/users/${encodeURIComponent(userId)}/role`,
-    "approve_role_update_failed",
-    { body: change, stepUp },
-  );
-  check(
-    updated.userId === userId &&
-      updated.roleCode === change.roleCode &&
-      (!change.status || updated.status === change.status),
-    "approve_role_update_failed",
-  );
-}
-
-export interface ViewerSession {
-  token: string;
-  userId: string;
-  role: string;
-  scopes: string[];
-}
-
-export interface ViewerDeps {
-  mask: (value: string) => void;
-  /** Called before any check, so a rejected session is still cleaned up. */
-  onSessionIssued: (token: string) => void;
-  observeMailbox?: typeof observeMailbox;
-  pollReceipt?: typeof realPollDeliveryReceipt;
-  wait?: (ms: number) => Promise<void>;
-}
-
-/**
- * Turns the +approve test account into a real tenant_viewer for this run: new
- * invitation, real mail, one-time password, password login.
- */
-export async function provisionViewer(
-  api: FixtureApi,
-  statePath: string,
-  email: string,
-  deps: ViewerDeps,
-): Promise<ViewerSession> {
-  const existing = await findApproveAccount(api, email, [APPROVER_ROLE_CODE]);
-  const state: ApproveState = {
-    tenantId: api.tenantId,
-    email,
-    userId: existing?.userId ?? null,
-  };
-  savePrivateState(statePath, state, "approve_original_not_saved");
-
-  let userId: string;
-  let deliveryId: unknown;
-  if (existing) {
-    userId = existing.userId;
-    await updateRole(api, userId, {
-      roleCode: VIEWER_ROLE_CODE,
-      status: "invited",
-    });
-    const invitation = await must(
-      api,
-      `tenant/users/${encodeURIComponent(userId)}/invitation/resend`,
-      "viewer_invitation_failed",
-      { body: {} },
-    );
-    deliveryId = invitation.deliveryId;
-  } else {
-    const created = await must(
-      api,
-      "tenant/users",
-      "viewer_invitation_failed",
-      {
-        body: {
-          email,
-          displayName: APPROVER_DISPLAY_NAME,
-          roleCode: VIEWER_ROLE_CODE,
-        },
-        stepUp: await stepUpProof(api, "tenant:users:create"),
-      },
-    );
-    userId = created.userId;
-    deliveryId = created.invitation?.deliveryId;
-  }
-  check(
-    typeof userId === "string" &&
-      userId &&
-      typeof deliveryId === "string" &&
-      deliveryId,
-    "viewer_invitation_failed",
-  );
-
-  // Only the fields these two SR-LIVE-MAIL-001 helpers read are meaningful.
-  const mailConfig = {
-    apiOrigin: api.apiOrigin,
-    candidateSha: api.candidateSha,
-    tenantId: api.tenantId,
-    roleSessionToken: api.token,
-    pollTimeoutMs: 60_000,
-    pollIntervalMs: 3_000,
-  } as MailRunnerConfig;
-  const receipt = await (deps.pollReceipt ?? realPollDeliveryReceipt)(
-    mailConfig,
-    deliveryId,
-  ).catch(() => null);
-  check(
-    receipt?.status === "sent" && receipt.lastOutcome === "sent",
-    "viewer_invitation_not_sent",
-  );
-
-  const password = generateEphemeralPassword();
-  deps.mask(password);
-  const accepted = await (deps.observeMailbox ?? observeMailbox)(
-    mailConfig,
-    deliveryId,
-    {
-      flow: "approve",
-      subject: "You're invited to join your DRTS tenant workspace",
-      required_text: [
-        "You have been invited to join a DRTS tenant workspace.",
-        "This invitation expires at",
-      ],
-      acceptance: "accepted",
-      user_id: userId,
-      acceptance_password: password,
-    },
-  ).catch(() => null);
-  check(accepted?.acceptance === "accepted", "viewer_invitation_not_accepted");
-
-  // Asked again after a lost response: only a returned token names the
-  // principal whose sessions cleanup has to verify.
-  const login = await retry(
-    () =>
-      must(api, "auth/tenant/password-login", "viewer_login_failed", {
-        body: { email, password, tenantId: api.tenantId },
-        token: null,
-      }),
-    deps.wait,
-  );
-  const token = login.accessToken;
-  check(
-    typeof token === "string" && token && !/\s/.test(token),
-    "viewer_login_failed",
-  );
-  deps.mask(token);
-  deps.onSessionIssued(token);
-
-  const session = await must(api, "auth/session", "viewer_session_invalid", {
-    token,
-  });
-  const identity = session.identity;
-  check(
-    session.active === true &&
-      identity?.realm === "tenant" &&
-      identity.tenantId === api.tenantId &&
-      identity.actorId === userId &&
-      Array.isArray(identity.roles) &&
-      identity.roles.length === 1 &&
-      identity.roles[0] === VIEWER_ROLE_CODE &&
-      Array.isArray(identity.scopes) &&
-      identity.scopes.includes("tenant:billing:read") &&
-      !identity.scopes.includes("tenant:billing:write"),
-    "viewer_session_invalid",
-  );
-  return {
-    token,
-    userId,
-    role: identity.roles[0],
-    scopes: identity.scopes,
-  };
-}
-
-/** Claims are only read here; the API already verified the token it issued. */
-export function tokenClaims(token: string): Record<string, unknown> {
-  try {
-    const claims: unknown = JSON.parse(
-      Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
-    );
-    return claims && typeof claims === "object"
-      ? (claims as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-/**
- * The role comes back first: that also makes a pending viewer invitation
- * unusable and lets the product revoke every session of the account.
- *
- * The session inventory names a principal, which cannot be derived from the
- * user id, so it is read from this run's viewer token. Without a token there
- * was no login to verify and `activeSessions` stays null.
- */
-export async function restoreApproveAccount(
-  api: FixtureApi,
-  statePath: string,
-  viewerToken?: string,
-  wait = sleep,
-): Promise<RestoreResult & { role?: string; activeSessions?: number | null }> {
-  if (!existsSync(statePath)) return { status: "not_changed" };
-  const state = readPrivateState<ApproveState>(
-    statePath,
-    api.tenantId,
-    "approve_original_unreadable",
-  );
-  const roles = [VIEWER_ROLE_CODE, APPROVER_ROLE_CODE];
-  return retry(async () => {
-    let user = await findApproveAccount(api, state.email, roles);
-    if (!user) {
-      // The create request never reached the API, so there is nothing to undo.
-      check(state.userId === null, "approve_account_missing");
-      return { status: "not_changed" as const };
-    }
-    const userId = user.userId;
-    check(
-      state.userId === null || state.userId === userId,
-      "approve_account_replaced",
-    );
-    if (user.roleCode !== APPROVER_ROLE_CODE) {
-      await updateRole(api, userId, { roleCode: APPROVER_ROLE_CODE });
-      user = await findApproveAccount(api, state.email, roles);
-    }
-    check(
-      user?.userId === userId && user.roleCode === APPROVER_ROLE_CODE,
-      "approve_role_not_restored",
-    );
-    return {
-      status: "restored" as const,
-      role: user.roleCode,
-      activeSessions: viewerToken
-        ? await revokeViewerSessions(api, userId, viewerToken)
-        : null,
-    };
-  }, wait);
-}
-
-async function revokeViewerSessions(
-  api: FixtureApi,
-  userId: string,
-  viewerToken: string,
-): Promise<number> {
-  const { sub, principalId } = tokenClaims(viewerToken);
-  check(sub === userId && principalId, "approve_sessions_unreadable");
-  const active = async (): Promise<string[]> => {
-    const { items } = await must(
-      api,
-      "tenant/sessions",
-      "approve_sessions_unreadable",
-    );
-    check(Array.isArray(items), "approve_sessions_unreadable");
-    const own = items.filter((session) => session?.principalId === principalId);
-    // Revoked sessions stay listed. An inventory without this run's login
-    // would prove nothing about it.
-    check(own.length > 0, "approve_sessions_unreadable");
-    return own
-      .filter((session) => session.status === "active")
-      .map((session) => session.sessionId);
-  };
-  for (const sessionId of await active())
-    await must(
-      api,
-      `tenant/sessions/${encodeURIComponent(sessionId)}/revoke`,
-      "approve_session_revoke_failed",
-      { body: { reason: "sr_live_invoice_mail_cleanup" } },
-    );
-  const remaining = await active();
-  check(remaining.length === 0, "approve_sessions_still_active");
-  return remaining.length;
 }

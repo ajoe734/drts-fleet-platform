@@ -12,19 +12,17 @@ import { observeInvoiceMailbox } from "./invoice-mailbox-adapter";
 import {
   ARTIFACTS_DIR,
   NON_ALLOWLISTED_RECIPIENT,
+  SESSION_KEYS,
   captureBillingProfile,
   fixtureErrorCode,
+  invoiceMailTarget,
   listTenantInvoiceIds,
+  missingSecondTenantInputs,
   overrideBillingEmail,
+  portalOrigin as readPortalOrigin,
   privateStatePath,
   sha256,
 } from "./invoice-fixture";
-import {
-  SESSION_KEYS,
-  missingSecondTenantInputs,
-  portalOrigin as readPortalOrigin,
-  validateInvoiceMailInputs,
-} from "./session-bootstrap";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -68,7 +66,7 @@ const evidenceData = newEvidence(process.env);
 
 /** Everything the bootstrap step prepared; names only, never values, on error. */
 export function readSpecConfig(env: Record<string, string | undefined>) {
-  const target = validateInvoiceMailInputs(env);
+  const target = invoiceMailTarget(env);
   const names = {
     sessionToken: SESSION_KEYS.primary,
     readOnlyToken: SESSION_KEYS.readOnly,
@@ -231,8 +229,8 @@ const downloadIds = (urls: readonly (string | null)[]): string[] => [
 ];
 
 test.describe("Live Invoice Mail Acceptance", () => {
-  test.afterEach((_, testInfo) => {
-    if (testInfo.status !== "passed") {
+  test.afterEach(() => {
+    if (test.info().status !== "passed") {
       evidenceData.errors.push(
         "Test failed: (redacted to prevent leaking upstream errors or addresses)",
       );
@@ -772,27 +770,41 @@ export async function observeAndEvaluateDownload(
   invoiceId: string,
   tenantId: string,
 ) {
-  const expectedUrlObj = new URL(expectedHref, portalOrigin);
-  const popupResponsePromise = context.waitForEvent("response", {
-    predicate: (response: any) => {
-      try {
-        const actualUrlObj = new URL(response.url());
-        return (
-          actualUrlObj.origin === expectedUrlObj.origin &&
-          actualUrlObj.pathname === expectedUrlObj.pathname &&
-          actualUrlObj.search === expectedUrlObj.search
-        );
-      } catch {
-        return false;
-      }
-    },
-    timeout: 5000,
+  const expected = new URL(expectedHref, portalOrigin);
+  const isExpected = (found: string) => {
+    try {
+      const url = new URL(found);
+      return (
+        url.origin === expected.origin &&
+        url.pathname === expected.pathname &&
+        url.search === expected.search
+      );
+    } catch {
+      return false;
+    }
+  };
+  const responded = context.waitForEvent("response", {
+    predicate: (response: any) => isExpected(response.url()),
+    timeout: 30_000,
   });
+  // Headless Chromium saves a PDF instead of showing it and then no longer
+  // has the response body, so the saved file is read. For a link that opens a
+  // new tab, Playwright reports the download on the page that was clicked.
+  const downloaded = locator.page().waitForEvent("download", {
+    predicate: (download: any) => isExpected(download.url()),
+    timeout: 30_000,
+  });
+  downloaded.catch(() => {}); // Awaited below, once the response is a PDF.
 
   await locator.click();
-  const popupResponse = await popupResponsePromise;
+  const response = await responded;
   return await evaluateDownloadResponse(
-    popupResponse,
+    {
+      status: () => response.status(),
+      headers: () => response.headers(),
+      url: () => response.url(),
+      body: async () => fs.readFileSync(await (await downloaded).path()),
+    },
     candidateSha,
     manifestHash,
     invoiceId,

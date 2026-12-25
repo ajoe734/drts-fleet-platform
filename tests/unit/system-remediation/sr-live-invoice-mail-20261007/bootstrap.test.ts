@@ -23,15 +23,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import {
   NON_ALLOWLISTED_RECIPIENT,
+  SESSION_KEYS,
   captureBillingProfile,
+  missingSecondTenantInputs,
   overrideBillingEmail,
   privateStatePath,
 } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
-import {
-  SESSION_KEYS,
-  bootstrapInvoiceMail,
-  missingSecondTenantInputs,
-} from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap";
+import { bootstrapInvoiceMail } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap";
 import { teardownInvoiceMail } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-teardown";
 import { APPROVER_DISPLAY_NAME } from "../../../e2e/system-remediation/sr-live-mail-001/approval-profile";
 

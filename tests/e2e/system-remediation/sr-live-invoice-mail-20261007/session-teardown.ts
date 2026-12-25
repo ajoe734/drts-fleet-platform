@@ -11,21 +11,21 @@ import { revokeSessionToken } from "../sr-live-mail-001/session-teardown";
 import {
   ARTIFACTS_DIR,
   InvoiceFixtureError,
+  SESSION_KEYS,
   fixtureErrorCode,
   privateStatePath,
-  restoreApproveAccount,
   restoreBillingProfile,
   retry,
   type FixtureApi,
+  type InvoiceMailEnv,
 } from "./invoice-fixture";
 import {
-  SESSION_KEYS,
   hostedAssertions,
   maskInActionsLog,
   mintAdminSession,
+  restoreApproveAccount,
   validateInvoiceMailInputs,
   type AssertionSource,
-  type InvoiceMailEnv,
 } from "./session-bootstrap";
 
 export interface InvoiceTeardownDeps {

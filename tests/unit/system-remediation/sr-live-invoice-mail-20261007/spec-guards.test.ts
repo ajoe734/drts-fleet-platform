@@ -1,4 +1,8 @@
-import { describe, it, expect, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, describe, it, expect, vi } from "vitest";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 
 vi.mock("@playwright/test", () => ({
@@ -49,6 +53,21 @@ const ENV: Record<string, string | undefined> = {
   DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST:
     " Fake-Box+Approve@drts-unit.com ,,other.org",
 };
+
+describe("the browser run", () => {
+  // A module using import.meta anywhere in its imports makes Playwright report
+  // "No tests found", which no import from vitest can show.
+  it("is loaded by Playwright itself", () => {
+    const repository = resolve(__dirname, "../../../..");
+    const result = spawnSync(
+      join(repository, "node_modules/.bin/playwright"),
+      ["test", "-c", "playwright.live-invoice-mail.config.ts", "--list"],
+      { cwd: repository, encoding: "utf8" },
+    );
+    expect(result.stdout).toContain("Total: 1 test in 1 file");
+    expect(result.status).toBe(0);
+  }, 60_000);
+});
 
 describe("invoice mail API wire responses", () => {
   it("reads delivery IDs, attempt results and the signed download fields without changing their values", async () => {
@@ -414,7 +433,7 @@ describe("page observation", () => {
   });
 });
 
-describe("F4/F6 evaluateDownloadResponse", () => {
+describe("download proof", () => {
   const validManifestHash =
     "3c87d37f1dbea6909f917ce437c390fb8e655a774387d9e69301c0b2283d5b63"; // echo -n '%PDF-test' | sha256sum
   const validQuery = `?signed_at=2026-10-07T19:00:00.000Z&expires_at=2026-10-07T19:15:00.000Z&key_id=3&manifest_hash=${validManifestHash}&sig=valid&sig_v=1`;
@@ -572,205 +591,6 @@ describe("F4/F6 evaluateDownloadResponse", () => {
       ),
     ).rejects.toThrow("Invalid sig_v");
   });
-});
-
-describe("F4/F6 observeAndEvaluateDownload regressions", () => {
-  const validManifestHash =
-    "3c87d37f1dbea6909f917ce437c390fb8e655a774387d9e69301c0b2283d5b63";
-  const validQuery = `?signed_at=2026-10-07T19:00:00.000Z&expires_at=2026-10-07T19:15:00.000Z&key_id=3&manifest_hash=${validManifestHash}&sig=valid&sig_v=1`;
-  const createMockResponse = (overrides: any = {}) => {
-    const { headers: headersOverride, ...otherOverrides } = overrides;
-    return {
-      headers: () => ({
-        "content-type": "application/pdf",
-        "x-drts-candidate-sha": "a".repeat(40),
-        ...headersOverride,
-      }),
-      body: async () => Buffer.from("%PDF-test"),
-      url: () =>
-        "http://portal.invalid/downloads/tenant-invoice/inv1" + validQuery,
-      status: () => 200,
-      ...otherOverrides,
-    };
-  };
-
-  it("passes valid observation and redacts query driven by click", async () => {
-    let predicateFn: any;
-    let eventResolve: any;
-    let registered = false;
-
-    const context = {
-      waitForEvent: vi.fn().mockImplementation((event, options) => {
-        registered = true;
-        predicateFn = options.predicate;
-        return new Promise((resolve) => {
-          eventResolve = resolve;
-        });
-      }),
-    };
-
-    const mockResponse = createMockResponse();
-    const locator = {
-      click: vi.fn().mockImplementation(async () => {
-        if (!registered) throw new Error("Clicked before registered");
-        if (predicateFn(mockResponse)) {
-          eventResolve(mockResponse);
-        } else {
-          throw new Error("Predicate rejected in mock click");
-        }
-      }),
-    };
-
-    const proof = await observeAndEvaluateDownload(
-      context,
-      locator,
-      "/downloads/tenant-invoice/inv1" + validQuery,
-      "http://portal.invalid",
-      "a".repeat(40),
-      validManifestHash,
-      "inv1",
-      "tenant1",
-    );
-
-    expect(proof.matched).toBe(true);
-    expect(proof.query).toContain("sig=REDACTED");
-    expect(locator.click).toHaveBeenCalled();
-  });
-
-  it("rejects unmatched events and times out", async () => {
-    let predicateFn: any;
-    let registered = false;
-
-    const context = {
-      waitForEvent: vi.fn().mockImplementation((event, options) => {
-        registered = true;
-        predicateFn = options.predicate;
-        return Promise.reject(new Error("Timeout"));
-      }),
-    };
-
-    const wrongOriginResponse = createMockResponse({
-      url: () =>
-        "http://wrong.invalid/downloads/tenant-invoice/inv1" + validQuery,
-    });
-
-    const locator = {
-      click: vi.fn().mockImplementation(async () => {
-        if (!registered) throw new Error("Clicked before registered");
-        // Emulate an unmatched event that doesn't trigger the resolver
-        const match = predicateFn(wrongOriginResponse);
-        expect(match).toBe(false);
-      }),
-    };
-
-    await expect(
-      observeAndEvaluateDownload(
-        context,
-        locator,
-        "/downloads/tenant-invoice/inv1" + validQuery,
-        "http://portal.invalid",
-        "a".repeat(40),
-        validManifestHash,
-        "inv1",
-        "tenant1",
-      ),
-    ).rejects.toThrow("Timeout");
-  });
-
-  it("throws on evaluateDownloadResponse failure without failing the event observer", async () => {
-    let predicateFn: any;
-    let eventResolve: any;
-    let registered = false;
-
-    const context = {
-      waitForEvent: vi.fn().mockImplementation((event, options) => {
-        registered = true;
-        predicateFn = options.predicate;
-        return new Promise((resolve) => {
-          eventResolve = resolve;
-        });
-      }),
-    };
-
-    const badMimeResponse = createMockResponse({
-      headers: { "content-type": "text/plain" },
-    });
-    const locator = {
-      click: vi.fn().mockImplementation(async () => {
-        if (!registered) throw new Error("Clicked before registered");
-        if (predicateFn(badMimeResponse)) {
-          eventResolve(badMimeResponse);
-        }
-      }),
-    };
-
-    await expect(
-      observeAndEvaluateDownload(
-        context,
-        locator,
-        "/downloads/tenant-invoice/inv1" + validQuery,
-        "http://portal.invalid",
-        "a".repeat(40),
-        validManifestHash,
-        "inv1",
-        "tenant1",
-      ),
-    ).rejects.toThrow("Invalid mime");
-  });
-
-  it("ignores wrong resource and wrong query, then accepts valid event", async () => {
-    let predicateFn: any;
-    let eventResolve: any;
-    let registered = false;
-
-    const context = {
-      waitForEvent: vi.fn().mockImplementation((event, options) => {
-        registered = true;
-        predicateFn = options.predicate;
-        return new Promise((resolve) => {
-          eventResolve = resolve;
-        });
-      }),
-    };
-
-    const wrongResourceResponse = createMockResponse({
-      url: () =>
-        "http://portal.invalid/downloads/tenant-invoice/wrong" + validQuery,
-    });
-    const wrongQueryResponse = createMockResponse({
-      url: () => "http://portal.invalid/downloads/tenant-invoice/inv1?wrong=1",
-    });
-    const validResponse = createMockResponse();
-
-    const locator = {
-      click: vi.fn().mockImplementation(async () => {
-        if (!registered) throw new Error("Clicked before registered");
-
-        // Emulate wrong resource
-        expect(predicateFn(wrongResourceResponse)).toBe(false);
-        // Emulate wrong query
-        expect(predicateFn(wrongQueryResponse)).toBe(false);
-        // Emulate valid
-        if (predicateFn(validResponse)) {
-          eventResolve(validResponse);
-        }
-      }),
-    };
-
-    const proof = await observeAndEvaluateDownload(
-      context,
-      locator,
-      "/downloads/tenant-invoice/inv1" + validQuery,
-      "http://portal.invalid",
-      "a".repeat(40),
-      validManifestHash,
-      "inv1",
-      "tenant1",
-    );
-
-    expect(proof.matched).toBe(true);
-    expect(proof.query).toContain("sig=REDACTED");
-  });
 
   it("discards unknown query keys and emits explicit allowlist", async () => {
     const res = createMockResponse({
@@ -788,5 +608,118 @@ describe("F4/F6 observeAndEvaluateDownload regressions", () => {
       `?manifest_hash=${validManifestHash}&signed_at=2026-10-07T19%3A00%3A00.000Z&expires_at=2026-10-07T19%3A15%3A00.000Z&key_id=3&sig_v=1&sig=REDACTED`,
     );
     expect(proof.query).not.toContain("SYNTHETIC_TOKEN_SENTINEL");
+  });
+});
+
+describe("observing the browser's own download", () => {
+  const validManifestHash =
+    "3c87d37f1dbea6909f917ce437c390fb8e655a774387d9e69301c0b2283d5b63";
+  const query = `?signed_at=2026-10-07T19:00:00.000Z&expires_at=2026-10-07T19:15:00.000Z&key_id=3&manifest_hash=${validManifestHash}&sig=valid&sig_v=1`;
+  const link = "/downloads/tenant-invoice/inv1" + query;
+  const folder = mkdtempSync(join(tmpdir(), "invoice-download-"));
+  afterAll(() => rmSync(folder, { recursive: true, force: true }));
+
+  /** Click delivers `events` in order to whoever was waiting before it. */
+  const observe = (
+    events: { url: string; mime?: string; saved?: string }[],
+  ) => {
+    type Waiter = {
+      predicate: (event: any) => boolean;
+      done: (event: any) => void;
+    };
+    const waiting: Record<string, Waiter[]> = { response: [], download: [] };
+    const waitForEvent = (name: string, options: any) =>
+      new Promise((done, failed) => {
+        waiting[name]!.push({ predicate: options.predicate, done });
+        expect(options.timeout).toBeGreaterThan(0);
+        setTimeout(() => failed(new Error(`Timeout: ${name}`)), 100);
+      });
+    const emit = (name: string, event: object) => {
+      for (const { predicate, done } of waiting[name]!)
+        if (predicate(event)) done(event);
+    };
+    const locator = {
+      page: () => ({ waitForEvent }),
+      click: async () => {
+        for (const { url, mime = "application/pdf", saved } of events) {
+          emit("response", {
+            url: () => url,
+            status: () => 200,
+            headers: () => ({
+              "content-type": mime,
+              "x-drts-candidate-sha": "a".repeat(40),
+            }),
+            // What headless Chromium answers for a saved PDF.
+            body: async () => {
+              throw new Error("No resource with given identifier found");
+            },
+          });
+          if (saved === undefined) continue;
+          const path = join(folder, "saved.pdf");
+          writeFileSync(path, saved);
+          emit("download", { url: () => url, path: async () => path });
+        }
+      },
+    };
+    return observeAndEvaluateDownload(
+      { waitForEvent },
+      locator,
+      link,
+      "http://portal.invalid",
+      "a".repeat(40),
+      validManifestHash,
+      "inv1",
+      "tenant1",
+    );
+  };
+  const valid = { url: "http://portal.invalid" + link, saved: "%PDF-test" };
+
+  it("checks the file the browser saved and redacts the signature", async () => {
+    const proof = await observe([valid]);
+    expect(proof).toMatchObject({
+      matched: true,
+      downloadedHash: validManifestHash,
+      downloadedBytes: 9,
+      status: 200,
+    });
+    expect(proof.query).toContain("sig=REDACTED");
+  });
+
+  it.each([
+    ["another origin", "http://wrong.invalid" + link],
+    [
+      "another invoice",
+      "http://portal.invalid/downloads/tenant-invoice/wrong" + query,
+    ],
+    [
+      "another query",
+      "http://portal.invalid/downloads/tenant-invoice/inv1?wrong=1",
+    ],
+    ["a page prefetch", `http://portal.invalid${link}&_rsc=abc`],
+    ["an unreadable URL", "about blank"],
+  ])("ignores %s and accepts the clicked link after it", async (_, url) => {
+    await expect(observe([{ ...valid, url }])).rejects.toThrow(
+      "Timeout: response",
+    );
+    await expect(
+      observe([{ ...valid, url, saved: "%PDF-other" }, valid]),
+    ).resolves.toMatchObject({
+      matched: true,
+    });
+  });
+
+  it("fails when nothing, another file or no PDF was saved", async () => {
+    await expect(observe([{ url: valid.url }])).rejects.toThrow(
+      "Timeout: download",
+    );
+    await expect(
+      observe([{ ...valid, saved: "%PDF-altered" }]),
+    ).rejects.toThrow("Hash mismatch");
+    await expect(observe([{ ...valid, saved: "" }])).rejects.toThrow(
+      "Zero bytes",
+    );
+    await expect(
+      observe([{ url: valid.url, mime: "application/json" }]),
+    ).rejects.toThrow("Invalid mime");
   });
 });

@@ -21,11 +21,13 @@ import {
   listTenantInvoiceIds,
   overrideBillingEmail,
   privateStatePath,
-  provisionViewer,
-  restoreApproveAccount,
   restoreBillingProfile,
   selectInvoice,
 } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
+import {
+  provisionViewer,
+  restoreApproveAccount,
+} from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap";
 import { APPROVER_DISPLAY_NAME } from "../../../e2e/system-remediation/sr-live-mail-001/approval-profile";
 
 const TENANT = "10000000-0000-0000-0000-000000000201";

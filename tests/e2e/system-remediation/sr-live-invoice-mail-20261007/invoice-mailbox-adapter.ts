@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { MailboxObservationError } from "../sr-live-mail-001/mailbox-observer";
+import { join } from "node:path";
 
 export interface InvoiceMailObservation extends Record<string, unknown> {
   invoice_link: string;
@@ -14,7 +13,8 @@ export function observeInvoiceMailbox(
   return new Promise((resolve, reject) => {
     const child = spawn(
       "python3",
-      [fileURLToPath(new URL("./mailbox_observer.py", import.meta.url))],
+      // Playwright loads this file, which rules out import.meta.
+      [join(__dirname, "mailbox_observer.py")],
       { stdio: ["pipe", "pipe", "inherit"], timeout: 150_000 },
     );
     let output = "";
@@ -36,19 +36,16 @@ export function observeInvoiceMailbox(
       reject(new Error("Mailbox subprocess unavailable")),
     );
     child.on("close", (code) => {
+      // The subprocess has already printed its own fixed failure stage.
+      if (code !== 0) return reject(new Error("Mailbox observation failed"));
       let result: Record<string, unknown> | null = null;
       try {
         result = JSON.parse(output) as Record<string, unknown> | null;
       } catch {
-        // Crashes, signals and malformed output retain the fixed fallback.
+        // Malformed output is refused below, without quoting it.
       }
-      if (code !== 0 || !result)
-        return reject(
-          new MailboxObservationError(
-            (result?.error as { stage?: unknown } | undefined)?.stage,
-          ),
-        );
       if (
+        !result ||
         result.candidate_sha !== config.candidateSha ||
         result.delivery_id !== deliveryId ||
         result.matched_content !== true ||

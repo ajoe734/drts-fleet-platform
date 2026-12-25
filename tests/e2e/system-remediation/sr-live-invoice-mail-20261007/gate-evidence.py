@@ -265,10 +265,11 @@ def build_checks(env, mail, provider, bootstrap, teardown):
 
     def sessions_revoked():
         """Every issued session, and the extra one cleanup needed itself."""
-        keys = [entry["key"] for entry in teardown["sessions"]]
+        handled = [entry for entry in teardown["sessions"] if entry["status"] != "not_issued"]
+        keys = [entry["key"] for entry in handled]
         issued = [entry["exportKey"] for entry in bootstrap["issued_sessions"]]
         return (sorted(key for key in keys if key != "cleanup") == sorted(issued) and "cleanup" in keys
-                and all(entry["status"] == "success" for entry in teardown["sessions"]))
+                and all(entry["status"] == "success" for entry in handled))
 
     return (candidate, same_run, bootstrap_completed, browser_run_completed, sessions, read_only_account,
             selected_invoices, primary_invoice, recipient, refused_sends, non_allowlisted_send,
