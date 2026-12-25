@@ -114,6 +114,7 @@ const SCOPES: Record<string, string[]> = {
   tenant_ops_admin: ["tenant:write"],
   tenant_viewer: ["tenant:billing:read"],
 };
+const view = (user: User) => ({ ...user, password: undefined });
 const reply = (data: unknown, status = 200) => ({ status, data });
 const refuse = (status: number, code: string) => ({ status, code });
 
@@ -229,9 +230,7 @@ class FakeApi {
     if (route === "POST /api/auth/token") {
       const tenantId = headers.get("x-tenant-id")!;
       const actorId = headers.get("x-actor-id")!;
-      if (
-        ![TENANT + ADMIN, SECOND + SECOND_ADMIN].includes(tenantId + actorId)
-      )
+      if (![TENANT + ADMIN, SECOND + SECOND_ADMIN].includes(tenantId + actorId))
         return refuse(401, "TENANT_SESSION_SUBJECT_INVALID");
       return {
         status: 201,
@@ -268,9 +267,7 @@ class FakeApi {
       const invoice = this.invoices.find(
         (item) => item.invoiceId === download[1],
       );
-      return invoice
-        ? reply({ pdf: invoice.bytes })
-        : refuse(404, "NOT_FOUND");
+      return invoice ? reply({ pdf: invoice.bytes }) : refuse(404, "NOT_FOUND");
     }
 
     const token = headers.get("authorization")?.replace("Bearer ", "") ?? "";
@@ -324,10 +321,7 @@ class FakeApi {
           );
     if (route === "POST /api/tenant/invoices/generate") {
       const period = String(body.periodStart).slice(0, 7);
-      if (
-        body.tenantId !== tenantId ||
-        !this.trips[tenantId]?.includes(period)
-      )
+      if (body.tenantId !== tenantId || !this.trips[tenantId]?.includes(period))
         return refuse(400, "VALIDATION_ERROR");
       const invoice =
         this.invoices.find(
@@ -349,7 +343,7 @@ class FakeApi {
       return reply({
         items: this.users
           .filter((user) => user.tenantId === tenantId)
-          .map(({ password: _, ...user }) => user),
+          .map(view),
       });
     const invite = () => {
       const deliveryId = randomUUID();
@@ -380,13 +374,11 @@ class FakeApi {
       Object.assign(user, body);
       for (const [issued, item] of this.sessions)
         if (
-          JSON.parse(
-            Buffer.from(issued.split(".")[1]!, "base64url").toString(),
-          ).sub === user.userId
+          JSON.parse(Buffer.from(issued.split(".")[1]!, "base64url").toString())
+            .sub === user.userId
         )
           item.status = "revoked";
-      const { password: _, ...view } = user;
-      return reply(view, 201);
+      return reply(view(user), 201);
     }
     const receipt = /^GET \/api\/tenant\/mail-deliveries\/([^/]+)$/.exec(route);
     if (receipt && this.deliveries.get(receipt[1]!) === tenantId)
@@ -461,7 +453,9 @@ describe("live invoice mail preparation and cleanup", () => {
   const artifacts = () =>
     join(folder, "ws/.artifacts/live-invoice-mail-acceptance");
   const evidence = (name: string) =>
-    JSON.parse(readFileSync(join(artifacts(), `evidence-${name}.json`), "utf8"));
+    JSON.parse(
+      readFileSync(join(artifacts(), `evidence-${name}.json`), "utf8"),
+    );
 
   beforeEach(() => {
     folder = mkdtempSync(join(tmpdir(), "invoice-mail-"));
@@ -764,10 +758,13 @@ describe("live invoice mail preparation and cleanup", () => {
       [{ DEV_TENANT_CONSOLE_ORIGIN: undefined }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: "http://portal.drts-unit.com" }],
       [{ GITHUB_ACTIONS: undefined }],
-    ])("without this card's own authorization and target: %j", async (change) => {
-      await fails("input-validation", "stage_failed", change);
-      expect(api.calls).toEqual([]);
-    });
+    ])(
+      "without this card's own authorization and target: %j",
+      async (change) => {
+        await fails("input-validation", "stage_failed", change);
+        expect(api.calls).toEqual([]);
+      },
+    );
 
     it("when another version is deployed", async () => {
       api.deployedSha = "b".repeat(40);
@@ -828,14 +825,17 @@ describe("live invoice mail preparation and cleanup", () => {
       ["account_unexpected_state", { roleCode: "tenant_admin" }],
       ["account_unexpected_state", { roleCode: "tenant_viewer" }],
       ["account_unexpected_state", { status: "suspended" }],
-    ])("when +approve is not this test's account: %s %j", async (code, user) => {
-      const account = api.addUser(user);
-      const before = { ...account };
-      await fails("read-only-account", `approve_${code}`);
-      await teardown();
-      expect(account).toEqual(before);
-      expect(evidence("teardown").approve_account.status).toBe("not_changed");
-    });
+    ])(
+      "when +approve is not this test's account: %s %j",
+      async (code, user) => {
+        const account = api.addUser(user);
+        const before = { ...account };
+        await fails("read-only-account", `approve_${code}`);
+        await teardown();
+        expect(account).toEqual(before);
+        expect(evidence("teardown").approve_account.status).toBe("not_changed");
+      },
+    );
 
     it("when two accounts use the +approve address", async () => {
       api.addUser({});
@@ -919,8 +919,7 @@ describe("live invoice mail preparation and cleanup", () => {
           billing_profile: { status: "failed" },
           approve_account: { status: "restored" },
         });
-        if (kind !== "drop")
-          expect(api.profile.stored!.email).toBe(APPROVE);
+        if (kind !== "drop") expect(api.profile.stored!.email).toBe(APPROVE);
         expect(api.activeSessions()).toEqual([]);
       },
     );
@@ -1312,7 +1311,11 @@ globalThis.fetch = async (input, init = {}) => {
     afterEach(() => new Promise((done) => void server.close(done)));
 
     /** One step: its own process, with what earlier steps exported. */
-    const step = async (script: string, args: string[] = [], kill?: Promise<void>) => {
+    const step = async (
+      script: string,
+      args: string[] = [],
+      kill?: Promise<void>,
+    ) => {
       for (const line of readFileSync(env.GITHUB_ENV!, "utf8").split("\n")) {
         const [name, value] = line.split(/=(.*)/s);
         if (name) steps[name] = value;

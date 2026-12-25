@@ -123,7 +123,8 @@ describe("closed months", () => {
 });
 
 describe("invoice selection", () => {
-  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const hash = (text: string) =>
+    createHash("sha256").update(text).digest("hex");
   const invoice = (invoiceId: string, changes: object = {}) => ({
     invoiceId,
     tenantId: TENANT,
@@ -219,16 +220,28 @@ describe("invoice selection", () => {
     [{ status: 403, code: "VALIDATION_ERROR" }, "generate_failed", 1],
     [{ status: 400, code: "PERIOD_NOT_CLOSED" }, "generate_failed", 1],
     [{ status: 201, data: invoice("broken") }, "not_downloadable", 12],
-  ])("does not call another failure missing trips: %j", async (answer, code, tries) => {
-    serve({ "GET tenant/invoices": { data: { items: [] } }, [GENERATE]: answer });
-    await fails(selectInvoice(api, "primary", NOW), `primary_invoice_${code}`);
-    expect(sentTo(GENERATE)).toHaveLength(tries);
-  });
+  ])(
+    "does not call another failure missing trips: %j",
+    async (answer, code, tries) => {
+      serve({
+        "GET tenant/invoices": { data: { items: [] } },
+        [GENERATE]: answer,
+      });
+      await fails(
+        selectInvoice(api, "primary", NOW),
+        `primary_invoice_${code}`,
+      );
+      expect(sentTo(GENERATE)).toHaveLength(tries);
+    },
+  );
 
   it("refuses a list it cannot trust", async () => {
     for (const [data, code] of [
       [{}, "list_unavailable"],
-      [{ items: [invoice("a", { tenantId: OTHER })] }, "list_not_tenant_scoped"],
+      [
+        { items: [invoice("a", { tenantId: OTHER })] },
+        "list_not_tenant_scoped",
+      ],
       [{ items: [invoice("a"), invoice("")] }, "list_not_tenant_scoped"],
     ] as const) {
       serve({ "GET tenant/invoices": { data } });
@@ -239,7 +252,10 @@ describe("invoice selection", () => {
       [GENERATE]: { status: 201, data: invoice("unlisted") },
       ...pdf("unlisted"),
     });
-    await fails(selectInvoice(api, "primary", NOW), "primary_invoice_not_listed");
+    await fails(
+      selectInvoice(api, "primary", NOW),
+      "primary_invoice_not_listed",
+    );
   });
 
   it("stops when another version answers", async () => {
@@ -258,11 +274,14 @@ describe("private state", () => {
       [undefined, "private_state_folder_missing"],
       ["temp", "private_state_folder_missing"],
       [process.cwd(), "private_state_folder_inside_workspace"],
-      [join(process.cwd(), ".artifacts"), "private_state_folder_inside_workspace"],
+      [
+        join(process.cwd(), ".artifacts"),
+        "private_state_folder_inside_workspace",
+      ],
     ])
-      expect(() => privateStatePath({ RUNNER_TEMP }, "approve-account")).toThrow(
-        `code=${code}.`,
-      );
+      expect(() =>
+        privateStatePath({ RUNNER_TEMP }, "approve-account"),
+      ).toThrow(`code=${code}.`);
   });
 
   it("reports any other error without its text", () => {
@@ -524,15 +543,26 @@ describe("+approve account", () => {
 
   it.each([
     ["approve_account_missing", [], {}],
-    ["approve_account_replaced", [account], { userId: `${USER.slice(0, -1)}2` }],
+    [
+      "approve_account_replaced",
+      [account],
+      { userId: `${USER.slice(0, -1)}2` },
+    ],
     ["approve_account_not_owned", [{ ...account, displayName: "Someone" }], {}],
-    ["approve_account_unexpected_state", [{ ...account, roleCode: "tenant_admin" }], {}],
+    [
+      "approve_account_unexpected_state",
+      [{ ...account, roleCode: "tenant_admin" }],
+      {},
+    ],
     ["approve_original_unreadable", [account], { tenantId: OTHER }],
-  ])("is not touched when it is no longer the same one: %s", async (code, users, saved) => {
-    server(users);
-    await fails(restoreApproveAccount(api, state(saved), viewer, wait), code);
-    expect(changed()).toEqual([]);
-  });
+  ])(
+    "is not touched when it is no longer the same one: %s",
+    async (code, users, saved) => {
+      server(users);
+      await fails(restoreApproveAccount(api, state(saved), viewer, wait), code);
+      expect(changed()).toEqual([]);
+    },
+  );
 
   it("is left alone when creating it never reached the API", async () => {
     server([]);
@@ -621,9 +651,12 @@ describe("+approve account", () => {
       [{ acceptance: "denied" }, "viewer_invitation_not_accepted"],
       [{ login: { status: 401, code: "MFA_REQUIRED" } }, "viewer_login_failed"],
       [{ login: { data: { accessToken: "a b" } } }, "viewer_login_failed"],
-    ])("needs the real mail, acceptance and login: %j", async (change, code) => {
-      const { result } = await provision({ active: true, identity }, change);
-      await fails(result, code);
-    });
+    ])(
+      "needs the real mail, acceptance and login: %j",
+      async (change, code) => {
+        const { result } = await provision({ active: true, identity }, change);
+        await fails(result, code);
+      },
+    );
   });
 });

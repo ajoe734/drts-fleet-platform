@@ -30,14 +30,14 @@ SECRETS = {
     'drts-dev-smtp-password': 'fake pw%0A&\\x/%y$z',
     'drts-dev-smtp-from-email': 'fake-sender@drts-unit.com',
 }
-ALIAS = 'fake%25box+invoice@drts-unit.com'
+ALIAS = 'fake%25box+approve@drts-unit.com'
 PRIVATE = {*SECRETS.values(), ALIAS}
 
 AUTH = 'uses: google-github-actions/auth@v2'
 SETUP = 'uses: google-github-actions/setup-gcloud@v2'
 MASK = 'name: Register mailbox secret masks before any test output'
-SESSIONS = 'name: Mint a fresh single-use assertion and verified tenant session'
-RUNNER = 'name: Run invitation and optional approval observations'
+SESSIONS = 'name: Prepare sessions, invoices and the read-only account'
+RUNNER = 'name: Run invoice mail, mailbox and browser observations'
 
 
 def fake_gcloud(args, **_):
@@ -118,43 +118,81 @@ class ObserverOutputTest(unittest.TestCase):
     def test_reading_a_secret_prints_nothing(self):
         for name, value in SECRETS.items():
             output, errors = io.StringIO(), io.StringIO()
-            with self.subTest(name=name), patch.object(observer.subprocess, 'run', fake_gcloud), \
+            with self.subTest(name=name), patch.object(observer.mail.subprocess, 'run', fake_gcloud), \
                     redirect_stdout(output), redirect_stderr(errors):
-                self.assertEqual(observer.secret(name), value)
+                self.assertEqual(observer.mail.secret(name), value)
             self.assertEqual((output.getvalue(), errors.getvalue()), ('', ''))
 
-    def run_cli(self, client):
-        request = {'candidate_sha': SHA, 'api_origin': 'https://drts-dev-api-r6ykdme3wa-uc.a.run.app',
-                   'delivery_id': DELIVERY_ID, 'flow': 'invoice', 'subject': 'DRTS monthly invoice',
-                   'required_text': ['Your monthly invoice']}
+    REQUEST = {'candidate_sha': SHA, 'api_origin': 'https://drts-dev-api-r6ykdme3wa-uc.a.run.app',
+               'delivery_id': DELIVERY_ID, 'subject': 'DRTS monthly invoice', 'required_text': ['Your monthly invoice']}
+    LINK = 'https://portal.drts-unit.com/invoices?invoiceId=inv-1'
+
+    def run_cli(self, client, request=REQUEST, env=None):
         health = MagicMock(status=200, headers={'x-drts-candidate-sha': SHA})
         health.__enter__.return_value = health
         output, errors = io.StringIO(), io.StringIO()
-        with patch.dict(observer.os.environ, {'GITHUB_ACTIONS': 'true', 'DEV_GCP_PROJECT_ID': observer.PROJECT}), \
+        environment = {'GITHUB_ACTIONS': 'true', 'DEV_GCP_PROJECT_ID': observer.mail.PROJECT, **(env or {})}
+        with patch.dict(observer.mail.os.environ, environment), \
                 patch.object(observer.sys, 'stdin', io.StringIO(json.dumps(request))), \
-                patch.object(observer.subprocess, 'run', fake_gcloud), \
-                patch.object(observer.urllib.request, 'build_opener') as opener, \
-                patch.object(observer.imaplib, 'IMAP4_SSL', return_value=client), \
+                patch.object(observer.mail.subprocess, 'run', fake_gcloud), \
+                patch.object(observer.mail.urllib.request, 'build_opener') as opener, \
+                patch.object(observer.mail.imaplib, 'IMAP4_SSL', return_value=client) as connect, \
+                patch.object(observer.mail.time, 'sleep'), \
                 redirect_stdout(output), redirect_stderr(errors):
             opener.return_value.open.return_value = health
             code = observer.run_cli()
         self.assert_silent(output.getvalue(), errors.getvalue())
+        self.connections = connect.call_count
         return code, json.loads(output.getvalue())
 
-    def test_successful_observation_prints_neither_values_nor_mask_commands(self):
-        message = (f'From: {SECRETS["drts-dev-smtp-from-email"]}\r\nTo: {ALIAS}\r\n'
+    def mailbox(self, recipient=ALIAS, links=(LINK,)):
+        body = ''.join(link + '\r\n' for link in links)
+        message = (f'From: {SECRETS["drts-dev-smtp-from-email"]}\r\nTo: {recipient}\r\n'
                    f'Message-ID: <{DELIVERY_ID}@notification.drts.invalid>\r\n'
                    'Subject: DRTS monthly invoice\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'
-                   'Your monthly invoice\r\nhttps://portal.drts-unit.com/invoices?invoiceId=inv-1\r\n').encode()
+                   f'Your monthly invoice\r\n{body}').encode()
         client = Mock()
         client.login.return_value = ('OK', [])
         client.list.return_value = ('OK', [b'(\\All) "/" "All"'])
         client.select.return_value = ('OK', [])
         client.response.return_value = ('UIDVALIDITY', [b'9'])
-        client.uid.side_effect = [('OK', [b'4']), ('OK', [(b'data', message)])]
+        client.uid.side_effect = lambda command, *_: (
+            ('OK', [b'4']) if command.lower() == 'search' else ('OK', [(b'data', message)]))
+        return client
+
+    def test_successful_observation_prints_neither_values_nor_mask_commands(self):
+        client = self.mailbox()
         code, evidence = self.run_cli(client)
-        self.assertEqual((code, evidence['matched_content']), (0, True))
+        self.assertEqual((code, evidence['matched_content'], evidence['invoice_link']), (0, True, self.LINK))
+        self.assertEqual((evidence['candidate_sha'], evidence['delivery_id']), (SHA, DELIVERY_ID))
         client.login.assert_called_once_with(SECRETS['drts-dev-smtp-username'], SECRETS['drts-dev-smtp-password'])
+
+    def test_only_the_approve_address_receives_invoice_mail(self):
+        for recipient in ('fake%25box+invite@drts-unit.com', 'fake%25box+invoice@drts-unit.com',
+                          SECRETS['drts-dev-smtp-username']):
+            with self.subTest(recipient=recipient):
+                code, evidence = self.run_cli(self.mailbox(recipient))
+                self.assertEqual((code, set(evidence)), (1, {'error'}))
+
+    def test_missing_or_ambiguous_invoice_link_is_a_content_fault(self):
+        for links in ((), (self.LINK, self.LINK + '2'), ('https://portal.drts-unit.com/bookings',)):
+            with self.subTest(links=links):
+                self.assertEqual(self.run_cli(self.mailbox(links=links)),
+                                 (1, {'error': {'stage': 'content_mismatch'}}))
+
+    def test_unexpected_request_never_reaches_the_mailbox(self):
+        # An invoice mail can never be turned into accepting an invitation.
+        changes = [{'acceptance': 'accepted'}, {'user_id': 'x'}, {'flow': 'invite'}, {'candidate_sha': 'x'},
+                   {'delivery_id': '../1'}, {'api_origin': 'https://other.drts-unit.com'}, {'candidate_sha': 'b' * 40}]
+        for change in changes:
+            with self.subTest(change=change):
+                self.assertEqual(self.run_cli(self.mailbox(), {**self.REQUEST, **change}),
+                                 (1, {'error': {'stage': 'mailbox_preflight_failed'}}))
+                self.assertEqual(self.connections, 0)
+        for name in ('GITHUB_ACTIONS', 'DEV_GCP_PROJECT_ID'):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_cli(self.mailbox(), env={name: 'other'})[0], 1)
+                self.assertEqual(self.connections, 0)
 
     def test_failed_login_prints_only_the_fixed_stage(self):
         client = Mock()
@@ -188,7 +226,7 @@ class WorkflowMaskTest(unittest.TestCase):
         steps = workflow_steps(self.text)
         mask = steps[step_index(steps, MASK)]
         for old, new in ((' drts-dev-smtp-username', ''), (' drts-dev-smtp-password', ''),
-                         (' drts-dev-smtp-from-email', ''), ('+invoice@', '+invite@'),
+                         (' drts-dev-smtp-from-email', ''), ('+approve@', '+invite@'),
                          ('${value//%/%25}', '${value}'), ('${alias//%/%25}', '${alias}')):
             self.assertIn(old, mask)
             with self.subTest(removed=old):
