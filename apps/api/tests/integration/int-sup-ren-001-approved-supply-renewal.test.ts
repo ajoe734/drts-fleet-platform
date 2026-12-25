@@ -16,6 +16,7 @@ import { SupplyReadinessService } from "../../src/modules/fleet-partner/supply-r
 import { SupplyReviewService } from "../../src/modules/fleet-partner/supply-review.service";
 import { SupplySubmissionRepository } from "../../src/modules/fleet-partner/supply-submission.repository";
 import { SupplySubmissionService } from "../../src/modules/fleet-partner/supply-submission.service";
+import { ContractOperationalViewService } from "../../src/modules/regulatory-registry/contract-operational-view.service";
 import { RegulatoryRegistryRepository } from "../../src/modules/regulatory-registry/regulatory-registry.repository";
 import { RegulatoryRegistryService } from "../../src/modules/regulatory-registry/regulatory-registry.service";
 
@@ -1072,6 +1073,37 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
           await openRenewal("contract_update")
         )();
         expect(await readBack()).toEqual({ ...taxi, contractCount: 4 });
+
+        // Choosing both keeps both, and either service can read the contract.
+        const { canonicalContractId } = await (
+          await openRenewal("contract_update", [
+            "taxi_realtime",
+            "travel_partner",
+          ])
+        )();
+        expect(await readBack()).toEqual({
+          vehicle: ["standard_taxi", "business_dispatch"],
+          contracts: ["standard_taxi,business_dispatch"],
+          contractCount: 5,
+        });
+        const views = new ContractOperationalViewService(s.registry);
+        for (const serviceScope of ["standard_taxi", "business_dispatch"]) {
+          expect(
+            await views.getOperationalViewFromPersistence(
+              canonicalContractId!,
+              { serviceScope },
+            ),
+          ).toMatchObject({
+            contractId: canonicalContractId,
+            modifiableWindow: { cutoffMinutes: 30 },
+            waitingRule: { gracePeriodMinutes: 15 },
+          });
+        }
+        await expect(
+          views.getOperationalViewFromPersistence(canonicalContractId!, {
+            serviceScope: "credit_card_airport_transfer",
+          }),
+        ).rejects.toMatchObject({ status: 403 });
       });
 
       it("provisions driver fleet affiliation atomically with driver_onboarding approval in PostgreSQL and rolls back on write failure", async () => {

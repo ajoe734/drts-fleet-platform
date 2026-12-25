@@ -1537,15 +1537,20 @@ describe("vehicle service category after an approved renewal", () => {
     return { ctx, seeded };
   }
 
+  const BOTH: Phase1ServiceBucket[] = ["standard_taxi", "business_dispatch"];
   const CHANGES: Array<
-    [from: Phase1ServiceBucket, codes: string[], to: Phase1ServiceBucket]
+    [from: Phase1ServiceBucket, codes: string[], to: Phase1ServiceBucket[]]
   > = [
-    ["standard_taxi", ["enterprise_dispatch"], "business_dispatch"],
-    ["business_dispatch", ["taxi_realtime"], "standard_taxi"],
+    ["standard_taxi", ["enterprise_dispatch"], ["business_dispatch"]],
+    ["standard_taxi", ["insurance_replacement"], ["business_dispatch"]],
+    ["standard_taxi", ["travel_partner"], ["business_dispatch"]],
+    ["business_dispatch", ["taxi_realtime"], ["standard_taxi"]],
+    ["standard_taxi", ["taxi_realtime", "enterprise_dispatch"], BOTH],
+    ["business_dispatch", ["taxi_realtime", "enterprise_dispatch"], BOTH],
   ];
 
   it.each(CHANGES)(
-    "moves an official %s vehicle renewed with %j to %s in the record and in dispatch",
+    "moves an official %s vehicle renewed with %j to %j in the record and in dispatch",
     async (from, codes, to) => {
       const { ctx, seeded } = await seedVehicle(from === "business_dispatch");
       expect(recorded(ctx, seeded)).toEqual({
@@ -1566,11 +1571,11 @@ describe("vehicle service category after an approved renewal", () => {
       await approve();
 
       expect(recorded(ctx, seeded)).toEqual({
-        vehicle: [to],
-        contract: to,
+        vehicle: to,
+        contract: to.join(","),
         contractCount: 2,
       });
-      expect(candidateFor(ctx, seeded)).toEqual([to]);
+      expect(candidateFor(ctx, seeded)).toEqual(to);
     },
   );
 
