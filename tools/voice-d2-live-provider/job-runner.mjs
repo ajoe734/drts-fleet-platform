@@ -36,7 +36,9 @@ import { createLiveObservationBridge } from "./live-observation-bridge.mjs";
 import { evaluateAllCases } from "./scenario-evaluator.mjs";
 import {
   callerPcmDigest,
+  ensureLeadingSilenceFrames,
   ensureTrailingSilenceFrames,
+  MIN_LEADING_SILENCE_FRAMES,
   MIN_TRAILING_SILENCE_FRAMES,
   synthesizeMultiTurnCaller,
   synthesizePreparedCaller,
@@ -443,6 +445,21 @@ export function createVaR06SignalRouter({
     }, remainingPlayoutMs + quietDelayMs);
   };
 
+  const handleApiFailure = (obs) => {
+    if (obs?.case_id !== "VA-R06") return;
+    if (obs.failed_kind === "tool_execution") {
+      inFlightTools = Math.max(0, inFlightTools - 1);
+      if (obs.tool_name === "present_confirmation") {
+        readbackActive = false;
+      } else if (obs.tool_name === "prepare_booking") {
+        reprepareStarted = false;
+      }
+      if (canCompletePrompt()) {
+        schedulePromptCompleted();
+      }
+    }
+  };
+
   return {
     signals,
     setChannelId(id) {
@@ -455,6 +472,7 @@ export function createVaR06SignalRouter({
       inFlightTools = 0;
       resetPromptSpeech();
     },
+    onApiFailure: handleApiFailure,
     onApiRequest(reqMeta) {
       if (reqMeta?.case_id !== "VA-R06" || reqMeta.kind !== "tool_execution") {
         return;
@@ -474,6 +492,10 @@ export function createVaR06SignalRouter({
     },
     onApiObservation(obs) {
       if (obs?.case_id !== "VA-R06") return;
+      if (obs.kind === "upstream_failure") {
+        handleApiFailure(obs);
+        return;
+      }
       const is2xx =
         typeof obs.status_code === "number" &&
         obs.status_code >= 200 &&
@@ -507,17 +529,15 @@ export function createVaR06SignalRouter({
         } else if (canCompletePrompt()) {
           schedulePromptCompleted();
         }
-      } else if (
-        obs.kind === "confirmation_readback" &&
-        is2xx &&
-        obs.readback_armed === true
-      ) {
+      } else if (obs.kind === "confirmation_readback") {
         readbackActive = false;
-        reprepareStarted = false;
         resetPromptSpeech();
-        emit("readback_completed", {
-          confirmation_id_sha256: obs.confirmation_id_sha256,
-        });
+        if (is2xx && obs.readback_armed === true) {
+          reprepareStarted = false;
+          emit("readback_completed", {
+            confirmation_id_sha256: obs.confirmation_id_sha256,
+          });
+        }
       } else if (obs.kind === "handoff" && is2xx) {
         readbackActive = false;
         resetPromptSpeech();
@@ -535,7 +555,9 @@ export function createVaR06SignalRouter({
     onAriObservation(ariObs) {
       if (!ariObs || typeof ariObs !== "object") return;
       if (ariObs.kind === "external_media_flush") {
-        readbackActive = false;
+        // Real NativeVoiceCallRoute sends FLUSH_MEDIA at the start of every
+        // readback; do NOT clear readbackActive here or readback suppression
+        // would be disabled while the confirmation is being read aloud.
         resetPromptSpeech();
       }
       if (
@@ -592,11 +614,14 @@ export function createVaR06SignalRouter({
  * Event-driven reactive caller for VA-R06. Sends each scripted turn strictly
  * in response to observed product events (readback armed, commit receipt,
  * finished provider prompt, disconnect, reconnect, snapshot restore,
- * re-prepared readback), guarantees trailing silence on every turn, buffers
- * events that arrive while audio frames are still being sent, enforces
- * per-session 60s pre- and post-disconnect timeouts (120s combined cap across
- * 2 provider sessions), never calls reconnect or injects snapshots, and stops
- * sending immediately on handoff, hangup, timeout, or unstaged expiry.
+ * re-prepared readback), replies once to a pre-readback clarification prompt
+ * (stopping immediately on a repeated prompt), guarantees leading and trailing
+ * silence on every turn, buffers events that arrive while audio frames are
+ * still being sent, enforces VA-R06's 120s pre- and post-disconnect
+ * conversation session timeouts (240s combined cap across 2 conversation
+ * sessions), never calls reconnect or injects snapshots, and stops sending
+ * immediately on handoff, hangup, timeout, unexpected follow-up prompt, or
+ * unstaged expiry.
  */
 export async function runVaR06ReactiveCaller({
   turns,
@@ -605,11 +630,12 @@ export async function runVaR06ReactiveCaller({
   r06Fixture,
   maxCallerFrames = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
     50,
-  preDisconnectTimeoutMs = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds *
+  preDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
     1_000,
-  postDisconnectTimeoutMs = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds *
+  postDisconnectTimeoutMs = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds *
     1_000,
   caseTimeoutMs = preDisconnectTimeoutMs + postDisconnectTimeoutMs,
+  minLeadingSilenceFrames = MIN_LEADING_SILENCE_FRAMES,
   minTrailingSilenceFrames = MIN_TRAILING_SILENCE_FRAMES,
 }) {
   const sentTurns = [];
@@ -745,7 +771,7 @@ export async function runVaR06ReactiveCaller({
       return false;
     }
     const paddedFrames = ensureTrailingSilenceFrames(
-      turn.frames,
+      ensureLeadingSilenceFrames(turn.frames, minLeadingSilenceFrames),
       minTrailingSilenceFrames,
     );
     if (framesSent + paddedFrames.length > maxCallerFrames) {
@@ -773,13 +799,41 @@ export async function runVaR06ReactiveCaller({
     frames_sent: framesSent,
   });
 
-  try {
-    // 1. Request Job 1 and wait for its readback to arm.
-    const s1 = eventSeq;
-    if (!(await sendTurn("requestFirst"))) return result();
-    if (!(await waitFor("readback_completed", undefined, { fromSeq: s1 }))) {
-      return result();
+  const requestAndAwaitReadback = async (turnKey) => {
+    let seq = eventSeq;
+    if (!(await sendTurn(turnKey))) return false;
+    const first = await waitFor(
+      ["readback_completed", "provider_prompt_completed"],
+      undefined,
+      { fromSeq: seq },
+    );
+    if (!first) return false;
+    if (first.type === "readback_completed") return true;
+    // System asked a clarifying question before preparing readback: send one
+    // fixed reply if available, and fail closed immediately if it asks again.
+    if (
+      !Array.isArray(turns?.clarifyLocation?.frames) ||
+      turns.clarifyLocation.frames.length === 0
+    ) {
+      stop("unexpected_followup_prompt");
+      return false;
     }
+    seq = eventSeq;
+    if (!(await sendTurn("clarifyLocation"))) return false;
+    const afterClarify = await waitFor(
+      ["readback_completed", "provider_prompt_completed"],
+      undefined,
+      { fromSeq: seq },
+    );
+    if (!afterClarify) return false;
+    if (afterClarify.type === "readback_completed") return true;
+    stop("unexpected_followup_prompt");
+    return false;
+  };
+
+  try {
+    // 1. Request Job 1 and wait for its readback to arm (allowing one clarification).
+    if (!(await requestAndAwaitReadback("requestFirst"))) return result();
 
     // 2. Confirm Job 1, wait for commit receipt, then wait for the system's
     // spoken result prompt to finish (never firing before the commit).
@@ -797,12 +851,9 @@ export async function runVaR06ReactiveCaller({
       return result();
     }
 
-    // 3. Request Job 2 and wait for its readback to arm with staged expiry.
-    const s3 = eventSeq;
-    if (!(await sendTurn("requestSecond"))) return result();
-    if (!(await waitFor("readback_completed", undefined, { fromSeq: s3 }))) {
-      return result();
-    }
+    // 3. Request Job 2 and wait for its readback to arm with staged expiry
+    // (allowing one clarification).
+    if (!(await requestAndAwaitReadback("requestSecond"))) return result();
     if (r06Fixture?.isExpiredStaged() !== true) {
       stop("fixture_unavailable");
       return result();
@@ -1024,6 +1075,9 @@ async function runJob() {
           activeR06Router?.onApiRequest(reqMeta);
         },
         onObservation,
+        onUpstreamFailure: (failure) => {
+          activeR06Router?.onApiFailure(failure);
+        },
       });
 
       const workerPort = 15000 + Math.floor(Math.random() * 5000);

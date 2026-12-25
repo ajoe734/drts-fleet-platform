@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CONSERVATIVE_PRICING_SCHEDULE,
+  EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
   formatSafeStructuredLog,
   hashOpaqueId,
+  plannedProviderSessionDurationsForCase,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
   scanTextForDeniedPatterns,
@@ -38,6 +40,17 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
   // 5 other live cases (VA-A01 shared) + VA-R05 (1+1) + VA-R06 (2+3) = 12.
   assert.equal(allGemini.planned_provider_sessions, 12);
 
+  assert.equal(EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds, 60);
+  assert.equal(EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds, 120);
+  assert.deepEqual(
+    plannedProviderSessionDurationsForCase("VA-R06", "gemini_live"),
+    [120, 120, 60, 60, 60],
+  );
+  assert.deepEqual(
+    plannedProviderSessionDurationsForCase("VA-R06", "openai_realtime"),
+    [120, 120],
+  );
+
   const batch1 = reserveRunBudget({
     cases: [
       "VA-R01",
@@ -54,6 +67,7 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
   });
   assert.equal(batch1.ok, true);
   assert.equal(batch1.planned_provider_sessions, 7);
+  assert.equal(batch1.reserved_usd, 0.36633);
   assert.ok(
     batch1.reserved_usd > 0 && batch1.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
   );
@@ -66,6 +80,8 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
   });
   assert.equal(batch2.ok, true);
   assert.equal(batch2.planned_provider_sessions, 5);
+  // 2 x 120s conversation sessions (4 units) + 3 x 60s judgment sessions (3 units) = 7 units.
+  assert.equal(batch2.reserved_usd, 0.33433);
   assert.ok(
     batch2.reserved_usd > 0 && batch2.reserved_usd <= MAX_DISPATCH_BUDGET_USD,
   );
@@ -78,6 +94,8 @@ test("live 8-case Gemini run exceeds 8-session cap due to confirmation-judgment 
   });
   assert.equal(allOpenai.ok, true);
   assert.equal(allOpenai.planned_provider_sessions, 8);
+  // 2 x 120s VA-R06 conversation sessions add 2 extra 60s cost units (10 units total).
+  assert.equal(allOpenai.reserved_usd, 1.96865);
   assert.ok(
     allOpenai.reserved_usd > 0 &&
       allOpenai.reserved_usd <= MAX_DISPATCH_BUDGET_USD,

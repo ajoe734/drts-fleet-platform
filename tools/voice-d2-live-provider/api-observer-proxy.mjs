@@ -478,6 +478,7 @@ export function createApiObserverCore({
   faultProfile = null,
   onRequest = () => {},
   onObservation = () => {},
+  onUpstreamFailure = () => {},
   onBeforeDelayedResponse = null,
   fetchImpl = fetch,
 }) {
@@ -502,13 +503,49 @@ export function createApiObserverCore({
     idleWaiters.clear();
   }
 
-  async function handleRequest({
-    method,
-    url,
-    headers = {},
-    body = Buffer.alloc(0),
-  }) {
+  async function handleRequest(
+    { method, url, headers = {}, body = Buffer.alloc(0) },
+    { deferObservation = false } = {},
+  ) {
     inFlightCount += 1;
+    let deferredFlush = false;
+    const pendingObservations = [];
+    const pendingFailures = [];
+    const emitObservation = (obs) => {
+      if (deferObservation) {
+        pendingObservations.push(obs);
+      } else {
+        onObservation(obs);
+      }
+    };
+    const emitUpstreamFailure = (failureObs) => {
+      if (deferObservation) {
+        pendingFailures.push(failureObs);
+      } else {
+        onUpstreamFailure(failureObs);
+      }
+    };
+    let flushed = false;
+    const flushObservations = () => {
+      if (flushed) return;
+      flushed = true;
+      try {
+        for (const obs of pendingObservations) {
+          onObservation(obs);
+        }
+        for (const failureObs of pendingFailures) {
+          onUpstreamFailure(failureObs);
+        }
+      } finally {
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        notifyIfIdle();
+      }
+    };
+    const buildResponse = (response) => {
+      if (!deferObservation) return response;
+      deferredFlush = true;
+      return { ...response, flushObservations };
+    };
     const requestCaseId = activeCaseId;
     const requestFaultProfile = activeFaultProfile;
     const requestOnBeforeDelayed = activeOnBeforeDelayed;
@@ -559,7 +596,9 @@ export function createApiObserverCore({
       onRequest(reqMeta);
 
       // An admission that never got a usable upstream answer. Other endpoints
-      // stay unreported: tool rows feed the duplicate-dispatch verdicts.
+      // stay out of `observations` (tool rows feed the duplicate-dispatch
+      // verdicts), while still notifying listeners via `upstream_failure` so
+      // reactive routers release their in-flight / readback guards.
       const reportAdmissionFailure = (failure, upstreamStatusCode) => {
         if (classification.kind !== "pbx_admission") return;
         const obs = {
@@ -571,7 +610,19 @@ export function createApiObserverCore({
           elapsed_ms: Date.now() - startedAt,
         };
         observations.push(obs);
-        onObservation(obs);
+        emitObservation(obs);
+      };
+      const reportUpstreamFailure = (failure, statusCode) => {
+        if (classification.kind === "pbx_admission") return;
+        emitUpstreamFailure({
+          kind: "upstream_failure",
+          failed_kind: reqMeta.kind,
+          ...(reqMeta.tool_name ? { tool_name: reqMeta.tool_name } : {}),
+          ...(reqMeta.case_id ? { case_id: reqMeta.case_id } : {}),
+          status_code: statusCode,
+          failure,
+          elapsed_ms: Date.now() - startedAt,
+        });
       };
 
       // Forward headers untouched (including real OIDC Authorization), dropping hop-by-hop headers.
@@ -601,13 +652,14 @@ export function createApiObserverCore({
         resBytes = Buffer.from(await upstreamRes.arrayBuffer());
       } catch {
         reportAdmissionFailure("upstream_unreachable");
-        return {
+        reportUpstreamFailure("upstream_unreachable", 502);
+        return buildResponse({
           statusCode: 502,
           headers: { "content-type": "application/json" },
           body: Buffer.from(
             JSON.stringify({ error: "upstream_api_unreachable" }),
           ),
-        };
+        });
       }
 
       const elapsedMs = Date.now() - startedAt;
@@ -623,19 +675,19 @@ export function createApiObserverCore({
       }
       if (!shaCheck.ok) {
         shaMismatchDetected = true;
-        reportAdmissionFailure(
+        const mismatchReason =
           shaCheck.observed_sha === "absent_or_invalid"
             ? "candidate_version_absent"
-            : "candidate_version_mismatch",
-          upstreamRes.status,
-        );
-        return {
+            : "candidate_version_mismatch";
+        reportAdmissionFailure(mismatchReason, upstreamRes.status);
+        reportUpstreamFailure(mismatchReason, 503);
+        return buildResponse({
           statusCode: 503,
           headers: { "content-type": "application/json" },
           body: Buffer.from(
             JSON.stringify({ error: "api_candidate_sha_mismatch" }),
           ),
-        };
+        });
       }
 
       let admittedSessionHash;
@@ -756,7 +808,7 @@ export function createApiObserverCore({
       }
 
       observations.push(obs);
-      onObservation(obs);
+      emitObservation(obs);
 
       const responseHeaders = {};
       upstreamRes.headers.forEach((value, key) => {
@@ -774,14 +826,16 @@ export function createApiObserverCore({
       });
       responseHeaders["content-length"] = String(resBytes.byteLength);
 
-      return {
+      return buildResponse({
         statusCode: upstreamRes.status,
         headers: responseHeaders,
         body: resBytes,
-      };
+      });
     } finally {
-      inFlightCount = Math.max(0, inFlightCount - 1);
-      notifyIfIdle();
+      if (!deferredFlush) {
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        notifyIfIdle();
+      }
     }
   }
 
@@ -844,18 +898,39 @@ export async function startApiObserverProxy(options) {
     for await (const chunk of req) chunks.push(chunk);
     const reqBody = Buffer.concat(chunks);
 
-    const result = await core.handleRequest({
-      method: req.method,
-      url: req.url,
-      headers: req.headers,
-      body: reqBody,
-    });
+    const result = await core.handleRequest(
+      {
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: reqBody,
+      },
+      { deferObservation: true },
+    );
 
-    res.statusCode = result.statusCode;
-    for (const [key, value] of Object.entries(result.headers)) {
-      res.setHeader(key, value);
+    try {
+      res.statusCode = result.statusCode;
+      for (const [key, value] of Object.entries(result.headers)) {
+        res.setHeader(key, value);
+      }
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          res.off("close", finish);
+          res.off("error", finish);
+          resolve();
+        };
+        res.once("close", finish);
+        res.once("error", finish);
+        res.end(result.body, finish);
+      });
+    } finally {
+      // Flush observations strictly AFTER the HTTP response has been handed to
+      // the socket so reactive callers never race ahead of the worker's ACK.
+      result.flushObservations?.();
     }
-    res.end(result.body);
   });
 
   await new Promise((resolve, reject) => {

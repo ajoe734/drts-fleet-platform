@@ -32,10 +32,35 @@ const LIVE_SESSION_CASE_IDS = new Set([
 ]);
 
 /**
+ * Planned per-connection duration limits (seconds) for a single case under the
+ * selected provider. Standard connections (including Gemini confirmation-
+ * judgment side connections) stay capped at 60s. VA-R06's two conversation
+ * connections (initial + post-disconnect reconnect) run 60s+ of real measured
+ * dialogue/readback turns and therefore reserve 120s each.
+ */
+export function plannedProviderSessionDurationsForCase(
+  caseId,
+  provider = "gemini_live",
+) {
+  if (!LIVE_SESSION_CASE_IDS.has(caseId)) return [];
+  const standard = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+  const vaR06Conv = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds;
+  if (caseId === "VA-R06") {
+    return provider === "gemini_live"
+      ? [vaR06Conv, vaR06Conv, standard, standard, standard]
+      : [vaR06Conv, vaR06Conv];
+  }
+  if (caseId === "VA-R05") {
+    return provider === "gemini_live" ? [standard, standard] : [standard];
+  }
+  return [standard];
+}
+
+/**
  * Planned provider connections for a single case under the selected provider.
- * - VA-R06: 2 conversation sessions (initial + reconnect) + 3 Gemini
- *   confirmation-judgment connections (job 1 confirm, expired job 2 confirm,
- *   revalidated job 2 confirm) = 5 on gemini_live; 2 on openai_realtime.
+ * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3 Gemini
+ *   confirmation-judgment connections (60s each: job 1 confirm, expired job 2
+ *   confirm, revalidated job 2 confirm) = 5 on gemini_live; 2 on openai_realtime.
  * - VA-R05: 1 conversation session + 1 Gemini confirmation-judgment connection
  *   = 2 on gemini_live; 1 on openai_realtime.
  * - VA-A01: 0 when bundled with other live-session cases (shares boot trace);
@@ -45,10 +70,7 @@ export function plannedProviderSessionsForCase(
   caseId,
   provider = "gemini_live",
 ) {
-  if (!LIVE_SESSION_CASE_IDS.has(caseId)) return 0;
-  if (caseId === "VA-R06") return provider === "gemini_live" ? 5 : 2;
-  if (caseId === "VA-R05") return provider === "gemini_live" ? 2 : 1;
-  return 1;
+  return plannedProviderSessionDurationsForCase(caseId, provider).length;
 }
 
 // Execution envelope limits matching docs/04-uat/voice-d2-live-provider-harness.md §4.
@@ -59,6 +81,7 @@ export const EXECUTION_ENVELOPE = Object.freeze({
   taskTimeoutSeconds: 900,
   workflowTimeoutMinutes: 30,
   perCaseProviderSessionMaxSeconds: 60,
+  vaR06ConversationSessionMaxSeconds: 120,
   maxTotalProviderSessions: 8,
   perCaseSyntheticCallerAudioMaxSeconds: 20,
   perCaseProviderOutputAudioMaxSeconds: 30,
@@ -206,13 +229,24 @@ export function reserveRunBudget({
   // confirmation-judgment connections (see plannedProviderSessionsForCase).
   // VA-A01 shares the formal main() boot/session trace when combined with other
   // live-session cases, or consumes 1 session when dispatched standalone.
-  let plannedSessions = 0;
+  // Cost units scale linearly by each connection's max duration vs the 60s
+  // baseline so VA-R06's two 120s conversation connections reserve 2x each.
+  const plannedSessionDurations = [];
   for (const caseId of cases) {
-    plannedSessions += plannedProviderSessionsForCase(caseId, provider);
+    plannedSessionDurations.push(
+      ...plannedProviderSessionDurationsForCase(caseId, provider),
+    );
   }
-  if (plannedSessions === 0 && cases.includes("VA-A01")) {
-    plannedSessions = 1;
+  if (plannedSessionDurations.length === 0 && cases.includes("VA-A01")) {
+    plannedSessionDurations.push(
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    );
   }
+  const plannedSessions = plannedSessionDurations.length;
+  const plannedSessionCostUnits = plannedSessionDurations.reduce(
+    (sum, sec) => sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    0,
+  );
 
   if (plannedSessions > EXECUTION_ENVELOPE.maxTotalProviderSessions) {
     return {
@@ -320,7 +354,7 @@ export function reserveRunBudget({
       pricing.cloud_tts_usd_per_million_chars;
   }
 
-  const providerSessionsUsd = plannedSessions * perSessionUsd;
+  const providerSessionsUsd = plannedSessionCostUnits * perSessionUsd;
   const reservedUsd = roundUsd(
     jobComputeUsd + providerSessionsUsd + ttsUsd + geoUsd,
   );
