@@ -15,7 +15,6 @@ import {
 } from "@/lib/api-client";
 import {
   enqueueDriverLocationEvent,
-  flushDriverLocationQueue,
   initializeDriverLocationOfflineQueue,
 } from "@/lib/driver-location-offline-queue";
 
@@ -349,6 +348,8 @@ function queueHeartbeat(
     latitude: update.latitude,
     longitude: update.longitude,
   };
+  // Only saves on the phone, one position after another. The queue sends them on
+  // its own: a send may take long, and the next position must not wait for it.
   heartbeatQueue = heartbeatQueue
     .catch(() => undefined)
     .then(async () => {
@@ -365,7 +366,6 @@ function queueHeartbeat(
         networkType: "unknown",
         preserveKeyEvent: options?.preserveKeyEvent ?? false,
       });
-      await flushDriverLocationQueue();
     })
     .catch((error: unknown) => {
       console.error(
@@ -562,7 +562,8 @@ export async function stopDriverLocationHeartbeat(): Promise<void> {
     await Location.stopLocationUpdatesAsync(DRIVER_LOCATION_TASK_NAME);
   }
 
-  await flushDriverLocationQueue();
+  // Until the last position is saved, not until it is sent.
+  await heartbeatQueue;
 }
 
 type TrackingTarget = HeartbeatTrackingContext & {
