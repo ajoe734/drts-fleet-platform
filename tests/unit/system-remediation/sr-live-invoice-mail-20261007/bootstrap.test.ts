@@ -1,767 +1,1512 @@
-import { describe, it, expect, vi } from "vitest";
+/**
+ * The real bootstrap, billing profile, cleanup and gate code against one
+ * stateful stand-in API. Every address, token and password here is synthetic.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
+import {
+  NON_ALLOWLISTED_RECIPIENT,
+  SESSION_KEYS,
+  captureBillingProfile,
+  missingSecondTenantInputs,
+  overrideBillingEmail,
+  privateStatePath,
+} from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
+import { bootstrapInvoiceMail } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap";
+import { teardownInvoiceMail } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/session-teardown";
+import { APPROVER_DISPLAY_NAME } from "../../../e2e/system-remediation/sr-live-mail-001/approval-profile";
 
 vi.mock("@playwright/test", () => ({
-  test: Object.assign(vi.fn(), { describe: vi.fn(), afterEach: vi.fn(), afterAll: vi.fn(), fn: vi.fn(), step: vi.fn(), use: vi.fn() }),
-  expect: expect,
+  test: Object.assign(vi.fn(), {
+    describe: vi.fn(),
+    afterEach: vi.fn(),
+    afterAll: vi.fn(),
+  }),
+  expect,
 }));
 
-import { evaluateDownloadResponse } from "../../../../tests/e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
-import * as crypto from "crypto";
-import { bootstrapMailSession } from "../../../../tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap";
-import { teardown } from "../../../../tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-teardown";
+import { evaluateDownloadResponse } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
 
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return {
-    ...actual,
-    writeFileSync: vi.fn(),
-    mkdirSync: vi.fn(),
-    appendFileSync: actual.appendFileSync,
+const REPO = resolve(__dirname, "../../../..");
+const FLOW = join(
+  REPO,
+  "tests/e2e/system-remediation/sr-live-invoice-mail-20261007",
+);
+const SHA = "a".repeat(40);
+const ORIGIN = "https://drts-dev-api-r6ykdme3wa-uc.a.run.app";
+const PORTAL = "https://portal.drts-unit.com";
+const TENANT = "10000000-0000-0000-0000-000000000201";
+const ADMIN = "10000000-0000-0000-0000-000000000901";
+const SECOND = "20000000-0000-0000-0000-000000000777";
+const SECOND_ADMIN = "20000000-0000-0000-0000-000000000901";
+const MAILBOX = "fake-box@drts-unit.com";
+const APPROVE = "fake-box+approve@drts-unit.com";
+const INVITE = "fake-box+invite@drts-unit.com";
+const ORIGINAL_PROFILE = {
+  invoiceTitle: "FAKE-TITLE-LTD",
+  taxId: "FAKE-TAX-42",
+  address: "FAKE-STREET 9",
+  contactName: "FAKE-CONTACT",
+  email: "fake-original@drts-unit.com",
+};
+/** None of these may appear in a log line, an error or an artifact. */
+const PRIVATE = [
+  MAILBOX,
+  APPROVE,
+  INVITE,
+  "FAKE-TOKEN",
+  "FAKE-STEP-UP",
+  "FAKE-ASSERTION",
+  "FAKE-FEDERATED",
+  ...Object.values(ORIGINAL_PROFILE),
+];
+
+type Profile = Record<string, string | null>;
+interface User {
+  userId: string;
+  tenantId: string;
+  email: string;
+  displayName: string;
+  roleCode: string;
+  status: string;
+  password?: string;
+}
+interface Session {
+  sessionId: string;
+  principalId: string;
+  tenantId: string;
+  roles: string[];
+  status: string;
+  issuedAt: number;
+}
+interface Fault {
+  /** Matched against "METHOD path". */
+  match: RegExp;
+  /**
+   * block: the request never arrives. drop: it is handled, the answer is lost.
+   * storage: the memory changes, the database write fails (HTTP 500).
+   */
+  kind: "block" | "drop" | "storage";
+  times: number;
+}
+
+const SCOPES: Record<string, string[]> = {
+  tenant_admin: ["tenant:billing:read", "tenant:billing:write", "tenant:write"],
+  tenant_ops_admin: ["tenant:write"],
+  tenant_viewer: ["tenant:billing:read"],
+};
+const view = (user: User) => ({ ...user, password: undefined });
+const reply = (data: unknown, status = 200) => ({ status, data });
+const refuse = (status: number, code: string) => ({ status, code });
+
+/** Wire format, status codes and side effects follow the deployed API. */
+class FakeApi {
+  readonly calls: { route: string; tenant: string | null; body: any }[] = [];
+  readonly faults: Fault[] = [];
+  readonly users: User[] = [];
+  readonly sessions = new Map<string, Session>();
+  readonly invoices: {
+    invoiceId: string;
+    tenantId: string;
+    period: string;
+    bytes: string;
+  }[] = [];
+  readonly deliveries = new Map<string, string>();
+  readonly profile: { memory: Profile | null; stored: Profile | null } = {
+    memory: null,
+    stored: null,
   };
-});
+  /** Closed months in which a tenant has billable trips. */
+  readonly trips: Record<string, string[]> = {
+    [TENANT]: ["2026-11"],
+    [SECOND]: ["2026-10"],
+  };
+  deployedSha = SHA;
+  /** How many of the next assertions another workflow has already used. */
+  replays = 0;
+  minutes = 0;
+  private tokens = 0;
 
-describe("F1 bootstrap and teardown adapter", () => {
-  it("maps invoice env vars properly and mocks IO without credential issuance on mismatch", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
+  addUser(user: Partial<User>): User {
+    const created = {
+      userId: `tenant_user_${randomUUID()}`,
+      tenantId: TENANT,
+      email: APPROVE,
+      displayName: APPROVER_DISPLAY_NAME,
+      roleCode: "tenant_ops_admin",
+      status: "active",
+      ...user,
     };
+    this.users.push(created);
+    return created;
+  }
 
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      headers: new Headers({
-        "x-drts-candidate-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      }),
-      json: async () => ({}),
+  addInvoice(tenantId: string, period: string, bytes = `%PDF-${period}`) {
+    const invoice = {
+      invoiceId: `invoice-${randomUUID()}`,
+      tenantId,
+      period,
+      bytes,
+    };
+    this.invoices.push(invoice);
+    return invoice;
+  }
+
+  issue(sub: string, tenantId: string, role: string, principalId = sub) {
+    const claims = { sub, principalId, tenantId, roles: [role] };
+    const token = `h.${Buffer.from(JSON.stringify({ ...claims, scopes: SCOPES[role] })).toString("base64url")}.FAKE-TOKEN-${++this.tokens}`;
+    this.sessions.set(token, {
+      sessionId: `session-${this.tokens}`,
+      principalId,
+      tenantId,
+      roles: [role],
+      status: "active",
+      issuedAt: this.minutes,
     });
+    return token;
+  }
 
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn().mockReturnValue("billing@company.com"),
-      assertions: vi
-        .fn()
-        .mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
+  /** What reading the invitation mail and accepting it does. */
+  accept(userId: string, password: string) {
+    const user = this.users.find((item) => item.userId === userId)!;
+    if (user.status !== "invited") return false;
+    Object.assign(user, { status: "active", password });
+    return true;
+  }
+
+  activeSessions = () =>
+    [...this.sessions.values()].filter(({ status }) => status === "active");
+
+  private invoiceView(invoice: FakeApi["invoices"][number]) {
+    const manifestHash = createHash("sha256")
+      .update(invoice.bytes)
+      .digest("hex");
+    return {
+      invoiceId: invoice.invoiceId,
+      tenantId: invoice.tenantId,
+      status: "issued",
+      artifactUrl: `/downloads/tenant-invoice/${invoice.invoiceId}?manifest_hash=${manifestHash}&sig=FAKE-TOKEN-SIG`,
+      artifactDownloadMetadata: { manifestHash },
+      availableActions: [{ action: "download_artifact", enabled: true }],
     };
+  }
 
-    await bootstrapMailSession(env, deps, true);
-  });
-
-  it("rejects mismatching candidate SHA", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      headers: new Headers({
-        "x-drts-candidate-sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  private profileView() {
+    const profile = this.profile.memory;
+    return {
+      tenantId: TENANT,
+      ...(profile ?? {
+        invoiceTitle: `Tenant ${TENANT}`,
+        email: `billing@${TENANT}.example.com`,
       }),
-      json: async () => ({}),
-    });
-
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn(),
-      assertions: vi.fn(),
+      updatedAt: profile ? "2026-12-01T00:00:00Z" : "2026-03-01T00:00:00Z",
     };
+  }
 
-    await expect(bootstrapMailSession(env, deps, true)).rejects.toThrow(
-      /candidate-preflight/,
+  private route(
+    route: string,
+    headers: Headers,
+    body: any,
+    failStorage: boolean,
+  ): { status: number; data?: unknown; code?: string } {
+    if (route === "GET /health") return reply({ status: "ok" });
+    if (route === "POST /api/auth/token") {
+      if (this.replays-- > 0) return refuse(409, "WORKLOAD_ASSERTION_REPLAYED");
+      const tenantId = headers.get("x-tenant-id")!;
+      const actorId = headers.get("x-actor-id")!;
+      if (![TENANT + ADMIN, SECOND + SECOND_ADMIN].includes(tenantId + actorId))
+        return refuse(401, "TENANT_SESSION_SUBJECT_INVALID");
+      return {
+        status: 201,
+        data: { token: this.issue(actorId, tenantId, "tenant_admin") },
+      };
+    }
+    if (route === "POST /api/auth/tenant/password-login") {
+      if (headers.has("authorization")) return refuse(400, "ALREADY_SIGNED_IN");
+      const user = this.users.find(
+        (item) => item.email === body.email && item.tenantId === body.tenantId,
+      );
+      if (
+        !user?.password ||
+        user.status !== "active" ||
+        user.password !== body.password
+      )
+        return refuse(401, "INVALID_CREDENTIALS");
+      return reply(
+        {
+          accessToken: this.issue(
+            user.userId,
+            user.tenantId,
+            user.roleCode,
+            // The session inventory only knows this unrelated identifier.
+            `principal_${createHash("sha256").update(user.userId).digest("hex").slice(0, 32)}`,
+          ),
+        },
+        201,
+      );
+    }
+    const download = /^GET \/api\/downloads\/tenant-invoice\/([^/]+)$/.exec(
+      route,
     );
-  });
+    if (download) {
+      const invoice = this.invoices.find(
+        (item) => item.invoiceId === download[1],
+      );
+      return invoice ? reply({ pdf: invoice.bytes }) : refuse(404, "NOT_FOUND");
+    }
 
-  it("rejects missing or malformed inputs without credential issuance", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "invalid-sha",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-
-    const deps = {
-      fetch: vi.fn(),
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn(),
-      assertions: vi.fn(),
-    };
-
-    await expect(bootstrapMailSession(env, deps, true)).rejects.toThrow(
-      /input-validation/,
-    );
-  });
-
-  it("performs successful issuance of all tokens", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID:
-        "10000000-0000-0000-0000-000000000202",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000902",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID:
-        "10000000-0000-0000-0000-000000000203",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000903",
-      DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: "billing+invoice@company.com",
-    };
-
-    const tokensMap: Record<string, any> = {};
-
-    const fetchMock = vi.fn().mockImplementation(async (url, opts) => {
-      let parsedBody: any = {};
-      try {
-        parsedBody = opts.body ? JSON.parse(opts.body) : {};
-      } catch {
-        /* ignore */
-      }
-
-      const defaultHeaders = new Headers({
-        "x-drts-candidate-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      });
-
-      if (url.includes("auth/token")) {
-        const tenantId = opts.headers["x-tenant-id"] || parsedBody.tenant_id;
-        const actorId = opts.headers["x-actor-id"] || parsedBody.actor_id;
-        const isReadOnly = actorId === "10000000-0000-0000-0000-000000000902";
-        const expectedRole = isReadOnly ? "tenant_viewer" : "tenant_admin";
-        const scopes = isReadOnly ? ["tenant:billing:read"] : ["tenant:billing:read", "tenant:billing:write"];
-        const payloadObj = {
-          roles: [expectedRole],
-          scopes,
+    const token = headers.get("authorization")?.replace("Bearer ", "") ?? "";
+    const session = this.sessions.get(token);
+    if (session?.status !== "active") return refuse(401, "JWT_INVALID");
+    const { tenantId } = session;
+    const [role] = session.roles as [string];
+    if (![null, tenantId].includes(headers.get("x-tenant-id")))
+      return refuse(403, "TENANT_SCOPE_MISMATCH");
+    if (route === "POST /api/auth/logout") {
+      session.status = "revoked";
+      return reply({ revoked: true, loggedOut: true }, 201);
+    }
+    if (route === "GET /api/auth/session") {
+      const claims = JSON.parse(
+        Buffer.from(token.split(".")[1]!, "base64url").toString(),
+      );
+      return reply({
+        active: true,
+        identity: {
+          realm: "tenant",
+          actorType: "tenant_admin",
+          actorId: claims.sub,
           tenantId,
-          sub: actorId
-        };
-        const token = "dummy." + Buffer.from(JSON.stringify(payloadObj)).toString("base64") + ".dummy";
-        tokensMap[token] = { tenant_id: tenantId, actor_id: actorId };
-        return {
-          ok: true,
-          headers: defaultHeaders,
-          json: async () => ({ token }),
-        };
-      }
-      if (url.includes("auth/session")) {
-        const authHeader = opts.headers["authorization"];
-        const token = authHeader ? authHeader.split(" ")[1] : "";
-        const ctx = tokensMap[token] || { tenant_id: "", actor_id: "" };
-        const role =
-          ctx.actor_id === "10000000-0000-0000-0000-000000000902"
-            ? "tenant_viewer"
-            : "tenant_admin";
-        const scopes =
-          ctx.actor_id === "10000000-0000-0000-0000-000000000902"
-            ? ["tenant:billing:read"]
-            : ["tenant:billing:read", "tenant:billing:write"];
-        return {
-          ok: true,
-          headers: defaultHeaders,
-          json: async () => ({
-            data: {
-              active: true,
-              identity: {
-                realm: "tenant",
-                actor_type: "tenant_admin",
-                actor_id: ctx.actor_id,
-                tenant_id: ctx.tenant_id,
-                roles: [role],
-                scopes,
-              },
-            },
-          }),
-        };
-      }
-      if (url.includes("identity/step-up-proofs")) {
-        return {
-          ok: true,
-          headers: defaultHeaders,
-          json: async () => ({
-            data: {
+          roles: claims.roles,
+          scopes: claims.scopes,
+        },
+      });
+    }
+    if (route === "GET /api/tenant/invoices")
+      return reply({
+        items: this.invoices
+          .filter((item) => item.tenantId === tenantId)
+          .map((item) => this.invoiceView(item)),
+      });
+
+    // Everything below is for tenant administrators.
+    if (role !== "tenant_admin") return refuse(403, "FORBIDDEN");
+    const stepUp = (action: string) =>
+      headers.get("x-drts-step-up-reference") === `FAKE-STEP-UP-${action}`;
+    if (route === "POST /api/identity/step-up-proofs")
+      return this.minutes - session.issuedAt > 15
+        ? refuse(403, "STEP_UP_SESSION_TOO_OLD")
+        : reply(
+            {
               required: true,
-              step_up_reference: "mock-step-up-ref",
-              action_id: "tenant:users:create",
+              actionId: body.actionId,
+              stepUpReference: `FAKE-STEP-UP-${body.actionId}`,
             },
-          }),
-        };
-      }
-      return { ok: true, headers: defaultHeaders, json: async () => ({}) };
-    });
-
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn().mockReturnValue("billing@company.com"),
-      assertions: vi
-        .fn()
-        .mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
-      onSessionIssued: vi.fn(),
+            201,
+          );
+    if (route === "POST /api/tenant/invoices/generate") {
+      const period = String(body.periodStart).slice(0, 7);
+      if (body.tenantId !== tenantId || !this.trips[tenantId]?.includes(period))
+        return refuse(400, "VALIDATION_ERROR");
+      const invoice =
+        this.invoices.find(
+          (item) => item.tenantId === tenantId && item.period === period,
+        ) ?? this.addInvoice(tenantId, period);
+      return reply(this.invoiceView(invoice), 201);
+    }
+    if (route === "GET /api/tenant/billing/profile")
+      return reply(this.profileView());
+    if (route === "POST /api/tenant/billing/profile") {
+      if (!stepUp("tenant:billing:profile:update"))
+        return refuse(403, "STEP_UP_REQUIRED");
+      this.profile.memory = { ...body };
+      if (failStorage) return refuse(500, "INTERNAL_ERROR");
+      this.profile.stored = { ...body };
+      return reply(this.profileView(), 201);
+    }
+    if (route === "GET /api/tenant/users")
+      return reply({
+        items: this.users
+          .filter((user) => user.tenantId === tenantId)
+          .map(view),
+      });
+    const invite = () => {
+      const deliveryId = randomUUID();
+      this.deliveries.set(deliveryId, tenantId);
+      return deliveryId;
     };
-
-    await bootstrapMailSession(env, deps, false);
-
-    expect(deps.appendEnvironment).toHaveBeenCalledWith(
-      "/tmp/env",
-      expect.stringContaining("DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN="),
+    if (route === "POST /api/tenant/users") {
+      if (!stepUp("tenant:users:create"))
+        return refuse(403, "STEP_UP_REQUIRED");
+      const user = this.addUser({ ...body, tenantId, status: "invited" });
+      return reply({ ...user, invitation: { deliveryId: invite() } }, 201);
+    }
+    const change =
+      /^POST \/api\/tenant\/users\/([^/]+)\/(role|invitation\/resend)$/.exec(
+        route,
+      );
+    if (change) {
+      const user = this.users.find(
+        (item) => item.userId === change[1] && item.tenantId === tenantId,
+      );
+      if (!user) return refuse(404, "NOT_FOUND");
+      if (change[2] !== "role")
+        return user.status === "invited"
+          ? reply({ userId: user.userId, deliveryId: invite() }, 201)
+          : refuse(409, "INVITATION_NOT_PENDING");
+      if (!stepUp("tenant:users:role:update"))
+        return refuse(403, "STEP_UP_REQUIRED");
+      Object.assign(user, body);
+      for (const [issued, item] of this.sessions)
+        if (
+          JSON.parse(Buffer.from(issued.split(".")[1]!, "base64url").toString())
+            .sub === user.userId
+        )
+          item.status = "revoked";
+      return reply(view(user), 201);
+    }
+    const receipt = /^GET \/api\/tenant\/mail-deliveries\/([^/]+)$/.exec(route);
+    if (receipt && this.deliveries.get(receipt[1]!) === tenantId)
+      return reply({
+        deliveryId: receipt[1],
+        tenantId,
+        status: "sent",
+        attempts: [{ outcome: "sent" }],
+      });
+    if (route === "GET /api/tenant/sessions")
+      return reply({
+        items: [...this.sessions.values()]
+          .filter((item) => item.tenantId === tenantId)
+          .map(({ sessionId, principalId, status }) => ({
+            sessionId,
+            principalId,
+            status,
+          })),
+      });
+    const revoke = /^POST \/api\/tenant\/sessions\/([^/]+)\/revoke$/.exec(
+      route,
     );
-    expect(deps.appendEnvironment).toHaveBeenCalledWith(
-      "/tmp/env",
-      expect.stringContaining("DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN="),
+    for (const item of this.sessions.values())
+      if (revoke && item.sessionId === revoke[1]) {
+        item.status = "revoked";
+        return reply({ revoked: true }, 201);
+      }
+    return refuse(404, "NOT_FOUND");
+  }
+
+  readonly fetch = async (
+    input: string | URL | Request,
+    init: RequestInit = {},
+  ): Promise<Response> => {
+    const url = new URL(String(input));
+    const route = `${init.method ?? "GET"} ${url.pathname}`;
+    const headers = new Headers(init.headers);
+    expect([...headers.values()]).not.toContain("undefined");
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    const fault = this.faults.find(
+      (item) => item.times > 0 && item.match.test(route),
     );
-    expect(deps.appendEnvironment).toHaveBeenCalledWith(
-      "/tmp/env",
-      expect.stringContaining("DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TOKEN="),
+    if (fault) fault.times--;
+    if (fault?.kind === "block") throw new TypeError("FAKE-TOKEN upstream");
+    this.calls.push({ route, tenant: headers.get("x-tenant-id"), body });
+    const result = this.route(route, headers, body, fault?.kind === "storage");
+    if (fault?.kind === "drop") throw new TypeError("FAKE-TOKEN upstream");
+    const identity = { "x-drts-candidate-sha": this.deployedSha };
+    const pdf = (result.data as { pdf?: string } | undefined)?.pdf;
+    if (pdf)
+      return new Response(pdf, {
+        headers: { ...identity, "content-type": "application/pdf" },
+      });
+    return Response.json(
+      result.code
+        ? { error: { code: result.code, message: `refused ${APPROVE}` } }
+        : // auth/token is the one answer without a data envelope.
+          route === "POST /api/auth/token"
+          ? result.data
+          : deepToSnakeCase({ data: result.data }),
+      { status: result.status, headers: identity },
+    );
+  };
+}
+
+describe("live invoice mail preparation and cleanup", () => {
+  const start = process.cwd();
+  let folder: string;
+  let api: FakeApi;
+  let env: Record<string, string | undefined>;
+  let masked: string[];
+  const output: string[] = [];
+  const artifacts = () =>
+    join(folder, "ws/.artifacts/live-invoice-mail-acceptance");
+  const evidence = (name: string) =>
+    JSON.parse(
+      readFileSync(join(artifacts(), `evidence-${name}.json`), "utf8"),
     );
 
-    const fs = await import("node:fs");
-    const writeCalls = (fs.writeFileSync as any).mock.calls.filter((c: any) => c[0].includes("evidence-bootstrap.json"));
-    expect(writeCalls.length).toBeGreaterThan(0);
-    const firstEmitted = JSON.parse(writeCalls[0][1]);
-    expect(firstEmitted.runId).toBeDefined();
-    expect(firstEmitted.candidateSha).toBe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    expect(firstEmitted.issued_sessions_count).toBe(1);
-    expect(firstEmitted.issued_sessions).toEqual([
-      expect.objectContaining({ exportKey: "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN" })
-    ]);
-    const finalEmitted = JSON.parse(writeCalls[writeCalls.length - 1][1]);
-    expect(finalEmitted.issued_sessions_count).toBe(3);
-    expect(finalEmitted.issued_sessions).toEqual([
-      expect.objectContaining({
-        exportKey: "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN",
-        observed_role: "tenant_admin",
-        observed_scopes: expect.arrayContaining(["tenant:billing:write", "tenant:billing:read"]),
-        observed_tenant_id: "10000000-0000-0000-0000-000000000201",
-        observed_actor_id: "10000000-0000-0000-0000-000000000901"
-      }),
-      expect.objectContaining({
-        exportKey: "DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN",
-        observed_role: "tenant_viewer",
-        observed_scopes: ["tenant:billing:read"],
-        observed_tenant_id: "10000000-0000-0000-0000-000000000202",
-        observed_actor_id: "10000000-0000-0000-0000-000000000902"
-      }),
-      expect.objectContaining({
-        exportKey: "DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TOKEN",
-        observed_role: "tenant_admin",
-        observed_scopes: expect.arrayContaining(["tenant:billing:write", "tenant:billing:read"]),
-        observed_tenant_id: "10000000-0000-0000-0000-000000000203",
-        observed_actor_id: "10000000-0000-0000-0000-000000000903"
-      })
-    ]);
-    expect(finalEmitted.success).toBeUndefined();
-    (fs.writeFileSync as any).mockClear();
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), "invoice-mail-"));
+    mkdirSync(join(folder, "ws"));
+    mkdirSync(join(folder, "temp"));
+    process.chdir(join(folder, "ws"));
+    api = new FakeApi();
+    masked = [];
+    output.length = 0;
+    env = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_RUN_ID: "4242",
+      GITHUB_ENV: join(folder, "env"),
+      RUNNER_TEMP: join(folder, "temp"),
+      CANDIDATE_SHA: SHA,
+      DRTS_CANDIDATE_SHA: SHA,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
+      DRTS_LIVE_MAIL_API_ORIGIN: ORIGIN,
+      DRTS_LIVE_MAIL_ALLOWED_TARGETS: ORIGIN,
+      DRTS_LIVE_MAIL_TEST_TENANT_ID: TENANT,
+      DRTS_LIVE_MAIL_TENANT_ACTOR_ID: ADMIN,
+      DEV_TENANT_CONSOLE_ORIGIN: PORTAL,
+      DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: `${INVITE},${APPROVE}`,
+      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: SECOND,
+      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: SECOND_ADMIN,
+    };
+    vi.stubGlobal("fetch", api.fetch);
+    for (const name of ["log", "info", "warn", "error"] as const)
+      vi.spyOn(console, name).mockImplementation(
+        (...values) => void output.push(values.join(" ")),
+      );
   });
 
-  it("fails post-issuance validation but still exports the issued token", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const fetchMock = vi.fn().mockImplementation(async (url, opts) => {
-      const defaultHeaders = new Headers({
-        "x-drts-candidate-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      });
-      if (url.includes("auth/token")) {
-        return {
-          ok: true,
-          headers: defaultHeaders,
-          json: async () => ({ token: "mock-session-token-bad" }),
-        };
-      }
-      if (url.includes("auth/session")) {
-        return {
-          ok: true,
-          headers: defaultHeaders,
-          json: async () => ({ data: { active: false } }),
-        };
-      }
-      return { ok: true, headers: defaultHeaders, json: async () => ({}) };
-    });
-
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn().mockReturnValue("billing@company.com"),
-      assertions: vi
-        .fn()
-        .mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
-      onSessionIssued: vi.fn(),
-    };
-
-    await expect(bootstrapMailSession(env, deps, false)).rejects.toThrow(
-      /Mail session bootstrap failed; stage=session-validation/,
-    );
-    expect(deps.appendEnvironment).toHaveBeenCalledWith(
-      "/tmp/env",
-      expect.stringContaining(
-        "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN=mock-session-token-bad",
+  afterEach(() => {
+    // Whatever a case did, nothing private was printed or kept as evidence.
+    const kept = existsSync(artifacts())
+      ? readdirSync(artifacts()).map((name) =>
+          readFileSync(join(artifacts(), name), "utf8"),
+        )
+      : [];
+    const invited = api.calls.filter(({ route }) =>
+      api.users.some(
+        (user) => user.email === INVITE && route.includes(user.userId),
       ),
     );
-
-    const fs = await import("node:fs");
-    const writeCall = (fs.writeFileSync as any).mock.calls.findLast((c: any) =>
-      c[0].includes("evidence-bootstrap.json"),
-    );
-    expect(writeCall).toBeDefined();
-    const emittedJson = JSON.parse(writeCall[1]);
-    expect(emittedJson.success).toBeUndefined();
-    expect(emittedJson.issued_sessions).toEqual(
-      expect.arrayContaining([expect.objectContaining({ exportKey: "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN" })])
-    );
-    (fs.writeFileSync as any).mockClear();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    process.chdir(start);
+    rmSync(folder, { recursive: true, force: true });
+    for (const text of [...output, ...kept])
+      for (const value of PRIVATE) expect(text).not.toContain(value);
+    // The +invite account belongs to SR-LIVE-MAIL-001 and is never changed.
+    expect(invited).toEqual([]);
+    expect(
+      api.calls.filter(({ body }) => JSON.stringify(body)?.includes(INVITE)),
+    ).toEqual([]);
   });
 
-  it("teardown cleans up multiple tokens", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-      DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN: "token1",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN: "token2",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TOKEN: "token3",
-    };
+  let assertionsLeft = Infinity;
+  const assertions = () => ({
+    next: async () => {
+      if (assertionsLeft-- <= 0) throw new Error("FAKE-FEDERATED expired");
+      return `FAKE-ASSERTION-${assertionsLeft}`;
+    },
+  });
+  afterEach(() => void (assertionsLeft = Infinity));
+  const wait = async () => {};
+  const mailbox = {
+    accepts: true,
+    async observe(_config: unknown, _delivery: string, probe: any) {
+      if (!mailbox.accepts) throw new Error(`no mail for ${APPROVE}`);
+      return {
+        acceptance: api.accept(probe.user_id, probe.acceptance_password)
+          ? "accepted"
+          : "denied",
+      };
+    },
+  };
+  afterEach(() => void (mailbox.accepts = true));
 
-    const tdFetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ data: { revoked: true, logged_out: true } }),
+  const bootstrap = (changes: Record<string, string | undefined> = {}) =>
+    bootstrapInvoiceMail(
+      Object.assign(env, changes),
+      {
+        mask: (value) => void masked.push(value),
+        appendEnvironment: (_path, line) => {
+          const [name, value] = line.trim().split(/=(.*)/s);
+          env[name!] = value;
+        },
+        readMailbox: () => `${MAILBOX}\n`,
+        assertions,
+        observeMailbox: mailbox.observe,
+        wait,
+        now: new Date("2026-12-25T00:00:00Z"),
+      },
+      false,
+    );
+  const primary = () => ({
+    apiOrigin: ORIGIN,
+    candidateSha: SHA,
+    tenantId: TENANT,
+    token: env[SESSION_KEYS.primary]!,
+  });
+  /** Not a plain hash: a guessed address could be tested against that. */
+  const approveHmac = () =>
+    createHmac("sha256", primary().token).update(APPROVE).digest("hex");
+  /** The two profile changes the browser run makes. */
+  const changeProfile = async (steps = 2) => {
+    const path = privateStatePath(env, "billing-profile");
+    const saved = await captureBillingProfile(primary(), path, APPROVE);
+    for (const email of [NON_ALLOWLISTED_RECIPIENT, APPROVE].slice(0, steps))
+      await overrideBillingEmail(primary(), path, email);
+    return saved;
+  };
+  const teardown = () =>
+    teardownInvoiceMail(env, {
+      mask: (value) => void masked.push(value),
+      assertions,
+      wait,
     });
+  const approver = () => api.users.find((user) => user.email === APPROVE);
+  const expectRestored = (profile: Profile = ORIGINAL_PROFILE) => {
+    expect(api.profile.stored).toEqual(profile);
+    expect(api.profile.memory).toEqual(profile);
+    expect(approver()).toMatchObject({ roleCode: "tenant_ops_admin" });
+    expect(api.activeSessions()).toEqual([]);
+    expect(evidence("teardown")).toMatchObject({
+      success: true,
+      failures: [],
+      deployed_sha: api.deployedSha,
+      billing_profile: { status: "restored" },
+      approve_account: { status: "restored", role: "tenant_ops_admin" },
+    });
+  };
+  const storeProfile = () => {
+    api.profile.memory = { ...ORIGINAL_PROFILE };
+    api.profile.stored = { ...ORIGINAL_PROFILE };
+  };
 
-    await teardown(env, tdFetchMock as any);
-    expect(tdFetchMock).toHaveBeenCalledTimes(3);
-    expect(
-      (tdFetchMock.mock.calls[0]?.[1] as any)?.headers?.authorization,
-    ).toBe("Bearer token1");
-    expect(
-      (tdFetchMock.mock.calls[1]?.[1] as any)?.headers?.authorization,
-    ).toBe("Bearer token2");
-    expect(
-      (tdFetchMock.mock.calls[2]?.[1] as any)?.headers?.authorization,
-    ).toBe("Bearer token3");
-  });
+  describe("prepares everything itself", () => {
+    it("selects both invoices, makes +approve a real viewer and restores it all", async () => {
+      storeProfile();
+      const account = api.addUser({});
+      api.addUser({ email: INVITE, displayName: "invitee", status: "invited" });
+      const invite = { ...api.users[1] };
+      const existing = api.addInvoice(TENANT, "2026-08");
+      api.addInvoice(TENANT, "2026-09");
+      await bootstrap();
 
-  it("does not leak raw upstream errors to console.error", async () => {
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValue(new Error("SYNTHETIC_UPSTREAM_SECRET_SENTINEL"));
-
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn().mockReturnValue("billing@company.com"),
-      assertions: vi
-        .fn()
-        .mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
-    };
-
-    const consoleErrorSpy = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => {});
-
-    let caughtError: any;
-    try {
-      await bootstrapMailSession(env, deps, false);
-    } catch (e) {
-      caughtError = e;
-    }
-
-    expect(caughtError).toBeDefined();
-    expect(caughtError.message).toContain("Mail session bootstrap failed");
-    expect(caughtError.message).not.toContain(
-      "SYNTHETIC_UPSTREAM_SECRET_SENTINEL",
-    );
-    expect(consoleErrorSpy).not.toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: expect.stringContaining("SYNTHETIC_UPSTREAM_SECRET_SENTINEL"),
-      }),
-    );
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
-
-    consoleErrorSpy.mockRestore();
-  });
-
-  it("independently validates comma/case/domain allowlist matrix", async () => {
-    const baseEnv = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID: "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID: "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-
-    const fetchMock = vi.fn().mockImplementation(async (url) => {
-      const defaultHeaders = new Headers({
-        "x-drts-candidate-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      const report = evidence("bootstrap");
+      expect(report).toMatchObject({
+        runId: "4242",
+        candidateSha: SHA,
+        completed: true,
+        failure: null,
+        missing_inputs: [],
+        recipient_hmac: approveHmac(),
+        primary_invoice: {
+          tenant_id: TENANT,
+          invoice_id: existing.invoiceId,
+          source: "existing",
+        },
+        second_tenant_invoice: { tenant_id: SECOND, source: "generated" },
+        viewer: { user_id: account.userId, role: "tenant_viewer" },
       });
-      if (url.includes("auth/token")) return { ok: true, headers: defaultHeaders, json: async () => ({ token: "mock-token" }) };
-      if (url.includes("auth/session")) return { ok: true, headers: defaultHeaders, json: async () => ({ data: { active: true, identity: { realm: "tenant", actor_type: "tenant_admin", roles: ["tenant_admin"], actor_id: "10000000-0000-0000-0000-000000000901", tenant_id: "10000000-0000-0000-0000-000000000201", scopes: ["tenant:billing:read", "tenant:billing:write"] } } }) };
-      if (url.includes("identity/step-up-proofs")) return { ok: true, headers: defaultHeaders, json: async () => ({ data: { required: true, step_up_reference: "mock-step-up-ref", action_id: "tenant:users:create" } }) };
-      return { ok: true, headers: defaultHeaders, json: async () => ({}) };
+      expect(report.primary_invoice.tenant_invoice_ids).toHaveLength(2);
+      expect(report.issued_sessions).toEqual([
+        expect.objectContaining({
+          exportKey: SESSION_KEYS.primary,
+          observed_roles: ["tenant_admin"],
+          observed_actor_id: ADMIN,
+          observed_tenant_id: TENANT,
+        }),
+        expect.objectContaining({
+          exportKey: SESSION_KEYS.secondTenant,
+          observed_actor_id: SECOND_ADMIN,
+          observed_tenant_id: SECOND,
+        }),
+        {
+          exportKey: SESSION_KEYS.readOnly,
+          observed_roles: ["tenant_viewer"],
+          observed_scopes: ["tenant:billing:read"],
+          observed_actor_id: account.userId,
+          observed_tenant_id: TENANT,
+        },
+      ]);
+      expect(env).toMatchObject({
+        DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT: APPROVE,
+        DRTS_LIVE_INVOICE_MAIL_INVOICE_ID: existing.invoiceId,
+        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID:
+          report.second_tenant_invoice.invoice_id,
+      });
+      expect(account).toMatchObject({
+        roleCode: "tenant_viewer",
+        status: "active",
+      });
+      // Tokens, the one-time password and the address are masked before use.
+      expect(masked).toEqual(
+        expect.arrayContaining([
+          MAILBOX,
+          APPROVE,
+          account.password,
+          ...Object.values(SESSION_KEYS).map((key) => env[key]),
+        ]),
+      );
+
+      expect(await changeProfile()).toEqual({ storedBefore: true });
+      expect(api.profile.stored).toEqual({
+        ...ORIGINAL_PROFILE,
+        email: APPROVE,
+      });
+      await teardown();
+      expectRestored();
+      expect(evidence("teardown")).toMatchObject({
+        billing_profile: { storedBefore: true },
+        approve_account: { activeSessions: 0 },
+      });
+      expect(account.status).toBe("active");
+      expect(api.users[1]).toEqual(invite);
     });
 
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      assertions: vi.fn().mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
+    it("creates the account under the shared display name when it is absent", async () => {
+      await bootstrap();
+      expect(approver()).toMatchObject({
+        displayName: APPROVER_DISPLAY_NAME,
+        roleCode: "tenant_viewer",
+      });
+      await teardown();
+      expect(approver()).toMatchObject({ roleCode: "tenant_ops_admin" });
+      expect(api.activeSessions()).toEqual([]);
+    });
+
+    it("writes the default values back when there was no stored profile", async () => {
+      await bootstrap();
+      expect(await changeProfile()).toEqual({ storedBefore: false });
+      await teardown();
+      // There is no delete API: the row stays, with what the API showed before.
+      expectRestored({
+        invoiceTitle: `Tenant ${TENANT}`,
+        email: `billing@${TENANT}.example.com`,
+      });
+      expect(evidence("teardown").billing_profile).toEqual({
+        status: "restored",
+        storedBefore: false,
+      });
+    });
+
+    it.each([
+      ["both", undefined, undefined, [0, 1]],
+      ["the administrator", SECOND, "  ", [1]],
+      ["a usable tenant", "not-a-uuid", SECOND_ADMIN, [0]],
+      ["a different tenant", TENANT, SECOND_ADMIN, [0]],
+    ])(
+      "still prepares the primary tenant without %s and names what is missing",
+      async (_, tenantId, actorId, missing) => {
+        const names = [
+          "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID",
+          "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID",
+        ];
+        await bootstrap({ [names[0]!]: tenantId, [names[1]!]: actorId });
+        const expected = missing.map((index) => names[index]);
+        expect(missingSecondTenantInputs(env, TENANT)).toEqual(expected);
+        expect(evidence("bootstrap")).toMatchObject({
+          completed: true,
+          missing_inputs: expected,
+          second_tenant_invoice: null,
+        });
+        expect(api.calls.some(({ tenant }) => tenant === SECOND)).toBe(false);
+        await teardown();
+        expect(evidence("teardown").sessions).toContainEqual({
+          key: SESSION_KEYS.secondTenant,
+          status: "not_issued",
+        });
+      },
+    );
+  });
+
+  describe("stops before changing anything", () => {
+    const writes = () =>
+      api.calls
+        .map(({ route }) => route)
+        .filter(
+          (route) =>
+            route.startsWith("POST") &&
+            !/auth\/token|step-up-proofs|auth\/logout/.test(route),
+        );
+    const fails = async (
+      stage: string,
+      code: string,
+      changes: Parameters<typeof bootstrap>[0] = {},
+    ) => {
+      await expect(bootstrap(changes)).rejects.toMatchObject({ stage, code });
+      expect(output).toEqual([]);
     };
 
-    // Matrix
-    const cases = [
-      { mailbox: "billing@company.com", allowlist: "billing+invoice@company.com", expectPass: true },
-      { mailbox: "BiLLing@CoMPaNy.CoM", allowlist: "billing+invoice@company.com", expectPass: true },
-      { mailbox: "billing@company.com", allowlist: "BILLING+INVOICE@COMPANY.COM", expectPass: true },
-      { mailbox: "billing@company.com", allowlist: "other@company.com, company.com", expectPass: true },
-      { mailbox: "billing@company.com", allowlist: "other@company.com", expectPass: false },
-      { mailbox: "billing@company.com", allowlist: "other@company.com, another@company.com", expectPass: false },
-    ];
+    it.each([
+      [{ DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: undefined }],
+      [
+        {
+          DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "false",
+          DRTS_LIVE_MAIL_TEST_AUTHORIZED: "true",
+        },
+      ],
+      [{ DRTS_LIVE_MAIL_API_ORIGIN: "https://elsewhere.drts-unit.com" }],
+      [{ DRTS_LIVE_MAIL_TEST_TENANT_ID: SECOND }],
+      [{ DEV_TENANT_CONSOLE_ORIGIN: undefined }],
+      [{ DEV_TENANT_CONSOLE_ORIGIN: "http://portal.drts-unit.com" }],
+      [{ DEV_TENANT_CONSOLE_ORIGIN: `${PORTAL}/invoices` }],
+      [{ GITHUB_ACTIONS: undefined }],
+    ])(
+      "without this card's own authorization and target: %j",
+      async (change) => {
+        await fails("input-validation", "stage_failed", change);
+        await teardown();
+        expect(api.calls).toEqual([]);
+        expect(evidence("teardown")).toMatchObject({
+          success: true,
+          billing_profile: { status: "not_changed" },
+          approve_account: { status: "not_changed" },
+        });
+      },
+    );
 
-    for (const c of cases) {
-      const e = { ...baseEnv, DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: c.allowlist };
-      const d = { ...deps, readMailbox: vi.fn().mockReturnValue(c.mailbox) };
-      if (c.expectPass) {
-        await expect(bootstrapMailSession(e, d, false)).resolves.toBeUndefined();
-      } else {
-        try {
-          await bootstrapMailSession(e, d, false);
-          throw new Error("Expected to throw");
-        } catch(err: any) {
-          expect(err.stage).toBe("recipient-export");
+    it("when another version is deployed", async () => {
+      api.deployedSha = "b".repeat(40);
+      await fails("candidate-preflight", "stage_failed");
+      expect(api.calls.map(({ route }) => route)).toEqual(["GET /health"]);
+    });
+
+    it.each([
+      ["GITHUB_ENV", "stage_failed"],
+      ["RUNNER_TEMP", "private_state_folder_missing"],
+    ])("when the runner has no %s", async (name, code) => {
+      await fails("runner-environment", code, { [name]: undefined });
+      expect(api.calls.map(({ route }) => route)).toEqual(["GET /health"]);
+    });
+
+    it.each([[INVITE], [`${MAILBOX},other.org`], [""], [undefined]])(
+      "when +approve is not in the deployed allowlist: %s",
+      async (allowlist) => {
+        await fails("recipient", "recipient_not_allowlisted", {
+          DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: allowlist,
+        });
+        expect(writes()).toEqual([]);
+      },
+    );
+
+    it.each([[APPROVE.toUpperCase()], [` other.org , drts-unit.com `]])(
+      "but accepts the entry %s",
+      async (allowlist) => {
+        await bootstrap({
+          DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: allowlist,
+        });
+        expect(evidence("bootstrap").completed).toBe(true);
+      },
+    );
+
+    it.each([
+      [0, "primary-session"],
+      [1, "second-tenant-session"],
+    ])("when no identity can be asserted after %i", async (count, session) => {
+      assertionsLeft = count;
+      await fails(`${session}/assertion-mint`, "stage_failed");
+    });
+
+    it("when three assertions in a row were already used, but not after two", async () => {
+      api.replays = 3;
+      await fails("primary-session/token-exchange", "stage_failed");
+      expect(api.replays).toBe(0);
+      api.replays = 2;
+      await bootstrap();
+      expect(evidence("bootstrap").completed).toBe(true);
+    });
+
+    it("when the primary tenant has no eligible trips", async () => {
+      api.trips[TENANT] = [];
+      const account = api.addUser({});
+      await fails("primary-invoice", "primary_invoice_no_eligible_trips");
+      expect(new Set(writes())).toEqual(
+        new Set(["POST /api/tenant/invoices/generate"]),
+      );
+      expect(account.roleCode).toBe("tenant_ops_admin");
+      expect(evidence("bootstrap")).toMatchObject({
+        completed: false,
+        failure: {
+          stage: "primary-invoice",
+          code: "primary_invoice_no_eligible_trips",
+        },
+      });
+      await teardown();
+      expect(api.activeSessions()).toEqual([]);
+    });
+
+    it("when the second tenant has no eligible trips", async () => {
+      api.trips[SECOND] = [];
+      await fails(
+        "second-tenant-invoice",
+        "second_tenant_invoice_no_eligible_trips",
+      );
+      expect(approver()).toBeUndefined();
+    });
+
+    it.each([
+      ["account_not_owned", { displayName: "Real Person" }],
+      ["account_unexpected_state", { roleCode: "tenant_admin" }],
+      ["account_unexpected_state", { roleCode: "tenant_viewer" }],
+      ["account_unexpected_state", { status: "suspended" }],
+    ])(
+      "when +approve is not this test's account: %s %j",
+      async (code, user) => {
+        const account = api.addUser(user);
+        const before = { ...account };
+        await fails("read-only-account", `approve_${code}`);
+        await teardown();
+        expect(account).toEqual(before);
+        expect(evidence("teardown").approve_account.status).toBe("not_changed");
+      },
+    );
+
+    it("when two accounts use the +approve address", async () => {
+      api.addUser({});
+      api.addUser({ email: APPROVE.toUpperCase() });
+      await fails("read-only-account", "approve_account_ambiguous");
+    });
+  });
+
+  describe("always cleans up", () => {
+    it("after a browser run killed between the two profile changes, 40 minutes later", async () => {
+      storeProfile();
+      api.addUser({});
+      await bootstrap();
+      await changeProfile(1);
+      expect(api.profile.stored!.email).toBe(NON_ALLOWLISTED_RECIPIENT);
+      api.minutes = 40;
+      await teardown();
+      expectRestored();
+    });
+
+    it("after another version was deployed, and records that version", async () => {
+      storeProfile();
+      await bootstrap();
+      await changeProfile();
+      api.deployedSha = "b".repeat(40);
+      await teardown();
+      expectRestored();
+      expect(evidence("teardown").deployed_sha).toBe("b".repeat(40));
+    });
+
+    it("after the invitation mail never arrived", async () => {
+      storeProfile();
+      const account = api.addUser({});
+      mailbox.accepts = false;
+      await expect(bootstrap()).rejects.toMatchObject({
+        stage: "read-only-account",
+        code: "viewer_invitation_not_accepted",
+      });
+      await teardown();
+      expect(account).toMatchObject({
+        roleCode: "tenant_ops_admin",
+        status: "invited",
+      });
+      expect(evidence("teardown").approve_account.activeSessions).toBeNull();
+      expect(api.activeSessions()).toEqual([]);
+    });
+
+    it("twice, without undoing the first cleanup", async () => {
+      storeProfile();
+      await bootstrap();
+      await changeProfile();
+      await teardown();
+      for (const key of Object.values(SESSION_KEYS)) delete env[key];
+      await teardown();
+      expectRestored();
+    });
+
+    const PROFILE = /^POST \/api\/tenant\/billing\/profile$/;
+    const ROLE = /^POST \/api\/tenant\/users\/[^/]+\/role$/;
+    const lasting = 99;
+
+    it.each([
+      ["profile write", PROFILE, "block", "api_unreachable"],
+      ["profile answer", PROFILE, "drop", "api_unreachable"],
+      // The API then shows the original from memory although it stored nothing.
+      ["database write", PROFILE, "storage", "billing_profile_update_failed"],
+    ] as const)(
+      "and fails the run when the %s keeps failing",
+      async (_, match, kind, code) => {
+        storeProfile();
+        api.addUser({});
+        await bootstrap();
+        await changeProfile();
+        api.faults.push({ match, kind, times: lasting });
+        await expect(teardown()).rejects.toThrow(
+          `Invoice mail cleanup failed; restore:billing_profile=${code}`,
+        );
+        expect(evidence("teardown")).toMatchObject({
+          success: false,
+          failures: [{ step: "restore:billing_profile", code }],
+          billing_profile: { status: "failed" },
+          approve_account: { status: "restored" },
+        });
+        if (kind !== "drop") expect(api.profile.stored!.email).toBe(APPROVE);
+        expect(api.activeSessions()).toEqual([]);
+      },
+    );
+
+    it("and fails the run when the account role cannot be restored", async () => {
+      storeProfile();
+      const account = api.addUser({});
+      await bootstrap();
+      await changeProfile();
+      api.faults.push({ match: ROLE, kind: "block", times: lasting });
+      await expect(teardown()).rejects.toThrow(
+        "restore:approve_account=api_unreachable",
+      );
+      expect(account.roleCode).toBe("tenant_viewer");
+      expect(api.profile.stored).toEqual(ORIGINAL_PROFILE);
+      expect(evidence("teardown")).toMatchObject({
+        success: false,
+        approve_account: { status: "failed" },
+      });
+    });
+
+    it.each([
+      ["missing", (): void => void api.users.splice(0)],
+      [
+        "replaced",
+        () => {
+          api.users.splice(0);
+          api.addUser({});
+        },
+      ],
+    ])(
+      "and fails the run when the account it found was %s",
+      async (code, change) => {
+        api.addUser({});
+        await bootstrap();
+        change();
+        await expect(teardown()).rejects.toThrow(
+          `restore:approve_account=approve_account_${code}`,
+        );
+      },
+    );
+
+    it("and fails the run when the original account state is gone", async () => {
+      storeProfile();
+      await bootstrap();
+      await changeProfile();
+      rmSync(privateStatePath(env, "approve-account"));
+      await expect(teardown()).rejects.toThrow(
+        "restore:approve_account=approve_original_unreadable",
+      );
+      expect(api.profile.stored).toEqual(ORIGINAL_PROFILE);
+    });
+
+    it("and fails the run when no cleanup session can be opened", async () => {
+      storeProfile();
+      await bootstrap();
+      await changeProfile();
+      api.faults.push({ match: /auth\/token$/, kind: "block", times: lasting });
+      await expect(teardown()).rejects.toThrow(
+        "restore=cleanup_session_unavailable",
+      );
+      expect(api.activeSessions()).toEqual([]);
+      // The next run must not take the leftover address for the original.
+      api.faults.length = 0;
+      Object.assign(approver()!, { roleCode: "tenant_ops_admin" });
+      rmSync(join(folder, "temp"), { recursive: true });
+      mkdirSync(join(folder, "temp"));
+      await bootstrap();
+      await expect(changeProfile()).rejects.toMatchObject({
+        code: "billing_profile_left_by_interrupted_run",
+      });
+    });
+
+    it("and fails the run when a session is not revoked", async () => {
+      await bootstrap();
+      api.faults.push({ match: /auth\/logout$/, kind: "block", times: 1 });
+      await expect(teardown()).rejects.toThrow(
+        `logout:${SESSION_KEYS.readOnly}=session_not_revoked`,
+      );
+      expect(evidence("teardown").sessions).toContainEqual({
+        key: SESSION_KEYS.readOnly,
+        status: "failed",
+      });
+    });
+
+    it("restores after any single request of the run was lost", async () => {
+      const run = async (fault: Fault | null) => {
+        api = new FakeApi();
+        vi.stubGlobal("fetch", api.fetch);
+        storeProfile();
+        api.addUser({});
+        for (const key of Object.values(SESSION_KEYS)) delete env[key];
+        rmSync(join(folder, "temp"), { recursive: true });
+        mkdirSync(join(folder, "temp"));
+        if (fault) api.faults.push(fault);
+        const failed = await bootstrap()
+          .then(() => changeProfile())
+          .then(
+            () => false,
+            () => true,
+          );
+        return { failed, requests: api.calls.map(({ route }) => route) };
+      };
+      const { requests } = await run(null);
+      let position = 0;
+      const exact = (index: number): RegExp =>
+        ({ test: () => position++ === index }) as unknown as RegExp;
+      expect(requests.length).toBeGreaterThan(25);
+      let failures = 0;
+      for (const kind of ["drop", "block"] as const)
+        for (let index = 0; index < requests.length; index++) {
+          position = 0;
+          const { failed } = await run({ match: exact(index), kind, times: 1 });
+          failures += Number(failed);
+          await teardown();
+          const where = `${kind} ${requests[index]} (${index})`;
+          expect(api.profile.stored, where).toEqual(ORIGINAL_PROFILE);
+          expect(approver(), where).toMatchObject({
+            roleCode: "tenant_ops_admin",
+          });
+          // A token whose answer was lost before it reached us cannot be
+          // revoked by name; the viewer's is covered by the inventory.
+          const lostLogin =
+            kind === "drop" && requests[index] === "POST /api/auth/token";
+          expect(api.activeSessions(), where).toHaveLength(lostLogin ? 1 : 0);
         }
-      }
-    }
+      expect(failures).toBeGreaterThan(50);
+    }, 60_000);
   });
 
-  it("enforces manifest content and teardown artifact correlation/redaction", async () => {
-    const fs = await import("node:fs");
-    (fs.writeFileSync as any).mockClear();
-
-    const env = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: "/tmp/env",
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID:
-        "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID:
-        "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN: "token1",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN: "token_fail",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-    };
-    const tdFetchMock = vi.fn().mockImplementation(async (url, opts) => {
-      if (opts.headers?.authorization === "Bearer token1") {
-        return {
-          ok: true,
-          json: async () => ({ data: { revoked: true, logged_out: true } }),
-        };
-      }
-      return { ok: false, status: 500, json: async () => ({ error: "fail" }) };
+  /** What the browser run records, with the real download proof code. */
+  const browserEvidence = async (report: any, storedBefore: boolean) => {
+    const { invoice_id: invoiceId, manifest_hash: manifestHash } =
+      report.primary_invoice;
+    const primaryIds = report.primary_invoice.tenant_invoice_ids;
+    const second = report.second_tenant_invoice;
+    const invoice = api.invoices.find((item) => item.invoiceId === invoiceId)!;
+    const query = new URLSearchParams({
+      manifest_hash: manifestHash,
+      signed_at: "2026-12-25T10:00:00.000Z",
+      expires_at: "2026-12-25T10:15:00.000Z",
+      key_id: "k1",
+      sig_v: "1",
+      sig: "FAKE-TOKEN-SIG",
     });
-
-    try {
-      await teardown(env, tdFetchMock as any);
-    } catch {
-      // Expected partial failure
-    }
-    expect(tdFetchMock).toHaveBeenCalledTimes(2);
-
-    const writeCall = (fs.writeFileSync as any).mock.calls.find((c: any) =>
-      c[0].includes("evidence-teardown.json"),
+    const downloadProof = await evaluateDownloadResponse(
+      {
+        headers: () => ({
+          "content-type": "application/pdf",
+          "x-drts-candidate-sha": SHA,
+        }),
+        body: async () => Buffer.from(invoice.bytes),
+        url: () => `${PORTAL}/downloads/tenant-invoice/${invoiceId}?${query}`,
+        status: () => 200,
+      },
+      SHA,
+      manifestHash,
+      invoiceId,
+      TENANT,
     );
-    const emittedJson = JSON.parse(writeCall[1]);
-
-    expect(emittedJson.success).toBe(false); // partial failure
-    expect(emittedJson.runId).toBe("12345");
-    expect(emittedJson.candidateSha).toBe(
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    );
-    expect(emittedJson.attempted).toBe(2);
-    expect(emittedJson.failures).toBe(1);
-
-    const session1 = emittedJson.sessions.find(
-      (s: any) => s.key === "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN",
-    );
-    expect(session1.status).toBe("success");
-    expect(session1.token).toBeUndefined(); // redacted
-
-    const session2 = emittedJson.sessions.find(
-      (s: any) => s.key === "DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN",
-    );
-    expect(session2.status).toBe("failed");
-    expect(session2.token).toBeUndefined(); // redacted
-  });
-
-  it("feeds generated session observations into actual gate in a regression", async () => {
-    const fs = await import("node:fs");
-    const cp = await import("node:child_process");
-    const path = await import("node:path");
-    const os = await import("node:os");
-
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-regression-"));
-    const artifactsDir = path.join(tmpDir, ".artifacts", "live-invoice-mail-acceptance");
-    const realMkdirSync = (await vi.importActual("node:fs") as typeof fs).mkdirSync;
-    realMkdirSync(artifactsDir, { recursive: true });
-
-    // Mock the actual bootstrap output for a successful case
-    const mockEnv = {
-      DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: "true",
-      DRTS_CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      GITHUB_RUN_ID: "12345",
-      GITHUB_ACTIONS: "true",
-      GITHUB_ENV: path.join(tmpDir, "env"),
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: "https://allowed.example.com",
-      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID: "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID: "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: "https://allowed.example.com",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID: "10000000-0000-0000-0000-000000000202",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID: "10000000-0000-0000-0000-000000000902",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID: "10000000-0000-0000-0000-000000000203",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID: "10000000-0000-0000-0000-000000000903",
-      DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST: "billing+invoice@company.com",
-    };
-
-    const tokensMap: Record<string, any> = {};
-    const fetchMock = vi.fn().mockImplementation(async (url, opts) => {
-      let parsedBody: any = {};
-      try { parsedBody = opts.body ? JSON.parse(opts.body) : {}; } catch { /* ignore */ }
-      const defaultHeaders = new Headers({ "x-drts-candidate-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
-      if (url.includes("auth/token")) {
-        const tenantId = opts.headers["x-tenant-id"] || parsedBody.tenant_id;
-        const actorId = opts.headers["x-actor-id"] || parsedBody.actor_id;
-        const isReadOnly = actorId === "10000000-0000-0000-0000-000000000902";
-        const expectedRole = isReadOnly ? "tenant_viewer" : "tenant_admin";
-        const scopes = isReadOnly ? ["tenant:billing:read"] : ["tenant:billing:read", "tenant:billing:write"];
-        const payloadObj = { roles: [expectedRole], scopes, tenantId, sub: actorId };
-        const token = "dummy." + Buffer.from(JSON.stringify(payloadObj)).toString("base64") + ".dummy";
-        tokensMap[token] = { tenant_id: tenantId, actor_id: actorId };
-        return { ok: true, headers: defaultHeaders, json: async () => ({ token }) };
-      }
-      if (url.includes("auth/session")) {
-        const authHeader = opts.headers["authorization"];
-        const token = authHeader ? authHeader.split(" ")[1] : "";
-        const ctx = tokensMap[token] || { tenant_id: "", actor_id: "" };
-        const role = ctx.actor_id === "10000000-0000-0000-0000-000000000902" ? "tenant_viewer" : "tenant_admin";
-        const scopes = ctx.actor_id === "10000000-0000-0000-0000-000000000902" ? ["tenant:billing:read"] : ["tenant:billing:read", "tenant:billing:write"];
-        return { ok: true, headers: defaultHeaders, json: async () => ({ data: { active: true, identity: { realm: "tenant", actor_type: "tenant_admin", actor_id: ctx.actor_id, tenant_id: ctx.tenant_id, roles: [role], scopes } } }) };
-      }
-      if (url.includes("identity/step-up-proofs")) {
-        return { ok: true, headers: defaultHeaders, json: async () => ({ data: { required: true, step_up_reference: "mock-step-up-ref", action_id: "tenant:users:create" } }) };
-      }
-      return { ok: true, headers: defaultHeaders, json: async () => ({}) };
+    const [refused, first, again] = [randomUUID(), randomUUID(), randomUUID()];
+    const path = `/api/tenant/invoices/${invoiceId}/mail`;
+    const post = (scenario: string, status: number, delivery_id?: string) => ({
+      method: "POST",
+      path,
+      scenario,
+      status,
+      ...(delivery_id ? { delivery_id } : {}),
     });
-
-    const realWriteFileSync = (await vi.importActual("node:fs") as typeof fs).writeFileSync;
-
-    // We can't easily hook node:fs inside the actual run if we want to run python,
-    // so let's just use real node fs to write it to our tmpDir instead of mocking.
-    vi.mocked(fs.writeFileSync).mockImplementation((pathStr, data) => {
-       const basename = path.basename(pathStr as string);
-       realWriteFileSync(path.join(artifactsDir, basename), data);
+    const get = (where: string, status: number, more = {}) => ({
+      method: "GET",
+      path: where,
+      status,
+      ...more,
     });
-
-    const deps = {
-      fetch: fetchMock as any,
-      mask: vi.fn(),
-      appendEnvironment: vi.fn(),
-      readMailbox: vi.fn().mockReturnValue("billing@company.com"),
-      assertions: vi.fn().mockReturnValue({ next: vi.fn().mockResolvedValue("mocked-token") }),
-      onSessionIssued: vi.fn(),
-    };
-
-    try {
-      await bootstrapMailSession(mockEnv, deps, false);
-    } catch(err: any) {
-      console.error("INNER ERROR:", err.originalError?.message, err.originalError?.stack);
-      throw err;
-    }
-    const tdFetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ data: { revoked: true, logged_out: true } }),
+    const sent = (scenario: string, deliveryId: string, key: string) => ({
+      scenario,
+      deliveryId,
+      idempotencyKey: key,
+      status: "sent",
+      attemptsCount: 1,
+      acceptedAt: "2026-12-25T10:01:00Z",
+      attemptOutcome: "sent",
+      errorCode: null,
     });
-    await teardown({
-      ...mockEnv,
-      DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN: "t1",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN: "t2",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TOKEN: "t3"
-    }, tdFetchMock as any);
-
-    // Provide the rest of the valid gate files
-    const mockPrimaryBody = Buffer.from('%PDF-test');
-    const primaryManifestHash = crypto.createHash("sha256").update(mockPrimaryBody).digest("hex");
-    const primaryPopupResponse = {
-        headers: () => ({ 'content-type': 'application/pdf', 'x-drts-candidate-sha': "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
-        body: async () => mockPrimaryBody,
-        url: () => `http://portal.invalid/downloads/tenant-invoice/20000000-0000-0000-0000-000000000456?manifest_hash=${primaryManifestHash}&signed_at=2026-10-07T19:00:00.000Z&expires_at=2026-10-07T19:15:00.000Z&key_id=k1&sig_v=1&sig=valid`,
-        status: () => 200
-    };
-    const mockReadOnlyBody = Buffer.from('%PDF-ro');
-    const readOnlyManifestHash = crypto.createHash("sha256").update(mockReadOnlyBody).digest("hex");
-    const readOnlyPopupResponse = {
-        headers: () => ({ 'content-type': 'application/pdf', 'x-drts-candidate-sha': "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
-        body: async () => mockReadOnlyBody,
-        url: () => `http://portal.invalid/downloads/tenant-invoice/20000000-0000-0000-0000-000000000abc?manifest_hash=${readOnlyManifestHash}&signed_at=2026-10-07T19:00:00.000Z&expires_at=2026-10-07T19:15:00.000Z&key_id=k1&sig_v=1&sig=valid`,
-        status: () => 200
-    };
-    const actualPrimaryProof = await evaluateDownloadResponse(primaryPopupResponse, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", primaryManifestHash, "20000000-0000-0000-0000-000000000456", "10000000-0000-0000-0000-000000000201");
-    const actualReadOnlyProof = await evaluateDownloadResponse(readOnlyPopupResponse, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", readOnlyManifestHash, "20000000-0000-0000-0000-000000000abc", "10000000-0000-0000-0000-000000000202");
-
-    const validEvidence = {
-      candidateSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", status: "passed", exitCode: 0,
-      unimplementedLiveSurfaces: [], errors: [],
-      tenantId: "10000000-0000-0000-0000-000000000201", invoiceId: "20000000-0000-0000-0000-000000000456", identityEmail: "a".repeat(64),
-      nonAllowlistInvoiceId: "20000000-0000-0000-0000-000000000789", readOnlyInvoiceId: "20000000-0000-0000-0000-000000000abc",
-      invoiceData: { data: { tenantId: "10000000-0000-0000-0000-000000000201", invoiceId: "20000000-0000-0000-0000-000000000456", artifactDownloadMetadata: { manifestHash: primaryManifestHash } } },
-      roInvoiceData: { data: { tenantId: "10000000-0000-0000-0000-000000000202", invoiceId: "20000000-0000-0000-0000-000000000abc", artifactDownloadMetadata: { manifestHash: readOnlyManifestHash } } },
-      resendMailboxEvidence: { matched_content: true, candidate_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", delivery_id: "d2", rfc_message_id: "<d2@notification.drts.invalid>", body_sha256: "a".repeat(64) },
-      mailboxEvidence: { matched_content: true, candidate_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", delivery_id: "d1", rfc_message_id: "<d1@notification.drts.invalid>", body_sha256: "a".repeat(64) },
-      downloadProof: actualPrimaryProof,
+    const received = (deliveryId: string) => ({
+      matched_content: true,
+      candidate_sha: SHA,
+      delivery_id: deliveryId,
+      rfc_message_id: `<${deliveryId}@notification.drts.invalid>`,
+      body_sha256: "c".repeat(64),
+    });
+    return {
+      status: "passed",
+      candidateSha: SHA,
+      headSha: SHA,
+      exitCode: 0,
+      unimplementedLiveSurfaces: [],
+      errors: [],
+      tenantId: TENANT,
+      invoiceId,
+      invoiceData: { tenantId: TENANT, invoiceId, manifestHash },
+      recipientHmac: approveHmac(),
+      billingProfile: {
+        captured: true,
+        stored_before: storedBefore,
+        overrides: ["non_allowlisted", "approve"],
+      },
+      trackedResources: [{ type: "delivery", id: first }],
+      mailboxEvidence: received(first),
+      resendMailboxEvidence: received(again),
+      downloadProof,
+      durableHistoryCount: 3,
       durableDeliveries: [
-        { scenario: "first_send", deliveryId: "d1", idempotencyKey: "k1", acceptedAt: "2026-10-07T00:00:00Z", attemptsCount: 1, status: "sent", attemptOutcome: "sent" },
-        { scenario: "intentional_resend", deliveryId: "d2", idempotencyKey: "k2", acceptedAt: "2026-10-07T00:01:00Z", attemptsCount: 1, status: "sent", attemptOutcome: "sent" },
-        { scenario: "idempotent_retry", deliveryId: "d1", idempotencyKey: "k1", initialAttemptsCount: 1, afterRetryAttemptsCount: 1, status: "sent" },
-        { scenario: "non_allowlisted", deliveryId: "d3", status: "failed", errorCode: "SMTP_RECIPIENT_NOT_ALLOWLISTED", outcome: "failed", acceptedAt: null, retryable: false }
+        {
+          scenario: "non_allowlisted",
+          deliveryId: refused,
+          invoiceId,
+          tenantId: TENANT,
+          status: "failed",
+          errorCode: "SMTP_RECIPIENT_NOT_ALLOWLISTED",
+          outcome: "failed",
+          acceptedAt: null,
+          retryable: false,
+          nextAttemptAt: null,
+        },
+        {
+          scenario: "idempotent_retry",
+          deliveryId: first,
+          idempotencyKey: "k-1",
+          initialAttemptsCount: 1,
+          afterRetryAttemptsCount: 1,
+        },
+        sent("first_send", first, "k-1"),
+        sent("intentional_resend", again, "k-2"),
       ],
-      durableHistoryCount: 2,
       httpCalls: [
-        { path: "tenant/billing/profile", method: "GET", status: 200 },
-        { path: "/api/tenant/invoices/20000000-0000-0000-0000-000000000456", method: "GET", status: 200 },
-        { path: "artifactUrl", method: "GET", status: 200 },
-        { path: "wrong_tenant_portal", method: "GET", status: 404, ui_isolated: true, selected_identity: "20000000-0000-0000-0000-000000000789", forbidden_resource: "20000000-0000-0000-0000-000000000456", mutation_count: 0, forbidden_download_observed: false },
-        { path: "read_only_portal", method: "GET", status: 200, ui_readonly: true, selected_identity: "20000000-0000-0000-0000-000000000abc", mutation_count: 0, send_disabled: true, forbidden_download_observed: false, download_proof: actualReadOnlyProof },
-        { path: "bad_sig_api", method: "GET", status: 403 },
-        { path: "/api/tenant/invoices/20000000-0000-0000-0000-000000000456/mail", method: "POST", scenario: "normal_send", status: 201, delivery_id: "d1" },
-        { path: "/api/tenant/invoices/20000000-0000-0000-0000-000000000456/mail", method: "POST", scenario: "idempotent_retry", status: 201, delivery_id: "d1" },
-        { path: "/api/tenant/invoices/20000000-0000-0000-0000-000000000456/mail", method: "POST", scenario: "intentional_resend", status: 201, delivery_id: "d2" },
-        { path: "/api/tenant/invoices/20000000-0000-0000-0000-000000000456/mail", scenario: "durable_get", method: "GET", status: 200 },
-        { scenario: "wrong_tenant", method: "POST", status: 403 },
-        { scenario: "wrong_invoice", method: "POST", status: 403 },
-        { scenario: "read_only", method: "POST", status: 403 },
-        { scenario: "non_allowlisted", method: "POST", status: 201, delivery_id: "d3" }
+        get(`/api/tenant/invoices/${invoiceId}`, 200),
+        post("wrong_tenant", 403),
+        {
+          ...post("wrong_invoice", 404),
+          path: "/api/tenant/invoices/invoice-10000000-0000-0000-0000-000000000999/mail",
+        },
+        post("read_only", 403),
+        post("non_allowlisted", 201, refused),
+        get("tenant/billing/profile", 200),
+        post("normal_send", 201, first),
+        post("idempotent_retry", 201, first),
+        post("intentional_resend", 201, again),
+        get(path, 200, { scenario: "durable_get" }),
+        get("artifactUrl", 200),
+        get("bad_sig_api", 403),
+        get("read_only_portal", 200, {
+          send_disabled: true,
+          selected_identity: invoiceId,
+          mutation_count: 0,
+          tenant_invoice_ids: primaryIds,
+          download_ids: [invoiceId],
+          foreign_download_count: 0,
+          download_proof: downloadProof,
+        }),
+        get("wrong_tenant_portal", 404, {
+          ui_isolated: true,
+          selected_identity: second?.invoice_id,
+          forbidden_resource: invoiceId,
+          mutation_count: 0,
+          tenant_invoice_ids: second?.tenant_invoice_ids,
+          download_ids: [second?.invoice_id],
+          foreign_download_count: 0,
+        }),
       ],
-      trackedResources: [{ type: "provider_receipt", id: "test" }]
     };
-    realWriteFileSync(path.join(artifactsDir, "evidence-mail.json"), JSON.stringify(validEvidence));
-    realWriteFileSync(path.join(artifactsDir, "evidence-provider.json"), JSON.stringify({ candidate_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", alias_revision_fresh: true }));
+  };
+  const gate = () => {
+    writeFileSync(
+      join(artifacts(), "evidence-provider.json"),
+      JSON.stringify({ candidate_sha: SHA, alias_revision_fresh: true }),
+    );
+    const outcomes = Object.fromEntries(
+      "DEPLOYMENT_GUARD SESSION_GUARD INSTALL SOURCE_CHECKS PREFLIGHT RESOURCES SESSIONS RUNNER TEARDOWN"
+        .split(" ")
+        .map((name) => [`${name}_OUTCOME`, "success"]),
+    );
+    const result = spawnSync("python3", [join(FLOW, "gate-evidence.py")], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, ...env, ...outcomes } as any,
+    });
+    output.push(result.stdout, result.stderr);
+    return {
+      code: result.status,
+      stdout: result.stdout,
+      ...JSON.parse(readFileSync(join(artifacts(), "run-status.json"), "utf8")),
+    };
+  };
 
-    const gatePath = path.resolve(__dirname, "../../../../tests/e2e/system-remediation/sr-live-invoice-mail-20261007/gate-evidence.py");
-    const gateEnv = {
-      ...process.env,
-      GITHUB_RUN_ID: "12345",
-      CANDIDATE_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      WORKFLOW_SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      BASE_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      DEPLOYMENT_GUARD_OUTCOME: "success", SESSION_GUARD_OUTCOME: "success", INSTALL_OUTCOME: "success",
-      PREFLIGHT_OUTCOME: "success", RESOURCES_OUTCOME: "success", SESSIONS_OUTCOME: "success",
-      RUNNER_OUTCOME: "success", TEARDOWN_OUTCOME: "success",
-      DRTS_LIVE_INVOICE_MAIL_TEST_INVOICE_ID: "20000000-0000-0000-0000-000000000456",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_INVOICE_ID: "20000000-0000-0000-0000-000000000789",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_INVOICE_ID: "20000000-0000-0000-0000-000000000abc",
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID: "10000000-0000-0000-0000-000000000201",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID: "10000000-0000-0000-0000-000000000203",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID: "10000000-0000-0000-0000-000000000202",
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID: "10000000-0000-0000-0000-000000000901",
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID: "10000000-0000-0000-0000-000000000902",
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID: "10000000-0000-0000-0000-000000000903",
-      DRTS_LIVE_INVOICE_MAIL_PORTAL_ORIGIN: "http://portal.invalid"
+  describe("feeds the acceptance gate", () => {
+    it("which accepts the real bootstrap and cleanup evidence of several invoices", async () => {
+      storeProfile();
+      for (const month of ["2026-07", "2026-08", "2026-09"])
+        api.addInvoice(TENANT, month);
+      await bootstrap();
+      const { storedBefore } = await changeProfile();
+      await teardown();
+      const mail = await browserEvidence(evidence("bootstrap"), storedBefore);
+      writeFileSync(
+        join(artifacts(), "evidence-mail.json"),
+        JSON.stringify(mail),
+      );
+      expect(gate()).toMatchObject({
+        code: 0,
+        status: "passed",
+        failed_checks: [],
+        missing_inputs: [],
+      });
+    });
+
+    it("which fails and names the inputs when the second tenant is missing", async () => {
+      storeProfile();
+      await bootstrap({
+        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: "",
+        DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: "",
+      });
+      const { storedBefore } = await changeProfile();
+      await teardown();
+      const missing = missingSecondTenantInputs(env, TENANT);
+      const mail = await browserEvidence(evidence("bootstrap"), storedBefore);
+      writeFileSync(
+        join(artifacts(), "evidence-mail.json"),
+        JSON.stringify({
+          ...mail,
+          unimplementedLiveSurfaces: ["second_tenant", ...missing],
+        }),
+      );
+      const result = gate();
+      expect(result).toMatchObject({
+        code: 1,
+        status: "failed",
+        missing_inputs: missing,
+      });
+      expect(missing).toHaveLength(2);
+      expect(result.stdout).toContain(`Missing inputs: ${missing.join(", ")}`);
+    });
+  });
+
+  describe("as separate workflow steps", () => {
+    let server: Server;
+    let steps: Record<string, string | undefined>;
+    let observerStarted: () => void;
+
+    beforeEach(async () => {
+      server = createServer(async (request, response) => {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        if (request.url === "/observer") {
+          observerStarted();
+          const { user_id, acceptance_password } = JSON.parse(body);
+          const accepted = api.accept(user_id, acceptance_password);
+          return void response.end(accepted ? "accepted" : "denied");
+        }
+        const answer = await api
+          .fetch(`${ORIGIN}${request.url}`, {
+            method: request.method!,
+            headers: request.headers as Record<string, string>,
+            ...(body ? { body } : {}),
+          })
+          .catch(() => null);
+        if (!answer) return void request.socket.destroy();
+        response.writeHead(answer.status, Object.fromEntries(answer.headers));
+        response.end(Buffer.from(await answer.arrayBuffer()));
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      observerStarted = () => {};
+      const bin = join(folder, "bin");
+      mkdirSync(bin);
+      const command = (name: string, text: string) => {
+        writeFileSync(join(bin, name), text);
+        chmodSync(join(bin, name), 0o755);
+      };
+      command(
+        "gcloud",
+        `#!/bin/bash\ncase "$*" in *--secret=drts-dev-smtp-username*) echo "${MAILBOX}";; *) exit 1;; esac\n`,
+      );
+      command(
+        "python3",
+        `#!${process.execPath}
+let text = "";
+process.stdin.on("data", (chunk) => (text += chunk)).on("end", async () => {
+  const request = JSON.parse(text);
+  const answer = await fetch("${ORIGIN}/observer", { method: "POST", body: text });
+  if (process.env.FAKE_MAIL_NEVER_ARRIVES) await new Promise((done) => setTimeout(done, 60_000));
+  console.log(JSON.stringify({ candidate_sha: request.candidate_sha, delivery_id: request.delivery_id,
+    matched_content: true, uid: "1", body_sha256: "c", acceptance: await answer.text() }));
+});
+`,
+      );
+      writeFileSync(
+        join(folder, "preload.mjs"),
+        `const real = globalThis.fetch;
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+let iat = 0;
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  if (url.startsWith("https://iamcredentials.googleapis.com/"))
+    return Response.json({ token: "h." + encode({ aud: JSON.parse(init.body).audience, iat: ++iat }) + ".FAKE-ASSERTION" });
+  if (!url.startsWith("${ORIGIN}/")) throw new Error("Unexpected request");
+  return real("http://127.0.0.1:${(server.address() as AddressInfo).port}" + url.slice(${ORIGIN.length}), init);
+};
+`,
+      );
+      writeFileSync(env.GITHUB_ENV!, "");
+      steps = {
+        ...env,
+        HOME: process.env.HOME,
+        PATH: `${bin}:${process.env.PATH}`,
+        NODE_OPTIONS: `--import ${join(folder, "preload.mjs")}`,
+        DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT:
+          "ci@drts-dev-devcc-20260825.iam.gserviceaccount.com",
+        DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN: "FAKE-FEDERATED",
+      };
+    });
+    afterEach(() => new Promise((done) => void server.close(done)));
+
+    /** One step: its own process, with what earlier steps exported. */
+    const step = async (
+      script: string,
+      args: string[] = [],
+      kill?: Promise<void>,
+    ) => {
+      for (const line of readFileSync(env.GITHUB_ENV!, "utf8").split("\n")) {
+        const [name, value] = line.split(/=(.*)/s);
+        if (name) steps[name] = value;
+      }
+      const child = spawn(
+        join(REPO, "apps/api/node_modules/.bin/tsx"),
+        ["--tsconfig", join(FLOW, "tsconfig.live.json"), script, ...args],
+        { env: steps as any, detached: true },
+      );
+      let log = "";
+      child.stdout.on("data", (chunk) => (log += chunk));
+      child.stderr.on("data", (chunk) => (log += chunk));
+      void kill?.then(() => process.kill(-child.pid!, "SIGKILL"));
+      const code = await new Promise<number | null>((done) =>
+        child.on("close", done),
+      );
+      // Actions swallows these lines and hides the values everywhere else.
+      const lines = log.split("\n");
+      output.push(...lines.filter((line) => !line.startsWith("::add-mask::")));
+      return { code, log: lines.filter((line) => !line.startsWith("::")) };
+    };
+    const main = (name: string) => join(FLOW, `${name}.ts`);
+    /** The browser run up to its first profile change, then it hangs. */
+    const hangingRun = (ready: () => void) => {
+      const script = join(folder, "run.ts");
+      writeFileSync(
+        script,
+        `import * as fixture from ${JSON.stringify(join(FLOW, "invoice-fixture.ts"))};
+const env = process.env;
+const api = { apiOrigin: env.DRTS_LIVE_MAIL_API_ORIGIN!, candidateSha: env.DRTS_CANDIDATE_SHA!,
+  tenantId: env.DRTS_LIVE_MAIL_TEST_TENANT_ID!, token: env.${SESSION_KEYS.primary}! };
+const path = fixture.privateStatePath(env, "billing-profile");
+void fixture.captureBillingProfile(api, path, env.DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT!)
+  .then(() => fixture.overrideBillingEmail(api, path, fixture.NON_ALLOWLISTED_RECIPIENT));
+setInterval(() => {}, 1_000);
+`,
+      );
+      const changed = async () => {
+        while (api.profile.stored?.email !== NON_ALLOWLISTED_RECIPIENT)
+          await new Promise((done) => setTimeout(done, 20));
+        ready();
+      };
+      return step(script, [], changed());
     };
 
-    try {
-      cp.execSync(`python3 ${gatePath}`, { env: gateEnv, cwd: tmpDir });
-    } catch (e: any) {
-      console.error("GATE FAILURE STDOUT:", e.stdout?.toString());
-      console.error("GATE FAILURE STDERR:", e.stderr?.toString());
-    }
-    const runStatusStr = fs.readFileSync(path.join(artifactsDir, "run-status.json"), "utf8");
-    const runStatus = JSON.parse(runStatusStr);
-    if (runStatus.status !== "passed") {
-      console.error("GATE FAILURE STATUS:", runStatusStr);
-    }
-    expect(runStatus.status).toBe("passed");
+    it("restores everything after the browser step was killed", async () => {
+      storeProfile();
+      api.addUser({});
+      expect(await step(main("session-bootstrap"), ["--preflight"])).toEqual({
+        code: 0,
+        log: [
+          "Invoice mail bootstrap: authorization and deployed SHA verified.",
+          "",
+        ],
+      });
+      expect(await step(main("session-bootstrap"))).toEqual({
+        code: 0,
+        log: [
+          "Invoice mail bootstrap: sessions, invoices and read-only account are ready.",
+          "",
+        ],
+      });
+      let killed = false;
+      expect((await hangingRun(() => (killed = true))).code).toBeNull();
+      expect(killed).toBe(true);
+      const kept = join(folder, "temp/live-invoice-mail-private");
+      expect(readdirSync(kept).sort()).toEqual([
+        "approve-account.json",
+        "billing-profile.json",
+      ]);
+      for (const name of readdirSync(kept))
+        expect(statSync(join(kept, name)).mode & 0o777).toBe(0o600);
+      expect(await step(main("session-teardown"))).toEqual({
+        code: 0,
+        log: ["Invoice mail cleanup: everything restored and revoked.", ""],
+      });
+      expectRestored();
+    }, 60_000);
+
+    it("restores the account after the preparation step was killed", async () => {
+      const account = api.addUser({});
+      steps.FAKE_MAIL_NEVER_ARRIVES = "1";
+      const waiting = new Promise<void>((done) => (observerStarted = done));
+      const { code } = await step(main("session-bootstrap"), [], waiting);
+      expect(code).toBeNull();
+      expect(account.roleCode).toBe("tenant_viewer");
+      expect(evidence("bootstrap")).toMatchObject({
+        completed: false,
+        issued_sessions: [
+          { exportKey: SESSION_KEYS.primary },
+          { exportKey: SESSION_KEYS.secondTenant },
+        ],
+        primary_invoice: { source: "generated" },
+        viewer: null,
+      });
+      expect((await step(main("session-teardown"))).code).toBe(0);
+      expect(account.roleCode).toBe("tenant_ops_admin");
+      expect(api.activeSessions()).toEqual([]);
+    }, 60_000);
+
+    it("exits with an error and one fixed line when a step fails", async () => {
+      api.trips[TENANT] = [];
+      expect(await step(main("session-bootstrap"))).toEqual({
+        code: 1,
+        log: [
+          "Invoice mail bootstrap failed; stage=primary-invoice; code=primary_invoice_no_eligible_trips; details omitted.",
+          "",
+        ],
+      });
+      api.faults.push({ match: /auth\/logout$/, kind: "block", times: 1 });
+      expect(await step(main("session-teardown"))).toEqual({
+        code: 1,
+        log: [
+          `Invoice mail cleanup failed; logout:${SESSION_KEYS.primary}=session_not_revoked`,
+          "",
+        ],
+      });
+    }, 60_000);
   });
 });

@@ -73,6 +73,16 @@
 #     success/failure is decided solely by the Scheduler `AttemptFinished`
 #     record.
 #
+# Why a confirmed failure also prints a rejection code
+# (DEV-FIX-B65A58A40C8EB615): the API answers every rejected scheduler
+# identity with the same 401, so `status=UNAUTHENTICATED` alone cannot tell a
+# missing route grant from a wrong audience or an unregistered account. The
+# API logs the specific code; this script looks it up for the same route,
+# between the trigger and the AttemptFinished time, and prints it as
+# AUXILIARY information. It cannot be tied to one Scheduler attempt, so like
+# the Cloud Run diagnostic it never affects the exit code -- nor does finding
+# nothing, nor does a lookup that fails.
+#
 # Usage:
 #   confirm-job-attempt.sh <job-name> <route-path-substring> [timeout-seconds]
 #
@@ -82,7 +92,8 @@
 #       httpRequest.status in the 2xx range)
 #   1 = confirmed COMPLETED but FAILED (matching AttemptFinished status is a
 #       recognized non-OK google.rpc.Code name -- checked before, and takes
-#       priority over, httpRequest.status)
+#       priority over, httpRequest.status). Any AUXILIARY lines printed
+#       after it are context only.
 #   2 = UNCONFIRMED -- no completion evidence found at/after invocation time
 #       within the timeout, or a matching record's status field was empty or
 #       unrecognized AND its httpRequest.status was not a 2xx. This is NOT
@@ -99,11 +110,59 @@ PROJECT_ID="${PROJECT_ID:-drts-dev-devcc-20260825}"
 REGION="${REGION:-us-central1}"
 CLOUD_RUN_SERVICE="${CLOUD_RUN_SERVICE:-drts-dev-api}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-15}"
+# The API's own log line can become readable after Scheduler's record does.
+DENIAL_LOOKUP_ATTEMPTS="${DENIAL_LOOKUP_ATTEMPTS:-3}"
+DENIAL_LOOKUP_WAIT_SECONDS="${DENIAL_LOOKUP_WAIT_SECONDS:-5}"
 
 T0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 echo "Triggering ${JOB_NAME} at ${T0} (bounding all completion evidence below to this time or later)..."
 gcloud scheduler jobs run "$JOB_NAME" --location="$REGION" --project="$PROJECT_ID" >/dev/null
+
+# Prints why the API refused callers of this route between T0 and the given
+# AttemptFinished time. Context only: always returns 0. It prints nothing but
+# the time, the code and the path, because the surrounding log text can carry
+# an account name or a query string, and gcloud's own errors name the account.
+print_denial_codes() {
+  local finished_at="$1" attempt=1 read_ok raw line rows=""
+  local row_pattern='^([0-9TZ:.-]+)'$'\t''.*FALLBACK_DENIED\] reason=([A-Z0-9_]+) route=POST (/[A-Za-z0-9/_-]*)'
+
+  while :; do
+    read_ok=true
+    raw="$(gcloud logging read \
+      "resource.type=\"cloud_run_revision\"
+       resource.labels.service_name=\"${CLOUD_RUN_SERVICE}\"
+       textPayload=~\"AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED.*reason=.*route=POST [^ ?]*${ROUTE_SUBSTRING}\"
+       timestamp>=\"${T0}\"
+       timestamp<=\"${finished_at}\"" \
+      --project="$PROJECT_ID" --limit=20 \
+      --format='value(timestamp,textPayload)' 2>/dev/null)" || read_ok=false
+
+    while IFS= read -r line; do
+      if [[ "$line" =~ $row_pattern ]]; then
+        rows+="  ${BASH_REMATCH[1]} reason=${BASH_REMATCH[2]} route=POST ${BASH_REMATCH[3]}"$'\n'
+      fi
+    done <<<"$raw"
+
+    if [ -n "$rows" ] || [ "$attempt" -ge "$DENIAL_LOOKUP_ATTEMPTS" ]; then
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep "$DENIAL_LOOKUP_WAIT_SECONDS"
+  done
+
+  local label="AUXILIARY (does not affect the exit code; may belong to another call to this route)"
+  if [ -n "$rows" ]; then
+    printf '%s: the API refused callers of this route between %s and %s:\n%s' \
+      "$label" "$T0" "$finished_at" "$rows"
+    echo "  What each code means and what to fix: docs/03-runbooks/dev-scheduled-tasks-20261001.md step 4."
+  elif [ "$read_ok" = true ]; then
+    echo "${label}: no rejection code found in the API log for this route between ${T0} and ${finished_at}. If the status is PERMISSION_DENIED (HTTP 403), check that the caller's registry entry has the scope this route requires; that case is not logged with a code. Otherwise the entry may be late, or the request failed for another reason."
+  else
+    echo "${label}: could not read the API log, so the rejection code is unknown. Run the FALLBACK_DENIED query in docs/03-runbooks/dev-scheduled-tasks-20261001.md step 4 to see the error."
+  fi
+  return 0
+}
 
 run_diagnostic=""
 
@@ -136,6 +195,7 @@ while :; do
       FAILED_PRECONDITION | ABORTED | OUT_OF_RANGE | UNIMPLEMENTED | INTERNAL | \
       UNAVAILABLE | DATA_LOSS)
         echo "CONFIRMED COMPLETED (FAILED, Scheduler AttemptFinished status=${status_value}): ${scheduler_result}"
+        print_denial_codes "$(printf '%s' "$scheduler_result" | cut -f1)" || true
         exit 1
         ;;
       *)

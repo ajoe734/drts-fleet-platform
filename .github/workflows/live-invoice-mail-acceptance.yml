@@ -6,35 +6,21 @@ on:
       candidate_sha:
         description: "Full deployed source SHA; must include this runner"
         required: true
-      approval_request_id:
-        description: "Optional real approval request to observe (authorized +approve recipient only)"
-        required: false
-        default: ""
-      expiry_user_id:
-        description: "User ID from prior invitation_expiry_checkpoint (both expiry inputs or neither)"
-        required: false
-        default: ""
-      expiry_delivery_id:
-        description: "Delivery ID from that checkpoint, after its real 24-hour expiry"
-        required: false
-        default: ""
-      retry_delivery_id:
-        description: "Optional actual queued retryable invitation delivery; observer never induces provider failure"
-        required: false
-        default: ""
 
 permissions:
   contents: read
 
-# The two fixed aliases are shared across runs, so serialize all candidates.
+# Same group as live-mail-acceptance.yml: both use the one mailbox and the
+# +approve account, so they must never run at the same time.
 concurrency:
-  group: live-invoice-mail-authorized-aliases
+  group: live-mail-authorized-aliases
   cancel-in-progress: false
 
 jobs:
   mail-acceptance:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Leaves the cleanup step its full time after every other step limit.
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -44,28 +30,20 @@ jobs:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       DRTS_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       DISPATCH_WORKFLOW_SHA: ${{ github.workflow_sha }}
+      # Its own authorization: DRTS_LIVE_MAIL_TEST_AUTHORIZED never allows
+      # invoice mail and is therefore not passed to this job.
       DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED: ${{ vars.DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED }}
-      DRTS_LIVE_INVOICE_MAIL_API_ORIGIN: ${{ vars.DRTS_LIVE_INVOICE_MAIL_API_ORIGIN }}
-      DRTS_LIVE_INVOICE_MAIL_PORTAL_ORIGIN: ${{ vars.DRTS_LIVE_INVOICE_MAIL_PORTAL_ORIGIN }}
-      DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS: ${{ vars.DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS }}
-      DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID }}
-      DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID }}
-      DRTS_LIVE_INVOICE_MAIL_TEST_INVOICE_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_TEST_INVOICE_ID }}
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID }}
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_INVOICE_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_INVOICE_ID }}
-      DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID }}
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID }}
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_INVOICE_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_INVOICE_ID }}
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID }}
-      DRTS_LIVE_INVOICE_MAIL_READ_ONLY_RECIPIENT: ${{ vars.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_RECIPIENT }}
-      DRTS_LIVE_INVOICE_MAIL_INVITATION_ROLE_CODE: ${{ vars.DRTS_LIVE_INVOICE_MAIL_INVITATION_ROLE_CODE }}
-      DRTS_LIVE_INVOICE_MAIL_APPROVAL_REQUEST_ID: ${{ inputs.approval_request_id }}
-      DRTS_LIVE_INVOICE_MAIL_EXPIRY_USER_ID: ${{ inputs.expiry_user_id }}
-      DRTS_LIVE_INVOICE_MAIL_EXPIRY_DELIVERY_ID: ${{ inputs.expiry_delivery_id }}
-      DRTS_LIVE_INVOICE_MAIL_RETRY_DELIVERY_ID: ${{ inputs.retry_delivery_id }}
+      # Target and primary tenant are the ones SR-LIVE-MAIL-001 already uses.
+      DRTS_LIVE_MAIL_API_ORIGIN: ${{ vars.DRTS_LIVE_MAIL_API_ORIGIN }}
+      DRTS_LIVE_MAIL_ALLOWED_TARGETS: ${{ vars.DRTS_LIVE_MAIL_ALLOWED_TARGETS }}
+      DRTS_LIVE_MAIL_TEST_TENANT_ID: ${{ vars.DRTS_LIVE_MAIL_TEST_TENANT_ID }}
+      DRTS_LIVE_MAIL_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID }}
+      DEV_TENANT_CONSOLE_ORIGIN: ${{ vars.DEV_TENANT_CONSOLE_ORIGIN }}
+      # Cross-tenant check only. Without both, the run fails and names them.
+      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID }}
+      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID }}
       DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
       DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
-      DRTS_LIVE_INVOICE_MAIL_EVIDENCE_PATH: .artifacts/live-invoice-mail-acceptance/evidence-mail.json
     steps:
       - name: Validate immutable candidate
         run: |
@@ -140,7 +118,7 @@ jobs:
             fi
             printf '::add-mask::%s\n' "${value//%/%25}"
             if [ "$name" = drts-dev-smtp-username ] && [[ "$value" == *@* ]]; then
-              alias="${value%@*}+invoice@${value#*@}"
+              alias="${value%@*}+approve@${value#*@}"
               printf '::add-mask::%s\n' "${alias//%/%25}"
             fi
           done
@@ -164,6 +142,10 @@ jobs:
         id: resources
         run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/provider-metadata.py
 
+      # Before the sessions: nothing slow may run while they are open.
+      - name: Install Playwright browsers
+        run: pnpm exec playwright install --with-deps chromium
+
       # Installation/metadata checks take time: check again before auth/token.
       # Operator must not dispatch deploy-dev until this run's teardown ends.
       - name: Recheck deployment immediately before mail session issuance
@@ -172,8 +154,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/deployment-guard.py
 
-      - name: Mint a fresh single-use assertion and verified tenant session
+      # Selects or generates the invoices, and turns the +approve test account
+      # into a tenant_viewer. Its original state is saved in RUNNER_TEMP first.
+      - name: Prepare sessions, invoices and the read-only account
         id: sessions
+        timeout-minutes: 10
         env:
           DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
           # Use the original federated identity (same as auth@v2's IAM call),
@@ -181,23 +166,31 @@ jobs:
           DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN: ${{ steps.auth.outputs.auth_token }}
         run: ./apps/api/node_modules/.bin/tsx --tsconfig tests/e2e/system-remediation/sr-live-invoice-mail-20261007/tsconfig.live.json tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap.ts
 
-      - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium
-
       # A signed invoice link is its own credential: the API download route needs
       # no login. Playwright prints the link in request, locator and assertion
       # errors, and the test only learns the signature at run time, so it cannot
       # be masked up front. Remove it from the output and keep the exit code.
-      - name: Run invitation and optional approval observations
+      # --output is needed: the config's own outputDir is four levels above the
+      # checkout, where the runner may not write, and the worker cannot start.
+      - name: Run invoice mail, mailbox and browser observations
         id: runner
+        timeout-minutes: 18
         run: |
           set -o pipefail
-          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts 2>&1 |
+          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts --output .artifacts/live-invoice-mail-acceptance/playwright 2>&1 |
             sed -uE "s/(sig(nature)?(=|%3D))[^&\"'[:space:]]+/\1REDACTED/Ig"
 
-      - name: Revoke this run's session even after partial bootstrap failure
+      # Also runs after a failure, a timeout or a cancelled run. It needs a new
+      # session of its own: a step-up is refused 15 minutes after login.
+      - name: Restore the billing profile and account, then revoke every session
         if: always() && steps.install.outcome == 'success'
         id: teardown
+        timeout-minutes: 10
+        env:
+          DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          # Use the original federated identity (same as auth@v2's IAM call),
+          # not an impersonated SA access token requiring a new self-grant.
+          DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN: ${{ steps.auth.outputs.auth_token }}
         run: ./apps/api/node_modules/.bin/tsx --tsconfig tests/e2e/system-remediation/sr-live-invoice-mail-20261007/tsconfig.live.json tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-teardown.ts
 
       - name: Record fail-closed acceptance status
@@ -206,6 +199,7 @@ jobs:
           DEPLOYMENT_GUARD_OUTCOME: ${{ steps.deployment_guard.outcome }}
           SESSION_GUARD_OUTCOME: ${{ steps.session_guard.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          SOURCE_CHECKS_OUTCOME: ${{ steps.source_checks.outcome }}
           PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
           RESOURCES_OUTCOME: ${{ steps.resources.outcome }}
           SESSIONS_OUTCOME: ${{ steps.sessions.outcome }}
@@ -222,7 +216,6 @@ jobs:
             .artifacts/live-invoice-mail-acceptance/evidence-mail.json
             .artifacts/live-invoice-mail-acceptance/evidence-provider.json
             .artifacts/live-invoice-mail-acceptance/evidence-bootstrap.json
-            .artifacts/live-invoice-mail-acceptance/evidence-teardown.json
             .artifacts/live-invoice-mail-acceptance/evidence-teardown.json
             .artifacts/live-invoice-mail-acceptance/run-status.json
           if-no-files-found: error
