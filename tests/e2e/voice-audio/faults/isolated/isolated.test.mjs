@@ -317,6 +317,24 @@ test("an unknown operation after the fault cannot pass as the booking", () => {
       [310, "unknown:op_9", "e3"],
     ],
   );
+  // The fault store refuses a record that JSON changes, such as an undefined.
+  const place = exchange(
+    "get_operation_status",
+    { operation_ref: "place_1" },
+    320,
+    { operation_ref: "place_1", task_ref: "task_2" },
+    { providerCallId: "e4", executionRef: "e4" },
+  );
+  const refused = structuredClone(place);
+  refused.reply.data = { outcome: "rejected", data: null };
+  const pending = { ...place, reply: undefined, statusCode: undefined };
+  const rows = dispatchesAfter(
+    { ...call, api: [...call.api, place, refused, pending] },
+    200,
+    { hashId, authority },
+  );
+  assert.equal(rows.length, 5);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(rows)), rows);
   // The confirming request itself counts as soon as it was sent after the fault.
   assert.equal(dispatchesAfter(call, 110, { hashId, authority }).length, 3);
   call.api.at(-1).request.trustedContext.providerConnectionGeneration = 2;

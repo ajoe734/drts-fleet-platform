@@ -186,6 +186,13 @@ export function bookingAuthority(
   };
 }
 
+// A refusal has no result, and a lookup of a place no order. The fault store
+// refuses a record with an undefined value.
+const known = (row) =>
+  Object.fromEntries(
+    Object.entries(row).filter(([, value]) => value !== undefined),
+  );
+
 /**
  * Every tool request the Worker sent after `sinceMs`. An operation the run does
  * not know keeps its own reference, so that it cannot pass as the booking.
@@ -204,13 +211,11 @@ export function dispatchesAfter(call, sinceMs, { hashId, authority }) {
         ),
         "dialogue connection of this generation",
       );
-      const {
-        outcome,
-        data = {},
-        correlation_ref,
-      } = exchange.reply?.data ?? {};
+      const reply = exchange.reply?.data;
+      const { outcome, correlation_ref } = reply ?? {};
+      const data = reply?.data ?? {};
       const operationRef = data.operation_ref ?? toolCall.args.operation_ref;
-      return {
+      return known({
         callIdHash: call.callIdHash,
         sessionIdHash: sessionIdHash(call, hashId),
         connectionIdHash: connectionHash(call, session),
@@ -231,6 +236,6 @@ export function dispatchesAfter(call, sinceMs, { hashId, authority }) {
         effect: data.effect,
         status: data.status,
         resourceRef: data.resource_ref,
-      };
+      });
     });
 }

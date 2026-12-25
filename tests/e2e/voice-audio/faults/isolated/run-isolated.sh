@@ -2,7 +2,8 @@
 # Run the fault calls of run.mjs in containers that have only loopback, with the committed
 # candidate's own Worker and API. Building the images and the candidate is the only step with
 # network access. BUILD_DIRECTORY is a private clone that later runs reuse. Without case names
-# all cases run, in groups at the same time. Raw evidence stays in the evidence directory.
+# all cases run, two groups at a time: more would make the packets themselves late. Raw evidence
+# stays in the evidence directory.
 set -Eeuo pipefail
 export LC_ALL=C
 umask 077
@@ -122,13 +123,15 @@ run_group() {
 }
 
 failed=0
-pids=()
 for at in "${!groups[@]}"; do
   read -ra cases <<<"${groups[at]}"
+  if (( at >= 2 )); then wait -n || failed=1; fi
   run_group "$name-$at" "$evidence/group-$((at + 1))" "${cases[@]}" &
-  pids+=("$!")
 done
-for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+for at in "${!groups[@]}"; do
+  (( at < 2 )) || continue
+  wait -n || failed=1
+done
 for at in "${!groups[@]}"; do
   echo "== ${groups[at]}"
   tail -n 40 -- "$evidence/group-$((at + 1))/run.log"

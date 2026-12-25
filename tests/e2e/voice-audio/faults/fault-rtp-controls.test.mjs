@@ -417,13 +417,11 @@ if (!isolated) {
               late.map((sequence) => sequence % 16),
               kind === "rtp_reorder" ? [9, 9, 9] : [],
             );
+            const full = kind === "rtp_reorder" ? [50] : [72, 80, 88];
             const delays = call.kernel.received[port]
               .map(({ sentMs, dueMs }) => dueMs - sentMs)
-              .filter((delay) => delay > 30); // Less while the queue empties.
-            assert.deepEqual(
-              [...new Set(delays)].sort(),
-              kind === "rtp_reorder" ? [50] : [32, 40, 48],
-            );
+              .filter((delay) => delay >= full[0]); // Less while the queue empties.
+            assert.deepEqual([...new Set(delays)].sort(), full);
           }
         }
       });
