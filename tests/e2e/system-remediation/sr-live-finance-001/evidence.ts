@@ -787,8 +787,28 @@ const KNOWN_FIXED_SCHEMA_KEYS = new Set([
   "responseVerified",
   "fields",
   "totalAmount",
+  "tradeAmt",
+  "amount",
+  "responseAmountFieldNames",
   "tradeStatus",
+  "tradeStatusSource",
   "closeStatus",
+  "closeStatusSource",
+  "rtnValuePresent",
+  "statusSource",
+  "rtnValueAmount",
+  "rtnValueAmountSource",
+  "rtnValueCloseDataSource",
+  "rtnValueCloseDataCount",
+  "rtnValueCloseDataStatuses",
+  "rtnValueCloseDataAmounts",
+  "rtnValueCloseDataTruncated",
+  "tradeState",
+  "tradeStateSource",
+  "refundStatus",
+  "refundStatusSource",
+  "refundAmount",
+  "refundAmountSource",
   "threeDUrl_present",
   "merchantToken_present",
   "accepted",
@@ -2115,6 +2135,12 @@ type ReadbackCallClassification =
       hasValidTradeStatus: boolean;
       unavailableCode: boolean;
       sourceAmbiguous: boolean;
+    }
+  | {
+      kind: "invalid_source";
+      hasValidTradeStatus: false;
+      unavailableCode: false;
+      sourceAmbiguous: false;
     };
 
 interface RefundCallSummary {
@@ -2202,6 +2228,11 @@ function isVerifiedOkEcpayCall(c: {
   );
 }
 
+const ALLOWED_TRADE_STATUS_SOURCES = new Set([
+  "OrderInfo.TradeStatus",
+  "TradeStatus",
+]);
+
 function classifyEcpayReadbackCall(
   q: ParsedReceiptCall,
 ): ReadbackCallClassification {
@@ -2213,13 +2244,58 @@ function classifyEcpayReadbackCall(
       sourceAmbiguous: false,
     };
   }
-  const rawTradeStatus = Object.hasOwn(q.fields, "tradeStatus")
+  const hasSourceKey =
+    Object.hasOwn(q.fields, "tradeStatusSource") &&
+    q.fields.tradeStatusSource !== undefined;
+  const hasLowerTradeStatus =
+    Object.hasOwn(q.fields, "tradeStatus") &&
+    q.fields.tradeStatus !== undefined;
+  const hasUpperTradeStatus =
+    Object.hasOwn(q.fields, "TradeStatus") &&
+    q.fields.TradeStatus !== undefined;
+
+  if (hasSourceKey) {
+    if (
+      typeof q.fields.tradeStatusSource !== "string" ||
+      !ALLOWED_TRADE_STATUS_SOURCES.has(q.fields.tradeStatusSource)
+    ) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
+    if (
+      hasLowerTradeStatus &&
+      hasUpperTradeStatus &&
+      String(q.fields.tradeStatus).trim() !==
+        String(q.fields.TradeStatus).trim()
+    ) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
+  }
+
+  const rawTradeStatus = hasLowerTradeStatus
     ? q.fields.tradeStatus
     : q.fields.TradeStatus;
   if (
     typeof rawTradeStatus !== "string" &&
     (typeof rawTradeStatus !== "number" || !Number.isFinite(rawTradeStatus))
   ) {
+    if (hasSourceKey) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2229,6 +2305,14 @@ function classifyEcpayReadbackCall(
   }
   const trimmedTradeStatus = String(rawTradeStatus).trim();
   if (trimmedTradeStatus === "") {
+    if (hasSourceKey) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2236,11 +2320,10 @@ function classifyEcpayReadbackCall(
       sourceAmbiguous: false,
     };
   }
-  // EcpayPaymentProvider.readCapture prefers OrderInfo.TradeStatus over
-  // top-level TradeStatus, whereas maskedResponseFields picks top-level
-  // TradeStatus first and omits which scope supplied it. Keep source
-  // ambiguity visible via missingEvidence instead of trusting fields.tradeStatus
-  // alone for terminal/unresolved distinction.
+  // When tradeStatusSource is recorded by maskedResponseFields, it follows
+  // EcpayPaymentProvider.readCapture precedence (OrderInfo.TradeStatus ?? data.TradeStatus),
+  // so sourceAmbiguous is false. Legacy receipts without tradeStatusSource stay ambiguous.
+  const sourceAmbiguous = !hasSourceKey;
   const unavailableCode =
     q.rtnCode !== null &&
     q.rtnCode !== 1 &&
@@ -2248,6 +2331,7 @@ function classifyEcpayReadbackCall(
   const tradeStatus = Number(trimmedTradeStatus);
   if (!Number.isSafeInteger(tradeStatus)) {
     const maskedScalarAmbiguous =
+      sourceAmbiguous &&
       typeof rawTradeStatus === "string" &&
       /^[A-Za-z0-9_一-鿿]{1,24}$/.test(trimmedTradeStatus);
     return {
@@ -2267,7 +2351,7 @@ function classifyEcpayReadbackCall(
       tradeNo_sha12: q.fields.tradeNo_sha12,
       hasValidTradeStatus: true,
       unavailableCode: false,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
     };
   }
   if (tradeStatus === 0) {
@@ -2275,7 +2359,7 @@ function classifyEcpayReadbackCall(
       kind: "pending",
       hasValidTradeStatus: true,
       unavailableCode,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
     };
   }
   if (unavailableCode) {
@@ -2283,14 +2367,14 @@ function classifyEcpayReadbackCall(
       kind: "unknown",
       hasValidTradeStatus: true,
       unavailableCode: true,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
     };
   }
   return {
     kind: "declined",
     hasValidTradeStatus: true,
     unavailableCode: false,
-    sourceAmbiguous: true,
+    sourceAmbiguous,
   };
 }
 
@@ -2416,9 +2500,502 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
   };
 }
 
+const CREDIT_PROVENANCE_KEYS = [
+  "rtnValuePresent",
+  "statusSource",
+  "rtnValueAmount",
+  "rtnValueAmountSource",
+  "rtnValueCloseDataSource",
+  "rtnValueCloseDataCount",
+  "rtnValueCloseDataStatuses",
+  "rtnValueCloseDataAmounts",
+  "rtnValueCloseDataTruncated",
+  "closeStatusSource",
+  "tradeState",
+  "tradeStateSource",
+  "refundStatus",
+  "refundStatusSource",
+  "refundAmount",
+  "refundAmountSource",
+] as const;
+
+const ALLOWED_CREDIT_STATUS_SOURCES = new Set([
+  "RtnValue.Status",
+  "RtnValue.status",
+  "Status",
+]);
+const ALLOWED_RTN_VALUE_AMOUNT_SOURCES = new Set([
+  "RtnValue.amount",
+  "RtnValue.Amount",
+]);
+const ALLOWED_CLOSE_DATA_SOURCES = new Set([
+  "RtnValue.CloseData",
+  "RtnValue.close_data",
+]);
+const ALLOWED_CLOSE_STATUS_SOURCES = new Set([
+  "CardInfo.CloseStatus",
+  "OrderInfo.CloseStatus",
+  "CloseStatus",
+  "RtnValue.CloseStatus",
+]);
+const ALLOWED_TRADE_STATE_SOURCES = new Set([
+  "OrderInfo.TradeState",
+  "TradeState",
+]);
+const ALLOWED_REFUND_STATUS_SOURCES = new Set([
+  "OrderInfo.RefundStatus",
+  "CardInfo.RefundStatus",
+  "RefundStatus",
+  "OrderInfo.CancelStatus",
+  "CardInfo.CancelStatus",
+  "CancelStatus",
+  "OrderInfo.BackStatus",
+  "CardInfo.BackStatus",
+  "BackStatus",
+]);
+const ALLOWED_REFUND_AMOUNT_SOURCES = new Set([
+  "OrderInfo.RefundAmount",
+  "CardInfo.RefundAmount",
+  "RefundAmount",
+  "OrderInfo.TotalAmount",
+  "TotalAmount",
+]);
+
+function hasAnyCreditProvenanceKey(fields: Record<string, unknown>): boolean {
+  return CREDIT_PROVENANCE_KEYS.some(
+    (key) => Object.hasOwn(fields, key) && fields[key] !== undefined,
+  );
+}
+
+function hasOwnDefined(fields: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(fields, key) && fields[key] !== undefined;
+}
+
+function parseMaskedIntStringOrNaN(raw: unknown): number {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : NaN;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : NaN;
+    }
+  }
+  return NaN;
+}
+
+type CreditLifecycleProvenanceResult =
+  | { kind: "legacy" }
+  | { kind: "invalid" }
+  | { kind: "truncated" }
+  | {
+      kind: "resolved";
+      rtnValuePresent: boolean;
+      rtnValueStatus: string | null;
+      closeState: RefundParsedCloseState;
+    };
+
+function parseCreditLifecycleWithProvenance(
+  fields: Record<string, unknown>,
+  expectedTwd: number | null,
+): CreditLifecycleProvenanceResult {
+  if (!hasAnyCreditProvenanceKey(fields)) {
+    return { kind: "legacy" };
+  }
+  if (typeof fields.rtnValuePresent !== "boolean") {
+    return { kind: "invalid" };
+  }
+  const rtnValuePresent = fields.rtnValuePresent;
+
+  // Reject conflicting case-variant scalar keys.
+  if (
+    hasOwnDefined(fields, "status") &&
+    hasOwnDefined(fields, "Status") &&
+    String(fields.status).trim() !== String(fields.Status).trim()
+  ) {
+    return { kind: "invalid" };
+  }
+  if (
+    hasOwnDefined(fields, "closeStatus") &&
+    hasOwnDefined(fields, "CloseStatus") &&
+    String(fields.closeStatus).trim() !== String(fields.CloseStatus).trim()
+  ) {
+    return { kind: "invalid" };
+  }
+
+  // Validate status / statusSource
+  let statusSource: string | null = null;
+  let statusVal: string | null = null;
+  if (hasOwnDefined(fields, "statusSource")) {
+    if (
+      typeof fields.statusSource !== "string" ||
+      !ALLOWED_CREDIT_STATUS_SOURCES.has(fields.statusSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    statusSource = fields.statusSource;
+    if (statusSource.startsWith("RtnValue.") && !rtnValuePresent) {
+      return { kind: "invalid" };
+    }
+    const rawStatus = hasOwnDefined(fields, "status")
+      ? fields.status
+      : fields.Status;
+    if (
+      (typeof rawStatus !== "string" &&
+        (typeof rawStatus !== "number" || !Number.isFinite(rawStatus))) ||
+      String(rawStatus).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    statusVal = String(rawStatus).trim();
+  }
+
+  // Validate rtnValueAmount / rtnValueCloseData*
+  if (!rtnValuePresent) {
+    if (
+      hasOwnDefined(fields, "rtnValueAmount") ||
+      hasOwnDefined(fields, "rtnValueAmountSource") ||
+      hasOwnDefined(fields, "rtnValueCloseDataSource") ||
+      hasOwnDefined(fields, "rtnValueCloseDataCount") ||
+      hasOwnDefined(fields, "rtnValueCloseDataStatuses") ||
+      hasOwnDefined(fields, "rtnValueCloseDataAmounts") ||
+      hasOwnDefined(fields, "rtnValueCloseDataTruncated")
+    ) {
+      return { kind: "invalid" };
+    }
+  } else {
+    if (hasOwnDefined(fields, "rtnValueAmountSource")) {
+      if (
+        typeof fields.rtnValueAmountSource !== "string" ||
+        !ALLOWED_RTN_VALUE_AMOUNT_SOURCES.has(fields.rtnValueAmountSource) ||
+        !hasOwnDefined(fields, "rtnValueAmount")
+      ) {
+        return { kind: "invalid" };
+      }
+    } else if (hasOwnDefined(fields, "rtnValueAmount")) {
+      return { kind: "invalid" };
+    }
+    if (fields.rtnValueCloseDataTruncated === true) {
+      return { kind: "truncated" };
+    }
+    if (
+      hasOwnDefined(fields, "rtnValueCloseDataTruncated") &&
+      typeof fields.rtnValueCloseDataTruncated !== "boolean"
+    ) {
+      return { kind: "invalid" };
+    }
+    if (
+      !isSafeInt(fields.rtnValueCloseDataCount) ||
+      fields.rtnValueCloseDataCount < 0
+    ) {
+      return { kind: "invalid" };
+    }
+    const count = fields.rtnValueCloseDataCount;
+    if (count === 0) {
+      if (
+        hasOwnDefined(fields, "rtnValueCloseDataSource") ||
+        hasOwnDefined(fields, "rtnValueCloseDataStatuses") ||
+        hasOwnDefined(fields, "rtnValueCloseDataAmounts")
+      ) {
+        return { kind: "invalid" };
+      }
+    } else {
+      if (
+        typeof fields.rtnValueCloseDataSource !== "string" ||
+        !ALLOWED_CLOSE_DATA_SOURCES.has(fields.rtnValueCloseDataSource) ||
+        typeof fields.rtnValueCloseDataStatuses !== "string" ||
+        typeof fields.rtnValueCloseDataAmounts !== "string"
+      ) {
+        return { kind: "invalid" };
+      }
+      const statuses = fields.rtnValueCloseDataStatuses.split(",");
+      const amounts = fields.rtnValueCloseDataAmounts.split(",");
+      if (statuses.length !== count || amounts.length !== count) {
+        return { kind: "invalid" };
+      }
+    }
+  }
+
+  // Validate closeStatus / closeStatusSource
+  let closeStatusSource: string | null = null;
+  let closeStatusVal: string | null = null;
+  if (hasOwnDefined(fields, "closeStatusSource")) {
+    if (
+      typeof fields.closeStatusSource !== "string" ||
+      !ALLOWED_CLOSE_STATUS_SOURCES.has(fields.closeStatusSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    closeStatusSource = fields.closeStatusSource;
+    if (closeStatusSource.startsWith("RtnValue.") && !rtnValuePresent) {
+      return { kind: "invalid" };
+    }
+    const rawClose = hasOwnDefined(fields, "closeStatus")
+      ? fields.closeStatus
+      : fields.CloseStatus;
+    if (
+      (typeof rawClose !== "string" &&
+        (typeof rawClose !== "number" || !Number.isFinite(rawClose))) ||
+      String(rawClose).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    closeStatusVal = String(rawClose).trim();
+  }
+
+  // Validate tradeState / tradeStateSource
+  let tradeStateSource: string | null = null;
+  let tradeStateVal: string | null = null;
+  if (hasOwnDefined(fields, "tradeStateSource")) {
+    if (
+      typeof fields.tradeStateSource !== "string" ||
+      !ALLOWED_TRADE_STATE_SOURCES.has(fields.tradeStateSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    tradeStateSource = fields.tradeStateSource;
+    const rawTs = fields.tradeState;
+    if (
+      (typeof rawTs !== "string" &&
+        (typeof rawTs !== "number" || !Number.isFinite(rawTs))) ||
+      String(rawTs).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    tradeStateVal = String(rawTs).trim();
+  } else if (hasOwnDefined(fields, "tradeState")) {
+    return { kind: "invalid" };
+  }
+
+  // Validate refundStatus / refundStatusSource
+  let refundStatusSource: string | null = null;
+  let refundStatusRaw: unknown = undefined;
+  if (hasOwnDefined(fields, "refundStatusSource")) {
+    if (
+      typeof fields.refundStatusSource !== "string" ||
+      !ALLOWED_REFUND_STATUS_SOURCES.has(fields.refundStatusSource) ||
+      !hasOwnDefined(fields, "refundStatus")
+    ) {
+      return { kind: "invalid" };
+    }
+    refundStatusSource = fields.refundStatusSource;
+    refundStatusRaw = fields.refundStatus;
+  } else if (hasOwnDefined(fields, "refundStatus")) {
+    return { kind: "invalid" };
+  }
+
+  // Validate refundAmount / refundAmountSource
+  let refundAmountVal = 0;
+  if (hasOwnDefined(fields, "refundAmountSource")) {
+    if (
+      typeof fields.refundAmountSource !== "string" ||
+      !ALLOWED_REFUND_AMOUNT_SOURCES.has(fields.refundAmountSource) ||
+      !hasOwnDefined(fields, "refundAmount")
+    ) {
+      return { kind: "invalid" };
+    }
+    refundAmountVal = parseMaskedIntStringOrNaN(fields.refundAmount);
+  } else if (hasOwnDefined(fields, "refundAmount")) {
+    return { kind: "invalid" };
+  }
+
+  const rtnValueStatus =
+    statusSource === "RtnValue.Status" || statusSource === "RtnValue.status"
+      ? statusVal
+      : null;
+
+  // Execute exact EcpayPaymentProvider.parseCreditLifecycle precedence
+  // (apps/api/src/modules/passenger-app/payment/ecpay-payment-provider.ts:1377-1526).
+  if (rtnValuePresent) {
+    const baseAmount = hasOwnDefined(fields, "rtnValueAmount")
+      ? parseMaskedIntStringOrNaN(fields.rtnValueAmount)
+      : NaN;
+    const count = fields.rtnValueCloseDataCount as number;
+    if (count > 0) {
+      const statuses = (fields.rtnValueCloseDataStatuses as string).split(",");
+      const amounts = (fields.rtnValueCloseDataAmounts as string).split(",");
+      for (let i = 0; i < count; i += 1) {
+        const entryStatus = statuses[i]!.trim().toUpperCase();
+        const entryAmountToken = amounts[i]!.trim();
+        const entryAmount =
+          entryAmountToken === "inherit"
+            ? baseAmount
+            : parseMaskedIntStringOrNaN(entryAmountToken);
+        if (
+          [
+            "REFUNDED",
+            "CANCELLED",
+            "UNAUTHORIZED",
+            "BACK",
+            "VOIDED",
+            "R",
+            "N",
+          ].includes(entryStatus) &&
+          Number.isSafeInteger(entryAmount) &&
+          entryAmount > 0 &&
+          (expectedTwd === null || entryAmount >= expectedTwd)
+        ) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "REFUNDED",
+          };
+        }
+        if (["FAILED", "REFUND_FAILED"].includes(entryStatus)) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "FAILED",
+          };
+        }
+        if (
+          [
+            "TOBECLOSED",
+            "PENDING_CLOSE",
+            "PENDING",
+            "CLOSING",
+            "要關帳",
+            "2",
+          ].includes(entryStatus)
+        ) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "PENDING_CLOSE",
+          };
+        }
+        if (["CLOSED", "已關帳", "1"].includes(entryStatus)) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "CLOSED",
+          };
+        }
+      }
+    }
+
+    if (rtnValueStatus !== null) {
+      const upperRtnStatus = rtnValueStatus.toUpperCase();
+      if (
+        ["CANCELLED", "UNAUTHORIZED", "REFUNDED", "VOIDED"].includes(
+          upperRtnStatus,
+        ) &&
+        Number.isSafeInteger(baseAmount) &&
+        baseAmount > 0 &&
+        (expectedTwd === null || baseAmount >= expectedTwd)
+      ) {
+        return {
+          kind: "resolved",
+          rtnValuePresent: true,
+          rtnValueStatus,
+          closeState: "REFUNDED",
+        };
+      }
+      const parsedRtnState = parseRtnValueStatus(upperRtnStatus);
+      if (parsedRtnState !== null && parsedRtnState !== "REFUNDED") {
+        return {
+          kind: "resolved",
+          rtnValuePresent: true,
+          rtnValueStatus,
+          closeState: parsedRtnState,
+        };
+      }
+    }
+  }
+
+  // Fallback outside RtnValue (ecpay-payment-provider.ts:1462-1526).
+  if (refundStatusSource !== null) {
+    const numRefundStatus = Number(refundStatusRaw);
+    if (numRefundStatus === -1) {
+      return {
+        kind: "resolved",
+        rtnValuePresent,
+        rtnValueStatus,
+        closeState: "FAILED",
+      };
+    }
+    if (
+      numRefundStatus === 1 &&
+      Number.isSafeInteger(refundAmountVal) &&
+      refundAmountVal > 0 &&
+      (expectedTwd === null || refundAmountVal >= expectedTwd)
+    ) {
+      return {
+        kind: "resolved",
+        rtnValuePresent,
+        rtnValueStatus,
+        closeState: "REFUNDED",
+      };
+    }
+  }
+
+  const effectiveCloseStatus =
+    closeStatusSource === "CardInfo.CloseStatus" ||
+    closeStatusSource === "OrderInfo.CloseStatus" ||
+    closeStatusSource === "CloseStatus"
+      ? closeStatusVal
+      : tradeStateSource !== null
+        ? tradeStateVal
+        : null;
+  if (effectiveCloseStatus === null) {
+    return {
+      kind: "resolved",
+      rtnValuePresent,
+      rtnValueStatus,
+      closeState: null,
+    };
+  }
+  const normalizedClose = effectiveCloseStatus.toUpperCase();
+  if (
+    ["REFUNDED", "CANCELLED", "VOIDED"].includes(normalizedClose) &&
+    Number.isSafeInteger(refundAmountVal) &&
+    refundAmountVal > 0 &&
+    (expectedTwd === null || refundAmountVal >= expectedTwd)
+  ) {
+    return {
+      kind: "resolved",
+      rtnValuePresent,
+      rtnValueStatus,
+      closeState: "REFUNDED",
+    };
+  }
+  const parsedClose = parseRawCloseStatus(normalizedClose);
+  return {
+    kind: "resolved",
+    rtnValuePresent,
+    rtnValueStatus,
+    closeState: parsedClose === "REFUNDED" ? null : parsedClose,
+  };
+}
+
+function hasRecordedRefundQueryWithProvenance(calls: unknown): boolean {
+  if (!Array.isArray(calls)) {
+    return false;
+  }
+  const queries = calls.filter(
+    (c): c is Record<string, unknown> =>
+      isPlainObject(c) &&
+      typeof c.step === "string" &&
+      c.step.trim() === "09_refund_attempt" &&
+      typeof c.endpoint === "string" &&
+      c.endpoint.trim() === "/1.0.0/CreditDetail/QueryTrade",
+  );
+  if (queries.length !== 1) {
+    return false;
+  }
+  const q = queries[0]!;
+  return isPlainObject(q.fields) && hasAnyCreditProvenanceKey(q.fields);
+}
+
 function classifyRefundCalls(
   refundQueryCalls: readonly ParsedReceiptCall[],
   refundDoActionCalls: readonly ParsedReceiptCall[],
+  expectedTwd: number | null = null,
 ): RefundCallsOutcome {
   if (refundQueryCalls.length === 0 && refundDoActionCalls.length === 0) {
     return { kind: "none" };
@@ -2532,6 +3109,70 @@ function classifyRefundCalls(
     return refundDoActionCalls.length > 0
       ? { kind: "invalid_sequence" }
       : makeFailed();
+  }
+
+  const prov = parseCreditLifecycleWithProvenance(q.fields, expectedTwd);
+  if (prov.kind === "invalid") {
+    return { kind: "invalid_sequence" };
+  }
+  if (prov.kind === "resolved") {
+    // Match EcpayPaymentProvider.refund queryRtnCode check
+    // (ecpay-payment-provider.ts:1598-1610).
+    if (
+      q.rtnCode === null &&
+      !(prov.rtnValuePresent && (q.rtnMsg === "" || q.rtnMsg === null))
+    ) {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeFailed(false);
+    }
+    if (prov.closeState === "REFUNDED") {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeCompleted(false);
+    }
+    if (prov.closeState === "FAILED") {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeFailed(false);
+    }
+    if (prov.closeState === null) {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeUnknown(false);
+    }
+    if (prov.closeState === "AUTHORIZED" || prov.closeState === "CLOSED") {
+      return refundDoActionCalls.length !== 1
+        ? { kind: "invalid_sequence" }
+        : outcomeFromAction(refundDoActionCalls[0]!, false);
+    }
+    // PENDING_CLOSE requires ["E", "N"] (2 actions, or 1 failed action).
+    if (refundDoActionCalls.length === 0) {
+      return { kind: "invalid_sequence" };
+    }
+    if (
+      refundDoActionCalls.length === 1 &&
+      isVerifiedOkEcpayCall(refundDoActionCalls[0]!) &&
+      refundDoActionCalls[0]!.rtnCode === 1
+    ) {
+      return { kind: "invalid_sequence" };
+    }
+    return outcomeFromAction(
+      refundDoActionCalls[refundDoActionCalls.length - 1]!,
+      false,
+    );
+  }
+  if (prov.kind === "truncated") {
+    return refundDoActionCalls.length > 0
+      ? outcomeFromAction(
+          refundDoActionCalls[refundDoActionCalls.length - 1]!,
+          true,
+        )
+      : {
+          kind: "ambiguous_query_only",
+          maskedSource: "status",
+          ...callSummary,
+        };
   }
 
   const {
@@ -2732,9 +3373,19 @@ function extractReceiptRefundFact(receipt: {
       }
     }
   }
+  const orderObj = isPlainObject(receipt.productOrder)
+    ? receipt.productOrder
+    : null;
+  const refundExpectedTwd =
+    orderObj !== null && isSafeInt(orderObj.amountMinor)
+      ? minorUnitsToWholeTwd(orderObj.amountMinor)
+      : orderObj !== null && isSafeInt(orderObj.amountTwd)
+        ? orderObj.amountTwd
+        : null;
   const callsOutcome = classifyRefundCalls(
     refundQueryCalls,
     refundDoActionCalls,
+    refundExpectedTwd,
   );
   const hasExplicitAcceptanceRefund =
     isPlainObject(receipt.acceptance) &&
@@ -5065,6 +5716,7 @@ function validatePaxReceiptRefund(
       rejectionCodes.push("stage_refund_contract_violation");
     }
     if (
+      !hasRecordedRefundQueryWithProvenance(receipt.calls) &&
       Object.hasOwn(ref, "queryTradeCloseStatus") &&
       ref.queryTradeCloseStatus !== undefined &&
       ref.queryTradeCloseStatus !== null &&
@@ -5259,10 +5911,15 @@ function validatePaxReceiptRefund(
               (rq.transCode === 1 || rq.transCode === null) &&
               rq.responseVerified === true &&
               rq.error === null;
-            if (isQueryVerifiedOk) {
-              // RtnValue.CloseStatus is ignored by EcpayPaymentProvider.parseCreditLifecycle
-              // (returning unknown / 503) while maskedResponseFields merges it with top-level
-              // CloseStatus, so record source ambiguity instead of rejecting.
+            if (
+              isQueryVerifiedOk &&
+              !(
+                isPlainObject(rq.fields) && hasAnyCreditProvenanceKey(rq.fields)
+              )
+            ) {
+              // Legacy receipts only: RtnValue.CloseStatus is ignored by
+              // EcpayPaymentProvider.parseCreditLifecycle while legacy
+              // maskedResponseFields merged it with top-level CloseStatus.
               missingEvidence.push(
                 "refund_query_trade_field_source_unrecorded_by_masker",
                 "refund_query_trade_lifecycle_unrecorded_by_masker",
@@ -5576,20 +6233,43 @@ function validateBindingCancelAttemptSequence(
         }
         i += 1;
         if (isVerifiedOkEcpayCall(queryCall)) {
-          const rawStatus = Object.hasOwn(queryCall.fields, "status")
-            ? queryCall.fields.status
-            : queryCall.fields.Status;
-          if (
-            typeof rawStatus === "string" &&
-            ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
-              rawStatus.trim().toUpperCase(),
-            )
-          ) {
-            // maskedResponseFields reads top-level Status before RtnValue.Status,
-            // whereas EcpayPaymentProvider.cancelBindingAuthorization inspects ONLY
-            // RtnValue.Status/status. Preserve source ambiguity as missingEvidence
-            // instead of treating fields.status as deterministic cancel confirmation.
-            ambiguousQueryCancelStatus = true;
+          const prov = parseCreditLifecycleWithProvenance(
+            queryCall.fields,
+            null,
+          );
+          if (prov.kind === "invalid") {
+            return {
+              valid: false,
+              confirmedByDoAction,
+              ambiguousQueryCancelStatus,
+            };
+          }
+          if (prov.kind === "resolved") {
+            // Match EcpayPaymentProvider.cancelBindingAuthorization
+            // (ecpay-payment-provider.ts:611-624): inspect ONLY RtnValue.Status/status.
+            if (
+              prov.rtnValuePresent &&
+              prov.rtnValueStatus !== null &&
+              ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
+                prov.rtnValueStatus.trim().toUpperCase(),
+              )
+            ) {
+              confirmedByDoAction = true;
+            }
+          } else {
+            const rawStatus = Object.hasOwn(queryCall.fields, "status")
+              ? queryCall.fields.status
+              : queryCall.fields.Status;
+            if (
+              typeof rawStatus === "string" &&
+              ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
+                rawStatus.trim().toUpperCase(),
+              )
+            ) {
+              // Legacy receipt without provenance: top-level Status vs RtnValue.Status
+              // is ambiguous. Preserve source ambiguity as missingEvidence.
+              ambiguousQueryCancelStatus = true;
+            }
           }
         }
       }
@@ -6871,6 +7551,7 @@ function validatePaxReceiptCalls(
     const callsOutcome = classifyRefundCalls(
       refundQueryCalls,
       refundDoActionCalls,
+      expectedTwd,
     );
     if (callsOutcome.kind === "invalid_sequence") {
       rejectionCodes.push("pax_source_call_mismatch");
@@ -7265,7 +7946,9 @@ function validatePaxReceiptCalls(
     }
     if (i < readbackCalls.length - 1) {
       const qClass = classifyEcpayReadbackCall(q);
-      if (qClass.sourceAmbiguous) {
+      if (qClass.kind === "invalid_source") {
+        rejectionCodes.push("pax_source_call_mismatch");
+      } else if (qClass.sourceAmbiguous) {
         missingEvidence.push(
           "capture_readback_trade_status_source_unrecorded_by_masker",
         );
@@ -7285,40 +7968,77 @@ function validatePaxReceiptCalls(
     } else {
       const lastQ = readbackCalls[readbackCalls.length - 1]!;
       const lastClass = classifyEcpayReadbackCall(lastQ);
-      if (lastClass.sourceAmbiguous) {
+      if (lastClass.kind === "invalid_source") {
+        rejectionCodes.push("pax_source_call_mismatch");
+        if (receipt.timeoutResolution === "resolved_failed_via_readback") {
+          rejectionCodes.push("timeout_readback_failure_contract_violation");
+        } else if (
+          receipt.timeoutResolution === "unresolved_readback_pending"
+        ) {
+          rejectionCodes.push("timeout_unresolved_contract_violation");
+        }
+      } else if (lastClass.sourceAmbiguous) {
         missingEvidence.push(
           "capture_readback_trade_status_source_unrecorded_by_masker",
         );
-      }
-      const canHaveNumericOrderInfoTradeStatus =
-        lastClass.hasValidTradeStatus || lastClass.sourceAmbiguous;
-      if (receipt.timeoutResolution === "resolved_captured_via_readback") {
+        const canHaveNumericOrderInfoTradeStatus = true;
+        if (receipt.timeoutResolution === "resolved_captured_via_readback") {
+          if (
+            !isVerifiedOkEcpayCall(lastQ) ||
+            lastQ.rtnCode !== 1 ||
+            !canHaveNumericOrderInfoTradeStatus ||
+            !isValidDigest12(lastQ.fields.tradeNo_sha12) ||
+            lastQ.fields.tradeNo_sha12 !== outcome.tradeNo_sha12
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+          }
+        } else if (
+          receipt.timeoutResolution === "resolved_failed_via_readback"
+        ) {
+          if (
+            outcome.errorCode !== "card_declined" ||
+            !isVerifiedOkEcpayCall(lastQ) ||
+            !canHaveNumericOrderInfoTradeStatus ||
+            lastClass.unavailableCode
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_readback_failure_contract_violation");
+          }
+        } else {
+          if (outcome.status !== "unknown" && outcome.status !== "pending") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        }
+      } else if (
+        receipt.timeoutResolution === "resolved_captured_via_readback"
+      ) {
         if (
-          !isVerifiedOkEcpayCall(lastQ) ||
-          lastQ.rtnCode !== 1 ||
-          !canHaveNumericOrderInfoTradeStatus ||
-          !isValidDigest12(lastQ.fields.tradeNo_sha12) ||
-          lastQ.fields.tradeNo_sha12 !== outcome.tradeNo_sha12
+          lastClass.kind !== "completed" ||
+          lastClass.tradeNo_sha12 !== outcome.tradeNo_sha12
         ) {
           rejectionCodes.push("pax_source_call_mismatch");
         }
       } else if (receipt.timeoutResolution === "resolved_failed_via_readback") {
         if (
           outcome.errorCode !== "card_declined" ||
-          !isVerifiedOkEcpayCall(lastQ) ||
-          !canHaveNumericOrderInfoTradeStatus ||
-          lastClass.unavailableCode
+          lastClass.kind !== "declined"
         ) {
           rejectionCodes.push("pax_source_call_mismatch");
           rejectionCodes.push("timeout_readback_failure_contract_violation");
         }
       } else {
-        const deterministicUnknown =
-          !isVerifiedOkEcpayCall(lastQ) || !canHaveNumericOrderInfoTradeStatus;
-        if (
-          (outcome.status !== "unknown" && outcome.status !== "pending") ||
-          (deterministicUnknown && outcome.status !== "unknown")
-        ) {
+        if (lastClass.kind === "pending") {
+          if (outcome.status !== "pending") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        } else if (lastClass.kind === "unknown") {
+          if (outcome.status !== "unknown") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        } else {
           rejectionCodes.push("pax_source_call_mismatch");
           rejectionCodes.push("timeout_unresolved_contract_violation");
         }
