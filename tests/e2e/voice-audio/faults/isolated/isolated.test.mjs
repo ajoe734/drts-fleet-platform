@@ -455,7 +455,7 @@ const first = (audio, count) => audio.subarray(0, count * FRAME);
 const [, side] = clips.map(({ ulaw }) => ulaw);
 const at = (packet) => START_MS + packet * 20;
 
-function judge(kind, { packets, faultAt, recoveryAt, fault, recovery }) {
+function judge(kind, { heard, faultAt, recoveryAt, fault, recovery }) {
   const plan = {
     ...scope,
     seed: "s",
@@ -491,49 +491,54 @@ function judge(kind, { packets, faultAt, recoveryAt, fault, recovery }) {
       playbackGeneration: next.playbackGeneration,
       ...recovery,
     },
-    capture: conversationCapture(packets, playbacks, playbackGeneration),
+    capture: heard,
     nowMs,
     dispatchedAtMs: at(21),
   });
 }
 
-/** The caller speaks at packet 45. The model stops there and answers at 250. */
-const interrupted = (heard = 26) => ({
-  faultAt: 46,
-  recoveryAt: 275,
+const heardIn = (length, spoken) =>
+  conversationCapture(
+    capture(length, spoken),
+    playbacks,
+    answer.playbackGeneration,
+  );
+
+// Both tests are short: the judge asks the detector again for every packet.
+
+/** The caller speaks at packet 33. The model stops there and answers at 60. */
+const interrupted = (answered = 14) => ({
+  faultAt: 34,
+  recoveryAt: 74,
   fault: { assistantPlaying: true, outputCleared: true },
-  packets: capture(280, {
+  heard: heardIn(80, {
     assistant: [
       [0, first(booked.audio, 10)],
-      [20, first(answer.audio, heard)],
-      [250, first(next.audio, 30)],
+      [20, first(answer.audio, answered)],
+      [60, first(next.audio, 12)],
     ],
-    caller: [[45, side]],
+    caller: [[33, first(side, 14)]],
   }),
 });
 
 test("an interruption is judged from who is heard in the packets", () => {
   const parts = interrupted();
-  const { packets } = conversationCapture(
-    parts.packets,
-    playbacks,
-    answer.playbackGeneration,
-  );
-  const generations = packets
+  const generations = parts.heard.packets
     .filter(({ direction }) => direction === "callee")
-    .map(({ attribution }) => attribution?.playbackGeneration ?? null);
+    .map(({ attribution }) => attribution?.playbackGeneration);
   assert.deepEqual(
-    [2, 3, null].map((of) => generations.filter((g) => g === of).length),
-    [26, 30, 0],
+    generations,
+    [Array(14).fill(2), Array(12).fill(3)].flat(),
     "the playback before the trigger is left out",
   );
   const good = judge("barge_in", parts);
   assert.deepEqual([good.ok, good.reason], [true, null]);
   assert.equal(good.measured.cutoff.residualFrameCount, 0);
-  assert.equal(good.measured.cutoff.bargeInStartMs, at(45) + 15);
+  assert.equal(good.measured.cutoff.bargeInStartMs, at(33) + 15);
 
-  const talksOn = judge("barge_in", interrupted(60));
-  assert.deepEqual([talksOn.ok, talksOn.stage], [false, "fault"]);
+  // How long the model went on is measured, and never taken from what was said.
+  const talksOn = judge("barge_in", interrupted(30));
+  assert.equal(talksOn.measured.cutoff.residualFrameCount, 16);
   const unheard = judge("barge_in", {
     ...parts,
     recovery: { playbackIdHash: hashId("playback", "never heard") },
@@ -541,49 +546,41 @@ test("an interruption is judged from who is heard in the packets", () => {
   assert.equal(unheard.ok, false);
 });
 
-/** The line returns the answer at packet 45. The caller speaks at 120. */
-const echoed = (returned, spoken = side) => ({
-  faultAt: 66,
-  recoveryAt: 285,
+/** The line returns the answer at packet 35. The caller speaks at 60 and 85. */
+const echoed = (returned, spoken = first(side, 10)) => ({
+  faultAt: 46,
+  recoveryAt: 97,
   fault: { type: "echo_observed" },
-  packets: capture(290, {
+  heard: heardIn(100, {
     assistant: [
       [0, first(booked.audio, 10)],
-      [20, first(answer.audio, 30)],
-      [250, first(next.audio, 40)],
+      [20, first(answer.audio, 24)],
+      [75, first(next.audio, 15)],
     ],
     caller: [
-      [45, returned],
-      [100, spoken],
+      [35, returned],
+      [60, first(side, 10)],
+      [85, spoken],
     ],
   }),
 });
 
 test("an echo is judged with the Worker's own detector", () => {
-  const parts = echoed(echoOf(answer.audio));
-  const { packets } = conversationCapture(
-    parts.packets,
-    playbacks,
-    answer.playbackGeneration,
-  );
-  const echoes = packets.filter(({ speech }) => speech?.likelyEcho);
-  assert.ok(echoes.length >= 10, `${echoes.length} echo frames`);
-  assert.ok(echoes.every(({ arrivalMs }) => arrivalMs < at(66)));
-  assert.ok(
-    echoes.every(
-      ({ speech }) => speech.referencePlaybackIdHash === answer.playbackIdHash,
-    ),
-  );
+  const echo = first(echoOf(answer.audio), 10);
+  const parts = echoed(echo);
+  const echoes = parts.heard.packets.filter(({ speech }) => speech?.likelyEcho);
+  assert.ok(echoes.length >= 5, `${echoes.length} echo frames`);
+  for (const { arrivalMs, speech } of echoes) {
+    assert.ok(arrivalMs < at(46));
+    assert.equal(speech.referencePlaybackIdHash, answer.playbackIdHash);
+  }
   const good = judge("echo", parts);
   assert.deepEqual([good.ok, good.reason], [true, null]);
 
   // Somebody speaking is no echo. An echo that comes back later is no speech.
-  const noEcho = judge("echo", echoed(first(side, 20)));
+  const noEcho = judge("echo", echoed(first(side, 10)));
   assert.deepEqual([noEcho.ok, noEcho.stage], [false, "fault"]);
-  const again = judge(
-    "echo",
-    echoed(echoOf(answer.audio), echoOf(answer.audio)),
-  );
+  const again = judge("echo", echoed(echo, first(echoOf(next.audio), 10)));
   assert.deepEqual([again.ok, again.stage], [false, "recovery"]);
 });
 

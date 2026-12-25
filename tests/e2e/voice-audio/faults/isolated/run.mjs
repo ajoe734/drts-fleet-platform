@@ -243,6 +243,10 @@ try {
       };
       const { scenarios } = cases;
       const selected = chosen.length ? chosen : Object.keys(scenarios);
+      const unknown = selected.filter(
+        (name) => !Object.hasOwn(scenarios, name),
+      );
+      if (unknown.length) throw new Error(`Unknown cases: ${unknown}`);
       const calls = [];
       for (const name of selected) {
         try {
@@ -256,10 +260,10 @@ try {
             counts: call.lifecycle.orphanCheck?.counts,
             wrote: call.wrote,
             resent: call.resent?.outcome,
-            measured: call.measured,
             ...(call.attempt && {
               ...(await cases.judge(call, scenarios[name])),
               ...(await cases.restarted(call)),
+              measured: call.measured, // By the judge.
             }),
           });
           if (call.observed) debug(`${name}/observed`, call.observed);
@@ -292,7 +296,8 @@ try {
         const result = summary.calls[call.name];
         if (call.resent) {
           result.expired = await cases.resendExpired(call);
-          if (result.expired.outcome !== "idempotent_replay")
+          const { outcome, sameReceipt, wrote } = result.expired;
+          if (outcome !== "idempotent_replay" || !sameReceipt || wrote.length)
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);

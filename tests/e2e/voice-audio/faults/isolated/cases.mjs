@@ -3,6 +3,7 @@
 // booking back. Judging is done by fault-policy.mjs, from these observations.
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   FaultExecutionCancelled,
   assessExecutedRecovery,
@@ -55,9 +56,9 @@ const EFFECTS = {
 
 /** 500 ms of a response are heard before something may follow from it. */
 const HEARD_FRAMES = 25;
-// How long the caller waits after a question. Only then has the Worker's own
-// clock of the playback also come to its end.
-const ANSWER_AFTER_MS = 500;
+// On a line that returned its audio, the Worker cannot tell a quiet start of the
+// caller from an echo for one second (ECHO_RETURN_MS of native-voice-route.ts).
+const ANSWER_AFTER_MS = 1200;
 
 /** Resolves with the first value of `test`, or rejects when `signal` ends. */
 async function observe(signal, test) {
@@ -354,8 +355,14 @@ export function createCases(run) {
   /** A fault of the caller's RTP stream, from one packet of it onwards. */
   async function injectRtp(call, kind) {
     const { observed } = await readBefore(call);
+    // The capture has a clock of its own, which can be ahead of the run's.
     const packet = await call.until("a packet that came on time", () =>
-      packetOnTime(callerRtp(call.pcapPath).packets, observed.before.atMs),
+      packetOnTime(
+        callerRtp(call.pcapPath).packets.filter(
+          ({ arrivalMs }) => arrivalMs <= clock.now(),
+        ),
+        observed.before.atMs,
+      ),
     );
     const { callIdHash, sessionIdHash, generation, operationRef } =
       call.authority;
@@ -538,19 +545,34 @@ export function createCases(run) {
     };
   }
 
-  /** The same answer after its confirmation has expired, with a valid login. */
-  async function resendExpired(call) {
-    while (clock.now() <= call.presentation.expiresMs) await pause(1000);
+  /** Runs `act` with a valid login once the confirmation has expired. */
+  async function afterExpiry(call, act) {
+    const { expiresMs } = call.presentation;
+    while (clock.now() <= expiresMs) await pause(1000);
     const authorization = await renewed(call);
-    const { atMs, statusCode, outcome } = await resend(call, authorization);
-    const { durableCommitCount } = await readCommands(call, authorization);
+    const before = await db.countEffects(databaseRun);
+    const { atMs, ...seen } = await act(authorization);
+    const after = await db.countEffects(databaseRun);
     return {
-      afterExpiryMs: atMs - call.presentation.expiresMs,
-      statusCode,
-      outcome,
-      durableCommitCount,
+      afterExpiryMs: atMs - expiresMs,
+      ...seen,
+      wrote: Object.keys(after).filter((key) => after[key] !== before[key]),
     };
   }
+
+  /** The confirming request again. The receipt has to stay what it was. */
+  const resendExpired = (call) =>
+    afterExpiry(call, async (authorization) => {
+      const before = await readCommands(call, authorization);
+      const { atMs, statusCode, outcome } = await resend(call, authorization);
+      const after = await readCommands(call, authorization);
+      return {
+        atMs,
+        statusCode,
+        outcome,
+        sameReceipt: isDeepStrictEqual(after.commands, before.commands),
+      };
+    });
 
   /**
    * Puts one part of another call's real observations into this call's. The
@@ -600,8 +622,8 @@ export function createCases(run) {
         type === "result" && tool.name === "respond_to_confirmation",
     );
   /**
-   * After an echo the Worker may not take the next answer, since it cannot tell
-   * what else was said over the question. The model then asks once more.
+   * After an echo the Worker does not take an answer that comes at once, since
+   * it can be one too. The model then asks once more, and the caller waits.
    */
   async function answeredAgain(call) {
     await answered(call);
@@ -951,26 +973,14 @@ export function createCases(run) {
         };
       },
       async after(call) {
-        const { expiresMs } = call.presentation;
-        while (clock.now() <= expiresMs) await pause(1000);
-        const authorization = await renewed(call);
-        const before = await db.countEffects(databaseRun);
-        const { atMs, statusCode, reply } = await send(
-          call.late.raw,
-          authorization,
-        );
-        const after = await db.countEffects(databaseRun);
-        const row = await readCall(call);
-        call.late = {
-          ...call.operation,
-          afterExpiryMs: atMs - expiresMs,
-          statusCode,
-          outcome: reply?.outcome,
-          errorCode: reply?.error?.code,
-          wrote: Object.keys(after).filter((key) => after[key] !== before[key]),
-          orderId: row.orderId,
-          confirmationState: row.confirmationState,
-        };
+        const late = await afterExpiry(call, async (authorization) => {
+          const sent = await send(call.late.raw, authorization);
+          const { reply, ...rest } = sent;
+          const { outcome, error } = reply ?? {};
+          return { ...rest, outcome, errorCode: error?.code };
+        });
+        const { orderId, confirmationState } = await readCall(call);
+        call.late = { ...call.operation, ...late, orderId, confirmationState };
       },
     },
 
