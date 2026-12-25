@@ -833,6 +833,247 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
         );
       });
 
+      it("saves the renewed service category on the vehicle and the contract in one transaction, and neither when it fails", async () => {
+        const db = createDb();
+        const s = buildServices(db);
+        await s.submissionService.onModuleInit();
+        await s.reviewService.onModuleInit();
+        const fleetPartnerId = `fleet-pg-svc-${randomUUID().slice(0, 8)}`;
+        createdFleetPartnerIds.add(fleetPartnerId);
+
+        /** Documents, submits and opens a draft; returns its approval. */
+        const openForReview = async (
+          submissionId: string,
+          documentTypes: SupplyDocumentRecord["documentType"][],
+        ) => {
+          createdSubmissionIds.add(submissionId);
+          const submission = s.submissionService.requireScopedSubmission(
+            submissionId,
+            fleetPartnerId,
+          );
+          for (const documentType of documentTypes) {
+            s.submissionService.replaceDocument({
+              documentId: randomUUID(),
+              fleetPartnerId,
+              submissionId,
+              documentType,
+              fileObjectKey: `fleet-supply/${fleetPartnerId}/${submissionId}/${documentType}.pdf`,
+              originalFileName: `${documentType}.pdf`,
+              contentType: "application/pdf",
+              fileSize: 1024,
+              checksumSha256: "c".repeat(64),
+              effectiveFrom: "2025-01-01",
+              effectiveUntil: "2031-12-31",
+              reviewStatus: "pending",
+              reviewComment: null,
+              uploadedBy: "fleet-actor-pg",
+              uploadedAt: new Date().toISOString(),
+            });
+          }
+          s.submissionService.bumpRevisionForSubmission(submission);
+          await s.submissionService.persistSubmissionAndDocuments(
+            submission,
+            s.submissionService.listDocumentsForSubmission(submissionId),
+            "pg_attach_docs",
+          );
+          await s.submissionService.submitSupplySubmission(
+            fleetPartnerId,
+            submissionId,
+            "fleet-actor-pg",
+            { expectedRevisionNo: submission.revisionNo },
+          );
+          const submitted = await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            submissionId,
+          );
+          const inReview = await s.reviewService.startSubmissionReview(
+            submissionId,
+            {
+              expectedRevisionNo: submitted.submission.revisionNo,
+              reasonCode: "manual_screening",
+            },
+            "reviewer-pg-svc",
+          );
+          return async () => {
+            const approved = await s.reviewService.approveSubmission(
+              submissionId,
+              {
+                expectedRevisionNo: inReview.revisionNo,
+                reasonCode: "all_documents_valid",
+              },
+              "reviewer-pg-svc",
+            );
+            await s.submissionService.syncState();
+            return approved;
+          };
+        };
+
+        const onboarding = await s.submissionService.createVehicleDraft(
+          fleetPartnerId,
+          "fleet-actor-pg",
+          {
+            plateNo: `PG-${randomUUID().slice(0, 6).toUpperCase()}`,
+            licenseType: "multi_purpose_taxi",
+            brand: "Toyota",
+            model: "Corolla Cross",
+            modelYear: 2025,
+            seatCount: 4,
+            luggageCapacity: 2,
+            businessArea: "台北市",
+            supportedServiceProductCodes: ["taxi_realtime"],
+            airportTransferEligible: true,
+            fixedFareAllowed: true,
+            currentDriverSubmissionId: null,
+            doorCount: 4,
+            color: "White",
+          },
+        );
+        const approveOnboarding = await openForReview(
+          onboarding.submission.submissionId,
+          [
+            "vehicle_registration",
+            "insurance_policy",
+            "fleet_participation_contract",
+          ],
+        );
+        const vehicleId = (await approveOnboarding()).canonicalVehicleId!;
+        createdVehicleIds.add(vehicleId);
+
+        const openRenewal = async (
+          submissionType: "contract_update" | "insurance_update",
+          codes?: string[],
+        ) => {
+          const created = await s.submissionService.createRenewalDraft(
+            fleetPartnerId,
+            "fleet-actor-pg",
+            {
+              submissionType,
+              subjectVehicleId: vehicleId,
+              ...(codes
+                ? { vehicleDraft: { supportedServiceProductCodes: codes } }
+                : {}),
+            },
+          );
+          return openForReview(created.submission.submissionId, [
+            submissionType === "contract_update"
+              ? "fleet_participation_contract"
+              : "insurance_policy",
+          ]);
+        };
+
+        /** The saved rows, read back directly, and what this process serves. */
+        const readBack = async () => {
+          const rows = await db.query<{
+            buckets: string[];
+            in_force: string[];
+            contract_count: number;
+          }>(
+            `SELECT v.record->'supportedServiceBuckets' AS buckets,
+                    (SELECT array_agg(c.record->>'serviceScope')
+                       FROM reg.phase1_registry_contracts c
+                      WHERE c.vehicle_id = v.vehicle_id
+                        AND c.record->>'supersededByContractId' IS NULL) AS in_force,
+                    (SELECT count(*)::int
+                       FROM reg.phase1_registry_contracts c
+                      WHERE c.vehicle_id = v.vehicle_id) AS contract_count
+               FROM reg.phase1_registry_vehicles v
+              WHERE v.vehicle_id = $1`,
+            [vehicleId],
+          );
+          const contracts = s.registry
+            .listContracts()
+            .filter((row) => row.vehicleId === vehicleId);
+          const saved = {
+            vehicle: rows.rows[0]!.buckets,
+            contracts: rows.rows[0]!.in_force,
+            contractCount: rows.rows[0]!.contract_count,
+          };
+          expect({
+            vehicle: s.registry
+              .listVehicles()
+              .find((row) => row.vehicleId === vehicleId)!
+              .supportedServiceBuckets,
+            contracts: contracts
+              .filter((row) => !row.supersededByContractId)
+              .map((row) => row.serviceScope),
+            contractCount: contracts.length,
+          }).toEqual(saved);
+          return saved;
+        };
+        const taxi = {
+          vehicle: ["standard_taxi"],
+          contracts: ["standard_taxi"],
+          contractCount: 1,
+        };
+        expect(await readBack()).toEqual(taxi);
+
+        // The review event is written after the vehicle and the contract.
+        const approveBusiness = await openRenewal("contract_update", [
+          "enterprise_dispatch",
+        ]);
+        const connect = db.connect.bind(db);
+        const statements: string[] = [];
+        // Pooled connections outlive the spy, so the failure has its own switch.
+        let failing = true;
+        const connectSpy = vi
+          .spyOn(db, "connect")
+          .mockImplementation(async () => {
+            const client = await connect();
+            const query = client.query.bind(client);
+            client.query = (async (...args: unknown[]) => {
+              statements.push(String(args[0]));
+              if (
+                failing &&
+                String(args[0]).includes(
+                  "INSERT INTO fleet.supply_review_events",
+                )
+              ) {
+                throw new Error("INJECTED_REVIEW_EVENT_WRITE_FAILURE");
+              }
+              return (query as (...a: unknown[]) => unknown)(...args);
+            }) as typeof client.query;
+            return client;
+          });
+        await expect(approveBusiness()).rejects.toThrow(
+          "INJECTED_REVIEW_EVENT_WRITE_FAILURE",
+        );
+        failing = false;
+        connectSpy.mockRestore();
+        for (const table of ["vehicles", "contracts"]) {
+          expect(
+            statements.some((sql) =>
+              sql.includes(`INSERT INTO reg.phase1_registry_${table}`),
+            ),
+          ).toBe(true);
+        }
+        expect(await readBack()).toEqual(taxi);
+
+        await approveBusiness();
+        const business = {
+          vehicle: ["business_dispatch"],
+          contracts: ["business_dispatch"],
+          contractCount: 2,
+        };
+        expect(await readBack()).toEqual(business);
+
+        // An insurance renewal leaves it alone, whatever its draft names.
+        await (
+          await openRenewal("insurance_update", ["taxi_realtime"])
+        )();
+        expect(await readBack()).toEqual(business);
+
+        await (
+          await openRenewal("contract_update", ["taxi_realtime"])
+        )();
+        expect(await readBack()).toEqual({ ...taxi, contractCount: 3 });
+
+        // Submitting no change repeats what the last approval recorded.
+        await (
+          await openRenewal("contract_update")
+        )();
+        expect(await readBack()).toEqual({ ...taxi, contractCount: 4 });
+      });
+
       it("provisions driver fleet affiliation atomically with driver_onboarding approval in PostgreSQL and rolls back on write failure", async () => {
         const db = createDb();
         const s = buildServices(db);
