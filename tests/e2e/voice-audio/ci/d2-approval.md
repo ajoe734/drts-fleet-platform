@@ -116,7 +116,7 @@ const record = {
 
 ## 環境設定與建議
 
-2026-12-25T10:21:16.623Z 以 `gh api repos/ajoe734/drts-fleet-platform/environments/voice-audio-d2` 唯讀讀回，輸出 SHA-256 為 `a7ef543a080d9b4e5d5806562046a83dfbf07ce9b41ab64c04432d6b02b982a2`。必要審核者只有 `ajoe734`，secrets 與 variables 各 0 個。這份原始輸出通過本檢查，其餘輸入是合成資料。
+2026-12-25T10:21:16.623Z 以 `gh api repos/ajoe734/drts-fleet-platform/environments/voice-audio-d2` 唯讀讀回，輸出 SHA-256 為 `a7ef543a080d9b4e5d5806562046a83dfbf07ce9b41ab64c04432d6b02b982a2`。2026-12-25T18:49:05.931Z 再讀回一次，輸出逐位元組相同。必要審核者只有 `ajoe734`，secrets 與 variables 各 0 個。這份原始輸出通過本檢查，其餘輸入是合成資料。
 
 已知限制有三項會列在結果的 `knownLimits`：
 
