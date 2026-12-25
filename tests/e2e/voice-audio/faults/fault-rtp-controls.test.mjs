@@ -1120,6 +1120,8 @@ if (isolated) {
   const measurements = [];
   const median = (values) =>
     values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];
+  // The judge learns from the packets before a fault how much the line varies.
+  const BEFORE_MS = 2500;
   const round = (value) => Math.round(value * 100) / 100;
 
   /** Two channels, both directions: RTP over plain UDP, every 20 ms. */
@@ -1270,7 +1272,7 @@ if (isolated) {
     const { inject, claimIds } = injector(newControls(), clock);
     const traffic = await startTraffic();
     const port = PORTS[CHANNEL][direction];
-    await sleep(300);
+    await sleep(BEFORE_MS);
     const record = inject(kind, { direction, ...(await traffic.frame(port)) });
     await sleep(100);
     const during = await run("nft", ["list", "ruleset"]);
@@ -1350,14 +1352,12 @@ if (isolated) {
           ports: measured,
         });
         assert.equal(verdict.faultVerified, true);
-        // The judge takes any variation above 1e-9 ms for jitter, so it finds
-        // no recovery in a real capture. See the README.
-        if (kind !== "rtp_jitter") assert.equal(verdict.ok, true);
+        assert.equal(verdict.ok, true);
       });
 
   test("isolated: without an injection nothing is lost or reordered, and the judge says so", async () => {
     const traffic = await startTraffic();
-    await sleep(300);
+    await sleep(BEFORE_MS);
     const event = await traffic.frame(16010);
     await sleep(1200);
     const recoveredAtMs = clock.now();
@@ -1366,7 +1366,7 @@ if (isolated) {
       const { lost, late } = measure(traffic, stream);
       assert.deepEqual({ lost, late }, INTACT);
     }
-    for (const kind of ["rtp_loss", "rtp_reorder"]) {
+    for (const kind of KINDS) {
       const triggerSnapshot = schedule(kind, event.atMs, event);
       const verdict = judge(
         ...[traffic, { triggerSnapshot }, "caller"],

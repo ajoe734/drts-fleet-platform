@@ -1365,7 +1365,7 @@ pnpm exec prettier --check "$faults"/fault-rtp-controls{,.test}.mjs "$faults/REA
 
 實跑另外發現兩件事，須由原卡處理：
 
-1. **抖動的正式判定無法用於真實封包。** [fault-media-evidence.mjs](./fault-media-evidence.mjs) 把超過 `1e-9` ms 的到達變化都算作抖動。封包只要有 1 µs 的自然變化，沒有注入時也會判為抖動成立，注入並恢復後則一律是 `missing_recovery_audio`。六次抖動實跑都是這個結果，丟包與重排的判定則全部通過。該檔不在本卡範圍，沒有修改。
+1. **抖動的正式判定無法用於真實封包。** [fault-media-evidence.mjs](./fault-media-evidence.mjs) 把超過 `1e-9` ms 的到達變化都算作抖動。封包只要有 1 µs 的自然變化，沒有注入時也會判為抖動成立，注入並恢復後則一律是 `missing_recovery_audio`。六次抖動實跑都是這個結果，丟包與重排的判定則全部通過。該檔不在本卡範圍，沒有修改。原卡已改正，見[為真實通話放寬的判定](#為真實通話放寬的判定)。
 2. **換 root qdisc 會讓其他通道遺失封包。** 第一次試跑（`trial-1`）因此有一路少了 1 包。隔離測試現在只容許指令執行期間送出的封包遺失，並另外記錄。三次正式實跑都是 0 包。
 
 合併後交回 `VOICE-E2E-FAULT-001`，由 `VOICE-E2E-COMPOSE-001` 提供 `rtpPort` 與 `run` 並接線。這些封包不是通話，結果不能登錄 `repeatable_faults` 或 `durable_reconciliation`。兩者仍須以同一通電話實測，並核對資料庫收據。候選 SHA、獨立審查、CI 與合併以交接紀錄為準。
