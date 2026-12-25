@@ -99,15 +99,43 @@ export class NativePassengerSession {
     if (
       expectedGeneration !== undefined &&
       expectedGeneration !== this.generation
-    )
+    ) {
       throw new NativePassengerSessionChangedError();
-    if (!(await this.commit(tokens, ++this.generation))) {
+    }
+    const adopted = await this.serialize(async () => {
+      if (
+        expectedGeneration !== undefined &&
+        expectedGeneration !== this.generation
+      ) {
+        return false;
+      }
+      const generationBeforeWrite = this.generation;
+      await this.store.write({ ...tokens });
+      // A logout queued while storage was pending owns the next generation.
+      if (generationBeforeWrite !== this.generation) return false;
+      this.tokens = { ...tokens };
+      ++this.generation;
+      return true;
+    });
+    if (!adopted) {
       throw new NativePassengerSessionChangedError();
     }
   }
-  async clear(): Promise<void> {
+  async clear(expectedGeneration: number): Promise<void> {
     await this.hydrate();
-    if (!(await this.commit(null, ++this.generation))) {
+    if (expectedGeneration !== this.generation) {
+      throw new NativePassengerSessionChangedError();
+    }
+    const cleared = await this.serialize(async () => {
+      if (expectedGeneration !== this.generation) return false;
+      await this.store.clear();
+      // An adoption/logout queued while storage was pending owns the next generation.
+      if (expectedGeneration !== this.generation) return false;
+      this.tokens = null;
+      ++this.generation;
+      return true;
+    });
+    if (!cleared) {
       throw new NativePassengerSessionChangedError();
     }
   }
@@ -243,7 +271,12 @@ export class NativePassengerSession {
         error instanceof PassengerApiError &&
         error.code === "invalid_grant"
       ) {
-        await this.commit(null, current.generation);
+        try {
+          await this.commit(null, current.generation);
+        } catch {
+          // Preserve authoritative invalid_grant so runtime enters signed_out
+          // with localCleanupPending instead of unavailable.
+        }
       }
       throw error;
     }

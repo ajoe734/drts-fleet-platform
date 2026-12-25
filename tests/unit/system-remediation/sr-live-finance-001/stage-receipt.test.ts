@@ -1,22 +1,41 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { deriveEcpayMerchantTradeNo } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
 import {
+  Redactor,
+  STAGE_SCENARIOS,
+  crossCheckStageReceipts,
+  scenarioReceiptFileName,
+  writeJsonArtifact,
+  writeScenarioReceipt,
+  type StageScenario,
+  type StageScenarioReceipt,
+} from "../../../e2e/pax-psp-sandbox/evidence";
+import {
+  SR_LIVE_FINANCE_PAYMENT_SCENARIOS,
   SR_LIVE_FINANCE_REQUIRED_ACCEPTANCE_KEYS,
   evaluateSrLiveFinanceEvidence,
   type SrLiveFinanceEvidenceBundle,
+  type SrLiveFinancePaymentScenario,
 } from "../../../e2e/system-remediation/sr-live-finance-001/evidence";
 import {
   loadAndEvaluateFinanceEvidenceFromEnv,
   type SrLiveFinanceLoadResult,
 } from "../../../e2e/system-remediation/sr-live-finance-001/load-evidence";
 import {
-  convertStageReceipt,
+  convertStageReceipts,
   isStageReceipt,
 } from "../../../e2e/system-remediation/sr-live-finance-001/stage-receipt";
 
@@ -289,6 +308,24 @@ function buildStageReceipt(): Json {
   };
 }
 
+const REFUND_KEY = `pax:refund:${ORDER_ID}`;
+
+function buildRecordedStageReceipt(): Json {
+  const receipt = buildStageReceipt();
+  receipt.productOrder.currency = "TWD";
+  receipt.callbackDelivery.replayCount = 3;
+  receipt.paymentOutcome = {
+    status: "completed",
+    errorCode: null,
+    readbackCount: 0,
+    nextOperation: null,
+  };
+  const refundStep = stepOutcome(receipt, "09_refund_attempt");
+  refundStep.refundIdempotencyKey = REFUND_KEY;
+  receipt.refund.refundIdempotencyKey = REFUND_KEY;
+  return receipt;
+}
+
 const NEVER_RECORDED = [
   "productOrder.currency",
   "callbackDelivery.replayCount",
@@ -298,7 +335,9 @@ const NEVER_RECORDED = [
   "paymentOutcome.nextOperation",
   "calls.08_capture_with_card_id.totalAmount",
 ];
-const gap = (field: string) => `stage_receipt_field_missing:${field}`;
+const gap = (field: string) => `stage_receipt_field_missing:success:${field}`;
+/** Listed for every real refund: the recorder drops what this code asks for. */
+const LIFECYCLE = "refund_query_trade_lifecycle_unrecorded_by_masker";
 
 let workDir: string;
 let fileCounter = 0;
@@ -336,10 +375,54 @@ function stepOutcome(receipt: Json, name: string): Json {
   return receipt.steps.find((entry: Json) => entry.name === name).outcome;
 }
 
+/** Converts one `evidence.json`, which can only record the success scenario. */
+function convertStageReceipt(receipt: Json, sha: string) {
+  const { bundle, gaps } = convertStageReceipts([receipt], sha);
+  return {
+    bundle,
+    missingScenarioFields: gaps.success!.scenarioFields,
+    missingRefundFields: gaps.success!.refundFields,
+  };
+}
+
 function scenarioOf(receipt: Json): Json {
   const { bundle } = convertStageReceipt(receipt, CANDIDATE_SHA);
   expect(bundle.scenarios).toHaveLength(1);
   return bundle.scenarios[0] as unknown as Json;
+}
+
+function runAcceptanceEntry(evidencePath: string) {
+  // GITHUB_ACTIONS makes Playwright copy the PR diff, which can contain this
+  // file, into its report; the "must not contain" checks would then match it.
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) => name !== "CANDIDATE_SHA" && name !== "GITHUB_ACTIONS",
+    ),
+  );
+  return spawnSync(
+    process.execPath,
+    [
+      createRequire(import.meta.url).resolve("@playwright/test/cli"),
+      "test",
+      "-c",
+      "playwright.system-remediation.config.ts",
+      "sr-live-finance-001/live-finance.spec.ts",
+      "--reporter=json",
+      "--workers=2",
+      `--output=${path.join(workDir, "playwright-output")}`,
+    ],
+    {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...inherited,
+        DRTS_LIVE_FINANCE_EVIDENCE_PATH: evidencePath,
+        DRTS_LIVE_FINANCE_CANDIDATE_SHA: CANDIDATE_SHA,
+      } as NodeJS.ProcessEnv,
+      timeout: 110_000,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
 }
 
 function expectNothingAccepted(result: SrLiveFinanceLoadResult): void {
@@ -819,13 +902,14 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: refusals", () => {
   function expectRefused(
     result: SrLiveFinanceLoadResult,
     code: SrLiveFinanceLoadResult["inputCodes"][number],
+    isAttributed = true,
   ): void {
     expectNothingAccepted(result);
     expect(result.state).toBe("rejected");
     expect(result.inputCodes).toEqual([code]);
     expect(result.items.scenarios.success).toEqual({
       status: "missing",
-      codes: ["missing_scenario:success"],
+      codes: ["missing_scenario:success", ...(isAttributed ? [code] : [])],
     });
     expectOtherScenariosMissing(result);
     for (const key of KEYS) {
@@ -883,13 +967,14 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: refusals", () => {
       kind: "registered_secret",
     };
     const result = load(withheld);
-    expectRefused(result, "stage_receipt_withheld_leak_detected");
+    expectRefused(result, "stage_receipt_withheld_leak_detected", false);
     expect(JSON.stringify(result)).not.toContain(withheld.kind);
 
     // The marker wins even if the rest looks like a successful receipt.
     expectRefused(
       load({ ...buildStageReceipt(), ...withheld }),
       "stage_receipt_withheld_leak_detected",
+      false,
     );
   });
 
@@ -973,37 +1058,7 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: a refund is only a refund", (
 describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: acceptance entry", () => {
   it("fails all four cases and lists each item without repeating the receipt", () => {
     const file = writeEvidence(buildStageReceipt());
-    // GITHUB_ACTIONS makes Playwright copy the PR diff, which can contain this
-    // file, into its report; the "must not contain" checks would then match it.
-    const inherited = Object.fromEntries(
-      Object.entries(process.env).filter(
-        ([name]) => name !== "CANDIDATE_SHA" && name !== "GITHUB_ACTIONS",
-      ),
-    );
-    const child = spawnSync(
-      process.execPath,
-      [
-        createRequire(import.meta.url).resolve("@playwright/test/cli"),
-        "test",
-        "-c",
-        "playwright.system-remediation.config.ts",
-        "sr-live-finance-001/live-finance.spec.ts",
-        "--reporter=json",
-        "--workers=2",
-        `--output=${path.join(workDir, "playwright-output")}`,
-      ],
-      {
-        cwd: REPO_ROOT,
-        encoding: "utf8",
-        env: {
-          ...inherited,
-          DRTS_LIVE_FINANCE_EVIDENCE_PATH: file,
-          DRTS_LIVE_FINANCE_CANDIDATE_SHA: CANDIDATE_SHA,
-        } as NodeJS.ProcessEnv,
-        timeout: 110_000,
-        maxBuffer: 16 * 1024 * 1024,
-      },
-    );
+    const child = runAcceptanceEntry(file);
 
     expect(child.status).toBe(1);
     expect(JSON.parse(child.stdout)).toMatchObject({
@@ -1030,24 +1085,6 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: acceptance entry", () => {
 });
 
 describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields & nullable handling", () => {
-  const REFUND_KEY = `pax:refund:${ORDER_ID}`;
-
-  function buildRecordedStageReceipt(): Json {
-    const receipt = buildStageReceipt();
-    receipt.productOrder.currency = "TWD";
-    receipt.callbackDelivery.replayCount = 3;
-    receipt.paymentOutcome = {
-      status: "completed",
-      errorCode: null,
-      readbackCount: 0,
-      nextOperation: null,
-    };
-    const refundStep = stepOutcome(receipt, "09_refund_attempt");
-    refundStep.refundIdempotencyKey = REFUND_KEY;
-    receipt.refund.refundIdempotencyKey = REFUND_KEY;
-    return receipt;
-  }
-
   function recordedEdited(edit: (receipt: Json) => void): Json {
     const receipt = buildRecordedStageReceipt();
     edit(receipt);
@@ -1199,7 +1236,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     );
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expect(loaded.items.refund).toBe("stage_refund_receipt_recorded");
     expectNothingAccepted(loaded);
@@ -1220,7 +1257,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     expect(loaded.rejectionCodes).not.toContain("ledger_amount_mismatch");
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expectNothingAccepted(loaded);
   });
@@ -1416,7 +1453,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     const loaded = load(receipt);
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expectNothingAccepted(loaded);
   });
@@ -1446,4 +1483,959 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
       expect(report.liveAcceptancePassed).toBe(false);
     }
   });
+});
+
+/** One run of the workflow as the recorder leaves it on disk. */
+describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together", () => {
+  type Name = SrLiveFinancePaymentScenario;
+  type ReceiptSet = Record<Name, Json>;
+  const NAMES = SR_LIVE_FINANCE_PAYMENT_SCENARIOS;
+  /** Evidence the evaluator still asks for in an unchanged receipt. */
+  const REMAINING: Record<Name, string[]> = {
+    success: [LIFECYCLE],
+    declined: [],
+    timeout: [
+      LIFECYCLE,
+      "capture_readback_trade_status_source_unrecorded_by_masker",
+    ],
+    duplicate_callback: [LIFECYCLE],
+  };
+  /**
+   * The evaluator's bundle holds one refund record, but one run refunds three
+   * orders. The success refund takes that place, so the evaluator rejects the
+   * other two refunded ledgers. Empty this list once `evidence.ts` can match a
+   * refund per order; the receipts themselves need no change.
+   */
+  const SINGLE_REFUND_RECORD: Partial<Record<Name, string[]>> = {
+    timeout: [
+      "ledger_status_mismatch",
+      "pax_source_step_mismatch",
+      "timeout_readback_capture_contract_violation",
+      "refunded_ledger_missing_refund_receipt",
+    ],
+    duplicate_callback: [
+      "ledger_status_mismatch",
+      "pax_source_step_mismatch",
+      "duplicate_callback_contract_violation",
+      "refunded_ledger_missing_refund_receipt",
+    ],
+  };
+  const missing = (name: Name) => ({
+    status: "missing",
+    codes: [`missing_scenario:${name}`],
+  });
+  /** The evaluator's verdict on an unchanged receipt of the run. */
+  const judged = (name: Name) => {
+    const rejections = SINGLE_REFUND_RECORD[name] ?? [];
+    return {
+      status: rejections.length > 0 ? "rejected" : "correlated_offline",
+      codes: [...rejections, ...REMAINING[name]],
+    };
+  };
+  const setGap = (name: Name, field: string) =>
+    `stage_receipt_field_missing:${name}:${field}`;
+  const fileNameOf = (name: Name) =>
+    name === "success" ? "evidence.json" : scenarioReceiptFileName(name);
+
+  /** Gives a scenario its own order, card, passenger and provider trades. */
+  function withOwnIdentity(receipt: Json, name: Name): Json {
+    const index = NAMES.indexOf(name) + 1;
+    const orderId = `00000000-0000-4000-8000-00000000010${index}`;
+    const own = (label: string) => sha12(`${label}-${name}`);
+    const text = [
+      [
+        CAPTURE_TRADE.merchantTradeNo_sha12,
+        sha12(deriveEcpayMerchantTradeNo(`pax:capture:${orderId}`)),
+      ],
+      [CAPTURE_TRADE.tradeNo_sha12, own("capture-trade")],
+      [BINDING_TRADE.merchantTradeNo_sha12, own("binding-merchant-trade")],
+      [BINDING_TRADE.tradeNo_sha12, own("binding-trade")],
+      [MEMBER, own("merchant-member")],
+      [BIND_CARD, own("bind-card")],
+      [CAPTURE_REF, own("capture-ref")],
+      [sha12("refund-ref"), own("refund-ref")],
+      [ORDER_ID, orderId],
+      [METHOD_ID, `00000000-0000-4000-8000-00000000002${index}`],
+    ].reduce(
+      (current, [from, to]) => current.replaceAll(from!, to!),
+      JSON.stringify(receipt),
+    );
+    const result = JSON.parse(text) as Json;
+    result.environment.passengerId = `drts_passenger_00000000-0000-4000-8000-00000000003${index}`;
+    return result;
+  }
+
+  function buildSuccessReceipt(name: Name = "success"): Json {
+    const receipt = buildRecordedStageReceipt();
+    Object.assign(receipt.calls[0].fields, {
+      tradeAmt: "85",
+      amount: "85",
+      responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+    });
+    return withOwnIdentity(receipt, name);
+  }
+
+  /**
+   * Same rule as `buildStageReceipt`: sections, names, value types and every
+   * non-identifying value follow the receipts of run 51726694004.
+   */
+  function buildScenarioReceipt(name: StageScenario): Json {
+    const base = buildSuccessReceipt(name);
+    const order: Json = base.productOrder;
+    const capture = stepOutcome(base, "08_capture_with_card_id");
+    const captureCall: Json = base.calls[0];
+    const acceptance: Json = { ...base.acceptance };
+    delete acceptance.hosted_same_product_order_stage_binding_capture_and_ledger;
+    delete acceptance.satisfied;
+    Object.assign(order, {
+      cardLast4: "2222",
+      amountMinor: 8500,
+      amountTwd: 85,
+    });
+    const ledger = (status: string, reference: string | null) => ({
+      orderId: order.orderId,
+      paymentId: order.paymentId,
+      status,
+      amountMinor: 8500,
+      rowCount: 1,
+      reference,
+    });
+    const { reference: chargeRef, ...charge } = ledger(
+      "refunded",
+      order.providerCaptureRef_sha12,
+    );
+    const receipt: Json = {
+      schema: base.schema,
+      taskId: "SR-LIVE-FINANCE-001-DEV-4",
+      scenario: name,
+      timeoutResolution: null,
+      candidateSha: base.candidateSha,
+      runUrl: base.runUrl,
+      runId: base.runId,
+      runAttempt: base.runAttempt,
+      startedAt: base.startedAt,
+      finishedAt: base.finishedAt,
+      environment: base.environment,
+      capturePolicy: {
+        retryDelaysMs: [0],
+        retryDefinitiveDeclines: false,
+        unknownReadbackDelaysMs: [0, 0],
+      },
+      callbackDelivery: {
+        ...base.callbackDelivery,
+        verifiedByProductController: true,
+        diagDecryptOk: true,
+        diagMerchantIdMatches: true,
+        merchantMemberIdMatches: true,
+        bindingCallbackReplayIdempotent: true,
+        pspTokensRowCountAfterReplay: 1,
+        captureReplayZeroExtraPspCalls: true,
+      },
+      productOrder: order,
+      paymentOutcome: {
+        ...base.paymentOutcome,
+        attemptCount: 1,
+        merchantTradeNo_sha12: capture.merchantTradeNo_sha12,
+        tradeNo_sha12: capture.tradeNo_sha12,
+        providerCaptureRef_sha12: capture.providerCaptureRef_sha12,
+      },
+      dualLedger: {
+        chargeRecord: {
+          ...charge,
+          providerCaptureRef_sha12: chargeRef,
+          idempotencyKey: order.captureIdempotencyKey,
+          idempotencyOutcome: "completed",
+        },
+        billingPayment: { ...charge, providerPaymentRef_sha12: chargeRef },
+        electronicReceipt: {
+          orderId: order.orderId,
+          verified: true,
+          receiptHtmlContainsMaskedCard: true,
+          receiptPdfMagicHeader: "%PDF-1.7",
+        },
+      },
+      refund: base.refund,
+      decline: null,
+      faultInjection: null,
+      duplicateDelivery: null,
+      captureRequests: [
+        {
+          sentAt: captureCall.startedAt,
+          host: captureCall.host,
+          endpoint: captureCall.endpoint,
+          merchantTradeNo_sha12: capture.merchantTradeNo_sha12,
+          totalAmount: 85,
+          need3D: 0,
+        },
+      ],
+      steps: base.steps,
+      calls: base.calls,
+      testInitiatedCalls: [],
+      screenshots: [],
+      productFindings: [],
+      cleanup: {
+        cardBinding: "removed",
+        cardRemovedBy: "product_controller",
+        cardRemovedInStep: "10_unbind_stage_card",
+        bindingAuthorizationCancelled: true,
+        capturedAmount: "returned",
+        capturedAmountReturnedInStep: "09_refund_attempt",
+        errors: [],
+      },
+      acceptance,
+      missingFields: [],
+      scenarioFailures: [],
+    };
+
+    if (name === "duplicate_callback") {
+      receipt.duplicateDelivery = {
+        signedBody_sha12: sha12("signed-body"),
+        sameSignedBody: true,
+        orderResultReplays: 2,
+        callbackReplays: 2,
+        tripCompletedEventReplays: 2,
+        completionExtraEcpayCalls: 0,
+        extraEcpayCalls: 0,
+        databaseRowsUnchanged: true,
+        boundCardRowCount: 1,
+        chargeRecordRowCount: 1,
+        billingPaymentRowCount: 1,
+      };
+    }
+
+    if (name === "timeout") {
+      receipt.timeoutResolution = "resolved_captured_via_readback";
+      receipt.paymentOutcome.readbackCount = 1;
+      Object.assign(capture, {
+        captureResponseDiscardedByTest: true,
+        captureResultSeenByProduct: "unknown",
+        readbackCount: 1,
+      });
+      const unanswered = {
+        ...captureCall,
+        httpStatus: null,
+        transCode: null,
+        transMsg: null,
+        rtnCode: null,
+        rtnMsg: null,
+        responseVerified: false,
+        fields: {},
+        error: "TimeoutError: injected_test_fault_capture_response_discarded",
+      };
+      const readback = {
+        ...captureCall,
+        endpoint: "/1.0.0/Cashier/QueryTrade",
+        host: "ecpayment-stage.ecpay.com.tw",
+        fields: {
+          ...captureCall.fields,
+          responseAmountFieldNames:
+            "CardInfo.Amount,OrderInfo.RefundAmount,OrderInfo.TradeAmt",
+        },
+      };
+      receipt.calls = [unanswered, readback, ...base.calls.slice(1)];
+      receipt.faultInjection = {
+        injected: true,
+        kind: "capture_response_discarded_after_receipt",
+        injectedBy: "test_transport",
+        endpoint: captureCall.endpoint,
+        host: captureCall.host,
+        requestSentAt: captureCall.startedAt,
+        requestDelivered: true,
+        responseReceivedAt: captureCall.startedAt,
+        upstreamHttpStatus: 200,
+        upstreamResponseBytes: 1302,
+        errorGivenToProduct: "TimeoutError",
+      };
+    }
+
+    if (name === "declined") {
+      for (const field of [
+        "providerCaptureRef_sha12",
+        "providerCaptureRefMatchesBillingRef",
+        "captureReplayZeroExtraPspCalls",
+        "receiptHtmlHttpStatus",
+        "receiptHtmlPaymentMethodDisplay",
+        "receiptPdfHttpStatus",
+        "receiptPdfMagicHeader",
+      ]) {
+        delete order[field];
+      }
+      Object.assign(order, {
+        chargeRecordStatus: "manual_recovery",
+        billingLedgerStatus: "manual_recovery",
+        captureIdempotencyOutcome: "failed",
+      });
+      Object.assign(receipt.paymentOutcome, {
+        status: "failed",
+        errorCode: "card_declined",
+        tradeNo_sha12: null,
+        providerCaptureRef_sha12: null,
+      });
+      Object.assign(receipt.dualLedger.chargeRecord, {
+        status: "manual_recovery",
+        providerCaptureRef_sha12: null,
+        idempotencyOutcome: "failed",
+      });
+      Object.assign(receipt.dualLedger.billingPayment, {
+        status: "manual_recovery",
+        providerPaymentRef_sha12: null,
+      });
+      Object.assign(receipt.dualLedger.electronicReceipt, {
+        verified: false,
+        receiptHtmlContainsMaskedCard: null,
+        receiptPdfMagicHeader: null,
+      });
+      receipt.refund = { classification: "not_attempted" };
+      receipt.decline = {
+        cause: "card_binding_removed_at_ecpay_before_capture",
+        isIssuerDecline: false,
+        cardRemovalConfirmed: true,
+        cardRemovalRtnCode: 1,
+        providerRtnCode: 5100088,
+        providerRtnMsg: "The BindCard does not exist.",
+        ledgerErrorCode: "card_declined",
+      };
+      const [captureStep, refundStep, unbindStep] = receipt.steps.slice(-3);
+      Object.assign(captureStep, {
+        status: "failed",
+        error: "capture_failed:card_declined",
+        outcome: {
+          outboxStatus: "delivered",
+          outboxAttempts: 1,
+          orderId: order.orderId,
+          paymentId: order.paymentId,
+          status: "manual_recovery",
+          amountTwd: 85,
+          amountMinor: 8500,
+          attemptCount: 1,
+          need3D: 0,
+          merchantTradeNo_sha12: capture.merchantTradeNo_sha12,
+          tradeNo_sha12: null,
+          providerCaptureRef_sha12: null,
+          ledgerErrorCode: "card_declined",
+          passengerPaymentStatus: "manual_recovery",
+          receiptDownloadsHttpStatus: 200,
+          completionReplayExtraEcpayCalls: 0,
+        },
+      });
+      Object.assign(refundStep, {
+        status: "skipped",
+        outcome: { reason: "ECPay did not charge the card in this run" },
+      });
+      Object.assign(unbindStep, {
+        status: "skipped",
+        outcome: { reason: "card already removed at ECPay" },
+      });
+      receipt.calls = [
+        {
+          ...captureCall,
+          rtnCode: 5100088,
+          rtnMsg: "The BindCard does not exist.",
+          fields: { responseAmountFieldNames: "none" },
+        },
+      ];
+      Object.assign(receipt.cleanup, {
+        cardRemovedBy: "test_direct_call",
+        cardRemovedInStep: "07c_remove_card_at_ecpay",
+        capturedAmount: "nothing_captured",
+        capturedAmountReturnedInStep: null,
+      });
+      for (const key of [
+        "capture_idempotency_verified",
+        "dual_ledger_single_entry_verified",
+        "stage_card_unbound",
+        "stage_card_unbound_via_product_controller",
+      ]) {
+        delete acceptance[key];
+      }
+      Object.assign(acceptance, {
+        capture_completed: false,
+        electronic_receipt_verified: false,
+        refund_recorded: false,
+      });
+    }
+    return receipt;
+  }
+
+  function newDirectory(): string {
+    return mkdtempSync(path.join(workDir, "run-"));
+  }
+
+  /** Writes with the recorder itself, so the files are what a run leaves. */
+  function recordRun(redactor = new Redactor()): string {
+    const directory = newDirectory();
+    writeJsonArtifact(
+      redactor,
+      "evidence.json",
+      buildSuccessReceipt(),
+      directory,
+    );
+    for (const name of STAGE_SCENARIOS) {
+      const receipt = buildScenarioReceipt(name) as StageScenarioReceipt;
+      writeScenarioReceipt(redactor, receipt, null, directory);
+    }
+    writeFileSync(path.join(directory, "candidate.json"), "{}");
+    writeFileSync(path.join(directory, "run-status.json"), "{}");
+    return directory;
+  }
+
+  function readSet(directory: string): ReceiptSet {
+    return Object.fromEntries(
+      NAMES.map((name) => [
+        name,
+        JSON.parse(
+          readFileSync(path.join(directory, fileNameOf(name)), "utf8"),
+        ),
+      ]),
+    ) as ReceiptSet;
+  }
+
+  function editFile(directory: string, name: Name, edit: (r: Json) => void) {
+    const file = path.join(directory, fileNameOf(name));
+    const receipt = JSON.parse(readFileSync(file, "utf8")) as Json;
+    edit(receipt);
+    writeFileSync(file, JSON.stringify(receipt));
+  }
+
+  function loadPath(
+    target: string,
+    sha: string = CANDIDATE_SHA,
+  ): SrLiveFinanceLoadResult {
+    return loadAndEvaluateFinanceEvidenceFromEnv({
+      DRTS_LIVE_FINANCE_EVIDENCE_PATH: target,
+      DRTS_LIVE_FINANCE_CANDIDATE_SHA: sha,
+    } as unknown as NodeJS.ProcessEnv);
+  }
+
+  function loadEdited(name: Name, edit: (r: Json) => void) {
+    const directory = recordRun();
+    editFile(directory, name, edit);
+    return loadPath(directory);
+  }
+
+  /** Nothing of the set counts, whichever receipt was at fault. */
+  function expectSetRefused(
+    result: SrLiveFinanceLoadResult,
+    codes: string[],
+    refused: Partial<Record<Name, string[]>> = {},
+  ): void {
+    expectNothingAccepted(result);
+    expect(result.state).toBe("rejected");
+    expect(result.inputCodes).toEqual(codes);
+    for (const name of NAMES) {
+      expect(result.items.scenarios[name]).toEqual({
+        status: "missing",
+        codes: [`missing_scenario:${name}`, ...(refused[name] ?? [])],
+      });
+    }
+    for (const key of KEYS) {
+      expect(result.gates[key].status).toBe("rejected");
+      expect(result.gates[key].codes).toEqual(expect.arrayContaining(codes));
+    }
+  }
+
+  it("uses receipts the recorder itself accepts", () => {
+    const receipts = readSet(recordRun());
+    for (const name of STAGE_SCENARIOS) {
+      expect(receipts[name].scenarioFailures).toEqual([]);
+      expect(receipts[name].acceptance.scenario_checks_passed).toBe(true);
+    }
+    expect(
+      crossCheckStageReceipts(receipts, {
+        candidateSha: CANDIDATE_SHA,
+        runId: RUN_ID,
+      }),
+    ).toEqual([]);
+  });
+
+  it("judges all four scenarios of one run at once and accepts no key", () => {
+    const result = loadPath(recordRun());
+
+    expect(result.inputCodes).toEqual([]);
+    expect(result.items.scenarios).toEqual({
+      success: judged("success"),
+      declined: judged("declined"),
+      timeout: judged("timeout"),
+      duplicate_callback: judged("duplicate_callback"),
+    });
+    expect([...result.rejectionCodes].sort()).toEqual(
+      [
+        ...new Set([
+          "missing_sandbox_authorization",
+          ...Object.values(SINGLE_REFUND_RECORD).flat(),
+        ]),
+      ].sort(),
+    );
+    expect(result.items).toMatchObject({
+      issuerEligibility: "missing_issuer_contract_or_evidence",
+      paymentRecovery: "missing_payment_recovery_evidence",
+      refund: "stage_refund_receipt_recorded",
+      erpReconciliation: "missing_erp_contract_or_receipt",
+    });
+    expectNothingAccepted(result);
+    expect(result.gates.authorized_financial_sandbox).toEqual({
+      status: "rejected",
+      codes: [
+        "missing_sandbox_authorization",
+        "external_live_sandbox_authorization_unverified_offline",
+      ],
+    });
+    expect(result.gates.issuer_eligibility_receipts.codes).toContain(
+      "issuer_eligibility_receipt_missing",
+    );
+    const payment = result.gates.payment_recovery_reconciliation;
+    expect(payment.status).toBe("rejected");
+    expect(payment.codes).toEqual(
+      expect.arrayContaining([
+        ...REMAINING.timeout,
+        "payment_recovery_receipt_missing",
+        "erp_provider_contract_undefined_in_repo",
+        "erp_reconciliation_receipt_missing",
+      ]),
+    );
+  });
+
+  it("is rejected for a refunded order only by the single refund record", () => {
+    const receipts = readSet(recordedRun);
+    const { bundle } = convertStageReceipts(
+      Object.values(receipts),
+      CANDIDATE_SHA,
+    );
+    const rejectedWith = (refundRecord: unknown) => {
+      const { scenarioResults } = evaluateSrLiveFinanceEvidence(
+        { ...bundle, refundRecord } as SrLiveFinanceEvidenceBundle,
+        { expectedCandidateSha: CANDIDATE_SHA },
+      );
+      return NAMES.filter((name) => !scenarioResults[name].valid);
+    };
+    expect(bundle.refundRecord?.orderId).toBe(
+      receipts.success.productOrder.orderId,
+    );
+    const refunded = ["success", "timeout", "duplicate_callback"] as const;
+    for (const name of refunded) {
+      const { productOrder, refund, candidateSha } = receipts[name];
+      const ownRefund = {
+        candidateSha,
+        orderId: productOrder.orderId,
+        paymentId: productOrder.paymentId,
+        classification: refund.classification,
+        ...stepOutcome(receipts[name], "09_refund_attempt"),
+      };
+      expect(rejectedWith(ownRefund).sort()).toEqual(
+        refunded.filter((other) => other !== name).sort(),
+      );
+    }
+  });
+
+  it.each(NAMES)("fills only %s from that receipt alone", (name) => {
+    const result = loadPath(path.join(recordRun(), fileNameOf(name)));
+    expect(result.inputCodes).toEqual([]);
+    for (const other of NAMES) {
+      expect(result.items.scenarios[other]).toEqual(
+        other === name ? judged(name) : missing(other),
+      );
+    }
+    // Only the success receipt provides the separate refund record.
+    expect(result.items.refund).toBe(
+      name === "success" ? "stage_refund_receipt_recorded" : "not_recorded",
+    );
+    expectNothingAccepted(result);
+  });
+
+  it.each(NAMES)("keeps %s missing when only its receipt is absent", (name) => {
+    const directory = recordRun();
+    rmSync(path.join(directory, fileNameOf(name)));
+    const result = loadPath(directory);
+
+    expect(result.inputCodes).toEqual([]);
+    for (const other of NAMES) {
+      expect(result.items.scenarios[other]).toEqual(
+        other === name ? missing(name) : judged(other),
+      );
+    }
+    expect(result.rejectionCodes).toContain("incomplete_payment_scenarios");
+    expect(result.gates.payment_recovery_reconciliation.codes).toContain(
+      `missing_scenario:${name}`,
+    );
+    expectNothingAccepted(result);
+  });
+
+  it.each(NAMES)("refuses the set when %s is provided twice", (name) => {
+    const directory = recordRun();
+    const copy = path.join(directory, "evidence-second-copy.json");
+    copyFileSync(path.join(directory, fileNameOf(name)), copy);
+    const code = "stage_receipt_scenario_duplicated";
+    expectSetRefused(loadPath(directory), [code], { [name]: [code] });
+
+    // The same holds when the copy takes the place of another scenario.
+    const other = NAMES.find((candidate) => candidate !== name)!;
+    rmSync(path.join(directory, fileNameOf(other)));
+    expectSetRefused(loadPath(directory), [code], { [name]: [code] });
+  });
+
+  it.each(NAMES)("refuses the set when the recorder withheld %s", (name) => {
+    const directory = recordRun();
+    const planted = "planted-registered-secret";
+    const redactor = new Redactor([planted]);
+    const receipt = readSet(directory)[name];
+    receipt.productFindings = [{ symptom: planted }];
+    writeJsonArtifact(redactor, fileNameOf(name), receipt, directory);
+    const result = loadPath(directory);
+
+    expectSetRefused(result, ["stage_receipt_withheld_leak_detected"]);
+    expect(JSON.stringify(result)).not.toContain(planted);
+  });
+
+  it.each(
+    NAMES.flatMap((name) => [
+      [name, "runId", "10000000002", "stage_receipt_set_run_id_differs"],
+      [name, "runId", null, "stage_receipt_set_run_id_differs"],
+      [name, "runAttempt", "2", "stage_receipt_set_run_attempt_differs"],
+      [name, "runAttempt", undefined, "stage_receipt_set_run_attempt_differs"],
+    ]) as [Name, string, unknown, string][],
+  )(
+    "refuses the set when %s states another %s (%j)",
+    (name, field, value, code) => {
+      const result = loadEdited(name, (r) => (r[field] = value));
+      expectSetRefused(result, [code]);
+    },
+  );
+
+  it.each(NAMES)("refuses the set when %s is of another candidate", (name) => {
+    const mismatch = "stage_receipt_candidate_sha_mismatch";
+    const result = loadEdited(name, (r) => (r.candidateSha = OTHER_SHA));
+    expectSetRefused(
+      result,
+      [mismatch, "stage_receipt_set_candidate_sha_differs"],
+      { [name]: [mismatch] },
+    );
+    expect(JSON.stringify(result)).not.toContain(OTHER_SHA);
+
+    // A set that agrees with itself must still match the expected SHA.
+    expectSetRefused(
+      loadPath(recordRun(), OTHER_SHA),
+      [mismatch],
+      Object.fromEntries(NAMES.map((each) => [each, [mismatch]])),
+    );
+  });
+
+  it.each(NAMES)(
+    "counts no key as live when only %s is untraceable",
+    (name) => {
+      const result = loadEdited(name, (r) => {
+        r.runUrl = null;
+        delete r.environment.runner;
+      });
+      expectNothingAccepted(result);
+      expect(result.rejectionCodes).toContain("invalid_evidence_origin");
+      const { codes } = result.gates.live_candidate_sha;
+      expect(
+        codes.filter((code) => code.startsWith("stage_receipt_field_missing:")),
+      ).toEqual([setGap(name, "runUrl"), setGap(name, "environment.runner")]);
+    },
+  );
+
+  it("cannot call receipts one run when none of them states it", () => {
+    const directory = recordRun();
+    for (const name of NAMES) {
+      editFile(directory, name, (r) => (r.runId = null));
+    }
+    expectSetRefused(loadPath(directory), ["stage_receipt_set_run_id_differs"]);
+  });
+
+  const captureStep = (r: Json): Json =>
+    r.steps.find((s: Json) => s.name === "08_capture_with_card_id");
+  it.each<[label: string, name: Name, edit: (r: Json) => void]>([
+    ["did not pass its checks", "timeout", (r) => (r.acceptance = {})],
+    [
+      "lists a failed check",
+      "declined",
+      (r) => r.scenarioFailures.push("ledgers_disagree"),
+    ],
+    [
+      "does not say whether checks failed",
+      "duplicate_callback",
+      (r) => delete r.scenarioFailures,
+    ],
+    ["never finished", "declined", (r) => (r.finishedAt = null)],
+    ["has no steps", "timeout", (r) => (r.steps = [])],
+    [
+      "failed at another step than the refused charge",
+      "declined",
+      (r) => (r.steps[0].status = "failed"),
+    ],
+    [
+      "failed to capture without being the declined one",
+      "timeout",
+      (r) => (captureStep(r).status = "failed"),
+    ],
+    [
+      "failed to capture without being the declined one",
+      "success",
+      (r) => (captureStep(r).status = "failed"),
+    ],
+  ])("refuses the set when a run %s (%s)", (_label, name, edit) => {
+    const code = "stage_receipt_run_not_successful";
+    expectSetRefused(loadEdited(name, edit), [code], { [name]: [code] });
+  });
+
+  it.each(["success", "Declined", "", null, 1])(
+    "refuses a receipt that names the scenario %j",
+    (value) => {
+      expectSetRefused(
+        loadEdited("declined", (r) => (r.scenario = value)),
+        ["stage_receipt_scenario_unknown"],
+      );
+    },
+  );
+
+  /** Evaluator paths a scenario receipt must hold itself. */
+  const NEEDED = [
+    ...["orderId", "paymentId", "paymentMethodId", "cardLast4", "currency"].map(
+      (field) => `productOrder.${field}`,
+    ),
+    ...["amountMinor", "amountTwd", "captureIdempotencyKey"].map(
+      (field) => `productOrder.${field}`,
+    ),
+    ...[
+      "mode",
+      "fabricatedCallbackUsed",
+      "verifiedByProductController",
+      "forwardedControllerHttpStatus",
+      "diagDecryptOk",
+      "diagMerchantIdMatches",
+      "merchantMemberIdMatches",
+      "replayCount",
+      "bindingCallbackReplayIdempotent",
+      "pspTokensRowCountAfterReplay",
+      "captureReplayZeroExtraPspCalls",
+    ].map((field) => `callbackDelivery.${field}`),
+    ...["status", "merchantTradeNo_sha12", "attemptCount", "readbackCount"].map(
+      (field) => `paymentOutcome.${field}`,
+    ),
+    ...[
+      "orderId",
+      "paymentId",
+      "status",
+      "amountMinor",
+      "rowCount",
+      "idempotencyKey",
+      "idempotencyOutcome",
+    ].map((field) => `dualLedger.chargeRecord.${field}`),
+    ...["orderId", "paymentId", "status", "amountMinor", "rowCount"].map(
+      (field) => `dualLedger.billingPayment.${field}`,
+    ),
+    ...["orderId", "verified"].map(
+      (field) => `dualLedger.electronicReceipt.${field}`,
+    ),
+  ];
+  /** `null` is an answer without a capture and a gap with one. */
+  const CAPTURE_REFERENCES = [
+    "paymentOutcome.providerCaptureRef_sha12",
+    "paymentOutcome.tradeNo_sha12",
+    "dualLedger.chargeRecord.providerCaptureRef_sha12",
+    "dualLedger.billingPayment.providerPaymentRef_sha12",
+  ];
+  const DOWNLOADED = [
+    "dualLedger.electronicReceipt.receiptHtmlContainsMaskedCard",
+    "dualLedger.electronicReceipt.receiptPdfMagicHeader",
+  ];
+
+  function gapsAfter(name: StageScenario, field: string, value: unknown) {
+    const receipt = readSet(recordedRun)[name];
+    const segments = field.split(".");
+    const leaf = segments.pop()!;
+    const parent = segments.reduce<Json>((node, key) => node[key], receipt);
+    if (value === undefined) delete parent[leaf];
+    else parent[leaf] = value;
+    const result = loadPath(writeEvidence(receipt));
+    expectNothingAccepted(result);
+    const listed = result.items.scenarios[name].codes.filter((code) =>
+      code.startsWith("stage_receipt_field_missing:"),
+    );
+    for (const code of listed) {
+      expect(result.gates.payment_recovery_reconciliation.codes).toContain(
+        code,
+      );
+      expect(result.missingEvidence).toContain(code);
+    }
+    return listed;
+  }
+  let recordedRun: string;
+  beforeAll(() => {
+    recordedRun = recordRun();
+  });
+
+  it.each(STAGE_SCENARIOS)(
+    "lists each field %s lacks by its path and fills none in",
+    (name) => {
+      const captured = name !== "declined";
+      for (const field of NEEDED) {
+        for (const absent of [null, undefined]) {
+          expect(gapsAfter(name, field, absent)).toEqual([setGap(name, field)]);
+        }
+      }
+      for (const field of CAPTURE_REFERENCES) {
+        expect(gapsAfter(name, field, undefined)).toEqual([
+          setGap(name, field),
+        ]);
+        expect(gapsAfter(name, field, null)).toEqual(
+          captured ? [setGap(name, field)] : [],
+        );
+      }
+      for (const field of DOWNLOADED) {
+        expect(gapsAfter(name, field, undefined)).toEqual(
+          captured ? [setGap(name, field)] : [],
+        );
+      }
+      const outcome = (field: string) => `paymentOutcome.${field}`;
+      expect(gapsAfter(name, outcome("nextOperation"), null)).toEqual([]);
+      expect(gapsAfter(name, outcome("nextOperation"), undefined)).toEqual([
+        setGap(name, outcome("nextOperation")),
+      ]);
+      expect(gapsAfter(name, outcome("errorCode"), null)).toEqual(
+        captured ? [] : [setGap(name, outcome("errorCode"))],
+      );
+      expect(gapsAfter(name, outcome("errorCode"), undefined)).toEqual([
+        setGap(name, outcome("errorCode")),
+      ]);
+    },
+    30_000,
+  );
+
+  it("lists the provider answer each scenario depends on", () => {
+    const amount = "calls.08_capture_with_card_id.totalAmount";
+    const listed = (name: Name, edit: (r: Json) => void) =>
+      loadEdited(name, edit).items.scenarios[name].codes;
+
+    for (const name of ["success", "duplicate_callback"] as const) {
+      expect(
+        listed(name, (r) => (r.calls[0].fields = { card_last4: "2222" })),
+      ).toContain(setGap(name, amount));
+    }
+    expect(listed("declined", (r) => (r.calls[0].rtnCode = null))).toContain(
+      setGap("declined", "calls.08_capture_with_card_id.rtnCode"),
+    );
+    expect(listed("timeout", (r) => (r.timeoutResolution = null))).toEqual(
+      expect.arrayContaining([
+        "timeout_resolution_missing",
+        setGap("timeout", "timeoutResolution"),
+      ]),
+    );
+  });
+
+  it("decides gaps from the fields, not from what the receipt says it lacks", () => {
+    // The recorder still asks for TotalAmount; the evaluator reads TradeAmt.
+    expect(readSet(recordedRun).duplicate_callback.missingFields).toEqual([
+      "calls.08_capture_with_card_id.totalAmount",
+    ]);
+    const result = loadEdited("timeout", (r) => {
+      r.missingFields = [];
+      delete r.productOrder.currency;
+    });
+    expect(result.items.scenarios.timeout.status).toBe("rejected");
+    expect(result.items.scenarios.timeout.codes).toContain(
+      setGap("timeout", "productOrder.currency"),
+    );
+    expect(result.items.scenarios.duplicate_callback).toEqual(
+      judged("duplicate_callback"),
+    );
+  });
+
+  it("rejects one scenario without touching the others", () => {
+    const result = loadEdited("declined", (r) => {
+      r.dualLedger.billingPayment.amountMinor = 8400;
+    });
+    expect(result.items.scenarios.declined.status).toBe("rejected");
+    expect(result.items.scenarios.declined.codes).toContain(
+      "ledger_amount_mismatch",
+    );
+    for (const name of ["success", "timeout", "duplicate_callback"] as const) {
+      expect(result.items.scenarios[name]).toEqual(judged(name));
+    }
+  });
+
+  it("scans the parts the evaluator does not read in every receipt", () => {
+    const planted = "4000 0000 0000 0002";
+    for (const name of NAMES) {
+      const result = loadEdited(
+        name,
+        (r) => (r.productFindings = [{ symptom: planted }]),
+      );
+      expectNothingAccepted(result);
+      expect(result.rejectionCodes).toContain("deidentification_leak_detected");
+      for (const key of KEYS) {
+        expect(result.gates[key].status).toBe("rejected");
+      }
+      expect(JSON.stringify(result)).not.toContain(planted);
+    }
+  });
+
+  it("refuses a directory it cannot read as one run", () => {
+    const empty = newDirectory();
+    writeFileSync(path.join(empty, "run-status.json"), "{}");
+    const nothing = loadPath(empty);
+    expectNothingAccepted(nothing);
+    expect(nothing.state).toBe("missing_input");
+    expect(nothing.inputCodes).toEqual(["evidence_file_not_found"]);
+
+    const marker = "do-not-echo-this-text";
+    for (const [add, code] of [
+      [
+        (file: string) => writeFileSync(file, `${marker} {`),
+        "evidence_json_invalid",
+      ],
+      [
+        (file: string) => writeFileSync(file, JSON.stringify({ marker })),
+        "stage_receipt_unrecognized",
+      ],
+      [(file: string) => mkdirSync(file), "evidence_file_unreadable"],
+    ] as const) {
+      const directory = recordRun();
+      add(path.join(directory, "evidence-other.json"));
+      const result = loadPath(directory);
+      expectNothingAccepted(result);
+      expect(result.state).toBe("rejected");
+      expect(result.inputCodes).toEqual([code]);
+      for (const name of NAMES) {
+        expect(result.items.scenarios[name]).toEqual(missing(name));
+      }
+      expect(JSON.stringify(result)).not.toContain(marker);
+    }
+  });
+
+  it("prints each scenario with its own codes at the acceptance entry", () => {
+    const directory = recordRun();
+    const child = runAcceptanceEntry(directory);
+
+    expect(child.status).toBe(1);
+    const report = JSON.parse(child.stdout) as Json;
+    expect(report).toMatchObject({
+      errors: [],
+      stats: { expected: 0, skipped: 0, unexpected: 4 },
+    });
+    const messages: string[] = report.suites
+      .flatMap((suite: Json) => suite.suites)
+      .flatMap((suite: Json) => suite.specs)
+      .map((spec: Json) => spec.tests[0].results[0].error.message);
+    const payment = messages.find((message) =>
+      message.includes("payment_recovery_reconciliation: rejected"),
+    );
+    const lines = NAMES.flatMap((name) => [
+      `  * scenario ${name}: ${judged(name).status}`,
+      ...judged(name).codes.map((code) => `      - ${code}`),
+    ]);
+    expect(payment).toContain(lines.join("\n"));
+    for (const receipt of Object.values(readSet(directory))) {
+      for (const value of [
+        directory,
+        CANDIDATE_SHA,
+        RUN_ID,
+        receipt.productOrder.orderId,
+        receipt.environment.merchantMemberId_sha12,
+      ]) {
+        expect(`${child.stdout}\n${child.stderr}`).not.toContain(value);
+      }
+    }
+  }, 120_000);
 });

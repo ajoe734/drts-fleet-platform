@@ -134,6 +134,85 @@ function enterprisePortalSteps(): JourneyStepReceipt[] {
       step: "2b",
       path: "/login",
       status: 200,
+      outcome: "shared_tenant_member_password_login",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2b.png",
+    },
+    {
+      step: "2c",
+      path: "/account/security/totp",
+      status: 201,
+      outcome: "totp_enrolled_confirmed_and_recovery_codes_issued",
+      screenshot: null,
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+    {
+      step: "2d",
+      path: "/account/security",
+      status: 200,
+      outcome: "session_inventory_verified_and_signed_out",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2d.png",
+    },
+    {
+      step: "2d2",
+      path: "/login",
+      status: 401,
+      outcome: "enrolled_second_factor_is_required",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2d2.png",
+    },
+    {
+      step: "2e",
+      path: "/login",
+      status: 200,
+      outcome: "password_and_totp_login",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2e.png",
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+    {
+      step: "2e2",
+      path: "/account/security",
+      status: 200,
+      outcome: "session_inventory_verified_and_signed_out",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2e2.png",
+    },
+    {
+      step: "2f",
+      path: "/reset-password?token=[REDACTED_TOKEN]",
+      status: 201,
+      outcome: "shared_tenant_password_reset_confirmed_on_tenant_portal",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2f.png",
+    },
+    {
+      step: "2f2",
+      path: "/login",
+      status: 401,
+      outcome: "replaced_password_rejected_with_a_valid_code",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2f2.png",
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+    {
+      step: "2g",
+      path: "/login",
+      status: 200,
+      outcome: "reauthenticated_with_new_password_and_totp",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2g.png",
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+  ];
+}
+
+function legacySixStepEnterprisePortalSteps(): JourneyStepReceipt[] {
+  return [
+    {
+      step: "2a",
+      path: "/ -> /login",
+      status: 200,
+      outcome: "auth_required_gate_navigated_to_login",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2a.png",
+    },
+    {
+      step: "2b",
+      path: "/login",
+      status: 200,
       outcome: "shared_tenant_member_password_and_totp_login",
       screenshot: ".artifacts/shared-dev-password-journey/screenshots/2b.png",
       totpSource: SIMULATED_TOTP_LABEL,
@@ -166,6 +245,57 @@ function enterprisePortalSteps(): JourneyStepReceipt[] {
       status: 200,
       outcome: "reauthenticated_with_new_password_and_totp",
       screenshot: ".artifacts/shared-dev-password-journey/screenshots/2e.png",
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+  ];
+}
+
+function unmerged51703659526EnterprisePortalSteps(): JourneyStepReceipt[] {
+  return [
+    ...legacySixStepEnterprisePortalSteps(),
+    {
+      step: "2f",
+      path: "/account/security",
+      status: 200,
+      outcome: "session_inventory_verified_and_signed_out",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2f.png",
+    },
+    {
+      step: "2g",
+      path: "/login",
+      status: 200,
+      outcome:
+        "password_only_login_after_recovery_code_removed_the_tenant_totp",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2g.png",
+    },
+    {
+      step: "2h",
+      path: "/account/security/totp",
+      status: 201,
+      outcome: "totp_enrolled_on_enterprise_page_and_recovery_codes_issued",
+      screenshot: null,
+      totpSource: SIMULATED_TOTP_LABEL,
+    },
+    {
+      step: "2i",
+      path: "/account/security",
+      status: 200,
+      outcome: "session_inventory_verified_and_signed_out",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2i.png",
+    },
+    {
+      step: "2i2",
+      path: "/login",
+      status: 401,
+      outcome: "enrolled_second_factor_is_required",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2i2.png",
+    },
+    {
+      step: "2j",
+      path: "/login",
+      status: 200,
+      outcome: "password_and_enterprise_enrolled_totp_login",
+      screenshot: ".artifacts/shared-dev-password-journey/screenshots/2j.png",
       totpSource: SIMULATED_TOTP_LABEL,
     },
   ];
@@ -817,12 +947,54 @@ describe("reconcileEntryReceipt — guard-by-guard negative matrix (F3)", () => 
       expectedReason: /missing required login step\(s\): 1e/i,
     },
     {
-      label: "enterprise login step 2b present with wrong outcome",
+      label:
+        "enterprise login step 2b present with wrong outcome (old combined login)",
       portal: "enterprise-dispatch-web",
       step: "2b",
-      patch: { outcome: "initial_password_login" },
+      patch: { outcome: "shared_tenant_member_password_and_totp_login" },
       field: "missingLoginSteps" as const,
       expectedReason: /missing required login step\(s\): 2b/i,
+    },
+    {
+      label: "enterprise login step 2d2 present with wrong HTTP status (200)",
+      portal: "enterprise-dispatch-web",
+      step: "2d2",
+      patch: { status: 200 },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 2d2/i,
+    },
+    {
+      label: "enterprise login step 2f2 present with wrong outcome",
+      portal: "enterprise-dispatch-web",
+      step: "2f2",
+      patch: { outcome: "unexpected_outcome" },
+      field: "missingLoginSteps" as const,
+      expectedReason: /missing required login step\(s\): 2f2/i,
+    },
+    {
+      label:
+        "enterprise TOTP enrollment step 2c present with wrong HTTP status (200)",
+      portal: "enterprise-dispatch-web",
+      step: "2c",
+      patch: { status: 200 },
+      field: "missingOtherSteps" as const,
+      expectedReason: /missing required lifecycle step\(s\): 2c/i,
+    },
+    {
+      label: "enterprise TOTP enrollment step 2c present with wrong outcome",
+      portal: "enterprise-dispatch-web",
+      step: "2c",
+      patch: { outcome: "session_inventory_verified_and_signed_out" },
+      field: "missingOtherSteps" as const,
+      expectedReason: /missing required lifecycle step\(s\): 2c/i,
+    },
+    {
+      label: "enterprise reset step 2f present with wrong outcome",
+      portal: "enterprise-dispatch-web",
+      step: "2f",
+      patch: { outcome: "password_reset_confirmed" },
+      field: "missingOtherSteps" as const,
+      expectedReason: /missing required lifecycle step\(s\): 2f/i,
     },
     {
       label: "agency login step 3d2 present with wrong HTTP status (200)",
@@ -970,6 +1142,8 @@ describe("reconcileEntryReceipt — guard-by-guard negative matrix (F3)", () => 
     ["tenant-console-web", "1f"],
     ["enterprise-dispatch-web", "2c"],
     ["enterprise-dispatch-web", "2d"],
+    ["enterprise-dispatch-web", "2e2"],
+    ["enterprise-dispatch-web", "2f"],
   ])(
     "rejects missing required non-login lifecycle step on %s (%s)",
     (portal, omittedStep) => {
@@ -1093,5 +1267,111 @@ describe("reconcileEntryReceipt — guard-by-guard negative matrix (F3)", () => 
     expect(() =>
       reconcileEntryReceipt(jwtReceipt, { expectedSha: VALID_SHA }),
     ).toThrow(/JWT bearer token/);
+  });
+});
+
+describe("reconcileEntryReceipt — merged 10-step enterprise journey rules (SR-LIVE-ENTRY-001-DEV-3)", () => {
+  it("rejects a legacy 6-step enterprise receipt and lists all missing merged steps", () => {
+    const receipt = validReceipt();
+    receipt.portals = receipt.portals.map((entry) =>
+      entry.portal === "enterprise-dispatch-web"
+        ? { ...entry, steps: legacySixStepEnterprisePortalSteps() }
+        : entry,
+    );
+
+    const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+    const enterprise = report.portals.find(
+      (p) => p.portal === "enterprise-dispatch-web",
+    );
+
+    expect(report.receiptCheckStatus).toBe("failed");
+    expect(enterprise?.status).toBe("failed");
+    expect(enterprise?.missingLoginSteps).toEqual([
+      "2b",
+      "2d2",
+      "2e",
+      "2f2",
+      "2g",
+    ]);
+    expect(enterprise?.missingOtherSteps).toEqual(["2c", "2d", "2e2", "2f"]);
+    expect(enterprise?.reasons.join(" ")).toContain("2b, 2d2, 2e, 2f2, 2g");
+    expect(enterprise?.reasons.join(" ")).toContain("2c, 2d, 2e2, 2f");
+    expect(report.acceptanceItems.legitimate_role_accounts.status).toBe(
+      "missing",
+    );
+  });
+
+  it("rejects a merged-format enterprise receipt missing enterprise own TOTP enrollment step 2c", () => {
+    const receipt = validReceipt();
+    receipt.portals = receipt.portals.map((entry) =>
+      entry.portal === "enterprise-dispatch-web"
+        ? {
+            ...entry,
+            steps: entry.steps.filter((s) => s.step !== "2c"),
+          }
+        : entry,
+    );
+
+    const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+    const enterprise = report.portals.find(
+      (p) => p.portal === "enterprise-dispatch-web",
+    );
+
+    expect(report.receiptCheckStatus).toBe("failed");
+    expect(enterprise?.status).toBe("failed");
+    expect(enterprise?.missingOtherSteps).toEqual(["2c"]);
+    expect(enterprise?.reasons.join(" ")).toMatch(
+      /missing required lifecycle step\(s\): 2c/,
+    );
+  });
+
+  it("rejects an unmerged run 51703659526 shaped enterprise receipt (12 steps 2a..2j) with no compatibility fallback", () => {
+    const receipt = validReceipt();
+    receipt.portals = receipt.portals.map((entry) =>
+      entry.portal === "enterprise-dispatch-web"
+        ? { ...entry, steps: unmerged51703659526EnterprisePortalSteps() }
+        : entry,
+    );
+
+    const report = reconcileEntryReceipt(receipt, { expectedSha: VALID_SHA });
+    const enterprise = report.portals.find(
+      (p) => p.portal === "enterprise-dispatch-web",
+    );
+
+    expect(report.receiptCheckStatus).toBe("failed");
+    expect(enterprise?.status).toBe("failed");
+    expect(enterprise?.missingLoginSteps).toEqual([
+      "2b",
+      "2d2",
+      "2e",
+      "2f2",
+      "2g",
+    ]);
+    expect(enterprise?.missingOtherSteps).toEqual(["2c", "2d", "2e2", "2f"]);
+    expect(report.portals.filter((p) => p.status === "passed")).toHaveLength(3);
+  });
+
+  it("updates enterprise caveats so invitation/password setup remain shared while TOTP enrollment is enterprise-owned", () => {
+    const report = reconcileEntryReceipt(validReceipt(), {
+      expectedSha: VALID_SHA,
+    });
+    const enterprise = report.portals.find(
+      (p) => p.portal === "enterprise-dispatch-web",
+    );
+    const portalCaveat = enterprise?.caveats.join(" ") ?? "";
+    const topCaveat = report.caveats.enterpriseSharedInvitation.note;
+    const roleGapText =
+      report.acceptanceItems.legitimate_role_accounts.missingGaps.join(" ");
+
+    for (const text of [portalCaveat, topCaveat, roleGapText]) {
+      expect(text).not.toMatch(/no separate.*TOTP enrollment/i);
+      expect(text).not.toMatch(/password setup,\s*and TOTP enrollment/i);
+      expect(text).not.toMatch(/invitation\/password\/TOTP enrollment/i);
+      expect(text).toMatch(/invitation/i);
+      expect(text).toMatch(/password/i);
+      expect(text).toMatch(
+        /(?:enrolls.*TOTP|TOTP enrollment).*enterprise-dispatch-web/i,
+      );
+    }
   });
 });

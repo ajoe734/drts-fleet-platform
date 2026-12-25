@@ -521,6 +521,8 @@ const BOOKING_RULES: Record<
   },
 };
 
+const ORDINARY_TAXI_RESERVATION_CONFIRMATION_WINDOW_MINUTES = 30;
+
 type ReferralBookingOptions = {
   required?: boolean;
   isImmediateReferral?: boolean;
@@ -3163,6 +3165,7 @@ export class OwnedMobilityService
     options: { preparedServiceBuckets?: Set<string> } = {},
   ) {
     if (!this.ownedMobilityRepository?.isEnabled()) return;
+    await Promise.all([...this.pendingWorkflowWrites]);
     const context =
       await this.ownedMobilityRepository.loadOrderActionContext(key);
     if (!context) {
@@ -8723,7 +8726,9 @@ export class OwnedMobilityService
       const traceLogs: DispatchTraceLogRecord[] = [];
       if (
         order.dispatchSemantics === "reservation" &&
-        ["requested", "redispatch_queue"].includes(order.reservationHoldStatus)
+        ["requested", "redispatch_queue", "exception_hold"].includes(
+          order.reservationHoldStatus,
+        )
       ) {
         this.transitionReservationHold(order, "released");
         order.reservationHoldExpiresAt = now;
@@ -14650,20 +14655,45 @@ export class OwnedMobilityService
     }
   }
 
+  private resolveConfirmationWindowMinutes(
+    order: OwnedOrderRecord,
+  ): number | null {
+    if (order.businessDispatchSubtype) {
+      return (
+        BOOKING_RULES[order.businessDispatchSubtype]
+          ?.confirmationWindowMinutes ?? null
+      );
+    }
+    if (
+      order.runtimeProfileCode === "ordinary_taxi" &&
+      order.serviceProductCode === "taxi_reservation"
+    ) {
+      return ORDINARY_TAXI_RESERVATION_CONFIRMATION_WINDOW_MINUTES;
+    }
+    return null;
+  }
+
   private isWithinConfirmationWindow(order: OwnedOrderRecord, now: string) {
     if (
       order.dispatchSemantics !== "reservation" ||
-      !order.businessDispatchSubtype ||
       !order.reservationWindowStart
     ) {
       return false;
     }
 
     const confirmationWindowMinutes =
-      BOOKING_RULES[order.businessDispatchSubtype].confirmationWindowMinutes;
+      this.resolveConfirmationWindowMinutes(order);
+    if (confirmationWindowMinutes === null) {
+      return false;
+    }
+
     const reservationStartMs = new Date(order.reservationWindowStart).getTime();
+    const nowMs = new Date(now).getTime();
+    if (!Number.isFinite(reservationStartMs) || !Number.isFinite(nowMs)) {
+      return false;
+    }
     const thresholdMs = reservationStartMs - confirmationWindowMinutes * 60_000;
-    return new Date(now).getTime() >= thresholdMs;
+    return nowMs >= thresholdMs;
   }
 
   private transitionReservationHold(
@@ -15354,10 +15384,30 @@ export class OwnedMobilityService
   ) {
     if (order.bookingQualification) {
       const qualification = order.bookingQualification;
+      const isRealtime =
+        order.dispatchSemantics === "realtime" &&
+        qualification.timingMode === "on_demand" &&
+        (order.timingMode === undefined || order.timingMode === "on_demand") &&
+        qualification.serviceProductCode === "taxi_realtime" &&
+        !order.reservationWindowStart &&
+        !order.reservationWindowEnd;
+      const reservationPickupAt =
+        order.reservationWindowStart ?? qualification.requestedAt;
+      const isReservation =
+        order.dispatchSemantics === "reservation" &&
+        qualification.timingMode === "scheduled" &&
+        (order.timingMode === undefined || order.timingMode === "scheduled") &&
+        qualification.serviceProductCode === "taxi_reservation" &&
+        Number.isFinite(Date.parse(qualification.requestedAt)) &&
+        Number.isFinite(Date.parse(reservationPickupAt)) &&
+        (!order.reservationWindowStart ||
+          Date.parse(order.reservationWindowStart) ===
+            Date.parse(qualification.requestedAt));
       if (
+        qualification.runtimeProfileCode !== "ordinary_taxi" ||
         order.runtimeProfileCode !== qualification.runtimeProfileCode ||
         order.serviceProductCode !== qualification.serviceProductCode ||
-        order.dispatchSemantics !== "realtime" ||
+        (!isRealtime && !isReservation) ||
         order.operatingAuthorizationId ||
         ["pickup", "dropoff"].some((stop) => {
           const key = stop as "pickup" | "dropoff";
@@ -15384,26 +15434,32 @@ export class OwnedMobilityService
           "VOICE_DISPATCH_POLICY_UNAVAILABLE",
           "Voice dispatch requires complete qualification services.",
         );
+      const serviceProductCode = qualification.serviceProductCode;
+      const expectedTiming = isReservation ? "reservation" : "realtime";
       this.serviceProductService.assertRuntimeProfileServiceProductActive(
-        "ordinary_taxi",
-        "taxi_realtime",
+        qualification.runtimeProfileCode,
+        serviceProductCode,
       );
       const product =
         this.serviceProductService.getRuntimeServiceProductByType(
-          "taxi_realtime",
+          serviceProductCode,
         );
-      if (!product?.active || product.timing !== "realtime")
+      if (!product?.active || product.timing !== expectedTiming)
         throw new ApiRequestError(
           409,
           "VOICE_PRODUCT_HANDOFF_REQUIRED",
-          "The immediate product is not active.",
+          isReservation
+            ? "The reservation product is not active."
+            : "The immediate product is not active.",
         );
       assertAutonomousServiceArea(
         this.serviceAreaService.evaluate({
-          serviceProductType: "taxi_realtime",
-          pickup: order.bookingQualification.pickup.address,
-          dropoff: order.bookingQualification.dropoff.address,
-          requestedAt: new Date().toISOString(),
+          serviceProductType: serviceProductCode,
+          pickup: qualification.pickup.address,
+          dropoff: qualification.dropoff.address,
+          requestedAt: isReservation
+            ? reservationPickupAt
+            : new Date().toISOString(),
         }),
       );
       // This synchronous preliminary filter evaluates location/capability.
@@ -15416,7 +15472,7 @@ export class OwnedMobilityService
             dispatchJobId,
             driverId,
             vehicleId,
-            serviceProductCode: "taxi_realtime",
+            serviceProductCode,
             bookingRequirements: order.bookingRequirements,
           },
           true,

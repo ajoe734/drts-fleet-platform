@@ -341,6 +341,31 @@ class BalanceTests(unittest.TestCase):
                 self.dispatch()
                 self.assertEqual(self.board, before)
 
+    def test_old_hold_with_a_superseded_helper_is_rechecked(self):
+        parent, helper = self.held()
+        helper.update(status="superseded")
+        helper.pop("resolved_parent_status"), helper.pop("resolved_parent_at")
+        self.dispatch(parent, helper)
+        self.assertEqual([row["status"] for row in self.board["tasks"]], ["in_progress", "superseded"])
+        self.assertEqual(self.dispatch(), [("HELD", "Codex")])
+
+    def test_recheck_waits_for_an_unfinished_helper_of_another_kind(self):
+        # The manual helper is finished, while a later helper still works on the same parent.
+        for case, changes, rechecked in (
+            ("working", {}, False), ("stuck", {"status": "blocked"}, False), ("closed", {"status": "superseded"}, True),
+            ("another_parent", {"helper_parent": "OTHER"}, True),
+            ("not_a_helper", {"task_class": "implementation"}, True),
+        ):
+            with self.subTest(case=case):
+                self.board["blockers"] = []
+                self.state.pop("deadlock_recovery", None)
+                parent, helper = self.held()
+                other = task("HELD-UNBLOCK-HISTORY-REPAIR", status="in_progress", owner="Gemini", task_class="unblock",
+                             helper_parent="HELD", helper_kind="history_repair")
+                self.dispatch(parent, helper, {**other, **changes})
+                self.assertEqual(self.board["tasks"][0]["status"], "in_progress" if rechecked else "blocked")
+                self.assertEqual("held_recheck_at" in self.state.get("deadlock_recovery", {}), rechecked)
+
     def test_board_refuses_a_recheck_when_the_blocker_changed(self):
         rows = self.held()
         original = self.command
@@ -353,6 +378,138 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(writer.call_count, 1)
         self.assertEqual(self.board["tasks"][0]["status"], "blocked")
         self.assertEqual(self.board["blockers"][0]["status"], "open")
+
+    def test_recheck_allows_archived_dependencies_and_keeps_unknown_or_open_blocked(self):
+        for case, archived, extra_tasks, resumed in (
+            ("archived_list", ["ARCHIVED-DEP"], [], True),
+            ("archived_dict", {"ARCHIVED-DEP": True}, [], True),
+            ("live_open_overrides_archive", ["ARCHIVED-DEP"],
+             [task("ARCHIVED-DEP", status="in_progress")], False),
+            ("unknown_not_archived", [], [], False),
+        ):
+            with self.subTest(case=case):
+                self.board["blockers"], self.state["workers"] = [], {}
+                self.state.pop("deadlock_recovery", None)
+                self.board["archived_task_ids"] = copy.deepcopy(archived)
+                dep_id = "UNKNOWN-DEP" if case == "unknown_not_archived" else "ARCHIVED-DEP"
+                parent, helper = self.held(depends_on=[dep_id])
+                self.dispatch(parent, helper, *extra_tasks)
+                row = self.board["tasks"][0]
+                if resumed:
+                    self.assertEqual((row["status"], row["owner"]), ("in_progress", "Codex"))
+                    self.assertEqual(self.dispatch(), [("HELD", "Codex")])
+                else:
+                    self.assertEqual(row["status"], "blocked")
+                    self.assertEqual(self.board["blockers"][0]["status"], "open")
+                    self.assertNotIn("held_recheck_at", self.state.get("deadlock_recovery", {}))
+
+    def test_recheck_skips_disabled_unconfigured_or_legacy_alias_owner_lanes(self):
+        base_agents = copy.deepcopy(self.config["agents"])
+        for case in ("disabled_lane", "disabled_lane_does_not_starve_other_owner",
+                     "unconfigured_owner", "legacy_alias_owner"):
+            with self.subTest(case=case):
+                self.board["blockers"], self.state["workers"] = [], {}
+                self.state.pop("deadlock_recovery", None)
+                self.config["agents"] = copy.deepcopy(base_agents)
+                self.config["ready_dispatcher"].pop("max_tasks_per_agent_by_lane", None)
+                if case == "disabled_lane":
+                    self.config["ready_dispatcher"]["max_tasks_per_agent_by_lane"] = {"codex": 0}
+                    self.dispatch(*self.held())
+                    self.assertEqual(self.board["tasks"][0]["status"], "blocked")
+                    self.assertEqual(self.board["blockers"][0]["status"], "open")
+                    self.assertNotIn("held_recheck_at", self.state.get("deadlock_recovery", {}))
+                elif case == "disabled_lane_does_not_starve_other_owner":
+                    self.config["ready_dispatcher"]["max_tasks_per_agent_by_lane"] = {"codex": 0}
+                    disabled_pair = self.held("HELD-CODEX", 200, owner="Codex")
+                    active_pair = self.held("HELD-CLAUDE", 100, owner="Claude")
+                    self.dispatch(*disabled_pair, *active_pair)
+                    statuses = {row["id"]: row["status"] for row in self.board["tasks"]}
+                    self.assertEqual((statuses["HELD-CODEX"], statuses["HELD-CLAUDE"]), ("blocked", "in_progress"))
+                elif case == "unconfigured_owner":
+                    self.dispatch(*self.held(owner="UnknownAgent"))
+                    self.assertEqual(self.board["tasks"][0]["status"], "blocked")
+                    self.assertEqual(self.board["blockers"][0]["status"], "open")
+                    self.assertNotIn("held_recheck_at", self.state.get("deadlock_recovery", {}))
+                elif case == "legacy_alias_owner":
+                    self.config["agents"]["oldlane"] = {
+                        "id": "oldlane", "display_name": "OldLane (legacy alias)", "provider": "oldlane",
+                    }
+                    self.dispatch(*self.held(owner="oldlane"))
+                    self.assertEqual(self.board["tasks"][0]["status"], "blocked")
+                    self.assertEqual(self.board["blockers"][0]["status"], "open")
+                    self.assertNotIn("held_recheck_at", self.state.get("deadlock_recovery", {}))
+
+    def test_recheck_orders_oldest_hold_by_utc_instant_across_offsets_and_subseconds(self):
+        for case, older_stamp, newer_stamp in (
+            ("timezone_offset", "2026-12-10T09:00:00+08:00", "2026-12-10T02:00:00Z"),
+            ("subseconds", "2026-12-10T00:00:00Z", "2026-12-10T00:00:00.500000Z"),
+        ):
+            with self.subTest(case=case):
+                self.board["blockers"], self.state["workers"] = [], {}
+                self.state.pop("deadlock_recovery", None)
+                older_parent, older_helper = self.held("OLDER", 200)
+                newer_parent, newer_helper = self.held("NEWER", 200)
+                self.board["blockers"][0]["created_at"] = older_stamp
+                older_helper["resolved_parent_at"] = older_stamp
+                self.board["blockers"][1]["created_at"] = newer_stamp
+                newer_helper["resolved_parent_at"] = newer_stamp
+                self.dispatch(newer_parent, newer_helper, older_parent, older_helper)
+                statuses = {row["id"]: row["status"] for row in self.board["tasks"]}
+                self.assertEqual((statuses["OLDER"], statuses["NEWER"]), ("in_progress", "blocked"))
+
+    def test_recheck_rejects_nonpositive_or_nonfinite_min_age_and_falls_back_on_malformed_config(self):
+        from control_plane.domain.dispatch_policy import claim_snapshot
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+        from control_plane.domain.unblock_resolution import HELD_RECHECK, held_recheck_due
+
+        # Part A: ai_status resume-blocked rejects non-positive / non-finite TASK_HELD_MIN_AGE_HOURS
+        for age_hours in (0.1, 100):
+            for bad_env in ("0", "-1", "nan", "-inf", "inf"):
+                with self.subTest(part="command", age_hours=age_hours, bad_env=bad_env):
+                    self.board["blockers"] = []
+                    parent, helper = self.held(age_hours=age_hours)
+                    self.board["tasks"] = [parent, helper]
+                    fp, _ = open_blocker_fingerprint(self.board["blockers"], parent["id"])
+                    result = self.command(
+                        self.config,
+                        "resume-blocked",
+                        [parent["id"], "in_progress", "recheck"],
+                        environ={
+                            "AI_NAME": "Supervisor",
+                            "TASK_RESUME_BASIS": HELD_RECHECK,
+                            "TASK_CLAIM_SNAPSHOT": claim_snapshot(parent),
+                            "TASK_HELD_BLOCKER": fp,
+                            "TASK_HELD_MIN_AGE_HOURS": bad_env,
+                        },
+                    )
+                    self.assertFalse(result.ok)
+                    self.assertEqual(self.board["tasks"][0]["status"], "blocked")
+                    self.assertEqual(self.board["blockers"][0]["status"], "open")
+
+        # Part B: held_recheck_due rejects invalid min_age_hours directly
+        self.board["blockers"] = []
+        parent, helper = self.held(age_hours=100)
+        self.board["tasks"] = [parent, helper]
+        now = datetime.now(timezone.utc)
+        for bad_age in (0, -1, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(part="domain", bad_age=bad_age):
+                self.assertFalse(held_recheck_due(self.board, parent, now=now, min_age_hours=bad_age))
+
+        # Part C: held_recheck_settings falls back safely on malformed config
+        for bad_cfg in (
+            {"min_age_hours": None, "interval_minutes": None},
+            {"min_age_hours": 0, "interval_minutes": -5},
+            {"min_age_hours": "bad", "interval_minutes": "nan"},
+            {"min_age_hours": True, "interval_minutes": False},
+        ):
+            with self.subTest(part="config", bad_cfg=bad_cfg):
+                self.board["blockers"] = []
+                self.state.pop("deadlock_recovery", None)
+                self.config["ready_dispatcher"]["held_recheck"] = dict(bad_cfg)
+                resolved = rt.held_recheck_settings(self.config)
+                self.assertEqual((resolved["min_age_hours"], resolved["interval_minutes"]), (72.0, 120.0))
+                self.dispatch(*self.held(age_hours=10))
+                self.assertEqual(self.board["tasks"][0]["status"], "blocked")
 
     def test_scope_guards_reject_conflicts_and_changed_blockers(self):
         path=self.scope_request()

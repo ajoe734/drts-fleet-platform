@@ -1,8 +1,9 @@
 """Be the isolated agent seat that the PBX calls, with the selected PJSUA2 UA.
 
-It rings when it is called. The line "answer" on stdin picks up and the end of stdin hangs up.
-Observations leave as JSON lines on stdout with CLOCK_MONOTONIC microseconds. It is a test
-endpoint, never a person.
+It rings when it is called. The line "answer" on stdin picks up, "play HZ MS" says a tone, and
+"hangup" or the end of stdin hangs up. With a directory it keeps all that it heard, from the
+start of its audio to the end of the call, as seat-heard.wav. Observations leave as JSON lines on
+stdout with CLOCK_MONOTONIC microseconds. It is a test endpoint, never a person.
 """
 
 import json
@@ -11,22 +12,87 @@ import queue
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import pjsua2 as pj
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sip-ua-spike"))
-from audio import RATE  # noqa: E402
+from audio import FRAME_BYTES, RATE, SILENCE, sha256, tone, write_wav  # noqa: E402
 from caller import UA_VERSION, Call, hang_up, wait  # noqa: E402
 
 # run-isolated.sh gives the PBX this contact. The caller UA has its own ports.
 HOST, SIP_PORT, RTP_PORT = "127.0.0.1", 15071, 16004
 
 
-def run(output):
-    def report(kind, **fields):
-        at_us = time.monotonic_ns() // 1000
-        print(json.dumps({"type": kind, "at_us": at_us, **fields}), file=output, flush=True)
+def now_us():
+    return time.monotonic_ns() // 1000
+
+
+class SeatPort(pj.AudioMediaPort):
+    """The seat's ear and mouth. PJSUA2 calls it every 20 ms from the media clock's thread."""
+
+    def __init__(self, report):
+        super().__init__()
+        self.report = report
+        self.heard = []
+        self.started_us = None
+        self.tones = deque()
+        self.playing = None
+        self.invalid_frame = False
+        profile = pj.MediaFormatAudio()
+        profile.init(pj.PJMEDIA_FORMAT_L16, RATE, 1, 20000, 16)
+        self.createPort("scenario-seat", profile)
+
+    def onFrameRequested(self, frame):
+        if frame.size != FRAME_BYTES:
+            self.invalid_frame = True
+            return
+        if self.playing is None and self.tones:
+            hz, ms = self.tones.popleft()
+            self.playing = [hz, now_us(), tone(hz), ms // 20]
+        pcm = SILENCE
+        if self.playing:
+            hz, started_us, pcm, left = self.playing
+            self.playing[3] = left = left - 1
+            if left == 0:
+                self.playing = None
+                self.report("played", now_us(), hz=hz, started_us=started_us)
+        frame.type = pj.PJMEDIA_FRAME_TYPE_AUDIO
+        frame.buf.assign_from_bytes(pcm)
+        frame.size = FRAME_BYTES
+
+    def onFrameReceived(self, frame):
+        self.started_us = self.started_us or now_us()
+        if frame.type != pj.PJMEDIA_FRAME_TYPE_AUDIO:
+            self.heard.append(SILENCE)  # Nothing arrived. Keep the time.
+            return
+        if frame.size != FRAME_BYTES:
+            self.invalid_frame = True
+            return
+        pcm = bytearray(FRAME_BYTES)
+        frame.buf.copy_to_bytearray(pcm)
+        self.heard.append(bytes(pcm))
+
+
+def run(output, directory):
+    reports = queue.SimpleQueue()
+
+    def report(kind, at_us=None, **fields):
+        reports.put({"type": kind, "at_us": at_us or now_us(), **fields})
+
+    def flush():
+        while not reports.empty():
+            print(json.dumps(reports.get()), file=output, flush=True)
+
+    def keep(port):
+        pcm = b"".join(list(port.heard))
+        path = directory / "seat-heard.wav"
+        write_wav(path, pcm)
+        report(
+            "recorded", started_us=port.started_us, path=str(path),
+            sha256=sha256(path.read_bytes()), duration_ms=len(pcm) // 16,
+        )
 
     class Seat(pj.Account):
         call = None
@@ -46,7 +112,7 @@ def run(output):
         commands.put("close")
 
     endpoint = pj.Endpoint()
-    seat = call = None
+    seat = call = port = media = None
     try:
         endpoint.libCreate()
         if endpoint.libVersion().full != UA_VERSION:
@@ -89,16 +155,34 @@ def run(output):
             if call and call.answered and not answered:
                 answered = True
                 report("answered")
+            if directory and call and call.audio_ready and not port and not call.ended:
+                port = SeatPort(report)
+                media = call.getAudioMedia(-1)
+                port.startTransmit(media)
+                media.startTransmit(port)
+            if port and port.invalid_frame:
+                raise ValueError("unexpected PCM callback frame size")
             if call and call.ended and not ended:
                 ended = True
+                if port:
+                    keep(port)
                 report("ended", status=call.status)
+            flush()
             if commands.empty():
                 continue
-            if commands.get() == "close":
+            command, *values = commands.get().split()
+            if command == "close":
                 break
-            picked_up = pj.CallOpParam()
-            picked_up.statusCode = pj.PJSIP_SC_OK
-            call.answer(picked_up)
+            if command == "answer":
+                picked_up = pj.CallOpParam()
+                picked_up.statusCode = pj.PJSIP_SC_OK
+                call.answer(picked_up)
+            elif command == "play" and port:
+                port.tones.append(tuple(int(value) for value in values))
+            elif command == "hangup" and call and call.isActive():
+                hang_up(endpoint, call)
+            else:
+                raise ValueError(f"cannot {command} now")
     except Exception as error:
         # The traceback's frames hold the call. A Call that outlives libDestroy aborts.
         raise error.with_traceback(None)
@@ -108,7 +192,7 @@ def run(output):
                 hang_up(endpoint, call)
                 wait(endpoint, lambda: call.ended, "cleanup", 2)
         finally:
-            call = None
+            media = port = call = None
             if seat is not None:
                 seat.call = None
                 seat.shutdown()
@@ -121,7 +205,7 @@ if __name__ == "__main__":
     observations = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     try:
-        run(observations)
+        run(observations, Path(sys.argv[1]) if len(sys.argv) > 1 else None)
     except ValueError as error:
         sys.exit(str(error))
     except pj.Error:
