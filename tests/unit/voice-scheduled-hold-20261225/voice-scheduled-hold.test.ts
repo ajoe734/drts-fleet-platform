@@ -299,6 +299,68 @@ describe("DEV-FIX-2F622F45761AA8DE: shared voice reservation window & hold pure 
       reservationHoldExpiresAt: releasedAt,
     });
 
+    // Dispatched on_demand -> scheduled gets a released hold (never none or requested)
+    expect(
+      resolveVoiceReservationHold({
+        timingMode: "scheduled",
+        reservationWindowStart: newStart,
+        reservationWindowEnd: newEnd,
+        existing: {
+          reservationHoldStatus: "none",
+          reservationHoldId: null,
+          reservationHoldExpiresAt: null,
+        },
+        dispatched: true,
+        timingChanged: true,
+        createHoldId: () => "hold-dispatched-1",
+        releasedAt,
+      }),
+    ).toEqual({
+      reservationHoldStatus: "released",
+      reservationHoldId: "hold-dispatched-1",
+      reservationHoldExpiresAt: releasedAt,
+    });
+
+    // Dispatched on_demand staying on_demand remains none/null/null
+    expect(
+      resolveVoiceReservationHold({
+        timingMode: "on_demand",
+        reservationWindowStart: null,
+        reservationWindowEnd: null,
+        existing: {
+          reservationHoldStatus: "none",
+          reservationHoldId: null,
+          reservationHoldExpiresAt: null,
+        },
+        dispatched: true,
+        timingChanged: false,
+      }),
+    ).toEqual({
+      reservationHoldStatus: "none",
+      reservationHoldId: null,
+      reservationHoldExpiresAt: null,
+    });
+
+    // Dispatched scheduled (released) -> on_demand preserves released hold metadata
+    expect(
+      resolveVoiceReservationHold({
+        timingMode: "on_demand",
+        reservationWindowStart: null,
+        reservationWindowEnd: null,
+        existing: {
+          reservationHoldStatus: "released",
+          reservationHoldId: "hold-2",
+          reservationHoldExpiresAt: releasedAt,
+        },
+        dispatched: true,
+        timingChanged: true,
+      }),
+    ).toEqual({
+      reservationHoldStatus: "released",
+      reservationHoldId: "hold-2",
+      reservationHoldExpiresAt: releasedAt,
+    });
+
     // Falls back to reservationWindowStart when reservationWindowEnd is null
     expect(
       resolveVoiceReservationHold({
@@ -1191,6 +1253,48 @@ describe("DEV-FIX-2F622F45761AA8DE: OwnedMobilityService dispatch & cancel on vo
       expect(cancelled.reservationHoldStatus).toBe("released");
       await expect(async () =>
         svc.dispatchOrder(prepared.orderId, { mode: "auto" }),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+    } finally {
+      await svc.onModuleDestroy();
+    }
+  });
+
+  it("releases exception_hold on cancel, removes exception_hold_queue classification, and rejects redispatch", async () => {
+    const svc = makeOwnedMobility(false);
+    const prepared = prepareScheduledVoiceOrder(10 * 60_000, "cancel_ex_hold");
+    (svc as unknown as { orders: OwnedOrderRecord[] }).orders = [prepared];
+    try {
+      await svc.dispatchOrder(prepared.orderId, { mode: "auto" });
+      const held = svc.getOrder(prepared.orderId);
+      expect(held.status).toBe("exception_hold");
+      expect(held.reservationHoldStatus).toBe("exception_hold");
+      expect(held.queueFamily).toBe("exception_hold_queue");
+
+      const cancelled = (await svc.cancelOwnedOrder(prepared.orderId, {
+        reason: "passenger cancelled in exception_hold",
+      })) as OwnedOrderRecord;
+      expect(cancelled.status).toBe("cancelled");
+      expect(cancelled.reservationHoldStatus).toBe("released");
+      expect(cancelled.queueFamily).not.toBe("exception_hold_queue");
+      expect(cancelled.queueFamily).toBeNull();
+      expect(svc.listDispatchTrace(prepared.orderId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventType: "reservation.hold.released",
+            details: expect.objectContaining({
+              reservationHoldId: prepared.reservationHoldId,
+              reason: "order_cancelled",
+            }),
+          }),
+        ]),
+      );
+      await expect(async () =>
+        svc.dispatchOrder(prepared.orderId, { mode: "auto" }),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+      await expect(async () =>
+        svc.redispatchOrder(prepared.orderId, {
+          reasonCode: "retry_after_cancel",
+        }),
       ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
     } finally {
       await svc.onModuleDestroy();

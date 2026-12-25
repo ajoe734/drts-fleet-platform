@@ -888,6 +888,18 @@ function isJourneyUnderway(order: OwnedOrderRecord) {
 function rejectUnchangeableOrder(
   order: OwnedOrderRecord,
 ): UnderwayOrClosedRejection | null {
+  if (
+    order.status === "exception_hold" ||
+    order.reservationHoldStatus === "exception_hold"
+  ) {
+    return {
+      ok: false,
+      errorCode: "ORDER_VERSION_CHANGED",
+      message:
+        "訂單目前在調度異常保留中，原單保留，無法直接修改，請轉人工協助。",
+      suggestedNextActions: ["request_handoff"],
+    };
+  }
   if (canPrepareVoiceChange(order)) return null;
   return isJourneyUnderway(order)
     ? {

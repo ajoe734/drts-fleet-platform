@@ -10675,4 +10675,52 @@ describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_t
       await service.onModuleDestroy();
     }
   });
+
+  it("releases reservationHoldStatus from exception_hold on cancel and clears exception_hold_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-cancel-exception-hold",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        queueFamily: "exception_hold_queue",
+      });
+
+      const cancelled = await service.cancelOwnedOrder(order.orderId, {
+        reason: "passenger cancelled exception_hold reservation",
+      });
+      expect(cancelled).toMatchObject({
+        status: "cancelled",
+        reservationHoldStatus: "released",
+      });
+      expect(cancelled.queueFamily).not.toBe("exception_hold_queue");
+      expect(service.listDispatchTrace(order.orderId)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventType: "reservation.hold.released",
+            details: expect.objectContaining({
+              reservationHoldId: order.reservationHoldId,
+              reason: "order_cancelled",
+            }),
+          }),
+        ]),
+      );
+      await expect(async () =>
+        service.dispatchOrder(order.orderId, { mode: "auto" }),
+      ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
 });

@@ -78,6 +78,9 @@ describe.skipIf(!connectionString)(
   "DEV-FIX-2F622F45761AA8DE: voice scheduled reservation hold on PostgreSQL",
   () => {
     let h: W7PgHarness;
+    let regSchemaReady = false;
+    const assignedVehicleLicenses = new Map<string, "taxi" | "multi_purpose_taxi">();
+    let licenseLookupPatched = false;
 
     beforeAll(async () => {
       h = await createW7PgHarness(connectionString!);
@@ -551,6 +554,137 @@ describe.skipIf(!connectionString)(
       return rows[0]!.record;
     }
 
+    async function bindCallRecording(session: SeededSession) {
+      await h.pool.query(
+        `UPDATE crm.phase1_call_sessions
+         SET record = record || $2::jsonb
+         WHERE call_id = $1`,
+        [
+          session.callId,
+          JSON.stringify({
+            recordingState: "bound",
+            recordingId: `rec-${session.callId}`,
+            recordingEvidenceRef: `chk-${session.callId}`,
+          }),
+        ],
+      );
+    }
+
+    async function assignTaxi(
+      orderId: string,
+      licenseType: "taxi" | "multi_purpose_taxi" = "taxi",
+    ) {
+      if (!regSchemaReady) {
+        await h.pool.query(
+          "CREATE SCHEMA IF NOT EXISTS reg; CREATE SCHEMA IF NOT EXISTS billing;",
+        );
+        await h.pool.query(
+          readFileSync(
+            new URL(
+              "../../../infra/migrations/V0012__phase1_remaining_runtime_snapshots.sql",
+              import.meta.url,
+            ),
+            "utf8",
+          ),
+        );
+        regSchemaReady = true;
+      }
+      const vehicleId = randomUUID();
+      const driverId = randomUUID();
+      await h.pool.query(
+        `INSERT INTO reg.phase1_registry_vehicles
+         (vehicle_id, plate_no, operating_area, dispatchable_flag, insurance_status, updated_at, record)
+         VALUES ($1, $3, 'test', true, 'valid', now(), $2::jsonb)`,
+        [
+          vehicleId,
+          JSON.stringify({ vehicleId, licenseType }),
+          `S-${vehicleId.slice(0, 8)}`,
+        ],
+      );
+      assignedVehicleLicenses.set(vehicleId, licenseType);
+      if (!licenseLookupPatched) {
+        const eligibility = (
+          h.domainPorts as unknown as {
+            domain: {
+              vehicleEligibility: {
+                regulatoryRegistryService: {
+                  getVehicleLicenseType?: (id: string) => string | null;
+                };
+              };
+            };
+          }
+        ).domain.vehicleEligibility;
+        const previousLookup =
+          eligibility.regulatoryRegistryService.getVehicleLicenseType?.bind(
+            eligibility.regulatoryRegistryService,
+          );
+        eligibility.regulatoryRegistryService.getVehicleLicenseType = (
+          id: string,
+        ) => assignedVehicleLicenses.get(id) ?? previousLookup?.(id) ?? null;
+        licenseLookupPatched = true;
+      }
+      return h.ordersRepo.withTransaction(async (tx) => {
+        const { order, assignment } =
+          await h.ordersRepo.loadOrderCancellationForUpdate(tx, orderId);
+        expect(assignment).toBeNull();
+        const bundle = await (
+          h.ownedMobility as unknown as {
+            buildDispatchAssignmentBundle: (
+              job: Record<string, unknown>,
+              order: OwnedOrderRecord,
+              vehicleId: string,
+              driverId: string,
+            ) => Promise<{
+              order: OwnedOrderRecord;
+              dispatchJob: unknown;
+              assignment: {
+                assignmentId: string;
+                acceptanceDeadline?: string | null;
+              };
+              task: { taskId: string };
+              dispatchAttempt: unknown;
+              traceLogs: unknown[];
+            }>;
+          }
+        ).buildDispatchAssignmentBundle(
+          {
+            dispatchJobId: randomUUID(),
+            orderId,
+            mode: "auto",
+            status: "matching",
+            createdAt: order.createdAt,
+            updatedAt: order.updatedAt,
+            latestEtaMinutes: null,
+          },
+          order,
+          vehicleId,
+          driverId,
+        );
+        await h.ordersRepo.persistOrderWorkflow(tx, {
+          orders: [bundle.order],
+          dispatchJobs: [bundle.dispatchJob as never],
+          dispatchAssignments: [bundle.assignment as never],
+          driverTasks: [bundle.task as never],
+          dispatchAttempts: [bundle.dispatchAttempt as never],
+          dispatchTraceLogs: bundle.traceLogs as never[],
+        });
+        const held = await h.ordersRepo.reserveDispatchResources(tx, {
+          orderId,
+          assignmentId: bundle.assignment.assignmentId,
+          driverId,
+          vehicleId,
+          expiresAt: bundle.assignment.acceptanceDeadline ?? null,
+        });
+        expect(held).toHaveLength(2);
+        return {
+          assignmentId: bundle.assignment.assignmentId,
+          taskId: bundle.task.taskId,
+          driverId,
+          vehicleId,
+        };
+      });
+    }
+
     async function createViaTool(
       session: SeededSession,
       timing: Extract<
@@ -911,23 +1045,20 @@ describe.skipIf(!connectionString)(
 
       // 4. Assigned scheduled reservation with released hold never reverts to requested on timing change
       const assignedSession = await h.seedSession();
+      await bindCallRecording(assignedSession);
       const pickupAt5 = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
       const { orderId: assignedId } = await createViaTool(assignedSession, {
         mode: "scheduled",
         pickup_at: pickupAt5,
         time_zone: "Asia/Taipei",
       });
+      const assignedRecord = await assignTaxi(assignedId);
       const beforeAssigned = await readRawOrder(assignedId);
-      await h.pool.query(
-        `UPDATE ops.phase1_owned_orders
-         SET status = 'assigned',
-             record = jsonb_set(
-               jsonb_set(record, '{status}', '"assigned"'),
-               '{reservationHoldStatus}', '"released"'
-             )
-         WHERE order_id = $1`,
-        [assignedId],
-      );
+      expect(beforeAssigned.status).toBe("assigned");
+      expect(beforeAssigned.reservationHoldStatus).toBe("released");
+      expect(beforeAssigned.reservationHoldId).toEqual(expect.any(String));
+
+      const movedPickupAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString();
       const assignedChange = await h.domainPorts.executeToolCall(
         {
           name: "prepare_booking_change",
@@ -936,7 +1067,7 @@ describe.skipIf(!connectionString)(
             changes: {
               timing: {
                 mode: "scheduled",
-                pickup_at: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+                pickup_at: movedPickupAt,
                 time_zone: "Asia/Taipei",
               },
             },
@@ -944,115 +1075,409 @@ describe.skipIf(!connectionString)(
         },
         await buildContext(assignedSession),
       );
-      if (assignedChange.outcome === "ok" && assignedChange.data.proposal_ref) {
-        await confirmProposal(
-          assignedSession,
-          requiredRef(assignedChange.data.proposal_ref),
-        );
-      }
+      expect(assignedChange.outcome, assignedChange.error_message).toBe("ok");
+      const { confirmed: assignedConfirmed } = await confirmProposal(
+        assignedSession,
+        requiredRef(assignedChange.data.proposal_ref),
+      );
+      expect(assignedConfirmed.outcome, assignedConfirmed.error_message).toBe(
+        "ok",
+      );
       const afterAssigned = await readRawOrder(assignedId);
+      expect(afterAssigned.status).toBe("assigned");
       expect(afterAssigned.reservationHoldStatus).toBe("released");
       expect(afterAssigned.reservationHoldId).toBe(
         beforeAssigned.reservationHoldId,
       );
+      expect(afterAssigned.reservationWindowStart).toBe(movedPickupAt);
+      expect(afterAssigned.reservationWindowEnd).toBe(
+        new Date(Date.parse(movedPickupAt) + 30 * 60_000).toISOString(),
+      );
+
+      // Driver rejection followed by no-supply redispatch moves hold to redispatch_queue
+      const rejectSvc = await makeDispatchInstance(assignedId, []);
+      try {
+        await rejectSvc.applyDriverRejection(assignedRecord.taskId, {
+          reasonCode: "too_far",
+        });
+        expect((await readRawOrder(assignedId)).reservationHoldStatus).toBe(
+          "released",
+        );
+      } finally {
+        await rejectSvc.onModuleDestroy();
+      }
+      const redispatchSvc = await makeDispatchInstance(assignedId, []);
+      try {
+        const res = await redispatchSvc.executeAutoDispatch(assignedId);
+        expect(res.status).toBe("no_supply");
+        expect(await readRawOrder(assignedId)).toMatchObject({
+          status: "redispatch_required",
+          reservationHoldStatus: "redispatch_queue",
+          reservationHoldId: beforeAssigned.reservationHoldId,
+        });
+      } finally {
+        await redispatchSvc.onModuleDestroy();
+      }
+    });
+
+    it("assigned on_demand changed to scheduled receives a released hold and supports both no-supply and with-supply redispatch after rejection", async () => {
+      // Sub-case 1a: no supply after rejection -> redispatch_queue (no INVALID_HOLD_TRANSITION)
+      const noSupplySession = await h.seedSession();
+      await bindCallRecording(noSupplySession);
+      const { orderId: noSupplyId } = await createViaTool(noSupplySession, {
+        mode: "on_demand",
+      });
+      const assigned1 = await assignTaxi(noSupplyId);
+      const before1 = await readRawOrder(noSupplyId);
+      expect(before1).toMatchObject({
+        status: "assigned",
+        dispatchSemantics: "realtime",
+        reservationHoldStatus: "none",
+        reservationHoldId: null,
+        reservationHoldExpiresAt: null,
+      });
+
+      const pickup1 = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+      const prep1 = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: noSupplyId,
+            changes: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: pickup1,
+                time_zone: "Asia/Taipei",
+              },
+            },
+          },
+        },
+        await buildContext(noSupplySession),
+      );
+      expect(prep1.outcome, prep1.error_message).toBe("ok");
+      const { confirmed: confirmed1 } = await confirmProposal(
+        noSupplySession,
+        requiredRef(prep1.data.proposal_ref),
+      );
+      expect(confirmed1.outcome, confirmed1.error_message).toBe("ok");
+
+      const after1 = await readRawOrder(noSupplyId);
+      expect(after1).toMatchObject({
+        status: "assigned",
+        dispatchSemantics: "reservation",
+        serviceProductCode: "taxi_reservation",
+        reservationHoldStatus: "released",
+        reservationWindowStart: pickup1,
+        reservationWindowEnd: new Date(
+          Date.parse(pickup1) + 30 * 60_000,
+        ).toISOString(),
+      });
+      expect(after1.reservationHoldId).toEqual(expect.any(String));
+      expect(after1.reservationHoldExpiresAt).toEqual(expect.any(String));
+
+      const reject1 = await makeDispatchInstance(noSupplyId, []);
+      try {
+        await reject1.applyDriverRejection(assigned1.taskId, {
+          reasonCode: "too_far",
+        });
+        expect(await readRawOrder(noSupplyId)).toMatchObject({
+          status: "redispatch_required",
+          reservationHoldStatus: "released",
+          reservationHoldId: after1.reservationHoldId,
+        });
+      } finally {
+        await reject1.onModuleDestroy();
+      }
+      const redispatch1 = await makeDispatchInstance(noSupplyId, []);
+      try {
+        const res1 = await redispatch1.executeAutoDispatch(noSupplyId);
+        expect(res1.status).toBe("no_supply");
+        expect(await readRawOrder(noSupplyId)).toMatchObject({
+          status: "redispatch_required",
+          reservationHoldStatus: "redispatch_queue",
+          reservationHoldId: after1.reservationHoldId,
+        });
+      } finally {
+        await redispatch1.onModuleDestroy();
+      }
+
+      // Sub-case 1b: eligible supply after rejection -> offered / assigned with released hold preserved
+      const supplySession = await h.seedSession();
+      await bindCallRecording(supplySession);
+      const { orderId: supplyId } = await createViaTool(supplySession, {
+        mode: "on_demand",
+      });
+      const assigned2 = await assignTaxi(supplyId);
+      const pickup2 = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+      const prep2 = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: supplyId,
+            changes: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: pickup2,
+                time_zone: "Asia/Taipei",
+              },
+            },
+          },
+        },
+        await buildContext(supplySession),
+      );
+      expect(prep2.outcome, prep2.error_message).toBe("ok");
+      const { confirmed: confirmed2 } = await confirmProposal(
+        supplySession,
+        requiredRef(prep2.data.proposal_ref),
+      );
+      expect(confirmed2.outcome, confirmed2.error_message).toBe("ok");
+
+      const after2 = await readRawOrder(supplyId);
+      expect(after2.reservationHoldStatus).toBe("released");
+      expect(after2.reservationHoldId).toEqual(expect.any(String));
+
+      const reject2 = await makeDispatchInstance(supplyId, []);
+      try {
+        await reject2.applyDriverRejection(assigned2.taskId, {
+          reasonCode: "too_far",
+        });
+      } finally {
+        await reject2.onModuleDestroy();
+      }
+      const replacementCandidate: Candidate = {
+        driverId: `drv-pg-repl-${randomUUID().slice(0, 8)}`,
+        vehicleId: `veh-pg-repl-${randomUUID().slice(0, 8)}`,
+        etaMinutes: 5,
+        operatingArea: "taipei",
+        serviceBuckets: ["standard_taxi"],
+      };
+      const redispatch2 = await makeQualifiedDispatchInstance(
+        supplyId,
+        [replacementCandidate],
+        { enableTaxiReservation: true },
+      );
+      try {
+        const res2 = await redispatch2.executeAutoDispatch(supplyId);
+        expect(res2.status).toBe("offered");
+        expect(res2.driverId).toBe(replacementCandidate.driverId);
+        expect(await readRawOrder(supplyId)).toMatchObject({
+          status: "assigned",
+          reservationHoldStatus: "released",
+          reservationHoldId: after2.reservationHoldId,
+        });
+      } finally {
+        await redispatch2.onModuleDestroy();
+      }
+    });
+
+    it("rejects change_booking on exception_hold reservations with handoff while keeping ops resolution and cancellation intact", async () => {
+      const opsIdentity = {
+        actorId: "ops-1",
+        actorType: "ops_user",
+        roles: ["ops_user"],
+        roleFamilies: ["ops"],
+        scopes: [],
+        realm: "ops",
+        tenantId: null,
+      } as never;
+      const releaseCmd = {
+        resolution: "release_to_dispatch",
+        operatorId: "ops-1",
+        reason: "manual release after rejected change",
+        traceId: "trace-f2-release",
+      } as never;
+
+      // 1. Pre-confirmation rejection on exception_hold order + ops release -> assign
+      const session1 = await h.seedSession();
+      await bindCallRecording(session1);
+      const soonPickup1 = new Date(Date.now() + 10 * 60_000).toISOString();
+      const { orderId: id1 } = await createViaTool(session1, {
+        mode: "scheduled",
+        pickup_at: soonPickup1,
+        time_zone: "Asia/Taipei",
+      });
+      const holdSvc1 = await makeDispatchInstance(id1, []);
+      try {
+        await holdSvc1.executeAutoDispatch(id1);
+      } finally {
+        await holdSvc1.onModuleDestroy();
+      }
+      const held1 = await readRawOrder(id1);
+      expect(held1).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+      expect(held1.exceptionHold).not.toBeNull();
+
+      const rejectedPrep = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: id1,
+            changes: { timing: { mode: "on_demand" } },
+          },
+        },
+        await buildContext(session1),
+      );
+      expect(rejectedPrep.outcome).toBe("rejected");
+      expect(rejectedPrep.error_code).toBe("ORDER_VERSION_CHANGED");
+      expect(rejectedPrep.suggested_next_actions).toContain("request_handoff");
+      expect(await readRawOrder(id1)).toMatchObject({
+        status: "exception_hold",
+        dispatchSemantics: "reservation",
+        reservationHoldStatus: "exception_hold",
+        reservationHoldId: held1.reservationHoldId,
+      });
+
+      const opsCandidate: Candidate = {
+        driverId: `drv-pg-ops-${randomUUID().slice(0, 8)}`,
+        vehicleId: `veh-pg-ops-${randomUUID().slice(0, 8)}`,
+        etaMinutes: 5,
+        operatingArea: "taipei",
+        serviceBuckets: ["standard_taxi"],
+      };
+      const opsSvc = await makeQualifiedDispatchInstance(id1, [opsCandidate], {
+        enableTaxiReservation: true,
+      });
+      try {
+        const released = opsSvc.resolveExceptionHold(
+          id1,
+          releaseCmd,
+          opsIdentity,
+        );
+        expect(released).toMatchObject({
+          status: "ready_for_dispatch",
+          reservationHoldStatus: "requested",
+        });
+        const assigned = await opsSvc.executeAutoDispatch(id1);
+        expect(assigned.status).toBe("offered");
+        expect(await readRawOrder(id1)).toMatchObject({
+          status: "assigned",
+          reservationHoldStatus: "released",
+        });
+      } finally {
+        await opsSvc.onModuleDestroy();
+      }
+
+      // 2. Commit-time guard if order escalates to exception_hold after prepare_booking_change
+      const session2 = await h.seedSession();
+      await bindCallRecording(session2);
+      const soonPickup2 = new Date(Date.now() + 10 * 60_000).toISOString();
+      const { orderId: id2 } = await createViaTool(session2, {
+        mode: "scheduled",
+        pickup_at: soonPickup2,
+        time_zone: "Asia/Taipei",
+      });
+      const earlyPrep = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: id2,
+            changes: { timing: { mode: "on_demand" } },
+          },
+        },
+        await buildContext(session2),
+      );
+      expect(earlyPrep.outcome, earlyPrep.error_message).toBe("ok");
+
+      const holdSvc2 = await makeDispatchInstance(id2, []);
+      try {
+        await holdSvc2.executeAutoDispatch(id2);
+      } finally {
+        await holdSvc2.onModuleDestroy();
+      }
+      const { confirmed: rejectedConfirm } = await confirmProposal(
+        session2,
+        requiredRef(earlyPrep.data.proposal_ref),
+      );
+      expect(rejectedConfirm.outcome).toBe("rejected");
+      expect(rejectedConfirm.error_code).toBe("ORDER_VERSION_CHANGED");
+      expect(rejectedConfirm.suggested_next_actions).toContain(
+        "request_handoff",
+      );
+      expect(await readRawOrder(id2)).toMatchObject({
+        status: "exception_hold",
+        dispatchSemantics: "reservation",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      // 3. Cancelling exception_hold reservations (direct service + voice cancel) releases hold & leaves exception_hold_queue
+      const cancelDirectSvc = await makeDispatchInstance(id2, []);
+      try {
+        await cancelDirectSvc.cancelOwnedOrder(id2, {
+          reason: "caller cancelled in exception_hold",
+        });
+        expect(await readRawOrder(id2)).toMatchObject({
+          status: "cancelled",
+          reservationHoldStatus: "released",
+        });
+        expect(cancelDirectSvc.getOrder(id2).queueFamily).toBeNull();
+        await expect(async () =>
+          cancelDirectSvc.dispatchOrder(id2, { mode: "auto" }),
+        ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+        await expect(async () =>
+          cancelDirectSvc.redispatchOrder(id2, {
+            reasonCode: "retry_after_cancel",
+          }),
+        ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+      } finally {
+        await cancelDirectSvc.onModuleDestroy();
+      }
+
+      const session3 = await h.seedSession();
+      await bindCallRecording(session3);
+      const soonPickup3 = new Date(Date.now() + 10 * 60_000).toISOString();
+      const { orderId: id3 } = await createViaTool(session3, {
+        mode: "scheduled",
+        pickup_at: soonPickup3,
+        time_zone: "Asia/Taipei",
+      });
+      const holdSvc3 = await makeDispatchInstance(id3, []);
+      try {
+        await holdSvc3.executeAutoDispatch(id3);
+      } finally {
+        await holdSvc3.onModuleDestroy();
+      }
+      const cancelPrep = await h.domainPorts.executeToolCall(
+        {
+          name: "prepare_booking_cancellation",
+          args: { booking_ref: id3 },
+        },
+        await buildContext(session3),
+      );
+      expect(cancelPrep.outcome, cancelPrep.error_message).toBe("ok");
+      const { confirmed: cancelConfirmed } = await confirmProposal(
+        session3,
+        requiredRef(cancelPrep.data.proposal_ref),
+      );
+      expect(cancelConfirmed.outcome, cancelConfirmed.error_message).toBe("ok");
+      expect(await readRawOrder(id3)).toMatchObject({
+        status: "cancelled",
+        reservationHoldStatus: "released",
+      });
+      const checkSvc3 = await makeDispatchInstance(id3, []);
+      try {
+        expect(checkSvc3.getOrder(id3).queueFamily).toBeNull();
+        await expect(async () =>
+          checkSvc3.dispatchOrder(id3, { mode: "auto" }),
+        ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+        await expect(async () =>
+          checkSvc3.redispatchOrder(id3, {
+            reasonCode: "retry_after_voice_cancel",
+          }),
+        ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+      } finally {
+        await checkSvc3.onModuleDestroy();
+      }
     });
 
     it("rebooking via create_booking produces a scheduled replacement order with requested hold and window", async () => {
       // Mirrors w7-rebook/assigned-taxi.ts: an assigned taxi order whose
       // vehicle fits the original trip but not the requested 3-piece load
       // must rebook into `taxi_reservation` via `create_booking`.
-      await h.pool.query(
-        "CREATE SCHEMA IF NOT EXISTS reg; CREATE SCHEMA IF NOT EXISTS billing;",
-      );
-      await h.pool.query(
-        readFileSync(
-          new URL(
-            "../../../infra/migrations/V0012__phase1_remaining_runtime_snapshots.sql",
-            import.meta.url,
-          ),
-          "utf8",
-        ),
-      );
-      const vehicleId = randomUUID();
-      const driverId = randomUUID();
-      await h.pool.query(
-        `INSERT INTO reg.phase1_registry_vehicles
-         (vehicle_id, plate_no, operating_area, dispatchable_flag, insurance_status, updated_at, record)
-         VALUES ($1, 'SYNTHETIC', 'test', true, 'valid', now(), $2::jsonb)`,
-        [vehicleId, JSON.stringify({ vehicleId, licenseType: "taxi" })],
-      );
-      const eligibility = (
-        h.domainPorts as unknown as {
-          domain: {
-            vehicleEligibility: {
-              regulatoryRegistryService: Record<string, unknown>;
-            };
-          };
-        }
-      ).domain.vehicleEligibility;
-      Object.assign(eligibility.regulatoryRegistryService, {
-        getVehicleLicenseType: (id: string) =>
-          id === vehicleId ? "taxi" : null,
-      });
-
       const session = await h.seedSession();
       const original = await createViaTool(session, { mode: "on_demand" });
-      await h.ordersRepo.withTransaction(async (tx) => {
-        const { order, assignment } =
-          await h.ordersRepo.loadOrderCancellationForUpdate(
-            tx,
-            original.orderId,
-          );
-        expect(assignment).toBeNull();
-        const bundle = await (
-          h.ownedMobility as unknown as {
-            buildDispatchAssignmentBundle: (
-              job: Record<string, unknown>,
-              order: OwnedOrderRecord,
-              vehicleId: string,
-              driverId: string,
-            ) => Promise<{
-              order: OwnedOrderRecord;
-              dispatchJob: unknown;
-              assignment: {
-                assignmentId: string;
-                acceptanceDeadline?: string | null;
-              };
-              task: unknown;
-              dispatchAttempt: unknown;
-              traceLogs: unknown[];
-            }>;
-          }
-        ).buildDispatchAssignmentBundle(
-          {
-            dispatchJobId: randomUUID(),
-            orderId: original.orderId,
-            mode: "auto",
-            status: "matching",
-            createdAt: order.createdAt,
-            updatedAt: order.updatedAt,
-            latestEtaMinutes: null,
-          },
-          order,
-          vehicleId,
-          driverId,
-        );
-        await h.ordersRepo.persistOrderWorkflow(tx, {
-          orders: [bundle.order],
-          dispatchJobs: [bundle.dispatchJob as never],
-          dispatchAssignments: [bundle.assignment as never],
-          driverTasks: [bundle.task as never],
-          dispatchAttempts: [bundle.dispatchAttempt as never],
-          dispatchTraceLogs: bundle.traceLogs as never[],
-        });
-        await h.ordersRepo.reserveDispatchResources(tx, {
-          orderId: original.orderId,
-          assignmentId: bundle.assignment.assignmentId,
-          driverId,
-          vehicleId,
-          expiresAt: bundle.assignment.acceptanceDeadline ?? null,
-        });
-      });
+      await assignTaxi(original.orderId, "taxi");
 
       const lookup = await h.domainPorts.executeToolCall(
         { name: "get_booking", args: { booking_ref: original.orderId } },

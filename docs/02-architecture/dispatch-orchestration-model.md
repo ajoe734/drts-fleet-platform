@@ -82,7 +82,8 @@ exception_hold ────┬──► requested           operator releases to
 - `redispatch_queue` may transition to `requested` (retry dispatch),
   `released` (cancel/assign), or `exception_hold` (window reached).
 - `exception_hold` may transition to `requested` (operator chooses
-  `release_to_dispatch`) or `released` (operator cancels the order).
+  `release_to_dispatch`) or `released` (the order is cancelled, including
+  operator `cancel_order` or order cancellation).
 - `released` may transition to `redispatch_queue` or `exception_hold`, and only
   as a no-supply outcome. Assignment releases the hold before the driver
   answers, so an offer that is rejected or lapses leaves the order in
@@ -127,14 +128,14 @@ An order enters `exception_hold` when all of the following are true:
 The confirmation window is defined per `businessDispatchSubtype`, with an
 explicit rule for `ordinary_taxi` + `taxi_reservation`:
 
-| Scope / Subtype                                          | Confirmation Window |
-| -------------------------------------------------------- | ------------------- |
-| `enterprise_dispatch`                                    | 30 minutes          |
-| `credit_card_airport_transfer`                           | 60 minutes          |
-| `travel_agency_transfer`                                 | 90 minutes          |
-| `insurance_replacement_vehicle`                          | 120 minutes         |
-| `ordinary_taxi` + `taxi_reservation` (subtype `null`)    | 30 minutes          |
-| `multi_taxi_direct` + `taxi_reservation` (subtype `null`)| None (no escalation)|
+| Scope / Subtype                                           | Confirmation Window  |
+| --------------------------------------------------------- | -------------------- |
+| `enterprise_dispatch`                                     | 30 minutes           |
+| `credit_card_airport_transfer`                            | 60 minutes           |
+| `travel_agency_transfer`                                  | 90 minutes           |
+| `insurance_replacement_vehicle`                           | 120 minutes          |
+| `ordinary_taxi` + `taxi_reservation` (subtype `null`)     | 30 minutes           |
+| `multi_taxi_direct` + `taxi_reservation` (subtype `null`) | None (no escalation) |
 
 `ordinary_taxi` + `taxi_reservation` uses 30 minutes to align with
 `enterprise_dispatch` and the existing 30-minute modification/cancellation

@@ -8725,7 +8725,9 @@ export class OwnedMobilityService
       const traceLogs: DispatchTraceLogRecord[] = [];
       if (
         order.dispatchSemantics === "reservation" &&
-        ["requested", "redispatch_queue"].includes(order.reservationHoldStatus)
+        ["requested", "redispatch_queue", "exception_hold"].includes(
+          order.reservationHoldStatus,
+        )
       ) {
         this.transitionReservationHold(order, "released");
         order.reservationHoldExpiresAt = now;

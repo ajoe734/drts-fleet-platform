@@ -49,6 +49,11 @@ export function resolveVoiceReservationWindow(
  * Uses `reservationWindowEnd` (falling back to `reservationWindowStart`) to
  * match the `taxi_reservation` creation path (`owned-mobility.service.ts:1440-1442`)
  * while leaving `RESERVATION_HOLD_VALID_TRANSITIONS` and status guards intact.
+ *
+ * When an already-dispatched `on_demand` order (`reservationHoldStatus === "none"`)
+ * is changed to `scheduled`, it receives a `released` hold with a hold ID and
+ * release timestamp so subsequent driver rejection and no-supply redispatch stay
+ * valid instead of failing with `INVALID_HOLD_TRANSITION` (`none -> redispatch_queue`).
  */
 export function resolveVoiceReservationHold(input: {
   timingMode: "on_demand" | "scheduled";
@@ -58,9 +63,21 @@ export function resolveVoiceReservationHold(input: {
   dispatched?: boolean;
   timingChanged?: boolean;
   createHoldId?: () => string;
+  releasedAt?: string;
 }): VoiceReservationHoldFields {
   const existing = input.existing ?? null;
   if (input.dispatched && existing) {
+    if (
+      input.timingMode === "scheduled" &&
+      existing.reservationHoldStatus === "none"
+    ) {
+      const createHoldId = input.createHoldId ?? randomUUID;
+      return {
+        reservationHoldStatus: "released",
+        reservationHoldId: existing.reservationHoldId ?? createHoldId(),
+        reservationHoldExpiresAt: input.releasedAt ?? new Date().toISOString(),
+      };
+    }
     return {
       reservationHoldStatus: existing.reservationHoldStatus,
       reservationHoldId: existing.reservationHoldId,
