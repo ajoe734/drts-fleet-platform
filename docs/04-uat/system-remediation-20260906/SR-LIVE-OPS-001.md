@@ -1357,3 +1357,129 @@ seven file hashes.
 | One rollout, not a multi-instance proof       | Opening of this section; `Revisions during the rollout` | Stated                                                                                        | Claude2 decides the gate                   |
 | No URLs, tokens, accounts, emails or IPs      | Pattern scan of the export files and this section       | 0 matches                                                                                     | None                                       |
 | Same-SHA review and CI before merge           | Candidate lifecycle                                     | Pending                                                                                       | Claude2 review, hash comparison, hosted CI |
+
+## Registry instructions, rollout label and how to collect evidence again (SR-LIVE-OPS-001-DEV-6)
+
+Owner **Claude**, reviewer **Claude2**, parent task **SR-LIVE-OPS-001**.
+Branch `claude/sr-live-ops-001-dev-6`, `origin/dev` base SHA
+`0bc0507f2b1c7b2ba304b60aed3d76ab5db7846e`. The base contains
+`dece84b1be6177665010a54a33674343a990c2d4` (DEV-5) and
+`70824dbda88fce730f54798212899bf73da0dbfd` (the 401 diagnosis). No commit on it
+and no open pull request already made these changes.
+
+**Result:** operators are no longer told to paste a whole registry over the live
+one, and an export built from a deployment run now says it is a rollout. The
+verdict rules did not change. Nothing in the cloud was read or changed, and no
+export was run.
+
+The DEV-5 export files and verdict stay as recorded. `restart_not_established`
+is still the current result.
+
+### New label
+
+`export_scheduler_restart.py` only ever builds a receipt from a `Deploy — Dev`
+run, so it now writes `restart_type: "deployment_rollout"` instead of
+`controlled_revision_restart`. `assess_scheduler_restart.py` accepts the new type
+and repeats it in its output. The three controlled types are still accepted for a
+receipt of a real controlled restart, and unknown types are still rejected.
+
+- The label never affects the verdict. Whether a rollout satisfies
+  `scheduled_job_restart_proof` remains Claude2's decision.
+- The DEV-2, DEV-3 and DEV-4 sections above describe the old value. They are
+  history and were not edited.
+- Exporting the DEV-5 deployment again would give a different
+  `restart-receipt.json` hash, because of the label alone.
+
+Checked offline on the DEV-5 files: the changed assessor reproduces
+`assessment.json` byte for byte (`28d74d4a...d8e1`). With the new label in a
+temporary copy of the receipt, `restart_type` is the only line that differs.
+
+### Cause of the 401 failures
+
+DEV-5 recorded the cause as not determined. It is now known: the live registry
+does not allow the scheduler account to call the regulatory expiry route, so the
+API refuses every attempt with `WORKLOAD_ROUTE_SCOPE_DENIED`. This is a cloud
+setting, not a code defect. Details are in
+`docs/04-uat/evidence/regulatory-expiry-scheduler-401-20261225.md`.
+
+### Order for collecting the evidence again
+
+1. **Fix the registry.** An authorized operator follows section 2 of
+   `docs/03-runbooks/dev-scheduled-tasks-20261001.md`. It adds the missing route,
+   and the `regulatory:write` scope if that is missing too, to the live value.
+   Read its note about queued notification mail first.
+2. **Deploy once** so the API loads the new secret version.
+3. **Confirm `drts-dev-regulatory-expiry-run` keeps succeeding.** It runs every 15
+   minutes. The export window starts 31 minutes before the next deployment's
+   `Deploy — api` step, so the last 401 must be older than that. In practice, wait
+   for at least three successes in a row before step 4.
+4. **Export from the next deployment**, not the one in step 2. Wait until 31
+   minutes after its last API revision became ready, so the window is complete.
+   Run the assessor on the result.
+5. **Claude2 decides** `scheduled_job_restart_proof` from that new export.
+
+**The deployment in step 2 cannot be used.** Its attempts before the switch are
+still the 401 failures, so the verdict would be `restart_not_established` with
+`missing_pre_restart_success`, however well the job runs afterwards. A new test
+covers this case.
+
+The 31 minutes is the exporter's 1860-second span for a longest schedule of 15
+minutes. A different schedule changes it.
+
+### Passages that told operators to write a whole registry
+
+All in `docs/02-architecture/internal-key-exceptions.md`. No JSON or other code
+block in the file changed.
+
+| Section             | Before                                                       | Now                                                                                                                                                                  |
+| ------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| §7.2 item 1         | "Ops populates" the registry                                 | Marked as the first population, already done; points to §7.9.1                                                                                                       |
+| §7.6                | The registry "should carry at most two entries"              | Says the live value has more entries and must not be cut back                                                                                                        |
+| §7.9.1              | "Pasteable" two-entry JSON with a "To apply" line            | New project or test reference only; points to runbook section 2                                                                                                      |
+| §8.2                | "The complete value for ops to paste"                        | New project or test reference only; points to runbook section 2                                                                                                      |
+| §10.3               | "The full registry (replacing §8.2's three-entry JSON)"      | Add one route to the live `dev-ci-deployer` entry and keep the rest; says the runbook's commands do not add it; the JSON is for a new project or test reference only |
+| §10.7               | "The exact registry JSON ops must apply"                     | "The exact registry change ops must make"                                                                                                                            |
+| §13.2 step 3, §13.3 | Store the template as the staging or production secret value | Only if the secret does not exist yet; otherwise add to the live value                                                                                               |
+
+Other mentions need no change: §7.3.1, §7.8, §7.9.2, §9.4 and §10.8 record plans or
+history without telling anyone to replace the value, and §14.1 already adds to the
+live value.
+
+### Prettier on the registry document
+
+`internal-key-exceptions.md` already failed `prettier --check` before this card. A
+full reformat would change recorded identifiers and regexes (`EXCP_002` becomes
+`EXCP*002`) and rewrite two of the JSON blocks this card must leave alone.
+Formatting is therefore turned off inside that file, with a comment saying why.
+Its exit code `0` only shows that the markers work. The new paragraphs were
+formatted separately, and Prettier asked for no change beyond the indentation of
+one list line cut out of its list.
+
+### Verification ledger (AI_COLLABORATION_GUIDE.md §0.7)
+
+All checks ran on the development VM against this branch, with a fake `gcloud`
+and fake `gh`. Logs are in `.local/sr-live-ops-001-dev-6/` in the main checkout.
+
+| Acceptance item                                        | Source / change                                        | Before → after                                                                                                                          | Command, exit code                                                                                            | Remaining                     |
+| ------------------------------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Base SHA; no earlier fix                               | Opening of this section                                | Not applicable                                                                                                                          | `git merge-base --is-ancestor` for both commits, `0`; `gh pr list`                                            | None                          |
+| Script output and header point to runbook section 2    | `provision-dev-scheduler.sh` header and closing step 1 | Output told operators to update the secret "with the three-entry JSON" of §8.2; 3 new cases failed → pass                               | `red-vitest.log`, `1`; `provision-output-before.txt` holds the old output                                     | None                          |
+| Whole-registry passages listed and corrected           | Table above                                            | New case failed on §7.9.1 → passes for all three sections that hold a whole registry                                                    | `red-vitest.log`, `1`                                                                                         | None                          |
+| JSON blocks unchanged                                  | `internal-key-exceptions.md`                           | All 16 code blocks, 6 of them JSON, byte-identical to the base                                                                          | Script comparing the blocks of both versions, `0`                                                             | None                          |
+| Script still leaves the secret alone; no new IAM grant | `provision-dev-scheduler.sh`                           | Existing permission and rerun tests kept; the new test also sees no `secrets` call and one role grant                                   | Same test file, `0`                                                                                           | None                          |
+| Receipt label                                          | `export_scheduler_restart.py`                          | `controlled_revision_restart` → `deployment_rollout`                                                                                    | `red-drill.log`, `1`; `test_normal_export_...`                                                                | Real export, by operator      |
+| Assessor accepts and repeats the type                  | `ALLOWED_RESTART_TYPES`                                | `invalid_restart_type` → accepted; the three controlled types kept; five unknown values still rejected                                  | `test_restart_type_is_echoed_and_never_changes_the_verdict`                                                   | None                          |
+| Verdict rules unchanged                                | No rule edited                                         | Same result for all four types, apart from the label; each of 3 jobs failing before or after the switch gives `restart_not_established` | `test_rollout_with_any_job_lacking_success_on_either_side_is_not_established`                                 | None                          |
+| DEV-5 files and verdict not rewritten                  | `.local/sr-live-ops-001-dev-5/export/`                 | All 7 hashes still match the DEV-5 table                                                                                                | `sha256sum`                                                                                                   | None                          |
+| `test_drill.py`                                        | 87 existing tests kept, 2 added                        | 87 → 89 passed, 0 skipped                                                                                                               | `python3 -B -m unittest .../test_drill.py`, `0`, 90.7s; `test_drill.log`                                      | None                          |
+| Scheduler, `bureau-r14` and registry-document tests    | 7 root test files that read the script or the document | 155 passed, 0 skipped                                                                                                                   | `pnpm exec vitest run <7 files>`, `0`; `green-vitest.log`                                                     | None                          |
+| `google-workload-identity.adapter` test                | Reads the §7.9.1 and §10.3 JSON                        | 21 passed, 0 skipped                                                                                                                    | `pnpm exec vitest run` from `apps/api`, `0`; `green-adapter.log`                                              | None                          |
+| Audit script, shell syntax, Prettier, lint, types      | Changed files                                          | Registry document and test file: Prettier `1` → `0`                                                                                     | `verify-internal-key-exceptions.py`, `bash -n`, `prettier --check`, `eslint`, `tsc` on the test file: all `0` | Whole-project types run in CI |
+| No cloud access; no sensitive values or new emails     | Added lines in every changed file                      | Not applicable                                                                                                                          | Pattern scan of the added lines: 0 emails, tokens or IP addresses                                             | None                          |
+| Same-SHA review, CI and merge                          | Candidate lifecycle                                    | Pending                                                                                                                                 | Claude2 review and hosted CI                                                                                  | Pending                       |
+
+### Handoff back to SR-LIVE-OPS-001
+
+After merge, return the full merge SHA to `SR-LIVE-OPS-001`. This card does not
+register `scheduled_job_restart_proof`; it stays pending until Claude2 judges a
+new export. The registry update and both deployments are operator work.
