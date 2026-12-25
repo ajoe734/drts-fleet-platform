@@ -29,7 +29,7 @@ const playwrightLoaderOptions = {
 
 export default defineConfig({
   testDir: "./tests/e2e/pax-psp-sandbox",
-  testMatch: /ecpay-stage-sandbox\.spec\.ts/,
+  testMatch: /ecpay-stage-(?:sandbox|scenarios)\.spec\.ts/,
   tsconfig: "./tsconfig.json",
   ...playwrightLoaderOptions,
   fullyParallel: false,
