@@ -15,6 +15,7 @@ import {
   createNativePassengerBinaryTransport,
   mapNativePassengerRidePresentation,
   type FetchFn,
+  type FetchOptions,
   type NativePassengerSessionStore,
   type NativePassengerAppStatePort,
   type NativePassengerStreamRequest,
@@ -69,6 +70,8 @@ export interface NativePassengerApplicationState {
   cancelConfirmation: boolean;
   pushMessage: string;
   pushRideNotice: string;
+  localCleanupPending: boolean;
+  localCleanupBusy: boolean;
 }
 export type NativePassengerNotifications =
   | { status: "disabled" | "unavailable" }
@@ -167,6 +170,21 @@ export class NativePassengerRuntime {
   private initialRouteIntentConsumed = false;
   private pendingBindQueue: Promise<void> = Promise.resolve();
   private pendingBindAttemptSeq = 0;
+  private pendingLocalCleanup: {
+    reason: "deleted" | "session_unavailable";
+    expectedGeneration: number;
+    accountId: string | null;
+    pushMessage: string;
+  } | null = null;
+  private accountDeletionFlight:
+    | {
+        identityVersion: number;
+        epoch: number;
+        accountId: string | null;
+        promise: Promise<void>;
+      }
+    | undefined;
+  private sessionEndingEpoch: number | undefined;
   private verifiedPendingBind: {
     passengerId: string;
     identityVersion: number;
@@ -191,6 +209,8 @@ export class NativePassengerRuntime {
     cancelConfirmation: false,
     pushMessage: "",
     pushRideNotice: "",
+    localCleanupPending: false,
+    localCleanupBusy: false,
   };
   constructor(readonly options: NativePassengerRuntimeOptions) {
     this.now = options.now ?? Date.now;
@@ -319,15 +339,25 @@ export class NativePassengerRuntime {
   }
   private async clearPendingPaymentBind(
     expectedOwnerId: string | null,
-    expectedEpoch: number,
+    expectedEpoch?: number,
   ): Promise<void> {
     const store = this.options.pendingPaymentBindStore;
     if (!store) return;
+    if (expectedEpoch === undefined && !expectedOwnerId) return;
     await this.enqueuePendingBind(async () => {
-      if (expectedEpoch !== this.epoch) return;
+      if (
+        this.disposed ||
+        (expectedEpoch !== undefined && expectedEpoch !== this.epoch)
+      )
+        return;
       try {
         const existing = await retryStorageOp(() => store.read(), 2);
-        if (expectedEpoch !== this.epoch || !existing) return;
+        if (
+          this.disposed ||
+          (expectedEpoch !== undefined && expectedEpoch !== this.epoch) ||
+          !existing
+        )
+          return;
         if (expectedOwnerId && existing.passengerId !== expectedOwnerId) return;
         try {
           await retryStorageOp(() => store.clear(), 3);
@@ -696,6 +726,10 @@ export class NativePassengerRuntime {
       }
       const account = await this.passenger.getAccount();
       if (epoch !== this.epoch || this.disposed) return;
+      if (account.status !== "active") {
+        await this.sessionUnavailable(epoch);
+        return;
+      }
       const initialRoute: "home" | "payment" =
         (await this.consumeInitialRouteIntent()) ?? "home";
       if (epoch === this.epoch && !this.disposed)
@@ -746,6 +780,7 @@ export class NativePassengerRuntime {
     this.push = null;
     this.closeRide();
     ++this.epoch;
+    this.sessionEndingEpoch = undefined;
     const nextVersion = this.state.identityVersion + 1;
     this.verifiedPendingBind =
       reconciled.status === "same"
@@ -764,6 +799,7 @@ export class NativePassengerRuntime {
               record: null,
             }
           : null;
+    this.pendingLocalCleanup = null;
     this.replaceClients();
     this.publish({
       phase: "active",
@@ -773,6 +809,8 @@ export class NativePassengerRuntime {
       message: "",
       pushMessage,
       pushRideNotice: "",
+      localCleanupPending: false,
+      localCleanupBusy: false,
     });
     await this.startPush();
   }
@@ -863,7 +901,7 @@ export class NativePassengerRuntime {
       this.publish({ pushMessage: "推播裝置設定尚未完成，請重試。" });
     }
   }
-  async beforeSessionEnd(): Promise<string> {
+  private async teardownPushBeforeSessionEnd(): Promise<string> {
     try {
       const result = await this.push?.beforeLogout();
       return result?.status === "unregister_unconfirmed"
@@ -873,7 +911,14 @@ export class NativePassengerRuntime {
       return "推播裝置註銷尚未確認。";
     }
   }
+  async beforeSessionEnd(): Promise<string> {
+    this.sessionEndingEpoch = this.epoch;
+    return this.teardownPushBeforeSessionEnd();
+  }
   async sessionEndFailed() {
+    if (this.sessionEndingEpoch === this.epoch) {
+      this.sessionEndingEpoch = undefined;
+    }
     await this.startPush();
   }
   updateAccount(account: PassengerAccount, expectedVersion: number) {
@@ -891,8 +936,11 @@ export class NativePassengerRuntime {
       this.state.phase === "signed_out"
     )
       return;
+    this.sessionEndingEpoch = expectedEpoch;
     this.discardInitialRouteIntent();
     const previousPassengerId = this.state.account?.drtsPassengerId ?? null;
+    const initialSnapshot = await this.session.snapshot();
+    if (this.disposed || expectedEpoch !== this.epoch) return;
     const pushMessage = await this.beforeSessionEnd();
     if (this.disposed || expectedEpoch !== this.epoch) return;
     this.push = null;
@@ -900,13 +948,44 @@ export class NativePassengerRuntime {
     this.verifiedPendingBind = null;
     const cleanupEpoch = ++this.epoch;
     let message = `登入已失效，請重新登入。${pushMessage}`;
+    let pendingCleanup: NativePassengerRuntime["pendingLocalCleanup"] = null;
     try {
-      if (await this.session.snapshot()) await this.session.clear();
+      const currentSnapshot = await this.session.snapshot();
+      if (
+        currentSnapshot &&
+        (!initialSnapshot ||
+          currentSnapshot.generation === initialSnapshot.generation)
+      ) {
+        try {
+          await this.session.clear(currentSnapshot.generation);
+        } catch (error) {
+          if (!(error instanceof NativePassengerSessionChangedError)) {
+            message = `登入已失效；本機登入資料尚未清除，請重新登入或重試清除。${pushMessage}`;
+            pendingCleanup = {
+              reason: "session_unavailable",
+              expectedGeneration: currentSnapshot.generation,
+              accountId: previousPassengerId,
+              pushMessage,
+            };
+          }
+        }
+      }
     } catch {
-      message = "登入已失效；本機登入資料尚未清除，請重新登入或重試清除。";
+      if (initialSnapshot) {
+        message = `登入已失效；本機登入資料尚未清除，請重新登入或重試清除。${pushMessage}`;
+        pendingCleanup = {
+          reason: "session_unavailable",
+          expectedGeneration: initialSnapshot.generation,
+          accountId: previousPassengerId,
+          pushMessage,
+        };
+      } else {
+        message = `登入已失效；本機登入資料尚未清除，請重新登入或重試清除。${pushMessage}`;
+      }
     }
     await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
     if (this.disposed || cleanupEpoch !== this.epoch) return;
+    this.pendingLocalCleanup = pendingCleanup;
     this.replaceClients();
     this.publish({
       phase: "signed_out",
@@ -914,30 +993,343 @@ export class NativePassengerRuntime {
       account: null,
       identityVersion: this.state.identityVersion + 1,
       message,
+      localCleanupPending: pendingCleanup !== null,
+      localCleanupBusy: false,
     });
   }
   private async clearDeletedAccountPushRegistration(
     push: NativePassengerPushLifecycle | null,
     expectedOwnerId: string | null,
-    expectedEpoch: number,
-  ): Promise<void> {
-    if (this.disposed || expectedEpoch !== this.epoch) return;
+  ): Promise<boolean> {
+    if (this.disposed || !expectedOwnerId) return false;
     try {
+      const ports = this.options.notifications;
       if (push) {
+        let preRead:
+          | Awaited<ReturnType<NativePassengerPushRegistrationStore["read"]>>
+          | undefined;
+        if (ports && ports.status === "ready") {
+          try {
+            preRead = await ports.store.read();
+          } catch {
+            preRead = undefined;
+          }
+        }
         await retryStorageOp(
           () => push.clearAfterAccountDeleted(expectedOwnerId),
           3,
         );
-        return;
+        if (preRead !== undefined) {
+          return preRead?.accountId === expectedOwnerId;
+        }
+        if (ports && ports.status === "ready") {
+          try {
+            return (await ports.store.read()) === null;
+          } catch {
+            return false;
+          }
+        }
+        return false;
       }
-      const ports = this.options.notifications;
-      if (!ports || ports.status !== "ready") return;
-      const existing = await retryStorageOp(() => ports.store.read(), 2);
-      if (this.disposed || expectedEpoch !== this.epoch || !existing) return;
-      if (expectedOwnerId && existing.accountId !== expectedOwnerId) return;
+      if (!ports || ports.status !== "ready") return false;
+      const existing = await retryStorageOp(() => ports.store.read(), 3);
+      if (this.disposed || existing?.accountId !== expectedOwnerId)
+        return false;
       await retryStorageOp(() => ports.store.clear(), 3);
+      return true;
     } catch {
       // Best-effort cleanup must not block post-deletion sign-out transition.
+      return false;
+    }
+  }
+  async deleteAccount(
+    expectedVersion = this.state.identityVersion,
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      this.state.phase !== "active" ||
+      expectedVersion !== this.state.identityVersion
+    )
+      return;
+    const epoch = this.epoch;
+    const accountId = this.state.account?.drtsPassengerId ?? null;
+    if (
+      this.accountDeletionFlight &&
+      this.accountDeletionFlight.identityVersion === expectedVersion &&
+      this.accountDeletionFlight.epoch === epoch &&
+      this.accountDeletionFlight.accountId === accountId
+    ) {
+      return this.accountDeletionFlight.promise;
+    }
+    const entry = {
+      identityVersion: expectedVersion,
+      epoch,
+      accountId,
+      promise: Promise.resolve(),
+    };
+    entry.promise = this.performAccountDeletion(expectedVersion).finally(() => {
+      if (this.accountDeletionFlight === entry) {
+        this.accountDeletionFlight = undefined;
+      }
+    });
+    this.accountDeletionFlight = entry;
+    return entry.promise;
+  }
+  private async performAccountDeletion(expectedVersion: number): Promise<void> {
+    const expectedEpoch = this.epoch;
+    const expectedAccountId = this.state.account?.drtsPassengerId ?? null;
+    const capturedPush = this.push;
+    const initialSnapshot = await this.session.snapshot();
+    if (!initialSnapshot) {
+      await this.sessionUnavailable(expectedEpoch);
+      throw new PassengerApiError(
+        401,
+        "unauthorized",
+        "登入已失效，請重新登入。",
+      );
+    }
+    const expectedGeneration = initialSnapshot.generation;
+    const pushMessage = await this.teardownPushBeforeSessionEnd();
+    const beforeDelete = await this.session.snapshot();
+    if (
+      this.disposed ||
+      expectedEpoch !== this.epoch ||
+      !beforeDelete ||
+      beforeDelete.generation !== expectedGeneration
+    )
+      return;
+
+    const withBearer = (
+      requestOptions: FetchOptions | undefined,
+      accessToken: string,
+    ): FetchOptions => {
+      const headers: Record<string, string> = {};
+      for (const [name, value] of Object.entries(
+        requestOptions?.headers ?? {},
+      )) {
+        if (name.toLowerCase() !== "authorization") headers[name] = value;
+      }
+      return {
+        ...requestOptions,
+        headers: { ...headers, Authorization: `Bearer ${accessToken}` },
+      };
+    };
+
+    const deletionFetch: FetchFn = async (url, requestOptions) => {
+      const current = await this.session.snapshot();
+      if (!current || current.generation !== expectedGeneration) {
+        throw new NativePassengerSessionChangedError();
+      }
+      const response = await this.options.fetchFn(
+        url,
+        withBearer(requestOptions, current.tokens.accessToken),
+      );
+      if (response.status !== 401) {
+        return response;
+      }
+      try {
+        const refreshed = await this.session.refresh(current);
+        const retryResponse = await this.options.fetchFn(
+          url,
+          withBearer(requestOptions, refreshed.accessToken),
+        );
+        if (retryResponse.status === 401 && expectedEpoch === this.epoch) {
+          await this.sessionUnavailable(expectedEpoch);
+        }
+        return retryResponse;
+      } catch (error) {
+        if (
+          expectedEpoch === this.epoch &&
+          error instanceof PassengerApiError &&
+          (error.status === 401 || error.code === "invalid_grant")
+        ) {
+          await this.sessionUnavailable(expectedEpoch);
+        }
+        throw error;
+      }
+    };
+
+    const deletionClient = new PassengerClient({
+      baseUrl: this.options.baseUrl,
+      fetchFn: deletionFetch,
+    });
+
+    let deleteError: unknown;
+    let confirmed = false;
+    try {
+      const result = await deletionClient.deleteAccount();
+      if (!result.success) {
+        deleteError = new Error("服務尚未確認帳號刪除，請重試。");
+      } else {
+        confirmed = true;
+      }
+    } catch (error) {
+      deleteError = error;
+    }
+
+    if (!confirmed) {
+      if (
+        !this.disposed &&
+        expectedEpoch === this.epoch &&
+        this.state.phase === "active" &&
+        this.sessionEndingEpoch !== expectedEpoch
+      ) {
+        await this.sessionEndFailed();
+      }
+      throw deleteError;
+    }
+
+    // Server confirmed deletion of expectedAccountId: clean up that account's
+    // local push registration and pending bind regardless of epoch changes.
+    const clearedPush = await this.clearDeletedAccountPushRegistration(
+      capturedPush,
+      expectedAccountId,
+    );
+    await this.clearPendingPaymentBind(expectedAccountId);
+
+    let localCleared = false;
+    let sessionChanged = false;
+    try {
+      await this.session.clear(expectedGeneration);
+      localCleared = true;
+    } catch (error) {
+      if (error instanceof NativePassengerSessionChangedError) {
+        sessionChanged = true;
+      }
+    }
+
+    if (this.disposed) return;
+
+    if (
+      clearedPush &&
+      expectedEpoch !== this.epoch &&
+      this.state.phase === "active" &&
+      this.push &&
+      this.push !== capturedPush &&
+      this.sessionEndingEpoch !== this.epoch &&
+      this.accountDeletionFlight?.epoch !== this.epoch
+    ) {
+      await this.startPush();
+    }
+
+    const clearedMessage = `帳號已刪除，本機登入資料已清除。${pushMessage}`;
+    const pendingMessage = `帳號已刪除；本機登入資料尚未清除，請重試清除。${pushMessage}`;
+
+    if (
+      expectedVersion !== this.state.identityVersion ||
+      expectedEpoch !== this.epoch
+    ) {
+      if (
+        this.state.phase === "signed_out" &&
+        this.pendingLocalCleanup?.expectedGeneration === expectedGeneration
+      ) {
+        if (localCleared) {
+          this.pendingLocalCleanup = null;
+          this.publish({
+            localCleanupPending: false,
+            localCleanupBusy: false,
+            message: clearedMessage,
+          });
+        } else if (!sessionChanged) {
+          this.pendingLocalCleanup = {
+            reason: "deleted",
+            expectedGeneration,
+            accountId: expectedAccountId,
+            pushMessage,
+          };
+          this.publish({
+            localCleanupPending: true,
+            localCleanupBusy: false,
+            message: pendingMessage,
+          });
+        }
+      }
+      return;
+    }
+
+    if (sessionChanged) return;
+
+    if (localCleared) {
+      await this.signedOut(
+        { reason: "deleted", message: clearedMessage },
+        expectedVersion,
+      );
+      return;
+    }
+
+    this.discardInitialRouteIntent();
+    capturedPush?.stop();
+    if (this.push === capturedPush) this.push = null;
+    this.closeRide();
+    this.verifiedPendingBind = null;
+    ++this.epoch;
+    this.replaceClients();
+    this.pendingLocalCleanup = {
+      reason: "deleted",
+      expectedGeneration,
+      accountId: expectedAccountId,
+      pushMessage,
+    };
+    this.publish({
+      phase: "signed_out",
+      account: null,
+      route: { kind: "login" },
+      identityVersion: this.state.identityVersion + 1,
+      message: pendingMessage,
+      localCleanupPending: true,
+      localCleanupBusy: false,
+    });
+  }
+  async retryLocalCleanup(): Promise<void> {
+    const pending = this.pendingLocalCleanup;
+    if (this.disposed || !pending || this.state.localCleanupBusy) return;
+    this.publish({ localCleanupBusy: true });
+    if (pending.reason === "deleted" && pending.accountId) {
+      await this.clearDeletedAccountPushRegistration(null, pending.accountId);
+    }
+    try {
+      await this.session.clear(pending.expectedGeneration);
+      if (this.disposed || this.pendingLocalCleanup !== pending) return;
+      this.pendingLocalCleanup = null;
+      const message =
+        pending.reason === "deleted"
+          ? `帳號已刪除，本機登入資料已清除。${pending.pushMessage}`
+          : `登入已失效，請重新登入。${pending.pushMessage}`;
+      this.publish({
+        localCleanupPending: false,
+        localCleanupBusy: false,
+        message,
+      });
+    } catch (error) {
+      if (this.disposed || this.pendingLocalCleanup !== pending) return;
+      if (error instanceof NativePassengerSessionChangedError) {
+        const current = await this.session.snapshot().catch(() => undefined);
+        if (this.disposed || this.pendingLocalCleanup !== pending) return;
+        this.pendingLocalCleanup = null;
+        const message =
+          current === null
+            ? pending.reason === "deleted"
+              ? `帳號已刪除，本機登入資料已清除。${pending.pushMessage}`
+              : `登入已失效，請重新登入。${pending.pushMessage}`
+            : pending.reason === "deleted"
+              ? `帳號已刪除；本機登入資料已變更，未清除目前登入資料。${pending.pushMessage}`
+              : `登入已失效；本機登入資料已變更，未清除目前登入資料。${pending.pushMessage}`;
+        this.publish({
+          localCleanupPending: false,
+          localCleanupBusy: false,
+          message,
+        });
+        return;
+      }
+      const message =
+        pending.reason === "deleted"
+          ? `帳號已刪除；本機登入資料尚未清除，請重試清除。${pending.pushMessage}`
+          : `登入已失效；本機登入資料尚未清除，請重新登入或重試清除。${pending.pushMessage}`;
+      this.publish({
+        localCleanupPending: true,
+        localCleanupBusy: false,
+        message,
+      });
     }
   }
   async signedOut(result: SignedOut, expectedVersion: number): Promise<void> {
@@ -949,15 +1341,11 @@ export class NativePassengerRuntime {
     this.closeRide();
     const previousPassengerId = this.state.account?.drtsPassengerId ?? null;
     this.verifiedPendingBind = null;
+    this.pendingLocalCleanup = null;
     const cleanupEpoch = ++this.epoch;
     this.replaceClients();
-    await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
-    if (result.reason === "deleted") {
-      await this.clearDeletedAccountPushRegistration(
-        push,
-        previousPassengerId,
-        cleanupEpoch,
-      );
+    if (result.reason !== "deleted") {
+      await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
     }
     if (this.disposed || cleanupEpoch !== this.epoch) return;
     this.publish({
@@ -966,6 +1354,8 @@ export class NativePassengerRuntime {
       route: { kind: "login" },
       identityVersion: this.state.identityVersion + 1,
       message: result.message,
+      localCleanupPending: false,
+      localCleanupBusy: false,
     });
   }
   navigate(kind: "home" | "history" | "payment" | "account") {
@@ -1282,6 +1672,9 @@ export class NativePassengerRuntime {
     this.push?.stop();
     this.closeRide();
     this.verifiedPendingBind = null;
+    this.pendingLocalCleanup = null;
+    this.accountDeletionFlight = undefined;
+    this.sessionEndingEpoch = undefined;
     this.disposed = true;
     ++this.epoch;
     this.listeners.clear();
