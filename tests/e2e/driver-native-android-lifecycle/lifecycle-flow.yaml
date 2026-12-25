@@ -1,0 +1,115 @@
+# What the driver sees and taps, one STEP per run.
+#
+# run-emulator.sh passes STEP, SHOT (the screenshot's name) and CONTROL. It also
+# does everything outside the screen: it opens the App and its links, moves the
+# emulator, switches the network and ends the App.
+#
+# `/mark/<name>` writes into the same log as the App's requests, so
+# local-service.mjs can compare what was shown with what was sent. Each mark comes
+# after the assertion it stands for.
+#
+# No `launchApp` here: Maestro would grant every permission first, and the first
+# scenario is about a permission that is missing.
+appId: com.cctechsupport.drts.driver
+name: driver-native-android-lifecycle
+---
+# --- Nobody is signed in yet ---------------------------------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'signed_out'}
+    commands:
+      - extendedWaitUntil:
+          visible: 登記手機號碼
+          timeout: 120000
+
+# --- Without background location, the button to go on duty does nothing --------
+- runFlow:
+    when:
+      true: ${STEP == 'gate'}
+    commands:
+      - extendedWaitUntil:
+          visible: 上線前檢查
+          timeout: 60000
+      - extendedWaitUntil:
+          visible: 需要背景定位
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/gate_shown')}
+      - tapOn: 上線打卡
+      - evalScript: ${http.get(CONTROL + '/mark/clock_in_tapped')}
+      - waitForAnimationToEnd
+      - assertVisible: 需要背景定位
+      - assertVisible: 上線打卡
+      - assertNotVisible: 上班中
+      - assertNotVisible: 已完成上線打卡。
+
+# --- With it, the driver goes on duty -------------------------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'clock_in'}
+    commands:
+      - extendedWaitUntil:
+          visible: 已符合上線條件，可開始上線打卡。
+          timeout: 60000
+      - assertNotVisible: 需要背景定位
+      - tapOn: 上線打卡
+      - extendedWaitUntil:
+          visible: 已完成上線打卡。
+          timeout: 90000
+      - tapOn: OK
+      - extendedWaitUntil:
+          visible: 下線打卡
+          timeout: 30000
+      - assertVisible: 上班中
+      - evalScript: ${http.get(CONTROL + '/mark/on_duty_shown')}
+
+# --- After the process ended, the driver is still signed in ---------------------
+- runFlow:
+    when:
+      true: ${STEP == 'home'}
+    commands:
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-workbench
+          timeout: 120000
+      - assertNotVisible: 登記手機號碼
+      - evalScript: ${http.get(CONTROL + '/mark/home_shown')}
+
+# --- An SOS without a network ----------------------------------------------------
+- runFlow:
+    when:
+      true: ${STEP == 'sos_send'}
+    commands:
+      - extendedWaitUntil:
+          visible: 長按.*確認求援
+          timeout: 60000
+      - longPressOn: 長按.*確認求援
+      - extendedWaitUntil:
+          visible: 尚未送達
+          timeout: 60000
+      - assertNotVisible: 已送達
+      - evalScript: ${http.get(CONTROL + '/mark/sos_waiting_shown')}
+
+- runFlow:
+    when:
+      true: ${STEP == 'sos_still_waiting'}
+    commands:
+      - extendedWaitUntil:
+          visible: 尚未送達
+          timeout: 60000
+      - assertNotVisible: 已送達
+      - evalScript: ${http.get(CONTROL + '/mark/sos_still_waiting_shown')}
+
+# The number is the one the service gave this case, so the screen can only show
+# it after that answer.
+- runFlow:
+    when:
+      true: ${STEP == 'sos_delivered'}
+    commands:
+      - extendedWaitUntil:
+          visible: SOS SIM-SOS-0001 已送達安全值班。
+          timeout: 240000
+      - assertVisible: 已送達
+      - assertNotVisible: 尚未送達
+      - evalScript: ${http.get(CONTROL + '/mark/sos_delivered_shown')}
+
+- takeScreenshot: ${SHOT}

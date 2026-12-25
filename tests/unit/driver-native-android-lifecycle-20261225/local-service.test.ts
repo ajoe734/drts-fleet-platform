@@ -1,0 +1,1261 @@
+/**
+ * The parts of the driver App's Android emulator check that need no emulator.
+ *
+ * REAL: the local service answering over HTTP, the judge and the receipt, the
+ * App's own queue of positions with a real SQLite file, and run-emulator.sh's
+ * own functions. SIMULATED: the phone around that queue (its clock, its network
+ * and the driver), and `adb`. The hosted workflow covers the App itself.
+ *
+ * One complete run is played through the service once. Every way it can go wrong
+ * is that same log with one thing changed.
+ */
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import type {
+  DriverLocationHeartbeatBatchRequest,
+  DriverLocationHeartbeatBatchResponse,
+  SubmitDriverSosEventCommand,
+} from "@drts/contracts";
+
+type Position = {
+  eventId: string;
+  deviceId: string;
+  sequenceNo: number;
+  recordedAt: string;
+  lat: number;
+  lng: number;
+  workState: string;
+  appState: string;
+  transportMode: string;
+  taskId: string | null;
+  duplicate: boolean;
+};
+type QueueRow = { eventId: string; sequenceNo: number; status: string };
+type Entry = {
+  seq: number;
+  at: string;
+  scenario: string;
+  caller: string;
+  method?: string;
+  host?: string;
+  path?: string;
+  status?: number | string;
+  positions?: Position[];
+  sos?: {
+    clientEventId: string;
+    idempotencyKey: string | null;
+    originalTriggeredAt: string;
+    eventNo: string;
+    duplicate: boolean;
+  };
+  fact?: string;
+  state?: string;
+  label?: string;
+  rows?: QueueRow[];
+  mark?: string;
+  [key: string]: unknown;
+};
+type Result = {
+  passed: boolean;
+  problems: string[];
+  facts: Record<string, unknown>;
+};
+type Receipt = {
+  passed: boolean;
+  scenarios: (Result & {
+    scenario: string;
+    emulator: string;
+    requests: string;
+  })[];
+  wholeRun: { problems: string[]; [key: string]: unknown };
+  observations: Record<string, unknown>;
+  unverified: Record<string, string>;
+  [key: string]: unknown;
+};
+interface LocalServiceModule {
+  API_HOST: string;
+  REFUSED_HOSTS: string[];
+  DRIVER: { driverId: string; vehicleId: string; activationToken: string };
+  TASK: { taskId: string; orderId: string };
+  SCENARIOS: Record<string, { acceptance: string }>;
+  createLocalService(options?: { now?: () => Date }): {
+    log: Entry[];
+    handlePublic: http.RequestListener;
+    handleControl: http.RequestListener;
+  };
+  checkScenario(name: string, log: Entry[]): Result;
+  checkRun(log: Entry[]): { problems: string[] };
+  buildReceipt(input: {
+    build: object;
+    steps: Record<string, string>;
+    log: Entry[];
+  }): Receipt;
+  readQueue(file: string): Promise<QueueRow[]>;
+}
+
+const ROOT = path.resolve(__dirname, "../../..");
+const CHECK = "tests/e2e/driver-native-android-lifecycle";
+const WORKFLOW = ".github/workflows/driver-android-lifecycle-emulator.yml";
+const QUEUE_SOURCE = "apps/driver-app/lib/driver-location-offline-queue.ts";
+const QUEUE_FILE = "drts-driver-location-queue.db";
+const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
+
+const load = createRequire(import.meta.url);
+const ts = load("typescript") as typeof import("typescript");
+// Not a dependency of the workspace itself; eslint brings it.
+const yaml = createRequire(load.resolve("eslint/package.json"))("js-yaml") as {
+  load(text: string): any;
+  loadAll(text: string): any[];
+};
+
+const {
+  API_HOST,
+  REFUSED_HOSTS,
+  DRIVER,
+  TASK,
+  SCENARIOS,
+  createLocalService,
+  checkScenario,
+  checkRun,
+  buildReceipt,
+  readQueue,
+} = (await import(
+  `../../e2e/driver-native-android-lifecycle/local-service.mjs` as string
+)) as LocalServiceModule;
+const NAMES = Object.keys(SCENARIOS);
+
+const work = mkdtempSync(path.join(tmpdir(), "driver-android-lifecycle-"));
+const closing: (() => unknown)[] = [
+  () => rmSync(work, { recursive: true, force: true }),
+];
+afterAll(() => closing.reverse().forEach((close) => close()));
+
+/* ------------------------------------------------------- the service, served */
+
+async function serve(now: () => Date) {
+  const service = createLocalService({ now });
+  const listen = async (handler: http.RequestListener) => {
+    const server = http.createServer(handler);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    closing.push(
+      () => server.closeAllConnections(),
+      () => server.close(),
+    );
+    return (server.address() as AddressInfo).port;
+  };
+  const publicPort = await listen(service.handlePublic);
+  const controlPort = await listen(service.handleControl);
+
+  /** Rejects when the connection ends without an answer, as `fetch` does. */
+  const send = (
+    port: number,
+    method: string,
+    url: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) =>
+    new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const request = http.request(
+        { host: "127.0.0.1", port, method, path: url, headers },
+        (response) => {
+          let text = "";
+          response.on("data", (data) => (text += data));
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode!,
+              body: text ? JSON.parse(text) : null,
+            }),
+          );
+        },
+      );
+      request.on("error", reject);
+      request.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  return {
+    log: service.log,
+    app: (
+      method: string,
+      url: string,
+      body?: unknown,
+      headers: Record<string, string> = {},
+    ) => send(publicPort, method, url, body, { Host: API_HOST, ...headers }),
+    control: async (action: string, body?: unknown) =>
+      (await send(controlPort, body ? "POST" : "GET", `/${action}`, body)).body,
+  };
+}
+
+/* -------------------------------------------------- a phone with the App on it */
+
+type QueueModule = {
+  initializeDriverLocationOfflineQueue(): Promise<void>;
+  enqueueDriverLocationEvent(draft: object): Promise<unknown>;
+  flushDriverLocationQueue(): Promise<void>;
+  __setDriverLocationQueueNowProviderForTests(now: () => Date): void;
+};
+const queueCode = ts.transpileModule(read(QUEUE_SOURCE), {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+  },
+}).outputText;
+
+/**
+ * The App's own queue code in a process of its own: `end` forgets everything
+ * except the database file, as the end of an Android process does.
+ */
+function startApp(
+  directory: string,
+  now: () => Date,
+  sendBatch: (
+    request: DriverLocationHeartbeatBatchRequest,
+  ) => Promise<DriverLocationHeartbeatBatchResponse>,
+) {
+  let database: DatabaseSync | null = null;
+  const modules: Record<string, unknown> = {
+    "expo-sqlite": {
+      async openDatabaseAsync(name: string) {
+        const open = new DatabaseSync(path.join(directory, name));
+        database = open;
+        const all = (sql: string, values: SQLInputValue[] = []) =>
+          open.prepare(sql).all(...values);
+        return {
+          execAsync: async (sql: string) => open.exec(sql),
+          runAsync: async (sql: string, values: SQLInputValue[] = []) =>
+            open.prepare(sql).run(...values),
+          getFirstAsync: async (sql: string, values: SQLInputValue[] = []) =>
+            all(sql, values)[0] ?? null,
+          getAllAsync: async (sql: string, values: SQLInputValue[] = []) =>
+            all(sql, values),
+        };
+      },
+    },
+    "@/lib/api-client": {
+      getDriverClient: () => ({ recordDriverLocationBatch: sendBatch }),
+      getDriverDeviceId: async () => "sim-device-1",
+      getDriverId: () => DRIVER.driverId,
+      recoverDriverSessionFromApiError: async () => false,
+      formatDriverError: String,
+    },
+  };
+  const module = { exports: {} as QueueModule };
+  new Function("require", "module", "exports", "setInterval", queueCode)(
+    (id: string) => modules[id],
+    module,
+    module.exports,
+    () => 0,
+  );
+  module.exports.__setDriverLocationQueueNowProviderForTests(now);
+  return { queue: module.exports, end: () => database?.close() };
+}
+
+/** Plays the steps of run-emulator.sh, in the same order, on that phone. */
+async function playRun() {
+  let clock = Date.parse("2026-12-25T08:00:00.000Z");
+  const now = () => new Date(clock);
+  const pass = (seconds: number) => {
+    clock += seconds * 1000;
+  };
+  const service = await serve(now);
+  const { app: request, control, log } = service;
+  const directory = mkdtempSync(path.join(work, "phone-"));
+
+  let online = true;
+  let authorization = "";
+  const call = async (
+    method: string,
+    url: string,
+    body?: unknown,
+    headers = {},
+  ) => {
+    if (!online) throw new TypeError("Network request failed");
+    const reply = await request(method, url, body, {
+      Authorization: authorization,
+      ...headers,
+    });
+    if (reply.status !== 200) throw new Error(`API error ${reply.status}: `);
+    return reply.body.data;
+  };
+  let processId = 1000;
+  const start = () => {
+    processId += 1;
+    return startApp(directory, now, (batch) =>
+      call("POST", "/api/driver/location-heartbeats/batch", batch),
+    );
+  };
+  let app = start();
+
+  const fact = (body: object) => control("fact", body);
+  const appIs = (state: string, more: object = {}) =>
+    fact({ fact: "app", state, processId: String(processId), ...more });
+  const queue = async (label: string) =>
+    fact({
+      fact: "queue",
+      label,
+      rows: await readQueue(path.join(directory, QUEUE_FILE)),
+    });
+  const network = async (state: "offline" | "online") => {
+    online = state === "online";
+    await fact({ fact: "network", state });
+  };
+  let place = { lat: 0, lng: 0 };
+  const move = async () => {
+    place = await control("move");
+    pass(5);
+  };
+  /** One position, as the App's background task records it. */
+  const position = async (workState: "available" | "on_trip") => {
+    await app.queue.enqueueDriverLocationEvent({
+      taskId: workState === "on_trip" ? TASK.taskId : null,
+      recordedAt: now().toISOString(),
+      lat: place.lat + 0.0001,
+      lng: place.lng - 0.0001,
+      accuracyM: 20,
+      workState,
+      appState: "background",
+      transportMode: "background",
+      networkType: "unknown",
+    });
+    await app.queue.flushDriverLocationQueue();
+    pass(20);
+  };
+  const drive = async (workState: "available" | "on_trip", places: number) => {
+    for (let i = 0; i < places; i += 1) {
+      await move();
+      await position(workState);
+    }
+  };
+  /** The App in front looks for due positions every 10 seconds. */
+  const wait = async (seconds: number) => {
+    for (let i = 0; i < seconds; i += 10) {
+      pass(10);
+      await app.queue.flushDriverLocationQueue();
+    }
+  };
+  const endBySystem = async () => {
+    app.end();
+    await appIs("ended_by_system", {
+      reported: true,
+      restartedByAndroid: false,
+    });
+    pass(5);
+  };
+  const reopen = async () => {
+    await appIs("opening");
+    app = start();
+    pass(3);
+    await app.queue.initializeDriverLocationOfflineQueue();
+    await appIs("reopened");
+    await control("mark/home_shown");
+  };
+
+  await control("scenario/background_permission_missing");
+  await fact({ fact: "permission", foreground: true, background: false });
+  await move();
+  const session = (
+    await request("POST", "/api/auth/driver/device/register", {
+      activationToken: DRIVER.activationToken,
+      deviceId: "sim-device-1",
+      deviceLabel: "sim",
+    })
+  ).body.data;
+  authorization = `Bearer ${session.accessToken}`;
+  await call("GET", `/api/shift-attendance/shifts?driverId=${DRIVER.driverId}`);
+  await control("mark/gate_shown");
+  await control("mark/clock_in_tapped");
+
+  await control("scenario/on_duty");
+  await fact({ fact: "permission", foreground: true, background: true });
+  await call("POST", "/api/shift-attendance/clock-in", {
+    driverId: DRIVER.driverId,
+  });
+  await control("mark/on_duty_shown");
+  await drive("available", 1);
+
+  await control("scenario/background_on_duty");
+  await appIs("background", { foregroundService: true });
+  await drive("available", 3);
+  await appIs("front");
+
+  await control("scenario/observe_on_duty_after_returning");
+  await drive("available", 2);
+
+  await control("scenario/background_on_trip");
+  await drive("on_trip", 1);
+  await appIs("background", { foregroundService: true });
+  await drive("on_trip", 4);
+  await appIs("front");
+
+  await control("scenario/offline_in_background");
+  await appIs("background", { foregroundService: true });
+  await network("offline");
+  await drive("on_trip", 3);
+  await queue("offline");
+  await network("online");
+  await drive("on_trip", 8);
+
+  await control("scenario/response_lost");
+  await drive("on_trip", 1);
+  await control("lose/positions");
+  await drive("on_trip", 1);
+  await wait(30);
+
+  await control("scenario/system_ended_offline");
+  await network("offline");
+  await drive("on_trip", 2);
+  await queue("before_end");
+  await appIs("background", { foregroundService: true });
+  await endBySystem();
+  await reopen();
+  await queue("after_reopen");
+  await network("online");
+  await wait(320);
+
+  await control("scenario/force_stopped");
+  await network("offline");
+  await drive("on_trip", 2);
+  await queue("before_stop");
+  await appIs("front");
+  app.end();
+  await appIs("force_stopped", { stopped: true });
+  await network("online");
+  await move();
+  pass(40);
+  await move();
+  pass(40);
+  await reopen();
+  await drive("on_trip", 1);
+  await wait(320);
+
+  await control("scenario/sos_offline");
+  await network("offline");
+  const id = randomUUID();
+  const sos: SubmitDriverSosEventCommand = {
+    clientEventId: id,
+    orderId: TASK.orderId,
+    taskId: TASK.taskId,
+    eventType: null,
+    severity: null,
+    description: "",
+    location: null,
+    originalTriggeredAt: now().toISOString(),
+    offlineAtTrigger: true,
+  };
+  const sendSos = () =>
+    call("POST", "/api/driver/sos-events", sos, {
+      "Idempotency-Key": id,
+      "X-Request-Id": id,
+    });
+  await expect(sendSos()).rejects.toThrow("Network request failed");
+  await control("mark/sos_waiting_shown");
+  await appIs("background", { foregroundService: true });
+  await endBySystem();
+  await reopen();
+  await control("mark/sos_still_waiting_shown");
+  await control("lose/sos");
+  await network("online");
+  await expect(sendSos()).rejects.toThrow("socket hang up");
+  pass(15);
+  const answer = await sendSos();
+  expect(answer.event.eventNo).toBe("SIM-SOS-0001");
+  await control("mark/sos_delivered_shown");
+
+  await control("scenario/finish");
+  await wait(320);
+  await queue("final");
+  return structuredClone(log);
+}
+
+const BUILD = {
+  commit: "0".repeat(40),
+  android: { release: "13", api: "33", fingerprint: "sim/fingerprint" },
+  app: { apkSha256: "1".repeat(64), bundleSha256: "2".repeat(64) },
+};
+const allPassed = () =>
+  Object.fromEntries(NAMES.map((name) => [name, "passed"]));
+const receiptOf = (log: Entry[], steps = allPassed(), build: object = BUILD) =>
+  buildReceipt({ build, steps, log });
+
+let good: Entry[];
+beforeAll(async () => {
+  good = await playRun();
+}, 60_000);
+
+/* --------------------------------------------------------------- the judge */
+
+describe("a complete run", () => {
+  it("passes every scenario, with what was seen", () => {
+    const receipt = receiptOf(good);
+    expect(
+      receipt.scenarios.flatMap(({ scenario, problems }) =>
+        problems.map((problem) => `${scenario}: ${problem}`),
+      ),
+    ).toEqual([]);
+    expect(receipt.wholeRun.problems).toEqual([]);
+    expect(receipt.passed).toBe(true);
+    const facts = Object.fromEntries(
+      receipt.scenarios.map(({ scenario, facts }) => [scenario, facts]),
+    );
+    expect(facts).toMatchObject({
+      background_permission_missing: { clockInRequests: 0 },
+      background_on_duty: { places: 3, positions: 3 },
+      background_on_trip: { places: 4, positions: 4 },
+      offline_in_background: { queuedOffline: 3 },
+      response_lost: { positionsWithLostAnswer: 1 },
+      system_ended_offline: {
+        queuedBeforeTheEnd: 2,
+        stillQueuedAfterOpening: 2,
+      },
+      force_stopped: {
+        queuedBeforeTheStop: 2,
+        placesPassedWhileStopped: 2,
+        requestsWhileStopped: 0,
+        positionsWhileStopped: 0,
+      },
+      sos_offline: { requests: 2, cases: 1 },
+    });
+    // The App's own waiting times let a newer position overtake older ones.
+    expect(facts.offline_in_background!.arrivedAfterANewerOne).toBeGreaterThan(
+      0,
+    );
+  });
+
+  it("never claims more than an emulator can show", () => {
+    const receipt = receiptOf(good);
+    expect(receipt.unverified).toEqual({
+      physicalPhone: "unverified",
+      productionSigning: "unverified",
+      pushNotifications: "unverified",
+      iosLifecycle: "unverified",
+    });
+    expect(receipt).toMatchObject({
+      task: "SR-LIVE-DRIVER-001-DEV-4",
+      parentTask: "SR-LIVE-DRIVER-001",
+      environment: expect.stringContaining("emulator"),
+      build: BUILD,
+    });
+    const stopped = receipt.scenarios.find(
+      ({ scenario }) => scenario === "force_stopped",
+    )!;
+    expect(stopped.facts.statement).toMatch(
+      /^Android does not run an App after a forced stop\. No position /,
+    );
+  });
+
+  it.each([
+    "commit",
+    "android.release",
+    "android.api",
+    "android.fingerprint",
+    "app.apkSha256",
+    "app.bundleSha256",
+  ])("needs to know %s", (key) => {
+    const build = structuredClone(BUILD) as any;
+    const [group, name] = key.split(".") as [string, string | undefined];
+    if (name) build[group][name] = "";
+    else delete build[group];
+    const receipt = receiptOf(good, allPassed(), build);
+    expect(receipt.passed).toBe(false);
+    expect(receipt.wholeRun.problems).toEqual([
+      `the receipt does not know ${key}`,
+    ]);
+  });
+});
+
+describe("a scenario that was not run", () => {
+  it.each(NAMES)("fails the receipt: %s", (name) => {
+    const steps: Record<string, string> = allPassed();
+    delete steps[name];
+    const log = good.filter((entry) => entry.scenario !== name);
+    const receipt = receiptOf(log, steps);
+    expect(receipt.passed).toBe(false);
+    expect(
+      receipt.scenarios.find(({ scenario }) => scenario === name),
+    ).toMatchObject({
+      passed: false,
+      emulator: "not_run",
+      requests: "failed",
+      problems: ["was not run"],
+    });
+  });
+});
+
+describe("the emulator and the requests must agree", () => {
+  it.each(NAMES)("%s: a failed screen is not saved by the requests", (name) => {
+    const receipt = receiptOf(good, { ...allPassed(), [name]: "failed" });
+    expect(receipt.passed).toBe(false);
+    expect(receipt.scenarios.filter(({ passed }) => !passed)).toMatchObject([
+      { scenario: name, emulator: "failed", requests: "passed" },
+    ]);
+  });
+
+  it.each(NAMES)("%s: a good screen is not enough without requests", (name) => {
+    const log = good.filter(
+      (entry) => entry.scenario !== name || entry.caller !== "app",
+    );
+    const receipt = receiptOf(log);
+    expect(receipt.passed).toBe(false);
+    expect(
+      receipt.scenarios.find(({ scenario }) => scenario === name),
+    ).toMatchObject({ passed: false, emulator: "passed", requests: "failed" });
+  });
+});
+
+/** The good log with one thing changed. */
+type Change = (log: Entry[], own: Entry[]) => Entry[] | void;
+const LOCATIONS = "/api/driver/location-heartbeats/batch";
+const batches = (log: Entry[]) =>
+  log.filter((entry) => entry.path === LOCATIONS && entry.positions);
+const facts = (log: Entry[], state: string) =>
+  log.filter((entry) => entry.state === state);
+const marked = (log: Entry[], mark: string) =>
+  log.find((entry) => entry.mark === mark)!;
+const without = (log: Entry[], ...gone: Entry[]) =>
+  log.filter((entry) => !gone.includes(entry));
+const later = (at: string, seconds: number) =>
+  new Date(Date.parse(at) + seconds * 1000).toISOString();
+/** Moves an entry behind another one, as if it had happened then. */
+function moveBehind(log: Entry[], entry: Entry, target: Entry) {
+  const rest = without(log, entry);
+  rest.splice(rest.indexOf(target) + 1, 0, { ...entry, at: target.at });
+  return rest.map((item, i) => ({ ...item, seq: i + 1 }));
+}
+/** Every delivery of these positions is gone. */
+const never = (log: Entry[], ids: string[]) => {
+  for (const entry of batches(log))
+    entry.positions = entry.positions!.filter(
+      ({ eventId }) => !ids.includes(eventId),
+    );
+};
+const queued = (own: Entry[], label: string) =>
+  own.find((entry) => entry.label === label)!.rows!;
+const app = (entry: Partial<Entry>): Entry =>
+  ({
+    caller: "app",
+    host: API_HOST,
+    method: "GET",
+    status: 200,
+    ...entry,
+  }) as Entry;
+function insertBehind(log: Entry[], target: Entry, entry: Partial<Entry>) {
+  const i = log.indexOf(target) + 1;
+  const { at, scenario } = target;
+  log.splice(i, 0, { at, scenario, ...entry } as Entry);
+  return log.map((item, n) => ({ ...item, seq: n + 1 }));
+}
+
+const WRONG: [scenario: string, what: string, problem: string, Change][] = [
+  // The driver without background location.
+  [
+    "background_permission_missing",
+    "the permission was there",
+    "missing or in the wrong order: Android reports no background permission",
+    (_log, own) =>
+      void (own.find((e) => e.fact === "permission")!.background = true),
+  ],
+  [
+    "background_permission_missing",
+    "the shift started",
+    "the App started a shift without background location",
+    (log, own) =>
+      insertBehind(
+        log,
+        own.at(-1)!,
+        app({ method: "POST", path: "/api/shift-attendance/clock-in" }),
+      ),
+  ],
+  [
+    "background_permission_missing",
+    "the driver counted as available",
+    "the App reported the driver as available 1 times",
+    (log, own) =>
+      insertBehind(
+        log,
+        own.at(-1)!,
+        app({
+          method: "POST",
+          path: LOCATIONS,
+          positions: structuredClone(batches(log)[0]!.positions),
+        }),
+      ),
+  ],
+  [
+    "background_permission_missing",
+    "the screen did not say so",
+    "missing or in the wrong order: the screen asked for background location",
+    (log, own) => without(log, marked(own, "gate_shown")),
+  ],
+  [
+    "background_permission_missing",
+    "nobody tried",
+    "missing or in the wrong order: the driver tried to go on duty anyway",
+    (log, own) => without(log, marked(own, "clock_in_tapped")),
+  ],
+  // On duty.
+  [
+    "on_duty",
+    "no position of an available driver",
+    "missing or in the wrong order: a position of an available driver",
+    (_log, own) =>
+      void batches(own).forEach((e) =>
+        e.positions!.forEach((p) => (p.workState = "on_trip")),
+      ),
+  ],
+  [
+    "on_duty",
+    "the screen never showed the shift",
+    "missing or in the wrong order: the screen showed the shift",
+    (log, own) => without(log, marked(own, "on_duty_shown")),
+  ],
+  // Background.
+  [
+    "background_on_trip",
+    "a place without a position",
+    "nothing arrived from place 9 while the App was in the background",
+    (_log, own) => never(own, [batches(own)[2]!.positions![0]!.eventId]),
+  ],
+  [
+    "background_on_trip",
+    "a position only arrived after the App was opened",
+    "nothing arrived from place 11 while the App was in the background",
+    (log, own) =>
+      moveBehind(log, batches(own).at(-1)!, facts(own, "front")[0]!),
+  ],
+  [
+    "background_on_trip",
+    "a position marked as foreground",
+    "positions not marked as background: ",
+    (_log, own) =>
+      void (batches(own)[2]!.positions![0]!.appState = "foreground"),
+  ],
+  [
+    "background_on_trip",
+    "a position sent the foreground way",
+    "positions not marked as background: ",
+    (_log, own) =>
+      void (batches(own)[2]!.positions![0]!.transportMode = "foreground"),
+  ],
+  [
+    "background_on_trip",
+    "a position without the trip",
+    "positions with another work state or job: ",
+    (_log, own) => void (batches(own)[2]!.positions![0]!.taskId = null),
+  ],
+  [
+    "background_on_duty",
+    "a position with another work state",
+    "positions with another work state or job: ",
+    (_log, own) => void (batches(own)[1]!.positions![0]!.workState = "on_trip"),
+  ],
+  [
+    "background_on_trip",
+    "too few places",
+    "the emulator moved 3 times in the background, not 4",
+    (log, own) => without(log, own.filter((e) => e.fact === "point")[1]!),
+  ],
+  [
+    "background_on_trip",
+    "no location service",
+    "Android does not list the App's location service",
+    (_log, own) =>
+      void (facts(own, "background")[0]!.foregroundService = false),
+  ],
+  [
+    "background_on_trip",
+    "places in the wrong order",
+    ", after place ",
+    (_log, own) => {
+      const [first, second] = batches(own)
+        .slice(1)
+        .map((e) => e.positions![0]!);
+      [first!.lng, second!.lng] = [second!.lng, first!.lng];
+    },
+  ],
+  // Offline in the background.
+  [
+    "offline_in_background",
+    "a position lost",
+    "positions recorded offline never arrived: ",
+    (log, own) => never(log, [queued(own, "offline")[1]!.eventId]),
+  ],
+  [
+    "offline_in_background",
+    "a position counted twice",
+    "positions recorded offline counted more or less than once: ",
+    (log, own) => {
+      const id = queued(own, "offline")[0]!.eventId;
+      const entry = batches(log).find((e) =>
+        e.positions!.some((p) => p.eventId === id),
+      )!;
+      return insertBehind(log, entry, structuredClone({ ...entry }));
+    },
+  ],
+  [
+    "offline_in_background",
+    "a request in the wrong order",
+    "a request carried positions out of order",
+    (log, own) => {
+      const ids = queued(own, "offline").map((row) => row.eventId);
+      const entries = batches(log).filter((e) =>
+        e.positions!.some((p) => ids.includes(p.eventId)),
+      );
+      entries[0]!.positions = entries.flatMap((e) => e.positions!).reverse();
+      for (const entry of entries.slice(1)) entry.positions = [];
+    },
+  ],
+  [
+    "offline_in_background",
+    "recording times that go back",
+    " was recorded before position ",
+    (log, own) => {
+      const id = queued(own, "offline")[2]!.eventId;
+      for (const entry of batches(log))
+        for (const item of entry.positions!)
+          if (item.eventId === id)
+            item.recordedAt = later(item.recordedAt, -120);
+    },
+  ],
+  [
+    "offline_in_background",
+    "a position from somewhere else",
+    " is not on the route",
+    (log, own) => {
+      const id = queued(own, "offline")[1]!.eventId;
+      for (const entry of batches(log))
+        for (const item of entry.positions!)
+          if (item.eventId === id)
+            Object.assign(item, { lat: 37.422, lng: -122.084 });
+    },
+  ],
+  [
+    "offline_in_background",
+    "numbers that do not belong to the position",
+    " does not carry its own sequence number",
+    (log, own) => {
+      const id = queued(own, "offline")[1]!.eventId;
+      for (const entry of batches(log))
+        for (const item of entry.positions!)
+          if (item.eventId === id) item.deviceId = "another-device";
+    },
+  ],
+  [
+    "offline_in_background",
+    "the phone kept fewer positions than places",
+    "the phone held 2 positions for 3 places",
+    (_log, own) => void queued(own, "offline").pop(),
+  ],
+  [
+    "offline_in_background",
+    "a place nobody recorded",
+    "passed offline",
+    (log, own) => {
+      const [first, second] = queued(own, "offline").map((row) => row.eventId);
+      const positions = batches(log).flatMap((e) => e.positions!);
+      const { lat, lng } = positions.find((p) => p.eventId === second)!;
+      for (const item of positions)
+        if (item.eventId === first) Object.assign(item, { lat, lng });
+    },
+  ],
+  [
+    "offline_in_background",
+    "the network was there all along",
+    "the App reached the service while the network was off: /api/driver/tasks",
+    (log, own) =>
+      insertBehind(
+        log,
+        facts(own, "offline")[0]!,
+        app({ path: "/api/driver/tasks" }),
+      ),
+  ],
+  [
+    "offline_in_background",
+    "too few places offline",
+    "the emulator moved less than 3 times offline",
+    (log, own) => without(log, own.filter((e) => e.fact === "point")[0]!),
+  ],
+  [
+    "offline_in_background",
+    "the driver opened the App",
+    "the App was opened, so this does not show the background",
+    (log, own) =>
+      insertBehind(log, facts(own, "online")[0]!, {
+        caller: "script",
+        fact: "app",
+        state: "front",
+      }),
+  ],
+  // A lost answer.
+  [
+    "response_lost",
+    "no answer was lost",
+    "no answer was lost, so nothing was tested",
+    (_log, own) => void batches(own).forEach((e) => (e.status = 200)),
+  ],
+  [
+    "response_lost",
+    "never sent again",
+    " was not sent again",
+    (log, own) => {
+      const lost = batches(own).find((e) => e.status !== 200)!;
+      return without(
+        log,
+        ...batches(log).filter(
+          (e) =>
+            e.seq > lost.seq &&
+            e.positions!.some((p) => p.eventId === lost.positions![0]!.eventId),
+        ),
+      );
+    },
+  ],
+  [
+    "response_lost",
+    "sent again at once by the network library",
+    " came again too soon to be the App's own retry",
+    (_log, own) => {
+      const i = batches(own).findIndex((e) => e.status !== 200);
+      batches(own)[i + 1]!.at = later(batches(own)[i]!.at, 1);
+    },
+  ],
+  [
+    "response_lost",
+    "sent again with other content",
+    " was sent again with other content",
+    (_log, own) => {
+      const i = batches(own).findIndex((e) => e.status !== 200);
+      batches(own)[i + 1]!.positions![0]!.accuracyM = 1;
+      batches(own)[i + 1]!.positions![0]!.lat += 0.0001;
+    },
+  ],
+  [
+    "response_lost",
+    "counted twice",
+    " was counted again",
+    (_log, own) => {
+      const i = batches(own).findIndex((e) => e.status !== 200);
+      batches(own)[i + 1]!.positions![0]!.duplicate = false;
+    },
+  ],
+  [
+    "response_lost",
+    "sent again under another number",
+    "the same position came under another eventId: ",
+    (log, own) => {
+      const lost = batches(own).find((e) => e.status !== 200)!;
+      const item = lost.positions![0]!;
+      return insertBehind(
+        log,
+        own.at(-1)!,
+        app({
+          method: "POST",
+          path: LOCATIONS,
+          positions: [
+            {
+              ...item,
+              eventId: `${item.eventId}9`,
+              sequenceNo: item.sequenceNo * 10 + 9,
+            },
+          ],
+        }),
+      );
+    },
+  ],
+  // Ended by the system.
+  [
+    "system_ended_offline",
+    "the phone forgot a position",
+    "positions gone from the phone after the end: ",
+    (_log, own) => void queued(own, "after_reopen").shift(),
+  ],
+  [
+    "system_ended_offline",
+    "a position never arrived",
+    "positions waiting before the end never arrived: ",
+    (log, own) => never(log, [queued(own, "before_end")[0]!.eventId]),
+  ],
+  [
+    "system_ended_offline",
+    "too few were waiting",
+    "fewer than 2 positions were waiting",
+    (_log, own) => void queued(own, "before_end").pop(),
+  ],
+  [
+    "system_ended_offline",
+    "Android did not report the end",
+    "missing or in the wrong order: Android reported the end of the process",
+    (_log, own) => void (facts(own, "ended_by_system")[0]!.reported = false),
+  ],
+  [
+    "system_ended_offline",
+    "the process never ended",
+    "the App still has the process it had before",
+    (_log, own) =>
+      void (facts(own, "reopened")[0]!.processId = facts(
+        own,
+        "ended_by_system",
+      )[0]!.processId),
+  ],
+  [
+    "system_ended_offline",
+    "another process ended",
+    "the process that ended is not the one that was running",
+    (_log, own) => void (facts(own, "background")[0]!.processId = "77"),
+  ],
+  [
+    "system_ended_offline",
+    "the network was back too early",
+    "the network was back before the App was opened again",
+    (log, own) =>
+      moveBehind(
+        log,
+        facts(own, "online")[0]!,
+        facts(own, "ended_by_system")[0]!,
+      ),
+  ],
+  [
+    "system_ended_offline",
+    "the driver had to sign in again",
+    "missing or in the wrong order: the App showed its home",
+    (log, own) => without(log, marked(own, "home_shown")),
+  ],
+  // Stopped by force.
+  [
+    "force_stopped",
+    "a request while stopped",
+    "the App sent 1 requests while it was stopped",
+    (log, own) =>
+      insertBehind(
+        log,
+        facts(own, "online")[0]!,
+        app({ path: "/api/driver/tasks" }),
+      ),
+  ],
+  [
+    "force_stopped",
+    "a position from while it was stopped",
+    "1 positions claim to be from while the App was stopped",
+    (_log, own) => {
+      const stopped = facts(own, "force_stopped")[0]!;
+      batches(own).at(-1)!.positions![0]!.recordedAt = later(stopped.at, 30);
+    },
+  ],
+  [
+    "force_stopped",
+    "Android does not list it as stopped",
+    "missing or in the wrong order: Android reports the App as stopped",
+    (_log, own) => void (facts(own, "force_stopped")[0]!.stopped = false),
+  ],
+  [
+    "force_stopped",
+    "the emulator stood still",
+    "the emulator did not move with the network on while the App was stopped",
+    (log, own) => without(log, own.filter((e) => e.fact === "point")[2]!),
+  ],
+  [
+    "force_stopped",
+    "nothing was waiting",
+    "nothing was waiting when the App was stopped",
+    (_log, own) => void queued(own, "before_stop").splice(0),
+  ],
+  [
+    "force_stopped",
+    "a waiting position never arrived",
+    "positions waiting before the stop never arrived: ",
+    (log, own) => never(log, [queued(own, "before_stop")[0]!.eventId]),
+  ],
+  [
+    "force_stopped",
+    "nothing new after opening",
+    "no new position after the App was opened again",
+    (_log, own) => {
+      const opened = facts(own, "reopened")[0]!;
+      never(
+        own,
+        batches(own)
+          .flatMap((e) => e.positions!)
+          .filter((p) => p.recordedAt >= opened.at)
+          .map((p) => p.eventId),
+      );
+    },
+  ],
+  // SOS.
+  [
+    "sos_offline",
+    "the screen did not say it was waiting",
+    "missing or in the wrong order: the screen said the SOS has not arrived",
+    (log, own) => without(log, marked(own, "sos_waiting_shown")),
+  ],
+  [
+    "sos_offline",
+    "the screen forgot it after opening",
+    "missing or in the wrong order: after opening, the screen still said it has not arrived",
+    (log, own) => without(log, marked(own, "sos_still_waiting_shown")),
+  ],
+  [
+    "sos_offline",
+    "the screen said delivered before the answer",
+    "missing or in the wrong order: the screen said it has arrived, with the case number",
+    (log, own) =>
+      moveBehind(
+        log,
+        marked(own, "sos_delivered_shown"),
+        marked(own, "sos_still_waiting_shown"),
+      ),
+  ],
+  [
+    "sos_offline",
+    "the network was back too early",
+    "the network was back before the App was opened again",
+    (log, own) =>
+      moveBehind(
+        log,
+        facts(own, "online")[0]!,
+        facts(own, "ended_by_system")[0]!,
+      ),
+  ],
+  [
+    "sos_offline",
+    "two cases",
+    "2 cases were opened instead of 1",
+    (_log, own) => void (own.findLast((e) => e.sos)!.sos!.duplicate = false),
+  ],
+  [
+    "sos_offline",
+    "a second number",
+    "the SOS was sent under more than one number",
+    (_log, own) =>
+      void (own.findLast((e) => e.sos)!.sos!.clientEventId = "other"),
+  ],
+  [
+    "sos_offline",
+    "another idempotency key",
+    "an SOS request had another idempotency key",
+    (_log, own) =>
+      void (own.findLast((e) => e.sos)!.sos!.idempotencyKey = "other"),
+  ],
+  [
+    "sos_offline",
+    "no answer was lost",
+    "the first answer was not lost",
+    (_log, own) => void (own.find((e) => e.sos)!.status = 200),
+  ],
+  [
+    "sos_offline",
+    "never answered",
+    "no SOS was answered",
+    (log, own) => without(log, own.findLast((e) => e.sos)!),
+  ],
+  [
+    "sos_offline",
+    "sent again at once by the network library",
+    "the SOS came again too soon to be the App's own retry",
+    (_log, own) =>
+      void (own.findLast((e) => e.sos)!.at = later(
+        own.find((e) => e.sos)!.at,
+        1,
+      )),
+  ],
+  [
+    "sos_offline",
+    "an SOS made after opening",
+    "the SOS that arrived is not the one sent offline",
+    (_log, own) =>
+      own.forEach((e) => {
+        if (e.sos)
+          e.sos.originalTriggeredAt = later(facts(own, "reopened")[0]!.at, 5);
+      }),
+  ],
+];
+
+describe("a run that went wrong", () => {
+  it.each(WRONG)("%s: %s", (name, _what, problem, change) => {
+    expect(checkScenario(name, good).problems).toEqual([]);
+    const log = structuredClone(good);
+    const changed =
+      change(
+        log,
+        log.filter((entry) => entry.scenario === name),
+      ) || log;
+    const { passed, problems } = checkScenario(name, changed);
+    expect(problems.join("\n")).toContain(problem);
+    expect(passed).toBe(false);
+    expect(receiptOf(changed).passed).toBe(false);
+  });
+
+  const WHOLE: [what: string, problem: string, Change][] = [
+    [
+      "a position of no scenario was lost",
+      "positions the App numbered never arrived: ",
+      (log) => never(log, [batches(log)[4]!.positions![0]!.eventId]),
+    ],
+    [
+      "a position was counted twice",
+      "counted twice: ",
+      (log) =>
+        insertBehind(log, batches(log)[4]!, structuredClone(batches(log)[4]!)),
+    ],
+    [
+      "the App gave up on a position",
+      "positions the App gave up on: sim-device-1:1",
+      (log) =>
+        void log
+          .findLast((e) => e.label === "final")!
+          .rows!.push({
+            eventId: "sim-device-1:1",
+            sequenceNo: 1,
+            status: "failed_permanent",
+          }),
+    ],
+    [
+      "nobody looked at the phone at the end",
+      "the phone's queue was not read at the end",
+      (log) => without(log, log.findLast((e) => e.label === "final")!),
+    ],
+    [
+      "an SOS left this run",
+      "requests to an address outside this run: POST api.smarttransport.tw/api/driver/sos-events",
+      (log) =>
+        insertBehind(log, log.at(-1)!, {
+          caller: "outside",
+          method: "POST",
+          host: "api.smarttransport.tw",
+          path: "/api/driver/sos-events",
+          status: 421,
+        }),
+    ],
+  ];
+  it.each(WHOLE)("whole run: %s", (_what, problem, change) => {
+    const log = structuredClone(good);
+    const changed = change(log, log) || log;
+    expect(checkRun(changed).problems).toEqual([
+      expect.stringContaining(problem),
+    ]);
+    expect(receiptOf(changed).passed).toBe(false);
+  });
+
+  it("does not mind Android looking up the App's own link", () => {
+    const log = insertBehind(structuredClone(good), good.at(-1)!, {});
+    log.at(-1)!.caller = "outside";
+    Object.assign(log.at(-1)!, {
+      method: "GET",
+      host: "api.smarttransport.tw",
+      path: "/.well-known/assetlinks.json",
+    });
+    expect(checkRun(log).problems).toEqual([]);
+  });
+});

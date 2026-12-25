@@ -1,0 +1,198 @@
+name: Driver Android lifecycle (emulator)
+
+# Builds the driver App for an Android emulator and checks its positions and its
+# SOS while the App is in the background, without a network, ended by the system
+# and stopped by force. See tests/e2e/driver-native-android-lifecycle/README.md.
+#
+# It uses GitHub's standard Linux runner, which is free only while this
+# repository is public. It needs no secret, EAS build or Google Play signing,
+# and every API address in the App leads to the runner itself. A pass does not
+# replace the check on a phone.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/driver-android-lifecycle-emulator.yml
+      - tests/e2e/driver-native-android-lifecycle/**
+      # The emulator, its certificates and the host name check are loaded from here.
+      - tests/e2e/pax-native-android-return/run-emulator.sh
+      - apps/driver-app/**
+      - "!apps/driver-app/ios/**"
+      - "!apps/driver-app/tests/**"
+      - packages/api-client/src/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: driver-android-lifecycle-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator:
+    name: Driver App lifecycle in an Android emulator
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUN: tests/e2e/driver-native-android-lifecycle/run-emulator.sh
+    steps:
+      # The candidate itself, not GitHub's merge with the base branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 10.33.0
+          run_install: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.2
+          cache: pnpm
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The Android image takes about 9 GB unpacked. Nothing removed here is used.
+      - name: Make room and allow SDK installs
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            "$ANDROID_HOME"/ndk/29.* "$ANDROID_HOME"/ndk/30.*
+          sudo chown -R "$USER" "$ANDROID_HOME"
+          df -h /
+
+      - name: Install workspace dependencies
+        run: >-
+          pnpm --filter "@drts/driver-app..." --filter "."
+          install --frozen-lockfile --ignore-scripts
+
+      - name: Start the service and the emulator, and check every host name
+        run: $RUN start
+
+      - name: Build the App for the emulator
+        run: $RUN build-app
+
+      # TEMPORARY, removed before review: which way of moving the emulator reaches
+      # an App that asks for balanced accuracy, in front and in the background.
+      - name: Location lab
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          source "$RUN"
+          set +e
+          export MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
+          export MAESTRO_DISABLE_UPDATE_CHECK=true MAESTRO_DRIVER_STARTUP_TIMEOUT=240000
+          (install_maestro)
+          mkdir -p "$OUT/screens" "$OUT/maestro" "$OUT/lab"
+          SCENARIO=lab
+          adb install "$WORK/app.apk"
+          for p in ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION ACCESS_BACKGROUND_LOCATION; do
+            adb shell pm grant "$APP_ID" android.permission.$p
+          done
+          control scenario/background_on_trip
+          adb logcat -b all -c
+          feed() { :; }
+          try() { # name
+            local i began
+            for i in 1 2 3; do
+              move; feed; began=$SECONDS
+              if served position_from_here 45; then
+                echo "LAB $1 place $i: arrived after $((SECONDS - began)) s"
+              else
+                echo "LAB $1 place $i: nothing in 45 s; on the phone: $(read_queue | jq -c '[length, (.[-1] // {} | {lng, status, retryCount, recordedAt})]')"
+              fi
+            done
+            adb shell dumpsys location > "$OUT/lab/location-$1.txt"
+          }
+          move
+          open_app; step signed_out
+          open_app "$(node "$SERVICE" activation-link)"; served registered 90
+          sleep 20
+          adb exec-out screencap -p > "$OUT/lab/signed-in.png"
+          leave_app; open_app; sleep 10
+
+          try front-geofix
+          leave_app; try back-geofix
+          open_app; sleep 15; try front-again
+
+          # A second app that uses GPS, as a navigation app would.
+          mkdir -p "$WORK/gps"
+          cat > "$WORK/gps/Gps.java" <<'JAVA'
+          import android.content.Context;
+          import android.location.LocationManager;
+          import android.os.Looper;
+          public class Gps {
+            public static void main(String[] args) throws Exception {
+              Looper.prepareMainLooper();
+              Class<?> type = Class.forName("android.app.ActivityThread");
+              Object thread = type.getMethod("systemMain").invoke(null);
+              Context context = (Context) type.getMethod("getSystemContext").invoke(thread);
+              context = context.createPackageContext("com.android.shell", 0);
+              LocationManager manager = context.getSystemService(LocationManager.class);
+              manager.requestLocationUpdates("gps", 1000L, 0f, l -> System.out.println(l), Looper.getMainLooper());
+              Looper.loop();
+            }
+          }
+          JAVA
+          platform="$(ls -d "$SDK"/platforms/android-3* | sort -V | tail -n 1)"
+          javac -cp "$platform/android.jar" -d "$WORK/gps" "$WORK/gps/Gps.java" &&
+            "$SDK/build-tools/36.0.0/d8" --lib "$platform/android.jar" --output "$WORK/gps/gps.jar" "$WORK"/gps/Gps*.class &&
+            adb push "$WORK/gps/gps.jar" /data/local/tmp/gps.jar
+          adb shell chmod 644 /data/local/tmp/gps.jar
+          nohup adb shell su shell env CLASSPATH=/data/local/tmp/gps.jar app_process / Gps > "$OUT/lab/gps.log" 2>&1 < /dev/null &
+          sleep 5
+          try front-gps-client
+          leave_app; try back-gps-client
+          open_app; sleep 15
+
+          # Android's own test providers.
+          adb shell appops set com.android.shell android:mock_location allow
+          for p in gps network fused; do
+            adb shell cmd location providers add-test-provider $p
+            adb shell cmd location providers set-test-provider-enabled $p true
+          done
+          feed() {
+            local p
+            for p in gps network fused; do
+              adb shell cmd location providers set-test-provider-location $p --location "25.033,$LNG" --accuracy 10
+            done
+          }
+          try front-test-providers
+          leave_app; try back-test-providers
+          for p in gps network fused; do adb shell cmd location providers remove-test-provider $p; done
+          open_app; sleep 15
+
+          # Maestro's own way.
+          feed() {
+            printf 'appId: %s\n---\n- setLocation:\n    latitude: 25.033\n    longitude: %s\n- extendedWaitUntil:\n    visible: never shown\n    timeout: 20000\n    optional: true\n' "$APP_ID" "$LNG" > "$WORK/place.yaml"
+            "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test "$WORK/place.yaml" > "$OUT/lab/maestro.log" 2>&1
+          }
+          try front-maestro
+          adb exec-out screencap -p > "$OUT/lab/end.png"
+          control log > "$OUT/lab/log.json"
+          adb logcat -b all -d | gzip > "$OUT/lab/logcat.log.gz"
+          tail -n 20 "$OUT/lab/gps.log"
+          adb uninstall "$APP_ID"
+          # A clean log for the scenarios.
+          stop_process "$WORK/service.pid"; sleep 2; start_service
+          exit 0
+
+      - name: Run the lifecycle scenarios
+        run: $RUN test
+
+      - name: Stop everything that was started
+        if: ${{ always() }}
+        run: $RUN stop
+
+      - name: Keep the receipt, request order and screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: driver-android-lifecycle-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/driver-native-android-lifecycle/evidence
+          if-no-files-found: ignore
+          retention-days: 30
