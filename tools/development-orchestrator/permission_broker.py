@@ -1419,7 +1419,8 @@ def _inline_shell_program(segment: str) -> str | None:
     if not tokens or Path(tokens[0]).name not in _SHELL_INTERPRETERS:
         return None
     for index, token in enumerate(tokens[1:], start=1):
-        if token == "-c" and index + 1 < len(tokens):
+        # `-lc` and `-ec` hand over a program just as `-c` does.
+        if re.fullmatch(r"-[A-Za-z]*c", token) and index + 1 < len(tokens):
             return tokens[index + 1]
     return None
 
@@ -1523,6 +1524,15 @@ def _segment_forms(segment: str) -> list[str]:
 
 
 def classify_command(shell_command: str, *, _depth: int = 0) -> str:
+    # Refused before any check below can answer `defer`. A worker in auto
+    # permission mode hands `ask` to Claude Code's own classifier instead of the
+    # approval queue, and on 2026-12-23 that classifier let such an install
+    # through. That line began with a status update, so a refusal placed further
+    # down was never reached. Only from the top: a nested program is judged
+    # here without the `cd`s before it, which the walk from the top does carry.
+    shared_installs = _shared_install_targets(shell_command)
+    if _depth == 0 and any(shared_installs):
+        return "deny"
     # Checked before the allow-list: `^git push` covers every push, including a
     # forced one onto a shared branch. Rewriting a worker's own branch is
     # routine and stays allowed; rewriting the branch everyone else builds on
@@ -1544,10 +1554,9 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
         # A substitution whose output becomes part of a command, or whose
         # body is not itself allowed.
         return revealed
-    # Known before the shortcut allows, which would wave `pnpm add -D vitest`
-    # through, but acted on after the deny scan so it cannot soften a refusal.
-    rewrites_shared_node_modules = _rewrites_shared_node_modules(normalized)
-    if not rewrites_shared_node_modules:
+    # The shortcut allows would wave `pnpm add -D vitest` through. Acted on
+    # after the deny scan so it cannot soften a refusal.
+    if not shared_installs:
         if _is_safe_python_one_liner(shell_command):
             return "allow"
         if _is_safe_test_dependency_install_command(shell_command):
@@ -1574,13 +1583,8 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     # checkout has to stay a refusal rather than soften into a prompt.
     if _moves_head_in_the_canonical_checkout(normalized):
         return "defer"
-    if rewrites_shared_node_modules:
-        # Refused, not deferred, when the links are known to lead elsewhere. A
-        # worker in auto permission mode hands `ask` to Claude Code's own
-        # classifier instead of the approval queue, and on 2026-12-23 that
-        # classifier let this install through. Only an install whose target
-        # cannot be seen statically (`cd "$W"`) still goes to review.
-        return "deny" if _rewrites_shared_node_modules(normalized, through_links_only=True) else "defer"
+    if shared_installs:
+        return "defer"
     # A merge, a deploy dispatch, a rerun or a GitHub API write goes to review
     # on every line, including a plain one-line `gh pr merge` that the broad
     # `^gh` allow below would otherwise let through.
@@ -1878,9 +1882,7 @@ def _classify_status_command(shell_command: str, *, _depth: int) -> str:
         for form in _segment_forms(segment):
             if any(pattern.search(form) for pattern in DENY_BASH_PATTERNS):
                 return "deny"
-    if _rewrites_shared_node_modules(command, through_links_only=True):
-        return "deny"
-    if _moves_head_in_the_canonical_checkout(command) or _rewrites_shared_node_modules(command):
+    if _moves_head_in_the_canonical_checkout(command) or _shared_install_targets(command):
         return "defer"
     cwd = worker_cwd()
     # Support one inert cwd wrapper. Other control flow involving cd cannot
@@ -2085,67 +2087,126 @@ _PACKAGE_MANAGER_VALUE_OPTIONS = PNPM_OPTION_TAKES_VALUE | {
 }
 
 
-def _rewrites_shared_node_modules(shell_command: str, *, through_links_only: bool = False) -> bool:
-    """Would this line run an install that writes another checkout's node_modules?
+def _shared_install_targets(shell_command: str) -> list[Path | None]:
+    """The installs on this line that may write node_modules other workers use.
 
     The supervisor links each task worktree's `node_modules` -- the root one
     and those of `apps/*` and `packages/*` -- to the canonical checkout's. An
     install in such a worktree writes through those links: it repoints the
     canonical packages into the worktree, and when the worktree is reaped every
     worker's vitest and tsc stop resolving. That happened on 2026-10-15,
-    2026-10-23 and 2026-12-14, the last time with 244 dead links.
+    2026-10-23, 2026-12-14 and 2026-12-23.
+
+    One entry per install. A path is a workspace known to have links into
+    another checkout, and that install is refused outright. None is a
+    reviewer's call: an install whose directory only the shell would know
+    (`cd "$W"`, often a fresh worktree with no links yet), or one in the
+    canonical checkout itself, which writes its own packages.
 
     Judged by where the links really lead, so a worktree with node_modules of
-    its own keeps installing without review. The line is walked carrying cwd,
-    as in `_moves_head_in_the_canonical_checkout`.
-
-    `through_links_only` narrows the answer to installs known to write through
-    links into another checkout. It leaves out an install whose directory only
-    the shell would know (`cd "$W"`, often a fresh worktree with no links yet)
-    and one in the canonical checkout itself, which writes its own packages.
-    Those stay a reviewer's call; this narrower set is refused outright.
+    its own keeps installing without review.
     """
-    return _line_rewrites_shared_node_modules(
-        shell_command, worker_cwd(), depth=0, through_links_only=through_links_only
-    )
+    return _line_install_targets(shell_command, worker_cwd(), depth=0)
 
 
-def _line_rewrites_shared_node_modules(
-    shell_command: str, cwd: Path | None, *, depth: int, through_links_only: bool = False
-) -> bool:
-    """`cwd` is None once a `cd` led somewhere only the shell would know."""
-    segments = _split_shell_segments(shell_command)
-    if segments is None:
-        return False
-    for segment in segments:
-        inner = _inline_shell_program(segment)
-        if inner is not None:
-            if depth < 2 and _line_rewrites_shared_node_modules(
-                inner, cwd, depth=depth + 1, through_links_only=through_links_only
-            ):
-                return True
+_QUOTED_TEXT_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.", re.DOTALL)
+
+
+def _line_install_targets(shell_command: str, cwd: Path | None, *, depth: int) -> list[Path | None]:
+    """Walk the line carrying cwd, which is None once only the shell knows it."""
+    text, bodies = _lift_substitutions(_normalize_shell_command(shell_command))
+    targets: list[Path | None] = []
+    enclosing: list[Path | None] = []
+    for segment in _split_shell_segments(text) or []:
+        # A `cd` inside `( ... )` ends with it.
+        unquoted = _QUOTED_TEXT_RE.sub("", segment)
+        enclosing.extend([cwd] * unquoted.count("("))
+        count = segment.count(_SUBSTITUTION_PLACEHOLDER)
+        if depth < 2:
+            for body in bodies[:count]:
+                targets.extend(_line_install_targets(body, cwd, depth=depth + 1))
+        del bodies[:count]
+        found, cwd = _segment_install_targets(segment, cwd, depth=depth)
+        targets.extend(found)
+        for _ in range(min(unquoted.count(")"), len(enclosing))):
+            cwd = enclosing.pop()
+    return targets
+
+
+def _lift_substitutions(command: str) -> tuple[str, list[str]]:
+    """The line with a placeholder for each substitution, and their bodies in order.
+
+    `$(...)`, backticks and `<(...)` make `_split_shell_segments` give up on the
+    whole line, and a line nobody could split counted as one without an install.
+    """
+    out: list[str] = []
+    bodies: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == "\\":
+            out.append(command[index : index + 2])
+            index += 2
             continue
-        try:
-            tokens = shlex.split(_strip_invocation_prefixes(segment))
-        except ValueError:
-            continue
-        # `(cd apps/api && pnpm install)` keeps its parentheses on the words.
-        tokens = [token.strip("()") for token in tokens]
-        tokens = [token for token in tokens if token]
-        if not tokens:
-            continue
-        if tokens[0] in ("cd", "pushd", "popd"):
-            cwd = _followed_directory(cwd, tokens[1] if len(tokens) > 1 else None)
-            continue
-        starts = [0]
-        if PurePosixPath(tokens[0]).name in _COMMAND_RUNNERS | {"npx", "corepack"}:
-            starts = list(range(1, len(tokens)))
-        if any(
-            _install_writes_shared_node_modules(tokens[start:], cwd, through_links_only=through_links_only)
-            for start in starts
+        elif (
+            char == "`"
+            or command.startswith("$(", index)
+            or (quote is None and command.startswith(("<(", ">("), index))
         ):
-            return True
-    return False
+            start = index + (1 if char == "`" else 2)
+            if char == "`":
+                closing = re.compile(r"(?<!\\)`").search(command, start)
+                end = closing.start() if closing else None
+            else:
+                end = _matching_paren(command, index + 1)
+            if end is None:
+                # The lone mark `_separate_lines` leaves for a heredoc that
+                # expands. What follows still runs, so keep it in sight.
+                out.append(" ")
+                index = start
+                continue
+            bodies.append(command[start:end])
+            out.append(_SUBSTITUTION_PLACEHOLDER)
+            index = end + 1
+            continue
+        elif char == '"':
+            quote = None if quote else '"'
+        elif char == "'" and quote is None:
+            quote = "'"
+        out.append(char)
+        index += 1
+    return "".join(out), bodies
+
+
+def _segment_install_targets(
+    segment: str, cwd: Path | None, *, depth: int
+) -> tuple[list[Path | None], Path | None]:
+    """The installs one command runs, and the cwd it leaves behind."""
+    try:
+        tokens = shlex.split(_strip_invocation_prefixes(segment))
+    except ValueError:
+        return [], cwd
+    # `(cd apps/api && pnpm install)` keeps its parentheses on the words.
+    tokens = [token.strip("()") for token in tokens]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        return [], cwd
+    if tokens[0] in ("cd", "pushd", "popd"):
+        return [], _followed_directory(cwd, tokens[1] if len(tokens) > 1 else None)
+    starts = [0]
+    if PurePosixPath(tokens[0]).name in _COMMAND_RUNNERS | {"npx", "corepack"}:
+        starts = list(range(1, len(tokens)))
+    targets: list[Path | None] = []
+    for start in starts:
+        inner = _inline_shell_program(shlex.join(tokens[start:]))
+        if inner is None:
+            targets.extend(_install_targets(tokens[start:], cwd))
+        elif depth < 2:
+            targets.extend(_line_install_targets(inner, cwd, depth=depth + 1))
+    return targets, cwd
 
 
 def _followed_directory(cwd: Path | None, target: str | None) -> Path | None:
@@ -2158,34 +2219,32 @@ def _followed_directory(cwd: Path | None, target: str | None) -> Path | None:
     return None if cwd is None else _resolve_workspace_path(cwd, target)
 
 
-def _install_writes_shared_node_modules(
-    tokens: list[str], cwd: Path | None, *, through_links_only: bool = False
-) -> bool:
+def _install_targets(tokens: list[str], cwd: Path | None) -> list[Path | None]:
     # `npx pnpm@10 install` names the version with the program.
     if PurePosixPath(tokens[0]).name.split("@", 1)[0] not in _PACKAGE_MANAGERS:
-        return False
+        return []
     index = 1
     while index < len(tokens) and tokens[index].startswith("-"):
         index += 2 if tokens[index] in _PACKAGE_MANAGER_VALUE_OPTIONS else 1
     if index >= len(tokens):
-        return False
+        return []
     if tokens[index] in ("exec", "dlx"):
         rest = tokens[index + 1 :]
-        return bool(rest) and _install_writes_shared_node_modules(
-            rest, cwd, through_links_only=through_links_only
-        )
+        return _install_targets(rest, cwd) if rest else []
     if tokens[index] not in _NODE_MODULES_WRITERS:
-        return False
+        return []
     directory = _option_value(tokens, _PACKAGE_MANAGER_DIR_OPTIONS)
     if directory is not None:
         cwd = _followed_directory(cwd, directory.removeprefix("="))
     if cwd is None:
         # An install somewhere this cannot see is a reviewer's call.
-        return not through_links_only
+        return [None]
     root = _install_root(cwd)
     if root == workspace_root():
-        return not through_links_only
-    return "--lockfile-only" not in tokens and _has_foreign_node_modules(root)
+        return [None]
+    if "--lockfile-only" in tokens or not _has_foreign_node_modules(root):
+        return []
+    return [root]
 
 
 def _install_root(cwd: Path) -> Path:
@@ -2203,18 +2262,33 @@ def _install_root(cwd: Path) -> Path:
 
 
 def _has_foreign_node_modules(root: Path) -> bool:
-    """Does any node_modules of this workspace live outside it?"""
-    candidates = [root / "node_modules", root / "node_modules" / ".pnpm"]
+    """Does an install in this workspace write anywhere outside it?
+
+    A package link inside node_modules is replaced, not written through. What
+    an install does write into are the directories around those links: a
+    node_modules, its `@scope` directories, and its dot entries such as `.pnpm`
+    and `.bin`. Worktrees with only one of those linked exist too.
+    """
+    modules = [root / "node_modules"]
     if (root / "pnpm-workspace.yaml").is_file():
         for pattern in ("*/node_modules", "*/*/node_modules"):
-            candidates.extend(Path(match) for match in glob.glob(str(Path(glob.escape(str(root))) / pattern)))
+            modules.extend(Path(match) for match in glob.glob(str(Path(glob.escape(str(root))) / pattern)))
     try:
+        candidates = [path for path in modules for path in (path, *path.glob("[.@]*"))]
         home = root.resolve()
         return any(
             path.is_symlink() and not path.resolve().is_relative_to(home) for path in candidates
         )
     except (OSError, RuntimeError):
         return True
+
+
+def _unlink_foreign_node_modules_command(root: Path) -> str:
+    """One command that removes every link `_has_foreign_node_modules` looks at."""
+    return (
+        f"find {shlex.quote(str(root))} -maxdepth 4 -type l"
+        r" \( -name node_modules -o -regex '.*/node_modules/[.@][^/]*' \) -delete"
+    )
 
 
 def _extract_package_specs(tokens: list[str], start_index: int) -> list[str]:
@@ -2488,8 +2562,8 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
         )
     # Rules such as `Bash(pnpm exec vitest*)` match the whole line, so they
     # would also cover `pnpm exec vitest run x || pnpm install`.
-    rewrites_shared_node_modules = bool(shell_command) and _rewrites_shared_node_modules(shell_command)
-    if not rewrites_shared_node_modules and _check_claude_allow_rules(tool_name, tool_input):
+    shared_installs = _shared_install_targets(shell_command) if shell_command else []
+    if not shared_installs and _check_claude_allow_rules(tool_name, tool_input):
         return {"decision": "allow", "reason": "Matched Claude settings allow rule.", "risk_class": "settings_allowed", "suggested_rule": None}
 
     if tool_name in SAFE_TOOLS:
@@ -2513,16 +2587,17 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
             "defer": "needs_review",
         }[decision]
         reason = f"{tool_name} command classified as {decision}: {shell_command}"
-        if rewrites_shared_node_modules and decision in ("defer", "deny"):
+        if shared_installs and decision in ("defer", "deny"):
             reason += (
                 " -- this install may rewrite the node_modules that every worker shares, which"
                 " breaks their vitest and tsc. Task worktrees link node_modules to the canonical"
                 " checkout; `--lockfile-only` updates the lockfile without touching it."
             )
-            if decision == "deny":
+            linked = next((root for root in shared_installs if root is not None), None)
+            if linked is not None:
                 reason += (
                     " To install for real, first give this worktree node_modules of its own: run"
-                    " `find . -maxdepth 3 -name node_modules -type l -delete` as one command, then"
+                    f" `{_unlink_foreign_node_modules_command(linked)}` as one command, then"
                     " the install as the next command."
                 )
         suggested_rule = f"{tool_name}({shell_command})" if shell_command else None
