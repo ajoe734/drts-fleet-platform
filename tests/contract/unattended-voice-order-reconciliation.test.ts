@@ -2215,6 +2215,16 @@ describe("unattended-voice-order-reconciliation", () => {
         },
       ],
       [
+        "an offer the driver rejected before the next round",
+        {},
+        (rb) => {
+          // Rejection leaves the job "assigned" until the next round is issued.
+          firstCall(rb).dispatchAssignments[0]!.status = "rejected";
+          firstCall(rb).driverTasks[0]!.status = "rejected";
+          rb.scope_orders[0]!.status = "redispatch_required";
+        },
+      ],
+      [
         "an offer that timed out before the next round",
         {},
         (rb) => {
@@ -2242,6 +2252,49 @@ describe("unattended-voice-order-reconciliation", () => {
         {},
         (rb) => {
           firstCall(rb).driverTasks = [];
+        },
+      ],
+      [
+        "a driver task without an assignment",
+        {},
+        (rb) => {
+          firstCall(rb).driverTasks.push({
+            ...firstCall(rb).driverTasks[0]!,
+            taskId: "task-unlisted",
+            status: "cancelled",
+          });
+        },
+      ],
+      [
+        "a driver task that names another assignment",
+        {},
+        (rb) => {
+          firstCall(rb).driverTasks[0]!.assignmentId = "asgn-other";
+        },
+      ],
+      ...(["driverTasks", "dispatchTraces"] as const).map(
+        (list): [string, FixtureOptions, (rb: Readback) => void] => [
+          `${list} that name another job of the same order`,
+          {},
+          (rb) => {
+            const call = firstCall(rb);
+            call.dispatchJobs.push({
+              ...call.dispatchJobs[0]!,
+              dispatchJobId: "job-closed",
+              status: "closed",
+            });
+            call[list].at(-1)!.dispatchJobId = "job-closed";
+          },
+        ],
+      ),
+      [
+        "two active assignments, latest listed first",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.status = "accepted";
+          call.driverTasks[0]!.status = "accepted";
+          call.dispatchAssignments.reverse();
         },
       ],
       [
@@ -2318,11 +2371,38 @@ describe("unattended-voice-order-reconciliation", () => {
           firstCall(rb).dispatchTraces[0]!.createdAt = at(999);
         },
       ],
+      ...(
+        [
+          ["assignmentId", "asgn-other"],
+          ["taskId", "task-other"],
+          ["driverId", DRIVER_APPROVED_1],
+          ["vehicleId", VEHICLE_APPROVED_1],
+        ] as const
+      ).map(
+        ([field, value]): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a no-supply trace that carries a ${field}`,
+          NONE,
+          (rb) => {
+            firstCall(rb).dispatchTraces[0]![field] = value;
+          },
+        ],
+      ),
       [
-        "a no-supply trace that names a driver",
-        NONE,
+        "no supply after a round 2 whose round 1 is missing",
+        {},
         (rb) => {
-          firstCall(rb).dispatchTraces[0]!.driverId = DRIVER_APPROVED_1;
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.round = 2;
+          call.dispatchAssignments[0]!.status = "rejected";
+          call.driverTasks[0]!.status = "rejected";
+          call.dispatchJobs[0]!.status = "no_supply";
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_escalated", 4000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+          rb.scope_orders[0]!.status = "no_supply";
         },
       ],
       [

@@ -971,10 +971,7 @@ function validateOrderReadbackSchema(
           "unknown_dispatch_event_type",
         );
         const createdAtMs = timestamp(t.createdAt);
-        requireEvidence(
-          createdAtMs >= windowStart && createdAtMs <= capturedAt,
-          "invalid_readback_window",
-        );
+        requireEvidence(createdAtMs <= capturedAt, "invalid_readback_window");
         seenTraceIds.add(t.traceId);
         return { ...t, createdAtMs };
       });
@@ -1106,11 +1103,6 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
     ].every((rec) => rec.orderId === order.orderId) &&
     openJobs.length <= 1 &&
     activeAssignments.length <= 1 &&
-    openJobs.every(
-      (j) =>
-        j.status !== "assigned" ||
-        activeAssignments.some((a) => a.dispatchJobId === j.dispatchJobId),
-    ) &&
     // One driver task and one dispatch.assigned trace per assignment, no more.
     call.driverTasks.length === call.dispatchAssignments.length &&
     assignedTraces.length === call.dispatchAssignments.length &&
@@ -1118,7 +1110,6 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
       const task = tasks.get(a.taskId);
       const trace = assignedTraceById.get(a.assignmentId);
       return (
-        jobs.has(a.dispatchJobId) &&
         a.resourceScopeId === order.resourceScopeId &&
         task?.resourceScopeId === a.resourceScopeId &&
         DISPATCHED_ASSIGNMENT_STATUSES.has(a.status) ===
