@@ -25,6 +25,7 @@ import { promisify } from "node:util";
 
 import type { Browser } from "@playwright/test";
 
+import { AGENCY_LOCALE_COOKIE } from "../../../apps/agency-portal-web/lib/locale-config";
 import {
   isAcceptedPostMutationStatus,
   normalizeApiResponse,
@@ -33,6 +34,7 @@ import {
   requireCandidateShaHeader,
 } from "../fleet-human-role-hosted/protocol";
 import {
+  ENGLISH_PORTALS,
   JourneyInputError,
   SHARED_DEV_SERVICES,
   createPlaywrightPortalBrowser,
@@ -540,14 +542,21 @@ export async function createLiveBrowser(
     portals: createPlaywrightPortalBrowser({
       browser,
       provenance: provenanceOf(launch),
-      openContext: (_target, storageState) =>
-        browser.newContext({
+      openContext: async ({ portal, origin }, storageState) => {
+        const context = await browser.newContext({
           viewport: { width: 1440, height: 1000 },
           timezoneId: "Asia/Taipei",
           // A service worker's requests would not reach waitForResponse.
           serviceWorkers: "block",
           ...(storageState ? { storageState } : {}),
-        }),
+        });
+        // The visitor's own language choice, as the portal's switch stores it.
+        if (ENGLISH_PORTALS.has(portal))
+          await context.addCookies([
+            { name: AGENCY_LOCALE_COOKIE, value: "en", url: origin },
+          ]);
+        return context;
+      },
     }),
     close: () => browser.close(),
   };
