@@ -7,15 +7,18 @@ import {
   AUTHORIZED_TEST_TENANT_ID,
   CONFLICTING_WORKFLOWS,
   EntryFreshAssertionSource,
+  EntrySessionCancelledError,
   EntrySessionError,
   EntrySessionInputError,
   EntrySessionOverlapError,
+  EntrySessionTimeoutError,
   checkConflictingWorkflowsIdle,
   createGoogleAssertionSource,
   mintEntryTenantAdminSession,
   preflightEntrySession,
   validateEntrySessionInputs,
   validateWifServiceAccount,
+  verifyDeployedCandidateHealth,
   withEntryRoleSession,
   type EntrySessionEnv,
 } from "../../../e2e/system-remediation/sr-live-entry-001/entry-session";
@@ -47,14 +50,17 @@ function baseEnv(overrides: Partial<EntrySessionEnv> = {}): EntrySessionEnv {
 
 function jsonRes(
   body: unknown,
-  init: { status?: number; sha?: string } = {},
+  init: { status?: number; sha?: string | null } = {},
 ): Response {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (init.sha !== null) {
+    headers["x-drts-candidate-sha"] = init.sha ?? VALID_SHA;
+  }
   return new Response(JSON.stringify(body), {
     status: init.status ?? 200,
-    headers: {
-      "content-type": "application/json",
-      "x-drts-candidate-sha": init.sha ?? VALID_SHA,
-    },
+    headers,
   });
 }
 
@@ -280,38 +286,78 @@ describe("withEntryRoleSession lifecycle", () => {
     sessionMismatch?: boolean;
     logoutStatus?: number;
     logoutBody?: Record<string, unknown>;
-    healthSha?: string;
+    healthSha?: string | null;
+    healthStatus?: number;
+    tokenSha?: string | null;
+    tokenStatus?: number;
+    tokenErrorCode?: string;
+    tokenAlwaysReplay?: boolean;
+    sessionSha?: string | null;
+    sessionActive?: boolean;
+    sessionIdentityOverrides?: Record<string, unknown>;
+    mintedToken?: string;
   }) {
     let tokenCalls = 0;
+    const issuedToken =
+      options.mintedToken ?? fakeJwt({ sub: "entry-session" }, "session-sig");
     return vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/health")) {
         return jsonRes(
           { status: "ok" },
-          { sha: options.healthSha ?? VALID_SHA },
+          {
+            status: options.healthStatus ?? 200,
+            sha:
+              options.healthSha === undefined ? VALID_SHA : options.healthSha,
+          },
         );
       }
       if (url.endsWith("/api/auth/token")) {
         tokenCalls += 1;
-        if (options.replayFirst && tokenCalls === 1) {
+        if (
+          options.tokenAlwaysReplay ||
+          (options.replayFirst && tokenCalls === 1)
+        ) {
           return jsonRes(
             { error: { code: "WORKLOAD_ASSERTION_REPLAYED" } },
             { status: 409 },
           );
         }
-        return jsonRes({
-          token: fakeJwt({ sub: "entry-session" }, "session-sig"),
-        });
+        if (options.tokenStatus !== undefined && options.tokenStatus >= 400) {
+          return jsonRes(
+            options.tokenErrorCode
+              ? { error: { code: options.tokenErrorCode } }
+              : { error: { code: "TOKEN_FAILED" } },
+            { status: options.tokenStatus },
+          );
+        }
+        return jsonRes(
+          { token: issuedToken },
+          {
+            status: options.tokenStatus ?? 200,
+            sha: options.tokenSha === undefined ? VALID_SHA : options.tokenSha,
+          },
+        );
       }
       if (url.endsWith("/api/auth/session")) {
-        return jsonRes({
-          data: {
-            active: true,
-            identity: options.sessionMismatch
-              ? { ...validIdentity(), realm: "ops" }
-              : validIdentity(),
+        const baseIdentity = options.sessionMismatch
+          ? { ...validIdentity(), realm: "ops" }
+          : validIdentity();
+        return jsonRes(
+          {
+            data: {
+              active: options.sessionActive ?? true,
+              identity: {
+                ...baseIdentity,
+                ...(options.sessionIdentityOverrides ?? {}),
+              },
+            },
           },
-        });
+          {
+            sha:
+              options.sessionSha === undefined ? VALID_SHA : options.sessionSha,
+          },
+        );
       }
       if (url.endsWith("/api/auth/logout")) {
         return jsonRes(
@@ -538,5 +584,331 @@ describe("withEntryRoleSession lifecycle", () => {
         checkOverlap: async () => undefined,
       }),
     ).resolves.toBeUndefined();
+
+    await expect(
+      preflightEntrySession(baseEnv({ GITHUB_ACTIONS: "true" }), {
+        fetch: mockLifecycleFetch({ healthSha: OTHER_SHA }),
+        checkOverlap: async () => undefined,
+      }),
+    ).rejects.toThrow(/stage=candidate-preflight/);
+
+    await expect(
+      preflightEntrySession(baseEnv({ GITHUB_ACTIONS: "true" }), {
+        fetch: mockLifecycleFetch({ healthSha: null }),
+        checkOverlap: async () => undefined,
+      }),
+    ).rejects.toThrow(/stage=candidate-preflight/);
+  });
+
+  it("revokes and masks the minted token when auth/token returns 200 with mismatched or missing SHA header (F1)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    for (const [label, tokenSha] of [
+      ["mismatched SHA", OTHER_SHA],
+      ["missing SHA", null],
+    ] as const) {
+      const mintedToken = fakeJwt(
+        { sub: "f1-session" },
+        `sig-${label.replace(/\s+/g, "-")}`,
+      );
+      const fetcher = mockLifecycleFetch({ tokenSha, mintedToken });
+      const mask = vi.fn();
+      const work = vi.fn(async () => "should-not-run");
+
+      const outcome = await withEntryRoleSession(
+        config,
+        {
+          fetch: fetcher,
+          mask,
+          assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+          checkOverlap: async () => undefined,
+        },
+        work,
+      );
+
+      expect(work, label).not.toHaveBeenCalled();
+      expect(outcome.sessionIssued, label).toBe(true);
+      expect(outcome.revocationConfirmed, label).toBe(true);
+      expect(outcome.workError, label).toBeInstanceOf(EntrySessionError);
+      expect(outcome.workError?.message, label).toContain(
+        "stage=token-exchange",
+      );
+      expect(mask, label).toHaveBeenCalledWith(mintedToken);
+      const logoutCall = fetcher.mock.calls.find(([u]) =>
+        String(u).endsWith("/api/auth/logout"),
+      );
+      expect(logoutCall, label).toBeDefined();
+      expect(
+        new Headers(logoutCall?.[1]?.headers).get("authorization"),
+        label,
+      ).toBe(`Bearer ${mintedToken}`);
+    }
+  });
+
+  it("reports revocationConfirmed=false when auth/token SHA mismatch is followed by logout failure (F1)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    const fetcher = mockLifecycleFetch({
+      tokenSha: OTHER_SHA,
+      logoutStatus: 500,
+    });
+    const outcome = await withEntryRoleSession(
+      config,
+      {
+        fetch: fetcher,
+        mask: vi.fn(),
+        assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+        checkOverlap: async () => undefined,
+      },
+      async () => "should-not-run",
+    );
+
+    expect(outcome.sessionIssued).toBe(true);
+    expect(outcome.revocationConfirmed).toBe(false);
+    expect(outcome.workError?.message).toContain("stage=token-exchange");
+    expect(outcome.revocationError).toBeInstanceOf(EntrySessionError);
+  });
+
+  it("verifyDeployedCandidateHealth and withEntryRoleSession enforce health SHA header (F3)", async () => {
+    await expect(
+      verifyDeployedCandidateHealth(
+        API_ORIGIN,
+        VALID_SHA,
+        mockLifecycleFetch({}),
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      verifyDeployedCandidateHealth(
+        API_ORIGIN,
+        VALID_SHA,
+        mockLifecycleFetch({ healthSha: OTHER_SHA }),
+      ),
+    ).rejects.toThrow(/sha_match=false/);
+    await expect(
+      verifyDeployedCandidateHealth(
+        API_ORIGIN,
+        VALID_SHA,
+        mockLifecycleFetch({ healthSha: null }),
+      ),
+    ).rejects.toThrow(/sha_match=false/);
+    await expect(
+      verifyDeployedCandidateHealth(
+        API_ORIGIN,
+        VALID_SHA,
+        mockLifecycleFetch({ healthStatus: 500 }),
+      ),
+    ).rejects.toThrow(/status=500/);
+
+    const config = validateEntrySessionInputs(baseEnv());
+    for (const opts of [
+      { healthSha: OTHER_SHA },
+      { healthSha: null },
+      { healthStatus: 500 },
+    ]) {
+      const assertions = vi.fn();
+      const fetcher = mockLifecycleFetch(opts);
+      const outcome = await withEntryRoleSession(
+        config,
+        {
+          fetch: fetcher,
+          mask: vi.fn(),
+          assertions,
+          checkOverlap: async () => undefined,
+        },
+        async () => "should-not-run",
+      );
+      expect(outcome.sessionIssued).toBe(false);
+      expect(outcome.workError?.message).toContain("stage=candidate-preflight");
+      expect(assertions).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects auth/session with mismatched or missing SHA header and revokes the minted session (F3)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    for (const sessionSha of [OTHER_SHA, null]) {
+      const fetcher = mockLifecycleFetch({ sessionSha });
+      const work = vi.fn(async () => "should-not-run");
+      const outcome = await withEntryRoleSession(
+        config,
+        {
+          fetch: fetcher,
+          mask: vi.fn(),
+          assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+          checkOverlap: async () => undefined,
+        },
+        work,
+      );
+      expect(work).not.toHaveBeenCalled();
+      expect(outcome.sessionIssued).toBe(true);
+      expect(outcome.revocationConfirmed).toBe(true);
+      expect(outcome.workError?.message).toContain("stage=session-request");
+    }
+  });
+
+  it.each([
+    ["active=false", { sessionActive: false }],
+    ["wrong realm", { sessionIdentityOverrides: { realm: "ops" } }],
+    [
+      "wrong actor_type",
+      { sessionIdentityOverrides: { actor_type: "ops_user" } },
+    ],
+    [
+      "wrong actor_id",
+      {
+        sessionIdentityOverrides: {
+          actor_id: "00000000-0000-0000-0000-000000000000",
+        },
+      },
+    ],
+    [
+      "wrong tenant_id",
+      {
+        sessionIdentityOverrides: {
+          tenant_id: "00000000-0000-0000-0000-000000000000",
+        },
+      },
+    ],
+    [
+      "missing tenant_admin role",
+      { sessionIdentityOverrides: { roles: ["tenant_viewer"] } },
+    ],
+    ["roles not array", { sessionIdentityOverrides: { roles: null } }],
+  ])(
+    "rejects auth/session identity violation (%s) and revokes issued token (F3)",
+    async (_label, opts) => {
+      const config = validateEntrySessionInputs(baseEnv());
+      const fetcher = mockLifecycleFetch(opts);
+      const work = vi.fn(async () => "should-not-run");
+
+      const outcome = await withEntryRoleSession(
+        config,
+        {
+          fetch: fetcher,
+          mask: vi.fn(),
+          assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+          checkOverlap: async () => undefined,
+        },
+        work,
+      );
+
+      expect(work).not.toHaveBeenCalled();
+      expect(outcome.sessionIssued).toBe(true);
+      expect(outcome.revocationConfirmed).toBe(true);
+      expect(outcome.workError?.message).toContain("stage=session-validation");
+      expect(
+        fetcher.mock.calls.some(([u]) =>
+          String(u).endsWith("/api/auth/logout"),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("retries only on WORKLOAD_ASSERTION_REPLAYED and stops after 3 attempts (F3)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+
+    for (const opts of [
+      { tokenStatus: 500 },
+      { tokenStatus: 409, tokenErrorCode: "OTHER_CONFLICT" },
+    ]) {
+      const fetcher = mockLifecycleFetch(opts);
+      const next = vi.fn(async () => fakeJwt({ iat: 1 }));
+      const outcome = await withEntryRoleSession(
+        config,
+        {
+          fetch: fetcher,
+          mask: vi.fn(),
+          assertions: () => ({ next }),
+          checkOverlap: async () => undefined,
+        },
+        async () => "should-not-run",
+      );
+      expect(outcome.sessionIssued).toBe(false);
+      expect(outcome.workError?.message).toContain("stage=token-exchange");
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(
+        fetcher.mock.calls.filter(([u]) =>
+          String(u).endsWith("/api/auth/token"),
+        ),
+      ).toHaveLength(1);
+    }
+
+    const replayFetcher = mockLifecycleFetch({ tokenAlwaysReplay: true });
+    const replayNext = vi.fn(async () => fakeJwt({ iat: 1 }));
+    const replayOutcome = await withEntryRoleSession(
+      config,
+      {
+        fetch: replayFetcher,
+        mask: vi.fn(),
+        assertions: () => ({ next: replayNext }),
+        checkOverlap: async () => undefined,
+      },
+      async () => "should-not-run",
+    );
+    expect(replayOutcome.sessionIssued).toBe(false);
+    expect(replayOutcome.workError).toBeInstanceOf(EntrySessionError);
+    expect(replayNext).toHaveBeenCalledTimes(3);
+  });
+
+  it("cancels work and revokes session when abortSignal fires (F2)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    const fetcher = mockLifecycleFetch({});
+    const controller = new AbortController();
+    let aborted = false;
+
+    const outcome = await withEntryRoleSession(
+      config,
+      {
+        fetch: fetcher,
+        mask: vi.fn(),
+        assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+        checkOverlap: async () => undefined,
+      },
+      async (_token, signal) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        setTimeout(() => {
+          controller.abort(new EntrySessionCancelledError("SIGTERM received"));
+        }, 15);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 200));
+        return "too-late";
+      },
+      { abortSignal: controller.signal },
+    );
+
+    expect(aborted).toBe(true);
+    expect(outcome.cancelled).toBe(true);
+    expect(outcome.timedOut).toBe(false);
+    expect(outcome.sessionIssued).toBe(true);
+    expect(outcome.revocationConfirmed).toBe(true);
+    expect(outcome.workError).toBeInstanceOf(EntrySessionCancelledError);
+    expect(
+      fetcher.mock.calls.some(([u]) => String(u).endsWith("/api/auth/logout")),
+    ).toBe(true);
+  });
+
+  it("classifies per-request TimeoutError during work as timedOut EntrySessionTimeoutError", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    const fetcher = mockLifecycleFetch({});
+
+    const outcome = await withEntryRoleSession(
+      config,
+      {
+        fetch: fetcher,
+        mask: vi.fn(),
+        assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+        checkOverlap: async () => undefined,
+      },
+      async () => {
+        throw new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        );
+      },
+    );
+
+    expect(outcome.timedOut).toBe(true);
+    expect(outcome.cancelled).toBe(false);
+    expect(outcome.sessionIssued).toBe(true);
+    expect(outcome.revocationConfirmed).toBe(true);
+    expect(outcome.workError).toBeInstanceOf(EntrySessionTimeoutError);
   });
 });

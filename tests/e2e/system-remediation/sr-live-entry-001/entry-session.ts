@@ -91,10 +91,49 @@ export class EntrySessionTimeoutError extends Error {
   }
 }
 
+export class EntrySessionCancelledError extends Error {
+  constructor(message = "Entry session interrupted by termination signal") {
+    super(message);
+    this.name = "EntrySessionCancelledError";
+  }
+}
+
 export class EntrySessionRevocationError extends Error {
   constructor(message = "Entry session revocation was not confirmed") {
     super(message);
     this.name = "EntrySessionRevocationError";
+  }
+}
+
+function isAbortTimeoutError(error: unknown): boolean {
+  if (error instanceof EntrySessionTimeoutError) return true;
+  if (error instanceof Error && error.name === "TimeoutError") return true;
+  if (
+    typeof DOMException !== "undefined" &&
+    error instanceof DOMException &&
+    error.name === "TimeoutError"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function combineRequestSignal(
+  abortSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): AbortSignal {
+  return abortSignal
+    ? AbortSignal.any([abortSignal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
+}
+
+function throwIfAborted(abortSignal: AbortSignal | undefined): void {
+  if (abortSignal?.aborted) {
+    throw abortSignal.reason instanceof EntrySessionCancelledError
+      ? abortSignal.reason
+      : new EntrySessionCancelledError(
+          "Entry session interrupted by termination signal",
+        );
   }
 }
 
@@ -118,8 +157,11 @@ function safeErrorClass(error: unknown): string {
     return "EntrySessionOverlapError";
   if (error instanceof EntryAssertionReplayError)
     return "EntryAssertionReplayError";
+  if (error instanceof EntrySessionCancelledError)
+    return "EntrySessionCancelledError";
   if (error instanceof EntrySessionTimeoutError)
     return "EntrySessionTimeoutError";
+  if (isAbortTimeoutError(error)) return "TimeoutError";
   if (error instanceof EntrySessionRevocationError)
     return "EntrySessionRevocationError";
   if (error instanceof SyntaxError) return "SyntaxError";
@@ -454,6 +496,7 @@ export interface EntrySessionMintDeps {
   mask: (value: string) => void;
   onSessionIssued?: (token: string) => void;
   onStage?: (stage: EntrySessionStage) => void;
+  abortSignal?: AbortSignal;
 }
 
 async function apiRequest(
@@ -461,6 +504,13 @@ async function apiRequest(
   fetchImpl: typeof fetch,
   path: string,
   init: RequestInit,
+  options?: {
+    abortSignal?: AbortSignal;
+    onOkPayload?: (payload: {
+      data?: Record<string, unknown>;
+      token?: string;
+    }) => void;
+  },
 ): Promise<{
   data?: Record<string, unknown>;
   token?: string;
@@ -468,7 +518,7 @@ async function apiRequest(
   const response = await fetchImpl(`${config.apiOrigin}/api/${path}`, {
     ...init,
     redirect: "error",
-    signal: AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
+    signal: combineRequestSignal(options?.abortSignal, DEFAULT_HTTP_TIMEOUT_MS),
   });
   if (!response.ok) {
     if (path === "auth/token" && response.status === 409) {
@@ -483,14 +533,23 @@ async function apiRequest(
       `${path} returned HTTP ${response.status} (credential details omitted).`,
     );
   }
+  const payload = (await response.json().catch(() => null)) as {
+    data?: Record<string, unknown>;
+    token?: string;
+  } | null;
+  if (payload !== null) {
+    options?.onOkPayload?.(payload);
+  }
   const deployedSha = response.headers.get("x-drts-candidate-sha");
   if (deployedSha !== config.candidateSha) {
     throw new Error("Deployed candidate SHA header mismatch.");
   }
-  return (await response.json()) as {
-    data?: Record<string, unknown>;
-    token?: string;
-  };
+  if (payload === null) {
+    throw new Error(
+      `${path} returned invalid JSON (credential details omitted).`,
+    );
+  }
+  return payload;
 }
 
 export async function mintEntryTenantAdminSession(
@@ -506,19 +565,43 @@ export async function mintEntryTenantAdminSession(
   }
   deps.mask(idToken);
 
+  throwIfAborted(deps.abortSignal);
   deps.onStage?.("token-exchange");
-  const issued = await apiRequest(config, deps.fetch, "auth/token", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-drts-google-id-token": idToken,
-      "x-actor-type": AUTHORIZED_ENTRY_ROLE,
-      "x-actor-id": config.actorId,
-      "x-realm": "tenant",
-      "x-tenant-id": config.tenantId,
+  let tokenRegistered = false;
+  // Intentionally omit deps.abortSignal on auth/token so an in-flight mint
+  // still registers its issued token for immediate revocation in finally.
+  const issued = await apiRequest(
+    config,
+    deps.fetch,
+    "auth/token",
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-drts-google-id-token": idToken,
+        "x-actor-type": AUTHORIZED_ENTRY_ROLE,
+        "x-actor-id": config.actorId,
+        "x-realm": "tenant",
+        "x-tenant-id": config.tenantId,
+      },
+      body: "{}",
     },
-    body: "{}",
-  });
+    {
+      onOkPayload: (payload) => {
+        // Mask and register revocation BEFORE apiRequest rejects on SHA
+        // header mismatch or absence so a minted 8h token is never leaked.
+        if (
+          typeof payload.token === "string" &&
+          payload.token.length > 0 &&
+          !/\s/.test(payload.token)
+        ) {
+          deps.mask(payload.token);
+          deps.onSessionIssued?.(payload.token);
+          tokenRegistered = true;
+        }
+      },
+    },
+  );
 
   deps.onStage?.("token-validation");
   const sessionToken = issued.token;
@@ -529,16 +612,25 @@ export async function mintEntryTenantAdminSession(
   ) {
     throw new Error("auth/token did not return a usable session token.");
   }
-  deps.mask(sessionToken);
-  // Register the revocation handle BEFORE verifying auth/session so partial
-  // bootstrap failures still revoke the minted session in finally.
-  deps.onSessionIssued?.(sessionToken);
+  if (!tokenRegistered) {
+    deps.mask(sessionToken);
+    // Register the revocation handle BEFORE verifying auth/session so partial
+    // bootstrap failures still revoke the minted session in finally.
+    deps.onSessionIssued?.(sessionToken);
+  }
 
+  throwIfAborted(deps.abortSignal);
   deps.onStage?.("session-request");
-  const session = await apiRequest(config, deps.fetch, "auth/session", {
-    method: "GET",
-    headers: { authorization: `Bearer ${sessionToken}` },
-  });
+  const session = await apiRequest(
+    config,
+    deps.fetch,
+    "auth/session",
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${sessionToken}` },
+    },
+    { abortSignal: deps.abortSignal },
+  );
 
   deps.onStage?.("session-validation");
   const identity = session.data?.identity as
@@ -613,6 +705,7 @@ export interface EntrySessionOutcome<T> {
   sessionIssued: boolean;
   revocationConfirmed: boolean;
   timedOut: boolean;
+  cancelled: boolean;
   workError: Error | null;
   revocationError: Error | null;
   trackedSecrets: string[];
@@ -620,13 +713,14 @@ export interface EntrySessionOutcome<T> {
 
 export interface EntrySessionOptions {
   workTimeoutMs?: number;
+  abortSignal?: AbortSignal;
 }
 
 /**
  * Runs `work(sessionToken, signal)` inside a strictly in-process short-lived
  * session lifecycle:
  *   overlap guard -> candidate health check -> mint (<=3 replay retries)
- *   -> work (bounded by workTimeoutMs) -> guaranteed revoke in finally.
+ *   -> work (bounded by workTimeoutMs and abortSignal) -> guaranteed revoke in finally.
  *
  * Never writes any token to GITHUB_ENV or GITHUB_OUTPUT, and never swallows
  * revocation failures.
@@ -638,6 +732,7 @@ export async function withEntryRoleSession<T>(
   options: EntrySessionOptions = {},
 ): Promise<EntrySessionOutcome<T>> {
   const workTimeoutMs = options.workTimeoutMs ?? DEFAULT_WORK_TIMEOUT_MS;
+  const abortSignal = options.abortSignal;
   const trackedSecrets: string[] = [];
   const maskAndTrack = (value: string) => {
     if (value.length > 0 && !trackedSecrets.includes(value)) {
@@ -650,13 +745,16 @@ export async function withEntryRoleSession<T>(
   let issuedToken: string | null = null;
   let value: T | undefined;
   let timedOut = false;
+  let cancelled = false;
   let workError: Error | null = null;
   let revocationConfirmed = false;
   let revocationError: Error | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
+    throwIfAborted(abortSignal);
     await deps.checkOverlap();
+    throwIfAborted(abortSignal);
     stage = "candidate-preflight";
     await verifyDeployedCandidateHealth(
       config.apiOrigin,
@@ -664,17 +762,21 @@ export async function withEntryRoleSession<T>(
       deps.fetch,
     );
 
+    throwIfAborted(abortSignal);
     stage = "assertion-configuration";
     const assertions = deps.assertions(config);
     let verifiedToken: string | undefined;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      throwIfAborted(abortSignal);
       stage = "assertion-mint";
       const assertion = await assertions.next();
       maskAndTrack(assertion);
+      throwIfAborted(abortSignal);
       try {
         verifiedToken = await mintEntryTenantAdminSession(config, {
           fetch: deps.fetch,
           mask: maskAndTrack,
+          abortSignal,
           onStage: (nextStage) => {
             stage = nextStage;
           },
@@ -694,6 +796,7 @@ export async function withEntryRoleSession<T>(
       throw new Error("Assertion replay retries exhausted.");
     }
 
+    throwIfAborted(abortSignal);
     stage = "work";
     const controller = new AbortController();
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -707,21 +810,53 @@ export async function withEntryRoleSession<T>(
       }, workTimeoutMs);
     });
 
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      if (!abortSignal) return;
+      onAbort = () => {
+        cancelled = true;
+        const cancelErr =
+          abortSignal.reason instanceof EntrySessionCancelledError
+            ? abortSignal.reason
+            : new EntrySessionCancelledError(
+                "Entry session interrupted by termination signal",
+              );
+        controller.abort(cancelErr);
+        reject(cancelErr);
+      };
+      if (abortSignal.aborted) {
+        onAbort();
+      } else {
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    const workPromise = work(verifiedToken, controller.signal);
+    workPromise.catch(() => undefined);
+
     try {
-      value = await Promise.race([
-        work(verifiedToken, controller.signal),
-        timeoutPromise,
-      ]);
+      value = await Promise.race([workPromise, timeoutPromise, abortPromise]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
+      if (abortSignal && onAbort) {
+        abortSignal.removeEventListener("abort", onAbort);
+      }
     }
   } catch (error) {
-    if (error instanceof EntrySessionTimeoutError) {
+    if (error instanceof EntrySessionCancelledError) {
+      cancelled = true;
+      workError = error;
+    } else if (error instanceof EntrySessionTimeoutError) {
       timedOut = true;
       workError = error;
+    } else if (stage === "work" && isAbortTimeoutError(error)) {
+      timedOut = true;
+      workError = new EntrySessionTimeoutError(
+        "Entry role-boundary HTTP request timed out.",
+      );
     } else if (error instanceof EntrySessionOverlapError) {
       workError = error;
     } else {
@@ -752,6 +887,7 @@ export async function withEntryRoleSession<T>(
     sessionIssued: issuedToken !== null,
     revocationConfirmed,
     timedOut,
+    cancelled,
     workError,
     revocationError,
     trackedSecrets,

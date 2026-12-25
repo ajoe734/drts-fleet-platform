@@ -163,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '::add-mask::%s\n' "${DRTS_LIVE_ENTRY_WIF_FEDERATED_TOKEN//%/%25}"
-          ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts
+          exec ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts
 
       - name: Record run status
         if: always()

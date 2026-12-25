@@ -34,6 +34,7 @@ import {
   AUTHORIZED_ENTRY_ROLE,
   AUTHORIZED_TENANT_ACTOR_ID,
   AUTHORIZED_TEST_TENANT_ID,
+  EntrySessionCancelledError,
   checkConflictingWorkflowsIdle,
   createGoogleAssertionSource,
   withEntryRoleSession,
@@ -494,6 +495,7 @@ export interface VerifierRunResult {
 
 export type VerifierInvoker = (
   config: EntryRunnerConfig,
+  signal?: AbortSignal,
 ) => Promise<VerifierRunResult>;
 
 export interface RoleBoundaryResult {
@@ -522,6 +524,7 @@ export interface EntryRunnerDeps {
   checkRoleBoundary: RoleBoundaryChecker;
   withSession: EntrySessionExecutor;
   recorder: UatEvidenceRecorder;
+  abortSignal?: AbortSignal;
 }
 
 export interface EntryRunnerResult {
@@ -582,7 +585,9 @@ export async function runEntryAcceptance(
     );
   }
 
-  const verifierResult = await deps.invokeVerifier(config);
+  const verifierResult = deps.abortSignal
+    ? await deps.invokeVerifier(config, deps.abortSignal)
+    : await deps.invokeVerifier(config);
   const verifierStdoutForChecks = verifierResult.stdout;
   const verifierStderrRaw = verifierResult.stderr;
 
@@ -621,11 +626,23 @@ export async function runEntryAcceptance(
     }
   }
 
-  const sessionOutcome = await deps.withSession(
-    config,
-    (sessionToken, signal) =>
-      deps.checkRoleBoundary(config, sessionToken, signal),
-  );
+  const sessionOutcome: EntrySessionOutcome<RoleBoundaryResult> = deps
+    .abortSignal?.aborted
+    ? {
+        value: undefined,
+        sessionIssued: false,
+        revocationConfirmed: false,
+        timedOut: false,
+        cancelled: true,
+        workError: new EntrySessionCancelledError(
+          "Entry acceptance interrupted by termination signal before session issuance.",
+        ),
+        revocationError: null,
+        trackedSecrets: [],
+      }
+    : await deps.withSession(config, (sessionToken, signal) =>
+        deps.checkRoleBoundary(config, sessionToken, signal),
+      );
   const trackedSecrets = [...sessionOutcome.trackedSecrets];
 
   deps.recorder.recordConsole(
@@ -636,6 +653,15 @@ export async function runEntryAcceptance(
     deps.recorder.recordConsole(
       "warn",
       redactEntrySecrets(verifierStderrRaw, trackedSecrets),
+    );
+  }
+
+  if (sessionOutcome.sessionIssued) {
+    deps.recorder.recordConsole(
+      sessionOutcome.revocationConfirmed ? "info" : "error",
+      sessionOutcome.revocationConfirmed
+        ? "Short-lived entry session lifecycle: issued=true, revocation_confirmed=true (token omitted)."
+        : "Short-lived entry session lifecycle: issued=true, revocation_confirmed=false (token omitted).",
     );
   }
 
@@ -697,6 +723,10 @@ export async function runEntryAcceptance(
         `Deployed candidate SHA header reported "${boundary.deployedCandidateSha ?? "(missing)"}", expected "${config.candidateSha}".`,
       );
     }
+  } else if (sessionOutcome.cancelled) {
+    reasons.push(
+      "Short-lived entry acceptance interrupted by termination signal; failing closed.",
+    );
   } else if (sessionOutcome.timedOut) {
     reasons.push(
       "Short-lived entry role-boundary check timed out; failing closed.",
@@ -743,9 +773,34 @@ export async function runEntryAcceptance(
   };
 }
 
+const VERIFIER_STRIPPED_ENV_KEYS = [
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "DRTS_LIVE_ENTRY_WIF_FEDERATED_TOKEN",
+  "DRTS_LIVE_ENTRY_WIF_SERVICE_ACCOUNT",
+] as const;
+
+export function buildVerifierEnv(
+  env: EntryRunnerEnv = process.env,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  for (const key of VERIFIER_STRIPPED_ENV_KEYS) {
+    delete childEnv[key];
+  }
+  return childEnv;
+}
+
 async function realInvokeVerifier(
   config: EntryRunnerConfig,
+  signal?: AbortSignal,
 ): Promise<VerifierRunResult> {
+  if (signal?.aborted) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: "Aborted by termination signal before verifier start.",
+    };
+  }
   const scriptPath = resolve(
     process.cwd(),
     "operations/verification/verify-iam-staging-live.mjs",
@@ -766,8 +821,19 @@ async function realInvokeVerifier(
         "--ops-origin",
         config.opsOrigin,
       ],
-      { env: process.env },
+      { env: buildVerifierEnv(process.env) },
     );
+    const onAbort = () => {
+      child.kill("SIGTERM");
+    };
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -776,10 +842,14 @@ async function realInvokeVerifier(
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    child.on("error", rejectPromise);
-    child.on("close", (exitCode) =>
-      resolvePromise({ exitCode: exitCode ?? 1, stdout, stderr }),
-    );
+    child.on("error", (err) => {
+      cleanup();
+      rejectPromise(err);
+    });
+    child.on("close", (exitCode) => {
+      cleanup();
+      resolvePromise({ exitCode: exitCode ?? 1, stdout, stderr });
+    });
   });
 }
 
@@ -860,40 +930,63 @@ async function main(): Promise<void> {
   );
   const ghToken = requireString(process.env.GH_TOKEN, "GH_TOKEN");
 
+  const shutdownController = new AbortController();
+  const handleSignal = (sig: NodeJS.Signals) => {
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(
+        new EntrySessionCancelledError(
+          `Entry acceptance interrupted by ${sig}.`,
+        ),
+      );
+    }
+  };
+  const onSigint = () => handleSignal("SIGINT");
+  const onSigterm = () => handleSignal("SIGTERM");
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+
   const recorder = new UatEvidenceRecorder({
     taskId: "sr-live-entry-001",
     candidateSha: config.candidateSha,
   });
-  const result = await runEntryAcceptance(config, {
-    invokeVerifier: realInvokeVerifier,
-    checkRoleBoundary: (cfg, sessionToken, signal) =>
-      realCheckRoleBoundary(cfg, sessionToken, fetch, signal),
-    withSession: (cfg, work) =>
-      withEntryRoleSession(
-        cfg,
-        {
-          fetch,
-          mask,
-          checkOverlap: () =>
-            checkConflictingWorkflowsIdle({
-              repository,
-              ghToken,
-              fetchImpl: fetch,
-              mask,
-            }),
-          assertions: () =>
-            createGoogleAssertionSource(
-              cfg.apiOrigin,
-              serviceAccount,
-              federatedToken,
-              mask,
-              fetch,
-            ),
-        },
-        work,
-      ),
-    recorder,
-  });
+  let result: EntryRunnerResult;
+  try {
+    result = await runEntryAcceptance(config, {
+      invokeVerifier: realInvokeVerifier,
+      checkRoleBoundary: (cfg, sessionToken, signal) =>
+        realCheckRoleBoundary(cfg, sessionToken, fetch, signal),
+      abortSignal: shutdownController.signal,
+      withSession: (cfg, work) =>
+        withEntryRoleSession(
+          cfg,
+          {
+            fetch,
+            mask,
+            checkOverlap: () =>
+              checkConflictingWorkflowsIdle({
+                repository,
+                ghToken,
+                fetchImpl: fetch,
+                mask,
+              }),
+            assertions: () =>
+              createGoogleAssertionSource(
+                cfg.apiOrigin,
+                serviceAccount,
+                federatedToken,
+                mask,
+                fetch,
+              ),
+          },
+          work,
+          { abortSignal: shutdownController.signal },
+        ),
+      recorder,
+    });
+  } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
 
   const evidenceOutputPath = resolve(
     process.env.DRTS_LIVE_ENTRY_EVIDENCE_PATH?.trim() ||
@@ -929,7 +1022,8 @@ async function main(): Promise<void> {
   for (const reason of result.reasons) {
     console.error(`  [FAIL] ${reason}`);
   }
-  process.exitCode = result.status === "passed" ? 0 : 1;
+  process.exitCode =
+    result.status === "passed" && !shutdownController.signal.aborted ? 0 : 1;
 }
 
 const invokedDirectly =
