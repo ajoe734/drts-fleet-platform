@@ -2314,10 +2314,7 @@ describe.skipIf(!hostedPaymentEnabled)(
       expect(findMissingScenarioFields(receipt)).toEqual([
         "calls.08_capture_with_card_id.totalAmount",
       ]);
-      // Known gap: ECPay answers with TradeAmt, the evaluator reads TotalAmount.
-      expect(financeEvaluation(receipt).rejectionCodes).toEqual([
-        "ledger_amount_mismatch",
-      ]);
+      expect(financeEvaluation(receipt).rejectionCodes).toEqual([]);
       expectClean(flow, receipt);
     }, 240_000);
 
