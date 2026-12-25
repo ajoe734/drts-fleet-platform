@@ -9,6 +9,7 @@
 - `VOICE-E2E-LIVE-PROVIDER-001` 可由 `runtime.mjs` 的 `exercise` 取得同一通的原生模型、HTTP 與資料庫證據。兩通皆為 `ari_loopback`。真 Asterisk、電信商與真人語料仍待原卡及 `VOICE-E2E-ASTERISK-001`。
 - `VOICE-E2E-COMPOSE-001` 可接 `run.mjs` 的資料庫生命週期、`Containerfile` 的同版建置及 `entry.sh` 的單次隔離環境。每通都在新資料庫中跑正式遷移與 `seedVoiceAudioRun`，結束時關閉子程序再刪除該庫。
 - `VOICE-E2E-86-RUN-001` smoke 第 2 項接 `calls[0]` 的 B01，第 3 項接 `calls[1]` 的拒絕對照。未通過或缺項不得計分。未執行選配 B02。
+- 目前可引用的收據是 GitHub 序號 33（run 51738461453），兩通都通過。內容與限制見文末「C04 序號 33 結果」。
 - `VoiceApiClient` 使用根路徑。D2 透明觀察器只補 Nest 的 `/api` 前綴，保留工作負載認證與 capability，逐次比對 SHA。無模擬語音 API、注入工具、改寫身分或補登訂單。
 - W7 將地圖提供者隔離。本測試把合成邊界放在 Geocoding HTTP 回應，地址與 place ID 對應 D1 服務區內的兩個點。外部 Google Maps、Destinations 與真實地理費用均為零。正式 GoogleGeoProvider、VoiceLocationService、VoiceDomainToolPorts、確認交易、背景 runner 和派單不替換。
 - 來電者使用容器內的 Kokoro v1.1 中文語音（序號 31 以前是 MeloTTS）。每一句必須先通過清楚度檢查，再連線給模型。三句決定短句取 worker 實際送出的音檔，須由 Vosk 與 SenseVoice 都整句聽對。其他句子以 Vosk 比對關鍵詞。覆誦使用 worker 現有 TTS 介面和獨立的本機合成器。Gemini 正式設定只輸出音訊。來電端在模型回合完成且 RTP 播畢後以離線 Vosk 辨識實際問句，只留下回應分支。決策還須核對收到的覆誦音訊、ARI marker、正式 API 的 armed 回應、相同會話與資料庫票據、行程、代次及序號。
@@ -1624,3 +1625,49 @@ Supervisor 讀過三輪收據後，2026-12-25 認定這一輪是替身太慢，�
 走查的模型是本機替身，所以無法回答真的 Gemini 會怎麼問、怎麼選工具。這正是序號 33 要驗的。
 
 證據在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run33-push-20261225/`：`walk/`、`checks/`（重現在 `answer-flake/`）、`spend/`、`build/`。
+
+### C04 序號 33 結果（2026-12-25，兩通都通過）
+
+GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51738461453)，提交 `4000daf4e8f929e4c5f8d60692b33dc19a3eaed5`，付費 Job 用 2 顆 CPU，沒有重跑。這次 US$0.197595，累計 US$4.690760，上限 US$8。收據 SHA-256 為 `031c40d8e0de793d93083b6270e7d91265b53380f50a1c7f318e1227f8c2f60f`。
+
+| 項目                                             | B01                                                                                           | B01-reject                                                                                    |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 結果                                             | 通過，89.9 秒                                                                                 | 通過，64.3 秒                                                                                 |
+| 來電者依序回答                                   | request、pickup、route、dropoff、timing、confirm                                              | request、pickup、route、reject                                                                |
+| 模型自選的工具                                   | `resolve_location` 3 次、`prepare_booking`、`present_confirmation`、`respond_to_confirmation` | `resolve_location` 4 次、`prepare_booking`、`present_confirmation`、`respond_to_confirmation` |
+| 資料庫的決定                                     | `confirm`，來自隔離判斷連線                                                                   | `reject`，來自主對話連線                                                                      |
+| 確認、收據、訂單、派單工作、派單、指派、司機任務 | 七項計數皆 1，讀回一致                                                                        | 七項計數皆 0                                                                                  |
+| 覆誦                                             | 播完後 104 毫秒才開始回答                                                                     | 播完後 96 毫秒才開始回答                                                                      |
+| `present_confirmation`                           | 1 次，忙碌回覆 0 次                                                                           | 1 次，忙碌回覆 0 次                                                                           |
+| 覆誦播完、播放標記                               | 1 次、2 次                                                                                    | 1 次、2 次                                                                                    |
+| 回答、重問、轉人工                               | 1、0、0                                                                                       | 1、0、0                                                                                       |
+| 費用                                             | US$0.092480                                                                                   | US$0.105115                                                                                   |
+
+每次回答的時間，從來電者開始說話起算，單位毫秒。worker 最多等 10000。
+
+| 時間             | B01  | B01-reject     |
+| ---------------- | ---- | -------------- |
+| 說完             | 2255 | 2399           |
+| 打開判斷連線     | 2028 | 2195           |
+| 送完判斷音訊     | 2112 | 2273           |
+| 模型給出決定     | 3599 | 2771（主對話） |
+| API 記錄決定     | 3812 | 2801           |
+| 模型決定時離時限 | 6401 | 7229           |
+
+- 2 顆 CPU 沒有讓付費通話接近 10 秒時限。推送前那輪 2 顆 CPU 走查的失敗，與本機替身太慢的判斷相符。
+- 拒絕那通，主對話先聽懂並記錄拒絕，worker 隨即關閉隔離判斷連線。所以那條連線沒有決定，也沒有回報用量。
+- 沒有回報用量的連線以每條 US$0.020000 的上限計入：兩通的錄音同意連線各一條，加上拒絕那通的判斷連線。上列費用是供應端費用的上限估算，不含 Cloud Run 運算費。
+- 收據的 `api` 清單在兩通結尾各有一筆 `handoff`。這個標籤涵蓋所有 `pbx-handoff` 開頭的路徑，讀碼與順序都對應 worker 在來電掛斷後送出的 `pbx-handoff-carrier-close`，不是轉人工。`request_handoff` 是 0 次，會話結束時仍由 `ai` 持有。推送前走查第一輪的兩通也各有這筆請求，而資料庫的 `voice.handoff` 都是 0 筆。
+- Cloud Run 執行 509 秒，低於 1200 秒的時限。
+
+核對方式：以候選自己的程式重算判定與費用，再核對每通必備欄位，52 項全部符合。公開 Actions log 共 4680 行，掃描外文與中文語句、電話、金鑰、權杖、OTP、音訊與逐字稿欄位，命中 0 項。語句規則略過 log 內我們自己的提交標題與 PR 說明。
+
+這次沒有證明的事：
+
+- 媒體路徑是 `ari_loopback`，不是 Asterisk 或電信線路的證據。
+- 每種情境只成功一通，不能當成成功率。
+- 來電者是合成語音。地理資料是合成的 HTTP 回應。覆誦由本機合成器播放，正式 Google TTS 的語速未量測。
+
+收據、log、核對輸出與時間計算在主工作區 `.local/voice-e2e-live-provider-001-dev-4/run33-push-20261225/hosted/`。線上 artifact 17831034989 於 2027-01-01 到期。收據副本沒有放進 `receipts/`，因為改動本檔以外的任何檔案都會要求再跑一次付費通話。之後若另有核准的付費執行，`prior_micros` 應為 4690760，並要先把這份收據加入固定副本。
+
+補上本節的推送只改本檔，會占用序號 34。`change-scope.mjs` 讓它不登入雲端、不建立 Job、不通話，費用 US$0，工作流程仍顯示通過。通話證據只有序號 33。
