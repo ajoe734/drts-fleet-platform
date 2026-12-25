@@ -43,43 +43,64 @@ def main() -> int:
         parser.error("pass --config, or --settings with every path")
     if args.apply and not args.report_dir:
         parser.error("--apply needs --report-dir")
+    if args.apply and args.settings.get("enabled") is False:
+        parser.error("scratch_cleanup is disabled; refusing --apply")
 
     lock = None
-    if args.report_dir:
-        args.report_dir.mkdir(parents=True, exist_ok=True)
-        lock = (args.report_dir / "sweep.lock").open("w")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0  # The previous sweep is still going.
-    os.nice(10)
+    sweep: Sweep | None = None
     try:
-        # An unreadable state would hide which runs are alive, so it is fatal.
-        state_text = args.state_file.read_text(encoding="utf-8")
-        status_text = args.status_file.read_text(encoding="utf-8")
-        sweep = Sweep(
-            args.settings,
-            repo_root=args.repo_root,
-            state=json.loads(state_text),
-            documents=(state_text, status_text),
-            apply=args.apply,
-        )
-        report = sweep.run()
-    except Exception as exc:
-        report = {"finished_at": utc_now(), "applied": args.apply, "removed": 0, "bytes": 0,
-                  "errors": [f"{type(exc).__name__}: {exc}"[:240]]}
         if args.report_dir:
+            args.report_dir.mkdir(parents=True, exist_ok=True)
+            lock = (args.report_dir / "sweep.lock").open("w")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0  # The previous sweep is still going.
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+        try:
+            # An unreadable state would hide which runs are alive, so it is fatal.
+            state_text = args.state_file.read_text(encoding="utf-8")
+            status_text = args.status_file.read_text(encoding="utf-8")
+            sweep = Sweep(
+                args.settings,
+                repo_root=args.repo_root,
+                state=json.loads(state_text),
+                documents=(state_text, status_text),
+                apply=args.apply,
+            )
+            report = sweep.run()
+        except Exception as exc:
+            errors = [*(sweep.errors[:9] if sweep is not None else []), f"{type(exc).__name__}: {exc}"[:240]]
+            report = {
+                "finished_at": utc_now(),
+                "applied": args.apply,
+                "removed": sweep.removed if sweep is not None else 0,
+                "bytes": sweep.bytes if sweep is not None else 0,
+                "kept": sweep.kept if sweep is not None else {},
+                "truncated": sweep.truncated if sweep is not None else False,
+                "error_count": (len(sweep.errors) if sweep is not None else 0) + 1,
+                "errors": errors,
+            }
+            if args.report_dir:
+                if sweep is not None and sweep.entries:
+                    write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
+                atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
+            print(json.dumps(report), file=sys.stderr)
+            return 1
+        if args.report_dir:
+            write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
             atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
-        print(json.dumps(report), file=sys.stderr)
-        return 1
-    if args.report_dir:
-        write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
-        atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
-    else:
-        for entry in sweep.entries:
-            print(json.dumps(entry))
-    print(json.dumps(report, sort_keys=True))
-    return 0
+        else:
+            for entry in sweep.entries:
+                print(json.dumps(entry))
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":

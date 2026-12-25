@@ -9,6 +9,7 @@ commits that exist nowhere else.
 from __future__ import annotations
 
 import getpass
+import importlib.util
 import json
 import os
 import subprocess
@@ -215,6 +216,103 @@ class SweepTests(ScratchCase):
             with self.subTest(root=root), self.assertRaises(RuntimeError):
                 self.sweep(root=root)
 
+    def test_unremovable_entry_records_error_without_aborting_sweep(self) -> None:
+        stuck = self.entry("aaa-stuck")
+        ok = self.entry("zzz-ok")
+        os.utime(stuck, (1000, 1000))
+        os.utime(ok, (2000, 2000))
+        stuck_ino = os.stat(stuck).st_ino
+        real_unlink = os.unlink
+
+        def deny_stuck(target, *, dir_fd=None):
+            if dir_fd is not None and os.fstat(dir_fd).st_ino == stuck_ino:
+                raise PermissionError("denied")
+            if dir_fd is None and str(target).startswith(str(stuck) + os.sep):
+                raise PermissionError("denied")
+            return real_unlink(target, dir_fd=dir_fd) if dir_fd is not None else real_unlink(target)
+
+        self.offset = 30.0 * 3600.0
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state={}, apply=True, proc=self.proc,
+        )
+        with mock.patch("os.unlink", side_effect=deny_stuck):
+            report = sweep.run()
+        self.assertEqual(report["error_count"], 1)
+        self.assertIn("aaa-stuck", report["errors"][0])
+        self.assertEqual(report["kept"].get("failed"), 1)
+        self.assertEqual(report["removed"], 1)
+        self.assertTrue(stuck.exists())
+        self.assertFalse(ok.exists())
+
+    def test_nested_unreadable_and_read_only_directories_are_removed(self) -> None:
+        mod2 = self.root / "mod2"
+        (mod2 / "a" / "b").mkdir(parents=True)
+        (mod2 / "a" / "b" / "f").write_text("x", encoding="utf-8")
+
+        def restore_perms() -> None:
+            for item in (mod2, mod2 / "a", mod2 / "a" / "b", mod2 / "a" / "b" / "f"):
+                if item.exists():
+                    try:
+                        item.chmod(0o700)
+                    except OSError:
+                        pass
+
+        self.addCleanup(restore_perms)
+        (mod2 / "a" / "b").chmod(0o500)
+        (mod2 / "a").chmod(0o000)
+        scratch.Sweep._remove(mod2)
+        self.assertFalse(mod2.exists())
+
+    def test_registered_worktree_with_spaces_is_kept(self) -> None:
+        nested = self.root / "my worktree" / "a" / "b" / "c" / "d" / "tree"
+        nested.parent.mkdir(parents=True)
+        git(self.repo, "worktree", "add", "-q", "--detach", str(nested))
+        report = self.sweep(hours=9999)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"in_use": 1})
+        self.assertTrue(nested.exists())
+
+    def test_repo_with_relative_external_worktree_link_is_kept(self) -> None:
+        main_repo = self.root / "main-repo"
+        main_repo.mkdir()
+        git(main_repo, "init", "-q", "-b", "main")
+        git(main_repo, "commit", "-q", "--allow-empty", "-m", "seed")
+        ext_wt = self.repo.parent / "ext-wt"
+        git(main_repo, "worktree", "add", "-q", "--detach", str(ext_wt))
+        gitdir_file = main_repo / ".git" / "worktrees" / "ext-wt" / "gitdir"
+        gitdir_file.write_text(
+            os.path.relpath(ext_wt / ".git", gitdir_file.parent) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+        self.assertTrue(main_repo.exists())
+
+    def test_stashed_git_work_gets_the_longer_period(self) -> None:
+        stashed = self.root / "stashed"
+        git(self.repo, "clone", "-q", str(self.repo), str(stashed))
+        (stashed / "wip.txt").write_text("wip", encoding="utf-8")
+        git(stashed, "stash", "push", "-u", "-m", "wip")
+        status = subprocess.run(
+            ["git", "-C", str(stashed), "status", "--porcelain"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(status.strip(), "")
+        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 1})
+        self.assertTrue(stashed.exists())
+        self.assertEqual(self.sweep(hours=80)["removed"], 1)
+        self.assertFalse(stashed.exists())
+
+    def test_mentioned_pytest_run_gets_the_longer_period(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        for number in (1, 2, 3, 4):
+            self.entry(f"{base}/pytest-{number}")
+        note = json.dumps({"next": f"see {self.root}/{base}/pytest-1/out.log"})
+        self.assertEqual(self.sweep(hours=30, documents=[note])["kept"], {"mentioned": 1})
+        self.assertTrue((self.root / base / "pytest-1").exists())
+        self.assertEqual(self.sweep(hours=80, documents=[note])["removed"], 1)
+        self.assertFalse((self.root / base / "pytest-1").exists())
+
 
 class RunDirectoryTests(ScratchCase):
     def test_worker_env_points_at_a_private_directory(self) -> None:
@@ -248,6 +346,19 @@ class RunDirectoryTests(ScratchCase):
         self.assertEqual(self.sweep(hours=5, state=ended)["kept"], {"recent": 1})
         self.assertEqual(self.sweep(hours=7, state=ended)["removed"], 1)
         self.assertFalse(path.exists())
+
+    def test_settings_defaults_unwrap_run_dir_tmpdir_and_handle_malformed_fields(self) -> None:
+        run_dir = str(self.root / "orch-0123456789")
+        with mock.patch.object(scratch.tempfile, "gettempdir", return_value=run_dir):
+            settings = scratch.scratch_cleanup_settings({"supervisor": {"scratch_cleanup": {"enabled": True}}})
+        self.assertEqual(settings["root"], str(self.root))
+        malformed = scratch.scratch_cleanup_settings({"supervisor": {"scratch_cleanup": "yes"}})
+        self.assertFalse(malformed["enabled"])
+        str_exclude = scratch.scratch_cleanup_settings(
+            {"supervisor": {"scratch_cleanup": {"enabled": True, "exclude": "foo*"}}}
+        )
+        self.assertIn("foo*", str_exclude["exclude"])
+        self.assertNotIn("*", str_exclude["exclude"])
 
 
 class SupervisorTests(ScratchCase):
@@ -303,6 +414,85 @@ class SupervisorTests(ScratchCase):
         self.assertFalse(scratch.maintain_scratch_cleanup(self.config, state))
         self.assertIn("scratch_cleanup", (self.repo / "ai-activity-log.jsonl").read_text())
         self.assertIn("round-1", next(report_dir.glob("[0-9]*.jsonl")).read_text())
+
+    def test_cli_refuses_apply_when_config_disables_scratch_cleanup(self) -> None:
+        entry = self.entry("round-1")
+        cfg = {
+            **self.config,
+            "supervisor": {
+                "scratch_cleanup": {
+                    "enabled": False,
+                    "root": str(self.root),
+                    "idle_hours": 0,
+                    "protected_idle_hours": 0,
+                }
+            },
+        }
+        cfg_path = self.repo / ".orchestrator/config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        env = {**os.environ, "ORCH_STATUS_ROOT": str(self.repo)}
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(scratch.LAUNCHER),
+                "--config", str(cfg_path),
+                "--report-dir", str(report_dir),
+                "--apply",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(entry.exists())
+
+    def test_cli_preserves_audit_log_and_counts_when_sweep_aborts_mid_run(self) -> None:
+        first = self.entry("aaa-first")
+        second = self.entry("zzz-second")
+        os.utime(first, (1000, 1000))
+        os.utime(second, (2000, 2000))
+        self.config["supervisor"]["scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        settings = scratch.scratch_cleanup_settings(self.config)
+        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        spec = importlib.util.spec_from_file_location("scratch_cleanup_cli", scratch.LAUNCHER)
+        assert spec is not None and spec.loader is not None
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+
+        calls = 0
+
+        def flaky_busy(_self):
+            nonlocal calls
+            calls += 1
+            if calls >= 3:
+                raise RuntimeError("worktree list broke")
+            return set()
+
+        argv = [
+            str(scratch.LAUNCHER),
+            "--settings", json.dumps(settings),
+            "--repo-root", str(self.repo),
+            "--state-file", str(self.repo / ".orchestrator/state.json"),
+            "--status-file", str(self.repo / "ai-status.json"),
+            "--report-dir", str(report_dir),
+            "--apply",
+        ]
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(cli.os, "nice", return_value=0), \
+             mock.patch.object(scratch.Sweep, "busy", flaky_busy):
+            rc = cli.main()
+        self.assertEqual(rc, 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        report = json.loads((report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["removed"], 1)
+        self.assertGreater(report["bytes"], 0)
+        self.assertIn("worktree list broke", " ".join(report["errors"]))
+        log_files = list(report_dir.glob("[0-9]*.jsonl"))
+        self.assertTrue(log_files)
+        self.assertIn("aaa-first", log_files[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

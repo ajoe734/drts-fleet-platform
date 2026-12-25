@@ -74,17 +74,31 @@ DEFAULTS: dict[str, Any] = {
 LAUNCHER = Path(__file__).resolve().parents[2] / "bin" / "scratch-cleanup.py"
 
 
+def _default_scratch_root() -> str:
+    root = Path(tempfile.gettempdir())
+    if RUN_DIR_PATTERN.fullmatch(root.name):
+        return str(root.parent)
+    return str(root)
+
+
 def scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
     supervisor = config.get("supervisor") if isinstance(config.get("supervisor"), dict) else {}
     raw = supervisor.get("scratch_cleanup")
     settings = dict(raw) if isinstance(raw, dict) else {}
     # Opt-in like the disk guard: a unit-test config must never sweep the
     # host's real temp directory.
-    settings.setdefault("enabled", bool(raw))
+    settings.setdefault("enabled", bool(settings))
     for key, value in DEFAULTS.items():
         settings.setdefault(key, value)
-    settings.setdefault("root", tempfile.gettempdir())
-    settings["exclude"] = [*DEFAULT_EXCLUDE, *[str(item) for item in settings.get("exclude") or []]]
+    settings.setdefault("root", _default_scratch_root())
+    extra_exclude = settings.get("exclude")
+    if isinstance(extra_exclude, str):
+        extra_list = [extra_exclude]
+    elif isinstance(extra_exclude, Iterable):
+        extra_list = [str(item) for item in extra_exclude]
+    else:
+        extra_list = []
+    settings["exclude"] = [*DEFAULT_EXCLUDE, *extra_list]
     return settings
 
 
@@ -243,8 +257,15 @@ class Sweep:
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
         self._name = re.compile(re.escape(str(self.root)) + r"/([^/\s\"'`:,;)\]}>\\\x00]+)")
-        self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
-        self.mentioned = {name for text in documents for name in self._name.findall(text)}
+        self._run_name = re.compile(
+            re.escape(str(self.root)) + r"/(pytest-of-[^/\s\"'`:,;)\]}>\\\x00]+/pytest-\d+)"
+        )
+        self.mentioned = {
+            name
+            for text in documents
+            for pattern in (self._name, self._run_name)
+            for name in pattern.findall(text)
+        }
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
             for run_id, worker in (state.get("workers") or {}).items()
@@ -306,12 +327,23 @@ class Sweep:
         if result.returncode != 0:
             # Without the list a live worktree looks like litter. Stop.
             raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
-        return {
-            name
-            for line in result.stdout.splitlines()
-            if line.startswith("worktree ")
-            for name in self._name.findall(line)
-        }
+        names: set[str] = set()
+        for line in result.stdout.splitlines():
+            if not line.startswith("worktree "):
+                continue
+            raw_path = line.removeprefix("worktree ")
+            for candidate in (Path(raw_path), Path(raw_path).resolve(strict=False)):
+                if candidate != self.root and candidate.is_relative_to(self.root):
+                    parts = candidate.relative_to(self.root).parts
+                    if parts:
+                        names.add(parts[0])
+                        if (
+                            len(parts) >= 2
+                            and parts[0].startswith("pytest-of-")
+                            and re.fullmatch(r"pytest-\d+", parts[1])
+                        ):
+                            names.add(f"{parts[0]}/{parts[1]}")
+        return names
 
     def inspect(self, path: Path, cutoff: float) -> tuple[float, int, list[Path], bool]:
         """(newest change, bytes, git entries, holds a mount), stopping at `cutoff`.
@@ -360,8 +392,9 @@ class Sweep:
                     git_entry.parent / text.partition(":")[2].strip()
                 )
             return any(
-                outside(Path(link.read_text(encoding="utf-8", errors="replace").strip()))
+                bool(target) and outside(link.parent / target)
                 for link in (git_entry / "worktrees").glob("*/gitdir")
+                for target in (link.read_text(encoding="utf-8", errors="replace").strip(),)
             )
         except OSError:
             return True
@@ -372,6 +405,7 @@ class Sweep:
         for args in (
             ["status", "--porcelain"],
             ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"],
+            ["stash", "list"],
         ):
             try:
                 result = subprocess.run(
@@ -424,22 +458,31 @@ class Sweep:
             path.unlink(missing_ok=True)
             return
 
-        def retry(function: Any, failed: str, exc: BaseException) -> None:
+        root_str = os.fspath(path)
+        root_prefix = root_str + os.sep
+        retried: set[tuple[Any, str]] = set()
+
+        def retry(function: Any, failed: str | os.PathLike[str], exc: BaseException) -> None:
             # Module caches and pytest leave read-only directories behind.
             if isinstance(exc, FileNotFoundError):
                 return
+            failed_str = os.fspath(failed)
+            key = (function, failed_str)
+            if key in retried:
+                return
+            retried.add(key)
             try:
-                for target in (os.path.dirname(failed), failed):
-                    if target.startswith(str(path)) and not os.path.islink(target):
+                for target in (os.path.dirname(failed_str), failed_str):
+                    if (target == root_str or target.startswith(root_prefix)) and not os.path.islink(target):
                         os.chmod(target, 0o700)
                 if function in (os.unlink, os.rmdir):
-                    function(failed)
+                    function(failed_str)
                 else:
-                    shutil.rmtree(failed, ignore_errors=True)
+                    shutil.rmtree(failed_str, onexc=retry)
             except OSError:
                 pass  # Reported by the caller's existence check.
 
-        shutil.rmtree(path, onexc=retry)
+        shutil.rmtree(root_str, onexc=retry)
 
     def _pytest_runs(self, base: Path) -> None:
         runs = sorted(
