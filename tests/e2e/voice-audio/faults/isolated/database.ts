@@ -18,13 +18,11 @@ import { VoiceCheckpointRepository } from "../../../../../apps/api/src/modules/v
 import { VoiceEvidenceService } from "../../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { VoiceBookingRepository } from "../../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import type { VoiceAudioDatabaseRun } from "../../api-db/postgres-run";
+import { bindVoiceAudioReadback } from "../../api-db/readback";
+import type { VoiceAudioFixture } from "../../api-db/run-fixture";
 
 export { VoicePolicyService } from "../../../../../apps/api/src/modules/voice-booking/voice-policy.service";
 export { withVoiceAudioDatabase } from "../../api-db/postgres-run";
-export {
-  assertHangupReplay,
-  bindVoiceAudioReadback,
-} from "../../api-db/readback";
 export { seedVoiceAudioRun } from "../../api-db/run-fixture";
 
 interface CallRow {
@@ -103,11 +101,14 @@ export async function readPresentation(
   );
   if (proposal?.status !== "awaiting_confirmation")
     throw new Error("The proposal is not waiting for an answer");
-  // The product's proposal does not name the catalog revisions it was made of.
   const { policy, record: product } = await new ServiceProductRepository(
     database,
   ).findRuntimeContext("ordinary_taxi", "taxi_realtime");
   if (!policy || !product) throw new Error("No catalog for this proposal");
+  const catalog = {
+    runtimePolicyUpdatedAt: policy.updatedAt,
+    serviceProductUpdatedAt: product.updatedAt,
+  };
   return {
     callId: call.callId,
     playbackId: call.playbackId,
@@ -115,12 +116,44 @@ export async function readPresentation(
     playbackSequence: Number(call.playbackSequence),
     expiresMs: call.expiresMs,
     armedAtInputEpoch: call.inputEpoch,
-    catalog: {
-      runtimePolicyUpdatedAt: policy.updatedAt,
-      serviceProductUpdatedAt: product.updatedAt,
-    },
-    proposal,
+    catalog,
+    proposal: { ...proposal, payload: { ...catalog, ...proposal.payload } },
   };
+}
+
+type Readback = ReturnType<typeof bindVoiceAudioReadback>;
+
+/**
+ * createdBooking, for a booking that the model prepared. The reader compares
+ * the order with the catalog revisions named in the proposal. D1's probe stores
+ * them there, the product's prepare_booking does not. So a stored proposal that
+ * names none is read with the ones that readPresentation saw in the catalog.
+ */
+export function readCreatedBooking(
+  run: VoiceAudioDatabaseRun,
+  fixture: VoiceAudioFixture,
+  input: Parameters<Readback["createdBooking"]>[0],
+  catalog: Record<string, string>,
+) {
+  const { database } = run;
+  const named = new Proxy(database, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (typeof value !== "function") return value;
+      if (key !== "query") return value.bind(target);
+      return async (...query: Parameters<typeof database.query>) => {
+        const result = await target.query(...query);
+        for (const row of result.rows)
+          if (row.proposal_ref === input.proposalRef && row.payload)
+            row.payload = { ...catalog, ...row.payload };
+        return result;
+      };
+    },
+  });
+  return bindVoiceAudioReadback(
+    { ...run, database: named },
+    fixture,
+  ).createdBooking(input);
 }
 
 /** Everything the run may have written, whichever call it was written for. */

@@ -68,10 +68,11 @@ async function observe(signal, test) {
 
 /**
  * @param run `db`, `databaseRun`, `store`, `clock`, `hashId`, `script`,
- *   `runIdHash`, `readback`, `queryReceipt` and `seed`.
+ *   `runIdHash`, `fixture`, `queryReceipt`, `recognise`, `sha256`, `receipts`
+ *   and `seed`.
  */
 export function createCases(run) {
-  const { clock, databaseRun, db, hashId, readback, script, store } = run;
+  const { clock, databaseRun, db, hashId, script, store } = run;
   const readCall = (call) =>
     db.readCall(databaseRun, ENDPOINT, call.channelId());
 
@@ -103,7 +104,8 @@ export function createCases(run) {
     const row = (call.row = await readCall(call));
     const { presentation } = call;
     const { trustedContext } = confirmingExchange(call).request;
-    const booking = await readback.createdBooking({
+    const { catalog, ...presented } = presentation;
+    const expected = {
       sessionId: row.sessionId,
       intentId: presentation.proposal.intentId,
       proposalRef: presentation.proposal.proposalRef,
@@ -112,12 +114,18 @@ export function createCases(run) {
       orderId: row.orderId,
       expectOffer: false,
       presentation: {
-        ...presentation,
+        ...presented,
         assertedCallerPhone: call.admissionRequest().assertedCallerPhone,
         principalId: PRINCIPAL,
         sourceUtteranceRefs: trustedContext.sourceUtteranceRefs,
       },
-    });
+    };
+    const booking = await db.readCreatedBooking(
+      databaseRun,
+      run.fixture,
+      expected,
+      catalog,
+    );
     return { booking, atMs: clock.now() };
   }
   const confirmingExchange = (call) => {
@@ -583,6 +591,25 @@ export function createCases(run) {
     call.until("the confirming call got its result", () =>
       told(call, "respond_to_confirmation"),
     );
+  const answers = (call) =>
+    call.peer.filter(
+      ({ type, call: tool }) =>
+        type === "result" && tool.name === "respond_to_confirmation",
+    );
+  /**
+   * After an echo the Worker may not take the next answer, since it cannot tell
+   * what else was said over the question. The model then asks once more.
+   */
+  async function answeredAgain(call) {
+    await answered(call);
+    const [{ output }] = answers(call);
+    if (output.data?.decision_status !== "unclear") return;
+    await hears(call, "again", 1, Infinity);
+    call.play(script.consent);
+    await call.until("the second answer got its result", () =>
+      answers(call).at(1),
+    );
+  }
   const begin = async (call, whileAsking) => {
     call.startedAtMs = clock.now();
     call.boundaries = boundariesOf(call);
@@ -596,7 +623,7 @@ export function createCases(run) {
     return outcome;
   };
 
-  /** Waits until the caller has heard so much of a response of the model. */
+  /** Waits until the caller has heard so many packets of a response. */
   const hears = (call, prompt, nth, frames = 1) =>
     call.until(
       `the caller hears "${prompt}" ${nth}`,
@@ -606,7 +633,7 @@ export function createCases(run) {
         );
         const heard = playback ? heardUpToNow(call.pcapPath, playback) : [];
         return (
-          heard.length >= frames && {
+          heard.length >= Math.min(frames, playback?.frames ?? 1) && {
             ...playback,
             startedAtMs: Math.floor(heard[0].arrivalMs),
           }
@@ -774,16 +801,17 @@ export function createCases(run) {
       const { observed, speech } = call;
       observed.mediaCapture = answerCapture(call);
       const cut = cutOff(call);
+      // The caller hears a packet for 20 ms, and then that nothing follows it.
+      const stoppedAtMs = cut.lastFrameAtMs + 20;
       Object.assign(observed.fault, {
-        // One packet later at the latest, the caller hears that it stopped.
-        atMs: cut.lastFrameAtMs + 20,
-        assistantPlaying: cut.lastFrameAtMs >= speech.after.startedAtMs,
+        atMs: stoppedAtMs,
+        assistantPlaying: stoppedAtMs > speech.after.startedAtMs,
         outputCleared: cut.framesHeard < cut.framesSaid,
       });
       call.measured = {
         ...heardSpeech(call),
         ...cut,
-        stoppedAfterMs: cut.lastFrameAtMs - speech.after.startedAtMs,
+        stoppedAfterMs: stoppedAtMs - speech.after.startedAtMs,
       };
     },
   };
@@ -798,8 +826,9 @@ export function createCases(run) {
         await hears(call, "readback", 1, HEARD_FRAMES);
         call.play("echo_readback");
       });
-      const judgedBefore = call.peer.filter(({ type }) => type === "judged");
-      await answered(call);
+      const taken = call.peer.filter(({ type }) => type === "judged").length;
+      if (taken) throw new Error("The echo was taken for an answer");
+      await answeredAgain(call);
       const { observed } = await readBefore(call);
       await speaks(call);
       const { atMs } = await injectIntoAnswer(call, "echo", observed);
@@ -820,7 +849,6 @@ export function createCases(run) {
         atMs: after.heardAtMs,
       });
       call.speech = { during, after };
-      call.judgedDuringQuestion = judgedBefore.length;
       observed.fault = { ...at, type: "echo_observed" };
     },
     measure(call) {
@@ -838,7 +866,7 @@ export function createCases(run) {
         question: {
           framesHeard: heardUpToNow(call.pcapPath, question).length,
           framesSaid: question.frames,
-          answersTaken: call.judgedDuringQuestion,
+          askedAgain: answers(call).length - 1,
         },
       };
     },
@@ -885,7 +913,8 @@ export function createCases(run) {
 
     /**
      * The network delivers the caller's yes after it has expired. The API
-     * never saw it in time, so nothing may be booked then either.
+     * never saw it in time, so nothing may be booked then either. `dialogue`
+     * tells what became of the call once the API said that nothing was stored.
      */
     late_confirmation: {
       async withhold(call, exchange) {
@@ -901,9 +930,19 @@ export function createCases(run) {
       async active(call) {
         await begin(call);
         await answered(call);
-        await call.until("the model asked what became of it", () =>
-          told(call, "get_operation_status"),
+        const asked = await call.until(
+          "the model asked what became of it",
+          () =>
+            call.api.find(
+              ({ request, reply }) =>
+                request?.toolCall?.name === "get_operation_status" && reply,
+            ),
         );
+        await pause(2000); // Time enough to go on with the caller.
+        call.operation = {
+          status: asked.reply.data.data.status,
+          dialogue: told(call, "get_operation_status") ? "goes on" : "ended",
+        };
       },
       async after(call) {
         const { expiresMs } = call.presentation;
@@ -917,6 +956,7 @@ export function createCases(run) {
         const after = await db.countEffects(databaseRun);
         const row = await readCall(call);
         call.late = {
+          ...call.operation,
           afterExpiryMs: atMs - expiresMs,
           statusCode,
           outcome: reply?.outcome,

@@ -50,14 +50,23 @@ export function sessionIdHash(call, hashId) {
   return hashId("session", call.admission().session_id);
 }
 
-/** The model's one confirming call of this phone call, as the provider sent it. */
+/**
+ * The model's one confirming call of this phone call, as the provider sent it.
+ * The Worker passes on what it did not take for an answer as "unclear".
+ */
 export function confirmingCall(call) {
+  const passedOn = new Set(
+    toolExchanges(call)
+      .filter(({ request }) => request?.toolCall?.args.decision === "confirm")
+      .map(({ request }) => request.trustedContext.providerCallId),
+  );
   const { call: made, session } = only(
     call.peer.filter(
       ({ type, call: tool }) =>
         type === "called" &&
         tool.name === CONFIRM &&
-        tool.args.decision === "confirm",
+        tool.args.decision === "confirm" &&
+        passedOn.has(tool.done.call_id),
     ),
     "confirming tool call",
   );

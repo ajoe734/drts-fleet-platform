@@ -26,7 +26,13 @@ const KNOWN_SHARE = 0.6;
 const SAMPLED_EVERY = 4;
 
 /** What it can say, by the length in ms. */
-const PROMPTS = { readback: 2000, booked: 4000, restored: 2500, other: 3000 };
+const PROMPTS = {
+  readback: 2000,
+  again: 1500,
+  booked: 4000,
+  restored: 2500,
+  other: 3000,
+};
 
 /**
  * Noise stands for speech. The `nth` use of a prompt always sounds the same and
@@ -376,8 +382,9 @@ class Dialogue {
       this.proposal = data.proposal_ref;
       this.operation = data.operation_ref;
     } else if (name === "respond_to_confirmation") {
-      if (outcome === "ok") this.todo.push("booked");
-      else this.unknown = true;
+      // An answer that the Worker did not take is "ok" too, but books nothing.
+      if (outcome !== "ok") this.unknown = true;
+      else if (data.booking_ref) this.todo.push("booked");
     } else if (name === "get_operation_status" && outcome === "ok") {
       this.todo.push("booked");
     }
@@ -390,6 +397,7 @@ class Dialogue {
     // The question was just asked. Speaking now would talk over the answer.
     if (kind === "APPLICATION_EVENT:confirmation_readback_completed")
       this.waiting = true;
+    if (kind === "CONFIRMATION_ANSWER_DISCARDED") this.todo.push("again");
     if (kind === "CONNECTION_RESTORED") this.todo.push("restored");
     if (kind === "CONFIRMATION_RESULT") this.todo.push("booked");
   }

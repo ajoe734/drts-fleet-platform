@@ -204,7 +204,7 @@ try {
         script,
         seed: SEED,
         runIdHash: hashId("run", runId),
-        readback: db.bindVoiceAudioReadback(databaseRun, fixture),
+        fixture,
         queryReceipt: db.createReceiptQuery(databaseRun),
         recognise: createRecogniser(clips),
         sha256: sha256Of,
@@ -296,7 +296,14 @@ try {
             failures.push(`${call.name}: expired resend`);
         }
         await scenarios[call.name].after?.(call);
-        if (call.late) result.late = call.late;
+        if (call.late) {
+          result.late = call.late;
+          const { statusCode, wrote, orderId } = call.late;
+          if (statusCode < 300 && call.late.outcome === "ok")
+            failures.push(`${call.name}: the late answer was accepted`);
+          if (wrote.length || orderId)
+            failures.push(`${call.name}: the late answer booked`);
+        }
       }
     } finally {
       if (api && !exited(api)) await stop(api);
