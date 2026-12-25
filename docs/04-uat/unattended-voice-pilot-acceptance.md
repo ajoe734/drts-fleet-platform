@@ -294,7 +294,7 @@ This producer only makes `UV-EXEC-029` _checkable_. It does not and cannot estab
 - 略過與 todo 都是既有案例，與急停無關：`uv-rag-001` 15、`uv-pbx-maintained-build` 1、`voice-confirm-reject-misheard` 3、`formal-domain-regression` 2。
 - `voice-telephony-evidence` 的 2 檔第一次因本機沒有連結 `ajv` 套件而失敗，補上連結後 438/438 通過。
 - 舊的記憶體急停函式沒有殘留呼叫端，只剩 `uv-exec-021.test.ts` 檢查它們已移除（`removed-symbols.log`）。
-- 型別：本卡全部測試檔沿用根目錄設定為 0 個錯誤，`@drts/api` 為 0 個錯誤。@@ROOT@@ ESLint `--max-warnings=0` 與 Prettier 通過。
+- 型別：本卡全部測試檔沿用根目錄設定為 0 個錯誤，`@drts/api` 為 0 個錯誤。 CI 用的根目錄 `tsc -p tsconfig.json --noEmit` 也是 0 個錯誤（`typecheck-root.log`，`e1796dc70`；之後只改本文件）。 ESLint `--max-warnings=0` 與 Prettier 通過。
 
 ### 8.4 接回位置
 
