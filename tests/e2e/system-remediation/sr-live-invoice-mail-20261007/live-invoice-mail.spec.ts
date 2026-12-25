@@ -21,7 +21,7 @@ import {
   overrideBillingEmail,
   portalOrigin as readPortalOrigin,
   privateStatePath,
-  sha256,
+  recipientHmac,
 } from "./invoice-fixture";
 import fs from "node:fs";
 import path from "node:path";
@@ -58,7 +58,7 @@ export function newEvidence(env: Record<string, string | undefined>) {
       stored_before: null as boolean | null,
       overrides: [] as string[],
     },
-    recipientSha256: "",
+    recipientHmac: "",
   };
 }
 
@@ -416,7 +416,10 @@ test.describe("Live Invoice Mail Acceptance", () => {
     });
     expect(profileResponse.status()).toBe(200);
     const profile = (await readInvoiceApiResponse(profileResponse)).data;
-    evidenceData.recipientSha256 = sha256(profile?.email ?? "");
+    evidenceData.recipientHmac = recipientHmac(
+      sessionToken,
+      profile?.email ?? "",
+    );
     if (profile?.email !== config.authorizedRecipient)
       throw new Error("Billing profile does not use the authorized recipient");
 

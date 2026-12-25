@@ -276,7 +276,8 @@ class PlaywrightOutputTest(unittest.TestCase):
                 self.assertEqual(result.returncode, code)
                 self.assertNotIn('FAKESIG', log)
                 self.assertEqual(log.count('REDACTED'), len(self.LEAKS))
-                self.assertIn('args: exec playwright test -c playwright.live-invoice-mail.config.ts\n', log)
+                self.assertIn('args: exec playwright test -c playwright.live-invoice-mail.config.ts '
+                              '--output .artifacts/live-invoice-mail-acceptance/playwright\n', log)
                 self.assertIn('key_id=k&sig=REDACTED&sig_v=1', log)
                 self.assertIn('1 failed\n', log)
 

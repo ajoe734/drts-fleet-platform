@@ -163,7 +163,7 @@ def build_checks(env, mail, provider, bootstrap, teardown):
 
     def recipient():
         profile = mail["billingProfile"]
-        return (is_hash(bootstrap["recipient_sha256"]) and mail["recipientSha256"] == bootstrap["recipient_sha256"]
+        return (is_hash(bootstrap["recipient_hmac"]) and mail["recipientHmac"] == bootstrap["recipient_hmac"]
                 and request("GET", path="tenant/billing/profile")["status"] == 200
                 and profile["captured"] is True and profile["overrides"] == ["non_allowlisted", "approve"])
 

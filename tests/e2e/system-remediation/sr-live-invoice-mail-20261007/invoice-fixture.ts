@@ -12,7 +12,7 @@
  * files in the runner's temporary folder before the first change, so the
  * workflow's always-run cleanup can restore them after a crash or a timeout.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
@@ -51,8 +51,16 @@ export function fixtureErrorCode(error: unknown): string {
   return error instanceof InvoiceFixtureError ? error.code : "unexpected_error";
 }
 
-export const sha256 = (value: string | Uint8Array): string =>
+const sha256 = (value: Uint8Array): string =>
   createHash("sha256").update(value).digest("hex");
+
+/**
+ * Lets the gate compare the recipient of two steps. The key is the primary
+ * session token, which no evidence file holds: with a plain hash, or one salted
+ * with the published run ID, anyone could test a guessed address.
+ */
+export const recipientHmac = (sessionToken: string, email: string): string =>
+  createHmac("sha256", sessionToken).update(email).digest("hex");
 
 export interface FixtureApi {
   apiOrigin: string;

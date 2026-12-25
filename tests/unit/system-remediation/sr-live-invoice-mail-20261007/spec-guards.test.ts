@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, it, expect, vi } from "vitest";
@@ -56,17 +66,74 @@ const ENV: Record<string, string | undefined> = {
 };
 
 describe("the browser run", () => {
-  // A module using import.meta anywhere in its imports makes Playwright report
-  // "No tests found", which no import from vitest can show.
-  it("is loaded by Playwright itself", () => {
+  // Neither problem shows up in an import from vitest or in `--list`: a module
+  // using import.meta anywhere in the imports makes Playwright report "No tests
+  // found", and an output directory outside the checkout stops the worker on a
+  // hosted runner, where the folders above the checkout are not writable.
+  it("starts with the workflow's own command and writes only inside the checkout", () => {
     const repository = resolve(__dirname, "../../../..");
-    const result = spawnSync(
-      join(repository, "node_modules/.bin/playwright"),
-      ["test", "-c", "playwright.live-invoice-mail.config.ts", "--list"],
-      { cwd: repository, encoding: "utf8" },
-    );
-    expect(result.stdout).toContain("Total: 1 test in 1 file");
-    expect(result.status).toBe(0);
+    const command = readFileSync(
+      join(repository, ".github/workflows/live-invoice-mail-acceptance.yml"),
+      "utf8",
+    ).match(/pnpm exec playwright (test .+) 2>&1/)![1]!;
+    const root = mkdtempSync(join(tmpdir(), "invoice-mail-run-"));
+    try {
+      // As deep below the read-only folder as a hosted checkout is below /home.
+      const checkout = join(root, "runner/work/project/project");
+      const artifacts = join(
+        checkout,
+        ".artifacts/live-invoice-mail-acceptance",
+      );
+      mkdirSync(artifacts, { recursive: true });
+      const copied = [
+        "package.json",
+        "playwright.live-invoice-mail.config.ts",
+        ...["invoice-mail-20261007", "mail-001", "map-001"].map(
+          (name) => `tests/e2e/system-remediation/sr-live-${name}`,
+        ),
+      ];
+      for (const name of copied)
+        cpSync(join(repository, name), join(checkout, name), {
+          recursive: true,
+        });
+      symlinkSync(
+        join(repository, "node_modules"),
+        join(checkout, "node_modules"),
+      );
+      // Playwright empties its output directory first.
+      const earlier = join(artifacts, "evidence-bootstrap.json");
+      writeFileSync(earlier, "from the step before");
+      chmodSync(root, 0o555);
+
+      const result = spawnSync(
+        join(checkout, "node_modules/.bin/playwright"),
+        command.split(" "),
+        {
+          cwd: checkout,
+          encoding: "utf8",
+          // No settings and no browser: the worker starts, the test fails.
+          env: {
+            PATH: process.env.PATH,
+            PLAYWRIGHT_BROWSERS_PATH: join(root, "none"),
+          },
+        },
+      );
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain("EACCES");
+      expect(output).toContain("Running 1 test using 1 worker");
+      expect(output).toContain("1 failed");
+      expect(result.status).toBe(1);
+      // Written by the spec's own afterAll, so the worker did run it.
+      expect(
+        JSON.parse(readFileSync(join(artifacts, "evidence-mail.json"), "utf8")),
+      ).toMatchObject({ status: "failed", httpCalls: [] });
+      expect(readFileSync(earlier, "utf8")).toBe("from the step before");
+      expect(readdirSync(root)).toEqual(["runner"]);
+      expect(readdirSync(join(checkout, ".."))).toEqual(["project"]);
+    } finally {
+      chmodSync(root, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 60_000);
 });
 

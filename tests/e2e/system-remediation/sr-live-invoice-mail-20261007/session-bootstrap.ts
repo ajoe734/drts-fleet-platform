@@ -46,10 +46,10 @@ import {
   portalOrigin,
   privateStatePath,
   readPrivateState,
+  recipientHmac,
   retry,
   savePrivateState,
   selectInvoice,
-  sha256,
   sleep,
   stepUpProof,
   type FixtureApi,
@@ -456,7 +456,7 @@ export async function bootstrapInvoiceMail(
     failure: null as { stage: string; code: string } | null,
     missing_inputs: [] as string[],
     issued_sessions: [] as ReturnType<typeof observedSession>[],
-    recipient_sha256: null as string | null,
+    recipient_hmac: null as string | null,
     primary_invoice: null as ReturnType<typeof publicSelection> | null,
     second_tenant_invoice: null as ReturnType<typeof publicSelection> | null,
     viewer: null as { user_id: string; role: string; scopes: string[] } | null,
@@ -531,7 +531,7 @@ export async function bootstrapInvoiceMail(
     )
       throw new InvoiceFixtureError("recipient_not_allowlisted");
     exportValue("DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT", recipient);
-    evidence.recipient_sha256 = sha256(recipient);
+    evidence.recipient_hmac = recipientHmac(primary.token, recipient);
 
     stage = "primary-invoice";
     const primaryInvoice = await selectInvoice(primary, "primary", deps.now);

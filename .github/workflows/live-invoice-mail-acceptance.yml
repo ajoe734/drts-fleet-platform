@@ -170,12 +170,14 @@ jobs:
       # no login. Playwright prints the link in request, locator and assertion
       # errors, and the test only learns the signature at run time, so it cannot
       # be masked up front. Remove it from the output and keep the exit code.
+      # --output is needed: the config's own outputDir is four levels above the
+      # checkout, where the runner may not write, and the worker cannot start.
       - name: Run invoice mail, mailbox and browser observations
         id: runner
         timeout-minutes: 18
         run: |
           set -o pipefail
-          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts 2>&1 |
+          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts --output .artifacts/live-invoice-mail-acceptance/playwright 2>&1 |
             sed -uE "s/(sig(nature)?(=|%3D))[^&\"'[:space:]]+/\1REDACTED/Ig"
 
       # Also runs after a failure, a timeout or a cancelled run. It needs a new

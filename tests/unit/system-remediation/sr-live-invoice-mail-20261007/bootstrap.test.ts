@@ -3,7 +3,7 @@
  * stateful stand-in API. Every address, token and password here is synthetic.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -563,6 +563,9 @@ describe("live invoice mail preparation and cleanup", () => {
     tenantId: TENANT,
     token: env[SESSION_KEYS.primary]!,
   });
+  /** Not a plain hash: a guessed address could be tested against that. */
+  const approveHmac = () =>
+    createHmac("sha256", primary().token).update(APPROVE).digest("hex");
   /** The two profile changes the browser run makes. */
   const changeProfile = async (steps = 2) => {
     const path = privateStatePath(env, "billing-profile");
@@ -613,7 +616,7 @@ describe("live invoice mail preparation and cleanup", () => {
         completed: true,
         failure: null,
         missing_inputs: [],
-        recipient_sha256: createHash("sha256").update(APPROVE).digest("hex"),
+        recipient_hmac: approveHmac(),
         primary_invoice: {
           tenant_id: TENANT,
           invoice_id: existing.invoiceId,
@@ -1161,7 +1164,7 @@ describe("live invoice mail preparation and cleanup", () => {
       tenantId: TENANT,
       invoiceId,
       invoiceData: { tenantId: TENANT, invoiceId, manifestHash },
-      recipientSha256: createHash("sha256").update(APPROVE).digest("hex"),
+      recipientHmac: approveHmac(),
       billingProfile: {
         captured: true,
         stored_before: storedBefore,
