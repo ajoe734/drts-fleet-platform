@@ -1,6 +1,14 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -1055,5 +1063,174 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: documented diagnostic query find
     const otherPrincipalLine =
       "[AUTH_GOOGLE_WORKLOAD_IDENTITY_USED] principalId=dev-web-runtime email=drts-dev-runtime@drts-dev-devcc-20260825.iam.gserviceaccount.com route=POST /api/tenant/passengers";
     expect(regex.test(otherPrincipalLine)).toBe(false);
+  });
+});
+
+describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry instead of replacing it", () => {
+  const runbook = readFileSync(runbookPath, "utf8");
+  const updateBlock = runbook.match(
+    /```bash\n(\(\nset -euo pipefail\n[\s\S]*?\n\))\n```/,
+  )?.[1];
+  if (!updateBlock) {
+    throw new Error("registry update block not found in the runbook's step 2");
+  }
+
+  const ONBOARDING_ROUTE_SCOPE =
+    "POST internal/scheduled-tasks/driver-onboarding-notifications/drain";
+  /** What the log shows about the live value: older than the
+   * regulatory-expiry route, but extended for driver onboarding. */
+  const liveScheduler = {
+    serviceAccountEmail: SCHEDULER_SA_EMAIL,
+    principalId: "dev-scheduler",
+    displayName: "kept as is",
+    allowedTokenAudiences: [API_ORIGIN],
+    routeScopes: [
+      MAIL_OUTBOX_ROUTE_SCOPE,
+      APPROVAL_REMINDER_ROUTE_SCOPE,
+      ONBOARDING_ROUTE_SCOPE,
+    ],
+    scopes: [
+      "notification-delivery:drain",
+      "tenant-partner:approval-timeout-reminders:run",
+      "driver:onboarding:notify",
+    ],
+  };
+  const otherEntries = [
+    {
+      serviceAccountEmail: "web@example.com",
+      principalId: "dev-web-runtime",
+      allowedTokenAudiences: [API_ORIGIN],
+      routeScopes: ["* *"],
+    },
+    {
+      serviceAccountEmail: "later@example.com",
+      principalId: "added-after-the-documented-json",
+      allowedTokenAudiences: [API_ORIGIN],
+      routeScopes: ["GET auth/session"],
+      driverProvisioningGrant: { driverId: "drv-example" },
+    },
+  ];
+  const updatedScheduler = {
+    ...liveScheduler,
+    routeScopes: [...liveScheduler.routeScopes, REGULATORY_EXPIRY_ROUTE_SCOPE],
+    scopes: [...liveScheduler.scopes, "regulatory:write"],
+  };
+
+  function runUpdate(
+    registry: unknown,
+    options: { answer?: string; versions?: string[] } = {},
+  ) {
+    const dir = mkdtempSync(path.join(tmpdir(), "registry-update-"));
+    const work = path.join(dir, "work");
+    mkdirSync(work);
+    const fixturePath = path.join(dir, "fixture.json");
+    const addedPath = path.join(dir, "added.json");
+    writeFileSync(
+      fixturePath,
+      JSON.stringify({
+        secret: { registry, versions: options.versions ?? ["7"], addedPath },
+      }),
+    );
+    const wrapper = path.join(dir, "gcloud");
+    writeFileSync(
+      wrapper,
+      `#!/usr/bin/env bash\nexec node "${fakeGcloudModulePath}" "$@"\n`,
+    );
+    chmodSync(wrapper, 0o755);
+    const result = spawnSync("bash", ["-c", updateBlock as string], {
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        TMPDIR: work,
+        FAKE_GCLOUD_FIXTURE: fixturePath,
+        FAKE_GCLOUD_CALL_LOG: path.join(dir, "calls.jsonl"),
+      },
+      input: `${options.answer ?? "yes"}\n`,
+      encoding: "utf8",
+    });
+    return {
+      exitCode: result.status,
+      output: `${result.stdout}${result.stderr}`,
+      added: existsSync(addedPath)
+        ? (JSON.parse(readFileSync(addedPath, "utf8")) as unknown)
+        : null,
+      leftovers: readdirSync(work),
+    };
+  }
+
+  it("adds the missing route and scope and keeps every other live entry, route, scope and field", () => {
+    const result = runUpdate([
+      otherEntries[0],
+      liveScheduler,
+      otherEntries[1],
+    ]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.added).toEqual([
+      otherEntries[0],
+      updatedScheduler,
+      otherEntries[1],
+    ]);
+    expect(result.output).toContain(REGULATORY_EXPIRY_ROUTE_SCOPE);
+    expect(result.output).toContain('"everything_else_unchanged": true');
+    expect(result.output).toContain("The version before this change was 7.");
+    expect(result.output).not.toContain("@");
+    expect(result.leftovers).toEqual([]);
+  });
+
+  it("adds only the scope when the route is already there", () => {
+    const result = runUpdate([
+      { ...updatedScheduler, scopes: liveScheduler.scopes },
+    ]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.added).toEqual([updatedScheduler]);
+    expect(result.output).toContain('"added_routes": []');
+  });
+
+  it.each([
+    ["nothing is missing", [updatedScheduler], {}, 0],
+    ["the operator does not type yes", [liveScheduler], { answer: "n" }, 1],
+    [
+      "someone else added a version meanwhile",
+      [liveScheduler],
+      { versions: ["7", "8"] },
+      1,
+    ],
+    ["there is no scheduler entry", otherEntries, {}, 5],
+    [
+      "there are two scheduler entries",
+      [liveScheduler, updatedScheduler],
+      {},
+      5,
+    ],
+    ["the live value is not a list", { entries: [liveScheduler] }, {}, 5],
+  ])(
+    "writes no new version when %s",
+    (_case, registry, options, expectedExit) => {
+      const result = runUpdate(registry, options);
+      expect(result.added).toBeNull();
+      expect(result.exitCode, result.output).toBe(expectedExit);
+      expect(result.output).not.toContain("@");
+      expect(result.leftovers).toEqual([]);
+    },
+  );
+
+  it("gives a completion check for each of the three jobs and a read-only denial query for regulatory expiry", () => {
+    for (const [job, route] of [
+      ["drts-dev-mail-outbox-drain", MAIL_OUTBOX_ROUTE_SCOPE],
+      ["drts-dev-approval-timeout-reminders-run", APPROVAL_REMINDER_ROUTE_SCOPE],
+      ["drts-dev-regulatory-expiry-run", REGULATORY_EXPIRY_ROUTE_SCOPE],
+    ] as const) {
+      expect(runbook).toContain(
+        `confirm-job-attempt.sh \\\n  ${job} ${route.replace("POST ", "")}\n`,
+      );
+    }
+    const denialQueries = [
+      ...runbook.matchAll(/textPayload=~"([^"]*FALLBACK_DENIED[^"]*)"/g),
+    ].map((match) => new RegExp(match[1] as string));
+    const liveLine =
+      "\u001b[33m[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] reason=WORKLOAD_ROUTE_SCOPE_DENIED route=POST /api/internal/scheduled-tasks/regulatory-expiry/run\u001b[39m";
+    expect(denialQueries.filter((query) => query.test(liveLine))).toHaveLength(
+      1,
+    );
   });
 });

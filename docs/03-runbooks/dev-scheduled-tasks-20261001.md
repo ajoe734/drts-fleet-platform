@@ -1,4 +1,4 @@
-# Runbook: dev Cloud Scheduler for mail retry & approval-timeout reminders
+# Runbook: dev Cloud Scheduler for mail retry, approval-timeout reminders & regulatory expiry
 
 **Task**: `SR-MAIL-SCHEDULER-PROVISION-20261001`
 **Audience**: the human operator with `gcloud`/GCP console access to
@@ -10,17 +10,42 @@ resources, modifying secrets or GitHub variables, and triggering deploys.
 
 `SR-MAIL-RETRY-SCHEDULE-20261001` added two HTTP routes so the retryable
 mail outbox and the approval-timeout reminder sweep can run while
-`apps/api`'s Cloud Run service is scaled to zero:
+`apps/api`'s Cloud Run service is scaled to zero.
+`BUREAU-R14-EXPIRY-REMINDERS-SCHEDULER-20261024` later added a third for the
+regulatory expiry sweep:
 
 - `POST /api/internal/scheduled-tasks/mail-outbox/drain`
 - `POST /api/internal/scheduled-tasks/approval-timeout-reminders/run`
+- `POST /api/internal/scheduled-tasks/regulatory-expiry/run`
 
-Nothing in `dev` calls them yet: the Cloud Scheduler API is not enabled on
-`drts-dev-devcc-20260825`, there is no scheduler service account, and the
-`WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` registry (the only auth path
-these `system`-realm-only routes accept) does not list one. Both facts were
-independently re-verified via read-only `gcloud` on 2026-10-01; see
-`docs/02-architecture/internal-key-exceptions.md` §8.1.
+These `system`-realm-only routes accept one auth path: a Google-signed token
+from an account listed in the `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS`
+registry. For each route, that account's entry needs **both** halves:
+
+| Job                                       | Schedule (UTC) | `routeScopes` entry                                            | `scopes` entry                                  |
+| ----------------------------------------- | -------------- | -------------------------------------------------------------- | ----------------------------------------------- |
+| `drts-dev-mail-outbox-drain`              | `* * * * *`    | `POST internal/scheduled-tasks/mail-outbox/drain`              | `notification-delivery:drain`                   |
+| `drts-dev-approval-timeout-reminders-run` | `*/5 * * * *`  | `POST internal/scheduled-tasks/approval-timeout-reminders/run` | `tenant-partner:approval-timeout-reminders:run` |
+| `drts-dev-regulatory-expiry-run`          | `*/15 * * * *` | `POST internal/scheduled-tasks/regulatory-expiry/run`          | `regulatory:write`                              |
+
+### Current state (read from the API log on 2026-12-25)
+
+| Job                                       | State       | Evidence                                                                                                                          |
+| ----------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `drts-dev-mail-outbox-drain`              | Working     | Identity accepted on every run seen, latest check 2026-12-25 06:42                                                                |
+| `drts-dev-approval-timeout-reminders-run` | Working     | Identity accepted on every run seen, latest check 2026-12-25 06:40                                                                |
+| `drts-dev-regulatory-expiry-run`          | **Failing** | Refused with 401 `WORKLOAD_ROUTE_SCOPE_DENIED` on every run in the log, from the first one (2026-12-04 03:00) to 2026-12-25 06:30 |
+
+The regulatory expiry job is refused because the live registry entry for the
+scheduler account has no matching `routeScopes` entry for that route. To fix
+it, an authorized operator runs step 2, redeploys the API, and then runs the
+regulatory expiry check in step 4. The full record is
+`docs/04-uat/evidence/regulatory-expiry-scheduler-401-20261225.md`.
+
+A fourth, opt-in job (`drts-dev-driver-onboarding-notifications-drain`,
+section 5) uses the same account and also works. Its route and scope are
+therefore already in the live entry, but they are **not** in the three-entry
+JSON of `internal-key-exceptions.md` §8.2.
 
 ## Operator sequence
 
@@ -36,12 +61,15 @@ and a job firing before _both_ 2 and 3 are done will fail closed
 (`WORKLOAD_IDENTITY_GOOGLE_NOT_CONFIGURED` or `WORKLOAD_PRINCIPAL_NOT_REGISTERED`),
 not open a security hole.
 
-### 1. Confirm the two prerequisite fixes are on the deployed candidate
+### 1. Confirm the prerequisite changes are on the deployed candidate
 
-Both are already merged to `dev`:
+All are already merged to `dev`:
 
 - `SR-MAIL-RETRY-SCHEDULE-20261001` (PR #2261) — adds the two routes and
   their policy entries.
+- `BUREAU-R14-EXPIRY-REMINDERS-SCHEDULER-20261024` (PR #2980, #3000) — adds
+  the regulatory expiry route and its policy entry. Live since at least
+  2026-12-04, so it needs no separate deployment now.
 - `SEC-INTERNAL-KEY-WIF-PROXY-REPLAY-20261001` (PR #2262) — fixes the
   general-proxy false-replay rejection, the CI `actorType` mismatch, and
   the unregistered-caller blast-radius bug in `GoogleWorkloadIdentityAdapter`.
@@ -50,11 +78,11 @@ Both are already merged to `dev`:
   code path these routes authenticate through, so deploy it first anyway.
 
 Trigger (or confirm a already-triggered) `Deploy — Dev` against a ref that
-includes both merge commits:
+includes these merge commits:
 
 ```bash
 gh workflow run deploy-dev.yml --repo ajoe734/drts-fleet-platform \
-  -f source_ref=<publish/vYYYY.MM.DD.N or full SHA including both merges>
+  -f source_ref=<publish/vYYYY.MM.DD.N or full SHA including these merges>
 ```
 
 Wait for the run to finish green before continuing. If it is not green,
@@ -63,21 +91,112 @@ candidate that has not deployed cleanly.
 
 ### 2. Update the `WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS` registry secret
 
-Paste the full three-entry JSON from
-`docs/02-architecture/internal-key-exceptions.md` §8.2 as the value of the
-Secret Manager secret `${DEV_SECRET_PREFIX:-drts-dev}-workload-identity-google-service-principals`
-in `drts-dev-devcc-20260825`:
+This step changes who may call the API. Only an operator authorized to change
+this secret may run it; they need read and add-version access to it.
+
+**Always start from the live value and add only what is missing. Never paste
+the three-entry JSON from `internal-key-exceptions.md` §8.2 over an existing
+secret.** The live value already holds entries that JSON lacks, at least the
+driver onboarding route and scope, and replacing it would stop those callers.
+
+The block below reads the live value into a private temporary folder, adds the
+missing routes and scopes from the table above to the `dev-scheduler` entry,
+and shows a summary without printing the value. It writes a new version only
+after you type `yes`:
 
 ```bash
-gcloud secrets versions add drts-dev-workload-identity-google-service-principals \
-  --project=drts-dev-devcc-20260825 \
-  --data-file=<(cat <<'JSON'
-[ ... the §8.2 three-entry array, compacted or not ... ]
-JSON
+(
+set -euo pipefail
+umask 077
+PROJECT=drts-dev-devcc-20260825
+SECRET=drts-dev-workload-identity-google-service-principals
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+latest_version() {
+  gcloud secrets versions describe latest --secret="$SECRET" \
+    --project="$PROJECT" --format='value(name.basename())'
+}
+
+BEFORE="$(latest_version)"
+gcloud secrets versions access "$BEFORE" --secret="$SECRET" \
+  --project="$PROJECT" > "$WORK/live.json"
+
+cat > "$WORK/merge.jq" <<'JQ'
+def add_missing($need): (. // []) as $have | $have + ($need - $have);
+if type != "array" then error("the live value is not a JSON array") else . end
+| if ([.[] | select(.principalId == "dev-scheduler")] | length) != 1
+  then error("expected exactly one dev-scheduler entry") else . end
+| map(if .principalId == "dev-scheduler" then
+    (.routeScopes |= add_missing([
+      "POST internal/scheduled-tasks/mail-outbox/drain",
+      "POST internal/scheduled-tasks/approval-timeout-reminders/run",
+      "POST internal/scheduled-tasks/regulatory-expiry/run"
+    ]))
+    | (.scopes |= add_missing([
+      "notification-delivery:drain",
+      "tenant-partner:approval-timeout-reminders:run",
+      "regulatory:write"
+    ]))
+  else . end)
+JQ
+jq -f "$WORK/merge.jq" "$WORK/live.json" > "$WORK/next.json"
+
+cat > "$WORK/summary.jq" <<'JQ'
+def scheduler: .[] | select(.principalId == "dev-scheduler");
+def others: map(if .principalId == "dev-scheduler"
+  then del(.routeScopes, .scopes) else . end);
+$live[0] as $a | $next[0] as $b
+| ($a | scheduler) as $old | ($b | scheduler) as $new
+| {
+    entries_before: ($a | length),
+    entries_after: ($b | length),
+    added_routes: ($new.routeScopes - ($old.routeScopes // [])),
+    added_scopes: ($new.scopes - ($old.scopes // [])),
+    removed: ((($old.routeScopes // []) - $new.routeScopes)
+      + (($old.scopes // []) - $new.scopes)),
+    everything_else_unchanged: (($a | others) == ($b | others))
+  }
+JQ
+jq -n --slurpfile live "$WORK/live.json" --slurpfile next "$WORK/next.json" \
+  -f "$WORK/summary.jq" | tee "$WORK/summary.json"
+
+if jq -e '.added_routes == [] and .added_scopes == []' "$WORK/summary.json" > /dev/null; then
+  echo "Nothing is missing. No new version was added."
+  exit 0
+fi
+jq -e '.removed == [] and .everything_else_unchanged' "$WORK/summary.json" > /dev/null
+printf 'Add this as a new version? Type yes: '
+read -r ANSWER
+[ "$ANSWER" = yes ] || { echo "Stopped. Nothing was changed."; exit 1; }
+[ "$(latest_version)" = "$BEFORE" ] || {
+  echo "Someone else changed the secret. Nothing was added; run this again."
+  exit 1
+}
+gcloud secrets versions add "$SECRET" --project="$PROJECT" \
+  --data-file="$WORK/next.json"
+echo "The version before this change was ${BEFORE}."
 )
 ```
 
-(If the secret does not exist yet, use `gcloud secrets create ... --replication-policy=automatic --data-file=-` instead, matching the `put_secret` pattern in `infra/gcp/dev/provision-dev-project.sh`.)
+For the regulatory expiry fix, expect `added_routes` to list
+`POST internal/scheduled-tasks/regulatory-expiry/run`. `added_scopes` lists
+`regulatory:write` only if the scope is missing too; the log cannot show that
+in advance, because the API checks the route first.
+
+- **No `dev-scheduler` entry:** the block stops. Add the single entry from
+  `internal-key-exceptions.md` §8.1 to the end of the live array and keep every
+  existing entry.
+- **The secret does not exist yet** (a new project only): create it with the
+  §8.2 JSON, using
+  `gcloud secrets create ... --replication-policy=automatic --data-file=-` and
+  matching the `put_secret` pattern in `infra/gcp/dev/provision-dev-project.sh`.
+- **To undo:** add the content of the previous version again as a new version,
+  then redeploy.
+
+**Before you apply the regulatory expiry fix,** note that this job has not
+succeeded since at least 2026-12-04. Its first successful run may work through
+a backlog: it records expired and soon-to-expire driver and insurance items and
+queues notification mail for them.
 
 A new secret version does not take effect until the API's Cloud Run
 revision is redeployed or restarted with that version mounted (the deploy
@@ -99,10 +218,13 @@ on that one service account (not a project role, and not the broader
 `roles/iam.serviceAccountTokenCreator` — the OIDC-only role grants exactly
 `iam.serviceAccounts.getOpenIdToken` and nothing else, since these jobs only
 ever need an OIDC token minted, never `getAccessToken`/`signBlob`/`signJwt`/
-delegation), and creates or updates the two HTTP jobs
+delegation), and creates or updates the three HTTP jobs
 (`drts-dev-mail-outbox-drain` every minute,
-`drts-dev-approval-timeout-reminders-run` every 5 minutes — rationale in
-`docs/02-architecture/internal-key-exceptions.md` §8.3). It is safe to
+`drts-dev-approval-timeout-reminders-run` every 5 minutes,
+`drts-dev-regulatory-expiry-run` every 15 minutes — rationale in
+`docs/02-architecture/internal-key-exceptions.md` §8.3 and the script's own
+comments). All three jobs already exist on shared dev, so the regulatory
+expiry fix does not need this step. It is safe to
 rerun; it does not touch the registry secret from step 2.
 
 ### 4. Confirm a scheduled trigger actually succeeds end to end
@@ -159,7 +281,18 @@ infra/gcp/dev/scheduler/confirm-job-attempt.sh \
   drts-dev-mail-outbox-drain internal/scheduled-tasks/mail-outbox/drain
 infra/gcp/dev/scheduler/confirm-job-attempt.sh \
   drts-dev-approval-timeout-reminders-run internal/scheduled-tasks/approval-timeout-reminders/run
+infra/gcp/dev/scheduler/confirm-job-attempt.sh \
+  drts-dev-regulatory-expiry-run internal/scheduled-tasks/regulatory-expiry/run
 ```
+
+Each call fires the job, so only an operator allowed to trigger it may run it.
+
+When the attempt is confirmed as failed (exit `1`), the script also prints
+`AUXILIARY` lines with the API's own rejection code for that route, for example
+`reason=WORKLOAD_ROUTE_SCOPE_DENIED`. It looks between the trigger and the
+time the attempt finished. The code explains the failure but may belong to
+another call to the same route, so it never changes the exit code. If the log
+has no code or cannot be read, the script says which, and still exits `1`.
 
 Exit `0` means a matching Scheduler `AttemptFinished` record with
 `status="OK"` was found, **or** one whose scalar `status` was empty or
@@ -204,14 +337,17 @@ gcloud logging read \
   --project=drts-dev-devcc-20260825 --limit=5 --format='value(timestamp,textPayload)'
 ```
 
-Repeat for `drts-dev-approval-timeout-reminders-run` (substitute its own
-route in the `textPayload` filter). Only a line matching both the expected
+Repeat for `drts-dev-approval-timeout-reminders-run` and
+`drts-dev-regulatory-expiry-run` (substitute each job's own route in the
+`textPayload` filter; the troubleshooting query below shows the regulatory one).
+These lines contain the service account's email, so remove it before you save
+the output anywhere. Only a line matching both the expected
 time window and the specific route confirms that _this_ attempt reached the
 handler as the scheduler principal — an older, unrelated log for the same
 principal is not evidence the current attempt worked.
 
 Troubleshooting a failed or unconfirmed run: `BootstrapAuthGuard.tryGoogleWorkloadIdentityFallback`
-(`apps/api/src/common/auth/bootstrap-auth.guard.ts:688-737`) wraps the
+(`apps/api/src/common/auth/bootstrap-auth.guard.ts`) wraps the
 adapter call in a `catch` that logs a rejection reason code before falling
 through to the route's ordinary `JWT_INVALID` (401) rejection, so a failing
 scheduler request **does** surface a diagnostic line — just not in the HTTP
@@ -225,6 +361,14 @@ gcloud logging read \
    resource.labels.service_name="drts-dev-api"
    textPayload=~"AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED\].*route=POST /api/internal/scheduled-tasks/mail-outbox/drain"' \
   --project=drts-dev-devcc-20260825 --limit=5 --format='value(timestamp,textPayload)'
+
+# The same check for the regulatory expiry job. It is read-only and does not
+# fire the job, so it is also the way to see whether the job still fails.
+gcloud logging read \
+  'resource.type="cloud_run_revision"
+   resource.labels.service_name="drts-dev-api"
+   textPayload=~"AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED\].*route=POST /api/internal/scheduled-tasks/regulatory-expiry/run"' \
+  --project=drts-dev-devcc-20260825 --limit=5 --format='value(timestamp,textPayload)'
 ```
 
 The logged `reason=` value is the adapter's `ApiRequestError` code (or
@@ -232,9 +376,9 @@ The logged `reason=` value is the adapter's `ApiRequestError` code (or
 
 - `reason=WORKLOAD_ASSERTION_REPLAYED` — a one-time-use token was reused
   against a route that is not on the replay-tolerant allowlist
-  (`REPLAY_TOLERANT_SYSTEM_ROUTE_KEYS` in `bootstrap-auth.guard.ts`). The two
+  (`REPLAY_TOLERANT_SYSTEM_ROUTE_KEYS` in `bootstrap-auth.guard.ts`). The
   scheduled-task routes in this runbook are on that allowlist; `POST
-/api/auth/token` deliberately is not. If the drain/reminder jobs are
+/api/auth/token` deliberately is not. If one of these jobs is
   hitting this, confirm the deployed revision actually matches this fix
   (step 5) and is not an older build still enforcing one-time use on them.
 - `reason=WORKLOAD_AUDIENCE_MISMATCH` — the job's OIDC audience does not
@@ -245,18 +389,23 @@ The logged `reason=` value is the adapter's `ApiRequestError` code (or
 - `reason=WORKLOAD_IDENTITY_GOOGLE_NOT_CONFIGURED` — step 2's secret was
   never actually redeployed/mounted (the Cloud Run revision still has the
   old or empty registry).
-- If the query above finds `AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED`
-  instead (from the combined success/scope-denial query earlier), the
-  registry is live and the principal resolves, but its `routeScopes` entry
-  does not cover the route/method the job is calling — re-check the pasted
-  JSON for a typo in the route path or method (step 2).
+- `reason=WORKLOAD_ROUTE_SCOPE_DENIED` — the token and the account are
+  accepted, but the entry's `routeScopes` does not cover the route and method
+  the job calls. The combined query above shows the same refusal as
+  `AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED`. Add the missing route with
+  step 2; if the route looks present, check it for a typo in the path or
+  method. This is the current state of `drts-dev-regulatory-expiry-run`.
+- **HTTP 403 (`PERMISSION_DENIED`) with a `USED` line and no `reason=`** — the
+  route is allowed, but the entry's `scopes` lacks the scope that route
+  requires. Add it with step 2. This is what to expect if only the route was
+  added.
 - If both queries find nothing at all, re-read the live secret value and the
   deployed revision's environment directly — none of the above are fixed by
   re-running the provisioning script (step 3), since it never touches the
   registry secret.
 
 Once `confirm-job-attempt.sh` reports a completed success (exit `0`) for
-both jobs and the combined query above shows a matching, route-specific
+all three jobs and the combined query above shows a matching, route-specific
 `AUTH_GOOGLE_WORKLOAD_IDENTITY_USED` line for each, leave the jobs on their
 configured schedule; no further manual trigger is needed.
 

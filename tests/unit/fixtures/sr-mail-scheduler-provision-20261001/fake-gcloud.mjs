@@ -32,9 +32,12 @@
 // switches drive the cases a live log can produce: `failAppLogQuery` makes
 // that lookup exit non-zero with an account name on stderr, as gcloud does
 // for a missing permission, and a record's `visibleFromAppQuery: N` hides it
-// until the Nth lookup, as a late log entry would be.
+// until the Nth lookup, as a late log entry would be. The `secrets versions`
+// calls serve the runbook's step 2 block from `fixture.secret`: a synthetic
+// registry, the version names successive `describe` calls return, and the file
+// a new version is written to.
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 
@@ -50,6 +53,30 @@ if (callLogPath) {
 
 if (args[0] === "scheduler" && args[1] === "jobs" && args[2] === "run") {
   process.exit(0);
+}
+
+if (args[0] === "secrets" && args[1] === "versions" && fixture.secret) {
+  const { registry, versions, addedPath } = fixture.secret;
+  if (args[2] === "describe") {
+    const describeNumber = readFileSync(callLogPath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"describe"')).length;
+    process.stdout.write(
+      `${versions[Math.min(describeNumber, versions.length) - 1]}\n`,
+    );
+    process.exit(0);
+  }
+  if (args[2] === "access") {
+    process.stdout.write(JSON.stringify(registry));
+    process.exit(0);
+  }
+  if (args[2] === "add") {
+    const dataFile = args
+      .find((arg) => arg.startsWith("--data-file="))
+      .slice("--data-file=".length);
+    copyFileSync(dataFile, addedPath);
+    process.exit(0);
+  }
 }
 
 if (args[0] === "logging" && args[1] === "read") {
