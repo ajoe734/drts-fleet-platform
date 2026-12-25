@@ -1810,6 +1810,7 @@ def sync_all(state: dict[str, Any]) -> None:
     normalize_state_agents(state)
     validate_state(state)
     normalize_handoffs(state)
+    clear_finished_review_waits(state)
     recompute_agents(state)
     recompute_workload(state)
     state["updated_at"] = iso_now()
@@ -1861,6 +1862,26 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
         for handoff in pending[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
+
+
+def clear_finished_review_waits(state: dict[str, Any]) -> None:
+    """Drop the wait a handoff has already settled.
+
+    A blocker sets waiting_for and the owner's handoff resolves that blocker.
+    Left behind, the field reads as a live hold, so nobody is dispatched and
+    the reviewer is refused. Running on every write, this covers the handoff
+    itself and the cards earlier releases left in that state.
+    """
+    for task in state["tasks"]:
+        if (
+            task.get("waiting_for")
+            and task.get("status") == "review"
+            and candidate_review_handoff_is_current(task)
+            and not open_task_blockers(state.get("blockers"), task["id"])
+            and not any(task.get(key) for key in ("external_gate", *REVIEW_HOLDS) if key != "waiting_for")
+        ):
+            del task["waiting_for"]
+
 
 def validate_role_change(task: dict[str, Any], owner: str, reviewer: str) -> None:
     if reviewer != task.get("reviewer") and not reviewer_eligible(task, reviewer):
