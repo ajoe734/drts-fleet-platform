@@ -9,8 +9,8 @@
 #   run-emulator.sh test        run every scenario and write the receipt
 #   run-emulator.sh stop        copy what may be public, then undo everything
 #
-# The emulator, its certificates and that check are the passenger App's, loaded
-# from tests/e2e/pax-native-android-return/run-emulator.sh.
+# The emulator and its certificates are the passenger App's, loaded from
+# tests/e2e/pax-native-android-return/run-emulator.sh.
 #
 # It redirects port 443 of this machine's loopback address, starts an emulator
 # and writes into the database, so it only runs on a GitHub runner unless told
@@ -108,6 +108,39 @@ start_backend() {
   echo $! > "$WORK/service.pid"
   wait_for "the local service" 120 curl --fail --silent "$CONTROL/health" ||
     { tail -n 30 "$OUT/service.log"; return 1; }
+}
+
+# In place of the passenger's function of this name, which takes the answer of
+# `pidof zygote64` for one number. Android starts an app by copying zygote, and
+# until the copy gets its own name there are two. What counts is what zygote sees,
+# the one that init started. The checks themselves are the passenger's.
+check_host_names() {
+  adb shell "set -e
+    zygote=
+    for process in \$(pidof zygote64); do
+      if grep -q '^PPid:[[:space:]]*1\$' /proc/\$process/status; then zygote=\$process; fi
+    done
+    if [ -z \"\$zygote\" ]; then echo 'zygote64 is not running'; exit 1; fi
+    seen=/proc/\$zygote/root/system/etc
+    cmp \$seen/hosts $PHONE_FILES/hosts
+    cmp \$seen/security/cacerts/$(cat "$WORK/app-ca-name") $PHONE_FILES/app-ca.pem" ||
+    fail "apps in the emulator do not get the host names or the certificate" || return 1
+
+  local names name answer address
+  names="$(node "$SERVICE" hosts)"
+  [[ -n "$names" ]] || fail "there is no host name to check" || return 1
+  for name in $names; do
+    answer="$(ping_in_emulator "$name")"
+    address="$(sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' <<< "$answer")"
+    [[ "$address" == "$RUNNER_ADDRESS" ]] ||
+      fail "$name resolves to ${address:-nothing} instead of this runner (${answer%%$'\n'*})" || return 1
+  done
+  # Connect only now that no name leads anywhere else.
+  for name in $names; do
+    answers_over_https "$name" ||
+      fail "$name does not answer over HTTPS in the emulator" || return 1
+  done
+  echo "Every host name answers from this runner."
 }
 
 start() {

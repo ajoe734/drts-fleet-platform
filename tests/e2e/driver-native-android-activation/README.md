@@ -18,8 +18,10 @@ of the parent's acceptance keys.
 | Workflow               | `.github/workflows/driver-android-activation-emulator.yml`                                     |
 | Offline tests          | `tests/unit/driver-native-android-activation-20261225/local-service.test.ts`                   |
 
-The emulator, its certificates and the host name check are the passenger App's: `run-emulator.sh` loads
-[`../pax-native-android-return/run-emulator.sh`](../pax-native-android-return/README.md) and uses its functions.
+The emulator and its certificates are the passenger App's: `run-emulator.sh` loads
+[`../pax-native-android-return/run-emulator.sh`](../pax-native-android-return/README.md) and uses its functions. The host
+name check is a copy of the passenger's with one difference: it finds Android's `zygote64` also while an app is being
+started, when two processes have that name (run 51847282207 stopped on that).
 
 ## What is real
 

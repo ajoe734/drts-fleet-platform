@@ -991,6 +991,65 @@ describe("the API's address in the emulator", () => {
     );
     expect(existsSync(path.join(work, "built"))).toBe(false);
   });
+
+  // Run 51847282207 stopped before the first scenario: Android was starting an
+  // app, so two processes were called zygote64.
+  describe("while Android is starting an app", () => {
+    const ZYGOTE = "700";
+    const COPY = "4100";
+    /** The emulator's files, and the script's own command run on them. */
+    function phone(sees: Record<string, "ours" | "the image's">) {
+      const put = (file: string, text: string) => {
+        mkdirSync(path.dirname(path.join(work, file)), { recursive: true });
+        writeFileSync(path.join(work, file), text);
+      };
+      put("app-ca-name", "0a1b2c3d.0\n");
+      put("phone/hosts", "ours");
+      put("phone/app-ca.pem", "ours");
+      for (const [process, files] of Object.entries(sees)) {
+        const parent = process === ZYGOTE ? "1" : ZYGOTE;
+        put(`proc/${process}/status`, `Name:\tmain\nPPid:\t${parent}\n`);
+        const etc = `proc/${process}/root/system/etc`;
+        put(`${etc}/hosts`, files);
+        put(`${etc}/security/cacerts/0a1b2c3d.0`, files);
+      }
+      stub("pidof", `echo ${Object.keys(sees).reverse().join(" ")}`);
+      stub(
+        "adb",
+        `command="\${*: -1}"
+case "$command" in
+  *zygote64*)
+    command="\${command//\\/proc\\//${work}/proc/}"
+    exec sh -c "\${command//\\/data\\/local\\/tmp\\/driver/${work}/phone}" ;;
+  "ping "*) set -- $command; echo "PING $6 (10.0.2.2) 56(84) bytes of data." ;;
+esac`,
+      );
+      return run("answers_over_https() { :; }; check_host_names");
+    }
+
+    it("asks zygote, not the app that is still called like it", () => {
+      const { status, text } = phone({
+        [ZYGOTE]: "ours",
+        [COPY]: "the image's",
+      });
+      expect(text).toBe("Every host name answers from this runner.\n");
+      expect(status).toBe(0);
+    });
+
+    it.each([
+      ["zygote does not see the files", { [ZYGOTE]: "the image's" }],
+      [
+        "only the new app sees them",
+        { [ZYGOTE]: "the image's", [COPY]: "ours" },
+      ],
+      ["zygote is not there", { [COPY]: "ours" }],
+    ] as const)("still stops when %s", (_what, sees) => {
+      const { status, text } = phone(sees as Parameters<typeof phone>[0]);
+      expect(status).not.toBe(0);
+      expect(text).toContain("apps in the emulator do not get the host names");
+      expect(text).not.toContain("Every host name answers");
+    });
+  });
 });
 
 describe("the messages the drivers receive", () => {
