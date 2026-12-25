@@ -1,14 +1,22 @@
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { describe, expect, it } from "vitest";
+import type {
+  DriverSupplyDraft,
+  SupplyDocumentRecord,
+  VehicleSupplyDraft,
+} from "@drts/contracts";
 import {
   PSR_SUB_STATUS,
   REASON_CODES,
   buildDocumentRows,
   buildSideBySideDiff,
   classifySupplyReviewError,
+  filterDiffRows,
+  getDiffRowState,
   mapSubmissionToTypeZh,
 } from "../../app/supply-review/supply-review-shared";
+import { t, translations } from "../../lib/translations";
 
 describe("S1F-ADM-001 Platform Admin Supply Review UI & Behavior", () => {
   it("includes canonical screen IDs for queue and detail surfaces", () => {
@@ -214,5 +222,304 @@ describe("S1F-ADM-001 Platform Admin Supply Review UI & Behavior", () => {
 
     const genericErr = classifySupplyReviewError(new Error("Network timeout"));
     expect(genericErr.message).toBe("Network timeout");
+  });
+});
+
+const vehicleDraft: VehicleSupplyDraft = {
+  submissionId: "sub-1",
+  plateNo: "TPE-8801",
+  licenseType: "business_vehicle",
+  brand: "Toyota",
+  model: "Camry",
+  modelYear: 2024,
+  seatCount: 4,
+  luggageCapacity: 2,
+  businessArea: "台北市",
+  supportedServiceProductCodes: ["enterprise_dispatch"],
+  airportTransferEligible: true,
+  fixedFareAllowed: true,
+  currentDriverSubmissionId: null,
+  doorCount: 4,
+  color: "White",
+};
+const driverDraft: DriverSupplyDraft = {
+  submissionId: "sub-1",
+  name: "陳續期",
+  mobile: "0912888001",
+  professionalDriverLicenseNo: "PDL-1",
+  professionalDriverLicenseExpiry: "2028-12-31",
+  taxiDriverRegistrationNo: "REG-1",
+  taxiDriverRegistrationArea: "台北市",
+  taxiDriverRegistrationExpiry: "2028-12-31",
+  supportedServiceProductCodes: ["enterprise_dispatch"],
+  preferredVehicleSubmissionId: null,
+};
+// Only the fields SupplyReviewService#getSubmission returns today.
+const canonicalVehicle = {
+  vehicleId: "veh-1",
+  plateNo: "TPE-8801",
+  licenseType: "business_vehicle",
+  operatingArea: "台北市",
+  supportedServiceBuckets: ["business_dispatch"],
+  dispatchableFlag: true,
+  insuranceStatus: "valid",
+  supplyLifecycle: {
+    insurance: { endAt: "2027-06-30T23:59:59.000Z" },
+    contract: { endAt: "2027-07-31T23:59:59.000Z" },
+  },
+};
+const canonicalDriver = {
+  driverId: "drv-1",
+  name: "陳續期",
+  supportedServiceBuckets: ["business_dispatch"],
+  workState: "available",
+  licensesValid: true,
+  lifecycleStatus: "active",
+  licenseExpiry: "2028-12-31T23:59:59.000Z",
+  professionalDriverLicenseExpiry: "2028-12-31T23:59:59.000Z",
+  taxiDriverRegistrationExpiry: "2028-12-31",
+};
+const document = (
+  documentType: SupplyDocumentRecord["documentType"],
+  effectiveUntil: string | null,
+) => ({ documentType, effectiveUntil }) as SupplyDocumentRecord;
+
+function vehicleRows(
+  options: {
+    draft?: Partial<VehicleSupplyDraft>;
+    canonical?: Record<string, unknown> | null;
+    documents?: SupplyDocumentRecord[];
+    type?: string;
+  } = {},
+) {
+  return buildSideBySideDiff(
+    "sub-1",
+    options.type ?? "insurance_update",
+    { ...vehicleDraft, ...options.draft },
+    null,
+    options.canonical === null
+      ? null
+      : { ...canonicalVehicle, ...options.canonical },
+    null,
+    options.documents ?? [],
+  );
+}
+function driverRows(
+  draft: Partial<DriverSupplyDraft> = {},
+  canonical: Record<string, unknown> | null = {},
+  type = "profile_correction",
+) {
+  return buildSideBySideDiff(
+    "sub-1",
+    type,
+    null,
+    { ...driverDraft, ...draft },
+    null,
+    canonical === null ? null : { ...canonicalDriver, ...canonical },
+    [],
+  );
+}
+const states = (rows: ReturnType<typeof buildSideBySideDiff>) =>
+  Object.fromEntries(
+    rows.map((row) => [row.label.split(" · ")[1], getDiffRowState(row)]),
+  );
+
+describe("supply review comparison states", () => {
+  it("reports same, or not provided, when a renewal repeats the record", () => {
+    expect(
+      states(
+        vehicleRows({
+          documents: [document("insurance_policy", "2027-06-30")],
+        }),
+      ),
+    ).toEqual({
+      "plate no": "same",
+      "license type": "same",
+      "brand/model": "not_provided",
+      "seat count": "not_provided",
+      luggage: "not_provided",
+      "business area": "same",
+      products: "same",
+      "insurance until": "same",
+      "contract until": "same",
+    });
+    expect(states(driverRows())).toEqual({
+      name: "same",
+      mobile: "not_provided",
+      "license no": "not_provided",
+      "license expiry": "same",
+      "registration no": "not_provided",
+      "registration area": "not_provided",
+      "registration expiry": "same",
+      products: "same",
+    });
+  });
+
+  it("names the missing original and never counts it as a change", () => {
+    const missing = [...vehicleRows(), ...driverRows()].filter(
+      (row) => getDiffRowState(row) === "not_provided",
+    );
+    expect(missing).toHaveLength(7);
+    for (const row of missing) {
+      expect(row.canonical).toBe("原值未提供");
+      expect(row.changed).toBe(false);
+    }
+  });
+
+  it.each<[string, Partial<VehicleSupplyDraft>]>([
+    ["plate no", { plateNo: "TPE-9999" }],
+    ["license type", { licenseType: "taxi" }],
+    ["business area", { businessArea: "新北市" }],
+    ["products", { supportedServiceProductCodes: ["taxi_realtime"] }],
+  ])("marks only %s when only that vehicle field differs", (label, draft) => {
+    const result = states(vehicleRows({ draft }));
+    expect(
+      Object.keys(result).filter((key) => result[key] === "different"),
+    ).toEqual([label]);
+  });
+
+  it.each<[string, Partial<DriverSupplyDraft>]>([
+    ["name", { name: "陳更名" }],
+    ["license expiry", { professionalDriverLicenseExpiry: "2031-06-30" }],
+    ["registration expiry", { taxiDriverRegistrationExpiry: "2031-06-30" }],
+    ["products", { supportedServiceProductCodes: ["taxi_realtime"] }],
+  ])("marks only %s when only that driver field differs", (label, draft) => {
+    const result = states(driverRows(draft));
+    expect(
+      Object.keys(result).filter((key) => result[key] === "different"),
+    ).toEqual([label]);
+  });
+
+  it("compares brand, seats, luggage and identity fields once originals exist", () => {
+    const original = {
+      brand: "Toyota",
+      model: "Camry",
+      modelYear: 2024,
+      seatCount: 4,
+      luggageCapacity: 2,
+    };
+    expect(states(vehicleRows({ canonical: original }))).toMatchObject({
+      "brand/model": "same",
+      "seat count": "same",
+      luggage: "same",
+    });
+    expect(
+      states(
+        vehicleRows({
+          canonical: {
+            ...original,
+            modelYear: 2023,
+            seatCount: 7,
+            luggageCapacity: 0,
+          },
+        }),
+      ),
+    ).toMatchObject({
+      "brand/model": "different",
+      "seat count": "different",
+      luggage: "different",
+    });
+    expect(
+      states(
+        driverRows(
+          {},
+          {
+            mobile: "0912888001",
+            professionalDriverLicenseNo: "PDL-1",
+            taxiDriverRegistrationNo: "REG-2",
+            taxiDriverRegistrationArea: "新北市",
+          },
+        ),
+      ),
+    ).toMatchObject({
+      mobile: "same",
+      "license no": "same",
+      "registration no": "different",
+      "registration area": "different",
+    });
+  });
+
+  it("treats a returned empty original as a value that is being filled in", () => {
+    const row = driverRows({}, { professionalDriverLicenseExpiry: null }).find(
+      ({ label }) => label.includes("license expiry"),
+    )!;
+    expect(row).toMatchObject({ canonical: "—", changed: true });
+    expect(getDiffRowState(row)).toBe("different");
+  });
+
+  it("compares the uploaded insurance and contract periods with the current ones", () => {
+    const renewed = vehicleRows({
+      type: "contract_update",
+      documents: [
+        document("insurance_policy", "2030-06-30"),
+        document("fleet_participation_contract", "2030-07-31"),
+      ],
+    });
+    expect(states(renewed)).toMatchObject({
+      "insurance until": "different",
+      "contract until": "different",
+    });
+    // Documents that are not part of the submission leave the period alone.
+    expect(states(vehicleRows())).toMatchObject({
+      "insurance until": "same",
+      "contract until": "same",
+    });
+    const firstPolicy = vehicleRows({
+      canonical: {
+        insuranceStatus: "expired",
+        supplyLifecycle: { insurance: { endAt: null } },
+      },
+      documents: [document("insurance_policy", "2030-06-30")],
+    }).find(({ label }) => label.includes("insurance until"))!;
+    expect(firstPolicy).toMatchObject({ canonical: "已過期", changed: true });
+  });
+
+  it("separates a record that does not exist yet from one that was not provided", () => {
+    for (const [type, text] of [
+      ["vehicle_onboarding", "— (未建立)"],
+      ["insurance_update", "原值未提供"],
+    ] as const) {
+      const rows = vehicleRows({
+        type,
+        canonical: null,
+        documents: [document("insurance_policy", "2030-06-30")],
+      });
+      expect(new Set(rows.map(getDiffRowState))).toEqual(
+        new Set(["not_provided"]),
+      );
+      expect(new Set(rows.map((row) => row.canonical))).toEqual(
+        new Set([text]),
+      );
+    }
+  });
+
+  it("keeps differences and unknown originals in the differences-only view", () => {
+    const rows = driverRows({ taxiDriverRegistrationExpiry: "2031-06-30" });
+    expect(filterDiffRows(rows).map((row) => row.label)).toEqual([
+      "行動電話 · mobile",
+      "職業駕照號碼 · license no",
+      "執照號碼 · registration no",
+      "執照區域 · registration area",
+      "執照到期日 · registration expiry",
+    ]);
+  });
+
+  it("has the new wording in both languages", () => {
+    const key = "supplyReview.diff.notProvided";
+    expect(translations.zh[key]).toBe("原值未提供");
+    expect(translations.en[key]).toBe("Original value not provided");
+    for (const locale of ["zh", "en"] as const) {
+      const rows = buildSideBySideDiff(
+        "sub-1",
+        "profile_correction",
+        null,
+        driverDraft,
+        null,
+        canonicalDriver,
+        [],
+        (name, params) => t(name, locale, params),
+      );
+      expect(rows[1]!.canonical).toBe(translations[locale][key]);
+    }
   });
 });
