@@ -692,6 +692,29 @@ function parseApiErrorEnvelope(body: string): ApiErrorEnvelope["error"] | null {
   return null;
 }
 
+function forwardAbortSignal(
+  controller: AbortController,
+  externalSignal?: AbortSignal,
+): () => void {
+  if (!externalSignal) {
+    return () => {};
+  }
+
+  const abortFromExternal = () => {
+    controller.abort(externalSignal.reason);
+  };
+
+  if (externalSignal.aborted) {
+    abortFromExternal();
+    return () => {};
+  }
+
+  externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+  return () => {
+    externalSignal.removeEventListener("abort", abortFromExternal);
+  };
+}
+
 export class ApiClient {
   readonly baseUrl: string;
   readonly defaultHeaders: Record<string, string>;
@@ -810,6 +833,7 @@ export class ApiClient {
     const requestPath = this.pathTransform ? this.pathTransform(path) : path;
     const url = `${this.baseUrl}${requestPath}`;
     const controller = new AbortController();
+    const detachAbortSignal = forwardAbortSignal(controller, options?.signal);
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
@@ -827,9 +851,7 @@ export class ApiClient {
       const init: RequestInit = {
         method,
         headers,
-        signal: options?.signal
-          ? AbortSignal.any([controller.signal, options.signal])
-          : controller.signal,
+        signal: controller.signal,
       };
 
       if (options?.body !== undefined) {
@@ -861,6 +883,7 @@ export class ApiClient {
       return (await response.json()) as ApiSuccessEnvelope<T>;
     } finally {
       clearTimeout(timeoutId);
+      detachAbortSignal();
     }
   }
 
@@ -1807,13 +1830,10 @@ export class ApiClient {
     command: DriverCompleteTaskCommand,
     options?: RequestOptions,
   ): Promise<DriverTaskRecord> {
-    return this.post<DriverTaskRecord>(
-      `/api/driver/tasks/${taskId}/complete`,
-      {
-        body: command,
-        ...(options?.headers ? { headers: options.headers } : {}),
-      },
-    );
+    return this.post<DriverTaskRecord>(`/api/driver/tasks/${taskId}/complete`, {
+      body: command,
+      ...(options?.headers ? { headers: options.headers } : {}),
+    });
   }
 
   // ── Phase 2: Safety Operator ──
@@ -2975,6 +2995,7 @@ export class ApiClient {
     const path = `${reference.pathname}${reference.search}`;
     const requestPath = this.pathTransform ? this.pathTransform(path) : path;
     const controller = new AbortController();
+    const detachAbortSignal = forwardAbortSignal(controller, options?.signal);
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
       const response = await this.send(`${this.baseUrl}${requestPath}`, {
@@ -2986,9 +3007,7 @@ export class ApiClient {
           ...options?.headers,
           "X-Request-Id": createRequestToken(),
         },
-        signal: options?.signal
-          ? AbortSignal.any([controller.signal, options.signal])
-          : controller.signal,
+        signal: controller.signal,
       });
       if (!response.ok) {
         const body = await response.text();
@@ -3014,6 +3033,7 @@ export class ApiClient {
       return content;
     } finally {
       clearTimeout(timeoutId);
+      detachAbortSignal();
     }
   }
 
