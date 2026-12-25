@@ -264,9 +264,48 @@ export class VoiceBookingCommandService {
       // UV-PBX-004-BOOKING-COMMAND-STOP: the global stop flag only fences new
       // admissions; an already-admitted AI session still reaches this point.
       // Reject before any write, but never block a replay of an already
-      // accepted receipt above.
+      // accepted receipt above. Check global, brand, lineBindingId, and dnis
+      // from the database with FOR SHARE; fail closed if unavailable.
+      if (
+        !this.policy ||
+        typeof this.policy.assertCommandMutationAllowed !== "function"
+      ) {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
+      const lineId = locked.session.lineBindingId?.trim();
+      if (!lineId) {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
+      let dnis: string;
+      try {
+        const lineResult = await tx.query<{ dnis: unknown }>(
+          "SELECT dnis FROM voice.line_binding WHERE line_binding_id = $1 FOR SHARE",
+          [lineId],
+        );
+        const rawDnis = lineResult.rows[0]?.dnis;
+        if (typeof rawDnis !== "string" || !rawDnis.trim()) {
+          throw new Error("missing_line_binding_dnis");
+        }
+        dnis = rawDnis.trim();
+      } catch {
+        throw new ApiRequestError(
+          503,
+          "VOICE_COMMAND_STOP_STATE_UNAVAILABLE",
+          "Voice command control is unavailable.",
+        );
+      }
       await this.policy.assertCommandMutationAllowed(tx, {
         brandId: authority.brandId,
+        lineId,
+        dnis,
       });
       const s = locked.session;
       commandGate(

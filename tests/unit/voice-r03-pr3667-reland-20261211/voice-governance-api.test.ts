@@ -848,6 +848,89 @@ describe("VOICE-R03-PR3667 VoiceGovernanceController & Runtime Enforcement", () 
         dnis: "0255501002",
       }),
     ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
+
+    // Cross-replica immediate recovery: replica B clears brand/line/DNIS stops set by replica A
+    const replicaA = h.createAdmissionReplica();
+    const replicaB = h.createAdmissionReplica();
+    await h.controller.setKillSwitch(platformIdentity, {
+      scope: "global",
+      active: false,
+      reason: "global restored",
+    });
+
+    await replicaA.replicaPolicy.setKillSwitchDurable(h.executor, {
+      scope: "brand",
+      scopeId: "brand-alpha",
+      active: true,
+      reason: "replicaA brand stop",
+      actorId: "platform-op-1",
+    });
+    await expect(
+      replicaA.replicaPolicy.assertCommandMutationAllowed(h.executor, {
+        brandId: "brand-alpha",
+        lineId: lineA.data.lineBindingId,
+        dnis: "0255501001",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+
+    await replicaB.replicaPolicy.setKillSwitchDurable(h.executor, {
+      scope: "brand",
+      scopeId: "brand-alpha",
+      active: false,
+      reason: "replicaB brand clear",
+      actorId: "ops-user-1",
+    });
+    await expect(
+      replicaA.replicaPolicy.assertCommandMutationAllowed(h.executor, {
+        brandId: "brand-alpha",
+        lineId: lineA.data.lineBindingId,
+        dnis: "0255501001",
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      replicaA.admissionService.admitCall(workerIdentity, {
+        providerAccountId: "twm-sip-1",
+        providerCallId: "call-alpha-recovered",
+        dnis: "0255501001",
+      }),
+    ).resolves.toMatchObject({ brandId: "brand-alpha" });
+
+    await replicaA.replicaPolicy.setKillSwitchDurable(h.executor, {
+      scope: "line",
+      scopeId: "0255501001",
+      active: true,
+      reason: "replicaA dnis stop",
+      actorId: "platform-op-1",
+    });
+    await expect(
+      replicaA.replicaPolicy.assertCommandMutationAllowed(h.executor, {
+        brandId: "brand-alpha",
+        lineId: lineA.data.lineBindingId,
+        dnis: "0255501001",
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    await expect(
+      replicaA.replicaPolicy.assertCommandMutationAllowed(h.executor, {
+        brandId: "brand-beta",
+        lineId: "line-beta",
+        dnis: "0255501002",
+      }),
+    ).resolves.toBeUndefined();
+
+    await replicaB.replicaPolicy.setKillSwitchDurable(h.executor, {
+      scope: "line",
+      scopeId: "0255501001",
+      active: false,
+      reason: "replicaB dnis clear",
+      actorId: "ops-user-1",
+    });
+    await expect(
+      replicaA.replicaPolicy.assertCommandMutationAllowed(h.executor, {
+        brandId: "brand-alpha",
+        lineId: lineA.data.lineBindingId,
+        dnis: "0255501001",
+      }),
+    ).resolves.toBeUndefined();
   });
 
   it("enforces line binding enable/disable and immutable route profile publication on real PBX admission", async () => {
