@@ -120,6 +120,7 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
     call_id: callId,
     provider_account_id: "acct-atomic",
     resource_scope_id: DEFAULT_SCOPE_ID,
+    line_binding_id: "line-atomic-1",
     route_profile_version: 1,
     control_owner: "ai",
     dialog_state: "confirming",
@@ -289,6 +290,7 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
   ];
 
   let failCompletionEvent: string | null = null;
+  let killSwitchStopped = false;
   let activeTxDepth = 0;
   let activeTxObj: { query: ReturnType<typeof vi.fn> } | null = null;
   const finalizeCalls: string[] = [];
@@ -302,6 +304,28 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
 
   const makeTx = () => ({
     query: vi.fn(async (sql: string, values: unknown[] = []) => {
+      if (
+        /^(RELEASE )?SAVEPOINT voice_kill_switch_check$/.test(sql) ||
+        sql === "ROLLBACK TO SAVEPOINT voice_kill_switch_check"
+      ) {
+        return { rows: [] };
+      }
+      if (sql.includes("FROM voice.line_binding")) {
+        return {
+          rows: [
+            {
+              line_binding_id: String(values[0] ?? "line-atomic-1"),
+              dnis: "0255501001",
+              brand_id: DEFAULT_BRAND_ID,
+            },
+          ],
+        };
+      }
+      if (sql.includes("FROM admin.feature_flags")) {
+        return {
+          rows: sql.includes("ANY($1") ? [] : [{ enabled: killSwitchStopped }],
+        };
+      }
       if (sql.includes("SELECT voice_session_id FROM voice.session")) {
         return { rows: [{ voice_session_id: sid }] };
       }
@@ -421,6 +445,7 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
     callId: String(s.call_id),
     providerAccountId: String(s.provider_account_id),
     resourceScopeId: String(s.resource_scope_id),
+    lineBindingId: String(s.line_binding_id),
     routeProfileVersion: Number(s.route_profile_version),
     controlOwner: String(s.control_owner),
     dialogState: String(s.dialog_state),
@@ -514,6 +539,14 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
       }
     },
     findSessionById: vi.fn(async () => mapSession(session)),
+    findResourceScopeById: vi.fn(async () => ({
+      scopeId: DEFAULT_SCOPE_ID,
+      resourceScopeId: DEFAULT_SCOPE_ID,
+      brandId: DEFAULT_BRAND_ID,
+      version: 1,
+      status: "active",
+      runtimeMapping: {},
+    })),
     findIntentById: vi.fn(async (id: string) => {
       const i = intents.get(id);
       if (!i) return null;
@@ -968,6 +1001,9 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
     getOrder: () => order,
     setFailCompletionEvent: (eventType: string | null) => {
       failCompletionEvent = eventType;
+    },
+    setKillSwitchStopped: (stopped: boolean) => {
+      killSwitchStopped = stopped;
     },
     arm,
     confirm,
@@ -1435,5 +1471,52 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       data: { idempotent_replay: true, receipt_status: "succeeded" },
     });
     expect(h.events).toHaveLength(1);
+  });
+
+  it("kill-switch rejection writes no completion event, and replaying a committed receipt under stop adds no event", async () => {
+    const blocked = makeSingleEffectHarness({
+      effect: "create_booking",
+      payload: {
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+        luggage_count: 1,
+        luggage_size: "standard",
+        required_capabilities: [],
+      },
+    });
+    const blockedEvidence = await blocked.arm();
+    blocked.setKillSwitchStopped(true);
+
+    const rejected = await blocked.confirm(blockedEvidence);
+    expect(rejected).toMatchObject({
+      outcome: "rejected",
+      error_code: "CAPABILITY_UNAVAILABLE",
+    });
+    expect(blocked.events).toHaveLength(0);
+    expect(blocked.createdOrders).toHaveLength(0);
+
+    const committed = makeSingleEffectHarness({
+      effect: "create_booking",
+      payload: {
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+        luggage_count: 1,
+        luggage_size: "standard",
+        required_capabilities: [],
+      },
+    });
+    const committedEvidence = await committed.arm();
+    const okRes = await committed.confirm(committedEvidence);
+    expect(okRes.outcome).toBe("ok");
+    expect(committed.events).toHaveLength(1);
+    expect(committed.events[0]?.eventType).toBe("create_booking_completed");
+
+    committed.setKillSwitchStopped(true);
+    const replay = await committed.confirm(committedEvidence);
+    expect(replay).toMatchObject({
+      outcome: "ok",
+      data: { idempotent_replay: true, receipt_status: "succeeded" },
+    });
+    expect(committed.events).toHaveLength(1);
   });
 });

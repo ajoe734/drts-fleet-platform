@@ -872,5 +872,73 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       );
       expect(afterReplay).toEqual([{ events: 1 }]);
     }, 60_000);
+
+    it("kill-switch rejection writes no create_booking_completed event, and replaying an old receipt under stop adds no event", async () => {
+      const sCommitted = await h.seedSession();
+      const { proposalRef: committedProposalRef, proposal: committedProposal } =
+        await prepareBooking(sCommitted);
+      const { answer: committedAnswer } = await presentAndArm(
+        sCommitted,
+        committedProposalRef,
+      );
+      const created = await respondConfirm(
+        sCommitted,
+        committedProposalRef,
+        committedAnswer,
+      );
+      expect(created.outcome, created.error_message).toBe("ok");
+      const beforeStop = await sql(
+        `SELECT count(*)::int AS events FROM voice.application_event WHERE operation_ref = $1 AND event_type = 'create_booking_completed'`,
+        [committedProposal.operationRef],
+      );
+      expect(beforeStop).toEqual([{ events: 1 }]);
+
+      const sBlocked = await h.seedSession();
+      const { proposalRef: blockedProposalRef, proposal: blockedProposal } =
+        await prepareBooking(sBlocked);
+      const { answer: blockedAnswer } = await presentAndArm(
+        sBlocked,
+        blockedProposalRef,
+      );
+
+      await sql(
+        `UPDATE admin.feature_flags SET enabled = true WHERE flag_key = 'voice.admissionStopped'`,
+      );
+      try {
+        const rejected = await respondConfirm(
+          sBlocked,
+          blockedProposalRef,
+          blockedAnswer,
+        );
+        expect(rejected).toMatchObject({
+          outcome: "rejected",
+          error_code: "CAPABILITY_UNAVAILABLE",
+        });
+        const blockedEvents = await sql(
+          `SELECT count(*)::int AS events FROM voice.application_event WHERE operation_ref = $1 AND event_type = 'create_booking_completed'`,
+          [blockedProposal.operationRef],
+        );
+        expect(blockedEvents).toEqual([{ events: 0 }]);
+
+        const replay = await respondConfirm(
+          sCommitted,
+          committedProposalRef,
+          committedAnswer,
+        );
+        expect(replay).toMatchObject({
+          outcome: "ok",
+          data: { idempotent_replay: true, receipt_status: "succeeded" },
+        });
+        const afterReplay = await sql(
+          `SELECT count(*)::int AS events FROM voice.application_event WHERE operation_ref = $1 AND event_type = 'create_booking_completed'`,
+          [committedProposal.operationRef],
+        );
+        expect(afterReplay).toEqual([{ events: 1 }]);
+      } finally {
+        await sql(
+          `UPDATE admin.feature_flags SET enabled = false WHERE flag_key = 'voice.admissionStopped'`,
+        );
+      }
+    }, 60_000);
   },
 );
