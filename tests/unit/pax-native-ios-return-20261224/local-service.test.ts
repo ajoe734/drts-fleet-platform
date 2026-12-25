@@ -83,6 +83,8 @@ interface LocalServiceModule {
   HOSTS: Record<string, string>;
   REFUSED_HOSTS: string[];
   SCENARIOS: Record<string, { acceptance: string }>;
+  ANDROID_SCENARIOS: Record<string, { acceptance: string }>;
+  scenariosOf(platform?: string): string[];
   OAUTH_CALLBACK_URI: string;
   GOOGLE_REDIRECT_URI: string;
   encodeGoogleState(rawState: string): string;
@@ -107,6 +109,8 @@ const {
   HOSTS,
   REFUSED_HOSTS,
   SCENARIOS,
+  ANDROID_SCENARIOS,
+  scenariosOf,
   OAUTH_CALLBACK_URI,
   GOOGLE_REDIRECT_URI,
   encodeGoogleState,
@@ -249,13 +253,25 @@ class AppUnderTest {
     fetchFn: this.fetchFn,
   });
 
-  async signIn() {
+  /** Up to the simulated LINE page. */
+  async openLine() {
     const start = await this.session.oauthStart({
       provider: "line",
       redirectUri: OAUTH_CALLBACK_URI,
       purpose: "login",
     });
-    const page = await send(start.authUrl);
+    return { start, page: await send(start.authUrl) };
+  }
+
+  /** The first requests of the home screen, which reads the card list too. */
+  async openHome() {
+    await this.passenger.getAccount();
+    await this.fetchFn(`${API_BASE}/api/passenger-app/fares`);
+    await this.payment.getMethods();
+  }
+
+  async signIn() {
+    const { start, page } = await this.openLine();
     const link = /href="([^"]+)"/.exec(page.text)![1]!.replace(/&amp;/g, "&");
     expect(link.startsWith(`${OAUTH_CALLBACK_URI}?`)).toBe(true);
     const query = new URLSearchParams(link.split("?")[1]);
@@ -1024,6 +1040,141 @@ describe("the request order decides, not the screen", () => {
   });
 });
 
+describe("Android's own scenarios", () => {
+  const returnPage = `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`;
+  const problems = (name: string, events = service.events) =>
+    checkScenario(name, events).problems;
+
+  it("adds three to the eleven that the iPhone runs, each in its place", () => {
+    expect(scenariosOf()).toEqual(Object.keys(SCENARIOS));
+    expect(scenariosOf("ios")).toHaveLength(11);
+    const android = scenariosOf("android");
+    expect(android).toHaveLength(14);
+    expect(android.filter((name) => name in SCENARIOS)).toEqual(scenariosOf());
+    const own = Object.keys(ANDROID_SCENARIOS);
+    // The first two need the shared sign-in, which the Google ones end.
+    expect(android.slice(7, 11)).toEqual([
+      "cold_start_signed_in",
+      own[0],
+      own[1],
+      "google_login_return",
+    ]);
+    expect(android.at(-1)).toBe(own[2]);
+    expect(own).toEqual([
+      "reopened_from_recents",
+      "system_ended_payment",
+      "system_ended_login",
+    ]);
+  });
+
+  it("accepts the link only when the payment screen opened, not the home screen", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    const coldStart = async (opensHome: boolean) => {
+      await control("scenario/system_ended_payment");
+      const before = service.events.length;
+      await send(await app.bind());
+      await send(returnPage);
+      await control("mark/cold_start");
+      if (opensHome) await app.openHome();
+      else await app.passenger.getAccount();
+      if (!opensHome) await app.payment.getMethods();
+      await control("mark/requery");
+      await app.payment.getMethods();
+      return problems("system_ended_payment", service.events.slice(before));
+    };
+    expect(await coldStart(false)).toEqual([]);
+    // What the App did before: it read the list there as well.
+    expect(await coldStart(true)).toEqual([
+      "the App opened the home screen, not the payment one",
+    ]);
+  });
+
+  it("fails when opening the App from the recent apps uses the old link again", async () => {
+    const app = new AppUnderTest();
+    await app.signIn();
+    const reopen = async (usesOldLink: boolean) => {
+      await control("scenario/reopened_from_recents");
+      const before = service.events.length;
+      await send(await app.bind());
+      await send(returnPage);
+      await control("mark/cold_start");
+      await app.passenger.getAccount();
+      await app.payment.getMethods();
+      await control("mark/reopened");
+      if (usesOldLink) {
+        await app.passenger.getAccount();
+        await app.payment.getMethods();
+      } else await app.openHome();
+      await control("mark/open_payment_screen");
+      await app.payment.getMethods();
+      return service.events.slice(before);
+    };
+    const passed = await reopen(false);
+    expect(checkScenario("reopened_from_recents", passed)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+    expect(problems("reopened_from_recents", await reopen(true))).toEqual([
+      "missing: home screen after opening the App from the recent apps",
+    ]);
+    // There is no old link to use again unless the link started the App.
+    const reopened = passed.find((event) => event.path === "reopened")!;
+    const home = passed.find((event) => event.path.endsWith("/fares"))!;
+    expect(
+      problems("reopened_from_recents", [
+        ...passed,
+        { ...home, seq: reopened.seq - 0.5 },
+      ]),
+    ).toEqual(["the link did not open the payment screen first"]);
+    expect(
+      problems(
+        "reopened_from_recents",
+        passed.filter((event) => event.path !== "/account/payment-methods"),
+      ),
+    ).toEqual(["missing: formal return page opened in the browser"]);
+  });
+
+  it("needs a new sign-in after the App ended during the first one", async () => {
+    await control("scenario/system_ended_login");
+    await new AppUnderTest().openLine();
+    // The page of the sign-in that ended does not count for the next one.
+    expect(await control("wait/login_page")).toEqual({ served: true });
+    await control("mark/cold_start");
+    const app = new AppUnderTest();
+    await app.auth.getProviders();
+    expect(problems("system_ended_login")).toEqual([
+      "missing: sign-in started by the App",
+    ]);
+    const next = await app.session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    expect(next.transactionId).toBeTruthy();
+    expect(await control("wait/login_page")).toEqual({ served: false });
+    await app.signIn();
+    expect(checkScenario("system_ended_login", service.events)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+
+    const opened = service.events.find((event) => event.path === "cold_start")!;
+    for (const path of ["/me", "/payment-methods", "/auth/oauth/line/callback"])
+      expect(
+        problems("system_ended_login", [
+          ...service.events,
+          {
+            ...service.events.at(-1)!,
+            method: "GET",
+            path: `/api/passenger-app${path}`,
+            seq: opened.seq + 0.5,
+          },
+        ]),
+      ).toEqual(["the old sign-in link gave the App a session"]);
+  });
+});
+
 describe("waiting for a page without reading the screen", () => {
   const returnPage = `https://${HOSTS.web}/account/payment-methods?ecpay_3ds=completed`;
 
@@ -1327,10 +1478,14 @@ describe("the simulator flow and the checks describe the same steps", () => {
     for (const name of Object.keys(SCENARIOS))
       expect(flow).toContain(`'${name}'`);
     const wanted = [...source.matchAll(/\.mark\("(\w+)"\)/g)].map(
-      (match) => match[1],
+      (match) => match[1]!,
     );
-    expect(wanted.length).toBeGreaterThan(5);
-    for (const label of wanted) expect(flow).toContain(`'/mark/${label}'`);
+    // Of the Android scenarios; tests/unit/pax-native-android-return-20261225.
+    const android = ["reopened", "open_payment_screen"];
+    expect(wanted).toEqual(expect.arrayContaining(android));
+    const shared = wanted.filter((label) => !android.includes(label));
+    expect(shared.length).toBeGreaterThan(5);
+    for (const label of shared) expect(flow).toContain(`'/mark/${label}'`);
   });
 
   it("waits only for what the local service knows", async () => {

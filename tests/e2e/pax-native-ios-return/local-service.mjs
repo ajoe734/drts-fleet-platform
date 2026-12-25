@@ -25,7 +25,7 @@ export const GOOGLE_TASK_ID =
 export const GOOGLE_PARENT_TASK_ID =
   "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123";
 export const ANDROID_TASK_ID =
-  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6";
+  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-7";
 
 export const HOSTS = Object.freeze({
   api: "api.pax-ios.test",
@@ -127,6 +127,40 @@ export const SCENARIOS = Object.freeze({
   },
 });
 
+/**
+ * Only Android ends an App's process and keeps its place among the recent apps.
+ * A link is then handed to that old place, which keeps the link it was first
+ * opened with. See tests/e2e/pax-native-android-return/README.md.
+ */
+export const ANDROID_SCENARIOS = Object.freeze({
+  reopened_from_recents: {
+    acceptance: "從最近使用清單重開 App 時不沿用舊的付款返回連結",
+    after: "cold_start_signed_in",
+    check: checkReopenedFromRecents,
+  },
+  system_ended_payment: {
+    acceptance: "Android 結束 App 程序後由付款返回連結直接開到付款方式頁",
+    after: "reopened_from_recents",
+    check: checkColdStartSignedIn,
+  },
+  // Signs out first, so it follows the scenarios that share a sign-in.
+  system_ended_login: {
+    acceptance: "Android 結束 App 程序後由登入返回連結回到登入畫面且可再次登入",
+    after: "google_cancelled",
+    check: checkSystemEndedLogin,
+  },
+});
+const ALL_SCENARIOS = Object.freeze({ ...SCENARIOS, ...ANDROID_SCENARIOS });
+
+/** In the order they run: Android puts its own ones between the shared ones. */
+export function scenariosOf(platform = "ios") {
+  const names = Object.keys(SCENARIOS);
+  if (platform === "android")
+    for (const [name, { after }] of Object.entries(ANDROID_SCENARIOS))
+      names.splice(names.indexOf(after) + 1, 0, name);
+  return names;
+}
+
 /* ------------------------------------------------------------------ checks */
 
 const isList = (event) =>
@@ -134,6 +168,9 @@ const isList = (event) =>
   event.method === "GET" &&
   event.path === `${API}/payment-methods` &&
   !event.query?.binding_session;
+/** Only the home screen asks for fares. It reads the card list as well. */
+const isHome = (event) =>
+  event.caller === "app" && event.path === `${API}/fares`;
 const isBind = (event) =>
   event.caller === "app" &&
   event.method === "POST" &&
@@ -146,10 +183,12 @@ const isGooglePage = (event) =>
   isPage(HOSTS.login)(event) && event.path === GOOGLE_PAGE_PATH;
 const isGoogleReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === GOOGLE_RETURN_PATH;
-const isGoogleStart = (event) =>
+const isOAuthStep = (provider, step) => (event) =>
   event.caller === "app" &&
-  event.path === `${API}/auth/oauth/google/start` &&
+  event.path === `${API}/auth/oauth/${provider}/${step}` &&
   event.status === 200;
+const isLineStart = isOAuthStep("line", "start");
+const isGoogleStart = isOAuthStep("google", "start");
 const isReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
 
@@ -166,9 +205,9 @@ function hasColdStarted(own) {
   );
 }
 const hasSent = (isWanted) => (own) => own.some(isWanted);
-/** A second Google sign-in must not be satisfied by the pages of the first. */
-const hasSentForLastGoogleSignIn = (isWanted) => (own) => {
-  const start = own.findLastIndex(isGoogleStart);
+/** A second sign-in must not be satisfied by the pages of the first. */
+const hasSentSinceLast = (isStart, isWanted) => (own) => {
+  const start = own.findLastIndex(isStart);
   return start !== -1 && own.slice(start).some(isWanted);
 };
 
@@ -180,12 +219,12 @@ const hasSentForLastGoogleSignIn = (isWanted) => (own) => {
  * has taken longer than the 90 seconds the screen check allows. See README.md.
  */
 const WAITS = Object.freeze({
-  login_page: hasSent(isLoginPage),
+  login_page: hasSentSinceLast(isLineStart, isLoginPage),
   card_form: hasSent(isPage(HOSTS.cardSdk)),
   three_ds_page: hasSent(isThreeDsPage),
   return_page: hasSent(isReturnPage),
-  google_page: hasSentForLastGoogleSignIn(isGooglePage),
-  google_return_page: hasSentForLastGoogleSignIn(isGoogleReturnPage),
+  google_page: hasSentSinceLast(isGoogleStart, isGooglePage),
+  google_return_page: hasSentSinceLast(isGoogleStart, isGoogleReturnPage),
   cold_start: hasColdStarted,
 });
 
@@ -336,16 +375,9 @@ function checkClosedBrowser(events) {
   const requery = checkRequery(read, list);
   return finish(read, { bind, threeDs, close, list, requery });
 }
-function checkLoginReturn(events) {
-  const read = reader(events);
-  const start = read.need(
-    "sign-in started by the App",
-    null,
-    (event) =>
-      event.caller === "app" &&
-      event.path === `${API}/auth/oauth/line/start` &&
-      event.status === 200,
-  );
+/** The four requests of one LINE sign-in. */
+function readLineSignIn(read, after) {
+  const start = read.need("sign-in started by the App", after, isLineStart);
   const page = read.need(
     "sign-in page opened in the browser",
     start,
@@ -354,10 +386,7 @@ function checkLoginReturn(events) {
   const callback = read.need(
     "App exchanged the returned code",
     page,
-    (event) =>
-      event.caller === "app" &&
-      event.path === `${API}/auth/oauth/line/callback` &&
-      event.status === 200,
+    isOAuthStep("line", "callback"),
   );
   const account = read.need(
     "App read the account after signing in",
@@ -368,7 +397,51 @@ function checkLoginReturn(events) {
       event.path === `${API}/me` &&
       event.status === 200,
   );
-  return finish(read, { start, page, callback, account });
+  return { start, page, callback, account };
+}
+function checkLoginReturn(events) {
+  const read = reader(events);
+  return finish(read, readLineSignIn(read, null));
+}
+/** The link belongs to a sign-in that ended with the App's process. */
+function checkSystemEndedLogin(events) {
+  const read = reader(events);
+  const start = read.need(
+    "sign-in started before the App ended",
+    null,
+    isLineStart,
+  );
+  const page = read.need(
+    "sign-in page opened in the browser before the App ended",
+    start,
+    isLoginPage,
+  );
+  const open = read.mark("cold_start");
+  if (page && open && open.seq < page.seq)
+    read.problems.push("the App was started before the sign-in page loaded");
+  const providers = read.need(
+    "sign-in options read after the cold start",
+    open,
+    (event) => event.caller === "app" && event.path === `${API}/auth/providers`,
+  );
+  const again = readLineSignIn(read, providers);
+  const usesSession = (event) =>
+    event.caller === "app" &&
+    (isList(event) ||
+      isHome(event) ||
+      [`${API}/me`, `${API}/auth/oauth/line/callback`].includes(event.path));
+  if (read.between(open, again.start, usesSession).length > 0)
+    read.problems.push("the old sign-in link gave the App a session");
+  return finish(read, {
+    start,
+    page,
+    open,
+    providers,
+    startAgain: again.start,
+    pageAgain: again.page,
+    callback: again.callback,
+    account: again.account,
+  });
 }
 /** The five requests of one Google sign-in, all of the same transaction. */
 function readGoogleSignIn(read, after) {
@@ -548,11 +621,68 @@ function checkColdStartSignedIn(events) {
   if (events.filter(isBind).length > 1)
     read.problems.push("the App sent another card binding");
   const requery = checkRequery(read, list);
+  if (read.between(open, requery, isHome).length > 0)
+    read.problems.push("the App opened the home screen, not the payment one");
   return finish(read, { bind, threeDs, page, open, account, list, requery });
+}
+/**
+ * The first cold start is by the link, so that link is the one Android keeps.
+ * The second one is by the passenger, from the recent apps.
+ */
+function checkReopenedFromRecents(events) {
+  const read = reader(events);
+  const bind = read.need(
+    "card binding that asks for 3DS",
+    null,
+    (event) => isBind(event) && event.note?.result === "action_required",
+  );
+  const page = read.need(
+    "formal return page opened in the browser",
+    bind,
+    (event) => isReturnPage(event) && event.query?.ecpay_3ds === "completed",
+  );
+  const open = read.mark("cold_start");
+  if (page && open && open.seq < page.seq)
+    read.problems.push("the App was started before the return page loaded");
+  const list = read.need(
+    "App list read after the cold start",
+    open,
+    (event) => isList(event) && event.status === 200,
+  );
+  const reopen = read.mark("reopened");
+  if (read.between(open, reopen, isHome).length > 0)
+    read.problems.push("the link did not open the payment screen first");
+  const home = read.need(
+    "home screen after opening the App from the recent apps",
+    reopen,
+    isHome,
+  );
+  const ask = read.mark("open_payment_screen");
+  if (home && ask && ask.seq < home.seq)
+    read.problems.push("the passenger left before the home screen opened");
+  const listAgain = read.need(
+    "App list read on the payment screen the passenger opened",
+    ask,
+    (event) => isList(event) && event.status === 200,
+  );
+  if (bind && listAgain && listAgain.note.cards !== bind.note.cards)
+    read.problems.push("the list changed without a finished 3DS");
+  if (events.filter(isBind).length > 1)
+    read.problems.push("the App sent another card binding");
+  return finish(read, {
+    bind,
+    page,
+    open,
+    list,
+    reopen,
+    home,
+    ask,
+    listAgain,
+  });
 }
 
 export function checkScenario(name, events) {
-  const scenario = SCENARIOS[name];
+  const scenario = ALL_SCENARIOS[name];
   if (!scenario) throw new Error(`unknown scenario: ${name}`);
   const own = events.filter((event) => event.scenario === name);
   const result = scenario.check(own);
@@ -588,8 +718,8 @@ function readGoogleReturn(name, events, byTap) {
 }
 
 /**
- * Only what the receipt says differs between the two; scenarios and checks are
- * the same. See tests/e2e/pax-native-android-return/README.md.
+ * What the receipt says differs between the two, and Android has scenarios of
+ * its own; the shared ones and their checks are the same.
  */
 const PLATFORMS = Object.freeze({
   ios: {
@@ -601,7 +731,6 @@ const PLATFORMS = Object.freeze({
       appleCertificate: false,
       note: "Ad-hoc simulator signature only; it cannot be installed on a phone.",
     },
-    observe: () => ({}),
     notVerified: {},
   },
   android: {
@@ -613,18 +742,6 @@ const PLATFORMS = Object.freeze({
       googlePlay: false,
       note: "Signed with the public debug key of Expo's project template, which Google Play refuses.",
     },
-    observe(events) {
-      const own = events.filter(
-        (event) => event.scenario === "observe_system_ended_app",
-      );
-      let screen = "not_observed";
-      // Sent by run-emulator.sh when Android's own log shows the App's end.
-      if (wasMarked(own, "app_restarted")) {
-        if (wasMarked(own, "system_ended_payment")) screen = "payment_methods";
-        else if (wasMarked(own, "system_ended_home")) screen = "home";
-      }
-      return { afterAndroidEndedTheApp: screen };
-    },
     notVerified: { releaseSigning: "unverified" },
   },
 });
@@ -635,7 +752,7 @@ const wasMarked = (events, label) =>
 export function buildReceipt({ build, ui, events, platform = "ios" }) {
   const phone = PLATFORMS[platform];
   if (!phone) throw new Error(`unknown platform: ${platform}`);
-  const scenarios = Object.keys(SCENARIOS).map((name) => {
+  const scenarios = scenariosOf(platform).map((name) => {
     const server = checkScenario(name, events);
     const screen = ui[name] ?? "not_run";
     return {
@@ -675,7 +792,6 @@ export function buildReceipt({ build, ui, events, platform = "ios" }) {
         events,
         "cold_login_link_unmatched",
       ),
-      ...phone.observe(events),
     },
     notVerified: {
       ...phone.notVerified,
@@ -1112,7 +1228,7 @@ export function createLocalService({
       addCard();
       return reply(200, { cards: cards.length });
     }
-    if (action === "check" && SCENARIOS[name])
+    if (action === "check" && ALL_SCENARIOS[name])
       return reply(200, checkScenario(name, events));
     return reply(404, { error: "unknown control action" });
   }
@@ -1187,9 +1303,11 @@ if (
   else if (command === "hosts")
     console.log([...Object.values(HOSTS), ...REFUSED_HOSTS].join("\n"));
   else if (command === "scenarios")
-    console.log(Object.keys(SCENARIOS).join("\n"));
+    console.log(scenariosOf(rest[0]).join("\n"));
   else {
-    console.error("usage: local-service.mjs serve|receipt|hosts|scenarios");
+    console.error(
+      "usage: local-service.mjs serve|receipt|hosts|scenarios [android]",
+    );
     process.exitCode = 2;
   }
 }
