@@ -41,9 +41,9 @@ HASH = '3c87d37f1dbea6909f917ce437c390fb8e655a774387d9e69301c0b2283d5b63'
 QUERY = {'manifest_hash': HASH, 'signed_at': '2026-10-07T19:00:00.000Z', 'expires_at': '2026-10-07T19:15:00.000Z',
          'key_id': 'k1', 'sig_v': '1', 'sig': 'REDACTED'}
 READ, WRITE = 'tenant:billing:read', 'tenant:billing:write'
-OUTCOMES = ('DEPLOYMENT_GUARD_OUTCOME', 'SESSION_GUARD_OUTCOME', 'INSTALL_OUTCOME', 'SOURCE_CHECKS_OUTCOME',
-            'PREFLIGHT_OUTCOME', 'RESOURCES_OUTCOME', 'SESSIONS_OUTCOME', 'RUNNER_OUTCOME', 'TEARDOWN_OUTCOME',
-            'CROSS_TENANT_OUTCOME', 'CROSS_TENANT_CLEANUP_OUTCOME')
+OUTCOMES = ('DEPLOYMENT_GUARD_OUTCOME', 'ENTRY_GUARD_OUTCOME', 'SESSION_GUARD_OUTCOME', 'INSTALL_OUTCOME',
+            'SOURCE_CHECKS_OUTCOME', 'PREFLIGHT_OUTCOME', 'RESOURCES_OUTCOME', 'SESSIONS_OUTCOME', 'RUNNER_OUTCOME',
+            'TEARDOWN_OUTCOME', 'CROSS_TENANT_OUTCOME', 'CROSS_TENANT_CLEANUP_OUTCOME')
 FILES = ('mail', 'provider', 'bootstrap', 'teardown', 'cross', 'receipt', 'closing')
 # Every check that says nothing about the second tenant.
 PRIMARY_CHECKS = ('candidate', 'same_run', 'bootstrap_completed', 'browser_run_completed', 'sessions',

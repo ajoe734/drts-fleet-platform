@@ -536,7 +536,10 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 - 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
 - 開工基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，已含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`。
-- 送審基準：`origin/dev` `0119c3648e9eea6b7c36bb704797a6556ef7e856`，以普通 merge 併入。這個提交就是 SR-LIVE-DOC-001-DEV-7（PR #4659）的合併提交，也含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`；兩者都以 `git merge-base --is-ancestor` 確認。合併後的 `second-tenant-session.ts`、它的測試與 `live-document-acceptance.yml` 和已審候選 `c5d4bbf62a4109860482745d410cfd040ac5f905` 逐位元組相同。
+- 送審基準：`origin/dev` `03371e8b0e642b1008f6578d58e551087cd75990`，以普通 merge 併入。以 `git merge-base --is-ancestor` 確認它含下列三個提交：
+  - `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`
+  - `0119c3648e9eea6b7c36bb704797a6556ef7e856`，SR-LIVE-DOC-001-DEV-7（PR #4659）的合併提交。其中的 `second-tenant-session.ts`、它的測試與 `live-document-acceptance.yml` 和已審候選 `c5d4bbf62a4109860482745d410cfd040ac5f905` 逐位元組相同，之後在 dev 上沒有再改。
+  - `ef049e8182b46c172f37043cf32ae5a58046d4ba`，SR-LIVE-ENTRY-001-DEV-3（PR #4633）的合併提交。
 - 沒有觸發任何工作流，沒有部署或寄信，也沒有改 GitHub 變數、收件白名單、IAM、秘密或產品程式。`second-tenant-session.ts`、`live-document-acceptance.yml` 與 `sr-live-mail-001` 都沒有修改。
 
 ### 仍需人工提供的設定
@@ -597,7 +600,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | 新增 `second_tenant_session` | 登入收據是 `shared_dev_run`、版本相符、九個步驟都完成、專用租戶、`tenant_viewer`、讀回相符，並與測試中讀回的身分一致 |
 | 新增 `second_tenant_invoices` | 清單回 200、只含自己的帳單、與主要租戶不重疊 |
 | 新增 `second_tenant_closed` | 登入已撤銷、帳號已停用，且 `always()` 清理步驟再確認一次 |
-| `workflow_steps` | 原有 9 個步驟不變，加上 `cross_tenant` 與 `cross_tenant_cleanup` |
+| `workflow_steps` | 原有 9 個步驟不變，加上 `entry_guard`、`cross_tenant` 與 `cross_tenant_cleanup` |
 
 第二租戶登入失敗時，主要租戶的檢查結果照實保留，只有第二租戶的項目與 `workflow_steps` 失敗，整體判定失敗。
 
@@ -615,6 +618,8 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 ### 不會同時執行
 
+三個流程與本流程共用 GitHub 的 `concurrency` 群組，後來的會排隊：
+
 | 流程 | 共用的群組（本流程設定的層級） |
 | --- | --- |
 | 真郵件驗收（`live-mail-acceptance.yml`） | `live-mail-authorized-aliases`（工作流層級） |
@@ -623,13 +628,26 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 兩個群組都是 `cancel-in-progress: false`，不會取消執行中的工作。沒有其他工作流同時需要兩個群組，所以不會互等。GitHub 預設每個群組只保留一個排隊中的執行，再排一個時，先前還在排隊的會被取消，需要重新觸發。
 
+第四個是入口檢查（`live-entry-map-acceptance.yml`，PR #4633），它與本流程登入同一個主要租戶測試管理者。GitHub 每個工作流與工作各只能設定一個群組，本流程的兩個都已使用，所以改為**互相拒絕啟動**：
+
+| 方向 | 做法 |
+| --- | --- |
+| 入口檢查啟動時，本流程排隊或執行中 | `entry-session.ts` 拒絕啟動（PR #4633 已有，本卡未修改） |
+| 本流程啟動時，入口檢查排隊或執行中 | 新步驟 `entry_guard` 拒絕啟動。查詢失敗、逾時或回應看不懂時也拒絕 |
+
+- `entry_guard` 用 `gh api` 依序查詢 `requested`、`waiting`、`pending`、`queued`、`in_progress` 五種狀態，與入口檢查使用的狀態相同。它只讀取，不取消對方的工作，錯誤內容也不寫進日誌。
+- 它在安裝套件與任何登入之前執行。被拒絕時後面的步驟全部略過，包括本身也要登入的兩個清理步驟。整體判定為失敗，等對方結束後重新觸發即可。
+- 查一次就夠：執行從觸發起就列在 GitHub 上，之後才啟動的入口檢查會看到本流程而拒絕。`test_bootstrap_teardown.py` 會核對入口檢查的清單仍包含本流程；有人把它拿掉時測試失敗。
+- 兩者幾乎同時觸發時，可能兩邊都拒絕，這時重新觸發其中一個。
+- 同一個工作流的地圖檢查不登入這個管理者，但 GitHub 的執行清單看不出兩者的差別，所以它執行中時本流程也會拒絕。
+
 ### 時限計算
 
 Google 身分權杖有效一小時，清理也要用，所以整個工作必須在 60 分鐘內結束。
 
 | 段落 | 分鐘 |
 | --- | --- |
-| 準備（安裝、靜態檢查、雲端登入、瀏覽器安裝）。超過 10 分鐘時，在做任何變更之前就停止 | 10 |
+| 準備（入口檢查的查詢、安裝、靜態檢查、雲端登入、瀏覽器安裝）。超過 10 分鐘時，在做任何變更之前就停止 | 10 |
 | `sessions` | 8 |
 | `runner`（測試本身限 10 分鐘） | 12 |
 | `teardown` | 10 |
@@ -656,7 +674,7 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 | 10 收尾 | workflow `cross_tenant_cleanup`、判定 `second_tenant_closed` | 新增 | `test_the_second_login_is_closed_whatever_happens`；走查 1008 | GitHub 上的逾時與取消 |
 | 11 收據核對 | 判定 `second_tenant_session`、`second_tenant_closed` | 新增 | `test_hosted_gate.py` 對每個欄位各有負向案例；`bootstrap.test.ts` 以真的離線收據確認會被拒絕 | 無 |
 | 12 既有項目不放寬 | 判定 | 見「判定項目對照」 | 原有 20 個名稱都在；逐一拿掉條件的結果見「檢查結果」 | 無 |
-| 13 不同時執行 | workflow `concurrency` | 只和真郵件驗收互斥 → 三個流程都互斥 | `test_never_runs_beside_another_user_of_its_accounts`、`test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them` | 無 |
+| 13 不同時執行 | workflow `concurrency` 與 `entry_guard` | 只和真郵件驗收互斥 → 三個流程都互斥，並與入口檢查互相拒絕啟動 | `test_never_runs_beside_another_user_of_its_accounts`、`test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them`、`test_does_not_start_beside_the_entry_check`（執行中與排隊、查詢失敗、沒有執行）、`test_the_entry_check_is_looked_for_before_any_login_and_looks_back`；修正前的失敗輸出在 `05-entry-guard-red.txt` | GitHub 上實際重疊的情況 |
 | 14 時限 | workflow 各步驟 | 10 + 18 + 10，工作上限 60 → 58，工作上限 59 | `test_every_limit_fits_into_the_hour_of_the_google_tokens`、`test_preparation_that_took_too_long_stops_before_the_sessions` | 託管環境實際耗時 |
 | 15 不外洩 | 上傳清單、日誌 | 5 個檔案 → 8 個，新增跨租戶結果與兩份收據 | `test_only_the_eight_evidence_files_are_uploaded`；`bootstrap.test.ts` 以假的權杖、信箱、密碼與邀請連結檢查輸出與證據檔；`test_mailbox_observer.py` 核對兩個 Playwright 步驟都遮蔽下載簽章；走查的結果檔與日誌（扣除遮罩指令）沒有這些值 | GitHub 日誌的實際遮罩 |
 | 16 檢查全過 | 全部 | 不適用 | 見「檢查結果」 | 無 |
@@ -680,7 +698,7 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 
 在本 VM 對併入送審基準後的 `420f27c0e0a5c0cde11323d785b280cfd34cf605` 執行，工作副本以 git 逐檔核對與該提交相同。之後的提交只改文件；送審的完整 SHA 會再跑一次，結果寫在交接紀錄。併入前以 `c5d4bbf62` 試合併的結果與下表相同。
 
-本機走查沒有重跑：走查用到的 API 帳務與租戶程式、租戶入口、第二租戶登入程式，在送審基準與走查版本之間沒有任何差異。
+本機走查沒有重跑。走查版本到送審基準之間，API 的帳務、租戶與登入程式、租戶入口和第二租戶登入程式都沒有差異；共用的 `packages/api-client` 多了可選的自訂 `fetch` 參數，沒有傳入時行為不變。之後加入的 `entry_guard` 步驟不在走查內，另以真的 GitHub 執行清單唯讀執行過一次（見下表）。
 
 | 檢查 | 結果 |
 | --- | --- |
@@ -703,8 +721,8 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 全庫搜尋 `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT|SECOND_TENANT_INPUTS|missingSecondTenantInputs|second_tenant_inputs|missing_inputs`：
 
 - 送審基準 12 個檔案、69 行。修改後，工作流與程式都沒有引用。
-- 本卡檔案剩下兩類：本節的對照文字，以及 `test_bootstrap_teardown.py` 與 `bootstrap.test.ts` 用來確認舊設定不會回來的檢查。
-- SR-LIVE-DOC-001-DEV-7 的兩份文件（`shared-dev-second-tenant-session-20261225.md`、`live-document-acceptance-runner.md`）各有一段說明本流程「目前不能沿用」專用租戶，並提到第二租戶編號的變數。那是 DEV-7 當時的狀況，已由本節取代。兩檔不在本卡的寫入範圍。
+- 剩下兩類：本節的對照文字，以及 `test_bootstrap_teardown.py` 與 `bootstrap.test.ts` 用來確認舊設定不會回來的檢查。
+- SR-LIVE-DOC-001-DEV-7 的兩份文件（`shared-dev-second-tenant-session-20261225.md`、`live-document-acceptance-runner.md`）原本說明本流程「目前不能沿用」專用租戶，並提到第二租戶編號的變數。本卡已把這些段落改為現況，其他內容不動。
 
 ### 限制與人工修復
 
@@ -712,15 +730,16 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 - 每次執行會多寄一封邀請信到 `+pwd-tenant` 信箱。專用租戶第一次執行時建立，之後沿用，與文件驗收共用，不會刪除。
 - **人工取消執行時**，GitHub 只給尚未結束的步驟共 5 分鐘，之後強制終止。`teardown` 先跑，接著才是 `cross_tenant_cleanup`，兩者可能來不及全部完成。此時判定不會是通過。第二租戶帳號若還開著，下一次執行會先接手並停用它；要立即處理時，由平台管理者停用專用租戶的 `+pwd-tenant` 成員。主要租戶的人工修復方式見上一節。
 - 執行期間不要部署 dev。清理仍會執行，但判定會因版本不同而失敗。
-- `live-entry-map-acceptance.yml` 的入口檢查（PR #4633，本卡開工後才合併）使用同一個主要租戶測試管理者。本流程排隊或執行中時，它會拒絕啟動；**反過來沒有自動保護**，所以它執行期間不要啟動本流程。GitHub 每個工作流與工作各只能設定一個群組，本流程的兩個都已使用。`SR-LIVE-ENTRY-001.md` 7.1 節第 6 項有同樣的操作要求。
+- `shared-dev-noncore-journey-acceptance.yml` 的手動旅程（機場接送與 Travel，PR #4626）也登入同一個主要租戶測試管理者，並在該租戶產生帳單。它和本流程**沒有互斥**，兩邊都不會查對方，也不在本卡的要求內。新登入不會讓既有登入失效（`sr-auth-session-supersede-20261003` 的 `R2-tenant` 回歸測試），但本流程執行期間會暫時更改該租戶的帳單收件信箱，所以兩者不要同時執行。
 
 ### 接回位置與觸發條件
 
-合併後把完整 SHA、下列指令與仍缺項目回報 `SR-LIVE-INVOICE-MAIL-20261007` 與 `INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123`。實測由 Supervisor 另排，三項條件都成立後才執行：
+合併後把完整 SHA、下列指令與仍缺項目回報 `SR-LIVE-INVOICE-MAIL-20261007` 與 `INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123`。實測由 Supervisor 另排，四項條件都成立後才執行：
 
 1. 共享 dev 已部署含本卡的版本，且 `candidate_sha` 等於該部署版本。
 2. 真郵件驗收已經結束。
 3. 已取得帳單實測授權，並設定 `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED=true`。
+4. 沒有 `live-entry-map-acceptance.yml` 的執行在排隊或進行中；有的話本流程會拒絕啟動。`deploy-dev.yml` 也是如此。本流程結束前不要觸發這兩者，也不要觸發 `shared-dev-noncore-journey-acceptance.yml`。
 
 ```bash
 gh workflow run live-invoice-mail-acceptance.yml --ref dev -f candidate_sha=<共享 dev 目前部署的完整 SHA>

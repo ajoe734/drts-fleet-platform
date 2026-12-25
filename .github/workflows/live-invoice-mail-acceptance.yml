@@ -76,6 +76,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/deployment-guard.py
 
+      # The entry check signs in as the same primary tenant administrator. Both
+      # concurrency groups are taken, so the two workflows refuse each other
+      # instead: entry-session.ts does not start while a run of this workflow is
+      # unfinished. That is why one look is enough: a run is listed from its
+      # dispatch on, so an entry check that starts later finds this one. It
+      # comes before the installation because the cleanups, which sign in too,
+      # are then skipped. The statuses are in the order a run passes through
+      # them, so that none is missed between two questions.
+      - name: Refuse overlap with a queued or running entry check
+        id: entry_guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for status in requested waiting pending queued in_progress; do
+            endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/live-entry-map-acceptance.yml/runs?status=$status&per_page=1"
+            # gh prints the response on errors; neither it nor stderr is logged.
+            runs="$(timeout 30 gh api "$endpoint" --jq '.workflow_runs | arrays | length' 2>/dev/null)" || runs=unknown
+            case "$runs" in
+              0) ;;
+              1) echo "live-entry-map-acceptance has a run with status $status; start again after it ends." >&2; exit 1 ;;
+              *) echo "Cannot verify that no entry check is queued or running; refused." >&2; exit 1 ;;
+            esac
+          done
+          echo "No entry check is queued or running."
+
       - uses: pnpm/action-setup@v4
         with: { version: 10.33.0, run_install: false }
       - uses: actions/setup-node@v4
@@ -277,6 +302,7 @@ jobs:
         timeout-minutes: 1
         env:
           DEPLOYMENT_GUARD_OUTCOME: ${{ steps.deployment_guard.outcome }}
+          ENTRY_GUARD_OUTCOME: ${{ steps.entry_guard.outcome }}
           SESSION_GUARD_OUTCOME: ${{ steps.session_guard.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           SOURCE_CHECKS_OUTCOME: ${{ steps.source_checks.outcome }}

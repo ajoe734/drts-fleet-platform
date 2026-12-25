@@ -1463,7 +1463,7 @@ describe("live invoice mail preparation and cleanup", () => {
       JSON.stringify({ candidate_sha: SHA, alias_revision_fresh: true }),
     );
     const outcomes = Object.fromEntries(
-      "DEPLOYMENT_GUARD SESSION_GUARD INSTALL SOURCE_CHECKS PREFLIGHT RESOURCES SESSIONS RUNNER TEARDOWN CROSS_TENANT CROSS_TENANT_CLEANUP"
+      "DEPLOYMENT_GUARD ENTRY_GUARD SESSION_GUARD INSTALL SOURCE_CHECKS PREFLIGHT RESOURCES SESSIONS RUNNER TEARDOWN CROSS_TENANT CROSS_TENANT_CLEANUP"
         .split(" ")
         .map((name) => [`${name}_OUTCOME`, "success"]),
     );

@@ -1,4 +1,5 @@
 """The hosted workflow gives preparation and cleanup what they need, always."""
+import json
 import os
 import re
 import subprocess
@@ -17,6 +18,9 @@ MAIL_TEXT = (WORKFLOWS / 'live-mail-acceptance.yml').read_text()
 SECOND_TENANT_TOOL = 'tests/e2e/shared-dev-second-tenant/second-tenant-session.ts'
 # The mailbox alias and the dedicated tenant of the cross-tenant check.
 SECOND_TENANT_GROUP = 'shared-dev-password-journey'
+ENTRY_WORKFLOW = 'live-entry-map-acceptance.yml'
+# Every status of an unfinished run, in the order a run passes through them.
+UNFINISHED = ['requested', 'waiting', 'pending', 'queued', 'in_progress']
 
 # Everything a person still has to provide; all other values are prepared.
 OWN_VARIABLES = {'DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED'}
@@ -57,6 +61,33 @@ def groups(text):
     return [(name, cancel) for _, name, cancel in found]
 
 
+def entry_guard(answers):
+    """Runs the step as written, with a gh that has these answers by status."""
+    script = textwrap.dedent(step('entry_guard').split('        run: |\n')[1])
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        for status, answer in answers.items():
+            (root / f'{status}.json').write_text(answer if isinstance(answer, str) else json.dumps(answer))
+        (root / 'gh').write_text(textwrap.dedent('''\
+            #!/bin/bash
+            [[ $# == 4 && $1 == api && $3 == --jq ]] || exit 64
+            echo "$2" >> "${0%/*}/calls"
+            status="${2##*[?&]status=}"
+            answer="${0%/*}/${status%%&*}.json"
+            if [[ ! -f $answer ]]; then
+              echo '{"message": "Bad credentials ghs_fake"}'
+              echo "gh: Bad credentials ghs_fake (HTTP 401)" >&2
+              exit 1
+            fi
+            jq -r "$4" "$answer"
+            '''))
+        (root / 'gh').chmod(0o755)
+        result = subprocess.run(['bash', '-e', '-c', script], capture_output=True, text=True, env={
+            'PATH': f'{folder}:{os.environ["PATH"]}', 'GH_TOKEN': 'ghs_fake', 'GITHUB_REPOSITORY': 'owner/repo'})
+        calls = (root / 'calls').read_text().splitlines()
+    return result.returncode, result.stdout + result.stderr, calls
+
+
 def names():
     return [re.match(r'(?:name|uses): ([^\n]+)', item)[1] for item in parts()[1]]
 
@@ -85,6 +116,49 @@ class WorkflowContractTest(unittest.TestCase):
                 self.assertFalse('live-mail-authorized-aliases' in text and SECOND_TENANT_GROUP in text)
                 if SECOND_TENANT_TOOL in text:
                     self.assertIn(SECOND_TENANT_GROUP, text)
+
+    def test_does_not_start_beside_the_entry_check(self):
+        """It signs in as the same administrator. Both groups are taken, so each
+        of the two workflows refuses to start while the other is unfinished."""
+        idle = dict.fromkeys(UNFINISHED, {'total_count': 0, 'workflow_runs': []})
+        busy = {'total_count': 1, 'workflow_runs': [{'id': 1}]}
+        with self.subTest('no run'):
+            code, output, calls = entry_guard(idle)
+            self.assertEqual((code, output), (0, 'No entry check is queued or running.\n'))
+            # In this order a run that moves on between two questions is found.
+            self.assertEqual(calls, [f'repos/owner/repo/actions/workflows/{ENTRY_WORKFLOW}/runs?status={status}&per_page=1'
+                                     for status in UNFINISHED])
+        for status in UNFINISHED:
+            with self.subTest(unfinished=status):
+                code, output, _ = entry_guard({**idle, status: busy})
+                self.assertEqual(code, 1)
+                self.assertIn(f'has a run with status {status};', output)
+            with self.subTest(query_failed=status):
+                code, output, _ = entry_guard({name: answer for name, answer in idle.items() if name != status})
+                self.assertEqual((code, output), (1, 'Cannot verify that no entry check is queued or running; refused.\n'))
+        for answer in ('', 'not json', '{}', '[]', 'null', '{"workflow_runs": null}', '{"workflow_runs": {}}',
+                       '{"workflow_runs": 0}', '{"total_count": 0}'):
+            with self.subTest(unreadable=answer):
+                code, output, _ = entry_guard({**idle, 'in_progress': answer})
+                self.assertEqual((code, output), (1, 'Cannot verify that no entry check is queued or running; refused.\n'))
+
+    def test_the_entry_check_is_looked_for_before_any_login_and_looks_back(self):
+        guard = step('entry_guard')
+        self.assertIn('          GH_TOKEN: ${{ github.token }}\n', guard)
+        self.assertIn('actions: read', parts()[0])
+        self.assertIn('timeout 30 gh api ', guard)
+        self.assertNotRegex(guard, r'(?i)cancel|--method|-X |        if:')
+        # Before the installation: a refused run then skips the cleanups too,
+        # which would sign in as well.
+        self.assertLess(position('entry_guard'), position('install'))
+        self.assertLess(position('install'), position('auth'))
+        self.assertIn('vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID', (WORKFLOWS / ENTRY_WORKFLOW).read_text())
+        # One look is enough only as long as the entry check looks for this one.
+        entry = (REPO / 'tests/e2e/system-remediation/sr-live-entry-001/entry-session.ts').read_text()
+        listed = re.search(r'export const CONFLICTING_WORKFLOWS = \[([^\]]+)\]', entry)[1]
+        self.assertIn('"live-invoice-mail-acceptance.yml"', listed)
+        statuses = re.search(r'export const ACTIVE_WORKFLOW_RUN_STATUSES = \[([^\]]+)\]', entry)[1]
+        self.assertEqual(set(re.findall(r'"(\w+)"', statuses)), set(UNFINISHED))
 
     def test_needs_only_its_authorization_from_a_person(self):
         self.assertEqual(set(re.findall(r'vars\.(\w+)', TEXT)), OWN_VARIABLES | SHARED_VARIABLES)
