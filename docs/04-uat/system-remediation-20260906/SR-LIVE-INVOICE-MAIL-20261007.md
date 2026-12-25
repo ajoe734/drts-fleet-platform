@@ -536,7 +536,7 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 - 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
 - 開工基準：`origin/dev` `61ecf581791d1c10a0a5f85ef59ebfdf4416f0dc`，已含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`。
-- 送審基準：待 SR-LIVE-DOC-001-DEV-7 合併後填入
+- 送審基準：`origin/dev` `0119c3648e9eea6b7c36bb704797a6556ef7e856`，以普通 merge 併入。這個提交就是 SR-LIVE-DOC-001-DEV-7（PR #4659）的合併提交，也含 `71e42e7ec38c6f19560e6e71f2d581d1a9194cb3`；兩者都以 `git merge-base --is-ancestor` 確認。合併後的 `second-tenant-session.ts`、它的測試與 `live-document-acceptance.yml` 和已審候選 `c5d4bbf62a4109860482745d410cfd040ac5f905` 逐位元組相同。
 - 沒有觸發任何工作流，沒有部署或寄信，也沒有改 GitHub 變數、收件白名單、IAM、秘密或產品程式。`second-tenant-session.ts`、`live-document-acceptance.yml` 與 `sr-live-mail-001` 都沒有修改。
 
 ### 仍需人工提供的設定
@@ -709,6 +709,7 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 - 每次執行會多寄一封邀請信到 `+pwd-tenant` 信箱。專用租戶第一次執行時建立，之後沿用，與文件驗收共用，不會刪除。
 - **人工取消執行時**，GitHub 只給尚未結束的步驟共 5 分鐘，之後強制終止。`teardown` 先跑，接著才是 `cross_tenant_cleanup`，兩者可能來不及全部完成。此時判定不會是通過。第二租戶帳號若還開著，下一次執行會先接手並停用它；要立即處理時，由平台管理者停用專用租戶的 `+pwd-tenant` 成員。主要租戶的人工修復方式見上一節。
 - 執行期間不要部署 dev。清理仍會執行，但判定會因版本不同而失敗。
+- `live-entry-map-acceptance.yml` 的入口檢查（PR #4633，本卡開工後才合併）使用同一個主要租戶測試管理者。本流程排隊或執行中時，它會拒絕啟動；**反過來沒有自動保護**，所以它執行期間不要啟動本流程。GitHub 每個工作流與工作各只能設定一個群組，本流程的兩個都已使用。`SR-LIVE-ENTRY-001.md` 7.1 節第 6 項有同樣的操作要求。
 
 ### 接回位置與觸發條件
 
