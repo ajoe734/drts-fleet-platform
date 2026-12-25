@@ -1322,6 +1322,22 @@ describe("the script and the flow", () => {
     expect(isWhole("手動註冊請核對車隊登記手機")).toBe(false);
   });
 
+  // The App stood on a page that says the connection is bad, and only a tap on
+  // the tab led to the workspace. A driver who opens the link must not need it.
+  it("wants the workspace to come up by itself, before a tab is tapped", () => {
+    const [, commands] = yaml.loadAll(flow) as [object, any[]];
+    const step = commands.find(
+      ({ runFlow }) => runFlow.when.true === "${STEP == 'workspace'}",
+    ).runFlow.commands as any[];
+    const shown = step.findIndex(
+      ({ extendedWaitUntil }) =>
+        extendedWaitUntil?.visible === "建議動作|下一步動作",
+    );
+    const tapped = step.findIndex(({ tapOn }) => tapOn);
+    expect(shown).toBeGreaterThanOrEqual(0);
+    expect(tapped).toBeGreaterThan(shown);
+  });
+
   it("never lets Maestro start the App, which would grant permissions", () => {
     expect(flow.replace(/^ *#.*$/gm, "")).not.toContain("launchApp");
   });

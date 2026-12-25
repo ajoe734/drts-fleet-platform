@@ -38,9 +38,9 @@ name: driver-native-android-activation
             visible: 返回工作台
           commands:
             - tapOn: 返回工作台
+      # Before any tab is tapped: the App has to come here by itself.
       - extendedWaitUntil:
-          visible:
-            id: driver-tab-workbench
+          visible: 建議動作|下一步動作
           timeout: 120000
       - tapOn:
           id: driver-tab-settings

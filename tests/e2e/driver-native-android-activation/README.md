@@ -74,8 +74,8 @@ screen that says one thing while the database says another fails the receipt. Ea
 | `suspended`     | The driver was suspended through the API; the link is refused; no binding                                                                                        |
 
 "The workspace of the same driver" means: the API gave this driver's session to the App, answered that session with this
-driver's own profile, and the App then showed its workspace. The App does not show a new driver's name, because the
-profile it reads is still empty at that time.
+driver's own profile, and the App showed its workspace, first by itself and again after the settings page. The App does
+not show a new driver's name, because the profile it reads is still empty at that time.
 
 ## What becomes public
 
