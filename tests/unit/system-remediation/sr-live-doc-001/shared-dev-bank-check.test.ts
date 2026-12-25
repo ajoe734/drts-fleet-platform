@@ -179,7 +179,14 @@ describe(
       cookie?: string;
       body?: string;
     }>;
-    let statementsMode: "available" | "empty" | "unavailable" | "expired";
+    let statementsMode:
+      | "available"
+      | "available_degraded"
+      | "empty"
+      | "unavailable"
+      | "expired"
+      | "degraded"
+      | "permission_denied";
     let tamperPdfAfterSigning: boolean;
     let shaOverride: (
       routeKey:
@@ -320,9 +327,16 @@ describe(
             let bodyHtml = "";
             if (!session.isAuthenticated) {
               bodyHtml = `<div data-drt-access-state="permission-denied">Denied</div>`;
+            } else if (statementsMode === "permission_denied") {
+              bodyHtml = `<div class="page-shell bank-statements-page" data-drt-access-state="permission-denied"><section class="callout-panel is-warning"><strong>Tenant Scope Mismatch</strong><p>Your authenticated bank session does not match the requested bank tenant. Cross-tenant statement access is denied.</p></section></div>`;
             } else if (statementsMode === "available") {
               const href = `/artifacts/statements/${defaultStatementId}.pdf?bank=${encodeURIComponent(session.bankCode || bankCode)}&amp;locale=en&amp;role=${encodeURIComponent(session.role)}`;
               bodyHtml = `<table><tr><td><a class="statement-link" data-drt-operation="bank-statement-download" href="${href}">Download</a></td></tr></table>`;
+            } else if (statementsMode === "available_degraded") {
+              const href = `/artifacts/statements/${defaultStatementId}.pdf?bank=${encodeURIComponent(session.bankCode || bankCode)}&amp;locale=en&amp;role=${encodeURIComponent(session.role)}`;
+              bodyHtml = `<section class="callout-panel is-warning"><strong>API degraded</strong><p>Partially degraded: endpoints unavailable (program-usage).</p></section><table><tr><td><a class="statement-link" data-drt-operation="bank-statement-download" href="${href}">Download</a></td></tr></table>`;
+            } else if (statementsMode === "degraded") {
+              bodyHtml = `<section class="callout-panel is-warning"><strong>API degraded</strong><p>Partially degraded: endpoints unavailable (settlement-statements).</p></section><table><tr><td>No statements match the current filters.</td></tr></table>`;
             } else if (statementsMode === "unavailable") {
               bodyHtml = `<table><tr><td><span class="statement-link is-disabled" data-drt-artifact-state="unavailable">Unavailable</span></td></tr></table>`;
             } else if (statementsMode === "expired") {
@@ -680,20 +694,34 @@ describe(
     });
 
     it.each([
-      ["empty statements table", "empty"],
-      ["only unavailable statements", "unavailable"],
-      ["only expired statements", "expired"],
+      [
+        "empty statements table",
+        "empty",
+        /No downloadable statement link found on \/statements for bank "acme"\. Refusing to create data\./,
+      ],
+      [
+        "only unavailable statements",
+        "unavailable",
+        /No downloadable statement link found on \/statements for bank "acme" \(1 unavailable\)\. Refusing to create data\./,
+      ],
+      [
+        "only expired statements",
+        "expired",
+        /No downloadable statement link found on \/statements for bank "acme" \(1 expired\)\. Refusing to create data\./,
+      ],
     ] as const)(
       "fails non-zero and lists missing items when /statements has %s",
-      async (_label, mode) => {
+      async (_label, mode, expectedMessage) => {
         statementsMode = mode;
         const code = await runInProcess();
         expect(code).toBe(1);
         const receipt = readReceipt();
         expect(receipt.status).toBe("failed");
         expect(receipt.statement_id).toBeNull();
-        expect(receipt.missing_items.length).toBeGreaterThan(0);
-        expect(receipt.errors.join(" ")).toMatch(/statement/i);
+        expect(receipt.missing_items).toEqual([
+          `available_signed_statement_pdf (${bankCode})`,
+        ]);
+        expect(receipt.errors.join(" ")).toMatch(expectedMessage);
         // Only GET /statements + the 2 login POSTs were made; no data creation.
         expect(
           requests.map((r) => `${r.method} ${r.path.split("?")[0]}`),
@@ -702,6 +730,96 @@ describe(
           "POST /api/auth/login",
           "GET /statements",
         ]);
+      },
+    );
+
+    it("fails non-zero with upstream-API reason (not missing statement) when /statements is degraded", async () => {
+      statementsMode = "degraded";
+      const code = await runInProcess();
+      expect(code).toBe(1);
+      const receipt = readReceipt();
+      expect(receipt.status).toBe("failed");
+      expect(receipt.statement_id).toBeNull();
+      expect(receipt.missing_items).toEqual([]);
+      const errorText = receipt.errors.join(" ");
+      expect(errorText).toMatch(/upstream API unavailable/i);
+      expect(errorText).toMatch(
+        /Partially degraded: endpoints unavailable \(settlement-statements\)/i,
+      );
+      expect(errorText).not.toMatch(
+        /No downloadable statement link found|Refusing to create data/i,
+      );
+      expect(
+        requests.map((r) => `${r.method} ${r.path.split("?")[0]}`),
+      ).toEqual([
+        "POST /api/auth/login",
+        "POST /api/auth/login",
+        "GET /statements",
+      ]);
+    });
+
+    it("fails non-zero with permission-denied reason (not missing statement) when /statements denies access", async () => {
+      statementsMode = "permission_denied";
+      const code = await runInProcess();
+      expect(code).toBe(1);
+      const receipt = readReceipt();
+      expect(receipt.status).toBe("failed");
+      expect(receipt.statement_id).toBeNull();
+      expect(receipt.missing_items).toEqual([]);
+      const errorText = receipt.errors.join(" ");
+      expect(errorText).toMatch(/permission-denied/i);
+      expect(errorText).toMatch(/unknown bank code or tenant scope mismatch/i);
+      expect(errorText).not.toMatch(
+        /No downloadable statement link found|Refusing to create data/i,
+      );
+      expect(
+        requests.map((r) => `${r.method} ${r.path.split("?")[0]}`),
+      ).toEqual([
+        "POST /api/auth/login",
+        "POST /api/auth/login",
+        "GET /statements",
+      ]);
+    });
+
+    it("does not fail early on degraded banner when /statements still exposes a downloadable link", async () => {
+      statementsMode = "available_degraded";
+      const code = await runInProcess();
+      expect(code).toBe(0);
+      const receipt = readReceipt();
+      expect(receipt.status).toBe("passed");
+      expect(receipt.statement_id).toBe(defaultStatementId);
+    });
+
+    it("detects degraded banner split by React SSR comments without reporting MissingStatementError", () => {
+      let caught: unknown;
+      try {
+        discoverStatementDownloadLink(
+          `<section class="callout-panel is-warning"><strong>API degraded</strong><p>Partially degraded: endpoints unavailable (<!-- -->settlement-statements<!-- -->).</p></section><table><tr><td>No statements match the current filters.</td></tr></table>`,
+          "acme",
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).name).not.toBe("MissingStatementError");
+      expect((caught as Error).message).toMatch(/upstream API unavailable/i);
+      expect((caught as Error).message).toMatch(/settlement-statements/i);
+    });
+
+    it.each(["http://bank.example.invalid", "http://127.0.0.1.evil.example"])(
+      "rejects non-loopback http origin %s before sending any HTTP request or token",
+      async (badOrigin) => {
+        const fetchSpy = vi.fn<FetchLike>();
+        const code = await runInProcess(
+          { SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: badOrigin },
+          fetchSpy,
+        );
+        expect(code).toBe(1);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(requests).toEqual([]);
+        const receipt = readReceipt();
+        expect(receipt.status).toBe("failed");
+        expect(receipt.errors.join(" ")).toMatch(/https origin/i);
       },
     );
 
@@ -808,6 +926,38 @@ describe(
           status: 403,
           headers: { "content-type": "application/json" },
           body: pdfBytes,
+        },
+      ],
+      [
+        "bank_ops_viewer gets 403 FORBIDDEN for another reason (Tenant scope mismatch)",
+        "reject_bank_ops_viewer",
+        {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            error: {
+              code: "FORBIDDEN",
+              message:
+                "Tenant scope mismatch: authenticated session does not match requested bank tenant.",
+            },
+          }),
+        },
+      ],
+      [
+        "forged session gets 403 FORBIDDEN for another reason (Tenant scope mismatch)",
+        "reject_forged_session",
+        {
+          status: 403,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            error: {
+              code: "FORBIDDEN",
+              message:
+                "Tenant scope mismatch: authenticated session does not match requested bank tenant.",
+            },
+          }),
         },
       ],
     ] as const)("fails non-zero when %s", async (_label, kind, override) => {

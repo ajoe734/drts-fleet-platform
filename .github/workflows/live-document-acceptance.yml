@@ -601,7 +601,10 @@ jobs:
           bank_check_enabled = os.environ.get("SHARED_DEV_BANK_CHECK_ENABLED") == "true"
           roundtrip_outcome = os.environ.get("SHARED_DEV_ROUNDTRIP_OUTCOME", "unknown")
           roundtrip_enabled = os.environ.get("SHARED_DEV_ROUNDTRIP_ENABLED") == "true"
-          if os.environ.get("LIVE_TARGET_SUPPLIED") == "true":
+          live_target_supplied = os.environ.get("LIVE_TARGET_SUPPLIED") == "true"
+          if validate_inputs_outcome == "failure" or (live_target_supplied and bank_check_enabled):
+              mode = "rejected_inputs"
+          elif live_target_supplied:
               mode = "live_acceptance"
           elif bank_check_enabled:
               mode = "shared_dev_bank_check"
@@ -639,7 +642,7 @@ jobs:
               or (roundtrip_outcome == "success" and roundtrip_path.exists())
           )
 
-          if validate_inputs_outcome == "failure":
+          if validate_inputs_outcome == "failure" or (live_target_supplied and bank_check_enabled):
               status = "failed"
           elif (
               install_outcome == "success"

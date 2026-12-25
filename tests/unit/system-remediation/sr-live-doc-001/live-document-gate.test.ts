@@ -632,16 +632,25 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
       "github.event.inputs.shared_dev_bank_check_origin == ''",
     );
 
-    const pubKey = steps[
-      index("Write live public key from secret (only when live acceptance is requested)")
-    ]!;
+    const pubKey =
+      steps[
+        index(
+          "Write live public key from secret (only when live acceptance is requested)",
+        )
+      ]!;
     expect(pubKey.if).toBe(
       "${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' }}",
     );
-    const missingKey = runStepScript("Write live public key from secret (only when live acceptance is requested)", {
-      LIVE_PUBLIC_KEY_PEM: "",
-      SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: path.join(tmpdir(), "never-written.pem"),
-    });
+    const missingKey = runStepScript(
+      "Write live public key from secret (only when live acceptance is requested)",
+      {
+        LIVE_PUBLIC_KEY_PEM: "",
+        SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: path.join(
+          tmpdir(),
+          "never-written.pem",
+        ),
+      },
+    );
     expect(missingKey.status).toBe(1);
     expect(missingKey.stdout + missingKey.stderr).toContain(
       "SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM",
@@ -783,17 +792,34 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
     expect(
       recordBankStatus(
         {
+          LIVE_TARGET_SUPPLIED: "true",
+          SHARED_DEV_BANK_CHECK_ENABLED: "true",
           VALIDATE_INPUTS_OUTCOME: "failure",
           INSTALL_OUTCOME: "skipped",
           HARNESS_OUTCOME: "skipped",
-          GATE_OUTCOME: "skipped",
+          GATE_OUTCOME: "failure",
           SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
         },
         undefined,
       ),
     ).toMatchObject({
-      mode: "shared_dev_bank_check",
+      mode: "rejected_inputs",
       status: "failed",
+    });
+
+    expect(
+      recordBankStatus(
+        {
+          LIVE_TARGET_SUPPLIED: "true",
+          SHARED_DEV_BANK_CHECK_ENABLED: "false",
+          VALIDATE_INPUTS_OUTCOME: "success",
+          SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        },
+        undefined,
+      ),
+    ).toMatchObject({
+      mode: "live_acceptance",
+      status: "passed",
     });
   });
 });

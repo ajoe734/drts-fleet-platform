@@ -16,7 +16,13 @@
  * or satisfies the 5 official live cases, and never creates missing data.
  */
 import { createPublicKey } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -105,7 +111,9 @@ function maskBankCookie(cookie) {
 }
 
 function formatSafeSha(value) {
-  return value && /^[0-9a-f]{40}$/i.test(value) ? value : "<missing or invalid>";
+  return value && /^[0-9a-f]{40}$/i.test(value)
+    ? value
+    : "<missing or invalid>";
 }
 
 /**
@@ -118,7 +126,10 @@ export function fingerprintPublicKeyPem(pem) {
     throw new Error("Public key PEM is empty.");
   }
   try {
-    const der = createPublicKey(trimmed).export({ type: "spki", format: "der" });
+    const der = createPublicKey(trimmed).export({
+      type: "spki",
+      format: "der",
+    });
     return sha256Hex(der);
   } catch (error) {
     const detail = error instanceof Error ? error.message : "invalid PEM";
@@ -150,10 +161,16 @@ export function discoverStatementDownloadLink(html, bankCode) {
   let match;
   while ((match = anchorPattern.exec(html)) !== null) {
     const attrs = match[1] ?? "";
-    if (!/\bdata-drt-operation\s*=\s*(?:"bank-statement-download"|'bank-statement-download'|bank-statement-download)/i.test(attrs)) {
+    if (
+      !/\bdata-drt-operation\s*=\s*(?:"bank-statement-download"|'bank-statement-download'|bank-statement-download)/i.test(
+        attrs,
+      )
+    ) {
       continue;
     }
-    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(
+      attrs,
+    );
     const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "";
     const downloadHref = decodeHtmlEntities(rawHref).trim();
     if (!downloadHref.startsWith("/artifacts/statements/")) {
@@ -174,7 +191,9 @@ export function discoverStatementDownloadLink(html, bankCode) {
         "Statement download link on /statements must be a relative path on the bank console origin.",
       );
     }
-    const pathMatch = /^\/artifacts\/statements\/([^/?#]+?)(?:\.pdf)?$/i.exec(parsed.pathname);
+    const pathMatch = /^\/artifacts\/statements\/([^/?#]+?)(?:\.pdf)?$/i.exec(
+      parsed.pathname,
+    );
     if (!pathMatch?.[1]) {
       throw new Error(
         `Statement download link path does not contain a statement ID: "${parsed.pathname}".`,
@@ -193,8 +212,45 @@ export function discoverStatementDownloadLink(html, bankCode) {
     };
   }
 
-  const unavailableCount = (html.match(/data-drt-artifact-state\s*=\s*["']unavailable["']/gi) ?? []).length;
-  const expiredCount = (html.match(/data-drt-artifact-state\s*=\s*["']expired["']/gi) ?? []).length;
+  const normalizedHtml = html.replace(/<!--[\s\S]*?-->/g, "");
+  if (
+    /\bdata-drt-access-state\s*=\s*(?:"permission-denied"|'permission-denied'|permission-denied)/i.test(
+      normalizedHtml,
+    )
+  ) {
+    throw new Error(
+      `GET /statements denied access (data-drt-access-state="permission-denied") for bank "${bankCode}": unknown bank code or tenant scope mismatch.`,
+    );
+  }
+
+  const degradedCalloutMatch =
+    /<section\b[^>]*class\s*=\s*["'][^"']*\bcallout-panel\b[^"']*["'][^>]*>\s*<strong>\s*(?:API degraded|API 異常降級)\s*<\/strong>\s*<p>([\s\S]*?)<\/p>/i.exec(
+      normalizedHtml,
+    );
+  const degradedTextMatch =
+    /Partially degraded:\s*endpoints unavailable\s*\([^)]+\)\.?/i.exec(
+      normalizedHtml,
+    );
+  if (degradedCalloutMatch || degradedTextMatch) {
+    const rawDetail = degradedCalloutMatch?.[1] ?? degradedTextMatch?.[0] ?? "";
+    const detail = decodeHtmlEntities(rawDetail.replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+    throw new Error(
+      `GET /statements reported upstream API unavailable for bank "${bankCode}": ${detail || "API degraded"}.`,
+    );
+  }
+
+  const unavailableCount = (
+    normalizedHtml.match(
+      /data-drt-artifact-state\s*=\s*["']unavailable["']/gi,
+    ) ?? []
+  ).length;
+  const expiredCount = (
+    normalizedHtml.match(/data-drt-artifact-state\s*=\s*["']expired["']/gi) ??
+    []
+  ).length;
   const details = [];
   if (unavailableCount > 0) details.push(`${unavailableCount} unavailable`);
   if (expiredCount > 0) details.push(`${expiredCount} expired`);
@@ -259,7 +315,8 @@ export async function runSharedDevBankCheck({
     candidate_sha: runtimeSha,
     workflow_sha: workflowSha,
     checked_at: new Date().toISOString(),
-    bank_console_origin: (env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN ?? "").trim() || null,
+    bank_console_origin:
+      (env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN ?? "").trim() || null,
     bank_code: bankCode || null,
     role_source: "dev_demo_login",
     official_acceptance_satisfied: false,
@@ -298,11 +355,15 @@ export async function runSharedDevBankCheck({
       throw new Error("CANDIDATE_SHA must be a full 40-character commit SHA.");
     }
 
-    const origin = normalizeBankOrigin(env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN);
+    const origin = normalizeBankOrigin(
+      env.SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN,
+    );
     receipt.bank_console_origin = origin;
 
     if (!bankCode || !BANK_CODE_PATTERN.test(bankCode)) {
-      throw new Error("SR_LIVE_DOC_LIVE_BANK_CODE must contain only letters, digits, hyphens, or underscores.");
+      throw new Error(
+        "SR_LIVE_DOC_LIVE_BANK_CODE must contain only letters, digits, hyphens, or underscores.",
+      );
     }
 
     const idToken = (env.SR_LIVE_DOC_ID_TOKEN_BANK_CHECK ?? "").trim();
@@ -348,7 +409,9 @@ export async function runSharedDevBankCheck({
       }
       cookies[role] = cookie;
     }
-    logSafe(`shared-dev bank check: obtained demo sessions for bank_finance and bank_ops_viewer (bank=${bankCode}).`);
+    logSafe(
+      `shared-dev bank check: obtained demo sessions for bank_finance and bank_ops_viewer (bank=${bankCode}).`,
+    );
 
     // 2. Discover a real statement download link from /statements (read-only GET).
     const statementsResponse = await fetchImpl(
@@ -366,9 +429,13 @@ export async function runSharedDevBankCheck({
     });
 
     if (statementsResponse.status !== 200) {
-      throw new Error(`GET /statements returned HTTP ${statementsResponse.status}, expected 200.`);
+      throw new Error(
+        `GET /statements returned HTTP ${statementsResponse.status}, expected 200.`,
+      );
     }
-    const statementsSha = statementsResponse.headers.get("x-drts-candidate-sha");
+    const statementsSha = statementsResponse.headers.get(
+      "x-drts-candidate-sha",
+    );
     if (statementsSha !== candidateSha) {
       throw new Error(
         `GET /statements mismatch x-drts-candidate-sha (expected "${candidateSha}", got "${formatSafeSha(statementsSha)}").`,
@@ -386,7 +453,9 @@ export async function runSharedDevBankCheck({
     }
     receipt.statement_id = statement.statementId;
     receipt.statement_download_path = statement.downloadPath;
-    logSafe(`shared-dev bank check: discovered statement ${statement.statementId}.`);
+    logSafe(
+      `shared-dev bank check: discovered statement ${statement.statementId}.`,
+    );
 
     // 3. Download the PDF via shared live-document-runner.ts helper.
     const downloadOutcome = await downloadArtifact(
@@ -400,7 +469,11 @@ export async function runSharedDevBankCheck({
       },
       fetchImpl,
     );
-    if (downloadOutcome.status !== 200 || !downloadOutcome.bytes || downloadOutcome.bytes.length === 0) {
+    if (
+      downloadOutcome.status !== 200 ||
+      !downloadOutcome.bytes ||
+      downloadOutcome.bytes.length === 0
+    ) {
       throw new Error(
         `Statement download failed: HTTP ${downloadOutcome.status}${downloadOutcome.errorCode ? ` (${downloadOutcome.errorCode})` : ""}.`,
       );
@@ -431,7 +504,8 @@ export async function runSharedDevBankCheck({
     receipt.public_key_fingerprint =
       verifierOutcome.publicKeyFingerprint ?? publicKeyFingerprint;
     receipt.verification = {
-      verifier_script: "tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
+      verifier_script:
+        "tests/unit/system-remediation/sr-bank-003/verify_artifact.py",
       passed: verificationPassed,
       exit_code: verifierOutcome.exitCode,
       hash_match: verifierOutcome.hashMatch,
@@ -466,7 +540,11 @@ export async function runSharedDevBankCheck({
       requireCandidateSha: true,
       fetchImpl,
     });
-    if (!viewerOutcome.errorMessage?.includes("is not authorized to export statements")) {
+    if (
+      !viewerOutcome.errorMessage?.includes(
+        "is not authorized to export statements",
+      )
+    ) {
       throw new Error(
         "bank_ops_viewer rejection did not return the expected export-authorization denial message.",
       );
@@ -489,12 +567,17 @@ export async function runSharedDevBankCheck({
       requireCandidateSha: true,
       fetchImpl,
     });
-    if (!tamperingOutcome.errorMessage?.includes("Role parameter tampering detected")) {
+    if (
+      !tamperingOutcome.errorMessage?.includes(
+        "Role parameter tampering detected",
+      )
+    ) {
       throw new Error(
         "bank_ops_viewer role tampering rejection did not return the expected tampering message.",
       );
     }
-    receipt.rejections.bank_ops_viewer_role_tampering = buildRejectionReceipt(tamperingOutcome);
+    receipt.rejections.bank_ops_viewer_role_tampering =
+      buildRejectionReceipt(tamperingOutcome);
 
     const forgedCookieValue = `bank_finance:${bankCode}.${"0".repeat(64)}`;
     const forgedOutcome = await assertRejectedResponse({
@@ -513,7 +596,11 @@ export async function runSharedDevBankCheck({
       requireCandidateSha: true,
       fetchImpl,
     });
-    if (!forgedOutcome.errorMessage?.includes("Invalid or forged session signature")) {
+    if (
+      !forgedOutcome.errorMessage?.includes(
+        "Invalid or forged session signature",
+      )
+    ) {
       throw new Error(
         "Forged session rejection did not return the expected forged-signature message.",
       );
@@ -521,7 +608,9 @@ export async function runSharedDevBankCheck({
     receipt.rejections.forged_session = buildRejectionReceipt(forgedOutcome);
 
     receipt.status = "passed";
-    logSafe("shared-dev bank check: all rejection checks returned HTTP 403 FORBIDDEN without file content.");
+    logSafe(
+      "shared-dev bank check: all rejection checks returned HTTP 403 FORBIDDEN without file content.",
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown error";
     receipt.errors.push(message);
