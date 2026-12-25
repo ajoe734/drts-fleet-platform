@@ -412,3 +412,59 @@ class ReviewSourceTests(unittest.TestCase):
                     review_source.task_is_dispatch_eligible_for_agent(invalid, "Claude2", "reviewer", root=self.root)
                 )
                 self.assertFalse(ai_status.reviewer_eligible(invalid, "Claude2"))
+
+    def test_noncanonical_report_rejects_former_owner_same_account_alias_and_allows_distinct_account(self):
+        task = dict(
+            id="RPT-ALIAS",
+            title="Report review",
+            owner="Claude",
+            reviewer="Claude2",
+            status="todo",
+            task_class="report",
+            mutates_canonical=False,
+            depends_on=[],
+            required_acceptance=[],
+            eligible_agents=dict(owner=["Codex", "Claude"], reviewer=["Claude2"]),
+        )
+        state = dict(tasks=[task], blockers=[], handoffs=[], agents=[])
+
+        with patch.dict(os.environ, AI_NAME="Claude"):
+            ai_status.command_start(state, ["RPT-ALIAS", "Start report"])
+            ai_status.command_progress(state, ["RPT-ALIAS", "Drafted report"])
+        with patch.dict(os.environ, AI_NAME="Supervisor"):
+            ai_status.command_reassign(state, ["RPT-ALIAS", "Codex", "Claude2", "Reassign owner"])
+        with patch.dict(os.environ, AI_NAME="Codex", CANDIDATE_SHA="", CANDIDATE_BRANCH=""):
+            ai_status.command_handoff(state, ["RPT-ALIAS", "Claude2", "Report ready"])
+
+        self.assertIn("Claude", task.get("previous_owners", []))
+        self.assertEqual(task["status"], "review")
+        self.assertEqual(task["candidate_sha"], "not_applicable")
+        self.assertEqual(task["candidate_branch"], "not_applicable")
+
+        # Same account as former owner Claude must be rejected.
+        with (
+            patch.dict(self.cfg["agents"]["claude"], account_pool="shared-claude"),
+            patch.dict(self.cfg["agents"]["claude2"], account_pool="shared-claude"),
+        ):
+            self.assertFalse(
+                review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root)
+            )
+            self.assertFalse(ai_status.reviewer_eligible(task, "Claude2"))
+            with (
+                patch.dict(os.environ, AI_NAME="Claude2", REVIEWED_SHA="not_applicable"),
+                self.assertRaises(SystemExit),
+            ):
+                ai_status.command_approve(state, ["RPT-ALIAS", "Attempt approve"])
+            self.assertEqual(task["status"], "review")
+            self.assertNotIn("reviewed_sha", task)
+
+        # Distinct accounts on the exact same card must be allowed.
+        self.assertTrue(
+            review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root)
+        )
+        self.assertTrue(ai_status.reviewer_eligible(task, "Claude2"))
+        with patch.dict(os.environ, AI_NAME="Claude2", REVIEWED_SHA="not_applicable"):
+            ai_status.command_approve(state, ["RPT-ALIAS", "Approved report"])
+        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["reviewed_sha"], "not_applicable")
+        self.assertEqual(task["merge_sha"], "not_applicable")

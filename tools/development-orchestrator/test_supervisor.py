@@ -5009,6 +5009,105 @@ class ReportReviewEndToEndDispatchTests(unittest.TestCase):
                     self.assertEqual(approved_task["reviewed_sha"], "not_applicable")
                     self.assertEqual(approved_task["merge_sha"], "not_applicable")
 
+    def test_former_owner_same_account_alias_blocked_from_dispatch_and_approve_but_distinct_account_succeeds(self) -> None:
+        for case_name, same_account in (("same_account", True), ("distinct_account", False)):
+            with self.subTest(case_name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                config, ai_status_patches = self._isolated_env(root)
+                config["agents"]["claude"] = {
+                    "id": "claude",
+                    "display_name": "Claude",
+                    "provider": "claude",
+                    "adapter": "claude",
+                }
+                config["providers"]["claude"] = {"delivery_mode": "claude"}
+                if same_account:
+                    config["agents"]["claude"]["account_pool"] = "shared-claude"
+                    config["agents"]["claude2"]["account_pool"] = "shared-claude"
+
+                task_id = "RPT-ALIAS-E2E"
+                initial_state = ai_status.default_state()
+                initial_state["tasks"] = [
+                    {
+                        "id": task_id,
+                        "phase": "report-review-test",
+                        "title": "Noncanonical report review",
+                        "summary_zh": "Report review",
+                        "owner": "Claude",
+                        "reviewer": "Claude2",
+                        "status": "todo",
+                        "task_class": "report",
+                        "mutates_canonical": False,
+                        "depends_on": [],
+                        "required_acceptance": [],
+                        "eligible_agents": {"owner": ["Codex", "Claude"], "reviewer": ["Claude2"]},
+                    }
+                ]
+                initial_state["agents"] = []
+                initial_state["handoffs"] = []
+                initial_state["blockers"] = []
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(initial_state, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+                runtime_state: dict = {"workers": {}, "queue": {"events": {}}}
+                base_env = {
+                    "ORCH_STATUS_ROOT": str(root),
+                    "AI_STATUS_ROOT": str(root),
+                    "CANDIDATE_SHA": "",
+                    "CANDIDATE_BRANCH": "",
+                }
+                with (
+                    mock.patch.multiple(ai_status, **ai_status_patches),
+                    mock.patch.object(review_source, "load_config", return_value=config),
+                ):
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Claude"}, clear=True):
+                        ai_status.execute_command("start", [task_id, "Start report"])
+                        ai_status.execute_command("progress", [task_id, "Drafted report"])
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Supervisor"}, clear=True):
+                        ai_status.execute_command("reassign", [task_id, "Codex", "Claude2", "Reassign owner"])
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Codex"}, clear=True):
+                        ai_status.execute_command("handoff", [task_id, "Claude2", "Report ready"])
+
+                    after_handoff = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    handed_task = after_handoff["tasks"][0]
+                    self.assertIn("Claude", handed_task.get("previous_owners", []))
+                    self.assertEqual(handed_task["status"], "review")
+
+                    if same_account:
+                        self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        self.assertEqual(supervisor.load_event_queue(config), [])
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                {**base_env, "AI_NAME": "Claude2", "REVIEWED_SHA": "not_applicable"},
+                                clear=True,
+                            ),
+                            self.assertRaises(SystemExit),
+                        ):
+                            ai_status.execute_command("approve", [task_id, "Attempt approve"])
+                        after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                        self.assertEqual(after_approve["tasks"][0]["status"], "review")
+                        self.assertNotIn("reviewed_sha", after_approve["tasks"][0])
+                    else:
+                        self.assertTrue(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        events = supervisor.load_event_queue(config)
+                        self.assertEqual(len(events), 1)
+                        self.assertEqual(events[0]["target_agent"], "claude2")
+                        self.assertEqual(events[0]["reason"], "review_ready_dispatch")
+                        self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        with mock.patch.dict(
+                            os.environ,
+                            {**base_env, "AI_NAME": "Claude2", "REVIEWED_SHA": "not_applicable"},
+                            clear=True,
+                        ):
+                            ai_status.execute_command("approve", [task_id, "Approved report"])
+                        after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                        approved_task = after_approve["tasks"][0]
+                        self.assertEqual(approved_task["status"], "done")
+                        self.assertEqual(approved_task["reviewed_sha"], "not_applicable")
+                        self.assertEqual(approved_task["merge_sha"], "not_applicable")
+
 
 if __name__ == "__main__":
     unittest.main()

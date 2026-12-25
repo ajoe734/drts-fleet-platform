@@ -73,7 +73,8 @@ def _source_independent(task: dict[str, Any], reviewer: str, root: Path) -> bool
     ):
         return False
     if task_is_noncanonical_report(task):
-        return None
+        # No commits to read, so every recorded owner counts as an author.
+        return False if target in {identity(name) for name in implementation_owners(task)} else None
     sha = task["candidate_sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         return False
