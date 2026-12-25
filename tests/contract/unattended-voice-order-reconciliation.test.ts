@@ -89,10 +89,31 @@ interface CallFixture {
   orderIds: string[];
   dispatchWorkItems: Array<Record<string, unknown>>;
   dispatchJobs: Array<Record<string, unknown>>;
-  dispatchResults: Array<Record<string, unknown>>;
   dispatchAssignments: Array<Record<string, unknown>>;
   driverTasks: Array<Record<string, unknown>>;
+  dispatchTraces: Array<Record<string, unknown>>;
 }
+
+// One persisted ops.phase1_dispatch_trace_logs row; keys the writer leaves out
+// of `details` are exported as null.
+const dispatchTrace = (
+  orderId: string,
+  eventType: string,
+  ms: number,
+  details: Record<string, unknown> = {},
+) => ({
+  traceId: `trc-${orderId}-${eventType}-${ms}`,
+  orderId,
+  eventType,
+  createdAt: at(ms),
+  dispatchJobId: null,
+  reasonCode: null,
+  assignmentId: null,
+  taskId: null,
+  driverId: null,
+  vehicleId: null,
+  ...details,
+});
 
 interface FixtureOptions {
   profiles?: CandidateId[];
@@ -357,9 +378,9 @@ function createFixture(options: FixtureOptions = {}) {
             orderIds: [],
             dispatchWorkItems: [],
             dispatchJobs: [],
-            dispatchResults: [],
             dispatchAssignments: [],
             driverTasks: [],
+            dispatchTraces: [],
           };
         }
         const intentId = `int-${pIdx}-${cIdx}`;
@@ -399,89 +420,75 @@ function createFixture(options: FixtureOptions = {}) {
           },
         });
 
-        const dispatchResults: Array<Record<string, unknown>> = [];
         const dispatchAssignments: Array<Record<string, unknown>> = [];
         const driverTasks: Array<Record<string, unknown>> = [];
+        const tracedAt = 2000 + cIdx * 10;
+        const dispatchTraces: Array<Record<string, unknown>> = [];
 
         if (isNoSupply) {
-          dispatchResults.push({
-            status: "no_supply",
-            orderId,
-            dispatchJobId: jobId,
-            round: 1,
-            assignmentId: null,
-            taskId: null,
-            driverId: null,
-            vehicleId: null,
-          });
+          dispatchTraces.push(
+            dispatchTrace(orderId, "dispatch.no_supply_escalated", tracedAt, {
+              dispatchJobId: jobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
         } else {
-          if (isRetry) {
-            const rejectedAsgn = `asgn-${pIdx}-${cIdx}-r1`;
-            const rejectedTask = `task-${pIdx}-${cIdx}-r1`;
-            dispatchAssignments.push({
-              assignmentId: rejectedAsgn,
+          dispatchTraces.push(
+            dispatchTrace(orderId, "dispatch.matching", tracedAt, {
               dispatchJobId: jobId,
-              orderId,
-              taskId: rejectedTask,
-              resourceScopeId: scopeId,
-              driverId: DRIVER_APPROVED_2,
-              vehicleId: VEHICLE_APPROVED_2,
-              status: "rejected",
-            });
-            driverTasks.push({
-              taskId: rejectedTask,
-              orderId,
-              dispatchJobId: jobId,
-              assignmentId: rejectedAsgn,
-              resourceScopeId: scopeId,
-              driverId: DRIVER_APPROVED_2,
-              vehicleId: VEHICLE_APPROVED_2,
-              status: "rejected",
-            });
-            dispatchResults.push({
-              status: "offered",
-              orderId,
-              dispatchJobId: jobId,
-              round: 1,
-              assignmentId: rejectedAsgn,
-              taskId: rejectedTask,
-              driverId: DRIVER_APPROVED_2,
-              vehicleId: VEHICLE_APPROVED_2,
-            });
-          }
-          const round = isRetry ? 2 : 1;
-          const asgnId = `asgn-${pIdx}-${cIdx}-r${round}`;
-          const taskId = `task-${pIdx}-${cIdx}-r${round}`;
-          dispatchAssignments.push({
-            assignmentId: asgnId,
-            dispatchJobId: jobId,
-            orderId,
-            taskId,
-            resourceScopeId: scopeId,
-            driverId: DRIVER_APPROVED_1,
-            vehicleId: VEHICLE_APPROVED_1,
-            status: "assigned",
-          });
-          driverTasks.push({
-            taskId,
-            orderId,
-            dispatchJobId: jobId,
-            assignmentId: asgnId,
-            resourceScopeId: scopeId,
-            driverId: DRIVER_APPROVED_1,
-            vehicleId: VEHICLE_APPROVED_1,
-            status: "pending_acceptance",
-          });
-          dispatchResults.push({
-            status: "offered",
-            orderId,
-            dispatchJobId: jobId,
-            round,
-            assignmentId: asgnId,
-            taskId,
-            driverId: DRIVER_APPROVED_1,
-            vehicleId: VEHICLE_APPROVED_1,
-          });
+            }),
+          );
+          const offers = isRetry
+            ? [
+                [DRIVER_APPROVED_2, VEHICLE_APPROVED_2, "rejected", "rejected"],
+                [
+                  DRIVER_APPROVED_1,
+                  VEHICLE_APPROVED_1,
+                  "assigned",
+                  "pending_acceptance",
+                ],
+              ]
+            : [
+                [
+                  DRIVER_APPROVED_1,
+                  VEHICLE_APPROVED_1,
+                  "assigned",
+                  "pending_acceptance",
+                ],
+              ];
+          offers.forEach(
+            ([driverId, vehicleId, status, taskStatus], offerIndex) => {
+              const round = offerIndex + 1;
+              const offer = {
+                assignmentId: `asgn-${pIdx}-${cIdx}-r${round}`,
+                dispatchJobId: jobId,
+                taskId: `task-${pIdx}-${cIdx}-r${round}`,
+                driverId,
+                vehicleId,
+              };
+              dispatchAssignments.push({
+                ...offer,
+                orderId,
+                resourceScopeId: scopeId,
+                round,
+                status,
+              });
+              driverTasks.push({
+                ...offer,
+                orderId,
+                resourceScopeId: scopeId,
+                status: taskStatus,
+              });
+              dispatchTraces.push(
+                dispatchTrace(
+                  orderId,
+                  "dispatch.assigned",
+                  tracedAt + round * 1000,
+                  offer,
+                ),
+              );
+            },
+          );
         }
 
         return {
@@ -532,13 +539,12 @@ function createFixture(options: FixtureOptions = {}) {
             {
               dispatchJobId: jobId,
               orderId,
-              resourceScopeId: scopeId,
               status: isNoSupply ? "no_supply" : "assigned",
             },
           ],
-          dispatchResults,
           dispatchAssignments,
           driverTasks,
+          dispatchTraces,
         };
       },
     );
@@ -552,7 +558,7 @@ function createFixture(options: FixtureOptions = {}) {
   });
 
   const makeReadback = (manifestObj: Record<string, unknown>) => ({
-    schema_version: 1,
+    schema_version: 2,
     evidence_class: "offline_voice_order_readback",
     readback_id: "readback-uv-001",
     candidate_sha: base.candidate_sha,
@@ -741,9 +747,9 @@ describe("unattended-voice-order-reconciliation", () => {
         call.orderIds = [];
         call.dispatchWorkItems = [];
         call.dispatchJobs = [];
-        call.dispatchResults = [];
         call.dispatchAssignments = [];
         call.driverTasks = [];
+        call.dispatchTraces = [];
       }
     }
     const orderRes = await fx.runCli(fx.isolationManifest, emptyReadback);
@@ -773,6 +779,13 @@ describe("unattended-voice-order-reconciliation", () => {
     expect(res.json.mode).toBe("offline_order_reconciliation");
     expect(res.json.synthetic_or_offline).toBe(true);
     expect(res.json.live_acceptance_granted).toBe(false);
+    expect(res.json.evidence_class).toBe(
+      "offline_order_dispatch_isolation_reconciliation",
+    );
+    expect(res.json.scoring_status).toBe("pending_live_telephony_verification");
+    expect(res.json.notice).toBe(
+      "Offline reconciliation only; must not be treated as live telephony acceptance or sandbox_dispatch_isolation_evidence.",
+    );
     expect(res.json.status).toBe("consistent");
     expect(res.json.isolation_status).toBe("passed");
     expect(res.json.coordinate_comparison_policy).toBe(
@@ -824,6 +837,32 @@ describe("unattended-voice-order-reconciliation", () => {
     expect(out).not.toContain(VEHICLE_APPROVED_1);
     expect(out).not.toContain(SCOPE_ALLOWED);
     expect(out).not.toContain("Voice Caller");
+  });
+
+  it("accepts a readback that carries only fields the dispatch writers persist", async () => {
+    const fx = createFixture({ profiles: ["twm_llm_twm"] });
+    const rb = fx.makeReadback(fx.isolationManifest);
+    for (const call of rb.batches[0]!.calls) {
+      // Executor receipts live in process memory only, and DispatchJobRecord
+      // has no resource scope, so a real export can supply neither.
+      expect(
+        Object.keys(call).filter((key) => key.startsWith("dispatch")),
+      ).toEqual([
+        "dispatchWorkItems",
+        "dispatchJobs",
+        "dispatchAssignments",
+        "dispatchTraces",
+      ]);
+      expect(Object.keys(call.dispatchJobs[0]!)).toEqual([
+        "dispatchJobId",
+        "orderId",
+        "status",
+      ]);
+    }
+    const res = await fx.runCli(fx.isolationManifest, rb);
+    expect(res.json.reason).toBeUndefined();
+    expect(res.json.status).toBe("consistent");
+    expect(res.code).toBe(0);
   });
 
   it("keeps result unverified when call denominator is missing a call, has an extra call, duplicates a call, or drops a batch", async () => {
@@ -987,20 +1026,21 @@ describe("unattended-voice-order-reconciliation", () => {
   });
 
   describe("production no_supply status pairs (applyDispatchNoSupplyPolicy)", () => {
-    it.each<[string, string]>([
-      ["no_supply", "no_supply"],
-      ["no_supply", "delayed_queue"],
-      ["queued", "redispatch_required"],
-      ["failed", "exception_hold"],
+    it.each<[string, string, string]>([
+      ["no_supply", "no_supply", "dispatch.no_supply_escalated"],
+      ["no_supply", "delayed_queue", "dispatch.no_supply_delayed"],
+      ["queued", "redispatch_required", "dispatch.failed"],
+      ["failed", "exception_hold", "dispatch.failed"],
     ])(
-      "accepts legitimate no_supply pair job=%s order=%s",
-      async (jobStatus, orderStatus) => {
+      "accepts legitimate no_supply pair job=%s order=%s with trace %s",
+      async (jobStatus, orderStatus, eventType) => {
         const fx = createFixture({
           profiles: ["twm_llm_twm"],
           noSupplyScenarios: ["UV-HOLD-001"],
         });
         const rb = fx.makeReadback(fx.isolationManifest);
         rb.batches[0]!.calls[0]!.dispatchJobs[0]!.status = jobStatus;
+        rb.batches[0]!.calls[0]!.dispatchTraces[0]!.eventType = eventType;
         rb.scope_orders[0]!.status = orderStatus;
         const res = await fx.runCli(fx.isolationManifest, rb);
         expect(res.code).toBe(0);
@@ -1017,18 +1057,20 @@ describe("unattended-voice-order-reconciliation", () => {
       },
     );
 
-    it.each<[string, string]>([
-      ["failed", "dispatch_failed"],
-      ["queued", "no_supply"],
+    it.each<[string, string, string]>([
+      ["failed", "dispatch_failed", "dispatch.failed"],
+      ["queued", "no_supply", "dispatch.no_supply_escalated"],
+      ["no_supply", "delayed_queue", "dispatch.no_supply_escalated"],
     ])(
-      "flags invalid no_supply pair job=%s order=%s as inconsistent",
-      async (jobStatus, orderStatus) => {
+      "flags invalid no_supply combination job=%s order=%s trace=%s as inconsistent",
+      async (jobStatus, orderStatus, eventType) => {
         const fx = createFixture({
           profiles: ["twm_llm_twm"],
           noSupplyScenarios: ["UV-HOLD-001"],
         });
         const rb = fx.makeReadback(fx.isolationManifest);
         rb.batches[0]!.calls[0]!.dispatchJobs[0]!.status = jobStatus;
+        rb.batches[0]!.calls[0]!.dispatchTraces[0]!.eventType = eventType;
         rb.scope_orders[0]!.status = orderStatus;
         const res = await fx.runCli(fx.isolationManifest, rb);
         expect(res.code).toBe(1);
@@ -1306,7 +1348,7 @@ describe("unattended-voice-order-reconciliation", () => {
       expect(d.dispatched).toBe(29);
     });
 
-    it("flags an active assignment never listed in dispatchResults", async () => {
+    it("flags an active assignment that has no dispatch.assigned trace", async () => {
       const fx = createFixture({
         profiles: ["twm_llm_twm"],
         retryScenarios: ["UV-HOLD-001"],
@@ -1315,7 +1357,9 @@ describe("unattended-voice-order-reconciliation", () => {
       const call = rb.batches[0]!.calls[0]!;
       call.dispatchAssignments[0]!.status = "accepted";
       call.driverTasks[0]!.status = "accepted";
-      call.dispatchResults.shift();
+      call.dispatchTraces = call.dispatchTraces.filter(
+        (t) => t.assignmentId !== call.dispatchAssignments[0]!.assignmentId,
+      );
 
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
@@ -1341,13 +1385,13 @@ describe("unattended-voice-order-reconciliation", () => {
       call.driverTasks.pop();
       call.dispatchAssignments[0]!.status = "cancelled";
       call.driverTasks[0]!.status = "on_trip";
-      Object.assign(call.dispatchResults[1]!, {
-        status: "no_supply",
-        assignmentId: null,
-        taskId: null,
-        driverId: null,
-        vehicleId: null,
-      });
+      call.dispatchTraces.pop();
+      call.dispatchTraces.push(
+        dispatchTrace(call.orderIds[0]!, "dispatch.no_supply_escalated", 4000, {
+          dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+          reasonCode: "no_eligible_supply",
+        }),
+      );
       call.dispatchJobs[0]!.status = "no_supply";
       rb.scope_orders[0]!.status = "no_supply";
 
@@ -1470,8 +1514,17 @@ describe("unattended-voice-order-reconciliation", () => {
         assignmentId: "asgn-ns-accepted",
         taskId: "task-ns-cancelled",
       };
-      call.dispatchAssignments = [{ ...base, status: "accepted" }];
+      call.dispatchAssignments = [{ ...base, round: 1, status: "accepted" }];
       call.driverTasks = [{ ...base, status: "cancelled" }];
+      call.dispatchTraces.unshift(
+        dispatchTrace(call.orderIds[0]!, "dispatch.assigned", 1500, {
+          dispatchJobId: base.dispatchJobId,
+          assignmentId: base.assignmentId,
+          taskId: base.taskId,
+          driverId: base.driverId,
+          vehicleId: base.vehicleId,
+        }),
+      );
 
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
@@ -1589,9 +1642,29 @@ describe("unattended-voice-order-reconciliation", () => {
         {
           dispatchJobId: "job-nb-only",
           orderId: "ord-nb-ghost",
-          resourceScopeId: SCOPE_ALLOWED,
           status: "queued",
         },
+      ];
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("inconsistent");
+      expect(res.json.isolation_status).toBe("failed");
+      const p = (
+        res.json.profiles as Array<{ linkage: Record<string, number> }>
+      )[0]!;
+      expect(p.linkage.non_booked_inconsistent).toBe(1);
+      expect(p.linkage.unexpected_orders_for_non_booked).toBe(0);
+    }
+
+    // 4. Only a dispatch trace (no order, no receipt, no job)
+    {
+      const fx = createFixture({
+        profiles: ["twm_llm_twm"],
+        outcomeByScenario: { "UV-HOLD-001": "handoff_human" },
+      });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      rb.batches[0]!.calls[0]!.dispatchTraces = [
+        dispatchTrace("ord-nb-ghost", "dispatch.redispatch_required", 2000),
       ];
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
@@ -1603,7 +1676,7 @@ describe("unattended-voice-order-reconciliation", () => {
       expect(p.linkage.unexpected_orders_for_non_booked).toBe(0);
     }
 
-    // 4. Order appears only in scope_orders (not in call.orderIds, voiceSessionId null)
+    // 5. Order appears only in scope_orders (not in call.orderIds, voiceSessionId null)
     {
       const fx = createFixture({
         profiles: ["twm_llm_twm"],
@@ -1776,14 +1849,19 @@ describe("unattended-voice-order-reconciliation", () => {
     });
     const rb = fx.makeReadback(fx.isolationManifest);
 
-    // UV-HOLD-002 (index 1): contradictory no_supply result while order status is assigned
+    // UV-HOLD-002 (index 1): contradictory no_supply trace while order status is assigned
     rb.scope_orders[1]!.status = "assigned";
-    // UV-HOLD-003 (index 2): terminal result -> unknown
-    rb.batches[0]!.calls[2]!.dispatchResults[0]!.status = "terminal";
-    rb.batches[0]!.calls[2]!.dispatchResults[0]!.assignmentId = null;
-    rb.batches[0]!.calls[2]!.dispatchResults[0]!.taskId = null;
-    rb.batches[0]!.calls[2]!.dispatchResults[0]!.driverId = null;
-    rb.batches[0]!.calls[2]!.dispatchResults[0]!.vehicleId = null;
+    // UV-HOLD-003 (index 2): offer timed out, next round not issued -> unknown
+    const timedOut = rb.batches[0]!.calls[2]!;
+    timedOut.dispatchAssignments[0]!.status = "cancelled";
+    timedOut.driverTasks[0]!.status = "cancelled";
+    timedOut.dispatchJobs[0]!.status = "matching";
+    timedOut.dispatchTraces.push(
+      dispatchTrace(timedOut.orderIds[0]!, "dispatch.timeout", 9000, {
+        dispatchJobId: timedOut.dispatchJobs[0]!.dispatchJobId,
+      }),
+    );
+    rb.scope_orders[2]!.status = "redispatch_required";
     // UV-HOLD-004 (index 3): work item still pending -> unknown
     rb.batches[0]!.calls[3]!.dispatchWorkItems[0]!.status = "pending";
 
@@ -1847,6 +1925,1131 @@ describe("unattended-voice-order-reconciliation", () => {
     },
   );
 
+  describe("persisted dispatch evidence", () => {
+    type Readback = ReturnType<
+      ReturnType<typeof createFixture>["makeReadback"]
+    >;
+    type Outcomes = {
+      dispatched: number;
+      no_supply: number;
+      unknown: number;
+      inconsistent: number;
+    };
+    const firstCall = (rb: Readback) => rb.batches[0]!.calls[0]!;
+    const trace = (
+      rb: Readback,
+      eventType: string,
+      ms: number,
+      details: Record<string, unknown> = {},
+    ) => dispatchTrace(firstCall(rb).orderIds[0]!, eventType, ms, details);
+
+    // Every other call in the fixture is valid, so only the first call can
+    // move the counters away from 30 dispatched.
+    const expectFirstCall = async (
+      options: FixtureOptions,
+      mutate: (rb: Readback) => void,
+      expected: Outcomes,
+      bookedConsistent = 30,
+    ) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"], ...options });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      mutate(rb);
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.json.reason).toBeUndefined();
+      const p = (
+        res.json.profiles as Array<{
+          linkage: Record<string, number>;
+          dispatch_outcomes: Outcomes;
+        }>
+      )[0]!;
+      expect(p.dispatch_outcomes).toEqual(expected);
+      expect(p.linkage.booked_consistent).toBe(bookedConsistent);
+      expect(res.json.isolation_status).toBe("passed");
+      const consistent = expected.unknown === 0 && expected.inconsistent === 0;
+      expect(res.json.status).toBe(consistent ? "consistent" : "inconsistent");
+      expect(res.code).toBe(consistent ? 0 : 1);
+    };
+    const DISPATCHED = {
+      dispatched: 30,
+      no_supply: 0,
+      unknown: 0,
+      inconsistent: 0,
+    };
+    const NO_SUPPLY = {
+      dispatched: 29,
+      no_supply: 1,
+      unknown: 0,
+      inconsistent: 0,
+    };
+    const UNKNOWN = {
+      dispatched: 29,
+      no_supply: 0,
+      unknown: 1,
+      inconsistent: 0,
+    };
+    const CONTRADICTORY = { ...UNKNOWN, inconsistent: 1 };
+    const RETRY = { retryScenarios: ["UV-HOLD-001"] };
+    const NONE = { noSupplyScenarios: ["UV-HOLD-001"] };
+
+    // A second job for the same order, as customer support redispatch opens it.
+    const redispatch = (rb: Readback, round: number | null) => {
+      const call = firstCall(rb);
+      const job = call.dispatchJobs[0]!;
+      job.status = "closed";
+      call.dispatchAssignments[0]!.status = "cancelled";
+      call.driverTasks[0]!.status = "cancelled";
+      const next = {
+        assignmentId: "asgn-redispatched",
+        dispatchJobId: "job-redispatched",
+        taskId: "task-redispatched",
+        driverId: DRIVER_APPROVED_2,
+        vehicleId: VEHICLE_APPROVED_2,
+      };
+      const { orderId, resourceScopeId } = call.dispatchAssignments[0]!;
+      call.dispatchJobs.push({
+        dispatchJobId: next.dispatchJobId,
+        orderId,
+        status: "assigned",
+      });
+      call.dispatchAssignments.push({
+        ...next,
+        orderId,
+        resourceScopeId,
+        round,
+        status: "assigned",
+      });
+      call.driverTasks.push({
+        ...next,
+        orderId,
+        resourceScopeId,
+        status: "pending_acceptance",
+      });
+      call.dispatchTraces.push(
+        trace(rb, "dispatch.redispatch_required", 5000, {
+          reasonCode: "customer_support",
+        }),
+        trace(rb, "dispatch.matching", 5100, {
+          dispatchJobId: next.dispatchJobId,
+        }),
+        trace(rb, "dispatch.assigned", 5200, next),
+      );
+    };
+
+    // First call: job and order as saved with the no-supply trace at 2000 ms.
+    const noSupply = (
+      rb: Readback,
+      jobStatus: string,
+      orderStatus: string,
+      eventType: string,
+    ) => {
+      firstCall(rb).dispatchJobs[0]!.status = jobStatus;
+      firstCall(rb).dispatchTraces[0]!.eventType = eventType;
+      rb.scope_orders[0]!.status = orderStatus;
+    };
+    const addJob = (rb: Readback, status: string) =>
+      firstCall(rb).dispatchJobs.push({
+        dispatchJobId: "job-next",
+        orderId: firstCall(rb).orderIds[0]!,
+        status,
+      });
+    // Round 1 on the given job, rejected by the driver.
+    const addRejectedOffer = (
+      rb: Readback,
+      dispatchJobId: unknown,
+      ms: number,
+    ) => {
+      const call = firstCall(rb);
+      const offer = {
+        assignmentId: "asgn-next",
+        dispatchJobId,
+        taskId: "task-next",
+        driverId: DRIVER_APPROVED_1,
+        vehicleId: VEHICLE_APPROVED_1,
+      };
+      const row = {
+        ...offer,
+        orderId: call.orderIds[0]!,
+        resourceScopeId: rb.scope_orders[0]!.resourceScopeId,
+        status: "rejected",
+      };
+      call.dispatchAssignments.push({ ...row, round: 1 });
+      call.driverTasks.push(row);
+      call.dispatchTraces.push(trace(rb, "dispatch.assigned", ms, offer));
+    };
+    // redispatchOrderDurably closes the open job, opens "job-next", finds no
+    // supply, and only then stamps its own dispatch.redispatch_required trace.
+    const redispatchWithoutSupply = (rb: Readback) => {
+      const call = firstCall(rb);
+      call.dispatchJobs[0]!.status = "closed";
+      call.dispatchTraces[0]!.eventType = "dispatch.matching";
+      addJob(rb, "no_supply");
+      call.dispatchTraces.push(
+        trace(rb, "dispatch.no_supply_escalated", 3000, {
+          dispatchJobId: "job-next",
+          reasonCode: "no_eligible_supply",
+        }),
+        trace(rb, "dispatch.redispatch_required", 3001, {
+          reasonCode: "customer_support",
+        }),
+      );
+    };
+    const NO_SUPPLY_STATES = [
+      ["no_supply", "no_supply", "dispatch.no_supply_escalated"],
+      ["no_supply", "delayed_queue", "dispatch.no_supply_delayed"],
+      ["queued", "redispatch_required", "dispatch.failed"],
+      ["failed", "exception_hold", "dispatch.failed"],
+    ] as const;
+    const SUPERSEDING_EVENTS = [
+      "dispatch.no_supply_resolved",
+      "dispatch.redispatch_required",
+      "dispatch.timeout",
+    ] as const;
+
+    it.concurrent.each<[string, FixtureOptions, (rb: Readback) => void]>([
+      ["the first round", {}, () => {}],
+      ["a second round after the driver rejected the first", RETRY, () => {}],
+      [
+        "a second round after the first offer timed out",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.status = "cancelled";
+          call.driverTasks[0]!.status = "cancelled";
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.timeout", 3500, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+            }),
+          );
+        },
+      ],
+      [
+        "traces listed in reverse order",
+        RETRY,
+        (rb) => {
+          firstCall(rb).dispatchTraces.reverse();
+          firstCall(rb).dispatchAssignments.reverse();
+        },
+      ],
+    ])("accepts dispatch in %s", async (_label, options, mutate) => {
+      await expectFirstCall(options, mutate, DISPATCHED);
+    });
+
+    it.concurrent.each<[string, string, string]>([
+      ["assigned", "assigned", "pending_acceptance"],
+      ["driver_accepted", "accepted", "accepted"],
+      ["enroute_pickup", "accepted", "enroute_pickup"],
+      ["arrived_pickup", "accepted", "arrived_pickup"],
+      ["on_trip", "accepted", "on_trip"],
+      ["proof_pending", "accepted", "proof_pending"],
+      ["completed", "completed", "completed"],
+    ])(
+      "accepts the persisted trip state order=%s assignment=%s task=%s",
+      async (order, assignment, task) => {
+        await expectFirstCall(
+          {},
+          (rb) => {
+            rb.scope_orders[0]!.status = order;
+            firstCall(rb).dispatchAssignments[0]!.status = assignment;
+            firstCall(rb).driverTasks[0]!.status = task;
+          },
+          DISPATCHED,
+        );
+      },
+    );
+
+    it.concurrent.each<[string, FixtureOptions, (rb: Readback) => void]>([
+      [
+        "no supply on the round after a rejected offer",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments.pop();
+          call.driverTasks.pop();
+          call.dispatchTraces.pop();
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_delayed", 4000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+          call.dispatchJobs[0]!.status = "no_supply";
+          rb.scope_orders[0]!.status = "delayed_queue";
+        },
+      ],
+      [
+        "no supply again on a new job after customer support retried",
+        NONE,
+        (rb) => {
+          const call = firstCall(rb);
+          const job = call.dispatchJobs[0]!;
+          call.dispatchTraces[0]!.eventType = "dispatch.no_supply_delayed";
+          call.dispatchJobs.push({ ...job, dispatchJobId: "job-retried" });
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_resolved", 3000),
+            trace(rb, "dispatch.no_supply_escalated", 4000, {
+              dispatchJobId: "job-retried",
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+        },
+      ],
+      [
+        "no supply saved in the same millisecond its own job began matching",
+        NONE,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.matching", 2000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+            }),
+          );
+        },
+      ],
+      [
+        "no supply on a redispatched job after its own redispatch trace",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          firstCall(rb).dispatchTraces[1]!.createdAt = at(4000);
+        },
+      ],
+    ])("accepts %s", async (_label, options, mutate) => {
+      await expectFirstCall(options, mutate, NO_SUPPLY);
+    });
+
+    // Legitimate or undecidable records: never accepted, never called wrong.
+    it.concurrent.each<[string, FixtureOptions, (rb: Readback) => void]>([
+      [
+        "a no-supply state without any trace",
+        NONE,
+        (rb) => {
+          firstCall(rb).dispatchTraces = [];
+        },
+      ],
+      [
+        "a manual assignment without a persisted round",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchAssignments[0]!.round = null;
+        },
+      ],
+      [
+        "a manual assignment after a rejected automatic round",
+        RETRY,
+        (rb) => {
+          firstCall(rb).dispatchAssignments[1]!.round = null;
+        },
+      ],
+      [
+        "a dispatch.reassigned trace beside numbered rounds",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.reassigned", 3500, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "driver_unavailable",
+            }),
+          );
+        },
+      ],
+      [
+        "round numbering restarted at 1 on a redispatched job",
+        {},
+        (rb) => redispatch(rb, 1),
+      ],
+      [
+        "round numbering restarted at 1 on the same job",
+        RETRY,
+        (rb) => {
+          firstCall(rb).dispatchAssignments[1]!.round = 1;
+        },
+      ],
+      [
+        "a no-supply trace at the same time as the last offer",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[1]!.status = "rejected";
+          call.driverTasks[1]!.status = "rejected";
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_escalated", 4000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+          call.dispatchJobs[0]!.status = "no_supply";
+          rb.scope_orders[0]!.status = "no_supply";
+        },
+      ],
+      [
+        "two last no-supply traces at the same time",
+        NONE,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces.push({
+            ...call.dispatchTraces[0]!,
+            traceId: "trc-tied",
+          });
+        },
+      ],
+      [
+        "a timeout trace at the same time as the active offer",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.timeout", 3000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+            }),
+          );
+        },
+      ],
+      [
+        "an offer the driver rejected before the next round",
+        {},
+        (rb) => {
+          // Rejection leaves the job "assigned" until the next round is issued.
+          firstCall(rb).dispatchAssignments[0]!.status = "rejected";
+          firstCall(rb).driverTasks[0]!.status = "rejected";
+          rb.scope_orders[0]!.status = "redispatch_required";
+        },
+      ],
+      [
+        "an offer that timed out before the next round",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.status = "cancelled";
+          call.driverTasks[0]!.status = "cancelled";
+          call.dispatchJobs[0]!.status = "matching";
+          rb.scope_orders[0]!.status = "redispatch_required";
+        },
+      ],
+      ...SUPERSEDING_EVENTS.map(
+        (eventType): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a ${eventType} trace at the same time as the no-supply one`,
+          NONE,
+          (rb) => {
+            firstCall(rb).dispatchTraces.push(trace(rb, eventType, 2000));
+          },
+        ],
+      ),
+      [
+        "another job that began matching at the same time as the no-supply trace",
+        NONE,
+        (rb) => {
+          addJob(rb, "closed");
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.matching", 2000, { dispatchJobId: "job-next" }),
+          );
+        },
+      ],
+      [
+        "a delayed order released for retry but not dispatched again yet",
+        NONE,
+        (rb) => {
+          noSupply(
+            rb,
+            "no_supply",
+            "ready_for_dispatch",
+            "dispatch.no_supply_delayed",
+          );
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_resolved", 3000),
+          );
+        },
+      ],
+      [
+        "a delayed order whose retry is matching",
+        NONE,
+        (rb) => {
+          noSupply(
+            rb,
+            "no_supply",
+            "ready_for_dispatch",
+            "dispatch.no_supply_delayed",
+          );
+          addJob(rb, "matching");
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_resolved", 3000),
+            trace(rb, "dispatch.matching", 3000, { dispatchJobId: "job-next" }),
+          );
+        },
+      ],
+      [
+        "a delayed order whose retry was rejected by the driver",
+        NONE,
+        (rb) => {
+          noSupply(
+            rb,
+            "no_supply",
+            "redispatch_required",
+            "dispatch.no_supply_delayed",
+          );
+          addJob(rb, "assigned");
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_resolved", 3000),
+            trace(rb, "dispatch.matching", 3000, { dispatchJobId: "job-next" }),
+          );
+          addRejectedOffer(rb, "job-next", 4000);
+        },
+      ],
+      [
+        "a delayed order that then timed out",
+        NONE,
+        (rb) => {
+          noSupply(
+            rb,
+            "no_supply",
+            "dispatch_timeout",
+            "dispatch.no_supply_delayed",
+          );
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.timeout", 3000),
+          );
+        },
+      ],
+      [
+        "a queued reservation whose next job was rejected by the driver",
+        NONE,
+        (rb) => {
+          noSupply(rb, "queued", "redispatch_required", "dispatch.failed");
+          addJob(rb, "assigned");
+          addRejectedOffer(rb, "job-next", 3000);
+        },
+      ],
+      [
+        "a queued reservation reserved on its next job",
+        NONE,
+        (rb) => {
+          noSupply(rb, "queued", "preassigned", "dispatch.failed");
+          addJob(rb, "reserved");
+        },
+      ],
+      [
+        "an exception hold released to dispatch",
+        NONE,
+        (rb) => {
+          noSupply(rb, "failed", "ready_for_dispatch", "dispatch.failed");
+        },
+      ],
+      [
+        "a redispatch without supply whose own trace was stamped last",
+        NONE,
+        redispatchWithoutSupply,
+      ],
+      [
+        "a redispatched reservation queued again before its redispatch trace",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          const call = firstCall(rb);
+          call.dispatchTraces[0]!.eventType = "dispatch.failed";
+          call.dispatchTraces[1]!.eventType = "dispatch.failed";
+          call.dispatchJobs[1]!.status = "queued";
+          rb.scope_orders[0]!.status = "redispatch_required";
+        },
+      ],
+    ])("reports unknown for %s", async (_label, options, mutate) => {
+      await expectFirstCall(options, mutate, UNKNOWN);
+    });
+
+    // A cancelled order is never a consistent booking, but its dispatch
+    // records do not contradict each other.
+    it.concurrent.each(["no_supply", "closed"])(
+      "reports unknown for a no-supply order cancelled with its job left %s",
+      async (jobStatus) => {
+        await expectFirstCall(
+          NONE,
+          (rb) => {
+            noSupply(rb, jobStatus, "cancelled", "dispatch.no_supply_delayed");
+          },
+          UNKNOWN,
+          29,
+        );
+      },
+    );
+
+    it.concurrent.each<[string, FixtureOptions, (rb: Readback) => void]>([
+      [
+        "an assignment without a dispatch.assigned trace",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces.pop();
+        },
+      ],
+      [
+        "an assignment without a driver task",
+        {},
+        (rb) => {
+          firstCall(rb).driverTasks = [];
+        },
+      ],
+      [
+        "a driver task without an assignment",
+        {},
+        (rb) => {
+          firstCall(rb).driverTasks.push({
+            ...firstCall(rb).driverTasks[0]!,
+            taskId: "task-unlisted",
+            status: "cancelled",
+          });
+        },
+      ],
+      [
+        "a driver task that names another assignment",
+        {},
+        (rb) => {
+          firstCall(rb).driverTasks[0]!.assignmentId = "asgn-other";
+        },
+      ],
+      ...(["driverTasks", "dispatchTraces"] as const).map(
+        (list): [string, FixtureOptions, (rb: Readback) => void] => [
+          `${list} that name another job of the same order`,
+          {},
+          (rb) => {
+            const call = firstCall(rb);
+            call.dispatchJobs.push({
+              ...call.dispatchJobs[0]!,
+              dispatchJobId: "job-closed",
+              status: "closed",
+            });
+            call[list].at(-1)!.dispatchJobId = "job-closed";
+          },
+        ],
+      ),
+      [
+        "two active assignments, latest listed first",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.status = "accepted";
+          call.driverTasks[0]!.status = "accepted";
+          call.dispatchAssignments.reverse();
+        },
+      ],
+      [
+        "a dispatch.assigned trace without an assignment",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.assigned", 3500, {
+              dispatchJobId: firstCall(rb).dispatchJobs[0]!.dispatchJobId,
+              assignmentId: "asgn-unlisted",
+              taskId: "task-unlisted",
+              driverId: DRIVER_APPROVED_1,
+              vehicleId: VEHICLE_APPROVED_1,
+            }),
+          );
+        },
+      ],
+      [
+        "a duplicated dispatch.assigned trace",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces.push({
+            ...call.dispatchTraces[1]!,
+            traceId: "trc-duplicate",
+          });
+        },
+      ],
+      [
+        "a duplicated trace covering for a missing one",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchTraces[1] = {
+            ...call.dispatchTraces[2]!,
+            traceId: "trc-duplicate",
+          };
+        },
+      ],
+      ...(
+        [
+          ["dispatchJobId", null],
+          ["taskId", "task-other"],
+          ["driverId", DRIVER_APPROVED_2],
+          ["vehicleId", VEHICLE_APPROVED_2],
+        ] as const
+      ).map(
+        ([field, value]): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a dispatch.assigned trace with another ${field}`,
+          {},
+          (rb) => {
+            firstCall(rb).dispatchTraces[1]![field] = value;
+          },
+        ],
+      ),
+      [
+        "a trace that names an unlisted job",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.dispatchJobId = "job-unlisted";
+        },
+      ],
+      [
+        "a trace that belongs to another order",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.orderId = "ord-0-1";
+        },
+      ],
+      [
+        "a trace older than its order",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.createdAt = at(999);
+        },
+      ],
+      ...(
+        [
+          ["assignmentId", "asgn-other"],
+          ["taskId", "task-other"],
+          ["driverId", DRIVER_APPROVED_1],
+          ["vehicleId", VEHICLE_APPROVED_1],
+        ] as const
+      ).map(
+        ([field, value]): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a no-supply trace that carries a ${field}`,
+          NONE,
+          (rb) => {
+            firstCall(rb).dispatchTraces[0]![field] = value;
+          },
+        ],
+      ),
+      [
+        "no supply after a round 2 whose round 1 is missing",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.round = 2;
+          call.dispatchAssignments[0]!.status = "rejected";
+          call.driverTasks[0]!.status = "rejected";
+          call.dispatchJobs[0]!.status = "no_supply";
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_escalated", 4000, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+          rb.scope_orders[0]!.status = "no_supply";
+        },
+      ],
+      [
+        "a missing first round",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchAssignments[0]!.round = 2;
+        },
+      ],
+      [
+        "a gap between rounds",
+        RETRY,
+        (rb) => {
+          firstCall(rb).dispatchAssignments[1]!.round = 3;
+        },
+      ],
+      [
+        "a later round offered before an earlier one",
+        RETRY,
+        (rb) => {
+          firstCall(rb).dispatchTraces[2]!.createdAt = at(2500);
+        },
+      ],
+      [
+        "an active earlier round beside a closed later one",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.round = 2;
+          call.dispatchAssignments[1]!.round = 1;
+          call.dispatchTraces[1]!.createdAt = at(4000);
+          call.dispatchTraces[2]!.createdAt = at(3000);
+        },
+      ],
+      [
+        "a timeout trace after the active offer",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.timeout", 3001),
+          );
+        },
+      ],
+      [
+        "a no-supply trace after the active offer",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.failed", 3001, {
+              dispatchJobId: firstCall(rb).dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+        },
+      ],
+      [
+        "a completed order whose driver task is still pending",
+        {},
+        (rb) => {
+          rb.scope_orders[0]!.status = "completed";
+        },
+      ],
+      [
+        "an active assignment on a closed job",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchJobs[0]!.status = "closed";
+        },
+      ],
+      [
+        "an assigned order whose only offer was rejected",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[0]!.status = "rejected";
+          call.driverTasks[0]!.status = "rejected";
+          call.dispatchJobs[0]!.status = "matching";
+        },
+      ],
+      [
+        "an assignment in another approved scope than its order",
+        {},
+        (rb) => {
+          firstCall(rb).dispatchAssignments[0]!.resourceScopeId = SCOPE_EXTRA;
+          firstCall(rb).driverTasks[0]!.resourceScopeId = SCOPE_EXTRA;
+        },
+      ],
+      [
+        "a no-supply trace older than the last offer",
+        RETRY,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchAssignments[1]!.status = "rejected";
+          call.driverTasks[1]!.status = "rejected";
+          call.dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_escalated", 3999, {
+              dispatchJobId: call.dispatchJobs[0]!.dispatchJobId,
+              reasonCode: "no_eligible_supply",
+            }),
+          );
+          call.dispatchJobs[0]!.status = "no_supply";
+          rb.scope_orders[0]!.status = "no_supply";
+        },
+      ],
+      [
+        "a no-supply trace that names another job than the no-supply one",
+        NONE,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchJobs.push({
+            ...call.dispatchJobs[0]!,
+            dispatchJobId: "job-closed",
+            status: "closed",
+          });
+          call.dispatchTraces[0]!.dispatchJobId = "job-closed";
+        },
+      ],
+      [
+        "a no-supply trace without its job",
+        NONE,
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.dispatchJobId = null;
+        },
+      ],
+      [
+        "a no-supply result while another job is still matching",
+        NONE,
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchJobs.push({
+            ...call.dispatchJobs[0]!,
+            dispatchJobId: "job-matching",
+            status: "matching",
+          });
+        },
+      ],
+      [
+        "a second open job beside the assigned one",
+        {},
+        (rb) => {
+          const call = firstCall(rb);
+          call.dispatchJobs.push({
+            ...call.dispatchJobs[0]!,
+            dispatchJobId: "job-matching",
+            status: "matching",
+          });
+        },
+      ],
+      ...NO_SUPPLY_STATES.flatMap(([jobStatus, orderStatus, noSupplyEvent]) =>
+        SUPERSEDING_EVENTS.map(
+          (eventType): [string, FixtureOptions, (rb: Readback) => void] => [
+            `a ${eventType} trace after no supply on a job still ${jobStatus} and an order still ${orderStatus}`,
+            NONE,
+            (rb) => {
+              noSupply(rb, jobStatus, orderStatus, noSupplyEvent);
+              firstCall(rb).dispatchTraces.push(trace(rb, eventType, 3000));
+            },
+          ],
+        ),
+      ),
+      ...(["its own", "another"] as const).map(
+        (owner): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a no-supply order after ${owner} job began matching`,
+          NONE,
+          (rb) => {
+            addJob(rb, "closed");
+            firstCall(rb).dispatchTraces.push(
+              trace(rb, "dispatch.matching", 2001, {
+                dispatchJobId:
+                  owner === "another"
+                    ? "job-next"
+                    : firstCall(rb).dispatchJobs[0]!.dispatchJobId,
+              }),
+            );
+          },
+        ],
+      ),
+      [
+        "an assigned order without an offer after its no supply was resolved",
+        NONE,
+        (rb) => {
+          rb.scope_orders[0]!.status = "assigned";
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.no_supply_resolved", 3000),
+          );
+        },
+      ],
+      ...NO_SUPPLY_STATES.filter(
+        ([, orderStatus]) => orderStatus !== "redispatch_required",
+      ).map(
+        ([, orderStatus, noSupplyEvent]): [
+          string,
+          FixtureOptions,
+          (rb: Readback) => void,
+        ] => [
+          `an order still ${orderStatus} after a redispatch closed its only job`,
+          NONE,
+          (rb) => {
+            noSupply(rb, "closed", orderStatus, noSupplyEvent);
+            firstCall(rb).dispatchTraces.push(
+              trace(rb, "dispatch.redispatch_required", 3000),
+            );
+          },
+        ],
+      ),
+      [
+        "an order still delayed after its next job was offered",
+        NONE,
+        (rb) => {
+          noSupply(
+            rb,
+            "no_supply",
+            "delayed_queue",
+            "dispatch.no_supply_delayed",
+          );
+          addJob(rb, "assigned");
+          addRejectedOffer(rb, "job-next", 3000);
+        },
+      ],
+      [
+        "a dispatch_failed order after a timeout",
+        NONE,
+        (rb) => {
+          noSupply(rb, "failed", "dispatch_failed", "dispatch.failed");
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.timeout", 3000),
+          );
+        },
+      ],
+      [
+        "a job still queued after its own later offer was rejected",
+        NONE,
+        (rb) => {
+          noSupply(rb, "queued", "redispatch_required", "dispatch.failed");
+          addRejectedOffer(
+            rb,
+            firstCall(rb).dispatchJobs[0]!.dispatchJobId,
+            3000,
+          );
+        },
+      ],
+      ...(["ready_for_dispatch", "preassigned"] as const).map(
+        (orderStatus): [string, FixtureOptions, (rb: Readback) => void] => [
+          `a delayed order moved to ${orderStatus} without a trace`,
+          NONE,
+          (rb) => {
+            noSupply(
+              rb,
+              "no_supply",
+              orderStatus,
+              "dispatch.no_supply_delayed",
+            );
+          },
+        ],
+      ),
+      [
+        "a redispatch that left the earlier job open",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          firstCall(rb).dispatchJobs[0]!.status = "no_supply";
+        },
+      ],
+      [
+        "a redispatch after the no-supply job had been matching",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.matching", 2500, { dispatchJobId: "job-next" }),
+          );
+        },
+      ],
+      [
+        "a second redispatch after the no-supply job",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          firstCall(rb).dispatchTraces.push(
+            trace(rb, "dispatch.redispatch_required", 4000),
+          );
+        },
+      ],
+      [
+        "a timeout after a redispatched job found no supply",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          firstCall(rb).dispatchTraces[2]!.eventType = "dispatch.timeout";
+        },
+      ],
+      [
+        "a redispatched job whose no-supply trace does not match its order",
+        NONE,
+        (rb) => {
+          redispatchWithoutSupply(rb);
+          rb.scope_orders[0]!.status = "delayed_queue";
+        },
+      ],
+    ])("reports %s as contradictory", async (_label, options, mutate) => {
+      await expectFirstCall(options, mutate, CONTRADICTORY);
+    });
+
+    it.concurrent.each<[string, string, (rb: Readback) => void]>([
+      [
+        "schema version 1",
+        "binding_mismatch",
+        (rb) => {
+          rb.schema_version = 1;
+        },
+      ],
+      [
+        "executor receipts, which no table stores",
+        "invalid_readback",
+        (rb) => {
+          Object.assign(firstCall(rb), { executorReceipts: [] });
+        },
+      ],
+      [
+        "a dispatch job that still carries resourceScopeId",
+        "invalid_readback",
+        (rb) => {
+          firstCall(rb).dispatchJobs[0]!.resourceScopeId = SCOPE_ALLOWED;
+        },
+      ],
+      [
+        "an assignment without the round field",
+        "invalid_readback",
+        (rb) => {
+          delete firstCall(rb).dispatchAssignments[0]!.round;
+        },
+      ],
+      [
+        "round 0",
+        "invalid_readback",
+        (rb) => {
+          firstCall(rb).dispatchAssignments[0]!.round = 0;
+        },
+      ],
+      [
+        "a trace that omits an empty field instead of sending null",
+        "invalid_readback",
+        (rb) => {
+          delete firstCall(rb).dispatchTraces[0]!.reasonCode;
+        },
+      ],
+      [
+        "a repeated traceId",
+        "invalid_readback",
+        (rb) => {
+          rb.batches[0]!.calls[1]!.dispatchTraces[0]!.traceId =
+            firstCall(rb).dispatchTraces[0]!.traceId;
+        },
+      ],
+      [
+        "an unknown dispatch event type",
+        "unknown_dispatch_event_type",
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.eventType = "dispatch.offered";
+        },
+      ],
+      [
+        "an event type outside dispatch.*",
+        "unknown_dispatch_event_type",
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.eventType = "driver.rejected";
+        },
+      ],
+      [
+        "a trace newer than the readback itself",
+        "invalid_readback_window",
+        (rb) => {
+          firstCall(rb).dispatchTraces[0]!.createdAt = at(durationMs + 5001);
+        },
+      ],
+    ])("refuses %s", async (_label, reason, mutate) => {
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      mutate(rb);
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      expect(res.code).toBe(1);
+      expect(res.json.status).toBe("unverified");
+      expect(res.json.isolation_status).toBe("unverified");
+      expect(res.json.reason).toBe(reason);
+    });
+
+    it("knows every dispatch event type the dispatch writer can persist", async () => {
+      const writer = readFileSync(
+        join(
+          root,
+          "apps/api/src/modules/owned-mobility/owned-mobility.service.ts",
+        ),
+        "utf8",
+      );
+      const written = new Set(
+        [
+          ...writer.matchAll(
+            /this\.(?:buildTraceLog|appendTrace)\(\s*[^,]+,\s*"(dispatch\.[^"]+)"/g,
+          ),
+        ].map((match) => match[1]!),
+      );
+      expect(written.size).toBeGreaterThanOrEqual(9);
+      const fx = createFixture({ profiles: ["twm_llm_twm"] });
+      const rb = fx.makeReadback(fx.isolationManifest);
+      firstCall(rb).dispatchTraces.push(
+        ...[...written].map((eventType) => trace(rb, eventType, 6000)),
+      );
+      const res = await fx.runCli(fx.isolationManifest, rb);
+      // Accepted by the schema, then judged: a new writer event must be
+      // classified here before live readbacks can carry it.
+      expect(res.json.reason).toBeUndefined();
+      expect(res.json.status).toBe("inconsistent");
+    });
+  });
+
   describe("sandbox fleet isolation", () => {
     it("fails isolation for unapproved driver on an earlier rejected round without leaking driver ID", async () => {
       const fx = createFixture({
@@ -1857,7 +3060,7 @@ describe("unattended-voice-order-reconciliation", () => {
       rb.batches[0]!.calls[0]!.dispatchAssignments[0]!.driverId =
         DRIVER_UNAPPROVED;
       rb.batches[0]!.calls[0]!.driverTasks[0]!.driverId = DRIVER_UNAPPROVED;
-      rb.batches[0]!.calls[0]!.dispatchResults[0]!.driverId = DRIVER_UNAPPROVED;
+      rb.batches[0]!.calls[0]!.dispatchTraces[1]!.driverId = DRIVER_UNAPPROVED;
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
       expect(res.json.isolation_status).toBe("failed");
@@ -1874,7 +3077,7 @@ describe("unattended-voice-order-reconciliation", () => {
       rb.batches[0]!.calls[0]!.dispatchAssignments[0]!.vehicleId =
         VEHICLE_UNAPPROVED;
       rb.batches[0]!.calls[0]!.driverTasks[0]!.vehicleId = VEHICLE_UNAPPROVED;
-      rb.batches[0]!.calls[0]!.dispatchResults[0]!.vehicleId =
+      rb.batches[0]!.calls[0]!.dispatchTraces[1]!.vehicleId =
         VEHICLE_UNAPPROVED;
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
@@ -1885,17 +3088,46 @@ describe("unattended-voice-order-reconciliation", () => {
       expect(iso.unapproved_vehicle).toBeGreaterThanOrEqual(1);
     });
 
+    it.each([
+      ["driverId", DRIVER_UNAPPROVED, "unapproved_driver"],
+      ["vehicleId", VEHICLE_UNAPPROVED, "unapproved_vehicle"],
+    ] as const)(
+      "fails isolation when an unapproved %s appears only in a dispatch trace",
+      async (field, value, counter) => {
+        const fx = createFixture({ profiles: ["twm_llm_twm"] });
+        const rb = fx.makeReadback(fx.isolationManifest);
+        rb.batches[0]!.calls[0]!.dispatchTraces[1]![field] = value;
+        const res = await fx.runCli(fx.isolationManifest, rb);
+        expect(res.code).toBe(1);
+        expect(res.json.isolation_status).toBe("failed");
+        const iso = (
+          res.json.profiles as Array<{ isolation: Record<string, number> }>
+        )[0]!.isolation;
+        expect(iso).toEqual({
+          violations: 1,
+          unapproved_driver: 0,
+          unapproved_vehicle: 0,
+          unapproved_scope: 0,
+          [counter]: 1,
+        });
+        expect(res.stdout).not.toContain(value);
+      },
+    );
+
     it("fails isolation for unapproved resource scope", async () => {
       const fx = createFixture({ profiles: ["twm_llm_twm"] });
       const rb = fx.makeReadback(fx.isolationManifest);
       rb.scope_orders[0]!.resourceScopeId = SCOPE_UNAPPROVED;
-      rb.batches[0]!.calls[0]!.dispatchJobs[0]!.resourceScopeId =
-        SCOPE_UNAPPROVED;
       const res = await fx.runCli(fx.isolationManifest, rb);
       expect(res.code).toBe(1);
       expect(res.json.isolation_status).toBe("failed");
       const sc = res.json.scope_checks as Record<string, number>;
       expect(sc.scope_isolation_violations).toBe(1);
+      const iso = (
+        res.json.profiles as Array<{ isolation: Record<string, number> }>
+      )[0]!.isolation;
+      // Once for the order itself and once for the job that inherits its scope.
+      expect(iso.unapproved_scope).toBe(2);
     });
 
     it.each<
@@ -1907,10 +3139,10 @@ describe("unattended-voice-order-reconciliation", () => {
       ]
     >([
       [
-        "dispatchJobs",
+        "dispatchJobs (owning order missing from scope_orders)",
         (rb) => {
-          rb.batches[0]!.calls[0]!.dispatchJobs[0]!.resourceScopeId =
-            SCOPE_UNAPPROVED;
+          rb.batches[0]!.calls[0]!.dispatchJobs[0]!.orderId =
+            "ord-not-exported";
         },
       ],
       [
@@ -1928,7 +3160,7 @@ describe("unattended-voice-order-reconciliation", () => {
         },
       ],
     ])(
-      "fails isolation when only %s has an unapproved resourceScopeId",
+      "fails isolation when only %s lacks an approved resourceScopeId",
       async (_entity, mutate) => {
         const fx = createFixture({ profiles: ["twm_llm_twm"] });
         const rb = fx.makeReadback(fx.isolationManifest);
