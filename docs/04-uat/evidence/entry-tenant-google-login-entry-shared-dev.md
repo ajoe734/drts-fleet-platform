@@ -137,7 +137,7 @@
 
 ## 6. 登入失敗改導回說明頁後的核對方式（ENTRY-TENANT-GOOGLE-OIDC-20261005-DEV-2）
 
-本節只補充，不改寫第 1 至 5 節。原卡 `ENTRY-TENANT-GOOGLE-OIDC-20261005` 的三項真人登入驗收與未綁定帳號實測仍待驗。本卡未部署、未寄信、未使用 Google 帳號，也未在本機啟動服務、瀏覽器或 Docker。代碼與情境對照見 `docs/02-architecture/entry-tenant-google-oidc-20261005.md` 的「登入失敗改導回說明頁」。
+本節只補充，不改寫第 1 至 5 節。原卡 `ENTRY-TENANT-GOOGLE-OIDC-20261005` 的三項真人登入驗收與未綁定帳號實測仍待驗。本卡未部署、未寄信、未使用 Google 帳號，也未啟動資料庫或 Docker。畫面核對見 6.6 節。代碼與情境對照見 `docs/02-architecture/entry-tenant-google-oidc-20261005.md` 的「登入失敗改導回說明頁」。
 
 ### 6.1 工具適用版本
 
@@ -184,17 +184,17 @@
 - 受測程式：`34af3b4bf5f170656d3abe475f4d171702fe13a4`，Node `v22.23.2`，2026-12-25 在開發 VM 執行。之後的提交只改文件，候選 SHA 由 PR head 與 handoff 鎖定。
 - 紀錄放在主工作區 `.local/entry-tenant-google-oidc-20261005-dev-2/`，下表「證據」欄的檔名都在這個目錄，`final/` 是合併後的重跑。
 
-| 驗收項                                                                       | 修改位置                                                                                                        | 舊版重現 → 修正版結果                                                                                                                   | 證據                                                                                                        | 未驗項與限制                                              |
-| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 未綁定、取消、逾時、`state` 不符、服務中斷都導回失敗頁；登入發起失敗也一樣   | `packages/tenant-auth/src/route-handlers.ts` 的 `failToLogin`、`failCallback`                                   | 新測試套在舊處理程式：87 案有 66 案失敗，未綁定帳號得到 `application/json`。修正版 87 案全過，涵蓋租戶、企業派車兩個網域與 run.app 網址 | `baseline-bff.log`；`final/root-affected.json` 的 `tenant-google-bff.test.ts`                               | API 回應由測試模擬；真人登入待驗                          |
-| 失敗不發工作階段 cookie、清除狀態 cookie、不可重放，網址只帶代碼             | 同上                                                                                                            | `does not exchange the same code and state again after a failure` 與假秘密值負向測試，舊版失敗、修正版通過                              | 同上                                                                                                        | 無                                                        |
-| 兩個入口中英文說明；未知代碼顯示一般說明；不顯示網址文字；不透露帳號是否存在 | 租戶 `app/login/page.tsx`、企業派車 `enterprise-state-page.tsx` 與 `app/login/page.tsx`、兩邊 `translations.ts` | 舊版直接顯示網址文字或不顯示說明。修正版在中英文各測六個代碼、`<b>canary…</b>` 與 `constructor`                                         | `final/app-tenant-console-web.json`、`final/rerun-enterprise.json`                                          | 以元件渲染核對，本卡不啟動瀏覽器；部署版畫面由 6.3 節留證 |
-| 企業派車沒有 `error` 時畫面不變；`gates.test.ts` 通過                        | `app/auth-required/page.tsx`                                                                                    | 沒有 `error` 的 HTML 與原畫面完全相同；`gates.test.ts` 65 案全過                                                                        | `final/rerun-enterprise.json`、`final/rerun-root.json`                                                      | 無                                                        |
-| 銀行後台失敗時看得到說明，示範登入不變                                       | 銀行 `app/login/page.tsx`、`proxy.ts`                                                                           | 舊 `proxy.ts`：登出過的瀏覽器被導走，說明消失（1 案失敗）。若放寬成任何路徑都放行，4 案失敗。修正版 15 案全過，示範登入表單不變         | `proxy-mutation.log`、`final/app-bank-console-web.json`                                                     | 無                                                        |
-| 舊 JSON 路徑移除，沒有開關                                                   | `route-handlers.ts` 的登入與回呼分支                                                                            | 兩個分支已沒有 `NextResponse.json`。全庫搜尋舊訊息只剩機關與機隊自己的處理程式，本卡不改                                                | `final/old-json-search.txt`                                                                                 | 無                                                        |
-| 既有測試改檢查導回位置，仍斷言代碼與沒有工作階段                             | 本卡修改的既有測試檔                                                                                            | 沒有刪除案例，拒絕條件不變；`management-handlers`、`control-plane-web-proxy-set-cookie` 只改回應形式的斷言                              | `final/root-affected.json`                                                                                  | 無                                                        |
-| 核對工具改認導回結果，錯誤時以非零結束                                       | `verify-tenant-google-login-entry.mjs` 的 `verifyFailureRedirect`                                               | 修改前先以基準版核對共享 dev（6.2 節）。修正版對仍回 JSON、導向其他網域、發出工作階段 cookie 都以非零結束                               | `baseline-live-receipt.json`；`final/root-affected.json` 的 `entry-tenant-google-login-entry.test.ts` 27 案 | 新工具要等含本修正的版本部署後才能對共享 dev 執行         |
-| 型別檢查、eslint、prettier                                                   | 三個入口、`tenant-auth`、根目錄 `tsconfig.json` 與 `tests/`                                                     | 型別檢查與 eslint 全部退出碼 `0`。prettier 第一次因架構文件的表格未對齊而失敗，整理後全部修改檔通過；該檔舊表格只改對齊空白             | `final/summary.txt`、`final/tc-*.log`、`final/lint-*.log`、`final/eslint-*.log`、`final/prettier-final.log` | 無                                                        |
+| 驗收項                                                                       | 修改位置                                                                                                        | 舊版重現 → 修正版結果                                                                                                                   | 證據                                                                                                        | 未驗項與限制                                      |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 未綁定、取消、逾時、`state` 不符、服務中斷都導回失敗頁；登入發起失敗也一樣   | `packages/tenant-auth/src/route-handlers.ts` 的 `failToLogin`、`failCallback`                                   | 新測試套在舊處理程式：87 案有 66 案失敗，未綁定帳號得到 `application/json`。修正版 87 案全過，涵蓋租戶、企業派車兩個網域與 run.app 網址 | `baseline-bff.log`；`final/root-affected.json` 的 `tenant-google-bff.test.ts`                               | API 回應由測試模擬；真人登入待驗                  |
+| 失敗不發工作階段 cookie、清除狀態 cookie、不可重放，網址只帶代碼             | 同上                                                                                                            | `does not exchange the same code and state again after a failure` 與假秘密值負向測試，舊版失敗、修正版通過                              | 同上                                                                                                        | 無                                                |
+| 兩個入口中英文說明；未知代碼顯示一般說明；不顯示網址文字；不透露帳號是否存在 | 租戶 `app/login/page.tsx`、企業派車 `enterprise-state-page.tsx` 與 `app/login/page.tsx`、兩邊 `translations.ts` | 舊版直接顯示網址文字或不顯示說明。修正版在中英文各測六個代碼、`<b>canary…</b>` 與 `constructor`                                         | `final/app-tenant-console-web.json`、`final/rerun-enterprise.json`                                          | 瀏覽器核對見 6.6 節；部署版畫面由 6.3 節留證      |
+| 企業派車沒有 `error` 時畫面不變；`gates.test.ts` 通過                        | `app/auth-required/page.tsx`                                                                                    | 沒有 `error` 的 HTML 與原畫面完全相同；`gates.test.ts` 65 案全過                                                                        | `final/rerun-enterprise.json`、`final/rerun-root.json`                                                      | 無                                                |
+| 銀行後台失敗時看得到說明，示範登入不變                                       | 銀行 `app/login/page.tsx`、`proxy.ts`                                                                           | 舊 `proxy.ts`：登出過的瀏覽器被導走，說明消失（1 案失敗）。若放寬成任何路徑都放行，4 案失敗。修正版 15 案全過，示範登入表單不變         | `proxy-mutation.log`、`final/app-bank-console-web.json`                                                     | 無                                                |
+| 舊 JSON 路徑移除，沒有開關                                                   | `route-handlers.ts` 的登入與回呼分支                                                                            | 兩個分支已沒有 `NextResponse.json`。全庫搜尋舊訊息只剩機關與機隊自己的處理程式，本卡不改                                                | `final/old-json-search.txt`                                                                                 | 無                                                |
+| 既有測試改檢查導回位置，仍斷言代碼與沒有工作階段                             | 本卡修改的既有測試檔                                                                                            | 沒有刪除案例，拒絕條件不變；`management-handlers`、`control-plane-web-proxy-set-cookie` 只改回應形式的斷言                              | `final/root-affected.json`                                                                                  | 無                                                |
+| 核對工具改認導回結果，錯誤時以非零結束                                       | `verify-tenant-google-login-entry.mjs` 的 `verifyFailureRedirect`                                               | 修改前先以基準版核對共享 dev（6.2 節）。修正版對仍回 JSON、導向其他網域、發出工作階段 cookie 都以非零結束                               | `baseline-live-receipt.json`；`final/root-affected.json` 的 `entry-tenant-google-login-entry.test.ts` 27 案 | 新工具要等含本修正的版本部署後才能對共享 dev 執行 |
+| 型別檢查、eslint、prettier                                                   | 三個入口、`tenant-auth`、根目錄 `tsconfig.json` 與 `tests/`                                                     | 型別檢查與 eslint 全部退出碼 `0`。prettier 第一次因架構文件的表格未對齊而失敗，整理後全部修改檔通過；該檔舊表格只改對齊空白             | `final/summary.txt`、`final/tc-*.log`、`final/lint-*.log`、`final/eslint-*.log`、`final/prettier-final.log` | 無                                                |
 
 測試總數與沒有一次通過的部分：
 
@@ -207,3 +207,27 @@
 | `tests/security` 全目錄 19 檔  | 196 過、2 敗。兩案都在 `audit-log-immutability-negative.test.ts`，需要 PostgreSQL，本機沒有啟動，與本次修改無關，由 hosted CI 執行。`iam-tenant-session-revocation-e2e.test.ts` 6 案全過 |
 
 以上報告的略過數都是 `0`。hosted CI、Gemini2 獨審與合併尚未完成，本文件不宣告結案。
+
+### 6.6 開發 VM 上的瀏覽器核對
+
+元件測試看不到 proxy、middleware 與真實 cookie，所以另外以正式建置核對三個入口。工單寫的「不在本機啟動服務、瀏覽器」是已被 `AGENTS.md`（2026-12-23）取消的限制；本次啟動的程式都已停止。
+
+- 版本：三個入口的 `x-drts-candidate-sha` 都是 `c470f223121de55d4241b5b14bcb107be4acd05f`。之後的提交只改文件。
+- 環境：開發 VM、`next build` 的 standalone 伺服器（租戶經 `control-plane-web-proxy.mjs`，與 Dockerfile 相同）、無頭 Chromium、`http://localhost`。
+- 模擬範圍：API 與 Google 頁面由本機程式代替，沒有連到 Google 或共享 dev。真人登入仍待驗。
+- 結果：`2026-12-25T15:31:09Z` 完成，411 項全過，退出碼 `0`。紀錄在 `.local/entry-tenant-google-oidc-20261005-dev-2/browser/`：`result.json`（sha256 `20854f082e431de223cb21b1edc12a335016161eabecf04bb489caf11411600f`）、`scripts/run.mjs`、`shots/`。
+
+| 核對內容                                                                                | 結果                                                                                   |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| 未綁定、取消、`state` 不符、狀態 cookie 遺失、API 503、API 斷線、三種發起失敗、邀請被拒 | 三個入口都回到自己的失敗頁，網址只有 `error`，畫面是對應說明；租戶與企業派車另核對英文 |
+| 失敗後的 cookie                                                                         | 沒有工作階段、CSRF 或狀態 cookie。對照組：API 接受登入時確實會發出工作階段 cookie      |
+| 重新開啟失敗過的回呼網址                                                                | 顯示逾時說明，API 沒有再被呼叫                                                         |
+| 授權碼、`state`、邀請權杖、API 代碼與訊息                                               | 不在網址、頁面或任何請求的 `Referer`                                                   |
+| 手動輸入 `<b>…</b>`、`constructor` 與 `message`                                         | 只顯示一般說明                                                                         |
+| 沒有 `error`                                                                            | 沒有失敗說明                                                                           |
+| 銀行後台登出後再登入失敗；登出後以 `error` 開啟其他頁；示範登入                         | 看得到失敗原因；仍回登入頁；示範登入成功並清除登出標記                                 |
+| 新核對工具的三種回呼負例，對三個入口的實際回應                                          | 全部通過                                                                               |
+
+銀行登入頁的語言只看網址的 `locale`，共用處理程式不帶這個參數，所以銀行的失敗頁先顯示中文，切換語言後才是英文。
+
+前兩次執行有失敗，都是核對腳本的問題，已修正後重跑：用 `127.0.0.1` 開頁，但本機 Next 把自己的網址算成 `localhost`；以及沒有查到路徑限定為 `/api/auth` 的狀態 cookie。第二次執行另外發現租戶的 `Referrer-Policy` 與架構文件不符，已改正文件。

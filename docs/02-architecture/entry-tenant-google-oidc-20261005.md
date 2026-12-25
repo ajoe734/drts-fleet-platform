@@ -299,8 +299,10 @@ Google 登入失敗時看到回應的是人，所以登入發起與回呼的每�
 - 網址只帶上表的代碼。API 的代碼與訊息、授權碼、`state`、邀請權杖都不寫入網址。
   API 回的任何 4xx 代碼（含 `IAM_MEMBERSHIP_NOT_ACTIVE`）都換成同一個代碼，
   所以畫面不會透露帳號是否存在。API 的錯誤代碼與狀態碼沒有改。
-- 失敗回應不發工作階段或 CSRF cookie，並帶 `Cache-Control: no-store` 與
-  `Referrer-Policy: no-referrer`。回呼失敗另外清除 `drts_tenant_oidc_state`，
+- 失敗回應不發工作階段或 CSRF cookie，並帶 `Cache-Control: no-store`。企業派車與銀行另帶
+  `Referrer-Policy: no-referrer`；租戶後台的 `middleware.ts` 會把每個回應改成
+  `strict-origin-when-cross-origin`。回呼只回導向、不是頁面，瀏覽器不會把回呼網址當成
+  `Referer` 送出，三個入口都已用瀏覽器核對。回呼失敗另外清除 `drts_tenant_oidc_state`，
   同一組授權碼與 `state` 再送一次會得到 `AUTH_STATE_EXPIRED`，不會再呼叫 API。
 - 頁面只用網址的 `error` 查固定清單，查不到就顯示一般說明，不顯示網址帶入的文字。
   租戶登入頁不再讀 `message`。
