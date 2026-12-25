@@ -30,6 +30,7 @@ import {
   provisionViewer,
   selectInvoice,
   sha256,
+  tokenClaims,
   type FixtureApi,
   type SelectedInvoice,
   type ViewerDeps,
@@ -103,21 +104,9 @@ export interface AssertionSource {
   next(): Promise<string>;
 }
 
-/** Claims are recorded as observed; the API already verified the token. */
+/** Recorded as issued; an unreadable token has no claims and fails the gate. */
 export function observedSession(exportKey: string, token: string) {
-  let claims: {
-    sub?: unknown;
-    tenantId?: unknown;
-    roles?: unknown;
-    scopes?: unknown;
-  } = {};
-  try {
-    claims = JSON.parse(
-      Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
-    );
-  } catch {
-    // An unreadable token stays without claims, which the gate rejects.
-  }
+  const claims = tokenClaims(token);
   return {
     exportKey,
     observed_roles: claims.roles ?? null,
@@ -132,8 +121,10 @@ export async function mintAdminSession(
   assertions: AssertionSource,
   mask: (value: string) => void,
   onSessionIssued: (token: string) => void,
+  onStage: (stage: string) => void = () => {},
 ): Promise<string> {
   for (let attempt = 1; ; attempt++) {
+    onStage("assertion-mint");
     const assertion = await assertions.next();
     try {
       const { sessionToken } = await mintTenantAdminSession(config, {
@@ -141,6 +132,7 @@ export async function mintAdminSession(
         mask,
         readGoogleIdToken: () => assertion,
         onSessionIssued,
+        onStage,
       });
       return sessionToken;
     } catch (error) {
@@ -156,6 +148,7 @@ export interface InvoiceBootstrapDeps {
   assertions: (config: MailSessionConfig) => AssertionSource;
   observeMailbox?: ViewerDeps["observeMailbox"];
   pollReceipt?: ViewerDeps["pollReceipt"];
+  wait?: ViewerDeps["wait"];
   now?: Date;
 }
 
@@ -219,6 +212,7 @@ export async function bootstrapInvoiceMail(
     stage = "assertion-configuration";
     const assertions = deps.assertions(config);
     const admin = async (
+      name: string,
       target: MailSessionConfig,
       exportKey: string,
     ): Promise<FixtureApi> => ({
@@ -230,11 +224,15 @@ export async function bootstrapInvoiceMail(
         assertions,
         deps.mask,
         recordSession(exportKey),
+        (step) => (stage = `${name}/${step}`),
       ),
     });
 
-    stage = "primary-session";
-    const primary = await admin(config, SESSION_KEYS.primary);
+    const primary = await admin(
+      "primary-session",
+      config,
+      SESSION_KEYS.primary,
+    );
 
     stage = "recipient";
     const mailbox = deps.readMailbox(config).trim();
@@ -262,8 +260,8 @@ export async function bootstrapInvoiceMail(
     writeEvidence();
 
     if (evidence.missing_inputs.length === 0) {
-      stage = "second-tenant-session";
       const second = await admin(
+        "second-tenant-session",
         {
           ...config,
           tenantId: env.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID!.trim(),
@@ -292,6 +290,7 @@ export async function bootstrapInvoiceMail(
       onSessionIssued: recordSession(SESSION_KEYS.readOnly),
       ...(deps.observeMailbox ? { observeMailbox: deps.observeMailbox } : {}),
       ...(deps.pollReceipt ? { pollReceipt: deps.pollReceipt } : {}),
+      ...(deps.wait ? { wait: deps.wait } : {}),
     });
     evidence.viewer = {
       user_id: viewer.userId,

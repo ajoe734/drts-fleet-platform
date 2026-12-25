@@ -40,7 +40,7 @@ export const ARTIFACTS_DIR = join(".artifacts", "live-invoice-mail-acceptance");
 
 const MAX_EXISTING_DOWNLOADS = 10;
 const CLOSED_MONTHS = 12;
-const RESTORE_ATTEMPTS = 3;
+const ATTEMPTS = 3;
 
 export class InvoiceFixtureError extends Error {
   readonly code: string;
@@ -348,7 +348,7 @@ function readPrivateState<T extends { tenantId: string }>(
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
-/** Runs a restore step again after a lost response or a short API fault. */
+/** Runs a repeatable step again after a lost response or a short API fault. */
 export async function retry<T>(
   step: () => Promise<T>,
   wait = sleep,
@@ -357,7 +357,7 @@ export async function retry<T>(
     try {
       return await step();
     } catch (error) {
-      if (attempt >= RESTORE_ATTEMPTS) throw error;
+      if (attempt >= ATTEMPTS) throw error;
       await wait(attempt * 2_000);
     }
   }
@@ -585,6 +585,7 @@ export interface ViewerDeps {
   onSessionIssued: (token: string) => void;
   observeMailbox?: typeof observeMailbox;
   pollReceipt?: typeof realPollDeliveryReceipt;
+  wait?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -682,11 +683,15 @@ export async function provisionViewer(
   ).catch(() => null);
   check(accepted?.acceptance === "accepted", "viewer_invitation_not_accepted");
 
-  const login = await must(
-    api,
-    "auth/tenant/password-login",
-    "viewer_login_failed",
-    { body: { email, password, tenantId: api.tenantId }, token: null },
+  // Asked again after a lost response: only a returned token names the
+  // principal whose sessions cleanup has to verify.
+  const login = await retry(
+    () =>
+      must(api, "auth/tenant/password-login", "viewer_login_failed", {
+        body: { email, password, tenantId: api.tenantId },
+        token: null,
+      }),
+    deps.wait,
   );
   const token = login.accessToken;
   check(
@@ -721,12 +726,34 @@ export async function provisionViewer(
   };
 }
 
-/** The role comes back first: it also revokes sessions and stale invitations. */
+/** Claims are only read here; the API already verified the token it issued. */
+export function tokenClaims(token: string): Record<string, unknown> {
+  try {
+    const claims: unknown = JSON.parse(
+      Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
+    );
+    return claims && typeof claims === "object"
+      ? (claims as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The role comes back first: that also makes a pending viewer invitation
+ * unusable and lets the product revoke every session of the account.
+ *
+ * The session inventory names a principal, which cannot be derived from the
+ * user id, so it is read from this run's viewer token. Without a token there
+ * was no login to verify and `activeSessions` stays null.
+ */
 export async function restoreApproveAccount(
   api: FixtureApi,
   statePath: string,
+  viewerToken?: string,
   wait = sleep,
-): Promise<RestoreResult & { role?: string; activeSessions?: number }> {
+): Promise<RestoreResult & { role?: string; activeSessions?: number | null }> {
   if (!existsSync(statePath)) return { status: "not_changed" };
   const state = readPrivateState<ApproveState>(
     statePath,
@@ -754,38 +781,46 @@ export async function restoreApproveAccount(
       user?.userId === userId && user.roleCode === APPROVER_ROLE_CODE,
       "approve_role_not_restored",
     );
-    for (const sessionId of await activeSessions(api, userId))
-      await must(
-        api,
-        `tenant/sessions/${encodeURIComponent(sessionId)}/revoke`,
-        "approve_session_revoke_failed",
-        { body: { reason: "sr_live_invoice_mail_cleanup" } },
-      );
-    const remaining = await activeSessions(api, userId);
-    check(remaining.length === 0, "approve_sessions_still_active");
     return {
       status: "restored" as const,
       role: user.roleCode,
-      activeSessions: remaining.length,
+      activeSessions: viewerToken
+        ? await revokeViewerSessions(api, userId, viewerToken)
+        : null,
     };
   }, wait);
 }
 
-async function activeSessions(
+async function revokeViewerSessions(
   api: FixtureApi,
   userId: string,
-): Promise<string[]> {
-  const { items } = await must(
-    api,
-    "tenant/sessions",
-    "approve_sessions_unreadable",
-  );
-  check(Array.isArray(items), "approve_sessions_unreadable");
-  return items
-    .filter(
-      (session) =>
-        session?.status === "active" &&
-        [session.principalId, session.subject].includes(userId),
-    )
-    .map((session) => session.sessionId);
+  viewerToken: string,
+): Promise<number> {
+  const { sub, principalId } = tokenClaims(viewerToken);
+  check(sub === userId && principalId, "approve_sessions_unreadable");
+  const active = async (): Promise<string[]> => {
+    const { items } = await must(
+      api,
+      "tenant/sessions",
+      "approve_sessions_unreadable",
+    );
+    check(Array.isArray(items), "approve_sessions_unreadable");
+    const own = items.filter((session) => session?.principalId === principalId);
+    // Revoked sessions stay listed. An inventory without this run's login
+    // would prove nothing about it.
+    check(own.length > 0, "approve_sessions_unreadable");
+    return own
+      .filter((session) => session.status === "active")
+      .map((session) => session.sessionId);
+  };
+  for (const sessionId of await active())
+    await must(
+      api,
+      `tenant/sessions/${encodeURIComponent(sessionId)}/revoke`,
+      "approve_session_revoke_failed",
+      { body: { reason: "sr_live_invoice_mail_cleanup" } },
+    );
+  const remaining = await active();
+  check(remaining.length === 0, "approve_sessions_still_active");
+  return remaining.length;
 }

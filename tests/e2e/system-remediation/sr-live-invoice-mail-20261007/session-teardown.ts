@@ -142,6 +142,7 @@ export async function teardownInvoiceMail(
       evidence.approve_account = await restoreApproveAccount(
         api,
         approvePath,
+        env[SESSION_KEYS.readOnly],
         deps.wait,
       );
     });
