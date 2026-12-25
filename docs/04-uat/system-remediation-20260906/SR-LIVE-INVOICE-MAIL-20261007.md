@@ -474,15 +474,17 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | 與真郵件驗收不同時執行 | workflow `concurrency` | 各自的群組 → 共用 `live-mail-authorized-aliases` | `test_never_runs_beside_the_mail_acceptance` |
 | 日誌與成品不含私密值 | 全部 | 新增 | 以假的信箱、權杖、密碼與帳單設定原值檢查所有輸出與證據檔 |
 
-### 開工後發現的三個既有缺陷
+### 開工後發現的四個既有缺陷
 
-這三項在基準版就有，任何一項都會讓實測失敗。
+這四項在基準版就有，任何一項都會讓實測失敗。前三項由實作時發現，第四項由審查發現。
 
-**P1：Playwright 載入不了 spec。** spec 匯入的 `session-bootstrap.ts` 用到 `import.meta`，但根目錄的 `package.json` 不是 ES module。基準版執行 `playwright test -c playwright.live-invoice-mail.config.ts --list` 得到 `exports is not defined in ES module scope` 與 `Total: 0 tests in 0 files`。vitest 載入同一檔案不會出錯，所以原有測試沒有發現。現在 spec 只匯入不含 `import.meta` 的 `invoice-fixture.ts`，並由 `is loaded by Playwright itself` 以真正的 Playwright 載入。
+**P1：Playwright 載入不了 spec。** spec 匯入的 `session-bootstrap.ts` 用到 `import.meta`，但根目錄的 `package.json` 不是 ES module。基準版執行 `playwright test -c playwright.live-invoice-mail.config.ts --list` 得到 `exports is not defined in ES module scope` 與 `Total: 0 tests in 0 files`。vitest 載入同一檔案不會出錯，所以原有測試沒有發現。現在 spec 只匯入不含 `import.meta` 的 `invoice-fixture.ts`，並由 `starts with the workflow's own command and writes only inside the checkout` 以真正的 Playwright 載入。
 
 **P2：`afterEach((_, testInfo) => …)` 被 Playwright 拒絕。** 第一個參數必須是解構寫法。改用 `test.info()`。
 
 **P3：點擊下載後讀不到 PDF 內容。** 無介面的 Chromium 會把新分頁的 PDF 存成下載檔，`response.body()` 會失敗。改讀瀏覽器實際存下的檔案，再核對雜湊。
+
+**P4：託管環境的驗收步驟在 worker 啟動前就崩潰。** Playwright 以設定檔所在目錄解析 `outputDir`。`playwright.live-invoice-mail.config.ts` 在 repo 根目錄，`outputDir` 卻往上四層，在託管 runner 上會落到 `/home`。依 Ubuntu 預設權限，runner 帳號不能寫入該處。現在 workflow 的指令以 `--output .artifacts/live-invoice-mail-acceptance/playwright` 指定 repo 內的目錄。設定檔不在本卡的寫入範圍，所以沒有改；在本機不經 workflow 執行時，也要加上同一個 `--output`。
 
 ### 本機完整走查
 
@@ -496,9 +498,22 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 | 帳單設定是保留網域地址時強制中止 Playwright | 清理還原帳單設定與角色並撤銷所有工作階段，判定失敗 |
 | 丟失回應或擋掉請求（14 種） | 還原完成，或以固定代碼失敗 |
 
+### 審查退回後的修正（候選 `b6faf73a71211189f60039a15bb032462489cba0`）
+
+上面的走查用了另一份設定檔，它自訂了 `outputDir`，所以沒有遇到 P4。這次改從 workflow 取出驗收步驟的指令原文，在同一套本機服務重走。副本的上四層是 `/`，執行帳號不可寫入，與託管環境的條件相同。設定檔只多了接受本機自簽憑證的選項。修正版的程式版本是 `746077c15`。
+
+| 項目 | 修改位置 | 舊版 → 修正版 | 證據 | 未驗項 |
+| --- | --- | --- | --- | --- |
+| F1／P1：驗收步驟在載入測試前崩潰 | workflow 的驗收步驟 | 舊版：`EACCES: permission denied, mkdir '/.artifacts'`，exit 1，沒有 `evidence-mail.json`；清理仍還原，判定失敗。修正版：準備、驗收、清理與判定全部通過，`/.artifacts` 沒有產生 | `spec-guards.test.ts` 取 workflow 的指令，在最上層唯讀的目錄實際啟動 worker。拿掉 `--output`、指到證據目錄本身（Playwright 會先清空它）或指到 repo 外，測試都失敗。`test_mailbox_observer.py` 核對完整指令 | 沒有在 GitHub 託管 runner 上執行 |
+| 建議：收件人雜湊可被猜測比對 | `invoice-fixture.ts` 的 `recipientHmac` | 舊版是未加鹽的 SHA-256。修正版是 HMAC，金鑰是主要租戶的管理者工作階段權杖；欄位改名為 `recipient_hmac` 與 `recipientHmac` | `bootstrap.test.ts` 核對兩份證據的值。走查的五個證據檔不含信箱地址、權杖或該地址的 SHA-256 | 無 |
+
+沒有採用「加入 run ID 再雜湊」：run ID 寫在同一份證據檔裡，知道候選地址的人仍可重算比對。權杖不會寫入任何證據檔，清理後也已撤銷。
+
+上傳清單維持五個證據檔，不含 `playwright` 目錄。
+
 ### 檢查結果
 
-在本 VM 的乾淨安裝副本執行，程式版本同上。
+在本 VM 執行，程式版本是 `746077c15`。
 
 | 檢查 | 結果 |
 | --- | --- |
