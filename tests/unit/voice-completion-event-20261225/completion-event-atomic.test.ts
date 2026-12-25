@@ -539,14 +539,6 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
       }
     },
     findSessionById: vi.fn(async () => mapSession(session)),
-    findResourceScopeById: vi.fn(async () => ({
-      scopeId: DEFAULT_SCOPE_ID,
-      resourceScopeId: DEFAULT_SCOPE_ID,
-      brandId: DEFAULT_BRAND_ID,
-      version: 1,
-      status: "active",
-      runtimeMapping: {},
-    })),
     findIntentById: vi.fn(async (id: string) => {
       const i = intents.get(id);
       if (!i) return null;
@@ -809,12 +801,29 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
   };
 
   const complaints = {
-    createComplaintCase: vi.fn(async () => ({ caseNo: "CASE-ATOMIC-1" })),
-    addComplaintCaseNote: vi.fn(async (caseNo: string) => ({ caseNo })),
+    createComplaintCase: vi.fn<
+      (
+        input: unknown,
+        operationRef: string,
+        opts?: unknown,
+      ) => Promise<{ caseNo: string }>
+    >(async () => ({
+      caseNo: "CASE-ATOMIC-1",
+    })),
+    addComplaintCaseNote: vi.fn<
+      (
+        caseNo: string,
+        input: unknown,
+        operationRef: string,
+        opts?: unknown,
+      ) => Promise<{ caseNo: string }>
+    >(async (caseNo) => ({ caseNo })),
   };
 
   const paymentRefund = {
-    executeVoicePolicyRefund: vi.fn(async () => ({
+    executeVoicePolicyRefund: vi.fn<
+      (input: unknown) => Promise<{ refundId: string; amountMinor: number }>
+    >(async () => ({
       refundId: "REF-ATOMIC-1",
       amountMinor: 100,
     })),
@@ -989,6 +998,8 @@ function makeSingleEffectHarness(options: SingleEffectHarnessOptions) {
     ports,
     finalize,
     finalizeCalls,
+    complaints,
+    paymentRefund,
     events,
     receipts,
     audits,
@@ -1058,6 +1069,7 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       txPassed: true,
       inTransaction: true,
     });
+    expect(h.events[0]?.publicProjection).toEqual(retried.data);
 
     const replay = await h.confirm(evidence);
     expect(replay).toMatchObject({
@@ -1117,6 +1129,7 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       txPassed: true,
       inTransaction: true,
     });
+    expect(h.events[0]?.publicProjection).toEqual(retried.data);
 
     const replay = await h.confirm(evidence);
     expect(replay).toMatchObject({
@@ -1171,6 +1184,7 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       txPassed: true,
       inTransaction: true,
     });
+    expect(h.events[0]?.publicProjection).toEqual(retried.data);
 
     const replay = await h.confirm(evidence);
     expect(replay).toMatchObject({
@@ -1280,9 +1294,11 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       data: { effect: "cancel_booking", status: "cancelled" },
     });
     expect(h.order.status).toBe("cancelled");
-    expect(
-      h.events.filter((e) => e.eventType === "cancel_booking_completed"),
-    ).toHaveLength(1);
+    const cancelCompleted = h.events.filter(
+      (e) => e.eventType === "cancel_booking_completed",
+    );
+    expect(cancelCompleted).toHaveLength(1);
+    expect(cancelCompleted[0]?.publicProjection).toEqual(cancelOk.data);
     expect(
       recordedCalls
         .filter((c) => c.eventType === "cancel_booking_completed")
@@ -1333,6 +1349,24 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
     );
     expect(completedEvents[0]?.publicProjection).not.toHaveProperty(
       "followup_ref",
+    );
+    const rebookTrackingKeys = new Set([
+      "original_booking_ref",
+      "original_status",
+      "cancellation_operation_ref",
+      "replacement_operation_ref",
+      "replacement_status",
+      "followup_ref",
+      "followup_status",
+      "message",
+    ]);
+    const createReplyWithoutTracking = Object.fromEntries(
+      Object.entries(createOk.data).filter(
+        ([key]) => !rebookTrackingKeys.has(key),
+      ),
+    );
+    expect(completedEvents[0]?.publicProjection).toEqual(
+      createReplyWithoutTracking,
     );
     expect(
       h.events.filter((e) => e.eventType === "rebook_followup_resolved"),
@@ -1399,8 +1433,8 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
       const h = makeSingleEffectHarness({
         effect,
         payload,
-        confirmationPurpose,
-        identityGrantRef,
+        ...(confirmationPurpose === undefined ? {} : { confirmationPurpose }),
+        ...(identityGrantRef === undefined ? {} : { identityGrantRef }),
       });
       const evidence = await h.arm();
       h.setFailCompletionEvent(`${effect}_completed`);
@@ -1428,6 +1462,54 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
         txPassed: true,
         inTransaction: true,
       });
+      expect(h.events[0]?.publicProjection).toEqual(retried.data);
+
+      if (
+        effect === "create_customer_case" ||
+        effect === "submit_refund_review"
+      ) {
+        expect(h.complaints.createComplaintCase).toHaveBeenCalledTimes(2);
+        const [firstCall, retryCall] =
+          h.complaints.createComplaintCase.mock.calls;
+        expect(firstCall?.[1]).toBe(h.operationRef);
+        expect(retryCall?.[1]).toBe(firstCall?.[1]);
+        expect(firstCall?.[2]).toEqual({
+          captureAudit: true,
+          commandIdentity: {
+            scope: "voice_booking_tool",
+            key: `${h.sid}:${effect}:${h.operationRef}`,
+          },
+        });
+        expect(retryCall?.[2]).toEqual(firstCall?.[2]);
+      } else if (effect === "append_customer_case") {
+        expect(h.complaints.addComplaintCaseNote).toHaveBeenCalledTimes(2);
+        const [firstCall, retryCall] =
+          h.complaints.addComplaintCaseNote.mock.calls;
+        expect(firstCall?.[2]).toBe(h.operationRef);
+        expect(retryCall?.[2]).toBe(firstCall?.[2]);
+        expect(firstCall?.[3]).toEqual({
+          captureAudit: true,
+          commandIdentity: {
+            scope: "voice_booking_tool",
+            key: `${h.sid}:${effect}:${h.operationRef}`,
+          },
+        });
+        expect(retryCall?.[3]).toEqual(firstCall?.[3]);
+      } else if (effect === "execute_policy_refund") {
+        expect(h.paymentRefund.executeVoicePolicyRefund).toHaveBeenCalledTimes(
+          2,
+        );
+        const [firstCall, retryCall] =
+          h.paymentRefund.executeVoicePolicyRefund.mock.calls;
+        expect(firstCall?.[0]).toEqual({
+          voiceSessionId: h.sid,
+          grantRef: "grant-refund-1",
+          orderId: DEFAULT_ORDER_ID,
+          reason: "duplicate_charge",
+          policyAutoMaxMinor: 500,
+        });
+        expect(retryCall?.[0]).toEqual(firstCall?.[0]);
+      }
 
       const replay = await h.confirm(evidence);
       expect(replay).toMatchObject({
@@ -1510,6 +1592,7 @@ describe("DEV-FIX-33FB7E2AE661340F completion event atomicity (unit)", () => {
     expect(okRes.outcome).toBe("ok");
     expect(committed.events).toHaveLength(1);
     expect(committed.events[0]?.eventType).toBe("create_booking_completed");
+    expect(committed.events[0]?.publicProjection).toEqual(okRes.data);
 
     committed.setKillSwitchStopped(true);
     const replay = await committed.confirm(committedEvidence);
