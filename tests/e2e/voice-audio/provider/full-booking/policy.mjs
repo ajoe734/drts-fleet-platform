@@ -191,7 +191,8 @@ export function callCost({
 // in run 30, so a group can lose one judgment to its limit and still ask the
 // other two. All eight groups at their limit take 720 s. `endMs` counts from
 // the start of the process, so slow speech synthesis cannot push the probe past
-// the job's 900 s either. That would lose the receipt, the proof of the cost.
+// the job's own limit either. That would lose the receipt, the proof of the
+// cost.
 export const probeLimits = Object.freeze({
   judgments: 3,
   judgmentMs: 45_000,

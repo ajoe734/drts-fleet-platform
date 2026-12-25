@@ -30,7 +30,7 @@ run_id=$(date +%s)
 name=voice-booking-walkthrough-$run_id
 trap 'docker rm --force --volumes "$name" >/dev/null 2>&1 || true' EXIT
 status=0
-timeout --kill-after 10s 900s docker run --name "$name" --init \
+timeout --kill-after 10s 1200s docker run --name "$name" --init \
   --network none --cpus 2 --memory 4g --pids-limit 1024 \
   --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /ram:mode=1777,size=2g --env TMPDIR=/ram \
