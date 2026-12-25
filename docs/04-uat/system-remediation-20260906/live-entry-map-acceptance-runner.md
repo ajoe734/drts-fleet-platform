@@ -140,10 +140,13 @@ passing or falling back to a weaker check:
   evidence bundle, and exits non-zero. Revocation is attempted on success,
   failure, timeout, signal cancellation, and partial bootstrap failure, and
   forces a non-zero exit whenever revocation is not explicitly confirmed
-  (`revoked: true` and `logged_out: true`). Evidence records
-  `issued=true, revocation_confirmed=true|false` without the token, and the
-  unmodified `verify-iam-staging-live.mjs` subprocess strips `GH_TOKEN`,
-  `GITHUB_TOKEN`, and WIF token/service-account env vars. **Hard-termination
+  (`revoked: true` and `logged_out: true`). Even if a termination signal arrives
+  during logout teardown, `runEntryAcceptance` still marks the evidence bundle
+  `failed` and exits non-zero. Evidence records `issued=true` and
+  `revocation_confirmed` (`true` or `false`) without the token, and the runner
+  strips `GH_TOKEN`, `GITHUB_TOKEN`, and WIF token/service-account env vars from
+  the child environment when spawning the unmodified
+  `verify-iam-staging-live.mjs` subprocess. **Hard-termination
   limit**: `SIGKILL` or runner host loss cannot execute in-process cleanup; an
   issued `tenant_admin` token remains valid until the API's 8-hour TTL expires
   (`capOpsSessionExpiry("8h", ...)` in `auth.controller.ts`) unless superseded

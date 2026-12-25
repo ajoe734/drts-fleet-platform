@@ -496,7 +496,7 @@ export interface EntrySessionMintDeps {
   mask: (value: string) => void;
   onSessionIssued?: (token: string) => void;
   onStage?: (stage: EntrySessionStage) => void;
-  abortSignal?: AbortSignal;
+  abortSignal?: AbortSignal | undefined;
 }
 
 async function apiRequest(
@@ -505,7 +505,7 @@ async function apiRequest(
   path: string,
   init: RequestInit,
   options?: {
-    abortSignal?: AbortSignal;
+    abortSignal?: AbortSignal | undefined;
     onOkPayload?: (payload: {
       data?: Record<string, unknown>;
       token?: string;
@@ -713,7 +713,7 @@ export interface EntrySessionOutcome<T> {
 
 export interface EntrySessionOptions {
   workTimeoutMs?: number;
-  abortSignal?: AbortSignal;
+  abortSignal?: AbortSignal | undefined;
 }
 
 /**

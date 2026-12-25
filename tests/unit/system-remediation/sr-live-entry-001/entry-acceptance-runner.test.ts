@@ -1,5 +1,11 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -806,6 +812,49 @@ describe("buildVerifierEnv and runEntryAcceptance secret guard (F3 & suggestion)
       }),
     ).rejects.toThrow(/unredacted tracked secret/);
   });
+
+  it("fails closed with failed evidence when abortSignal fires during session teardown", async () => {
+    const config = validateEntryRunnerInputs(baseEnv());
+    const recorder = new UatEvidenceRecorder({
+      taskId: "sr-live-entry-001",
+      candidateSha: config.candidateSha,
+    });
+    const controller = new AbortController();
+
+    const result = await runEntryAcceptance(config, {
+      invokeVerifier: vi.fn().mockResolvedValue({
+        exitCode: 0,
+        stdout: PASSING_VERIFIER_STDOUT,
+        stderr: "",
+      }),
+      checkRoleBoundary: vi
+        .fn()
+        .mockResolvedValue(passingBoundaryResult(config.candidateSha)),
+      abortSignal: controller.signal,
+      withSession: async () => {
+        controller.abort(new Error("late SIGTERM during logout"));
+        return {
+          value: passingBoundaryResult(config.candidateSha),
+          sessionIssued: true,
+          revocationConfirmed: true,
+          timedOut: false,
+          cancelled: false,
+          workError: null,
+          revocationError: null,
+          trackedSecrets: [],
+        };
+      },
+      recorder,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.evidence.status).toBe("failed");
+    expect(
+      result.reasons.some((r) =>
+        r.includes("interrupted by termination signal"),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("entry-acceptance-runner CLI subprocess regressions (F1, F2, F3)", () => {
@@ -936,6 +985,7 @@ globalThis.fetch = async (input, init = {}) => {
     scenario: string;
     signal?: "SIGTERM" | "SIGINT";
     viaBashExec?: boolean;
+    envOverrides?: Record<string, string>;
   }) {
     const outDir = mkdtempSync(join(tempDir, `${options.scenario}-`));
     const logPath = join(outDir, "calls.jsonl");
@@ -981,6 +1031,7 @@ globalThis.fetch = async (input, init = {}) => {
       DRTS_LIVE_ENTRY_EVIDENCE_PATH: evidencePath,
       DRTS_LIVE_ENTRY_EXECUTION_LOG_PATH: execLogPath,
       NODE_OPTIONS: `--import file://${stubPath}`,
+      ...options.envOverrides,
     };
 
     const cmd = options.viaBashExec ? "bash" : tsxBin;
@@ -1043,12 +1094,19 @@ globalThis.fetch = async (input, init = {}) => {
         entry.url === "https://api.stub.example/api/auth/logout",
     ).length;
     const verifierEnv = lines.find((entry) => entry.event === "verifier-env");
-    const evidenceText = readFileSync(evidencePath, "utf-8");
-    const evidence = JSON.parse(evidenceText) as {
-      status: string;
-      consoleLogs: Array<{ message: string }>;
-    };
-    const execLogText = readFileSync(execLogPath, "utf-8");
+    const evidenceText = existsSync(evidencePath)
+      ? readFileSync(evidencePath, "utf-8")
+      : "";
+    const evidence = evidenceText
+      ? (JSON.parse(evidenceText) as {
+          status: string;
+          consoleLogs: Array<{ message: string }>;
+          errors: Array<{ message: string }>;
+        })
+      : null;
+    const execLogText = existsSync(execLogPath)
+      ? readFileSync(execLogPath, "utf-8")
+      : "";
     const nonMaskStdout = stdout
       .split("\n")
       .filter((line) => !line.startsWith("::add-mask::"))
@@ -1072,9 +1130,10 @@ globalThis.fetch = async (input, init = {}) => {
     expect(res.exitCode).toBe(0);
     expect(res.issuedCount).toBe(1);
     expect(res.logoutCount).toBe(1);
-    expect(res.evidence.status).toBe("passed");
+    expect(res.evidence).not.toBeNull();
+    expect(res.evidence!.status).toBe("passed");
     expect(
-      res.evidence.consoleLogs.some((c) =>
+      res.evidence!.consoleLogs.some((c) =>
         c.message.includes("issued=true, revocation_confirmed=true"),
       ),
     ).toBe(true);
@@ -1098,12 +1157,26 @@ globalThis.fetch = async (input, init = {}) => {
     expect(res.exitCode).toBe(1);
     expect(res.issuedCount).toBe(1);
     expect(res.logoutCount).toBe(1);
-    expect(res.evidence.status).toBe("failed");
+    expect(res.evidence).not.toBeNull();
+    expect(res.evidence!.status).toBe("failed");
     expect(
-      res.evidence.consoleLogs.some((c) =>
+      res.evidence!.consoleLogs.some((c) =>
         c.message.includes("issued=true, revocation_confirmed=false"),
       ),
     ).toBe(true);
+  }, 20_000);
+
+  it("refuses to run when GITHUB_ACTIONS is not true before invoking verifier or issuing a session", async () => {
+    const res = await runCliScenario({
+      scenario: "ok",
+      envOverrides: { GITHUB_ACTIONS: "false" },
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.issuedCount).toBe(0);
+    expect(res.logoutCount).toBe(0);
+    expect(res.verifierEnv).toBeUndefined();
+    expect(res.evidence).toBeNull();
+    expect(res.combinedVisible).toContain("GITHUB_ACTIONS=true");
   }, 20_000);
 
   it.each(["token-sha-mismatch", "token-sha-missing"])(
@@ -1113,7 +1186,8 @@ globalThis.fetch = async (input, init = {}) => {
       expect(res.exitCode).toBe(1);
       expect(res.issuedCount).toBe(1);
       expect(res.logoutCount).toBe(1);
-      expect(res.evidence.status).toBe("failed");
+      expect(res.evidence).not.toBeNull();
+      expect(res.evidence!.status).toBe("failed");
       expect(res.combinedVisible).not.toContain("FAKESESSIONSIG123");
     },
     20_000,
@@ -1133,9 +1207,18 @@ globalThis.fetch = async (input, init = {}) => {
       expect(res.exitCode).toBe(1);
       expect(res.issuedCount).toBe(1);
       expect(res.logoutCount).toBe(1);
-      expect(res.evidence.status).toBe("failed");
+      expect(res.evidence).not.toBeNull();
+      expect(res.evidence!.status).toBe("failed");
       expect(
-        res.evidence.consoleLogs.some((c) =>
+        res.evidence!.errors.some((e) =>
+          e.message.includes("interrupted by termination signal"),
+        ),
+      ).toBe(true);
+      expect(
+        res.evidence!.errors.some((e) => e.message.includes("timed out")),
+      ).toBe(false);
+      expect(
+        res.evidence!.consoleLogs.some((c) =>
           c.message.includes("issued=true, revocation_confirmed=true"),
         ),
       ).toBe(true);

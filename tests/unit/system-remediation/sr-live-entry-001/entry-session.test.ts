@@ -911,4 +911,69 @@ describe("withEntryRoleSession lifecycle", () => {
     expect(outcome.revocationConfirmed).toBe(true);
     expect(outcome.workError).toBeInstanceOf(EntrySessionTimeoutError);
   });
+
+  it("still registers and revokes the minted token when abortSignal fires during in-flight auth/token (G2)", async () => {
+    const config = validateEntrySessionInputs(baseEnv());
+    const controller = new AbortController();
+    const mintedToken = fakeJwt({ sub: "g2-token-abort" }, "g2-sig");
+    const baseFetcher = mockLifecycleFetch({ mintedToken });
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/token")) {
+        return new Promise<Response>((resolveResponse, rejectResponse) => {
+          const signal = init?.signal;
+          if (signal?.aborted) {
+            rejectResponse(signal.reason ?? new Error("aborted"));
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            rejectResponse(signal?.reason ?? new Error("aborted"));
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolveResponse(
+              jsonRes({ token: mintedToken }, { status: 200, sha: VALID_SHA }),
+            );
+          }, 15);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          queueMicrotask(() => {
+            controller.abort(
+              new EntrySessionCancelledError("SIGTERM during auth/token"),
+            );
+          });
+        });
+      }
+      return baseFetcher(input, init);
+    });
+    const work = vi.fn(async () => "should-not-run");
+
+    const outcome = await withEntryRoleSession(
+      config,
+      {
+        fetch: fetcher,
+        mask: vi.fn(),
+        assertions: () => ({ next: async () => fakeJwt({ iat: 1 }) }),
+        checkOverlap: async () => undefined,
+      },
+      work,
+      { abortSignal: controller.signal },
+    );
+
+    expect(work).not.toHaveBeenCalled();
+    expect(
+      fetcher.mock.calls.some(([u]) => String(u).endsWith("/api/auth/session")),
+    ).toBe(false);
+    expect(outcome.cancelled).toBe(true);
+    expect(outcome.sessionIssued).toBe(true);
+    expect(outcome.revocationConfirmed).toBe(true);
+    expect(outcome.workError).toBeInstanceOf(EntrySessionCancelledError);
+    const logoutCall = fetcher.mock.calls.find(([u]) =>
+      String(u).endsWith("/api/auth/logout"),
+    );
+    expect(logoutCall).toBeDefined();
+    expect(new Headers(logoutCall?.[1]?.headers).get("authorization")).toBe(
+      `Bearer ${mintedToken}`,
+    );
+  });
 });

@@ -524,7 +524,7 @@ export interface EntryRunnerDeps {
   checkRoleBoundary: RoleBoundaryChecker;
   withSession: EntrySessionExecutor;
   recorder: UatEvidenceRecorder;
-  abortSignal?: AbortSignal;
+  abortSignal?: AbortSignal | undefined;
 }
 
 export interface EntryRunnerResult {
@@ -747,6 +747,16 @@ export async function runEntryAcceptance(
   if (sessionOutcome.sessionIssued && !sessionOutcome.revocationConfirmed) {
     reasons.push(
       "Short-lived entry session revocation was not confirmed; failing closed.",
+    );
+  }
+
+  if (
+    deps.abortSignal?.aborted &&
+    !sessionOutcome.cancelled &&
+    !reasons.some((r) => r.includes("interrupted by termination signal"))
+  ) {
+    reasons.push(
+      "Short-lived entry acceptance interrupted by termination signal; failing closed.",
     );
   }
 
