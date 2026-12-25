@@ -10535,3 +10535,144 @@ describe("owned travel canonical waypoint visits", () => {
     expect(result.data.waypoints[1]?.arrivedAt).toBe(arrive(1, 4).arrivedAt);
   });
 });
+
+describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_taxi vs multi_taxi_direct and enterprise_dispatch", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeScheduledOrderFixture(overrides: Partial<OwnedOrderRecord>) {
+    const startMs = Date.now() + 10 * 60_000;
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(startMs + 30 * 60_000).toISOString();
+    return {
+      ...buildOrderFixture({
+        orderId: `ord-win-${Math.random().toString(36).slice(2)}`,
+        orderSource: "phone",
+        dispatchSemantics: "reservation",
+        timingMode: "scheduled",
+        businessDispatchSubtype: null,
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_reservation",
+        reservationWindowStart: startIso,
+        reservationWindowEnd: endIso,
+        reservationHoldStatus: "requested",
+        reservationHoldId: "hold-win-test",
+        reservationHoldExpiresAt: endIso,
+        recordingId: "rec-win-test",
+        complianceFlags: ["recording_bound"],
+        status: "ready_for_dispatch",
+      }),
+      ...overrides,
+    } as OwnedOrderRecord;
+  }
+
+  it("escalates ordinary_taxi taxi_reservation at <= 30m and keeps multi_taxi_direct in redispatch_queue", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const ordinaryInside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-inside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    const ordinaryExact = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-exact",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 30 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 60 * 60_000,
+      ).toISOString(),
+    });
+    const ordinaryOutside = makeScheduledOrderFixture({
+      orderId: "ord-ordinary-outside",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      reservationWindowStart: new Date(
+        baseNow.getTime() + 45 * 60_000,
+      ).toISOString(),
+      reservationWindowEnd: new Date(
+        baseNow.getTime() + 75 * 60_000,
+      ).toISOString(),
+    });
+    const multiTaxiInside = makeScheduledOrderFixture({
+      orderId: "ord-multi-inside",
+      runtimeProfileCode: "multi_taxi_direct",
+      serviceProductCode: "taxi_reservation",
+      operatingAuthorizationId: "auth-multi-test",
+    });
+    const enterpriseInside = makeScheduledOrderFixture({
+      orderId: "ord-enterprise-inside",
+      orderSource: "portal",
+      serviceBucket: "business_dispatch",
+      runtimeProfileCode: "business_dispatch",
+      serviceProductCode: "enterprise_dispatch",
+      businessDispatchSubtype: "enterprise_dispatch",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [
+      ordinaryInside,
+      ordinaryExact,
+      ordinaryOutside,
+      multiTaxiInside,
+      enterpriseInside,
+    ];
+
+    try {
+      await service.dispatchOrder(ordinaryInside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryExact.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryExact.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      await service.dispatchOrder(ordinaryOutside.orderId, { mode: "auto" });
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(multiTaxiInside.orderId, { mode: "auto" });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+
+      await service.dispatchOrder(enterpriseInside.orderId, { mode: "auto" });
+      expect(service.getOrder(enterpriseInside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      // Advance so ordinaryOutside is 20m before pickup; multiTaxiInside stays unescalated.
+      vi.setSystemTime(baseNow.getTime() + 25 * 60_000);
+      const sweep = await service.runDispatchSchedulerSweep();
+      expect(sweep.reservationHoldEscalations).toBe(1);
+      expect(service.getOrder(ordinaryOutside.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+        exceptionHold: expect.objectContaining({
+          reasonCode: "confirmation_window_expired",
+        }),
+      });
+      expect(service.getOrder(multiTaxiInside.orderId)).toMatchObject({
+        status: "redispatch_required",
+        reservationHoldStatus: "redispatch_queue",
+        exceptionHold: null,
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
+});

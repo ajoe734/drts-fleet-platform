@@ -9,28 +9,17 @@
  *
  * Also verifies:
  *   - Confirmation retry idempotency (1 order row, 1 reservationHoldId)
- *   - No-supply before confirmation window (`redispatch_queue`)
+ *   - Supply assignment (`released`) with `taxi_reservation` enabled and default rejection when disabled
+ *   - No-supply before confirmation window (`redispatch_queue`), at/inside 30m window (`exception_hold`)
+ *   - Scheduler sweep escalates `redispatch_queue` -> `exception_hold` once only
  *   - Cancellation (`released`) and refusal of subsequent dispatch
  *   - Dispatched/underway order timing change never reverts hold status to `requested`
- *   - `RESERVATION_HOLD_VALID_TRANSITIONS` unchanged
+ *   - `RESERVATION_HOLD_VALID_TRANSITIONS` matches origin/dev (including `a83b829c`)
  *
  * External boundaries mocked (per AI_COLLABORATION_GUIDE.md §0.7):
  *   - Supply lookup in `RegulatoryRegistryService` (synthetic candidate or empty list)
  *   - Geo service-area evaluator (deterministic serviceable result via W7 harness)
  *   - Telephony / readback audio playback (synthetic caller evidence via `captureR03CallerEvidence`)
- *
- * Note: Two parts of Acceptance #6 are blocked by
- * `apps/api/src/modules/owned-mobility/owned-mobility.service.ts` (outside this
- * task's `write_scopes` and owned by `DEV-FIX-42B616105B5429B3` / PR #4594):
- *   1. `assertQualifiedVoiceDispatch` (lines 15166-15248) hardcodes
- *      `dispatchSemantics === "realtime"` and `"taxi_realtime"`, rejecting
- *      voice-qualified `taxi_reservation` candidates and assignments.
- *   2. `isWithinConfirmationWindow` (lines 14470-14484) returns `false` when
- *      `!order.businessDispatchSubtype`, so phone `taxi_reservation` orders
- *      never enter `exception_hold` inside the confirmation window.
- * Both are reproduced in
- * `.local/dev-fix-2f622f45761aa8de/owned-mobility-blockers-repro.jsonl` so the
- * VOICE-R03 no-skip CI gate stays truthful.
  *
  * Requires explicit `UV_BOOKING_TEST_DATABASE_URL` (never falls back to
  * `DATABASE_URL`).
@@ -44,11 +33,17 @@ import {
   type OwnedOrderRecord,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityTaskEventsService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
+import { prepareVoiceOrder } from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
+import { EligibilityContextResolver } from "../../../apps/api/src/modules/vehicle-eligibility/eligibility-context-resolver.service";
+import { RuntimeEligibilityEvaluator } from "../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service";
+import { VehicleEligibilityService } from "../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service";
 import { buildVoiceBookingResultSmsBody } from "../../../apps/api/src/modules/voice-booking/voice-booking-result-sms";
 import { captureR03CallerEvidence } from "../../unit/voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 import { createRebookLeg } from "./w7-rebook/caller-leg";
@@ -91,6 +86,300 @@ describe.skipIf(!connectionString)(
     afterAll(async () => {
       await h?.close();
     }, 30_000);
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function makeQualifiedDispatchInstance(
+      orderId: string,
+      supply: Candidate[],
+      options: { enableTaxiReservation: boolean },
+    ) {
+      const nowIso = new Date().toISOString();
+      const repo = new OwnedMobilityRepository(h.database);
+      const auditService = new AuditNotificationService();
+      const serviceProductService = new ServiceProductService(
+        auditService,
+        undefined,
+      );
+      serviceProductService.upsertRuntimeProfilePolicy({
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        active: true,
+        effectiveFrom: "2026-01-01T00:00:00.000Z",
+        effectiveUntil: null,
+      });
+      if (options.enableTaxiReservation) {
+        serviceProductService.createServiceProduct({
+          serviceProductId: "seed-taxi-reservation",
+          serviceProductType: "taxi_reservation",
+          displayName: "Taxi Reservation",
+          timing: "reservation",
+          active: true,
+          allowedLicenseTypes: ["taxi", "multi_purpose_taxi"],
+          meterRequired: true,
+          fixedFareAllowed: false,
+          defaultBillingMode: "meter",
+          defaultProofRequirements: [],
+        });
+        serviceProductService.upsertRuntimeProfilePolicy({
+          runtimeProfileCode: "ordinary_taxi",
+          serviceProductCode: "taxi_reservation",
+          active: true,
+          effectiveFrom: "2026-01-01T00:00:00.000Z",
+          effectiveUntil: null,
+        });
+      }
+      const drivers = supply.map((c) => ({
+        driverId: c.driverId,
+        name: "PG Qualified Driver",
+        supportedServiceBuckets: c.serviceBuckets,
+        workState: "available",
+        licensesValid: true,
+        lifecycleStatus: "active",
+        eligibilityBlockedReasons: [],
+        dispatchEligible: true,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: nowIso,
+        activatedAt: "2026-01-01T00:00:00.000Z",
+        suspendedAt: null,
+        retiredAt: null,
+        profileUpdatedAt: "2026-01-01T00:00:00.000Z",
+        deviceBindings: [],
+      }));
+      const vehicles = supply.map((c) => ({
+        vehicleId: c.vehicleId,
+        plateNo: "TPG-0001",
+        licenseType: "multi_purpose_taxi" as const,
+        operatingArea: c.operatingArea,
+        supportedServiceBuckets: c.serviceBuckets,
+        dispatchableFlag: true,
+        exclusivityApproved: true,
+        insuranceStatus: "valid",
+        updatedAt: nowIso,
+        supplyLifecycle: {
+          contract: {
+            contractId: `c-${c.vehicleId}`,
+            lifecycleStatus: "active",
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: null,
+            updatedAt: nowIso,
+          },
+          insurance: {
+            policyId: `p-${c.vehicleId}`,
+            lifecycleStatus: "active",
+            startAt: "2026-01-01T00:00:00.000Z",
+            endAt: null,
+            updatedAt: nowIso,
+          },
+          exclusivity: {
+            lifecycleStatus: "approved",
+            declarationStatus: "submitted",
+            declarationFileId: `d-${c.vehicleId}`,
+            reviewStatus: "approved",
+            providerName: "DRTS",
+            effectiveStart: "2026-01-01T00:00:00.000Z",
+            effectiveEnd: null,
+            reviewedAt: nowIso,
+            updatedAt: nowIso,
+          },
+          dispatch: {
+            eligible: true,
+            blockedReasons: [],
+            evaluatedAt: nowIso,
+          },
+          offboarding: {
+            status: "none",
+            reason: null,
+            requestedAt: null,
+            effectiveAt: null,
+            completedAt: null,
+            requestedBy: null,
+            debrandingRequired: false,
+            debrandingStatus: "not_required",
+            debrandingDueAt: null,
+            debrandingCompletedAt: null,
+            debrandingTicketId: null,
+            notes: null,
+          },
+          lastTrace: null,
+        },
+      }));
+      const locations = supply.map((c) => ({
+        driverId: c.driverId,
+        lat: 25.055,
+        lng: 121.525,
+        accuracyM: 15,
+        recordedAt: nowIso,
+        updatedAt: nowIso,
+      }));
+      const registry = {
+        prepareMatchingSuppressions: () => undefined,
+        assertCurrentMatchingSuppressionClear: () => undefined,
+        hasActiveMatchingSuppression: () => false,
+        getEligibleCandidates: () =>
+          supply.map((c, idx) => ({
+            ...c,
+            currentLocation: locations[idx]!,
+          })),
+        getVehicleDispatchability: () => true,
+        getDriverAvailability: () => true,
+        getVehicleLicenseType: (id: string) =>
+          vehicles.find((v) => v.vehicleId === id)?.licenseType ?? null,
+        getVehiclePassengerDisclosureProfile: () => null,
+        getDriverPublicRegistrationCredential: () => null,
+        listVehicles: () => vehicles,
+        listDrivers: () => drivers,
+        listLatestDriverLocations: () => locations,
+      };
+      const vehicleEligibilityService = new VehicleEligibilityService(
+        registry as never,
+        auditService,
+        undefined,
+        serviceProductService,
+      );
+      if (options.enableTaxiReservation) {
+        vehicleEligibilityService.updateMatrix(
+          {
+            items: vehicleEligibilityService.listMatrix().map((item) =>
+              item.licenseType === "multi_purpose_taxi"
+                ? {
+                    ...item,
+                    supportedProducts: [
+                      ...item.supportedProducts,
+                      "taxi_reservation",
+                    ],
+                  }
+                : item,
+            ),
+          },
+          { actorId: "admin-pg-test", actorType: "platform_admin" },
+        );
+      }
+      const contextResolver = new EligibilityContextResolver(
+        registry as never,
+        serviceProductService,
+        vehicleEligibilityService,
+      );
+      const runtimeEligibilityEvaluator = new RuntimeEligibilityEvaluator(
+        contextResolver,
+        auditService,
+        undefined,
+      );
+      const serviceAreaService = new ServiceAreaService(undefined, auditService);
+      const service = new OwnedMobilityService(
+        registry as never,
+        auditService,
+        {
+          registerRecordingAttachmentListener: () => undefined,
+          registerRecordingStateChangeListener: () => undefined,
+        } as never,
+        new OwnedMobilityTaskEventsService(new EventEmitter() as never),
+        undefined,
+        repo,
+        undefined,
+        vehicleEligibilityService,
+        serviceProductService,
+        undefined,
+        runtimeEligibilityEvaluator,
+        undefined,
+        undefined,
+        serviceAreaService,
+      );
+      await service.prepareOrderAction({ orderId });
+      return service;
+    }
+
+    async function persistPreparedScheduledOrder(
+      session: SeededSession,
+      requestedAtIso: string,
+      tag: string,
+    ) {
+      const nowIso = new Date().toISOString();
+      const prepared = prepareVoiceOrder({
+        commandId: randomUUID(),
+        callId: session.callId,
+        intentId: randomUUID(),
+        resourceScopeId: session.scopeId,
+        confirmationId: randomUUID(),
+        recordingId: randomUUID(),
+        checkpointId: randomUUID(),
+        actorId: "actor_pg_hold",
+        snapshotHash: `hash_${tag}_${randomUUID().slice(0, 8)}`,
+        snapshot: {
+          bookingQualification: {
+            resourceScopeId: session.scopeId,
+            scopeVersion: 1,
+            runtimeProfileCode: "ordinary_taxi",
+            serviceProductCode: "taxi_reservation",
+            requestedAt: requestedAtIso,
+            timeZone: "Asia/Taipei",
+            timingMode: "scheduled",
+            pickup: {
+              address: {
+                address: "台北市中山區測試上車點",
+                lat: 25.055,
+                lng: 121.525,
+              },
+            } as NonNullable<OwnedOrderRecord["bookingQualification"]>["pickup"],
+            dropoff: {
+              address: {
+                address: "台北市信義區市府路1號",
+                lat: 25.0375,
+                lng: 121.5637,
+              },
+            } as NonNullable<OwnedOrderRecord["bookingQualification"]>["dropoff"],
+            serviceArea: {
+              decision: "serviceable",
+              serviceProductType: "taxi_reservation",
+              evaluatedAt: nowIso,
+              stops: [
+                {
+                  kind: "pickup",
+                  location: { lat: 25.055, lng: 121.525 },
+                  serviceAreaCodes: ["TAIPEI_CORE"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["service_area:TAIPEI_CORE:v1"],
+                  decision: "serviceable",
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+                {
+                  kind: "dropoff",
+                  location: { lat: 25.0375, lng: 121.5637 },
+                  serviceAreaCodes: ["TAIPEI_CORE"],
+                  policyCodes: [],
+                  geometryVersionRefs: ["service_area:TAIPEI_CORE:v1"],
+                  decision: "serviceable",
+                  reasonCodes: [],
+                  reasonMessages: [],
+                },
+              ],
+              serviceAreaCodes: ["TAIPEI_CORE"],
+              geometryVersionRefs: ["service_area:TAIPEI_CORE:v1"],
+              reasonCodes: [],
+              reasonMessages: [],
+            } as NonNullable<OwnedOrderRecord["bookingQualification"]>["serviceArea"],
+            validatedAt: nowIso,
+            validUntil: new Date(Date.now() + 180_000).toISOString(),
+          },
+          bookingRequirements: {
+            passengerCount: 1,
+            luggageCount: 0,
+            luggageSize: "standard",
+            requiredCapabilities: [],
+            bookerContact: { name: "Voice Caller", phone: "0912345678" },
+            passengerContact: { name: "Voice Caller", phone: "0912345678" },
+            driverContactRole: "passenger",
+            policyVersion: "scope-v1",
+            validationReference: `prop_${tag}`,
+          },
+        },
+      });
+      await h.ownedMobility.createVoiceOrder(prepared, `pg-seed-${tag}`);
+      return prepared.orderId;
+    }
 
     async function makeDispatchInstance(orderId: string, supply: Candidate[]) {
       const repo = new OwnedMobilityRepository(h.database);
@@ -292,11 +581,11 @@ describe.skipIf(!connectionString)(
       return { orderId, proposalRef, answer, stops, taskRef };
     }
 
-    it("keeps RESERVATION_HOLD_VALID_TRANSITIONS unchanged", () => {
+    it("keeps RESERVATION_HOLD_VALID_TRANSITIONS matching origin/dev (including a83b829c)", () => {
       expect(RESERVATION_HOLD_VALID_TRANSITIONS).toEqual({
         none: ["requested"],
         requested: ["released", "redispatch_queue", "exception_hold"],
-        released: [],
+        released: ["redispatch_queue", "exception_hold"],
         redispatch_queue: ["requested", "released", "exception_hold"],
         exception_hold: ["requested", "released"],
       });
@@ -897,6 +1186,148 @@ describe.skipIf(!connectionString)(
         );
       } finally {
         await leg.close();
+      }
+    });
+
+    it("assigns eligible supply on PostgreSQL when taxi_reservation is enabled and releases hold; rejects when default inactive", async () => {
+      const candidate: Candidate = {
+        driverId: `drv-pg-ok-${randomUUID().slice(0, 8)}`,
+        vehicleId: `veh-pg-ok-${randomUUID().slice(0, 8)}`,
+        etaMinutes: 5,
+        operatingArea: "taipei",
+        serviceBuckets: ["standard_taxi"],
+      };
+
+      const enabledSession = await h.seedSession();
+      const pickupEnabled = new Date(Date.now() + 2 * 3600_000).toISOString();
+      const enabledOrderId = await persistPreparedScheduledOrder(
+        enabledSession,
+        pickupEnabled,
+        "assign_ok",
+      );
+      const enabledSvc = await makeQualifiedDispatchInstance(
+        enabledOrderId,
+        [candidate],
+        { enableTaxiReservation: true },
+      );
+      try {
+        const result = await enabledSvc.executeAutoDispatch(enabledOrderId);
+        expect(result.status).toBe("offered");
+        expect(result.driverId).toBe(candidate.driverId);
+        const persisted = await readRawOrder(enabledOrderId);
+        expect(persisted.status).toBe("assigned");
+        expect(persisted.reservationHoldStatus).toBe("released");
+      } finally {
+        await enabledSvc.onModuleDestroy();
+      }
+
+      const disabledSession = await h.seedSession();
+      const pickupDisabled = new Date(Date.now() + 2 * 3600_000).toISOString();
+      const disabledOrderId = await persistPreparedScheduledOrder(
+        disabledSession,
+        pickupDisabled,
+        "assign_off",
+      );
+      const disabledSvc = await makeQualifiedDispatchInstance(
+        disabledOrderId,
+        [candidate],
+        { enableTaxiReservation: false },
+      );
+      try {
+        await expect(
+          disabledSvc.executeAutoDispatch(disabledOrderId),
+        ).rejects.toMatchObject({ code: "SERVICE_PRODUCT_INACTIVE" });
+        const persisted = await readRawOrder(disabledOrderId);
+        expect(persisted.status).toBe("ready_for_dispatch");
+        expect(persisted.reservationHoldStatus).toBe("requested");
+      } finally {
+        await disabledSvc.onModuleDestroy();
+      }
+    });
+
+    it("persists 30-minute confirmation window boundary outcomes and escalates redispatch_queue once via scheduler sweep on PostgreSQL", async () => {
+      const baseNow = new Date("2026-12-26T08:00:00.000Z");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(baseNow);
+
+      const outSession = await h.seedSession();
+      const outPickup = new Date(
+        baseNow.getTime() + 30 * 60_000 + 1_000,
+      ).toISOString();
+      const outOrderId = await persistPreparedScheduledOrder(
+        outSession,
+        outPickup,
+        "win_out",
+      );
+      const exactSession = await h.seedSession();
+      const exactPickup = new Date(baseNow.getTime() + 30 * 60_000).toISOString();
+      const exactOrderId = await persistPreparedScheduledOrder(
+        exactSession,
+        exactPickup,
+        "win_exact",
+      );
+      const inSession = await h.seedSession();
+      const inPickup = new Date(baseNow.getTime() + 10 * 60_000).toISOString();
+      const inOrderId = await persistPreparedScheduledOrder(
+        inSession,
+        inPickup,
+        "win_in",
+      );
+
+      const svc = await makeQualifiedDispatchInstance(outOrderId, [], {
+        enableTaxiReservation: true,
+      });
+      try {
+        await svc.prepareOrderAction({ orderId: exactOrderId });
+        await svc.prepareOrderAction({ orderId: inOrderId });
+
+        await svc.executeAutoDispatch(outOrderId);
+        expect(await readRawOrder(outOrderId)).toMatchObject({
+          status: "redispatch_required",
+          reservationHoldStatus: "redispatch_queue",
+          exceptionHold: null,
+        });
+
+        await svc.executeAutoDispatch(exactOrderId);
+        expect(await readRawOrder(exactOrderId)).toMatchObject({
+          status: "exception_hold",
+          reservationHoldStatus: "exception_hold",
+          exceptionHold: expect.objectContaining({
+            reasonCode: "no_eligible_supply",
+          }),
+        });
+
+        await svc.executeAutoDispatch(inOrderId);
+        expect(await readRawOrder(inOrderId)).toMatchObject({
+          status: "exception_hold",
+          reservationHoldStatus: "exception_hold",
+          exceptionHold: expect.objectContaining({
+            reasonCode: "no_eligible_supply",
+          }),
+        });
+
+        // Advance clock to exact 30m before `outPickup` -> escalate once only
+        vi.setSystemTime(Date.parse(outPickup) - 30 * 60_000);
+        const sweep1 = await svc.runDispatchSchedulerSweep();
+        expect(sweep1.reservationHoldEscalations).toBe(1);
+        expect(sweep1.failures).toBe(0);
+        const afterSweep1 = await readRawOrder(outOrderId);
+        expect(afterSweep1).toMatchObject({
+          status: "exception_hold",
+          reservationHoldStatus: "exception_hold",
+          exceptionHold: expect.objectContaining({
+            reasonCode: "confirmation_window_expired",
+          }),
+        });
+
+        const sweep2 = await svc.runDispatchSchedulerSweep();
+        expect(sweep2.reservationHoldEscalations).toBe(0);
+        expect(sweep2.failures).toBe(0);
+        const afterSweep2 = await readRawOrder(outOrderId);
+        expect(afterSweep2.exceptionHold).toEqual(afterSweep1.exceptionHold);
+      } finally {
+        await svc.onModuleDestroy();
+        vi.useRealTimers();
       }
     });
   },
