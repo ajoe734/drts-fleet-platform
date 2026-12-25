@@ -38,13 +38,18 @@ type Step = {
 type Case = { file: string; fullName: string; status: string };
 
 const repoRoot = path.resolve(__dirname, "../../../..");
-const { on: triggers, jobs } = load(
+const {
+  on: triggers,
+  concurrency,
+  jobs,
+} = load(
   readFileSync(
     path.join(repoRoot, ".github/workflows/live-document-acceptance.yml"),
     "utf8",
   ),
 ) as {
   on: { workflow_dispatch: { inputs: Record<string, unknown> } };
+  concurrency: { group: string; "cancel-in-progress": boolean };
   jobs: {
     acceptance: {
       "timeout-minutes": number;
@@ -408,6 +413,16 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
           "tenant-session.json",
         ])
           writeFileSync(path.join(dir, name), JSON.stringify({ note: leak }));
+        const secondTenantDir = path.join(
+          root,
+          ".artifacts/shared-dev-second-tenant",
+        );
+        mkdirSync(secondTenantDir, { recursive: true });
+        for (const name of ["receipt.json", "cleanup.json"])
+          writeFileSync(
+            path.join(secondTenantDir, name),
+            JSON.stringify({ cleanup: { confirmed: true } }),
+          );
         const status = steps.find((step) => step.name === "Record run status")!;
         const result = spawnSync("bash", ["-e", "-c", status.run!], {
           cwd: root,
@@ -418,6 +433,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4: document samples in the workfl
             GATE_OUTCOME: "success",
             TENANT_SESSION_OUTCOME: "success",
             TENANT_SESSION_REVOKE_OUTCOME: "success",
+            SECOND_TENANT_CLEANUP_OUTCOME: "success",
             LIVE_TARGET_SUPPLIED: "true",
             SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH: invoice,
             SR_LIVE_DOC_LIVE_PLACARD_PATH: placard,
@@ -724,6 +740,21 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
             JSON.stringify(receipt),
           );
         }
+        if (
+          outcomes.LIVE_TARGET_SUPPLIED === "true" &&
+          outcomes.VALIDATE_INPUTS_OUTCOME !== "failure"
+        ) {
+          const secondTenantDir = path.join(
+            root,
+            ".artifacts/shared-dev-second-tenant",
+          );
+          mkdirSync(secondTenantDir, { recursive: true });
+          for (const name of ["receipt.json", "cleanup.json"])
+            writeFileSync(
+              path.join(secondTenantDir, name),
+              JSON.stringify({ cleanup: { confirmed: true } }),
+            );
+        }
         const result = runStepScript(
           "Record run status",
           {
@@ -732,6 +763,11 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
             GATE_OUTCOME: "success",
             TENANT_SESSION_OUTCOME: "skipped",
             TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+            SECOND_TENANT_CLEANUP_OUTCOME:
+              outcomes.LIVE_TARGET_SUPPLIED === "true" &&
+              outcomes.VALIDATE_INPUTS_OUTCOME !== "failure"
+                ? "success"
+                : "skipped",
             SHARED_DEV_ROUNDTRIP_ENABLED: "false",
             SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
             SHARED_DEV_BANK_CHECK_ENABLED: "true",
@@ -830,7 +866,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5: shared-dev bank check in the w
 
 describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs from reviewed tool version", () => {
   const EXPECTED_REF_EXPR =
-    "${{ github.event.inputs.shared_dev_bank_check_origin != '' && github.sha || github.event.inputs.candidate_sha || github.sha }}";
+    "${{ (github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '') && github.sha || github.event.inputs.candidate_sha || github.sha }}";
   const BANK_CHECK_SCRIPT =
     "tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs";
   const VERIFY_ARTIFACT_PATH =
@@ -942,6 +978,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
   function resolveCheckoutRef(
     refExpr: string,
     values: {
+      liveTargetOrigin?: string;
       sharedDevBankCheckOrigin: string;
       candidateSha: string;
       githubSha: string;
@@ -951,41 +988,26 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
       .trim()
       .replace(/^\$\{\{\s*/, "")
       .replace(/\s*\}\}$/, "");
-    const lookup = (token: string): string => {
-      switch (token.trim()) {
-        case "github.event.inputs.shared_dev_bank_check_origin":
-          return values.sharedDevBankCheckOrigin;
-        case "github.event.inputs.candidate_sha":
-          return values.candidateSha;
-        case "github.sha":
-          return values.githubSha;
-        default:
-          throw new Error(`Unsupported token in checkout ref: ${token}`);
-      }
-    };
-
-    for (const branch of inner.split("||")) {
-      const parts = branch
-        .trim()
-        .split("&&")
-        .map((part) => part.trim());
-      if (parts.length === 1) {
-        const value = lookup(parts[0]!);
-        if (value) return value;
-      } else if (parts.length === 2) {
-        const match = /^(.+?)\s*!=\s*''$/.exec(parts[0]!);
-        if (!match) {
-          throw new Error(`Unsupported guard in checkout ref: ${parts[0]}`);
-        }
-        if (lookup(match[1]!) !== "") {
-          const value = lookup(parts[1]!);
-          if (value) return value;
-        }
-      } else {
-        throw new Error(`Unsupported branch in checkout ref: ${branch}`);
-      }
-    }
-    return "";
+    const expr = new Function("github", `return ${inner};`) as (github: {
+      sha: string;
+      event: {
+        inputs: {
+          live_target_origin: string;
+          shared_dev_bank_check_origin: string;
+          candidate_sha: string;
+        };
+      };
+    }) => string;
+    return expr({
+      sha: values.githubSha,
+      event: {
+        inputs: {
+          live_target_origin: values.liveTargetOrigin ?? "",
+          shared_dev_bank_check_origin: values.sharedDevBankCheckOrigin,
+          candidate_sha: values.candidateSha,
+        },
+      },
+    });
   }
 
   function runVerifyCheckout(cwd: string, env: Record<string, string>) {
@@ -1006,6 +1028,10 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
     cwd: string,
     env: Record<string, string>,
     receipt?: Record<string, unknown>,
+    secondTenant?: {
+      receipt?: Record<string, unknown>;
+      cleanup?: Record<string, unknown>;
+    },
   ) {
     const evidenceDir = path.join(cwd, ".artifacts/live-document-acceptance");
     mkdirSync(evidenceDir, { recursive: true });
@@ -1014,6 +1040,24 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
       writeFileSync(
         path.join(evidenceDir, "shared-dev-bank-check.json"),
         JSON.stringify(receipt),
+      );
+    }
+    const secondTenantDir = path.join(
+      cwd,
+      ".artifacts/shared-dev-second-tenant",
+    );
+    if (secondTenant?.receipt) {
+      mkdirSync(secondTenantDir, { recursive: true });
+      writeFileSync(
+        path.join(secondTenantDir, "receipt.json"),
+        JSON.stringify(secondTenant.receipt),
+      );
+    }
+    if (secondTenant?.cleanup) {
+      mkdirSync(secondTenantDir, { recursive: true });
+      writeFileSync(
+        path.join(secondTenantDir, "cleanup.json"),
+        JSON.stringify(secondTenant.cleanup),
       );
     }
     const result = spawnSync("bash", ["-e", "-c", statusStep.run!], {
@@ -1272,34 +1316,50 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
         status: "passed",
       });
 
-      // Live acceptance mode: tool_sha matches candidate_sha that actually ran.
-      const liveStatus = runRecordStatus(fixture.work, {
-        CANDIDATE_SHA: fixture.deployedSha,
-        WORKFLOW_SHA: fixture.toolSha,
-        VALIDATE_INPUTS_OUTCOME: "success",
-        VERIFY_CHECKOUT_OUTCOME: "success",
-        INSTALL_OUTCOME: "success",
-        HARNESS_OUTCOME: "success",
-        GATE_OUTCOME: "success",
-        TENANT_SESSION_OUTCOME: "skipped",
-        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
-        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
-        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
-        SHARED_DEV_BANK_CHECK_ENABLED: "false",
-        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
-        LIVE_TARGET_SUPPLIED: "true",
-      });
+      // Live acceptance mode: checks out reviewed tool SHA on origin/dev and
+      // keeps candidate_sha separate from tool_sha and offline test attribution.
+      runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+      const liveStatus = runRecordStatus(
+        fixture.work,
+        {
+          CANDIDATE_SHA: fixture.deployedSha,
+          WORKFLOW_SHA: fixture.toolSha,
+          VALIDATE_INPUTS_OUTCOME: "success",
+          VERIFY_CHECKOUT_OUTCOME: "success",
+          INSTALL_OUTCOME: "success",
+          HARNESS_OUTCOME: "success",
+          GATE_OUTCOME: "success",
+          TENANT_SESSION_OUTCOME: "skipped",
+          TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+          SECOND_TENANT_CLEANUP_OUTCOME: "success",
+          SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+          SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+          SHARED_DEV_BANK_CHECK_ENABLED: "false",
+          SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+          LIVE_TARGET_SUPPLIED: "true",
+        },
+        undefined,
+        {
+          receipt: { cleanup: { confirmed: true } },
+          cleanup: { cleanup: { confirmed: true } },
+        },
+      );
       expect(liveStatus).toMatchObject({
         candidate_sha: fixture.deployedSha,
         workflow_sha: fixture.toolSha,
-        tool_sha: fixture.deployedSha,
-        checkout_target: "candidate_sha",
-        checked_out_sha: fixture.deployedSha,
-        offline_tests_subject: "candidate_version",
-        offline_tests_sha: fixture.deployedSha,
+        tool_sha: fixture.toolSha,
+        checkout_target: "workflow_sha",
+        checked_out_sha: fixture.toolSha,
+        offline_tests_subject: "tool_version",
+        offline_tests_sha: fixture.toolSha,
         verify_artifact_path: VERIFY_ARTIFACT_PATH,
         verify_artifact_sha256: fixture.verifyArtifactSha256,
         verify_checkout_outcome: "success",
+        second_tenant_cleanup_outcome: "success",
+        second_tenant_receipt_present: true,
+        second_tenant_receipt_cleanup_confirmed: true,
+        second_tenant_cleanup_evidence_present: true,
+        second_tenant_cleanup_confirmed: true,
         mode: "live_acceptance",
         status: "passed",
       });
@@ -1355,5 +1415,266 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
     } finally {
       fixture.cleanup();
     }
+  });
+
+  describe("SR-LIVE-DOC-001-DEV-7: live mode tool checkout, concurrency, time budget, and cleanup", () => {
+    function resolveConcurrencyGroup(values: {
+      liveTargetOrigin: string;
+      candidateSha: string;
+      githubSha: string;
+    }): string {
+      const inner = concurrency.group
+        .trim()
+        .replace(/^\$\{\{\s*/, "")
+        .replace(/\s*\}\}$/, "");
+      const format = (template: string, ...args: string[]) =>
+        template.replace(/\{(\d+)\}/g, (_, i) => args[Number(i)] ?? "");
+      const fn = new Function("github", "format", `return ${inner};`) as (
+        github: {
+          sha: string;
+          event: {
+            inputs: { live_target_origin: string; candidate_sha: string };
+          };
+        },
+        fmt: typeof format,
+      ) => string;
+      return fn(
+        {
+          sha: values.githubSha,
+          event: {
+            inputs: {
+              live_target_origin: values.liveTargetOrigin,
+              candidate_sha: values.candidateSha,
+            },
+          },
+        },
+        format,
+      );
+    }
+
+    it("checks out github.sha in live mode and rejects unmerged tool commits, missing origin/dev, mismatched HEAD, and invalid WORKFLOW_SHA", () => {
+      const fixture = createTempGitFixture();
+      try {
+        const refExpr = String(checkoutStep.with?.ref ?? "");
+        expect(
+          resolveCheckoutRef(refExpr, {
+            liveTargetOrigin: "https://bank.example.invalid",
+            sharedDevBankCheckOrigin: "",
+            candidateSha: fixture.deployedSha,
+            githubSha: fixture.toolSha,
+          }),
+        ).toBe(fixture.toolSha);
+
+        const liveEnv = (workflowSha: string) => ({
+          CANDIDATE_SHA: fixture.deployedSha,
+          WORKFLOW_SHA: workflowSha,
+          SR_LIVE_DOC_LIVE_TARGET_ORIGIN: "https://bank.example.invalid",
+          SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: "",
+        });
+
+        runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+        expect(
+          runVerifyCheckout(fixture.work, liveEnv(fixture.toolSha)).status,
+        ).toBe(0);
+
+        runGit(fixture.work, ["checkout", "--detach", fixture.deployedSha]);
+        expect(
+          runVerifyCheckout(fixture.work, liveEnv(fixture.toolSha)).status,
+        ).toBe(1);
+        expect(
+          runVerifyCheckout(fixture.work, liveEnv("not-a-sha")).status,
+        ).toBe(1);
+
+        runGit(fixture.work, ["checkout", "--detach", fixture.unmergedToolSha]);
+        const unmerged = runVerifyCheckout(
+          fixture.work,
+          liveEnv(fixture.unmergedToolSha),
+        );
+        expect(unmerged.status).toBe(1);
+        expect(unmerged.stdout + unmerged.stderr).toContain("origin/dev");
+
+        runGit(fixture.work, ["update-ref", "-d", "refs/remotes/origin/dev"]);
+        runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+        const missingRef = runVerifyCheckout(
+          fixture.work,
+          liveEnv(fixture.toolSha),
+        );
+        expect(missingRef.status).toBe(1);
+        expect(missingRef.stdout + missingRef.stderr).toContain("origin/dev");
+      } finally {
+        fixture.cleanup();
+      }
+    });
+
+    it("shares the password-journey concurrency group in live mode without cancelling in progress, and keeps per-SHA isolation otherwise", () => {
+      const passwordJourney = load(
+        readFileSync(
+          path.join(
+            repoRoot,
+            ".github/workflows/shared-dev-password-journey.yml",
+          ),
+          "utf8",
+        ),
+      ) as { concurrency: { group: string; "cancel-in-progress": boolean } };
+
+      expect(concurrency["cancel-in-progress"]).toBe(false);
+      expect(passwordJourney.concurrency["cancel-in-progress"]).toBe(false);
+      expect(
+        resolveConcurrencyGroup({
+          liveTargetOrigin: "https://bank.example.invalid",
+          candidateSha: "a".repeat(40),
+          githubSha: "b".repeat(40),
+        }),
+      ).toBe(passwordJourney.concurrency.group);
+      expect(
+        resolveConcurrencyGroup({
+          liveTargetOrigin: "",
+          candidateSha: "a".repeat(40),
+          githubSha: "b".repeat(40),
+        }),
+      ).toBe(`live-document-acceptance-${"a".repeat(40)}`);
+      expect(
+        resolveConcurrencyGroup({
+          liveTargetOrigin: "",
+          candidateSha: "",
+          githubSha: "b".repeat(40),
+        }),
+      ).toBe(`live-document-acceptance-${"b".repeat(40)}`);
+    });
+
+    it("keeps the full wait + second-tenant + test + cleanup budget inside job timeout and Google ID token lifetime", () => {
+      const harness = steps.find((step) => step.id === "harness")!;
+      const limitSeconds = Number(
+        harness.env?.SECOND_TENANT_TIME_LIMIT_SECONDS,
+      );
+      const timeoutMinutes = jobs.acceptance["timeout-minutes"];
+      const waitMinutes = MAX_WAIT_MS / 60_000;
+
+      expect(limitSeconds).toBe(480);
+      expect(limitSeconds).toBeLessThan(1800);
+      expect(limitSeconds).toBeLessThan((timeoutMinutes - waitMinutes) * 60);
+      // prep (4m) + wait (20m) + second-tenant setup (7m) + limit (8m) + cleanup (4m) = 43m
+      expect(4 + waitMinutes + 7 + limitSeconds / 60 + 4).toBeLessThanOrEqual(
+        timeoutMinutes,
+      );
+      expect(timeoutMinutes).toBeLessThan(60);
+    });
+
+    it("always runs second_tenant_cleanup in live mode and fails run status when cleanup is not confirmed", () => {
+      const cleanupStep = steps.find(
+        (step) => step.id === "second_tenant_cleanup",
+      )!;
+      expect(cleanupStep).toBeDefined();
+      expect(cleanupStep.if).toBe(
+        "${{ always() && github.event.inputs.live_target_origin != '' && steps.install.outcome == 'success' }}",
+      );
+      expect(cleanupStep["continue-on-error"]).not.toBe(true);
+      expect(cleanupStep.run).toContain(
+        "tests/e2e/shared-dev-second-tenant/second-tenant-session.ts",
+      );
+      expect(cleanupStep.run).toContain("cleanup");
+      expect(
+        stepIndex((s) => s.id === "second_tenant_cleanup"),
+      ).toBeGreaterThan(stepIndex((s) => s.id === "gate"));
+      expect(stepIndex((s) => s.id === "second_tenant_cleanup")).toBeLessThan(
+        stepIndex((s) => s.id === "tenant_session_revoke"),
+      );
+
+      const fixture = createTempGitFixture();
+      try {
+        runGit(fixture.work, ["checkout", "--detach", fixture.toolSha]);
+        const baseLiveEnv = {
+          CANDIDATE_SHA: fixture.deployedSha,
+          WORKFLOW_SHA: fixture.toolSha,
+          VALIDATE_INPUTS_OUTCOME: "success",
+          VERIFY_CHECKOUT_OUTCOME: "success",
+          INSTALL_OUTCOME: "success",
+          HARNESS_OUTCOME: "success",
+          GATE_OUTCOME: "success",
+          TENANT_SESSION_OUTCOME: "skipped",
+          TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+          SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+          SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+          SHARED_DEV_BANK_CHECK_ENABLED: "false",
+          SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+          LIVE_TARGET_SUPPLIED: "true",
+        };
+        const cases: [
+          string,
+          string,
+          {
+            receipt?: Record<string, unknown>;
+            cleanup?: Record<string, unknown>;
+          },
+        ][] = [
+          [
+            "cleanup step failed",
+            "failure",
+            {
+              receipt: { cleanup: { confirmed: true } },
+              cleanup: { cleanup: { confirmed: true } },
+            },
+          ],
+          [
+            "cleanup step cancelled",
+            "cancelled",
+            {
+              receipt: { cleanup: { confirmed: true } },
+              cleanup: { cleanup: { confirmed: true } },
+            },
+          ],
+          [
+            "cleanup step skipped",
+            "skipped",
+            {
+              receipt: { cleanup: { confirmed: true } },
+              cleanup: { cleanup: { confirmed: true } },
+            },
+          ],
+          [
+            "run receipt missing",
+            "success",
+            { cleanup: { cleanup: { confirmed: true } } },
+          ],
+          [
+            "run receipt unconfirmed",
+            "success",
+            {
+              receipt: { cleanup: { confirmed: false } },
+              cleanup: { cleanup: { confirmed: true } },
+            },
+          ],
+          [
+            "cleanup receipt missing",
+            "success",
+            { receipt: { cleanup: { confirmed: true } } },
+          ],
+          [
+            "cleanup receipt unconfirmed",
+            "success",
+            {
+              receipt: { cleanup: { confirmed: true } },
+              cleanup: { cleanup: { confirmed: false } },
+            },
+          ],
+        ];
+        for (const [label, outcome, files] of cases) {
+          const cwd = mkdtempSync(path.join(tmpdir(), "live-cleanup-gate-"));
+          try {
+            const status = runRecordStatus(
+              cwd,
+              { ...baseLiveEnv, SECOND_TENANT_CLEANUP_OUTCOME: outcome },
+              undefined,
+              files,
+            );
+            expect(status.status, label).toBe("failed");
+          } finally {
+            rmSync(cwd, { recursive: true, force: true });
+          }
+        }
+      } finally {
+        fixture.cleanup();
+      }
+    });
   });
 });

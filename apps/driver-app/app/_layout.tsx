@@ -76,9 +76,8 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
 
     const syncWithActiveTrip = async () => {
       await syncDriverIdentityBootstrap({
-        allowUnprovisionedRoute: allowUnprovisionedDriverRoute(
-          segmentsRef.current,
-        ),
+        allowUnprovisionedRoute: () =>
+          allowUnprovisionedDriverRoute(segmentsRef.current),
         cancelled: () => cancelled,
         getDriverIdentityIssue,
         initializeDriverIdentity,

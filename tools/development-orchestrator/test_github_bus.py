@@ -6,6 +6,7 @@ import importlib.util
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,8 @@ from typing import Any
 from unittest import mock
 
 import github_bus
+from control_plane.domain.worker_lifecycle import consume_result
+from control_plane.infra import worktree_maintenance
 from github_command_parser import GitHubCommand
 
 
@@ -9865,3 +9868,362 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         self.assertFalse(any(self.view_scripts.values()))
         self.assertFalse(any(self.actions_scripts.values()))
         self.assertFalse(any(self.api_scripts.values()))
+
+
+class ReclaimedWorktreeCiRetryTests(unittest.TestCase):
+    """DEV-FIX-864A85A6F929C27D (`ci-retry-ignores-reclaimed-worktree`).
+
+    An approved candidate fails CI, its owner checks it and exits, and the
+    supervisor reclaims the idle worktree. The rerun then turning green must
+    return the card to integration, unless the owner left work behind.
+
+    Git, the worktree cleanup, the board transactions and ``sync_github_bus``
+    are real. Only the ``gh`` subprocess is replaced.
+    """
+
+    REPO = "example/repo"
+    URL = f"https://github.com/{REPO}/pull/7"
+    TASK = "CI-RETRY-RECLAIMED"
+    BRANCH = "gemini/ci-retry-reclaimed"
+    KEPT = ("candidate_sha", "candidate_generation", "candidate_branch", "pr_url", "reviewed_sha",
+            "candidate_review_handoff", "owner", "reviewer")
+
+    def setUp(self) -> None:
+        # Drop this process's own dispatch identity, and never read the
+        # snapshots that the host's supervisor keeps in the shared temp dir.
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="github-bus-reclaimed-"))).resolve()
+        self.scratch = self.tmp / "scratch"
+        self.scratch.mkdir()
+        self.enterContext(mock.patch.object(tempfile, "tempdir", str(self.scratch)))
+        self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
+
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "dev")
+        self.git("config", "user.name", "Owner")
+        self.git("config", "user.email", "owner@example.org")
+        (self.root / "app.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "app.txt")
+        self.git("commit", "-q", "-m", "base")
+
+        self.status_path = self.root / "ai-status.json"
+        self.config = {
+            "paths": {
+                "status_file": str(self.status_path),
+                "activity_log": str(self.root / "ai-activity-log.jsonl"),
+                "github_bus_state": str(self.root / "github-bus-state.json"),
+            },
+            "branch_strategy": {"worker_worktrees": {"enabled": True}},
+            "github_bus": {"enabled": True, "repo": self.REPO, "default_branch": "dev", "poll_interval_seconds": 0},
+        }
+        self.runtime: dict[str, Any] = {"workers": {}}
+        self.workspace = self.dispatch("author")
+        (self.workspace / "app.txt").write_text("candidate\n", encoding="utf-8")
+        self.git("commit", "-q", "-am", "candidate", cwd=self.workspace)
+        self.sha = self.git("rev-parse", "HEAD", cwd=self.workspace)
+        self.ci("failure")
+        self.board("assign", "Gemini", "Claude2", "CI retry", TASK_METADATA_JSON="{}")
+        self.board("start", "Implement", actor="Gemini")
+        self.board("handoff", "Claude2", "Ready", actor="Gemini",
+                   CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=self.BRANCH, PR_URL=self.URL)
+        self.finish("author", "advanced")
+        self.board("approve", "Reviewed", actor="Claude2", REVIEWED_SHA=self.sha)
+        self.approved = self.card()
+        self.sync()
+        self.assertEqual((self.card()["status"], self.card()["ci_status"]), ("in_progress", "failure"))
+        # The owner resumes in the worktree that survived the handoff.
+        self.dispatch("retry")
+        self.board("start", "Check the failed run", actor="Gemini")
+        self.board("progress", "Waiting for the rerun", actor="Gemini")
+
+    # -- fixture helpers ---------------------------------------------------
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd or self.root, check=True, capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+
+    def board(self, command: str, *args: str, actor: str = "Supervisor", **env: str) -> None:
+        if actor != "Supervisor":
+            card = self.card()
+            env.update(
+                ORCH_RUN_ID=f"{actor}-run", ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID=self.TASK,
+                ORCH_DISPATCH_ROLE="owner" if actor == "Gemini" else "reviewer",
+                ORCH_DISPATCH_CANDIDATE_SHA=card.get("candidate_sha", ""),
+                ORCH_DISPATCH_CANDIDATE_GENERATION=card.get("candidate_generation", ""),
+            )
+        result = github_bus.run_task_board_command(
+            self.config, command, [self.TASK, *args], environ={**env, "AI_NAME": actor})
+        self.assertTrue(result.ok, result.error)
+
+    def card(self) -> dict[str, Any]:
+        tasks = json.loads(self.status_path.read_text(encoding="utf-8"))["tasks"]
+        return next(task for task in tasks if task["id"] == self.TASK)
+
+    def dispatch(self, run_id: str) -> Path:
+        workspace = self.root / ".artifacts/worktrees/auto" / self.BRANCH.replace("/", "-")
+        if not workspace.exists():
+            exists = self.git("for-each-ref", f"refs/heads/{self.BRANCH}")
+            branch = [str(workspace), self.BRANCH] if exists else ["-b", self.BRANCH, str(workspace)]
+            self.git("worktree", "add", "-q", *branch)
+        card = self.card() if self.status_path.exists() else {}
+        metadata = {"dispatch_role": "owner"}
+        for key in ("candidate_sha", "candidate_generation"):
+            metadata[f"dispatch_{key}"] = card.get(key, "")
+        self.runtime["workers"][run_id] = {
+            "run_id": run_id, "task_id": self.TASK, "agent_id": "gemini", "status": "running",
+            "task_branch": self.BRANCH, "workspace_root": str(workspace),
+            "request_snapshot": {"metadata": metadata},
+        }
+        return workspace
+
+    def finish(self, run_id: str, outcome: str = "progress") -> None:
+        now = datetime.now(timezone.utc)
+        self.assertTrue(consume_result(
+            self.runtime["workers"][run_id], {"outcome": outcome, "summary": "CI retry"},
+            completed_at=now.isoformat(), redispatch_after=(now + timedelta(hours=6)).isoformat(),
+        ))
+
+    def reclaim(self, *, archived: int = 0) -> None:
+        """The owner exits and the supervisor's own sweep takes the worktree."""
+        self.finish("retry")
+        self.sweep()
+        result = self.runtime["maintenance"]["worker_workspace_cleanup"]["last_result"]
+        self.assertEqual((result["removed"], result["archived"], result["errors"]), (1, archived, []))
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.git("rev-parse", self.BRANCH), self.sha)
+
+    def sweep(self) -> None:
+        self.runtime.pop("maintenance", None)
+        self.assertTrue(worktree_maintenance.cleanup_inactive_worker_worktrees(self.config, self.runtime))
+
+    def ci(self, conclusion: str) -> None:
+        attempt = 1 if conclusion == "failure" else 2
+        self.view = {
+            "url": self.URL, "state": "OPEN", "isDraft": False, "headRefName": self.BRANCH,
+            "headRefOid": self.sha, "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": [{
+                "workflowName": "CI", "name": "build", "status": "COMPLETED", "conclusion": conclusion.upper(),
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/10/job/{attempt}",
+            }],
+        }
+        self.runs = [{
+            "id": 10, "workflow_id": 3, "run_attempt": attempt, "event": "pull_request", "head_branch": self.BRANCH,
+            "head_sha": self.sha, "status": "completed", "conclusion": conclusion, "pull_requests": [{"number": 7}],
+            "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+        }]
+
+    def _gh_process(self, args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ["pr", "view", "7"]:
+            payload: Any = self.view
+        elif args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
+            payload = {"workflow_runs": self.runs}
+        elif args[0] == "api" and args[1].endswith("/pulls/7/reviews?per_page=100"):
+            payload = []
+        elif args[:3] == ["pr", "edit", "7"]:
+            payload = None
+        else:
+            raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
+        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(payload), "")
+
+    def sync(self) -> None:
+        github_bus.sync_github_bus(self.config, self.runtime)
+        bus_state = json.loads((self.root / "github-bus-state.json").read_text(encoding="utf-8"))
+        self.assertIsNone(bus_state.get("last_error"))
+
+    def assert_kept_for_owner(self) -> None:
+        self.ci("success")
+        before = self.card()
+        for _ in range(2):
+            self.sync()
+            self.assertEqual(self.card(), before)
+        self.assertEqual((before["status"], before["ci_status"]), ("in_progress", "failure"))
+
+    def assert_returns_once(self) -> None:
+        self.ci("success")
+        self.sync()
+        card = self.card()
+        self.assertEqual((card["status"], card["ci_status"], card["ci_sha"]), ("integrating", "success", self.sha))
+        self.assertEqual({key: card[key] for key in self.KEPT}, {key: self.approved[key] for key in self.KEPT})
+        self.assertNotIn("merge_sha", card)
+        for _ in range(3):
+            self.sync()
+            self.assertEqual(self.card(), card)
+        log = (self.root / "ai-activity-log.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [event["type"] for event in map(json.loads, log)]
+        # One write for the failure, one for the recovery.
+        self.assertEqual(events.count("candidate_reconciled"), 2)
+        self.assertEqual((events.count("candidate_handoff"), events.count("candidate_approved")), (1, 1))
+        self.assertEqual(self.git("rev-parse", self.BRANCH), self.sha)
+
+    # -- the reclaimed worktree --------------------------------------------
+
+    def test_green_rerun_returns_the_card_after_its_clean_worktree_was_reclaimed(self) -> None:
+        self.reclaim()
+        self.assert_returns_once()
+
+    def test_an_active_owner_keeps_the_card_until_it_exits(self) -> None:
+        self.assert_kept_for_owner()
+        self.reclaim()
+        self.assert_returns_once()
+
+    def test_an_open_blocker_or_a_wait_keeps_the_card(self) -> None:
+        self.reclaim()
+        state = json.loads(self.status_path.read_text(encoding="utf-8"))
+        for name, change in {
+            "blocker": lambda board: board["blockers"].append(
+                {"task_id": self.TASK, "status": "open", "message": "hold", "waiting_for": "Claude2"}),
+            "waiting_for": lambda board: board["tasks"][0].update(waiting_for="Claude2"),
+        }.items():
+            with self.subTest(name):
+                board = copy.deepcopy(state)
+                change(board)
+                self.status_path.write_text(json.dumps(board), encoding="utf-8")
+                self.assert_kept_for_owner()
+        self.status_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assert_returns_once()
+
+    # -- work that is still on disk ----------------------------------------
+
+    def test_a_remaining_dirty_worktree_keeps_the_card(self) -> None:
+        self.finish("retry")
+        for name in ("app.txt", "new.txt"):
+            with self.subTest(name):
+                (self.workspace / name).write_text("unfinished\n", encoding="utf-8")
+                self.assert_kept_for_owner()
+                self.git("restore", ".", cwd=self.workspace)
+                (self.workspace / "new.txt").unlink(missing_ok=True)
+        self.assert_returns_once()
+
+    def test_a_local_branch_beyond_the_candidate_keeps_the_card(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "Unpublished repair", cwd=self.workspace)
+        self.finish("retry")
+        self.sweep()
+        self.assertFalse(self.workspace.exists())
+        self.assertNotEqual(self.git("rev-parse", self.BRANCH), self.sha)
+        self.assert_kept_for_owner()
+
+    def test_a_worktree_that_left_the_branch_keeps_the_card(self) -> None:
+        self.finish("retry")
+        for name, target in {"switched": ("-c", "other"), "detached": ("--detach", self.sha)}.items():
+            with self.subTest(name):
+                self.git("switch", "-q", *target, cwd=self.workspace)
+                self.assertEqual(self.git("for-each-ref", "--format=%(worktreepath)", f"refs/heads/{self.BRANCH}"), "")
+                self.assert_kept_for_owner()
+
+    def test_a_branch_checked_out_somewhere_else_keeps_the_card(self) -> None:
+        self.finish("retry")
+        self.git("worktree", "move", str(self.workspace), str(self.tmp / "moved"))
+        self.assertFalse(self.workspace.exists())
+        self.assert_kept_for_owner()
+
+    def test_a_path_that_cannot_be_checked_is_not_a_removed_path(self) -> None:
+        self.reclaim()
+        real = Path.lstat
+        for error in (PermissionError(13, "denied"), NotADirectoryError(20, "not a directory"), OSError(5, "I/O")):
+            def lstat(path: Path) -> os.stat_result:
+                if path == self.workspace:
+                    raise error
+                return real(path)
+
+            with self.subTest(type(error).__name__), mock.patch.object(Path, "lstat", lstat):
+                self.assert_kept_for_owner()
+        with self.subTest("dangling link"):
+            self.workspace.symlink_to(self.tmp / "gone")
+            self.assert_kept_for_owner()
+            self.workspace.unlink()
+        with self.subTest("relative path"):
+            self.runtime["workers"]["retry"]["workspace_root"] = "gone/worktree"
+            self.assert_kept_for_owner()
+
+    # -- uncommitted work that cleanup archived ----------------------------
+
+    def archive_uncommitted_work(self) -> Path:
+        (self.workspace / "app.txt").write_text("unfinished repair\n", encoding="utf-8")
+        self.reclaim(archived=1)
+        [manifest] = self.scratch.glob("*-worktree-archive/*/manifest.json")
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["worktree_path"], str(self.workspace))
+        return manifest.parent
+
+    def test_archived_uncommitted_work_keeps_the_card(self) -> None:
+        self.archive_uncommitted_work()
+        self.assert_kept_for_owner()
+
+    def test_a_later_clean_worktree_does_not_hide_the_archive(self) -> None:
+        self.archive_uncommitted_work()
+        self.dispatch("retry")
+        self.reclaim()
+        self.assert_kept_for_owner()
+
+    def test_the_archive_survives_a_release_switch(self) -> None:
+        """The default archive root is named after the running release, and a
+        restart drops the finished worker that names the worktree."""
+        root = self.archive_uncommitted_work().parent
+        root.rename(root.with_name("orchestrator-previous-release-worktree-archive"))
+        self.assert_kept_for_owner()
+        self.runtime["workers"].clear()
+        self.assert_kept_for_owner()
+
+    def test_a_detached_worktree_is_matched_by_its_recorded_path(self) -> None:
+        self.git("switch", "-q", "--detach", cwd=self.workspace)
+        snapshot = self.archive_uncommitted_work()
+        self.assertTrue((snapshot / "git-status.txt").read_text(encoding="utf-8").startswith("## HEAD (no branch)"))
+        self.assert_kept_for_owner()
+
+    def test_configured_archive_roots_are_read(self) -> None:
+        for section in ("worker_workspace_cleanup", "disk_guard"):
+            with self.subTest(section):
+                self.dispatch("retry")
+                archive_root = self.tmp / section
+                self.config["supervisor"] = {section: {"archive_root": str(archive_root)}}
+                (self.workspace / "app.txt").write_text("unfinished repair\n", encoding="utf-8")
+                self.finish("retry")
+                worktree_maintenance.prune_stale_worker_worktrees(
+                    self.config, self.runtime, {"worktree_retention_days": 0, "archive_root": str(archive_root)})
+                self.assertFalse(self.workspace.exists())
+                self.assertEqual(len(list(archive_root.glob("*/manifest.json"))), 1)
+                pending = copy.deepcopy(self.config["_pending_worktree_archives"])
+                self.assert_kept_for_owner()
+                # The disk guard hands these reservations to its own prune.
+                self.assertEqual(self.config.pop("_pending_worktree_archives"), pending)
+
+    def test_an_unreadable_archive_keeps_the_card(self) -> None:
+        snapshot = self.archive_uncommitted_work()
+        manifest = snapshot / "manifest.json"
+        self.runtime["workers"].clear()
+        (snapshot / "git-status.txt").write_text("## unrelated\n", encoding="utf-8")
+        for damaged in ("{", "{}", "[]"):
+            with self.subTest(damaged):
+                manifest.write_text(damaged, encoding="utf-8")
+                self.assert_kept_for_owner()
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            if Path(os.fsdecode(path)) == snapshot.parent:
+                raise PermissionError(13, "denied")
+            return real(path)
+
+        manifest.write_text(json.dumps({"worktree_path": "/elsewhere"}), encoding="utf-8")
+        with mock.patch.object(os, "scandir", scandir):
+            self.assert_kept_for_owner()
+        self.assert_returns_once()
+
+    def test_unrelated_or_earlier_archives_do_not_hold_the_card(self) -> None:
+        other = self.root / ".artifacts/worktrees/auto/other"
+        self.git("worktree", "add", "-q", "-b", f"{self.BRANCH}-2", str(other))
+        (other / "app.txt").write_text("someone else's work\n", encoding="utf-8")
+        self.finish("retry")
+        self.sweep()
+        self.assertFalse(self.workspace.exists())
+        [manifest] = self.scratch.glob("*-worktree-archive/*/manifest.json")
+        snapshot = manifest.parent
+        # Saved before the candidate commit: the owner has since published it.
+        earlier = snapshot.with_name("earlier")
+        shutil.copytree(snapshot, earlier)
+        (earlier / "manifest.json").write_text(json.dumps({"worktree_path": str(self.workspace)}), encoding="utf-8")
+        (earlier / "git-status.txt").write_text(f"## {self.BRANCH}\n", encoding="utf-8")
+        os.utime(earlier, (1, 1))
+        # An interrupted attempt never removed its worktree.
+        snapshot.with_name("interrupted").mkdir()
+        self.assert_returns_once()

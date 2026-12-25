@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -1810,6 +1811,7 @@ def sync_all(state: dict[str, Any]) -> None:
     normalize_state_agents(state)
     validate_state(state)
     normalize_handoffs(state)
+    clear_finished_waits(state)
     recompute_agents(state)
     recompute_workload(state)
     state["updated_at"] = iso_now()
@@ -1861,6 +1863,37 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
         for handoff in pending[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
+
+
+def has_hold_besides_wait(task: dict[str, Any]) -> bool:
+    return any(task.get(key) for key in ("external_gate", *REVIEW_HOLDS) if key != "waiting_for")
+
+
+def clear_finished_waits(state: dict[str, Any]) -> None:
+    """Drop the wait a handoff has already settled.
+
+    A blocker sets waiting_for and the owner's handoff resolves that blocker.
+    Left behind, the field reads as a live hold, so nobody is dispatched: not
+    the reviewer of the submitted candidate, and not the owner once CI failed
+    on that same candidate and sent it back. Running on every write, this
+    covers the handoff itself and the cards earlier releases left in either
+    state.
+    """
+    for task in state["tasks"]:
+        returned_by_ci = (
+            task.get("status") == "in_progress"
+            and task.get("ci_status") == "failure"
+            and task.get("ci_sha") == task.get("candidate_sha")
+        )
+        if (
+            task.get("waiting_for")
+            and (task.get("status") == "review" or returned_by_ci)
+            and candidate_review_handoff_is_current(task)
+            and not open_task_blockers(state.get("blockers"), task["id"])
+            and not has_hold_besides_wait(task)
+        ):
+            del task["waiting_for"]
+
 
 def validate_role_change(task: dict[str, Any], owner: str, reviewer: str) -> None:
     if reviewer != task.get("reviewer") and not reviewer_eligible(task, reviewer):
@@ -2145,6 +2178,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             min_age_hours = float(os.environ["TASK_HELD_MIN_AGE_HOURS"])
         except (KeyError, ValueError):
             raise SystemExit("Held recheck requires its minimum age") from None
+        if not math.isfinite(min_age_hours) or min_age_hours <= 0:
+            raise SystemExit("Held recheck requires a positive finite minimum age")
         if (resume_status != "in_progress" or os.environ.get("TASK_RESUME_HELPER_ID")
                 or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
                 or os.environ.get("TASK_HELD_BLOCKER") != open_blocker_fingerprint(state.get("blockers"), task_id)[0]
@@ -2368,6 +2403,9 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
+    # The wait ends with the blockers it came from. Another hold keeps it.
+    if not has_hold_besides_wait(task):
+        task.pop("waiting_for", None)
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 

@@ -54,6 +54,50 @@ describe("syncDriverIdentityBootstrap", () => {
     expect(listDriverTasks).not.toHaveBeenCalled();
   });
 
+  it("asks which screen is open only when it has to route", async () => {
+    let openScreen = "unknown";
+    const resetDriverAppToOnboarding = vi.fn();
+
+    const result = await syncDriverIdentityBootstrap({
+      allowUnprovisionedRoute: () => openScreen === "driver-activate",
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {
+        openScreen = "driver-activate";
+      },
+      isDriverIdentityProvisioned: () => false,
+      listDriverTasks: vi.fn(),
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn().mockResolvedValue(undefined),
+    });
+
+    expect(result).toBe("synced");
+    expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
+  });
+
+  it("does not send a driver back to onboarding who signed in meanwhile", async () => {
+    let provisioned = false;
+    const resetDriverAppToOnboarding = vi.fn();
+    const listDriverTasks = vi.fn().mockResolvedValue([]);
+
+    const result = await syncDriverIdentityBootstrap({
+      allowUnprovisionedRoute: () => false,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks,
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat: vi.fn(async () => {
+        provisioned = true;
+      }),
+    });
+
+    expect(result).toBe("synced");
+    expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
+    expect(listDriverTasks).toHaveBeenCalledTimes(1);
+  });
+
   it("routes revoked bindings back to onboarding after revalidation clears the session", async () => {
     const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
     const resetDriverAppToOnboarding = vi.fn();
