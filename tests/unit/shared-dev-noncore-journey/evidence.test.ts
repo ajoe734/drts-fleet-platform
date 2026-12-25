@@ -210,6 +210,10 @@ describe("verdict", () => {
           },
         }).reasons,
       ).toEqual(["CLEANUP_INCOMPLETE"]);
+    expect(
+      evaluate({ ...input(), cleanup: { result: "incomplete", steps: [] } })
+        .reasons,
+    ).toEqual(["CLEANUP_INCOMPLETE"]);
   });
 
   it("fails when one case was recorded twice", () => {
@@ -247,6 +251,11 @@ describe("one case", () => {
     ],
     ["no booking", (o) => (o.bookingId = ""), "ORDER_OR_DISPATCH_MISSING"],
     [
+      "no vehicle",
+      (o) => delete (o.dispatch as Partial<typeof o.dispatch>).vehicleId,
+      "ORDER_OR_DISPATCH_MISSING",
+    ],
+    [
       "an open order",
       (o) => (o.completion.orderStatus = "on_trip"),
       "COMPLETION_MISSING",
@@ -277,6 +286,11 @@ describe("one case", () => {
       "FARE_READBACK_MISSING",
     ],
     [
+      "a fare without a currency",
+      (o) => (o.fare.actual = { currency: "", amountMinor: 120_000 }),
+      "FARE_READBACK_MISSING",
+    ],
+    [
       "no fare page",
       (o) => (o.fare.partnerPage = "included_in_tour"),
       "FARE_READBACK_MISSING",
@@ -289,6 +303,21 @@ describe("one case", () => {
     [
       "another line amount",
       (o) => (o.invoice.lineAmount = { currency: "TWD", amountMinor: 1 }),
+      "INVOICE_READBACK_MISSING",
+    ],
+    [
+      "a line without a currency",
+      (o) => (o.invoice.lineAmount = { currency: "", amountMinor: 120_000 }),
+      "INVOICE_READBACK_MISSING",
+    ],
+    [
+      "a negative invoice",
+      (o) => (o.invoice.invoiceAmount = { currency: "TWD", amountMinor: -1 }),
+      "INVOICE_READBACK_MISSING",
+    ],
+    [
+      "an impossible line count",
+      (o) => Object.assign(o.invoice, { lineCount: 0, otherLineCount: -1 }),
       "INVOICE_READBACK_MISSING",
     ],
     [
@@ -481,6 +510,8 @@ describe("receipt on disk", () => {
     await put("runtime-before.json", value.before);
     await put("runtime-after.json", value.after);
     await put("cleanup.json", value.cleanup);
+    // Playwright's own output directory.
+    await mkdir(join(directory, "test-output"), { recursive: true });
   };
 
   it("lists every order and what stays unproven", async () => {

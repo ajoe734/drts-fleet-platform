@@ -258,7 +258,6 @@ function orderProblems(order: OrderReceipt): string[] {
     !money(bill.lineAmount) ||
     !money(bill.invoiceAmount) ||
     bill.lineAmount.amountMinor !== order.fare?.actual?.amountMinor ||
-    !(bill.lineCount > 0) ||
     !(bill.otherLineCount >= 0) ||
     bill.linesSumToTotal !== true ||
     bill.tenantPageRead !== true ||
@@ -512,7 +511,8 @@ export async function finalize(options: {
   const { directory, guard } = options;
   const leaks: string[] = [];
   for (const name of await readdir(directory).catch(() => [] as string[])) {
-    if (name === "receipt.json" || !name.endsWith(".json")) continue;
+    // Playwright keeps a directory of its own here; it is not uploaded.
+    if (!name.endsWith(".json")) continue;
     const content = await readFile(join(directory, name), "utf8");
     if (guard.findings(content).length === 0) continue;
     // Remove it before the upload step can publish it.

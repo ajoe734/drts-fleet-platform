@@ -525,6 +525,7 @@ async function bookAirport(
     await expect(page.getByLabel("Passenger name", exact)).toBeVisible({
       timeout: 30_000,
     });
+    await interactive(page);
   });
   const created = await journey.step("airport booking page", async () => {
     await fill("Passenger name", "SIM Airport Benefit Passenger");

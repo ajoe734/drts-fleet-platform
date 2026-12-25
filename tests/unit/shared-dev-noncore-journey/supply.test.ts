@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parsePartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
 import { assertSafeOperationalDriverContactFixture } from "../../e2e/operational-document-upload";
 import {
@@ -199,6 +199,20 @@ class FakeSharedDev {
     })();
     const bearer = String(headers.authorization ?? "").replace("Bearer ", "");
     const session = this.sessions.get(bearer);
+    if (path.startsWith("/api/driver/") && !(session?.endsAt > Date.now()))
+      return { status: 401, error: "TOKEN_EXPIRED" };
+    // The API replaces both credentials and refuses the previous ones.
+    const driverSession = (device: Data) => {
+      const issued = this.issue({ realm: "driver", actorId: device.driverId });
+      this.sessions.get(issued.token)!.endsAt = Date.now() + 15 * 60_000;
+      device.token = issued.token;
+      device.refreshToken = `fake-refresh-${randomUUID()}`;
+      return {
+        ...issued,
+        refreshToken: device.refreshToken,
+        bindingId: device.bindingId,
+      };
+    };
     const on = (verb: string, pattern: RegExp) =>
       method === verb ? path.match(pattern) : null;
     let m: RegExpMatchArray | null;
@@ -436,22 +450,30 @@ class FakeSharedDev {
       const device = this.devices.find(
         (item) => item.activationToken === body.activationToken,
       )!;
-      const issued = this.issue({ realm: "driver", actorId: device.driverId });
       Object.assign(device, {
         bindingId: `binding-${randomUUID()}`,
-        token: issued.token,
         profile: {
           driverId: device.driverId,
           updatedAt: "2026-12-25T00:00:00Z",
         },
       });
-      return { data: { ...issued, bindingId: device.bindingId } };
+      return { data: driverSession(device) };
     }
-    if (on("POST", /^\/api\/auth\/driver\/device\/revoke$/)) {
-      session!.active = false;
-      this.devices.find((item) => item.bindingId === body.bindingId)!.revoked =
-        true;
-      return {};
+    if (on("POST", /^\/api\/auth\/driver\/device\/refresh$/)) {
+      const device = this.devices.find(
+        (item) => item.refreshToken === body.refreshToken && !item.revoked,
+      );
+      return device
+        ? { data: driverSession(device) }
+        : { status: 401, error: "DRIVER_DEVICE_REFRESH_INVALID" };
+    }
+    if (on("POST", /^\/api\/auth\/driver\/device\/invite\/revoke$/)) {
+      const device = this.devices.find(
+        (item) => item.activationToken === body.activationToken,
+      )!;
+      device.revoked = true;
+      if (device.token) this.sessions.get(device.token)!.active = false;
+      return { data: { revoked: true } };
     }
     if (path === "/api/driver/profile") {
       const { profile } = this.devices.find((item) => item.token === bearer)!;
@@ -832,6 +854,45 @@ describe("SIM supply", () => {
   });
 });
 
+describe("Driver credentials", () => {
+  afterEach(() => void vi.useRealTimers());
+
+  it("are renewed before they end, and the ledger keeps the newest", async () => {
+    const client = await start();
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const device = new DriverDevice(client, ledger, admin, {
+      driverId: "driver-1",
+      vehicleId: "vehicle-1",
+      plateNo: "SIM-1",
+      affiliation: "from_approval",
+    });
+    await device.register();
+    const first = { ...ledger.state.devices[0]! };
+    const renewals = () =>
+      fake.calls.filter(({ path }) => path.endsWith("/device/refresh")).length;
+    await device.position(TAIPEI, "available");
+    expect(renewals()).toBe(0);
+    // The last vehicle of a tour waits longer than one token lasts.
+    for (const expected of [1, 2]) {
+      vi.setSystemTime(Date.now() + 16 * 60_000);
+      await device.position(TAIPEI, "available");
+      await device.position(TAIPEI, "available");
+      expect(renewals()).toBe(expected);
+    }
+    const own = ledger.state.devices[0]!;
+    expect(own.token).not.toBe(first.token);
+    expect(own).toMatchObject({
+      token: fake.devices[0]!.token,
+      refreshToken: fake.devices[0]!.refreshToken,
+    });
+    for (const secret of [first, own])
+      for (const value of [secret.token, secret.refreshToken])
+        expect(masked).toContain(value);
+  });
+});
+
 describe("answers that do not match the request", () => {
   /** Every HTTP step of one vehicle, in the order the journey takes them. */
   const walk = async (client: SharedDevClient) => {
@@ -991,6 +1052,11 @@ describe("answers that do not match the request", () => {
       "DEVICE_NOT_REGISTERED",
       /register$/,
       ({ data }) => delete data.accessToken,
+    ],
+    [
+      "DEVICE_NOT_REGISTERED",
+      /register$/,
+      ({ data }) => delete data.refreshToken,
     ],
     ...["driverId", "driverSurname", "updatedAt"].map(
       (key) =>
@@ -1265,7 +1331,11 @@ describe("Travel tour", () => {
       ...Object.values(ID_TOKENS),
       ...saved!.state.sessions.map((item) => item.token),
       ...saved!.state.entries.map((item) => item.apiKey!),
-      ...saved!.state.devices.map((item) => item.activationToken),
+      ...saved!.state.devices.flatMap((item) => [
+        item.activationToken,
+        item.token!,
+        item.refreshToken!,
+      ]),
     ])
       expect(text).not.toContain(secret);
   });

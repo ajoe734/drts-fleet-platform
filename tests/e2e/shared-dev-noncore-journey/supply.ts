@@ -920,12 +920,16 @@ export class SupplyBuilder {
 
 export const DECLARED_SURNAME = "演練";
 type WorkState = "available" | "assigned" | "enroute" | "arrived" | "on_trip";
+/** A Driver token lasts 15 minutes; the last vehicle of a tour waits longer. */
+const DRIVER_TOKEN_RENEWAL_MS = 10 * 60_000;
 export type SentPosition = Point & { recordedAt: string; accuracyM: number };
 
 /** The registered device of one SIM driver, acting through the Driver API. */
 export class DriverDevice {
   readonly deviceId: string;
   private bearer = "";
+  private refreshToken = "";
+  private renewAt = 0;
   private sequence = 0;
   profile: { surname: string; updatedAt: string } | null = null;
 
@@ -938,7 +942,34 @@ export class DriverDevice {
     this.deviceId = `sim-noncore-${randomUUID()}`;
   }
 
+  /** Keeps the newest credentials; every renewal replaces both. */
+  private async hold(session: Data) {
+    demand(
+      session.accessToken && session.refreshToken && session.bindingId,
+      "DEVICE_NOT_REGISTERED",
+    );
+    this.bearer = this.client.secrets.add(session.accessToken);
+    this.refreshToken = this.client.secrets.add(session.refreshToken);
+    this.renewAt = Date.now() + DRIVER_TOKEN_RENEWAL_MS;
+    await this.ledger.update((state) => {
+      const own = state.devices.find(
+        (item) => item.deviceId === this.deviceId,
+      )!;
+      own.token = this.bearer;
+      own.refreshToken = this.refreshToken;
+    });
+  }
+
   private async driverCall(path: string, body?: unknown, method = "POST") {
+    if (Date.now() >= this.renewAt)
+      await this.hold(
+        (
+          await this.client.call("api", "/api/auth/driver/device/refresh", {
+            method: "POST",
+            body: { deviceId: this.deviceId, refreshToken: this.refreshToken },
+          })
+        ).data,
+      );
     return (
       await this.client.call("api", path, {
         bearer: this.bearer,
@@ -966,8 +997,8 @@ export class DriverDevice {
         driverId,
         deviceId: this.deviceId,
         activationToken,
-        bindingId: null,
         token: null,
+        refreshToken: null,
       });
     });
     const session = (
@@ -980,16 +1011,7 @@ export class DriverDevice {
         },
       })
     ).data;
-    demand(session.accessToken && session.bindingId, "DEVICE_NOT_REGISTERED");
-    this.bearer = this.client.secrets.add(session.accessToken);
-    if (session.refreshToken) this.client.secrets.add(session.refreshToken);
-    await this.ledger.update((state) => {
-      const own = state.devices.find(
-        (item) => item.deviceId === this.deviceId,
-      )!;
-      own.bindingId = session.bindingId;
-      own.token = this.bearer;
-    });
+    await this.hold(session);
     const saved = await this.driverCall(
       "/api/driver/profile",
       { driverSurname: DECLARED_SURNAME },

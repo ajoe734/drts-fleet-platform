@@ -42,8 +42,8 @@ export type Ledger = {
     driverId: string;
     deviceId: string;
     activationToken: string;
-    bindingId: string | null;
     token: string | null;
+    refreshToken: string | null;
   }[];
   orders: { orderId: string; bookingId: string; entrySlug: string }[];
 };
@@ -180,9 +180,19 @@ export async function runCleanup(
   const read = async (role: "admin" | "ops", path: string) =>
     (await client.call("api", path, { bearer: bearer(role) })).data;
 
+  // First, so that no order below finds this run's own vehicles again.
+  for (const { driverId } of state.drivers)
+    await attempt("driver-offline", driverId, async () => {
+      await post(
+        "admin",
+        `/api/regulatory-registry/drivers/${encode(driverId)}/work-state`,
+        { workState: "offline" },
+      );
+      return "done";
+    });
+
   // A page can lose the answer to a booking it created, so ask the entry.
   for (const entry of state.entries) {
-    if (!entry.apiKey) continue;
     for (const ref of entry.partnerUserRefs)
       await attempt("find-own-orders", entry.entrySlug, async () => {
         const reader = new PartnerReader(
@@ -191,7 +201,7 @@ export async function runCleanup(
             entrySlug: entry.entrySlug,
             partnerId: "",
             programId: "",
-            apiKey: entry.apiKey!,
+            apiKey: entry.apiKey ?? "",
           },
           ref,
           state.tenantId,
@@ -222,17 +232,34 @@ export async function runCleanup(
         );
         return order;
       };
+      const reason = "SIM shared dev acceptance cleanup";
       const before = await readOwn();
       if (TERMINAL.has(before.status)) return "already_done";
-      if (before.status === "exception_hold")
+      let { status } = before;
+      if (status !== "exception_hold")
+        try {
+          await post("ops", `${path}/cancel`, { reason });
+        } catch (error) {
+          if (
+            !(error instanceof JourneyStop) ||
+            error.facts.apiCode !== "ORDER_NOT_CANCELABLE"
+          )
+            throw error;
+          // Bookings close for a plain cancel an hour or more before the trip,
+          // so this run's never open. Ops takes the vehicle back instead; with
+          // no supply left the order goes on hold, and a hold may be cancelled.
+          await post("ops", `${path}/redispatch`, {
+            reasonCode: "sim_acceptance_cleanup",
+            reasonNote: reason,
+            idempotencyKey: `${state.runId}-cleanup-${own.orderId}`,
+          });
+          ({ status } = await readOwn());
+        }
+      if (status === "exception_hold")
         await post("ops", `${path}/resolve-exception-hold`, {
           resolution: "cancel_order",
-          reason: "SIM shared dev acceptance cleanup",
+          reason,
           traceId: `${state.runId}-cleanup`,
-        });
-      else
-        await post("ops", `${path}/cancel`, {
-          reason: "SIM shared dev acceptance cleanup",
         });
       demand(
         TERMINAL.has((await readOwn()).status),
@@ -241,32 +268,35 @@ export async function runCleanup(
       return "done";
     });
 
-  for (const { driverId } of state.drivers)
-    await attempt("driver-offline", driverId, async () => {
-      await post(
-        "admin",
-        `/api/regulatory-registry/drivers/${encode(driverId)}/work-state`,
-        { workState: "offline" },
-      );
-      return "done";
-    });
   for (const device of state.devices)
     await attempt("device-revoked", device.deviceId, async () => {
-      if (!device.token || !device.bindingId) {
-        await post("admin", "/api/auth/driver/device/invite/revoke", {
-          activationToken: device.activationToken,
-        });
-        return "done";
+      // Ends the invitation and whatever device it bound, also when the
+      // registration answer was lost.
+      const { revoked } = await post(
+        "admin",
+        "/api/auth/driver/device/invite/revoke",
+        { activationToken: device.activationToken },
+      );
+      demand(revoked === true, "CLEANUP_DEVICE_STILL_ACTIVE");
+      if (device.token)
+        demand(!(await active(device.token)), "CLEANUP_DEVICE_STILL_ACTIVE");
+      // The access token ends by itself after 15 minutes. This one lasts 30
+      // days, so only its refusal shows that the device is really gone.
+      if (device.refreshToken) {
+        const renewal = await client.call(
+          "api",
+          "/api/auth/driver/device/refresh",
+          {
+            method: "POST",
+            body: {
+              deviceId: device.deviceId,
+              refreshToken: device.refreshToken,
+            },
+            expect: [200, 201, 401],
+          },
+        );
+        demand(renewal.status === 401, "CLEANUP_DEVICE_STILL_ACTIVE");
       }
-      const path = "/api/auth/driver/device/revoke";
-      const body = { bindingId: device.bindingId, deviceId: device.deviceId };
-      if (!(await active(device.token))) return "already_done";
-      await client.call("api", path, {
-        method: "POST",
-        bearer: device.token,
-        body,
-      });
-      demand(!(await active(device.token)), "CLEANUP_DEVICE_STILL_ACTIVE");
       return "done";
     });
 
@@ -319,8 +349,7 @@ export async function runCleanup(
           bearer: own.token,
           expect: [200, 401],
         });
-        if (reply.status === 401 || reply.data.active !== true)
-          return "already_done";
+        if (reply.data.active !== true) return "already_done";
         await client.call("api", "/api/auth/sessions/revoke", {
           method: "POST",
           bearer: own.token,

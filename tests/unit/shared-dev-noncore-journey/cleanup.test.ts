@@ -57,6 +57,8 @@ class LeftBehind {
       status: "created",
     },
   ];
+  /** Lives 30 days, so it can outlast the device's access token. */
+  refreshable = true;
   calls: string[] = [];
   faults: Record<string, Handler> = {};
 
@@ -100,11 +102,15 @@ class LeftBehind {
       this.active.delete(bearer);
       return {};
     }
-    if (key === "POST /api/auth/driver/device/revoke") {
-      this.active.delete(bearer);
-      return {};
+    if (key === "POST /api/auth/driver/device/invite/revoke") {
+      this.active.delete("device-token");
+      this.refreshable = false;
+      return { data: { revoked: true } };
     }
-    if (key === "POST /api/auth/driver/device/invite/revoke") return {};
+    if (key === "POST /api/auth/driver/device/refresh")
+      return this.refreshable
+        ? { data: { accessToken: "device-token-2" } }
+        : { status: 401, code: "DRIVER_DEVICE_REFRESH_INVALID" };
     if (/work-state$/.test(key)) return {};
     if (key === "POST /api/identity/step-up-proofs")
       return {
@@ -119,7 +125,9 @@ class LeftBehind {
     if (key === "GET /api/platform-admin/partner-entries")
       return { data: { items: this.entries } };
     if ((m = key.match(/^GET .*partner-entries\/([^/]+)\/credentials$/)))
-      return { data: { items: this.keys.filter((k) => k.slug === m![1]) } };
+      return this.entries.some((e) => e.entrySlug === m![1])
+        ? { data: { items: this.keys.filter((k) => k.slug === m![1]) } }
+        : { status: 404, code: "PARTNER_ENTRY_NOT_FOUND" };
     if ((m = key.match(/credentials\/([^/]+)\/revoke$/))) {
       this.keys.find((k) => k.keyId === m![1])!.status = "revoked";
       return {};
@@ -196,8 +204,8 @@ const ledger = (change: (state: Ledger) => void = () => undefined) => {
       driverId: "driver-one",
       deviceId: "device-one",
       activationToken: "fake-activation",
-      bindingId: "binding-one",
       token: "device-token",
+      refreshToken: "device-refresh-token",
     },
   ];
   state.orders = [
@@ -263,8 +271,9 @@ describe("complete cleanup", () => {
     expect(
       receipt.steps.filter(
         ({ step, result }) =>
-          !["session-revoked", "driver-offline"].includes(step) &&
-          result !== "already_done",
+          !["session-revoked", "driver-offline", "device-revoked"].includes(
+            step,
+          ) && result !== "already_done",
       ),
     ).toEqual([]);
   });
@@ -294,12 +303,21 @@ describe("complete cleanup", () => {
       left,
       ledger((state) => {
         state.devices[0]!.token = null;
-        state.devices[0]!.bindingId = null;
+        state.devices[0]!.refreshToken = null;
       }),
     );
     expect(receipt.result).toBe("clean");
     expect(left.calls).toContain("POST /api/auth/driver/device/invite/revoke");
-    expect(left.calls).not.toContain("POST /api/auth/driver/device/revoke");
+    expect(left.calls).not.toContain("POST /api/auth/driver/device/refresh");
+  });
+
+  it("ends a device whose access token has already expired", async () => {
+    const left = new LeftBehind();
+    left.active.delete("device-token");
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(result("device-revoked", "device-one")).toBe("done");
+    expect(left.refreshable).toBe(false);
   });
 
   it("accepts an entry whose creation never arrived", async () => {
@@ -307,6 +325,7 @@ describe("complete cleanup", () => {
     left.entries = left.entries.filter((e) => e.entrySlug !== "sim-fleet");
     const { receipt, result } = await clean(left);
     expect(receipt.result).toBe("clean");
+    expect(result("credentials-revoked", "sim-fleet")).toBe("absent");
     expect(result("entry-deactivated", "sim-fleet")).toBe("absent");
   });
 
@@ -378,6 +397,7 @@ describe("failed cleanup", () => {
     expect(problems.map(({ step, code }) => `${step} ${code}`)).toEqual([
       "session-ready ACCESS_DENIED",
       "driver-offline CLEANUP_SESSION_MISSING",
+      "device-revoked CLEANUP_SESSION_MISSING",
       ...["fleet", "travel"].flatMap(() => [
         "credentials-revoked CLEANUP_SESSION_MISSING",
         "entry-deactivated CLEANUP_SESSION_MISSING",
@@ -385,7 +405,7 @@ describe("failed cleanup", () => {
     ]);
     // What does not need Admin is still done.
     expect(result("order-terminal", "order-open")).toBe("done");
-    expect(result("device-revoked", "device-one")).toBe("done");
+    expect(result("session-revoked", "ops")).toBe("done");
   });
 
   it("does not repeat a refusal", async () => {
@@ -412,7 +432,10 @@ describe("failed cleanup", () => {
       "CLEANUP_ENTRY_STILL_ACTIVE",
     ],
     ["POST /api/orders/order-open/cancel", "CLEANUP_ORDER_STILL_OPEN"],
-    ["POST /api/auth/driver/device/revoke", "CLEANUP_DEVICE_STILL_ACTIVE"],
+    [
+      "POST /api/auth/driver/device/invite/revoke",
+      "CLEANUP_DEVICE_STILL_ACTIVE",
+    ],
   ])(
     "does not believe an accepted %s without its effect",
     async (key, code) => {
@@ -423,6 +446,24 @@ describe("failed cleanup", () => {
       expect(problems.map((step) => step.code)).toEqual([code]);
     },
   );
+
+  it.each([
+    ["an active token", (left: LeftBehind) => (left.refreshable = false)],
+    [
+      "a renewable device",
+      (left: LeftBehind) => left.active.delete("device-token"),
+    ],
+  ])("does not believe a revoked device with %s", async (_name, change) => {
+    const left = new LeftBehind();
+    change(left);
+    left.faults["POST /api/auth/driver/device/invite/revoke"] = () => ({
+      data: { revoked: true },
+    });
+    const { problems } = await clean(left);
+    expect(problems.map((step) => step.code)).toEqual([
+      "CLEANUP_DEVICE_STILL_ACTIVE",
+    ]);
+  });
 
   it("does not believe a session that stays active", async () => {
     const left = new LeftBehind();
@@ -435,9 +476,14 @@ describe("failed cleanup", () => {
     );
   });
 
-  it("never cancels an order of another entry", async () => {
+  it.each([
+    ["an order of another entry", { partnerEntrySlug: "somebody-else" }],
+    ["another order than the one it asked for", { orderId: "other-order" }],
+  ])("never cancels %s", async (_name, change) => {
     const left = new LeftBehind();
-    left.orders[1]!.partnerEntrySlug = "somebody-else";
+    left.faults["GET /api/orders/order-open"] = () => ({
+      data: { ...left.orders[1]!, ...change },
+    });
     const { problems } = await clean(left);
     expect(problems.map((step) => step.code)).toEqual([
       "CLEANUP_ORDER_NOT_OWN",
@@ -545,6 +591,9 @@ describe("private ledger and command", () => {
 
   it("succeeds without a ledger and fails when it cannot work through one", async () => {
     const path = join(directory, "ledger.json");
+    expect(command({}).stderr).toBe(
+      "[noncore] ENVIRONMENT_MISSING cleanup missing=NONCORE_LEDGER_PATH\n",
+    );
     expect(command({ NONCORE_LEDGER_PATH: path }).status).toBe(0);
     expect(await written()).toEqual({ result: "clean", steps: [] });
 
