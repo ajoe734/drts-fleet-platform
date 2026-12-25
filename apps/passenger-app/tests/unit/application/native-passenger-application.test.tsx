@@ -1367,4 +1367,94 @@ describe("Native application composition through production components/SDK and o
     );
     expect(f2.stored()).toEqual(f2.state.loginPair);
   });
+  it("clears the stored session on restart after deletion cleanup failed and backend rejects the deleted session", async () => {
+    let deleted = false;
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleted = true;
+        return success({ success: true });
+      }
+      if (deleted && url.endsWith("/me")) return fault(401, "unauthorized");
+      if (deleted && url.endsWith("/auth/refresh"))
+        return fault(401, "invalid_grant");
+      return undefined;
+    });
+    f.store.clear.mockRejectedValueOnce(new Error("storage-unavailable"));
+    const first = await mount(f);
+    await openAccount(first.r);
+    await press(first.r, "account-open-delete");
+    await press(first.r, "account-confirm-delete");
+    expect(first.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(first.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await act(async () => {
+      first.r.unmount();
+      const index = rendered.indexOf(first.r);
+      if (index >= 0) rendered.splice(index, 1);
+    });
+
+    const second = await mount(f);
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(second.r, "app-login")).toBe(true);
+    expect(present(second.r, "native-passenger-application")).toBe(false);
+    expect(f.stored()).toBeNull();
+  });
+  it("shows login retry prompt on restart when deletion cleanup failed and store.clear() still fails once", async () => {
+    let deleted = false;
+    const f = fixture(async (url, options) => {
+      if (url.endsWith("/me") && options?.method === "DELETE") {
+        deleted = true;
+        return success({ success: true });
+      }
+      if (deleted && url.endsWith("/me")) return fault(401, "unauthorized");
+      if (deleted && url.endsWith("/auth/refresh"))
+        return fault(401, "invalid_grant");
+      return undefined;
+    });
+    f.store.clear
+      .mockRejectedValueOnce(new Error("storage-unavailable-1"))
+      .mockRejectedValueOnce(new Error("storage-unavailable-2"))
+      .mockRejectedValueOnce(new Error("storage-unavailable-3"));
+    const first = await mount(f);
+    await openAccount(first.r);
+    await press(first.r, "account-open-delete");
+    await press(first.r, "account-confirm-delete");
+    expect(first.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(first.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await act(async () => {
+      first.r.unmount();
+      const index = rendered.indexOf(first.r);
+      if (index >= 0) rendered.splice(index, 1);
+    });
+
+    const second = await mount(f);
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(second.runtime.getSnapshot().localCleanupPending).toBe(true);
+    expect(present(second.r, "app-login")).toBe(true);
+    expect(present(second.r, "app-start-error")).toBe(false);
+    expect(present(second.r, "app-local-cleanup-pending")).toBe(true);
+    expect(present(second.r, "app-retry-local-cleanup")).toBe(true);
+    expect(f.stored()).toEqual(PAIR);
+
+    await press(second.r, "app-retry-local-cleanup");
+    expect(second.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(second.runtime.getSnapshot().localCleanupPending).toBe(false);
+    expect(present(second.r, "app-retry-local-cleanup")).toBe(false);
+    expect(f.stored()).toBeNull();
+    expect(
+      f.calls.filter((call) => call.options?.method === "DELETE"),
+    ).toHaveLength(1);
+  });
+  it("refuses to enter active state on restart when GET /me returns a deleted account status", async () => {
+    const f = fixture();
+    f.state.account = { ...f.state.account, status: "deleted" };
+    const { r, runtime } = await mount(f);
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(r, "app-login")).toBe(true);
+    expect(present(r, "native-passenger-application")).toBe(false);
+    expect(f.stored()).toBeNull();
+  });
 });

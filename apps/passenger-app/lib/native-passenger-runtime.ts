@@ -718,6 +718,10 @@ export class NativePassengerRuntime {
       }
       const account = await this.passenger.getAccount();
       if (epoch !== this.epoch || this.disposed) return;
+      if (account.status !== "active") {
+        await this.sessionUnavailable(epoch);
+        return;
+      }
       const initialRoute: "home" | "payment" =
         (await this.consumeInitialRouteIntent()) ?? "home";
       if (epoch === this.epoch && !this.disposed)

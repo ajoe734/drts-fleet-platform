@@ -372,6 +372,21 @@ describe("Native raw auth and persisted session (external boundaries injected)",
     expect(await f.session.snapshot()).toBeNull();
   });
 
+  it("preserves the authoritative invalid_grant error when store.clear() fails during refresh", async () => {
+    const f = fixture(
+      async () => response(401, { error: { code: "invalid_grant" } }),
+      pair,
+    );
+    f.store.clear.mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(f.session.refresh()).rejects.toMatchObject({
+      status: 401,
+      code: "invalid_grant",
+    });
+    expect(f.store.clear).toHaveBeenCalledTimes(1);
+    expect(f.stored()).toEqual(pair);
+    expect((await f.session.snapshot())?.tokens).toEqual(pair);
+  });
+
   it("does not overwrite a newly adopted own pair with an older pending rotation", async () => {
     const started = deferred<void>();
     const finish = deferred<void>();

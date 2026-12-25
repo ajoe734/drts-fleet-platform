@@ -252,6 +252,8 @@ async function mount(runtime: NativePassengerRuntime) {
 }
 const present = (r: any, id: string) =>
   r.root.findAllByProps({ testID: id }).length > 0;
+const text = (r: any, id: string) =>
+  r.root.findByProps({ testID: id }).children.join("");
 async function enter(r: any, id: string, value: string) {
   await act(() => {
     r.root.findByProps({ testID: id }).props.onChangeText(value);
@@ -349,18 +351,25 @@ describe.each([
       expect(s.runtime.getSnapshot().phase).toBe("active");
     });
 
-    it("does not claim sign-out when local clearing fails after leaving", async () => {
+    it("moves to login with retry prompt when local clearing fails after leaving", async () => {
       const s = setup();
       s.failClear();
       const r = await mount(s.runtime);
-      const signedOut = vi.spyOn(s.runtime, "signedOut");
       await startDeletion(r);
       await press(r, nav);
       await finish(s.release);
-      expect(signedOut).not.toHaveBeenCalled();
+      expect(s.calls).toEqual(["DELETE"]);
       expect(s.stored()).toEqual(PAIR);
-      expect(s.runtime.getSnapshot().phase).toBe("active");
-      expect(present(r, "app-login")).toBe(false);
+      expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+      expect(s.runtime.getSnapshot().localCleanupPending).toBe(true);
+      expect(present(r, "app-login")).toBe(true);
+      expect(present(r, "native-passenger-application")).toBe(false);
+      expect(present(r, "app-nav-account")).toBe(false);
+      expect(present(r, nav)).toBe(false);
+      expect(present(r, "app-local-cleanup-pending")).toBe(true);
+      expect(text(r, "app-local-cleanup-message")).toContain("帳號已刪除");
+      expect(text(r, "app-local-cleanup-message")).toContain("尚未清除");
+      expect(present(r, "app-retry-local-cleanup")).toBe(true);
     });
 
     it("clears unconfirmed push registration after deletion while off-screen so a new account registers push after restart", async () => {
@@ -443,22 +452,41 @@ describe("staying on the account screen", () => {
   });
 
   it("retries local storage cleanup after acknowledged deletion without deleting twice", async () => {
-    const s = setup();
+    const s = setup(undefined, { withPush: true });
+    s.setUnregisterConfirmed(false);
     s.failClearOnce();
     const r = await mount(s.runtime);
-    const signedOut = vi.spyOn(s.runtime, "signedOut");
+    expect(s.pushStored()).toEqual({
+      deviceId: "fixture-device-1",
+      accountId: "fixture-A",
+      appId: PUSH_APP_ID,
+    });
     await startDeletion(r);
     await finish(s.release);
-    expect(present(r, "account-retry-cleanup")).toBe(true);
-    expect(signedOut).not.toHaveBeenCalled();
+    expect(s.calls).toEqual(["DELETE"]);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.runtime.getSnapshot().localCleanupPending).toBe(true);
+    expect(present(r, "app-login")).toBe(true);
+    expect(present(r, "native-passenger-application")).toBe(false);
+    expect(present(r, "app-local-cleanup-pending")).toBe(true);
+    expect(text(r, "app-local-cleanup-message")).toContain("帳號已刪除");
+    expect(text(r, "app-local-cleanup-message")).toContain("尚未清除");
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
     expect(s.stored()).toEqual(PAIR);
-    await press(r, "account-retry-cleanup");
+    await press(r, "app-retry-local-cleanup");
     expect(s.calls).toEqual(["DELETE"]);
     expect(s.store.clear).toHaveBeenCalledTimes(2);
-    expect(signedOut).toHaveBeenCalledTimes(1);
-    expect(signedOut.mock.calls[0]![0]).toMatchObject({ reason: "deleted" });
     expect(s.stored()).toBeNull();
+    expect(s.pushStored()).toBeNull();
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.runtime.getSnapshot().localCleanupPending).toBe(false);
     expect(present(r, "app-login")).toBe(true);
+    expect(present(r, "app-local-cleanup-pending")).toBe(false);
+    expect(present(r, "app-local-cleanup-message")).toBe(false);
+    expect(present(r, "app-retry-local-cleanup")).toBe(false);
+    expect(text(r, "app-session-message")).toContain(
+      "帳號已刪除，本機登入資料已清除",
+    );
   });
 });
 

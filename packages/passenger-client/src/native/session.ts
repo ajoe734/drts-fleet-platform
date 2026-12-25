@@ -255,7 +255,12 @@ export class NativePassengerSession {
         error instanceof PassengerApiError &&
         error.code === "invalid_grant"
       ) {
-        await this.commit(null, current.generation);
+        try {
+          await this.commit(null, current.generation);
+        } catch {
+          // Preserve authoritative invalid_grant so runtime enters signed_out
+          // with localCleanupPending instead of unavailable.
+        }
       }
       throw error;
     }
