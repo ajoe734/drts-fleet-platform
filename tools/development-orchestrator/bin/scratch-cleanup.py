@@ -17,10 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
+    ARCHIVE_DIR_NAME,
     Sweep,
     SweepLogWriter,
     prune_sweep_logs,
     scratch_cleanup_settings,
+    split_board,
 )
 
 
@@ -66,14 +68,17 @@ def main() -> int:
         try:
             # An unreadable state would hide which runs are alive, so it is fatal.
             state_text = args.state_file.read_text(encoding="utf-8")
-            status_text = args.status_file.read_text(encoding="utf-8")
+            _open, rest_of_board = split_board(args.status_file.read_text(encoding="utf-8"))
             sweep = Sweep(
                 args.settings,
                 repo_root=args.repo_root,
                 state=json.loads(state_text),
-                documents=(state_text, status_text),
+                documents=(state_text, rest_of_board),
+                # Read again during the sweep: cards change while it runs.
+                open_cards=lambda: split_board(args.status_file.read_text(encoding="utf-8"))[0],
                 apply=args.apply,
                 on_entry=log_writer.write if log_writer is not None else None,
+                archive_root=args.report_dir / ARCHIVE_DIR_NAME if args.report_dir else None,
             )
             report = sweep.run()
         except Exception as exc:
@@ -82,6 +87,7 @@ def main() -> int:
                 "finished_at": utc_now(),
                 "applied": args.apply,
                 "removed": sweep.removed if sweep is not None else 0,
+                "archived": sweep.archived if sweep is not None else 0,
                 "bytes": sweep.bytes if sweep is not None else 0,
                 "kept": sweep.kept if sweep is not None else {},
                 "truncated": sweep.truncated if sweep is not None else False,

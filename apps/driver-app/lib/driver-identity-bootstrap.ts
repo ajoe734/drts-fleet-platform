@@ -15,7 +15,12 @@ type DriverHeartbeatAssignment = {
 } | null;
 
 type DriverIdentityBootstrapDeps = {
-  allowUnprovisionedRoute?: boolean;
+  /**
+   * Whether the open screen may stay without a sign-in. As a function it is
+   * asked at the moment of routing: the router does not know yet which screen
+   * a link opened while the first effects of the root layout run.
+   */
+  allowUnprovisionedRoute?: boolean | (() => boolean);
   cancelled?: () => boolean;
   getDriverIdentityIssue: () => string | null;
   initializeDriverIdentity: () => Promise<void>;
@@ -57,7 +62,16 @@ export async function syncDriverIdentityBootstrap(
 
     await deps.syncDriverLocationHeartbeat(null);
 
-    if (deps.allowUnprovisionedRoute) {
+    // An activation link can finish signing in during the call above.
+    if (deps.isDriverIdentityProvisioned()) {
+      return "continue";
+    }
+
+    const allowUnprovisionedRoute =
+      typeof deps.allowUnprovisionedRoute === "function"
+        ? deps.allowUnprovisionedRoute()
+        : deps.allowUnprovisionedRoute;
+    if (allowUnprovisionedRoute) {
       return "hold";
     }
 

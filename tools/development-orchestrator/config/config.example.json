@@ -47,11 +47,12 @@
       "release_interval_seconds": 60
     },
     "scratch_cleanup": {
-      "enabled": true,
+      "enabled": false,
       "interval_seconds": 3600,
       "run_dir_idle_hours": 6,
       "idle_hours": 24,
       "protected_idle_hours": 72,
+      "archive_min_free_gb": 20,
       "pytest_idle_hours": 24,
       "pytest_keep_runs": 3
     }

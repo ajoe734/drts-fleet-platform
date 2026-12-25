@@ -223,8 +223,9 @@ function NativePassengerPolicyConsentOverlay({
     setError("");
     try {
       const pushMessage = await runtime.beforeSessionEnd();
+      if (runtime.getSnapshot().identityVersion !== expectedIdentityVersion)
+        return;
       const result = await runtime.session.logout();
-      if (!active.current) return;
       if (!result.localCleared) {
         throw new Error("local_clear_failed");
       }
