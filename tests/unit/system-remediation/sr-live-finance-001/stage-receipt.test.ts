@@ -35,7 +35,7 @@ import {
   type SrLiveFinanceLoadResult,
 } from "../../../e2e/system-remediation/sr-live-finance-001/load-evidence";
 import {
-  convertStageReceipt,
+  convertStageReceipts,
   isStageReceipt,
 } from "../../../e2e/system-remediation/sr-live-finance-001/stage-receipt";
 
@@ -335,7 +335,9 @@ const NEVER_RECORDED = [
   "paymentOutcome.nextOperation",
   "calls.08_capture_with_card_id.totalAmount",
 ];
-const gap = (field: string) => `stage_receipt_field_missing:${field}`;
+const gap = (field: string) => `stage_receipt_field_missing:success:${field}`;
+/** Listed for every real refund: the recorder drops what this code asks for. */
+const LIFECYCLE = "refund_query_trade_lifecycle_unrecorded_by_masker";
 
 let workDir: string;
 let fileCounter = 0;
@@ -371,6 +373,16 @@ function edited(edit: (receipt: Json) => void): Json {
 
 function stepOutcome(receipt: Json, name: string): Json {
   return receipt.steps.find((entry: Json) => entry.name === name).outcome;
+}
+
+/** Converts one `evidence.json`, which can only record the success scenario. */
+function convertStageReceipt(receipt: Json, sha: string) {
+  const { bundle, gaps } = convertStageReceipts([receipt], sha);
+  return {
+    bundle,
+    missingScenarioFields: gaps.success!.scenarioFields,
+    missingRefundFields: gaps.success!.refundFields,
+  };
 }
 
 function scenarioOf(receipt: Json): Json {
@@ -890,13 +902,14 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: refusals", () => {
   function expectRefused(
     result: SrLiveFinanceLoadResult,
     code: SrLiveFinanceLoadResult["inputCodes"][number],
+    isAttributed = true,
   ): void {
     expectNothingAccepted(result);
     expect(result.state).toBe("rejected");
     expect(result.inputCodes).toEqual([code]);
     expect(result.items.scenarios.success).toEqual({
       status: "missing",
-      codes: ["missing_scenario:success"],
+      codes: ["missing_scenario:success", ...(isAttributed ? [code] : [])],
     });
     expectOtherScenariosMissing(result);
     for (const key of KEYS) {
@@ -954,13 +967,14 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: refusals", () => {
       kind: "registered_secret",
     };
     const result = load(withheld);
-    expectRefused(result, "stage_receipt_withheld_leak_detected");
+    expectRefused(result, "stage_receipt_withheld_leak_detected", false);
     expect(JSON.stringify(result)).not.toContain(withheld.kind);
 
     // The marker wins even if the rest looks like a successful receipt.
     expectRefused(
       load({ ...buildStageReceipt(), ...withheld }),
       "stage_receipt_withheld_leak_detected",
+      false,
     );
   });
 
@@ -1222,7 +1236,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     );
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expect(loaded.items.refund).toBe("stage_refund_receipt_recorded");
     expectNothingAccepted(loaded);
@@ -1243,7 +1257,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     expect(loaded.rejectionCodes).not.toContain("ledger_amount_mismatch");
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expectNothingAccepted(loaded);
   });
@@ -1439,7 +1453,7 @@ describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields &
     const loaded = load(receipt);
     expect(loaded.items.scenarios.success).toEqual({
       status: "correlated_offline",
-      codes: [],
+      codes: [LIFECYCLE],
     });
     expectNothingAccepted(loaded);
   });
@@ -1476,8 +1490,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
   type Name = SrLiveFinancePaymentScenario;
   type ReceiptSet = Record<Name, Json>;
   const NAMES = SR_LIVE_FINANCE_PAYMENT_SCENARIOS;
-  const LIFECYCLE = "refund_query_trade_lifecycle_unrecorded_by_masker";
-  /** What the evaluator still asks for although each scenario correlates. */
+  /** Evidence the evaluator still asks for in an unchanged receipt. */
   const REMAINING: Record<Name, string[]> = {
     success: [LIFECYCLE],
     declined: [],
@@ -1487,14 +1500,38 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     ],
     duplicate_callback: [LIFECYCLE],
   };
+  /**
+   * The evaluator's bundle holds one refund record, but one run refunds three
+   * orders. The success refund takes that place, so the evaluator rejects the
+   * other two refunded ledgers. Empty this list once `evidence.ts` can match a
+   * refund per order; the receipts themselves need no change.
+   */
+  const SINGLE_REFUND_RECORD: Partial<Record<Name, string[]>> = {
+    timeout: [
+      "ledger_status_mismatch",
+      "pax_source_step_mismatch",
+      "timeout_readback_capture_contract_violation",
+      "refunded_ledger_missing_refund_receipt",
+    ],
+    duplicate_callback: [
+      "ledger_status_mismatch",
+      "pax_source_step_mismatch",
+      "duplicate_callback_contract_violation",
+      "refunded_ledger_missing_refund_receipt",
+    ],
+  };
   const missing = (name: Name) => ({
     status: "missing",
     codes: [`missing_scenario:${name}`],
   });
-  const correlated = (name: Name) => ({
-    status: "correlated_offline",
-    codes: REMAINING[name],
-  });
+  /** The evaluator's verdict on an unchanged receipt of the run. */
+  const judged = (name: Name) => {
+    const rejections = SINGLE_REFUND_RECORD[name] ?? [];
+    return {
+      status: rejections.length > 0 ? "rejected" : "correlated_offline",
+      codes: [...rejections, ...REMAINING[name]],
+    };
+  };
   const setGap = (name: Name, field: string) =>
     `stage_receipt_field_missing:${name}:${field}`;
   const fileNameOf = (name: Name) =>
@@ -1547,11 +1584,9 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     const order: Json = base.productOrder;
     const capture = stepOutcome(base, "08_capture_with_card_id");
     const captureCall: Json = base.calls[0];
-    const {
-      hosted_same_product_order_stage_binding_capture_and_ledger: _hosted,
-      satisfied: _satisfied,
-      ...acceptance
-    } = base.acceptance as Json;
+    const acceptance: Json = { ...base.acceptance };
+    delete acceptance.hosted_same_product_order_stage_binding_capture_and_ledger;
+    delete acceptance.satisfied;
     Object.assign(order, {
       cardLast4: "2222",
       amountMinor: 8500,
@@ -1918,12 +1953,19 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
 
     expect(result.inputCodes).toEqual([]);
     expect(result.items.scenarios).toEqual({
-      success: correlated("success"),
-      declined: correlated("declined"),
-      timeout: correlated("timeout"),
-      duplicate_callback: correlated("duplicate_callback"),
+      success: judged("success"),
+      declined: judged("declined"),
+      timeout: judged("timeout"),
+      duplicate_callback: judged("duplicate_callback"),
     });
-    expect(result.rejectionCodes).toEqual(["missing_sandbox_authorization"]);
+    expect([...result.rejectionCodes].sort()).toEqual(
+      [
+        ...new Set([
+          "missing_sandbox_authorization",
+          ...Object.values(SINGLE_REFUND_RECORD).flat(),
+        ]),
+      ].sort(),
+    );
     expect(result.items).toMatchObject({
       issuerEligibility: "missing_issuer_contract_or_evidence",
       paymentRecovery: "missing_payment_recovery_evidence",
@@ -1941,15 +1983,48 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     expect(result.gates.issuer_eligibility_receipts.codes).toContain(
       "issuer_eligibility_receipt_missing",
     );
-    expect(result.gates.payment_recovery_reconciliation).toEqual({
-      status: "missing_evidence",
-      codes: [
+    const payment = result.gates.payment_recovery_reconciliation;
+    expect(payment.status).toBe("rejected");
+    expect(payment.codes).toEqual(
+      expect.arrayContaining([
         ...REMAINING.timeout,
         "payment_recovery_receipt_missing",
         "erp_provider_contract_undefined_in_repo",
         "erp_reconciliation_receipt_missing",
-      ],
-    });
+      ]),
+    );
+  });
+
+  it("is rejected for a refunded order only by the single refund record", () => {
+    const receipts = readSet(recordedRun);
+    const { bundle } = convertStageReceipts(
+      Object.values(receipts),
+      CANDIDATE_SHA,
+    );
+    const rejectedWith = (refundRecord: unknown) => {
+      const { scenarioResults } = evaluateSrLiveFinanceEvidence(
+        { ...bundle, refundRecord } as SrLiveFinanceEvidenceBundle,
+        { expectedCandidateSha: CANDIDATE_SHA },
+      );
+      return NAMES.filter((name) => !scenarioResults[name].valid);
+    };
+    expect(bundle.refundRecord?.orderId).toBe(
+      receipts.success.productOrder.orderId,
+    );
+    const refunded = ["success", "timeout", "duplicate_callback"] as const;
+    for (const name of refunded) {
+      const { productOrder, refund, candidateSha } = receipts[name];
+      const ownRefund = {
+        candidateSha,
+        orderId: productOrder.orderId,
+        paymentId: productOrder.paymentId,
+        classification: refund.classification,
+        ...stepOutcome(receipts[name], "09_refund_attempt"),
+      };
+      expect(rejectedWith(ownRefund).sort()).toEqual(
+        refunded.filter((other) => other !== name).sort(),
+      );
+    }
   });
 
   it.each(NAMES)("fills only %s from that receipt alone", (name) => {
@@ -1957,7 +2032,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     expect(result.inputCodes).toEqual([]);
     for (const other of NAMES) {
       expect(result.items.scenarios[other]).toEqual(
-        other === name ? correlated(name) : missing(other),
+        other === name ? judged(name) : missing(other),
       );
     }
     // Only the success receipt provides the separate refund record.
@@ -1975,7 +2050,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     expect(result.inputCodes).toEqual([]);
     for (const other of NAMES) {
       expect(result.items.scenarios[other]).toEqual(
-        other === name ? missing(name) : correlated(other),
+        other === name ? missing(name) : judged(other),
       );
     }
     expect(result.rejectionCodes).toContain("incomplete_payment_scenarios");
@@ -2039,10 +2114,26 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     // A set that agrees with itself must still match the expected SHA.
     expectSetRefused(
       loadPath(recordRun(), OTHER_SHA),
-      NAMES.map(() => mismatch),
+      [mismatch],
       Object.fromEntries(NAMES.map((each) => [each, [mismatch]])),
     );
   });
+
+  it.each(NAMES)(
+    "counts no key as live when only %s is untraceable",
+    (name) => {
+      const result = loadEdited(name, (r) => {
+        r.runUrl = null;
+        delete r.environment.runner;
+      });
+      expectNothingAccepted(result);
+      expect(result.rejectionCodes).toContain("invalid_evidence_origin");
+      const { codes } = result.gates.live_candidate_sha;
+      expect(
+        codes.filter((code) => code.startsWith("stage_receipt_field_missing:")),
+      ).toEqual([setGap(name, "runUrl"), setGap(name, "environment.runner")]);
+    },
+  );
 
   it("cannot call receipts one run when none of them states it", () => {
     const directory = recordRun();
@@ -2247,7 +2338,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       setGap("timeout", "productOrder.currency"),
     );
     expect(result.items.scenarios.duplicate_callback).toEqual(
-      correlated("duplicate_callback"),
+      judged("duplicate_callback"),
     );
   });
 
@@ -2260,7 +2351,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       "ledger_amount_mismatch",
     );
     for (const name of ["success", "timeout", "duplicate_callback"] as const) {
-      expect(result.items.scenarios[name]).toEqual(correlated(name));
+      expect(result.items.scenarios[name]).toEqual(judged(name));
     }
   });
 
@@ -2328,11 +2419,11 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       .flatMap((suite: Json) => suite.specs)
       .map((spec: Json) => spec.tests[0].results[0].error.message);
     const payment = messages.find((message) =>
-      message.includes("payment_recovery_reconciliation: missing_evidence"),
+      message.includes("payment_recovery_reconciliation: rejected"),
     );
     const lines = NAMES.flatMap((name) => [
-      `  * scenario ${name}: correlated_offline`,
-      ...REMAINING[name].map((code) => `      - ${code}`),
+      `  * scenario ${name}: ${judged(name).status}`,
+      ...judged(name).codes.map((code) => `      - ${code}`),
     ]);
     expect(payment).toContain(lines.join("\n"));
     for (const receipt of Object.values(readSet(directory))) {
