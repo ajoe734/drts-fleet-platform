@@ -797,9 +797,11 @@ export function formalHandoff(
     ua.play({ transcoded_sha256: clip.sha256, overlays: [] });
     await eventually(() => afterwards.played.length > 0, clip.ms + 5000);
     await pause(SETTLE_MS);
+    // Something heard before the seat speaks must not cut the seat's turn.
+    const before = afterwards.heard.length;
     seat.play(SEAT_TONE);
     await seat.until("played", SEAT_TONE.ms + 5000).catch(() => {});
-    await eventually(() => afterwards.heard.length > 0, 3 * SETTLE_MS);
+    await eventually(() => afterwards.heard.length > before, 3 * SETTLE_MS);
     return late;
   }
 

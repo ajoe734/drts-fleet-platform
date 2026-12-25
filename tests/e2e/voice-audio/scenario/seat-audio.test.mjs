@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as format from "../evidence/format.mjs";
+import { createRunClock } from "./call-source.mjs";
+import { nativeBoundary } from "./isolated-seat.mjs";
 import {
   CALLER_STAYS_MS,
   LATE_AI,
@@ -14,6 +24,7 @@ import {
   findClip,
   judgeHangup,
   judgeTwoWay,
+  readRecording,
   rtpOf,
   tone,
   toneMs,
@@ -179,6 +190,9 @@ test("a party that hears only itself does not hear the other one", () => {
   // This line has no acoustic path, so an echo is a fault even beside the rest.
   refused(connect({ seat: ["caller", "seat"] }), ["seat_heard_itself"]);
   refused(connect({ caller: ["seat", "caller"] }), ["caller_heard_itself"]);
+  // So is a part of an echo.
+  const part = line([2_000, CLIP.pcm.subarray(0, CLIP.pcm.length / 2)]);
+  refused(connect({ caller: ["seat", part] }), ["caller_heard_itself"]);
 });
 
 test("two-way audio without the media ACK is not a connected handoff", () => {
@@ -560,4 +574,147 @@ test("a BYE counts once and is answered only by the 200 of its own dialog", () =
     byesOf(rows, ports, (epochMs) => epochMs - 1000),
     [bye("caller", "pbx", 0), bye("pbx", "seat", 520, false)],
   );
+});
+
+// ---- the seat UA ------------------------------------------------------------
+
+// The real seat_ua.py runs here on a stand-in for the PJSUA2 library, which has
+// no wheel in CI. run-isolated.sh covers the same path with the real one.
+const PJSUA2 = String.raw`
+import os, struct
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+PJMEDIA_TYPE_AUDIO, PJSUA_CALL_MEDIA_ACTIVE = 1, 1
+PJSIP_INV_STATE_CONFIRMED, PJSIP_INV_STATE_DISCONNECTED = 5, 6
+PJSIP_SC_RINGING, PJSIP_SC_OK = 180, 200
+PJMEDIA_FRAME_TYPE_AUDIO, PJMEDIA_FORMAT_L16, PJMEDIA_SRTP_DISABLED, PJSIP_TRANSPORT_UDP = 1, 2, 0, 1
+EpConfig = TransportConfig = AccountConfig = MediaFormatAudio = MagicMock
+CallOpParam = lambda *_: SimpleNamespace(statusCode=0)
+Error = type("Error", (Exception,), {})
+# A frame, then one that never arrived, then another frame.
+HEARD = [(1, 1000), (0, 0), (1, -2000)]
+calls, ports, sent = [], [], open(os.environ["FAKE_SENT"], "wb")
+
+class Buffer:
+    def __init__(self, data): self.data = data
+    def assign_from_bytes(self, data): self.data = bytes(data)
+    def copy_to_bytearray(self, target): target[:] = self.data
+
+class AudioMediaPort:
+    def createPort(self, *_): ports.append(self)
+    def startTransmit(self, _): self.started = True
+
+class Account:
+    def create(self, _): accounts.append(self)
+    def shutdown(self): pass
+accounts = []
+
+class Call:
+    state, media = 1, []
+    def __init__(self, *_): calls.append(self)
+    def answer(self, options):
+        if options.statusCode == PJSIP_SC_OK:
+            self.state = PJSIP_INV_STATE_CONFIRMED
+            self.media = [SimpleNamespace(type=1, status=1)]
+            self.onCallMediaState(None)
+    def getInfo(self):
+        return SimpleNamespace(state=self.state, lastStatusCode=200, callIdString="call", media=self.media)
+    def getAudioMedia(self, _): return MagicMock()
+    def isActive(self): return self.state != PJSIP_INV_STATE_DISCONNECTED
+    def hangup(self, _): self.state = PJSIP_INV_STATE_DISCONNECTED
+
+class Endpoint:
+    def __getattr__(self, _): return MagicMock()
+    def libVersion(self): return SimpleNamespace(full="2.17")
+    def codecEnum2(self): return [SimpleNamespace(codecId="PCMU/8000/1")]
+    def libHandleEvents(self, _):
+        if not calls: return accounts[0].onIncomingCall(SimpleNamespace(callId=7))
+        calls[0].onCallState(None)
+        if ports and calls[0].isActive() and getattr(ports[0], "started", False):
+            frame = SimpleNamespace(type=0, size=320, buf=Buffer(b""))
+            ports[0].onFrameRequested(frame)
+            sent.write(frame.buf.data)
+            kind, value = HEARD.pop(0) if HEARD else (1, 0)
+            data = struct.pack("<160h", *[value] * 160)
+            ports[0].onFrameReceived(SimpleNamespace(type=kind, size=320, buf=Buffer(data)))
+    def libDestroy(self): print("library noise", flush=True); sent.close()
+`;
+
+function startSeat(t, directory) {
+  const library = mkdtempSync(join(tmpdir(), "seat-ua-"));
+  t.after(() => rmSync(library, { recursive: true, force: true }));
+  writeFileSync(join(library, "pjsua2.py"), PJSUA2);
+  if (directory) mkdirSync(join(library, directory));
+  const variables = {
+    PYTHONPATH: library,
+    FAKE_SENT: join(library, "sent.pcm"),
+  };
+  const before = Object.keys(variables).map((name) => [
+    name,
+    process.env[name],
+  ]);
+  Object.assign(process.env, variables);
+  const seat = nativeBoundary().startSeat(
+    createRunClock(),
+    directory && join(library, directory),
+  );
+  for (const [name, value] of before)
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  return { seat, library };
+}
+
+test("the seat UA says the tone it is told to, and keeps all that it hears", async (t) => {
+  const { seat, library } = startSeat(t, "kept");
+  await seat.until("ringing");
+  seat.answer();
+  await seat.until("answered");
+  seat.play({ hz: SEAT_TONE.hz, ms: 100 });
+  await seat.until("played");
+  seat.hangup();
+  await seat.until("ended");
+  assert.deepEqual(await seat.close(), { code: 0 });
+  const types = seat.frames.map(({ type }) => type);
+  assert.deepEqual(types, [
+    "listening",
+    "ringing",
+    "answered",
+    "played",
+    "recorded",
+    "ended",
+  ]);
+
+  const [played, recorded] = seat.frames.slice(3);
+  assert.equal(played.hz, SEAT_TONE.hz);
+  assert.ok(played.startedAtMs <= played.atMs);
+  const heard = readRecording(recorded.path, recorded.sha256);
+  assert.equal(recorded.path, join(library, "kept", "seat-heard.wav"));
+  assert.equal(recorded.duration_ms, heard.length / 8);
+  // What did not arrive is silence, so the time of the rest stays right.
+  assert.deepEqual(
+    [0, 159, 160, 319, 320, 480].map((i) => heard[i]),
+    [1000, 1000, 0, 0, -2000, 0],
+  );
+  assert.throws(() => readRecording(recorded.path, "0".repeat(64)));
+
+  const said = readFileSync(join(library, "sent.pcm"));
+  const pcm = new Int16Array(
+    said.buffer.slice(said.byteOffset, said.byteOffset + said.length),
+  );
+  assert.equal(toneMs(pcm, SEAT_TONE.hz), 100);
+  // 5 frames of it, and silence in all the others.
+  let audible = 0;
+  for (let at = 0; at < pcm.length; at += 160)
+    if (pcm.subarray(at, at + 160).some((sample) => sample !== 0)) audible++;
+  assert.equal(audible, 5);
+});
+
+test("without a directory the seat UA answers and keeps nothing", async (t) => {
+  const { seat } = startSeat(t);
+  await seat.until("ringing");
+  seat.answer();
+  await seat.until("answered");
+  assert.deepEqual(await seat.close(), { code: 0 });
+  assert.equal(seat.seen("recorded"), false);
 });
