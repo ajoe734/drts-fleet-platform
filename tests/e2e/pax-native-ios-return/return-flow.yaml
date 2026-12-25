@@ -1,0 +1,433 @@
+# One scenario per run; run-simulator.sh passes SCENARIO and CONTROL.
+# What the server saw is judged by local-service.mjs, not here. A marker is sent
+# just before each step whose place in the request order matters. `/wait/` returns
+# once the server has sent that page, or for `cold_start` once the App has sent a
+# request (or after 3 minutes): the screen is left alone while a web view or the
+# App starts. The step after it still decides on the screen.
+appId: com.cctechsupport.drts.passenger
+name: pax-native-ios-return
+---
+# --- A return link opens the App while nobody is signed in ---------------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'cold_start_signed_out'}
+    commands:
+      - stopApp
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
+      - openLink: drtspassenger://payment-methods/return?ecpay_3ds=completed
+      - tapOn:
+          text: Open
+          optional: true
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-line
+          timeout: 90000
+      - assertVisible: 登入或註冊
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: cold_start_signed_out
+
+# --- The sign-in link returns to the home screen -------------------------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'login_return'}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-line
+          timeout: 90000
+      - tapOn:
+          id: auth-oauth-line
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: login_return
+
+# --- Links received while the App is open leave the screen as it is ------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'running_links'}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 90000
+      - extendedWaitUntil:
+          notVisible:
+            id: booking-loading
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/open_payment_link')}
+      - openLink: drtspassenger://payment-methods/return?ecpay_3ds=completed
+      - tapOn:
+          text: Open
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 30000
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: running_payment_link
+      - evalScript: ${http.get(CONTROL + '/mark/open_login_link')}
+      - openLink: drtspassenger://oauth/callback?code=simulated&state=simulated
+      - tapOn:
+          text: Open
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 30000
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: running_login_link
+      - evalScript: ${http.get(CONTROL + '/mark/links_done')}
+
+# --- Every 3DS scenario makes its own binding and opens the 3DS page -----------
+- runFlow:
+    when:
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in'].includes(SCENARIO)}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 90000
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
+          timeout: 60000
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-add
+          timeout: 30000
+      # Left by the scenario before this one.
+      - runFlow:
+          when:
+            visible:
+              id: payment-dismiss-pending
+          commands:
+            - tapOn:
+                id: payment-dismiss-pending
+            - extendedWaitUntil:
+                notVisible:
+                  id: payment-outstanding
+                timeout: 15000
+      - tapOn:
+          id: payment-add
+      - evalScript: ${http.get(CONTROL + '/wait/card_form')}
+      - extendedWaitUntil:
+          visible:
+            id: payment-bind
+            enabled: true
+          timeout: 60000
+      - tapOn:
+          id: payment-bind
+      - extendedWaitUntil:
+          visible:
+            id: payment-verify
+          timeout: 30000
+      - assertVisible: 尚需完成外部驗證，付款結果待確認。
+      - tapOn:
+          id: payment-verify
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/three_ds_page')}
+      - extendedWaitUntil:
+          visible: 完成驗證
+          timeout: 60000
+      - takeScreenshot: ${SCENARIO + '_3ds_page'}
+
+# --- Answer 3DS, then choose "return to the App" on the formal page ------------
+- runFlow:
+    when:
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds'].includes(SCENARIO)}
+    commands:
+      - tapOn: "${SCENARIO == 'cancelled_3ds' ? '取消驗證' : '完成驗證'}"
+      - evalScript: ${http.get(CONTROL + '/wait/return_page')}
+      - extendedWaitUntil:
+          visible: 返回 App 付款方式
+          timeout: 60000
+      - takeScreenshot: ${SCENARIO + '_return_page'}
+      - evalScript: ${http.get(CONTROL + '/mark/return_tap')}
+      - tapOn: 返回 App 付款方式
+      - extendedWaitUntil:
+          visible:
+            id: payment-refresh
+          timeout: 30000
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+
+- runFlow:
+    when:
+      true: ${SCENARIO == 'completed'}
+    commands:
+      - assertVisible:
+          id: payment-success
+          text: 付款方式已依伺服器結果更新。
+      - assertNotVisible:
+          id: payment-pending
+      - assertVisible:
+          id: payment-label-sim-card-completed
+      - takeScreenshot: completed_app
+
+- runFlow:
+    when:
+      true: ${SCENARIO == 'completed_without_card' || SCENARIO == 'cancelled_3ds'}
+    commands:
+      - assertVisible:
+          id: payment-error
+          text: 驗證已返回，付款結果仍待確認，請重新查詢。
+
+# --- Close the browser by hand -------------------------------------------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'closed_browser'}
+    commands:
+      - evalScript: ${http.get(CONTROL + '/mark/close_browser')}
+      - tapOn: Cancel
+      - extendedWaitUntil:
+          visible:
+            id: payment-refresh
+          timeout: 30000
+      - assertVisible:
+          id: payment-error
+          text: 已取消驗證，付款結果尚未確認；可重新驗證或查詢。
+
+# --- iOS ends the App during 3DS; the return link then starts it, signed in ----
+- runFlow:
+    when:
+      true: ${SCENARIO == 'cold_start_signed_in'}
+    commands:
+      - stopApp
+      - openLink: https://ride.pax-ios.test/account/payment-methods?ecpay_3ds=completed
+      - evalScript: ${http.get(CONTROL + '/wait/return_page')}
+      - extendedWaitUntil:
+          visible: 返回 App 付款方式
+          timeout: 90000
+      - takeScreenshot: cold_start_signed_in_safari
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
+      - tapOn: 返回 App 付款方式
+      - tapOn:
+          text: Open
+          optional: true
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
+      - extendedWaitUntil:
+          visible:
+            id: native-passenger-application
+          timeout: 90000
+      - extendedWaitUntil:
+          visible:
+            id: payment-refresh
+          timeout: 30000
+      - assertNotVisible: Unmatched Route
+
+# --- Still unconfirmed, and the passenger can ask again ------------------------
+- runFlow:
+    when:
+      true: ${['completed_without_card', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in'].includes(SCENARIO)}
+    commands:
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: ${SCENARIO + '_app'}
+      - evalScript: ${http.get(CONTROL + '/mark/requery')}
+      - tapOn:
+          id: payment-refresh
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-pending
+      - assertNotVisible:
+          id: payment-success
+      - takeScreenshot: ${SCENARIO + '_asked_again'}
+
+# Success appears as soon as the server's list has the card, so the assertions
+# above do not pass merely because this screen never shows success.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'completed_without_card'}
+    commands:
+      - evalScript: ${http.get(CONTROL + '/deliver-card')}
+      - tapOn:
+          id: payment-refresh
+      - extendedWaitUntil:
+          visible:
+            id: payment-success
+          timeout: 30000
+      - assertNotVisible:
+          id: payment-pending
+      - takeScreenshot: completed_without_card_listed_later
+
+# --- Google: sign out in the App first, then open the simulated Google page ----
+# LINE above returns straight to the App. Google returns to the passenger web
+# site's own /auth/callback/google page, and that page opens the App.
+- runFlow:
+    when:
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
+      - launchApp
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account|auth-oauth-google
+          timeout: 90000
+      # Signed in by the scenario before this one.
+      - runFlow:
+          when:
+            visible:
+              id: app-nav-account
+          commands:
+            - extendedWaitUntil:
+                notVisible:
+                  id: booking-loading
+                timeout: 30000
+            - tapOn:
+                id: app-nav-account
+            - scrollUntilVisible:
+                element:
+                  id: account-logout
+                  enabled: true
+                timeout: 60000
+            - tapOn:
+                id: account-logout
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-google
+            enabled: true
+          timeout: 60000
+      - assertNotVisible:
+          id: app-nav-account
+      - evalScript: ${http.get(CONTROL + '/mark/google_signed_out')}
+      - tapOn:
+          id: auth-oauth-google
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - takeScreenshot: ${SCENARIO + '_google_page'}
+
+# Nothing is tapped after Google's page: only the formal page's own script can
+# bring the App back. If it does not, this fails; it never falls back to the link.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_login_return'}
+    commands:
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+
+# The local service blocks that script here, so the page stays and its link works.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_manual_return'}
+    commands:
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+      - extendedWaitUntil:
+          visible: 授權登入
+          timeout: 60000
+      # What the passenger sees first. The link is at the end of the page, so
+      # they may have to scroll to it.
+      - takeScreenshot: google_manual_return_page
+      - scrollUntilVisible:
+          element: 返回智行乘客 App
+          centerElement: true
+          timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/google_return_tap')}
+      - tapOn: 返回智行乘客 App
+
+# Cancelled at Google: still signed out, then the passenger signs in after all.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'google_cancelled'}
+    commands:
+      - tapOn: 取消登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+      - extendedWaitUntil:
+          visible:
+            id: auth-error
+            text: 第三方登入未完成，請重新嘗試。
+          timeout: 60000
+      - assertVisible:
+          id: auth-oauth-google
+          enabled: true
+      - assertNotVisible:
+          id: app-nav-account
+      - assertNotVisible: Unmatched Route
+      - takeScreenshot: google_cancelled_signed_out
+      - evalScript: ${http.get(CONTROL + '/mark/google_cancel_shown')}
+      - tapOn:
+          id: auth-oauth-google
+      - tapOn: Continue
+      - evalScript: ${http.get(CONTROL + '/wait/google_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/google_return_page')}
+
+- runFlow:
+    when:
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: ${SCENARIO + '_app'}
+
+# --- Observation only: a stale sign-in link starts the App ---------------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'observe_cold_login_link'}
+    commands:
+      - stopApp
+      - openLink: drtspassenger://oauth/callback?code=simulated&state=simulated
+      - tapOn:
+          text: Open
+          optional: true
+      - extendedWaitUntil:
+          visible: 預約叫車|Unmatched Route
+          timeout: 90000
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: observe_cold_login_link
+      - runFlow:
+          when:
+            visible: Unmatched Route
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/cold_login_link_unmatched')}

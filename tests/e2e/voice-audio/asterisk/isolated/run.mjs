@@ -502,7 +502,6 @@ async function runCall(
       lease: row.lease,
     });
     ua.handoffId = row.handoffId;
-    // Recorded, not judged: the PBX package has no res_pjsip_caller_id.so yet.
     facts.callerNumber = {
       sentToWorker: started.args[1] === CALLER,
       storedByApi: row.caller === CALLER,
@@ -806,7 +805,7 @@ function expect(condition, problem) {
 }
 
 function judgeCall(mode, { result, facts }) {
-  const { capture, mediaText, provider, receipt } = facts;
+  const { callerNumber, capture, mediaText, provider, receipt } = facts;
   const check = (condition, problem) =>
     expect(condition, `${mode}: ${problem}`);
   check(
@@ -828,6 +827,14 @@ function judgeCall(mode, { result, facts }) {
   check(
     receipt?.sameSipCall && receipt.afterHangup,
     "no handoff belongs to this SIP call",
+  );
+  check(
+    callerNumber?.sentToWorker === true,
+    "nothing shows that the caller's number reached the Worker",
+  );
+  check(
+    callerNumber?.storedByApi === true,
+    "nothing shows that the API stored the caller's number",
   );
   const { state, dialogState, mediaState } = receipt?.afterHangup ?? {};
   check(

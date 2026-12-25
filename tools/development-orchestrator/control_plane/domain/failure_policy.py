@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Mapping
-from zoneinfo import ZoneInfo
 
 from common import parse_iso_utc
 
@@ -146,7 +145,6 @@ SERVER_UNAVAILABLE_MARKERS = frozenset(
 # ("1.502"), and longer numbers ("5031") do not look like an outage.
 SERVER_UNAVAILABLE_CODE_PATTERN = re.compile(r"(?<![\w.])50[234](?![\w.])")
 
-LOCAL_TZ = ZoneInfo("Asia/Taipei")
 ISO_RESET_HINT_PATTERN = re.compile(
     r"\b(?:retry time(?: of)?|retry at|resets?(?: at)?)\s+"
     r"(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b",
@@ -386,10 +384,13 @@ def infer_pause_resume_at(
     if str(match.group("ampm") or "").lower() == "p":
         hour += 12
     tz_name = str(match.group("tz") or "").upper()
-    tzinfo = timezone.utc if tz_name in {"UTC", "GMT"} else LOCAL_TZ
+    # A provider CLI prints a zoneless time in the local time of the host it ran
+    # on, which is this host. `None` keeps the datetimes below naive, and Python
+    # resolves a naive datetime in the host timezone, daylight saving included.
+    tzinfo = timezone.utc if tz_name in {"UTC", "GMT"} else None
     reference = (
         paused_at.astimezone(tzinfo) if paused_at is not None else datetime.now(tzinfo)
-    )
+    ).replace(tzinfo=tzinfo)
     year_text = str(match.group("year") or "").strip()
     year = int(year_text) if year_text else reference.year
     try:
@@ -400,12 +401,18 @@ def infer_pause_resume_at(
             hour,
             int(match.group("minute") or 0),
             tzinfo=tzinfo,
+            # When daylight saving ends, one local hour happens twice. Take the
+            # later one: waking before the reset only burns another attempt.
+            fold=1,
         )
+        if not year_text:
+            # The nearest year. A Dec 31 reset read just after midnight is
+            # already over; it must not pause the lane until next December.
+            half_year = timedelta(days=180)
+            if parsed < reference - half_year:
+                parsed = parsed.replace(year=parsed.year + 1)
+            elif parsed > reference + half_year:
+                parsed = parsed.replace(year=parsed.year - 1)
+        return parsed.timestamp()
     except ValueError:
         return None
-    if not year_text and parsed < reference - timedelta(days=180):
-        try:
-            parsed = parsed.replace(year=parsed.year + 1)
-        except ValueError:
-            return None
-    return parsed.timestamp()

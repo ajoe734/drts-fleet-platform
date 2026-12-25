@@ -1,4 +1,6 @@
+import { inspect } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { PassengerPushDeviceAccountDeletedError } from "../../../apps/api/src/modules/passenger-push-devices/passenger-push-devices.repository";
 import { databaseUrl, PostgresHarness } from "./postgres-harness";
 
 describe.skipIf(!databaseUrl)("passenger push registry PostgreSQL", () => {
@@ -258,5 +260,61 @@ describe.skipIf(!databaseUrl)("passenger push registry PostgreSQL", () => {
     ]);
     const result = await h.taxi.resolvePassengerNotificationChannel("order-qa");
     expect(["partner_webhook", "first_party_app"]).toContain(result.channel);
+  });
+
+  it("rejects device registration for a deleted passenger account without token leakage and rolls back rotation while allowing active or absent accounts", async () => {
+    const owner = "passenger-deleted-qa";
+    await h.pool.query(
+      `INSERT INTO passenger.accounts (drts_passenger_id, status)
+       VALUES ($1, 'active')`,
+      [owner],
+    );
+    const old = await h.device("active-account-old-token", owner);
+    expect(old.status).toBe("active");
+
+    await h.pool.query(
+      `UPDATE passenger.accounts
+       SET status = 'deleted', deleted_at = now(), updated_at = now()
+       WHERE drts_passenger_id = $1`,
+      [owner],
+    );
+
+    const sensitiveToken = "sensitive-deleted-account-token";
+    let caught: unknown;
+    try {
+      await h.devices.registerDevice({
+        drtsPassengerId: owner,
+        platform: "android",
+        provider: "fcm_v1",
+        appId: "app-qa",
+        appVersion: "2",
+        token: sensitiveToken,
+        notificationConsentVersion: "v1",
+        previousDeviceId: old.deviceId,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(PassengerPushDeviceAccountDeletedError);
+    expect((caught as PassengerPushDeviceAccountDeletedError).code).toBe(
+      "unauthorized",
+    );
+    expect(inspect(caught)).not.toContain(sensitiveToken);
+    expect((caught as Error).message).not.toContain(sensitiveToken);
+
+    const rows = (
+      await h.pool.query(
+        "SELECT device_id, status, token FROM iam.phase1_passenger_push_devices WHERE drts_passenger_id = $1",
+        [owner],
+      )
+    ).rows;
+    expect(rows).toEqual([
+      {
+        device_id: old.deviceId,
+        status: "active",
+        token: "active-account-old-token",
+      },
+    ]);
   });
 });

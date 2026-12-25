@@ -32,13 +32,19 @@ import {
   diagnoseEnvelopeVerification,
   digest12,
   extractCallbackBindCardIdAndRegister,
+  maskedResponseFields,
   renderSummaryMarkdown,
   type EcpayCallRecord,
   type SandboxEvidence,
 } from "./evidence";
+import type {
+  MoneyResult,
+  PaymentProviderPort,
+} from "../../../apps/api/src/modules/passenger-app/payment/payment-provider.port";
 import { acceptedPayToken, harnessHtml } from "./harness";
 import {
   PLATFORM_BILLING_HEADERS,
+  observeProviderCapture,
   startProductOrderStageContext,
 } from "./product-order-harness";
 
@@ -599,7 +605,12 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
     expect(v0115Sql).toContain("provider text NOT NULL");
     expect(v0115Sql).toContain("last_error_code text");
     expect(v0115Sql).toContain("error_code text");
+    expect(v0115Sql).toContain("readback_count integer");
+    expect(v0115Sql).toContain("next_operation text");
     expect(harnessSource).toContain("provider AS psp_name");
+    expect(harnessSource).toContain("readback_count,");
+    expect(harnessSource).toContain("next_operation,");
+    expect(harnessSource).toContain("observeProviderCapture(");
     expect(harnessSource).toContain("last_error_code AS last_error");
     expect(harnessSource).toContain("error_code AS last_error");
     expect(harnessSource).toContain(
@@ -607,6 +618,18 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
     );
     expect(harnessSource).toContain(
       'fare: { amountMinor: fareMinor, currency: "TWD" }',
+    );
+    expect(specSource).toContain("currency: chargeRow.currency");
+    expect(specSource).toContain("bindingCallbackReplayCount");
+    expect(specSource).toContain(
+      "evidence.callbackDelivery!.replayCount = bindingCallbackReplayCount",
+    );
+    expect(specSource).toContain("evidence.paymentOutcome = {");
+    expect(specSource).toContain("ctx.observedCaptures");
+    expect(specSource).toContain("chargeRowAfterReplay.readback_count");
+    expect(specSource).toContain("chargeRowAfterReplay.next_operation");
+    expect(specSource).toContain(
+      'row.operation === "refund" && row.entity_id === productOrderId',
     );
 
     // 4. FINDING-01..04 regression checks on spec assertions & passenger-scoped DB inspection
@@ -641,6 +664,248 @@ describe("PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123 harness & evidence invariants",
     expect(harnessSource).toContain(
       "FROM ops.phase1_owned_orders\n         WHERE record->'passenger'->>'passengerId' = $1",
     );
+  });
+
+  it("records amount-related response field names only for capture responses without aliasing TradeAmt or Amount into totalAmount", async () => {
+    const captureOpts = { includeCaptureAmountFields: true };
+    const withTotal = maskedResponseFields(
+      {
+        OrderInfo: { TotalAmount: 85, TradeNo: "26122400001" },
+      },
+      undefined,
+      captureOpts,
+    );
+    expect(withTotal.responseAmountFieldNames).toBe("OrderInfo.TotalAmount");
+    expect(withTotal.totalAmount).toBe("85");
+    expect(withTotal.tradeAmt).toBeUndefined();
+    expect(withTotal.amount).toBeUndefined();
+
+    const withOfficial = maskedResponseFields(
+      {
+        OrderInfo: { TradeAmt: 85, TradeNo: "26122400002" },
+        CardInfo: { Amount: 85, Card4No: "2222" },
+      },
+      undefined,
+      captureOpts,
+    );
+    expect(withOfficial.responseAmountFieldNames).toBe(
+      "CardInfo.Amount,OrderInfo.TradeAmt",
+    );
+    expect(withOfficial.tradeAmt).toBe("85");
+    expect(withOfficial.amount).toBe("85");
+    expect(withOfficial.totalAmount).toBeUndefined();
+
+    const withTradeAmtOnly = maskedResponseFields(
+      {
+        OrderInfo: { TradeAmt: 85 },
+      },
+      undefined,
+      captureOpts,
+    );
+    expect(withTradeAmtOnly.responseAmountFieldNames).toBe(
+      "OrderInfo.TradeAmt",
+    );
+    expect(withTradeAmtOnly.tradeAmt).toBe("85");
+    expect(withTradeAmtOnly.totalAmount).toBeUndefined();
+
+    const withCardAmountOnly = maskedResponseFields(
+      {
+        CardInfo: { Amount: 85 },
+      },
+      undefined,
+      captureOpts,
+    );
+    expect(withCardAmountOnly.responseAmountFieldNames).toBe("CardInfo.Amount");
+    expect(withCardAmountOnly.amount).toBe("85");
+    expect(withCardAmountOnly.totalAmount).toBeUndefined();
+
+    const withoutAmount = maskedResponseFields(
+      {
+        OrderInfo: {
+          MerchantTradeNo: "MTN1",
+          TradeNo: "TN1",
+          TradeStatus: "1",
+        },
+      },
+      undefined,
+      captureOpts,
+    );
+    expect(withoutAmount.responseAmountFieldNames).toBe("none");
+    expect(withoutAmount.totalAmount).toBeUndefined();
+    expect(withoutAmount.tradeAmt).toBeUndefined();
+    expect(withoutAmount.amount).toBeUndefined();
+
+    // Non-capture calls keep the existing masked fields contract intact.
+    const defaultNonCapture = maskedResponseFields({
+      RtnValue: { status: "Refunded", amount: 85 },
+      OrderInfo: { TradeAmt: 85 },
+      CardInfo: { Amount: 85 },
+    });
+    expect(defaultNonCapture).toEqual({});
+    expect(defaultNonCapture).not.toHaveProperty("responseAmountFieldNames");
+    expect(defaultNonCapture).not.toHaveProperty("tradeAmt");
+    expect(defaultNonCapture).not.toHaveProperty("amount");
+
+    // Verify createRecordingFetch enables capture amount field recording only
+    // for /Merchant/CreatePaymentWithCardID and leaves /Credit/DoAction clean.
+    const records: EcpayCallRecord[] = [];
+    const redactor = new Redactor([
+      TEST_MERCHANT_ID,
+      TEST_HASH_KEY,
+      TEST_HASH_IV,
+    ]);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      const pathname = new URL(url).pathname;
+      if (pathname.endsWith("/Merchant/CreatePaymentWithCardID")) {
+        return new Response(
+          JSON.stringify(
+            buildSignedEcpayEnvelope({
+              RtnCode: 1,
+              RtnMsg: "Success!",
+              OrderInfo: { TradeAmt: 85, TradeStatus: "1" },
+            }),
+          ),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify(
+          buildSignedEcpayEnvelope({
+            RtnCode: 1,
+            RtnMsg: "DoAction OK",
+          }),
+        ),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    try {
+      const recordingFetch = createRecordingFetch({
+        merchantId: TEST_MERCHANT_ID,
+        hashKey: TEST_HASH_KEY,
+        hashIv: TEST_HASH_IV,
+        redactor,
+        records,
+        currentStep: () => "capture-amount-check",
+      });
+      await recordingFetch(
+        "https://ecpg-stage.ecpay.com.tw/Merchant/CreatePaymentWithCardID",
+        { method: "POST", body: "{}" },
+      );
+      await recordingFetch(
+        "https://ecpayment-stage.ecpay.com.tw/1.0.0/Credit/DoAction",
+        { method: "POST", body: "{}" },
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    expect(records[0]!.fields).toEqual({
+      tradeStatus: "1",
+      tradeAmt: "85",
+      responseAmountFieldNames: "OrderInfo.TradeAmt",
+    });
+    expect(records[1]!.fields).toEqual({});
+  });
+
+  it("observes provider.capture outcomes verbatim without altering return values, errors, or delegation", async () => {
+    const returnedResults: MoneyResult[] = [
+      { status: "completed", providerRef: "m:t" },
+      { status: "pending" },
+      { status: "unknown" },
+      { status: "failed", error: "card_declined", retryable: false },
+    ];
+    let idx = 0;
+    const thrown = new Error("capture_network_boom");
+    let throwNext = false;
+    const marker = "provider-this-ok";
+    const fakeProvider: PaymentProviderPort & { tag: string } = {
+      name: "ecpay",
+      available: true,
+      tag: marker,
+      async bind() {
+        return { status: "pending" };
+      },
+      async capture() {
+        if (throwNext) throw thrown;
+        return returnedResults[idx++]!;
+      },
+      async readCapture(key) {
+        expect(this.tag).toBe(marker);
+        return key === "k-ok"
+          ? { status: "completed", providerRef: "r:1" }
+          : { status: "unknown" };
+      },
+      async refund() {
+        expect(this.tag).toBe(marker);
+        return { status: "completed", providerRef: "ref:1" };
+      },
+      async readRefund() {
+        return { status: "unknown" };
+      },
+    };
+
+    const observer = observeProviderCapture(fakeProvider);
+    for (let i = 0; i < returnedResults.length; i += 1) {
+      const expected = returnedResults[i]!;
+      const actual = await observer.provider.capture({
+        idempotencyKey: `pax:capture:k-${i}`,
+        token: "tok",
+        amountMinor: 8500,
+        currency: "TWD",
+      });
+      expect(actual).toBe(expected);
+      expect(actual).toEqual(expected);
+    }
+
+    expect(observer.observedCaptures).toEqual([
+      {
+        idempotencyKey: "pax:capture:k-0",
+        status: "completed",
+        errorCode: null,
+      },
+      {
+        idempotencyKey: "pax:capture:k-1",
+        status: "pending",
+        errorCode: null,
+      },
+      {
+        idempotencyKey: "pax:capture:k-2",
+        status: "unknown",
+        errorCode: null,
+      },
+      {
+        idempotencyKey: "pax:capture:k-3",
+        status: "failed",
+        errorCode: "card_declined",
+      },
+    ]);
+
+    throwNext = true;
+    await expect(
+      observer.provider.capture({
+        idempotencyKey: "pax:capture:k-err",
+        token: "tok",
+        amountMinor: 8500,
+        currency: "TWD",
+      }),
+    ).rejects.toBe(thrown);
+    expect(observer.observedCaptures).toHaveLength(4);
+
+    expect(await observer.provider.readCapture("k-ok")).toEqual({
+      status: "completed",
+      providerRef: "r:1",
+    });
+    expect(
+      await observer.provider.refund({
+        idempotencyKey: "pax:refund:1",
+        captureRef: "m:t",
+        amountMinor: 8500,
+        currency: "TWD",
+      }),
+    ).toEqual({ status: "completed", providerRef: "ref:1" });
+    expect(await observer.provider.bind("c", "k")).toEqual({
+      status: "pending",
+    });
   });
 });
 
@@ -922,6 +1187,13 @@ describe.skipIf(!hostedPaymentEnabled)(
         );
         expect(dbAfterCapture.chargeRecords[0]!.status).toBe("captured");
         expect(dbAfterCapture.chargeRecords[0]!.attempt_count).toBe(1);
+        expect(dbAfterCapture.chargeRecords[0]!.readback_count).toBe(0);
+        expect(dbAfterCapture.chargeRecords[0]!.next_operation).toBeNull();
+        expect(ctx.observedCaptures).toContainEqual({
+          idempotencyKey: `pax:capture:${orderId}`,
+          status: "completed",
+          errorCode: null,
+        });
         expect(dbAfterCapture.billingPayments[0]!.status).toBe("captured");
 
         const getRideResp = await ctx.requestJson<{
@@ -1008,6 +1280,11 @@ describe.skipIf(!hostedPaymentEnabled)(
             (row) => row.idempotency_key === `pax:refund:${orderId}`,
           )?.outcome,
         ).toBe("completed");
+        expect(
+          refunded.idempotencyKeys.find(
+            (row) => row.operation === "refund" && row.entity_id === orderId,
+          )?.idempotency_key,
+        ).toBe(`pax:refund:${orderId}`);
 
         const callsBeforeRefundReplay = calls.length;
         const refundReplay = await ctx.requestJson(

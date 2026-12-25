@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1266,6 +1267,13 @@ def note_job_row_checks(
 
 CANDIDATE_STALL_REASON_THRESHOLD = 2
 CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
+# The longest job limit in ci.yml and ci-integ.yml is 48 minutes, so a healthy
+# job always changes some check or run before this much time has passed.
+CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
+CANDIDATE_CI_WAITING_LIMIT = 10
+# Stall codes with this prefix belong to the merge gate, so reconciliation
+# leaves them alone while the candidate is still integrating.
+MERGE_STALL_CODE_PREFIX = "merge:"
 
 
 def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None:
@@ -1312,6 +1320,76 @@ def _running_stall_reason(observation: dict[str, Any]) -> tuple[str, str] | None
             "only draft checkpoint checks observed; awaiting full ci-integ",
         )
     return None
+
+
+def _plain_check_name(value: Any) -> str:
+    """Return a quoted check name, or "" unless it has the plain shape of a
+    job name: a check name is outside input."""
+    name = str(value or "")
+    return f'"{name}"' if re.fullmatch(r"[\w .:/(){}$-]{1,80}", name) else ""
+
+
+def _describe_waiting_ci(row: dict[str, Any]) -> str:
+    """Name one unfinished check or workflow run by its GitHub ids."""
+    state = "/".join(
+        str(row[field]).lower() for field in ("status", "conclusion", "state") if row.get(field)
+    ) or "no status"
+    if isinstance(row.get("id"), int):
+        # A finished run is only listed when it left no check row behind.
+        passed = str(row.get("conclusion") or "").upper() in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+        return f"run {row['id']} ({state}{', no check reported' if passed else ''})"
+    parts = [
+        f"run {run_id}" if (run_id := action_run_id(row)) else "",
+        f"job {job_id}" if (job_id := _check_run_job_id(row)) > 0 else "",
+        _plain_check_name(row.get("name") or row.get("context")),
+    ]
+    return f"{' '.join(filter(None, parts)) or 'unnamed check'} ({state})"
+
+
+def _unchanged_ci_stall_reason(
+    entry: dict[str, Any], task: dict[str, Any], observation: dict[str, Any], waiting: list[dict[str, Any]],
+) -> tuple[str, str] | None:
+    """Return a stall (code, detail) once a running candidate's checks and runs
+    have all stayed the same for ``CANDIDATE_CI_UNCHANGED_STALL_SECONDS``.
+
+    The first sighting of the current state is kept on the bus entry. Any
+    change to a check or run starts the time again.
+    """
+    held_for_review = task.get("status") == "review" and all(
+        str(row.get("status") or "").upper() == "WAITING" for row in waiting
+    )
+    # ci-integ holds the UI E2E jobs until the review is approved
+    # (`release_ui_e2e`), so that wait belongs to the review, not to CI.
+    if not waiting or held_for_review or task.get("status") not in {"review", "integrating"}:
+        entry.pop("ci_unchanged", None)
+        return None
+    checks, workflow_runs = latest_workflow_checks(observation)
+    rows = sorted(
+        json.dumps([row.get(field) for field in fields])
+        for group, fields in (
+            (checks, ("detailsUrl", "targetUrl", "name", "context", "status", "conclusion", "state",
+                      "startedAt", "completedAt")),
+            (workflow_runs, ("id", "run_attempt", "status", "conclusion")),
+        )
+        for row in group
+    )
+    fingerprint = hashlib.sha256(json.dumps([observation.get("headRefOid"), rows]).encode()).hexdigest()
+    now = _iso_now_dt()
+    seen = entry.get("ci_unchanged")
+    since = _parse_iso(seen.get("since")) if isinstance(seen, dict) and seen.get("fingerprint") == fingerprint else None
+    if since is None:
+        since = now
+        entry["ci_unchanged"] = {"fingerprint": fingerprint, "since": now.isoformat().replace("+00:00", "Z")}
+    if (now - since).total_seconds() < CANDIDATE_CI_UNCHANGED_STALL_SECONDS:
+        return None
+    items = sorted({_describe_waiting_ci(row) for row in waiting})
+    listed = "; ".join(items[:CANDIDATE_CI_WAITING_LIMIT])
+    if len(items) > CANDIDATE_CI_WAITING_LIMIT:
+        listed += f"; and {len(items) - CANDIDATE_CI_WAITING_LIMIT} more"
+    return (
+        f"ci_unchanged:{fingerprint}",
+        f"no check or workflow run has changed since {entry['ci_unchanged']['since']}; still waiting on {listed}",
+    )
 
 
 def _record_candidate_stall_reason(
@@ -1365,7 +1443,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
+            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
         ]
     )
     if not isinstance(data, dict):
@@ -1931,8 +2009,14 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
     return status in IN_FLIGHT_WORKFLOW_STATUSES and not conclusion
 
 
-def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "") -> tuple[str, str]:
+def candidate_ci_status(
+    observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
+
+    `waiting_on`, when given, collects every check and workflow run that keeps
+    the candidate from success, so the caller names exactly what this function
+    waited for instead of judging the rows a second time.
 
     `preferred_url`: the caller's own already-recorded `ci_run_url` for this
     exact candidate head, if any. When the candidate still resolves to
@@ -2012,7 +2096,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
     details_url = ""
     preferred_match = ""
     failures: dict[int | None, str] = {}
-    pending = False
+    waiting: list[dict[str, Any]] = []
     try:
         checks, workflow_runs = latest_workflow_checks(observation)
     except (ValueError, TypeError):
@@ -2091,11 +2175,11 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
             # conclusion, a completed CANCELLED job within an exact matched
             # workflow still queued/in progress is incomplete CI.
             if conclusion == "CANCELLED" and _is_inflight_workflow_run(runs_by_id.get(run_id)):
-                pending = True
+                waiting.append(check)
                 continue
             failures.setdefault(run_id, check_url)
         if status != "COMPLETED" or conclusion not in SUCCESSFUL_WORKFLOW_CONCLUSIONS:
-            pending = True
+            waiting.append(check)
     for run in workflow_runs:
         if run.get("id") in draft_run_ids:
             continue
@@ -2106,7 +2190,10 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # New dependent jobs may not have check rows yet. The workflow itself
         # must finish before its partial set of successful jobs can prove CI.
         if str(run.get("status") or "").upper() != "COMPLETED" or conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
-            pending = True
+            waiting.append(run)
+    if waiting_on is not None:
+        # Finished runs without a single check row are still missing evidence.
+        waiting_on.extend(waiting or ([] if checks else workflow_runs))
     if failures:
         # The board stores one run. Never attribute an unlinked failure or
         # failures from distinct workflows to an arbitrary visible job.
@@ -2120,7 +2207,7 @@ def candidate_ci_status(observation: dict[str, Any], *, preferred_url: str = "")
         # ci-integ.yml), so this cannot resolve to "success" even though
         # nothing failed (DEV-FIX-1992273A4B060926 F1).
         return "running", ""
-    return ("running" if pending else "success"), (preferred_match or details_url)
+    return ("running" if waiting else "success"), (preferred_match or details_url)
 
 
 def candidate_ci_recovery_observation_succeeded(
@@ -2402,8 +2489,12 @@ def reconcile_candidate_lifecycle(
     *,
     runtime_state: dict[str, Any] | None = None,
     unverified_candidates: set[str] | None = None,
+    observations: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Write GitHub CI/merge evidence only through ai-status' candidate transaction.
+
+    `observations`, when given, collects each candidate's verified PR read so
+    the merge gate can follow up on a requested merge without reading again.
 
     `unverified_candidates`, when given, collects the id of every task whose
     GitHub read was isolated this round (DEV-FIX-1992273A4B060926): the
@@ -2723,8 +2814,9 @@ def reconcile_candidate_lifecycle(
         # re-raises on the already-true flag and `candidate_ci_status`
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
+        waiting_on: list[dict[str, Any]] = []
         ci_status, ci_run_url = candidate_ci_status(
-            observation, preferred_url=str(task.get("ci_run_url") or ""))
+            observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
             # failure: leave the board's existing CI/merge fields untouched
@@ -2745,6 +2837,8 @@ def reconcile_candidate_lifecycle(
             continue
         note_job_row_checks(
             config, task_bus_entry(bus_state, str(task["id"])), task["id"], number, observation)
+        if observations is not None:
+            observations[str(task["id"])] = observation
         merge = observation.get("mergeCommit") or {}
         merge_oid = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         # Only an actually-MERGED PR with a well-formed commit oid is merge
@@ -2825,7 +2919,13 @@ def reconcile_candidate_lifecycle(
                 observed_fields[field] = env[env_name]
         if task.get("status") == "integrating" and merge_sha:
             observed_fields["merge_sha"] = merge_sha
-        running_stall = _running_stall_reason(observation) if ci_status == "running" else None
+        entry = task_bus_entry(bus_state, str(task["id"]))
+        if ci_status == "running":
+            unchanged_stall = _unchanged_ci_stall_reason(entry, task, observation, waiting_on)
+            running_stall = _running_stall_reason(observation) or unchanged_stall
+        else:
+            entry.pop("ci_unchanged", None)
+            running_stall = None
         base_message = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
         reconcile_message = (
             f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}; "
@@ -2834,7 +2934,6 @@ def reconcile_candidate_lifecycle(
             else base_message
         )
         if all(str(task.get(field) or "") == value for field, value in observed_fields.items()):
-            entry = task_bus_entry(bus_state, str(task["id"]))
             if running_stall:
                 _record_candidate_stall_reason(
                     config,
@@ -2846,9 +2945,14 @@ def reconcile_candidate_lifecycle(
                     threshold=1,
                 )
             else:
-                prev_stall = entry.pop("candidate_stall_observation", None)
+                prev_stall = entry.get("candidate_stall_observation")
+                merge_stall = isinstance(prev_stall, dict) and str(
+                    prev_stall.get("code") or "").startswith(MERGE_STALL_CODE_PREFIX)
+                if not merge_stall or task.get("status") != "integrating":
+                    entry.pop("candidate_stall_observation", None)
                 if (
                     isinstance(prev_stall, dict)
+                    and not merge_stall
                     and prev_stall.get("noted")
                     and task.get("status") in {"review", "integrating"}
                     and str(task.get("next") or "").strip() != base_message
@@ -2874,7 +2978,6 @@ def reconcile_candidate_lifecycle(
             actor="Supervisor",
             extra_env=env,
         )
-        entry = task_bus_entry(bus_state, str(task["id"]))
         if running_stall:
             entry["candidate_stall_observation"] = {
                 "candidate_sha": candidate_sha,
@@ -2896,6 +2999,98 @@ def reconcile_candidate_lifecycle(
     return changed
 
 
+# Known `gh pr merge --auto` refusals. The raw text can carry account or
+# repository detail, so the card names only these fixed descriptions.
+_MERGE_REJECTIONS = (
+    ("clean status", "the PR was already mergeable when auto-merge was requested"),
+    ("not allowed for this repository", "auto-merge is not allowed for this repository"),
+    ("protected branch rules not configured", "the base branch has no protection rules"),
+    ("not mergeable", "GitHub reports the PR as not mergeable"),
+)
+
+
+def _merge_rejection_reason(exc: Exception) -> str:
+    text = str(exc).lower()
+    known = next((reason for marker, reason in _MERGE_REJECTIONS if marker in text), "")
+    error = classify_candidate_read_error(exc)
+    return known or (error if error.startswith("github_http_") else "unrecognized reason, see the activity log")
+
+
+def _auto_merge_state(observation: dict[str, Any]) -> str:
+    """Return "on", "off" or "unknown" for the PR's own auto-merge request.
+
+    `gh pr view` always reports the field and uses null for "off", so a
+    missing or malformed value is not evidence that a request has lapsed.
+    """
+    value = observation.get("autoMergeRequest", "")
+    if value is None:
+        return "off"
+    return "on" if isinstance(value, dict) and value.get("enabledAt") else "unknown"
+
+
+def _missing_required_checks(config: dict[str, Any], repo: str, observation: dict[str, Any]) -> list[str]:
+    """Describe each required check the PR's newest workflow runs do not pass.
+
+    `latest_workflow_checks` keeps a draft checkpoint run apart from the full
+    run of the same workflow. Here the two are compared, because a required
+    check that passed only in the older one can leave auto-merge waiting while
+    the candidate's CI reads as success.
+    """
+    payload = gh_json(["api", f"repos/{repo}/branches/{default_branch(config)}/protection/required_status_checks"])
+    names = payload.get("contexts") if isinstance(payload, dict) else None
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise GitHubBusError("GitHub did not return the required status checks")
+    checks, latest_runs = latest_workflow_checks(observation)
+    contexts = {run["id"]: _workflow_context(run) for run in latest_runs}
+    newest: dict[tuple[Any, ...], int] = {}
+    for run in sorted(latest_runs, key=lambda run: (_parse_iso(run["created_at"]), run["id"])):
+        newest[contexts[run["id"]]] = run["id"]
+    missing = []
+    for name in names:
+        label = _plain_check_name(name) or "a required check"
+        rows = [(row, action_run_id(row)) for row in checks if (row.get("name") or row.get("context")) == name]
+        current = [row for row, run_id in rows if run_id not in contexts or newest[contexts[run_id]] == run_id]
+        if not rows:
+            missing.append(f"{label} is not reported by the newest workflow runs")
+        elif not current:
+            older = rows[0][1]
+            missing.append(
+                f"{label} is reported by run {older} but not by run {newest[contexts[older]]}, "
+                "the newest run of that workflow"
+            )
+        missing.extend(
+            _describe_waiting_ci(row) for row in current
+            if str(row.get("conclusion") or row.get("state") or "").upper() not in SUCCESSFUL_WORKFLOW_CONCLUSIONS
+        )
+    return missing
+
+
+def _defer_candidate_merge(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    pr_number: int | None,
+    code: str,
+    message: str,
+    *,
+    log_type: str = "candidate_auto_merge_deferred",
+    log_message: str = "",
+    threshold: int = CANDIDATE_STALL_REASON_THRESHOLD,
+) -> None:
+    """Explain an unmerged candidate once per distinct reason, in the activity
+    log at once and on the card after `threshold` rounds in a row."""
+    code = MERGE_STALL_CODE_PREFIX + code
+    previous = task_bus_entry(bus_state, str(task["id"])).get("candidate_stall_observation") or {}
+    if any(previous.get(field) != value for field, value in (
+            ("candidate_sha", task["candidate_sha"]), ("pr", pr_number), ("code", code))):
+        event = {"type": log_type, "task_id": task["id"], "message": log_message or message}
+        if pr_number:
+            event["github_pr"] = pr_number
+        write_activity_log(config, event)
+    _record_candidate_stall_reason(
+        config, bus_state, task, code=code, message=message, pr_number=pr_number, threshold=threshold)
+
+
 def request_candidate_auto_merge(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2903,11 +3098,21 @@ def request_candidate_auto_merge(
     repo: str,
     *,
     unverified_candidates: set[str] | None = None,
+    observations: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    """`unverified_candidates`: task ids whose GitHub read was isolated to a
+    """Request each approved, green candidate's merge and follow it until GitHub
+    merges the PR.
+
+    A candidate that stays unmerged gets its reason on the card. A request
+    GitHub has dropped is sent once more, after every gate has passed again.
+
+    `unverified_candidates`: task ids whose GitHub read was isolated to a
     single-candidate failure earlier this same sync cycle (DEV-FIX-1992273A4B060926).
     Their `ci_sha`/`ci_status` fields may be an unverified, stale green light
-    from a previous round -- never request a merge for them this round."""
+    from a previous round -- never request a merge for them this round.
+
+    `observations`: this cycle's reconciliation reads. They are enough to
+    follow a merge already requested; sending a request always reads afresh."""
     settings = (config.get("github_bus", {}) or {}).get("auto_merge", {}) or {}
     if not settings.get("enabled", False):
         return False
@@ -2922,40 +3127,35 @@ def request_candidate_auto_merge(
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
+
+        def defer(code: str, message: str, **options: Any) -> None:
+            _defer_candidate_merge(config, bus_state, task, number, code, message, **options)
+
+        number = None
         try:
             number = candidate_pr_for_task(config, bus_state, repo, task)
         except GitHubBusOffline:
             raise
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": f"Cannot resolve candidate PR: {classify_candidate_read_error(exc)}",
-                },
-            )
+            error = classify_candidate_read_error(exc)
+            defer(f"pr_lookup:{error}", f"Cannot resolve candidate PR: {error}")
             continue
         if not number:
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
-        if entry.get("auto_merge_candidate_sha") == candidate_sha:
-            continue
-        try:
-            observation = candidate_pr_observation(repo, number)
-        except GitHubBusOffline:
-            raise
-        except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": f"Cannot verify PR head: {classify_candidate_read_error(exc)}",
-                    "github_pr": number,
-                },
-            )
-            continue
+        requested = entry.get("auto_merge_candidate_sha") == candidate_sha
+        observation = (observations or {}).get(str(task["id"]))
+        auto_merge = _auto_merge_state(observation) if observation else "off"
+        if auto_merge == "off" or (auto_merge == "unknown" and not requested):
+            try:
+                observation = candidate_pr_observation(repo, number)
+            except GitHubBusOffline:
+                raise
+            except GitHubBusError as exc:
+                error = classify_candidate_read_error(exc)
+                defer(f"pr_read:{error}", f"Cannot verify PR head: {error}")
+                continue
+            auto_merge = _auto_merge_state(observation)
         if str(observation.get("state") or "").upper() != "OPEN":
             # Only a still-OPEN PR is a candidate for *requesting* a merge.
             # A PR already MERGED or CLOSED must be reconciled through
@@ -2965,15 +3165,7 @@ def request_candidate_auto_merge(
             # still pass the live-CI check below and request a redundant
             # merge, recording `auto_merge_candidate_sha` for evidence this
             # function never actually verified (DEV-FIX-1992273A4B060926).
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": f"PR #{number} is no longer open; not requesting another merge.",
-                    "github_pr": number,
-                },
-            )
+            defer("pr_not_open", f"PR #{number} is no longer open; not requesting another merge.")
             continue
         if observation.get("isDraft") is not False:
             # A merge must only be requested once the PR's draft flag is
@@ -2983,15 +3175,7 @@ def request_candidate_auto_merge(
             # `--auto --squash` anyway and recording `auto_merge_candidate_sha`
             # would still claim merge-readiness evidence this function never
             # actually confirmed (DEV-FIX-1992273A4B060926 F1).
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": f"PR #{number} draft status is not confirmed false; not requesting another merge.",
-                    "github_pr": number,
-                },
-            )
+            defer("draft", f"PR #{number} draft status is not confirmed false; not requesting another merge.")
             continue
         task_branch = str(task.get("candidate_branch") or "").strip()
         head_matches = str(observation.get("headRefOid") or "") == candidate_sha
@@ -3006,18 +3190,10 @@ def request_candidate_auto_merge(
             # candidate -- requesting a merge for it, or recording its oid as
             # `auto_merge_candidate_sha`, would act on the wrong PR entirely
             # (DEV-FIX-1992273A4B060926).
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} head/branch no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]} on {task_branch or '-'}; awaiting a fresh handoff."
-                    ),
-                    "github_pr": number,
-                },
-            )
+            defer("head_mismatch", (
+                f"PR #{number} head/branch no longer matches reviewed candidate "
+                f"{candidate_sha[:12]} on {task_branch or '-'}; awaiting a fresh handoff."
+            ))
             continue
         # The board's cached `ci_status` can be stale: it may have been set by
         # an earlier reconciliation pass this same cycle, before CI finished
@@ -3026,37 +3202,57 @@ def request_candidate_auto_merge(
         # whether that head is still green right now (DEV-FIX-1992273A4B060926).
         live_ci_status, _ = candidate_ci_status(observation)
         if live_ci_status != "success":
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} head {candidate_sha[:12]} no longer reports success "
-                        f"CI ({live_ci_status}); not trusting this cycle's cached CI status."
-                    ),
-                    "github_pr": number,
-                },
-            )
+            defer(f"live_ci:{live_ci_status}", (
+                f"PR #{number} head {candidate_sha[:12]} no longer reports success "
+                f"CI ({live_ci_status}); not trusting this cycle's cached CI status."
+            ))
+            continue
+        if auto_merge == "on":
+            try:
+                missing = _missing_required_checks(config, repo, observation)
+            except GitHubBusOffline:
+                raise
+            except GitHubBusError as exc:
+                missing = [f"the required checks could not be read ({classify_candidate_read_error(exc)})"]
+            state = str(observation.get("mergeStateStatus") or "")
+            defer("waiting:" + "|".join(missing), (
+                f"Auto-merge is on for candidate {candidate_sha[:12]}, but GitHub has not merged PR #{number} "
+                f"(merge state {state if re.fullmatch('[A-Z_]{1,30}', state) else 'unknown'}): "
+                f"{'; '.join(missing) or 'no required check is missing, so the cause is not a status check'}."
+            ))
+            continue
+        if requested and auto_merge == "unknown":
+            # A read without the field at all says nothing about the request.
+            if "autoMergeRequest" in observation:
+                defer("auto_merge_unknown", (
+                    f"Merge of candidate {candidate_sha[:12]} was requested, but PR #{number} does not report "
+                    "whether auto-merge is still on; not requesting it again."
+                ))
+            continue
+        # Reviewed evidence for one handoff earns one repeated request. If that
+        # is dropped too, something outside this gate keeps turning it off.
+        repeat = {"candidate_sha": candidate_sha, "candidate_generation": task.get("candidate_generation")}
+        if requested and entry.get("auto_merge_repeated") == repeat:
+            defer("auto_merge_dropped", (
+                f"Auto-merge for candidate {candidate_sha[:12]} was turned off again on PR #{number} after one "
+                "repeated request; not requesting it again. Check who or what turns it off, then hand off again."
+            ))
             continue
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
         integrates, detail = integrates_cleanly_with_dev(config, candidate_sha)
         if not integrates:
-            if entry.get("premerge_blocked_sha") != candidate_sha:
-                entry["premerge_blocked_sha"] = candidate_sha
-                write_activity_log(
-                    config,
-                    {
-                        "type": "candidate_premerge_check_failed",
-                        "task_id": task.get("id"),
-                        "message": trim_text(detail, 600),
-                        "github_pr": number,
-                    },
-                )
+            # The rest of `detail` is raw test output and stays in the log.
+            summary = detail.splitlines()[0].rstrip(":") if detail else "no detail"
+            defer(
+                f"premerge:{summary}",
+                f"Pre-merge check blocks candidate {candidate_sha[:12]} on PR #{number}: {trim_text(summary, 200)}.",
+                log_type="candidate_premerge_check_failed",
+                log_message=trim_text(detail, 600),
+                threshold=1,
+            )
             continue
-        entry.pop("premerge_blocked_sha", None)
         try:
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash"])
         except GitHubBusOffline:
@@ -3064,26 +3260,30 @@ def request_candidate_auto_merge(
             # candidate's problem to isolate; let the caller back off.
             raise
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
-                    "github_pr": number,
-                },
+            reason = _merge_rejection_reason(exc)
+            defer(
+                f"rejected:{reason}",
+                f"GitHub refused the merge request for candidate {candidate_sha[:12]} on PR #{number}: {reason}.",
+                log_message=trim_text(str(exc), 600),
             )
             continue
         entry["auto_merge_candidate_sha"] = candidate_sha
+        if requested:
+            entry["auto_merge_repeated"] = repeat
+        message = f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}."
         write_activity_log(
             config,
             {
                 "type": "candidate_auto_merge_requested",
                 "task_id": task.get("id"),
-                "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
+                "message": message,
                 "github_pr": number,
             },
         )
+        stall = entry.pop("candidate_stall_observation", None)
+        if isinstance(stall, dict) and stall.get("noted"):
+            # The card still shows the reason this request has just resolved.
+            run_ai_status(config, "note", str(task["id"]), message, actor="Supervisor")
         changed = True
     return changed
 
@@ -4034,12 +4234,15 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
         ) or changed
         status = load_status(config)
+        observations: dict[str, dict[str, Any]] = {}
         changed = reconcile_candidate_lifecycle(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+            observations=observations,
         ) or changed
         status = load_status(config)
         changed = request_candidate_auto_merge(
             config, bus_state, status, repo, unverified_candidates=unverified_candidates,
+            observations=observations,
         ) or changed
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed

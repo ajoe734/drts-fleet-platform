@@ -93,7 +93,7 @@ jobs:
         env:
           # COMPOSE removes a name once that module is delivered, and writes
           # `none` when nothing is missing. An empty value is refused.
-          MISSING_MODULES: ASTERISK,COMPOSE,FAULT,RTP,SCENARIO
+          MISSING_MODULES: COMPOSE,FAULT
         run: |
           # Selection, collection, plan pin, isolated execution, receipt and
           # verification. Exits non-zero unless every planned case passed.
@@ -105,7 +105,7 @@ jobs:
             --schema-source infra/migrations \
             --missing-modules "$MISSING_MODULES" \
             --collect-timeout-seconds 180 \
-            --run-timeout-seconds 420 \
+            --run-timeout-seconds 600 \
             --out "$RUNNER_TEMP/voice-audio-offline"
 
   postgis:

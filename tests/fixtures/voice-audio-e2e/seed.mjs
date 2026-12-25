@@ -12,15 +12,18 @@ import { fileURLToPath } from "node:url";
 import { format, resolveConfig } from "prettier";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
-import { proceduralNoiseWav, synthesisInput, ttsSeeds } from "./sources.mjs";
+import {
+  espeakArgs,
+  espeakVoice,
+  proceduralNoiseWav,
+  synthesisInput,
+  synthesisRecipe,
+  ttsSeeds,
+} from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
 
 const here = new URL(".", import.meta.url);
-const voice = "cmn";
-const ttsArgs = ["-b", "1", "-v", voice, "-s", "165", "-a", "75"];
-const ttsCommand = `espeak-ng ${ttsArgs.join(" ")} -w <output.wav> -- <script>`;
-const ttsVersion = "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)";
 const noiseCommand = "node tests/fixtures/voice-audio-e2e/seed.mjs --write";
 const noiseVersion = "voice-audio-xorshift32-v1";
 
@@ -53,13 +56,32 @@ function toolsForSeed() {
 const opaque = (prefix, value) =>
   `${prefix}_${hashOpaqueId(value).slice(0, 32)}`;
 
+const isPinned = ({ kokoroVoice }) => kokoroVoice !== undefined;
+
+function seedWav(seed, input, tmp, runEspeak) {
+  if (seed.source === "procedural_noise") return proceduralNoiseWav();
+  if (isPinned(seed)) {
+    // Kokoro never repeats its bytes. Keep the reviewed recording or stop.
+    const wav = readFileSync(new URL(`seeds/${seed.name}.wav`, here));
+    if (sha256(wav) !== seed.wavSha256) {
+      throw new Error(`seed_pinned_audio_mismatch: ${seed.name}`);
+    }
+    return wav;
+  }
+  const wavFile = join(tmp, `${seed.name}.wav`);
+  runEspeak([...espeakArgs, "-w", wavFile, "--", input]);
+  return readFileSync(wavFile);
+}
+
 function buildSeed(seed, tmp, runEspeak) {
   const noise = seed.source === "procedural_noise";
   const input = synthesisInput(seed.source, seed.caseId, seed.turnId);
   if (!input) throw new Error("seed_source_input_unavailable");
-  const wavFile = join(tmp, `${seed.name}.wav`);
-  if (!noise) runEspeak([...ttsArgs, "-w", wavFile, "--", input]);
-  const wav = noise ? proceduralNoiseWav() : readFileSync(wavFile);
+  const wav = seedWav(seed, input, tmp, runEspeak);
+  const recipe = noise
+    ? { command: noiseCommand, version: noiseVersion }
+    : synthesisRecipe(seed);
+  const voice = noise ? "" : String(seed.kokoroVoice ?? espeakVoice);
   const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
 
   return {
@@ -69,17 +91,13 @@ function buildSeed(seed, tmp, runEspeak) {
       utterance_id: opaque("utt", seed.name),
       case_id: seed.caseId,
       turn_id: seed.turnId,
-      speaker_id: opaque("spk", noise ? noiseVersion : ttsVersion + voice),
+      speaker_id: opaque("spk", recipe.version + voice),
       script_family_id: opaque("script", seed.name),
-      recording_session_id: opaque("rec", noise ? noiseVersion : ttsVersion),
+      recording_session_id: opaque("rec", recipe.version),
       partition: "dev_tuning",
       source_type: noise ? "noise_overlay" : "synthetic_tts",
       source_ref: seed.source,
-      synthesis: {
-        command: noise ? noiseCommand : ttsCommand,
-        version: noise ? noiseVersion : ttsVersion,
-        input_sha256: sha256(input),
-      },
+      synthesis: { ...recipe, input_sha256: sha256(input) },
       rights: {
         status: "synthetic_test_only",
         license: SYNTHETIC_AUDIO_LICENSE,
@@ -138,8 +156,9 @@ async function main(mode) {
         throw new Error(`seed_rebuild_mismatch: ${name}`);
       }
     }
+    const pinned = catalog.filter(isPinned).length;
     console.log(
-      `${seeds.length} reproducible seeds, ${files.size} matching files`,
+      `${seeds.length - pinned} reproducible seeds, ${pinned} hash-pinned seeds, ${files.size} matching files`,
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });

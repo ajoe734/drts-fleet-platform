@@ -93,6 +93,8 @@ network) and uploads:
   bound to `candidate_sha`/`workflow_sha`
 - `run-status.json` -- `{candidate_sha, workflow_sha, mode, status, ...}`
 
+`bank_login_source` is then left at its default and has no effect.
+
 To additionally attempt live storage/signing acceptance against a real
 deployed target (once one exists), supply:
 
@@ -100,13 +102,115 @@ deployed target (once one exists), supply:
 gh workflow run live-document-acceptance.yml \
   -f candidate_sha=<40-char candidate SHA> \
   -f live_target_origin=https://<authorized bank-console origin> \
+  -f live_api_origin=https://<API origin> \
+  -f live_tenant_console_origin=https://<tenant console origin> \
+  -f live_platform_admin_origin=https://<platform admin origin> \
   -f live_bank_code=<authorized bank tenant code> \
-  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf
+  -f live_statement_path=/artifacts/statements/<authorized statement id>.pdf \
+  -f bank_login_source=<stored_cookie or shared_dev_demo_login>
 ```
 
-with `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (a legitimate, already-issued role
-session cookie) and `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank
-signing public key -- never a private key) configured as repository secrets.
+with `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` (the authorized bank signing public key --
+never a private key) and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`
+configured as repository secrets. The invoice, placard and report are not inputs.
+See "Document samples" below.
+
+### Bank login source
+
+`bank_login_source` says where the `bank_finance` and `bank_ops_viewer` sessions
+come from. It is a required choice, and the run never switches to the other one:
+
+| Choice                    | What the run does                                                                                                                                                                     |
+| :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stored_cookie` (default) | Uses the secrets `SR_LIVE_DOC_LIVE_SESSION_COOKIE` and `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER`. Sends nothing to the login. A missing one is listed by the first live case. |
+| `shared_dev_demo_login`   | Signs in once per role at `POST /api/auth/login` of `live_target_origin`, with `live_bank_code`. Gives no step the two stored cookies.                                                |
+
+The step `bank_login` runs after the install and before the Tenant session is
+issued. For the demo login it sends the existing `SR_LIVE_DOC_ID_TOKEN_TARGET`
+and requires, for each role, status 303, `x-drts-candidate-sha` equal to
+`candidate_sha`, and a `drts_bank_console_session` cookie that names the
+requested role and bank. The console signs the cookie; the workflow has no
+signing secret. Any refusal or mismatch exits non-zero, publishes neither
+session, and no case runs.
+
+The cookie is masked as sent, decoded, and as its signature alone, and then
+passed to the test step only. The status step removes the same three forms and
+the ID token from every uploaded file. This matters more than for the Tenant
+session: a bank session has no expiry and cannot be revoked, so a leaked one
+stays valid until the console's session secret changes.
+
+`bank-login.json` records the source, what that source cannot prove, the bank
+code, the roles, the roles signed in and any error. `run-status.json` has
+`bank_login_source` and `bank_login_outcome`.
+
+### Standalone shared-dev bank statement check
+
+To check only whether the repository's `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM` pairs
+with the deployed shared dev bank signer, whether a downloaded statement PDF
+passes the unmodified `verify_artifact.py`, and whether `bank_ops_viewer`, role
+tampering, and forged sessions are rejected with HTTP 403 without file content:
+
+```
+gh workflow run live-document-acceptance.yml \
+  -f candidate_sha=<40-char deployed candidate SHA> \
+  -f shared_dev_bank_check_origin=https://<shared dev bank-console origin>
+```
+
+- **Mutually exclusive with `live_target_origin`:** supplying both fails
+  immediately in `validate_inputs` and records `mode: "rejected_inputs"` and
+  `status: "failed"` in `run-status.json` (never `"live_acceptance"`), so
+  standalone and official receipts cannot be mixed. Supplying
+  `live_target_origin` alone keeps `mode: "live_acceptance"`.
+- **Independent mode & separate receipt:** `run-status.json` records
+  `mode: "shared_dev_bank_check"` (never `"live_acceptance"`). The receipt is
+  written to `shared-dev-bank-check.json` and uploaded as its own artifact
+  (`shared-dev-bank-check-<candidate_sha>`).
+- **No side effects on official cases or shared dev data:** `shared_dev_roundtrip`
+  is skipped even when `vars.DEV_CONTROL_PLANE_API_ORIGIN` is configured; the
+  five official live cases remain skipped; no `SR_LIVE_DOC_LIVE_SESSION_COOKIE*`
+  variable is populated. When `/statements` has no downloadable link, the script
+  first distinguishes `data-drt-access-state="permission-denied"` (unknown bank
+  code or tenant scope mismatch) and upstream API degradation (`API degraded` /
+  `Partially degraded: endpoints unavailable (...)`), reporting those specific
+  causes without listing `available_signed_statement_pdf`. It lists
+  `available_signed_statement_pdf (<bank>)` and refuses to create data only when
+  statements are genuinely absent, unavailable, or expired. If a downloadable
+  link is present alongside a degradation banner (for example, only
+  `program-usage` failed), the script proceeds to download and lets the route
+  return the authoritative error.
+- **What it proves vs cannot prove:** the receipt explicitly sets
+  `role_source: "dev_demo_login"`, `official_acceptance_satisfied: false`, and
+  lists all three missing real role sessions
+  (`SR_LIVE_DOC_LIVE_SESSION_COOKIE`,
+  `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER`,
+  `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT`). Passing proves public-key
+  pairing, valid PDF signature, candidate SHA match on every response, and
+  route denials; it does **not** prove that a real person was granted those
+  roles or satisfy the five official live acceptance cases.
+- **Secret handling:** session cookies are masked in all three forms (raw,
+  URL-decoded, and 64-hex signature) via `::add-mask::`, and the status step
+  redacts all three forms plus `SR_LIVE_DOC_ID_TOKEN_BANK_CHECK` across every
+  uploaded file including `shared-dev-bank-check.json`.
+
+### Reading a failed signature check
+
+When the verifier does not confirm a signature, the log (also in
+`execution-log.txt`, under the name of the case) has one line starting with
+`SR-BANK-003: signature not verified`. It gives the SHA-256 fingerprint of the
+public key the run was given, the key ID in the response, and whether the content
+matches its own SHA-256. Get the fingerprint of the public key that belongs to
+that key ID with:
+
+```sh
+openssl pkey -pubin -in <public key>.pem -outform DER | sha256sum
+```
+
+| Content matches | Fingerprints | Meaning                                                              |
+| :-------------- | :----------- | :------------------------------------------------------------------- |
+| `no`            | any          | The content was changed after its hash was set                       |
+| `yes`           | differ       | The run was given the wrong public key                               |
+| `yes`           | equal        | The signature was changed, or the content and its hash were together |
+| `not checked`   | any          | The verifier could not read the file or its signature headers        |
 
 ### Tenant session
 
@@ -130,6 +234,50 @@ the outcome of both steps and is `passed` only if both succeeded or, without
 `live_api_origin`, both were skipped. `live_api_origin` must be the exact API
 origin registered as an audience for the service account.
 
+### Document samples
+
+When `live_target_origin` is supplied, the step `document_samples`
+(`live-document-samples.mjs`) finds the invoice, placard and report for the live
+cases. It runs after the Tenant session is issued and before the test step. It:
+
+1. Reads each of three lists once, with the origins and headers the cases use:
+   the Tenant invoice list, the platform admin placard list and the platform
+   admin report list. The invoice list is read with the Tenant session above.
+2. Requires status 200 and `x-drts-candidate-sha` equal to `candidate_sha`. A
+   401, a 403, another status or another version ends the run, and the message
+   names the service.
+3. Takes the first invoice with a manifest hash and a link, the first placard
+   with a link, and the first completed report that has rows. A report made for
+   one tenant is not used, because the report case requires the Tenant session to
+   be refused. Every kind that is missing is listed.
+4. Keeps the links exactly as the product signed them and checks that each one
+   names its own record, manifest hash and expiry.
+5. Waits until 30 seconds after the later expiry. It waits at most 20 minutes in
+   total. A later or unreadable expiry ends the run before any waiting.
+6. Masks the values, then writes `SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH`,
+   `SR_LIVE_DOC_LIVE_PLACARD_PATH` and `SR_LIVE_DOC_LIVE_REPORT_PATH` to
+   `GITHUB_ENV`.
+
+Each failure exits non-zero before anything is written to `GITHUB_ENV`, and the
+test step does not run. The step reads no signing secret and sends only GET
+requests. The product itself renews a link that has expired when a list is read,
+as it does for any console user.
+
+`execution-log.txt` gets the ids, expiry times and errors, without links.
+`run-status.json` has the outcome as `document_samples_outcome`. The status step
+removes both links, and any other `sig=` value, from the uploaded files.
+
+**Time limits.** The job limit is 40 minutes: the previous 20 plus the longest
+wait. Past jobs without live cases took under two and a half minutes (runs
+45097641526 and 45124285777). The credentials outlast it, so nothing is issued
+again after the wait:
+
+| Credential                       | Valid for | Source                                                                                                                                          |
+| :------------------------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tenant session                   | 8 hours   | `issueToken` in `auth.controller.ts`; the 15-minute limit there is for `system` actors only                                                     |
+| Google ID tokens                 | 1 hour    | [Google Cloud documentation](https://docs.cloud.google.com/iam/docs/create-short-lived-credentials-direct); minted at the start of the same job |
+| Assertion for the Tenant session | One use   | Used before the wait                                                                                                                            |
+
 ### Which cases may be skipped
 
 Five cases need a real deployment. They are the `it.runIf(...)` cases in the
@@ -149,6 +297,8 @@ file and full case name:
 
 - **Without `live_target_origin`**, only these five may be `skipped`. Fewer
   than five skips is fine, because `live_api_origin` alone runs some of them.
+  Those cases then fail, because no samples are looked up without
+  `live_target_origin`.
 - **With `live_target_origin`**, all five must pass.
 - **In both modes**, each of the five must appear exactly once, every other
   case must pass, and at least one runner-validation case must pass in each of
@@ -199,13 +349,15 @@ During the upgrade for DOC-LIVE-RUNNER-UPGRADE-20261005 against current candidat
 
 ### Pending Role Sessions
 
-The following missing role session cookies trigger a non-zero fail-closed exit and must not be synthesized. The Tenant session above does not replace any of them:
+A run without any of these exits non-zero, and none of them may be made up. The Tenant session above replaces none of them:
 
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (bank export role)
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (authenticated bank_ops_viewer)
-- `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (distinct tenant billing role)
+| Session                                                                       | Status on 2026-12-24                                                                                                          |
+| :---------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT` (another tenant, billing role) | **Missing.** The repository has no such secret, and no way to issue one was found. See "A second tenant on shared dev" below. |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE` (`bank_finance`)                            | No such secret. The run can obtain it only when `shared_dev_demo_login` is chosen.                                            |
+| `SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER` (`bank_ops_viewer`)         | As above.                                                                                                                     |
 
-_Live evidence remains explicitly unverified until actual secrets are populated and dispatched in a genuine environment. Actual secret/session availability was not inspected or fabricated._
+Only the names of the repository's secrets were listed, never a value.
 
 ### Execution Evidence
 
@@ -368,8 +520,9 @@ key matches the mounted private key was not checked.
 
 #### Bank roles through the shared dev demo login (for Claude2 to decide)
 
-Not implemented. `deploy-dev.yml` sets `BANK_CONSOLE_DEMO_LOGIN=true`, so
-`POST /api/auth/login` on the shared dev bank console signs a session for
+Available since SR-LIVE-DOC-001-DEV-5 as `bank_login_source=shared_dev_demo_login`;
+see "Bank login source" above. `deploy-dev.yml` sets `BANK_CONSOLE_DEMO_LOGIN=true`,
+so `POST /api/auth/login` on the shared dev bank console signs a session for
 whichever bank and role the caller names, without checking an identity.
 
 | It can show                                                                                    | It cannot show                                                                            |
@@ -379,11 +532,191 @@ whichever bank and role the caller names, without checking an identity.
 | The downloaded statement's signature, checked with an independently supplied public key        | That only an authorised person can obtain the export role on shared dev                   |
 
 It meets "role session" only if a self-chosen demo role is acceptable evidence.
-Until that is decided, both cookies stay on the missing list.
+Claude2 decides that in the independent review of SR-LIVE-DOC-001. A run with this
+source passing its cases does not decide it. For a standalone check that does
+not touch the five official live cases, see "Standalone shared-dev bank
+statement check" above (`shared_dev_bank_check_origin`, added by
+`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5`); its receipt sets
+`role_source: "dev_demo_login"` and `official_acceptance_satisfied: false` and
+never replaces the three real role sessions.
 
 #### Return to the original card
 
 `DOC-LIVE-RUNNER-UPGRADE-20261005` keeps its candidate
 `992975969b8e32c402d9a776ee7b090c20724a82`, its independent review and its four
-acceptance keys. After this merges it still needs the three role sessions, a
-confirmed signing public key, the document samples and one approved live run.
+acceptance keys. What it still needs is listed under "Return to the original
+card" in the last update of this file.
+
+### Update 2026-12-24: The runner finds its own document samples (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4)
+
+**Gap check.** Base is `origin/dev` `9d16482a3193d938e666843fd082ff0f840ddf0b`,
+which contains `2b042c7f` (DEV-3) and `73fa8070` (SR-LIVE-DOC-001-DEV-4). There,
+the workflow took the invoice, placard and report only from manual inputs, and no
+file in the runner's directory looked them up. `local-stack-acceptance.mjs`
+creates its own documents and signs expired links with a local secret, so it
+cannot serve a shared deployment. It is unchanged.
+
+**How the lists renew links.** Both lists do the same thing: they return the
+stored link while it is valid and sign a new one only when they are read after it
+expired (`ensureTenantInvoiceArtifact`, `ensurePlacardArtifact`). An unpublished
+placard is reloaded from the database on each read, so after its first expiry it
+gets another link every time. The order of the two reads therefore does not
+matter, but each list is read once and not again until the cases run. Both
+services always sign relative links for 15 minutes; the runner uses the expiry in
+the response, not that number.
+
+**Inputs removed.** `live_expired_invoice_path`, `live_placard_path` and
+`live_report_path` are replaced by the samples. `live_invoice_path` and
+`live_cross_tenant_invoice_path` had no reader. The five case names and their
+assertions are unchanged. The invoice case now adds `/api` to a relative link, as
+it already did for the renewed link; the path from the local stack already has it.
+
+| Acceptance item                               | Evidence (offline, development VM)                                                                                                                                                                                                   |
+| :-------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real product links, used only after expiry    | The product's invoice and placard services sign the links. `ControlledDownloadController` serves each one a second before it expires and answers 410 `CONTROLLED_DOWNLOAD_EXPIRED` afterwards. The values written are the same text. |
+| Read once, read only                          | Three GET requests in total. Reading either list again after the expiry returns another link for the same file.                                                                                                                      |
+| Wait has a limit; unreadable expiry fails     | 25 minutes is refused without waiting. A clock that stands still stops at the limit. Four unreadable expiry values are refused.                                                                                                      |
+| Missing documents, 401, 403, wrong version    | One case per kind and per service. Each exits 1 with the kind or service in the message, waits for nothing and writes nothing.                                                                                                       |
+| No link, session or token in logs or evidence | Links and signatures appear only in `add-mask` commands. The workflow's own status step is run on files with three links, one of which is in no variable.                                                                            |
+| No `live_target_origin`                       | No request is sent, and the step is skipped in the workflow. The end-to-end file still has 15 passed and 5 skipped.                                                                                                                  |
+
+The tests run the script both in process and as the workflow's own command. The
+clock, the wait and the network between consoles and API are stood in for.
+Removing 34 safeguards from the script and 8 from the workflow, one at a time,
+made at least one case fail each time.
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+**Not shown here.** The workflow was not triggered, no live case ran, and the
+shared environment was not contacted, so it is not known whether it holds a
+usable invoice, placard and report today. The two lists report the version of
+their console only: the installed Next.js keeps the console's
+`x-drts-candidate-sha` over the API's. The API's own version is checked later, by
+the invoice and placard cases. The five local-stack cases were not run again.
+
+**Return to the original card.** After the merge, the Supervisor records the merge
+SHA on `DOC-LIVE-RUNNER-UPGRADE-20261005`, for use by `SR-LIVE-DOC-001`. What is
+still missing there is listed in the next update. This card does not satisfy any
+live acceptance item.
+
+### Update 2026-12-24: The bank login source is chosen at dispatch (SR-LIVE-DOC-001-DEV-5)
+
+**Gap check.** Base is `origin/dev` `5b825772457af952966444ccd6e8f0d0adc8b8a8`,
+which contains `73fa8070` (SR-LIVE-DOC-001-DEV-4) and `79e61b74`
+(DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4). No branch, PR or commit there obtained
+the bank sessions. `local-stack-acceptance.mjs` signs in with a local proxy
+secret, so it cannot serve a shared deployment; it is unchanged.
+
+| Acceptance item                                      | Evidence (offline, development VM)                                                                                                                                                                                             |
+| :--------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Failure before the change                            | At the base, with every other input present, the first live case listed the `bank_finance`, `bank_ops_viewer` and cross-tenant sessions and exited 1 (`01-baseline-first-live-case.log`).                                      |
+| Chosen at dispatch, stored cookie by default         | `live-document-gate.test.ts` reads the input. The expressions that feed the two steps are evaluated for both choices: the demo login reads neither secret, and an empty value on one side stays empty.                         |
+| One login per role, no signing in the workflow       | Two requests in total, each with the ID token. The console's own functions accept both cookies: `bank_finance` may export, `bank_ops_viewer` may not.                                                                          |
+| Refused, no cookie, wrong role or bank               | Nine cases, among them 403 with the demo login closed. Each exits 1, publishes neither session and leaves the reason in `bank-login.json`. Six more end without a usable request, for example without a bank code or ID token. |
+| Source, roles, bank code and limitation are recorded | `bank-login.json` and `run-status.json`, for both choices.                                                                                                                                                                     |
+| Failed signature names both keys                     | A wrong key, altered content, altered content with a rewritten hash, a missing or unreadable key and an unusable key ID.                                                                                                       |
+| No cookie or ID token in logs or files               | All three forms of both cookies and the ID token are planted in every uploaded file; the workflow's own status step removes all of them.                                                                                       |
+| Cross-tenant stays missing                           | With both bank sessions present, the first live case still lists it and exits 1.                                                                                                                                               |
+| Five live cases unchanged                            | `live-document-acceptance.test.ts` and the gate step are not in the diff.                                                                                                                                                      |
+
+The tests run the workflow's own step scripts against a loopback server that calls
+the bank console's real login route and session functions. Next's own server is
+stood in for there, so the same step was also run once against the real console
+(`next dev --webpack`, demo login open) on this VM: both sessions were obtained,
+the cookies arrived URL-encoded, and the third live case passed with them. That
+console had no API behind it, so no statement was downloaded.
+
+Removing 22 safeguards one at a time, 16 from the runner and 6 from the workflow,
+made at least one case fail each time.
+
+```sh
+pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1
+```
+
+Result: 316 passed, 5 skipped (the five live cases), exit 0. Logs are in
+`.local/sr-live-doc-001-dev-5/` of the main checkout on the development VM.
+
+#### A second tenant on shared dev
+
+Read-only check on 2026-12-24. **No existing way to sign in as a second tenant was
+found.** Nothing was added.
+
+| Looked at                               | Found                                                                                                                                                          |
+| :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
+| Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. The variable for a second tenant in `live-invoice-mail-acceptance.yml` is not set. |
+| Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
+| Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
+
+Not checked: the shared dev database, and the deployed grants, which are a secret.
+A second tenant's member may therefore exist there without a trace in this
+repository. Getting this session needs a grant or a member in another tenant,
+which is a separate decision.
+
+#### Return to the original card
+
+The Supervisor records the full merge SHA on `SR-LIVE-DOC-001` and
+`DOC-LIVE-RUNNER-UPGRADE-20261005`. Their candidates, reviews and acceptance keys
+are unchanged, and this card records none of them as met. Still needed there:
+
+- a cross-tenant session; without it every live run fails;
+- Claude2's decision on the demo login as role evidence, or two stored cookies;
+- confirmation that the public key matches the deployed signing key;
+- a shared dev deployment that contains this change, because the workflow checks
+  out the same commit that is deployed (`1e57a54869ea6a17f5418d46a9ce986a2087b65e`
+  on 2026-12-24, which does not contain it);
+- one approved live run. The workflow was not triggered for this card.
+
+### Update 2026-12-24: Standalone shared-dev bank statement signature & key-pair check (DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-5)
+
+**Base & gap check.** Base is `origin/dev`
+`647773ad3aefe6a025637c1072f932d282bed04d` (fast-forwarded from initial worktree
+base `3f41e05609930be387abcdd449c74c53f579ee1f`; the single intervening commit
+`647773ad` only touched `live-invoice-mail-acceptance.yml` /
+`mailbox_observer.py`). Verified ancestors in `origin/dev`:
+`79e61b748706568d598eb2fedae52027b999a404` (`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-4`)
+and `02ccf46a00fad4f343230f20ddfb7a10898e80b2` (`SR-LIVE-DOC-001-DEV-5`).
+
+| Item                                                                                                                                                     | Covered by `02ccf46a` (`SR-LIVE-DOC-001-DEV-5`)?            | Gap filled by this card                                                                                                                                                                                     |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Demo login request & cookie checks (`requestBankDemoLogin`)                                                                                              | Yes, in `live-document-runner.ts`                           | Reused directly; not rewritten                                                                                                                                                                              |
+| Download, PDF manifest parsing, independent verifier with fingerprint/key ID (`downloadArtifact`, `runIndependentBankVerifier`, `liveSigningGatePassed`) | Yes, in `live-document-runner.ts`                           | Reused directly; not rewritten                                                                                                                                                                              |
+| Strict 403/JSON-no-file-content rejection verifier (`assertRejectedResponse`)                                                                            | Yes, in `live-document-runner.ts`                           | Reused directly; not rewritten                                                                                                                                                                              |
+| Standalone workflow input mutually exclusive with `live_target_origin`                                                                                   | No (`live_target_origin` required all 5 live cases to pass) | Added optional `shared_dev_bank_check_origin` + `validate_inputs` mutual-exclusion step                                                                                                                     |
+| Google ID token & public-key write step for standalone bank check                                                                                        | No                                                          | Added `id_token_bank_check`, `SR_LIVE_DOC_ID_TOKEN_BANK_CHECK`, and extended `Write live public key from secret`                                                                                            |
+| Automatic `/statements` statement discovery + standalone receipt                                                                                         | No                                                          | Added `shared-dev-bank-check.mjs` writing `shared-dev-bank-check.json` (`role_source: "dev_demo_login"`, `official_acceptance_satisfied: false`, 3 missing real sessions)                                   |
+| Independent run mode, skip `shared_dev_roundtrip`, separate artifact upload                                                                              | No                                                          | `run-status.json` uses `mode: "shared_dev_bank_check"`, `shared_dev_roundtrip` skipped when input is set, uploaded via `Upload shared-dev bank check receipt`                                               |
+| Redaction of standalone bank-check cookies and ID token                                                                                                  | No                                                          | Added `SR_LIVE_DOC_ID_TOKEN_BANK_CHECK`, `SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE`, and `SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER` (all 3 cookie forms) and `shared-dev-bank-check.json` to `Record run status` |
+
+#### §0.7 Acceptance evidence (offline, development VM)
+
+| Finding / Acceptance item                                                                                                                                                                                     | Source & modification                                                                                                                                                                                                           | Before (TDD red) -> After                                                                                                                                                                                                                                                                                                                                                                              | Command, exit code, env & evidence                                                                                                                                                                                                                                           | Unverified / external limit                                                                                                                                                                                                                 |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Base SHA & no rework of `02ccf46a`                                                                                                                                                                            | `origin/dev` `647773ad3aefe6a025637c1072f932d282bed04d`; gap table above                                                                                                                                                        | Ancestors `79e61b74` & `02ccf46a` confirmed                                                                                                                                                                                                                                                                                                                                                            | `git merge-base --is-ancestor`, exit 0 (development VM)                                                                                                                                                                                                                      | None                                                                                                                                                                                                                                        |
+| Downloads PDF from `/statements` & verifies via unmodified `verify_artifact.py`                                                                                                                               | `shared-dev-bank-check.mjs` (`discoverStatementDownloadLink`, `runSharedDevBankCheck`), reusing `live-document-runner.ts`                                                                                                       | Missing module (fail) -> happy path passes in-process and via `./node_modules/.bin/tsx` CLI                                                                                                                                                                                                                                                                                                            | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (loopback server using product `POST /api/auth/login`, `resolveServerSessionRole`, `createPdfSignatureHeaders`)                                                                                                           | Real shared dev run pending deployment containing this change                                                                                                                                                                               |
+| Non-zero + concrete reason on wrong key, tampered bytes, `UNSIGNED`, missing/empty/corrupt key, missing/unavailable/expired statement                                                                         | `shared-dev-bank-check.mjs` (`fingerprintPublicKeyPem`, `discoverStatementDownloadLink`, `summarizeVerifierFailure`)                                                                                                            | Missing module -> all negative cases exit 1 with reason in receipt                                                                                                                                                                                                                                                                                                                                     | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (development VM)                                                                                                                                                                                                          | Shared dev statement inventory not queried here                                                                                                                                                                                             |
+| `bank_ops_viewer`, role tampering & forged session get 403 without file content                                                                                                                               | `shared-dev-bank-check.mjs` reusing `assertRejectedResponse`                                                                                                                                                                    | Missing module -> 200 PDF, 403 with `%PDF-`, attachment header, and missing tampering message all fail                                                                                                                                                                                                                                                                                                 | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (development VM)                                                                                                                                                                                                          | Live deployed route denial pending shared dev run                                                                                                                                                                                           |
+| `x-drts-candidate-sha` verified on every response                                                                                                                                                             | `shared-dev-bank-check.mjs` + `requestBankDemoLogin` + `assertRejectedResponse`                                                                                                                                                 | Missing module -> mismatch/missing SHA on login, `/statements`, PDF 200, and 403 denials all fail                                                                                                                                                                                                                                                                                                      | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (development VM)                                                                                                                                                                                                          | Live header pending shared dev run                                                                                                                                                                                                          |
+| Receipt marks `role_source: "dev_demo_login"`, `official_acceptance_satisfied: false`, and 3 missing real role sessions                                                                                       | `shared-dev-bank-check.mjs` (`MISSING_REAL_ROLE_SESSIONS`, `DEMO_LOGIN_LIMITATION`)                                                                                                                                             | Missing module -> receipt asserts exact fields and values                                                                                                                                                                                                                                                                                                                                              | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (development VM)                                                                                                                                                                                                          | Human review of live receipt pending                                                                                                                                                                                                        |
+| Does not pass 5 official cases or populate `SR_LIVE_DOC_LIVE_SESSION_COOKIE*`                                                                                                                                 | `.github/workflows/live-document-acceptance.yml` (`shared_dev_bank_check`, `harness`, `gate`)                                                                                                                                   | 6 failures in `live-document-gate.test.ts` -> 52 passed; `gate` still gets `LIVE_TARGET_SUPPLIED=false`                                                                                                                                                                                                                                                                                                | `vitest` (`live-document-gate.test.ts`), exit 0 (development VM)                                                                                                                                                                                                             | Workflow not dispatched                                                                                                                                                                                                                     |
+| Skips `shared_dev_roundtrip` during standalone bank check                                                                                                                                                     | `.github/workflows/live-document-acceptance.yml` (`shared_dev_roundtrip.if`, `SHARED_DEV_ROUNDTRIP_ENABLED`)                                                                                                                    | Un-guarded -> guarded with `github.event.inputs.shared_dev_bank_check_origin == ''`                                                                                                                                                                                                                                                                                                                    | `vitest` (`live-document-gate.test.ts`), exit 0 (development VM)                                                                                                                                                                                                             | Workflow not dispatched                                                                                                                                                                                                                     |
+| No session/ID token leaks + redaction counterexample test                                                                                                                                                     | `shared-dev-bank-check.mjs` (`maskBankCookie`) + `Record run status` redaction list                                                                                                                                             | Counterexample test confirms planted secrets survive without redaction env, and 0 survive with workflow redaction env                                                                                                                                                                                                                                                                                  | `vitest` (`shared-dev-bank-check.test.ts`), exit 0 (development VM)                                                                                                                                                                                                          | GitHub Actions log masking pending live run                                                                                                                                                                                                 |
+| Unchanged behavior & skip rules without new input; full `sr-live-doc-001` suite green                                                                                                                         | Existing 7 files untouched except `live-document-gate.test.ts`                                                                                                                                                                  | Baseline: 316 passed, 5 skipped -> final: 353 passed, 5 skipped (8 files)                                                                                                                                                                                                                                                                                                                              | `pnpm exec vitest run tests/unit/system-remediation/sr-live-doc-001/ tests/e2e/system-remediation/sr-live-doc-001/ --no-file-parallelism --maxConcurrency=1` & `pnpm exec eslint ...`, exit 0                                                                                | Hosted CI + Claude2 review pending                                                                                                                                                                                                          |
+| CI `typecheck` failure on `945dd368dd53b2ab80632b3952bba49844535289` (`CI (integration trunk) / typecheck`, run `51688123948` job `159780568892`: `TS2578`/`TS7016` at `shared-dev-bank-check.test.ts:39,45`) | `tests/unit/system-remediation/sr-live-doc-001/shared-dev-bank-check.test.ts` (moved `// @ts-expect-error -- TS7016` directly above `} from "...mjs";`, matching sibling tests; formatted with Prettier to match `lint-staged`) | `945dd368d` failed hosted `pnpm typecheck:root` (exit 2) -> follow-up candidate passes scoped `tsc --noEmit` (zero diagnostics; `shared-dev-bank-check.test.ts` confirmed in `--listFilesOnly`), `eslint --max-warnings=0`, and post-Prettier `vitest` (`shared-dev-bank-check.test.ts`: 32 passed; pre-Prettier full 8-file suite: 353 passed / 5 skipped)                                            | Scoped `tsc -p <scratch>/tsconfig.sr-live-doc-001.json --noEmit` (inheriting repo `tsconfig.json`, `incremental: false`, repo `baseUrl`/`typeRoots`), exit 0; `eslint --max-warnings=0 ...`, exit 0; `vitest run .../shared-dev-bank-check.test.ts`, exit 0 (development VM) | Full-repo `pnpm typecheck:root` hit local VM limits (2 GB OOM exit 134; 4 GB 240s timeout exit 124 at VM load avg ~17-18); full-repo `typecheck`, remaining hosted CI jobs, and Claude2 independent review pending on the new candidate SHA |
+| Review finding 1 on `e2778941531541523e40e5f5a9652624ba4804d1` (PR #4575): `/statements` upstream API degradation & `permission-denied` misreported as `available_signed_statement_pdf`                       | `tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs` (`discoverStatementDownloadLink`), `tests/unit/system-remediation/sr-live-doc-001/shared-dev-bank-check.test.ts`                                       | TDD red on `e27789415`: `degraded` & `permission_denied` reported `missing_items=["available_signed_statement_pdf (acme)"]`, React SSR comment-split banner threw `MissingStatementError` (3 failed) -> fixed to strip HTML comments and throw plain `Error` with specific cause after checking for downloadable links; tightened 3 missing-statement assertions; `available_degraded` still downloads | `vitest run .../shared-dev-bank-check.test.ts .../live-document-gate.test.ts` (TDD red exit 1 -> green after fix) (development VM)                                                                                                                                           | Real shared-dev run against deployed bank console pending                                                                                                                                                                                   |
+| Review finding 2 on `e2778941531541523e40e5f5a9652624ba4804d1` (PR #4575): conflicting `live_target_origin` + `shared_dev_bank_check_origin` recorded `mode: "live_acceptance"`                               | `.github/workflows/live-document-acceptance.yml` (`Record run status`), `tests/unit/system-remediation/sr-live-doc-001/live-document-gate.test.ts`, this doc                                                                    | TDD red on `e27789415`: `VALIDATE_INPUTS_OUTCOME=failure`, `LIVE_TARGET_SUPPLIED=true`, `SHARED_DEV_BANK_CHECK_ENABLED=true` gave `mode: "live_acceptance"` -> fixed to `mode: "rejected_inputs"`, `status: "failed"`; `live_target_origin` alone keeps `mode: "live_acceptance"`                                                                                                                      | `vitest run .../live-document-gate.test.ts` (TDD red exit 1 -> green after fix) (development VM)                                                                                                                                                                             | Hosted workflow dispatch not run here                                                                                                                                                                                                       |
+| Review finding 3 on `e2778941531541523e40e5f5a9652624ba4804d1` (PR #4575): missing unit tests for non-matching 403 `FORBIDDEN` denial messages and non-loopback `http://` origin rejection                    | `tests/unit/system-remediation/sr-live-doc-001/shared-dev-bank-check.test.ts`                                                                                                                                                   | Added 2 `Tenant scope mismatch` 403 `it.each` cases (`reject_bank_ops_viewer`, `reject_forged_session`) and 2 non-loopback `http://` origin cases asserting `fetchSpy` not called before rejection                                                                                                                                                                                                     | `vitest run .../shared-dev-bank-check.test.ts` (exit 0) (development VM)                                                                                                                                                                                                     | None (regression coverage added)                                                                                                                                                                                                            |
+
+**Return to original cards.** After Claude2 independent review, CI, and merge to
+`dev`, report the full merge SHA and test results back to
+`DOC-LIVE-RUNNER-UPGRADE-20261005` and `SR-LIVE-DOC-001`. Only after a commit
+containing this change is deployed to shared dev should `SR-LIVE-DOC-001`
+dispatch one standalone check (`shared_dev_bank_check_origin`) using that
+deployed SHA and hand the receipt to a reviewer who did not write this runner.
+Passing proves only public-key pairing, valid PDF signature, and route denials.
+The three real role sessions, the five official live acceptance cases, and the
+four acceptance keys on `DOC-LIVE-RUNNER-UPGRADE-20261005` / `SR-LIVE-DOC-001`
+all remain pending.

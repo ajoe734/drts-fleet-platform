@@ -47,6 +47,7 @@ vi.mock("react-native", () => ({
     check: async () => native.permission.granted,
     request: native.requestPermission,
   },
+  KeyboardAvoidingView: "KeyboardAvoidingView",
   Pressable: "Pressable",
   StyleSheet: { create: <T>(styles: T) => styles },
   Text: "Text",
@@ -70,6 +71,9 @@ vi.mock("@react-native-firebase/messaging", () => {
     requestPermission: async () => (native.permission.granted ? 1 : 0),
     isDeviceRegisteredForRemoteMessages: () => true,
     registerDeviceForRemoteMessages: async () => undefined,
+    getInitialNotification: async () => null,
+    onNotificationOpenedApp: () => () => undefined,
+    onMessage: () => () => undefined,
   };
 });
 
@@ -106,7 +110,8 @@ vi.mock("expo-sqlite", () => ({
 }));
 vi.mock("react-native-reanimated", () => ({}));
 vi.mock("@expo/vector-icons", () => ({ Ionicons: "Ionicons" }));
-vi.mock("react-native-safe-area-context", () => ({
+vi.mock("react-native-safe-area-context", async () => ({
+  SafeAreaInsetsContext: (await import("react")).createContext(null),
   useSafeAreaInsets: () => ({ bottom: 0, top: 0, left: 0, right: 0 }),
 }));
 vi.mock("expo-status-bar", () => ({ StatusBar: "StatusBar" }));

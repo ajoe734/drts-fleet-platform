@@ -320,9 +320,9 @@ def _worktree_archive_root(settings: dict[str, Any], *, create: bool = False) ->
     return root.resolve(strict=True)
 
 
-def _archive_locations(path: Path) -> set[Path]:
+def _path_locations(path: Path) -> set[Path]:
     # Veto removal both at the target (including a not-yet-created suffix)
-    # and at links needed to reach it through the configured path.
+    # and at links needed to reach it through the given path.
     locations = {path.resolve(strict=False)}
     pending = [path]
     while pending:
@@ -347,7 +347,7 @@ def _protected_archive_roots(config: dict[str, Any], cleanup_settings: dict[str,
         if "archive_root" not in settings:
             continue
         try:
-            roots.update(_archive_locations(_worktree_archive_path(settings)))
+            roots.update(_path_locations(_worktree_archive_path(settings)))
         except (OSError, RuntimeError, ValueError):
             # The writer and pruner handle invalid roots with strict resolution.
             continue
@@ -379,10 +379,10 @@ def _archive_snapshot_dirs(settings: dict[str, Any]) -> list[Path]:
     """Enumerate snapshots at each configured level inside the pruning root."""
     root = _worktree_archive_root(settings)
     roots = [root]
-    protected = _archive_locations(_worktree_archive_path(settings))
+    protected = _path_locations(_worktree_archive_path(settings))
     if "_disk_guard_archive_root" in settings:
         guard = {"archive_root": settings["_disk_guard_archive_root"]}
-        protected.update(_archive_locations(_worktree_archive_path(guard)))
+        protected.update(_path_locations(_worktree_archive_path(guard)))
         try:
             nested = _worktree_archive_root(guard)
         except FileNotFoundError:
@@ -712,6 +712,63 @@ def _write_worktree_archive(
     return warnings
 
 
+WORKSPACE_PACKAGE_PARENTS = ("apps", "packages")
+
+
+def node_modules_dirs(checkout: Path) -> list[Path]:
+    """Where pnpm installs in this checkout: its root, each app and each package."""
+    owners = [checkout]
+    for parent in WORKSPACE_PACKAGE_PARENTS:
+        if (checkout / parent).is_dir():
+            owners.extend(entry for entry in sorted((checkout / parent).iterdir()) if entry.is_dir())
+    return [owner / "node_modules" for owner in owners if os.path.lexists(owner / "node_modules")]
+
+
+def node_modules_packages(node_modules: Path) -> list[Path]:
+    """The package entries of one node_modules, including those inside @scopes.
+
+    Dot entries (.pnpm, .bin, .modules.yaml, tool caches) are not packages.
+    """
+    packages: list[Path] = []
+    for entry in sorted(node_modules.iterdir()):
+        if entry.name.startswith("@") and entry.is_dir() and not entry.is_symlink():
+            packages.extend(sorted(entry.iterdir()))
+        elif not entry.name.startswith("."):
+            packages.append(entry)
+    return packages
+
+
+def _canonical_links_through(repo_root: Path, worktree: Path) -> list[Path]:
+    """Canonical node_modules links that stop resolving if `worktree` goes away.
+
+    An install that ran through a worktree whose node_modules was a link to the
+    canonical one leaves links such as `../.artifacts/.../<worktree>/
+    node_modules/.pnpm/x`. While the worktree exists they resolve back into the
+    canonical store, so where a link ends says nothing. Every step it passes
+    through counts, and so does a link that is already dead.
+    """
+    links: list[Path] = []
+    for node_modules in node_modules_dirs(repo_root):
+        if node_modules.is_symlink():
+            links.append(node_modules)
+        try:
+            links.extend(entry for entry in node_modules_packages(node_modules) if entry.is_symlink())
+        except FileNotFoundError:
+            continue  # A dead node_modules link, or an install replacing it now.
+    through = []
+    for link in links:
+        try:
+            locations = _path_locations(link)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            # A loop leads nowhere, but may still be spelled through the tree.
+            locations = {Path(os.path.normpath(link.parent / os.readlink(link)))}
+        if any(location.is_relative_to(worktree) for location in locations):
+            through.append(link)
+    return through
+
+
 def _cleanup_registered_worktree(
     repo_root: Path,
     worktree: Path,
@@ -735,6 +792,17 @@ def _cleanup_registered_worktree(
         # checkout. Git might otherwise report the enclosing repo's status.
         if worktree != repo_root and not stat.S_ISREG((worktree / ".git").lstat().st_mode):
             raise ValueError("expected a linked worktree .git file")
+        # Read this per removal, not once per sweep: an install can repoint the
+        # canonical links while earlier worktrees are being archived.
+        links = _canonical_links_through(repo_root.resolve(), worktree)
+        if links:
+            names = ", ".join(str(link.relative_to(repo_root.resolve())) for link in links[:3])
+            more = f" and {len(links) - 3} more" if len(links) > 3 else ""
+            return {
+                "removed": False, "archived": None, "skipped": True, "error": None,
+                "warning": f"kept: canonical node_modules still links through it ({names}{more})",
+                "canonical_links": len(links),
+            }
         status = _git_capture(
             worktree, ["-c", "core.quotePath=true", "status", "--porcelain", "--untracked-files=all"],
             timeout=30.0,
@@ -908,6 +976,7 @@ def _cleanup_registered_worker_worktrees(
     checked = removed = skipped = failed = archived = unlocked = 0
     errors: list[str] = []
     warnings: list[str] = []
+    linked: dict[str, str] = {}
 
     try:
         records = _registered_worktrees(repo_root)
@@ -966,6 +1035,8 @@ def _cleanup_registered_worker_worktrees(
             outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, batch=batch, ancestors=ancestors)
         if outcome.get("skipped"):
             skipped += 1
+            if outcome.get("canonical_links"):
+                linked[_diagnostic(str(path))] = outcome["warning"]
             continue
         if outcome.get("removed"):
             removed += 1
@@ -992,6 +1063,8 @@ def _cleanup_registered_worker_worktrees(
     }
     if warnings:
         result["warnings"] = [_diagnostic(warning) for warning in warnings]
+    if linked:
+        result["kept_for_canonical_links"] = linked
     if batch:
         # Only the stale-worktree sweep is immediately followed by pruning.
         config["_pending_worktree_archives"] = batch
@@ -1042,8 +1115,20 @@ def cleanup_inactive_worker_worktrees(
     maintenance["last_attempt_at"] = now.replace(microsecond=0).isoformat().replace(
         "+00:00", "Z"
     )
+    reported = (maintenance.get("last_result") or {}).get("kept_for_canonical_links") or {}
     cleanup_result = release_inactive_worker_worktrees(config, state, settings)
     maintenance["last_result"] = cleanup_result
+    # This sweep repeats every minute; say it once per worktree, not per sweep.
+    for path, reason in (cleanup_result.get("kept_for_canonical_links") or {}).items():
+        if path not in reported:
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_workspace_kept_for_canonical_links",
+                    "message": f"{path}: {reason}. Repair the canonical node_modules to release it.",
+                    "workspace": path,
+                },
+            )
     unlocked = int(cleanup_result.get("unlocked") or 0)
     if int(cleanup_result.get("removed") or 0) > 0 or unlocked > 0:
         archived = int(cleanup_result.get("archived") or 0)

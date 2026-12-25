@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildMapProviderHealthReport,
   resolveMapProviderRuntimeConfig,
 } from "../../src/common/map-provider";
-import { buildHealthPayload } from "../../src/health/health.controller";
+import {
+  buildHealthPayload,
+  HealthController,
+} from "../../src/health/health.controller";
 
 describe("map provider runtime config", () => {
   it("defaults to the deterministic mock provider with documented quota thresholds", () => {
@@ -141,7 +144,7 @@ describe("map provider runtime config", () => {
       resolveMapProviderRuntimeConfig({
         MAP_PROVIDER_BACKEND: "mapbox",
       }),
-    ).toThrow('MAP_PROVIDER_BACKEND must be one of: mock, google');
+    ).toThrow("MAP_PROVIDER_BACKEND must be one of: mock, google");
   });
 });
 
@@ -156,6 +159,48 @@ describe("buildHealthPayload", () => {
       requestedBackend: "google",
       effectiveBackend: "mock",
       status: "healthy",
+    });
+  });
+
+  // The passenger App's production build check trusts this field.
+  it.each([
+    [{ DRTS_ENV: "production" }, "production"],
+    [{ DRTS_ENV: " staging " }, "staging"],
+    [
+      {
+        DRTS_ENV: "development",
+        APP_ENV: "production",
+        NODE_ENV: "production",
+      },
+      "development",
+    ],
+    [{ APP_ENV: "production", NODE_ENV: "production" }, "unknown"],
+    [
+      { DRTS_ENV: "  ", APP_ENV: "production", NODE_ENV: "production" },
+      "unknown",
+    ],
+    [{}, "unknown"],
+  ])("reads the environment of %j from DRTS_ENV only", (env, environment) => {
+    const payload = buildHealthPayload(env);
+    expect(payload.environment).toBe(environment);
+    expect(payload.mapProvider).toEqual(buildMapProviderHealthReport(env));
+  });
+});
+
+describe("HealthController", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["production", "production"],
+    [undefined, "unknown"],
+  ])("serves the shared payload when DRTS_ENV is %s", (value, environment) => {
+    vi.stubEnv("DRTS_ENV", value);
+    vi.stubEnv("APP_ENV", "production");
+    vi.stubEnv("NODE_ENV", "production");
+    expect(new HealthController().getHealth()).toEqual({
+      ...buildHealthPayload(),
+      environment,
+      timestamp: expect.any(String),
     });
   });
 });

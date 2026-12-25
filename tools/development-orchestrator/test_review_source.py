@@ -278,3 +278,193 @@ class ReviewSourceTests(unittest.TestCase):
         self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Codex2", root=self.root / "gone"))
         with patch.dict(self.cfg["agents"]["codex2"], provider="claude"):
             self.assertFalse(self.returns_to_signer(task))
+
+    def report_task(self, **overrides):
+        """Hand off a noncanonical report task through the real board command."""
+        task = dict(
+            id="RPT",
+            title="Report review",
+            owner="Codex",
+            reviewer="Claude2",
+            status="in_progress",
+            task_class="report",
+            mutates_canonical=False,
+            depends_on=[],
+            eligible_agents=dict(owner=["Codex"], reviewer=["Claude2"]),
+            **overrides,
+        )
+        state = dict(tasks=[task], blockers=[], handoffs=[], agents=[])
+        with patch.dict(os.environ, AI_NAME=task["owner"], CANDIDATE_SHA="", CANDIDATE_BRANCH=""):
+            ai_status.command_handoff(state, [task["id"], task["reviewer"], "Report ready for review"])
+        return state, task
+
+    def test_noncanonical_report_handoff_allows_listed_reviewer_reassign_and_approve(self):
+        for name, required, expected_status in (
+            ("no_required_acceptance", [], "done"),
+            ("missing_required_acceptance", ["external_smoke"], "acceptance"),
+        ):
+            with self.subTest(name):
+                state, task = self.report_task(required_acceptance=required)
+                self.assertEqual(task["status"], "review")
+                self.assertEqual(task["candidate_sha"], "not_applicable")
+                self.assertEqual(task["candidate_branch"], "not_applicable")
+                self.assertEqual(
+                    task["candidate_review_handoff"],
+                    {
+                        k: task[k]
+                        for k in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+                    },
+                )
+                self.assertTrue(
+                    review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root)
+                )
+                self.assertTrue(ai_status.reviewer_eligible(task, "Claude2"))
+
+                with patch.dict(os.environ, AI_NAME="Supervisor"):
+                    ai_status.command_reassign(state, [task["id"], "Codex", "Claude2", "Keep assigned reviewer"])
+                self.assertEqual(task["reviewer"], "Claude2")
+
+                with patch.dict(os.environ, AI_NAME="Claude2", REVIEWED_SHA="not_applicable"):
+                    ai_status.command_approve(state, [task["id"], "Approved report"])
+                self.assertEqual(task["status"], expected_status)
+                self.assertEqual(task["reviewed_sha"], "not_applicable")
+                self.assertEqual(task["merge_sha"], "not_applicable")
+
+    def test_noncanonical_report_enforces_owner_former_owner_alias_and_list_boundaries(self):
+        _, task = self.report_task()
+        # Baseline: listed independent reviewer is allowed.
+        self.assertTrue(ai_status.reviewer_eligible(task, "Claude2"))
+
+        # Current owner is rejected even if listed as reviewer.
+        owner_listed = copy.deepcopy(task)
+        owner_listed["eligible_agents"]["reviewer"].append("Codex")
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(owner_listed, "Codex", "reviewer", root=self.root))
+        self.assertFalse(ai_status.reviewer_eligible(owner_listed, "Codex"))
+
+        # Unlisted independent agent is rejected (proves _source_independent returns None, not True).
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Codex2", "reviewer", root=self.root))
+        self.assertFalse(ai_status.reviewer_eligible(task, "Codex2"))
+
+        # Listed former owner (case-insensitive) is rejected.
+        former = copy.deepcopy(task)
+        former["previous_owners"] = ["Codex", "cLaUde2"]
+        self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(former, "Claude2", "reviewer", root=self.root))
+        self.assertFalse(ai_status.reviewer_eligible(former, "Claude2"))
+
+        # Listed reviewer sharing the owner's account is rejected.
+        with patch.dict(self.cfg["agents"]["claude2"], provider="codex"):
+            self.assertFalse(review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root))
+            self.assertFalse(ai_status.reviewer_eligible(task, "Claude2"))
+
+    def test_noncanonical_report_rejects_handoff_mismatch_holds_and_invalid_candidates(self):
+        _, task = self.report_task()
+
+        # Mismatched candidate_review_handoff fields are rejected.
+        for field, bad_value in (
+            ("owner", "Codex2"),
+            ("reviewer", "Codex2"),
+            ("candidate_generation", "stale-generation"),
+            ("candidate_sha", "other"),
+            ("candidate_branch", "feature"),
+        ):
+            with self.subTest(handoff_mismatch=field):
+                mutated = copy.deepcopy(task)
+                mutated["candidate_review_handoff"][field] = bad_value
+                self.assertFalse(
+                    review_source.task_is_dispatch_eligible_for_agent(mutated, "Claude2", "reviewer", root=self.root)
+                )
+                self.assertFalse(ai_status.reviewer_eligible(mutated, "Claude2"))
+
+        # Holds still block dispatch/review.
+        for hold in ("human_hold", "waiting_for", "non_dispatchable"):
+            with self.subTest(hold=hold):
+                held = copy.deepcopy(task)
+                held[hold] = True if hold != "waiting_for" else "Human"
+                self.assertFalse(
+                    review_source.task_is_dispatch_eligible_for_agent(held, "Claude2", "reviewer", root=self.root)
+                )
+                self.assertFalse(ai_status.reviewer_eligible(held, "Claude2"))
+
+        # Non-report mutates_canonical values with not_applicable candidate are rejected.
+        for label, value in (("true", True), ("none", None), ("string_false", "false")):
+            with self.subTest(mutates_canonical=label):
+                canonical = copy.deepcopy(task)
+                if value is None:
+                    canonical.pop("mutates_canonical", None)
+                else:
+                    canonical["mutates_canonical"] = value
+                self.assertFalse(
+                    review_source.task_is_dispatch_eligible_for_agent(canonical, "Claude2", "reviewer", root=self.root)
+                )
+                self.assertFalse(ai_status.reviewer_eligible(canonical, "Claude2"))
+
+        # Malformed SHA or non-not_applicable branch even with mutates_canonical=False is rejected.
+        for label, changes in (
+            ("bad_sha", dict(candidate_sha="bad")),
+            ("short_sha", dict(candidate_sha="deadbeef")),
+            ("non_report_branch", dict(candidate_branch="feature")),
+        ):
+            with self.subTest(invalid_candidate=label):
+                invalid = copy.deepcopy(task)
+                invalid.update(changes)
+                invalid["candidate_review_handoff"].update(changes)
+                self.assertFalse(
+                    review_source.task_is_dispatch_eligible_for_agent(invalid, "Claude2", "reviewer", root=self.root)
+                )
+                self.assertFalse(ai_status.reviewer_eligible(invalid, "Claude2"))
+
+    def test_noncanonical_report_rejects_former_owner_same_account_alias_and_allows_distinct_account(self):
+        task = dict(
+            id="RPT-ALIAS",
+            title="Report review",
+            owner="Claude",
+            reviewer="Claude2",
+            status="todo",
+            task_class="report",
+            mutates_canonical=False,
+            depends_on=[],
+            required_acceptance=[],
+            eligible_agents=dict(owner=["Codex", "Claude"], reviewer=["Claude2"]),
+        )
+        state = dict(tasks=[task], blockers=[], handoffs=[], agents=[])
+
+        with patch.dict(os.environ, AI_NAME="Claude"):
+            ai_status.command_start(state, ["RPT-ALIAS", "Start report"])
+            ai_status.command_progress(state, ["RPT-ALIAS", "Drafted report"])
+        with patch.dict(os.environ, AI_NAME="Supervisor"):
+            ai_status.command_reassign(state, ["RPT-ALIAS", "Codex", "Claude2", "Reassign owner"])
+        with patch.dict(os.environ, AI_NAME="Codex", CANDIDATE_SHA="", CANDIDATE_BRANCH=""):
+            ai_status.command_handoff(state, ["RPT-ALIAS", "Claude2", "Report ready"])
+
+        self.assertIn("Claude", task.get("previous_owners", []))
+        self.assertEqual(task["status"], "review")
+        self.assertEqual(task["candidate_sha"], "not_applicable")
+        self.assertEqual(task["candidate_branch"], "not_applicable")
+
+        # Same account as former owner Claude must be rejected.
+        with (
+            patch.dict(self.cfg["agents"]["claude"], account_pool="shared-claude"),
+            patch.dict(self.cfg["agents"]["claude2"], account_pool="shared-claude"),
+        ):
+            self.assertFalse(
+                review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root)
+            )
+            self.assertFalse(ai_status.reviewer_eligible(task, "Claude2"))
+            with (
+                patch.dict(os.environ, AI_NAME="Claude2", REVIEWED_SHA="not_applicable"),
+                self.assertRaises(SystemExit),
+            ):
+                ai_status.command_approve(state, ["RPT-ALIAS", "Attempt approve"])
+            self.assertEqual(task["status"], "review")
+            self.assertNotIn("reviewed_sha", task)
+
+        # Distinct accounts on the exact same card must be allowed.
+        self.assertTrue(
+            review_source.task_is_dispatch_eligible_for_agent(task, "Claude2", "reviewer", root=self.root)
+        )
+        self.assertTrue(ai_status.reviewer_eligible(task, "Claude2"))
+        with patch.dict(os.environ, AI_NAME="Claude2", REVIEWED_SHA="not_applicable"):
+            ai_status.command_approve(state, ["RPT-ALIAS", "Approved report"])
+        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["reviewed_sha"], "not_applicable")
+        self.assertEqual(task["merge_sha"], "not_applicable")

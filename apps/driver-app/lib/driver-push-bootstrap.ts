@@ -20,6 +20,8 @@ import {
 const PUSH_DEVICES_PATH = "/api/driver/profile/push-devices";
 
 export interface DriverPushBootstrap {
+  /** False when this build cannot use push; Firebase must then stay unloaded. */
+  available: boolean;
   /** Binds push to whoever is signed in now. Never rejects. */
   syncSession(): Promise<void>;
   dispose(): void;
@@ -105,8 +107,9 @@ export function startDriverPushBootstrap(options: {
 }): DriverPushBootstrap {
   try {
     const app = resolvePushApp();
+    const registration = createDriverPushRegistration(app);
     const coordinator = createDriverPushSessionCoordinator({
-      registration: createDriverPushRegistration(app),
+      registration,
       ...(options.onReportError ? { onError: options.onReportError } : {}),
     });
     let identityReady = false;
@@ -127,6 +130,7 @@ export function startDriverPushBootstrap(options: {
     });
 
     return {
+      available: registration.status === "ready",
       syncSession,
       dispose() {
         unsubscribe();
@@ -134,6 +138,10 @@ export function startDriverPushBootstrap(options: {
       },
     };
   } catch {
-    return { syncSession: async () => {}, dispose: () => {} };
+    return {
+      available: false,
+      syncSession: async () => {},
+      dispose: () => {},
+    };
   }
 }

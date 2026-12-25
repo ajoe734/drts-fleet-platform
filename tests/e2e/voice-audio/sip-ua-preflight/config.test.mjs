@@ -71,13 +71,14 @@ test("replays a JSON plan against the private stage without creating any output"
     ...plan.requiredFiles,
     ...Object.keys(plan.libraryLinks),
   ].sort();
-  assert.equal(paths.length, 52);
-  // The #3866 archive predates these three modules. Every other path must still
+  assert.equal(paths.length, 53);
+  // The #3866 archive predates these four modules. Every other path must still
   // equal its sorted non-directory members outside share/licenses.
   const added = [
     "bridge_holding.so",
     "func_callerid.so",
     "res_ari_asterisk.so",
+    "res_pjsip_caller_id.so",
   ].map((name) => `${moduleDir}/${name}`);
   const original = paths.filter((path) => !added.includes(path));
   assert.equal(original.length, 49);
@@ -254,7 +255,7 @@ test("checks every actual module even when the plan still declares it", (t) => {
   const { root, parent, plan } = stage(t);
   const dir = join(root, moduleDir);
   const files = readdirSync(dir);
-  assert.equal(files.length, 44);
+  assert.equal(files.length, 45);
   for (const name of files) {
     const file = join(dir, name);
     const removed = join(parent, "removed");

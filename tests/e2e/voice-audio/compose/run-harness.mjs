@@ -21,7 +21,11 @@ import {
   slug,
 } from "../evidence/format.mjs";
 import { createLifecycleCancellation, runLifecycle } from "./lifecycle.mjs";
-import { createPinnedResourceStage } from "./resource-pins.mjs";
+import {
+  createPinnedResourceStage,
+  dueFieldsByStage,
+} from "./resource-pins.mjs";
+import { FIELD_STAGES } from "./resource-readback.mjs";
 import { loadSmokePlan } from "./smoke-plan.mjs";
 
 // Acquisition order. Release runs in reverse.
@@ -31,6 +35,9 @@ export const REQUIRED_STAGE_IDS = Object.freeze([
   "worker",
   "provider",
 ]);
+
+// Fails on import if the table leaves out a field.
+const DUE_FIELDS = dueFieldsByStage(REQUIRED_STAGE_IDS, FIELD_STAGES);
 
 export const STEP_STATUSES = Object.freeze([
   "passed",
@@ -268,6 +275,8 @@ export async function runHarness({
       id: stageId,
       timeoutMs,
       approvedScope,
+      // Set here only. A factory has no say in what its stage compares.
+      dueFields: DUE_FIELDS[stageId],
       acquireResource,
       observeResources,
       // Anything else is left for createPinnedResourceStage to reject.

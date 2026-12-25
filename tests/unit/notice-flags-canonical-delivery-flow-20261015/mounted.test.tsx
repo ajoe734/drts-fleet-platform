@@ -564,8 +564,9 @@ describe("mounted production forms and observers through local typed transport",
   ] as const)(
     "mounted tenant banner when the notice read fails with HTTP %i shows an error: %s",
     async (statusCode, showsError) => {
-      // The root layout mounts the banner on /login too, where the proxy
-      // middleware answers 401 AUTHENTICATION_REQUIRED.
+      // The root layout mounts the banner only for a verified session, but a
+      // session that expires afterwards makes the proxy middleware answer 401
+      // AUTHENTICATION_REQUIRED.
       const bannerPath =
         "apps/tenant-console-web/components/platform-notice-banner.tsx";
       const failure = Object.assign(

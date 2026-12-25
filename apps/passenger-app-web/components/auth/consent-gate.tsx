@@ -5,6 +5,7 @@ import type { PassengerAuthClient } from "../../lib/auth/client";
 import { clearOtpState } from "../../lib/auth/otp-state";
 import { t } from "../../lib/auth/translations";
 import { AuthScreen, AuthAlert, P5Btn, P5 } from "./ui";
+import { P5Title } from "../p5-ui";
 import { isDemoMode } from "../../lib/demo/store";
 import { DEMO_T } from "../../lib/demo/translations";
 import { useReviewDemo, useTrialMode } from "../review-demo/review-context";
@@ -166,7 +167,7 @@ export function ConsentGate({
     }
   };
   return (
-    <AuthScreen title={t("firstLogin")}>
+    <AuthScreen title={<P5Title>{t("firstLogin")}</P5Title>}>
       {config.demo && <AuthAlert kind="warn">{DEMO_T.consentNotice}</AuthAlert>}
       {review && (
         <AuthAlert kind="warn">

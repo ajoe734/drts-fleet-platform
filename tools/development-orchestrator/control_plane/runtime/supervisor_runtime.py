@@ -10,6 +10,7 @@ import socket
 import random
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -154,7 +155,9 @@ from control_plane.infra.artifact_retention import (
     prune_runtime_artifacts,
     prune_stale_releases,
 )
+from control_plane.infra.scratch_cleanup import maintain_scratch_cleanup
 from control_plane.infra.worktree_maintenance import (
+    WORKSPACE_PACKAGE_PARENTS,
     _diagnostic as _worktree_diagnostic,
     _disk_guard_path,
     _disk_guard_should_cleanup,
@@ -162,6 +165,8 @@ from control_plane.infra.worktree_maintenance import (
     cleanup_inactive_worker_worktrees,
     disk_guard_settings,
     disk_usage_snapshot,
+    node_modules_dirs,
+    node_modules_packages,
     prune_stale_worker_worktrees,
     worktree_cleanup_settings,
     worktree_entries,
@@ -341,6 +346,9 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     resource_changed = maintain_resource_guard(config, state)
+    # Has its own switch: reclaiming /tmp must not require opting in to the
+    # usage threshold below, which stops dispatch.
+    resource_changed = maintain_scratch_cleanup(config, state) or resource_changed
     settings = disk_guard_settings(config)
     if not settings.get("enabled", False):
         return resource_changed
@@ -1259,7 +1267,7 @@ def ensure_reviewer_review_workspace(
             },
         )
         return repo_root, commit, base_branch, "fallback_canonical"
-    _provision_worktree_node_modules(repo_root, destination)
+    _provision_worktree_node_modules(config, request, repo_root, destination)
     return destination.resolve(), commit, base_branch, "created_review_worktree"
 
 
@@ -1314,7 +1322,7 @@ def ensure_coordination_workspace(
     workspace_key = _coordination_workspace_key(request)
     destination = _candidate_coordination_worktree_path(base, request.agent_id, workspace_key)
     if _is_git_worktree(destination):
-        _provision_worktree_node_modules(repo_root, destination)
+        _provision_worktree_node_modules(config, request, repo_root, destination)
         return destination.resolve(), None, base_branch, "existing_coordination_worktree"
 
     base_ref = f"origin/{base_branch}" if _remote_branch_exists(repo_root, base_branch) else base_branch
@@ -1337,46 +1345,107 @@ def ensure_coordination_workspace(
             },
         )
         return repo_root, None, base_branch, "fallback_canonical"
-    _provision_worktree_node_modules(repo_root, destination)
+    _provision_worktree_node_modules(config, request, repo_root, destination)
     return destination.resolve(), None, base_branch, "created_coordination_worktree"
 
 
-def _provision_worktree_node_modules(repo_root: Path, destination: Path) -> None:
-    """Symlink node_modules from the canonical checkout into a fresh task worktree.
+def _provision_worktree_node_modules(
+    config: dict[str, Any], request: DeliveryRequest, repo_root: Path, destination: Path,
+) -> None:
+    """Give a task worktree node_modules of its own, filled from the canonical install.
 
-    Worktrees start empty of node_modules (gitignored) and nothing else provisioned
-    them, so a worker that didn't run a slow `pnpm install` itself failed tsc/next
-    build at closeout → task stranded `blocked`. pnpm's content-addressable store is
-    shared, so symlinks resolve correctly and cost nothing. Best-effort: never raises.
-    See fix/orchestrator-rca-worktree-nm-and-unblock-recursion.
+    Worktrees start without node_modules (gitignored), and a worker that had to
+    run a slow `pnpm install` first ended up `blocked` at closeout. Linking the
+    canonical directories whole solved that, but an install in the worktree then
+    wrote through the link: it repointed the canonical packages into the
+    worktree, and every worker lost its tools when the worktree was removed.
+
+    So every directory here is real, and only the packages in the canonical
+    store are linked. Whatever an installer creates, replaces or deletes stays
+    in the worktree, no matter which lane runs it. Workspace packages are the
+    worktree's own, as after an install. An existing node_modules is left alone.
+
+    Best-effort: the worktree is delivered with whatever could be linked, and
+    what is missing is recorded instead of surfacing later as a missing module.
     """
+    entry = None
     try:
-        if destination.resolve() == repo_root.resolve():
-            return  # canonical fallback already has node_modules
-        src_root = repo_root / "node_modules"
-        if src_root.is_dir():
-            dst_root = destination / "node_modules"
-            if not dst_root.exists():
-                try:
-                    dst_root.symlink_to(src_root)
-                except OSError:
-                    pass
-        for parent in ("apps", "packages"):
-            base = repo_root / parent
-            if not base.is_dir():
-                continue
-            for pkg in base.iterdir():
-                src = pkg / "node_modules"
-                if not src.is_dir():
-                    continue
-                dst = destination / parent / pkg.name / "node_modules"
-                if dst.parent.is_dir() and not dst.exists():
-                    try:
-                        dst.symlink_to(src)
-                    except OSError:
-                        pass
-    except Exception:
-        pass
+        unusable = _fill_worktree_node_modules(repo_root.resolve(), destination.resolve())
+        if unusable:
+            more = f" and {len(unusable) - 5} more" if len(unusable) > 5 else ""
+            entry = {
+                "type": "canonical_node_modules_links_broken",
+                "count": len(unusable),
+                "message": (
+                    f"{len(unusable)} canonical node_modules entries are dead or lead outside the canonical "
+                    f"checkout ({', '.join(unusable[:5])}{more}). New links in {destination.name} leave them "
+                    "out. The canonical node_modules needs a repair."
+                ),
+            }
+    except Exception as exc:
+        entry = {
+            "type": "worker_workspace_node_modules_incomplete",
+            "message": f"Could not finish node_modules in {destination.name}: {exc}",
+        }
+    if entry is not None:
+        try:
+            write_activity_log(
+                config,
+                {"task_id": request.task_id, "target_agent": display_name_for(config, request.agent_id), **entry},
+            )
+        except Exception:
+            pass
+
+
+def _fill_worktree_node_modules(repo_root: Path, destination: Path) -> list[str]:
+    """Create what `destination` lacks; return the canonical entries it cannot use."""
+    if destination == repo_root:
+        return []  # canonical fallback already has node_modules
+    unusable: list[str] = []
+    store = (repo_root / "node_modules" / ".pnpm").resolve()
+    for source in node_modules_dirs(repo_root):
+        target = destination / source.relative_to(repo_root)
+        create = target.parent.is_dir() and not os.path.lexists(target)
+        try:
+            packages = node_modules_packages(source)
+        except OSError:
+            unusable.append(str(source.relative_to(repo_root)))
+            continue
+        if create:
+            target.mkdir()
+        for package in packages:
+            link = _worktree_package_link(package, repo_root, destination, store)
+            if link is None:
+                unusable.append(str(package.relative_to(repo_root)))
+            elif create and link.is_dir():
+                entry = target / package.relative_to(source)
+                entry.parent.mkdir(exist_ok=True)
+                entry.symlink_to(link)
+        if create and (source / ".bin").is_dir():
+            (target / ".bin").mkdir()
+            for tool in (source / ".bin").iterdir():
+                # A copy, because an installer may write to an existing tool in
+                # place. pnpm's launchers find their package relative to
+                # themselves, so a copy runs the worktree's.
+                if tool.is_file() and not tool.is_symlink():
+                    shutil.copy2(tool, target / ".bin" / tool.name)
+                else:
+                    unusable.append(f"{tool.relative_to(repo_root)} (not a launcher file)")
+    return unusable
+
+
+def _worktree_package_link(package: Path, repo_root: Path, destination: Path, store: Path) -> Path | None:
+    """What a worktree should link for this canonical package, or None if it is unusable."""
+    try:
+        location = package.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if location.is_relative_to(store):
+        return location
+    parts = location.relative_to(repo_root).parts if location.is_relative_to(repo_root) else ()
+    if len(parts) == 2 and parts[0] in WORKSPACE_PACKAGE_PARENTS:
+        return destination.joinpath(*parts)
+    return None
 
 
 def ensure_execution_workspace(
@@ -1389,9 +1458,7 @@ def ensure_execution_workspace(
     if not _worker_worktrees_enabled(config):
         return repo_root, None, None, None
     if mode == "coordination":
-        workspace, branch, base_branch, source = ensure_coordination_workspace(config, request)
-        _provision_worktree_node_modules(repo_root, workspace)
-        return workspace, branch, base_branch, source
+        return ensure_coordination_workspace(config, request)
     if not request.task_id or mode == "planning":
         return repo_root, None, None, None
 
@@ -1468,7 +1535,7 @@ def ensure_execution_workspace(
                         "target_agent": display_name_for(config, request.agent_id),
                         "message": f"Could not fast-forward the new worker worktree to {tip}.",
                     })
-    _provision_worktree_node_modules(repo_root, destination)
+    _provision_worktree_node_modules(config, request, repo_root, destination)
     return destination.resolve(), branch, base_branch, "created_worktree"
 
 
@@ -1498,6 +1565,19 @@ def attach_workspace_metadata(
         "hosted browser workflows. Record which environment and SHA the evidence came from, and stop what "
         "you started. Hand a step to a person only for a physical device, a payment authorization or a "
         "person's own identity, and state which automated check you tried first.\n"
+    )
+    repair_root = str(workspace_root) if workspace_root != canonical_root else "<worktree-path>"
+    node_deps_notice = (
+        "- Node dependencies: run `python3 tools/development-orchestrator/bin/ensure-local-node-modules.py "
+        f"repair --root {repair_root}` ONLY if a Node check fails with unresolved modules or this task "
+        "modified dependencies (skip for docs-only or Python-only work to save disk). "
+        "Before running repair, check `df -h /` (and `df -BM --output=avail /`); if available space is "
+        "below 20G (20480M), stop and report instead of installing. "
+        "Do NOT run `pnpm install` directly in a worktree that still has legacy symlinked `node_modules`. "
+        "`packages/control-plane-auth` exports only `dist/`, so before running typecheck/tests on packages "
+        "that depend on `@drts/control-plane-auth` (such as `apps/api` or `apps/passenger-app-web`), build it "
+        "first with `pnpm --filter @drts/control-plane-auth build` (or `pnpm --filter \"<app>^...\" build` / "
+        "`turbo run typecheck`).\n"
     )
     is_reviewer = task_role_for_dispatch_reason(request.reason) == "reviewer"
     status_cli = task_board_cli_path()
@@ -1545,6 +1625,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_source == "unresolvable_pinned_candidate":
         # The task locked a candidate_sha we could not resolve to any local
@@ -1562,6 +1643,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root != canonical_root:
         # `branch` is actually the resolved candidate commit here (see
@@ -1577,6 +1659,7 @@ def attach_workspace_metadata(
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and is_reviewer and workspace_root == canonical_root:
         notice = (
@@ -1586,6 +1669,7 @@ def attach_workspace_metadata(
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             "- Do not `git switch` the canonical root for task code.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif request.task_id and branch:
         if workspace_root == canonical_root:
@@ -1603,6 +1687,7 @@ def attach_workspace_metadata(
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
             "- Do not `git switch` the canonical root for task code; use the assigned cwd/branch.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     elif mode == "coordination" and workspace_root != canonical_root:
         notice = (
@@ -1613,6 +1698,7 @@ def attach_workspace_metadata(
             "do not infer live status from this worktree's checked-out copy.\n"
             "- Do not edit product code from a coordination run.\n"
             f"{acceptance_notice}"
+            f"{node_deps_notice}"
         )
     else:
         return

@@ -15,6 +15,7 @@ import { AgencyAccessLogRepository } from "../../../apps/api/src/modules/agency-
 import { AgencyPortalService } from "../../../apps/api/src/modules/agency-access/agency-portal.service";
 import {
   computeExpiryStatus,
+  driverMatchesExpiryStatus,
   filterAgencyExportRows,
   isWithinAgencyRetention,
   projectAgencyComplaintMonthlyStatistics,
@@ -477,6 +478,133 @@ describe("BUREAU-R13 agency projections", () => {
   });
 });
 
+describe("driver credential expiry uses the dispatch cutoff", () => {
+  const FIELDS = [
+    ["licenseExpiry", "licenseExpiryStatus"],
+    [
+      "professionalDriverLicenseExpiry",
+      "professionalDriverLicenseExpiryStatus",
+    ],
+    ["taxiDriverRegistrationExpiry", "taxiDriverRegistrationExpiryStatus"],
+  ] as const;
+  const SAME_DAY = Date.parse("2026-12-24T17:41:30.000Z");
+  const NEXT_DAY = Date.parse("2026-12-25T00:00:00.000Z");
+  function driverWith(field: string, value: string | null) {
+    return projectAgencyDriverQualification(
+      {
+        driverId: "driver-1",
+        name: "王小明",
+        licensesValid: true,
+        lifecycleStatus: "active",
+        eligibilityBlockedReasons: [],
+        dispatchEligible: true,
+        [field]: value,
+      } as unknown as DriverRegistryRecord,
+      0,
+      30,
+    );
+  }
+  function statusAt(
+    field: string,
+    key: string,
+    value: string,
+    nowMs: number,
+    w = 30,
+  ) {
+    return projectAgencyDriverQualification(
+      {
+        driverId: "driver-1",
+        name: "王小明",
+        licensesValid: true,
+        lifecycleStatus: "active",
+        eligibilityBlockedReasons: [],
+        dispatchEligible: true,
+        [field]: value,
+      } as unknown as DriverRegistryRecord,
+      nowMs,
+      w,
+    )[key as keyof ReturnType<typeof driverWith>];
+  }
+
+  it.each(FIELDS)("%s: date-only stays valid all of its UTC day", (f, k) => {
+    expect(statusAt(f, k, "2026-12-24", SAME_DAY)).toBe("expiring");
+    expect(statusAt(f, k, "2026-12-24", NEXT_DAY - 1)).toBe("expiring");
+    expect(statusAt(f, k, "2026-12-24", NEXT_DAY)).toBe("expired");
+    expect(statusAt(f, k, "2026-12-24", NEXT_DAY + 1)).toBe("expired");
+  });
+
+  it.each(FIELDS)("%s: timestamps keep exact instant", (f, k) => {
+    const t = "2026-12-24T10:00:00.000Z";
+    const ms = Date.parse(t);
+    expect(statusAt(f, k, t, ms - 1)).toBe("expiring");
+    expect(statusAt(f, k, t, ms)).toBe("expired");
+  });
+
+  it.each(FIELDS)("%s: window upper bound is inclusive", (f, k) => {
+    // expiry instant for 2026-12-24 is 2026-12-25T00:00Z
+    expect(statusAt(f, k, "2026-12-24", NEXT_DAY - 30 * DAY)).toBe("expiring");
+    expect(statusAt(f, k, "2026-12-24", NEXT_DAY - 30 * DAY - 1)).toBe("valid");
+  });
+
+  it("missing or unparseable is unavailable", () => {
+    expect(driverWith("licenseExpiry", null).licenseExpiryStatus).toBe(
+      "unavailable",
+    );
+    expect(
+      statusAt("licenseExpiry", "licenseExpiryStatus", "nope", SAME_DAY),
+    ).toBe("unavailable");
+  });
+
+  it("status filter agrees with the projected status", () => {
+    const at = (nowMs: number) =>
+      projectAgencyDriverQualification(
+        {
+          driverId: "d",
+          name: "王小明",
+          licenseExpiry: "2026-12-24",
+          lifecycleStatus: "active",
+          eligibilityBlockedReasons: [],
+        } as unknown as DriverRegistryRecord,
+        nowMs,
+        30,
+      );
+    expect(driverMatchesExpiryStatus(at(SAME_DAY), "expiring")).toBe(true);
+    expect(driverMatchesExpiryStatus(at(SAME_DAY), "expired")).toBe(false);
+    expect(driverMatchesExpiryStatus(at(NEXT_DAY), "expired")).toBe(true);
+    expect(driverMatchesExpiryStatus(at(NEXT_DAY), "expiring")).toBe(false);
+  });
+
+  it("keeps raw expiry fields and insurance semantics unchanged", () => {
+    expect(driverWith("licenseExpiry", "2026-12-24").licenseExpiry).toBe(
+      "2026-12-24",
+    );
+    expect(computeExpiryStatus("2026-12-24", SAME_DAY, 30)).toBe("expired");
+  });
+
+  it("keeps the vehicle insurance exact-instant semantics via projection", () => {
+    const insuranceAt = (endAt: string, nowMs: number) =>
+      projectAgencyVehicleQualification(
+        {
+          vehicleId: "v",
+          plateNo: "RAA-5566",
+          operatingArea: "north",
+          dispatchableFlag: true,
+          insuranceStatus: "valid",
+          supplyLifecycle: {
+            insurance: { policyId: null, lifecycleStatus: "active", endAt },
+          },
+        } as unknown as VehicleRegistryRecord,
+        new Map(),
+        nowMs,
+        30,
+      ).insuranceExpiryStatus;
+    expect(insuranceAt(new Date(SAME_DAY).toISOString(), SAME_DAY)).toBe(
+      "expiring",
+    );
+    expect(insuranceAt("2026-12-24", SAME_DAY)).toBe("expired");
+  });
+});
+
 const agencyIdentity: BootstrapRequestIdentity = {
   authMode: "jwt_bearer",
   actorType: "agency_user",
@@ -581,7 +709,9 @@ describe("BUREAU-R13 agency portal service access logging", () => {
       recordId: "mtr-order-1",
       retainUntil: new Date(Date.now() + DAY).toISOString(),
     });
-    const { service, multiTaxi, logRepository } = portal({ records: [retained] });
+    const { service, multiTaxi, logRepository } = portal({
+      records: [retained],
+    });
     await service.listTripRecords(
       agencyIdentity,
       {

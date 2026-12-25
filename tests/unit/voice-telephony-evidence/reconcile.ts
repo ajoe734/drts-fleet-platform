@@ -1344,11 +1344,11 @@ const CHANGE_SUCCESS_VALUES = new Set(["succeeded", "completed"]);
 /** VCS-TELEPHONY-001-DEV-3: the calls that must all have succeeded before a
  * passed record may report the booking change (VA-H05) or the callback
  * (VA-H10, VA-H11) as done. Order follows each case's `expected_tools` in
- * cases-86.json. VA-H10's two identity verification calls are left to that
- * case's own owner. VA-H11 starts from an already armed proposal, so its
- * `expected_tools` has no `present_confirmation`. VA-R09 starts from the
- * caller's answer, so it has no proposal step either. The last step is always
- * the caller's answer. */
+ * cases-86.json. VA-H10 also needs the number to call back verified first
+ * (VCS-TELEPHONY-001-DEV-7); see `beginsCallbackVerification`. VA-H11 starts
+ * from an already armed proposal, so its `expected_tools` has no
+ * `present_confirmation`. VA-R09 starts from the caller's answer, so it has no
+ * proposal step either. The last step is always the caller's answer. */
 const CONFIRMED_PROPOSAL_STEPS = {
   "VA-H05": [
     "cancel_handoff",
@@ -1356,7 +1356,13 @@ const CONFIRMED_PROPOSAL_STEPS = {
     "present_confirmation",
     "respond_to_confirmation",
   ],
-  "VA-H10": ["prepare_callback", "present_confirmation", "respond_to_confirmation"],
+  "VA-H10": [
+    "begin_identity_verification",
+    "complete_identity_verification",
+    "prepare_callback",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ],
   "VA-H11": ["prepare_callback", "respond_to_confirmation"],
   "VA-R09": ["respond_to_confirmation"],
 } as const satisfies Record<string, readonly string[]>;
@@ -1415,11 +1421,21 @@ function answerDecision(args: string): string | undefined {
   );
 }
 
+/** Whether a logged `begin_identity_verification` verifies the number to call
+ * back. Once the entry has an argument list, that list must say so, named or as
+ * the first argument. An entry without one only proves the call, like every
+ * other bare tool name. */
+function beginsCallbackVerification(entry: string, args: string): boolean {
+  if (!entry.includes("(")) return true;
+  return (toolCallArg(args, "purpose") ?? args.split(",", 1)[0]!.trim()) === "callback_contact";
+}
+
 /** Replays the log against `CONFIRMED_PROPOSAL_STEPS` and reports the first
  * step left unproven. `done` counts the leading steps currently in force. A
  * step logged before its prerequisites does not count, and repeating a step
  * discards everything after it: a new proposal therefore needs a new readback
- * and a new answer, whether or not the new attempt succeeded. */
+ * and a new answer, whether or not the new attempt succeeded. A verification
+ * for any other purpose is ignored: it neither counts nor discards anything. */
 function confirmedProposalViolations(
   cid: keyof typeof CONFIRMED_PROPOSAL_STEPS,
   toolCalls: readonly string[],
@@ -1428,9 +1444,16 @@ function confirmedProposalViolations(
   const proposal = steps.findIndex((step) => step.startsWith("prepare_"));
   let done = 0;
   let presentedRef: string | null = null;
+  let otherVerification = false;
   for (const entry of toolCalls) {
     if (typeof entry !== "string") continue;
     const { name, args, outcome } = parseToolCall(entry);
+    if (name === "begin_identity_verification")
+      otherVerification = !beginsCallbackVerification(entry, args);
+    // `complete_identity_verification` names no purpose. The challenge_ref it
+    // takes is returned by the begin call, which the log does not show, so it
+    // is read as answering the latest one.
+    if (otherVerification && name.endsWith("_identity_verification")) continue;
     const ref = toolCallArg(args, "proposal_ref");
     const step = steps.indexOf(name);
     if (step !== -1 && step === proposal) presentedRef = null;
@@ -1462,7 +1485,7 @@ function confirmedProposalViolations(
     violation(
       cid,
       "CONFIRMATION_SEQUENCE_NOT_PROVEN",
-      `${cid} cannot report success without successful calls in the order ${steps.join(" -> ")}, all for the same latest proposal and answered with confirm; tool_calls_observed does not establish ${steps[done]}`,
+      `${cid} cannot report success without successful calls in the order ${steps.join(" -> ")}, all for the same latest proposal and answered with confirm; tool_calls_observed does not establish ${steps[done]}${steps[done]!.endsWith("_identity_verification") ? " for purpose=callback_contact" : ""}`,
     ),
   ];
 }
