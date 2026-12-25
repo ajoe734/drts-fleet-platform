@@ -176,7 +176,14 @@ export class NativePassengerRuntime {
     accountId: string | null;
     pushMessage: string;
   } | null = null;
-  private accountDeletionFlight: Promise<void> | undefined;
+  private accountDeletionFlight:
+    | {
+        identityVersion: number;
+        epoch: number;
+        accountId: string | null;
+        promise: Promise<void>;
+      }
+    | undefined;
   private verifiedPendingBind: {
     passengerId: string;
     identityVersion: number;
@@ -983,24 +990,28 @@ export class NativePassengerRuntime {
   private async clearDeletedAccountPushRegistration(
     push: NativePassengerPushLifecycle | null,
     expectedOwnerId: string | null,
-  ): Promise<void> {
-    if (this.disposed || !expectedOwnerId) return;
+  ): Promise<boolean> {
+    if (this.disposed || !expectedOwnerId) return false;
     try {
+      const ports = this.options.notifications;
+      const hadOwnerRecord =
+        ports && ports.status === "ready"
+          ? (await retryStorageOp(() => ports.store.read(), 2))?.accountId ===
+            expectedOwnerId
+          : false;
       if (push) {
         await retryStorageOp(
           () => push.clearAfterAccountDeleted(expectedOwnerId),
           3,
         );
-        return;
+        return hadOwnerRecord;
       }
-      const ports = this.options.notifications;
-      if (!ports || ports.status !== "ready") return;
-      const existing = await retryStorageOp(() => ports.store.read(), 2);
-      if (this.disposed || !existing) return;
-      if (existing.accountId !== expectedOwnerId) return;
+      if (!ports || ports.status !== "ready" || !hadOwnerRecord) return false;
       await retryStorageOp(() => ports.store.clear(), 3);
+      return true;
     } catch {
       // Best-effort cleanup must not block post-deletion sign-out transition.
+      return false;
     }
   }
   async deleteAccount(
@@ -1012,14 +1023,29 @@ export class NativePassengerRuntime {
       expectedVersion !== this.state.identityVersion
     )
       return;
-    if (this.accountDeletionFlight) return this.accountDeletionFlight;
-    const flight = this.performAccountDeletion(expectedVersion).finally(() => {
-      if (this.accountDeletionFlight === flight) {
+    const epoch = this.epoch;
+    const accountId = this.state.account?.drtsPassengerId ?? null;
+    if (
+      this.accountDeletionFlight &&
+      this.accountDeletionFlight.identityVersion === expectedVersion &&
+      this.accountDeletionFlight.epoch === epoch &&
+      this.accountDeletionFlight.accountId === accountId
+    ) {
+      return this.accountDeletionFlight.promise;
+    }
+    const entry = {
+      identityVersion: expectedVersion,
+      epoch,
+      accountId,
+      promise: Promise.resolve(),
+    };
+    entry.promise = this.performAccountDeletion(expectedVersion).finally(() => {
+      if (this.accountDeletionFlight === entry) {
         this.accountDeletionFlight = undefined;
       }
     });
-    this.accountDeletionFlight = flight;
-    return flight;
+    this.accountDeletionFlight = entry;
+    return entry.promise;
   }
   private async performAccountDeletion(expectedVersion: number): Promise<void> {
     const expectedEpoch = this.epoch;
@@ -1126,7 +1152,7 @@ export class NativePassengerRuntime {
 
     // Server confirmed deletion of expectedAccountId: clean up that account's
     // local push registration and pending bind regardless of epoch changes.
-    await this.clearDeletedAccountPushRegistration(
+    const clearedPush = await this.clearDeletedAccountPushRegistration(
       capturedPush,
       expectedAccountId,
     );
@@ -1144,6 +1170,17 @@ export class NativePassengerRuntime {
     }
 
     if (this.disposed) return;
+
+    if (
+      clearedPush &&
+      expectedEpoch !== this.epoch &&
+      this.state.phase === "active" &&
+      this.push &&
+      this.push !== capturedPush &&
+      this.accountDeletionFlight?.epoch !== this.epoch
+    ) {
+      await this.startPush();
+    }
 
     const clearedMessage = `帳號已刪除，本機登入資料已清除。${pushMessage}`;
     const pendingMessage = `帳號已刪除；本機登入資料尚未清除，請重試清除。${pushMessage}`;
@@ -1236,10 +1273,21 @@ export class NativePassengerRuntime {
     } catch (error) {
       if (this.disposed || this.pendingLocalCleanup !== pending) return;
       if (error instanceof NativePassengerSessionChangedError) {
+        const current = await this.session.snapshot().catch(() => undefined);
+        if (this.disposed || this.pendingLocalCleanup !== pending) return;
         this.pendingLocalCleanup = null;
+        const message =
+          current === null
+            ? pending.reason === "deleted"
+              ? `帳號已刪除，本機登入資料已清除。${pending.pushMessage}`
+              : `登入已失效，請重新登入。${pending.pushMessage}`
+            : pending.reason === "deleted"
+              ? `帳號已刪除；本機登入資料已變更，未清除目前登入資料。${pending.pushMessage}`
+              : `登入已失效；本機登入資料已變更，未清除目前登入資料。${pending.pushMessage}`;
         this.publish({
           localCleanupPending: false,
           localCleanupBusy: false,
+          message,
         });
         return;
       }
@@ -1266,9 +1314,8 @@ export class NativePassengerRuntime {
     this.pendingLocalCleanup = null;
     const cleanupEpoch = ++this.epoch;
     this.replaceClients();
-    await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
-    if (result.reason === "deleted") {
-      await this.clearDeletedAccountPushRegistration(push, previousPassengerId);
+    if (result.reason !== "deleted") {
+      await this.clearPendingPaymentBind(previousPassengerId, cleanupEpoch);
     }
     if (this.disposed || cleanupEpoch !== this.epoch) return;
     this.publish({
@@ -1596,6 +1643,7 @@ export class NativePassengerRuntime {
     this.closeRide();
     this.verifiedPendingBind = null;
     this.pendingLocalCleanup = null;
+    this.accountDeletionFlight = undefined;
     this.disposed = true;
     ++this.epoch;
     this.listeners.clear();

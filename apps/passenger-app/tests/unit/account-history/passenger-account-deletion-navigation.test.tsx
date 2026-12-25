@@ -20,6 +20,7 @@ vi.mock("react-native", () => ({
 }));
 import { NativePassengerApplication } from "../../../components/application/native-passenger-application";
 import { NativePassengerRuntime } from "../../../lib/native-passenger-runtime";
+import type { NativePassengerPendingPaymentBind } from "../../../lib/platform/native-passenger-platform-ports";
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const BASE = "https://deletion-navigation.example.invalid";
@@ -67,15 +68,31 @@ function setup(
     status: 200,
     body: { data: { success: true } },
   },
-  options: { withPush?: boolean } = {},
+  options: {
+    withPush?: boolean;
+    withPendingBind?: boolean;
+    holdBDelete?: boolean;
+  } = {},
 ) {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
+  let releaseB!: () => void;
+  const gateB = new Promise<void>((resolve) => (releaseB = resolve));
   let stored: NativePassengerTokenPair | null = { ...PAIR };
   let pushRecord: NativePassengerPushRegistration | null = null;
+  let pendingBindRecord: NativePassengerPendingPaymentBind | null =
+    options.withPendingBind
+      ? { passengerId: "fixture-A", beforeIds: ["pm-1"] }
+      : null;
   let deviceSeq = 0;
   let unregisterConfirmed = true;
   let failClearRemaining = 0;
+  const knobs = {
+    expired: false,
+    failWrites: 0,
+    failAccountBRead: false,
+    deleteAuth: [] as string[],
+  };
   const calls: string[] = [];
   const pushRegisters: Array<{
     authorization: string | undefined;
@@ -88,6 +105,10 @@ function setup(
   const store = {
     read: vi.fn(async () => stored),
     write: vi.fn(async (v: NativePassengerTokenPair) => {
+      if (knobs.failWrites > 0) {
+        knobs.failWrites -= 1;
+        throw new Error("fixture write failure");
+      }
       stored = { ...v };
     }),
     clear: vi.fn(async () => {
@@ -107,42 +128,64 @@ function setup(
       pushRecord = null;
     }),
   };
-  const fetchFn = async (url: string, options?: FetchOptions) => {
-    if (url.endsWith("/push-devices") && options?.method === "POST") {
+  const pendingBindStore = {
+    read: vi.fn(async () =>
+      pendingBindRecord ? { ...pendingBindRecord } : null,
+    ),
+    write: vi.fn(async (v: NativePassengerPendingPaymentBind) => {
+      pendingBindRecord = { ...v, beforeIds: [...v.beforeIds] };
+    }),
+    clear: vi.fn(async () => {
+      pendingBindRecord = null;
+    }),
+  };
+  const fetchFn = async (url: string, options2?: FetchOptions) => {
+    if (url.endsWith("/push-devices") && options2?.method === "POST") {
       const body =
-        typeof options.body === "string"
-          ? (JSON.parse(options.body) as Record<string, unknown>)
+        typeof options2.body === "string"
+          ? (JSON.parse(options2.body) as Record<string, unknown>)
           : {};
       pushRegisters.push({
-        authorization: options.headers?.Authorization,
+        authorization: options2.headers?.Authorization,
         body,
       });
       return reply(200, {
         data: { deviceId: `fixture-device-${++deviceSeq}` },
       });
     }
-    if (url.includes("/push-devices/") && options?.method === "DELETE") {
+    if (url.includes("/push-devices/") && options2?.method === "DELETE") {
       pushUnregisters.push({
         url,
-        authorization: options.headers?.Authorization,
+        authorization: options2.headers?.Authorization,
       });
       return reply(200, { data: { success: unregisterConfirmed } });
     }
-    if (url.endsWith("/me") && options?.method === "DELETE") {
+    if (url.endsWith("/me") && options2?.method === "DELETE") {
       calls.push("DELETE");
+      knobs.deleteAuth.push(String(options2.headers?.Authorization));
+      if (options2.headers?.Authorization === `Bearer ${PAIR_B.accessToken}`) {
+        if (options.holdBDelete) await gateB;
+        return reply(200, { data: { success: true } });
+      }
       await gate;
       return reply(deleteReply.status, deleteReply.body);
     }
     if (url.endsWith("/me/identities"))
       return reply(200, { data: { identities: [] } });
     if (url.endsWith("/me")) {
-      const auth = options?.headers?.Authorization;
+      const auth = options2?.headers?.Authorization;
+      if (knobs.failAccountBRead && auth === `Bearer ${PAIR_B.accessToken}`)
+        return reply(503, { error: { code: "unavailable" } });
       return reply(200, {
         data: {
           account: auth === `Bearer ${PAIR_B.accessToken}` ? accountB : account,
         },
       });
     }
+    if (knobs.expired && url.endsWith("/auth/refresh"))
+      return reply(401, { error: { code: "invalid_grant" } });
+    if (knobs.expired && url.includes("/rides?"))
+      return reply(401, { error: { code: "unauthorized" } });
     if (url.includes("/rides?")) return reply(200, { data: { rides: [] } });
     if (url.endsWith("/payment-methods"))
       return reply(200, { data: { methods: [] } });
@@ -179,6 +222,9 @@ function setup(
       paymentFields: { status: "unavailable" },
       paymentBrowser: { status: "unavailable" },
       bookingMap: { status: "unavailable" },
+      ...(options.withPendingBind
+        ? { pendingPaymentBindStore: pendingBindStore }
+        : {}),
       ...(options.withPush
         ? {
             notifications: {
@@ -213,16 +259,21 @@ function setup(
     });
   const runtime = createRuntime();
   return {
+    knobs,
     runtime,
     createRuntime,
     store,
     pushStore,
+    pendingBindStore,
     calls,
     pushRegisters,
     pushUnregisters,
     release: () => release(),
+    releaseB: () => releaseB(),
     stored: () => stored,
     pushStored: () => (pushRecord ? { ...pushRecord } : null),
+    pendingBindStored: () =>
+      pendingBindRecord ? { ...pendingBindRecord } : null,
     setUnregisterConfirmed: (value: boolean) => {
       unregisterConfirmed = value;
     },
@@ -488,9 +539,144 @@ describe("staying on the account screen", () => {
       "帳號已刪除，本機登入資料已清除",
     );
   });
+
+  it("runs push registration and pending payment bind cleanup only once on normal confirmed deletion", async () => {
+    const s = setup(undefined, { withPush: true, withPendingBind: true });
+    s.setUnregisterConfirmed(false);
+    const r = await mount(s.runtime);
+    const pushSpy = vi.spyOn(
+      s.runtime as any,
+      "clearDeletedAccountPushRegistration",
+    );
+    const bindSpy = vi.spyOn(s.runtime as any, "clearPendingPaymentBind");
+    await startDeletion(r);
+    await finish(s.release);
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    expect(bindSpy).toHaveBeenCalledTimes(1);
+    expect(s.pushStored()).toBeNull();
+    expect(s.pendingBindStored()).toBeNull();
+    expect(s.stored()).toBeNull();
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+  });
+});
+
+describe("retrying local cleanup across failed login attempts", () => {
+  it("still clears Account A's tokens on retry after Account B's login fails local store.write", async () => {
+    const s = setup();
+    s.failClearOnce();
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    await finish(s.release);
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
+    expect(s.stored()).toEqual(PAIR);
+    s.knobs.failWrites = 1;
+    await loginAsAccountB(r);
+    expect(s.stored()).toEqual(PAIR);
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
+    await press(r, "app-retry-local-cleanup");
+    expect(s.store.clear).toHaveBeenCalledTimes(2);
+    expect(s.stored()).toBeNull();
+    expect(present(r, "app-retry-local-cleanup")).toBe(false);
+    expect(text(r, "app-session-message")).toContain(
+      "帳號已刪除，本機登入資料已清除",
+    );
+  });
+
+  it("preserves Account B's tokens and updates stale cleanup message on retry when B's tokens were written before GET /me failed", async () => {
+    const s = setup();
+    s.failClearOnce();
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    await finish(s.release);
+    expect(present(r, "app-retry-local-cleanup")).toBe(true);
+    s.knobs.failAccountBRead = true;
+    await loginAsAccountB(r);
+    await press(r, "app-retry-local-cleanup");
+    expect(s.stored()).toEqual(PAIR_B);
+    expect(s.store.clear).toHaveBeenCalledTimes(1);
+    expect(present(r, "app-retry-local-cleanup")).toBe(false);
+    expect(present(r, "app-session-message")).toBe(true);
+    const shown = text(r, "app-session-message");
+    expect(shown).not.toContain("尚未清除");
+    expect(shown).not.toContain("重試清除");
+  });
 });
 
 describe("switching identity during deletion", () => {
+  it("sends Account B's own DELETE /me while Account A's deletion is still unanswered", async () => {
+    const s = setup();
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().account?.drtsPassengerId).toBe("fixture-B");
+    await startDeletion(r);
+    expect(s.knobs.deleteAuth).toContain(`Bearer ${PAIR_B.accessToken}`);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.stored()).toBeNull();
+    await finish(s.release);
+    expect(s.knobs.deleteAuth).toEqual([
+      `Bearer ${PAIR.accessToken}`,
+      `Bearer ${PAIR_B.accessToken}`,
+    ]);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+  });
+
+  it("does not surface Account A's HTTP 409 deletion refusal to Account B", async () => {
+    const s = setup(
+      {
+        status: 409,
+        body: {
+          error: {
+            code: "pending_payment_block",
+            message: "A-only refusal",
+          },
+        },
+      },
+      { holdBDelete: true },
+    );
+    const r = await mount(s.runtime);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    await startDeletion(r);
+    expect(s.knobs.deleteAuth).toContain(`Bearer ${PAIR_B.accessToken}`);
+    await finish(s.release);
+    expect(present(r, "account-error")).toBe(false);
+    await finish(s.releaseB);
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    expect(s.stored()).toBeNull();
+  });
+
+  it("automatically registers Account B's push once Account A's delayed deletion clears A's unconfirmed push record", async () => {
+    const s = setup(undefined, { withPush: true });
+    const r = await mount(s.runtime);
+    s.setUnregisterConfirmed(false);
+    await startDeletion(r);
+    s.knobs.expired = true;
+    await press(r, "app-nav-history");
+    expect(s.runtime.getSnapshot().phase).toBe("signed_out");
+    s.knobs.expired = false;
+    await loginAsAccountB(r);
+    expect(s.runtime.getSnapshot().phase).toBe("active");
+    expect(s.pushStored()?.accountId).toBe("fixture-A");
+    expect(s.pushRegisters).toHaveLength(1);
+    await finish(s.release);
+    expect(s.pushStored()?.accountId).toBe("fixture-B");
+    expect(s.pushRegisters).toHaveLength(2);
+    expect(s.pushRegisters[1]?.authorization).toBe(
+      `Bearer ${PAIR_B.accessToken}`,
+    );
+    expect(s.pushRegisters[1]?.body.previousDeviceId).toBeUndefined();
+    expect(s.runtime.getSnapshot().pushMessage).toContain("推播裝置已登錄");
+  });
+
   it("ignores an in-flight deletion result from Account A after Account B signs in", async () => {
     const s = setup();
     const r = await mount(s.runtime);

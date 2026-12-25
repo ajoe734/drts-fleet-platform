@@ -99,9 +99,25 @@ export class NativePassengerSession {
     if (
       expectedGeneration !== undefined &&
       expectedGeneration !== this.generation
-    )
+    ) {
       throw new NativePassengerSessionChangedError();
-    if (!(await this.commit(tokens, ++this.generation))) {
+    }
+    const adopted = await this.serialize(async () => {
+      if (
+        expectedGeneration !== undefined &&
+        expectedGeneration !== this.generation
+      ) {
+        return false;
+      }
+      const generationBeforeWrite = this.generation;
+      await this.store.write({ ...tokens });
+      // A logout queued while storage was pending owns the next generation.
+      if (generationBeforeWrite !== this.generation) return false;
+      this.tokens = { ...tokens };
+      ++this.generation;
+      return true;
+    });
+    if (!adopted) {
       throw new NativePassengerSessionChangedError();
     }
   }

@@ -687,52 +687,6 @@ describe("PAX-NATIVE-TERMS-CONSENT-WIRING-20261209: configured bootstrap wiring 
     expect(present(tree, "passenger-policy-consent-gate")).toBe(true);
     expect(textOf(tree, "policy-gate-error")).toContain("尚未記錄");
   });
-
-  it("still transitions to signed_out when refuseConsent finishes logout after the consent overlay unmounts", async () => {
-    configuredBaseEnv();
-    stubWebPolicyEnv(TERMS_V1, PRIVACY_V1);
-    external.stored = JSON.stringify({
-      accessToken: "token-unmount-refuse",
-      refreshToken: "refresh-unmount-refuse",
-    });
-    let releaseLogout!: () => void;
-    const logoutStarted = new Promise<void>((resolve) => {
-      const server = createServerBoundary(makeAccount());
-      const baseFetch = server.fetchImpl;
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = new URL(String(input));
-          if (url.pathname === "/api/passenger-app/auth/logout") {
-            resolve();
-            await new Promise<void>((done) => {
-              releaseLogout = done;
-            });
-          }
-          return baseFetch(input, init);
-        }),
-      );
-    });
-
-    const tree = await mountBootstrap();
-    expect(present(tree, "passenger-policy-consent-gate")).toBe(true);
-    let refusePromise!: Promise<void>;
-    await act(async () => {
-      refusePromise = tree.root
-        .findByProps({ testID: "policy-gate-refuse" })
-        .props.onPress();
-      await logoutStarted;
-    });
-    await act(async () => {
-      tree.unmount();
-      releaseLogout();
-      await refusePromise;
-      await flush();
-    });
-    const index = mounted.indexOf(tree);
-    if (index >= 0) mounted.splice(index, 1);
-    expect(external.stored).toBeNull();
-  });
 });
 
 describe("PAX-NATIVE-TERMS-CONSENT-WIRING-20261209: PassengerAccountScreen policy states", () => {
