@@ -93,11 +93,20 @@ exception_hold ────┬──► requested           operator releases to
 
 Invalid transitions are rejected with `INVALID_HOLD_TRANSITION` error.
 
-The hold does not decide whether an order is closed; the order status does.
-Redispatch refuses `cancelled`, `completed` and `proof_pending` orders with
-`ORDER_NOT_READY_FOR_DISPATCH` before any hold transition is evaluated, and a
-no-supply round for an order that has closed or been assigned again is refused
-with `DISPATCH_ROUND_SUPERSEDED`.
+The hold does not decide whether an order is closed or in an active trip; the
+order status does. Redispatch refuses `cancelled`, `completed`, and
+`proof_pending` orders with `ORDER_NOT_READY_FOR_DISPATCH` before any hold
+transition is evaluated. For an active-trip reservation (`driver_accepted`,
+`enroute_pickup`, `arrived_pickup`, or `on_trip`), operator redispatch checks
+eligible replacement supply before cancelling the active assignment or task: if
+no eligible replacement driver is available, it refuses with
+`ORDER_NOT_READY_FOR_DISPATCH` and leaves the order, active assignment, driver
+task, and resource reservations untouched instead of moving the hold to
+`redispatch_queue` or `exception_hold`. Active-trip reservations that do have an
+eligible replacement driver and realtime orders retain their existing behavior.
+An autonomous no-supply round for an order that has closed, entered an active
+trip, or still has an active assignment (including `proof_pending`, whose
+assignment remains `accepted`) is refused with `DISPATCH_ROUND_SUPERSEDED`.
 
 `reservationHoldExpiresAt` starts as the booked pickup window and is overwritten
 with the current time whenever the hold is released or an operator sends the

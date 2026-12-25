@@ -581,5 +581,94 @@ describe.skipIf(!connectionString)(
         expect(await rows(orderId)).toEqual(before);
       }
     });
+
+    const activeStatuses = [
+      "driver_accepted",
+      "enroute_pickup",
+      "arrived_pickup",
+      "on_trip",
+    ] as const;
+
+    async function advanceTo(
+      service: OwnedMobilityService,
+      taskId: string,
+      status: (typeof activeStatuses)[number],
+    ) {
+      const at = new Date().toISOString();
+      await service.acceptDriverTask(taskId, { acceptedAt: at });
+      if (status !== "driver_accepted") {
+        await service.departDriverTask(taskId, { departedAt: at });
+      }
+      if (status === "arrived_pickup" || status === "on_trip") {
+        await service.arrivedPickup(taskId, { arrivedAt: at });
+      }
+      if (status === "on_trip") {
+        await service.startDriverTask(taskId, { startedAt: at });
+      }
+    }
+
+    it.each(
+      windows.flatMap(([label, untilPickup]) =>
+        activeStatuses.map((status) => [status, label, untilPickup] as const),
+      ),
+    )(
+      "an active-trip %s reservation refuses no-supply redispatch, %s",
+      async (status, _label, until) => {
+        const { orderId, service, supply } = await setup(until);
+        const { taskId } = await offer(service, orderId);
+        await advanceTo(service, taskId, status);
+        const started = await saved(orderId);
+        expect(started.order).toMatchObject({
+          status,
+          reservationHoldStatus: "released",
+        });
+        expect(started.heldResources).toBe(2);
+
+        supply.length = 0;
+        const before = await rows(orderId);
+
+        for (const peer of [service, await instance([], orderId)]) {
+          await expect(
+            peer.redispatchOrder(orderId, { reasonCode: "operator" }),
+          ).rejects.toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+          expect(await rows(orderId)).toEqual(before);
+          expect(peer.getOrder(orderId)).toMatchObject({
+            status,
+            reservationHoldStatus: "released",
+          });
+        }
+      },
+    );
+
+    it("still redispatches an on_trip reservation when another driver is eligible", async () => {
+      const { orderId, service, supply } = await setup(INSIDE_WINDOW);
+      const { taskId } = await offer(service, orderId);
+      await advanceTo(service, taskId, "on_trip");
+      const next = candidate();
+      supply.splice(0, supply.length, next);
+
+      const job = await service.redispatchOrder(orderId, {
+        reasonCode: "operator",
+      });
+
+      expect(job.status).toBe("reserved");
+      const now = await saved(orderId);
+      expect(now.order).toMatchObject({
+        status: "preassigned",
+        reservationHoldStatus: "released",
+      });
+      const all = await rows(orderId);
+      expect(
+        all.phase1_driver_tasks.find(
+          (row) => (row.record as { taskId: string }).taskId === taskId,
+        )?.record,
+      ).toMatchObject({ status: "cancelled" });
+      expect(
+        all.phase1_dispatch_assignments.map(
+          (row) => (row.record as { status: string }).status,
+        ),
+      ).toEqual(["cancelled"]);
+      expect(now.heldResources).toBe(0);
+    });
   },
 );

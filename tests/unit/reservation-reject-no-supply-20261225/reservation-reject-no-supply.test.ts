@@ -524,6 +524,99 @@ describe("reservation left without a driver after its hold was released", () => 
       expect(rows(service, orderId)).toEqual(before);
     });
   });
+
+  describe("active-trip reservations refuse no-supply redispatch", () => {
+    const activeStatuses = [
+      "driver_accepted",
+      "enroute_pickup",
+      "arrived_pickup",
+      "on_trip",
+    ] as const;
+
+    async function advanceTo(
+      service: Service,
+      taskId: string,
+      status: (typeof activeStatuses)[number],
+    ) {
+      const at = NOW.toISOString();
+      await service.acceptDriverTask(taskId, { acceptedAt: at });
+      if (status !== "driver_accepted") {
+        await service.departDriverTask(taskId, { departedAt: at });
+      }
+      if (status === "arrived_pickup" || status === "on_trip") {
+        await service.arrivedPickup(taskId, { arrivedAt: at });
+      }
+      if (status === "on_trip") {
+        await service.startDriverTask(taskId, { startedAt: at });
+      }
+    }
+
+    it.each(
+      windows.flatMap(([label, pickupAt]) =>
+        activeStatuses.map((status) => [status, label, pickupAt] as const),
+      ),
+    )("%s, %s", async (status, _label, pickupAt) => {
+      const { service, supply, auditNotificationService } = setup();
+      const orderId = await book(service, pickupAt);
+      const { taskId } = await offer(service, orderId);
+      await advanceTo(service, taskId, status);
+      expect(service.getOrder(orderId)).toMatchObject({
+        status,
+        reservationHoldStatus: "released",
+      });
+
+      supply.length = 0;
+      const before = rows(service, orderId);
+      const auditCalls = auditNotificationService.recordAuditLog.mock.calls.length;
+      const noticeCalls =
+        auditNotificationService.recordNotification.mock.calls.length;
+
+      const error = await Promise.resolve()
+        .then(() =>
+          service.redispatchOrder(orderId, { reasonCode: "operator" }),
+        )
+        .then(
+          () => null,
+          (caught: unknown) => caught as { code?: string },
+        );
+
+      expect(error).toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+      expect(rows(service, orderId)).toEqual(before);
+      expect(service.getDriverTask(taskId).status).not.toBe("cancelled");
+      expect(service.getActiveDispatchAssignmentForOrder(orderId)?.status).toBe(
+        "accepted",
+      );
+      expect(auditNotificationService.recordAuditLog.mock.calls).toHaveLength(
+        auditCalls,
+      );
+      expect(
+        auditNotificationService.recordNotification.mock.calls,
+      ).toHaveLength(noticeCalls);
+    });
+
+    it("still redispatches an on_trip reservation when another driver is eligible", async () => {
+      const { service, supply } = setup();
+      const orderId = await book(service, INSIDE_WINDOW);
+      const { taskId } = await offer(service, orderId);
+      await advanceTo(service, taskId, "on_trip");
+      expect(service.getOrder(orderId)).toMatchObject({
+        status: "on_trip",
+        reservationHoldStatus: "released",
+      });
+
+      supply.splice(0, supply.length, driverB);
+      const job = await service.redispatchOrder(orderId, {
+        reasonCode: "operator",
+      });
+
+      expect(job.status).toBe("reserved");
+      expect(service.getOrder(orderId)).toMatchObject({
+        status: "preassigned",
+        reservationHoldStatus: "released",
+      });
+      expect(service.getDriverTask(taskId).status).toBe("cancelled");
+    });
+  });
 });
 
 describe("reservation hold transition table", () => {

@@ -6218,6 +6218,10 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     requestId?: string,
     options?: DispatchOrderOptions,
+    internal?: {
+      precomputedCandidates?: DispatchCandidate[];
+      previousOrderStatus?: OwnedOrderRecord["status"];
+    },
   ) {
     const original = this.requireOrder(orderId);
     const repository = this.ownedMobilityRepository;
@@ -6247,6 +6251,7 @@ export class OwnedMobilityService
         command,
         requestId,
         options?.autonomous ? "automatic" : "open_job",
+        internal,
       ),
       (prepared) => {
         guard();
@@ -6306,6 +6311,10 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     requestId?: string,
     purpose: "automatic" | "open_job" = "automatic",
+    internal?: {
+      precomputedCandidates?: DispatchCandidate[];
+      previousOrderStatus?: OwnedOrderRecord["status"];
+    },
   ) {
     const orderId = order.orderId;
     if (
@@ -6347,12 +6356,20 @@ export class OwnedMobilityService
       purpose === "open_job" &&
       order.dispatchSemantics === "reservation" &&
       order.status !== "redispatch_required";
-    return this.afterMaybePromise(
-      manualReservation
-        ? this.listEligibleDispatchCandidates(order)
-        : this.automaticDispatchCandidates(order),
-      (candidates) =>
-        this.prepareMatchingJob(order, command, candidates, requestId),
+    const candidateSource =
+      internal?.precomputedCandidates !== undefined
+        ? internal.precomputedCandidates
+        : manualReservation
+          ? this.listEligibleDispatchCandidates(order)
+          : this.automaticDispatchCandidates(order);
+    return this.afterMaybePromise(candidateSource, (candidates) =>
+      this.prepareMatchingJob(
+        order,
+        command,
+        candidates,
+        requestId,
+        internal?.previousOrderStatus,
+      ),
     );
   }
 
@@ -6361,10 +6378,21 @@ export class OwnedMobilityService
     command: DispatchOrderCommand,
     candidates: DispatchCandidate[],
     requestId?: string,
+    previousOrderStatus?: OwnedOrderRecord["status"],
   ) {
     const orderId = order.orderId;
     const now = new Date().toISOString();
     const isReservation = order.dispatchSemantics === "reservation";
+    if (
+      candidates.length === 0 &&
+      previousOrderStatus &&
+      this.isActiveTripReservation(order, previousOrderStatus)
+    ) {
+      throw this.buildActiveTripNoSupplyRedispatchError(
+        order,
+        previousOrderStatus,
+      );
+    }
     const initialReservationHoldStatus = order.reservationHoldStatus;
     const exceptionHoldEval = this.evaluateExceptionHoldCriteria(
       order,
@@ -6536,7 +6564,6 @@ export class OwnedMobilityService
         [
           "cancelled",
           "completed",
-          "proof_pending",
           "driver_accepted",
           "enroute_pickup",
           "arrived_pickup",
@@ -6828,11 +6855,6 @@ export class OwnedMobilityService
       );
     }
     this.assertOrderOpenForRedispatch(order);
-    const latestAssignment = this.dispatchAssignments.find(
-      (assignment) =>
-        assignment.orderId === orderId &&
-        ["assigned", "accepted"].includes(assignment.status),
-    );
 
     // Version-safe redispatch. The guard runs before any mutation below so a
     // rejected stale event leaves the order completely untouched.
@@ -6854,86 +6876,199 @@ export class OwnedMobilityService
       );
     }
 
-    const now = new Date().toISOString();
-
-    order.status = "redispatch_required";
-    order.dispatchAttemptCount += 1;
-    order.lastDispatchFailureReason = command.reasonCode;
-    order.updatedAt = now;
-
-    const latestTask = latestAssignment
-      ? this.driverTasks.find(
-          (task) =>
-            task.assignmentId === latestAssignment.assignmentId &&
-            !["completed", "cancelled", "rejected"].includes(task.status),
-        )
-      : null;
-    if (latestAssignment) {
-      latestAssignment.status = "cancelled";
-      latestAssignment.updatedAt = now;
-    }
-    if (latestTask) {
-      latestTask.status = "cancelled";
-      latestTask.completedAt = now;
-    }
-
-    // Match redispatchOrderDurably: retire this order's previous jobs
-    // before opening another. An outstanding shortlist for one of those
-    // jobs will observe the closure in dispatchGuard.
-    for (const job of this.dispatchJobs) {
-      if (job.orderId === orderId && job.status !== "closed") {
-        job.status = "closed";
-        job.updatedAt = now;
+    const previousStatus = order.status;
+    const commitInMemoryRedispatch = (
+      precomputedCandidates?: DispatchCandidate[],
+    ) => {
+      const liveOrder = this.requireOrder(orderId);
+      if (
+        liveOrder.status === "exception_hold" ||
+        liveOrder.reservationHoldStatus === "exception_hold"
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "EXCEPTION_HOLD_REQUIRES_RESOLUTION",
+          "Exception-hold orders must be released or cancelled through resolveExceptionHold before redispatch.",
+          {
+            orderId,
+            status: liveOrder.status,
+            reservationHoldStatus: liveOrder.reservationHoldStatus,
+          },
+        );
       }
-    }
+      this.assertOrderOpenForRedispatch(liveOrder);
+      const liveAssignment = this.dispatchAssignments.find(
+        (assignment) =>
+          assignment.orderId === orderId &&
+          ["assigned", "accepted"].includes(assignment.status),
+      );
+      const liveAssignmentVersion = this.currentAssignmentVersion(orderId);
+      if (
+        command.expectedAssignmentVersion !== undefined &&
+        command.expectedAssignmentVersion !== null &&
+        liveAssignmentVersion > command.expectedAssignmentVersion
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.CONFLICT,
+          "STALE_REDISPATCH_EVENT",
+          "The redispatch request is stale and cannot replace a newer assignment.",
+          {
+            orderId,
+            currentAssignmentVersion: liveAssignmentVersion,
+            expectedAssignmentVersion: command.expectedAssignmentVersion,
+          },
+        );
+      }
 
-    const traceLog = this.appendTrace(orderId, "dispatch.redispatch_required", {
-      reasonCode: command.reasonCode,
-      reasonNote: command.reasonNote ?? null,
-      operatorId: command.operatorId ?? null,
-      escalationTarget: command.escalationTarget ?? null,
-      attemptCount: order.dispatchAttemptCount,
-    });
-    this.persistChanges(
-      {
-        orders: [order],
-        ...(latestAssignment
-          ? { dispatchAssignments: [latestAssignment] }
-          : {}),
-        ...(latestTask ? { driverTasks: [latestTask] } : {}),
-        dispatchTraceLogs: [traceLog],
-      },
-      "redispatch_order",
-    );
+      const now = new Date().toISOString();
 
-    this.recordAudit(
-      {
-        actorId: command.operatorId ?? null,
-        actorType: command.operatorId ? "ops_user" : "system",
-        tenantId: order.tenantId,
-        moduleName: "dispatch",
-        actionName: "redispatch_order",
-        resourceType: "order",
-        resourceId: orderId,
-        newValuesSummary: {
+      liveOrder.status = "redispatch_required";
+      liveOrder.dispatchAttemptCount += 1;
+      liveOrder.lastDispatchFailureReason = command.reasonCode;
+      liveOrder.updatedAt = now;
+
+      const latestTask = liveAssignment
+        ? this.driverTasks.find(
+            (task) =>
+              task.assignmentId === liveAssignment.assignmentId &&
+              !["completed", "cancelled", "rejected"].includes(task.status),
+          )
+        : null;
+      if (liveAssignment) {
+        liveAssignment.status = "cancelled";
+        liveAssignment.updatedAt = now;
+      }
+      if (latestTask) {
+        latestTask.status = "cancelled";
+        latestTask.completedAt = now;
+      }
+
+      // Match redispatchOrderDurably: retire this order's previous jobs
+      // before opening another. An outstanding shortlist for one of those
+      // jobs will observe the closure in dispatchGuard.
+      for (const job of this.dispatchJobs) {
+        if (job.orderId === orderId && job.status !== "closed") {
+          job.status = "closed";
+          job.updatedAt = now;
+        }
+      }
+
+      const traceLog = this.appendTrace(
+        orderId,
+        "dispatch.redispatch_required",
+        {
           reasonCode: command.reasonCode,
           reasonNote: command.reasonNote ?? null,
+          operatorId: command.operatorId ?? null,
           escalationTarget: command.escalationTarget ?? null,
-          status: order.status,
-          attemptCount: order.dispatchAttemptCount,
+          attemptCount: liveOrder.dispatchAttemptCount,
         },
-      },
-      requestId,
-    );
-    if (latestTask) {
-      this.ownedMobilityTaskEventsService.publishTaskCancelled(
-        latestTask,
-        order,
+      );
+      this.persistChanges(
+        {
+          orders: [liveOrder],
+          ...(liveAssignment
+            ? { dispatchAssignments: [liveAssignment] }
+            : {}),
+          ...(latestTask ? { driverTasks: [latestTask] } : {}),
+          dispatchTraceLogs: [traceLog],
+        },
+        "redispatch_order",
+      );
+
+      this.recordAudit(
+        {
+          actorId: command.operatorId ?? null,
+          actorType: command.operatorId ? "ops_user" : "system",
+          tenantId: liveOrder.tenantId,
+          moduleName: "dispatch",
+          actionName: "redispatch_order",
+          resourceType: "order",
+          resourceId: orderId,
+          newValuesSummary: {
+            reasonCode: command.reasonCode,
+            reasonNote: command.reasonNote ?? null,
+            escalationTarget: command.escalationTarget ?? null,
+            status: liveOrder.status,
+            attemptCount: liveOrder.dispatchAttemptCount,
+          },
+        },
         requestId,
+      );
+      if (latestTask) {
+        this.ownedMobilityTaskEventsService.publishTaskCancelled(
+          latestTask,
+          liveOrder,
+          requestId,
+        );
+      }
+
+      return this._executeDispatchOrder(
+        orderId,
+        { mode: "auto" },
+        requestId,
+        undefined,
+        {
+          ...(precomputedCandidates !== undefined
+            ? { precomputedCandidates }
+            : {}),
+          previousOrderStatus: previousStatus,
+        },
+      );
+    };
+
+    if (this.isActiveTripReservation(order, previousStatus)) {
+      return this.afterMaybePromise(
+        this.automaticDispatchCandidates(order),
+        (candidates) => {
+          if (candidates.length === 0) {
+            throw this.buildActiveTripNoSupplyRedispatchError(
+              order,
+              previousStatus,
+            );
+          }
+          return commitInMemoryRedispatch(candidates);
+        },
       );
     }
 
-    return this.dispatchOrder(orderId, { mode: "auto" }, requestId);
+    return commitInMemoryRedispatch();
+  }
+
+  private static readonly ACTIVE_TRIP_ORDER_STATUSES: ReadonlySet<
+    OwnedOrderRecord["status"]
+  > = new Set([
+    "driver_accepted",
+    "enroute_pickup",
+    "arrived_pickup",
+    "on_trip",
+  ]);
+
+  private isActiveTripReservation(
+    order: Pick<OwnedOrderRecord, "dispatchSemantics">,
+    status: OwnedOrderRecord["status"],
+  ): boolean {
+    return (
+      order.dispatchSemantics === "reservation" &&
+      OwnedMobilityService.ACTIVE_TRIP_ORDER_STATUSES.has(status)
+    );
+  }
+
+  private buildActiveTripNoSupplyRedispatchError(
+    order: OwnedOrderRecord,
+    previousStatus: OwnedOrderRecord["status"],
+  ): ApiRequestError {
+    return new ApiRequestError(
+      HttpStatus.CONFLICT,
+      "ORDER_NOT_READY_FOR_DISPATCH",
+      "Active-trip reservation cannot enter no-supply queue or exception hold without an eligible replacement driver.",
+      {
+        orderId: order.orderId,
+        status: previousStatus,
+        reservationHoldStatus: order.reservationHoldStatus,
+        reasonCode: "no_eligible_supply",
+      },
+    );
   }
 
   /**
@@ -6988,6 +7123,17 @@ export class OwnedMobilityService
           "The redispatch request is stale.",
         );
       }
+      const previousStatus = order.status;
+      let precomputedCandidates: DispatchCandidate[] | undefined;
+      if (this.isActiveTripReservation(order, previousStatus)) {
+        precomputedCandidates = await this.automaticDispatchCandidates(order);
+        if (precomputedCandidates.length === 0) {
+          throw this.buildActiveTripNoSupplyRedispatchError(
+            order,
+            previousStatus,
+          );
+        }
+      }
       const now = new Date().toISOString();
       const closed = current.assignment
         ? await this.closeSupersededDispatchAssignment(
@@ -7011,6 +7157,13 @@ export class OwnedMobilityService
         order,
         { mode: "auto" },
         requestId,
+        "automatic",
+        {
+          ...(precomputedCandidates !== undefined
+            ? { precomputedCandidates }
+            : {}),
+          previousOrderStatus: previousStatus,
+        },
       );
       const closedJobs = current.dispatchJobs.map((job) => ({
         ...job,
