@@ -93,7 +93,7 @@ jobs:
         env:
           # COMPOSE removes a name once that module is delivered, and writes
           # `none` when nothing is missing. An empty value is refused.
-          MISSING_MODULES: COMPOSE,FAULT
+          MISSING_MODULES: COMPOSE
         run: |
           # Selection, collection, plan pin, isolated execution, receipt and
           # verification. Exits non-zero unless every planned case passed.
