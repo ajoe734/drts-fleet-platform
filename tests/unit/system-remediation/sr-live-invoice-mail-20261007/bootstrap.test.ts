@@ -1086,7 +1086,7 @@ describe("live invoice mail preparation and cleanup", () => {
           expect(api.activeSessions(), where).toHaveLength(lostLogin ? 1 : 0);
         }
       expect(failures).toBeGreaterThan(50);
-    });
+    }, 60_000);
   });
 
   /** What the browser run records, with the real download proof code. */

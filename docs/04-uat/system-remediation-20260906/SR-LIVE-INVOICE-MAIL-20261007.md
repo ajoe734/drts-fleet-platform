@@ -486,20 +486,28 @@ mandatory, and neither a merge nor a green CI run substitutes for the live evide
 
 ### 本機完整走查
 
-環境是本 VM：編譯後的真 API 與 PostGIS、`remote-smtp` 傳輸接到本機 TLS 收信程式、租戶入口的 production build、無介面 Chromium。gcloud、Google 身分與 IMAP 用替身。程式版本 `@@CODE@@`。這些結果只證明流程在本機可行，**不是共享 dev 的驗收證據**。
+環境是本 VM：編譯後的真 API 與 PostGIS、`remote-smtp` 傳輸接到本機 TLS 收信程式、租戶入口的 production build、無介面 Chromium。gcloud、Google 身分與 IMAP 用替身。程式版本 `68797ef1a`。這些結果只證明流程在本機可行，**不是共享 dev 的驗收證據**。
 
 | 情境 | 結果 |
 | --- | --- |
 | 沒有帳單，也沒有 `+approve` 帳號 | 準備、驗收、清理與判定全部通過 |
-| 已有帳單與 `+approve` 帳號 | 通過 |
-| 主要租戶有兩張帳單 | 通過，越權連結 0 |
+| 已有帳單與 `+approve` 帳號，準備完成後主要租戶又多一張帳單 | 通過。頁面列出兩張帳單的連結，越權連結 0 |
 | 缺少第二租戶 | 判定失敗並列出兩項缺項 |
 | 帳單設定是保留網域地址時強制中止 Playwright | 清理還原帳單設定與角色並撤銷所有工作階段，判定失敗 |
-| 逐一丟失或擋掉請求（18 種） | 還原完成，或以固定代碼失敗 |
+| 丟失回應或擋掉請求（14 種） | 還原完成，或以固定代碼失敗 |
 
 ### 檢查結果
 
-@@CHECKS@@
+在本 VM 的乾淨安裝副本執行，程式版本同上。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `vitest run tests/unit/system-remediation/sr-live-invoice-mail-20261007` | 189 個通過，零略過 |
+| `python3 -m unittest discover -s tests/unit/system-remediation/sr-live-invoice-mail-20261007 -p 'test_*.py'` | 36 個通過，零略過 |
+| `tsc`：`tsconfig.live.json`，以及用根目錄設定檢查本卡的程式與測試 | 0 個錯誤 |
+| `eslint --max-warnings=0`、`check_canonical_consistency.py`、`check_test_coverage.py`、workflow 合約測試 | 通過 |
+
+另外逐一停用判定、準備、清理與 spec 輔助函式裡的檢查與條件，確認測試會失敗。因此補了帳號被換掉、角色沒有真的改回、工作階段沒有真的撤銷、原值檔遺失、讀信子行程回傳不符等案例，也刪掉幾個停用後沒有任何差別的重複檢查。仍沒有測試擋下的，是效果相同的寫法（例如 `?? ""`、已有另一道相同的檢查），以及只在瀏覽器裡執行、由上面的走查涵蓋的步驟。
 
 尚未驗證：GitHub 託管環境、共享 dev、真正的郵件供應商與信箱。這些要等原卡取得授權後執行才看得到。
 

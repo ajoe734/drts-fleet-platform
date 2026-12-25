@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, describe, it, expect, vi } from "vitest";
+import { afterAll, afterEach, describe, it, expect, vi } from "vitest";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 
 vi.mock("@playwright/test", () => ({
@@ -27,6 +27,7 @@ import {
   runReadOnlyPreflight,
   watchTraffic,
 } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/live-invoice-mail.spec";
+import { observeInvoiceMailbox } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-mailbox-adapter";
 import { NON_ALLOWLISTED_RECIPIENT } from "../../../e2e/system-remediation/sr-live-invoice-mail-20261007/invoice-fixture";
 
 const TENANT = "10000000-0000-0000-0000-000000000201";
@@ -320,6 +321,7 @@ describe("foreign download links", () => {
           "https://api.drts-unit.com/api/downloads/tenant-invoice/invoice-c",
           "/invoices?invoiceId=invoice-z",
           "/bookings",
+          "/bookings/100%",
           "",
           null,
         ],
@@ -576,6 +578,27 @@ describe("download proof", () => {
     ).rejects.toThrow("Invalid signed_at");
   });
 
+  it.each([
+    ["sig=valid", "sig=", "Missing signed claims in download link: sig"],
+    ["&key_id=3", "", "Missing signed claims in download link: key_id"],
+    ["sig=valid", "sig=%20", "Invalid sig"],
+    ["key_id=3", "key_id=%20", "Invalid key_id"],
+    ["19:00:00.000Z", "19:00:00Z", "Invalid signed_at"],
+    ["19:15:00.000Z", "19:15:00Z", "Invalid expires_at"],
+    ["2026-10-07T19:15:00.000Z", "later", "Invalid expires_at"],
+  ])("throws when %s is replaced by '%s'", async (from, to, message) => {
+    const url = `http://portal.invalid/downloads/tenant-invoice/inv1${validQuery.replace(from, to)}`;
+    await expect(
+      evaluateDownloadResponse(
+        createMockResponse({ url: () => url }),
+        "a".repeat(40),
+        validManifestHash,
+        "inv1",
+        "tenant1",
+      ),
+    ).rejects.toThrow(message);
+  });
+
   it("throws on invalid sig_v format", async () => {
     const res = createMockResponse({
       url: () =>
@@ -721,5 +744,92 @@ describe("observing the browser's own download", () => {
     await expect(
       observe([{ url: valid.url, mime: "application/json" }]),
     ).rejects.toThrow("Invalid mime");
+  });
+});
+
+describe("mailbox observation", () => {
+  const folder = mkdtempSync(join(tmpdir(), "invoice-observer-"));
+  const path = process.env.PATH;
+  afterEach(() => void (process.env.PATH = path));
+  afterAll(() => rmSync(folder, { recursive: true, force: true }));
+  const config = {
+    candidateSha: "a".repeat(40),
+    apiOrigin: "https://api.drts-unit.com",
+  };
+  /** Runs the adapter against a stand-in for `python3 mailbox_observer.py`. */
+  const observe = (script: string) => {
+    writeFileSync(join(folder, "python3"), `#!${process.execPath}\n${script}`);
+    chmodSync(join(folder, "python3"), 0o755);
+    process.env.PATH = folder;
+    return observeInvoiceMailbox(config, "delivery-1");
+  };
+  const found = {
+    candidate_sha: config.candidateSha,
+    delivery_id: "delivery-1",
+    matched_content: true,
+    uid: "7",
+    body_sha256: "c".repeat(64),
+    invoice_link: "https://portal.drts-unit.com/invoices?invoiceId=invoice",
+  };
+
+  it("passes the request on standard input and returns what was found", async () => {
+    const result = await observe(
+      `let text = "";
+process.stdin.on("data", (chunk) => (text += chunk)).on("end", () =>
+  console.log(JSON.stringify({ ...${JSON.stringify(found)}, asked: JSON.parse(text), script: process.argv[2] })));`,
+    );
+    expect(result).toMatchObject({
+      ...found,
+      asked: {
+        candidate_sha: config.candidateSha,
+        api_origin: config.apiOrigin,
+        delivery_id: "delivery-1",
+        subject: "DRTS monthly invoice",
+      },
+    });
+    expect(result.script).toMatch(
+      /sr-live-invoice-mail-20261007\/mailbox_observer\.py$/,
+    );
+  });
+
+  it.each([
+    ["another version", { candidate_sha: "b".repeat(40) }],
+    ["another delivery", { delivery_id: "delivery-2" }],
+    ["other content", { matched_content: false }],
+    ["no message", { uid: null }],
+    ["no body hash", { body_sha256: null }],
+    ["no link", { invoice_link: null }],
+  ])("refuses evidence of %s", async (_, change) => {
+    await expect(
+      observe(
+        `console.log(${JSON.stringify(JSON.stringify({ ...found, ...change }))})`,
+      ),
+    ).rejects.toThrow("Invalid mailbox evidence");
+  });
+
+  it.each([
+    [
+      "a failure exit",
+      `console.log(${JSON.stringify(JSON.stringify(found))}); process.exitCode = 1;`,
+      "Mailbox observation failed",
+    ],
+    ["text", `console.log("FAKE-MAIL-BODY")`, "Invalid mailbox evidence"],
+    ["nothing", `console.log("null")`, "Invalid mailbox evidence"],
+    [
+      "more than an answer can be",
+      `console.log(${JSON.stringify(JSON.stringify(found))} + " ".repeat(20_000)); setInterval(() => {}, 1_000);`,
+      "Mailbox observation failed",
+    ],
+  ])("does not quote or accept %s", async (_, script, message) => {
+    await expect(observe(script)).rejects.toThrow(
+      expect.objectContaining({ message }),
+    );
+  });
+
+  it("fails when the subprocess cannot start", async () => {
+    process.env.PATH = join(folder, "missing");
+    await expect(observeInvoiceMailbox(config, "delivery-1")).rejects.toThrow(
+      /^Mailbox subprocess (unavailable|input failed)$/,
+    );
   });
 });
