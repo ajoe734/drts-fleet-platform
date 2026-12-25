@@ -8,8 +8,9 @@
 #   run-emulator.sh test        run every scenario and write the receipt
 #   run-emulator.sh stop        undo everything `start` and `test` set up
 #
-# The scenarios, the simulated services and the checks are the iPhone ones, in
-# tests/e2e/pax-native-ios-return/local-service.mjs. Its names keep "ios".
+# The simulated services, the scenarios and the checks are shared with the iPhone
+# and are in tests/e2e/pax-native-ios-return/local-service.mjs. Its names keep
+# "ios". Three of the scenarios are Android's own.
 #
 # It opens port 443 to ordinary users and starts an emulator, so it only runs on
 # a GitHub runner unless told otherwise.
@@ -370,7 +371,15 @@ install_maestro() {
   rm -f maestro.zip
 }
 
-# Reads Android's own process log: the App ran, was ended, and started again.
+# Android's own log of processes and screens. A link may carry a one-time code,
+# so nothing after its question mark is kept.
+activity_log() {
+  adb logcat -b events -d |
+    grep -E 'am_(proc_start|kill|proc_died)|wm_(new_intent|create_activity|restart_activity)' |
+    sed 's/?[^], ]*//g'
+}
+
+# Reads that log: the App ran, was ended, and started again.
 was_restarted() {
   awk -v app=",$APP_ID," '
     index($0, app) && /am_proc_start/ { if (ended) again = 1; ran = 1 }
@@ -378,26 +387,68 @@ was_restarted() {
     END { exit !again }'
 }
 
+# Reads that log: after the last time the App was ended, Android opened its old
+# screen again. A new screen would be the other kind of cold start.
+kept_its_place() {
+  awk -v app=",$APP_ID," -v screen=",$APP_ID/.MainActivity" '
+    index($0, app) && /am_kill/ { ended = 1; kept = 0 }
+    index($0, screen) && /wm_create_activity/ { ended = 0; kept = 0 }
+    index($0, screen) && /wm_restart_activity/ { if (ended) kept = 1 }
+    END { exit !kept }'
+}
+
+# Ends the App as Android does when memory is short: only while another app is in
+# front, and only the process.
+app_has_ended() {
+  adb shell am kill "$APP_ID"
+  ! adb shell pidof "$APP_ID"
+}
+app_is_running() { adb shell pidof "$APP_ID"; }
+# The recent apps show the last one in the middle of the screen.
+reopen_from_recents() {
+  adb shell input keyevent KEYCODE_HOME
+  wait_for "the end of the App" 30 app_has_ended || return 1
+  adb shell input keyevent KEYCODE_APP_SWITCH
+  sleep 3
+  adb exec-out screencap -p > "$OUT/screens/recent_apps.png"
+  curl --fail --silent --show-error --output /dev/null "$CONTROL/mark/reopened"
+  local width height
+  IFS='x ' read -r width height < <(adb shell wm size | sed -n 's/^Physical size: //p')
+  adb shell input tap $((width / 2)) $((height / 2))
+  wait_for "the App from the recent apps" 30 app_is_running
+}
+
+run_flow() { # scenario, or a part of one
+  (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test \
+    -e "SCENARIO=$1" -e "CONTROL=$CONTROL" \
+    --debug-output "$OUT/maestro/$1" --flatten-debug-output \
+    "$HERE/return-flow.yaml")
+}
+
 run_scenario() { # name
   local name="$1" result=failed
   echo "::group::$name"
   curl --fail --silent --show-error --output /dev/null "$CONTROL/scenario/$name"
   adb logcat -b all -c || true
-  if (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test \
-    -e "SCENARIO=$name" -e "CONTROL=$CONTROL" \
-    --debug-output "$OUT/maestro/$name" --flatten-debug-output \
-    "$HERE/return-flow.yaml"); then
-    result=passed
+  if run_flow "$name"; then result=passed; fi
+  if [[ "$name" == reopened_from_recents && "$result" == passed ]]; then
+    result=failed
+    if reopen_from_recents && run_flow reopened_from_recents_home; then result=passed; fi
   fi
   case "$name" in
-    cold_start_signed_in | observe_system_ended_app)
+    cold_start_signed_in | reopened_from_recents | system_ended_*)
       # Without this, returning to an App that never ended would look the same.
-      adb logcat -b events -d | grep -E 'am_(proc_start|kill|proc_died)' \
-        > "$OUT/processes-$name.log" || true
-      if was_restarted < "$OUT/processes-$name.log"; then
-        curl --fail --silent --output /dev/null "$CONTROL/mark/app_restarted"
-      else
+      activity_log > "$OUT/processes-$name.log" || true
+      if ! was_restarted < "$OUT/processes-$name.log"; then
         echo "::error::$name: Android's log does not show that the App ended and started again"
+        result=failed
+      fi
+      ;;
+  esac
+  case "$name" in
+    reopened_from_recents | system_ended_*)
+      if ! kept_its_place < "$OUT/processes-$name.log"; then
+        echo "::error::$name: Android's log does not show that it kept the App's place"
         result=failed
       fi
       ;;
@@ -474,13 +525,7 @@ run_tests() {
 
   # One failure must not hide the others; see the iPhone script.
   local name
-  for name in $(node "$SERVICE" scenarios); do
-    run_scenario "$name"
-    # Needs the shared LINE sign-in, which the Google scenarios end.
-    if [[ "$name" == cold_start_signed_in ]]; then
-      run_scenario observe_system_ended_app
-    fi
-  done
+  for name in $(node "$SERVICE" scenarios android); do run_scenario "$name"; done
   run_scenario observe_cold_login_link
 
   curl --fail --silent --show-error --output "$OUT/requests.json" "$CONTROL/events"
