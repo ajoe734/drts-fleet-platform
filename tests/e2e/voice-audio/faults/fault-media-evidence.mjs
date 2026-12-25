@@ -706,6 +706,10 @@ export function assessRtpFaultMedia({
   // post-dispatch run without a pre-event anchor is not a competing epoch;
   // two independently anchored epochs are ambiguous and cannot prove fault.
   // Pinning constrains this inference, but never exempts it from verification.
+  // A real line now and then holds a packet back for about one packet. That is
+  // no epoch either: most of the packets before the event have to agree.
+  const usualOffset =
+    natural === 0 ? null : medianNumber(preEntries.map(offsetOf));
   const clockCandidates = new Set();
   for (const pre of preEntries) {
     const candidateSeq = clock.nearest(
@@ -719,6 +723,11 @@ export function assessRtpFaultMedia({
       continue;
     const origin = trigger.triggeredAtMs - clock.at(candidateSeq);
     if (Math.abs(offsetOf(pre) - origin) > EVENT_CLOCK_TOLERANCE_MS) continue;
+    if (
+      usualOffset !== null &&
+      Math.abs(usualOffset - origin) > EVENT_CLOCK_TOLERANCE_MS
+    )
+      continue;
     if (
       entriesThroughFaultWindow.some(
         (entry) =>

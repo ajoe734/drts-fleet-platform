@@ -3268,12 +3268,13 @@ const vary = (pos, salt = 0) =>
 
 /**
  * A caller's track whose packets come up to 1 ms late, and what the judge makes
- * of `impair` from the trigger on. `quiet` is how long the PBX paused before.
+ * of `impair` from the trigger on. The assistant pauses for `quiet` packets
+ * from packet `from` on. The packets `held` arrive 18 ms late.
  */
 function judgeRealLine(
   kind,
   impair,
-  { pre = REAL_TRIGGER, quiet = 0, atMs = 30 } = {},
+  { pre = REAL_TRIGGER, quiet = 0, from = 20, held = [] } = {},
 ) {
   const late = (packets, salt) =>
     packets.map((packet, pos) => ({
@@ -3284,12 +3285,13 @@ function judgeRealLine(
   const triggeredAtMs = pre * PACKET_SPACING_MS;
   const caller = late(buildTrack("caller", { count }), 1);
   caller[pre].arrivalMs = triggeredAtMs;
+  for (const at of held) caller[at].arrivalMs = at * PACKET_SPACING_MS + 18;
   const callee = late(buildTrack("callee", { count: count - quiet }), 2);
   for (const [at, packet] of callee.entries()) {
-    if (at < 20) continue; // The assistant is heard, pauses and goes on.
+    if (at < from) continue;
     packet.arrivalMs += quiet * PACKET_SPACING_MS;
     packet.timestamp += quiet * SAMPLES_PER_PACKET;
-    packet.marker = at === 20 && quiet > 0;
+    packet.marker = at === from && quiet > 0;
   }
   const nowMs = count * PACKET_SPACING_MS;
   const [trigger] = scheduleFaults(
@@ -3315,7 +3317,7 @@ function judgeRealLine(
   const mediaCapture = buildCapture(impair(caller, pre + 5), callee);
   const { fault, recovery } = buildObserved(trigger, {
     mediaCapture,
-    faultOverrides: { atMs: triggeredAtMs + atMs * PACKET_SPACING_MS },
+    faultOverrides: { atMs: triggeredAtMs + 30 * PACKET_SPACING_MS },
     recoveryOverrides: { atMs: triggeredAtMs + 55 * PACKET_SPACING_MS },
   });
   return assessRtpFaultMedia({
@@ -3370,22 +3372,37 @@ test("loss and reordering are counted on a real line, and its own jitter is neit
   }
 });
 
-test("a pause of the PBX before the trigger is no loss and moves no packet", () => {
-  for (const quiet of [0, 1, 40]) {
-    const { ok, reason, measured } = judgeRealLine(
+test("single packets that a real line holds back are no second clock", () => {
+  for (const [kind, impair, held] of [
+    // The delay ends with a packet that is as late as the one held before.
+    ["rtp_jitter", delayed(10, 19), [60]],
+    ["rtp_loss", (packets, from) => applyLoss(packets, from, 2), [60, 100]],
+    ["rtp_reorder", (packets, at) => applyReorder(packets, at, 3), [60, 100]],
+  ]) {
+    const { ok, reason } = judgeRealLine(kind, impair, { held });
+    assert.deepEqual([ok, reason], [true, null], kind);
+  }
+});
+
+test("a pause of the PBX is no loss and moves no packet", () => {
+  const lossy = (options) =>
+    judgeRealLine(
       "rtp_loss",
-      (packets, from) => applyLoss(packets, from, 2),
-      { quiet },
+      (packets, start) => applyLoss(packets, start, 2),
+      options,
     );
-    assert.deepEqual([ok, reason], [true, null], `${quiet} packets`);
+  // Before the trigger, and from within the fault into the recovery.
+  for (const options of [
+    { quiet: 1 },
+    { quiet: 40 },
+    { quiet: 30, from: REAL_TRIGGER + 10 },
+  ]) {
+    const { ok, reason, measured } = lossy(options);
+    assert.deepEqual([ok, reason], [true, null], JSON.stringify(options));
     assert.equal(measured.fullTrack.callee.analysis.lostPacketCount, 0);
   }
   // The assistant has to be heard while the caller's packets are hit.
-  const silent = judgeRealLine(
-    "rtp_loss",
-    (packets, from) => applyLoss(packets, from, 2),
-    { quiet: REAL_TRIGGER + 20 },
-  );
+  const silent = lossy({ quiet: REAL_TRIGGER + 20 });
   assert.deepEqual(
     [silent.ok, silent.stage, silent.reason],
     [false, "fault", "incomplete_bidirectional_capture"],

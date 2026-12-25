@@ -104,6 +104,7 @@ export const CONVERSATION_MEDIA_FAULT_KINDS = Object.freeze([
 const MAX_SAFE_ARRIVAL_MS = Number.MAX_SAFE_INTEGER - 1_000_000;
 const ECHO_HISTORY_RETENTION_MS = 3_000;
 const MAX_PRIOR_HISTORY_SAMPLES = 3 * 8_000;
+const MAX_STRAY_ECHO_SHARE = 0.05;
 
 const RECOVERY_ONLY_CUTOFF_REASONS = new Set([
   CUTOFF_REASONS.NO_NEW_GENERATION_FRAMES,
@@ -399,6 +400,40 @@ function analyzeCapturedEchoReference(calleeEntries, targetPlayback) {
   };
 }
 
+// The Worker's detector takes about one frame in a hundred of the caller's own
+// voice for echo: a single one, right after frames that it clears. What a line
+// returns lasts for as long as the assistant spoke. Gives the `seq` of the
+// single ones, or none where there are too many of them.
+function strayEchoVerdicts(callerEntries) {
+  const speechAt = new Map(
+    callerEntries.map(({ seq, packet }) => [seq, packet.speech]),
+  );
+  const isCleared = (seq) => {
+    const speech = speechAt.get(seq);
+    return Boolean(
+      speech?.speechCandidate && speech.echoChecked && !speech.likelyEcho,
+    );
+  };
+  const strays = [...speechAt.keys()].filter(
+    (seq) =>
+      speechAt.get(seq).likelyEcho &&
+      [1, 2, 3].every((before) => isCleared(seq - before)),
+  );
+  const speechCount = callerEntries.filter(
+    ({ packet }) => packet.speech.speechCandidate,
+  ).length;
+  return new Set(
+    strays.length <= speechCount * MAX_STRAY_ECHO_SHARE ? strays : [],
+  );
+}
+
+function returnsEcho(callerEntries) {
+  const strays = strayEchoVerdicts(callerEntries);
+  return callerEntries.some(
+    ({ seq, packet }) => packet.speech.likelyEcho && !strays.has(seq),
+  );
+}
+
 // The Worker's detector leaves single frames of genuine speech undecided, the
 // more the longer the audio played before. That is no echo, and no proof against
 // one either. Accept it only where the detector cannot decide on the captured
@@ -558,6 +593,10 @@ function verifyCallerEchoObservations({
       measured,
     );
   }
+
+  // A stray verdict has to be the detector's own, but names no playback.
+  const strays =
+    stage === "recovery" ? strayEchoVerdicts(windowCallerEntries) : new Set();
 
   // Rule B: per-entry direct decoded PCM replay & formal ConfirmationEchoReference check
   for (const entry of windowCallerEntries) {
@@ -882,7 +921,9 @@ function verifyCallerEchoObservations({
           c.arrivalMs >= entry.arrivalMs && isAudibleFrame(c.packet, profile),
       );
       const requireTargetAttribution =
-        speech.referencePlaybackIdHash !== undefined || trigger.kind === "echo";
+        !strays.has(entry.seq) &&
+        (speech.referencePlaybackIdHash !== undefined ||
+          trigger.kind === "echo");
       if (requireTargetAttribution) {
         const observedPriorTarget = evaluateRefList(
           priorRefInfo.targetOnlyRefs,
@@ -2467,11 +2508,7 @@ function assessBargeInMedia({
       measured,
     );
   }
-  if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) => entry.packet.speech.likelyEcho,
-    )
-  ) {
+  if (returnsEcho(allRecoveryWindowCallerEntries)) {
     return makeFail(
       "recovery",
       "residual_echo_in_recovery_window",
@@ -3220,11 +3257,7 @@ function assessEchoMedia({
       measured,
     );
   }
-  if (
-    allRecoveryWindowCallerEntries.some(
-      (entry) => entry.packet.speech.likelyEcho,
-    )
-  ) {
+  if (returnsEcho(allRecoveryWindowCallerEntries)) {
     return makeFail(
       "recovery",
       "residual_echo_in_recovery_window",

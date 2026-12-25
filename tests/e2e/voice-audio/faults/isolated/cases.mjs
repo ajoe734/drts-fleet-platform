@@ -882,8 +882,10 @@ export function createCases(run) {
     measure(call) {
       const { observed } = call;
       observed.mediaCapture = answerCapture(call);
+      // Later, the detector may take single packets of the caller for echo.
       const echoes = observed.mediaCapture.packets.filter(
-        ({ speech }) => speech?.likelyEcho,
+        ({ arrivalMs, speech }) =>
+          speech?.likelyEcho && arrivalMs < call.speech.during.startedAtMs,
       );
       observed.fault.atMs = echoes.at(-1)?.arrivalMs;
       const [question] = playbacksOf(call.peer, hashId);

@@ -524,9 +524,9 @@ const heardIn = (length, spoken) =>
 
 // Both tests are short: the judge asks the detector again for every packet.
 
-/** The caller speaks at packet 33. The model stops there and answers at 60. */
-const interrupted = (answered = 14) => ({
-  faultAt: 34,
+/** The caller speaks at packet 29. The model stops there and answers at 60. */
+const interrupted = ({ answered = 10, spoken = first(side, 22) } = {}) => ({
+  faultAt: 30,
   recoveryAt: 74,
   fault: { assistantPlaying: true, outputCleared: true },
   heard: heardIn(80, {
@@ -535,7 +535,7 @@ const interrupted = (answered = 14) => ({
       [20, first(answer.audio, answered)],
       [60, first(next.audio, 12)],
     ],
-    caller: [[33, first(side, 14)]],
+    caller: [[29, spoken]],
   }),
 });
 
@@ -546,22 +546,140 @@ test("an interruption is judged from who is heard in the packets", () => {
     .map(({ attribution }) => attribution?.playbackGeneration);
   assert.deepEqual(
     generations,
-    [Array(14).fill(2), Array(12).fill(3)].flat(),
+    [Array(10).fill(2), Array(12).fill(3)].flat(),
     "the playback before the trigger is left out",
   );
   const good = judge("barge_in", parts);
   assert.deepEqual([good.ok, good.reason], [true, null]);
   assert.equal(good.measured.cutoff.residualFrameCount, 0);
-  assert.equal(good.measured.cutoff.bargeInStartMs, at(33) + 15);
+  assert.equal(good.measured.cutoff.bargeInStartMs, at(29) + 15);
 
   // How long the model went on is measured, and never taken from what was said.
-  const talksOn = judge("barge_in", interrupted(30));
+  const talksOn = judge("barge_in", interrupted({ answered: 26 }));
   assert.equal(talksOn.measured.cutoff.residualFrameCount, 16);
   const unheard = judge("barge_in", {
     ...parts,
     recovery: { playbackIdHash: hashId("playback", "never heard") },
   });
   assert.equal(unheard.ok, false);
+});
+
+test("speech that the detector cannot decide passes only next to more that it can", () => {
+  const speechOf = ({ heard }) =>
+    heard.packets.filter(({ speech }) => speech?.speechCandidate);
+  const undecided = ({ speech }) => !speech.echoChecked;
+  const refused = (parts) => {
+    const { ok, stage, reason } = judge("barge_in", parts);
+    assert.deepEqual(
+      [ok, stage, reason],
+      [false, "recovery", "unchecked_speech_in_recovery_window"],
+    );
+  };
+  const parts = interrupted();
+  assert.equal(speechOf(parts).filter(undecided).length, 1);
+  assert.equal(judge("barge_in", parts).ok, true);
+
+  // The same said of a packet that the detector does decide.
+  const claimed = interrupted();
+  const decided = speechOf(claimed).findLast((packet) => !undecided(packet));
+  decided.speech = {
+    speechCandidate: true,
+    likelyEcho: false,
+    echoChecked: false,
+  };
+  refused(claimed);
+
+  // Mostly undecided speech proves nothing.
+  const spoken = frames(side);
+  const mostly = interrupted({
+    spoken: Buffer.concat([
+      ...spoken.slice(0, 3),
+      ...Array(5).fill(spoken[19]),
+    ]),
+  });
+  assert.equal(speechOf(mostly).filter(undecided).length, 5);
+  refused(mostly);
+});
+
+/** `side` falls into packets that start `shift` samples later. */
+const shifted = (shift, from, to) =>
+  Buffer.concat([Buffer.alloc(shift, 0xff), side]).subarray(
+    from * FRAME,
+    to * FRAME,
+  );
+
+/** The caller goes on for longer. In one packet the detector errs: `stray`. */
+const mistaken = (from = 10) => {
+  const heard = heardIn(90, {
+    assistant: [
+      [0, first(booked.audio, 10)],
+      [20, first(answer.audio, 16)],
+      [72, first(next.audio, 12)],
+    ],
+    caller: [[35, shifted(20, from, 45)]],
+  });
+  const caller = heard.packets.filter(({ speech }) => speech);
+  return {
+    faultAt: 36,
+    recoveryAt: 86,
+    fault: { assistantPlaying: true, outputCleared: true },
+    heard,
+    caller,
+    stray: caller.findIndex(({ speech }) => speech.likelyEcho),
+  };
+};
+
+/** The detector errs after `next`, in what only the answer before resembles. */
+const mistakenLater = () => ({
+  faultAt: 28,
+  recoveryAt: 108,
+  fault: { assistantPlaying: true, outputCleared: true },
+  heard: heardIn(112, {
+    assistant: [
+      [0, first(booked.audio, 10)],
+      [20, first(answer.audio, 8)],
+      [60, first(next.audio, 10)],
+    ],
+    caller: [
+      [27, first(side, 22)],
+      [72, shifted(120, 25, 60)],
+    ],
+  }),
+});
+
+test("one packet of the caller that the detector takes for echo is none", () => {
+  for (const parts of [mistaken(), mistakenLater()]) {
+    const echoes = parts.heard.packets.filter(
+      ({ speech }) => speech?.likelyEcho,
+    );
+    assert.equal(echoes.length, 1);
+    const { ok, reason } = judge("barge_in", parts);
+    assert.deepEqual([ok, reason], [true, null]);
+  }
+
+  const refused = (what, parts) => {
+    const { ok, stage, reason } = judge("barge_in", parts);
+    assert.deepEqual(
+      [ok, stage, reason],
+      [false, "recovery", "residual_echo_in_recovery_window"],
+      what,
+    );
+  };
+  const heardAs = (at, speech) => {
+    const changed = mistaken();
+    changed.caller[stray + at].speech = speech;
+    return changed;
+  };
+  const { caller, stray } = mistaken();
+  const echo = caller[stray].speech;
+  refused("two in a row", heardAs(1, echo));
+  const undecided = {
+    speechCandidate: true,
+    likelyEcho: false,
+    echoChecked: false,
+  };
+  refused("after two clear ones only", heardAs(-3, undecided));
+  refused("next to little speech", mistaken(23));
 });
 
 /** The line returns the answer at packet 35. The caller speaks at 60 and 85. */

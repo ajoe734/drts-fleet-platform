@@ -452,7 +452,6 @@ function openReplay(
     replay.atMs >= carrierEnded.atMs &&
     replay.atMs <= recovery.atMs &&
     replay.outcome === "idempotent_replay" &&
-    replay.operationRef === trigger.operationRef &&
     replay.orderId === before.booking.orderId &&
     recovery.booking.hangup === null &&
     id(recovery.booking.callState) &&
