@@ -52,6 +52,7 @@ import {
   writeScenarioReceipt,
   type EcpayCallRecord,
   type SandboxEvidence,
+  type Scalar,
   type StageScenario,
   type StageScenarioReceipt,
   type StageTransport,
@@ -1610,6 +1611,22 @@ function validReceipt(scenario: StageScenario): StageScenarioReceipt {
     tradeAmt: "85",
     amount: "85",
   };
+  const captureAnswered = maskedResponseFields(
+    {
+      OrderInfo: {
+        MerchantTradeNo: deriveEcpayMerchantTradeNo(`pax:capture:${ORDER_ID}`),
+        TradeNo: "simulated-trade",
+        TradeAmt: 85,
+        TradeStatus: "1",
+      },
+      CardInfo: {
+        Amount: 85,
+        Card4No: "2222",
+      },
+    },
+    undefined,
+    { includeCaptureAmountFields: true },
+  );
   const calls: Record<StageScenario, EcpayCallRecord[]> = {
     declined: [
       recordedCall(step, CAPTURE_PATH, {
@@ -1630,7 +1647,7 @@ function validReceipt(scenario: StageScenario): StageScenarioReceipt {
       recordedCall(step, READBACK_PATH, { fields: answered }),
     ],
     duplicate_callback: [
-      recordedCall(step, CAPTURE_PATH, { fields: answered }),
+      recordedCall(step, CAPTURE_PATH, { fields: captureAnswered }),
     ],
   };
   const ledger = {
@@ -1973,12 +1990,52 @@ describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
     (scenario) => {
       const receipt = validReceipt(scenario);
       expect(evaluateStageScenario(receipt)).toEqual([]);
-      expect(findMissingScenarioFields(receipt)).toEqual(
-        scenario === "duplicate_callback"
-          ? ["calls.08_capture_with_card_id.totalAmount"]
-          : [],
-      );
+      expect(findMissingScenarioFields(receipt)).toEqual([]);
       expect(scanDeidentifiedPayloadForLeaks(receipt)).toEqual([]);
+    },
+  );
+
+  it.each<[string, (fields: Record<string, Scalar>) => void]>([
+    [
+      "missing responseAmountFieldNames",
+      (fields) => {
+        delete fields.responseAmountFieldNames;
+      },
+    ],
+    [
+      "TradeAmt source is CardInfo instead of OrderInfo",
+      (fields) => {
+        fields.responseAmountFieldNames = "CardInfo.Amount,CardInfo.TradeAmt";
+      },
+    ],
+    [
+      "TradeAmt source is unqualified top-level TradeAmt",
+      (fields) => {
+        fields.responseAmountFieldNames = "TradeAmt";
+      },
+    ],
+    [
+      "multiple sources with leaf name TradeAmt",
+      (fields) => {
+        fields.responseAmountFieldNames =
+          "CardInfo.Amount,CardInfo.TradeAmt,OrderInfo.TradeAmt";
+      },
+    ],
+    [
+      "CardInfo.Amount alone without OrderInfo.TradeAmt",
+      (fields) => {
+        delete fields.tradeAmt;
+        fields.responseAmountFieldNames = "CardInfo.Amount";
+      },
+    ],
+  ])(
+    "duplicate_callback: still reports missing totalAmount when %s",
+    (_label, mutateFields) => {
+      const receipt = validReceipt("duplicate_callback");
+      mutateFields(receipt.calls[0]!.fields);
+      expect(findMissingScenarioFields(receipt)).toEqual([
+        "calls.08_capture_with_card_id.totalAmount",
+      ]);
     },
   );
 
@@ -2311,9 +2368,7 @@ describe.skipIf(!hostedPaymentEnabled)(
         databaseRowsUnchanged: true,
       });
       expect(ecpay.returned.size).toBe(1);
-      expect(findMissingScenarioFields(receipt)).toEqual([
-        "calls.08_capture_with_card_id.totalAmount",
-      ]);
+      expect(findMissingScenarioFields(receipt)).toEqual([]);
       expect(financeEvaluation(receipt).rejectionCodes).toEqual([]);
       expectClean(flow, receipt);
     }, 240_000);
