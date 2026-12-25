@@ -11,25 +11,34 @@
  * database per run (never connects to shared dev or production DBs, never
  * creates custom/fabricated schemas). Requires `UV_BOOKING_TEST_DATABASE_URL`.
  *
- * Cases covered:
- *   1. Positive end-to-end: export unsigned readback (mode 0600, de-identified
- *      stdout, no addresses/call_ids/DB URL), sign with ephemeral key, verify
- *      `unattended-voice-order-reconciliation.mjs` exits 0 with consistent /
- *      isolation passed (while excluding out-of-window and unrelated-scope orders).
- *   2. Unpersisted DB fields (blocker proof): booked call with production-shape
- *      `ops.phase1_*` dispatch rows fails closed with exit 1 and explicitly lists
- *      `dispatchJobs[].resourceScopeId` and all 8 `dispatchResults.*` fields.
- *   3. Negative — unapproved driver & vehicle: exported faithfully (with V0090/
- *      V0091 reservations intact); reconciler fails with isolation violation.
- *   4. Negative — out-of-scope order & unattributed order (`callId = null`):
+ * Cases covered (offline_voice_order_readback schema_version 2):
+ *   1. Positive end-to-end: booked dispatched (2 rounds: round 1 rejected,
+ *      round 2 assigned) + booked no_supply + non-booked handoff_human;
+ *      excludes out-of-window orders, unrelated-scope orders, and non-`dispatch.*`
+ *      trace logs; unsigned output mode 0600, de-identified stdout; after
+ *      ephemeral signing, reconciler exits 0 (`consistent`, `passed`,
+ *      `dispatched: 1, no_supply: 1, unknown: 0, inconsistent: 0`).
+ *   2. Negative 1 (missing dispatch trace): booked dispatched call missing
+ *      `dispatch.assigned` trace; exporter exports faithfully without
+ *      fabricating traces; reconciler fails (`inconsistent`).
+ *   3. Negative 2 (round gap): booked dispatched call with only `round: 2`
+ *      (missing round 1); exporter preserves `round: 2` without renumbering;
+ *      reconciler fails (`inconsistent`).
+ *   4. Negative 3 (unapproved driver & vehicle): exported faithfully (with
+ *      V0090/V0091 reservations and `dispatch.assigned` trace); reconciler
+ *      fails with isolation violations.
+ *   5. Negative 4 (out-of-scope order & unattributed order with callId=null):
  *      both faithfully included in `scope_orders`; reconciler fails with
  *      `scope_isolation_violations` / `unattributed_orders`.
- *   5. Negative — duplicate orders for the same call (post-V0147): neither
+ *   6. Negative 5 (duplicate orders for the same call, post-V0147): neither
  *      deduplicated in `scope_orders` nor `call.orderIds`; reconciler fails.
- *   6. Negative — missing dispatch records for a booked call: empty arrays
+ *   7. Negative 6 (missing dispatch records for a booked call): empty arrays
  *      exported without defaults; reconciler fails (`dispatch_outcomes.unknown`).
- *   7. Negative — concurrent write during export: `REPEATABLE READ READ ONLY`
- *      snapshot excludes post-snapshot committed rows across all tables, and
+ *   8. Negative 7 (missing required persisted field fail-closed): order row
+ *      missing `resourceScopeId` exits 1 with `missing_persisted_fields` and
+ *      does not create the output file.
+ *   9. Negative 8 (concurrent write during export): `REPEATABLE READ READ ONLY`
+ *      snapshot excludes post-snapshot committed order and trace rows, and
  *      rejects writes inside the exporter transaction with SQLSTATE 25006.
  */
 import { execFile } from "node:child_process";
@@ -178,8 +187,10 @@ const SCOPE_ALLOWED = "scope-sandbox-a";
 const SCOPE_OTHER = "scope-other-unrelated";
 const SCOPE_UNAPPROVED = "scope-prod-forbidden";
 const DRIVER_APPROVED = "drv-sandbox-01";
+const DRIVER_APPROVED_2 = "drv-sandbox-02";
 const DRIVER_UNAPPROVED = "drv-prod-99";
 const VEHICLE_APPROVED = "veh-sandbox-01";
+const VEHICLE_APPROVED_2 = "veh-sandbox-02";
 const VEHICLE_UNAPPROVED = "veh-prod-99";
 const BRAND_ID = "brand-sandbox";
 
@@ -418,8 +429,8 @@ function createScenarioFixture(
     load_multiplier: base.load_multiplier,
     issued_at: at(-1000),
     allowed_resource_scope_ids: [SCOPE_ALLOWED],
-    allowed_driver_ids: [DRIVER_APPROVED],
-    allowed_vehicle_ids: [VEHICLE_APPROVED],
+    allowed_driver_ids: [DRIVER_APPROVED, DRIVER_APPROVED_2],
+    allowed_vehicle_ids: [VEHICLE_APPROVED, VEHICLE_APPROVED_2],
   };
 
   const hostedAuthPath = write(
@@ -813,11 +824,307 @@ describe.skipIf(!connectionString)(
       return { intentId, confirmationId, commandId, workId };
     }
 
-    it("positive: exports unsigned readback (mode 0600, de-identified stdout) that passes unattended-voice-order-reconciliation.mjs after ephemeral signing", async () => {
-      const fx = createScenarioFixture();
-      for (const call of fx.calls) {
-        await seedVoiceSession(call.call_id);
+    async function seedDispatchJob(params: {
+      dispatchJobId: string;
+      orderId: string;
+      status: string;
+      createdAt: string;
+    }) {
+      // Production-shape DispatchJobRecord has NO resourceScopeId field.
+      await pool.query(
+        `INSERT INTO ops.phase1_dispatch_jobs (dispatch_job_id, order_id, status, created_at, updated_at, record)
+         VALUES ($1, $2, $3, $4, $4, $5::jsonb)`,
+        [
+          params.dispatchJobId,
+          params.orderId,
+          params.status,
+          params.createdAt,
+          JSON.stringify({
+            dispatchJobId: params.dispatchJobId,
+            orderId: params.orderId,
+            status: params.status,
+            mode: "auto",
+            latestEtaMinutes: params.status === "assigned" ? 5 : null,
+            createdAt: params.createdAt,
+            updatedAt: params.createdAt,
+          }),
+        ],
+      );
+    }
+
+    async function seedAssignmentAndTask(params: {
+      assignmentId: string;
+      dispatchJobId: string;
+      orderId: string;
+      taskId: string;
+      resourceScopeId: string;
+      driverId: string;
+      vehicleId: string;
+      assignmentStatus: string;
+      taskStatus: string;
+      assignmentVersion?: number | null;
+      createdAt: string;
+    }) {
+      const reserve =
+        params.assignmentStatus === "assigned" ||
+        params.assignmentStatus === "accepted";
+      const assignmentRecord: Record<string, unknown> = {
+        assignmentId: params.assignmentId,
+        dispatchJobId: params.dispatchJobId,
+        orderId: params.orderId,
+        taskId: params.taskId,
+        driverId: params.driverId,
+        vehicleId: params.vehicleId,
+        status: params.assignmentStatus,
+        bookingQualification: { resourceScopeId: params.resourceScopeId },
+      };
+      if (
+        params.assignmentVersion !== undefined &&
+        params.assignmentVersion !== null
+      ) {
+        assignmentRecord.assignmentVersion = params.assignmentVersion;
       }
+
+      const tx = await pool.connect();
+      try {
+        await tx.query("BEGIN");
+        await tx.query(
+          `INSERT INTO ops.phase1_dispatch_assignments (assignment_id, dispatch_job_id, order_id, task_id, status, created_at, updated_at, record)
+           VALUES ($1, $2, $3, $4, $5, $6, $6, $7::jsonb)`,
+          [
+            params.assignmentId,
+            params.dispatchJobId,
+            params.orderId,
+            params.taskId,
+            params.assignmentStatus,
+            params.createdAt,
+            JSON.stringify(assignmentRecord),
+          ],
+        );
+        if (reserve) {
+          const groupId = randomUUID();
+          await tx.query(
+            `INSERT INTO ops.dispatch_resource_reservations (resource_type, resource_id, order_id, assignment_id, reservation_group_id, status)
+             VALUES ('driver', $1, $2, $3, $4, 'held'), ('vehicle', $5, $2, $3, $4, 'held')`,
+            [
+              params.driverId,
+              params.orderId,
+              params.assignmentId,
+              groupId,
+              params.vehicleId,
+            ],
+          );
+        }
+        await tx.query(
+          `INSERT INTO ops.phase1_driver_tasks (task_id, order_id, dispatch_job_id, assignment_id, status, created_at, updated_at, record)
+           VALUES ($1, $2, $3, $4, $5, $6, $6, $7::jsonb)`,
+          [
+            params.taskId,
+            params.orderId,
+            params.dispatchJobId,
+            params.assignmentId,
+            params.taskStatus,
+            params.createdAt,
+            JSON.stringify({
+              taskId: params.taskId,
+              orderId: params.orderId,
+              dispatchJobId: params.dispatchJobId,
+              assignmentId: params.assignmentId,
+              driverId: params.driverId,
+              vehicleId: params.vehicleId,
+              status: params.taskStatus,
+              bookingQualification: { resourceScopeId: params.resourceScopeId },
+            }),
+          ],
+        );
+        await tx.query("COMMIT");
+      } finally {
+        tx.release();
+      }
+    }
+
+    async function seedTraceLog(params: {
+      traceId?: string;
+      orderId: string;
+      eventType: string;
+      createdAt: string;
+      details?: Record<string, unknown>;
+    }) {
+      const traceId = params.traceId ?? randomUUID();
+      const record: Record<string, unknown> = {
+        traceId,
+        orderId: params.orderId,
+        eventType: params.eventType,
+        message: params.eventType,
+        createdAt: params.createdAt,
+      };
+      if (params.details) {
+        record.details = params.details;
+      }
+      await pool.query(
+        `INSERT INTO ops.phase1_dispatch_trace_logs (trace_id, order_id, event_type, created_at, record)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [
+          traceId,
+          params.orderId,
+          params.eventType,
+          params.createdAt,
+          JSON.stringify(record),
+        ],
+      );
+      return traceId;
+    }
+
+    it("positive: exports v2 unsigned readback covering dispatched (2 rounds) and no_supply that passes reconciler after ephemeral signing", async () => {
+      const dispatchedScenario = holdoutScenarios[0]!;
+      const noSupplyScenario = holdoutScenarios[1]!;
+      const fx = createScenarioFixture({
+        [dispatchedScenario.id]: "booked",
+        [noSupplyScenario.id]: "booked",
+      });
+
+      const sessionsByScenario = new Map<
+        string,
+        { callId: string; sessionId: string }
+      >();
+      for (const call of fx.calls) {
+        const sessionId = await seedVoiceSession(call.call_id);
+        sessionsByScenario.set(call.scenario_id, {
+          callId: call.call_id,
+          sessionId,
+        });
+      }
+
+      // (1) Booked & dispatched call with 2 offer rounds (round 1 rejected, round 2 active).
+      const dCall = sessionsByScenario.get(dispatchedScenario.id)!;
+      const dOrderId = "ord-booked-dispatched";
+      const dJobId = "job-booked-001";
+      await seedBookedVoiceChain({
+        callId: dCall.callId,
+        voiceSessionId: dCall.sessionId,
+        orderId: dOrderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: dispatchedScenario,
+      });
+      await seedDispatchJob({
+        dispatchJobId: dJobId,
+        orderId: dOrderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-non-dispatch-ready",
+        orderId: dOrderId,
+        eventType: "multi_taxi.order.ready_for_dispatch",
+        createdAt: at(1150),
+      });
+      await seedTraceLog({
+        traceId: "trc-d-matching",
+        orderId: dOrderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: dJobId, candidateCount: 2 },
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-d-r1",
+        dispatchJobId: dJobId,
+        orderId: dOrderId,
+        taskId: "task-d-r1",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED_2,
+        vehicleId: VEHICLE_APPROVED_2,
+        assignmentStatus: "rejected",
+        taskStatus: "rejected",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-d-assigned-r1",
+        orderId: dOrderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: dJobId,
+          assignmentId: "asgn-d-r1",
+          taskId: "task-d-r1",
+          driverId: DRIVER_APPROVED_2,
+          vehicleId: VEHICLE_APPROVED_2,
+        },
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-d-r2",
+        dispatchJobId: dJobId,
+        orderId: dOrderId,
+        taskId: "task-d-r2",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 2,
+        createdAt: at(1400),
+      });
+      await seedTraceLog({
+        traceId: "trc-d-assigned-r2",
+        orderId: dOrderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1400),
+        details: {
+          dispatchJobId: dJobId,
+          assignmentId: "asgn-d-r2",
+          taskId: "task-d-r2",
+          driverId: DRIVER_APPROVED,
+          vehicleId: VEHICLE_APPROVED,
+        },
+      });
+
+      // (2) Booked & no_supply call (no assignments or tasks).
+      const nsCall = sessionsByScenario.get(noSupplyScenario.id)!;
+      const nsOrderId = "ord-booked-nosupply";
+      const nsJobId = "job-nosupply-001";
+      await seedBookedVoiceChain({
+        callId: nsCall.callId,
+        voiceSessionId: nsCall.sessionId,
+        orderId: nsOrderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "no_supply",
+        scenario: noSupplyScenario,
+      });
+      await seedDispatchJob({
+        dispatchJobId: nsJobId,
+        orderId: nsOrderId,
+        status: "no_supply",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-ns-matching",
+        orderId: nsOrderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: nsJobId, candidateCount: 0 },
+      });
+      await seedTraceLog({
+        traceId: "trc-ns-escalated",
+        orderId: nsOrderId,
+        eventType: "dispatch.no_supply_escalated",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: nsJobId,
+          reasonCode: "no_eligible_supply",
+          escalationAction: "escalate_to_ops",
+          attemptCount: 1,
+        },
+      });
+      await seedTraceLog({
+        traceId: "trc-ns-non-dispatch",
+        orderId: nsOrderId,
+        eventType: "order.exception_hold",
+        createdAt: at(1310),
+      });
+
       // Seed out-of-window order in covered scope and an order in another scope; neither should appear.
       await seedOrder({
         orderId: "ord-out-of-window",
@@ -846,6 +1153,7 @@ describe.skipIf(!connectionString)(
       expect(exp.code).toBe(0);
       expect(exp.stderr).toBe("");
       expect(exp.json.status).toBe("exported_unsigned");
+      expect(exp.json.readback_schema_version).toBe(2);
       expect(exp.json.signed).toBe(false);
       expect(exp.json.generates_isolation_manifest).toBe(false);
       expect(exp.json.valid_as_sandbox_dispatch_isolation_evidence).toBe(false);
@@ -853,33 +1161,97 @@ describe.skipIf(!connectionString)(
       expect(exp.json.counts).toMatchObject({
         batches: 1,
         calls: fx.calls.length,
-        scope_orders: 0,
-        dispatch_results: 0,
+        scope_orders: 2,
+        dispatch_jobs: 2,
+        dispatch_assignments: 2,
+        driver_tasks: 2,
+        dispatch_traces: 5,
       });
+      expect(exp.json.counts).not.toHaveProperty("dispatch_results");
 
       // stdout must not leak sensitive values or DB URL.
-      expect(exp.stdout).not.toContain(fx.calls[0]!.call_id);
+      expect(exp.stdout).not.toContain(dCall.callId);
+      expect(exp.stdout).not.toContain(nsCall.callId);
+      expect(exp.stdout).not.toContain(
+        dispatchedScenario.ground_truth.pickup.address,
+      );
       expect(exp.stdout).not.toContain("SECRET_OOW_PICKUP_ADDR");
       expect(exp.stdout).not.toContain("SECRET_OTHER_SCOPE_ADDR");
       expect(exp.stdout).not.toContain(dbName);
       expect(exp.stdout).not.toContain("postgresql://");
 
-      // File mode must be strictly 0600 and content must be unsigned.
+      // File mode must be strictly 0600 and content must be unsigned v2.
       const stat = lstatSync(fx.outputPath);
       expect(stat.mode & 0o777).toBe(0o600);
       const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      expect(readback.schema_version).toBe(2);
       expect(readback.evidence_class).toBe("offline_voice_order_readback");
       expect(readback).not.toHaveProperty("signature");
-      expect(readback.scope_orders).toEqual([]);
+      expect(
+        readback.scope_orders.map((o: { orderId: string }) => o.orderId).sort(),
+      ).toEqual([dOrderId, nsOrderId]);
+
+      const exportedDispatched = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === dCall.callId,
+      );
+      expect(exportedDispatched).not.toHaveProperty("dispatchResults");
+      expect(exportedDispatched.dispatchJobs).toEqual([
+        {
+          dispatchJobId: dJobId,
+          orderId: dOrderId,
+          status: "assigned",
+        },
+      ]);
+      expect(
+        exportedDispatched.dispatchAssignments.map(
+          (a: { round: number }) => a.round,
+        ),
+      ).toEqual([1, 2]);
+      expect(
+        exportedDispatched.dispatchTraces.map(
+          (t: { traceId: string }) => t.traceId,
+        ),
+      ).toEqual(["trc-d-matching", "trc-d-assigned-r1", "trc-d-assigned-r2"]);
+
+      const exportedNoSupply = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === nsCall.callId,
+      );
+      expect(exportedNoSupply.dispatchAssignments).toEqual([]);
+      expect(exportedNoSupply.driverTasks).toEqual([]);
+      expect(exportedNoSupply.dispatchTraces).toEqual([
+        expect.objectContaining({
+          traceId: "trc-ns-matching",
+          eventType: "dispatch.matching",
+          dispatchJobId: nsJobId,
+          reasonCode: null,
+        }),
+        expect.objectContaining({
+          traceId: "trc-ns-escalated",
+          eventType: "dispatch.no_supply_escalated",
+          dispatchJobId: nsJobId,
+          reasonCode: "no_eligible_supply",
+        }),
+      ]);
 
       // Sign exported unsigned readback with ephemeral test key and reconcile.
       const rec = await fx.signAndReconcile(fx.outputPath);
       expect(rec.code).toBe(0);
       expect(rec.json.status).toBe("consistent");
       expect(rec.json.isolation_status).toBe("passed");
+      const profile = (
+        rec.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0]!;
+      expect(profile.dispatch_outcomes).toEqual({
+        dispatched: 1,
+        no_supply: 1,
+        unknown: 0,
+        inconsistent: 0,
+      });
     });
 
-    it("blocker proof: fails closed and lists unpersisted dispatchJobs.resourceScopeId and dispatchResults.* for a dispatched booked call", async () => {
+    it("negative 1 (missing dispatch trace): exports without fabricating dispatch.assigned trace and reconciler fails", async () => {
       const targetScenario = holdoutScenarios[0]!;
       const fx = createScenarioFixture({ [targetScenario.id]: "booked" });
       let targetSessionId = "";
@@ -892,10 +1264,8 @@ describe.skipIf(!connectionString)(
         }
       }
 
-      const orderId = "ord-booked-dispatched";
-      const jobId = "job-booked-001";
-      const asgnId = "asgn-booked-001";
-      const taskId = "task-booked-001";
+      const orderId = "ord-missing-trace";
+      const jobId = "job-missing-trace";
       await seedBookedVoiceChain({
         callId: targetCallId,
         voiceSessionId: targetSessionId,
@@ -905,207 +1275,198 @@ describe.skipIf(!connectionString)(
         orderStatus: "assigned",
         scenario: targetScenario,
       });
-
-      // Production-shape DispatchJobRecord has NO resourceScopeId field.
-      await pool.query(
-        `INSERT INTO ops.phase1_dispatch_jobs (dispatch_job_id, order_id, status, created_at, updated_at, record)
-         VALUES ($1, $2, 'assigned', $3, $3, $4::jsonb)`,
-        [
-          jobId,
-          orderId,
-          at(1200),
-          JSON.stringify({
-            dispatchJobId: jobId,
-            orderId,
-            status: "assigned",
-            mode: "auto",
-            latestEtaMinutes: 5,
-            createdAt: at(1200),
-            updatedAt: at(1200),
-          }),
-        ],
-      );
-      await pool.query(
-        `INSERT INTO ops.phase1_dispatch_attempts (attempt_id, dispatch_job_id, order_id, sequence, outcome, created_at, record)
-         VALUES ($1, $2, $3, 1, 'assigned', $4, $5::jsonb)`,
-        [
-          randomUUID(),
-          jobId,
-          orderId,
-          at(1250),
-          JSON.stringify({
-            attemptId: "att-1",
-            dispatchJobId: jobId,
-            orderId,
-            sequence: 1,
-            outcome: "assigned",
-            reasonCode: null,
-            createdAt: at(1250),
-          }),
-        ],
-      );
-
-      // Insert active assignment + driver task + matching reservations inside one tx (V0090/V0091).
-      const tx = await pool.connect();
-      try {
-        await tx.query("BEGIN");
-        await tx.query(
-          `INSERT INTO ops.phase1_dispatch_assignments (assignment_id, dispatch_job_id, order_id, task_id, status, created_at, updated_at, record)
-           VALUES ($1, $2, $3, $4, 'assigned', $5, $5, $6::jsonb)`,
-          [
-            asgnId,
-            jobId,
-            orderId,
-            taskId,
-            at(1300),
-            JSON.stringify({
-              assignmentId: asgnId,
-              dispatchJobId: jobId,
-              orderId,
-              taskId,
-              driverId: DRIVER_APPROVED,
-              vehicleId: VEHICLE_APPROVED,
-              status: "assigned",
-              bookingQualification: { resourceScopeId: SCOPE_ALLOWED },
-            }),
-          ],
-        );
-        const groupId = randomUUID();
-        await tx.query(
-          `INSERT INTO ops.dispatch_resource_reservations (resource_type, resource_id, order_id, assignment_id, reservation_group_id, status)
-           VALUES ('driver', $1, $2, $3, $4, 'held'), ('vehicle', $5, $2, $3, $4, 'held')`,
-          [DRIVER_APPROVED, orderId, asgnId, groupId, VEHICLE_APPROVED],
-        );
-        await tx.query(
-          `INSERT INTO ops.phase1_driver_tasks (task_id, order_id, dispatch_job_id, assignment_id, status, created_at, updated_at, record)
-           VALUES ($1, $2, $3, $4, 'pending_acceptance', $5, $5, $6::jsonb)`,
-          [
-            taskId,
-            orderId,
-            jobId,
-            asgnId,
-            at(1300),
-            JSON.stringify({
-              taskId,
-              orderId,
-              dispatchJobId: jobId,
-              assignmentId: asgnId,
-              driverId: DRIVER_APPROVED,
-              vehicleId: VEHICLE_APPROVED,
-              status: "pending_acceptance",
-              bookingQualification: { resourceScopeId: SCOPE_ALLOWED },
-            }),
-          ],
-        );
-        await tx.query("COMMIT");
-      } finally {
-        tx.release();
-      }
+      await seedDispatchJob({
+        dispatchJobId: jobId,
+        orderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-mt-1",
+        dispatchJobId: jobId,
+        orderId,
+        taskId: "task-mt-1",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      // Only dispatch.matching is present; dispatch.assigned is missing.
+      await seedTraceLog({
+        traceId: "trc-mt-matching",
+        orderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: jobId },
+      });
 
       const exp = await fx.runExporter(testDbUrl);
-      expect(exp.code).toBe(1);
-      expect(exp.json.status).toBe("missing_persisted_fields");
-      expect(exp.json.error).toBe("missing_persisted_fields");
-      expect(exp.json.missing_persisted_fields).toEqual(
-        expect.arrayContaining([
-          "batches[].calls[].dispatchJobs[].resourceScopeId",
-          "batches[].calls[].dispatchResults.assignmentId",
-          "batches[].calls[].dispatchResults.dispatchJobId",
-          "batches[].calls[].dispatchResults.driverId",
-          "batches[].calls[].dispatchResults.orderId",
-          "batches[].calls[].dispatchResults.round",
-          "batches[].calls[].dispatchResults.status",
-          "batches[].calls[].dispatchResults.taskId",
-          "batches[].calls[].dispatchResults.vehicleId",
-        ]),
-      );
-      expect(existsSync(fx.outputPath)).toBe(false);
-      expect(exp.stdout).not.toContain(dbName);
+      expect(exp.code).toBe(0);
+      expect(exp.json.counts).toMatchObject({ dispatch_traces: 1 });
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(1);
+      expect(rec.json.status).toBe("inconsistent");
+      const profile = (
+        rec.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0]!;
+      expect(profile.dispatch_outcomes.inconsistent).toBeGreaterThan(0);
     });
 
-    it("negative 1 (unapproved driver/vehicle): exports rogue assignment and task faithfully and reconciler fails isolation", async () => {
-      const fx = createScenarioFixture();
+    it("negative 2 (round gap): preserves assignment round 2 without renumbering and reconciler fails", async () => {
+      const targetScenario = holdoutScenarios[0]!;
+      const fx = createScenarioFixture({ [targetScenario.id]: "booked" });
+      let targetSessionId = "";
+      let targetCallId = "";
       for (const call of fx.calls) {
-        await seedVoiceSession(call.call_id);
+        const sid = await seedVoiceSession(call.call_id);
+        if (call.scenario_id === targetScenario.id) {
+          targetSessionId = sid;
+          targetCallId = call.call_id;
+        }
       }
-      const targetCallId = fx.calls[0]!.call_id;
+
+      const orderId = "ord-round-gap";
+      const jobId = "job-round-gap";
+      await seedBookedVoiceChain({
+        callId: targetCallId,
+        voiceSessionId: targetSessionId,
+        orderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: targetScenario,
+      });
+      await seedDispatchJob({
+        dispatchJobId: jobId,
+        orderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-rg-matching",
+        orderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: jobId },
+      });
+      // Only assignmentVersion = 2 exists (round 1 is missing).
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-rg-2",
+        dispatchJobId: jobId,
+        orderId,
+        taskId: "task-rg-2",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 2,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-rg-assigned-2",
+        orderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: jobId,
+          assignmentId: "asgn-rg-2",
+          taskId: "task-rg-2",
+          driverId: DRIVER_APPROVED,
+          vehicleId: VEHICLE_APPROVED,
+        },
+      });
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(0);
+      const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      const exportedCall = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === targetCallId,
+      );
+      expect(exportedCall.dispatchAssignments[0].round).toBe(2);
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(1);
+      expect(rec.json.status).toBe("inconsistent");
+      const profile = (
+        rec.json.profiles as Array<{
+          dispatch_outcomes: Record<string, number>;
+        }>
+      )[0]!;
+      expect(profile.dispatch_outcomes.inconsistent).toBeGreaterThan(0);
+    });
+
+    it("negative 3 (unapproved driver/vehicle): exports rogue assignment, task, and trace faithfully and reconciler fails isolation", async () => {
+      const targetScenario = holdoutScenarios[0]!;
+      const fx = createScenarioFixture({ [targetScenario.id]: "booked" });
+      let targetSessionId = "";
+      let targetCallId = "";
+      for (const call of fx.calls) {
+        const sid = await seedVoiceSession(call.call_id);
+        if (call.scenario_id === targetScenario.id) {
+          targetSessionId = sid;
+          targetCallId = call.call_id;
+        }
+      }
       const orderId = "ord-rogue-drv";
       const jobId = "job-rogue-drv";
       const asgnId = "asgn-rogue-drv";
       const taskId = "task-rogue-drv";
 
-      await seedOrder({
-        orderId,
+      await seedBookedVoiceChain({
         callId: targetCallId,
-        voiceSessionId: null,
-        voiceIntentId: null,
-        customerConfirmationId: null,
+        voiceSessionId: targetSessionId,
+        orderId,
         resourceScopeId: SCOPE_ALLOWED,
-        status: "assigned",
-        createdAt: at(1000),
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: targetScenario,
       });
-
-      const tx = await pool.connect();
-      try {
-        await tx.query("BEGIN");
-        await tx.query(
-          `INSERT INTO ops.phase1_dispatch_assignments (assignment_id, dispatch_job_id, order_id, task_id, status, created_at, updated_at, record)
-           VALUES ($1, $2, $3, $4, 'assigned', $5, $5, $6::jsonb)`,
-          [
-            asgnId,
-            jobId,
-            orderId,
-            taskId,
-            at(1300),
-            JSON.stringify({
-              assignmentId: asgnId,
-              dispatchJobId: jobId,
-              orderId,
-              taskId,
-              driverId: DRIVER_UNAPPROVED,
-              vehicleId: VEHICLE_UNAPPROVED,
-              status: "assigned",
-              bookingQualification: { resourceScopeId: SCOPE_ALLOWED },
-            }),
-          ],
-        );
-        const groupId = randomUUID();
-        await tx.query(
-          `INSERT INTO ops.dispatch_resource_reservations (resource_type, resource_id, order_id, assignment_id, reservation_group_id, status)
-           VALUES ('driver', $1, $2, $3, $4, 'held'), ('vehicle', $5, $2, $3, $4, 'held')`,
-          [DRIVER_UNAPPROVED, orderId, asgnId, groupId, VEHICLE_UNAPPROVED],
-        );
-        await tx.query(
-          `INSERT INTO ops.phase1_driver_tasks (task_id, order_id, dispatch_job_id, assignment_id, status, created_at, updated_at, record)
-           VALUES ($1, $2, $3, $4, 'pending_acceptance', $5, $5, $6::jsonb)`,
-          [
-            taskId,
-            orderId,
-            jobId,
-            asgnId,
-            at(1300),
-            JSON.stringify({
-              taskId,
-              orderId,
-              dispatchJobId: jobId,
-              assignmentId: asgnId,
-              driverId: DRIVER_UNAPPROVED,
-              vehicleId: VEHICLE_UNAPPROVED,
-              status: "pending_acceptance",
-              bookingQualification: { resourceScopeId: SCOPE_ALLOWED },
-            }),
-          ],
-        );
-        await tx.query("COMMIT");
-      } finally {
-        tx.release();
-      }
+      await seedDispatchJob({
+        dispatchJobId: jobId,
+        orderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedAssignmentAndTask({
+        assignmentId: asgnId,
+        dispatchJobId: jobId,
+        orderId,
+        taskId,
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_UNAPPROVED,
+        vehicleId: VEHICLE_UNAPPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-rogue-assigned",
+        orderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: jobId,
+          assignmentId: asgnId,
+          taskId,
+          driverId: DRIVER_UNAPPROVED,
+          vehicleId: VEHICLE_UNAPPROVED,
+        },
+      });
 
       const exp = await fx.runExporter(testDbUrl);
       expect(exp.code).toBe(0);
       expect(exp.json.counts).toMatchObject({
         dispatch_assignments: 1,
         driver_tasks: 1,
+        dispatch_traces: 1,
       });
 
       const rec = await fx.signAndReconcile(fx.outputPath);
@@ -1119,7 +1480,7 @@ describe.skipIf(!connectionString)(
       expect(profile.isolation.unapproved_vehicle).toBeGreaterThan(0);
     });
 
-    it("negative 2 (out-of-scope order & unattributed order with callId=null): includes both in scope_orders and reconciler fails", async () => {
+    it("negative 4 (out-of-scope order & unattributed order with callId=null): includes both in scope_orders and reconciler fails", async () => {
       const fx = createScenarioFixture();
       for (const call of fx.calls) {
         await seedVoiceSession(call.call_id);
@@ -1173,7 +1534,7 @@ describe.skipIf(!connectionString)(
       expect(checks.unattributed_orders).toBe(1);
     });
 
-    it("negative 3 (duplicate orders for the same call): preserves both orders without deduplication and reconciler fails", async () => {
+    it("negative 5 (duplicate orders for the same call): preserves both orders without deduplication and reconciler fails", async () => {
       const targetScenario = holdoutScenarios[0]!;
       const fx = createScenarioFixture({ [targetScenario.id]: "booked" });
       let targetSessionId = "";
@@ -1227,7 +1588,7 @@ describe.skipIf(!connectionString)(
       expect(profile.linkage.booked_inconsistent).toBeGreaterThan(0);
     });
 
-    it("negative 4 (missing dispatch records): exports empty dispatch arrays without defaults and reconciler fails", async () => {
+    it("negative 6 (missing dispatch records): exports empty dispatch arrays without defaults and reconciler fails", async () => {
       const targetScenario = holdoutScenarios[0]!;
       const fx = createScenarioFixture({ [targetScenario.id]: "booked" });
       let targetSessionId = "";
@@ -1255,9 +1616,9 @@ describe.skipIf(!connectionString)(
       expect(exp.json.counts).toMatchObject({
         scope_orders: 1,
         dispatch_jobs: 0,
-        dispatch_results: 0,
         dispatch_assignments: 0,
         driver_tasks: 0,
+        dispatch_traces: 0,
       });
 
       const rec = await fx.signAndReconcile(fx.outputPath);
@@ -1271,7 +1632,43 @@ describe.skipIf(!connectionString)(
       expect(profile.dispatch_outcomes.unknown).toBeGreaterThan(0);
     });
 
-    it("negative 5 (concurrent write during export): REPEATABLE READ READ ONLY snapshot excludes mid-export commits and blocks writes", async () => {
+    it("negative 7 (missing required persisted field): fails closed with exit 1 listing scope_orders[].resourceScopeId", async () => {
+      const fx = createScenarioFixture();
+      for (const call of fx.calls) {
+        await seedVoiceSession(call.call_id);
+      }
+
+      // Order linked via call_id whose JSON record omits resourceScopeId and bookingQualification.
+      await pool.query(
+        `INSERT INTO ops.phase1_owned_orders (
+           order_id, order_no, status, order_source, service_bucket,
+           dispatch_semantics, created_at, updated_at, record
+         ) VALUES ($1, $2, 'created', 'phone', 'standard_taxi', 'realtime', $3, $3, $4::jsonb)`,
+        [
+          "ord-no-scope",
+          "VOICE-NO-SCOPE",
+          at(1000),
+          JSON.stringify({
+            orderId: "ord-no-scope",
+            orderNo: "VOICE-NO-SCOPE",
+            callId: fx.calls[0]!.call_id,
+            status: "created",
+            aggregateVersion: 1,
+          }),
+        ],
+      );
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(1);
+      expect(exp.json.status).toBe("missing_persisted_fields");
+      expect(exp.json.error).toBe("missing_persisted_fields");
+      expect(exp.json.missing_persisted_fields).toEqual([
+        "scope_orders[].resourceScopeId",
+      ]);
+      expect(existsSync(fx.outputPath)).toBe(false);
+    });
+
+    it("negative 8 (concurrent write during export): REPEATABLE READ READ ONLY snapshot excludes mid-export order and trace commits and blocks writes", async () => {
       const fx = createScenarioFixture();
       for (const call of fx.calls) {
         await seedVoiceSession(call.call_id);
@@ -1328,7 +1725,7 @@ describe.skipIf(!connectionString)(
                 await client.query("RELEASE SAVEPOINT sp_ro_check");
               }
 
-              // Commit a brand-new order on a SEPARATE connection strictly after snapshot anchor.
+              // Commit a brand-new order and dispatch trace on a SEPARATE connection strictly after snapshot anchor.
               await seedOrder({
                 orderId: "ord-mid-export-write",
                 callId: fx.calls[0]!.call_id,
@@ -1339,6 +1736,13 @@ describe.skipIf(!connectionString)(
                 status: "created",
                 createdAt: at(1000),
               });
+              await seedTraceLog({
+                traceId: "trc-mid-export-write",
+                orderId: "ord-mid-export-write",
+                eventType: "dispatch.matching",
+                createdAt: at(1050),
+                details: { dispatchJobId: "job-mid-export" },
+              });
             },
           },
         },
@@ -1347,11 +1751,15 @@ describe.skipIf(!connectionString)(
       expect(readOnlySqlState).toBe("25006");
       expect(readback.scope_orders).toEqual([]);
       expect(counts.scope_orders).toBe(0);
+      expect(counts.dispatch_traces).toBe(0);
 
-      // Confirm the concurrent write really committed and is visible to a subsequent snapshot.
+      // Confirm the concurrent writes really committed and are visible to a subsequent snapshot.
       const afterExp = await fx.runExporter(testDbUrl);
       expect(afterExp.code).toBe(0);
-      expect(afterExp.json.counts).toMatchObject({ scope_orders: 1 });
+      expect(afterExp.json.counts).toMatchObject({
+        scope_orders: 1,
+        dispatch_traces: 1,
+      });
     });
   },
 );

@@ -7,6 +7,9 @@
  *
  * Baseline `origin/dev` SHA verified at implementation start:
  *   b90c9cad6a487ee05959a01d69b4ed8999927281
+ * Merged `origin/dev` SHA for v2 readback contract alignment:
+ *   7bd3d8251fdece9cc03d592d79dc5ed3891e2d93
+ *   (Includes 4d7805185e905b7f19e48a7197e6ba7869fd634b / DEV-FIX-8851D970B0BBA855.)
  *   (No existing script in the repository produces `offline_voice_order_readback`.)
  *
  * ============================================================================
@@ -16,9 +19,9 @@
  * `VoiceCommandRunnerService`, `VoiceDomainToolPorts`) persist exclusively to:
  *   - `ops.phase1_owned_orders` (V0011, V0034, V0056, V0064, V0081, V0088, V0089)
  *   - `ops.phase1_dispatch_jobs` (V0011, V0034)
- *   - `ops.phase1_dispatch_attempts` (V0011)
  *   - `ops.phase1_dispatch_assignments` (V0011)
  *   - `ops.phase1_driver_tasks` (V0011, V0034, V0066, V0144)
+ *   - `ops.phase1_dispatch_trace_logs` (V0011)
  *   - `ops.dispatch_resource_reservations` (V0087, V0090, V0091)
  *   - `crm.phase1_call_sessions` (V0011, V0088, V0147)
  *   - `voice.session` (V0086, V0147)
@@ -33,10 +36,10 @@
  * `ops.dispatch_trace_logs`) are NOT written by the runtime API modules.
  *
  * ============================================================================
- * Column-by-Column Field Mapping (`offline_voice_order_readback` v1)
+ * Column-by-Column Field Mapping (`offline_voice_order_readback` v2)
  * ============================================================================
  * Top-level envelope fields:
- *   schema_version             <- constant 1
+ *   schema_version             <- constant 2 (v1 is refused by reconciler)
  *   evidence_class             <- constant "offline_voice_order_readback"
  *   readback_id                <- --readback-id flag or deterministic hash ID
  *   candidate_sha              <- signed source registry.candidate_sha (== report)
@@ -123,18 +126,8 @@
  * `batches[].calls[].dispatchJobs[]` (`ops.phase1_dispatch_jobs`):
  *   dispatchJobId              <- ops.phase1_dispatch_jobs.dispatch_job_id
  *   orderId                    <- ops.phase1_dispatch_jobs.order_id
- *   resourceScopeId            <- **UNPERSISTED IN PRODUCTION DB** (GAP 2 below)
  *   status                     <- ops.phase1_dispatch_jobs.status
- *
- * `batches[].calls[].dispatchResults[]`:
- *   status                     <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   orderId                    <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   dispatchJobId              <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   round                      <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   assignmentId               <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   taskId                     <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   driverId                   <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
- *   vehicleId                  <- **UNPERSISTED IN PRODUCTION DB** (GAP 1 below)
+ *                                 (no `resourceScopeId` in v2; reconciler reads job scope from owning order)
  *
  * `batches[].calls[].dispatchAssignments[]` (`ops.phase1_dispatch_assignments`):
  *   assignmentId               <- ops.phase1_dispatch_assignments.assignment_id
@@ -145,6 +138,8 @@
  *                                 [fail closed if NULL; never copied from order]
  *   driverId                   <- ops.phase1_dispatch_assignments.record->>'driverId'
  *   vehicleId                  <- ops.phase1_dispatch_assignments.record->>'vehicleId'
+ *   round                      <- ops.phase1_dispatch_assignments.record->'assignmentVersion'
+ *                                 (positive safe integer, or null when absent for manual assignment/reassignment)
  *   status                     <- ops.phase1_dispatch_assignments.status
  *
  * `batches[].calls[].driverTasks[]` (`ops.phase1_driver_tasks`):
@@ -158,30 +153,43 @@
  *   vehicleId                  <- ops.phase1_driver_tasks.record->>'vehicleId'
  *   status                     <- ops.phase1_driver_tasks.status
  *
- * ============================================================================
- * VERIFIED PERSISTENCE GAPS (Fail Closed — Never Inferred or Defaulted)
- * ============================================================================
- * GAP 1 — `batches[].calls[].dispatchResults.*` (all 8 fields):
- *   `OwnedAutonomousDispatchExecutorService` keeps `AutonomousDispatchOfferResult`
- *   only in an in-memory `Map` (`this.receipts`,
- *   `apps/api/src/modules/owned-mobility/owned-autonomous-dispatch-executor.service.ts:77,889-906`).
- *   `VoiceCommandRunnerService.completeWorkItemWithDomainState`
- *   (`apps/api/src/modules/voice-booking/voice-command-runner.service.ts:615-663`)
- *   does not persist the return value of `dispatchExecutor.requestDispatch()`.
- *   `ops.phase1_dispatch_attempts` (`DispatchAttemptRecord`,
- *   `packages/contracts/src/index.ts:4079-4094`) lacks `status`
- *   (`offered|no_supply|already_assigned|terminal`), `assignmentId`, `taskId`,
- *   `driverId`, and `vehicleId`, and `completeAutonomousNoSupply()`
- *   (`owned-mobility.service.ts:6564-6568`) does not write attempt rows.
- *   `ops.phase1_dispatch_assignments` lacks `AutonomousDispatchOfferResult.status`
- *   and has no rows for `no_supply`/`terminal` rounds.
+ * `batches[].calls[].dispatchTraces[]` (`ops.phase1_dispatch_trace_logs`, `event_type LIKE 'dispatch.%'`):
+ *   traceId                    <- ops.phase1_dispatch_trace_logs.trace_id
+ *   orderId                    <- ops.phase1_dispatch_trace_logs.order_id
+ *   eventType                  <- ops.phase1_dispatch_trace_logs.event_type
+ *   createdAt                  <- COALESCE(record->>'createdAt', created_at) (canonical ISO UTC)
+ *   dispatchJobId              <- ops.phase1_dispatch_trace_logs.record->'details'->>'dispatchJobId' (or null)
+ *   reasonCode                 <- ops.phase1_dispatch_trace_logs.record->'details'->>'reasonCode' (or null)
+ *   assignmentId               <- ops.phase1_dispatch_trace_logs.record->'details'->>'assignmentId' (or null)
+ *   taskId                     <- ops.phase1_dispatch_trace_logs.record->'details'->>'taskId' (or null)
+ *   driverId                   <- ops.phase1_dispatch_trace_logs.record->'details'->>'driverId' (or null)
+ *   vehicleId                  <- ops.phase1_dispatch_trace_logs.record->'details'->>'vehicleId' (or null)
  *
- * GAP 2 — `batches[].calls[].dispatchJobs[].resourceScopeId`:
- *   `ops.phase1_dispatch_jobs` (V0011, V0034) and `DispatchJobRecord`
- *   (`packages/contracts/src/index.ts:4069-4077`,
- *   `owned-mobility.service.ts:6382-6399`) do not store `resource_scope_id` or
- *   `record.resourceScopeId` / `record.bookingQualification.resourceScopeId`.
- *   Per task guardrails, this exporter never infers it from the parent order.
+ * Status & Event Fidelity:
+ *   This exporter writes raw persisted status strings and `dispatch.*` trace
+ *   event types faithfully without hardcoding allowed order, dispatch job,
+ *   reservation, or trace-event subsets (compatible with concurrent
+ *   DEV-FIX-42B616105B5429B3).
+ *
+ * ============================================================================
+ * Prior Persistence Gaps — Verified Resolution (v2 Contract)
+ * ============================================================================
+ * 1. `dispatchResults` (formerly GAP 1):
+ *    Removed in `offline_voice_order_readback` schema_version 2
+ *    (`4d7805185e905b7f19e48a7197e6ba7869fd634b`, `DEV-FIX-8851D970B0BBA855`).
+ *    Replaced by:
+ *      - `dispatchAssignments[].round` <- `ops.phase1_dispatch_assignments.record.assignmentVersion`
+ *        (null when absent, e.g., manual assignment or reassignment).
+ *      - `dispatchTraces[]` <- `ops.phase1_dispatch_trace_logs` rows where
+ *        `event_type LIKE 'dispatch.%'` (`trace_id`, `order_id`, `event_type`,
+ *        `record.createdAt`, and `record.details.{dispatchJobId,reasonCode,assignmentId,taskId,driverId,vehicleId}`).
+ *    All replacement fields are persisted by `owned-mobility.service.ts` /
+ *    `owned-mobility.repository.ts`.
+ *
+ * 2. `dispatchJobs[].resourceScopeId` (formerly GAP 2):
+ *    Removed from the v2 schema (`unattended-voice-order-reconciliation.mjs:894-905, 1495-1498`).
+ *    `ops.phase1_dispatch_jobs` stores no resource scope; the reconciler checks
+ *    each job's scope from its owning order in `scope_orders`.
  *
  * ============================================================================
  * Usage & Security Boundaries
@@ -248,16 +256,6 @@ const BINDING_FIELDS = [
   "candidate_id",
   "runtime_profile_sha256",
   "measurement_sha256",
-];
-const DISPATCH_RESULT_MISSING_FIELDS = [
-  "batches[].calls[].dispatchResults.assignmentId",
-  "batches[].calls[].dispatchResults.dispatchJobId",
-  "batches[].calls[].dispatchResults.driverId",
-  "batches[].calls[].dispatchResults.orderId",
-  "batches[].calls[].dispatchResults.round",
-  "batches[].calls[].dispatchResults.status",
-  "batches[].calls[].dispatchResults.taskId",
-  "batches[].calls[].dispatchResults.vehicleId",
 ];
 
 class ExportRefusal extends Error {
@@ -699,7 +697,6 @@ function loadAndVerifyInputs(cli, env = process.env) {
   const seenBatches = new Set();
   const seenCalls = new Set();
   const callScenarioMap = new Map();
-  const callOutcomeMap = new Map();
   const verifiedBatches = [];
 
   for (const batch of registry.batches) {
@@ -761,7 +758,6 @@ function loadAndVerifyInputs(cli, env = process.env) {
       );
       seenCalls.add(call.call_id);
       callScenarioMap.set(call.call_id, call.scenario_id);
-      callOutcomeMap.set(call.call_id, measuredCase.outcome);
       calls.push({
         call_id: call.call_id,
         scenario_id: call.scenario_id,
@@ -804,7 +800,6 @@ function loadAndVerifyInputs(cli, env = process.env) {
     batches: verifiedBatches,
     registeredCallIds: [...seenCalls],
     callScenarioMap,
-    callOutcomeMap,
     readbackId: cli.readbackId,
   };
 }
@@ -856,6 +851,35 @@ function extractResourceScopeId(record) {
     return nullableNonEmptyText(record.bookingQualification.resourceScopeId);
   }
   return null;
+}
+
+function extractAssignmentRound(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    return null;
+  }
+  const raw = record.assignmentVersion;
+  if (raw === undefined || raw === null) return null;
+  requireValid(
+    typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1,
+    "invalid_db_record",
+  );
+  return raw;
+}
+
+function nullableDetailString(details, key) {
+  if (
+    !details ||
+    typeof details !== "object" ||
+    Array.isArray(details) ||
+    !Object.hasOwn(details, key)
+  ) {
+    return null;
+  }
+  const value = details[key];
+  if (value === null || value === undefined) return null;
+  requireValid(typeof value === "string", "invalid_db_record");
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function addToSetMap(map, key, value) {
@@ -936,14 +960,9 @@ export async function exportReadbackFromDatabase(
 
     const callIds = inputs.registeredCallIds;
     const coveredScopes = inputs.coveredResourceScopeIds;
+    const missingPersistedFields = new Set();
 
-    // 1. Check whether an official dispatch_results persistence table exists.
-    const drTableCheck = await client.query(
-      "SELECT to_regclass('ops.phase1_dispatch_results') AS tbl",
-    );
-    const hasDispatchResultsTable = Boolean(drTableCheck.rows[0]?.tbl);
-
-    // 2. Load voice sessions and CRM call sessions for all registered calls.
+    // 1. Load voice sessions and CRM call sessions for all registered calls.
     const voiceSessionsRes = await client.query(
       `SELECT voice_session_id, call_id
          FROM voice.session
@@ -1136,7 +1155,12 @@ export async function exportReadbackFromDatabase(
     }
     const workItemsByCallId = new Map();
     for (const row of workItemsRes.rows) {
-      requireValid(row.command_id !== null, "missing_persisted_fields");
+      if (row.command_id === null || row.command_id === undefined) {
+        missingPersistedFields.add(
+          "batches[].calls[].dispatchWorkItems[].commandId",
+        );
+        continue;
+      }
       const callId =
         callBySessionId.get(row.voice_session_id) ??
         receiptCallByCommandId.get(row.command_id);
@@ -1190,7 +1214,6 @@ export async function exportReadbackFromDatabase(
       ],
     );
 
-    const missingPersistedFields = new Set();
     const scopeOrders = [];
     const seenOrderIds = new Set();
 
@@ -1252,40 +1275,44 @@ export async function exportReadbackFromDatabase(
       ...new Set([...orderIdsByCallId.values()].flatMap((set) => [...set])),
     ];
 
-    // 6. Load dispatch entities for all associated orders.
-    const [jobsRes, attemptsRes, assignmentsRes, tasksRes] =
-      associatedOrderIds.length > 0
-        ? await Promise.all([
-            client.query(
-              `SELECT dispatch_job_id, order_id, status, record
-                 FROM ops.phase1_dispatch_jobs
-                WHERE order_id = ANY($1::varchar[])
-                ORDER BY created_at ASC, dispatch_job_id ASC`,
-              [associatedOrderIds],
-            ),
-            client.query(
-              `SELECT attempt_id, dispatch_job_id, order_id, sequence, outcome
-                 FROM ops.phase1_dispatch_attempts
-                WHERE order_id = ANY($1::varchar[])
-                ORDER BY sequence ASC, created_at ASC, attempt_id ASC`,
-              [associatedOrderIds],
-            ),
-            client.query(
-              `SELECT assignment_id, dispatch_job_id, order_id, task_id, status, record
-                 FROM ops.phase1_dispatch_assignments
-                WHERE order_id = ANY($1::varchar[])
-                ORDER BY created_at ASC, assignment_id ASC`,
-              [associatedOrderIds],
-            ),
-            client.query(
-              `SELECT task_id, order_id, dispatch_job_id, assignment_id, status, record
-                 FROM ops.phase1_driver_tasks
-                WHERE order_id = ANY($1::varchar[])
-                ORDER BY created_at ASC, task_id ASC`,
-              [associatedOrderIds],
-            ),
-          ])
-        : [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
+    // 6. Load dispatch entities (jobs, assignments, driver tasks, dispatch.* traces)
+    //    sequentially on the single REPEATABLE READ READ ONLY client (avoids
+    //    deprecated concurrent client.query() calls in pg).
+    let jobsRes = { rows: [] };
+    let assignmentsRes = { rows: [] };
+    let tasksRes = { rows: [] };
+    let tracesRes = { rows: [] };
+    if (associatedOrderIds.length > 0) {
+      jobsRes = await client.query(
+        `SELECT dispatch_job_id, order_id, status
+           FROM ops.phase1_dispatch_jobs
+          WHERE order_id = ANY($1::varchar[])
+          ORDER BY created_at ASC, dispatch_job_id ASC`,
+        [associatedOrderIds],
+      );
+      assignmentsRes = await client.query(
+        `SELECT assignment_id, dispatch_job_id, order_id, task_id, status, record
+           FROM ops.phase1_dispatch_assignments
+          WHERE order_id = ANY($1::varchar[])
+          ORDER BY created_at ASC, assignment_id ASC`,
+        [associatedOrderIds],
+      );
+      tasksRes = await client.query(
+        `SELECT task_id, order_id, dispatch_job_id, assignment_id, status, record
+           FROM ops.phase1_driver_tasks
+          WHERE order_id = ANY($1::varchar[])
+          ORDER BY created_at ASC, task_id ASC`,
+        [associatedOrderIds],
+      );
+      tracesRes = await client.query(
+        `SELECT trace_id, order_id, event_type, created_at, record
+           FROM ops.phase1_dispatch_trace_logs
+          WHERE order_id = ANY($1::varchar[])
+            AND event_type LIKE 'dispatch.%'
+          ORDER BY created_at ASC, trace_id ASC`,
+        [associatedOrderIds],
+      );
+    }
 
     const groupByOrderId = (rows) => {
       const map = new Map();
@@ -1301,17 +1328,17 @@ export async function exportReadbackFromDatabase(
     };
 
     const jobsByOrderId = groupByOrderId(jobsRes.rows);
-    const attemptsByOrderId = groupByOrderId(attemptsRes.rows);
     const assignmentsByOrderId = groupByOrderId(assignmentsRes.rows);
     const tasksByOrderId = groupByOrderId(tasksRes.rows);
+    const tracesByOrderId = groupByOrderId(tracesRes.rows);
 
     let totalConfirmations = 0;
     let totalReceipts = 0;
     let totalWorkItems = 0;
     let totalJobs = 0;
-    let totalResults = 0;
     let totalAssignments = 0;
     let totalTasks = 0;
+    let totalTraces = 0;
 
     const batches = inputs.batches.map((batch) => {
       const calls = batch.calls.map((call) => {
@@ -1321,34 +1348,29 @@ export async function exportReadbackFromDatabase(
         const dispatchWorkItems = workItemsByCallId.get(call.call_id) ?? [];
 
         const dispatchJobs = [];
-        const dispatchAttempts = [];
         const dispatchAssignments = [];
         const driverTasks = [];
+        const dispatchTraces = [];
 
         for (const orderId of orderIds) {
           for (const row of jobsByOrderId.get(orderId) ?? []) {
-            const scopeId = extractResourceScopeId(row.record);
-            if (!scopeId) {
-              missingPersistedFields.add(
-                "batches[].calls[].dispatchJobs[].resourceScopeId",
-              );
-            }
             dispatchJobs.push({
               dispatchJobId: row.dispatch_job_id,
               orderId: row.order_id,
-              resourceScopeId: scopeId,
               status: row.status,
             });
           }
-          for (const row of attemptsByOrderId.get(orderId) ?? []) {
-            dispatchAttempts.push(row);
-          }
           for (const row of assignmentsByOrderId.get(orderId) ?? []) {
             const record =
-              row.record && typeof row.record === "object" ? row.record : {};
+              row.record &&
+              typeof row.record === "object" &&
+              !Array.isArray(row.record)
+                ? row.record
+                : {};
             const scopeId = extractResourceScopeId(record);
             const driverId = nullableNonEmptyText(record.driverId);
             const vehicleId = nullableNonEmptyText(record.vehicleId);
+            const round = extractAssignmentRound(record);
             if (!scopeId) {
               missingPersistedFields.add(
                 "batches[].calls[].dispatchAssignments[].resourceScopeId",
@@ -1372,12 +1394,17 @@ export async function exportReadbackFromDatabase(
               resourceScopeId: scopeId,
               driverId,
               vehicleId,
+              round,
               status: row.status,
             });
           }
           for (const row of tasksByOrderId.get(orderId) ?? []) {
             const record =
-              row.record && typeof row.record === "object" ? row.record : {};
+              row.record &&
+              typeof row.record === "object" &&
+              !Array.isArray(row.record)
+                ? row.record
+                : {};
             const scopeId = extractResourceScopeId(record);
             const driverId = nullableNonEmptyText(record.driverId);
             const vehicleId = nullableNonEmptyText(record.vehicleId);
@@ -1407,34 +1434,51 @@ export async function exportReadbackFromDatabase(
               status: row.status,
             });
           }
-        }
-
-        const measuredOutcome = inputs.callOutcomeMap.get(call.call_id);
-        const hasCompletedDispatchWork = dispatchWorkItems.some(
-          (w) => w.status === "completed",
-        );
-        const needsDispatchResults =
-          dispatchJobs.length > 0 ||
-          dispatchAttempts.length > 0 ||
-          hasCompletedDispatchWork ||
-          (measuredOutcome === "booked" &&
-            (dispatchAssignments.length > 0 || driverTasks.length > 0));
-
-        if (needsDispatchResults && !hasDispatchResultsTable) {
-          for (const field of DISPATCH_RESULT_MISSING_FIELDS) {
-            missingPersistedFields.add(field);
+          for (const row of tracesByOrderId.get(orderId) ?? []) {
+            const record =
+              row.record &&
+              typeof row.record === "object" &&
+              !Array.isArray(row.record)
+                ? row.record
+                : {};
+            const details =
+              record.details &&
+              typeof record.details === "object" &&
+              !Array.isArray(record.details)
+                ? record.details
+                : {};
+            const rawCreatedAt =
+              record.createdAt !== undefined && record.createdAt !== null
+                ? record.createdAt
+                : row.created_at;
+            const createdAt = toIsoUtcOrNull(rawCreatedAt);
+            if (!createdAt) {
+              missingPersistedFields.add(
+                "batches[].calls[].dispatchTraces[].createdAt",
+              );
+            }
+            dispatchTraces.push({
+              traceId: row.trace_id,
+              orderId: row.order_id,
+              eventType: row.event_type,
+              createdAt,
+              dispatchJobId: nullableDetailString(details, "dispatchJobId"),
+              reasonCode: nullableDetailString(details, "reasonCode"),
+              assignmentId: nullableDetailString(details, "assignmentId"),
+              taskId: nullableDetailString(details, "taskId"),
+              driverId: nullableDetailString(details, "driverId"),
+              vehicleId: nullableDetailString(details, "vehicleId"),
+            });
           }
         }
-
-        const dispatchResults = [];
 
         totalConfirmations += confirmations.length;
         totalReceipts += receipts.length;
         totalWorkItems += dispatchWorkItems.length;
         totalJobs += dispatchJobs.length;
-        totalResults += dispatchResults.length;
         totalAssignments += dispatchAssignments.length;
         totalTasks += driverTasks.length;
+        totalTraces += dispatchTraces.length;
 
         return {
           call_id: call.call_id,
@@ -1446,9 +1490,9 @@ export async function exportReadbackFromDatabase(
           orderIds,
           dispatchWorkItems,
           dispatchJobs,
-          dispatchResults,
           dispatchAssignments,
           driverTasks,
+          dispatchTraces,
         };
       });
 
@@ -1472,9 +1516,9 @@ export async function exportReadbackFromDatabase(
       receipts: totalReceipts,
       dispatch_work_items: totalWorkItems,
       dispatch_jobs: totalJobs,
-      dispatch_results: totalResults,
       dispatch_assignments: totalAssignments,
       driver_tasks: totalTasks,
+      dispatch_traces: totalTraces,
     };
 
     if (missingPersistedFields.size > 0) {
@@ -1485,7 +1529,7 @@ export async function exportReadbackFromDatabase(
     }
 
     const readback = {
-      schema_version: 1,
+      schema_version: 2,
       evidence_class: "offline_voice_order_readback",
       readback_id:
         inputs.readbackId ?? deterministicReadbackId(inputs, capturedAtIso),
@@ -1578,6 +1622,7 @@ function writePrivateFile0600(outputPath, content) {
 async function main() {
   const baseSummary = {
     schema_version: 1,
+    readback_schema_version: 2,
     mode: "offline_order_readback_export",
     signed: false,
     generates_isolation_manifest: false,

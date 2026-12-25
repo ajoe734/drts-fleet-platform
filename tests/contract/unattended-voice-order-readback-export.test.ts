@@ -323,23 +323,34 @@ function createExportFixture() {
 }
 
 describe("unattended-voice-order-readback-export contract", () => {
-  it("documents the baseline SHA, column-by-column DB mapping, and unpersisted gaps in the file header", () => {
+  it("documents the baseline SHAs, v2 column-by-column DB mapping, and resolution of both prior gaps in the file header", () => {
     const source = readFileSync(exporterCli, "utf8");
     expect(source).toContain("b90c9cad6a487ee05959a01d69b4ed8999927281");
+    expect(source).toContain("7bd3d8251fdece9cc03d592d79dc5ed3891e2d93");
+    expect(source).toContain("4d7805185e905b7f19e48a7197e6ba7869fd634b");
+    expect(source).toContain("`offline_voice_order_readback` v2");
     expect(source).toContain("ops.phase1_owned_orders");
     expect(source).toContain("ops.phase1_dispatch_jobs");
     expect(source).toContain("ops.phase1_dispatch_assignments");
     expect(source).toContain("ops.phase1_driver_tasks");
+    expect(source).toContain("ops.phase1_dispatch_trace_logs");
+    expect(source).toContain("dispatchTraces");
+    expect(source).toContain("assignmentVersion");
     expect(source).toContain("voice.confirmation");
     expect(source).toContain("voice.command_receipt");
     expect(source).toContain("voice.work_item");
-    expect(source).toContain("UNPERSISTED IN PRODUCTION DB");
-    expect(source).toContain("OwnedAutonomousDispatchExecutorService");
+    expect(source).toContain("Prior Persistence Gaps — Verified Resolution (v2 Contract)");
+    expect(source).toContain("dispatchResults");
+    expect(source).toContain("dispatchJobs[].resourceScopeId");
+    expect(source).toContain("DEV-FIX-42B616105B5429B3");
     expect(source).toContain("REPEATABLE READ READ ONLY");
     expect(source).toContain("sandbox_dispatch_isolation_evidence");
+    expect(source).not.toContain("DISPATCH_RESULT_MISSING_FIELDS");
+    expect(source).not.toContain("ops.phase1_dispatch_results");
+    expect(source).not.toContain("--schema-version");
   });
 
-  it("rejects every manual override flag and signing/database CLI flag with exit 1", async () => {
+  it("rejects every manual override flag, version switch flag, and signing/database CLI flag with exit 1", async () => {
     const fx = createExportFixture();
     const forbiddenFlags = [
       ["--candidate-sha", "c".repeat(40)],
@@ -349,6 +360,8 @@ describe("unattended-voice-order-readback-export contract", () => {
       ["--report-sha256", "e".repeat(64)],
       ["--source-registry-sha256", "f".repeat(64)],
       ["--isolation-manifest-sha256", "1".repeat(64)],
+      ["--schema-version", "1"],
+      ["--format", "v1"],
       ["--database-url", "postgresql://secret:pw@localhost:5432/db"],
       ["--sign", "true"],
       ["--private-key", "/tmp/key.pem"],
