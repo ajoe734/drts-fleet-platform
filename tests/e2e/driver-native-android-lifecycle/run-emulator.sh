@@ -232,7 +232,10 @@ move() {
 # A place nothing arrives from is judged at the end; the next ones still count.
 move_and_deliver() {
   move
-  served position_from_here 60 || echo "::warning::$SCENARIO: nothing from this place in 60 seconds"
+  if served position_from_here 60; then return 0; fi
+  echo "::warning::$SCENARIO: nothing from this place in 60 seconds"
+  # Tells a position the App did not send from one it never had.
+  note_queue not_delivered || true
 }
 
 # The App's own database, read from a copy.

@@ -1855,6 +1855,31 @@ describe("run-emulator.sh", () => {
       "",
     ]);
   });
+  it("notes what the phone still holds when nothing arrives from a place", () => {
+    const deliver = (served: boolean, readQueue: string) =>
+      run(
+        `set -e
+        move() { :; }
+        read_queue() { ${readQueue}; }
+        SCENARIO=x
+        move_and_deliver
+        echo went on`,
+        {
+          curl: `${noted}\n[[ "$*" != */wait/* ]] || echo '{"served":${served}}'`,
+        },
+      );
+    const missed = deliver(false, `echo '[{"eventId":"a:1"}]'`);
+    expect(missed.text).toContain("x: nothing from this place in 60 seconds");
+    expect(missed.text).toContain("went on");
+    expect(notes(missed.directory)).toEqual([
+      { fact: "queue", label: "not_delivered", rows: [{ eventId: "a:1" }] },
+    ]);
+    // Without the database, the next places still count.
+    expect(deliver(false, "return 1").text).toContain("went on");
+    const arrived = deliver(true, "echo '[]'");
+    expect(arrived.text).toContain("went on");
+    expect(arrived.calls.join("\n")).not.toContain("/fact");
+  });
   it("does not call it offline while Android still has a network", () => {
     const { status, text } = run("wait_for x 2 is_offline; echo went on", {
       adb: 'echo "Active default network: 101"',
