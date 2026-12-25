@@ -35,6 +35,7 @@ export function fixture({ withMatrix = true } = {}) {
     inputEpoch: 1,
     pendingInput: false,
     resourceScopeId: "scope",
+    lineBindingId: "line-rebook-1",
     activeConfirmationId: null as string | null,
   };
   const scope = {
@@ -258,6 +259,14 @@ export function fixture({ withMatrix = true } = {}) {
             status: p.status,
           })),
       );
+    } else if (sql.includes("FROM voice.line_binding")) {
+      return rows({
+        line_binding_id: String(v[0] ?? "line-rebook-1"),
+        dnis: "0255501001",
+        brand_id: scope.brandId,
+      });
+    } else if (sql.includes("FROM admin.feature_flags")) {
+      return sql.includes("ANY($1") ? rows() : rows({ enabled: false });
     } else if (
       !/FROM voice\.(session|resource_scope)|INTO voice\.(draft_revision|booking_audit_intent)|FROM crm\.phase1_call_sessions/.test(
         sql,

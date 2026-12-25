@@ -36,14 +36,51 @@ This runbook defines operational triage, containment, escalation, and remediatio
 - **Triage & Response Steps**:
   1. Check Ops Console `/callcenter` and query for recent active or error call sessions with the reported `brand_id` and `language`.
   2. Inspect the audit log for idempotency key collision or booking command mismatch.
-  3. Activate scope kill switch if errors continue on the affected route profile version:
+  3. Activate the emergency kill switch using the real governance control-plane endpoint (`VoiceGovernanceController`, requires authenticated `@RequireRealms("platform", "ops")` operator identity):
+     - **Supported runtime-enforced scopes only**: `global`, `brand`, and `line` (`lineBindingId` or `dnis`).
+     - **`profile` and `language` scopes are NOT supported** (writes return `400 VOICE_KILL_SWITCH_SCOPE_NOT_RUNTIME_ENFORCED`). Current workaround when an issue affects a specific route profile or language: stop the affected `brand`, `line` (`lineBindingId` or `dnis`), or `global` scope, then pin/publish a fixed route profile version before clearing the stop.
+     - **Activate kill switch** (`active: true`):
+
+       ```bash
+       # Global stop (stops new admissions and new autonomous create_booking / change_booking / execute_policy_refund / rebook step-1 confirmations)
+       curl -X POST "<API_BASE_URL>/admin/voice/governance/kill-switches" \
+         -H "Authorization: Bearer <PLATFORM_OR_OPS_TOKEN>" \
+         -H "Content-Type: application/json" \
+         -d '{"scope": "global", "active": true, "reason": "Duplicate booking alert triggered"}'
+
+       # Brand stop
+       curl -X POST "<API_BASE_URL>/admin/voice/governance/kill-switches" \
+         -H "Authorization: Bearer <PLATFORM_OR_OPS_TOKEN>" \
+         -H "Content-Type: application/json" \
+         -d '{"scope": "brand", "scopeId": "<brand_id>", "active": true, "reason": "Duplicate booking alert on brand"}'
+
+       # Line stop (accepts either lineBindingId UUID or DNIS number)
+       curl -X POST "<API_BASE_URL>/admin/voice/governance/kill-switches" \
+         -H "Authorization: Bearer <PLATFORM_OR_OPS_TOKEN>" \
+         -H "Content-Type: application/json" \
+         -d '{"scope": "line", "scopeId": "<lineBindingId_or_dnis>", "active": true, "reason": "Duplicate booking alert on line"}'
+       ```
+
+     - **Effects while active (authoritative in PostgreSQL `admin.feature_flags`, read with `FOR SHARE` across all instances)**:
+       - Blocked (`CAPABILITY_UNAVAILABLE` with human-handoff/callback guidance): `create_booking`, `change_booking`, `execute_policy_refund`, and rebook step 1 (`cancel_booking` for vehicle replacement). If kill switch engages between rebook step 1 (cancelled) and step 2 (replacement create), step 2 does NOT create a new order and persists a queryable `failed` record + follow-up event for human operators.
+       - Still allowed: plain `cancel_booking`, `schedule_callback`, `create_customer_case`, `append_customer_case`, `submit_refund_review`, replay of already-committed receipts, and completion of already-accepted pending commands by `VoiceCommandRunnerService`.
+       - Fail-closed: if kill-switch state or `voice.line_binding` DNIS cannot be read, all guarded autonomous commits are rejected.
+
+  4. **Verify activation / list active kill switches**:
      ```bash
-     curl -X POST http://localhost:3000/api/callcenter/voice/policy/kill-switch \
-       -H "Content-Type: application/json" \
-       -d '{"scope": "profile", "id": "<route_profile_version>", "reason": "Duplicate booking alert triggered"}'
+     curl -X GET "<API_BASE_URL>/admin/voice/governance/kill-switches" \
+       -H "Authorization: Bearer <PLATFORM_OR_OPS_TOKEN>"
      ```
-  4. Verify that subsequent inbound calls on this route profile fall back safely to human queue.
-  5. Identify duplicate orders in dispatch and cancel unconfirmed duplicate dispatch jobs.
+     Confirm the target `flagKey` (`voice.admissionStopped`, `voice.killSwitch.brand.<brand_id>`, or `voice.killSwitch.line.<lineBindingId_or_dnis>`) reports `"active": true`, and verify that subsequent inbound calls / autonomous confirmations fall back to human transfer or callback guidance.
+  5. **Deactivate (rollback) kill switch** (`active: false`) — takes effect immediately across all instances without restart:
+     ```bash
+     curl -X POST "<API_BASE_URL>/admin/voice/governance/kill-switches" \
+       -H "Authorization: Bearer <PLATFORM_OR_OPS_TOKEN>" \
+       -H "Content-Type: application/json" \
+       -d '{"scope": "brand", "scopeId": "<brand_id>", "active": false, "reason": "Incident mitigated; resuming autonomous booking"}'
+     ```
+     Re-run `GET /admin/voice/governance/kill-switches` to verify `"active": false`, then run a canary/verification check before declaring recovery.
+  6. Identify duplicate orders in dispatch and cancel unconfirmed duplicate dispatch jobs.
 
 ---
 
