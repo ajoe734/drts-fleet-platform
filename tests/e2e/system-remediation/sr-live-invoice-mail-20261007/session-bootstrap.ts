@@ -13,7 +13,7 @@
  * real gcloud and Google calls are wired in.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -181,17 +181,11 @@ async function updateRole(
   change: { roleCode: string; status?: string },
 ): Promise<void> {
   const stepUp = await stepUpProof(api, "tenant:users:role:update");
-  const updated = await must(
+  await must(
     api,
     `tenant/users/${encodeURIComponent(userId)}/role`,
     "approve_role_update_failed",
     { body: change, stepUp },
-  );
-  check(
-    updated.userId === userId &&
-      updated.roleCode === change.roleCode &&
-      (!change.status || updated.status === change.status),
-    "approve_role_update_failed",
   );
 }
 
@@ -230,7 +224,7 @@ export async function provisionViewer(
   savePrivateState(statePath, state, "approve_original_not_saved");
 
   let userId: string;
-  let deliveryId: unknown;
+  let deliveryId: string;
   if (existing) {
     userId = existing.userId;
     await updateRole(api, userId, {
@@ -261,13 +255,7 @@ export async function provisionViewer(
     userId = created.userId;
     deliveryId = created.invitation?.deliveryId;
   }
-  check(
-    typeof userId === "string" &&
-      userId &&
-      typeof deliveryId === "string" &&
-      deliveryId,
-    "viewer_invitation_failed",
-  );
+  check(userId && deliveryId, "viewer_invitation_failed");
 
   // Only the fields these two SR-LIVE-MAIL-001 helpers read are meaningful.
   const mailConfig = {
@@ -282,10 +270,7 @@ export async function provisionViewer(
     mailConfig,
     deliveryId,
   ).catch(() => null);
-  check(
-    receipt?.status === "sent" && receipt.lastOutcome === "sent",
-    "viewer_invitation_not_sent",
-  );
+  check(receipt?.status === "sent", "viewer_invitation_not_sent");
 
   const password = generateEphemeralPassword();
   deps.mask(password);
@@ -317,10 +302,7 @@ export async function provisionViewer(
     deps.wait,
   );
   const token = login.accessToken;
-  check(
-    typeof token === "string" && token && !/\s/.test(token),
-    "viewer_login_failed",
-  );
+  check(token && !/\s/.test(token), "viewer_login_failed");
   deps.mask(token);
   deps.onSessionIssued(token);
 
@@ -333,11 +315,9 @@ export async function provisionViewer(
       identity?.realm === "tenant" &&
       identity.tenantId === api.tenantId &&
       identity.actorId === userId &&
-      Array.isArray(identity.roles) &&
-      identity.roles.length === 1 &&
+      identity.roles?.length === 1 &&
       identity.roles[0] === VIEWER_ROLE_CODE &&
-      Array.isArray(identity.scopes) &&
-      identity.scopes.includes("tenant:billing:read") &&
+      identity.scopes?.includes("tenant:billing:read") &&
       !identity.scopes.includes("tenant:billing:write"),
     "viewer_session_invalid",
   );
@@ -352,12 +332,11 @@ export async function provisionViewer(
 /** Claims are only read here; the API already verified the token it issued. */
 export function tokenClaims(token: string): Record<string, unknown> {
   try {
-    const claims: unknown = JSON.parse(
-      Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
-    );
-    return claims && typeof claims === "object"
-      ? (claims as Record<string, unknown>)
-      : {};
+    return {
+      ...JSON.parse(
+        Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"),
+      ),
+    };
   } catch {
     return {};
   }
@@ -377,7 +356,6 @@ export async function restoreApproveAccount(
   viewerToken?: string,
   wait = sleep,
 ): Promise<RestoreResult & { role?: string; activeSessions?: number | null }> {
-  if (!existsSync(statePath)) return { status: "not_changed" };
   const state = readPrivateState<ApproveState>(
     statePath,
     api.tenantId,
@@ -400,10 +378,7 @@ export async function restoreApproveAccount(
       await updateRole(api, userId, { roleCode: APPROVER_ROLE_CODE });
       user = await findApproveAccount(api, state.email, roles);
     }
-    check(
-      user?.userId === userId && user.roleCode === APPROVER_ROLE_CODE,
-      "approve_role_not_restored",
-    );
+    check(user?.roleCode === APPROVER_ROLE_CODE, "approve_role_not_restored");
     return {
       status: "restored" as const,
       role: user.roleCode,

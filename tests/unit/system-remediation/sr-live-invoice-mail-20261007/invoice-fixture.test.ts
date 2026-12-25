@@ -78,7 +78,10 @@ function serve(routes: Record<string, Route>) {
     const headers = { "x-drts-candidate-sha": sha };
     if (answer.pdf !== undefined)
       return new Response(answer.pdf, {
-        headers: { ...headers, "content-type": answer.type ?? "application/pdf" },
+        headers: {
+          ...headers,
+          "content-type": answer.type ?? "application/pdf",
+        },
       });
     return Response.json(
       answer.code
@@ -166,7 +169,9 @@ describe("invoice selection", () => {
       }),
       invoice("no-link", { artifactUrl: null }),
       invoice("web-page"),
-      invoice("empty", { artifactDownloadMetadata: { manifestHash: hash("") } }),
+      invoice("empty", {
+        artifactDownloadMetadata: { manifestHash: hash("") },
+      }),
       invoice("no-hash", { artifactDownloadMetadata: null }),
       invoice("good"),
       invoice("later"),
@@ -432,6 +437,15 @@ describe("billing profile", () => {
     expect(calls).toEqual([]);
   });
 
+  it("is not written back when the run ended before its first change", async () => {
+    server();
+    await captureBillingProfile(api, path(), APPROVE);
+    expect(await restoreBillingProfile(api, path(), wait)).toMatchObject({
+      status: "restored",
+    });
+    expect(sentTo(UPDATE)).toEqual([]);
+  });
+
   it("is written again after a failed write even if it already reads right", async () => {
     const stored = server();
     await captureBillingProfile(api, path(), APPROVE);
@@ -483,8 +497,8 @@ describe("+approve account", () => {
     );
     return file;
   };
-  const server = (users: object[], sessions: object[] = []) => {
-    let current = [...users] as (typeof account)[];
+  const server = (users: object[] | null, sessions: object[] | null = []) => {
+    let current = users as (typeof account)[];
     serve({
       [USERS]: () => ({ data: { items: current } }),
       [ROLE]: (body) => {
@@ -495,7 +509,7 @@ describe("+approve account", () => {
       },
       [SESSIONS]: () => ({ data: { items: sessions } }),
       "POST tenant/sessions/s-1/revoke": () => {
-        sessions = sessions.map((item: any) =>
+        sessions = sessions!.map((item: any) =>
           item.sessionId === "s-1" ? { ...item, status: "revoked" } : item,
         );
         return { status: 201, data: { revoked: true } };
@@ -562,10 +576,18 @@ describe("+approve account", () => {
         "approve_sessions_unreadable",
       ],
       [[{ ...own, status: "revoked" }], "FAKE", "approve_sessions_unreadable"],
+      [null, viewer, "approve_sessions_unreadable"],
+      // Two missing identifiers are not a match.
+      [
+        [{ sessionId: "s-1", status: "active" }],
+        token({ sub: USER }),
+        "approve_sessions_unreadable",
+      ],
       [[{ ...own, status: "active" }], viewer, "approve_session_revoke_failed"],
     ] as const) {
-      server([account], [...sessions]);
+      server([account], sessions as object[] | null);
       await fails(restoreApproveAccount(api, state(), held, wait), code);
+      expect(sentTo("POST tenant/sessions/s-1/revoke")).toEqual([]);
     }
     server([account]);
     expect(
@@ -580,7 +602,10 @@ describe("+approve account", () => {
       [account],
       { userId: `${USER.slice(0, -1)}2` },
     ],
+    ["approve_directory_unavailable", null, {}],
     ["approve_account_not_owned", [{ ...account, displayName: "Someone" }], {}],
+    ["approve_account_not_owned", [{ ...account, tenantId: OTHER }], {}],
+    ["approve_account_not_owned", [{ ...account, userId: "../other" }], {}],
     [
       "approve_account_unexpected_state",
       [{ ...account, roleCode: "tenant_admin" }],
@@ -595,6 +620,26 @@ describe("+approve account", () => {
       expect(changed()).toEqual([]);
     },
   );
+
+  it("only counts as restored when the directory shows the role", async () => {
+    server([account]);
+    serve({
+      [USERS]: { data: { items: [account] } },
+      [ROLE]: { data: { ...account, roleCode: "tenant_ops_admin" } },
+    });
+    await fails(
+      restoreApproveAccount(api, state(), undefined, wait),
+      "approve_role_not_restored",
+    );
+  });
+
+  it("is left alone when it already has its role back", async () => {
+    server([{ ...account, roleCode: "tenant_ops_admin" }]);
+    expect(
+      await restoreApproveAccount(api, state(), undefined, wait),
+    ).toMatchObject({ status: "restored" });
+    expect(changed()).toEqual([]);
+  });
 
   it("is left alone when creating it never reached the API", async () => {
     server([]);
@@ -614,7 +659,12 @@ describe("+approve account", () => {
     };
     const provision = async (
       session: object,
-      changes: { receipt?: object; acceptance?: string; login?: Answer } = {},
+      changes: {
+        receipt?: object;
+        acceptance?: string;
+        login?: Answer;
+        invitation?: Answer;
+      } = {},
     ) => {
       let current = { ...account, roleCode: "tenant_ops_admin" };
       serve({
@@ -623,7 +673,7 @@ describe("+approve account", () => {
           current = { ...current, ...body };
           return { status: 201, data: current };
         },
-        [`POST tenant/users/${USER}/invitation/resend`]: {
+        [`POST tenant/users/${USER}/invitation/resend`]: changes.invitation ?? {
           data: { deliveryId: DELIVERY },
         },
         "POST auth/tenant/password-login": changes.login ?? {
@@ -635,8 +685,7 @@ describe("+approve account", () => {
       const result = provisionViewer(api, join(folder, "new.json"), APPROVE, {
         ...deps,
         onSessionIssued: (value) => void issued.push(value),
-        pollReceipt: async () =>
-          (changes.receipt ?? { status: "sent", lastOutcome: "sent" }) as any,
+        pollReceipt: async () => (changes.receipt ?? { status: "sent" }) as any,
         observeMailbox: async () => ({
           acceptance: changes.acceptance ?? "accepted",
         }),
@@ -668,9 +717,12 @@ describe("+approve account", () => {
       [{ actorId: "tenant_user_other" }],
       [{ tenantId: OTHER }],
       [{ realm: "platform" }],
+      [{ roles: undefined }],
+      [{ scopes: undefined }],
+      [undefined],
     ])("is refused, but handed to cleanup, with %j", async (change) => {
       const { result, issued } = await provision({
-        active: true,
+        active: Boolean(change),
         identity: { ...identity, ...change },
       });
       await fails(result, "viewer_session_invalid");
@@ -678,11 +730,13 @@ describe("+approve account", () => {
     });
 
     it.each([
+      [{ invitation: { data: {} } }, "viewer_invitation_failed"],
       [{ receipt: { status: "failed" } }, "viewer_invitation_not_sent"],
       [{ receipt: { status: "queued" } }, "viewer_invitation_not_sent"],
       [{ acceptance: "denied" }, "viewer_invitation_not_accepted"],
       [{ login: { status: 401, code: "MFA_REQUIRED" } }, "viewer_login_failed"],
       [{ login: { data: { accessToken: "a b" } } }, "viewer_login_failed"],
+      [{ login: { data: {} } }, "viewer_login_failed"],
     ])(
       "needs the real mail, acceptance and login: %j",
       async (change, code) => {

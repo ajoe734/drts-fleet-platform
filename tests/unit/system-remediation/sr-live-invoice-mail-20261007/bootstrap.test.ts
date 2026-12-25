@@ -517,10 +517,14 @@ describe("live invoice mail preparation and cleanup", () => {
     ).toEqual([]);
   });
 
-  const assertions = () => {
-    let count = 0;
-    return { next: async () => `FAKE-ASSERTION-${++count}` };
-  };
+  let assertionsLeft = Infinity;
+  const assertions = () => ({
+    next: async () => {
+      if (assertionsLeft-- <= 0) throw new Error("FAKE-FEDERATED expired");
+      return `FAKE-ASSERTION-${assertionsLeft}`;
+    },
+  });
+  afterEach(() => void (assertionsLeft = Infinity));
   const wait = async () => {};
   const mailbox = {
     accepts: true,
@@ -801,6 +805,14 @@ describe("live invoice mail preparation and cleanup", () => {
       },
     );
 
+    it.each([
+      [0, "primary-session"],
+      [1, "second-tenant-session"],
+    ])("when no identity can be asserted after %i", async (count, session) => {
+      assertionsLeft = count;
+      await fails(`${session}/assertion-mint`, "stage_failed");
+    });
+
     it("when three assertions in a row were already used, but not after two", async () => {
       api.replays = 3;
       await fails("primary-session/token-exchange", "stage_failed");
@@ -957,6 +969,38 @@ describe("live invoice mail preparation and cleanup", () => {
         success: false,
         approve_account: { status: "failed" },
       });
+    });
+
+    it.each([
+      ["missing", (): void => void api.users.splice(0)],
+      [
+        "replaced",
+        () => {
+          api.users.splice(0);
+          api.addUser({});
+        },
+      ],
+    ])(
+      "and fails the run when the account it found was %s",
+      async (code, change) => {
+        api.addUser({});
+        await bootstrap();
+        change();
+        await expect(teardown()).rejects.toThrow(
+          `restore:approve_account=approve_account_${code}`,
+        );
+      },
+    );
+
+    it("and fails the run when the original account state is gone", async () => {
+      storeProfile();
+      await bootstrap();
+      await changeProfile();
+      rmSync(privateStatePath(env, "approve-account"));
+      await expect(teardown()).rejects.toThrow(
+        "restore:approve_account=approve_original_unreadable",
+      );
+      expect(api.profile.stored).toEqual(ORIGINAL_PROFILE);
     });
 
     it("and fails the run when no cleanup session can be opened", async () => {

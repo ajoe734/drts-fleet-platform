@@ -227,9 +227,7 @@ async function listInvoices(
   );
   check(Array.isArray(items), `${scope}_invoice_list_unavailable`);
   check(
-    items.every(
-      (item) => item?.tenantId === api.tenantId && item.invoiceId,
-    ),
+    items.every((item) => item?.tenantId === api.tenantId && item.invoiceId),
     `${scope}_invoice_list_not_tenant_scoped`,
   );
   return items;
