@@ -4458,7 +4458,7 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
     }
   }
 
-  it("evaluates matrix:platform-admin-audit-chain via the shared verifier (pending when observed operations are empty even with same-SHA bundle, fail on cross-SHA/stale-window, and records actual viewer/exporter ops on formal main() run)", async () => {
+  describe("evaluates matrix:platform-admin-audit-chain via the shared verifier (pending when observed operations are empty even with same-SHA bundle, fail on cross-SHA/stale-window, and records actual viewer/exporter ops on formal main() run)", () => {
     const failedChecks = (res: {
       serialized: { checks: Array<Record<string, unknown>> };
     }) =>
@@ -4466,240 +4466,248 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
         .filter((c) => c.status === "fail")
         .map((c) => c.check);
 
-    const withoutEvidence = await replayLocaleWithAuditBundle(null);
-    expect(failedChecks(withoutEvidence)).toEqual([
-      "viewer:locale-normal-ui-login",
-      "exporter:locale-normal-ui-login",
-      "matrix:route-state-receipt-completeness",
-    ]);
-    expect(withoutEvidence.auditCheck).toMatchObject({
-      check: "matrix:platform-admin-audit-chain",
-      status: "pending",
-      reason: "no-observed-operations-to-correlate",
+    it("stays pending without an evidence bundle, and only the two role logins and the receipt completeness gate fail", async () => {
+      const withoutEvidence = await replayLocaleWithAuditBundle(null);
+      expect(failedChecks(withoutEvidence)).toEqual([
+        "viewer:locale-normal-ui-login",
+        "exporter:locale-normal-ui-login",
+        "matrix:route-state-receipt-completeness",
+      ]);
+      expect(withoutEvidence.auditCheck).toMatchObject({
+        check: "matrix:platform-admin-audit-chain",
+        status: "pending",
+        reason: "no-observed-operations-to-correlate",
+      });
     });
 
-    const crossVersion = await replayLocaleWithAuditBundle({
-      window: {
-        startedAt: "2026-11-20T04:00:00.000Z",
-        finishedAt: "2026-11-20T04:01:00.000Z",
-      },
-      roleBindings: {
-        viewer: {
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          principalId: "p-viewer",
-          membershipId: "m-viewer",
-          sessionId: "s-viewer",
-          roles: ["agency_viewer"],
-        },
-      },
-      operations: [
-        {
-          operationKey: "viewer:export_create",
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          action: "export_create",
-          resourceType: "trip_record_export",
-          expectedOutcome: "denied",
-          expectedReasonCode: "AUTH_SCOPE_DENIED",
-          denialLayer: "guard",
-          expectedResourceId: null,
-          expectedFilter: {},
-          httpStatus: 403,
-          requestId: "req-locale-cross",
-          requestIdProvenance: "confirmed-x-request-id",
-          observedAt: "2026-11-20T04:00:10.000Z",
-        },
-      ],
-      auditEvidence: {
-        runtimeSha: "0".repeat(40),
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-        records: [],
-      },
-      persistenceEvidence: {
-        runtimeSha: "__HEAD_SHA__",
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-        jobs: [],
-      },
-    });
-    expect(crossVersion.caughtError?.message).toBe("probe-has-failed-checks");
-    expect(failedChecks(crossVersion)).toContain(
-      "matrix:platform-admin-audit-chain",
-    );
-    expect(crossVersion.auditCheck).toMatchObject({
-      check: "matrix:platform-admin-audit-chain",
-      status: "fail",
-      reason: "audit-evidence-runtime-sha-mismatch",
-    });
-
-    // When both logins fail (operations: []), an old same-SHA bundle from
-    // 11/20 MUST NOT grant pass (fails on stale window when window is given,
-    // or stays pending when no window mismatch exists).
-    const staleSameShaBundle = await replayLocaleWithAuditBundle({
-      window: {
-        startedAt: "2026-11-20T04:00:00.000Z",
-        finishedAt: "2026-11-20T04:01:00.000Z",
-      },
-      roleBindings: {
-        viewer: {
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          principalId: "p-viewer",
-          membershipId: "m-viewer",
-          sessionId: "s-viewer",
-          roles: ["agency_viewer"],
-        },
-        exporter: {
-          role: "exporter",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          principalId: "p-exporter",
-          membershipId: "m-exporter",
-          sessionId: "s-exporter",
-          roles: ["agency_exporter"],
-        },
-      },
-      operations: [
-        {
-          operationKey: "viewer:export_create",
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          action: "export_create",
-          resourceType: "trip_record_export",
-          expectedOutcome: "denied",
-          expectedReasonCode: "AUTH_SCOPE_DENIED",
-          denialLayer: "guard",
-          expectedResourceId: null,
-          expectedFilter: {},
-          httpStatus: 403,
-          requestId: "req-locale-viewer-create",
-          requestIdProvenance: "confirmed-x-request-id",
-          observedAt: "2026-11-20T04:00:10.000Z",
-        },
-      ],
-      auditEvidence: {
-        runtimeSha: "__HEAD_SHA__",
-        definitionSha: "__HEAD_SHA__",
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+    it("fails when the evidence bundle comes from another runtime SHA", async () => {
+      const crossVersion = await replayLocaleWithAuditBundle({
         window: {
           startedAt: "2026-11-20T04:00:00.000Z",
           finishedAt: "2026-11-20T04:01:00.000Z",
         },
-        records: [
+        roleBindings: {
+          viewer: {
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principalId: "p-viewer",
+            membershipId: "m-viewer",
+            sessionId: "s-viewer",
+            roles: ["agency_viewer"],
+          },
+        },
+        operations: [
           {
-            access_id: "acc-locale-1",
-            occurred_at: "2026-11-20T04:00:10.500Z",
-            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-            principal_id: "p-viewer",
-            membership_id: "m-viewer",
-            session_id: "s-viewer",
+            operationKey: "viewer:export_create",
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
             action: "export_create",
-            resource_type: "trip_record_export",
-            route_key: "agency:trip-records:export:POST",
-            resource_id: null,
-            filter: {},
-            row_count: null,
-            total_count: null,
-            outcome: "denied",
-            reason_code: "AUTH_SCOPE_DENIED",
-            export_manifest_hash: null,
-            request_id: "req-locale-viewer-create",
-            source_ip_prefix: "198.51.100.0/24",
-            user_agent_hash: `sha256:${"0".repeat(64)}`,
+            resourceType: "trip_record_export",
+            expectedOutcome: "denied",
+            expectedReasonCode: "AUTH_SCOPE_DENIED",
+            denialLayer: "guard",
+            expectedResourceId: null,
+            expectedFilter: {},
+            httpStatus: 403,
+            requestId: "req-locale-cross",
+            requestIdProvenance: "confirmed-x-request-id",
+            observedAt: "2026-11-20T04:00:10.000Z",
           },
         ],
-      },
-      persistenceEvidence: {
-        runtimeSha: "__HEAD_SHA__",
-        definitionSha: "__HEAD_SHA__",
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-        jobs: [],
-      },
-    });
-    expect(staleSameShaBundle.auditCheck).toMatchObject({
-      check: "matrix:platform-admin-audit-chain",
-      status: "fail",
-      reason: "audit-window-does-not-cover-probe",
-      correlatedOperationCount: 0,
+        auditEvidence: {
+          runtimeSha: "0".repeat(40),
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          records: [],
+        },
+        persistenceEvidence: {
+          runtimeSha: "__HEAD_SHA__",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          jobs: [],
+        },
+      });
+      expect(crossVersion.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(failedChecks(crossVersion)).toContain(
+        "matrix:platform-admin-audit-chain",
+      );
+      expect(crossVersion.auditCheck).toMatchObject({
+        check: "matrix:platform-admin-audit-chain",
+        status: "fail",
+        reason: "audit-evidence-runtime-sha-mismatch",
+      });
     });
 
-    const emptyObservedSameSha = await replayLocaleWithAuditBundle({
-      window: {
-        startedAt: "2026-11-20T04:00:00.000Z",
-        finishedAt: "2026-11-20T04:01:00.000Z",
-      },
-      roleBindings: {
-        viewer: {
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          principalId: "p-viewer",
-          membershipId: "m-viewer",
-          sessionId: "s-viewer",
-          roles: ["agency_viewer"],
+    it("fails when a same-SHA bundle has a stale audit window and both logins failed", async () => {
+      // When both logins fail (operations: []), an old same-SHA bundle from
+      // 11/20 MUST NOT grant pass (fails on stale window when window is given,
+      // or stays pending when no window mismatch exists).
+      const staleSameShaBundle = await replayLocaleWithAuditBundle({
+        window: {
+          startedAt: "2026-11-20T04:00:00.000Z",
+          finishedAt: "2026-11-20T04:01:00.000Z",
         },
-      },
-      operations: [
-        {
-          operationKey: "viewer:export_create",
-          role: "viewer",
-          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-          action: "export_create",
-          resourceType: "trip_record_export",
-          expectedOutcome: "denied",
-          expectedReasonCode: "AUTH_SCOPE_DENIED",
-          denialLayer: "guard",
-          expectedResourceId: null,
-          expectedFilter: {},
-          httpStatus: 403,
-          requestId: "req-locale-viewer-create",
-          requestIdProvenance: "confirmed-x-request-id",
-          observedAt: "2026-11-20T04:00:10.000Z",
+        roleBindings: {
+          viewer: {
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principalId: "p-viewer",
+            membershipId: "m-viewer",
+            sessionId: "s-viewer",
+            roles: ["agency_viewer"],
+          },
+          exporter: {
+            role: "exporter",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principalId: "p-exporter",
+            membershipId: "m-exporter",
+            sessionId: "s-exporter",
+            roles: ["agency_exporter"],
+          },
         },
-      ],
-      auditEvidence: {
-        runtimeSha: "__HEAD_SHA__",
-        definitionSha: "__HEAD_SHA__",
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-        records: [
+        operations: [
           {
-            access_id: "acc-locale-1",
-            occurred_at: "2026-11-20T04:00:10.500Z",
-            agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-            principal_id: "p-viewer",
-            membership_id: "m-viewer",
-            session_id: "s-viewer",
+            operationKey: "viewer:export_create",
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
             action: "export_create",
-            resource_type: "trip_record_export",
-            route_key: "agency:trip-records:export:POST",
-            resource_id: null,
-            filter: {},
-            row_count: null,
-            total_count: null,
-            outcome: "denied",
-            reason_code: "AUTH_SCOPE_DENIED",
-            export_manifest_hash: null,
-            request_id: "req-locale-viewer-create",
-            source_ip_prefix: "198.51.100.0/24",
-            user_agent_hash: `sha256:${"0".repeat(64)}`,
+            resourceType: "trip_record_export",
+            expectedOutcome: "denied",
+            expectedReasonCode: "AUTH_SCOPE_DENIED",
+            denialLayer: "guard",
+            expectedResourceId: null,
+            expectedFilter: {},
+            httpStatus: 403,
+            requestId: "req-locale-viewer-create",
+            requestIdProvenance: "confirmed-x-request-id",
+            observedAt: "2026-11-20T04:00:10.000Z",
           },
         ],
-      },
-      persistenceEvidence: {
-        runtimeSha: "__HEAD_SHA__",
-        definitionSha: "__HEAD_SHA__",
-        agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
-        jobs: [],
-      },
+        auditEvidence: {
+          runtimeSha: "__HEAD_SHA__",
+          definitionSha: "__HEAD_SHA__",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          window: {
+            startedAt: "2026-11-20T04:00:00.000Z",
+            finishedAt: "2026-11-20T04:01:00.000Z",
+          },
+          records: [
+            {
+              access_id: "acc-locale-1",
+              occurred_at: "2026-11-20T04:00:10.500Z",
+              agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+              principal_id: "p-viewer",
+              membership_id: "m-viewer",
+              session_id: "s-viewer",
+              action: "export_create",
+              resource_type: "trip_record_export",
+              route_key: "agency:trip-records:export:POST",
+              resource_id: null,
+              filter: {},
+              row_count: null,
+              total_count: null,
+              outcome: "denied",
+              reason_code: "AUTH_SCOPE_DENIED",
+              export_manifest_hash: null,
+              request_id: "req-locale-viewer-create",
+              source_ip_prefix: "198.51.100.0/24",
+              user_agent_hash: `sha256:${"0".repeat(64)}`,
+            },
+          ],
+        },
+        persistenceEvidence: {
+          runtimeSha: "__HEAD_SHA__",
+          definitionSha: "__HEAD_SHA__",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          jobs: [],
+        },
+      });
+      expect(staleSameShaBundle.auditCheck).toMatchObject({
+        check: "matrix:platform-admin-audit-chain",
+        status: "fail",
+        reason: "audit-window-does-not-cover-probe",
+        correlatedOperationCount: 0,
+      });
     });
-    expect(emptyObservedSameSha.auditCheck).toMatchObject({
-      check: "matrix:platform-admin-audit-chain",
-      status: "pending",
-      reason: "no-observed-operations-to-correlate",
-      correlatedOperationCount: 0,
-      totalOperationCount: 0,
+
+    it("stays pending with a same-SHA bundle when no operation was observed", async () => {
+      const emptyObservedSameSha = await replayLocaleWithAuditBundle({
+        window: {
+          startedAt: "2026-11-20T04:00:00.000Z",
+          finishedAt: "2026-11-20T04:01:00.000Z",
+        },
+        roleBindings: {
+          viewer: {
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            principalId: "p-viewer",
+            membershipId: "m-viewer",
+            sessionId: "s-viewer",
+            roles: ["agency_viewer"],
+          },
+        },
+        operations: [
+          {
+            operationKey: "viewer:export_create",
+            role: "viewer",
+            agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+            action: "export_create",
+            resourceType: "trip_record_export",
+            expectedOutcome: "denied",
+            expectedReasonCode: "AUTH_SCOPE_DENIED",
+            denialLayer: "guard",
+            expectedResourceId: null,
+            expectedFilter: {},
+            httpStatus: 403,
+            requestId: "req-locale-viewer-create",
+            requestIdProvenance: "confirmed-x-request-id",
+            observedAt: "2026-11-20T04:00:10.000Z",
+          },
+        ],
+        auditEvidence: {
+          runtimeSha: "__HEAD_SHA__",
+          definitionSha: "__HEAD_SHA__",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          records: [
+            {
+              access_id: "acc-locale-1",
+              occurred_at: "2026-11-20T04:00:10.500Z",
+              agency_id: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+              principal_id: "p-viewer",
+              membership_id: "m-viewer",
+              session_id: "s-viewer",
+              action: "export_create",
+              resource_type: "trip_record_export",
+              route_key: "agency:trip-records:export:POST",
+              resource_id: null,
+              filter: {},
+              row_count: null,
+              total_count: null,
+              outcome: "denied",
+              reason_code: "AUTH_SCOPE_DENIED",
+              export_manifest_hash: null,
+              request_id: "req-locale-viewer-create",
+              source_ip_prefix: "198.51.100.0/24",
+              user_agent_hash: `sha256:${"0".repeat(64)}`,
+            },
+          ],
+        },
+        persistenceEvidence: {
+          runtimeSha: "__HEAD_SHA__",
+          definitionSha: "__HEAD_SHA__",
+          agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+          jobs: [],
+        },
+      });
+      expect(emptyObservedSameSha.auditCheck).toMatchObject({
+        check: "matrix:platform-admin-audit-chain",
+        status: "pending",
+        reason: "no-observed-operations-to-correlate",
+        correlatedOperationCount: 0,
+        totalOperationCount: 0,
+      });
     });
   });
 
-  it("collects actual viewer forbidden and exporter 201 zero-count + 400 error operations through formal shared-dev-locale.mjs main() without fabricating reasons", async () => {
+  describe("collects actual viewer forbidden and exporter 201 zero-count + 400 error operations through formal shared-dev-locale.mjs main() without fabricating reasons", () => {
     const runFullLocaleOps = async (withSameShaAuditBundle: boolean) => {
       const originalCwd = process.cwd();
       const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
@@ -5284,47 +5292,53 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       }
     };
 
-    const withoutBundle = await runFullLocaleOps(false);
-    expect(withoutBundle).toBeDefined();
-    expect(withoutBundle.status).toBe("pending");
-    expect(withoutBundle.reason).toBe(
-      "platform-admin-audit-evidence-not-provided",
-    );
-    expect(withoutBundle.totalOperationCount).toBe(6);
-    expect(withoutBundle.correlatedOperationCount).toBe(0);
-    expect(
-      (withoutBundle.operationResults as Array<Record<string, unknown>>).map(
-        (op) => op.operationKey,
-      ),
-    ).toEqual([
-      "viewer:tripExports-forbidden:zh",
-      "viewer:tripExports-forbidden:en",
-      "exporter:tripExports-empty:zh",
-      "exporter:tripExports-error:zh",
-      "exporter:tripExports-empty:en",
-      "exporter:tripExports-error:en",
-    ]);
+    it("reports the audit evidence as not provided when no bundle is given", async () => {
+      const withoutBundle = await runFullLocaleOps(false);
+      expect(withoutBundle).toBeDefined();
+      expect(withoutBundle.status).toBe("pending");
+      expect(withoutBundle.reason).toBe(
+        "platform-admin-audit-evidence-not-provided",
+      );
+      expect(withoutBundle.totalOperationCount).toBe(6);
+      expect(withoutBundle.correlatedOperationCount).toBe(0);
+      expect(
+        (withoutBundle.operationResults as Array<Record<string, unknown>>).map(
+          (op) => op.operationKey,
+        ),
+      ).toEqual([
+        "viewer:tripExports-forbidden:zh",
+        "viewer:tripExports-forbidden:en",
+        "exporter:tripExports-empty:zh",
+        "exporter:tripExports-error:zh",
+        "exporter:tripExports-empty:en",
+        "exporter:tripExports-error:en",
+      ]);
+    });
 
-    const withUnforwardedBundle = await runFullLocaleOps(true);
-    expect(withUnforwardedBundle).toBeDefined();
-    expect(withUnforwardedBundle.status).toBe("pending");
-    expect(withUnforwardedBundle.reason).toBe(
-      "correlatable-request-id-missing",
-    );
-    expect(withUnforwardedBundle.totalOperationCount).toBe(6);
-    expect(withUnforwardedBundle.correlatedOperationCount).toBe(0);
-    expect(
-      (
-        withUnforwardedBundle.operationResults as Array<Record<string, unknown>>
-      ).map((op) => op.operationKey),
-    ).toEqual([
-      "viewer:tripExports-forbidden:zh",
-      "viewer:tripExports-forbidden:en",
-      "exporter:tripExports-empty:zh",
-      "exporter:tripExports-error:zh",
-      "exporter:tripExports-empty:en",
-      "exporter:tripExports-error:en",
-    ]);
+    it("reports the request id as missing when a same-SHA bundle is given", async () => {
+      const withUnforwardedBundle = await runFullLocaleOps(true);
+      expect(withUnforwardedBundle).toBeDefined();
+      expect(withUnforwardedBundle.status).toBe("pending");
+      expect(withUnforwardedBundle.reason).toBe(
+        "correlatable-request-id-missing",
+      );
+      expect(withUnforwardedBundle.totalOperationCount).toBe(6);
+      expect(withUnforwardedBundle.correlatedOperationCount).toBe(0);
+      expect(
+        (
+          withUnforwardedBundle.operationResults as Array<
+            Record<string, unknown>
+          >
+        ).map((op) => op.operationKey),
+      ).toEqual([
+        "viewer:tripExports-forbidden:zh",
+        "viewer:tripExports-forbidden:en",
+        "exporter:tripExports-empty:zh",
+        "exporter:tripExports-error:zh",
+        "exporter:tripExports-empty:en",
+        "exporter:tripExports-error:en",
+      ]);
+    });
   });
 
   const runDirectForbidden = async (
@@ -5778,117 +5792,133 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
     }
   };
 
-  it("Round-2 Finding 5: verifyViewerTripExportsForbidden and shared-dev-locale.mjs main() reject BFF CSRF_TOKEN_INVALID and keep missing-code 403 pending", async () => {
-    const apiDenied = await runDirectForbidden({
-      error: { code: "AUTH_SCOPE_DENIED" },
-    });
-    expect(apiDenied).toMatchObject({
-      status: "verified",
-      httpStatus: 403,
-      errorCode: "AUTH_SCOPE_DENIED",
-    });
+  describe("Round-2 Finding 5: verifyViewerTripExportsForbidden and shared-dev-locale.mjs main() reject BFF CSRF_TOKEN_INVALID and keep missing-code 403 pending", () => {
+    it("verifyViewerTripExportsForbidden classifies all three refusals", async () => {
+      const apiDenied = await runDirectForbidden({
+        error: { code: "AUTH_SCOPE_DENIED" },
+      });
+      expect(apiDenied).toMatchObject({
+        status: "verified",
+        httpStatus: 403,
+        errorCode: "AUTH_SCOPE_DENIED",
+      });
 
-    const csrfDenied = await runDirectForbidden({
-      error: "CSRF_TOKEN_INVALID",
-    });
-    expect(csrfDenied).toMatchObject({
-      status: "fail",
-      reason: "bff-proxy-denial-not-api-scope-refusal",
-      httpStatus: 403,
-      errorCode: "CSRF_TOKEN_INVALID",
-    });
-
-    const missingCodeDenied = await runDirectForbidden({});
-    expect(missingCodeDenied).toMatchObject({
-      status: "pending",
-      reason: "viewer-refusal-error-code-missing",
-      httpStatus: 403,
-      errorCode: null,
-    });
-
-    const csrfMain = await runMainWithViewerPreviewPayload({
-      error: "CSRF_TOKEN_INVALID",
-    });
-    expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
-    expect(csrfMain.serialized.status).toBe("fail");
-    const csrfCheck = csrfMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-    );
-    expect(csrfCheck).toMatchObject({
-      status: "fail",
-      reason: "bff-proxy-denial-not-api-scope-refusal",
-      errorCode: "CSRF_TOKEN_INVALID",
-    });
-    const csrfRouteState = csrfMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-    );
-    expect(csrfRouteState?.status).toBe("fail");
-
-    const missingCodeMain = await runMainWithViewerPreviewPayload({});
-    const missingCheck = missingCodeMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-    );
-    expect(missingCheck).toMatchObject({
-      status: "pending",
-      reason: "viewer-refusal-error-code-missing",
-      errorCode: null,
-    });
-    const missingRouteState = missingCodeMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-    );
-    expect(missingRouteState?.status).toBe("pending");
-
-    const scopeDeniedMain = await runMainWithViewerPreviewPayload({
-      error: { code: "AUTH_SCOPE_DENIED" },
-    });
-    const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-    );
-    expect(scopeDeniedCheck).toMatchObject({
-      status: "pass",
-      errorCode: "AUTH_SCOPE_DENIED",
-    });
-    const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-    );
-    expect(scopeDeniedRouteState?.status).toBe("pass");
-  });
-
-  it("Round-3 Finding 2: never echoes unknown or email-like error codes into verifyViewerTripExportsForbidden or locale.json", async () => {
-    for (const payload of [
-      { error: "SYNTHETIC_MARKER@example.invalid" },
-      { error: { code: "SYNTHETIC_MARKER@example.invalid" } },
-    ]) {
-      const direct = await runDirectForbidden(payload);
-      expect(direct).toMatchObject({
+      const csrfDenied = await runDirectForbidden({
+        error: "CSRF_TOKEN_INVALID",
+      });
+      expect(csrfDenied).toMatchObject({
         status: "fail",
-        reason: "unexpected-viewer-refusal-error-code",
+        reason: "bff-proxy-denial-not-api-scope-refusal",
+        httpStatus: 403,
+        errorCode: "CSRF_TOKEN_INVALID",
+      });
+
+      const missingCodeDenied = await runDirectForbidden({});
+      expect(missingCodeDenied).toMatchObject({
+        status: "pending",
+        reason: "viewer-refusal-error-code-missing",
         httpStatus: 403,
         errorCode: null,
       });
-      expect(findSensitiveReceiptLeaks(direct)).toEqual([]);
-      expect(JSON.stringify(direct)).not.toContain(
-        "SYNTHETIC_MARKER@example.invalid",
-      );
+    });
 
-      const mainRun = await runMainWithViewerPreviewPayload(payload);
-      expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
-      expect(mainRun.serialized.status).toBe("fail");
-      const checkEntry = mainRun.serialized.checks.find(
+    it("main() fails on BFF CSRF_TOKEN_INVALID", async () => {
+      const csrfMain = await runMainWithViewerPreviewPayload({
+        error: "CSRF_TOKEN_INVALID",
+      });
+      expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(csrfMain.serialized.status).toBe("fail");
+      const csrfCheck = csrfMain.serialized.checks.find(
         (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
       );
-      expect(checkEntry).toMatchObject({
+      expect(csrfCheck).toMatchObject({
         status: "fail",
-        reason: "unexpected-viewer-refusal-error-code",
+        reason: "bff-proxy-denial-not-api-scope-refusal",
+        errorCode: "CSRF_TOKEN_INVALID",
+      });
+      const csrfRouteState = csrfMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+      );
+      expect(csrfRouteState?.status).toBe("fail");
+    });
+
+    it("main() keeps a 403 without an error code pending", async () => {
+      const missingCodeMain = await runMainWithViewerPreviewPayload({});
+      const missingCheck = missingCodeMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+      );
+      expect(missingCheck).toMatchObject({
+        status: "pending",
+        reason: "viewer-refusal-error-code-missing",
         errorCode: null,
       });
-      expect(findSensitiveReceiptLeaks(checkEntry)).toEqual([]);
-      expect(hasSensitiveStringPattern(mainRun.serialized)).toBe(false);
-      expect(JSON.stringify(mainRun.serialized)).not.toContain(
-        "SYNTHETIC_MARKER@example.invalid",
+      const missingRouteState = missingCodeMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
       );
-    }
+      expect(missingRouteState?.status).toBe("pending");
+    });
+
+    it("main() passes on API AUTH_SCOPE_DENIED", async () => {
+      const scopeDeniedMain = await runMainWithViewerPreviewPayload({
+        error: { code: "AUTH_SCOPE_DENIED" },
+      });
+      const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+      );
+      expect(scopeDeniedCheck).toMatchObject({
+        status: "pass",
+        errorCode: "AUTH_SCOPE_DENIED",
+      });
+      const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+      );
+      expect(scopeDeniedRouteState?.status).toBe("pass");
+    });
   });
+
+  describe.each([
+    { shape: "flat", payload: { error: "SYNTHETIC_MARKER@example.invalid" } },
+    {
+      shape: "nested",
+      payload: { error: { code: "SYNTHETIC_MARKER@example.invalid" } },
+    },
+  ])(
+    "Round-3 Finding 2: never echoes unknown or email-like error codes into verifyViewerTripExportsForbidden or locale.json ($shape error code)",
+    ({ payload }) => {
+      it("verifyViewerTripExportsForbidden", async () => {
+        const direct = await runDirectForbidden(payload);
+        expect(direct).toMatchObject({
+          status: "fail",
+          reason: "unexpected-viewer-refusal-error-code",
+          httpStatus: 403,
+          errorCode: null,
+        });
+        expect(findSensitiveReceiptLeaks(direct)).toEqual([]);
+        expect(JSON.stringify(direct)).not.toContain(
+          "SYNTHETIC_MARKER@example.invalid",
+        );
+      });
+
+      it("main() and locale.json", async () => {
+        const mainRun = await runMainWithViewerPreviewPayload(payload);
+        expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+        expect(mainRun.serialized.status).toBe("fail");
+        const checkEntry = mainRun.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+        );
+        expect(checkEntry).toMatchObject({
+          status: "fail",
+          reason: "unexpected-viewer-refusal-error-code",
+          errorCode: null,
+        });
+        expect(findSensitiveReceiptLeaks(checkEntry)).toEqual([]);
+        expect(hasSensitiveStringPattern(mainRun.serialized)).toBe(false);
+        expect(JSON.stringify(mainRun.serialized)).not.toContain(
+          "SYNTHETIC_MARKER@example.invalid",
+        );
+      });
+    },
+  );
 
   it("Round-4 Finding 4: rejects contradictory 403 viewer refusal responses that also contain data in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
     const contradictoryPayload = {
