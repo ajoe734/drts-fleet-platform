@@ -186,6 +186,11 @@ case "$last" in
     address=10.0.2.2
     if [[ "$name" == "\${OUTSIDE:-}" ]]; then address=203.0.113.9; fi
     if [[ "$name" == "\${UNKNOWN:-}" ]]; then echo "ping: unknown host $name"; exit 2; fi
+    # The first answers after a start, before Android is connected.
+    if [[ "$(cat "${work}/pings" 2>/dev/null | wc -l)" -lt "\${NOT_CONNECTED_FOR:-0}" ]]; then
+      echo "$name" >> "${work}/pings"
+      echo "connect: Network is unreachable"; exit 2
+    fi
     echo "PING $name ($address) 56(84) bytes of data."
     exit 1 ;;
   "nc "*" 443")
@@ -228,8 +233,35 @@ esac`,
     };
     const name = HOSTS.cardSdk!;
     refuses({ UNKNOWN: name }, `${name} resolves to nothing instead`);
+    refuses({ UNKNOWN: name }, `(ping: unknown host ${name})`);
     refuses({ SILENT: name }, `${name} does not answer over HTTPS`);
     refuses({ APPS_DO_NOT_SEE_IT: "1" }, "do not get the host names");
+  });
+
+  it("waits until the emulator is connected before it asks for a name", () => {
+    const env = { NOT_CONNECTED_FOR: "2" };
+    // Asked too early, a name in the hosts file has no address either.
+    expect(run("check_host_names", env).text).toContain(
+      "resolves to nothing instead of this runner (connect: Network is unreachable)",
+    );
+    rmSync(path.join(work, "pings"));
+    const wait = `wait_for "the emulator's network"`;
+    const { status, text } = run(
+      `${wait} 5 is_connected && check_host_names`,
+      env,
+    );
+    expect(text).toContain("Every host name answers from this runner.");
+    expect(status).toBe(0);
+    rmSync(path.join(work, "pings"));
+    expect(run(`${wait} 1 is_connected`, env).text).toContain(
+      "the emulator's network did not become ready",
+    );
+    // The start itself waits, before anything asks for a name.
+    expect(
+      readFileSync(path.join(ROOT, ANDROID, "run-emulator.sh"), "utf8"),
+    ).toMatch(
+      /is_root\n +wait_for "the emulator's network" 60 is_connected\n\}/,
+    );
   });
 
   it("does not build when a server without this run's certificate answers", () => {

@@ -139,6 +139,11 @@ start_services() {
 
 is_booted() { [[ "$(adb shell getprop sys.boot_completed)" == 1 ]]; }
 is_root() { [[ "$(adb shell id -u)" == 0 ]]; }
+# `ping` names the address first; whether it gets a reply does not matter.
+ping_in_emulator() { adb shell "ping -c 1 -w 1 $1 2>&1" || true; }
+# Android may report its start before it is connected. `ping` then names no
+# address, not even for a name in the hosts file.
+is_connected() { [[ "$(ping_in_emulator "$RUNNER_ADDRESS")" == "PING "* ]]; }
 
 start_emulator() {
   [[ -n "$SDK" ]] || fail "ANDROID_HOME is not set"
@@ -165,6 +170,7 @@ start_emulator() {
   wait_for "the emulator" 300 is_booted || { tail -n 30 "$OUT/emulator.log"; return 1; }
   adb root
   wait_for "root in the emulator" 60 is_root
+  wait_for "the emulator's network" 60 is_connected
 }
 
 # Everything a person would tap away the first time is settled here, before any
@@ -275,15 +281,14 @@ check_host_names() {
     cmp \$seen/security/cacerts/$(cat "$WORK/app-ca-name") $PHONE_FILES/app-ca.pem" ||
     fail "apps in the emulator do not get the host names or the certificate" || return 1
 
-  local names name address
+  local names name answer address
   names="$(node "$SERVICE" hosts)"
   [[ -n "$names" ]] || fail "there is no host name to check" || return 1
   for name in $names; do
-    # `ping` names the address first; whether it gets a reply does not matter.
-    address="$(adb shell "ping -c 1 -w 1 $name 2>&1" |
-      sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' || true)"
+    answer="$(ping_in_emulator "$name")"
+    address="$(sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' <<< "$answer")"
     [[ "$address" == "$RUNNER_ADDRESS" ]] ||
-      fail "$name resolves to ${address:-nothing} instead of this runner" || return 1
+      fail "$name resolves to ${address:-nothing} instead of this runner (${answer%%$'\n'*})" || return 1
   done
   # Connect only now that no name leads anywhere else.
   for name in $names; do
