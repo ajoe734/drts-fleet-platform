@@ -6536,6 +6536,7 @@ export class OwnedMobilityService
         [
           "cancelled",
           "completed",
+          "proof_pending",
           "driver_accepted",
           "enroute_pickup",
           "arrived_pickup",
@@ -6826,6 +6827,7 @@ export class OwnedMobilityService
         },
       );
     }
+    this.assertOrderOpenForRedispatch(order);
     const latestAssignment = this.dispatchAssignments.find(
       (assignment) =>
         assignment.orderId === orderId &&
@@ -6934,6 +6936,22 @@ export class OwnedMobilityService
     return this.dispatchOrder(orderId, { mode: "auto" }, requestId);
   }
 
+  /**
+   * The hold table lets a released reservation re-enter the queue, so it no
+   * longer stops a closed order by accident. `proof_pending` is a finished
+   * trip that only lacks its proof.
+   */
+  private assertOrderOpenForRedispatch(order: OwnedOrderRecord) {
+    if (["cancelled", "completed", "proof_pending"].includes(order.status)) {
+      throw new ApiRequestError(
+        HttpStatus.CONFLICT,
+        "ORDER_NOT_READY_FOR_DISPATCH",
+        "Order cannot be redispatched.",
+        { orderId: order.orderId, status: order.status },
+      );
+    }
+  }
+
   private async redispatchOrderDurably(
     orderId: string,
     command: RedispatchOrderCommand,
@@ -6959,13 +6977,7 @@ export class OwnedMobilityService
           "Exception-hold orders require resolution before redispatch.",
         );
       }
-      if (["cancelled", "completed"].includes(order.status)) {
-        throw new ApiRequestError(
-          HttpStatus.CONFLICT,
-          "ORDER_NOT_READY_FOR_DISPATCH",
-          "Order cannot be redispatched.",
-        );
-      }
+      this.assertOrderOpenForRedispatch(order);
       if (
         command.expectedAssignmentVersion != null &&
         current.assignmentVersion > command.expectedAssignmentVersion

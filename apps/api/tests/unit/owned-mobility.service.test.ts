@@ -6981,8 +6981,11 @@ describe("Queue-entry policy and dispatch semantics contracts", () => {
     }
   });
 
-  it("prevents transitions from terminal states", () => {
-    expect(RESERVATION_HOLD_VALID_TRANSITIONS.released).toHaveLength(0);
+  it("takes a released hold back only for the two no-supply outcomes", () => {
+    expect(RESERVATION_HOLD_VALID_TRANSITIONS.released).toEqual([
+      "redispatch_queue",
+      "exception_hold",
+    ]);
   });
 
   it("defines all exception hold reason codes", () => {
