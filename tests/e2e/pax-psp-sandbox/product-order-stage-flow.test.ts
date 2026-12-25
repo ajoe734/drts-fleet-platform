@@ -4,6 +4,7 @@
  * and service-level bind -> 3DS callback -> capture -> receipt -> refund ->
  * unbind lifecycle.
  */
+import { randomInt, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1384,6 +1385,12 @@ class SimulatedEcpay {
   readonly requests: string[] = [];
   readonly charged = new Map<string, string>();
   readonly returned = new Set<string>();
+  /** Unique as at ECPay: the product cancels each binding trade only once. */
+  readonly bindingTrade = {
+    MerchantTradeNo: `SIMBIND${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+    TradeNo: `2612${String(randomInt(1e11, 1e12))}`,
+  };
+  readonly bindCardId = `SIM_BIND_CARD_${randomUUID()}`;
   private readonly removedCards = new Set<string>();
 
   constructor(
@@ -1426,7 +1433,7 @@ class SimulatedEcpay {
     if (pathname.endsWith("/Merchant/CreateBindCard"))
       return {
         ...success,
-        OrderInfo: { MerchantTradeNo: "SIMBIND20261225A" },
+        OrderInfo: { MerchantTradeNo: this.bindingTrade.MerchantTradeNo },
         ThreeDInfo: {
           ThreeDURL: "https://cc-stage.ecpay.com.tw/ThreeD/Verify?token=sim3ds",
         },
@@ -1438,7 +1445,7 @@ class SimulatedEcpay {
         this.behaviour.chargesRemovedCards !== true
       )
         return { RtnCode: 10100252, RtnMsg: "交易失敗" };
-      const tradeNo = `26122500${String(1_000_000 + this.charged.size)}`;
+      const tradeNo = `2612${String(randomInt(1e11, 1e12))}`;
       this.charged.set(merchantTradeNo, tradeNo);
       return {
         ...success,
@@ -1484,36 +1491,32 @@ class SimulatedEcpay {
     }
     return null;
   }
-}
 
-/** The signed form body ECPay's 3DS page posts to OrderResultURL. */
-function signedOrderResult(merchantMemberId: string, bindCardId: string) {
-  return new URLSearchParams({
-    ResultData: JSON.stringify(
-      buildSignedEcpayEnvelope({
-        RtnCode: 1,
-        RtnMsg: "綁定成功",
-        MerchantID: TEST_MERCHANT_ID,
-        MerchantMemberID: merchantMemberId,
-        BindCardID: bindCardId,
-        CardInfo: {
-          Card4No: "2222",
-          Card6No: "431195",
-          CardValidYY: "29",
-          CardValidMM: "12",
-        },
-        OrderInfo: {
-          MerchantTradeNo: "SIMBIND20261225A",
-          TradeNo: "2612250000999988",
-          TotalAmount: 5,
-        },
-      }),
-    ),
-  }).toString();
+  /** The signed form body ECPay's 3DS page posts to OrderResultURL. */
+  signedOrderResult(merchantMemberId: string): string {
+    return new URLSearchParams({
+      ResultData: JSON.stringify(
+        buildSignedEcpayEnvelope({
+          RtnCode: 1,
+          RtnMsg: "綁定成功",
+          MerchantID: TEST_MERCHANT_ID,
+          MerchantMemberID: merchantMemberId,
+          BindCardID: this.bindCardId,
+          CardInfo: {
+            Card4No: "2222",
+            Card6No: "431195",
+            CardValidYY: "29",
+            CardValidMM: "12",
+          },
+          OrderInfo: { ...this.bindingTrade, TotalAmount: 5 },
+        }),
+      ),
+    }).toString();
+  }
 }
 
 /** Steps 01 to 06 without a browser; everything after them is the real flow. */
-async function rehearseBinding(flow: StageFlow, bindCardId: string) {
+async function rehearseBinding(flow: StageFlow, ecpay: SimulatedEcpay) {
   const { ctx, facts, recorder } = flow;
   const headers = {
     authorization: `Bearer ${ctx.accessToken}`,
@@ -1539,7 +1542,7 @@ async function rehearseBinding(flow: StageFlow, bindCardId: string) {
   await recorder.step("06_three_d_verification", async (outcome) => {
     facts.threeDPerformed = true;
     await forwardOrderResult(flow, outcome, {
-      body: signedOrderResult(flow.merchantMemberId, bindCardId),
+      body: ecpay.signedOrderResult(flow.merchantMemberId),
       method: "POST",
       url: "https://ride-dev.smarttransport.tw/api/passenger-app/payment-methods/ecpay/order-result",
     });
@@ -1560,7 +1563,7 @@ async function rehearseScenario(
     network: ecpay.transport,
   });
   const result = await runStageScenario(flow, scenario, () =>
-    rehearseBinding(flow, `SIM_BIND_CARD_${flow.ctx.passengerId.slice(-12)}`),
+    rehearseBinding(flow, ecpay),
   );
   return { ...result, flow };
 }
@@ -1587,6 +1590,7 @@ function recordedCall(
     durationMs: 900,
     httpStatus: 200,
     transCode: 1,
+    transMsg: "Success",
     responseVerified: true,
     rtnCode: 1,
     rtnMsg: "Success!",
@@ -1617,6 +1621,7 @@ function validReceipt(scenario: StageScenario): StageScenarioReceipt {
       recordedCall(step, CAPTURE_PATH, {
         httpStatus: null,
         transCode: null,
+        transMsg: null,
         responseVerified: false,
         rtnCode: null,
         rtnMsg: null,
@@ -1795,7 +1800,8 @@ describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
       expect(() =>
         stageRunSettingsFromEnv({ ...SCENARIO_ENV, PSP_SANDBOX: value }),
       ).toThrow("refusing_non_sandbox_psp");
-    const { PSP_SANDBOX: _omitted, ...withoutSandbox } = SCENARIO_ENV;
+    const withoutSandbox: NodeJS.ProcessEnv = { ...SCENARIO_ENV };
+    delete withoutSandbox.PSP_SANDBOX;
     expect(() => stageRunSettingsFromEnv(withoutSandbox)).toThrow(
       "refusing_non_sandbox_psp",
     );
@@ -1963,7 +1969,7 @@ describe("SR-LIVE-FINANCE-001-DEV-4 Stage scenarios without ECPay", () => {
   });
 
   it.each(STAGE_SCENARIOS)(
-    "%s: a complete receipt passes, and the finance evaluator raises only the known gap",
+    "%s: a complete receipt passes every check and carries no identifier",
     (scenario) => {
       const receipt = validReceipt(scenario);
       expect(evaluateStageScenario(receipt)).toEqual([]);

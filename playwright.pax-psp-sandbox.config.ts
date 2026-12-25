@@ -4,6 +4,8 @@ import path from "node:path";
 /**
  * PAX-PSP-SANDBOX-EVIDENCE-20261101 & PAX-PRODUCT-ORDER-ECPAY-STAGE-20261123:
  * real ECPay Stage bind/3DS/product-order/capture/ledger/refund/unbind evidence.
+ * SR-LIVE-FINANCE-001-DEV-4 adds the timeout, duplicate-callback and declined
+ * scenarios, which run after the success flow in the same worker.
  *
  * Executed only by .github/workflows/psp-sandbox-acceptance.yml on a
  * GitHub-hosted runner. No webServer: the spec starts its own minimal

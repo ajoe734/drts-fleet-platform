@@ -837,9 +837,10 @@ export interface ScenarioCleanupRecord {
  * `PaymentScenarioReceipt` in sr-live-finance-001/evidence.ts, so the evaluator
  * can read it without any value being derived afterwards.
  *
- * `calls` holds only what the product sent. Calls the test itself made (removing
- * the card before a declined capture, voiding an unread charge) are kept apart
- * in `testInitiatedCalls`.
+ * `calls` holds what the product sent, plus the fallback card removal of step 10,
+ * which that step marks as `fallbackDirectUnbind`. The test's own calls that
+ * shape or undo a scenario (removing the card before a declined capture, voiding
+ * a charge the product never found) are kept apart in `testInitiatedCalls`.
  */
 export interface StageScenarioReceipt {
   schema: typeof EVIDENCE_SCHEMA;
@@ -1350,10 +1351,10 @@ export function renderScenarioSummaryMarkdown(
       );
   }
   lines.push("", "## Steps", "", ...stepTable(receipt.steps));
-  lines.push("", "## ECPay calls made by the product", "");
+  lines.push("", "## ECPay calls", "");
   lines.push(...callTable(receipt.calls));
   if (receipt.testInitiatedCalls.length > 0) {
-    lines.push("", "## ECPay calls made by the test itself", "");
+    lines.push("", "## ECPay calls the test made to set up or undo", "");
     lines.push(...callTable(receipt.testInitiatedCalls));
   }
   return `${lines.join("\n")}\n`;

@@ -1943,7 +1943,7 @@ export async function refundCapturedRide(flow: StageFlow): Promise<void> {
 
 /** Step 10: removes the card through the product, or directly if it cannot. */
 export async function unbindStageCard(flow: StageFlow): Promise<void> {
-  const { ctx, directProvider, expect, facts, recorder } = flow;
+  const { ctx, expect, facts, provider, recorder } = flow;
   await recorder.step("10_unbind_stage_card", async (outcome) => {
     if (facts.paymentMethodId) {
       const deleteResp = await ctx.requestJson<{
@@ -1985,7 +1985,7 @@ export async function unbindStageCard(flow: StageFlow): Promise<void> {
     }
 
     if (!facts.unbound && facts.bindCardId) {
-      facts.unbound = await directProvider.unbind(facts.bindCardId, {
+      facts.unbound = await provider.unbind(facts.bindCardId, {
         passengerId: ctx.passengerId,
       });
       outcome.fallbackDirectUnbind = facts.unbound;
