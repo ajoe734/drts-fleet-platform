@@ -1809,6 +1809,13 @@ test("only a successful decision arriving after caller speech can bind to this p
     undefined,
   );
   assert.equal(observed.role, "worker");
+  // It looks up a confirm whose reply was lost. Nobody answered anything.
+  const lookup = { ...main, providerCallId: "receipt_unit" };
+  assert.equal(
+    await observe({ decision: "unclear", context: lookup }),
+    undefined,
+  );
+  assert.equal(observed.role, "worker");
   for (const bad of [
     { replaced: true },
     { spoken: false },

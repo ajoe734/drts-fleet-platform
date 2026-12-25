@@ -367,11 +367,12 @@ export function projectLocationDiagnostics(
   };
 }
 
-// Calls the worker makes itself when the model cannot take the call further.
-// Their ids are fixed prefixes in native-voice-route.ts. Provider ids start
-// with a connection number, isolated judgments with "confirmation_".
+// Calls the worker makes itself when the model cannot take the call further,
+// or to look up a confirm whose reply was lost. Their ids are fixed prefixes in
+// native-voice-route.ts. Provider ids start with a connection number, isolated
+// judgments with "confirmation_".
 function workerCall(context) {
-  return /^(handoff_answer|handoff_readback|handoff_silence|provider_lost|readback_withdrawn)_/.exec(
+  return /^(handoff_answer|handoff_readback|handoff_silence|provider_lost|readback_withdrawn|receipt)_/.exec(
     context?.providerCallId,
   )?.[1];
 }
