@@ -2014,12 +2014,17 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
 
 def candidate_ci_status(
     observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
+    failed_attempts: set[str] | None = None,
 ) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
 
     `waiting_on`, when given, collects every check and workflow run that keeps
     the candidate from success, so the caller names exactly what this function
     waited for instead of judging the rows a second time.
+
+    `failed_attempts`, when given, collects "run id:attempt" for every failure
+    behind a "failure" result. A rerun keeps the run id, so the id alone cannot
+    tell a new failure from the previous one.
 
     `preferred_url`: the caller's own already-recorded `ci_run_url` for this
     exact candidate head, if any. When the candidate still resolves to
@@ -2197,6 +2202,9 @@ def candidate_ci_status(
     if waiting_on is not None:
         # Finished runs without a single check row are still missing evidence.
         waiting_on.extend(waiting or ([] if checks else workflow_runs))
+    if failed_attempts is not None:
+        failed_attempts.update(
+            f"{run_id}:{(runs_by_id.get(run_id) or {}).get('run_attempt')}" for run_id in failures)
     if failures:
         # The board stores one run. Never attribute an unlinked failure or
         # failures from distinct workflows to an arbitrary visible job.
@@ -2453,6 +2461,73 @@ def _retry_has_local_work(
         return True
 
 
+# Covers more than two gaps between syncs (about 210 s each on 2026-12-25), so a
+# pending run keeps the owner waiting. After the last read that showed a pending
+# run, the owner waits at most this long.
+RETRY_CI_WAIT_STEP_SECONDS = 10 * 60
+# The slowest of 40 full CI runs on 2026-12-25 took 132 minutes.
+RETRY_CI_WAIT_LIMIT_SECONDS = 4 * 60 * 60
+
+
+def _follow_retry_ci(
+    config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], runtime_state: dict[str, Any],
+    attempt: dict[str, Any] | None, observation: dict[str, Any], failed_run_id: int,
+) -> bool:
+    """Move the owner's next dispatch to when the retried CI needs the owner.
+
+    The task returns to its route by itself once CI is green. Until then a
+    dispatch can only report that CI is pending, so a pending run extends the
+    wait of the owner's last progress `attempt`, up to a limit. A new failure
+    ends that wait at once. Anything else leaves the retry time as it is.
+    Only runtime state changes here, never the board.
+    """
+    waiting: list[dict[str, Any]] = []
+    failed: set[str] = set()
+    ci_status, _ = candidate_ci_status(observation, waiting_on=waiting, failed_attempts=failed)
+    if observation.get("workflowRunLookupFailed") or _has_active_worker(runtime_state, task["id"]):
+        return False
+    if ci_status == "failure":
+        known = entry.get("ci_failures_known")
+        if known is None:
+            # Sent back by a release that did not record the attempts yet.
+            known = [key for key in failed if key.startswith(f"{failed_run_id}:")]
+        entry["ci_failures_known"] = sorted(failed.union(known))
+        if failed.issubset(known):
+            return False
+        if attempt:
+            attempt.pop("redispatch_after", None)
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_retry_ci_failed",
+                "task_id": task["id"],
+                "message": (
+                    f"CI failed again for candidate {task['candidate_sha'][:12]}; "
+                    "the owner no longer waits for the retry time."
+                ),
+                "github_pr": observation["number"],
+                "github_runs": sorted(failed.difference(known)),
+            },
+        )
+        return True
+    if not attempt or not any(map(_is_inflight_workflow_run, waiting)):
+        return False
+    completed = _parse_iso(attempt.get("completed_at"))
+    resume = _parse_iso(attempt.get("redispatch_after"))
+    if not completed or not resume:
+        return False
+    poll = int((config.get("github_bus", {}) or {}).get("poll_interval_seconds", 30))
+    until = min(
+        _iso_now_dt() + timedelta(seconds=max(RETRY_CI_WAIT_STEP_SECONDS, 3 * poll)),
+        completed + timedelta(seconds=RETRY_CI_WAIT_LIMIT_SECONDS),
+    )
+    # Unpublished work stops the automatic return, so only the owner can go on.
+    if until <= resume or _retry_has_local_work(config, task, runtime_state):
+        return False
+    attempt["redispatch_after"] = until.isoformat().replace("+00:00", "Z")
+    return True
+
+
 def release_ui_e2e(
     config: dict[str, Any],
     entry: dict[str, Any],
@@ -2557,6 +2632,7 @@ def reconcile_candidate_lifecycle(
         return False
 
     changed = False
+    indexed = {row["id"]: row for row in status.get("tasks", []) if row.get("id")}
     for task in status.get("tasks", []):
         blocked = task.get("status") == "blocked"
         retry = runtime_state is not None and retained_ci_retry(status, task)
@@ -2645,6 +2721,9 @@ def reconcile_candidate_lifecycle(
             recovered, recovery_url = candidate_ci_recovery_observation_succeeded(
                 observation, failed_run_id=failed_run_id)
             if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
+                changed = _follow_retry_ci(
+                    config, entry, task, runtime_state, _last_owner_progress(runtime_state, task, indexed),
+                    observation, failed_run_id) or changed
                 continue
         if blocked and (
             head_sha != candidate_sha or observation.get("url") != task["pr_url"]
@@ -2866,8 +2945,10 @@ def reconcile_candidate_lifecycle(
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
         waiting_on: list[dict[str, Any]] = []
+        failed_attempts: set[str] = set()
         ci_status, ci_run_url = candidate_ci_status(
-            observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on)
+            observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on,
+            failed_attempts=failed_attempts)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
             # failure: leave the board's existing CI/merge fields untouched
@@ -3029,6 +3110,12 @@ def reconcile_candidate_lifecycle(
             actor="Supervisor",
             extra_env=env,
         )
+        if ci_status == "failure":
+            # This write sends the candidate to its owner, who then knows these.
+            entry["ci_failures_known"] = sorted(failed_attempts)
+        elif retry and (attempt := _last_owner_progress(runtime_state, task, indexed)):
+            # The wait is over. It must not hide a later failure of this candidate.
+            attempt.pop("redispatch_after", None)
         if running_stall:
             entry["candidate_stall_observation"] = {
                 "candidate_sha": candidate_sha,
@@ -4182,6 +4269,24 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _last_owner_progress(
+    runtime_state: dict[str, Any], task: dict[str, Any], indexed: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """The owner's latest attempt, if it reported progress and nothing material changed since."""
+    owner = str(task.get("owner") or "").lower()
+    attempts = [w for w in runtime_state.get("workers", {}).values() if w.get("task_id") == task.get("id")
+                and owner and str(w.get("agent_id") or "").lower() == owner]
+    if not attempts:
+        return None
+    attempt = max(attempts, key=lambda w: str(w.get("completed_at") or w.get("last_event_at") or ""))
+    metadata = (attempt.get("request_snapshot") or {}).get("metadata") or {}
+    if (attempt.get("status") != "completed" or attempt.get("terminal_outcome") != "progress"
+            or metadata.get("dispatch_role") != "owner"
+            or attempt.get("progress_fingerprint") != material_task_fingerprint(task, indexed)):
+        return None
+    return attempt
+
+
 def wake_progress_on_ci(runtime_state: dict[str, Any], status: dict[str, Any], repo: str) -> bool:
     """Expire only the last owner's progress delay. Never hand off from prose."""
     now = _iso_now_dt()
@@ -4194,16 +4299,8 @@ def wake_progress_on_ci(runtime_state: dict[str, Any], status: dict[str, Any], r
                 or task.get("candidate_sha") or task.get("external_gate") or task.get("waiting_for")
                 or task.get("non_dispatchable") or task.get("dispatch_hold_reason")):
             continue
-        owner = str(task.get("owner") or "").lower()
-        attempts = [w for w in workers.values() if w.get("task_id") == task.get("id")
-                    and owner and str(w.get("agent_id") or "").lower() == owner]
-        if not attempts:
-            continue
-        attempt = max(attempts, key=lambda w: str(w.get("completed_at") or w.get("last_event_at") or ""))
-        metadata = (attempt.get("request_snapshot") or {}).get("metadata") or {}
-        if (attempt.get("status") != "completed" or attempt.get("terminal_outcome") != "progress"
-                or metadata.get("dispatch_role") != "owner" or not attempt.get("task_branch")
-                or attempt.get("progress_fingerprint") != material_task_fingerprint(task, indexed)):
+        attempt = _last_owner_progress(runtime_state, task, indexed)
+        if not attempt or not attempt.get("task_branch"):
             continue
         end = _parse_iso(attempt.get("completed_at"))
         resume = _parse_iso(attempt.get("redispatch_after"))

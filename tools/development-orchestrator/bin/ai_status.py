@@ -1810,7 +1810,7 @@ def sync_all(state: dict[str, Any]) -> None:
     normalize_state_agents(state)
     validate_state(state)
     normalize_handoffs(state)
-    clear_finished_review_waits(state)
+    clear_finished_waits(state)
     recompute_agents(state)
     recompute_workload(state)
     state["updated_at"] = iso_now()
@@ -1864,21 +1864,32 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff["resolved_at"] = iso_now()
 
 
-def clear_finished_review_waits(state: dict[str, Any]) -> None:
+def has_hold_besides_wait(task: dict[str, Any]) -> bool:
+    return any(task.get(key) for key in ("external_gate", *REVIEW_HOLDS) if key != "waiting_for")
+
+
+def clear_finished_waits(state: dict[str, Any]) -> None:
     """Drop the wait a handoff has already settled.
 
     A blocker sets waiting_for and the owner's handoff resolves that blocker.
-    Left behind, the field reads as a live hold, so nobody is dispatched and
-    the reviewer is refused. Running on every write, this covers the handoff
-    itself and the cards earlier releases left in that state.
+    Left behind, the field reads as a live hold, so nobody is dispatched: not
+    the reviewer of the submitted candidate, and not the owner once CI failed
+    on that same candidate and sent it back. Running on every write, this
+    covers the handoff itself and the cards earlier releases left in either
+    state.
     """
     for task in state["tasks"]:
+        returned_by_ci = (
+            task.get("status") == "in_progress"
+            and task.get("ci_status") == "failure"
+            and task.get("ci_sha") == task.get("candidate_sha")
+        )
         if (
             task.get("waiting_for")
-            and task.get("status") == "review"
+            and (task.get("status") == "review" or returned_by_ci)
             and candidate_review_handoff_is_current(task)
             and not open_task_blockers(state.get("blockers"), task["id"])
-            and not any(task.get(key) for key in ("external_gate", *REVIEW_HOLDS) if key != "waiting_for")
+            and not has_hold_besides_wait(task)
         ):
             del task["waiting_for"]
 
@@ -2389,6 +2400,9 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
+    # The wait ends with the blockers it came from. Another hold keeps it.
+    if not has_hold_besides_wait(task):
+        task.pop("waiting_for", None)
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 

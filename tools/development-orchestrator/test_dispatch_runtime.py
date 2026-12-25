@@ -1698,7 +1698,10 @@ class ActiveWorkerDetectionTests(unittest.TestCase):
 
 
 class StaleReviewWaitDispatchTests(unittest.TestCase):
-    """A finished wait must not hide a submitted candidate from its reviewer.
+    """A finished wait must not hide a card from whoever works on it next.
+
+    That is the reviewer of a submitted candidate, and the owner once CI failed
+    or once they started again.
 
     Everything runs as separate processes against a temporary status root: the
     release wrapper writes the board, and the real dispatcher reads it and
@@ -1774,6 +1777,11 @@ for _ in range(2):
                           candidate_generation=f"generation-{task_id}", waiting_for="Claude")
         task["candidate_review_handoff"] = {key: task[key] for key in self.IDENTITY}
         return {**task, **fields}
+
+    def failed(self, task_id: str, **fields: object) -> dict:
+        """The same card after CI failed and sent it back to its owner."""
+        return self.submitted(task_id, **{"status": "in_progress", "ci_status": "failure", "ci_sha": self.sha,
+                                          "ci_run_url": "https://github.com/x/y/actions/runs/1", **fields})
 
     def cli(self, actor: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(self.TOOLS / "bin" / "ai-status.sh"), *args], cwd=self.root,
@@ -1851,3 +1859,82 @@ for _ in range(2):
         # The one finished wait proves that this write and these ticks do act.
         self.assertNotIn("waiting_for", self.task("RELEASED"))
         self.assertEqual(self.dispatch_two_ticks(), [("RELEASED", "claude", "review_ready_dispatch")])
+
+    def test_ci_failure_returns_a_waiting_candidate_to_its_owner_once(self) -> None:
+        self.write_board(self.submitted("T"))
+        before = self.task()
+        self.run_cli("Supervisor", "reconcile-candidate", "T", CANDIDATE_HEAD_SHA=self.sha,
+                     CANDIDATE_BRANCH="feature", CANDIDATE_CI_STATUS="failure")
+        after = self.task()
+        self.assertEqual((after["status"], after["ci_status"], after["ci_sha"]), ("in_progress", "failure", self.sha))
+        for key in (*self.IDENTITY, "candidate_review_handoff", "acceptance"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(
+            (after.get("waiting_for"), self.dispatch_two_ticks()),
+            (None, [("T", "claude2", "owned_in_progress_dispatch")]),
+        )
+
+    def test_first_write_releases_a_failed_card_the_old_release_left_waiting(self) -> None:
+        self.write_board(self.failed("T"), self.owned("OTHER", status="done"))
+        before = self.task()
+        # The dispatcher still honors waiting_for itself.
+        self.assertEqual(self.dispatch_two_ticks(), [])
+        self.assertEqual(self.task(), before)
+
+        # Nothing but the wait changes: same candidate, handoff, CI result, roles.
+        for _ in range(2):
+            self.run_cli("Supervisor", "note", "OTHER", "Unrelated status")
+            self.assertEqual(self.task(), {key: value for key, value in before.items() if key != "waiting_for"})
+        self.assertEqual(self.dispatch_two_ticks(), [("T", "claude2", "owned_in_progress_dispatch")])
+
+    def test_real_waits_on_failed_cards_survive_every_write_and_are_never_dispatched(self) -> None:
+        from control_plane.infra.review_source import HOLDS
+
+        stale = self.failed("STALE-HANDOFF")
+        stale["candidate_review_handoff"]["candidate_generation"] = "earlier"
+        held = [
+            self.failed("OPEN-BLOCKER"), self.failed("BLOCKED", status="blocked"), stale,
+            self.failed("INVALIDATED", candidate_review_handoff=None),
+            self.failed("OTHER-SHA", ci_sha="0" * 40), self.failed("NO-CI", ci_status=None, ci_sha=None),
+            *(self.failed(f"CI-{status}", ci_status=status)
+              for status in ("queued", "running", "success", "merge_conflict", "closed")),
+            *(self.failed(f"HOLD-{key}", **{key: True})
+              for key in ("external_gate", *HOLDS) if key != "waiting_for"),
+        ]
+        self.write_board(self.failed("RELEASED"), *held, blockers=({
+            "task_id": "OPEN-BLOCKER", "owner": "Claude2", "waiting_for": "Claude", "message": "Still open",
+            "status": "open", "kind": "general", "created_at": "2026-12-25T00:00:00Z"},))
+        for _ in range(2):
+            self.run_cli("Supervisor", "sync")
+            for task in held:
+                with self.subTest(task=task["id"]):
+                    self.assertEqual(self.task(task["id"]), task)
+        # The one finished wait proves that this write and these ticks do act.
+        self.assertNotIn("waiting_for", self.task("RELEASED"))
+        self.assertEqual(self.dispatch_two_ticks(), [("RELEASED", "claude2", "owned_in_progress_dispatch")])
+
+    def test_start_after_a_blocker_keeps_the_owner_dispatchable(self) -> None:
+        self.write_board(self.owned())
+        self.run_cli("Claude2", "blocker", "T", "Waiting for a decision", "Claude")
+        self.assertEqual((self.task()["status"], self.task()["waiting_for"]), ("blocked", "Claude"))
+        self.assertEqual(self.dispatch_two_ticks(), [])
+
+        self.run_cli("Claude2", "start", "T", "Decision received")
+        self.assertEqual(self.task()["status"], "in_progress")
+        self.assertEqual([row["status"] for row in self.read_board()["blockers"]], ["resolved"])
+        self.assertEqual(
+            (self.task().get("waiting_for"), self.dispatch_two_ticks()),
+            (None, [("T", "claude2", "owned_in_progress_dispatch")]),
+        )
+
+    def test_start_keeps_the_wait_of_a_card_under_another_hold(self) -> None:
+        from control_plane.infra.review_source import HOLDS
+
+        keys = [key for key in ("external_gate", *HOLDS) if key != "waiting_for"]
+        self.write_board(*(self.owned(key, status="blocked", waiting_for="Claude", **{key: True}) for key in keys))
+        for key in keys:
+            self.run_cli("Claude2", "start", key, "Looking again")
+            with self.subTest(hold=key):
+                self.assertEqual((self.task(key)["status"], self.task(key).get("waiting_for")),
+                                 ("in_progress", "Claude"))
+        self.assertEqual(self.dispatch_two_ticks(), [])
