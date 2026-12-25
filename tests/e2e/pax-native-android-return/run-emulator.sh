@@ -183,6 +183,8 @@ prepare_phone() {
   adb shell settings put global verifier_verify_adb_installs 0
   adb shell "echo 'chrome --disable-fre --no-default-browser-check' > /data/local/tmp/chrome-command-line &&
     chmod 644 /data/local/tmp/chrome-command-line"
+  # Chrome reads that file only when it starts, and Android may have started it.
+  adb shell am force-stop "$BROWSER_ID"
   adb shell pm grant "$BROWSER_ID" android.permission.POST_NOTIFICATIONS ||
     echo "This Chrome does not ask for permission to notify."
 

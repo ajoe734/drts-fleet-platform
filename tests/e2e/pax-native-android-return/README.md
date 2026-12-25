@@ -79,7 +79,8 @@ store, so a newer image needs a change in `trust_and_map`.
 
 ### Browser first start
 
-Chrome is told to skip its welcome screens (`--disable-fre`), and may show notifications, before any scenario.
+Chrome is told to skip its welcome screens (`--disable-fre`), and may show notifications, before any scenario. It reads
+that only when it starts, and Android may have started it already, so it is stopped once.
 `prepare_browser` then opens the return page and must see it; otherwise no scenario runs.
 
 ## Scenarios

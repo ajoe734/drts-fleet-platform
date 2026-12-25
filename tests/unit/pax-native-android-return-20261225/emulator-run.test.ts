@@ -264,6 +264,21 @@ esac`,
     );
   });
 
+  it("starts Chrome again after telling it to skip its welcome screens", () => {
+    stub(
+      "adb",
+      `echo "$*" >> "${work}/adb"
+if [[ "$*" == *resolve-activity* ]]; then echo com.android.chrome/.Main; fi`,
+    );
+    expect(run("prepare_phone")).toMatchObject({ status: 0 });
+    const log = readFileSync(path.join(work, "adb"), "utf8");
+    const written = log.indexOf("> /data/local/tmp/chrome-command-line");
+    expect(written).toBeGreaterThan(-1);
+    expect(
+      log.indexOf("shell am force-stop com.android.chrome"),
+    ).toBeGreaterThan(written);
+  });
+
   it("does not build when a server without this run's certificate answers", () => {
     const { status, text } = run("build_app", { ANOTHER: HOSTS.cardSdk! });
     expect(status).not.toBe(0);
