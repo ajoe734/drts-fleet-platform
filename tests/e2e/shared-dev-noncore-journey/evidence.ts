@@ -40,6 +40,8 @@ export type StopFacts = {
   apiCode?: string;
   missing?: string[];
   slot?: string;
+  /** Harness file and line; the page text of the error is never kept. */
+  at?: string;
 };
 
 /** The only error type whose text may reach a log or a file. */
@@ -56,6 +58,7 @@ export class JourneyStop extends Error {
         facts.status && `HTTP ${facts.status}`,
         facts.apiCode,
         facts.missing?.length && `missing=${facts.missing.join(",")}`,
+        facts.at && `at ${facts.at}`,
       ]
         .filter(Boolean)
         .join(" "),
@@ -83,9 +86,12 @@ export function safeStop(error: unknown, stage: string): JourneyStop {
   const pageCheck =
     name === "TimeoutError" ||
     /^(?:expect\(|Error: expect\(|locator\.|page\.|Timed out )/.test(text);
+  const at = (error instanceof Error ? (error.stack ?? "") : "").match(
+    /e2e\/shared-dev-noncore-journey\/([\w.-]+\.ts:\d+)/,
+  )?.[1];
   return new JourneyStop(
     pageCheck ? "PAGE_CHECK_FAILED" : "UNEXPECTED_FAILURE",
-    { stage },
+    { stage, ...(at ? { at } : {}) },
   );
 }
 

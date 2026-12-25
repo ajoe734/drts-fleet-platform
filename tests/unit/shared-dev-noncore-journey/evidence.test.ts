@@ -432,6 +432,14 @@ describe("secrets", () => {
     ] as const;
     for (const [error, code] of cases)
       expect(safeStop(error, "a stage").message).toBe(`${code} a stage`);
+    const placed = new Error("expect(locator) 0900000036");
+    placed.stack = `Error: 0900000036
+    at open (/w/node_modules/playwright/lib/page.js:1:2)
+    at step (/w/tests/e2e/shared-dev-noncore-journey/noncore-journey.spec.ts:1123:9)
+    at test (/w/tests/e2e/shared-dev-noncore-journey/noncore-journey.spec.ts:1500:3)`;
+    expect(safeStop(placed, "a stage").message).toBe(
+      "PAGE_CHECK_FAILED a stage at noncore-journey.spec.ts:1123",
+    );
     const own = new JourneyStop("CODE", { stage: "first" });
     expect(safeStop(own, "second")).toBe(own);
   });

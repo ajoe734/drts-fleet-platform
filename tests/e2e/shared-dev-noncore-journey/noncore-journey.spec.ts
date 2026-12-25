@@ -126,6 +126,36 @@ const required = (name: string) => {
   return value;
 };
 
+/**
+ * A page script can arrive after the load event. React then clears a field
+ * that was filled too early, and the browser keeps back the submit without a
+ * word. Wait until React holds every control; reading a page needs no such care.
+ */
+async function interactive(page: Page) {
+  await page.waitForFunction(
+    () =>
+      [...document.querySelectorAll("button, input, select, textarea")].every(
+        (control) =>
+          Object.keys(control).some((key) => key.startsWith("__reactProps$")),
+      ),
+    undefined,
+    { timeout: 30_000 },
+  );
+  // The fields get their final values just after that.
+  await page.waitForTimeout(250);
+}
+
+/** Fills fields until they keep the values, whatever the page renders. */
+async function fillAndKeep(page: Page, fields: [Locator, string][]) {
+  await expect(async () => {
+    for (const [field, value] of fields)
+      if ((await field.inputValue()) !== value) await field.fill(value);
+    await page.waitForTimeout(250);
+    for (const [field, value] of fields)
+      expect(await field.inputValue()).toBe(value);
+  }).toPass({ timeout: 20_000 });
+}
+
 class Journey {
   private readonly contexts: BrowserContext[] = [];
   private readonly deadline = Date.now() + JOURNEY_LIMIT;
@@ -224,6 +254,7 @@ class Journey {
       stage: this.stage,
       ...(response ? { status: response.status() } : {}),
     });
+    await interactive(page);
   }
 
   async api(role: "admin" | "ops" | "tenant", path: string): Promise<Data> {
@@ -319,12 +350,16 @@ async function submitBooking(
 ): Promise<{ bookingId: string; orderId: string; windowStart: number }> {
   await expect(page.getByText("Inside the service area", exact)).toBeVisible();
   const windowStart = nextWindow(journey.leadMinutes);
-  await page
-    .getByLabel("Reservation window start", exact)
-    .fill(localInput(windowStart));
-  await page
-    .getByLabel("Reservation window end", exact)
-    .fill(localInput(windowStart + 30 * MINUTE));
+  await fillAndKeep(page, [
+    [
+      page.getByLabel("Reservation window start", exact),
+      localInput(windowStart),
+    ],
+    [
+      page.getByLabel("Reservation window end", exact),
+      localInput(windowStart + 30 * MINUTE),
+    ],
+  ]);
   const submit = page.getByRole("button", { name: "Create booking", ...exact });
   await expect(submit).toBeEnabled();
   await submit.click();
@@ -1126,12 +1161,16 @@ async function invoice(
         name: "Generate invoice",
         ...exact,
       });
-      await form
-        .getByLabel("Period start (Taipei time)", exact)
-        .fill(localInput(periodStart));
-      await form
-        .getByLabel("Period end (Taipei time)", exact)
-        .fill(localInput(periodEnd));
+      await fillAndKeep(page, [
+        [
+          form.getByLabel("Period start (Taipei time)", exact),
+          localInput(periodStart),
+        ],
+        [
+          form.getByLabel("Period end (Taipei time)", exact),
+          localInput(periodEnd),
+        ],
+      ]);
       await Promise.all([
         page.waitForURL(
           (url) =>
