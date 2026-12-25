@@ -181,7 +181,7 @@ start() {
 
 inspect_driver_apk() { # apk, expected_key, out_json
   local apk="$1" expected_key="$2" out_json="$3"
-  local tools badging certificate resources xml apk_sha bundle_sha
+  local tools badging certificate resources_file xml_file apk_sha bundle_sha rc=0
   tools="$(find_build_tools)"
   [[ -n "$tools" ]] || fail "Android build-tools not found under $SDK"
 
@@ -191,8 +191,10 @@ inspect_driver_apk() { # apk, expected_key, out_json
   certificate="$("$tools/apksigner" verify --print-certs "$apk")"
   [[ "$certificate" == *"CN=Android Debug"* ]] || fail "$apk is not signed with the debug key"
 
-  resources="$("$tools/aapt2" dump resources "$apk")"
-  xml="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
+  resources_file="$WORK/inspect-resources.txt"
+  xml_file="$WORK/inspect-manifest.txt"
+  "$tools/aapt2" dump resources "$apk" > "$resources_file"
+  "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$xml_file"
   unzip -p "$apk" assets/index.android.bundle > "$WORK/inspect.bundle"
   LC_ALL=C grep -aqF "$API" "$WORK/inspect.bundle" ||
     fail "$apk bundle does not point to $API"
@@ -203,16 +205,24 @@ inspect_driver_apk() { # apk, expected_key, out_json
   bundle_sha="$(sha256sum "$WORK/inspect.bundle" | cut -d' ' -f1)"
   rm -f "$WORK/inspect.bundle"
 
-  node - "$resources" "$xml" "$expected_key" "$apk_sha" "$bundle_sha" "$out_json" <<'NODE'
-const { writeFileSync } = require("node:fs");
-const [resources, xml, expectedKey, apkSha256, bundleSha256, outJson] =
+  node - "$resources_file" "$xml_file" "$expected_key" "$apk_sha" "$bundle_sha" "$out_json" <<'NODE' || rc=$?
+const { readFileSync, writeFileSync } = require("node:fs");
+const [resourcesFile, xmlFile, expectedKey, apkSha256, bundleSha256, outJson] =
   process.argv.slice(2);
+const resources = readFileSync(resourcesFile, "utf8");
+const xml = readFileSync(xmlFile, "utf8");
 
 const resMatch = resources.match(
-  /resource (0x[\da-f]+) string\/driver_google_maps_key\s*\n\s*\(\) "([^"]*)"/i,
+  /resource (0x[\da-f]+) string\/driver_google_maps_key(?:\s+\S+)?\s*\n\s*\(\) "([^"]*)"/i,
 );
 if (!resMatch) {
   console.error("string/driver_google_maps_key not found in APK resources");
+  const lines = resources.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].includes("driver_google_maps_key")) {
+      console.error(lines.slice(i, i + 3).join("\n"));
+    }
+  }
   process.exit(1);
 }
 const [, resId, actualValue] = resMatch;
@@ -249,6 +259,8 @@ const meta = {
 };
 writeFileSync(outJson, `${JSON.stringify(meta, null, 2)}\n`);
 NODE
+  rm -f "$resources_file" "$xml_file"
+  return "$rc"
 }
 
 build_test_nav_receiver_apk() {

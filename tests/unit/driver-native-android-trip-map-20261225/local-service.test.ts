@@ -1161,6 +1161,9 @@ describe("structural guardrails for workflow, script, flow, and README", () => {
       );
       expect(script).toContain("app-no-key.apk");
       expect(script).toContain("app-test-key.apk");
+      expect(script).toContain("inspect-resources.txt");
+      expect(script).toContain("inspect-manifest.txt");
+      expect(script).not.toContain('node - "$resources"');
     }
     if (existsSync(path.join(ROOT, workflowRel))) {
       const workflow = readRepo(workflowRel);

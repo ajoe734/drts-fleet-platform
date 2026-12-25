@@ -32,18 +32,21 @@ name: driver-native-android-trip-map
           timeout: 120000
       - scrollUntilVisible:
           element: "0912 345 678"
+          centerElement: true
           timeout: 30000
       - tapOn: "0912 345 678"
       - inputText: "0900000123"
       - hideKeyboard
       - scrollUntilVisible:
           element: 裝置註冊碼
+          centerElement: true
           timeout: 30000
       - tapOn: 裝置註冊碼
       - inputText: "654321"
       - hideKeyboard
       - scrollUntilVisible:
           element: 註冊此裝置
+          centerElement: true
           timeout: 30000
       - tapOn: 註冊此裝置
       - evalScript: ${http.get(CONTROL + '/wait/registered')}
@@ -136,6 +139,7 @@ name: driver-native-android-trip-map
       # 3a. Pickup - Google navigation
       - scrollUntilVisible:
           element: 用 Google 導航到上車點
+          centerElement: true
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_web_pickup_google')}
       - tapOn: 用 Google 導航到上車點
@@ -151,6 +155,7 @@ name: driver-native-android-trip-map
       # 3b. Pickup - System navigation
       - scrollUntilVisible:
           element: 用系統導航到上車點
+          centerElement: true
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_web_pickup_system')}
       - tapOn: 用系統導航到上車點
@@ -166,6 +171,7 @@ name: driver-native-android-trip-map
       # 3c. Dropoff - Google navigation
       - scrollUntilVisible:
           element: 用 Google 導航到下車點
+          centerElement: true
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_web_dropoff_google')}
       - tapOn: 用 Google 導航到下車點
@@ -181,6 +187,7 @@ name: driver-native-android-trip-map
       # 3d. Dropoff - System navigation
       - scrollUntilVisible:
           element: 用系統導航到下車點
+          centerElement: true
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_web_dropoff_system')}
       - tapOn: 用系統導航到下車點
@@ -215,6 +222,7 @@ name: driver-native-android-trip-map
     commands:
       - scrollUntilVisible:
           element: 用 Google 導航到上車點
+          centerElement: true
           timeout: 30000
       - tapOn: 用 Google 導航到上車點
 
@@ -224,6 +232,7 @@ name: driver-native-android-trip-map
     commands:
       - scrollUntilVisible:
           element: 用系統導航到上車點
+          centerElement: true
           timeout: 30000
       - tapOn: 用系統導航到上車點
 
@@ -233,6 +242,7 @@ name: driver-native-android-trip-map
     commands:
       - scrollUntilVisible:
           element: 用 Google 導航到下車點
+          centerElement: true
           timeout: 30000
       - tapOn: 用 Google 導航到下車點
 
@@ -242,6 +252,7 @@ name: driver-native-android-trip-map
     commands:
       - scrollUntilVisible:
           element: 用系統導航到下車點
+          centerElement: true
           timeout: 30000
       - tapOn: 用系統導航到下車點
 
