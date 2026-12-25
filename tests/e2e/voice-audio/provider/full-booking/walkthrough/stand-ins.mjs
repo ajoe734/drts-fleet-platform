@@ -51,7 +51,7 @@ for (const [name, { text }] of questions)
     edges: false,
   });
 synthesizer.stop();
-for (const [name, { text, answer, given }] of lines) {
+for (const [name, { text, answer, given, scenario, otpAvailable }] of lines) {
   let pcm;
   if (answer) {
     pcm = convert(
@@ -62,7 +62,10 @@ for (const [name, { text, answer, given }] of lines) {
     const heard = await recognize(
       convert("-f s16le -ar 24000 -ac 1 -i - -ar 8000 -f mulaw", pcm),
     );
-    if (answerQuestion(heard, given ?? ["request"]) !== answer)
+    if (
+      answerQuestion(heard, given ?? ["request"], { scenario, otpAvailable }) !==
+      answer
+    )
       throw Error(`The caller misunderstands ${name}: ${heard}`);
   } else {
     // The caller repeats its answer right after the last of these. In its own

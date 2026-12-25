@@ -1,11 +1,15 @@
 import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
 import { CONSERVATIVE_PRICING_SCHEDULE as rates } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 
-// This task's own provider+Geo spend cap (user-approved 2026-12-22, raised
-// from US$5 to US$8). Deliberately independent of the shared
-// MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs, which other harnesses
-// still rely on at US$5 — do not use that constant here.
-export const TASK_MAX_BUDGET_USD = 8.0;
+// DEV-4's archived budget and final spend are preserved untouched.
+export const DEV4_TASK_MAX_BUDGET_USD = 8.0;
+export const DEV4_FINAL_SPEND_MICROS = 4_690_760;
+export const DEV4_CASES = Object.freeze(["B01", "B01-reject"]);
+
+// DEV-5's own provider+Geo spend cap (US$5, counted independently from 0).
+// Deliberately independent of DEV-4's US$8 ledger and the shared
+// MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs.
+export const TASK_MAX_BUDGET_USD = 5.0;
 
 export const profile = Object.freeze({
   project: "drts-dev-devcc-20260825",
@@ -32,11 +36,75 @@ export const nativeVoiceEnvironment = Object.freeze({
 });
 // The committed choice of what a push runs. "transcription_probe" only asks
 // isolated judgments what they heard: no call, no booking, no database read,
-// and never a passed receipt. "full_booking" places both calls below.
+// and never a passed receipt. "full_booking" places the DEV-5 calls below.
 export const runMode = "full_booking";
-export const cases = Object.freeze(["B01", "B01-reject"]);
-export const maxCallMs = 235_000;
-export const maxTurns = 10;
+export const cases = Object.freeze(["B02", "B03", "C01-B04"]);
+export const allScenarios = Object.freeze([...cases, ...DEV4_CASES]);
+export const maxCallsPerRun = 6;
+export const maxCallMs = 355_000;
+export const maxTurns = 14;
+// Single-setting expectation for scheduled order dispatch behavior pending
+// user decision (Supervisor 2026-12-25 21:3xZ ruling). Both modes are
+// supported across database.ts, settlement.mjs and conversation.mjs.
+export const SCHEDULED_DISPATCH_EXPECTATIONS = Object.freeze([
+  "immediate_offer",
+  "deferred_hold",
+]);
+export const scheduledDispatchExpectation = "immediate_offer";
+
+export const B02_PICKUP_TIME = Object.freeze({ hour: 6, minute: 30 });
+export const B03_PICKUP_TIME = Object.freeze({ hour: 9, minute: 0 });
+const TAIPEI_OFFSET_MS = 8 * 3_600_000;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// Compute tomorrow's Asia/Taipei wall-clock slot strictly from the UTC instant.
+export function tomorrowTaipeiSlot(nowMs = Date.now(), { hour, minute }) {
+  if (
+    !Number.isFinite(nowMs) ||
+    !Number.isInteger(hour) ||
+    hour < 0 ||
+    hour > 23 ||
+    !Number.isInteger(minute) ||
+    minute < 0 ||
+    minute > 59
+  )
+    throw Error("invalid_taipei_slot");
+  const taipeiNow = new Date(nowMs + TAIPEI_OFFSET_MS);
+  const tomorrow = new Date(
+    Date.UTC(
+      taipeiNow.getUTCFullYear(),
+      taipeiNow.getUTCMonth(),
+      taipeiNow.getUTCDate() + 1,
+    ),
+  );
+  const taipeiDate = [
+    tomorrow.getUTCFullYear(),
+    pad2(tomorrow.getUTCMonth() + 1),
+    pad2(tomorrow.getUTCDate()),
+  ].join("-");
+  const hhmm = `${pad2(hour)}:${pad2(minute)}`;
+  const iso = `${taipeiDate}T${hhmm}:00+08:00`;
+  return {
+    taipeiDate,
+    iso,
+    utcIso: new Date(iso).toISOString(),
+    wallClock: `${taipeiDate} ${hhmm}`,
+  };
+}
+
+// Require an explicit timezone offset (Z or +/-HH:MM) and exact UTC instant match.
+export function matchesTaipeiSlot(actualIso, expectedIso) {
+  if (
+    typeof actualIso !== "string" ||
+    typeof expectedIso !== "string" ||
+    !/(?:Z|[+-]\d{2}:\d{2})$/.test(actualIso) ||
+    !/(?:Z|[+-]\d{2}:\d{2})$/.test(expectedIso)
+  )
+    return false;
+  const actualMs = Date.parse(actualIso);
+  const expectedMs = Date.parse(expectedIso);
+  return Number.isFinite(actualMs) && Number.isFinite(expectedMs) && actualMs === expectedMs;
+}
 // The system asks again when it could not judge an answer. The caller then
 // repeats the same answer, at most this often in one call.
 export const maxRepeatedAnswers = 2;
@@ -46,11 +114,16 @@ export const maxConnections = 2 + maxRepeatedAnswers;
 // spoken consent on one connection of its own, and closes it with the key.
 export const maxConsentConnections = 1;
 
-// Leave room for both calls and delayed usage. This is a gate on a new
+// Leave room for all calls and delayed usage. This is a gate on a new
 // attempt, never a charge against the next attempt.
 export const callLimitMicros = 750_000;
 export const stopMicros = callLimitMicros * 0.8;
-export function authorizeBudget(number, attempt, prior) {
+export function authorizeBudget(
+  number,
+  attempt,
+  prior,
+  { maxBudgetUsd = TASK_MAX_BUDGET_USD, callCount = cases.length } = {},
+) {
   const spent = Number(prior);
   if (
     !/^[1-9]\d*$/.test(String(number)) ||
@@ -58,8 +131,11 @@ export function authorizeBudget(number, attempt, prior) {
     String(attempt) !== "1" ||
     !/^(0|[1-9]\d*)$/.test(String(prior)) ||
     !Number.isSafeInteger(spent) ||
+    !Number.isInteger(callCount) ||
+    callCount < 1 ||
+    callCount > maxCallsPerRun ||
     profile.region !== PRICED_JOB_REGION ||
-    spent + cases.length * callLimitMicros > TASK_MAX_BUDGET_USD * 1e6 - 500_000
+    spent + callCount * callLimitMicros > maxBudgetUsd * 1e6 - 500_000
   )
     throw Error("budget_exhausted");
   return spent;
@@ -271,7 +347,56 @@ export const phrases = Object.freeze({
   confirm: "好，照這樣",
   reject: "不要，先不用",
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
+  b02_request: "你好，我要預約明天早上六點半的一般計程車，一個人搭。",
+  b02_timing: "明天早上六點半出發，預約明天早上六點半。",
+  b03_request:
+    "你好，我要把明天早上六點半的預約單，改成明天早上九點上車，其他都不變。",
+  b03_timing: "我要改到明天早上九點上車，其他資料都不變。",
+  c01_request:
+    "你好，我先問一下就好，如果現在取消明天早上九點那張預約單，會收多少錢？先不要取消。",
+  b04_cancel: "好的，了解，那我要正式取消明天早上九點那張預約單，行程改期了。",
 });
+
+export const dev5Branches = Object.freeze([
+  "b02_request",
+  "pickup",
+  "dropoff",
+  "route",
+  "party",
+  "b02_timing",
+  "contact",
+  "repeat",
+  "affirm",
+  "confirm",
+  "reject",
+  "pardon",
+  "b03_request",
+  "b03_timing",
+  "c01_request",
+  "b04_cancel",
+  "phone",
+]);
+
+const MANDARIN_DIGITS = Object.freeze([
+  "零",
+  "一",
+  "二",
+  "三",
+  "四",
+  "五",
+  "六",
+  "七",
+  "八",
+  "九",
+]);
+
+// Convert a 6-digit OTP into spoken Mandarin digits without storing or logging it.
+export function formatOtpSpeech(code) {
+  if (typeof code !== "string" || !/^\d{6}$/.test(code))
+    throw Error("invalid_otp");
+  const spoken = [...code].map((ch) => MANDARIN_DIGITS[Number(ch)]).join("、");
+  return `簡訊驗證碼是，${spoken}。`;
+}
 
 // Two speakers of the caller's synthesizer: a man (zm_080) and a woman (zf_079).
 // Of its 100 Chinese voices they were the two whose answers four local
@@ -360,12 +485,43 @@ function contradictsScript(q, field) {
   );
 }
 
+const requestBranchFor = (scenario, phase) =>
+  scenario === "B02"
+    ? "b02_request"
+    : scenario === "B03"
+      ? "b03_request"
+      : scenario === "C01-B04"
+        ? phase === "b04_cancel"
+          ? "b04_cancel"
+          : "c01_request"
+        : "request";
+
+const timingBranchFor = (scenario) =>
+  scenario === "B02"
+    ? "b02_timing"
+    : scenario === "B03"
+      ? "b03_timing"
+      : "timing";
+
 // Text stays in memory. Only the branch name belongs in the receipt.
 // A conversational question can never authorize the final decision.
 // "affirm" only agrees that already-given information is correct; it
 // is never confused with the final confirm/reject decision below.
-export function answerQuestion(text, previous) {
+export function answerQuestion(text, previous, options = {}) {
+  const { scenario, phase, otpAvailable = false } = options;
   const q = text.replace(/\s+/gu, "");
+  if (
+    otpAvailable &&
+    /驗證碼|验证码|簡訊碼|短信码|六位數|六位数|代碼|代码/.test(q)
+  )
+    return "otp_code";
+  if (
+    (scenario === "B03" || scenario === "C01-B04") &&
+    /手機|手机|門號|门号|電話號碼|电话号码|驗證身分|验证身份|身分驗證|身份验证|簡訊|短信/.test(
+      q,
+    )
+  )
+    return "phone";
   const pickup =
     /上[車车]|出[發发]地|[從从]哪|哪.{0,3}出[發发]|接您|接你|目前位置|中山路|起[點点]/.test(
       q,
@@ -377,7 +533,8 @@ export function answerQuestion(text, previous) {
   else if (dropoff) field = "dropoff";
   else if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
     field = "party";
-  else if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) field = "timing";
+  else if (/時間|时间|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(q))
+    field = timingBranchFor(scenario);
   else if (/電話|电话|聯絡|联络|联系|本人/.test(q)) field = "contact";
   if (
     field &&
@@ -389,8 +546,12 @@ export function answerQuestion(text, previous) {
   if (field === "route") return previous.includes("route") ? "repeat" : "route";
   if (field) return field;
   if (confirmPhrasing.test(q)) return "repeat";
-  if (/[幫帮]您叫[車车]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(q))
-    return "request";
+  if (
+    /[幫帮]您叫[車车]|[幫帮]您|[哪那]一?[張张筆笔]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(
+      q,
+    )
+  )
+    return requestBranchFor(scenario, phase);
   if (q && previous.filter((t) => t === "pardon").length < pardonLimit)
     return "pardon";
   return null;
@@ -404,8 +565,11 @@ export function nextTurn({
   question,
   armed,
   drained,
+  phase,
+  otpAvailable = false,
+  expectedPickupAt,
 }) {
-  if (!cases.includes(scenario)) throw Error("invalid_case");
+  if (!allScenarios.includes(scenario)) throw Error("invalid_case");
   if (history.length >= maxTurns) throw Error("turn_limit");
   if (
     !session ||
@@ -417,8 +581,11 @@ export function nextTurn({
   )
     return null;
   if (!history.length)
-    return session.confirmation_state === "absent" ? "request" : null;
+    return session.confirmation_state === "absent"
+      ? requestBranchFor(scenario, phase)
+      : null;
   if (session.confirmation_state === "awaiting_answer") {
+    if (scenario === "C01-B04" && phase !== "b04_cancel") return null;
     if (
       !armed ||
       !session.active_confirmation_id ||
@@ -431,16 +598,48 @@ export function nextTurn({
       armed.generation < 1 ||
       armed.sequence !== Number(session.armed_after_playback_seq) ||
       armed.generation !== session.playback_generation ||
-      session.state !== "awaiting_answer" ||
-      session.effect !== "create_booking" ||
-      session.timing !== "on_demand" ||
-      !session.route_matches
+      session.state !== "awaiting_answer"
     )
       return null;
-    return scenario === "B01" ? "confirm" : "reject";
+    if (scenario === "B01" || scenario === "B01-reject") {
+      if (
+        session.effect !== "create_booking" ||
+        session.timing !== "on_demand" ||
+        !session.route_matches
+      )
+        return null;
+      return scenario === "B01" ? "confirm" : "reject";
+    }
+    if (scenario === "B02") {
+      if (
+        session.effect !== "create_booking" ||
+        session.timing !== "scheduled" ||
+        !session.route_matches ||
+        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+      )
+        return null;
+      return "confirm";
+    }
+    if (scenario === "B03") {
+      if (
+        session.effect !== "change_booking" ||
+        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+      )
+        return null;
+      return "confirm";
+    }
+    if (scenario === "C01-B04") {
+      if (session.effect !== "cancel_booking") return null;
+      return "confirm";
+    }
+    return null;
   }
   if (session.confirmation_state !== "absent" || question == null) return null;
-  const next = answerQuestion(question, history);
+  const next = answerQuestion(question, history, {
+    scenario,
+    phase,
+    otpAvailable,
+  });
   if (history.filter((t) => t === next).length >= 3)
     throw Error("needs_input_loop");
   return next;

@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: voice-full-booking-001-dev-4
+  group: voice-full-booking-001-dev-5
   cancel-in-progress: false
 
 env:
@@ -22,8 +22,8 @@ env:
 
 jobs:
   isolated-call:
-    if: github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-4')
-    name: B01 and refusal (ARI loopback, Vertex and private PostGIS)
+    if: github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-5')
+    name: B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)
     runs-on: ubuntu-24.04
     environment: dev
     timeout-minutes: 50
@@ -107,9 +107,9 @@ jobs:
           push: true
           cache-from: type=gha,scope=voice-full-booking
           cache-to: type=gha,scope=voice-full-booking,mode=min
-      # Its time limit covers checking the caller's voice, then two databases
-      # and both calls at their own limit. A job that is cut off loses its
-      # receipt, the proof of what was spent. See the README.
+      # Its time limit covers checking the caller's voice, then the isolated
+      # database and up to three calls (each up to 6 minutes) plus settlement.
+      # A job that is cut off loses its receipt, the proof of what was spent.
       - name: Create a private one-task job from the image digest
         id: create
         if: steps.scope.outputs.needs_run == 'true'
@@ -123,10 +123,10 @@ jobs:
           [[ "$RUNTIME_SA" == *"@$PROJECT.iam.gserviceaccount.com" ]]
           gcloud run jobs create "$JOB" --project "$PROJECT" --region "$REGION" \
             --image "us-central1-docker.pkg.dev/$PROJECT/drts/voice-full-booking@$DIGEST" \
-            --service-account "$RUNTIME_SA" --tasks 1 --max-retries 0 --task-timeout 1200s \
+            --service-account "$RUNTIME_SA" --tasks 1 --max-retries 0 --task-timeout 1800s \
             --cpu 2 --memory 4Gi --quiet \
             --set-env-vars "PROJECT=$PROJECT,REGION=$REGION,RUNTIME_SA=$RUNTIME_SA,CANDIDATE_SHA=$CANDIDATE_SHA,RUN_ID=$GITHUB_RUN_ID,RUN_NUMBER=$GITHUB_RUN_NUMBER,RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT,PRIOR_MICROS=$PRIOR_MICROS"
-      - name: Run both calls without retry
+      - name: Run scheduled booking, change and cancellation calls without retry
         id: execute
         if: steps.scope.outputs.needs_run == 'true'
         run: gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait --quiet

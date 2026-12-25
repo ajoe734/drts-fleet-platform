@@ -18,6 +18,8 @@ import {
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import {
+  DEV4_CASES,
+  DEV4_TASK_MAX_BUDGET_USD,
   authorizeBudget,
   callerVoices,
   judgmentMicros,
@@ -1095,7 +1097,14 @@ describe("spend and mode", { concurrency: true }, () => {
     for (const { voice, branch } of probeGroups)
       assert(probeSpeech[voice].includes(branch));
     assert.notEqual(callerVoices.A, callerVoices.B);
-    assert.equal(authorizeBudget(32, 1, 4_462_085), 4_462_085);
+    assert.equal(
+      authorizeBudget(32, 1, 4_462_085, {
+        maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+        callCount: DEV4_CASES.length,
+      }),
+      4_462_085,
+    );
+    assert.equal(authorizeBudget(35, 1, 0), 0);
     // Even with all groups at their limit the job ends in time to report. A
     // connection may take 2 s more to close.
     const { groupMs, endMs, judgmentMs } = probeLimits;

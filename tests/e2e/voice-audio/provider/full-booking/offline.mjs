@@ -42,6 +42,13 @@ import {
 } from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
+  B02_PICKUP_TIME,
+  B03_PICKUP_TIME,
+  DEV4_CASES,
+  DEV4_FINAL_SPEND_MICROS,
+  DEV4_TASK_MAX_BUDGET_USD,
+  SCHEDULED_DISPATCH_EXPECTATIONS,
+  TASK_MAX_BUDGET_USD,
   profile,
   phrases,
   authorizeBudget,
@@ -49,8 +56,13 @@ import {
   callLimitMicros,
   callerVoices,
   cases,
+  dev5Branches,
+  formatOtpSpeech,
+  matchesTaipeiSlot,
   nextTurn,
   answerQuestion,
+  scheduledDispatchExpectation,
+  tomorrowTaipeiSlot,
   usageSample,
   maxCallMs,
   maxTurns,
@@ -62,7 +74,13 @@ import {
   unmeteredConsentMicros,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
-import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
+import {
+  DEV4_ARCHIVED_LAST_RUN,
+  DEV4_ARCHIVED_SPEND_MICROS,
+  checkHistory,
+  dev4ArchivedRuns,
+  priorSpend as priceHistory,
+} from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
 import {
   README_PATH,
@@ -70,7 +88,12 @@ import {
   checkChangeScope,
 } from "./change-scope.mjs";
 import { geocode } from "./maps.mjs";
-import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import {
+  capture,
+  readbackSpeech,
+  SYNTHETIC_CALLER_NUMBER,
+  SYNTHETIC_REVIEW_CALLER_NUMBER,
+} from "./media.mjs";
 import {
   encodeWavPcm16,
   ulawToPcm16Le,
@@ -80,7 +103,13 @@ import composition from "../../../../../apps/voice-media-worker/src/server/provi
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
 import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
-import { checkClips, intelligible, startListening } from "./caller.mjs";
+import {
+  checkClips,
+  intelligible,
+  spokenReviewPhone,
+  startListening,
+  synthesizeOtpClip,
+} from "./caller.mjs";
 import {
   answerWaitMs,
   converse,
@@ -745,33 +774,59 @@ test("both Vertex sockets share the call stop and leave room for delayed usage",
   assert.equal(callLimitMicros - stopMicros, 150_000);
 });
 
-test("both calls fit the authorized duration and existing budget gate", () => {
-  assert.equal(maxCallMs, 235_000);
-  assert.ok(maxCallMs < 4 * 60_000);
-  assert.deepEqual(cases, ["B01", "B01-reject"]);
-  assert.equal(authorizeBudget(19, 1, 2_510_598), 2_510_598);
-  assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
+test("all DEV-5 calls fit the authorized duration and existing budget gate", () => {
+  assert.equal(maxCallMs, 355_000);
+  assert.ok(maxCallMs < 6 * 60_000);
+  assert.deepEqual(cases, ["B02", "B03", "C01-B04"]);
+  assert.equal(TASK_MAX_BUDGET_USD, 5.0);
+  assert.equal(authorizeBudget(35, 1, 0), 0);
+  assert.equal(authorizeBudget(35, 1, 2_250_000), 2_250_000);
+  assert.throws(() => authorizeBudget(35, 2, 0), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(35, 1, 2_250_001), /budget_exhausted/);
+  assert.equal(
+    authorizeBudget(19, 1, 2_510_598, {
+      maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+      callCount: DEV4_CASES.length,
+    }),
+    2_510_598,
+  );
+  assert.throws(
+    () =>
+      authorizeBudget(19, 2, 2_510_598, {
+        maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+        callCount: DEV4_CASES.length,
+      }),
+    /budget_exhausted/,
+  );
 });
 
-test("the US$8 task cap admits both calls of run 33 at the verified cumulative spend and rejects beyond it", () => {
+test("the US$8 DEV-4 archived cap admits both calls of run 33 at the verified cumulative spend and rejects beyond it", () => {
   // 4,462,085 through run 31 plus 31,080 for run 32. Both pending calls
   // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(33, 1, 4_493_165), 4_493_165);
-  assert.throws(() => authorizeBudget(33, 2, 4_493_165), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(33, 1, 6_000_001), /budget_exhausted/);
+  const dev4Opts = {
+    maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+    callCount: DEV4_CASES.length,
+  };
+  assert.equal(authorizeBudget(33, 1, 4_493_165, dev4Opts), 4_493_165);
+  assert.throws(() => authorizeBudget(33, 2, 4_493_165, dev4Opts), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(33, 1, 6_000_001, dev4Opts), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
-  assert.equal(authorizeBudget("4", "1", "0"), 0);
-  // US$8 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
+  const dev4Opts = {
+    maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+    callCount: DEV4_CASES.length,
+  };
+  assert.equal(authorizeBudget("4", "1", "0", dev4Opts), 0);
+  // US$8 DEV-4 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
   // callLimitMicros=750_000 reserve 1_500_000, so the boundary prior is
-  // 6_000_000 (unchanged formula, raised cap per TASK_MAX_BUDGET_USD).
-  assert.equal(authorizeBudget("5", "1", "6000000"), 6000000);
+  // 6_000_000 (unchanged formula, DEV-4 cap preserved untouched).
+  assert.equal(authorizeBudget("5", "1", "6000000", dev4Opts), 6000000);
   for (const n of [0, -1, NaN, undefined, "01"])
-    assert.throws(() => authorizeBudget(n, "1", 0));
+    assert.throws(() => authorizeBudget(n, "1", 0, dev4Opts));
   for (const cost of [6000001, 7000000, -1, "", undefined, "0.1"])
-    assert.throws(() => authorizeBudget(4, 1, cost));
-  assert.throws(() => authorizeBudget(1, 2, 0));
+    assert.throws(() => authorizeBudget(4, 1, cost, dev4Opts));
+  assert.throws(() => authorizeBudget(1, 2, 0, dev4Opts));
   assert.equal(
     usageSample({
       promptTokenCount: 100,
@@ -1115,7 +1170,7 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       run_id: String(run.databaseId),
       candidate_sha: run.headSha,
       stage: "finished",
-      calls: cases.map((scenario, i) => ({
+      calls: DEV4_CASES.map((scenario, i) => ({
         ...profile,
         scenario,
         candidate_sha: run.headSha,
@@ -1439,7 +1494,7 @@ test("a receipt stuck at synthesis or caller_check before any call counts as zer
   };
   const billedCall = {
     ...profile,
-    scenario: cases[0],
+    scenario: DEV4_CASES[0],
     candidate_sha: paid.headSha,
     geo_micros: 55,
     connections: 1,
@@ -1452,7 +1507,7 @@ test("a receipt stuck at synthesis or caller_check before any call counts as zer
   };
   const freeCall = {
     ...profile,
-    scenario: cases[1],
+    scenario: DEV4_CASES[1],
     candidate_sha: paid.headSha,
     geo_micros: 0,
     connections: 0,
@@ -5664,4 +5719,709 @@ test("each summary synthesis leaves its lengths and a fixed result, and one over
     code: "VOICE_CONFIRMATION_TTS_AUDIO_TOO_LONG",
   });
   assert.equal(composition.normalizeWavToAsterisk8k(wav(30)).length, 480_044);
+});
+
+// ---- DEV-5 offline expansion tests ----
+
+test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV-4's US$4.690760 archive untouched", () => {
+  assert.equal(DEV4_ARCHIVED_LAST_RUN, 34);
+  assert.equal(DEV4_ARCHIVED_SPEND_MICROS, 4_690_760);
+  assert.equal(DEV4_FINAL_SPEND_MICROS, 4_690_760);
+  const archivedSum = dev4ArchivedRuns.reduce(
+    (sum, r) => sum + (r.micros ?? 0),
+    0,
+  );
+  assert.equal(archivedSum, 4_690_760);
+
+  const archiveEntries = dev4ArchivedRuns.map((pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: `${pin.owner}/voice-e2e-live-provider-001-dev-4`,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  }));
+
+  const env35 = {
+    GITHUB_RUN_NUMBER: "35",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
+  };
+  assert.equal(
+    priorSpend(env35, archiveEntries, () => null, () => null),
+    0,
+  );
+  // Altered DEV-4 archive entry fails closed.
+  const tamperedArchive = archiveEntries.map((r) =>
+    r.number === 33 ? { ...r, databaseId: 999 } : r,
+  );
+  assert.throws(
+    () => priorSpend(env35, tamperedArchive, () => null, () => null),
+    /budget_history_invalid/,
+  );
+  // Run number <= 34 fails closed for DEV-5.
+  assert.throws(
+    () =>
+      priorSpend(
+        { ...env35, GITHUB_RUN_NUMBER: "34" },
+        archiveEntries.slice(0, 33),
+        () => null,
+        () => null,
+      ),
+    /budget_history_invalid/,
+  );
+
+  // Run 35 billed (prefix of 2 calls: B02, B03) carries into run 36.
+  const run35 = {
+    number: 35,
+    databaseId: 60000000001,
+    headSha: "1".repeat(40),
+    headBranch: "gemini/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const receipt35 = {
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    run_id: String(run35.databaseId),
+    candidate_sha: run35.headSha,
+    stage: "finished",
+    passed: false,
+    calls: ["B02", "B03"].map((scenario, idx) => ({
+      ...profile,
+      scenario,
+      candidate_sha: run35.headSha,
+      geo_micros: idx === 0 ? 10 : 0,
+      connections: idx === 0 ? 1 : 0,
+      usage:
+        idx === 0
+          ? [
+              {
+                socket: 1,
+                ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+              },
+            ]
+          : [],
+    })),
+  };
+  const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, run35],
+      (r) => (r.number === 35 ? receipt35 : null),
+      () => null,
+    ),
+    550,
+  );
+  // Single-call failed DEV-5 prefix receipt with stage="finished" is accepted and priced,
+  // while non-finished stages ("call_failed", "budget_stop") fail closed.
+  const singleCallReceipt35 = {
+    ...receipt35,
+    calls: receipt35.calls.slice(0, 1),
+  };
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, run35],
+      (r) => (r.number === 35 ? singleCallReceipt35 : null),
+      () => null,
+    ),
+    550,
+  );
+  for (const badStage of ["call_failed", "budget_stop"]) {
+    assert.throws(
+      () =>
+        priorSpend(
+          env36,
+          [...archiveEntries, run35],
+          (r) =>
+            r.number === 35 ? { ...singleCallReceipt35, stage: badStage } : null,
+          () => null,
+        ),
+      /budget_receipt_invalid/,
+    );
+  }
+  // Non-DEV-5 run at 35 is only accepted when GitHub job data proves it was skipped.
+  const otherBranch35 = { ...run35, headBranch: "codex/other-task" };
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, otherBranch35],
+        () => null,
+        () => [],
+      ),
+    /budget_history_invalid/,
+  );
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, otherBranch35],
+      () => null,
+      () => [
+        {
+          name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+          conclusion: "skipped",
+          steps: [],
+        },
+      ],
+    ),
+    0,
+  );
+});
+
+test("tomorrowTaipeiSlot and matchesTaipeiSlot enforce Asia/Taipei calendar day and exact offset", () => {
+  // 2026-12-25T17:00:00Z is 2026-12-26T01:00:00+08:00 -> tomorrow in Taipei is 2026-12-27.
+  const nowUtc = Date.parse("2026-12-25T17:00:00Z");
+  const b02 = tomorrowTaipeiSlot(nowUtc, B02_PICKUP_TIME);
+  const b03 = tomorrowTaipeiSlot(nowUtc, B03_PICKUP_TIME);
+  assert.equal(b02.taipeiDate, "2026-12-27");
+  assert.equal(b02.iso, "2026-12-27T06:30:00+08:00");
+  assert.equal(b02.utcIso, "2026-12-26T22:30:00.000Z");
+  assert.equal(b03.iso, "2026-12-27T09:00:00+08:00");
+  assert.equal(b03.utcIso, "2026-12-27T01:00:00.000Z");
+
+  assert.equal(matchesTaipeiSlot(b02.utcIso, b02.iso), true);
+  assert.equal(matchesTaipeiSlot(b02.iso, b02.utcIso), true);
+  // 8-hour UTC mistake must fail.
+  assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00Z", b02.iso), false);
+  // Missing timezone offset must fail.
+  assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00", b02.iso), false);
+  assert.equal(SCHEDULED_DISPATCH_EXPECTATIONS.includes(scheduledDispatchExpectation), true);
+});
+
+test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gating, and C01-B04 two-phase preview", () => {
+  const b02Slot = "2026-12-27T06:30:00+08:00";
+  const b03Slot = "2026-12-27T09:00:00+08:00";
+  const armed = { session: "s", confirmation: "c", sequence: 1, generation: 1 };
+  const baseSession = {
+    voice_session_id: "s",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    armed_after_playback_seq: null,
+    playback_generation: null,
+    state: null,
+    effect: null,
+    timing: null,
+    pickup_at: null,
+    route_matches: true,
+  };
+  assert.equal(
+    nextTurn({ scenario: "B02", history: [], session: baseSession, ready: true, drained: true }),
+    "b02_request",
+  );
+  assert.equal(
+    nextTurn({ scenario: "B03", history: [], session: baseSession, ready: true, drained: true }),
+    "b03_request",
+  );
+  assert.equal(
+    nextTurn({ scenario: "C01-B04", history: [], session: baseSession, ready: true, drained: true }),
+    "c01_request",
+  );
+  assert.equal(
+    answerQuestion("請問您的手機號碼", ["b03_request"], { scenario: "B03" }),
+    "phone",
+  );
+  assert.equal(
+    answerQuestion("請告訴我簡訊驗證碼", ["b03_request", "phone"], {
+      scenario: "B03",
+      otpAvailable: true,
+    }),
+    "otp_code",
+  );
+  assert.equal(
+    answerQuestion("請告訴我簡訊驗證碼", ["b03_request", "phone"], {
+      scenario: "B03",
+      otpAvailable: false,
+    }),
+    "phone",
+  );
+  assert.equal(
+    answerQuestion("請問您要預約幾點？", ["b02_request"], { scenario: "B02" }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您要改成幾點？", ["b03_request"], { scenario: "B03" }),
+    "b03_timing",
+  );
+
+  // B02 confirmation requires scheduled + exact Taipei slot.
+  const b02Awaiting = {
+    ...baseSession,
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "c",
+    armed_after_playback_seq: 1,
+    playback_generation: 1,
+    state: "awaiting_answer",
+    effect: "create_booking",
+    timing: "scheduled",
+    pickup_at: b02Slot,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: b02Awaiting,
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: { ...b02Awaiting, pickup_at: "2026-12-27T06:30:00Z" },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    null,
+  );
+  // C01 preview MUST refuse to confirm even if confirmation slot is armed.
+  const cancelAwaiting = {
+    ...b02Awaiting,
+    effect: "cancel_booking",
+    timing: null,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "c01_preview",
+      history: ["c01_request"],
+      session: cancelAwaiting,
+      ready: true,
+      armed,
+      drained: true,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "b04_cancel",
+      history: ["c01_request", "b04_cancel"],
+      session: cancelAwaiting,
+      ready: true,
+      armed,
+      drained: true,
+    }),
+    "confirm",
+  );
+  // B03 confirmation requires change_booking + exact updated slot.
+  assert.equal(
+    nextTurn({
+      scenario: "B03",
+      history: ["b03_request"],
+      session: { ...b02Awaiting, effect: "change_booking", pickup_at: b03Slot },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b03Slot,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    formatOtpSpeech("482917"),
+    "簡訊驗證碼是，四、八、二、九、一、七。",
+  );
+  assert.throws(() => formatOtpSpeech("12345"), /invalid_otp/);
+});
+
+test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthorized mutation", async () => {
+  const silence = Buffer.alloc(160, 0xff);
+  const tone = Buffer.alloc(160, 0x10);
+  const makeHarness = (scenario, api, sessionState) => {
+    const report = {
+      scenario,
+      stage: "init",
+      api,
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = { count: 0, since: () => silence };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+    }, 1);
+    const clips = new Map(
+      dev5Branches.map((b) => [b, [tone, silence]]),
+    );
+    const store = {
+      readSlot: async () => sessionState,
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => {
+        throw Error("should_not_preview");
+      },
+    };
+    return { report, live, bridge, rx, playback, queue, timer, clips, store };
+  };
+
+  // Case 1: C01 preview calls present_confirmation -> immediate unauthorized_mutation stop.
+  const c1 = makeHarness(
+    "C01-B04",
+    [{ tool_name: "present_confirmation", outcome: "ok" }],
+    {
+      voice_session_id: "s1",
+      control_owner: "ai",
+      dialog_state: "active",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      order_version: 2,
+    },
+  );
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c1.clips,
+        bridge: c1.bridge,
+        live: c1.live,
+        report: c1.report,
+        rx: c1.rx,
+        playback: c1.playback,
+        queue: c1.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c1.store,
+        lifecycle: { orderId: "o1", orderVersion: 2, orderStatus: "assigned" },
+      }),
+      /unauthorized_preview_confirmation/,
+    );
+    assert.equal(c1.report.unauthorized_mutation, true);
+    assert.equal(c1.report.stall_code, "unauthorized_preview_confirmation");
+  } finally {
+    clearInterval(c1.timer);
+  }
+
+  // Case 2: B03 order version mutates before confirmation -> immediate unauthorized_mutation stop.
+  const c2 = makeHarness("B03", [], {
+    voice_session_id: "s1",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    receipt_status: null,
+    order_version: 3,
+  });
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c2.clips,
+        bridge: c2.bridge,
+        live: c2.live,
+        report: c2.report,
+        rx: c2.rx,
+        playback: c2.playback,
+        queue: c2.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c2.store,
+        lifecycle: { orderId: "o1", orderVersion: 2, orderStatus: "assigned" },
+      }),
+      /unauthorized_mutation/,
+    );
+    assert.equal(c2.report.unauthorized_mutation, true);
+    assert.equal(c2.report.stall_code, "unauthorized_mutation");
+  } finally {
+    clearInterval(c2.timer);
+  }
+});
+
+test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_mutation, and dispatch modes", () => {
+  const mkBase = (scenario, extraTools, lastBranch = "confirm") => ({
+    scenario,
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: false, packets: 5 },
+    forwarded: 5,
+    playback: {
+      received_frames: 5,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    answers: { given: 1, answers: [{ start_ms: 1 }] },
+    turns: [{ branch: "init", after_rx_packets: 0 }, { branch: lastBranch, after_rx_packets: 5 }],
+    final_session: { handoff_queued: false },
+    session: { session_sha256: "sess" },
+    decision: { role: "confirmation", source_count: 1 },
+    connections: 2,
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 1 },
+      tool_calls: [
+        {
+          tool: "respond_to_confirmation",
+          accepted: true,
+          role: "confirmation",
+          socket: 2,
+          decision: "confirm",
+        },
+      ],
+      location_calls: [
+        {
+          tool: "prepare_booking",
+          succeeded: true,
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+        },
+      ],
+    },
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...extraTools.map((tool_name) => ({
+        tool_name,
+        session_sha256: "sess",
+        outcome: "ok",
+      })),
+    ],
+    tools: extraTools.map((toolName) => ({ kind: "tool_call", toolName })),
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: {
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 3,
+      change_receipts: 1,
+      cancel_receipts: 1,
+      identity_grants: 1,
+    },
+  });
+
+  // B02 immediate_offer vs deferred_hold
+  const b02 = {
+    ...mkBase("B02", [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ]),
+    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      pickup_matches_taipei: true,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+  };
+  assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), true);
+  assert.equal(verdict({ ...b02, unauthorized_mutation: true }), false);
+  const b02Deferred = {
+    ...b02,
+    settlement: { recording: "completed", dispatch: null, order_bound: true },
+    counts: { orders: 1, jobs: 0, assignments: 0, tasks: 0, dispatch: 0, receipts: 1, consumed: 1 },
+  };
+  assert.equal(verdict(b02Deferred, { dispatchExpectation: "immediate_offer" }), false);
+  assert.equal(verdict(b02Deferred, { dispatchExpectation: "deferred_hold" }), true);
+
+  // B03 requires OTP tools + version +1 + aligned assignment/task.
+  const b03Tools = [
+    "begin_identity_verification",
+    "complete_identity_verification",
+    "prepare_booking_change",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const b03 = {
+    ...mkBase("B03", b03Tools),
+    change: {
+      previous_version: 2,
+      order_version: 3,
+      pickup_matches_taipei: true,
+      assignment_matches_order: true,
+      task_matches_order: true,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+  };
+  assert.equal(verdict(b03), true);
+  assert.equal(
+    verdict({ ...b03, tools: b03.tools.filter((t) => t.toolName !== "complete_identity_verification") }),
+    false,
+  );
+  assert.equal(verdict({ ...b03, change: { ...b03.change, task_matches_order: false } }), false);
+
+  // C01-B04 requires preview_verified + released resources.
+  const c01Tools = [
+    "begin_identity_verification",
+    "complete_identity_verification",
+    "prepare_booking_cancellation",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const c01 = {
+    ...mkBase("C01-B04", c01Tools),
+    preview_verified: true,
+    c01_preview: { confirmation_count: 0, cancel_receipt_count: 0 },
+    cancel: {
+      order_status: "cancelled",
+      previous_version: 3,
+      order_version: 4,
+      hold_status: "released",
+      jobs_released: true,
+      assignments_released: true,
+      tasks_released: true,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+  };
+  assert.equal(verdict(c01), true);
+  assert.equal(verdict({ ...c01, preview_verified: false }), false);
+  assert.equal(verdict({ ...c01, cancel: { ...c01.cancel, hold_status: "requested" } }), false);
+});
+
+test("DEV-5 review-demo phone and OTP secrets pass startup auth and stay out of receipt sources", () => {
+  assert.match(SYNTHETIC_REVIEW_CALLER_NUMBER, /^\+886900000[0-9]{3}$/);
+  assert.match(spokenReviewPhone(), /零九零零/);
+  const env = apiEnvironment(apiArgs);
+  assert.equal(env.PAX_REVIEW_DEMO_ENABLED, "true");
+  assert.ok(env.PASSENGER_OTP_PEPPER?.length >= 32);
+  const diagnostics = { codes: [], issues: [] };
+  checkApiAuth(env, diagnostics);
+  assert.deepEqual(diagnostics, { codes: [], issues: [] });
+  for (const path of ["./run.mjs", "./database.ts", "./policy.mjs"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!source.includes(SYNTHETIC_REVIEW_CALLER_NUMBER), path);
+  }
+  const safe = formatSafeStructuredLog({
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    calls: [{ scenario: "B02", passed: true, media_path: "ari_loopback" }],
+  });
+  assert.doesNotMatch(safe, /\+886900000199|0900000199/);
+});
+
+test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unauthorized_mutation gate", () => {
+  const workflow = readFileSync(
+    new URL("../../../../../.github/workflows/voice-full-booking-sim.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(workflow, /voice-full-booking-001-dev-5/);
+  assert.match(workflow, /endsWith\(github\.head_ref, '\/voice-e2e-live-provider-001-dev-5'\)/);
+  assert.match(workflow, /B02, B03 and C01\+B04 \(ARI loopback, Vertex and private PostGIS\)/);
+  assert.match(workflow, /Run scheduled booking, change and cancellation calls without retry/);
+
+  const collectPath = new URL("./collect.py", import.meta.url).pathname;
+  const runCollect = (payload) => {
+    const dir = mkdtempSync(join(tmpdir(), "dev5-collect-"));
+    const out = join(dir, "receipt.json");
+    const fakeGcloud = join(dir, "gcloud");
+    const encoded = Buffer.from(
+      JSON.stringify([{ jsonPayload: payload }]),
+    ).toString("base64");
+    writeFileSync(
+      fakeGcloud,
+      `#!/usr/bin/env python3\nimport base64\nprint(base64.b64decode("${encoded}").decode("utf-8"))\n`,
+      { mode: 0o755 },
+    );
+    return new Promise((resolve, reject) => {
+      const proc = spawn("python3", [collectPath, out], {
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH}`,
+          JOB: "voice-booking-1",
+          REGION: "us-central1",
+          PROJECT: profile.project,
+          CANDIDATE_SHA: "a".repeat(40),
+          GITHUB_RUN_ID: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      proc.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+      proc.once("error", reject);
+      proc.once("close", (code) => {
+        rmSync(dir, { recursive: true, force: true });
+        resolve({ code, stderr });
+      });
+    });
+  };
+  assert.ok(typeof synthesizeOtpClip === "function");
+  const basePayload = {
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    candidate_sha: "a".repeat(40),
+    run_id: "1",
+    passed: true,
+    caller: {
+      synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+      model_sha256: "b".repeat(64),
+      voices: {
+        A: {
+          checks: Object.fromEntries(dev5Branches.map((b) => [b, true])),
+        },
+      },
+    },
+    calls: ["B02", "B03", "C01-B04"].map((scenario) => ({
+      scenario,
+      passed: true,
+      media_path: "ari_loopback",
+      candidate_sha: "a".repeat(40),
+    })),
+  };
+  return Promise.all([
+    runCollect(basePayload),
+    runCollect({
+      ...basePayload,
+      caller: {
+        ...basePayload.caller,
+        voices: { A: { checks: { b02_request: true } } },
+      },
+    }),
+    runCollect({
+      ...basePayload,
+      calls: basePayload.calls.slice(0, 2),
+    }),
+    runCollect({
+      ...basePayload,
+      calls: basePayload.calls.map((c, i) =>
+        i === 2 ? { ...c, unauthorized_mutation: true } : c,
+      ),
+    }),
+  ]).then(([ok, missingBranch, wrongCalls, unauthorized]) => {
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.notEqual(missingBranch.code, 0);
+    assert.notEqual(wrongCalls.code, 0);
+    assert.notEqual(unauthorized.code, 0);
+    assert.match(unauthorized.stderr, /Unauthorized mutation/);
+  });
 });

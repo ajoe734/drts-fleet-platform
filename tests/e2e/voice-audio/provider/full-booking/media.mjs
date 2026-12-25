@@ -32,6 +32,10 @@ const wav = (bytes) => encodeWavPcm16(ulawToPcm16Le(bytes));
 // subscriber, while still matching the admission service's
 // `/^\+?\d{8,15}$/` caller-phone shape (VOICE-CALLER-NUMBER-ADMISSION-20261215).
 export const SYNTHETIC_CALLER_NUMBER = "+15555550199";
+// Synthetic Taiwan review-demo mobile block (+886900000[0-9]{3}) accepted by
+// ReviewSmsPort in isolated non-production environments (PAX_REVIEW_DEMO_ENABLED).
+// Never assigned to a real subscriber and never written to receipts or logs.
+export const SYNTHETIC_REVIEW_CALLER_NUMBER = "+886900000199";
 
 // espeak-ng counts each Mandarin syllable as a word. At 155 it needed 10.2 s
 // for the caller's own route sentence, which the caller says in 4.7 s, and a
@@ -223,6 +227,7 @@ export async function dial({
   onClipSent,
   onReturned,
   now,
+  fromUser = SYNTHETIC_CALLER_NUMBER,
 }) {
   const sip = createSocket("udp4"),
     audio = createSocket("udp4"),
@@ -243,7 +248,7 @@ export async function dial({
       localHost: host,
       localSipPort: sip.address().port,
       localRtpPort: audio.address().port,
-      fromUser: SYNTHETIC_CALLER_NUMBER,
+      fromUser,
       toUser: dnis,
       callId: report.call_id,
       fromTag: randomUUID(),
