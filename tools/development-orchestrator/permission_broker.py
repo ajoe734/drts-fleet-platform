@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -1419,8 +1420,7 @@ def _inline_shell_program(segment: str) -> str | None:
     if not tokens or Path(tokens[0]).name not in _SHELL_INTERPRETERS:
         return None
     for index, token in enumerate(tokens[1:], start=1):
-        # `-lc` and `-ec` hand over a program just as `-c` does.
-        if re.fullmatch(r"-[A-Za-z]*c", token) and index + 1 < len(tokens):
+        if token == "-c" and index + 1 < len(tokens):
             return tokens[index + 1]
     return None
 
@@ -1528,10 +1528,9 @@ def classify_command(shell_command: str, *, _depth: int = 0) -> str:
     # permission mode hands `ask` to Claude Code's own classifier instead of the
     # approval queue, and on 2026-12-23 that classifier let such an install
     # through. That line began with a status update, so a refusal placed further
-    # down was never reached. Only from the top: a nested program is judged
-    # here without the `cd`s before it, which the walk from the top does carry.
+    # down was never reached.
     shared_installs = _shared_install_targets(shell_command)
-    if _depth == 0 and any(shared_installs):
+    if any(shared_installs):
         return "deny"
     # Checked before the allow-list: `^git push` covers every push, including a
     # forced one onto a shared branch. Rewriting a worker's own branch is
@@ -2106,31 +2105,49 @@ def _shared_install_targets(shell_command: str) -> list[Path | None]:
     Judged by where the links really lead, so a worktree with node_modules of
     its own keeps installing without review.
     """
-    return _line_install_targets(shell_command, worker_cwd(), depth=0)
+    return _line_install_targets(shell_command, [worker_cwd()], depth=0)
 
 
+# Deeper than `classify_command` follows nested programs, so an install it
+# refuses in one of those is also found, and explained, from the top.
+_INSTALL_WALK_DEPTH = 5
 _QUOTED_TEXT_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"|\\.", re.DOTALL)
 
 
-def _line_install_targets(shell_command: str, cwd: Path | None, *, depth: int) -> list[Path | None]:
-    """Walk the line carrying cwd, which is None once only the shell knows it."""
+def _line_install_targets(
+    shell_command: str, cwds: list[Path | None], *, depth: int
+) -> list[Path | None]:
+    """Walk the line carrying every directory it may be in; None is one only the shell knows.
+
+    There can be several because an install is judged in each directory that any
+    reading of the line gives it, and one shared directory is enough to refuse.
+    """
     text, bodies = _lift_substitutions(_normalize_shell_command(shell_command))
     targets: list[Path | None] = []
-    enclosing: list[Path | None] = []
+    enclosing: list[list[Path | None]] = []
     for segment in _split_shell_segments(text) or []:
-        # A `cd` inside `( ... )` ends with it.
         unquoted = _QUOTED_TEXT_RE.sub("", segment)
-        enclosing.extend([cwd] * unquoted.count("("))
+        enclosing.extend([cwds] * unquoted.count("("))
         count = segment.count(_SUBSTITUTION_PLACEHOLDER)
-        if depth < 2:
+        if depth < _INSTALL_WALK_DEPTH:
+            # `_reveal_substitutions` judges a body where the worker stands,
+            # whatever `cd` came before it.
+            inside = _distinct([*cwds, worker_cwd()])
             for body in bodies[:count]:
-                targets.extend(_line_install_targets(body, cwd, depth=depth + 1))
+                targets.extend(_line_install_targets(body, inside, depth=depth + 1))
         del bodies[:count]
-        found, cwd = _segment_install_targets(segment, cwd, depth=depth)
+        found, cwds = _segment_install_targets(segment, cwds, depth=depth)
         targets.extend(found)
         for _ in range(min(unquoted.count(")"), len(enclosing))):
-            cwd = enclosing.pop()
-    return targets
+            # A `cd` inside `( ... )` ends with it. The directory it led to
+            # stays a candidate: the parenthesis may belong to a comment or a
+            # `case` pattern instead.
+            cwds = _distinct([*enclosing.pop(), *cwds])
+    return _distinct(targets)
+
+
+def _distinct(paths: Iterable[Path | None]) -> list[Path | None]:
+    return list(dict.fromkeys(paths))
 
 
 def _lift_substitutions(command: str) -> tuple[str, list[str]]:
@@ -2182,31 +2199,43 @@ def _lift_substitutions(command: str) -> tuple[str, list[str]]:
 
 
 def _segment_install_targets(
-    segment: str, cwd: Path | None, *, depth: int
-) -> tuple[list[Path | None], Path | None]:
-    """The installs one command runs, and the cwd it leaves behind."""
+    segment: str, cwds: list[Path | None], *, depth: int
+) -> tuple[list[Path | None], list[Path | None]]:
+    """The installs one command runs, and the directories it may leave behind."""
     try:
         tokens = shlex.split(_strip_invocation_prefixes(segment))
     except ValueError:
-        return [], cwd
-    # `(cd apps/api && pnpm install)` keeps its parentheses on the words.
-    tokens = [token.strip("()") for token in tokens]
-    tokens = [token for token in tokens if token]
+        return [], cwds
+    tokens = [token for token in map(_without_group_parens, tokens) if token]
     if not tokens:
-        return [], cwd
+        return [], cwds
     if tokens[0] in ("cd", "pushd", "popd"):
-        return [], _followed_directory(cwd, tokens[1] if len(tokens) > 1 else None)
+        target = tokens[1] if len(tokens) > 1 else None
+        return [], _distinct(_followed_directory(cwd, target) for cwd in cwds)
     starts = [0]
     if PurePosixPath(tokens[0]).name in _COMMAND_RUNNERS | {"npx", "corepack"}:
         starts = list(range(1, len(tokens)))
     targets: list[Path | None] = []
+    program: str | None = None
     for start in starts:
-        inner = _inline_shell_program(shlex.join(tokens[start:]))
-        if inner is None:
+        for cwd in cwds:
             targets.extend(_install_targets(tokens[start:], cwd))
-        elif depth < 2:
-            targets.extend(_line_install_targets(inner, cwd, depth=depth + 1))
-    return targets, cwd
+        program = program or _inline_shell_program(shlex.join(tokens[start:]))
+    if program and depth < _INSTALL_WALK_DEPTH:
+        targets.extend(_line_install_targets(program, cwds, depth=depth + 1))
+    return targets, cwds
+
+
+def _without_group_parens(word: str) -> str:
+    """`(cd` and `install)` carry the parentheses of a group around the command.
+
+    A pair of its own stays: `bash -c "(cd x); y"` hands over that whole text.
+    """
+    while word.startswith("(") and word.count("(") > word.count(")"):
+        word = word[1:]
+    while word.endswith(")") and word.count(")") > word.count("("):
+        word = word[:-1]
+    return word
 
 
 def _followed_directory(cwd: Path | None, target: str | None) -> Path | None:
@@ -2284,9 +2313,16 @@ def _has_foreign_node_modules(root: Path) -> bool:
 
 
 def _unlink_foreign_node_modules_command(root: Path) -> str:
-    """One command that removes every link `_has_foreign_node_modules` looks at."""
+    """One command that removes every link `_has_foreign_node_modules` looks at.
+
+    `find` neither follows a link nor, with `-type l`, deletes anything else, so
+    what the links lead to stays. Without a workspace file only the one
+    node_modules counts, and a search from the directory itself could reach
+    checkouts below it.
+    """
+    start, depth = (root, 4) if (root / "pnpm-workspace.yaml").is_file() else (root / "node_modules", 1)
     return (
-        f"find {shlex.quote(str(root))} -maxdepth 4 -type l"
+        f"find {shlex.quote(str(start))} -maxdepth {depth} -type l"
         r" \( -name node_modules -o -regex '.*/node_modules/[.@][^/]*' \) -delete"
     )
 
@@ -2593,12 +2629,20 @@ def evaluate_tool_request(tool_name: str, tool_input: dict[str, Any] | None, con
                 " breaks their vitest and tsc. Task worktrees link node_modules to the canonical"
                 " checkout; `--lockfile-only` updates the lockfile without touching it."
             )
-            linked = next((root for root in shared_installs if root is not None), None)
-            if linked is not None:
+            linked = [root for root in shared_installs if root is not None]
+            if linked:
+                # The install may be meant for none of these: a `cd` that ended
+                # with its `( ... )` counts too. Then the first sentence is
+                # enough, and no other worker's links need to go.
                 reason += (
-                    " To install for real, first give this worktree node_modules of its own: run"
-                    f" `{_unlink_foreign_node_modules_command(linked)}` as one command, then"
-                    " the install as the next command."
+                    " To install for real, run the install as a command of its own, in the"
+                    " worktree it is for."
+                )
+            for root in linked:
+                reason += (
+                    f" For {root}, first give it node_modules of its own: run"
+                    f" `{_unlink_foreign_node_modules_command(root)}` as one command, then the"
+                    " install as the next command."
                 )
         suggested_rule = f"{tool_name}({shell_command})" if shell_command else None
     elif tool_name in NETWORK_TOOLS:

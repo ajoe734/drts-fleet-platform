@@ -1481,12 +1481,13 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             # Bash runs these backticks. A review note of 2026-12-14 was written this way.
             'git commit -m "repaired with `pnpm install --offline`"',
             "diff <(pnpm install) /dev/null",
-            "bash -lc 'pnpm install'",
             "env CI=1 bash -c 'pnpm install'",
+            """bash -c "bash -c 'bash -c \\"pnpm install\\"'" """,
             '( time timeout 550s sh -c "pnpm install && pnpm test" )',
         ):
             with self.subTest(command=command):
                 self.assertEqual(self._classify(command, self.linked), "deny")
+                self.assertIn("-type l", self._refusal(command, self.linked))
 
     def test_every_form_of_install_is_refused_in_a_linked_worktree(self) -> None:
         for command in (
@@ -1522,18 +1523,21 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             (self.linked / "apps" / "api", "pnpm install"),
             (self.package_linked, "pnpm install"),
             (self.linked, f"(cd {self.own} && ls); pnpm install"),
+            (self.linked, f"(cd {self.own} && echo '('); pnpm install"),
+            (self.linked, f'echo `date`; bash -c "(cd {self.own} && ls); pnpm install"'),
             (self.own, f"(cd {self.linked} && echo ')' && pnpm install)"),
-        ):
-            with self.subTest(cwd=cwd.name, command=command):
-                self.assertEqual(self._classify(command, cwd), "deny")
-        # A `cd` in `( ... )` or `$( ... )` ends there, and one before it still counts.
-        for cwd, command in (
+            (self.own, f"cd {self.linked}; O=$(pnpm install 2>&1)"),
+            # Bash would run these two in the worktree's own node_modules. They
+            # were refused before the walk knew about `( ... )` and `$( ... )`,
+            # and knowing more must not turn a refusal into a question.
             (self.own, f"(cd {self.linked} && ls); pnpm install"),
-            (self.own, f"H=$(cd {self.linked} && git rev-parse HEAD); pnpm install"),
             (self.linked, f"cd {self.own}; O=$(pnpm install 2>&1)"),
         ):
             with self.subTest(cwd=cwd.name, command=command):
-                self.assertNotEqual(self._classify(command, cwd), "deny")
+                self.assertEqual(self._classify(command, cwd), "deny")
+        # A `cd` in `$( ... )` ends there.
+        elsewhere = f"H=$(cd {self.linked} && git rev-parse HEAD); pnpm install"
+        self.assertEqual(self._classify(elsewhere, self.own), "allow")
 
     def test_an_install_in_the_canonical_checkout_is_reviewed(self) -> None:
         # It writes the canonical packages themselves, not links into a checkout that will be reaped.
@@ -1587,13 +1591,51 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             (self.own, f"B=$(git rev-parse HEAD); cd {self.partly_linked} && pnpm install", self.partly_linked),
         ):
             with self.subTest(root=root.name):
-                reason = self._refusal(command, cwd)
-                unlink = re.search(r"run `(.*)` as one command", reason).group(1)
-                self.assertEqual(self._classify(unlink, cwd), "allow")
-                subprocess.run(["bash", "-c", unlink], cwd=cwd, check=True)
-                self.assertEqual(self._classify("pnpm install --frozen-lockfile", root), "allow")
+                self._follow_the_way_out(command, cwd, root)
         for name in ("node_modules/.pnpm/keep", "apps/api/node_modules/@nestjs/keep"):
             self.assertEqual((self.canonical / name).read_text(), "shared")
+
+    def _follow_the_way_out(self, command: str, cwd: Path, root: Path) -> None:
+        reason = self._refusal(command, cwd)
+        unlink = re.search(rf"For {re.escape(str(root))}, [^`]*run `([^`]*)` as one command", reason).group(1)
+        self.assertEqual(self._classify(unlink, cwd), "allow")
+        subprocess.run(["bash", "-c", unlink], cwd=cwd, check=True)
+        self.assertEqual(self._classify("pnpm install --frozen-lockfile", root), "allow")
+
+    def test_the_way_out_touches_only_the_worktree_the_install_is_for(self) -> None:
+        # Refused for the worktree it stands in as well, which keeps its links.
+        self._follow_the_way_out(
+            f"cd {self.package_linked} && O=$(pnpm install 2>&1)", self.linked, self.package_linked
+        )
+        alone = f"cd {self.package_linked} && pnpm install"
+        self.assertEqual(self._classify(alone, self.linked), "allow")
+        for name in ("node_modules", "apps/api/node_modules", "packages/contracts/node_modules"):
+            self.assertTrue((self.linked / name).is_symlink())
+            self.assertTrue((self.canonical / name).is_dir())
+
+    def test_an_install_meant_for_neither_linked_worktree_only_has_to_stand_alone(self) -> None:
+        for command, cwd in (
+            (f"(cd {self.linked} && ls); pnpm install", self.own),
+            (f"cd {self.own}; O=$(pnpm install 2>&1)", self.linked),
+        ):
+            with self.subTest(command=command):
+                self.assertIn(
+                    "run the install as a command of its own, in the worktree it is for",
+                    self._refusal(command, cwd),
+                )
+                self.assertEqual(self._classify(f"cd {self.own} && pnpm install", cwd), "allow")
+
+    def test_the_way_out_leaves_checkouts_below_the_directory_alone(self) -> None:
+        # No workspace file, so only its own node_modules is the install's to
+        # write. The checkouts below it are someone else's.
+        above = self.canonical.parent / "above"
+        below = above / "checkout" / "node_modules"
+        below.parent.mkdir(parents=True)
+        for link in (above / "node_modules", below):
+            link.symlink_to(self.canonical / "node_modules")
+        self._follow_the_way_out("pnpm install", above, above)
+        self.assertFalse((above / "node_modules").is_symlink())
+        self.assertTrue(below.is_symlink())
 
     def test_installs_that_reach_no_other_checkout_stay_allowed(self) -> None:
         for cwd, command in (
