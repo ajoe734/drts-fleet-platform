@@ -1,5 +1,6 @@
 import type { DriverOnboardingRouter } from "@/lib/driver-identity-routing";
 import {
+  readActiveDriverHeartbeatSnapshotSync,
   syncDriverAvailabilityTrackingFromShifts,
   type DriverAvailabilityTrackingDeps,
   type DriverShiftStatusLike,
@@ -97,9 +98,18 @@ export async function syncDriverIdentityBootstrap(
       return "synced";
     }
 
+    const initialMutationEpoch = deps.listDriverShifts
+      ? readActiveDriverHeartbeatSnapshotSync(deps.availabilityTrackingDeps)
+          .mutationEpoch
+      : null;
+
     const tasks = await deps.listDriverTasks();
     if (deps.cancelled?.()) {
       return "synced";
+    }
+    if (!deps.isDriverIdentityProvisioned()) {
+      const identityResult = await handleUnprovisionedIdentity();
+      return identityResult === "routed" ? "routed" : "synced";
     }
 
     const activeTask =
@@ -111,6 +121,13 @@ export async function syncDriverIdentityBootstrap(
         ? { taskId: activeTask.taskId, driverId: activeTask.driverId }
         : null,
     });
+    if (deps.cancelled?.()) {
+      return "synced";
+    }
+    if (!deps.isDriverIdentityProvisioned()) {
+      const identityResult = await handleUnprovisionedIdentity();
+      return identityResult === "routed" ? "routed" : "synced";
+    }
 
     if (activeTask) {
       await deps.syncDriverLocationHeartbeat({
@@ -125,9 +142,11 @@ export async function syncDriverIdentityBootstrap(
     if (deps.listDriverShifts) {
       let shiftLookupFailed = false;
       let shiftLookupError: unknown = null;
-      await syncDriverAvailabilityTrackingFromShifts({
+      const shiftSyncResult = await syncDriverAvailabilityTrackingFromShifts({
         listShifts: deps.listDriverShifts,
         allowTransitionFromTask: true,
+        expectedMutationEpoch: initialMutationEpoch,
+        isProvisioned: deps.isDriverIdentityProvisioned,
         cancelled: deps.cancelled,
         deps: deps.availabilityTrackingDeps,
         onShiftLookupError: (error) => {
@@ -135,6 +154,11 @@ export async function syncDriverIdentityBootstrap(
           shiftLookupError = error;
         },
       });
+
+      if (shiftSyncResult.outcome === "unprovisioned") {
+        const unprovisionedIdentityResult = await handleUnprovisionedIdentity();
+        return unprovisionedIdentityResult === "routed" ? "routed" : "synced";
+      }
 
       if (shiftLookupFailed) {
         const unprovisionedIdentityResult = await handleUnprovisionedIdentity();

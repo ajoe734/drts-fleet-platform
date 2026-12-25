@@ -24,6 +24,7 @@ import {
 } from "@/lib/api-client";
 import {
   findActiveDriverShift,
+  readActiveDriverHeartbeatSnapshotSync,
   syncDriverAvailabilityTracking,
 } from "@/lib/driver-availability-tracking";
 import {
@@ -446,6 +447,8 @@ export default function ShiftScreen() {
 
     const client = getDriverClient();
     const driverId = getDriverId();
+    const epochBeforeLoad =
+      readActiveDriverHeartbeatSnapshotSync().mutationEpoch;
     try {
       const [shifts, platformPresenceResult] = await Promise.all([
         client.listShifts(driverId),
@@ -460,9 +463,16 @@ export default function ShiftScreen() {
             error: () => getErrorMessage(error, driverMessage("m0326")),
           })),
       ]);
+      if (!isDriverIdentityProvisioned()) {
+        return;
+      }
       const active = findActiveDriverShift(shifts);
       setActiveShift(active);
-      void syncDriverAvailabilityTracking(active, { bestEffort: true });
+      void syncDriverAvailabilityTracking(active, {
+        bestEffort: true,
+        expectedMutationEpoch: epochBeforeLoad,
+        isProvisioned: isDriverIdentityProvisioned,
+      });
       setPresenceSummary(platformPresenceResult.summary);
       setPresenceError(() => platformPresenceResult.error);
       setScreenError(null);
@@ -570,8 +580,12 @@ export default function ShiftScreen() {
       setActiveShift(result);
       setScreenError(null);
       setNow(Date.now());
+      if (!isDriverIdentityProvisioned()) {
+        return;
+      }
       const tracking = await syncDriverAvailabilityTracking(result, {
         bestEffort: true,
+        isProvisioned: isDriverIdentityProvisioned,
       });
       if (
         tracking?.status === "permission_denied" &&

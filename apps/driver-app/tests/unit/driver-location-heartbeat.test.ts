@@ -728,3 +728,63 @@ describe("normal foreground-service notification language", () => {
     },
   );
 });
+
+describe("F3a logout and session clear integration", () => {
+  it("stops online_available heartbeat immediately when revokeDriverDeviceBinding runs", async () => {
+    let osUpdatesRunning = false;
+    hasStartedLocationUpdatesAsync.mockImplementation(
+      async () => osUpdatesRunning,
+    );
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = false;
+    });
+
+    const apiClient = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    const started = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    expect(started.status).toBe("active");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
+    expect(osUpdatesRunning).toBe(true);
+
+    stopLocationUpdatesAsync.mockClear();
+    await apiClient.revokeDriverDeviceBinding();
+
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
+    expect(stopLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(osUpdatesRunning).toBe(false);
+  });
+
+  it("stops online_available heartbeat immediately when clearDriverProvisioning runs", async () => {
+    let osUpdatesRunning = false;
+    hasStartedLocationUpdatesAsync.mockImplementation(
+      async () => osUpdatesRunning,
+    );
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = false;
+    });
+
+    const apiClient = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    const started = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    expect(started.status).toBe("active");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
+    expect(osUpdatesRunning).toBe(true);
+
+    stopLocationUpdatesAsync.mockClear();
+    await apiClient.clearDriverProvisioning();
+
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
+    expect(stopLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(osUpdatesRunning).toBe(false);
+  });
+});

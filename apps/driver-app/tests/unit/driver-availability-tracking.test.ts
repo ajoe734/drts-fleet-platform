@@ -28,6 +28,9 @@ type TaskHandler = (body: {
   error?: { message: string };
 }) => Promise<void> | void;
 
+const protectedCacheClearHandlers = vi.hoisted(
+  () => new Set<() => Promise<void> | void>(),
+);
 const nativeState = vi.hoisted(() => ({
   osUpdatesRunning: false,
   taskDefined: false,
@@ -245,7 +248,12 @@ vi.mock("@/lib/api-client", () => ({
   isDriverIdentityHydrated: () => true,
   isDriverIdentityProvisioned: () => nativeState.provisioned,
   initializeDriverIdentity: async () => {},
-  registerProtectedCacheClearHandler: () => () => {},
+  registerProtectedCacheClearHandler: (handler: () => Promise<void> | void) => {
+    protectedCacheClearHandlers.add(handler);
+    return () => {
+      protectedCacheClearHandlers.delete(handler);
+    };
+  },
   formatDriverError: (error: unknown, fallback: string) =>
     error instanceof Error ? error.message : fallback,
   sanitizeLogMessage: (message: string | undefined) => message ?? null,
@@ -377,6 +385,7 @@ beforeEach(() => {
   nativeState.activeTaskDetail = null;
   nativeState.provisioned = true;
   nativeState.appStateListeners.clear();
+  protectedCacheClearHandlers.clear();
 
   vi.resetModules();
   vi.clearAllMocks();
@@ -1008,5 +1017,424 @@ describe("driver online_available tracking across lifecycle events", () => {
 
     expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
     expect(stopLocationUpdatesAsync).not.toHaveBeenCalled();
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function makeOrder(orderId: string) {
+  return {
+    orderId,
+    serviceBucket: "business_dispatch",
+    pickup: { address: "A" },
+    dropoff: { address: "B" },
+    proofRequirements: {
+      minPhotoCount: 0,
+      signoffRequired: false,
+      expenseProofRequired: false,
+    },
+  };
+}
+
+function makeTask(taskId: string, status: string) {
+  const now = "2026-12-25T12:00:00.000Z";
+  return {
+    taskId,
+    orderId: `order-${taskId}`,
+    dispatchJobId: taskId,
+    assignmentId: taskId,
+    driverId: nativeState.driverId,
+    vehicleId: "veh-1",
+    sourcePlatform: null,
+    routeProvided: false,
+    waypoints: [],
+    status,
+    acceptedAt: now,
+    departedAt: now,
+    arrivedPickupAt: now,
+    startedAt: status === "on_trip" ? now : null,
+    completedAt: null,
+    actualDistanceKm: null,
+    actualDurationSec: null,
+    fare: null,
+    proof: null,
+    updatedAt: now,
+  } as Record<string, unknown>;
+}
+
+const activeShiftList = () => [
+  { shiftId: "shift-1", driverId: nativeState.driverId, status: "active" },
+];
+
+async function mountTripScreen() {
+  const heartbeat = await import("../../lib/driver-location-heartbeat");
+  const { DriverLocaleProvider } =
+    await import("../../lib/driver-locale-context");
+  const { default: TripScreen } = await import("../../app/trip");
+  const el = () =>
+    React.createElement(
+      DriverLocaleProvider,
+      null,
+      React.createElement(TripScreen),
+    );
+  let renderer!: MountedRenderer & { update(e: unknown): void };
+  await act(async () => {
+    renderer = create(el()) as unknown as MountedRenderer & {
+      update(e: unknown): void;
+    };
+    mountedRenderers.push(renderer);
+    await flushQueue();
+  });
+  const settle = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await flushQueue();
+      });
+    }
+  };
+  await settle();
+  return {
+    heartbeat,
+    renderer,
+    settle,
+    rerender: async () => {
+      await act(async () => {
+        renderer.update(el());
+        await flushQueue();
+      });
+      await settle();
+    },
+  };
+}
+
+function heartbeatState(h: {
+  getActiveDriverHeartbeatWorkState(): unknown;
+  getActiveDriverHeartbeatTaskId(): unknown;
+}) {
+  return `${String(h.getActiveDriverHeartbeatWorkState())}/${String(h.getActiveDriverHeartbeatTaskId())}`;
+}
+
+async function completeCurrentTrip(
+  t: Awaited<ReturnType<typeof mountTripScreen>>,
+) {
+  await act(async () => {
+    (findButtonByText(t.renderer, "完成行程")!.props.onPress as () => void)();
+    await flushQueue();
+  });
+  await act(async () => {
+    (findButtonByText(t.renderer, "確認完成")!.props.onPress as () => void)();
+    await flushQueue();
+  });
+  await t.settle();
+}
+
+describe("R1 review regressions (F1, F2, F3, P4)", () => {
+  it("F1 (on shift, P8): retries shift lookup after transient 503 failure(s) following trip completion", async () => {
+    nativeState.shiftsResponse = activeShiftList();
+    createCompletedTripFixture(nativeState.driverId);
+    vi.useFakeTimers();
+
+    const t = await mountTripScreen();
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/task-1");
+
+    listShiftsMock.mockClear();
+    listShiftsMock
+      .mockRejectedValueOnce(new Error("503 unavailable"))
+      .mockRejectedValueOnce(new Error("503 unavailable"));
+    await completeCurrentTrip(t);
+    expect(completeDriverTaskMock).toHaveBeenCalledTimes(1);
+
+    nativeState.tasksResponse = [
+      { ...(nativeState.activeTaskDetail as object) },
+    ];
+    enqueueDriverLocationEvent.mockClear();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushQueue();
+    });
+    await t.settle();
+
+    expect(heartbeatState(t.heartbeat)).toBe("available/null");
+    expect(listShiftsMock.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+    await nativeState.taskHandler?.({
+      data: { locations: [createLocation(Date.now() + 60_000)] },
+    });
+    await flushQueue();
+
+    expect(enqueueDriverLocationEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: null,
+        workState: "available",
+      }),
+    );
+  }, 15_000);
+
+  it("F1 (off shift, P9): retries shift lookup after transient 503 failure and stops tracking", async () => {
+    nativeState.shiftsResponse = [];
+    createCompletedTripFixture(nativeState.driverId);
+    vi.useFakeTimers();
+
+    const t = await mountTripScreen();
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/task-1");
+
+    listShiftsMock.mockClear();
+    listShiftsMock.mockRejectedValueOnce(new Error("503 unavailable"));
+    await completeCurrentTrip(t);
+    expect(completeDriverTaskMock).toHaveBeenCalledTimes(1);
+
+    nativeState.tasksResponse = [
+      { ...(nativeState.activeTaskDetail as object) },
+    ];
+    enqueueDriverLocationEvent.mockClear();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushQueue();
+    });
+    await t.settle();
+
+    expect(heartbeatState(t.heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+
+    await nativeState.taskHandler?.({
+      data: { locations: [createLocation(Date.now() + 60_000)] },
+    });
+    await flushQueue();
+    expect(enqueueDriverLocationEvent).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it("F1 (P1 control): keeps tracking T1 on_trip when opening a second pending_acceptance task T2", async () => {
+    nativeState.shiftsResponse = activeShiftList();
+    nativeState.tasksResponse = [
+      makeTask("T1", "on_trip"),
+      makeTask("T2", "pending_acceptance"),
+    ];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+
+    const t = await mountTripScreen();
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+    enqueueDriverLocationEvent.mockClear();
+
+    nativeState.params = { taskId: "T2" };
+    await t.rerender();
+
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+    await nativeState.taskHandler?.({
+      data: { locations: [createLocation(Date.now() + 60_000)] },
+    });
+    await flushQueue();
+    expect(enqueueDriverLocationEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: "T1",
+        workState: "on_trip",
+      }),
+    );
+  });
+
+  it("F1 (P6): completes transition after T1 is cancelled even if driver opens T2 while shift read is pending", async () => {
+    nativeState.shiftsResponse = activeShiftList();
+    nativeState.tasksResponse = [
+      makeTask("T1", "on_trip"),
+      makeTask("T2", "pending_acceptance"),
+    ];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    vi.useFakeTimers();
+
+    const t = await mountTripScreen();
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+
+    const gate = deferred<Array<Record<string, unknown>>>();
+    listShiftsMock.mockImplementationOnce(() => gate.promise);
+    nativeState.tasksResponse = [
+      makeTask("T1", "cancelled"),
+      makeTask("T2", "pending_acceptance"),
+    ];
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100);
+      await flushQueue();
+    });
+    await t.settle();
+
+    nativeState.params = { taskId: "T2" };
+    await t.rerender();
+
+    gate.resolve(activeShiftList());
+    await t.settle();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100);
+      await flushQueue();
+    });
+    await t.settle();
+
+    expect(heartbeatState(t.heartbeat)).toBe("available/null");
+  }, 15_000);
+
+  it("F2a (P3): does not overwrite an accepted task started while bootstrap waits for listShifts", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const { syncDriverIdentityBootstrap } =
+      await import("../../lib/driver-identity-bootstrap");
+    const gate =
+      deferred<Array<{ shiftId: string; driverId: string; status: string }>>();
+
+    const run = syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: () => gate.promise,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: heartbeat.syncDriverLocationHeartbeat,
+    });
+
+    await flushQueue();
+    await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1",
+      driverId: nativeState.driverId,
+      vehicleId: "veh-1",
+      status: "accepted",
+    });
+    gate.resolve(activeShiftList());
+    await run;
+
+    expect(heartbeatState(heartbeat)).toBe("assigned/T1");
+  });
+
+  it("P4: does not restart available tracking after clock-out while an older shift read resolves", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const { syncDriverIdentityBootstrap } =
+      await import("../../lib/driver-identity-bootstrap");
+    await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    const gate =
+      deferred<Array<{ shiftId: string; driverId: string; status: string }>>();
+
+    const run = syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: () => gate.promise,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat: heartbeat.syncDriverLocationHeartbeat,
+    });
+
+    await flushQueue();
+    await heartbeat.stopDriverLocationHeartbeat();
+    gate.resolve(activeShiftList());
+    await run;
+
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+  });
+
+  it("F2b (P2): keeps on_trip tracking when TripScreen loses taskDetail to a non-temporary read error", async () => {
+    nativeState.shiftsResponse = activeShiftList();
+    nativeState.tasksResponse = [makeTask("T1", "on_trip")];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    vi.useFakeTimers();
+
+    const t = await mountTripScreen();
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+
+    listDriverTasksMock.mockRejectedValue(new Error("unexpected response"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_100);
+      await flushQueue();
+    });
+    await t.settle();
+
+    expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+  }, 15_000);
+
+  it("F3a (P10): stops on-duty tracking immediately when protected cache clear runs on logout/invalidation", async () => {
+    vi.useFakeTimers();
+    nativeState.shiftsResponse = activeShiftList();
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const { default: RootLayout } = await import("../../app/_layout");
+
+    await act(async () => {
+      mountedRenderers.push(
+        create(React.createElement(RootLayout)) as unknown as MountedRenderer,
+      );
+      await flushQueue();
+    });
+    const t = await mountTripScreen();
+    await act(async () => {
+      await heartbeat.syncDriverOnlineAvailableHeartbeat();
+      await flushQueue();
+    });
+    expect(heartbeatState(heartbeat)).toBe("available/null");
+    expect(nativeState.osUpdatesRunning).toBe(true);
+
+    await act(async () => {
+      nativeState.provisioned = false;
+      for (const fn of [...protectedCacheClearHandlers]) {
+        await fn();
+      }
+      await flushQueue();
+    });
+    await t.settle();
+
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+      await flushQueue();
+    });
+
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
+  }, 15_000);
+
+  it("F3b (P5): stops tracking and routes to onboarding if signed out while bootstrap waits for listShifts", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const { syncDriverIdentityBootstrap } =
+      await import("../../lib/driver-identity-bootstrap");
+    await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    let provisioned = true;
+    const resetDriverAppToOnboarding = vi.fn();
+    const gate =
+      deferred<Array<{ shiftId: string; driverId: string; status: string }>>();
+
+    const run = syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks: async () => [],
+      listDriverShifts: () => gate.promise,
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat: heartbeat.syncDriverLocationHeartbeat,
+    });
+
+    await flushQueue();
+    provisioned = false;
+    gate.resolve(activeShiftList());
+    const result = await run;
+
+    expect(result).toBe("routed");
+    expect(resetDriverAppToOnboarding).toHaveBeenCalledTimes(1);
+    expect(heartbeatState(heartbeat)).toBe("null/null");
+    expect(nativeState.osUpdatesRunning).toBe(false);
   });
 });

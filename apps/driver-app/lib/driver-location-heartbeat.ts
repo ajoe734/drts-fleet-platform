@@ -12,7 +12,9 @@ import {
   formatDriverError,
   sanitizeLogMessage,
   isDriverIdentityProvisioned,
+  registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
+import { registerDriverAvailabilityHeartbeatAdapter } from "@/lib/driver-availability-tracking";
 import {
   enqueueDriverLocationEvent,
   initializeDriverLocationOfflineQueue,
@@ -79,6 +81,24 @@ let lastHeartbeatQueuedAtMs: number | null = null;
 let lastHeartbeatQueuedCoord: { latitude: number; longitude: number } | null =
   null;
 let appliedBackgroundCadenceKey: string | null = null;
+let trackingMutationEpoch = 0;
+let protectedCacheClearUnregister: (() => void) | null = null;
+
+function ensureProtectedCacheClearRegistration() {
+  if (
+    protectedCacheClearUnregister ||
+    typeof registerProtectedCacheClearHandler !== "function"
+  ) {
+    return;
+  }
+  protectedCacheClearUnregister = registerProtectedCacheClearHandler(
+    async () => {
+      await stopDriverLocationHeartbeat({ skipStateSnapshot: true });
+    },
+  );
+}
+
+ensureProtectedCacheClearRegistration();
 
 const reviewLocation = () =>
   typeof document !== "undefined" &&
@@ -395,6 +415,10 @@ function queueStateSnapshot(
   });
 }
 
+function getTransportMode(): HeartbeatTransportMode {
+  return transportMode;
+}
+
 function stopForegroundLocationSubscription() {
   foregroundLocationSubscription?.remove();
   foregroundLocationSubscription = null;
@@ -446,6 +470,7 @@ if (!TaskManager.isTaskDefined(DRIVER_LOCATION_TASK_NAME)) {
 }
 
 export function initializeDriverLocationHeartbeat() {
+  ensureProtectedCacheClearRegistration();
   void initializeDriverLocationOfflineQueue();
   installReviewLocationProducer();
   return DRIVER_LOCATION_TASK_NAME;
@@ -544,8 +569,11 @@ async function seedLatestLocation() {
   }
 }
 
-export async function stopDriverLocationHeartbeat(): Promise<void> {
-  if (transportMode !== "none") {
+export async function stopDriverLocationHeartbeat(options?: {
+  skipStateSnapshot?: boolean;
+}): Promise<void> {
+  const stopEpoch = ++trackingMutationEpoch;
+  if (!options?.skipStateSnapshot && transportMode !== "none") {
     queueStateSnapshot(
       { taskId: null, vehicleId: null, taskStatus: null },
       transportMode === "background" ? "background" : "foreground",
@@ -558,7 +586,7 @@ export async function stopDriverLocationHeartbeat(): Promise<void> {
     DRIVER_LOCATION_TASK_NAME,
   ).catch(() => false);
 
-  if (started) {
+  if (started && stopEpoch === trackingMutationEpoch) {
     await Location.stopLocationUpdatesAsync(DRIVER_LOCATION_TASK_NAME);
   }
 
@@ -579,8 +607,13 @@ type TrackingTarget = HeartbeatTrackingContext & {
 async function applyHeartbeatTracking(
   target: TrackingTarget,
 ): Promise<HeartbeatSyncResult> {
+  const applyEpoch = ++trackingMutationEpoch;
+  const isStaleApply = () => applyEpoch !== trackingMutationEpoch;
   try {
     await initializeDriverLocationOfflineQueue();
+    if (isStaleApply()) {
+      return { status: "idle", message: null, latestUpdate };
+    }
 
     if (reviewLocation() && !target.requireBackground) {
       if (
@@ -621,12 +654,15 @@ async function applyHeartbeatTracking(
     const permissionResult = await ensureLocationPermissions(
       target.requireBackground,
     );
+    if (isStaleApply()) {
+      return { status: "idle", message: null, latestUpdate };
+    }
     if (permissionResult.status === "permission_denied") {
       resetHeartbeatContext();
       const wasStarted = await Location.hasStartedLocationUpdatesAsync(
         DRIVER_LOCATION_TASK_NAME,
       ).catch(() => false);
-      if (wasStarted) {
+      if (wasStarted && !isStaleApply()) {
         await Location.stopLocationUpdatesAsync(
           DRIVER_LOCATION_TASK_NAME,
         ).catch(() => undefined);
@@ -660,7 +696,7 @@ async function applyHeartbeatTracking(
     transportMode = nextTransportMode;
     stopForegroundLocationSubscription();
 
-    foregroundLocationSubscription = await Location.watchPositionAsync(
+    const nextSubscription = await Location.watchPositionAsync(
       {
         accuracy: Location.Accuracy.Balanced,
         distanceInterval: cadence.distanceM,
@@ -672,10 +708,18 @@ async function applyHeartbeatTracking(
         queueHeartbeat(update, "foreground");
       },
     );
+    if (isStaleApply()) {
+      nextSubscription.remove();
+      return { status: "idle", message: null, latestUpdate };
+    }
+    foregroundLocationSubscription = nextSubscription;
 
     const started = await Location.hasStartedLocationUpdatesAsync(
       DRIVER_LOCATION_TASK_NAME,
     ).catch(() => false);
+    if (isStaleApply()) {
+      return { status: "idle", message: null, latestUpdate };
+    }
 
     if (permissionResult.message === null) {
       // Restart background updates when the cadence changes so the OS picks up the
@@ -686,6 +730,9 @@ async function applyHeartbeatTracking(
           await Location.stopLocationUpdatesAsync(
             DRIVER_LOCATION_TASK_NAME,
           ).catch(() => undefined);
+          if (isStaleApply()) {
+            return { status: "idle", message: null, latestUpdate };
+          }
         }
 
         const isAvailability = workState === "available";
@@ -717,16 +764,30 @@ async function applyHeartbeatTracking(
             killServiceOnDestroy: false,
           },
         });
+        if (isStaleApply()) {
+          if (getTransportMode() === "none") {
+            await Location.stopLocationUpdatesAsync(
+              DRIVER_LOCATION_TASK_NAME,
+            ).catch(() => undefined);
+          }
+          return { status: "idle", message: null, latestUpdate };
+        }
         appliedBackgroundCadenceKey = cadenceKey;
       }
     } else if (started) {
       await Location.stopLocationUpdatesAsync(DRIVER_LOCATION_TASK_NAME).catch(
         () => undefined,
       );
+      if (isStaleApply()) {
+        return { status: "idle", message: null, latestUpdate };
+      }
       appliedBackgroundCadenceKey = null;
     }
 
     await seedLatestLocation();
+    if (isStaleApply()) {
+      return { status: "idle", message: null, latestUpdate };
+    }
     if (targetChanged && latestUpdate) {
       queueHeartbeat(latestUpdate, nextTransportMode, {
         preserveKeyEvent: true,
@@ -747,14 +808,16 @@ async function applyHeartbeatTracking(
       latestUpdate,
     };
   } catch (error) {
-    resetHeartbeatContext();
-    const started = await Location.hasStartedLocationUpdatesAsync(
-      DRIVER_LOCATION_TASK_NAME,
-    ).catch(() => false);
-    if (started) {
-      await Location.stopLocationUpdatesAsync(DRIVER_LOCATION_TASK_NAME).catch(
-        () => undefined,
-      );
+    if (!isStaleApply()) {
+      resetHeartbeatContext();
+      const started = await Location.hasStartedLocationUpdatesAsync(
+        DRIVER_LOCATION_TASK_NAME,
+      ).catch(() => false);
+      if (started && !isStaleApply()) {
+        await Location.stopLocationUpdatesAsync(
+          DRIVER_LOCATION_TASK_NAME,
+        ).catch(() => undefined);
+      }
     }
     throw error;
   }
@@ -801,6 +864,10 @@ export async function syncDriverOnlineAvailableHeartbeat(): Promise<HeartbeatSyn
   });
 }
 
+export function getDriverHeartbeatMutationEpoch(): number {
+  return trackingMutationEpoch;
+}
+
 export function getActiveDriverHeartbeatTaskId(): string | null {
   return activeTaskId;
 }
@@ -815,3 +882,11 @@ export function getActiveDriverHeartbeatWorkState(): EnvelopeWorkState | null {
     ? null
     : resolveHeartbeatWorkState(activeTaskStatus);
 }
+
+registerDriverAvailabilityHeartbeatAdapter({
+  getActiveDriverHeartbeatWorkState,
+  getActiveDriverHeartbeatTaskId,
+  getDriverHeartbeatMutationEpoch,
+  stopDriverLocationHeartbeat,
+  syncDriverOnlineAvailableHeartbeat,
+});
