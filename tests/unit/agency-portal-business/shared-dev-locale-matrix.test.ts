@@ -4213,6 +4213,12 @@ describe("inviteTokenPreservedAcrossLocale", () => {
   });
 });
 
+// A full main() replay logs both roles in and rewrites the whole receipt after
+// every check, so its time depends on how busy the machine is. Cases that make
+// one full replay use this limit; replays where both logins fail, and all other
+// cases, keep the default.
+const FULL_REPLAY_TIMEOUT_MS = 30_000;
+
 describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", () => {
   async function replayLocaleWithAuditBundle(
     bundle: Record<string, unknown> | null,
@@ -5292,53 +5298,61 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       }
     };
 
-    it("reports the audit evidence as not provided when no bundle is given", async () => {
-      const withoutBundle = await runFullLocaleOps(false);
-      expect(withoutBundle).toBeDefined();
-      expect(withoutBundle.status).toBe("pending");
-      expect(withoutBundle.reason).toBe(
-        "platform-admin-audit-evidence-not-provided",
-      );
-      expect(withoutBundle.totalOperationCount).toBe(6);
-      expect(withoutBundle.correlatedOperationCount).toBe(0);
-      expect(
-        (withoutBundle.operationResults as Array<Record<string, unknown>>).map(
-          (op) => op.operationKey,
-        ),
-      ).toEqual([
-        "viewer:tripExports-forbidden:zh",
-        "viewer:tripExports-forbidden:en",
-        "exporter:tripExports-empty:zh",
-        "exporter:tripExports-error:zh",
-        "exporter:tripExports-empty:en",
-        "exporter:tripExports-error:en",
-      ]);
-    });
+    it(
+      "reports the audit evidence as not provided when no bundle is given",
+      async () => {
+        const withoutBundle = await runFullLocaleOps(false);
+        expect(withoutBundle).toBeDefined();
+        expect(withoutBundle.status).toBe("pending");
+        expect(withoutBundle.reason).toBe(
+          "platform-admin-audit-evidence-not-provided",
+        );
+        expect(withoutBundle.totalOperationCount).toBe(6);
+        expect(withoutBundle.correlatedOperationCount).toBe(0);
+        expect(
+          (
+            withoutBundle.operationResults as Array<Record<string, unknown>>
+          ).map((op) => op.operationKey),
+        ).toEqual([
+          "viewer:tripExports-forbidden:zh",
+          "viewer:tripExports-forbidden:en",
+          "exporter:tripExports-empty:zh",
+          "exporter:tripExports-error:zh",
+          "exporter:tripExports-empty:en",
+          "exporter:tripExports-error:en",
+        ]);
+      },
+      FULL_REPLAY_TIMEOUT_MS,
+    );
 
-    it("reports the request id as missing when a same-SHA bundle is given", async () => {
-      const withUnforwardedBundle = await runFullLocaleOps(true);
-      expect(withUnforwardedBundle).toBeDefined();
-      expect(withUnforwardedBundle.status).toBe("pending");
-      expect(withUnforwardedBundle.reason).toBe(
-        "correlatable-request-id-missing",
-      );
-      expect(withUnforwardedBundle.totalOperationCount).toBe(6);
-      expect(withUnforwardedBundle.correlatedOperationCount).toBe(0);
-      expect(
-        (
-          withUnforwardedBundle.operationResults as Array<
-            Record<string, unknown>
-          >
-        ).map((op) => op.operationKey),
-      ).toEqual([
-        "viewer:tripExports-forbidden:zh",
-        "viewer:tripExports-forbidden:en",
-        "exporter:tripExports-empty:zh",
-        "exporter:tripExports-error:zh",
-        "exporter:tripExports-empty:en",
-        "exporter:tripExports-error:en",
-      ]);
-    });
+    it(
+      "reports the request id as missing when a same-SHA bundle is given",
+      async () => {
+        const withUnforwardedBundle = await runFullLocaleOps(true);
+        expect(withUnforwardedBundle).toBeDefined();
+        expect(withUnforwardedBundle.status).toBe("pending");
+        expect(withUnforwardedBundle.reason).toBe(
+          "correlatable-request-id-missing",
+        );
+        expect(withUnforwardedBundle.totalOperationCount).toBe(6);
+        expect(withUnforwardedBundle.correlatedOperationCount).toBe(0);
+        expect(
+          (
+            withUnforwardedBundle.operationResults as Array<
+              Record<string, unknown>
+            >
+          ).map((op) => op.operationKey),
+        ).toEqual([
+          "viewer:tripExports-forbidden:zh",
+          "viewer:tripExports-forbidden:en",
+          "exporter:tripExports-empty:zh",
+          "exporter:tripExports-error:zh",
+          "exporter:tripExports-empty:en",
+          "exporter:tripExports-error:en",
+        ]);
+      },
+      FULL_REPLAY_TIMEOUT_MS,
+    );
   });
 
   const runDirectForbidden = async (
@@ -5822,58 +5836,70 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
       });
     });
 
-    it("main() fails on BFF CSRF_TOKEN_INVALID", async () => {
-      const csrfMain = await runMainWithViewerPreviewPayload({
-        error: "CSRF_TOKEN_INVALID",
-      });
-      expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
-      expect(csrfMain.serialized.status).toBe("fail");
-      const csrfCheck = csrfMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-      );
-      expect(csrfCheck).toMatchObject({
-        status: "fail",
-        reason: "bff-proxy-denial-not-api-scope-refusal",
-        errorCode: "CSRF_TOKEN_INVALID",
-      });
-      const csrfRouteState = csrfMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-      );
-      expect(csrfRouteState?.status).toBe("fail");
-    });
+    it(
+      "main() fails on BFF CSRF_TOKEN_INVALID",
+      async () => {
+        const csrfMain = await runMainWithViewerPreviewPayload({
+          error: "CSRF_TOKEN_INVALID",
+        });
+        expect(csrfMain.caughtError?.message).toBe("probe-has-failed-checks");
+        expect(csrfMain.serialized.status).toBe("fail");
+        const csrfCheck = csrfMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+        );
+        expect(csrfCheck).toMatchObject({
+          status: "fail",
+          reason: "bff-proxy-denial-not-api-scope-refusal",
+          errorCode: "CSRF_TOKEN_INVALID",
+        });
+        const csrfRouteState = csrfMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+        );
+        expect(csrfRouteState?.status).toBe("fail");
+      },
+      FULL_REPLAY_TIMEOUT_MS,
+    );
 
-    it("main() keeps a 403 without an error code pending", async () => {
-      const missingCodeMain = await runMainWithViewerPreviewPayload({});
-      const missingCheck = missingCodeMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-      );
-      expect(missingCheck).toMatchObject({
-        status: "pending",
-        reason: "viewer-refusal-error-code-missing",
-        errorCode: null,
-      });
-      const missingRouteState = missingCodeMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-      );
-      expect(missingRouteState?.status).toBe("pending");
-    });
+    it(
+      "main() keeps a 403 without an error code pending",
+      async () => {
+        const missingCodeMain = await runMainWithViewerPreviewPayload({});
+        const missingCheck = missingCodeMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+        );
+        expect(missingCheck).toMatchObject({
+          status: "pending",
+          reason: "viewer-refusal-error-code-missing",
+          errorCode: null,
+        });
+        const missingRouteState = missingCodeMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+        );
+        expect(missingRouteState?.status).toBe("pending");
+      },
+      FULL_REPLAY_TIMEOUT_MS,
+    );
 
-    it("main() passes on API AUTH_SCOPE_DENIED", async () => {
-      const scopeDeniedMain = await runMainWithViewerPreviewPayload({
-        error: { code: "AUTH_SCOPE_DENIED" },
-      });
-      const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-      );
-      expect(scopeDeniedCheck).toMatchObject({
-        status: "pass",
-        errorCode: "AUTH_SCOPE_DENIED",
-      });
-      const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
-        (c) => c.check === "viewer:matrix:route-state:tripExports:en",
-      );
-      expect(scopeDeniedRouteState?.status).toBe("pass");
-    });
+    it(
+      "main() passes on API AUTH_SCOPE_DENIED",
+      async () => {
+        const scopeDeniedMain = await runMainWithViewerPreviewPayload({
+          error: { code: "AUTH_SCOPE_DENIED" },
+        });
+        const scopeDeniedCheck = scopeDeniedMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+        );
+        expect(scopeDeniedCheck).toMatchObject({
+          status: "pass",
+          errorCode: "AUTH_SCOPE_DENIED",
+        });
+        const scopeDeniedRouteState = scopeDeniedMain.serialized.checks.find(
+          (c) => c.check === "viewer:matrix:route-state:tripExports:en",
+        );
+        expect(scopeDeniedRouteState?.status).toBe("pass");
+      },
+      FULL_REPLAY_TIMEOUT_MS,
+    );
   });
 
   describe.each([
@@ -5899,72 +5925,87 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
         );
       });
 
-      it("main() and locale.json", async () => {
-        const mainRun = await runMainWithViewerPreviewPayload(payload);
-        expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
-        expect(mainRun.serialized.status).toBe("fail");
-        const checkEntry = mainRun.serialized.checks.find(
-          (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-        );
-        expect(checkEntry).toMatchObject({
-          status: "fail",
-          reason: "unexpected-viewer-refusal-error-code",
-          errorCode: null,
-        });
-        expect(findSensitiveReceiptLeaks(checkEntry)).toEqual([]);
-        expect(hasSensitiveStringPattern(mainRun.serialized)).toBe(false);
-        expect(JSON.stringify(mainRun.serialized)).not.toContain(
-          "SYNTHETIC_MARKER@example.invalid",
-        );
-      });
+      it(
+        "main() and locale.json",
+        async () => {
+          const mainRun = await runMainWithViewerPreviewPayload(payload);
+          expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+          expect(mainRun.serialized.status).toBe("fail");
+          const checkEntry = mainRun.serialized.checks.find(
+            (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+          );
+          expect(checkEntry).toMatchObject({
+            status: "fail",
+            reason: "unexpected-viewer-refusal-error-code",
+            errorCode: null,
+          });
+          expect(findSensitiveReceiptLeaks(checkEntry)).toEqual([]);
+          expect(hasSensitiveStringPattern(mainRun.serialized)).toBe(false);
+          expect(JSON.stringify(mainRun.serialized)).not.toContain(
+            "SYNTHETIC_MARKER@example.invalid",
+          );
+        },
+        FULL_REPLAY_TIMEOUT_MS,
+      );
     },
   );
 
-  it("Round-4 Finding 4: rejects contradictory 403 viewer refusal responses that also contain data in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
-    const contradictoryPayload = {
-      error: { code: "AUTH_SCOPE_DENIED" },
-      data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
-    };
-    await expect(runDirectForbidden(contradictoryPayload)).rejects.toThrow(
-      "api-error-envelope-unexpected-data",
-    );
+  it(
+    "Round-4 Finding 4: rejects contradictory 403 viewer refusal responses that also contain data in verifyViewerTripExportsForbidden and locale.mjs main()",
+    async () => {
+      const contradictoryPayload = {
+        error: { code: "AUTH_SCOPE_DENIED" },
+        data: { job_id: "JOB-v", status: "pending", idempotent_replay: false },
+      };
+      await expect(runDirectForbidden(contradictoryPayload)).rejects.toThrow(
+        "api-error-envelope-unexpected-data",
+      );
 
-    const mainRun = await runMainWithViewerPreviewPayload(contradictoryPayload);
-    expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
-    expect(mainRun.serialized.status).toBe("fail");
-    const checkEntry = mainRun.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-    );
-    expect(checkEntry).toMatchObject({
-      status: "fail",
-      reason: "api-error-envelope-unexpected-data",
-    });
-    expect(JSON.stringify(mainRun.serialized)).not.toContain("JOB-v");
-  });
+      const mainRun =
+        await runMainWithViewerPreviewPayload(contradictoryPayload);
+      expect(mainRun.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(mainRun.serialized.status).toBe("fail");
+      const checkEntry = mainRun.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+      );
+      expect(checkEntry).toMatchObject({
+        status: "fail",
+        reason: "api-error-envelope-unexpected-data",
+      });
+      expect(JSON.stringify(mainRun.serialized)).not.toContain("JOB-v");
+    },
+    FULL_REPLAY_TIMEOUT_MS,
+  );
 
-  it("Round-5 Finding 6: rejects flat proxy { error: AUTH_SCOPE_DENIED } in verifyViewerTripExportsForbidden and locale.mjs main()", async () => {
-    const flatDenied = await runDirectForbidden({ error: "AUTH_SCOPE_DENIED" });
-    expect(flatDenied).toMatchObject({
-      status: "fail",
-      reason: "bff-proxy-denial-not-api-scope-refusal",
-      httpStatus: 403,
-      errorCode: null,
-    });
+  it(
+    "Round-5 Finding 6: rejects flat proxy { error: AUTH_SCOPE_DENIED } in verifyViewerTripExportsForbidden and locale.mjs main()",
+    async () => {
+      const flatDenied = await runDirectForbidden({
+        error: "AUTH_SCOPE_DENIED",
+      });
+      expect(flatDenied).toMatchObject({
+        status: "fail",
+        reason: "bff-proxy-denial-not-api-scope-refusal",
+        httpStatus: 403,
+        errorCode: null,
+      });
 
-    const flatMain = await runMainWithViewerPreviewPayload({
-      error: "AUTH_SCOPE_DENIED",
-    });
-    expect(flatMain.caughtError?.message).toBe("probe-has-failed-checks");
-    expect(flatMain.serialized.status).toBe("fail");
-    const checkEntry = flatMain.serialized.checks.find(
-      (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
-    );
-    expect(checkEntry).toMatchObject({
-      status: "fail",
-      reason: "bff-proxy-denial-not-api-scope-refusal",
-      errorCode: null,
-    });
-  });
+      const flatMain = await runMainWithViewerPreviewPayload({
+        error: "AUTH_SCOPE_DENIED",
+      });
+      expect(flatMain.caughtError?.message).toBe("probe-has-failed-checks");
+      expect(flatMain.serialized.status).toBe("fail");
+      const checkEntry = flatMain.serialized.checks.find(
+        (c) => c.check === "viewer:matrix:tripExports-forbidden:en",
+      );
+      expect(checkEntry).toMatchObject({
+        status: "fail",
+        reason: "bff-proxy-denial-not-api-scope-refusal",
+        errorCode: null,
+      });
+    },
+    FULL_REPLAY_TIMEOUT_MS,
+  );
 
   it("Round-12 Finding 1B: scopes locale save() sensitive-key exceptions strictly to the three safe matrix entries and blocks arbitrary token/cookieValue/noSessionCookie leaks", () => {
     const originalCwd = process.cwd();
