@@ -1,8 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import config from "../../../playwright.shared-dev-noncore-journey.config";
 
 const load = createRequire(import.meta.url);
@@ -81,9 +90,6 @@ describe("triggers", () => {
     const commands = offline.steps.map((item) => item.run ?? "").join("\n");
     expect(commands).toContain(
       "vitest run --reporter=default tests/unit/shared-dev-noncore-journey",
-    );
-    expect(commands).toContain(
-      "unittest discover -s tests/unit/shared-dev-noncore-journey -p 'test_*.py'",
     );
     expect(commands).toContain("--list");
     expect(workflow.on.pull_request.paths).toEqual(
@@ -278,5 +284,280 @@ describe("harness source", () => {
         '"/api/service-area/evaluate"',
       ]).toContain(route[0]);
     expect(source).not.toMatch(/\/activate\b|\/publish\b/);
+  });
+});
+
+/**
+ * The real runtime-check.py with a fake `gcloud`. These tests are not a Python
+ * file: tools/ci/check_test_coverage.py counts only ci.yml and ci-integ.yml.
+ */
+describe("runtime check", { timeout: 60_000 }, () => {
+  const SHA = "a".repeat(40);
+  const OTHER = "b".repeat(40);
+  const LEAD = "SCHEDULED_BOOKING_MIN_LEAD_TIME_MINUTES";
+  const NAMES = {
+    api: "drts-dev-api",
+    admin: "drts-dev-platform-admin-web",
+    ops: "drts-dev-ops-console-web",
+    partner: "drts-dev-partner-booking-web",
+    tenant: "drts-dev-tenant-console-web",
+  };
+  type Service = ReturnType<typeof service>;
+  const service = (
+    name: string,
+    {
+      sha = SHA,
+      revision = "00001",
+      env = {},
+    }: { sha?: string; revision?: string; env?: Record<string, string> } = {},
+  ) => ({
+    spec: {
+      template: {
+        spec: {
+          containers: [
+            {
+              env: Object.entries({
+                DRTS_CANDIDATE_SHA: sha,
+                FAKE_SECRET: "fake-secret-value",
+                ...env,
+              }).map(([key, value]) => ({ name: key, value })),
+            },
+          ],
+        },
+      },
+    },
+    status: {
+      latestReadyRevisionName: `${name}-${revision}`,
+      latestCreatedRevisionName: `${name}-${revision}`,
+      traffic: [
+        { revisionName: `${name}-${revision}`, percent: 100 },
+        { revisionName: `${name}-00000`, tag: "old" },
+      ] as { revisionName: string; percent?: number; tag?: string }[],
+      url: `https://${name}-fake-uc.a.run.app`,
+    },
+  });
+  const deployed = (): Record<string, Service> => ({
+    ...Object.fromEntries(
+      Object.values(NAMES).map((name) => [name, service(name)]),
+    ),
+    [NAMES.api]: service(NAMES.api, { env: { [LEAD]: "1" } }),
+  });
+
+  let directory: string;
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "noncore-runtime-"));
+    mkdirSync(join(directory, "bin"));
+    writeFileSync(
+      join(directory, "bin/gcloud"),
+      `#!/bin/sh
+echo "$*" >> "${directory}/calls"
+cat "${directory}/$4.json" 2>/dev/null || { echo fake-secret-value >&2; exit 1; }
+`,
+      { mode: 0o755 },
+    );
+  });
+  afterEach(() => rmSync(directory, { recursive: true }));
+
+  const check = (
+    phase: "before" | "after",
+    services: Record<string, unknown> = deployed(),
+    env: Record<string, string> = {},
+  ) => {
+    for (const name of Object.values(NAMES)) {
+      rmSync(join(directory, `${name}.json`), { force: true });
+      if (services[name])
+        writeFileSync(
+          join(directory, `${name}.json`),
+          JSON.stringify(services[name]),
+        );
+    }
+    const result = spawnSync(
+      "python3",
+      ["-B", join(HARNESS, "runtime-check.py"), "--phase", phase],
+      {
+        cwd: directory,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: {
+          PATH: `${join(directory, "bin")}:${process.env.PATH}`,
+          EXPECTED_RUNTIME_SHA: SHA,
+          DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+          DEV_GCP_REGION: "us-central1",
+          GITHUB_OUTPUT: join(directory, "output"),
+          ...env,
+        },
+      },
+    );
+    // A fixed reason, never a stack trace or service metadata.
+    expect(result.stderr).toBe("");
+    expect(result.stdout).not.toContain("fake-secret-value");
+    return { status: result.status, log: result.stdout.trim().split("\n") };
+  };
+  const saved = (phase: string) =>
+    JSON.parse(
+      readFileSync(
+        join(
+          directory,
+          `.artifacts/shared-dev-noncore-journey/runtime-${phase}.json`,
+        ),
+        "utf8",
+      ),
+    );
+
+  it("binds the five services this journey uses", () => {
+    expect(check("before")).toEqual({
+      status: 0,
+      log: [`[noncore] runtime before matches ${SHA}`],
+    });
+    expect(Object.keys(saved("before"))).toEqual(Object.keys(NAMES));
+    expect(saved("before").partner).toEqual({
+      service: NAMES.partner,
+      revision: `${NAMES.partner}-00001`,
+      sha: SHA,
+      origin: `https://${NAMES.partner}-fake-uc.a.run.app`,
+    });
+    expect(
+      readFileSync(join(directory, "output"), "utf8").trim().split("\n"),
+    ).toEqual([
+      ...Object.entries(NAMES).map(
+        ([role, name]) => `${role}_origin=https://${name}-fake-uc.a.run.app`,
+      ),
+      "lead_minutes=1",
+    ]);
+    // It only reads.
+    expect(
+      readFileSync(join(directory, "calls"), "utf8").trim().split("\n"),
+    ).toEqual(
+      Object.values(NAMES).map(
+        (name) =>
+          `run services describe ${name} --project=drts-dev-devcc-20260825 --region=us-central1 --format=json`,
+      ),
+    );
+  });
+
+  it("passes again when nothing changed", () => {
+    check("before");
+    expect(check("after").status).toBe(0);
+    expect(saved("after")).toEqual(saved("before"));
+  });
+
+  it.each(Object.entries(NAMES))(
+    "stops before the run when %s serves another version",
+    (role, name) => {
+      expect(
+        check("before", {
+          ...deployed(),
+          [name]: service(name, { sha: OTHER }),
+        }),
+      ).toEqual({ status: 1, log: [`[noncore] ${role}: SHA_DIFFERS`] });
+      expect(existsSync(join(directory, "output"))).toBe(false);
+    },
+  );
+
+  it.each([
+    [
+      "another version",
+      { sha: OTHER, revision: "00002" },
+      ["[noncore] ops: SHA_DIFFERS", "[noncore] ops: CHANGED_DURING_RUN"],
+    ],
+    [
+      "another revision of the same version",
+      { revision: "00002" },
+      ["[noncore] ops: CHANGED_DURING_RUN"],
+    ],
+  ])("records %s after the run and fails", (_name, change, log) => {
+    check("before");
+    expect(
+      check("after", {
+        ...deployed(),
+        [NAMES.ops]: service(NAMES.ops, change),
+      }),
+    ).toEqual({ status: 1, log });
+    expect(saved("after").ops.revision).toBe(`${NAMES.ops}-00002`);
+  });
+
+  it("needs the first snapshot after the run", () => {
+    expect(check("after")).toEqual({
+      status: 1,
+      log: ["[noncore] run: BEFORE_SNAPSHOT_MISSING"],
+    });
+  });
+
+  it("uses the API's default lead time and refuses a bad one", () => {
+    check("before", { ...deployed(), [NAMES.api]: service(NAMES.api) });
+    expect(readFileSync(join(directory, "output"), "utf8")).toContain(
+      "lead_minutes=15\n",
+    );
+    expect(
+      check("before", {
+        ...deployed(),
+        [NAMES.api]: service(NAMES.api, { env: { [LEAD]: "one" } }),
+      }).log,
+    ).toEqual(["[noncore] api: LEAD_TIME_INVALID"]);
+  });
+
+  const url = (address: string) => (value: Service) => {
+    value.status.url = address;
+  };
+  it.each<[string, string, (value: Service) => unknown]>([
+    [
+      "ROLLOUT_NOT_STABLE",
+      "a newer revision",
+      (value) => (value.status.latestCreatedRevisionName = "newer"),
+    ],
+    [
+      "TRAFFIC_ON_OTHER_REVISION",
+      "split traffic",
+      (value) =>
+        (value.status.traffic = [
+          { revisionName: value.status.latestReadyRevisionName, percent: 90 },
+          { revisionName: "other", percent: 10 },
+        ]),
+    ],
+    [
+      "TRAFFIC_NOT_COMPLETE",
+      "partial traffic",
+      (value) => (value.status.traffic[0]!.percent = 90),
+    ],
+    [
+      "TRAFFIC_NOT_COMPLETE",
+      "no traffic",
+      (value) => delete (value.status as Partial<Service["status"]>).traffic,
+    ],
+    ["ORIGIN_INVALID", "plain HTTP", url("http://api-fake.a.run.app")],
+    ["ORIGIN_INVALID", "another host", url("https://api.example.test")],
+    ["ORIGIN_INVALID", "a user name", url("https://user@api-fake.a.run.app")],
+    ["ORIGIN_INVALID", "a port", url("https://api-fake.a.run.app:8443")],
+    ["ORIGIN_INVALID", "a path", url("https://api-fake.a.run.app/path")],
+    ["ORIGIN_INVALID", "a query", url("https://api-fake.a.run.app?x=1")],
+  ])("reports %s for %s", (code, _name, change) => {
+    const services = deployed();
+    change(services[NAMES.api]!);
+    expect(check("before", services)).toEqual({
+      status: 1,
+      log: [`[noncore] api: ${code}`],
+    });
+  });
+
+  it("refuses a service it cannot read", () => {
+    const services = deployed();
+    delete services[NAMES.tenant];
+    expect(check("before", services)).toEqual({
+      status: 1,
+      log: [`[noncore] ${NAMES.tenant}: METADATA_UNAVAILABLE`],
+    });
+  });
+
+  it.each([
+    ["EXPECTED_RUNTIME_SHA", "a".repeat(39), "FULL_RUNTIME_SHA_REQUIRED"],
+    ["EXPECTED_RUNTIME_SHA", "", "FULL_RUNTIME_SHA_REQUIRED"],
+    ["DEV_GCP_PROJECT_ID", "drts-prod", "FIXED_DEV_TARGET_REQUIRED"],
+    ["DEV_GCP_REGION", "asia-east1", "FIXED_DEV_TARGET_REQUIRED"],
+  ])("asks nothing with %s=%s", (name, value, code) => {
+    expect(check("before", deployed(), { [name]: value })).toEqual({
+      status: 1,
+      log: [`[noncore] run: ${code}`],
+    });
+    expect(existsSync(join(directory, "calls"))).toBe(false);
   });
 });

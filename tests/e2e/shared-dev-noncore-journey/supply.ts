@@ -327,6 +327,12 @@ const REQUIRED_PRODUCTS = [
   "credit_card_airport_transfer",
   "travel_agency_transfer",
 ] as const;
+/** DEFAULT_RUNTIME_SERVICE_PRODUCTS in apps/api service-product.service.ts. */
+const AIRPORT_DEFAULT = {
+  active: true,
+  timing: "reservation",
+  defaultBillingMode: "fixed_fare",
+};
 
 /**
  * Read-only. Lists every missing setting at once, before the first write.
@@ -345,15 +351,39 @@ export async function requirePrerequisites(
     missing.push("BOOKING_LEAD_TIME_TOO_LONG");
 
   const products: Data[] = (await read("/api/admin/service-products")).items;
+  const productOf = (type: (typeof REQUIRED_PRODUCTS)[number]) => {
+    const saved = products.filter((item) => item.serviceProductType === type);
+    // The list has saved records only. Without one, the API books on its own
+    // default: airport active at the published tariff, Travel inactive.
+    return saved.length || type === "travel_agency_transfer"
+      ? saved
+      : [AIRPORT_DEFAULT];
+  };
   for (const type of REQUIRED_PRODUCTS) {
-    const active = products.filter(
-      (item) =>
-        item.serviceProductType === type &&
-        item.active === true &&
-        // Unsaved defaults are not a setting of this environment.
-        !String(item.serviceProductId).startsWith("seed-"),
-    );
-    if (active.length !== 1) missing.push(`SERVICE_PRODUCT_NOT_ACTIVE:${type}`);
+    const [product, ...more] = productOf(type);
+    if (
+      product?.active !== true ||
+      product.timing !== "reservation" ||
+      more.length
+    )
+      missing.push(`SERVICE_PRODUCT_NOT_ACTIVE:${type}`);
+  }
+  const [airportProduct] = productOf("credit_card_airport_transfer");
+  const airportBillingMode = String(airportProduct!.defaultBillingMode);
+  if (airportBillingMode !== "partner_settlement") {
+    // The API refuses an airport booking that no published tariff can price.
+    const tariffs: Data[] = (
+      await read("/api/platform-admin/multi-taxi/fare-versions")
+    ).items;
+    const until = nowMs + (leadMinutes + 60) * 60_000;
+    if (
+      !tariffs.some(
+        (item) =>
+          item.status === "active" &&
+          (!item.effectiveUntil || Date.parse(item.effectiveUntil) > until),
+      )
+    )
+      missing.push("AIRPORT_TARIFF_NOT_PUBLISHED");
   }
 
   const areas: Data[] =
@@ -417,6 +447,7 @@ export async function requirePrerequisites(
     missing,
   });
   return {
+    airportBillingMode,
     mapProviderMode: String(health.mode ?? "unknown"),
     airportAreaCode: String(airportArea!.areaCode),
     airportAreaVersion: airportArea!.version as number,

@@ -71,7 +71,10 @@ class FakeSharedDev {
     serviceProductId: `service-product-${serviceProductType}`,
     serviceProductType,
     active: true,
+    timing: "reservation",
+    defaultBillingMode: "partner_settlement",
   }));
+  tariffs: Data[] = [{ status: "active", effectiveUntil: null }];
   areas: Data[] = [
     {
       areaCode: "SIM-TPE",
@@ -227,6 +230,8 @@ class FakeSharedDev {
     }
     if (on("GET", /^\/api\/admin\/service-products$/))
       return { data: { items: this.products } };
+    if (on("GET", /^\/api\/platform-admin\/multi-taxi\/fare-versions$/))
+      return { data: { items: this.tariffs } };
     if (on("GET", /^\/api\/service-area\/definitions$/))
       return { data: { serviceAreas: this.areas, stopPolicies: [] } };
     if (on("GET", /^\/api\/geo\/health$/))
@@ -519,6 +524,7 @@ describe("prerequisites are read, never set", () => {
   it("accepts the existing configuration without one write", async () => {
     const client = await start();
     await expect(check(client)).resolves.toMatchObject({
+      airportBillingMode: "partner_settlement",
       mapProviderMode: "google",
       airportAreaCode: "SIM-TPE",
       airportAreaVersion: 3,
@@ -526,6 +532,14 @@ describe("prerequisites are read, never set", () => {
       leadMinutes: 1,
     });
     expect(writes()).toEqual([]);
+  });
+
+  it("accepts the API's own airport default at the published tariff", async () => {
+    const client = await start();
+    fake.products.shift();
+    await expect(check(client)).resolves.toMatchObject({
+      airportBillingMode: "fixed_fare",
+    });
   });
 
   it("stops on a disabled service product and names every missing setting", async () => {
@@ -546,11 +560,36 @@ describe("prerequisites are read, never set", () => {
 
   it.each([
     [
-      "an unsaved default product",
+      "a Travel product that nobody saved",
       () => {
-        fake.products[0]!.serviceProductId = "seed-airport";
+        fake.products.pop();
+      },
+      ["SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer"],
+    ],
+    [
+      "a product for immediate trips",
+      () => {
+        fake.products[0]!.timing = "realtime";
       },
       ["SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer"],
+    ],
+    [
+      "tariff billing without a tariff",
+      () => {
+        fake.products[0]!.defaultBillingMode = "fixed_fare";
+        fake.tariffs = [{ status: "filed" }, { status: "retired" }];
+      },
+      ["AIRPORT_TARIFF_NOT_PUBLISHED"],
+    ],
+    [
+      "a tariff that ends within the run",
+      () => {
+        fake.products.shift();
+        fake.tariffs[0]!.effectiveUntil = new Date(
+          Date.now() + 30 * 60_000,
+        ).toISOString();
+      },
+      ["AIRPORT_TARIFF_NOT_PUBLISHED"],
     ],
     [
       "an expired airport area",

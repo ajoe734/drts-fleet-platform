@@ -435,7 +435,7 @@ export const UNVERIFIED = [
 export const ZERO_FARES = {
   code: "NON_ZERO_FARE",
   detail:
-    "機場接送與 Travel 都由合作方結算，本次訂單、任務與帳單讀回的金額全為 0。讀回一致，但非零車資的計算與開帳未驗",
+    "本次訂單、任務與帳單讀回的金額全為 0（合作方結算的產品不由平台報價）。讀回一致，但非零車資的計算與開帳未驗",
 } as const;
 
 export const CROSS_PERIOD_ALLOCATION = {

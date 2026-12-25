@@ -48,10 +48,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Run the harness against fake HTTP services
         run: pnpm exec vitest run --reporter=default tests/unit/shared-dev-noncore-journey
-      - name: Run the runtime check against fake service metadata
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s tests/unit/shared-dev-noncore-journey -p 'test_*.py' -v
       - name: Load the browser journey without running it
         run: pnpm exec playwright test -c playwright.shared-dev-noncore-journey.config.ts --list
 

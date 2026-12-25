@@ -1364,7 +1364,13 @@ async function runSingle(
   const done = await complete(journey, page, active);
   if (!airport) await outsideCardSettlement(journey, [done]);
   const orders = await invoice(journey, [{ slot: caseId, done }]);
-  return { orders, facts: { affiliation: device.pair.affiliation } };
+  return {
+    orders,
+    facts: {
+      affiliation: device.pair.affiliation,
+      ...(airport ? { billingMode: journey.areas.airportBillingMode } : {}),
+    },
+  };
 }
 
 async function runGroup(
