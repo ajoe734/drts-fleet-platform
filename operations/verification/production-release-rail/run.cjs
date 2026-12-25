@@ -249,6 +249,31 @@ function assertRevision(plan, service, image, description, revision) {
       "True"
   )
     reject(`${service.id} revision readiness/runtime`);
+  if (service.id === "api" && plan.egress) {
+    const annotations = revision.metadata?.annotations || {};
+    let interfaces = [];
+    try {
+      interfaces = JSON.parse(
+        annotations["run.googleapis.com/network-interfaces"] || "[]",
+      );
+    } catch {
+      interfaces = [];
+    }
+    const base = (value) =>
+      String(value || "")
+        .split("/")
+        .pop();
+    if (
+      annotations["run.googleapis.com/vpc-access-egress"] !== "all-traffic" ||
+      !Array.isArray(interfaces) ||
+      !interfaces.some(
+        (i) =>
+          base(i?.network) === plan.egress.network &&
+          base(i?.subnetwork) === plan.egress.subnet,
+      )
+    )
+      reject("api fixed egress network");
+  }
   const container = revision.spec.containers?.[0];
   const actualImage = revision.status?.imageDigest;
   if (
