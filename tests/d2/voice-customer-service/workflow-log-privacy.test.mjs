@@ -1,0 +1,430 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+const WORKFLOW_PATH = join(
+  REPO_ROOT,
+  ".github/workflows/voice-d2-live-provider-probe.yml",
+);
+
+const FORBIDDEN_SENSITIVE_VARS = new Set([
+  "DEV_GCP_RUNTIME_SERVICE_ACCOUNT",
+  "VOICE_D2_SYNTHETIC_DNIS",
+]);
+
+const SENSITIVE_NAME_RE =
+  /(?:SERVICE_ACCOUNT|DNIS|PHONE|EMAIL|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|CALLER_ID|MSISDN|GRANT_BASE64|CREDENTIAL|AUTH_HEADER)/i;
+
+const EXPR_RE = /\$\{\{([\s\S]*?)\}\}/g;
+const VARS_REF_RE = /\bvars\.([A-Za-z_][A-Za-z0-9_]*)\b/g;
+const ENV_WITH_ASSIGN_RE = /^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/;
+const SECRET_OR_VARS_FALLBACK_RE =
+  /\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\|\|\s*vars\.([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+function isSensitiveName(name) {
+  return FORBIDDEN_SENSITIVE_VARS.has(name) || SENSITIVE_NAME_RE.test(name);
+}
+
+/**
+ * Statically audits a GitHub Actions workflow YAML file so sensitive values
+ * (including runtime service accounts, DNIS/phone numbers, emails, tokens, and
+ * credentials) never enter any workflow/job/step `env`, `with`, or `run` block
+ * through `vars.*` or `secrets.* || vars.*`.
+ *
+ * Pure YAML comment lines are ignored so documentation notes cannot mask or
+ * trigger false positives.
+ */
+export function auditWorkflowLogPrivacy(workflowText) {
+  const violations = [];
+  const lines = workflowText.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (/^\s*#/.test(rawLine)) continue;
+    const lineNo = i + 1;
+
+    // 1. Check any explicit `vars.<NAME>` reference in expressions or run text.
+    const seenVars = new Set();
+    for (const exprMatch of rawLine.matchAll(EXPR_RE)) {
+      const expr = exprMatch[1];
+
+      for (const fb of expr.matchAll(SECRET_OR_VARS_FALLBACK_RE)) {
+        const [, secretName, varName] = fb;
+        if (isSensitiveName(secretName) || isSensitiveName(varName)) {
+          violations.push({
+            line: lineNo,
+            code: "sensitive_secret_vars_fallback",
+            name: `${secretName}||${varName}`,
+          });
+        }
+      }
+
+      for (const varMatch of expr.matchAll(VARS_REF_RE)) {
+        const varName = varMatch[1];
+        seenVars.add(varName);
+        if (isSensitiveName(varName)) {
+          violations.push({
+            line: lineNo,
+            code: "sensitive_vars_reference",
+            name: varName,
+          });
+        }
+      }
+    }
+
+    // Catch raw `vars.<NAME>` occurrences outside `${{ ... }}` on non-comment lines.
+    for (const varMatch of rawLine.matchAll(VARS_REF_RE)) {
+      const varName = varMatch[1];
+      if (!seenVars.has(varName) && isSensitiveName(varName)) {
+        violations.push({
+          line: lineNo,
+          code: "sensitive_vars_reference",
+          name: varName,
+        });
+      }
+    }
+
+    // 2. Check `KEY: ${{ ... vars.OTHER ... }}` where LHS key is sensitive.
+    const assignMatch = rawLine.match(ENV_WITH_ASSIGN_RE);
+    if (assignMatch) {
+      const [, keyName, rhs] = assignMatch;
+      if (
+        isSensitiveName(keyName) &&
+        /\bvars\.[A-Za-z_][A-Za-z0-9_]*\b/.test(rhs)
+      ) {
+        violations.push({
+          line: lineNo,
+          code: "sensitive_key_from_vars",
+          name: keyName,
+        });
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
+}
+
+function extractStepBlock(workflowText, stepId) {
+  const lines = workflowText.split(/\r?\n/);
+  const idPattern = new RegExp(`^\\s+id:\\s*${stepId}\\s*$`);
+  const idIdx = lines.findIndex((line) => idPattern.test(line));
+  assert.ok(idIdx > 0, `step id:${stepId} not found`);
+  const stepIndent = lines[idIdx].match(/^(\s*)/)[1].length;
+  let startIdx = idIdx;
+  while (startIdx > 0 && !/^\s*-\s+name:/.test(lines[startIdx])) {
+    startIdx -= 1;
+  }
+  let endIdx = lines.length;
+  for (let i = idIdx + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() === "") continue;
+    const indent = lines[i].match(/^(\s*)/)[1].length;
+    if (indent <= stepIndent && /^\s*-\s+name:/.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+  }
+  return lines.slice(startIdx, endIdx).join("\n");
+}
+
+function extractStepRunScript(stepBlock, templateValues) {
+  const lines = stepBlock.split(/\r?\n/);
+  const runIdx = lines.findIndex((line) => /^\s+run:\s*\|\s*$/.test(line));
+  assert.ok(runIdx >= 0, "run: | block not found in step");
+  const bodyLines = lines.slice(runIdx + 1);
+  const nonEmptyIndents = bodyLines
+    .filter((line) => line.trim() !== "")
+    .map((line) => line.match(/^(\s*)/)[1].length);
+  const baseIndent = Math.min(...nonEmptyIndents);
+  let script = bodyLines
+    .map((line) => (line.trim() === "" ? "" : line.slice(baseIndent)))
+    .join("\n");
+  script = script.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_, expr) => {
+    const key = expr.trim();
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(templateValues, key),
+      `missing template value for \${{ ${key} }}`,
+    );
+    return templateValues[key];
+  });
+  assert.doesNotMatch(script, /\$\{\{/, "unexpanded workflow expression");
+  return script;
+}
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "voice-d2-log-privacy-"));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function sha256(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+test("voice-d2-live-provider-probe.yml does not expose sensitive values via vars.*", () => {
+  const workflow = readFileSync(WORKFLOW_PATH, "utf8");
+  const audit = auditWorkflowLogPrivacy(workflow);
+  assert.deepEqual(
+    audit,
+    { ok: true, violations: [] },
+    `workflow privacy violations: ${JSON.stringify(audit.violations)}`,
+  );
+
+  // Neither secret name may ever be read from vars.* anywhere in the file.
+  assert.doesNotMatch(workflow, /\bvars\.DEV_GCP_RUNTIME_SERVICE_ACCOUNT\b/);
+  assert.doesNotMatch(workflow, /\bvars\.VOICE_D2_SYNTHETIC_DNIS\b/);
+  assert.doesNotMatch(
+    workflow,
+    /\bsecrets\.VOICE_D2_SYNTHETIC_DNIS\s*\|\|\s*vars\./,
+  );
+
+  // DNIS must come exclusively from secrets.* and remain optional for dry-run.
+  assert.match(
+    workflow,
+    /VOICE_D2_SYNTHETIC_DNIS_VAL:\s*\$\{\{\s*secrets\.VOICE_D2_SYNTHETIC_DNIS\s*\}\}/,
+  );
+  assert.match(
+    workflow,
+    /if \[\[ -n "\$\{VOICE_D2_SYNTHETIC_DNIS_VAL:-\}" \]\]; then/,
+  );
+
+  // Runtime SA must be resolved after WIF auth via gcloud, masked before use, and
+  // checked against deployer SA with no vars.* in the step header.
+  const authIdx = workflow.indexOf("google-github-actions/auth@v2");
+  const runtimeIdx = workflow.indexOf("id: runtime_identity");
+  assert.ok(authIdx > 0, "auth step missing");
+  assert.ok(runtimeIdx > authIdx, "runtime_identity must run after WIF auth");
+
+  const runtimeStep = extractStepBlock(workflow, "runtime_identity");
+  const runtimeHeader = runtimeStep.slice(0, runtimeStep.indexOf("run: |"));
+  assert.doesNotMatch(runtimeHeader, /\bvars\./);
+  assert.match(
+    runtimeStep,
+    /gcloud run services describe "drts-dev-voice-media-worker"[\s\S]*serviceAccountName/,
+  );
+  const maskIdx = runtimeStep.indexOf(
+    "printf '::add-mask::%s\\n' \"$runtime_sa\"",
+  );
+  const eqCheckIdx = runtimeStep.indexOf(
+    'if [[ "$runtime_sa" == "$deployer_sa" ]]; then',
+  );
+  const hashIdx = runtimeStep.indexOf("cli.mjs hash-principal");
+  const outputIdx = runtimeStep.indexOf('echo "runtime_sa=${runtime_sa}"');
+  assert.ok(maskIdx > 0, "runtime_sa add-mask missing");
+  assert.ok(
+    eqCheckIdx > maskIdx,
+    "deployer/runtime check must follow add-mask",
+  );
+  assert.ok(hashIdx > maskIdx, "hash-principal must follow add-mask");
+  assert.ok(
+    outputIdx > hashIdx,
+    "GITHUB_OUTPUT write must follow check and hash",
+  );
+});
+
+test("extracted runtime_identity step masks SA before use, preserves deployer separation, and fails closed", () => {
+  const workflow = readFileSync(WORKFLOW_PATH, "utf8");
+  const runtimeStep = extractStepBlock(workflow, "runtime_identity");
+  const script = extractStepRunScript(runtimeStep, {
+    "steps.target.outputs.project_id": "synthetic-project",
+    "steps.target.outputs.region": "us-central1",
+    "steps.target.outputs.api_service": "synthetic-api",
+  });
+
+  function runCase({ workerSa, apiSa, deployerSa }) {
+    return withTempDir((workDir) => {
+      const binDir = join(workDir, "bin");
+      const harnessToolsDir = join(
+        workDir,
+        "_harness/tools/voice-d2-live-provider",
+      );
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(harnessToolsDir, { recursive: true });
+      cpSync(join(REPO_ROOT, "tools/voice-d2-live-provider"), harnessToolsDir, {
+        recursive: true,
+      });
+      const gcloudPath = join(binDir, "gcloud");
+      writeFileSync(
+        gcloudPath,
+        [
+          "#!/usr/bin/env bash",
+          'if [[ "$1 $2 $3" == "run services describe" ]]; then',
+          '  if [[ "$4" == "drts-dev-voice-media-worker" ]]; then',
+          `    printf '%s\\n' ${JSON.stringify(workerSa)}`,
+          "    exit 0",
+          "  fi",
+          '  if [[ "$4" == "synthetic-api" ]]; then',
+          `    printf '%s\\n' ${JSON.stringify(apiSa)}`,
+          "    exit 0",
+          "  fi",
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(gcloudPath, 0o755);
+
+      const outputPath = join(workDir, "github-output.txt");
+      writeFileSync(outputPath, "", "utf8");
+      const res = spawnSync("bash", ["-c", script], {
+        cwd: workDir,
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GITHUB_OUTPUT: outputPath,
+          DEV_WIF_SERVICE_ACCOUNT: deployerSa,
+        },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.ifError(res.error);
+      const outputs = {};
+      for (const line of readFileSync(outputPath, "utf8").split(/\r?\n/)) {
+        if (!line) continue;
+        const eq = line.indexOf("=");
+        if (eq > 0) outputs[line.slice(0, eq)] = line.slice(eq + 1);
+      }
+      return {
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        outputs,
+      };
+    });
+  }
+
+  // Case A: worker service returns SA -> masked first, hashed, written to outputs.
+  const workerRun = runCase({
+    workerSa: "worker-rt@example.invalid",
+    apiSa: "api-rt@example.invalid",
+    deployerSa: "deployer@example.invalid",
+  });
+  assert.equal(workerRun.status, 0, workerRun.stderr);
+  assert.deepEqual(workerRun.stdout.trim().split(/\r?\n/), [
+    "::add-mask::deployer@example.invalid",
+    "::add-mask::worker-rt@example.invalid",
+  ]);
+  assert.equal(workerRun.outputs.runtime_sa, "worker-rt@example.invalid");
+  assert.equal(
+    workerRun.outputs.runtime_principal_sha256,
+    sha256("worker-rt@example.invalid"),
+  );
+
+  // Case B: worker service empty -> falls back to API service SA.
+  const apiFallbackRun = runCase({
+    workerSa: "",
+    apiSa: "api-rt@example.invalid",
+    deployerSa: "deployer@example.invalid",
+  });
+  assert.equal(apiFallbackRun.status, 0, apiFallbackRun.stderr);
+  assert.equal(apiFallbackRun.outputs.runtime_sa, "api-rt@example.invalid");
+  assert.equal(
+    apiFallbackRun.outputs.runtime_principal_sha256,
+    sha256("api-rt@example.invalid"),
+  );
+
+  // Case C: runtime SA equals deployer SA -> fails closed with no outputs.
+  const samePrincipalRun = runCase({
+    workerSa: "same-sa@example.invalid",
+    apiSa: "",
+    deployerSa: "same-sa@example.invalid",
+  });
+  assert.notEqual(samePrincipalRun.status, 0);
+  assert.match(
+    samePrincipalRun.stdout + samePrincipalRun.stderr,
+    /Cloud Run runtime SA must not equal GitHub deployer SA\./,
+  );
+  assert.deepEqual(samePrincipalRun.outputs, {});
+
+  // Case D: both services return empty -> fails closed with no outputs.
+  const missingRun = runCase({
+    workerSa: "",
+    apiSa: "",
+    deployerSa: "deployer@example.invalid",
+  });
+  assert.notEqual(missingRun.status, 0);
+  assert.deepEqual(missingRun.outputs, {});
+});
+
+test("auditWorkflowLogPrivacy catches legacy vars.* leaks and bypass variants", () => {
+  const cases = [
+    [
+      "workflow env runtime SA var",
+      "env:\n  DEV_GCP_RUNTIME_SERVICE_ACCOUNT_VAR: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "workflow env synthetic DNIS var",
+      "env:\n  VOICE_D2_SYNTHETIC_DNIS: ${{ vars.VOICE_D2_SYNTHETIC_DNIS }}\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "masking step own env header",
+      "      - name: Mask\n        env:\n          DNIS: ${{ vars.VOICE_D2_SYNTHETIC_DNIS }}\n        run: echo ok\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "job env email and phone vars",
+      "jobs:\n  j:\n    env:\n      OPERATOR_EMAIL: ${{ vars.OPERATOR_EMAIL }}\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "job env caller phone var",
+      "jobs:\n  j:\n    env:\n      CALLER_PHONE: ${{ vars.CALLER_PHONE }}\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "step with runtime SA var",
+      "        with:\n          service_account: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "step run inline DNIS var",
+      "        run: |\n          echo '${{ vars.VOICE_D2_SYNTHETIC_DNIS }}'\n",
+      "sensitive_vars_reference",
+    ],
+    [
+      "secrets fallback to vars for DNIS",
+      "        env:\n          D: ${{ secrets.VOICE_D2_SYNTHETIC_DNIS || vars.VOICE_D2_SYNTHETIC_DNIS }}\n",
+      "sensitive_secret_vars_fallback",
+    ],
+    [
+      "sensitive key assigned from generic vars",
+      "        env:\n          RUNTIME_SERVICE_ACCOUNT: ${{ vars.SOME_VALUE }}\n",
+      "sensitive_key_from_vars",
+    ],
+    [
+      "other sensitive var classes",
+      "env:\n  A: ${{ vars.API_TOKEN }}\n  B: ${{ vars.PRIVATE_KEY }}\n  C: ${{ vars.USER_PASSWORD }}\n  D: ${{ vars.VOICE_D2_PREPARED_GRANT_BASE64 }}\n",
+      "sensitive_vars_reference",
+    ],
+  ];
+
+  for (const [label, snippet, expectedCode] of cases) {
+    const res = auditWorkflowLogPrivacy(snippet);
+    assert.equal(res.ok, false, `expected failure for ${label}`);
+    assert.ok(
+      res.violations.some((v) => v.code === expectedCode),
+      `${label}: expected ${expectedCode}, got ${JSON.stringify(res.violations)}`,
+    );
+  }
+});
