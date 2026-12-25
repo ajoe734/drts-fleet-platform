@@ -5,7 +5,6 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
-PBX_PACKAGE_SHA256=77a9f65f480c41d05183e7b51cb77bfdb9313c67712ce746161cbbf42964baa7
 # Each group is one container with its own PBX. They run at the same time.
 groups=(
   "barge-in no-flush upstream-silent"
@@ -28,7 +27,8 @@ root=$(git -C "$here" rev-parse --show-toplevel)
 # What the containers check out, and nothing else, must be the candidate's.
 inputs=(
   tests/e2e/voice-audio tests/fixtures/voice-audio-e2e tests/fixtures/voice-customer-service
-  apps/voice-media-worker/src infra/gcp/voice-pbx/lib tools/voice-d2-live-provider
+  apps/voice-media-worker/src infra/gcp/voice-pbx/lib
+  operations/verification/voice-pbx-release-build tools/voice-d2-live-provider
 )
 if [[ -n $(git -C "$root" status --porcelain -- "${inputs[@]}") ]]; then
   echo "Commit the candidate before running it." >&2
@@ -36,12 +36,10 @@ if [[ -n $(git -C "$root" status --porcelain -- "${inputs[@]}") ]]; then
 fi
 sha=$(git -C "$root" rev-parse HEAD)
 git_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
-if ! sha256sum --check --status <<<"$PBX_PACKAGE_SHA256  $package"; then
-  echo "The PBX package must be the pinned one." >&2
-  exit 2
-fi
+pbx_package=$(python3 -B "$root/tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py" "$package")
 mkdir -m 700 -- "$evidence"
 evidence=$(realpath -- "$evidence")
+printf '%s\n' "$pbx_package" >"$evidence/pbx-package.json"
 
 # The spike image has every tool, but lets only root shape traffic.
 docker build --quiet --tag drts-sip-ua-spike:local - \
