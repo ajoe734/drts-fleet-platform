@@ -55,6 +55,9 @@ const EFFECTS = {
 
 /** 500 ms of a response are heard before something may follow from it. */
 const HEARD_FRAMES = 25;
+// How long the caller waits after a question. Only then has the Worker's own
+// clock of the playback also come to its end.
+const ANSWER_AFTER_MS = 500;
 
 /** Resolves with the first value of `test`, or rejects when `signal` ends. */
 async function observe(signal, test) {
@@ -605,6 +608,7 @@ export function createCases(run) {
     const [{ output }] = answers(call);
     if (output.data?.decision_status !== "unclear") return;
     await hears(call, "again", 1, Infinity);
+    await pause(ANSWER_AFTER_MS);
     call.play(script.consent);
     await call.until("the second answer got its result", () =>
       answers(call).at(1),
@@ -688,15 +692,18 @@ export function createCases(run) {
     return { startedAtMs, heardAtMs: note.atMs, share: note.heard };
   }
 
-  /** The caller speaks through the impairment, and once more after it. */
+  /**
+   * The caller speaks through the impairment, and once more after it. When it
+   * starts, the assistant is still being heard: only its own direction is hit.
+   */
   const rtpFault = (kind, type) => ({
     async active(call) {
       await begin(call);
       await answered(call);
-      await call.until("the assistant is heard", () =>
-        call.ua.findLast(({ type: seen }) => seen === "speech_started"),
-      );
+      const booked = await hears(call, "booked", 1, HEARD_FRAMES);
       await injectRtp(call, kind);
+      const heard = heardUpToNow(call.pcapPath, booked).length;
+      await hears(call, "booked", 1, heard + 10);
       const during = await speaks(call);
       const { atMs } = await injected(call);
       const { triggerId } = call.trigger;
@@ -770,8 +777,7 @@ export function createCases(run) {
   }
   const answerCapture = (call) =>
     conversationCapture(
-      call.pcap,
-      call.scope,
+      mediaCapture(call.pcap, call.scope),
       playbacksOf(call.peer, hashId),
       call.trigger.playbackGeneration,
     );

@@ -6,7 +6,6 @@ import { decodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import { readCall, readUdpDatagrams } from "../../rtp/pbx-capture.mjs";
 import { observeCallerSpeech } from "../fault-conversation-media.mjs";
-
 import { RTP_SOURCE_BY_DIRECTION } from "../fault-media-evidence.mjs";
 import { canonical } from "./provider-peer.mjs";
 
@@ -117,9 +116,8 @@ export function mediaCapture(pcap, scope) {
  * that the judge of an interruption or echo reads: with the response that each
  * packet is part of, and with what the Worker's detectors make of the caller.
  */
-export function conversationCapture(pcap, scope, playbacks, since) {
+export function conversationCapture({ packets, ...scope }, playbacks, since) {
   const { callIdHash } = scope;
-  const { packets } = mediaCapture(pcap, scope);
   const attributed = packets.map((packet) => {
     const whole = { ...packet, arrivalMs: Math.floor(packet.arrivalMs) };
     if (packet.direction === "caller") return whole;
