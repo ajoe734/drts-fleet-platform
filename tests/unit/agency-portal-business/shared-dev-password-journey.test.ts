@@ -66,6 +66,12 @@ interface Member {
 
 type LoginResult = { status: number; otp: boolean };
 
+const ENGLISH_PAGE = {
+  lang: "en",
+  title: "DRTS Regulatory Agency Read-Only Portal",
+};
+const ENGLISH_SUBMIT = "Save password";
+
 /**
  * Stand-in for the shared-dev API, mailbox and portals. It keeps passwords,
  * TOTP replay state, sessions and members, so a runner that skips or reorders
@@ -181,6 +187,10 @@ function createOfflineWorld() {
     sendResetMail(email: string, body: string) {
       deliver(email, "Reset your DRTS password", body);
     },
+    pageOf: (() => ENGLISH_PAGE) as (
+      portal: JourneyPortal,
+    ) => typeof ENGLISH_PAGE,
+    submitTextOf: (() => ENGLISH_SUBMIT) as (portal: JourneyPortal) => string,
     /** Null lets the request through; tests refuse one here. */
     refuseApi: (() => null) as (path: string) => number | null,
     async waitForMail(request: {
@@ -224,7 +234,14 @@ function createOfflineWorld() {
       return result.status;
     }
     return {
-      async acceptInvitation({ url, email, password }) {
+      async pageLanguage() {
+        return { path: current ? "/" : "/invite", ...world.pageOf(portal) };
+      },
+      async acceptInvitation({ url, email, password, onFormReady }) {
+        await onFormReady?.({
+          status: 200,
+          submitText: world.submitTextOf(portal),
+        });
         log("accept");
         const link = new URL(url);
         expect(link.origin).toBe(originOf(portal));
@@ -752,7 +769,11 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
       [1, 2, 3, 4].map((number) =>
         (number === 2
           ? ["a", "b", "c", "d", "d2", "e"]
-          : ["_invite", "a", "b", "c", "d", "d2", "e", "e2", "f", "f2", "g"]
+          : [
+              "_invite",
+              ...(number === 3 ? ["_page"] : []),
+              ...["a", "b", "c", "d", "d2", "e", "e2", "f", "f2", "g"],
+            ]
         ).map((letter) => `${number}${letter}`),
       ),
     );
@@ -778,6 +799,18 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
       }
     }
 
+    // Only the agency portal is opened in English, and its receipt says so.
+    const pages = receipt.portals.flatMap((row) =>
+      row.steps.filter((step) => step.page),
+    );
+    expect(pages.map((step) => [step.step, step.page])).toEqual([
+      [
+        "3_page",
+        { path: "/invite", ...ENGLISH_PAGE, submitText: ENGLISH_SUBMIT },
+      ],
+      ["3b", { path: "/", ...ENGLISH_PAGE }],
+    ]);
+
     // Exactly 3 invitations issued (tenant, agency, fleet); enterprise shares tenant.
     expect(
       world.calls.filter((call) => /^api:.*\/(users|invitations)$/.test(call)),
@@ -802,7 +835,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     expect(receipt.generatedAt).toBe(new Date(world.now()).toISOString());
 
     // One save per step, one per portal and the final one.
-    expect(saved).toHaveLength(39 + 4 + 1);
+    expect(saved).toHaveLength(40 + 4 + 1);
     expect(JSON.parse(saved.at(-1)!)).toEqual(receipt);
     expect(world.secrets.length).toBeGreaterThan(40);
     expect(world.mailSentinels.length).toBe(7);
@@ -1426,6 +1459,51 @@ describe("PWD-LOGIN-012-DEV-2: test accounts", () => {
     expect(receipt.portals.every((row) => row.status === "passed")).toBe(true);
     expect(receipt.runtimeUnchanged).toBe(false);
     expect(receipt.outcome).toBe("failed");
+  });
+});
+
+describe("AGENCY-EXISTING-UI-LOCALE: the agency invitation in English", () => {
+  it.each([
+    ["the page's language", { lang: "zh-Hant" }, ENGLISH_SUBMIT],
+    ["the page's title", { title: "DRTS 主管機關唯讀查詢" }, ENGLISH_SUBMIT],
+    ["a missing title", { title: "" }, ENGLISH_SUBMIT],
+    ["the submit button", {}, "儲存密碼"],
+  ])("sends nothing when %s is not English", async (_what, page, submit) => {
+    const { world, options } = createOfflineWorld();
+    world.pageOf = (portal) =>
+      portal === "agency"
+        ? { ...ENGLISH_PAGE, ...page }
+        : { lang: "zh-Hant", title: "DRTS" };
+    world.submitTextOf = () => submit;
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(receipt.outcome).toBe("failed");
+    expect(receipt.portals.map((row) => row.status)).toEqual([
+      "passed",
+      "passed",
+      "failed",
+      "passed",
+    ]);
+    expect(receipt.portals[2]!.failure).toEqual({
+      after: "3_invite",
+      code: "page_not_english",
+      status: null,
+    });
+    expect(world.calls).not.toContain("agency:accept");
+  });
+
+  it("fails when the page after signing in went back to Chinese", async () => {
+    const { world, options } = createOfflineWorld();
+    world.pageOf = (portal) =>
+      world.calls.includes(`${portal}:accept`)
+        ? { ...ENGLISH_PAGE, lang: "zh-Hant" }
+        : ENGLISH_PAGE;
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(receipt.outcome).toBe("failed");
+    expect(receipt.portals[2]!.failure).toEqual({
+      after: "3a",
+      code: "page_not_english",
+      status: null,
+    });
   });
 });
 

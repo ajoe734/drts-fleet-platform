@@ -322,13 +322,26 @@ export interface PortalTarget {
   origin: string;
 }
 
+/** What a page says about its own language. The path has no query. */
+export interface JourneyPageLanguage {
+  path: string;
+  lang: string;
+  title: string;
+}
+
 /** One browser context on one portal. Methods act once and never retry. */
 export interface PortalSession {
   acceptInvitation(input: {
     url: string;
     email: string;
     password: string;
+    /** Runs on the usable form, before anything is typed or sent. */
+    onFormReady?: (form: {
+      status: number | null;
+      submitText: string;
+    }) => Promise<void>;
   }): Promise<{ acceptStatus: number; loginStatus: number }>;
+  pageLanguage(): Promise<JourneyPageLanguage>;
   /** Follows the signed-out landing page to /login. */
   openLoginFromGate(): Promise<number | null>;
   login(input: {
@@ -411,6 +424,7 @@ export type JourneyFailureCode =
   | "mail_subject_mismatch"
   | "mail_link_unexpected"
   | "invitation_accept_failed"
+  | "page_not_english"
   | "login_failed"
   | "second_factor_not_enforced"
   | "replaced_password_accepted"
@@ -431,6 +445,8 @@ export interface JourneyStepReceipt {
   /** Null for the steps whose page shows a TOTP secret or recovery codes. */
   screenshot: string | null;
   totpSource?: string;
+  /** Agency only: the page's language, which a masked screenshot cannot show. */
+  page?: JourneyPageLanguage & { submitText?: string };
 }
 
 export type PortalInvitationModel =
@@ -1016,7 +1032,11 @@ export async function runSharedDevPasswordJourney(
       path: string,
       status: number | null,
       outcome: string,
-      extra: { screenshot?: false; totp?: true } = {},
+      extra: {
+        screenshot?: false;
+        totp?: true;
+        page?: JourneyStepReceipt["page"];
+      } = {},
     ) {
       const step = `${number}${letter}`;
       let screenshot: string | null = null;
@@ -1033,8 +1053,18 @@ export async function runSharedDevPasswordJourney(
         outcome,
         screenshot,
         ...(extra.totp ? { totpSource: totpSource.label } : {}),
+        ...(extra.page ? { page: extra.page } : {}),
       });
       await publish();
+    }
+
+    async function englishPage(submitText?: string) {
+      const page = {
+        ...(await session.pageLanguage()),
+        ...(submitText === undefined ? {} : { submitText }),
+      };
+      requireStep(isEnglishPage(page), "page_not_english");
+      return page;
     }
 
     async function totpCode(purpose: "enroll" | "login") {
@@ -1193,6 +1223,18 @@ export async function runSharedDevPasswordJourney(
         url: invitation.url,
         email: account.email,
         password: account.password,
+        ...(ENGLISH_PORTALS.has(portal)
+          ? {
+              onFormReady: async ({ status, submitText }) =>
+                record(
+                  "_page",
+                  "/invite?token=[REDACTED_TOKEN]",
+                  status,
+                  "invitation_page_shown_in_english",
+                  { page: await englishPage(submitText) },
+                ),
+            }
+          : {}),
       });
       requireStep(
         accepted.acceptStatus >= 200 && accepted.acceptStatus < 300,
@@ -1212,7 +1254,13 @@ export async function runSharedDevPasswordJourney(
         accepted.loginStatus,
       );
       account.signInKnown = true;
-      await record("b", "/login", 200, "initial_password_login");
+      await record(
+        "b",
+        "/login",
+        200,
+        "initial_password_login",
+        ENGLISH_PORTALS.has(portal) ? { page: await englishPage() } : {},
+      );
 
       account.totp = "unknown";
       const enrollment = await session.beginTotpEnrollment();
@@ -1457,6 +1505,23 @@ export async function runSharedDevPasswordJourney(
   return publish();
 }
 
+/**
+ * The caller opens these portals in English. Tenant, Enterprise and Fleet keep
+ * their default language, so one run covers both.
+ */
+export const ENGLISH_PORTALS: ReadonlySet<JourneyPortal> = new Set(["agency"]);
+
+const isEnglishText = (text: string) =>
+  /[A-Za-z]/.test(text) && !/\p{Script=Han}/u.test(text);
+
+function isEnglishPage(page: NonNullable<JourneyStepReceipt["page"]>) {
+  return (
+    page.lang === "en" &&
+    isEnglishText(page.title) &&
+    (page.submitText === undefined || isEnglishText(page.submitText))
+  );
+}
+
 /** Drops foreign error text: Playwright messages quote URLs and filled values. */
 function stopOf(error: unknown): JourneyStop {
   return error instanceof JourneyStop
@@ -1565,13 +1630,17 @@ function playwrightSession(
     );
 
   return {
-    async acceptInvitation({ url, email, password }) {
-      await open(url);
+    async acceptInvitation({ url, email, password, onFormReady }) {
+      const response = await open(url);
       const form = page
         .locator("form")
         .filter({ has: page.locator('input[type="email"]') });
       const submit = form.locator('button[type="submit"]');
       await waitForHydrated(submit);
+      await onFormReady?.({
+        status: response?.status() ?? null,
+        submitText: (await submit.innerText()).trim(),
+      });
       await form.locator('input[type="email"]').fill(email);
       const passwords = form.locator('input[type="password"]');
       await passwords.nth(0).fill(password);
@@ -1588,6 +1657,22 @@ function playwrightSession(
       const loginStatus = (await login).status();
       if (loginStatus === 200) await leaves("/login", "/invite");
       return { acceptStatus: accepted.status(), loginStatus };
+    },
+
+    async pageLanguage() {
+      // Next.js can stream the title after the first paint.
+      await page.waitForFunction(
+        () => document.title.trim() !== "",
+        undefined,
+        { timeout: PAGE_TIMEOUT_MS },
+      );
+      return {
+        path: new URL(page.url()).pathname,
+        ...(await page.evaluate(() => ({
+          lang: document.documentElement.lang,
+          title: document.title.trim(),
+        }))),
+      };
     },
 
     async openLoginFromGate() {
