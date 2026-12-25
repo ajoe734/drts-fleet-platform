@@ -1557,6 +1557,20 @@ test("pure grant validation follows registered candidate transitions and rejects
   }
 });
 
+test("malformed registered values stay denied when grant and dispatch carry the same values", () => {
+  for (const bad of [
+    { release: "", candidate_sha: f5Sha },
+    { release: "F0", candidate_sha: f5Sha },
+    { release: "F5", candidate_sha: "abc" },
+    { release: "F5", candidate_sha: "A".repeat(40) },
+  ]) {
+    assert.throws(
+      () => validatePreparedGrant(bad.candidate_sha, cases, bad, env(bad)),
+      /separate_case_authorization_required/,
+    );
+  }
+});
+
 test("official grant entrypoints read only checked-in registry and fail closed on missing or malformed files", async () => {
   const f5GrantEnv = env({ release: "F5", candidate_sha: f5Sha });
   const overrideEnv = {
@@ -1701,20 +1715,18 @@ test("current-candidate.json matches the unique active baseline row in release c
   );
   assertCandidateRegistryMatchesDoc(currentCandidate, releaseDoc);
 
-  const docWithF5Active = releaseDoc
-    .replace("**已凍結（目前有效基線）**", "**已由 F5 取代**")
-    .replace(
-      "\n## 4c.",
-      `\n| **F5** | \`${f5Sha}\` | **已凍結（目前有效基線）** | test |\n\n## 4c.`,
-    );
-  const docWithTwoActive = releaseDoc.replace(
-    "\n## 4c.",
-    `\n| **F5** | \`${f5Sha}\` | **已凍結（目前有效基線）** | test |\n\n## 4c.`,
-  );
-  const docWithNoActive = releaseDoc.replace(
-    "**已凍結（目前有效基線）**",
-    "**已由 F5 取代**",
-  );
+  const activeStatus = "**已凍結（目前有效基線）**";
+  const activeLines = releaseDoc
+    .split("\n")
+    .filter((line) => line.startsWith("|") && line.includes(activeStatus));
+  assert.equal(activeLines.length, 1);
+  const [activeLine] = activeLines;
+  const oldLine = activeLine.replace(activeStatus, "**已由 F5 取代**");
+  const f5Row = `| **F5** | \`${f5Sha}\` | ${activeStatus} | test |`;
+  const swap = (lines) => releaseDoc.replace(activeLine, () => lines);
+  const docWithF5Active = swap(`${oldLine}\n${f5Row}`);
+  const docWithTwoActive = swap(`${activeLine}\n${f5Row}`);
+  const docWithNoActive = swap(oldLine);
 
   // Single-side updates and malformed active markers must fail.
   assert.throws(() =>
