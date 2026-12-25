@@ -828,7 +828,7 @@ node tests/e2e/voice-audio/rtp/judge-saved.mjs 證據目錄   # 不需 PBX，重
 timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 ```
 
-- 執行前必須先 commit。容器從該 commit 取出原始碼，PBX 套件須符合 #3866 的 SHA-256。
+- 執行前必須先 commit。容器從該 commit 取出原始碼，並在建立證據目錄前以 [verify_pbx.py](../asterisk/isolated/verify_pbx.py) 核對現行 45 模組 PBX 套件，檢查結果寫入證據目錄的 `pbx-package.json`。
 - 九個情境分在三個容器同時執行，約 1 分鐘。容器只有 loopback（`--network none`）、唯讀、非 root。只有建立映像時會連網。
 - 證據目錄含合成語音、SIP Call-ID 與完整封包，只留在 `.local/`。`report.json` 只有雜湊與統計。ARI 密碼每次隨機產生，結束時檢查它沒有進入證據。
 
