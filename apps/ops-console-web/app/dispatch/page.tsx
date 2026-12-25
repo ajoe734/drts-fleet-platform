@@ -2750,7 +2750,12 @@ export default async function DispatchPage({
       "/api/ops/partner/eligibility/reviews",
     ),
     client
-      .get<IdentityContext>("/api/identity/context")
+      .get<{ active?: boolean; identity?: IdentityContext | null }>(
+        "/api/auth/session",
+      )
+      .then((session) =>
+        session?.active === true && session.identity ? session.identity : null,
+      )
       .catch(() => null as IdentityContext | null),
     loadHealthPayload(),
   ]);
