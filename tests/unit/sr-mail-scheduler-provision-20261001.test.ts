@@ -1242,3 +1242,85 @@ describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry ins
     );
   });
 });
+
+describe("SR-LIVE-OPS-001-DEV-6: every entry point sends operators to the runbook's add-only registry update", () => {
+  const RUNBOOK = "docs/03-runbooks/dev-scheduled-tasks-20261001.md";
+  const flatten = (text: string) => text.replace(/\s+/g, " ");
+
+  /** Runs the real provisioning script with a `gcloud` that only records its
+   * arguments. Every job already exists, as on shared dev. */
+  function runProvision(onboarding: "true" | "false") {
+    const dir = mkdtempSync(path.join(tmpdir(), "provision-scheduler-"));
+    const callLog = path.join(dir, "calls.log");
+    const wrapper = path.join(dir, "gcloud");
+    writeFileSync(
+      wrapper,
+      '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$CALL_LOG"\necho 1234567890\n',
+    );
+    chmodSync(wrapper, 0o755);
+    const result = spawnSync("bash", [scriptPath], {
+      env: {
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        CALL_LOG: callLog,
+        DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED: onboarding,
+      },
+      encoding: "utf8",
+    });
+    const calls = readFileSync(callLog, "utf8").trim().split("\n");
+    rmSync(dir, { recursive: true, force: true });
+    return { exitCode: result.status, output: result.stdout, calls };
+  }
+
+  function expectAddOnlyInstruction(text: string) {
+    expect(text).toContain(`section 2 of ${RUNBOOK}`);
+    expect(text).toContain("starts from the live value");
+    expect(text).toContain("adds only what is missing");
+    expect(text).toMatch(/never replace the whole secret/i);
+    expect(text).not.toContain("internal-key-exceptions.md §8.2");
+    expect(text).not.toMatch(/with the \S+-entry JSON/);
+  }
+
+  it.each(["false", "true"] as const)(
+    "the script's closing steps point at runbook section 2, not at a JSON to paste (driver onboarding: %s)",
+    (onboarding) => {
+      const { exitCode, output, calls } = runProvision(onboarding);
+      expect(exitCode).toBe(0);
+      const registryStep = output.match(
+        /=== Next steps[^\n]*\n(1\.[\s\S]*?)\n2\. /,
+      )?.[1];
+      expectAddOnlyInstruction(flatten(registryStep ?? ""));
+      expect(calls.filter((call) => /\bsecrets\b/.test(call))).toEqual([]);
+      expect(
+        calls.filter((call) => call.includes("add-iam-policy-binding")),
+      ).toEqual([
+        expect.stringContaining(
+          "--role=roles/iam.serviceAccountOpenIdTokenCreator",
+        ),
+      ]);
+    },
+  );
+
+  it("the script's header comment gives the same instruction", () => {
+    const header = readFileSync(scriptPath, "utf8")
+      .split("\nset -euo pipefail\n")[0]
+      ?.replace(/^# ?/gm, "");
+    expectAddOnlyInstruction(flatten(header ?? ""));
+  });
+
+  it("every whole-registry JSON in the registry document is marked as new-project or test reference only", () => {
+    const sections = registryDocText
+      .split(/^(?=#{2,4} \d)/m)
+      .filter((section) => parseJsonFences(section).some(Array.isArray));
+    expect(
+      sections.map((section) => section.match(/^#+ ([\d.]+)/)?.[1]),
+    ).toEqual(["7.9.1", "8.2", "10.3"]);
+    for (const section of sections) {
+      const beforeJson = flatten(section.split("```json")[0] ?? "");
+      expect(beforeJson).toContain("**Do not paste this JSON over the live");
+      expect(beforeJson).toContain(RUNBOOK);
+      expect(flatten(section)).not.toMatch(
+        /complete value for ops to paste|i\.e\. the full registry|=<the JSON above/,
+      );
+    }
+  });
+});
