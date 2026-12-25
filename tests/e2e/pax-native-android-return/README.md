@@ -97,6 +97,10 @@ must answer over HTTPS with a certificate of this run. The image has no `curl` o
 connection by name and the runner speaks HTTPS through it. All of this happens before the App is built, at the start of
 `build-app`, and again before the scenarios. A request to a payment host that must stay unused fails the scenario.
 
+The emulator's `10.0.2.2` is the runner's `127.0.0.1`. Another program of the runner may already have port 443 (run
+`51726704448`), so the service listens on 3912, and a firewall rule sends there what this machine sends to its own
+`127.0.0.1:443`. Other connections keep their port, and `stop` removes the rule.
+
 ### Certificates
 
 A release App trusts only Android's system certificate store. The image is Google's own without the Play Store, which
@@ -112,7 +116,8 @@ store, so a newer image needs a change in `trust_and_map`.
 ### Browser first start
 
 Chrome is told to skip its welcome screens (`--disable-fre`), and may show notifications, before any scenario. It reads
-that only when it starts, and Android may have started it already, so it is stopped once.
+that only when it starts, and Android may have started it already, so it is stopped once. `processes-start.log` shows
+whether it had.
 `prepare_browser` then opens the return page and must see it; otherwise no scenario runs.
 
 ## Scenarios
@@ -154,8 +159,8 @@ Open a pull request that touches one of the workflow's paths. The job uses GitHu
 which is free only for a public repository, so it is skipped if this one becomes private. It uses no secret, no EAS
 build and no Google Play signing.
 
-On your own Linux machine with KVM, Java 17 and the Android SDK (this changes the lowest port an ordinary user may open;
-`stop` restores it):
+On your own Linux machine with KVM, Java 17 and the Android SDK (this redirects port 443 of `127.0.0.1`; `stop` undoes
+it):
 
 ```bash
 export PAX_ANDROID_RETURN_ALLOW_LOCAL=1 ANDROID_HOME=~/Android/Sdk

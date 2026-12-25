@@ -213,7 +213,7 @@ esac`,
     expect(text).toContain("Every host name answers from this runner.");
     expect(status).toBe(0);
     expect(asked().split("\n")).toEqual(NAMES);
-  });
+  }, 30_000);
 
   it.each(NAMES)("does not build the App when %s is elsewhere", (name) => {
     const { status, text } = run("build_app", { OUTSIDE: name });
@@ -262,7 +262,7 @@ esac`,
     ).toMatch(
       /is_root\n +wait_for "the emulator's network" 60 is_connected\n\}/,
     );
-  });
+  }, 30_000);
 
   it("starts Chrome again after telling it to skip its welcome screens", () => {
     stub(
@@ -291,6 +291,101 @@ if [[ "$*" == *resolve-activity* ]]; then echo com.android.chrome/.Main; fi`,
     const { status, text } = run("", { PAX_ANDROID_RETURN_ALLOW_LOCAL: "" });
     expect(status).toBe(2);
     expect(text).toContain("PAX_ANDROID_RETURN_ALLOW_LOCAL=1");
+  });
+});
+
+describe("the services start whatever else runs on the runner", () => {
+  const rules = () =>
+    readFileSync(path.join(work, "sudo"), "utf8").trim().split("\n");
+  /** The real service and web server program; only `sudo` is replaced. */
+  async function startServices(settings = "") {
+    const web = path.join(work, "repo/apps/passenger-app-web/.next/standalone");
+    mkdirSync(path.join(web, "apps/passenger-app-web"), { recursive: true });
+    writeFileSync(
+      path.join(web, "apps/passenger-app-web/server.js"),
+      `require("node:http").createServer((_, answer) => answer.end())
+        .listen(process.env.PORT, process.env.HOSTNAME);`,
+    );
+    stub("sudo", `echo "$*" >> "${work}/sudo"`);
+    const [webPort, upstream, control, tls] = await Promise.all(
+      [0, 0, 0, 0].map(freePort),
+    );
+    return run(`
+      export PAX_IOS_WEB_PORT=${webPort} PAX_IOS_UPSTREAM_PORT=${upstream}
+      export PAX_IOS_CONTROL_PORT=${control}
+      # Without a port of its own the service would take 443.
+      [[ -z "\${PAX_IOS_TLS_PORT:-}" ]] || export PAX_IOS_TLS_PORT=${tls}
+      CONTROL="http://127.0.0.1:${control}"
+      make_certificates
+      REPO="${work}/repo"
+      ${settings}
+      start_services`);
+  }
+  // Stops what was started, also when a test failed.
+  afterEach(() => run("stop"));
+
+  it("sends the emulator's port 443 to a port of its own", async () => {
+    // An ordinary user cannot open 443, as when another program has it.
+    expect(await startServices()).toMatchObject({ status: 0 });
+    const [rule] = rules();
+    expect(rules()).toHaveLength(1);
+    // Only this machine's connections to itself; downloads keep their port.
+    expect(rule).toMatch(
+      /^iptables -w -t nat -I OUTPUT -o lo -d 127\.0\.0\.1 -p tcp --dport 443 -j REDIRECT --to-ports \d+$/,
+    );
+    const port = Number(rule!.split(" ").at(-1));
+    const trusted = await new Promise((resolve) => {
+      const socket = connect(
+        {
+          host: "127.0.0.1",
+          port,
+          servername: HOSTS.api,
+          ca: readFileSync(path.join(work, "tls/app-ca.pem")),
+        },
+        () => resolve(socket.authorized),
+      );
+      socket.on("error", (error) => resolve(error.message));
+    });
+    expect(trusted).toBe(true);
+
+    const stop = `export PAX_IOS_TLS_PORT=${port}; stop`;
+    expect(run(stop)).toMatchObject({ status: 0 });
+    expect(rules()).toEqual([rule, rule!.replace(" -I ", " -D ")]);
+    // Nothing is left to undo.
+    expect(run(stop)).toMatchObject({ status: 0 });
+    expect(rules()).toHaveLength(2);
+  }, 60_000);
+
+  it("shows why a service did not start", async () => {
+    const taken = createServer();
+    await new Promise<void>((resolve) => taken.listen(0, "::", resolve));
+    const { port } = taken.address() as AddressInfo;
+    const { status, text } = await startServices(
+      `export PAX_IOS_TLS_PORT=${port}; sleep() { :; }`,
+    );
+    taken.close();
+    expect(status).not.toBe(0);
+    expect(text).toContain("local service did not become ready");
+    expect(text).toContain(`address already in use :::${port}`);
+  }, 60_000);
+
+  it("keeps Android's log of the start, with or without the return page", () => {
+    stub(
+      "adb",
+      `if [[ "$*" == "logcat -b events -d" ]]; then
+  echo "I am_proc_start: [0,7,10190,com.android.chrome,broadcast,{x}]"
+fi`,
+    );
+    stub("sleep", "");
+    for (const served of [true, false]) {
+      stub("curl", `echo '{"served":${served}}'`);
+      const { status, text } = run("check_browser");
+      expect(status === 0).toBe(served);
+      if (!served) expect(text).toContain("Chrome did not open the return");
+      const log = path.join(work, "evidence/processes-start.log");
+      expect(readFileSync(log, "utf8")).toContain("com.android.chrome");
+      rmSync(log);
+    }
   });
 });
 

@@ -12,8 +12,8 @@
 # and are in tests/e2e/pax-native-ios-return/local-service.mjs. Its names keep
 # "ios". Three of the scenarios are Android's own.
 #
-# It opens port 443 to ordinary users and starts an emulator, so it only runs on
-# a GitHub runner unless told otherwise.
+# It redirects port 443 of this machine's loopback address and starts an
+# emulator, so it only runs on a GitHub runner unless told otherwise.
 set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${PAX_ANDROID_RETURN_ALLOW_LOCAL:-}" != 1 ]]; then
@@ -47,6 +47,7 @@ MAESTRO_SHA256=ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff
 export PAX_IOS_WEB_PORT=3909
 export PAX_IOS_UPSTREAM_PORT=3910
 export PAX_IOS_CONTROL_PORT=3911
+export PAX_IOS_TLS_PORT=3912
 export PAX_IOS_TLS_CERT="$WORK/tls/app-server.pem"
 export PAX_IOS_TLS_KEY="$WORK/tls/app-server.key"
 export PAX_IOS_TLS_BROWSER_CERT="$WORK/tls/browser-server.pem"
@@ -119,11 +120,19 @@ CONFIG
   cat app-ca.pem browser-ca.pem > both-ca.pem
 }
 
+# What the emulator sends to port 443 of the runner arrives at 127.0.0.1:443.
+# Another program of the runner may have that port, so the service listens on its
+# own. Only connections from this machine to itself are redirected.
+redirect_port_443() { # -I adds the rule, -D removes it
+  sudo iptables -w -t nat "$1" OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 \
+    -j REDIRECT --to-ports "$PAX_IOS_TLS_PORT"
+}
+
 start_services() {
-  if [[ ! -f "$WORK/port-start" ]]; then
-    sysctl -n net.ipv4.ip_unprivileged_port_start > "$WORK/port-start"
+  if [[ ! -f "$WORK/port-443-redirected" ]]; then
+    redirect_port_443 -I
+    touch "$WORK/port-443-redirected"
   fi
-  sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
 
   cd "$REPO/apps/passenger-app-web/.next/standalone"
   DRTS_API_URL="http://127.0.0.1:$PAX_IOS_UPSTREAM_PORT" NODE_ENV=production \
@@ -132,9 +141,11 @@ start_services() {
   echo $! > "$WORK/web.pid"
   nohup node "$SERVICE" serve > "$OUT/service.log" 2>&1 < /dev/null &
   echo $! > "$WORK/service.pid"
-  wait_for "local service" 30 curl --fail --silent "$CONTROL/health"
+  wait_for "local service" 30 curl --fail --silent "$CONTROL/health" ||
+    { tail -n 30 "$OUT/service.log"; return 1; }
   wait_for "passenger web site" 60 curl --fail --silent \
-    "http://127.0.0.1:$PAX_IOS_WEB_PORT/account/payment-methods"
+    "http://127.0.0.1:$PAX_IOS_WEB_PORT/account/payment-methods" ||
+    { tail -n 30 "$OUT/web.log"; return 1; }
 }
 
 is_booted() { [[ "$(adb shell getprop sys.boot_completed)" == 1 ]]; }
@@ -307,6 +318,8 @@ check_browser() {
   served="$(curl --fail --silent "$CONTROL/wait/return_page" | jq -r .served)"
   sleep 5
   adb exec-out screencap -p > "$OUT/chrome-first-page.png"
+  # Shows whether Android had started Chrome before prepare_phone stopped it.
+  activity_log > "$OUT/processes-start.log" || true
   adb shell am force-stop "$BROWSER_ID"
   [[ "$served" == true ]] || fail "Chrome did not open the return page"
 }
@@ -554,9 +567,9 @@ stop() {
   stop_process "$WORK/service.pid"
   stop_process "$WORK/web.pid"
   rm -rf "$WORK/tls"
-  if [[ -f "$WORK/port-start" ]]; then
-    sudo sysctl -q -w "net.ipv4.ip_unprivileged_port_start=$(cat "$WORK/port-start")"
-    rm -f "$WORK/port-start"
+  if [[ -f "$WORK/port-443-redirected" ]]; then
+    redirect_port_443 -D
+    rm -f "$WORK/port-443-redirected"
   fi
 }
 
