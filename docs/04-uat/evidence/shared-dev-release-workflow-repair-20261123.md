@@ -401,3 +401,105 @@
 | 每個待驗項有缺件與負責卡             | 6.3、6.4 的「仍缺子項」與「負責卡」 | 15 列都有                                                    | Travel 沒有專責卡，暫列 `SR-ACCEPT-001`    |
 | 不含信箱、權杖、工作階段內容或個資   | 全節                                | 只列 run、job、成品、版本與卡號；訂單為合成資料，只寫前 8 碼 | 無                                         |
 | 純文件變更                           | 本檔                                | 沒有修改產品程式，不適用回歸重現                             | 獨審與 CI 由候選流程記錄                   |
+
+## 七、`G6` 雲端唯讀讀回補充（2026-12-25 新增）
+
+本節由開發分卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123-DEV-3`（Owner：`Claude`、Reviewer：`Claude2`）新增，供原卡 `SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123` 接回。只補第一套 `G6` Runtime truth 的證據，第一至六節沒有改寫。本節不判定原卡驗收，也不登錄 `gap_g1_g8_evidence`。
+
+### 7.1 結果與界線
+
+**共享 dev 的 13 項服務、掃描服務、遷移工作與 Cloud SQL 都讀取成功，沒有待驗項。** 13 項服務的對外開放設定也都與 `deploy-dev.yml` 及 GitHub 變數一致。
+
+- **為什麼再讀一次**：第 6.2 節已用本機 `gcloud` 讀到 13 項服務的修訂、流量、映像摘要與 `V0148` 紀錄。它沒有列出執行身分、開放設定比對、掃描服務與 Cloud SQL 區域，也沒有綁定 run、job 與 attempt，所以不算同等讀回。
+- **基準**：`origin/dev` 的 `fb3c2e17749672b9b7a00f39250fb4a306036f7b`。
+- **適用範圍**：只代表 2026-12-25T01:15:07Z 至 01:16:03Z 的執行版本 `1e57a548`。預定 03:00Z 換版，新版結果須另列。
+- **沒有做的事**：沒有部署、執行遷移或修改雲端設定，也沒有呼叫產品端點。
+
+### 7.2 執行綁定
+
+| 項目                    | 值                                                                                                 |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| Run／Job／attempt       | `51699797975`／`159818205660`（`readonly-dev-metadata`）／1，結論 success                          |
+| 定義版本                | `f1bfd958f7f3e29df066bef61016e4e11686bd34`                                                         |
+| 部署版本                | `1e57a54869ea6a17f5418d46a9ce986a2087b65e`                                                         |
+| 成品                    | `17814738177`（`dev-readonly-metadata-51699797975`），2027-01-24 到期                              |
+| 成品 ZIP 的 SHA-256     | `324911c065a02f4b2e58580b980c662e8dc78f6cfe3e8c4d44f22115686af33f`，下載後重算與 GitHub 登記相符   |
+| `snapshot.json` SHA-256 | `fc15192123d7b390a25f9b262df7eef3fbdfe0a43eaa5126b1b48e4d11ab0b18`                                 |
+| 開放設定比對檔 SHA-256  | `123226449421b36b30dba3861b7828b16aa66d63ade3ca9d142cdba9e6546f17`（01:17:45Z 離線比對，退出碼 0） |
+
+這裡只引用該 run 的 `readonly-dev-metadata` 工作。同一 run 的其餘 CI job 在讀取時尚未結束，不列為本節證據；候選的 CI 由候選流程記錄。
+
+### 7.3 服務、修訂、流量、執行身分與映像
+
+下表映像都是執行中修訂的固定 digest。前 13 列的 digest 與第 6.2 節保存的本機讀回逐一相同，候選版本設定值也都是上述部署版本。最後一列 `drts-dev-scanner` 使用自己的固定 digest，不隨候選版本發布，第 6.2 節沒有它的 digest 可對照。
+
+| 服務                                | Revision                                      | 流量 | 執行身分                    | 映像 digest                                                                                                                                                                                            |
+| ----------------------------------- | --------------------------------------------- | ---- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `drts-dev-api`                      | `drts-dev-api-00394-jhf`                      | 100% | `drts-dev-runtime`          | `api@sha256:89e73cb485ef49b9379e3aa3d008898bda9c92fa013ed05d834cf2b29204c081`                                                                                                                          |
+| `drts-dev-platform-admin-web`       | `drts-dev-platform-admin-web-00257-72r`       | 100% | `drts-dev-runtime`          | `platform-admin-web@sha256:eb4ec5a75b5ec10fce8ddb8b03d7f6eb6220aca61e3cb1564422bfc3d78ecb68`                                                                                                           |
+| `drts-dev-ops-console-web`          | `drts-dev-ops-console-web-00258-hqd`          | 100% | `drts-dev-runtime`          | `ops-console-web@sha256:2a510384b8d73de02f3bba01a84099fc3010d1d8863b30d383f8d8789074819b`                                                                                                              |
+| `drts-dev-fleet-partner-portal-web` | `drts-dev-fleet-partner-portal-web-00257-99z` | 100% | `drts-dev-runtime`          | `fleet-partner-portal-web@sha256:5f988ff13200057236309d1c03c3efa7d8651320a4c8e9f33ad07725f181cd23`                                                                                                     |
+| `drts-dev-tenant-console-web`       | `drts-dev-tenant-console-web-00257-26w`       | 100% | `drts-dev-runtime`          | `tenant-console-web@sha256:6ba60a2b2c57752b9c942b0acdb4e98ea69f485fb7f17415fb73a8b78d0716ef`                                                                                                           |
+| `drts-dev-bank-console-web`         | `drts-dev-bank-console-web-00257-79l`         | 100% | `drts-dev-runtime`          | `bank-console-web@sha256:289f58465e2c6b991d95ff8445f4785ea42eac711be5ab1b774590e722b578e3`                                                                                                             |
+| `drts-dev-enterprise-dispatch-web`  | `drts-dev-enterprise-dispatch-web-00257-8vk`  | 100% | `drts-dev-runtime`          | `enterprise-dispatch-web@sha256:d37fa1284ce8486a838292f7132673315a67fd4a81d1eb5d1b8f9d30b44c16db`                                                                                                      |
+| `drts-channel-partner-portal-web`   | `drts-channel-partner-portal-web-00257-g28`   | 100% | `drts-dev-runtime`          | `channel-partner-portal-web@sha256:b49db3b2d619511578d4cdb87e9f60b3e1e579221ddf5d5dd85970e3c45747cb`                                                                                                   |
+| `drts-dev-passenger-app-web`        | `drts-dev-passenger-app-web-00195-m44`        | 100% | `drts-dev-runtime`          | `passenger-app-web@sha256:1b225b7c6b18acaeb1832db1026344cbe9d655c30e848134ec479e1bcd2e36ef`                                                                                                            |
+| `drts-dev-agency-portal-web`        | `drts-dev-agency-portal-web-00109-qsn`        | 100% | `drts-dev-runtime`          | `agency-portal-web@sha256:0fbb41facb9b17541e679bd631487d30d33869325e04ee5ef0b459edb5c4470e`                                                                                                            |
+| `drts-dev-partner-booking-web`      | `drts-dev-partner-booking-web-00066-dp6`      | 100% | `drts-dev-runtime`          | `partner-booking-web@sha256:ef382002b74db69893600bdebc09a8547de1c4226d532ac3b9397bb6bf293b17`                                                                                                          |
+| `drts-dev-referral-embed-web`       | `drts-dev-referral-embed-web-00257-ckt`       | 100% | `drts-dev-runtime`          | `referral-embed-web@sha256:0519e71b39c51517a857fe8cc6f7bd51053298622be3013ef88e3e6e42f227ea`                                                                                                           |
+| `drts-dev-voice-media-worker`       | `drts-dev-voice-media-worker-00021-7wb`       | 100% | `drts-dev-runtime`          | `voice-media-worker@sha256:a1643eeaef32f3d0234be4e5b427116e25b76f8559dca693197dcc0536944251`                                                                                                           |
+| `drts-dev-scanner`                  | `drts-dev-scanner-00045-xcv`                  | 100% | `drts-dev-artifact-scanner` | `artifact-scanner-gateway@sha256:e0a97b39c2a2dc7a0caf13c3e89d9ac6d0d59fdaae67c7eac7956526a6d7c1bf`<br>`artifact-scanner-clamd@sha256:fec12c1700cb9ddfb961c170aac1cdfadc6b0f573abf38c1cfe56b79dc3242a7` |
+
+### 7.4 對外開放設定比對
+
+原工具要求七個主控台一律不公開，遇到公開的車隊入口就中止整次讀回。`deploy-dev.yml` 已改由 GitHub 變數決定，兩者衝突。現在工具輸出實際設定，再與流程檔及變數比對；有差異或待驗時，比對指令以非零代碼結束。
+
+| 服務                                | 實際   | ingress | 服務層呼叫者 | 依據                                                                  | 預期   | 比對 |
+| ----------------------------------- | ------ | ------- | ------------ | --------------------------------------------------------------------- | ------ | ---- |
+| `drts-dev-api`                      | 公開   | `all`   | `allUsers`   | `DEV_API_ALLOW_UNAUTHENTICATED`                                       | 公開   | 一致 |
+| `drts-dev-platform-admin-web`       | 不公開 | `all`   | 無           | `DEV_PLATFORM_ADMIN_ALLOW_UNAUTHENTICATED`                            | 不公開 | 一致 |
+| `drts-dev-ops-console-web`          | 不公開 | `all`   | 無           | `DEV_OPS_CONSOLE_ALLOW_UNAUTHENTICATED`                               | 不公開 | 一致 |
+| `drts-dev-fleet-partner-portal-web` | 公開   | `all`   | `allUsers`   | `DEV_FLEET_PARTNER_PORTAL_ALLOW_UNAUTHENTICATED`                      | 公開   | 一致 |
+| `drts-dev-tenant-console-web`       | 公開   | `all`   | `allUsers`   | `DEV_TENANT_CONSOLE_ALLOW_UNAUTHENTICATED`                            | 公開   | 一致 |
+| `drts-dev-bank-console-web`         | 不公開 | `all`   | 無           | `DEV_BANK_CONSOLE_ALLOW_UNAUTHENTICATED`（未設定，採預設 `false`）    | 不公開 | 一致 |
+| `drts-dev-referral-embed-web`       | 公開   | `all`   | `allUsers`   | `deploy-dev.yml` 固定值                                               | 公開   | 一致 |
+| `drts-dev-enterprise-dispatch-web`  | 公開   | `all`   | `allUsers`   | `DEV_ENTERPRISE_DISPATCH_ALLOW_UNAUTHENTICATED`                       | 公開   | 一致 |
+| `drts-channel-partner-portal-web`   | 不公開 | `all`   | 無           | `DEV_CHANNEL_PARTNER_PORTAL_ALLOW_UNAUTHENTICATED`                    | 不公開 | 一致 |
+| `drts-dev-passenger-app-web`        | 公開   | `all`   | `allUsers`   | `DEV_PASSENGER_APP_ALLOW_UNAUTHENTICATED`                             | 公開   | 一致 |
+| `drts-dev-agency-portal-web`        | 公開   | `all`   | `allUsers`   | `DEV_AGENCY_PORTAL_ALLOW_UNAUTHENTICATED`                             | 公開   | 一致 |
+| `drts-dev-partner-booking-web`      | 不公開 | `all`   | 無           | `DEV_PARTNER_BOOKING_ALLOW_UNAUTHENTICATED`（未設定，採預設 `false`） | 不公開 | 一致 |
+| `drts-dev-voice-media-worker`       | 不公開 | `all`   | 無           | `deploy-dev.yml` 固定值                                               | 不公開 | 一致 |
+
+- **變數來源**：2026-12-25T01:17Z 讀取的儲存庫變數。七個 environment 都沒有同名變數，儲存庫屬個人帳號，沒有組織層級變數。
+- **成品內的比對狀態**：該工作拿不到 GitHub 變數，所以 `snapshot.json` 有 11 項記為待驗。上表是下載後補上變數的離線比對結果。
+- **掃描服務**：`drts-dev-scanner` 不由 `deploy-dev.yml` 部署，不列入上表。它的服務層 IAM 只允許執行身分 `drts-dev-runtime` 與部署身分 `github-actions-deployer` 呼叫。
+- **限制**：只讀服務層 IAM，沒有讀專案層繼承的權限。「一致」只表示部署設定符合流程檔與變數，不表示公開範圍已通過安全審查。
+
+### 7.5 遷移工作與 Cloud SQL
+
+- **目標部署的遷移**：執行名稱 `drts-dev-migrate-ktcsd`，2026-12-24T10:11:57Z 建立、10:14:22Z 完成，結果成功。映像為 `migrate@sha256:2f4581e4d83bd26b1aff99d86966e76afd45a99028db5d7791632ca21a861b42`。
+- **遷移版本**：這次新套用 0 個，150 個先前已套用，最高版本 `V0152`，沒有失敗標記。部署版本的 `infra/migrations` 也是 150 個檔案，最高 `V0152`。
+- **`V0148`**：已套用。`drts-dev-migrate-kpl5d` 於 2026-12-15T05:38:01Z 記錄套用成功；`ktcsd` 於 2026-12-24T10:14:17Z 記錄已套用。
+- **Cloud SQL**：`drts-dev-db`，區域 `us-central1`，狀態 `RUNNABLE`。
+- **權限**：日誌與 Cloud SQL 讀取都成功，沒有錯誤代碼。
+
+### 7.6 接回與檢核
+
+- **原始資料**：保存在 `/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-3/`，不進版本庫。
+- **接回**：合併後把合併 SHA、上述 run 與本節交回原卡，由原卡負責人 `Codex2` 與審查者 `Pi` 判定。
+- **另供參考**：API 與 Cloud SQL 的區域都是 `us-central1`，可供 `UV-LIVE-001` 參考，不能代替專用 PBX 與錄音區域的證據。
+
+下表測試都在 `tools/ci/test_dev_cloud_metadata_preflight.py`。2026-12-25 在本機以定義版本執行 `python3 -m unittest tools/ci/test_dev_cloud_metadata_preflight.py`，71 項通過、0 項略過，退出碼 0。
+
+| 驗收項                         | 依據與位置                                                                                                                                                                  | 核對結果                                             | 未驗項與限制                     |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | -------------------------------- |
+| 基準 SHA 與同等讀回查核        | 7.1                                                                                                                                                                         | 已記錄；第 6.2 節不算同等讀回                        | 無                               |
+| 13 項服務與掃描服務逐項列出    | 7.3；`test_deploy_workflow_defines_exact_inventory_identity_and_exposure`                                                                                                   | 14 列齊全；清單與流程檔不同時工具會拒絕              | 無                               |
+| 主控台公開衝突                 | 7.4；`test_actual_previous_helper_aborts_on_reviewed_public_console`                                                                                                        | `fb3c2e17` 的工具中止於車隊入口；修正版讀完並列出    | 測試以模擬的 `gcloud` 回應執行   |
+| 開放設定不一致須列為差異       | 7.4；`test_every_service_exposure_mismatch_is_a_difference`、`test_comparison_command_never_exits_zero_with_differences`                                                    | 本次 13 項一致，差異 0                               | 專案層 IAM 未讀                  |
+| SHA、流量、digest 不符時失敗   | `test_each_deployed_service_must_run_the_expected_release`、`test_each_service_rejects_split_traffic_and_mutable_digest`、`test_failed_core_reads_never_produce_a_snapshot` | 各服務逐項拒絕；核心讀回失敗時指令退出碼 1、不寫成品 | 無                               |
+| 遷移執行與 `V0148`             | 7.5；`test_tracked_migration_without_a_record_stays_pending`                                                                                                                | 有套用紀錄；查無紀錄時工具標待驗                     | 依據是日誌標記，沒有直接查資料庫 |
+| Cloud SQL 只列名稱、區域、狀態 | 7.5；`test_cloud_sql_exports_only_name_region_and_state`、`test_denied_log_and_sql_reads_are_pending_without_failing_cloud_run`                                             | 讀取成功；權限被拒時記錯誤代碼並標待驗               | 無                               |
+| 綁定 run、job、attempt 與雜湊  | 7.2                                                                                                                                                                         | 齊全                                                 | 無                               |
+| 不含機密或原始日誌             | 全節與 `snapshot.json`；`test_actual_collector_reads_exact_inventory_and_redacts_secrets`                                                                                   | 只有設定名稱、遷移版本與結果                         | 無                               |
+| 同版獨審與 CI                  | 候選流程                                                                                                                                                                    | 尚未完成                                             | 由 `Claude2` 與候選 CI 記錄      |
