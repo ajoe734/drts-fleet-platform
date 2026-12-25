@@ -14,10 +14,11 @@
 | 第五張開發卡 | `PAX-PAYMENT-CORE-20261009-DEV-2`，PR #4569，合併為 `3f41e05609930be387abcdd449c74c53f579ee1f`。補齊 Stage 收據漏記欄位與轉換程式，並取得同版收據（第 5.1、9 節）                             |
 | 第六張開發卡 | `PAX-PAYMENT-CORE-20261009-DEV-3`，PR #4606，合併為 `2ce1cdeb79d1f382c9dd56c274dcaa7984af7655`。依綠界實際扣款金額欄位核對扣款，並重判 DEV-2 同版收據與三份舊收據（第 5.1、9.6 節）           |
 | 第七張開發卡 | `SR-LIVE-FINANCE-001-DEV-4`，PR #4613，候選 `8bf05b5235ea1f04f815ebed98b72b5a3f57d756`，合併為 `6ecbb2a44b85ea446fc8cf70f269c962796aa8b9`。Stage 流程補錄扣款逾時、重複回呼與拒絕扣款三份收據 |
-| 本卡         | `SR-LIVE-FINANCE-001-DEV-5`，Owner Claude2，Reviewer Claude。入口讀取同一次執行的四份收據並一起判定（第 2、4、5.2、10 節）                                                                    |
-| 接回         | 本卡合併後，把完整合併 SHA、四個情境的判定與剩餘缺件回報 `SR-LIVE-FINANCE-001` 與 `PAX-PAYMENT-CORE-20261009`。四個驗收鍵由 Claude 另行核對，本卡不登錄                                       |
+| 第八張開發卡 | `SR-LIVE-FINANCE-001-DEV-5`，PR #4649，合併為 `52054c86d13c40544545ae588b71a5a18c6f83d2`。入口讀取同一次執行的四份收據並一起判定（第 2、4、5.2、10 節）                                       |
+| 本卡         | `SR-LIVE-FINANCE-001-DEV-6`，Owner Claude，Reviewer Claude2。後台付款例外頁依實際付款狀態提供人工補救；重新扣款標示為等待政策核定（第 5.3、11 節）                                            |
+| 接回         | 本卡合併後，把完整合併 SHA 與測試結果回報 `SR-LIVE-FINANCE-001` 與 `PAX-PAYMENT-CORE-20261009`。四個驗收鍵由原卡 Owner 另行核對，本卡不登錄                                                   |
 
-本卡只讀既有收據並執行離線檢查：沒有呼叫綠界、發卡行或 ERP，沒有觸發 Stage 執行，沒有操作交易，也沒有部署。Stage 收據都由 `psp-sandbox-acceptance.yml` 產生，原始檔不進版本庫，保存於開發 VM 的 `.local/`。
+第 2 至 5.2 節與第 10 節是 `SR-LIVE-FINANCE-001-DEV-5` 以前的結果：只讀既有收據並執行離線檢查。`SR-LIVE-FINANCE-001-DEV-6` 改的是產品程式，沒有新增收據。兩張卡都沒有呼叫綠界、發卡行或 ERP，沒有觸發 Stage 執行，沒有操作交易，也沒有部署。Stage 收據都由 `psp-sandbox-acceptance.yml` 產生，原始檔不進版本庫，保存於開發 VM 的 `.local/`。
 
 ## 2. 執行方式
 
@@ -156,7 +157,7 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 | `timeout`                | 扣款已送達綠界，測試丟棄回應；產品以查詢確認扣款成功，之後退款   | `rejected`                            | 被拒來自判定器限制，見第 5.2 節。另缺第 4.4 節的兩項資料                                                  |
 | `duplicate_callback`     | 已簽章回呼與完成事件重送，沒有多扣款，也沒有多出資料列；之後退款 | `rejected`                            | 被拒來自判定器限制，見第 5.2 節。另缺退款前查詢的關帳資料                                                 |
 | 發卡行資格               | 無                                                               | `missing_issuer_contract_or_evidence` | 簽約發卡行、介面契約與資格回執。**repo 內的示範資格判斷、正式模式拒絕與上述 `declined` 都不是發卡行回執** |
-| 支付補救 `retry_capture` | 無                                                               | `missing_payment_recovery_evidence`   | 金流商補扣款回執。**退款與逾時查詢都不能代替**                                                            |
+| 支付補救 `retry_capture` | 無                                                               | `missing_payment_recovery_evidence`   | **先缺重新扣款政策的核定**（第 5.3 節），核定並開放後才會有金流商補扣款回執。**退款與逾時查詢都不能代替** |
 | 退款                     | `success`、`timeout`、`duplicate_callback` 各一筆                | `stage_refund_receipt_recorded`       | 獨立退款紀錄只有 `success` 那一筆，見第 5.2 節                                                            |
 | ERP 對帳                 | 無                                                               | `missing_erp_contract_or_receipt`     | 簽約 ERP 與對帳回執。**退款與內部對帳都不能代替**                                                         |
 
@@ -256,6 +257,14 @@ run `51726694004` 的四份收據都沒有缺少判定器需要的欄位，入�
 被拒時的代碼是 `ledger_status_mismatch`、`pax_source_step_mismatch`、`refunded_ledger_missing_refund_receipt`，以及 `timeout_readback_capture_contract_violation` 或 `duplicate_callback_contract_violation`。**這些代碼不代表產品帳本有錯。** 建議讓判定器接受每筆訂單一份退款紀錄。`stage-receipt.test.ts` 的 `is rejected for a refunded order only by the single refund record` 固定了這個原因；判定器修正後，清空同檔的 `SINGLE_REFUND_RECORD` 並改寫該測試即可。
 
 **缺陷二：逾時後的查詢金額沒有核對。** 扣款回應已被丟棄，`/1.0.0/Cashier/QueryTrade` 是金流商唯一回報扣款金額的地方。真實回應的金額在 `tradeAmt`，但第 7242 行只比對 `totalAmount`。把複本的 `tradeAmt` 從 `85` 改成 `1`，`timeout` 的判定結果完全不變，沒有新增任何拒絕或缺件代碼。建議查詢回應改用扣款回應已在使用的 `extractCaptureResponseAmounts`。
+
+### 5.3 重新扣款等待政策核定，判定器還不認得新代碼
+
+金流商已經接上：付款核心是 PR #2555（`fc77f579d087c019660128d85c6ec4a8644a989e`），綠界轉接程式是 PR #2998（`ebfc8f424c8c5eadb3ab19dbc9eb5ad5a5070c85`）。因此「沒有接金流商」不再是 `retry_capture` 關閉的理由。
+
+現在缺的是政策。系統的自動重試次數用完後，誰可以再扣乘客的卡、可以扣幾次、哪些拒絕原因可以再扣、要不要先通知乘客，都還沒有核定。核定並記錄在原卡前，伺服器對每一筆付款都回 `payment_recapture_policy_not_approved`，直接呼叫 API 也會被拒，不會開立補救指令，也不會呼叫綠界。
+
+**需要另一張開發卡**：`evidence.ts` 的 `classifyPaymentRecoveryEvidence`（基準版本第 9768 與 9878 行）只認得舊代碼 `payment_recovery_provider_not_provisioned`。拿正式環境現在的拒絕回應去判定，會得到 `invalid_retry_capture_receipt`。這不是退步：修正前正式接線的回應是 `PAYMENT_RECOVERY_NOT_AVAILABLE`，判定器同樣不認得。`SR-LIVE-FINANCE-001-DEV-6` 不得修改 `tests/e2e/system-remediation/sr-live-finance-001/`，所以只列出位置。
 
 ## 6. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-2`）
 
@@ -499,3 +508,47 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 | eslint 與型別檢查                                   | 五個 `.ts` 檔                                                                             | eslint 無錯誤；窄範圍與全庫型別檢查都是 0 個錯誤                                                               | 三項退出碼都是 `0`；`checks/eslint.txt`、`checks/tsc-narrow.txt`、`checks/tsc-root.txt`                                         | 無                                                          |
 | 去識別                                              | 本文件與所有輸出                                                                          | 沒有卡號、權杖或完整交易編號                                                                                   | `checks/leak-scan.txt`                                                                                                          | 無                                                          |
 | Claude 獨審、CI、合併 dev                           | 交審紀錄                                                                                  | 待執行                                                                                                         | 待執行                                                                                                                          | 由交審後的流程記錄                                          |
+
+## 11. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-6`）
+
+- 基準：`origin/dev` `e3df95239adc4ac52b04f30deca53d6e512bdc99`，已包含 `52054c86d13c40544545ae588b71a5a18c6f83d2` 與 `ee2ba3e2f056e84b12fd101d63c3bf94fb89ad07`。基準上除了 `V0060` 的欄位預設值，沒有任何程式寫入 `available_actions`，也沒有同類修正。
+- 環境：開發 VM 的任務工作樹，2026-12-25。PostgreSQL 是一次性容器（postgis 16-3.4），結構由正式的 `db-apply.sh` 套用全部 migration 產生。沒有觸發 Stage，沒有部署。
+- 證據目錄：任務工作樹的 `.local/sr-live-finance-001-dev-6/`。
+- **不宣告任何驗收鍵通過。**
+
+### 11.1 問題與修正
+
+後台付款例外頁的動作原本來自 `billing.multi_taxi_passenger_payments.available_actions`。沒有程式寫過這個欄位，所以每一筆真實的失敗付款都沒有可用動作，直接呼叫 API 也只會得到 `409 PAYMENT_RECOVERY_NOT_AVAILABLE`。
+
+現在由伺服器依付款狀態、待處理作業與補救元件判定，查詢與執行共用同一個函式。欄位保留、不再讀取，沒有新增 migration。停用代碼的完整順序見 [`audit-recovery-providers-20261002.md`](../audit-recovery-providers-20261002.md) 第 1 節。
+
+| 付款狀態                                 | 人工補救                                           | 重新扣款                                      |
+| ---------------------------------------- | -------------------------------------------------- | --------------------------------------------- |
+| 失敗，沒有待處理的自動作業               | 可執行                                             | 停用，`payment_recapture_policy_not_approved` |
+| 結果不明，系統仍會自動查詢               | 停用，`payment_recovery_outcome_check_pending`     | 同上                                          |
+| 失敗，系統仍會自動再扣款                 | 停用，`payment_recovery_automatic_capture_pending` | 同上                                          |
+| 上面兩種狀態，但這個部署沒有啟用自動扣款 | 可執行，因為沒有程式會再處理                       | 同上                                          |
+| 已扣款、已退款、已在人工補救             | 停用，`payment_recovery_status_not_eligible`       | 同上                                          |
+| 操作者沒有 `billing:write`               | 停用，`payment_recovery_write_authority_required`  | 同上                                          |
+
+### 11.2 `AI_COLLABORATION_GUIDE.md` §0.7 驗收對照
+
+| Finding／驗收項              | 原始碼依據與修改位置                                                                                                                                                                                    | 舊版重現 → 修正版結果                                                                                         | 命令、退出碼、執行版本與證據位置                                                                                         | 未驗項與具體限制                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| 基準與是否已有人做過         | `available_actions` 只出現在 `V0060` 與讀取端                                                                                                                                                           | 基準含兩個指定提交；沒有寫入端，繼續施作                                                                      | `git merge-base --is-ancestor`，兩次都是退出碼 `0`                                                                       | 無                                                      |
+| 先寫失敗測試                 | `ops-recovery-actions.postgres.test.ts`，提交 `82fe598bb82819eee4ccb0097d7559d817089220`                                                                                                                | 舊程式 12 失敗：動作是空陣列，人工補救回 409                                                                  | `01-before-fix-postgres.log`，退出碼 `1`                                                                                 | 無                                                      |
+| 依付款狀態判定動作           | `billing-settlement.service.ts` `paymentRecoveryDisabledReason`、`billing-settlement.repository.ts` 的 `pending_operation`、`payment-recovery.port.ts`，提交 `995a04494b9a1bea5b17c0c901ded2cebfa9226d` | 12 失敗 → 12 通過、0 略過                                                                                     | `02-after-fix-postgres.log`，退出碼 `0`                                                                                  | 這是本機結果。CI 的 run、job 與案例數由交審後的流程記錄 |
+| 人工補救只生效一次           | 同一測試檔：重送同一冪等鍵、同時送出兩個請求                                                                                                                                                            | 兩本帳同時變為 `manual_recovery`；稽核與回執各一筆；重送回同一回執                                            | 同上                                                                                                                     | 無                                                      |
+| 結果不明時不漏掉已成功的扣款 | 同一測試檔                                                                                                                                                                                              | 停用時由系統查詢確認扣款成功；自動扣款關閉後才可以轉人工                                                      | 同上                                                                                                                     | 無                                                      |
+| 重新扣款一律拒絕             | `PassengerCoreManualPaymentRecoveryPort.policyHoldReasonCode`                                                                                                                                           | 頁面與 API 都回 `payment_recapture_policy_not_approved`，模擬金流商沒有收到新的呼叫                           | 同上，另有 `audit-recovery-providers-20261002.test.ts` 9 通過                                                            | 政策核定屬於原卡                                        |
+| 唯讀人員與不合格狀態         | 同一測試檔                                                                                                                                                                                              | 動作停用並附代碼，直接呼叫也被拒                                                                              | 同上                                                                                                                     | 無                                                      |
+| 既有 PostgreSQL 測試         | 沒有修改                                                                                                                                                                                                | `recovery-notice` 19 通過；`payment` 19 通過；0 失敗、0 略過                                                  | `03-recovery-notice-postgres.log`、`04-payment-postgres.log`                                                             | 本機結果                                                |
+| 既有單元測試                 | `billing-payment-exception.test.ts` 改用新判定方式並加入 15 列判定表；沒有刪除或放寬斷言                                                                                                                | `apps/api` 26 通過；原卡 `evidence.test.ts` 145 通過，該檔沒有修改                                            | `vitest run`，退出碼 `0`                                                                                                 | 無                                                      |
+| 後台頁說明停用原因           | `translations.ts` `paymentDisabledReason` 有 7 個代碼的中英文說明；遇到未知代碼時顯示通用說明，不顯示代碼                                                                                               | 尚未接到頁面。共用按鈕會直接印出代碼，要改 `payment-exception-detail.tsx`，該檔不在本卡寫入範圍，已回報申請   | 補丁套用後的本機結果：頁面單元測試 18 通過；真實瀏覽器中英文、桌面與 390px 寬共 6 案通過，畫面沒有代碼（API 回應為模擬） | **此項未完成**，等寫入範圍核准後提交                    |
+| 型別檢查、eslint、prettier   | 所有改動檔                                                                                                                                                                                              | `apps/api` 與 `platform-admin-web` 型別檢查、改動測試檔的窄範圍型別檢查都是 0 個錯誤；eslint 與 prettier 通過 | 退出碼都是 `0`                                                                                                           | 全庫型別檢查由 CI 執行                                  |
+| Claude2 獨審、CI、合併 dev   | 交審紀錄                                                                                                                                                                                                | 待執行                                                                                                        | 待執行                                                                                                                   | 由交審後的流程記錄                                      |
+
+### 11.3 另外發現的事
+
+- 第 5.3 節的判定器代碼需要另一張開發卡。
+- `apps/platform-admin-web/tests/e2e/payment-exception.spec.ts` 的 `recovers from a server error only through an authoritative retry` 在開發模式失敗。換回修改前的頁面單獨重跑也失敗，所以不是本卡造成。這個檔案目前沒有任何 CI 工作流執行。
