@@ -473,6 +473,26 @@ test("the US$8 of VOICE-E2E-LIVE-PROVIDER-001-DEV-4 is neither spent nor added h
     );
 });
 
+test("the provider receipt keeps its own card and the approval names this one", () => {
+  // preflightProvider refuses a receipt that names any other card, so the
+  // approval of VOICE-E2E-CI-001 has to be a record next to it.
+  const pair = fixture();
+  const { provider, artifacts } = pair.control.hosted;
+  accepted(pair, 0);
+  artifacts.delete(provider.executionAuthorization.uri);
+  provider.receipt.taskId = TASK;
+  provider.executionAuthorization = artifactRef(
+    manifestSha256(provider.receipt),
+  );
+  artifacts.set(
+    provider.executionAuthorization.uri,
+    manifestBytes(provider.receipt),
+  );
+  pair.control.approval.authorizationSha256 =
+    provider.executionAuthorization.sha256;
+  rejected(pair, "invalid_authorization");
+});
+
 test("the environment as GitHub returned it passes and its known limits are listed", () => {
   const { knownLimits, environment } = accepted(fixture(), 0);
   assert.equal(environment, "voice-audio-d2");
