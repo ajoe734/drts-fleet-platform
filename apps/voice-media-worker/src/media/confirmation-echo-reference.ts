@@ -1077,18 +1077,22 @@ const MAX_FITS_PER_PACKET = 12;
 // only resembles ours for a moment. So look at the whole turn once it pauses:
 // first correlate two groups of its voiced packets with all that we said and
 // keep the delays at which both agree best. Two packets in a row go to the
-// same group. Then see how much of the turn each delay explains, counting only
-// what any two packets have in common. 1 is a clean copy.
+// same group, because they are alike anyway.
 const GROUPED_PACKETS = 2;
 const MIN_GROUP_AGREEMENT = 0.04;
 const AGREEMENT_COST = 16; // raw products per delay
 const KEPT_DELAYS = 4;
 const DELAY_PEAK = 6; // samples to either side that belong to the same peak
-// A predictor this long also takes the formants away that two voices share.
-const TURN_PREDICTOR_ORDER = 16;
-// From this on the turn is an echo, by its number of voiced packets.
-const TURN_AGREEMENT = [
-  1, 1, 1, 0.3, 0.25, 0.2, 0.18, 0.16, 0.16, 0.15, 0.14, 0.12, 0.1,
+// Then see how much of the turn each delay explains, counting only what two
+// different packets have in common. 1 is a clean copy. A long predictor also
+// takes the formants away that two voices share, a short one leaves the loud
+// part of the spectrum in place. A return passes both.
+const TURN_PREDICTOR_ORDERS = [2, 16];
+const MIN_TURN_AGREEMENT = 0.15;
+// The same without the pairs that follow each other, by the number of voiced
+// packets. Nearly 9,000 real answers stayed below 0.7 of either limit.
+const APART_AGREEMENT = [
+  1, 1, 1, 0.25, 0.12, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.06,
 ];
 const MAX_TURN_PACKETS = 64; // An echo shows long before 1.3 seconds.
 // What we said is not more than 30 dB louder when it comes back.
@@ -1495,39 +1499,59 @@ class AnswerEchoScan {
   /** Whether what we said explains the turn so far, from one delay on. */
   #turnReturns(end: number): boolean | undefined {
     const packets = this.#turnPackets;
-    const count = packets.length;
-    const least = TURN_AGREEMENT[Math.min(count, TURN_AGREEMENT.length - 1)]!;
-    if (least >= 1) return false;
+    const apart =
+      APART_AGREEMENT[Math.min(packets.length, APART_AGREEMENT.length - 1)]!;
+    if (apart >= 1) return false;
     const delays = this.#likelyDelays(end);
     if (!delays?.length) return delays && false;
-    const P = TURN_PREDICTOR_ORDER;
     const size = (packets.at(-1)! + 1) * FRAME;
-    this.#remaining -= (P + 1) * (2 + delays.length) * size;
+    for (const P of TURN_PREDICTOR_ORDERS)
+      this.#remaining -= (P + 1) * (2 + delays.length) * size;
     if (this.#remaining < 0) return undefined;
-    const { filter, samples } = predict(this.#turn, 0, size, P);
-    let energy = 0;
-    for (const at of packets)
-      for (let i = at * FRAME; i < (at + 1) * FRAME; i++)
-        energy += samples[i]! ** 2;
+    const turns = TURN_PREDICTOR_ORDERS.map((P) =>
+      predict(this.#turn, 0, size, P),
+    );
     const returns = delays.some((a) => {
-      const copy = whitenedCarrier(this.pcm, filter, a, size);
-      let power = 0,
-        all = 0,
-        own = 0;
-      for (const at of packets) {
-        let dot = 0;
-        for (let i = at * FRAME; i < (at + 1) * FRAME; i++) {
-          dot += samples[i]! * copy[i]!;
-          power += copy[i]! ** 2;
-        }
-        all += dot;
-        own += dot * dot;
-      }
-      const common = ((all * all - own) * count) / (count - 1);
-      return common >= least * energy * Math.max(power, energy / MAX_ECHO_GAIN);
+      const agreed = turns.map(({ filter, samples }) =>
+        this.#agreement(samples, whitenedCarrier(this.pcm, filter, a, size)),
+      );
+      return (
+        agreed.every(({ all }) => all >= MIN_TURN_AGREEMENT) ||
+        agreed.every((shares) => shares.apart >= apart)
+      );
     });
-    samples.fill(0);
+    for (const { samples } of turns) samples.fill(0);
     return returns;
+  }
+
+  /** The share of the turn that its voiced packets have in common with a copy:
+   * by all pairs of them, and by those that do not follow each other. */
+  #agreement(samples: Float64Array, copy: Float64Array) {
+    let energy = 0;
+    let power = 0;
+    let sum = 0;
+    let own = 0;
+    let next = 0;
+    let previous = 0;
+    for (const at of this.#turnPackets) {
+      let dot = 0;
+      for (let i = at * FRAME; i < (at + 1) * FRAME; i++) {
+        dot += samples[i]! * copy[i]!;
+        energy += samples[i]! ** 2;
+        power += copy[i]! ** 2;
+      }
+      sum += dot;
+      own += dot * dot;
+      next += 2 * dot * previous;
+      previous = dot;
+    }
+    const n = this.#turnPackets.length;
+    const pairs = sum * sum - own;
+    const whole = energy * Math.max(power, energy / MAX_ECHO_GAIN);
+    return {
+      all: (pairs * n) / (n - 1) / whole,
+      apart: ((pairs - next) * n * n) / ((n - 1) * (n - 2)) / whole,
+    };
   }
 
   #drainFits(): boolean | undefined {
