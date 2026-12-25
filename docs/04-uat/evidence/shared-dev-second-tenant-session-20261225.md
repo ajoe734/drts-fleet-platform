@@ -167,9 +167,19 @@ API 的 controller、service、權限守門、二次驗證，以及租戶後台�
 ## 接回 `SR-LIVE-DOC-001`
 
 - 合併後由 Supervisor 把完整合併 SHA、上面的呼叫方式與輸入記到原卡。
-- 工作流接線不在本卡：`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6` 正在整合
-  `live-document-acceptance.yml`，合併後另排。接線時用 `run --` 包住執行 `harness` 的命令，再加上
-  `cleanup` 步驟，並補上管理後台 audience 的 ID token。
+- 工作流接線不在本卡，由 Supervisor 另排。`DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6` 已由 PR #4611
+  併入 `dev`（`31566ea94`），以下依該版的 `live-document-acceptance.yml` 核對：
+  - **正式驗收模式取出的是 `candidate_sha`，不是工作流的版本。** DEV-6 工單記載的部署版本
+    `1e57a54869ea6a17f5418d46a9ce986a2087b65e` 沒有本程式。要先部署含本卡的版本，或在接線時
+    另外取出工具版本。
+  - 用 `run --` 包住 `harness` 步驟裡的 `pnpm exec vitest …`，後面的 `| tee` 留在外面。接了管線就不能用
+    `exec`，取消時的收尾要靠 `if: always()` 的 `cleanup` 步驟。
+  - 工作上限是 40 分鐘，前面等連結過期最長可用掉 20 分鐘。`SECOND_TENANT_TIME_LIMIT_SECONDS`
+    要設得比剩下的時間短，不要用預設的 1800。
+  - 工作流已有 API 與平台管理後台的 ID token（`id_token_api`、`id_token_platform`）。它們的 audience
+    必須等於上面「輸入」要求的網址。
+  - 本程式只遮蔽命令印出的內容，不處理命令自己寫的檔案。工作階段是 JWT，現行的
+    `Record run status` 步驟會依樣式從證據檔移除，接線後要保留這個步驟。
 - `SR-LIVE-INVOICE-MAIL-20261007` 也缺第二租戶，但它需要第二租戶的 `tenant_admin`
   （見[該卡說明](../system-remediation-20260906/SR-LIVE-INVOICE-MAIL-20261007.md)）。
   本程式的角色固定為 `tenant_viewer`，不能直接拿去用。
