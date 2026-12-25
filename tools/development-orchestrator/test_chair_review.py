@@ -5774,6 +5774,37 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
                 context = supervisor.merged_acceptance_resume_context(board, board["tasks"][0])
                 self.assertEqual(context is not None, eligible)
 
+    def test_superseded_helper_of_the_same_kind_reaches_the_chair_and_resumes(self) -> None:
+        # The helper the chair really creates: it carries helper_kind and the stable ID.
+        kind = supervisor.blocked_task_triage_kind(self.task)
+        helper = {"id": supervisor.chair_unblock_task_id(self.task["id"], kind), "title": "Helper", "phase": "test",
+                  "owner": "Claude", "reviewer": "Codex", "depends_on": [], "artifacts": [], "acceptance": [],
+                  "next": "Closed as no longer needed", "task_class": "unblock",
+                  "helper_parent": self.task["id"], "helper_kind": kind, "auto_generated": True}
+        action = self.chair_action()
+        for helper_status in ("in_progress", "blocked", "superseded"):
+            with self.subTest(status=helper_status):
+                board = json.loads(json.dumps(self.board))
+                board["tasks"].append({**helper, "status": helper_status})
+                self.path.write_text(json.dumps(board))
+                before = self.path.read_bytes()
+                records = [row for row in supervisor.dependency_ready_blocked_task_records(
+                    self.config, board, include_held=True) if row["task_id"] == self.task["id"]]
+                if helper_status != "superseded":
+                    self.assertEqual(records, [])
+                    self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+                    self.assertEqual(self.path.read_bytes(), before)
+                    continue
+                self.assertEqual([(row["task_id"], row["merged_acceptance_resume"] is not None) for row in records],
+                                 [(self.task["id"], True)])
+                # Its stable ID stays taken, so the same helper is not created again.
+                self.assertTrue(supervisor.chair_unblock_helper_reserved(
+                    board, {row["id"]: row for row in board["tasks"]}, self.task["id"], kind))
+                self.assertEqual(self.run_native_chair_review(self.chair_payload(action)), (None, True))
+                parent, closed = json.loads(self.path.read_text())["tasks"]
+                self.assertEqual((parent["status"], closed["status"]), ("acceptance", "superseded"))
+                self.assertNotIn("acceptance_evidence", parent)
+
     def test_r3_stale_explicit_merged_resume_never_synthesizes_helper(self) -> None:
         explicit = self.chair_action()  # what the Chair saw: eligible, one open blocker
         self.assertIsNotNone(supervisor.merged_acceptance_resume_context(self.board, self.task))

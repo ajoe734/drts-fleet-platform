@@ -21,16 +21,18 @@ def held_recheck_due(
     A helper that kept its parent blocked reserves its stable ID, so no later
     chair review can look at the same hold a second time. This is only a fresh
     look by the original owner. It never covers an external gate, a release
-    hold, a helper task, or a merged candidate, which has its own acceptance
-    route. The clock is the newest open blocker, not last_update: notes and
-    reassignment move last_update without anyone checking the hold.
+    hold, a helper task, a parent whose helper is still unfinished, or a merged
+    candidate, which has its own acceptance route. The clock is the newest open
+    blocker, not last_update: notes and reassignment move last_update without
+    anyone checking the hold.
     """
     from .chair_policy import open_task_blockers
 
     if (task.get("status") != "blocked" or task.get("external_gate") or task.get("merge_sha")
             or task.get("helper_parent") or task.get("auto_generated")
             or task.get("task_class") in ("unblock", "release")
-            or task.get("acceptance_review_request") is not None or not task.get("owner")):
+            or task.get("acceptance_review_request") is not None or not task.get("owner")
+            or has_unfinished_unblock_helper(board.get("tasks"), task["id"])):
         return False
     by_id = {row["id"]: row for row in board.get("tasks", []) if isinstance(row, dict) and row.get("id")}
     if any(by_id.get(dep, {}).get("status") != "done" for dep in task.get("depends_on") or []):

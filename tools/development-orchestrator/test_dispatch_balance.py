@@ -341,6 +341,31 @@ class BalanceTests(unittest.TestCase):
                 self.dispatch()
                 self.assertEqual(self.board, before)
 
+    def test_old_hold_with_a_superseded_helper_is_rechecked(self):
+        parent, helper = self.held()
+        helper.update(status="superseded")
+        helper.pop("resolved_parent_status"), helper.pop("resolved_parent_at")
+        self.dispatch(parent, helper)
+        self.assertEqual([row["status"] for row in self.board["tasks"]], ["in_progress", "superseded"])
+        self.assertEqual(self.dispatch(), [("HELD", "Codex")])
+
+    def test_recheck_waits_for_an_unfinished_helper_of_another_kind(self):
+        # The manual helper is finished, while a later helper still works on the same parent.
+        for case, changes, rechecked in (
+            ("working", {}, False), ("stuck", {"status": "blocked"}, False), ("closed", {"status": "superseded"}, True),
+            ("another_parent", {"helper_parent": "OTHER"}, True),
+            ("not_a_helper", {"task_class": "implementation"}, True),
+        ):
+            with self.subTest(case=case):
+                self.board["blockers"] = []
+                self.state.pop("deadlock_recovery", None)
+                parent, helper = self.held()
+                other = task("HELD-UNBLOCK-HISTORY-REPAIR", status="in_progress", owner="Gemini", task_class="unblock",
+                             helper_parent="HELD", helper_kind="history_repair")
+                self.dispatch(parent, helper, {**other, **changes})
+                self.assertEqual(self.board["tasks"][0]["status"], "in_progress" if rechecked else "blocked")
+                self.assertEqual("held_recheck_at" in self.state.get("deadlock_recovery", {}), rechecked)
+
     def test_board_refuses_a_recheck_when_the_blocker_changed(self):
         rows = self.held()
         original = self.command
