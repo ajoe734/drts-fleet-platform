@@ -1,3 +1,5 @@
+import type { LocalizedResource } from "../locale-config";
+
 export const DEMO_T = {
   entry: "體驗示範流程",
   mode: "示範模式",
@@ -35,3 +37,45 @@ export const DEMO_T = {
   privacyBody:
     "示範帳號、預約、示意卡、評價與客訴會儲存在此瀏覽器。重新體驗會重設這些示範資料。外部身分驗證、簡訊及付款均以模擬方式執行。",
 } as const;
+
+export const enUS: LocalizedResource<typeof DEMO_T> = {
+  entry: "Try the demo journey",
+  mode: "Demo mode",
+  notice:
+    "Sign-in, maps, dispatch and payment are simulated. Actions are stored only in this browser.",
+  otpHint: "Demo verification code: 123456 (mobile and email)",
+  navigation: "Demo navigation",
+  booking: "Booking",
+  history: "Trip history",
+  payment: "Payment methods",
+  account: "Account",
+  about: "About the demo",
+  reset: "Restart demo",
+  exit: "Exit demo",
+  title: "Passenger journey demo",
+  journey: "Try the whole journey first",
+  introduction:
+    "Use a fictional account, demo places and simulated cards to try sign-in, booking, trips, payment, receipts, ratings and complaints.",
+  login:
+    "The mobile and email verification code is 123456. Google, Facebook and LINE sign-in continue after simulated authorization.",
+  progression:
+    "On the trip page, advance the simulated driver to arrival and completion, or try a failed payment and retry.",
+  persistence:
+    "Demo data stays in this browser. Simulated payments and receipts do not represent actual transactions.",
+  storageError: "Unable to save demo data. Allow browser storage and retry.",
+  start: "Start / continue demo",
+  addressLoading: "Loading address selection...",
+  addressHint:
+    "Choose fictional demo places without using an external map service.",
+  selectAddress: "Choose a demo place",
+  pickup: "Demo pickup place",
+  dropoff: "Demo drop-off place",
+  consentNotice:
+    "This simulated consent step records only your local demo choice. Production terms and privacy policy are not connected yet.",
+  termsTitle: "Demo terms of service",
+  privacyTitle: "Demo privacy notice",
+  legalBody:
+    "This page demonstrates first-sign-in consent. Use fictional data. Consent is stored only in this browser demo and does not activate production service.",
+  privacyBody:
+    "The demo account, bookings, simulated cards, ratings and complaints are stored in this browser. Restarting clears the demo data. External identity verification, SMS and payment are simulated.",
+};

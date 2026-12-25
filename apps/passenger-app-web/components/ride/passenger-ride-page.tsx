@@ -1,14 +1,16 @@
 "use client";
 
+import type { PassengerLocale } from "../../lib/locale-config";
+import { localizePassengerText } from "../../lib/locale-presentation";
+import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
 import React from "react";
-import { parsePublicFareEffectiveDate, t } from "./translations";
+import { parsePublicFareEffectiveDate } from "./translations";
 import Link from "next/link";
 import {
   startTransition,
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -49,6 +51,15 @@ import { ComplaintForm } from "./complaint-form";
 import { PassengerTripMap } from "./passenger-trip-map";
 import { ReceiptShareActions } from "./receipt-share-actions";
 import { P5Icon, P5Notice } from "../p5-ui";
+
+type PassengerFixtureRenderer = (
+  locale: PassengerLocale,
+) => PassengerRideFixture;
+type PassengerReceiptSource = Parameters<typeof mapPassengerCertificate>[0];
+type PassengerFixtureSnapshot = {
+  fixture: PassengerRideFixture;
+  render: PassengerFixtureRenderer;
+};
 
 const ConnectionContext = React.createContext<{
   connectionState: "connecting" | "connected" | "disconnected";
@@ -142,6 +153,8 @@ function TopChrome({
   status: string;
   order: string;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <>
       <div
@@ -430,6 +443,10 @@ const mapTargetMarkerStyle: CSSProperties = {
 };
 
 function MapCard({ fixture }: { fixture: PassengerRideFixture }) {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   const positions = getPassengerTrackingMapPositions(fixture);
   const {
     lastEventTime,
@@ -571,7 +588,9 @@ function MapCard({ fixture }: { fixture: PassengerRideFixture }) {
             fontWeight: 700,
           }}
         >
-          {`位置更新於 ${elapsedSeconds} 秒前`}
+          {locale === "en-US"
+            ? `Location updated ${elapsedSeconds} seconds ago`
+            : `位置更新於 ${elapsedSeconds} 秒前`}
         </div>
       ) : null}
       {_isStale ? (
@@ -590,7 +609,7 @@ function MapCard({ fixture }: { fixture: PassengerRideFixture }) {
           }}
         >
           {connectionState !== "connected"
-            ? "連線中斷"
+            ? localizePassengerText("連線中斷", locale)
             : t.DriverLocationDelayed}
         </div>
       ) : null}
@@ -606,6 +625,8 @@ function SchematicMap({
   fixture: PassengerRideFixture;
   positions: ReturnType<typeof getPassengerTrackingMapPositions>;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <>
       {positions ||
@@ -699,6 +720,8 @@ function SchematicMap({
 }
 
 function EtaBlock({ fixture }: { fixture: PassengerRideFixture }) {
+  const { ride: t } = usePassengerMessages();
+
   const { connectionState, now } = React.useContext(ConnectionContext);
   const location = fixture.tracking?.location;
   const observationAge = location
@@ -784,12 +807,20 @@ function VehicleCard({
   tag?: ReactNode;
   plateChanged?: boolean;
 }) {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   if (!fixture.assignment) return null;
   const assignment = fixture.assignment;
   const rated = assignment.rating?.displayState === "rated";
   const vehicleDetails = [
-    `${assignment.vehicle?.modelYear} 年出廠`,
-    `${assignment.vehicle?.doorCount} 門`,
+    locale === "en-US"
+      ? `Model year ${assignment.vehicle?.modelYear}`
+      : `${assignment.vehicle?.modelYear} 年出廠`,
+    locale === "en-US"
+      ? `${assignment.vehicle?.doorCount} doors`
+      : `${assignment.vehicle?.doorCount} 門`,
     assignment.vehicle?.color,
   ].filter((value): value is string => Boolean(value));
 
@@ -850,7 +881,9 @@ function VehicleCard({
               marginTop: 3,
             }}
           >
-            {plateChanged ? "車牌已更新，請重新核對" : "上車前請核對車牌"}
+            {plateChanged
+              ? localizePassengerText("車牌已更新，請重新核對", locale)
+              : localizePassengerText("上車前請核對車牌", locale)}
           </div>
         </div>
       </div>
@@ -878,7 +911,9 @@ function VehicleCard({
             flexShrink: 0,
           }}
         >
-          {(assignment.driver.displayName || "駕").slice(0, 1)}
+          {(
+            assignment.driver.displayName || (locale === "en-US" ? "D" : "駕")
+          ).slice(0, 1)}
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div
@@ -890,7 +925,8 @@ function VehicleCard({
             }}
           >
             <span style={{ fontSize: 14, fontWeight: 700 }}>
-              {assignment.driver.displayName || "駕駛姓名未提供"}
+              {assignment.driver.displayName ||
+                localizePassengerText("駕駛姓名未提供", locale)}
             </span>
             <span
               style={{
@@ -940,7 +976,7 @@ function VehicleCard({
                   <span aria-hidden="true">★</span>
                   <b style={{ fontSize: 15, color: passengerChrome.text }}>
                     {assignment.rating?.averageRating == null
-                      ? "評價資料未提供"
+                      ? localizePassengerText("評價資料未提供", locale)
                       : assignment.rating.averageRating.toFixed(1)}
                   </b>
                 </span>
@@ -1027,6 +1063,10 @@ function isCurrentPublicFare(value: unknown): value is CurrentPublicFare {
 }
 
 function PublicFareCard() {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   const [fare, setFare] = useState<CurrentPublicFare | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -1102,20 +1142,30 @@ function PublicFareCard() {
         </div>
         {[
           [
-            `起程運價（${fare.baseDistanceMeters / 1000} 公里）`,
+            locale === "en-US"
+              ? `Base fare (${fare.baseDistanceMeters / 1000} km)`
+              : `起程運價（${fare.baseDistanceMeters / 1000} 公里）`,
             `NT$ ${fare.baseFare}`,
           ],
           [
-            `續程運價（每 ${fare.distanceIncrementMeters} 公尺）`,
+            locale === "en-US"
+              ? `Distance fare (per ${fare.distanceIncrementMeters} m)`
+              : `續程運價（每 ${fare.distanceIncrementMeters} 公尺）`,
             `NT$ ${fare.distanceRate}`,
           ],
           [
-            `延滯計時（每 ${fare.delayIncrementSeconds} 秒）`,
+            locale === "en-US"
+              ? `Delay fare (per ${fare.delayIncrementSeconds} seconds)`
+              : `延滯計時（每 ${fare.delayIncrementSeconds} 秒）`,
             `NT$ ${fare.delayRate}`,
           ],
           [
-            `夜間加成（${fare.nightSurchargeWindowStart}–${fare.nightSurchargeWindowEnd}）`,
-            `每趟加 NT$ ${fare.nightSurcharge}`,
+            locale === "en-US"
+              ? `Night surcharge (${fare.nightSurchargeWindowStart}–${fare.nightSurchargeWindowEnd})`
+              : `夜間加成（${fare.nightSurchargeWindowStart}–${fare.nightSurchargeWindowEnd}）`,
+            locale === "en-US"
+              ? `Additional NT$ ${fare.nightSurcharge} per trip`
+              : `每趟加 NT$ ${fare.nightSurcharge}`,
           ],
         ].map(([label, value], index) => (
           <div
@@ -1135,8 +1185,8 @@ function PublicFareCard() {
         ))}
         <div style={{ fontSize: 11, color: passengerChrome.muted }}>
           {fare.nightApplication === "pickup"
-            ? "夜間時段以上車時間為準"
-            : "行程與夜間時段重疊時適用"}
+            ? localizePassengerText("夜間時段以上車時間為準", locale)
+            : localizePassengerText("行程與夜間時段重疊時適用", locale)}
         </div>
       </Card>
       <Card title={t.FareChangeRuleTitle}>
@@ -1161,6 +1211,8 @@ function FareCard({
   fixture: PassengerRideFixture;
   publicMode?: boolean;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   if (publicMode) return <PublicFareCard />;
 
   const isAnomaly = fixture.routeFareMode === "anomaly";
@@ -1287,6 +1339,8 @@ function FareCard({
 }
 
 function PaymentCard({ fixture }: { fixture: PassengerRideFixture }) {
+  const { ride: t } = usePassengerMessages();
+
   if (!fixture.payment) return null;
   const tone = getToneRamp(fixture.payment.tone);
   return (
@@ -1423,6 +1477,8 @@ function FareBreakdownRow({
   row: PassengerCertificateRow;
   last: boolean;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   const [open, setOpen] = useState(true);
   const panelId = useId();
   return (
@@ -1498,15 +1554,31 @@ function CertificateCard({
   token,
   authMode,
   onCertificateUpdate,
+  certificateIdentity,
 }: {
   fixture: PassengerRideFixture;
+  certificateIdentity?: PassengerCertificatePresentation | undefined;
   token: string;
   authMode?: "id" | "token" | undefined;
   onCertificateUpdate?:
-    | ((cert: PassengerCertificatePresentation) => void)
+    | ((
+        cert: PassengerCertificatePresentation,
+        receipt?: PassengerReceiptSource,
+      ) => void)
     | undefined;
 }) {
-  const [certificate, setCertificate] = useState(fixture.certificate);
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
+  const [localCertificate, setCertificate] =
+    useState<PassengerCertificatePresentation | null>(null);
+  const [receiptSource, setReceiptSource] =
+    useState<PassengerReceiptSource>(null);
+  const canonicalCertificate = certificateIdentity ?? fixture.certificate;
+  const certificate = receiptSource
+    ? mapPassengerCertificate(receiptSource, true, locale)
+    : (localCertificate ?? fixture.certificate);
   const [retrying, setRetrying] = useState(false);
   const receiptReadGeneration = useRef(0);
 
@@ -1514,21 +1586,19 @@ function CertificateCard({
   // object on every tick even when its content hasn't changed (e.g. still
   // "pending" while offline). Keying the sync effect off a content signature
   // instead of that object's identity stops those identical-content ticks
-  // from clobbering a retryRead() failure the user is meant to still see.
-  const certificateSignature = JSON.stringify(fixture.certificate ?? null);
-  const stableCertificate = useMemo(
-    () => fixture.certificate,
-    [certificateSignature],
-  );
+  // from clobbering a retryRead() failure the user is meant to still see. The
+  // signature uses the canonical certificate, so a locale switch keeps it too.
+  const certificateSignature = JSON.stringify(canonicalCertificate ?? null);
 
   useEffect(() => {
     ++receiptReadGeneration.current;
-    setCertificate(stableCertificate);
+    setCertificate(null);
+    setReceiptSource(null);
     setRetrying(false);
     return () => {
       ++receiptReadGeneration.current;
     };
-  }, [stableCertificate, token, authMode]);
+  }, [certificateSignature, token, authMode]);
 
   if (!certificate) return null;
 
@@ -1537,11 +1607,12 @@ function CertificateCard({
     const requestGeneration = ++receiptReadGeneration.current;
     setRetrying(true);
     void fetchPassengerReceipt(token, authMode === "token")
-      .then((receiptRes) => {
+      .then((receiptRes: PassengerReceiptSource) => {
         if (requestGeneration !== receiptReadGeneration.current) return;
-        const newCert = mapPassengerCertificate(receiptRes as any, true);
+        const newCert = mapPassengerCertificate(receiptRes, true);
+        setReceiptSource(receiptRes);
         setCertificate(newCert);
-        onCertificateUpdate?.(newCert);
+        onCertificateUpdate?.(newCert, receiptRes);
         setRetrying(false);
       })
       .catch((error: unknown) => {
@@ -1590,7 +1661,9 @@ function CertificateCard({
             onClick={retryRead}
             disabled={retrying}
           >
-            {retrying ? "讀取中..." : "重新讀取乘車證明"}
+            {retrying
+              ? localizePassengerText("讀取中...", locale)
+              : localizePassengerText("重新讀取乘車證明", locale)}
           </button>
         ) : null}
       </Card>
@@ -1626,7 +1699,9 @@ function CertificateCard({
             onClick={retryRead}
             disabled={retrying}
           >
-            {retrying ? "讀取中..." : "重試讀取"}
+            {retrying
+              ? localizePassengerText("讀取中...", locale)
+              : localizePassengerText("重試讀取", locale)}
           </button>
         ) : null}
       </Card>
@@ -1682,6 +1757,8 @@ function CertificateCard({
 
 /** E-18 本次行程: the same trip facts the certificate and payment report. */
 function TripSummaryCard({ fixture }: { fixture: PassengerRideFixture }) {
+  const { ride: t } = usePassengerMessages();
+
   const trip =
     fixture.certificate?.state === "available"
       ? fixture.certificate.trip
@@ -1747,6 +1824,7 @@ function RatingStars({
   selectedScore: number;
   onSelect: (score: number) => void;
 }) {
+  const { locale } = usePassengerLocale();
   return (
     <div style={{ display: "flex", justifyContent: "center", gap: 10 }}>
       {[1, 2, 3, 4, 5].map((value) => {
@@ -1755,7 +1833,7 @@ function RatingStars({
           <button
             key={value}
             type="button"
-            aria-label={`${value} 星`}
+            aria-label={locale === "en-US" ? `${value} stars` : `${value} 星`}
             aria-pressed={selectedScore === value}
             onClick={() => onSelect(value)}
             style={{
@@ -1803,6 +1881,7 @@ function RatingTagGroup({
   selectedTags: string[];
   onToggle: (chip: string) => void;
 }) {
+  const { locale } = usePassengerLocale();
   if (chips.length === 0) return null;
   return (
     <>
@@ -1839,7 +1918,7 @@ function RatingTagGroup({
                 fontFamily: "inherit",
               }}
             >
-              {chip}
+              {localizePassengerText(chip, locale)}
             </button>
           );
         })}
@@ -1855,6 +1934,8 @@ function ContactRequestSwitch({
   checked: boolean;
   onChange: (checked: boolean) => void;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   const id = useId();
   const [focused, setFocused] = useState(false);
   return (
@@ -1956,6 +2037,8 @@ function RatingCard({
   authMode?: "id" | "token" | undefined;
   onSubmit?: (score: number) => void;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   // E-18 marks the score as required, so nothing is preselected for the rider.
   const [selectedScore, setSelectedScore] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -2180,6 +2263,8 @@ function RatingCard({
 }
 
 function CompletedThanks() {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <div
       style={{
@@ -2220,6 +2305,8 @@ function ContactUnavailableCard({
 }: {
   fixture: PassengerRideFixture;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   if (!fixture.contactSafetyNote) return null;
   return (
     <div
@@ -2277,6 +2364,8 @@ function ContactUnavailableCard({
 }
 
 function SeatbeltNotice() {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <div
       role="status"
@@ -2380,6 +2469,8 @@ function ActionGroup({ children }: { children: ReactNode }) {
 }
 
 function CancelledCard({ fixture }: { fixture: PassengerRideFixture }) {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <Card>
       <div
@@ -2487,6 +2578,8 @@ function CancelledActions({
   authMode?: "id" | "token" | undefined;
   onOpenComplaint?: (() => void) | undefined;
 }) {
+  const { ride: t } = usePassengerMessages();
+
   return (
     <ActionGroup>
       {authMode !== "token" ? (
@@ -2545,9 +2638,18 @@ function Actions({
   authMode?: "id" | "token" | undefined;
   onCancel?: () => void;
   onContact?: () => void;
-  onFixtureUpdate?: ((fixture: PassengerRideFixture) => void) | undefined;
+  onFixtureUpdate?:
+    | ((
+        fixture: PassengerRideFixture,
+        render?: PassengerFixtureRenderer,
+      ) => void)
+    | undefined;
   onAuthorityRefresh?: (() => Promise<void>) | undefined;
 }) {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   const [actionPending, setActionPending] = useState(false);
   const [contactFallback, setContactFallback] = useState<string | null>(null);
   const refreshOwner = React.useMemo(
@@ -2590,7 +2692,10 @@ function Actions({
     if (fixture.canCancel === undefined || actionPending) {
       return;
     }
-    if (action === "cancel" && !window.confirm("確定要取消這趟行程嗎？")) {
+    if (
+      action === "cancel" &&
+      !window.confirm(localizePassengerText("確定要取消這趟行程嗎？", locale))
+    ) {
       return;
     }
     setActionPending(true);
@@ -2678,7 +2783,19 @@ function Actions({
               : "ride",
           anomalyCode,
         );
-        onFixtureUpdate?.(next);
+        onFixtureUpdate?.(next, (nextLocale) =>
+          mapPassengerRideAuthorityToFixture(
+            view,
+            token,
+            fixture.screenId === "A03"
+              ? "fares"
+              : fixture.screenId === "P5-10"
+                ? "receipt"
+                : "ride",
+            anomalyCode,
+            nextLocale,
+          ),
+        );
         setActionPending(false);
       })
       .catch((err: unknown) => {
@@ -2687,7 +2804,11 @@ function Actions({
           (err as any)?.code ||
           (err instanceof Error ? err.message : "AUTHORITY_REFRESH_FAILED");
         if (P5_QUOTE_ANOMALY_ERROR_CODES.includes(errCode as any)) {
-          onFixtureUpdate?.(retainFixtureQuoteAnomaly(fixture, errCode));
+          onFixtureUpdate?.(
+            retainFixtureQuoteAnomaly(fixture, errCode),
+            (nextLocale) =>
+              retainFixtureQuoteAnomaly(fixture, errCode, nextLocale),
+          );
         } else {
           window.alert(errCode);
         }
@@ -2707,7 +2828,9 @@ function Actions({
             disabled={actionPending}
             aria-label={t.Refresh}
           >
-            {actionPending ? "取得中..." : t.Refresh}
+            {actionPending
+              ? localizePassengerText("取得中...", locale)
+              : t.Refresh}
           </button>
         ) : null}
         <button
@@ -2873,7 +2996,9 @@ function Actions({
             disabled={actionPending}
             aria-label={t.Requote}
           >
-            {actionPending ? "取得中..." : t.Requote}
+            {actionPending
+              ? localizePassengerText("取得中...", locale)
+              : t.Requote}
           </button>
           <a
             href="tel:02-2944-0985"
@@ -2906,7 +3031,7 @@ function Actions({
       ? t.ContactSupport
       : contactFallback
         ? t.RetryContactDriver
-        : "聯絡司機";
+        : localizePassengerText("聯絡司機", locale);
 
   return (
     <ActionGroup>
@@ -2968,20 +3093,34 @@ function RideContent({
   token,
   authMode,
   onCertificateUpdate,
+  certificateIdentity,
   onFixtureUpdate,
   onAuthorityRefresh,
   onOpenComplaint,
 }: {
   fixture: PassengerRideFixture;
+  certificateIdentity?: PassengerCertificatePresentation | undefined;
   token: string;
   authMode?: "id" | "token" | undefined;
   onCertificateUpdate?:
-    | ((cert: PassengerCertificatePresentation) => void)
+    | ((
+        cert: PassengerCertificatePresentation,
+        receipt?: PassengerReceiptSource,
+      ) => void)
     | undefined;
-  onFixtureUpdate?: ((fixture: PassengerRideFixture) => void) | undefined;
+  onFixtureUpdate?:
+    | ((
+        fixture: PassengerRideFixture,
+        render?: PassengerFixtureRenderer,
+      ) => void)
+    | undefined;
   onAuthorityRefresh?: (() => Promise<void>) | undefined;
   onOpenComplaint?: (() => void) | undefined;
 }) {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   if (fixture.status === "行程已取消") {
     return (
       <>
@@ -3010,7 +3149,10 @@ function RideContent({
         <EmptyState
           tone={passengerChrome.warning}
           title={t.DispatchIncomplete}
-          detail="系統正在重新確認車輛與駕駛資料，尚未完成指派。完成後會立即通知您。"
+          detail={localizePassengerText(
+            "系統正在重新確認車輛與駕駛資料，尚未完成指派。完成後會立即通知您。",
+            locale,
+          )}
         />
         <Actions
           fixture={fixture}
@@ -3079,6 +3221,7 @@ function RideContent({
           token={token}
           authMode={authMode}
           onCertificateUpdate={onCertificateUpdate}
+          certificateIdentity={certificateIdentity}
         />
         <Actions
           fixture={fixture}
@@ -3115,11 +3258,16 @@ function RideContent({
         <MapCard fixture={fixture} />
         <StatusSubline fixture={fixture} />
         <ProgressCard
-          title={fixture.status || t.ArrangingVehicle}
+          title={
+            fixture.status
+              ? localizePassengerText(fixture.status, locale)
+              : t.ArrangingVehicle
+          }
           detail={
             fixture.requestedPickupText
-              ? `${fixture.requestedPickupText} · ${fixture.statusSubline || "通常 1–3 分鐘完成指派"}`
-              : fixture.statusSubline || "通常 1–3 分鐘完成指派"
+              ? `${fixture.requestedPickupText} · ${fixture.statusSubline || localizePassengerText("通常 1–3 分鐘完成指派", locale)}`
+              : fixture.statusSubline ||
+                localizePassengerText("通常 1–3 分鐘完成指派", locale)
           }
         />
         <FareCard fixture={fixture} />
@@ -3140,7 +3288,10 @@ function RideContent({
         <MapCard fixture={fixture} />
         <ProgressCard
           title={t.ArrangingAnother}
-          detail="原車輛無法完成本趟服務，車資與行程不受影響"
+          detail={localizePassengerText(
+            "原車輛無法完成本趟服務，車資與行程不受影響",
+            locale,
+          )}
         />
         <VehicleCard
           fixture={fixture}
@@ -3288,18 +3439,32 @@ function PassengerScreen({
   token,
   authMode,
   onCertificateUpdate,
+  certificateIdentity,
   onFixtureUpdate,
   onAuthorityRefresh,
 }: {
   fixture: PassengerRideFixture;
+  certificateIdentity?: PassengerCertificatePresentation | undefined;
   token: string;
   authMode?: "id" | "token" | undefined;
   onCertificateUpdate?:
-    | ((cert: PassengerCertificatePresentation) => void)
+    | ((
+        cert: PassengerCertificatePresentation,
+        receipt?: PassengerReceiptSource,
+      ) => void)
     | undefined;
-  onFixtureUpdate?: ((fixture: PassengerRideFixture) => void) | undefined;
+  onFixtureUpdate?:
+    | ((
+        fixture: PassengerRideFixture,
+        render?: PassengerFixtureRenderer,
+      ) => void)
+    | undefined;
   onAuthorityRefresh?: (() => Promise<void>) | undefined;
 }) {
+  const { locale } = usePassengerLocale();
+
+  const { ride: t } = usePassengerMessages();
+
   const [complaintOpen, setComplaintOpen] = useState(false);
 
   if (complaintOpen && authMode !== "token") {
@@ -3335,12 +3500,12 @@ function PassengerScreen({
           // The receipt route is the E-04 page; a cancelled ride keeps its status.
           fixture.screenId === "P5-10" && fixture.status !== "行程已取消"
             ? t.EReceipt
-            : fixture.status
+            : localizePassengerText(fixture.status, locale)
         }
         order={
           fixture.screenId === "A03"
-            ? "公開資訊"
-            : fixture.orderNo || "行程資訊"
+            ? localizePassengerText("公開資訊", locale)
+            : fixture.orderNo || localizePassengerText("行程資訊", locale)
         }
       />
       <div
@@ -3366,6 +3531,7 @@ function PassengerScreen({
           token={token}
           authMode={authMode}
           onCertificateUpdate={onCertificateUpdate}
+          certificateIdentity={certificateIdentity}
           onFixtureUpdate={onFixtureUpdate}
           onAuthorityRefresh={onAuthorityRefresh}
           onOpenComplaint={() => setComplaintOpen(true)}
@@ -3386,9 +3552,10 @@ export function PassengerRidePage({
   searchParams?: Record<string, string | string[] | undefined>;
   kind: "ride" | "fares" | "receipt";
 }) {
-  const [liveFixture, setLiveFixture] = useState<PassengerRideFixture | null>(
-    null,
-  );
+  const { locale } = usePassengerLocale();
+
+  const [liveSnapshot, setLiveSnapshot] =
+    useState<PassengerFixtureSnapshot | null>(null);
   const [authorityError, setAuthorityError] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState<
     "connecting" | "connected" | "disconnected"
@@ -3403,6 +3570,7 @@ export function PassengerRidePage({
       kind,
       active: false,
       fixture: null as PassengerRideFixture | null,
+      render: null as PassengerFixtureRenderer | null,
       refreshSequence: 0,
       sseRevision: 0,
       streamEpoch: 0,
@@ -3421,14 +3589,19 @@ export function PassengerRidePage({
   );
 
   const applyFixture = useCallback(
-    (next: PassengerRideFixture) => {
+    (
+      next: PassengerRideFixture,
+      render: PassengerFixtureRenderer = () => next,
+    ) => {
       if (!isCurrentOwner()) return;
       owner.fixture = next;
+      owner.render = render;
+      const snapshot = { fixture: next, render };
       const recordedAt = getPassengerLocationRecordedAt(next);
       const timestamp = recordedAt ? new Date(recordedAt).getTime() : 0;
       startTransition(() => {
-        setLiveFixture((previous) =>
-          isCurrentOwner() && owner.fixture === next ? next : previous,
+        setLiveSnapshot((previous) =>
+          isCurrentOwner() && owner.fixture === next ? snapshot : previous,
         );
         setAuthorityError((previous) =>
           isCurrentOwner() && owner.fixture === next ? null : previous,
@@ -3474,6 +3647,14 @@ export function PassengerRidePage({
           ++owner.sseRevision;
           applyFixture(
             mapPassengerRideAuthorityToFixture(nextView.data, token, kind),
+            (nextLocale) =>
+              mapPassengerRideAuthorityToFixture(
+                nextView.data,
+                token,
+                kind,
+                undefined,
+                nextLocale,
+              ),
           );
         },
         authMode === "token",
@@ -3489,9 +3670,13 @@ export function PassengerRidePage({
   }, [owner, isCurrentOwner, token, authMode, kind, applyFixture]);
 
   const handleFixtureUpdate = useCallback(
-    (next: PassengerRideFixture) => {
+    (next: PassengerRideFixture, render?: PassengerFixtureRenderer) => {
       if (!isCurrentOwner()) return;
-      applyFixture(next);
+      applyFixture(
+        next,
+        render ??
+          (next === owner.fixture ? (owner.render ?? undefined) : undefined),
+      );
       if (next.screenId === "A04") stopSubscription();
       else if (subscriptionRef.current?.owner !== owner) startSubscription();
     },
@@ -3541,6 +3726,14 @@ export function PassengerRidePage({
           : undefined;
       handleFixtureUpdate(
         mapPassengerRideAuthorityToFixture(view, token, kind, anomalyCode),
+        (nextLocale) =>
+          mapPassengerRideAuthorityToFixture(
+            view,
+            token,
+            kind,
+            anomalyCode,
+            nextLocale,
+          ),
       );
     } catch (error: unknown) {
       if (!current()) return;
@@ -3552,10 +3745,19 @@ export function PassengerRidePage({
       if (!fixture) return;
       if (P5_QUOTE_ANOMALY_ERROR_CODES.includes(errCode as any)) {
         // A failed read does not revoke an already observed terminal state.
+        const previousRender = owner.render;
+        const terminal =
+          fixture.status === "行程已完成" || fixture.status === "行程已取消";
         handleFixtureUpdate(
-          fixture.status === "行程已完成" || fixture.status === "行程已取消"
-            ? fixture
-            : retainFixtureQuoteAnomaly(fixture, errCode),
+          terminal ? fixture : retainFixtureQuoteAnomaly(fixture, errCode),
+          (nextLocale) =>
+            terminal
+              ? (previousRender?.(nextLocale) ?? fixture)
+              : retainFixtureQuoteAnomaly(
+                  previousRender?.(nextLocale) ?? fixture,
+                  errCode,
+                  nextLocale,
+                ),
         );
       } else {
         window.alert(errCode);
@@ -3584,16 +3786,27 @@ export function PassengerRidePage({
     const current = () =>
       isCurrentOwner() && owner.refreshSequence === sequence;
     owner.fixture = null;
+    owner.render = null;
     owner.sseRevision = 0;
     stopSubscription();
-    setLiveFixture(null);
+    setLiveSnapshot(null);
     setAuthorityError(null);
     setConnectionState("connecting");
     setLastEventTime(0);
     void fetchPassengerRideAuthority(token, authMode === "token")
       .then((view) => {
         if (!current()) return;
-        applyFixture(mapPassengerRideAuthorityToFixture(view, token, kind));
+        applyFixture(
+          mapPassengerRideAuthorityToFixture(view, token, kind),
+          (nextLocale) =>
+            mapPassengerRideAuthorityToFixture(
+              view,
+              token,
+              kind,
+              undefined,
+              nextLocale,
+            ),
+        );
         startSubscription();
       })
       .catch((error: unknown) => {
@@ -3604,7 +3817,11 @@ export function PassengerRidePage({
             ? error.message
             : "PASSENGER_AUTHORITY_UNAVAILABLE");
         if (P5_QUOTE_ANOMALY_ERROR_CODES.includes(errCode as any)) {
-          applyFixture(createFareQuoteAnomalyFixture(token, errCode));
+          applyFixture(
+            createFareQuoteAnomalyFixture(token, errCode),
+            (nextLocale) =>
+              createFareQuoteAnomalyFixture(token, errCode, nextLocale),
+          );
           return;
         }
         setAuthorityError(errCode);
@@ -3627,7 +3844,10 @@ export function PassengerRidePage({
     stopSubscription,
   ]);
 
-  const fixture = liveFixture;
+  const fixture = React.useMemo(
+    () => liveSnapshot?.render(locale) ?? null,
+    [liveSnapshot, locale],
+  );
 
   if (!fixture) {
     return (
@@ -3637,11 +3857,17 @@ export function PassengerRidePage({
             tone={
               authorityError ? passengerChrome.danger : passengerChrome.info
             }
-            title={authorityError ? "無法取得行程資料" : "正在載入行程"}
+            title={
+              authorityError
+                ? localizePassengerText("無法取得行程資料", locale)
+                : localizePassengerText("正在載入行程", locale)
+            }
             detail={
               authorityError
-                ? `請稍後重新整理頁面。錯誤代碼：${authorityError}`
-                : "正在向派車系統確認最新狀態。"
+                ? locale === "en-US"
+                  ? `Refresh the page later. Error code: ${authorityError}`
+                  : `請稍後重新整理頁面。錯誤代碼：${authorityError}`
+                : localizePassengerText("正在向派車系統確認最新狀態。", locale)
             }
           />
         </div>
@@ -3649,9 +3875,20 @@ export function PassengerRidePage({
     );
   }
 
-  const handleCertificateUpdate = (cert: PassengerCertificatePresentation) => {
+  const handleCertificateUpdate = (
+    cert: PassengerCertificatePresentation,
+    receipt?: PassengerReceiptSource,
+  ) => {
     if (isCurrentOwner() && owner.fixture) {
-      applyFixture({ ...owner.fixture, certificate: cert });
+      const canonical = owner.fixture;
+      const previousRender = owner.render;
+      applyFixture({ ...canonical, certificate: cert }, (nextLocale) => ({
+        ...(previousRender?.(nextLocale) ?? canonical),
+        certificate:
+          receipt === undefined
+            ? cert
+            : mapPassengerCertificate(receipt, true, nextLocale),
+      }));
     }
   };
 
@@ -3667,6 +3904,7 @@ export function PassengerRidePage({
           token={token}
           authMode={authMode}
           onCertificateUpdate={handleCertificateUpdate}
+          certificateIdentity={liveSnapshot?.fixture.certificate}
           onFixtureUpdate={handleFixtureUpdate}
           onAuthorityRefresh={handleAuthorityRefresh}
         />
