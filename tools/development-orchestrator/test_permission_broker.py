@@ -8,6 +8,8 @@ import shutil
 import sys
 import json
 import os
+import re
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
@@ -1412,8 +1414,9 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
         self.package_linked = worktrees / "package-linked"
         self.own = worktrees / "own"
         self.bare = worktrees / "bare"
+        self.partly_linked = worktrees / "partly-linked"
         self.outside = base / "outside"
-        for root in (self.canonical, self.linked, self.package_linked, self.own, self.bare):
+        for root in (self.canonical, self.linked, self.package_linked, self.own, self.bare, self.partly_linked):
             (root / "apps" / "api").mkdir(parents=True)
             (root / "packages" / "contracts").mkdir(parents=True)
             (root / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n  - packages/*\n")
@@ -1422,6 +1425,7 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
         for name in relative:
             (self.canonical / name).mkdir()
             (self.own / name).mkdir()
+            (self.partly_linked / name).mkdir()
             (self.linked / name).symlink_to(self.canonical / name)
         # The worktree that replaced only its root link still shares the rest.
         (self.package_linked / "node_modules").mkdir()
@@ -1446,6 +1450,40 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             # 2026-12-23: only the root link was removed, so apps/* still led to the canonical checkout.
             "test -L node_modules && rm node_modules && (time timeout 580 pnpm install"
             " --frozen-lockfile --prefer-offline) 2>&1 | tail -15; ls -ld node_modules",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self._classify(command, self.linked), "deny")
+
+    def test_nothing_else_on_the_line_softens_the_refusal(self) -> None:
+        # Each of these made the broker answer `defer` before it looked for an
+        # install. The first is how the 2026-12-23 line really began.
+        status = self.canonical / "tools" / "development-orchestrator" / "bin" / "ai-status.sh"
+        for before in (
+            f'S={status}\nAI_NAME=Claude $S start T-1 "acceptance on this VM" 2>&1 | tail -3\n',
+            f"{status} show T-1; (cd apps/api && ls); ",
+            "git log $(git merge-base HEAD origin/dev)..HEAD; ",
+            "echo `date`; ",
+            "diff <(ls apps) <(ls packages); ",
+            "echo ${x@P}; ",
+            "cat > note <<EOF\nat $(date)\nEOF\n",
+            "cat x.py | python3 -; ",
+            "git push --force origin dev; ",
+        ):
+            with self.subTest(before=before):
+                self.assertEqual(self._classify(f"{before}pnpm install", self.linked), "deny")
+                self.assertNotEqual(self._classify(f"{before}pnpm test", self.linked), "deny")
+
+    def test_an_install_run_from_inside_another_command_is_refused(self) -> None:
+        for command in (
+            "O=$(pnpm install 2>&1)",
+            'test -n "$(pnpm install 2>&1)" && cat $(ls)',
+            "echo `pnpm install`",
+            # Bash runs these backticks. A review note of 2026-12-14 was written this way.
+            'git commit -m "repaired with `pnpm install --offline`"',
+            "diff <(pnpm install) /dev/null",
+            "bash -lc 'pnpm install'",
+            "env CI=1 bash -c 'pnpm install'",
+            '( time timeout 550s sh -c "pnpm install && pnpm test" )',
         ):
             with self.subTest(command=command):
                 self.assertEqual(self._classify(command, self.linked), "deny")
@@ -1483,9 +1521,19 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             (self.own, f"bash -c 'cd {self.linked} && pnpm install'"),
             (self.linked / "apps" / "api", "pnpm install"),
             (self.package_linked, "pnpm install"),
+            (self.linked, f"(cd {self.own} && ls); pnpm install"),
+            (self.own, f"(cd {self.linked} && echo ')' && pnpm install)"),
         ):
             with self.subTest(cwd=cwd.name, command=command):
                 self.assertEqual(self._classify(command, cwd), "deny")
+        # A `cd` in `( ... )` or `$( ... )` ends there, and one before it still counts.
+        for cwd, command in (
+            (self.own, f"(cd {self.linked} && ls); pnpm install"),
+            (self.own, f"H=$(cd {self.linked} && git rev-parse HEAD); pnpm install"),
+            (self.linked, f"cd {self.own}; O=$(pnpm install 2>&1)"),
+        ):
+            with self.subTest(cwd=cwd.name, command=command):
+                self.assertNotEqual(self._classify(command, cwd), "deny")
 
     def test_an_install_in_the_canonical_checkout_is_reviewed(self) -> None:
         # It writes the canonical packages themselves, not links into a checkout that will be reaped.
@@ -1494,6 +1542,7 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             (self.canonical, "timeout 60 pnpm install"),
             (self.canonical / "apps" / "api", "pnpm install"),
             (self.canonical, "pnpm install --lockfile-only"),
+            (self.canonical, "pnpm add -D vitest"),
         ):
             with self.subTest(cwd=cwd.name, command=command):
                 self.assertEqual(self._classify(command, cwd), "defer")
@@ -1508,12 +1557,43 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self._classify(command, self.own), "defer")
 
+    def _refusal(self, command: str, cwd: Path) -> str:
+        permission_broker.set_hook_cwd(str(cwd))
+        result = permission_broker.evaluate_tool_request("Bash", {"command": command}, {})
+        self.assertEqual(result["decision"], "deny", result["reason"])
+        return result["reason"]
+
+    def test_a_worktree_with_only_part_of_node_modules_linked_is_refused(self) -> None:
+        # Registered worktrees had each of these on 2026-12-25.
+        for name in ("node_modules/.pnpm", "apps/api/node_modules/@nestjs", "apps/api/node_modules/.bin"):
+            target = self.canonical / name
+            target.mkdir()
+            link = self.partly_linked / name
+            link.symlink_to(target)
+            with self.subTest(name=name):
+                self.assertEqual(self._classify("pnpm install", self.partly_linked), "deny")
+            link.unlink()
+        self.assertEqual(self._classify("pnpm install", self.partly_linked), "allow")
+
     def test_the_way_out_named_in_the_refusal_works(self) -> None:
-        unlink = "find . -maxdepth 3 -name node_modules -type l -delete"
-        self.assertEqual(self._classify(unlink, self.linked), "allow")
-        for name in ("node_modules", "apps/api/node_modules", "packages/contracts/node_modules"):
-            (self.linked / name).unlink()
-        self.assertEqual(self._classify("pnpm install --frozen-lockfile", self.linked), "allow")
+        for name in ("node_modules/.pnpm", "apps/api/node_modules/@nestjs"):
+            (self.canonical / name).mkdir()
+            (self.canonical / name / "keep").write_text("shared")
+            (self.partly_linked / name).symlink_to(self.canonical / name)
+        for cwd, command, root in (
+            (self.linked, "pnpm install", self.linked),
+            # Not from the workspace root, and not in the worktree the worker stands in.
+            (self.package_linked / "apps" / "api", "pnpm install", self.package_linked),
+            (self.own, f"B=$(git rev-parse HEAD); cd {self.partly_linked} && pnpm install", self.partly_linked),
+        ):
+            with self.subTest(root=root.name):
+                reason = self._refusal(command, cwd)
+                unlink = re.search(r"run `(.*)` as one command", reason).group(1)
+                self.assertEqual(self._classify(unlink, cwd), "allow")
+                subprocess.run(["bash", "-c", unlink], cwd=cwd, check=True)
+                self.assertEqual(self._classify("pnpm install --frozen-lockfile", root), "allow")
+        for name in ("node_modules/.pnpm/keep", "apps/api/node_modules/@nestjs/keep"):
+            self.assertEqual((self.canonical / name).read_text(), "shared")
 
     def test_installs_that_reach_no_other_checkout_stay_allowed(self) -> None:
         for cwd, command in (
@@ -1538,6 +1618,10 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             "echo pnpm install",
             "grep -rn 'pnpm install' docs",
             "git commit -m 'stop pnpm install in worktrees'",
+            "git commit -m 'stop `pnpm install` in worktrees'",
+            "git commit -m \"$(cat <<'EOF'\nstop `pnpm install` in $(pwd)\nEOF\n)\"",
+            "grep -n '`pnpm install`' docs/x.md",
+            "echo $(pnpm list --depth 0)",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self._classify(command, self.linked), "allow")
@@ -1552,6 +1636,7 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
         show = f"bash {script} show T-1"
         self.assertEqual(self._classify(f"pnpm test && {show}", self.linked), "allow")
         self.assertEqual(self._classify(f"pnpm install && {show}", self.linked), "deny")
+        self.assertEqual(self._classify(f"pnpm install && {show}", self.canonical), "defer")
 
     def test_a_settings_allow_rule_does_not_carry_an_install(self) -> None:
         permission_broker.set_hook_cwd(str(self.linked))
@@ -1562,17 +1647,22 @@ class SharedNodeModulesInstallTests(unittest.TestCase):
             plain = permission_broker.evaluate_tool_request(
                 "Bash", {"command": "pnpm exec vitest run x"}, {}
             )
+            # The rule `Bash(ls *)` covered this whole line, and the install ran unasked.
+            unseen = permission_broker.evaluate_tool_request(
+                "Bash", {"command": "ls -la; B=$(git rev-parse HEAD); pnpm install"}, {}
+            )
+            somewhere = permission_broker.evaluate_tool_request(
+                "Bash", {"command": 'cd "$WT"; pnpm install'}, {}
+            )
         self.assertEqual(blocked["decision"], "deny")
         self.assertIn("--lockfile-only", blocked["reason"])
-        self.assertIn("find . -maxdepth 3 -name node_modules -type l -delete", blocked["reason"])
+        self.assertEqual(unseen["decision"], "deny")
+        self.assertEqual(somewhere["decision"], "defer")
         self.assertEqual(plain["decision"], "allow")
 
     def test_the_hook_refuses_rather_than_asks(self) -> None:
         # In auto permission mode an `ask` is decided by Claude Code's classifier, not a reviewer.
-        permission_broker.set_hook_cwd(str(self.linked))
-        result = permission_broker.evaluate_tool_request("Bash", {"command": "pnpm install"}, {})
-        self.assertEqual(result["decision"], "deny")
-        self.assertIn("find . -maxdepth 3", result["reason"])
+        self.assertIn("-type l", self._refusal("pnpm install", self.linked))
 
 
 class ReadOnlyTextToolTests(unittest.TestCase):
