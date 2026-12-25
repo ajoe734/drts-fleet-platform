@@ -181,7 +181,7 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
   }
   const deliveredEntryC = entryCFromArray;
 
-  function setUp() {
+  function setUp(entry: RegistryEntry = deliveredEntryC) {
     const { publicKey, privateKey } = generateKeyPairSync("rsa", {
       modulusLength: 2048,
     });
@@ -215,7 +215,7 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
       { algorithm: "RS256", keyid: kid },
     );
     process.env.WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS = JSON.stringify([
-      deliveredEntryC,
+      entry,
     ]);
     const adapter = new GoogleWorkloadIdentityAdapter(new IdentityRepository());
     return { adapter, token };
@@ -290,6 +290,77 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
       expect(request.identity?.scopes).toContain("regulatory:write");
     }
   });
+
+  // DEV-FIX-B65A58A40C8EB615: the live registry predates the regulatory-expiry
+  // route. The two halves of that entry (route, then scope) fail differently,
+  // and only the first one writes a rejection code to the API log.
+  it.each([
+    {
+      gap: "the route and its scope",
+      routeScopes: [MAIL_OUTBOX_ROUTE_SCOPE, APPROVAL_REMINDER_ROUTE_SCOPE],
+      scopes: ENTRY_C_SCOPES.filter((scope) => scope !== "regulatory:write"),
+      rejection: { code: "JWT_INVALID", status: 401 },
+      logged: "reason=WORKLOAD_ROUTE_SCOPE_DENIED",
+    },
+    {
+      gap: "only the route",
+      routeScopes: [MAIL_OUTBOX_ROUTE_SCOPE, APPROVAL_REMINDER_ROUTE_SCOPE],
+      scopes: ENTRY_C_SCOPES,
+      rejection: { code: "JWT_INVALID", status: 401 },
+      logged: "reason=WORKLOAD_ROUTE_SCOPE_DENIED",
+    },
+    {
+      gap: "only the scope",
+      routeScopes: ENTRY_C_ROUTE_SCOPES,
+      scopes: ENTRY_C_SCOPES.filter((scope) => scope !== "regulatory:write"),
+      rejection: { code: "AUTH_SCOPE_DENIED", status: 403 },
+      logged: null,
+    },
+  ])(
+    "refuses the regulatory-expiry job when the registry entry lacks $gap",
+    async ({ routeScopes, scopes, rejection, logged }) => {
+      const { adapter, token } = setUp({
+        ...deliveredEntryC,
+        routeScopes,
+        scopes,
+      });
+      const guard = new BootstrapAuthGuard(
+        { getAllAndOverride: () => undefined } as never,
+        new JwtAuthService(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        adapter,
+      );
+      const warn = vi.spyOn(
+        (guard as unknown as { logger: { warn(message: string): void } })
+          .logger,
+        "warn",
+      );
+      const request: AuthenticatedRequestLike = {
+        headers: { authorization: `Bearer ${token}` },
+        method: "POST",
+        originalUrl: "/api/internal/scheduled-tasks/regulatory-expiry/run",
+      };
+      const error = await guard
+        .canActivate({
+          switchToHttp: () => ({ getRequest: () => request }),
+          getHandler: () => function handler() {},
+          getClass: () => class GuardTarget {},
+        } as unknown as Parameters<BootstrapAuthGuard["canActivate"]>[0])
+        .then(
+          () => null,
+          (reason: { code: string; getStatus(): number }) => reason,
+        );
+      expect(error?.code).toBe(rejection.code);
+      expect(error?.getStatus()).toBe(rejection.status);
+      expect(warn.mock.calls.map(([message]) => message)).toEqual(
+        logged ? [expect.stringContaining(logged)] : [],
+      );
+    },
+  );
 
   it("rejects a request to any other route with WORKLOAD_ROUTE_SCOPE_DENIED", async () => {
     const { adapter, token } = setUp();
@@ -500,6 +571,15 @@ type FakeGcloudRecord =
       httpMethod?: string;
       timestamp: string;
       httpStatus: string;
+    }
+  | {
+      /** One of the API's own log lines, stored as plain `textPayload`. */
+      type: "app";
+      service?: string;
+      timestamp: string;
+      textPayload: string;
+      /** Hidden until the Nth lookup of these lines (late log entry). */
+      visibleFromAppQuery?: number;
     };
 
 /** Runs the real infra/gcp/dev/scheduler/confirm-job-attempt.sh against a
@@ -512,8 +592,13 @@ type FakeGcloudRecord =
  * excluded exactly as it would be against live Cloud Logging. */
 function runConfirmJobAttempt(
   records: FakeGcloudRecord[],
-  options: { jobName?: string; routeSubstring?: string; timeoutSeconds?: number } = {},
-): { exitCode: number | null; output: string } {
+  options: {
+    jobName?: string;
+    routeSubstring?: string;
+    timeoutSeconds?: number;
+    failAppLogQuery?: boolean;
+  } = {},
+): { exitCode: number | null; output: string; calls: string[][] } {
   const jobName = options.jobName ?? "drts-dev-mail-outbox-drain";
   const routeSubstring =
     options.routeSubstring ?? "internal/scheduled-tasks/mail-outbox/drain";
@@ -521,7 +606,19 @@ function runConfirmJobAttempt(
 
   const dir = mkdtempSync(path.join(tmpdir(), "confirm-job-attempt-"));
   const fixturePath = path.join(dir, "fixture.json");
-  writeFileSync(fixturePath, JSON.stringify({ records }));
+  writeFileSync(
+    fixturePath,
+    JSON.stringify({
+      records,
+      failAppLogQuery: options.failAppLogQuery ?? false,
+    }),
+  );
+  const callLogPath = path.join(dir, "calls.jsonl");
+  const readCalls = (): string[][] =>
+    readFileSync(callLogPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[]);
 
   // bash wrapper named exactly `gcloud`, resolved via a PATH entry that is
   // prepended ahead of any real `gcloud` -- the script under test is never
@@ -542,11 +639,13 @@ function runConfirmJobAttempt(
           ...process.env,
           PATH: `${dir}:${process.env.PATH ?? ""}`,
           FAKE_GCLOUD_FIXTURE: fixturePath,
+          FAKE_GCLOUD_CALL_LOG: callLogPath,
+          DENIAL_LOOKUP_WAIT_SECONDS: "0",
         },
         encoding: "utf8",
       },
     );
-    return { exitCode: 0, output: stdout };
+    return { exitCode: 0, output: stdout, calls: readCalls() };
   } catch (error: unknown) {
     const execError = error as {
       status?: number | null;
@@ -556,6 +655,7 @@ function runConfirmJobAttempt(
     return {
       exitCode: execError.status ?? null,
       output: `${execError.stdout ?? ""}${execError.stderr ?? ""}`,
+      calls: readCalls(),
     };
   }
 }
@@ -773,6 +873,155 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: confirm-job-attempt.sh's complet
     ]);
     expect(result.exitCode).toBe(0);
     expect(result.output).toContain("CONFIRMED COMPLETED (success");
+  });
+});
+
+describe("DEV-FIX-B65A58A40C8EB615: a confirmed failure also shows why the API refused the caller", () => {
+  const JOB = "drts-dev-regulatory-expiry-run";
+  const ROUTE = "internal/scheduled-tasks/regulatory-expiry/run";
+  const FINISHED_AT = "2099-01-01T00:00:09.906576928Z";
+  const IN_WINDOW = "2099-01-01T00:00:00.905532Z";
+
+  /** Copied from a live line (2026-12-24T10:45:00Z), colour codes included. */
+  const denialLine = (
+    reason: string,
+    url = `/api/${ROUTE}`,
+  ): string =>
+    `\u001b[33m[Nest] 1  - \u001b[39m12/24/2026, 10:45:00 AM \u001b[33m   WARN\u001b[39m \u001b[38;5;3m[BootstrapAuthGuard] \u001b[39m\u001b[33m[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] reason=${reason} route=POST ${url}\u001b[39m`;
+
+  const finished = (
+    status: string,
+    httpStatus: string,
+  ): FakeGcloudRecord => ({
+    type: "scheduler",
+    jobId: JOB,
+    timestamp: FINISHED_AT,
+    status,
+    httpStatus,
+  });
+  const denied = (
+    timestamp: string,
+    textPayload: string,
+    extra: { service?: string; visibleFromAppQuery?: number } = {},
+  ): FakeGcloudRecord => ({ type: "app", timestamp, textPayload, ...extra });
+
+  const run = (
+    records: FakeGcloudRecord[],
+    options: { failAppLogQuery?: boolean } = {},
+  ) =>
+    runConfirmJobAttempt(records, {
+      jobName: JOB,
+      routeSubstring: ROUTE,
+      ...options,
+    });
+  const appLogCalls = (calls: string[][]) =>
+    calls.filter((call) => call.some((arg) => arg.includes("textPayload=~")));
+
+  it("prints the rejection code for this route, labelled as supporting information, and still exits 1", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED")),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=UNAUTHENTICATED");
+    expect(result.output).toContain("AUXILIARY");
+    expect(result.output).toContain(
+      `${IN_WINDOW} reason=WORKLOAD_ROUTE_SCOPE_DENIED route=POST /api/${ROUTE}`,
+    );
+  });
+
+  it("leaves out codes from another route, another service, before the trigger, or after the attempt finished", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_AUDIENCE_MISMATCH")),
+      denied(
+        IN_WINDOW,
+        denialLine(
+          "OTHER_ROUTE",
+          "/api/internal/scheduled-tasks/mail-outbox/drain",
+        ),
+      ),
+      denied(IN_WINDOW, denialLine("OTHER_SERVICE"), {
+        service: "drts-dev-other",
+      }),
+      denied("2020-01-01T00:00:00Z", denialLine("BEFORE_TRIGGER")),
+      denied("2099-01-01T00:00:10Z", denialLine("AFTER_FINISH")),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_AUDIENCE_MISMATCH");
+    expect(result.output).not.toMatch(
+      /OTHER_ROUTE|OTHER_SERVICE|BEFORE_TRIGGER|AFTER_FINISH/,
+    );
+  });
+
+  it("never prints an account, a token, or a query string from the log lines it reads", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(
+        IN_WINDOW,
+        `[AUTH_GOOGLE_WORKLOAD_IDENTITY_ROUTE_SCOPE_DENIED] principalId=dev-scheduler email=${SCHEDULER_SA_EMAIL} route=POST /api/${ROUTE}`,
+      ),
+      denied(
+        IN_WINDOW,
+        `${denialLine("WORKLOAD_ROUTE_SCOPE_DENIED", `/api/${ROUTE}?access_token=ya29.secret-value`)} email=${SCHEDULER_SA_EMAIL}`,
+      ),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_ROUTE_SCOPE_DENIED");
+    expect(result.output).not.toMatch(/@|ya29|access_token|\u001b/);
+  });
+
+  it("finds a log entry that only becomes readable on a later lookup", () => {
+    const result = run([
+      finished("UNAUTHENTICATED", "401"),
+      denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"), {
+        visibleFromAppQuery: 2,
+      }),
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("reason=WORKLOAD_ROUTE_SCOPE_DENIED");
+    expect(appLogCalls(result.calls)).toHaveLength(2);
+  });
+
+  it("keeps exit 1 and says no code was found when the log has none", () => {
+    const result = run([finished("PERMISSION_DENIED", "403")]);
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=PERMISSION_DENIED");
+    expect(result.output).toContain("AUXILIARY");
+    expect(result.output).toContain("no rejection code found");
+    expect(result.output).not.toContain("could not read");
+    expect(appLogCalls(result.calls)).toHaveLength(3);
+  });
+
+  it("keeps exit 1 and says the lookup failed, without gcloud's own error text, when the log cannot be read", () => {
+    const result = run(
+      [
+        finished("UNAUTHENTICATED", "401"),
+        denied(IN_WINDOW, denialLine("WORKLOAD_ROUTE_SCOPE_DENIED")),
+      ],
+      { failAppLogQuery: true },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain("status=UNAUTHENTICATED");
+    expect(result.output).toContain("could not read the API log");
+    expect(result.output).not.toContain("no rejection code found");
+    expect(result.output).not.toContain("@");
+  });
+
+  it("does not let a rejection code change a success or an unconfirmed result", () => {
+    const denial = denied(
+      IN_WINDOW,
+      denialLine("WORKLOAD_ROUTE_SCOPE_DENIED"),
+    );
+    const success = run([finished("OK", "201"), denial]);
+    expect(success.exitCode).toBe(0);
+    expect(success.output).not.toContain("AUXILIARY");
+    expect(appLogCalls(success.calls)).toEqual([]);
+
+    const unconfirmed = run([denial]);
+    expect(unconfirmed.exitCode).toBe(2);
+    expect(unconfirmed.output).toContain("UNCONFIRMED");
+    expect(appLogCalls(unconfirmed.calls)).toEqual([]);
   });
 });
 
