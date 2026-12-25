@@ -1114,6 +1114,10 @@ jobs:
           if [[ -n "$driver_onboarding_mounts" ]]; then
             secret_args="${secret_args},${driver_onboarding_mounts}"
           fi
+          voice_snap_mounts="$(operations/deployment/resolve-voice-dialogue-snapshot-secret-mounts.sh "$secret_prefix" "$project_id")"
+          if [[ -n "$voice_snap_mounts" ]]; then
+            secret_args="${secret_args},${voice_snap_mounts}"
+          fi
 
           echo "jwt_issuer=${jwt_issuer}" >> "$GITHUB_OUTPUT"
           echo "jwt_audience=${jwt_audience}" >> "$GITHUB_OUTPUT"
