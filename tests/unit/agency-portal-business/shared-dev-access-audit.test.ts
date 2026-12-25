@@ -2954,11 +2954,21 @@ describe("shared-dev-trip-record.mjs main() offline replay", () => {
     const results = new Map(
       missingJob.parsed.checks.map((c) => [c.check as string, c]),
     );
-    expect(results.get(FOREIGN_CHECKS[0]!)).toEqual({
+    const foreignStatusCheck = results.get(FOREIGN_CHECKS[0]!);
+    expect(foreignStatusCheck).toEqual({
       check: FOREIGN_CHECKS[0],
       status: "fail",
       reason: "non-owned-export-job-does-not-exist",
+      failureOrigin: "independent",
+      startedOffsetMs: expect.any(Number),
+      durationMs: expect.any(Number),
     });
+    expect(Number.isFinite(foreignStatusCheck?.startedOffsetMs)).toBe(true);
+    expect(
+      foreignStatusCheck?.startedOffsetMs as number,
+    ).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(foreignStatusCheck?.durationMs)).toBe(true);
+    expect(foreignStatusCheck?.durationMs as number).toBeGreaterThanOrEqual(0);
     expect(results.get(FOREIGN_CHECKS[1]!)?.status).toBe("pass");
     // Only the observed refusal is reported to the audit evaluator.
     expect(
