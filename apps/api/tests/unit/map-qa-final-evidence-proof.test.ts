@@ -187,7 +187,7 @@ it("writes row-level QA final evidence proof payloads", async () => {
       }
       return "snapshot-map-qa-legacy-001";
     }
-    if (stack.includes("appendTrace")) {
+    if (stack.includes("appendTrace") || stack.includes("buildTraceLog")) {
       traceSequence += 1;
       return `trace-map-qa-${traceSequence}`;
     }
@@ -306,7 +306,7 @@ it("writes row-level QA final evidence proof payloads", async () => {
     outageDispatchError = (error as ApiRequestError).getResponse();
   }
 
-  const legacyOrder = ownedMobilityService.createPassengerOrder(
+  const legacyOrder = await ownedMobilityService.createPassengerOrder(
     {
       pickup: { address: "Caller only gave a landmark" },
       dropoff: { address: "Caller only gave another landmark" },

@@ -293,10 +293,10 @@ function createOwnedMobilityService(options?: {
     undefined, // tenantMaskedCallPort
     options?.geoService === null
       ? undefined
-      : options?.geoService ?? createEnterpriseGeoServiceStub(),
+      : (options?.geoService ?? createEnterpriseGeoServiceStub()),
     options?.fareRepository === null
       ? undefined
-      : options?.fareRepository ?? createEnterpriseFareRepositoryStub(),
+      : (options?.fareRepository ?? createEnterpriseFareRepositoryStub()),
   );
 
   if (
@@ -1164,7 +1164,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
   it("resolves sandbox fallback billing treatment from partner and tenant policy", async () => {
     const { service } = createOwnedMobilityService();
 
-    const booking = await service.createTenantBooking(
+    const booking = (await service.createTenantBooking(
       {
         businessDispatchSubtype: "enterprise_dispatch",
         reservationWindowStart: defaultReservationWindowStart(),
@@ -1174,7 +1174,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         passenger: { name: "測試乘客", phone: "0911222333" },
       },
       "tenant-demo-001",
-    ) as { orderId: string };
+    )) as { orderId: string };
     const order = service
       .listOrders()
       .find((item) => item.orderId === booking.orderId);
@@ -1363,7 +1363,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
     });
     const repository = {
       isEnabled: () => true,
-      persistChanges: vi.fn(() => pendingWrites),
+      persistChanges: vi.fn((changes?: { dispatchJobs?: unknown[] }) =>
+        changes?.dispatchJobs?.length ? pendingWrites : Promise.resolve(),
+      ),
       persistOrderWorkflow: vi.fn(async () => undefined),
       withTransaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) =>
         work({}),
@@ -1387,7 +1389,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       getVehicleDispatchability: () => vehicleDispatchable,
     });
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "Test", phone: "0912345678" },
@@ -3819,7 +3821,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         vehicleId === "vehicle-001" ? true : backupVehicleDispatchable,
     });
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "A" },
       dropoff: { address: "B" },
       passenger: { name: "Test", phone: "0911111111" },
@@ -4116,7 +4118,9 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           }),
           1,
         );
-        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(2);
+        expect(service.getOrder(partnerBooking.orderId).aggregateVersion).toBe(
+          2,
+        );
         expect(repository.persistOrderWorkflow).toHaveBeenLastCalledWith(
           tx,
           expect.objectContaining({
@@ -7746,11 +7750,11 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
     return caught as ApiRequestError;
   }
 
-  function buildVoiceOrderFixture(
+  async function buildVoiceOrderFixture(
     service: OwnedMobilityService,
     overrides: Record<string, unknown> = {},
   ) {
-    const created = service.createPassengerOrder({
+    const created = await service.createPassengerOrder({
       pickup: { address: "Voice pickup landmark" },
       dropoff: { address: "Voice dropoff landmark" },
       passenger: { name: "Voice Rider", phone: "0911000111" },
@@ -7766,7 +7770,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
 
   it("fails closed for createVoiceOrder when durable storage is not configured", async () => {
     const { service } = createOwnedMobilityService({ candidates: [] });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.createVoiceOrder(order, "test_create_voice_order"),
@@ -7777,7 +7781,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
 
   it("fails closed for commitVoiceOrderMutation when durable storage is not configured", async () => {
     const { service } = createOwnedMobilityService({ candidates: [] });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.commitVoiceOrderMutation(
@@ -7808,7 +7812,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const committed = await service.createVoiceOrder(
       order,
@@ -7844,7 +7848,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const order = buildVoiceOrderFixture(service);
+    const order = await buildVoiceOrderFixture(service);
 
     const error = await captureApiError(() =>
       service.createVoiceOrder(order, "test_create_voice_order"),
@@ -7891,7 +7895,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
 
     const result = await service.commitVoiceOrderMutation(
       seededOrder.orderId,
@@ -7934,7 +7938,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
     const beforeStatus = service.getOrder(seededOrder.orderId).status;
 
     const error = await captureApiError(() =>
@@ -7976,7 +7980,7 @@ describe("UV-EXEC-004: owned-order UoW / CAS transaction primitives", () => {
       candidates: [],
       repository: repository as never,
     });
-    const seededOrder = buildVoiceOrderFixture(service);
+    const seededOrder = await buildVoiceOrderFixture(service);
     const beforeStatus = service.getOrder(seededOrder.orderId).status;
 
     await expect(
@@ -10753,7 +10757,9 @@ describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_t
       const persistStarted = new Promise<void>((resolveStarted) => {
         const mockRepo = {
           isEnabled: () => true,
-          persistChanges: (changes: { orders?: readonly OwnedOrderRecord[] }) => {
+          persistChanges: (changes: {
+            orders?: readonly OwnedOrderRecord[];
+          }) => {
             resolveStarted();
             return new Promise<void>((resolvePersist) => {
               releasePersist = () => {

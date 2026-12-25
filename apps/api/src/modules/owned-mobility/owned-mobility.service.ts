@@ -16914,11 +16914,19 @@ export class OwnedMobilityService
         }));
     }
 
+    const pending = this.ownedMobilityRepository.persistChanges(persistPayload);
+    const tracked = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pendingWorkflowWrites.add(tracked);
     try {
-      await this.ownedMobilityRepository.persistChanges(persistPayload);
+      await pending;
     } catch (error) {
       this.ownedMobilityRepository.reportPersistenceFailure(error, context);
       throw error;
+    } finally {
+      this.pendingWorkflowWrites.delete(tracked);
     }
   }
 

@@ -991,7 +991,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000444" },
@@ -1051,7 +1051,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000555" },
@@ -1145,7 +1145,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         serviceBuckets: ["standard_taxi"],
       };
       const { service } = createTestService(database, [candidate]);
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "Reconciliation", phone: "0911001444" },
@@ -1272,7 +1272,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         serviceBuckets: ["standard_taxi"],
       };
       const { service } = createTestService(database, [candidate]);
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "Completion reconciliation", phone: "0911001444" },
@@ -1370,7 +1370,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       serviceBuckets: ["standard_taxi"],
     }));
     const { service } = createTestService(database, candidates);
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "Lock regression", phone: "0911001444" },
@@ -1464,7 +1464,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
     const { service: serviceA } = createTestService(databaseA, candidates);
     const { service: serviceB } = createTestService(databaseB, candidates);
 
-    const orderA = serviceA.createPassengerOrder({
+    const orderA = await serviceA.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "Rider A", phone: "0911000601" },
@@ -1553,7 +1553,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000666" },
@@ -1628,7 +1628,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000666" },
@@ -1709,7 +1709,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000777" },
@@ -1750,7 +1750,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000888" },
@@ -1822,7 +1822,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911000999" },
@@ -1901,7 +1901,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911001000" },
@@ -1970,7 +1970,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911001111" },
@@ -2007,7 +2007,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         },
       ]);
 
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "UV-EXEC-006 Rider", phone: "0911001222" },
@@ -2086,7 +2086,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911001333" },
@@ -2142,7 +2142,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
           },
         ]);
 
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "UV-EXEC-006 Rider", phone: "0911001333" },
@@ -2349,7 +2349,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       },
     ]);
 
-    const order = service.createPassengerOrder({
+    const order = await service.createPassengerOrder({
       pickup: { address: "Taipei Main Station" },
       dropoff: { address: "Taipei 101" },
       passenger: { name: "UV-EXEC-006 Rider", phone: "0911001333" },
@@ -2426,7 +2426,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         serviceBuckets: ["standard_taxi"],
       };
       const { service } = createTestService(database, [candidate]);
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "Unknown deadline", phone: "0911001444" },
@@ -2476,7 +2476,9 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       };
       let orderId: string | undefined;
       if (scenario === "existing_upsert") {
-        orderId = trackOrder(service.createPassengerOrder(command).orderId);
+        orderId = trackOrder(
+          (await service.createPassengerOrder(command)).orderId,
+        );
         await Promise.all([
           ...(
             service as unknown as { pendingWorkflowWrites: Set<Promise<void>> }
@@ -2500,6 +2502,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         });
       const readSpy = vi.spyOn(repository, "loadOrderCancellationForUpdate");
       const cancelSpy = vi.spyOn(service, "cancelOwnedOrder");
+      let pendingCreate: Promise<unknown> | undefined;
       let result: Promise<unknown> | undefined;
       try {
         if (scenario === "token_failure") {
@@ -2552,7 +2555,9 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
           if (scenario === "existing_upsert") {
             await service.dispatchOrder(orderId!, { mode: "auto" });
           } else {
-            service.createPassengerOrder(command);
+            pendingCreate = Promise.resolve(
+              service.createPassengerOrder(command),
+            );
           }
           result = service
             .cancelOwnedOrder(orderId!, { reason: "passenger_requested" })
@@ -2573,6 +2578,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
           release();
         }
         const outcome = await result;
+        await pendingCreate;
         if (scenario === "token_failure") {
           expect(getErrorCode(outcome)).toBe(
             "PASSENGER_ACCESS_TOKEN_PERSISTENCE_FAILED",
@@ -2597,6 +2603,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       } finally {
         release();
         await result;
+        await pendingCreate;
         await Promise.all(writes);
         persistSpy.mockRestore();
         readSpy.mockRestore();
@@ -2623,7 +2630,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         },
       ]);
 
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "UV-EXEC-006 Rider", phone: "0911001444" },
@@ -2681,7 +2688,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
       const { service } = createTestService(database, candidates);
       const { service: stale, ownedMobilityRepository: staleRepository } =
         createTestService(staleDatabase, candidates);
-      const order = service.createPassengerOrder({
+      const order = await service.createPassengerOrder({
         pickup: { address: "Taipei Main Station" },
         dropoff: { address: "Taipei 101" },
         passenger: { name: "Cancellation regression", phone: "0911001444" },
