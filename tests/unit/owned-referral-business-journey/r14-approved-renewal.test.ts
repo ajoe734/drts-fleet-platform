@@ -6,6 +6,7 @@ import * as ts from "typescript";
 import type { Page } from "@playwright/test";
 import type { SupplyDispatchBlockReason } from "@drts/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { SupplyReviewService } from "../../../apps/api/src/modules/fleet-partner/supply-review.service";
 import type { CreateDriverSupplySubmissionCommand } from "../../../apps/api/src/modules/fleet-partner/supply-submission.types";
 import {
   assertSafeOperationalDriverContactFixture,
@@ -27,14 +28,17 @@ import {
 } from "../../e2e/owned-referral-business-journey/protocol";
 import {
   R14_ALL_STAGE_A_DOC_TYPES,
+  R14_ALLOWLISTED_READINESS_REASON_CODES,
   R14_DRIVER_DOC_TYPES,
   R14_PRIOR_TARGET_MANIFEST_SCHEMA,
   R14_REPOSITORY,
   R14_STAGE_A_SCHEMA,
   R14_STAGE_B_SCHEMA,
+  assertR14DriverFleetAffiliationUniqueActive,
   assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
+  formatR14AllowlistedReadinessCode,
   parseR14PriorTargetManifest,
   runR14StageBRenewalLifecycle,
   type R14DocumentUploadSpec,
@@ -1958,9 +1962,208 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     });
     expect(stageATrace).toEqual([`provision:${stageADate}`]);
     expect(stageACandidates).toEqual([{ driverId, vehicleId }]);
-    expect(stageAEvidence.events.map((e) => e.stage)).toContain(
+    expect(stageAEvidence.events.map((e) => e.stage)).toEqual([
+      "r14-stage-a-driver-readiness",
+      "r14-stage-a-vehicle-readiness",
       "r14-stage-a-today-expiry-supply-approved",
-    );
+    ]);
+    expect(stageAEvidence.events[0]).toEqual({
+      stage: "r14-stage-a-driver-readiness",
+      driverId,
+      code: "ready:NONE",
+      result: "observed",
+    });
+    expect(stageAEvidence.events[1]).toEqual({
+      stage: "r14-stage-a-vehicle-readiness",
+      vehicleId,
+      code: "ready:NONE",
+      result: "observed",
+    });
+
+    // Stage A readiness wiring negative cases: removing assertR14StageAReadinessReady
+    // from runExistingR14("provision") MUST make these fail.
+    for (const negative of [
+      {
+        label: "driver not_ready",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "not_ready",
+          reasonCodes: ["DRIVER_AFFILIATION_MISSING"],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "not_ready:DRIVER_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver not_ready empty reasons",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "not_ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "not_ready:NONE",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver ready with leftover reasonCode",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: ["DRIVER_AFFILIATION_MISSING"],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "ready:DRIVER_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "vehicle not_ready",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "not_ready",
+          reasonCodes: ["VEHICLE_AFFILIATION_MISSING"],
+        },
+        expectedError: "r14-stage-a:vehicle-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-vehicle-readiness",
+          vehicleId,
+          code: "not_ready:VEHICLE_AFFILIATION_MISSING",
+          result: "observed",
+        },
+      },
+      {
+        label: "driver subjectId mismatch",
+        driverReadiness: {
+          subjectId: "drv_foreign",
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: vehicleId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:driver-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-driver-readiness",
+          driverId,
+          code: "ready:NONE",
+          result: "observed",
+        },
+      },
+      {
+        label: "vehicle subjectId mismatch",
+        driverReadiness: {
+          subjectId: driverId,
+          state: "ready",
+          reasonCodes: [],
+        },
+        vehicleReadiness: {
+          subjectId: "veh_foreign",
+          state: "ready",
+          reasonCodes: [],
+        },
+        expectedError: "r14-stage-a:vehicle-readiness-not-ready",
+        expectedEvent: {
+          stage: "r14-stage-a-vehicle-readiness",
+          vehicleId,
+          code: "ready:NONE",
+          result: "observed",
+        },
+      },
+    ] as const) {
+      const negativeEvidence = new Evidence();
+      const negativeBindings: Record<string, unknown> = {
+        ...stageABindings,
+        r14ExpectedContext: undefined,
+        r14Manifest: undefined,
+        r14StageADraft: null,
+        firstSupply: {},
+        evidence: negativeEvidence,
+        provisionSupply: async (
+          supply: Record<string, unknown>,
+          _nonce: string,
+          _contact: { email: string; mobile: string },
+          effectiveUntilDate: string,
+        ) => {
+          const target = makeStageATarget(effectiveUntilDate);
+          Object.assign(supply, {
+            driverId: target.driverId,
+            vehicleId: target.vehicleId,
+            plateNo: target.plateNo,
+            driverSubmissionId: target.driverSubmissionId,
+            vehicleSubmissionId: target.vehicleSubmissionId,
+            canonicalContractId: target.canonicalContractId,
+            canonicalPolicyId: target.canonicalPolicyId,
+            exclusivityEffectiveEnd: target.exclusivityEffectiveEnd,
+            documents: target.documents,
+            driverApproval: target.approvals.driver,
+            vehicleApproval: target.approvals.vehicle,
+          });
+        },
+        call: async (role: Role, path: string) => {
+          if (
+            role === "fleet" &&
+            path ===
+              `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(driverId)}`
+          ) {
+            return negative.driverReadiness;
+          }
+          if (
+            role === "fleet" &&
+            path ===
+              `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(vehicleId)}`
+          ) {
+            return negative.vehicleReadiness;
+          }
+          throw new Error(`unexpected Stage A negative call: ${role} ${path}`);
+        },
+      };
+      await expect(
+        compileCaller(negativeBindings)("provision"),
+        negative.label,
+      ).rejects.toThrow(negative.expectedError);
+      expect(negativeBindings.r14StageADraft, negative.label).toBeNull();
+      expect(negativeEvidence.events, negative.label).toContainEqual(
+        negative.expectedEvent,
+      );
+      expect(
+        negativeEvidence.events.map((e) => e.stage),
+        negative.label,
+      ).not.toContain("r14-stage-a-today-expiry-supply-approved");
+    }
     stageABindings.driverId = driverId;
     stageABindings.vehicleId = vehicleId;
     stageABindings.deviceId = "stage-a-device";
@@ -2131,6 +2334,9 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           simulated.sendInitialDriverHeartbeat =
             ports.sendInitialDriverHeartbeat;
           simulated.readPostRenewalCandidates = ports.readPostRenewalCandidates;
+          if (ports.onReadinessObserved) {
+            simulated.onReadinessObserved = ports.onReadinessObserved;
+          }
           if (failure === "readiness") {
             const readReadiness = simulated.readVehicleReadiness;
             simulated.readVehicleReadiness = async (id) =>
@@ -2302,10 +2508,46 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         ]);
         expect(stageBEvidence.events.map((e) => e.stage)).toEqual([
           "r14-stage-b-retained-target-available-setup",
+          "r14-stage-b-pre-renewal-driver-readiness",
+          "r14-stage-b-pre-renewal-vehicle-readiness",
+          "r14-stage-b-post-renewal-driver-readiness",
+          "r14-stage-b-post-renewal-vehicle-readiness",
           "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
         ]);
+        expect(stageBEvidence.events[1]).toEqual({
+          stage: "r14-stage-b-pre-renewal-driver-readiness",
+          driverId,
+          code: "not_ready:DRIVER_LICENSE_EXPIRED,DRIVER_REGISTRATION_EXPIRED",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[2]).toEqual({
+          stage: "r14-stage-b-pre-renewal-vehicle-readiness",
+          vehicleId,
+          code: "not_ready:CONTRACT_INACTIVE,VEHICLE_DOCUMENT_MISSING,VEHICLE_AFFILIATION_MISSING,INSURANCE_EXPIRED",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[3]).toEqual({
+          stage: "r14-stage-b-post-renewal-driver-readiness",
+          driverId,
+          code: "ready:NONE",
+          result: "observed",
+        });
+        expect(stageBEvidence.events[4]).toEqual({
+          stage: "r14-stage-b-post-renewal-vehicle-readiness",
+          vehicleId,
+          code: "ready:NONE",
+          result: "observed",
+        });
       } else {
         await expect(flow.dispatchAndAssign(), failure).rejects.toThrow();
+        if (failure === "readiness") {
+          expect(stageBEvidence.events).toContainEqual({
+            stage: "r14-stage-b-post-renewal-vehicle-readiness",
+            vehicleId,
+            code: "not_ready:INSURANCE_EXPIRED",
+            result: "observed",
+          });
+        }
         expect(stageBTrace).not.toContain("dispatch-assign");
         expect(stageBTrace).not.toContain("post-renewal-candidates");
         if (!["binding", "heartbeat"].includes(failure))
@@ -2324,7 +2566,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     }
   });
 
-  it("provisions Stage A supply with durable own-fleet driver affiliation so real readiness is ready on Stage A and strictly expired on Stage B", async ({
+  it("verifies approval-provisioned unique active own-fleet driver affiliation without manual POST for both first and second supply so real readiness is ready on Stage A and strictly expired on Stage B", async ({
     onTestFinished,
   }) => {
     const stageADateRun = "2026-12-24";
@@ -2372,8 +2614,16 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     ) => Promise<void>;
 
     const fixture = createFleetFixture();
+    // Wire FleetPartnerService matching FleetPartnerModule DI (createFleetFixture
+    // constructs SupplyReviewService with only 2 args; keep shared fixture untouched).
+    const supplyReviewService = new SupplyReviewService(
+      fixture.regulatoryRegistryService,
+      fixture.supplySubmissionRepository,
+      undefined,
+      fixture.fleetPartnerService,
+    );
     await fixture.supplySubmissionService.onModuleInit();
-    await fixture.supplyReviewService.onModuleInit();
+    await supplyReviewService.onModuleInit();
 
     const pdf = getOperationalDocumentFixture();
     const adminCalls: Array<{ path: string; method: string; body: unknown }> =
@@ -2445,7 +2695,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           path,
         );
       if (reviewStartMatch) {
-        return fixture.supplyReviewService.startSubmissionReview(
+        return supplyReviewService.startSubmissionReview(
           decodeURIComponent(reviewStartMatch[1]!),
           body as never,
           reviewer,
@@ -2458,7 +2708,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
           path,
         );
       if (reviewApproveMatch) {
-        return fixture.supplyReviewService.approveSubmission(
+        return supplyReviewService.approveSubmission(
           decodeURIComponent(reviewApproveMatch[1]!),
           body as never,
           reviewer,
@@ -2473,14 +2723,15 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       const method = options.method ?? "GET";
       const body = (options.body ?? {}) as Record<string, unknown>;
       adminCalls.push({ path, method, body });
-      const affiliationMatch =
-        method === "POST" &&
-        /^\/admin\/drivers\/([^/]+)\/fleet-affiliations$/.exec(path);
-      if (affiliationMatch) {
-        return fixture.fleetPartnerService.createDriverFleetAffiliation(
-          decodeURIComponent(affiliationMatch[1]!),
-          body as never,
-        );
+      const listFleetDriversMatch =
+        method === "GET" &&
+        /^\/admin\/fleet-partners\/([^/]+)\/drivers$/.exec(path);
+      if (listFleetDriversMatch) {
+        return {
+          items: fixture.fleetPartnerService.listFleetPartnerDrivers(
+            decodeURIComponent(listFleetDriversMatch[1]!),
+          ),
+        };
       }
       const exclSubmitMatch =
         method === "POST" &&
@@ -2577,13 +2828,14 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     };
 
     const firstSupply: Record<string, unknown> = {};
-    await runProvisionSupply({
+    const provisionFn = runProvisionSupply({
       firstSupply,
       FLEET: fleetPartnerId,
       origins: { fleet: "https://fleet.example" },
       request: {},
       start: () => stageAStart,
       future: () => stageAFuture,
+      now: () => new Date().toISOString(),
       randomUUID,
       object,
       text,
@@ -2594,6 +2846,7 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         return value;
       },
       requireFact,
+      assertR14DriverFleetAffiliationUniqueActive,
       assertSafeOperationalDriverContactFixture,
       uploadOperationalDocument,
       operationalRequestHeaders: () => ({}),
@@ -2602,11 +2855,22 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       adminControl,
       stepUp: async () => "step-up-ref",
       bindDriverDeviceSession: async () => {},
-    })(
+    });
+    await provisionFn(
       firstSupply,
       nonce,
       { email: "owned-first@reserved.invalid", mobile: "0900000091" },
       stageADateRun,
+    );
+
+    // Second supply shares the exact same provisionSupply function and must also
+    // verify the unique approval-provisioned affiliation without any manual POST.
+    const secondSupply: Record<string, unknown> = {};
+    await provisionFn(
+      secondSupply,
+      `${nonce}-second`,
+      { email: "owned-second@reserved.invalid", mobile: "0900000092" },
+      stageAFuture,
     );
 
     const provisionedDriverId = text(firstSupply.driverId);
@@ -2616,8 +2880,34 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     const provisionedVehicleSubId = text(firstSupply.vehicleSubmissionId);
     const provisionedContractId = text(firstSupply.canonicalContractId);
     const provisionedPolicyId = text(firstSupply.canonicalPolicyId);
+    const secondDriverId = text(secondSupply.driverId);
+    const secondVehicleId = text(secondSupply.vehicleId);
 
-    // Stage A day: both driver and vehicle readiness must be ready with zero reasons.
+    // Zero manual fleet-affiliations POSTs; readback GET issued for both supplies.
+    expect(
+      adminCalls.filter(
+        (c) => c.method === "POST" && c.path.includes("/fleet-affiliations"),
+      ),
+    ).toEqual([]);
+    expect(
+      adminCalls.filter(
+        (c) =>
+          c.method === "GET" &&
+          c.path === `/admin/fleet-partners/${fleetPartnerId}/drivers`,
+      ),
+    ).toHaveLength(2);
+
+    // Both drivers each have exactly one affiliation row in fleet-demo-001.
+    const allFleetAffiliations =
+      fixture.fleetPartnerService.listFleetPartnerDrivers(fleetPartnerId);
+    expect(
+      allFleetAffiliations.filter((a) => a.driverId === provisionedDriverId),
+    ).toHaveLength(1);
+    expect(
+      allFleetAffiliations.filter((a) => a.driverId === secondDriverId),
+    ).toHaveLength(1);
+
+    // Stage A day: both first and second supply readiness must be ready with zero reasons.
     vi.setSystemTime(new Date(`${stageADateRun}T13:58:00.000Z`));
     const driverReadinessStageA =
       await fixture.supplyReadinessService.getDriverReadiness(
@@ -2629,6 +2919,16 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         fleetPartnerId,
         provisionedVehicleId,
       );
+    const secondDriverReadinessStageA =
+      await fixture.supplyReadinessService.getDriverReadiness(
+        fleetPartnerId,
+        secondDriverId,
+      );
+    const secondVehicleReadinessStageA =
+      await fixture.supplyReadinessService.getVehicleReadiness(
+        fleetPartnerId,
+        secondVehicleId,
+      );
     expect(driverReadinessStageA).toMatchObject({
       subjectId: provisionedDriverId,
       state: "ready",
@@ -2639,21 +2939,21 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       state: "ready",
       reasonCodes: [],
     });
+    expect(secondDriverReadinessStageA).toMatchObject({
+      subjectId: secondDriverId,
+      state: "ready",
+      reasonCodes: [],
+    });
+    expect(secondVehicleReadinessStageA).toMatchObject({
+      subjectId: secondVehicleId,
+      state: "ready",
+      reasonCodes: [],
+    });
     assertR14StageAReadinessReady(
       driverReadinessStageA as unknown as Record<string, unknown>,
       vehicleReadinessStageA as unknown as Record<string, unknown>,
       { driverId: provisionedDriverId, vehicleId: provisionedVehicleId },
     );
-
-    // Verify durable driver fleet affiliation was established through the normal admin route.
-    expect(
-      adminCalls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.path ===
-            `/admin/drivers/${encodeURIComponent(provisionedDriverId)}/fleet-affiliations`,
-      ),
-    ).toBe(true);
 
     // Advance to next real UTC day (Stage B).
     vi.setSystemTime(new Date(`${stageBDateRun}T00:15:00.000Z`));
@@ -2844,7 +3144,99 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     ).rejects.toBe(passedPreRenewal);
   });
 
-  it("keeps Stage A and Stage B readiness rejection guards strict", async () => {
+  it("validates unique active driver fleet affiliation readback and fails closed on zero, duplicate, or invalid lists", () => {
+    const asOf = "2026-12-24T14:00:00.000Z";
+    const expected = { driverId, fleetPartnerId, asOf };
+    const activeRow = {
+      affiliationId: "fleet-aff-001",
+      driverId,
+      fleetPartnerId,
+      affiliationType: "contracted_under",
+      effectiveFrom: "2026-12-24T10:00:00.000Z",
+      effectiveUntil: null,
+      driverGroupId: null,
+    };
+
+    expect(
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [activeRow] },
+        expected,
+      ),
+    ).toEqual(activeRow);
+
+    const futureEndRow = {
+      ...activeRow,
+      affiliationId: "fleet-aff-002",
+      effectiveUntil: "2027-12-24T23:59:59.000Z",
+    };
+    expect(
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [futureEndRow] },
+        expected,
+      ),
+    ).toEqual(futureEndRow);
+
+    for (const emptyCase of [
+      [],
+      [{ ...activeRow, driverId: "drv_other" }],
+      [{ ...activeRow, fleetPartnerId: "fleet-other" }],
+      [{ ...activeRow, effectiveUntil: "2026-12-24T13:59:59.000Z" }],
+      [{ ...activeRow, effectiveFrom: "2026-12-24T14:00:01.000Z" }],
+    ]) {
+      expect(() =>
+        assertR14DriverFleetAffiliationUniqueActive(
+          { items: emptyCase },
+          expected,
+        ),
+      ).toThrow("r14-stage-a:driver-affiliation-missing");
+    }
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [activeRow, futureEndRow] },
+        expected,
+      ),
+    ).toThrow("r14-stage-a:driver-affiliation-duplicate");
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive({ items: "bad" }, expected),
+    ).toThrow("r14-stage-a:driver-affiliation-list-invalid");
+
+    expect(() =>
+      assertR14DriverFleetAffiliationUniqueActive(
+        { items: [{ ...activeRow, affiliationType: "unknown_type" }] },
+        expected,
+      ),
+    ).toThrow("r14-stage-a:driver-affiliation-shape-invalid");
+  });
+
+  it("keeps Stage A and Stage B readiness rejection guards strict and records only allowlisted reasonCodes beforehand", async () => {
+    expect(R14_ALLOWLISTED_READINESS_REASON_CODES.size).toBe(17);
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "not_ready",
+        reasonCodes: [
+          "DRIVER_AFFILIATION_MISSING",
+          "DRIVER_AFFILIATION_MISSING",
+          "Bearer secret.jwt.token",
+          123,
+        ],
+      }),
+    ).toBe("not_ready:DRIVER_AFFILIATION_MISSING,UNALLOWLISTED");
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "ready",
+        reasonCodes: [],
+      }),
+    ).toBe("ready:NONE");
+    expect(
+      formatR14AllowlistedReadinessCode({
+        state: "not_ready",
+        reasonCodes: "invalid",
+      }),
+    ).toBe("not_ready:INVALID");
+
+    const stageAObs: Array<Record<string, unknown>> = [];
     expect(() =>
       assertR14StageAReadinessReady(
         {
@@ -2854,8 +3246,23 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
         },
         { subjectId: vehicleId, state: "ready", reasonCodes: [] },
         { driverId, vehicleId },
+        { onReadinessObserved: (obs) => stageAObs.push({ ...obs }) },
       ),
     ).toThrow("r14-stage-a:driver-readiness-not-ready");
+    expect(stageAObs).toEqual([
+      {
+        phase: "stage-a",
+        subjectType: "driver",
+        subjectId: driverId,
+        code: "not_ready:DRIVER_AFFILIATION_MISSING",
+      },
+      {
+        phase: "stage-a",
+        subjectType: "vehicle",
+        subjectId: vehicleId,
+        code: "ready:NONE",
+      },
+    ]);
 
     expect(() =>
       assertR14StageAReadinessReady(
@@ -2869,7 +3276,9 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
       ),
     ).toThrow("r14-stage-a:vehicle-readiness-not-ready");
 
+    const stageBObs: Array<Record<string, unknown>> = [];
     const ports = createStageBPorts();
+    ports.onReadinessObserved = (obs) => stageBObs.push({ ...obs });
     ports.readDriverReadiness = async () => ({
       subjectType: "driver",
       subjectId: driverId,
@@ -2883,5 +3292,11 @@ describe("actual normal caller AST wiring (old RED -> new GREEN)", () => {
     await expect(runR14StageBRenewalLifecycle(ports)).rejects.toThrow(
       "r14-stage-b:driver-pre-renewal-readiness-reasons-invalid",
     );
+    expect(stageBObs).toContainEqual({
+      phase: "stage-b-pre-renewal",
+      subjectType: "driver",
+      subjectId: driverId,
+      code: "not_ready:DRIVER_LICENSE_EXPIRED,DRIVER_REGISTRATION_EXPIRED,DRIVER_AFFILIATION_MISSING",
+    });
   });
 });

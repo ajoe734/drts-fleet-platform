@@ -146,6 +146,7 @@ import {
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  assertR14DriverFleetAffiliationUniqueActive,
   assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
@@ -154,6 +155,7 @@ import {
   runR14StageBRenewalLifecycle,
   type R14ExpectedContext,
   type R14PriorTargetManifest,
+  type R14ReadinessObservation,
   type R14StageAApprovalFact,
   type R14StageADocumentFact,
   type R14StageAProjection,
@@ -1254,26 +1256,14 @@ test(journeyName, async ({ browser, request }) => {
           ),
           revisionNo: integer(approvedDriver.revisionNo),
         };
-        const driverAffiliationEffectiveEnd = `${future()}T23:59:59.000Z`;
-        const driverAffiliation = await adminControl(
-          `/admin/drivers/${encodeURIComponent(driverId)}/fleet-affiliations`,
-          {
-            method: "POST",
-            body: {
-              fleetPartnerId: FLEET,
-              affiliationType: "contracted_under",
-              effectiveFrom: `${effectiveFromDate}T00:00:00.000Z`,
-              effectiveUntil: driverAffiliationEffectiveEnd,
-              driverGroupId: null,
-            },
-          },
+        const driverAffiliations = await adminControl(
+          `/admin/fleet-partners/${encodeURIComponent(FLEET)}/drivers`,
         );
-        requireFact(
-          driverAffiliation.driverId === driverId &&
-            driverAffiliation.fleetPartnerId === FLEET &&
-            driverAffiliation.affiliationType === "contracted_under",
-          "own-driver-fleet-affiliation-created",
-        );
+        assertR14DriverFleetAffiliationUniqueActive(driverAffiliations, {
+          driverId,
+          fleetPartnerId: FLEET,
+          asOf: now(),
+        });
         const ownPlateNo =
           (supply.plateNo = `SIM-${randomUUID().slice(0, 8).toUpperCase()}`);
         const vehicleDraft = await call(
@@ -1369,6 +1359,15 @@ test(journeyName, async ({ browser, request }) => {
           preCandidates: ObjectData[];
         },
       ): Promise<ObjectData[]> => {
+        const recordR14Readiness = (observation: R14ReadinessObservation) =>
+          evidence.record({
+            stage: `r14-${observation.phase}-${observation.subjectType}-readiness`,
+            ...(observation.subjectType === "driver"
+              ? { driverId: observation.subjectId }
+              : { vehicleId: observation.subjectId }),
+            code: observation.code,
+            result: "observed",
+          });
         if (phase === "provision") {
           const currentUtcDate = todayUtc();
           const expected: R14ExpectedContext = {
@@ -1425,6 +1424,7 @@ test(journeyName, async ({ browser, request }) => {
                 driverId: text(firstSupply.driverId),
                 vehicleId: text(firstSupply.vehicleId),
               },
+              { onReadinessObserved: recordR14Readiness },
             );
             const ownContract = records(contracts.items).find(
               (c) => c.contractId === firstSupply.canonicalContractId,
@@ -1928,6 +1928,7 @@ test(journeyName, async ({ browser, request }) => {
               );
               return postRenewalCandidates;
             },
+            onReadinessObserved: recordR14Readiness,
           });
           evidence.record({
             stage: "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
