@@ -10,12 +10,15 @@ export type DriverShiftStatusLike = {
 export type DriverHeartbeatSnapshot = {
   workState: EnvelopeWorkState | null;
   taskId: string | null;
+  trackedOrPendingTaskId: string | null;
   mutationEpoch: number | null;
+  availabilityEpoch: number;
 };
 
 export type DriverAvailabilityTrackingDeps = {
   getActiveWorkState?: () => EnvelopeWorkState | null;
   getActiveTaskId?: () => string | null;
+  getTrackedOrPendingTaskId?: () => string | null;
   getMutationEpoch?: () => number;
   stopHeartbeat?: () => Promise<void>;
   syncOnlineAvailableHeartbeat?: () => Promise<HeartbeatSyncResult>;
@@ -43,6 +46,11 @@ export type SyncDriverAvailabilityTrackingOptions = {
    * epoch has advanced since the caller started its check.
    */
   expectedMutationEpoch?: number | null;
+  /**
+   * If provided, aborts before mutating tracking when the availability state
+   * epoch has advanced (e.g. a clock-out occurred) since the caller started.
+   */
+  expectedAvailabilityEpoch?: number | null;
   /**
    * If provided, checked before mutating tracking so signed-out or revoked
    * sessions never start or preserve availability tracking.
@@ -77,17 +85,56 @@ export type SyncDriverAvailabilityTrackingFromShiftsResult = {
 type HeartbeatModuleLike = {
   getActiveDriverHeartbeatWorkState?: () => EnvelopeWorkState | null;
   getActiveDriverHeartbeatTaskId?: () => string | null;
+  getTrackedOrPendingDriverHeartbeatTaskId?: () => string | null;
   getDriverHeartbeatMutationEpoch?: () => number;
   stopDriverLocationHeartbeat?: () => Promise<void>;
   syncDriverOnlineAvailableHeartbeat?: () => Promise<HeartbeatSyncResult>;
 };
 
+type EndedTaskTransitionEntry = {
+  taskId: string;
+  mutationEpoch: number | null;
+};
+
 let registeredHeartbeatAdapter: HeartbeatModuleLike | null = null;
+let availabilityStateEpoch = 0;
+const inFlightEndedTaskTransitions = new Set<EndedTaskTransitionEntry>();
+
+export function getDriverAvailabilityStateEpoch(): number {
+  return availabilityStateEpoch;
+}
 
 export function registerDriverAvailabilityHeartbeatAdapter(
   adapter: HeartbeatModuleLike | null,
 ): void {
   registeredHeartbeatAdapter = adapter;
+}
+
+function hasMatchingInFlightEndedTaskTransition(
+  resolvedDeps: DriverAvailabilityTrackingDeps,
+): boolean {
+  if (inFlightEndedTaskTransitions.size === 0) {
+    return false;
+  }
+  const currentTaskId =
+    resolvedDeps.getTrackedOrPendingTaskId?.() ??
+    resolvedDeps.getActiveTaskId?.() ??
+    null;
+  if (currentTaskId === null) {
+    return false;
+  }
+  const currentEpoch = resolvedDeps.getMutationEpoch?.() ?? null;
+  for (const entry of inFlightEndedTaskTransitions) {
+    if (
+      entry.taskId === currentTaskId &&
+      (entry.mutationEpoch === null ||
+        currentEpoch === null ||
+        entry.mutationEpoch === currentEpoch)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function readOptionalFn<K extends keyof HeartbeatModuleLike>(
@@ -116,6 +163,11 @@ function resolveFromAdapter(
     getActiveTaskId:
       deps.getActiveTaskId ??
       readOptionalFn(adapter, "getActiveDriverHeartbeatTaskId"),
+    getTrackedOrPendingTaskId:
+      deps.getTrackedOrPendingTaskId ??
+      (deps.getActiveTaskId !== undefined
+        ? deps.getActiveTaskId
+        : readOptionalFn(adapter, "getTrackedOrPendingDriverHeartbeatTaskId")),
     getMutationEpoch:
       deps.getMutationEpoch ??
       readOptionalFn(adapter, "getDriverHeartbeatMutationEpoch"),
@@ -167,10 +219,16 @@ export function readActiveDriverHeartbeatSnapshotSync(
   const resolved = hasInjectedTransportDeps(deps)
     ? deps
     : resolveFromAdapter(registeredHeartbeatAdapter, deps);
+  const activeTaskId = resolved.getActiveTaskId?.() ?? null;
+  const trackedOrPendingTaskId = resolved.getTrackedOrPendingTaskId
+    ? resolved.getTrackedOrPendingTaskId()
+    : activeTaskId;
   return {
     workState: resolved.getActiveWorkState?.() ?? null,
-    taskId: resolved.getActiveTaskId?.() ?? null,
+    taskId: activeTaskId,
+    trackedOrPendingTaskId,
     mutationEpoch: resolved.getMutationEpoch?.() ?? null,
+    availabilityEpoch: availabilityStateEpoch,
   };
 }
 
@@ -178,10 +236,16 @@ export async function readActiveDriverHeartbeatSnapshot(
   deps?: DriverAvailabilityTrackingDeps,
 ): Promise<DriverHeartbeatSnapshot> {
   const resolved = await resolveAvailabilityDeps(deps);
+  const activeTaskId = resolved.getActiveTaskId?.() ?? null;
+  const trackedOrPendingTaskId = resolved.getTrackedOrPendingTaskId
+    ? resolved.getTrackedOrPendingTaskId()
+    : activeTaskId;
   return {
     workState: resolved.getActiveWorkState?.() ?? null,
-    taskId: resolved.getActiveTaskId?.() ?? null,
+    taskId: activeTaskId,
+    trackedOrPendingTaskId,
     mutationEpoch: resolved.getMutationEpoch?.() ?? null,
+    availabilityEpoch: availabilityStateEpoch,
   };
 }
 
@@ -199,6 +263,7 @@ export async function syncDriverAvailabilityTracking(
     allowTransitionFromTask = false,
     expectedEndedTaskId = null,
     expectedMutationEpoch = null,
+    expectedAvailabilityEpoch = null,
     isProvisioned,
     bestEffort = false,
     deps = {},
@@ -216,6 +281,12 @@ export async function syncDriverAvailabilityTracking(
         return null;
       }
     }
+    if (
+      expectedAvailabilityEpoch != null &&
+      availabilityStateEpoch !== expectedAvailabilityEpoch
+    ) {
+      return null;
+    }
 
     if (allowTransitionFromTask) {
       if (expectedEndedTaskId != null) {
@@ -232,6 +303,7 @@ export async function syncDriverAvailabilityTracking(
       }
 
       if (!activeShift) {
+        availabilityStateEpoch += 1;
         await resolvedDeps.stopHeartbeat?.();
         return null;
       }
@@ -242,7 +314,14 @@ export async function syncDriverAvailabilityTracking(
     const workState = resolvedDeps.getActiveWorkState?.() ?? null;
 
     if (!activeShift) {
+      availabilityStateEpoch += 1;
       if (workState === "available") {
+        await resolvedDeps.stopHeartbeat?.();
+      } else if (
+        workState !== null &&
+        !hasInjectedTransportDeps(deps) &&
+        hasMatchingInFlightEndedTaskTransition(resolvedDeps)
+      ) {
         await resolvedDeps.stopHeartbeat?.();
       }
       return null;
@@ -286,6 +365,21 @@ export async function syncDriverAvailabilityTrackingFromShifts(
   const beforeTaskId = resolvedDeps.getActiveTaskId?.() ?? null;
   const beforeEpoch =
     options.expectedMutationEpoch ?? resolvedDeps.getMutationEpoch?.() ?? null;
+  const beforeAvailabilityEpoch =
+    options.expectedAvailabilityEpoch ?? availabilityStateEpoch;
+
+  let endedTaskEntry: EndedTaskTransitionEntry | null = null;
+  if (
+    options.allowTransitionFromTask &&
+    options.expectedEndedTaskId != null &&
+    !hasInjectedTransportDeps(options.deps)
+  ) {
+    endedTaskEntry = {
+      taskId: options.expectedEndedTaskId,
+      mutationEpoch: beforeEpoch,
+    };
+    inFlightEndedTaskTransitions.add(endedTaskEntry);
+  }
 
   let shifts: readonly DriverShiftStatusLike[];
   try {
@@ -297,6 +391,10 @@ export async function syncDriverAvailabilityTrackingFromShifts(
       activeShift: null,
       trackingResult: null,
     };
+  } finally {
+    if (endedTaskEntry) {
+      inFlightEndedTaskTransitions.delete(endedTaskEntry);
+    }
   }
 
   if (options.cancelled?.()) {
@@ -321,6 +419,8 @@ export async function syncDriverAvailabilityTrackingFromShifts(
 
   const epochChanged =
     beforeEpoch !== null && afterEpoch !== null && afterEpoch !== beforeEpoch;
+  const availabilityEpochChanged =
+    availabilityStateEpoch !== beforeAvailabilityEpoch;
   const taskTookOver =
     afterWorkState !== null &&
     afterWorkState !== "available" &&
@@ -328,7 +428,7 @@ export async function syncDriverAvailabilityTrackingFromShifts(
       beforeWorkState === null ||
       beforeWorkState === "available");
 
-  if (epochChanged || taskTookOver) {
+  if (epochChanged || availabilityEpochChanged || taskTookOver) {
     return {
       outcome: "preserved_on_concurrent_change",
       activeShift: null,

@@ -72,10 +72,16 @@ type TrackingTarget = HeartbeatTrackingContext & {
   requireBackground: boolean;
 };
 
+type PermissionSnapshot = {
+  foregroundGranted: boolean;
+  backgroundGranted: boolean;
+};
+
 type InFlightApply = {
   epoch: number;
   target: TrackingTarget;
   promise: Promise<HeartbeatSyncResult>;
+  recheckPermissionsAfterSettle: boolean;
 };
 
 type SettledApply =
@@ -522,7 +528,7 @@ export function subscribeToDriverLocationUpdates(
 
 async function ensureLocationPermissions(
   requireBackground: boolean,
-): Promise<HeartbeatSyncResult> {
+): Promise<{ result: HeartbeatSyncResult; permissions: PermissionSnapshot }> {
   const foregroundPermission =
     await Location.getForegroundPermissionsAsync().catch(() => null);
 
@@ -532,11 +538,17 @@ async function ensureLocationPermissions(
 
   if (!foregroundGranted) {
     return {
-      status: "permission_denied",
-      reason: "LOCATION_PERMISSION_DENIED",
-      message:
-        "Foreground location access is required to start trip tracking and driver heartbeat updates.",
-      latestUpdate,
+      result: {
+        status: "permission_denied",
+        reason: "LOCATION_PERMISSION_DENIED",
+        message:
+          "Foreground location access is required to start trip tracking and driver heartbeat updates.",
+        latestUpdate,
+      },
+      permissions: {
+        foregroundGranted: false,
+        backgroundGranted: false,
+      },
     };
   }
 
@@ -552,27 +564,100 @@ async function ensureLocationPermissions(
       // SA §6.3: background permission missing → the driver may not enter
       // online_available and may not accept tasks needing background tracking.
       return {
-        status: "permission_denied",
-        reason: "BACKGROUND_LOCATION_REQUIRED",
-        message:
-          "Background location access is required to stay online and available for dispatch.",
-        latestUpdate,
+        result: {
+          status: "permission_denied",
+          reason: "BACKGROUND_LOCATION_REQUIRED",
+          message:
+            "Background location access is required to stay online and available for dispatch.",
+          latestUpdate,
+        },
+        permissions: {
+          foregroundGranted: true,
+          backgroundGranted: false,
+        },
       };
     }
 
     return {
-      status: "active",
-      message:
-        "Foreground trip tracking is active. Allow background location if you want heartbeats to continue while the app is backgrounded.",
-      latestUpdate,
+      result: {
+        status: "active",
+        message:
+          "Foreground trip tracking is active. Allow background location if you want heartbeats to continue while the app is backgrounded.",
+        latestUpdate,
+      },
+      permissions: {
+        foregroundGranted: true,
+        backgroundGranted: false,
+      },
     };
   }
 
   return {
-    status: "active",
-    message: null,
-    latestUpdate,
+    result: {
+      status: "active",
+      message: null,
+      latestUpdate,
+    },
+    permissions: {
+      foregroundGranted: true,
+      backgroundGranted: true,
+    },
   };
+}
+
+async function readCurrentPermissionsSnapshot(
+  fallback: PermissionSnapshot,
+): Promise<PermissionSnapshot> {
+  const foregroundPermission =
+    await Location.getForegroundPermissionsAsync().catch(() => null);
+  const foregroundGranted =
+    foregroundPermission !== null
+      ? Boolean(foregroundPermission.granted)
+      : fallback.foregroundGranted;
+  if (!foregroundGranted) {
+    return {
+      foregroundGranted: false,
+      backgroundGranted: false,
+    };
+  }
+  const backgroundPermission =
+    await Location.getBackgroundPermissionsAsync().catch(() => null);
+  const backgroundGranted =
+    backgroundPermission !== null
+      ? Boolean(backgroundPermission.granted)
+      : fallback.backgroundGranted;
+  return {
+    foregroundGranted,
+    backgroundGranted,
+  };
+}
+
+async function reapplyIfPermissionsChanged(
+  target: TrackingTarget,
+  entry: InFlightApply,
+  resolvedPermissions: PermissionSnapshot,
+  isStaleApply: () => boolean,
+): Promise<HeartbeatSyncResult | null> {
+  while (entry.recheckPermissionsAfterSettle && !isStaleApply()) {
+    entry.recheckPermissionsAfterSettle = false;
+    const currentPermissions =
+      await readCurrentPermissionsSnapshot(resolvedPermissions);
+    if (isStaleApply()) {
+      return resolveSupersededApplyResult(target);
+    }
+    if (
+      currentPermissions.foregroundGranted !==
+        resolvedPermissions.foregroundGranted ||
+      currentPermissions.backgroundGranted !==
+        resolvedPermissions.backgroundGranted
+    ) {
+      if (inFlightApply === entry) {
+        inFlightApply = null;
+      }
+      return applyHeartbeatTracking(target);
+    }
+  }
+  return null;
 }
 
 async function seedLatestLocation(isStale?: () => boolean) {
@@ -689,6 +774,7 @@ async function applyHeartbeatTracking(
     inFlightApply.epoch === trackingMutationEpoch &&
     isSameTrackingTarget(inFlightApply.target, target)
   ) {
+    inFlightApply.recheckPermissionsAfterSettle = true;
     return inFlightApply.promise;
   }
 
@@ -698,12 +784,15 @@ async function applyHeartbeatTracking(
     epoch: applyEpoch,
     target,
     promise: null as unknown as Promise<HeartbeatSyncResult>,
+    recheckPermissionsAfterSettle: false,
   };
-  const promise = runApplyHeartbeatTracking(target, applyEpoch).finally(() => {
-    if (inFlightApply === entry) {
-      inFlightApply = null;
-    }
-  });
+  const promise = runApplyHeartbeatTracking(target, applyEpoch, entry).finally(
+    () => {
+      if (inFlightApply === entry) {
+        inFlightApply = null;
+      }
+    },
+  );
   entry.promise = promise;
   inFlightApply = entry;
   return promise;
@@ -712,6 +801,7 @@ async function applyHeartbeatTracking(
 async function runApplyHeartbeatTracking(
   target: TrackingTarget,
   applyEpoch: number,
+  entry: InFlightApply,
 ): Promise<HeartbeatSyncResult> {
   const isStaleApply = () => applyEpoch !== trackingMutationEpoch;
   try {
@@ -763,9 +853,8 @@ async function runApplyHeartbeatTracking(
       return result;
     }
 
-    const permissionResult = await ensureLocationPermissions(
-      target.requireBackground,
-    );
+    const { result: permissionResult, permissions: resolvedPermissions } =
+      await ensureLocationPermissions(target.requireBackground);
     if (isStaleApply()) {
       return resolveSupersededApplyResult(target);
     }
@@ -781,6 +870,15 @@ async function runApplyHeartbeatTracking(
       }
       if (isStaleApply()) {
         return resolveSupersededApplyResult(target);
+      }
+      const reapplied = await reapplyIfPermissionsChanged(
+        target,
+        entry,
+        resolvedPermissions,
+        isStaleApply,
+      );
+      if (reapplied) {
+        return reapplied;
       }
       console.warn(
         "[driver-location-heartbeat] tracking blocked",
@@ -915,6 +1013,16 @@ async function runApplyHeartbeatTracking(
       });
     }
 
+    const reapplied = await reapplyIfPermissionsChanged(
+      target,
+      entry,
+      resolvedPermissions,
+      isStaleApply,
+    );
+    if (reapplied) {
+      return reapplied;
+    }
+
     console.info("[driver-location-heartbeat] tracking active", {
       workState,
       transportMode: nextTransportMode,
@@ -1009,6 +1117,13 @@ export function getActiveDriverHeartbeatTaskId(): string | null {
   return activeTaskId;
 }
 
+export function getTrackedOrPendingDriverHeartbeatTaskId(): string | null {
+  if (inFlightApply && inFlightApply.epoch === trackingMutationEpoch) {
+    return inFlightApply.target.taskId;
+  }
+  return activeTaskId;
+}
+
 /**
  * The work state the heartbeat module is currently emitting, or `null` when
  * tracking is stopped. `available` indicates online_available continuous
@@ -1023,6 +1138,7 @@ export function getActiveDriverHeartbeatWorkState(): EnvelopeWorkState | null {
 registerDriverAvailabilityHeartbeatAdapter({
   getActiveDriverHeartbeatWorkState,
   getActiveDriverHeartbeatTaskId,
+  getTrackedOrPendingDriverHeartbeatTaskId,
   getDriverHeartbeatMutationEpoch,
   stopDriverLocationHeartbeat,
   syncDriverOnlineAvailableHeartbeat,

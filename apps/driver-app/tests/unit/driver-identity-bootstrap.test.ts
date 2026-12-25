@@ -553,4 +553,121 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
     expect(resetDriverAppToOnboarding).toHaveBeenCalledTimes(1);
   });
+
+  it("H1: keeps currently tracked active task regardless of list order and passes it to evaluateTrackingRecovery", async () => {
+    for (const newerFirst of [true, false]) {
+      const t1 = {
+        taskId: "T1",
+        driverId: "driver-1",
+        vehicleId: "veh-1",
+        status: "on_trip",
+      };
+      const t2 = {
+        taskId: "T2",
+        driverId: "driver-1",
+        vehicleId: "veh-1",
+        status: "accepted",
+      };
+      const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+      const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+      const result = await syncDriverIdentityBootstrap({
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => (newerFirst ? [t2, t1] : [t1, t2]),
+        availabilityTrackingDeps: {
+          getActiveWorkState: () => "on_trip",
+          getActiveTaskId: () => "T1",
+        },
+        evaluateTrackingRecovery,
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat,
+      });
+
+      expect(result).toBe("synced");
+      expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+        activeAssignment: { taskId: "T1", driverId: "driver-1" },
+      });
+      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+    }
+  });
+
+  it("H1: prefers getTrackedOrPendingTaskId over committed getActiveTaskId", async () => {
+    const t1 = {
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const t2 = {
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    };
+    const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [t2, t1],
+      availabilityTrackingDeps: {
+        getActiveWorkState: () => "assigned",
+        getActiveTaskId: () => "T2",
+        getTrackedOrPendingTaskId: () => "T1",
+      },
+      evaluateTrackingRecovery,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+      activeAssignment: { taskId: "T1", driverId: "driver-1" },
+    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+  });
+
+  it("H1: falls back to first active task when previously tracked task is no longer active", async () => {
+    const t1Ended = {
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "completed",
+    };
+    const t2 = {
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    };
+    const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [t2, t1Ended],
+      availabilityTrackingDeps: {
+        getActiveWorkState: () => "on_trip",
+        getActiveTaskId: () => "T1",
+      },
+      evaluateTrackingRecovery,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+      activeAssignment: { taskId: "T2", driverId: "driver-1" },
+    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2);
+  });
 });

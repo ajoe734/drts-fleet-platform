@@ -1699,3 +1699,316 @@ describe("R2 review regressions (G1/Q0-Q3, G2/Q4, G3/Q5, Q6, shift.tsx)", () => 
     expect(heartbeatState(t.heartbeat)).toBe("available/null");
   }, 15_000);
 });
+
+describe("R3 review regressions (H1/S1-S3, H2/S5, S7)", () => {
+  const later =
+    <T>(ms: number, value: () => T) =>
+    () =>
+      new Promise<T>((resolve) => {
+        setTimeout(() => resolve(value()), ms);
+      });
+
+  async function advanceMs(ms: number) {
+    for (let left = ms; left > 0; left -= 100) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+        await flushQueue();
+      });
+    }
+  }
+
+  async function emitForeground() {
+    await act(async () => {
+      for (const listener of [...nativeState.appStateListeners]) {
+        listener("active");
+      }
+      await flushQueue();
+    });
+  }
+
+  function setupOnTripT1() {
+    nativeState.shiftsResponse = activeShiftList();
+    nativeState.tasksResponse = [
+      {
+        ...makeTask("T1", "on_trip"),
+        availableActions: [{ action: "complete", enabled: true }],
+      },
+    ];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+  }
+
+  function setupTwoActiveTasks(newerFirst: boolean) {
+    nativeState.shiftsResponse = activeShiftList();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    const t2 = {
+      ...makeTask("T2", "accepted"),
+      availableActions: [],
+    };
+    nativeState.tasksResponse = newerFirst ? [t2, t1] : [t1, t2];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+  }
+
+  function completeButtonState(t: Awaited<ReturnType<typeof mountTripScreen>>) {
+    const button = findButtonByText(t.renderer, "完成行程");
+    return button
+      ? `complete.disabled=${String(Boolean(button.props.disabled))}`
+      : "complete.missing";
+  }
+
+  async function mountRootLayout() {
+    const { default: RootLayout } = await import("../../app/_layout");
+    await act(async () => {
+      mountedRenderers.push(
+        create(React.createElement(RootLayout)) as unknown as MountedRenderer,
+      );
+      await flushQueue();
+    });
+  }
+
+  for (const newerFirst of [true, false]) {
+    it(`H1 (S1 newerFirst=${newerFirst}): foreground during first GPS wait keeps T1 tracked and complete enabled`, async () => {
+      vi.useFakeTimers();
+      setupTwoActiveTasks(newerFirst);
+      getCurrentPositionAsync.mockImplementation(
+        later(3_000, () => createLocation(Date.now())),
+      );
+
+      await mountRootLayout();
+      await advanceMs(5_000);
+      const t = await mountTripScreen();
+      await advanceMs(1_000);
+      await emitForeground();
+      await advanceMs(60_000);
+
+      expect(`${heartbeatState(t.heartbeat)} ${completeButtonState(t)}`).toBe(
+        "on_trip/T1 complete.disabled=false",
+      );
+    }, 15_000);
+
+    it(`H1 (S2 newerFirst=${newerFirst}): cold start straight into T1 keeps T1 tracked and complete enabled`, async () => {
+      vi.useFakeTimers();
+      setupTwoActiveTasks(newerFirst);
+      getCurrentPositionAsync.mockImplementation(
+        later(3_000, () => createLocation(Date.now())),
+      );
+      let callCount = 0;
+      listDriverTasksMock.mockImplementation(() =>
+        later(callCount++ === 0 ? 400 : 200, () => nativeState.tasksResponse)(),
+      );
+
+      await mountRootLayout();
+      const t = await mountTripScreen();
+      await advanceMs(60_000);
+
+      expect(`${heartbeatState(t.heartbeat)} ${completeButtonState(t)}`).toBe(
+        "on_trip/T1 complete.disabled=false",
+      );
+    }, 15_000);
+
+    it(`H1 (S3 newerFirst=${newerFirst}): foreground after T1 is already active keeps T1 tracked`, async () => {
+      vi.useFakeTimers();
+      setupTwoActiveTasks(newerFirst);
+
+      await mountRootLayout();
+      await advanceMs(5_000);
+      const t = await mountTripScreen();
+      await advanceMs(5_000);
+      await emitForeground();
+      await advanceMs(60_000);
+
+      expect(`${heartbeatState(t.heartbeat)} ${completeButtonState(t)}`).toBe(
+        "on_trip/T1 complete.disabled=false",
+      );
+    }, 15_000);
+  }
+
+  it("H1 (permission prompt): foreground while T1 waits for location permission keeps T1 tracked even when T2 is first", async () => {
+    vi.useFakeTimers();
+    setupTwoActiveTasks(true);
+    let granted = false;
+    getForegroundPermissionsAsync.mockImplementation(async () => ({ granted }));
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({ granted }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: true,
+    }));
+    requestForegroundPermissionsAsync.mockImplementation(
+      later(2_000, () => {
+        granted = true;
+        for (const listener of [...nativeState.appStateListeners]) {
+          listener("active");
+        }
+        return { granted: true };
+      }),
+    );
+    getCurrentPositionAsync.mockImplementation(
+      later(3_000, () => createLocation(Date.now())),
+    );
+    listDriverTasksMock.mockImplementation(
+      later(200, () => nativeState.tasksResponse),
+    );
+    const savedTasks = nativeState.tasksResponse;
+    nativeState.tasksResponse = [];
+
+    await mountRootLayout();
+    await advanceMs(1_000);
+    nativeState.tasksResponse = savedTasks;
+    const t = await mountTripScreen();
+    await advanceMs(60_000);
+
+    expect(`${heartbeatState(t.heartbeat)} ${completeButtonState(t)}`).toBe(
+      "on_trip/T1 complete.disabled=false",
+    );
+  }, 15_000);
+
+  for (const [label, answer] of [
+    ["old answer", "old"],
+    ["fresh answer", "fresh"],
+    ["503 then fresh", "503"],
+  ] as const) {
+    it(`H2 (S5 ${label}): clock-out while post-trip shift read is open stops tracking and keeps immediate alert`, async () => {
+      vi.useFakeTimers();
+      setupOnTripT1();
+      completeDriverTaskMock.mockImplementation(async () => {
+        nativeState.tasksResponse = [
+          {
+            ...makeTask("T1", "completed"),
+            availableActions: [{ action: "complete", enabled: false }],
+          },
+        ];
+        return {
+          status: "completed",
+          task: makeTask("T1", "completed"),
+          actionReceipt: {
+            actionId: "a",
+            auditId: "b",
+            resourceType: "driver_task",
+            resourceId: "T1",
+            status: "completed",
+            message: "ok",
+          },
+        };
+      });
+
+      const t = await mountTripScreen();
+      await advanceMs(1_000);
+      const oldShiftResponse = nativeState.shiftsResponse;
+      if (answer === "old") {
+        listShiftsMock.mockImplementationOnce(
+          later(15_000, () => oldShiftResponse),
+        );
+      }
+      if (answer === "fresh") {
+        listShiftsMock.mockImplementation(
+          later(15_000, () => nativeState.shiftsResponse),
+        );
+      }
+      if (answer === "503") {
+        listShiftsMock.mockRejectedValueOnce(new Error("503"));
+      }
+
+      alertMock.mockClear();
+      await completeCurrentTrip(t);
+      expect(alertMock).toHaveBeenCalledTimes(1);
+
+      await advanceMs(answer === "503" ? 1_000 : 10_000);
+      nativeState.shiftsResponse = [
+        { ...oldShiftResponse[0], status: "completed" },
+      ];
+      const { syncDriverAvailabilityTracking } =
+        await import("../../lib/driver-availability-tracking");
+      await act(async () => {
+        await syncDriverAvailabilityTracking(null, { bestEffort: true });
+        await flushQueue();
+      });
+
+      if (answer !== "503") {
+        expect(heartbeatState(t.heartbeat)).toBe("null/null");
+        expect(nativeState.osUpdatesRunning).toBe(false);
+        enqueueDriverLocationEvent.mockClear();
+        await advanceMs(6_000);
+        await nativeState.taskHandler?.({
+          data: { locations: [createLocation(Date.now(), 25.04, 121.57)] },
+        });
+        await advanceMs(10_000);
+        expect(enqueueDriverLocationEvent).not.toHaveBeenCalled();
+      }
+
+      await advanceMs(60_000);
+      expect(
+        `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning}`,
+      ).toBe("null/null os=false");
+    }, 15_000);
+  }
+
+  it("H2 boundary: clock-out while T1 is actively on_trip (and while GPS apply is in flight) keeps task tracking running", async () => {
+    vi.useFakeTimers();
+    setupOnTripT1();
+    const gpsGate = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate.promise);
+
+    const t = await mountTripScreen();
+    await advanceMs(1_000);
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+
+    // Clock out while T1's initial GPS wait is still in flight.
+    nativeState.shiftsResponse = [
+      { ...activeShiftList()[0], status: "completed" },
+    ];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+
+    gpsGate.resolve(createLocation(Date.now()));
+    await advanceMs(5_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning} ${completeButtonState(t)}`,
+    ).toBe("on_trip/T1 os=true complete.disabled=false");
+
+    // Clock out again once T1 is fully active — task tracking must continue.
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    await advanceMs(5_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning} ${completeButtonState(t)}`,
+    ).toBe("on_trip/T1 os=true complete.disabled=false");
+  }, 15_000);
+
+  it("S7: permission granted while first apply waits for GPS activates background updates on foreground return", async () => {
+    vi.useFakeTimers();
+    setupOnTripT1();
+    let backgroundGranted = false;
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: backgroundGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: backgroundGranted,
+    }));
+    getCurrentPositionAsync.mockImplementation(
+      later(8_000, () => createLocation(Date.now())),
+    );
+
+    await mountRootLayout();
+    await advanceMs(1_000);
+    backgroundGranted = true;
+    await emitForeground();
+    await advanceMs(60_000);
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    expect(
+      `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("on_trip/T1 os=true");
+  }, 15_000);
+});

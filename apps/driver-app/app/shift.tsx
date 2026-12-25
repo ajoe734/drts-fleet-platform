@@ -447,8 +447,7 @@ export default function ShiftScreen() {
 
     const client = getDriverClient();
     const driverId = getDriverId();
-    const epochBeforeLoad =
-      readActiveDriverHeartbeatSnapshotSync().mutationEpoch;
+    const snapshotBeforeLoad = readActiveDriverHeartbeatSnapshotSync();
     try {
       const [shifts, platformPresenceResult] = await Promise.all([
         client.listShifts(driverId),
@@ -470,7 +469,8 @@ export default function ShiftScreen() {
       setActiveShift(active);
       void syncDriverAvailabilityTracking(active, {
         bestEffort: true,
-        expectedMutationEpoch: epochBeforeLoad,
+        expectedMutationEpoch: snapshotBeforeLoad.mutationEpoch,
+        expectedAvailabilityEpoch: snapshotBeforeLoad.availabilityEpoch,
         isProvisioned: isDriverIdentityProvisioned,
       });
       setPresenceSummary(platformPresenceResult.summary);

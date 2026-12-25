@@ -947,4 +947,137 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
     expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
   });
+
+  it("H1: getTrackedOrPendingDriverHeartbeatTaskId tracks in-flight target before activeTaskId commits", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    });
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T2");
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBe("T2");
+
+    const fgGate = deferred<{ granted: boolean }>();
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    requestForegroundPermissionsAsync.mockImplementationOnce(
+      () => fgGate.promise,
+    );
+
+    const t1Promise = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+
+    // Before T1 finishes requesting permission, activeTaskId is still T2 while
+    // tracked-or-pending already reports T1.
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T2");
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBe("T1");
+
+    fgGate.resolve({ granted: true });
+    await t1Promise;
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T1");
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBe("T1");
+
+    // In-flight online_available reports null as the pending target.
+    const availGate = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => availGate.promise);
+    const availPromise = heartbeat.syncDriverOnlineAvailableHeartbeat();
+    await flushHeartbeatQueue();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+
+    availGate.resolve(createLocation(1_000));
+    await availPromise;
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+
+    await heartbeat.stopDriverLocationHeartbeat();
+    expect(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+  });
+
+  it("S7: coalesced same-target call re-applies when background permission is granted during GPS wait", async () => {
+    let backgroundGranted = false;
+    let osUpdatesRunning = false;
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: backgroundGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: backgroundGranted,
+    }));
+    hasStartedLocationUpdatesAsync.mockImplementation(
+      async () => osUpdatesRunning,
+    );
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = false;
+    });
+
+    const gpsGate = deferred<MockLocationObject | null>();
+    const gpsStarted = deferred<void>();
+    getCurrentPositionAsync.mockImplementationOnce(() => {
+      gpsStarted.resolve(undefined);
+      return gpsGate.promise;
+    });
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const target = {
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+
+    const first = heartbeat.syncDriverLocationHeartbeat(target);
+    await gpsStarted.promise;
+
+    backgroundGranted = true;
+    requestBackgroundPermissionsAsync.mockClear();
+    const second = heartbeat.syncDriverLocationHeartbeat(target);
+    await flushHeartbeatQueue();
+
+    gpsGate.resolve(createLocation(2_000));
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(firstResult.status).toBe("active");
+    expect(firstResult.message).toBeNull();
+    expect(secondResult.status).toBe("active");
+    expect(secondResult.message).toBeNull();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(osUpdatesRunning).toBe(true);
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T1");
+  });
+
+  it("S7 boundary: coalesced same-target call does not restart tracking when permissions are unchanged", async () => {
+    const gpsGate = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate.promise);
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const target = {
+      taskId: "T1-unchanged",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+
+    const first = heartbeat.syncDriverLocationHeartbeat(target);
+    await flushHeartbeatQueue();
+    const second = heartbeat.syncDriverLocationHeartbeat(target);
+    await flushHeartbeatQueue();
+
+    gpsGate.resolve(createLocation(3_000));
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(firstResult.status).toBe("active");
+    expect(secondResult.status).toBe("active");
+    expect(watchPositionAsync).toHaveBeenCalledTimes(1);
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+  });
 });

@@ -58,6 +58,30 @@ const ACTIVE_HEARTBEAT_TASK_STATUSES = new Set([
   "proof_pending",
 ]);
 
+function selectBootstrapActiveTask(
+  tasks: readonly DriverTaskLike[],
+  availabilityTrackingDeps?: DriverAvailabilityTrackingDeps,
+): DriverTaskLike | null {
+  const activeTasks = tasks.filter((task) =>
+    ACTIVE_HEARTBEAT_TASK_STATUSES.has(task.status),
+  );
+  if (activeTasks.length === 0) {
+    return null;
+  }
+  const currentTrackedTaskId = readActiveDriverHeartbeatSnapshotSync(
+    availabilityTrackingDeps,
+  ).trackedOrPendingTaskId;
+  if (currentTrackedTaskId) {
+    const matchingTask = activeTasks.find(
+      (task) => task.taskId === currentTrackedTaskId,
+    );
+    if (matchingTask) {
+      return matchingTask;
+    }
+  }
+  return activeTasks[0] ?? null;
+}
+
 export async function syncDriverIdentityBootstrap(
   deps: DriverIdentityBootstrapDeps,
 ): Promise<"synced" | "routed"> {
@@ -112,9 +136,10 @@ export async function syncDriverIdentityBootstrap(
       return identityResult === "routed" ? "routed" : "synced";
     }
 
-    const activeTask =
-      tasks.find((task) => ACTIVE_HEARTBEAT_TASK_STATUSES.has(task.status)) ??
-      null;
+    const activeTask = selectBootstrapActiveTask(
+      tasks,
+      deps.availabilityTrackingDeps,
+    );
 
     await deps.evaluateTrackingRecovery?.({
       activeAssignment: activeTask
@@ -130,11 +155,14 @@ export async function syncDriverIdentityBootstrap(
     }
 
     if (activeTask) {
+      const taskToSync =
+        selectBootstrapActiveTask(tasks, deps.availabilityTrackingDeps) ??
+        activeTask;
       await deps.syncDriverLocationHeartbeat({
-        taskId: activeTask.taskId,
-        driverId: activeTask.driverId,
-        vehicleId: activeTask.vehicleId ?? null,
-        status: activeTask.status,
+        taskId: taskToSync.taskId,
+        driverId: taskToSync.driverId,
+        vehicleId: taskToSync.vehicleId ?? null,
+        status: taskToSync.status,
       });
       return "synced";
     }
