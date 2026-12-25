@@ -45,29 +45,34 @@ orders. States and valid transitions are defined in
 `RESERVATION_HOLD_VALID_TRANSITIONS`:
 
 ```
-none ──────────► requested
-                    │
-         ┌──────────┼──────────┐
-         ▼          ▼          ▼
-     released   redispatch   exception
-                 _queue       _hold
-                    │          │
-         ┌──────────┤          │
-         ▼          ▼          ▼
-     requested  released   released
-               exception
-                _hold
+none ──► requested
+
+requested ─────────┬──► released            assignment, cancellation
+                   ├──► redispatch_queue    no supply before the window
+                   └──► exception_hold      no supply inside the window
+
+released ──────────┬──► redispatch_queue    offer rejected or lapsed, then no
+                   │                        supply before the window
+                   └──► exception_hold      offer rejected or lapsed, then no
+                                            supply inside the window
+
+redispatch_queue ──┬──► requested           retry dispatch
+                   ├──► released            assignment, cancellation
+                   └──► exception_hold      window reached without supply
+
+exception_hold ────┬──► requested           operator releases to dispatch
+                   └──► released            operator cancels
 ```
 
 ### State Descriptions
 
-| State              | Meaning                                                              |
-| ------------------ | -------------------------------------------------------------------- |
-| `none`             | Order has no reservation hold (realtime orders default to this)      |
-| `requested`        | Hold created at booking time, awaiting supply confirmation           |
-| `released`         | Hold resolved — order assigned, cancelled, or exception resolved     |
-| `redispatch_queue` | Dispatch failed before confirmation window; waiting for retry        |
-| `exception_hold`   | Dispatch failed inside confirmation window; requires operator action |
+| State              | Meaning                                                                                                  |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `none`             | Order has no reservation hold (realtime orders default to this)                                          |
+| `requested`        | Hold created at booking time, awaiting supply confirmation                                               |
+| `released`         | No hold is active — a driver is assigned (the offer may still be unanswered), or the order was cancelled |
+| `redispatch_queue` | Dispatch failed before confirmation window; waiting for retry                                            |
+| `exception_hold`   | Dispatch failed inside confirmation window; requires operator action                                     |
 
 ### Transition Rules
 
@@ -78,9 +83,27 @@ none ──────────► requested
   `released` (cancel/assign), or `exception_hold` (window reached).
 - `exception_hold` may transition to `requested` (operator chooses
   `release_to_dispatch`) or `released` (operator cancels the order).
-- `released` is terminal — no further transitions allowed.
+- `released` may transition to `redispatch_queue` or `exception_hold`, and only
+  as a no-supply outcome. Assignment releases the hold before the driver
+  answers, so an offer that is rejected or lapses leaves the order in
+  `redispatch_required` or `dispatch_timeout` with a `released` hold. If the
+  next round finds a driver, the hold stays `released`. If it finds nobody, the
+  hold is taken back according to the confirmation window (section 4). This
+  applies to autonomous retries and to operator redispatch alike.
 
 Invalid transitions are rejected with `INVALID_HOLD_TRANSITION` error.
+
+The hold does not decide whether an order is closed; the order status does.
+Redispatch refuses `cancelled`, `completed` and `proof_pending` orders with
+`ORDER_NOT_READY_FOR_DISPATCH` before any hold transition is evaluated, and a
+no-supply round for an order that has closed or been assigned again is refused
+with `DISPATCH_ROUND_SUPERSEDED`.
+
+`reservationHoldExpiresAt` starts as the booked pickup window and is overwritten
+with the current time whenever the hold is released or an operator sends the
+order back to dispatch. It is not refreshed when the hold returns to
+`redispatch_queue`. Nothing uses it to expire a reservation; escalation depends
+only on the confirmation window.
 
 ## 4. Exception-Hold Criteria
 
@@ -131,3 +154,6 @@ Both resolutions produce audit logs and dispatch trace entries.
 - `apps/api/src/modules/owned-mobility/owned-mobility.service.ts` — enforcement
 - `apps/api/src/modules/owned-mobility/owned-mobility.controller.ts` — endpoint
 - `apps/api/tests/unit/owned-mobility.service.test.ts` — test coverage
+- `tests/unit/reservation-reject-no-supply-20261225/` and
+  `tests/integration/voice-customer-service/r03-reservation-reject-no-supply.integration.test.ts`
+  — a released hold returning to the queue or to exception hold
