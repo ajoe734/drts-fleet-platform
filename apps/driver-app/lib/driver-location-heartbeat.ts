@@ -68,6 +68,30 @@ type HeartbeatTrackingContext = {
   taskStatus: string | null;
 };
 
+type TrackingTarget = HeartbeatTrackingContext & {
+  requireBackground: boolean;
+};
+
+type InFlightApply = {
+  epoch: number;
+  target: TrackingTarget;
+  promise: Promise<HeartbeatSyncResult>;
+};
+
+type SettledApply =
+  | {
+      epoch: number;
+      target: TrackingTarget;
+      outcome: "result";
+      result: HeartbeatSyncResult;
+    }
+  | {
+      epoch: number;
+      target: TrackingTarget;
+      outcome: "error";
+      error: unknown;
+    };
+
 const listeners = new Set<HeartbeatListener>();
 
 let activeTaskId: string | null = null;
@@ -82,6 +106,8 @@ let lastHeartbeatQueuedCoord: { latitude: number; longitude: number } | null =
   null;
 let appliedBackgroundCadenceKey: string | null = null;
 let trackingMutationEpoch = 0;
+let inFlightApply: InFlightApply | null = null;
+let lastSettledApply: SettledApply | null = null;
 let protectedCacheClearUnregister: (() => void) | null = null;
 
 function ensureProtectedCacheClearRegistration() {
@@ -549,11 +575,15 @@ async function ensureLocationPermissions(
   };
 }
 
-async function seedLatestLocation() {
+async function seedLatestLocation(isStale?: () => boolean) {
   const knownLocation = await Location.getLastKnownPositionAsync({
     maxAge: HEARTBEAT_INTERVAL_MS,
     requiredAccuracy: 100,
   }).catch(() => null);
+
+  if (isStale?.()) {
+    return;
+  }
 
   if (knownLocation) {
     emitLocationUpdate(toHeartbeatLocationUpdate(knownLocation));
@@ -564,6 +594,10 @@ async function seedLatestLocation() {
     accuracy: Location.Accuracy.Balanced,
   }).catch(() => null);
 
+  if (isStale?.()) {
+    return;
+  }
+
   if (currentLocation) {
     emitLocationUpdate(toHeartbeatLocationUpdate(currentLocation));
   }
@@ -573,6 +607,8 @@ export async function stopDriverLocationHeartbeat(options?: {
   skipStateSnapshot?: boolean;
 }): Promise<void> {
   const stopEpoch = ++trackingMutationEpoch;
+  inFlightApply = null;
+  lastSettledApply = null;
   if (!options?.skipStateSnapshot && transportMode !== "none") {
     queueStateSnapshot(
       { taskId: null, vehicleId: null, taskStatus: null },
@@ -594,9 +630,50 @@ export async function stopDriverLocationHeartbeat(options?: {
   await heartbeatQueue;
 }
 
-type TrackingTarget = HeartbeatTrackingContext & {
-  requireBackground: boolean;
-};
+function isSameTrackingTarget(a: TrackingTarget, b: TrackingTarget): boolean {
+  return (
+    a.taskId === b.taskId &&
+    a.vehicleId === b.vehicleId &&
+    a.taskStatus === b.taskStatus &&
+    a.requireBackground === b.requireBackground
+  );
+}
+
+function isCompatibleReplacementTarget(
+  previous: TrackingTarget,
+  replacement: TrackingTarget,
+): boolean {
+  return (
+    previous.taskId === replacement.taskId &&
+    previous.requireBackground === replacement.requireBackground
+  );
+}
+
+async function resolveSupersededApplyResult(
+  target: TrackingTarget,
+): Promise<HeartbeatSyncResult> {
+  if (
+    inFlightApply &&
+    inFlightApply.epoch === trackingMutationEpoch &&
+    isCompatibleReplacementTarget(target, inFlightApply.target)
+  ) {
+    return inFlightApply.promise;
+  }
+  if (
+    lastSettledApply &&
+    lastSettledApply.epoch === trackingMutationEpoch &&
+    isCompatibleReplacementTarget(target, lastSettledApply.target)
+  ) {
+    if (lastSettledApply.outcome === "error") {
+      throw lastSettledApply.error;
+    }
+    return {
+      ...lastSettledApply.result,
+      latestUpdate,
+    };
+  }
+  return { status: "idle", message: null, latestUpdate };
+}
 
 /**
  * Shared tracking core. Drives the device location module from a desired
@@ -607,12 +684,40 @@ type TrackingTarget = HeartbeatTrackingContext & {
 async function applyHeartbeatTracking(
   target: TrackingTarget,
 ): Promise<HeartbeatSyncResult> {
+  if (
+    inFlightApply &&
+    inFlightApply.epoch === trackingMutationEpoch &&
+    isSameTrackingTarget(inFlightApply.target, target)
+  ) {
+    return inFlightApply.promise;
+  }
+
   const applyEpoch = ++trackingMutationEpoch;
+  lastSettledApply = null;
+  const entry: InFlightApply = {
+    epoch: applyEpoch,
+    target,
+    promise: null as unknown as Promise<HeartbeatSyncResult>,
+  };
+  const promise = runApplyHeartbeatTracking(target, applyEpoch).finally(() => {
+    if (inFlightApply === entry) {
+      inFlightApply = null;
+    }
+  });
+  entry.promise = promise;
+  inFlightApply = entry;
+  return promise;
+}
+
+async function runApplyHeartbeatTracking(
+  target: TrackingTarget,
+  applyEpoch: number,
+): Promise<HeartbeatSyncResult> {
   const isStaleApply = () => applyEpoch !== trackingMutationEpoch;
   try {
     await initializeDriverLocationOfflineQueue();
     if (isStaleApply()) {
-      return { status: "idle", message: null, latestUpdate };
+      return resolveSupersededApplyResult(target);
     }
 
     if (reviewLocation() && !target.requireBackground) {
@@ -644,18 +749,25 @@ async function applyHeartbeatTracking(
       };
       emitLocationUpdate(update);
       queueHeartbeat(update, "foreground", { preserveKeyEvent: true });
-      return {
+      const result: HeartbeatSyncResult = {
         status: "active",
         message: "演練模擬 GPS；非實車定位。",
         latestUpdate,
       };
+      lastSettledApply = {
+        epoch: applyEpoch,
+        target,
+        outcome: "result",
+        result,
+      };
+      return result;
     }
 
     const permissionResult = await ensureLocationPermissions(
       target.requireBackground,
     );
     if (isStaleApply()) {
-      return { status: "idle", message: null, latestUpdate };
+      return resolveSupersededApplyResult(target);
     }
     if (permissionResult.status === "permission_denied") {
       resetHeartbeatContext();
@@ -667,10 +779,19 @@ async function applyHeartbeatTracking(
           DRIVER_LOCATION_TASK_NAME,
         ).catch(() => undefined);
       }
+      if (isStaleApply()) {
+        return resolveSupersededApplyResult(target);
+      }
       console.warn(
         "[driver-location-heartbeat] tracking blocked",
         sanitizeLogMessage(permissionResult.reason) ?? permissionResult.reason,
       );
+      lastSettledApply = {
+        epoch: applyEpoch,
+        target,
+        outcome: "result",
+        result: permissionResult,
+      };
       return permissionResult;
     }
 
@@ -710,7 +831,7 @@ async function applyHeartbeatTracking(
     );
     if (isStaleApply()) {
       nextSubscription.remove();
-      return { status: "idle", message: null, latestUpdate };
+      return resolveSupersededApplyResult(target);
     }
     foregroundLocationSubscription = nextSubscription;
 
@@ -718,7 +839,7 @@ async function applyHeartbeatTracking(
       DRIVER_LOCATION_TASK_NAME,
     ).catch(() => false);
     if (isStaleApply()) {
-      return { status: "idle", message: null, latestUpdate };
+      return resolveSupersededApplyResult(target);
     }
 
     if (permissionResult.message === null) {
@@ -731,7 +852,7 @@ async function applyHeartbeatTracking(
             DRIVER_LOCATION_TASK_NAME,
           ).catch(() => undefined);
           if (isStaleApply()) {
-            return { status: "idle", message: null, latestUpdate };
+            return resolveSupersededApplyResult(target);
           }
         }
 
@@ -770,7 +891,7 @@ async function applyHeartbeatTracking(
               DRIVER_LOCATION_TASK_NAME,
             ).catch(() => undefined);
           }
-          return { status: "idle", message: null, latestUpdate };
+          return resolveSupersededApplyResult(target);
         }
         appliedBackgroundCadenceKey = cadenceKey;
       }
@@ -779,14 +900,14 @@ async function applyHeartbeatTracking(
         () => undefined,
       );
       if (isStaleApply()) {
-        return { status: "idle", message: null, latestUpdate };
+        return resolveSupersededApplyResult(target);
       }
       appliedBackgroundCadenceKey = null;
     }
 
-    await seedLatestLocation();
+    await seedLatestLocation(isStaleApply);
     if (isStaleApply()) {
-      return { status: "idle", message: null, latestUpdate };
+      return resolveSupersededApplyResult(target);
     }
     if (targetChanged && latestUpdate) {
       queueHeartbeat(latestUpdate, nextTransportMode, {
@@ -802,22 +923,38 @@ async function applyHeartbeatTracking(
       distanceM: cadence.distanceM,
     });
 
-    return {
+    const result: HeartbeatSyncResult = {
       status: "active",
       message: permissionResult.message,
       latestUpdate,
     };
+    lastSettledApply = {
+      epoch: applyEpoch,
+      target,
+      outcome: "result",
+      result,
+    };
+    return result;
   } catch (error) {
+    if (isStaleApply()) {
+      return resolveSupersededApplyResult(target);
+    }
+    resetHeartbeatContext();
+    const started = await Location.hasStartedLocationUpdatesAsync(
+      DRIVER_LOCATION_TASK_NAME,
+    ).catch(() => false);
+    if (started && !isStaleApply()) {
+      await Location.stopLocationUpdatesAsync(DRIVER_LOCATION_TASK_NAME).catch(
+        () => undefined,
+      );
+    }
     if (!isStaleApply()) {
-      resetHeartbeatContext();
-      const started = await Location.hasStartedLocationUpdatesAsync(
-        DRIVER_LOCATION_TASK_NAME,
-      ).catch(() => false);
-      if (started && !isStaleApply()) {
-        await Location.stopLocationUpdatesAsync(
-          DRIVER_LOCATION_TASK_NAME,
-        ).catch(() => undefined);
-      }
+      lastSettledApply = {
+        epoch: applyEpoch,
+        target,
+        outcome: "error",
+        error,
+      };
     }
     throw error;
   }

@@ -1488,9 +1488,10 @@ export default function TripScreen() {
   const lastTrackedCoordinateRef = useRef<TripCoordinate | null>(null);
   const trackedTripTaskIdRef = useRef<string | null>(null);
   const pendingEndedTaskIdRef = useRef<string | null>(null);
-  const activeTripEndSyncRef = useRef<{ cancelled: () => boolean } | null>(
-    null,
-  );
+  const activeTripEndSyncRef = useRef<{
+    endedTaskId: string | null;
+    cancelled: () => boolean;
+  } | null>(null);
   const [tripEndSyncRetryTick, setTripEndSyncRetryTick] = useState(0);
   const hasActiveTripEndSync = () =>
     activeTripEndSyncRef.current !== null &&
@@ -2103,7 +2104,10 @@ export default function TripScreen() {
       await stopDriverLocationHeartbeat();
       return;
     }
-    const token = { cancelled: options?.cancelled ?? (() => false) };
+    const token = {
+      endedTaskId,
+      cancelled: options?.cancelled ?? (() => false),
+    };
     activeTripEndSyncRef.current = token;
     try {
       const client = getDriverClient();
@@ -2329,6 +2333,9 @@ export default function TripScreen() {
       let ownedMeta: DriverTaskListResponse | null = null;
       let tasks: DriverTaskRecord[] = [];
       let ownedReadError: unknown = null;
+      const heartbeatBeforeList = readActiveDriverHeartbeatSnapshotSync();
+      const trackedTaskIdBeforeList =
+        heartbeatBeforeList.taskId ?? trackedTripTaskIdRef.current;
       try {
         if (typeof clientWithMeta.listDriverTasksWithMeta === "function") {
           const res = await clientWithMeta.listDriverTasksWithMeta();
@@ -2355,17 +2362,37 @@ export default function TripScreen() {
       if (!isCurrentSelection()) return;
 
       if (ownedReadError === null) {
-        const heartbeatSnapshot = readActiveDriverHeartbeatSnapshotSync();
-        const activeTrackedId =
-          heartbeatSnapshot.taskId ?? trackedTripTaskIdRef.current;
-        if (activeTrackedId) {
+        const heartbeatAfterList = readActiveDriverHeartbeatSnapshotSync();
+        const heartbeatUnchangedDuringList =
+          heartbeatBeforeList.taskId === heartbeatAfterList.taskId &&
+          (heartbeatBeforeList.mutationEpoch === null ||
+            heartbeatAfterList.mutationEpoch === null ||
+            heartbeatBeforeList.mutationEpoch ===
+              heartbeatAfterList.mutationEpoch);
+
+        if (
+          pendingEndedTaskIdRef.current !== null &&
+          tasks.some(
+            (task) =>
+              task.taskId === pendingEndedTaskIdRef.current &&
+              HEARTBEAT_TRACKED_TASK_STATUSES.has(task.status),
+          )
+        ) {
+          pendingEndedTaskIdRef.current = null;
+        }
+
+        if (heartbeatUnchangedDuringList && trackedTaskIdBeforeList) {
           const stillTracked = tasks.some(
             (task) =>
-              task.taskId === activeTrackedId &&
+              task.taskId === trackedTaskIdBeforeList &&
               HEARTBEAT_TRACKED_TASK_STATUSES.has(task.status),
           );
-          if (!stillTracked) {
-            pendingEndedTaskIdRef.current = activeTrackedId;
+          if (stillTracked) {
+            if (pendingEndedTaskIdRef.current === trackedTaskIdBeforeList) {
+              pendingEndedTaskIdRef.current = null;
+            }
+          } else {
+            pendingEndedTaskIdRef.current = trackedTaskIdBeforeList;
           }
         }
       }
@@ -2958,7 +2985,13 @@ export default function TripScreen() {
       if (endedTaskId) {
         pendingEndedTaskIdRef.current = endedTaskId;
       }
-      if (endedTaskId || (identityReady && !loading)) {
+      if (
+        (endedTaskId || (identityReady && !loading)) &&
+        !(
+          hasActiveTripEndSync() &&
+          activeTripEndSyncRef.current?.endedTaskId === endedTaskId
+        )
+      ) {
         void syncTrackingAfterTripEnd({
           endedTaskId,
           allowTransitionFromTask: endedTaskId !== null,
@@ -3222,7 +3255,7 @@ export default function TripScreen() {
       }
       if (replayedTask.status === "completed") {
         pendingEndedTaskIdRef.current = replayedTask.taskId;
-        await syncTrackingAfterTripEnd({
+        void syncTrackingAfterTripEnd({
           endedTaskId: replayedTask.taskId,
           allowTransitionFromTask: true,
         });
@@ -3606,11 +3639,10 @@ export default function TripScreen() {
 
       if (action === "complete" && !completionProofPending) {
         pendingEndedTaskIdRef.current = actionTaskId;
-        await syncTrackingAfterTripEnd({
+        void syncTrackingAfterTripEnd({
           endedTaskId: actionTaskId,
           allowTransitionFromTask: true,
         });
-        if (!isCurrentTask()) return;
         clearDurationTicker();
         setLocationTrackingState("idle");
         setLocationTrackingMessage(null);

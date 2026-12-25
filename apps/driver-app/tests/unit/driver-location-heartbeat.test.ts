@@ -788,3 +788,163 @@ describe("F3a logout and session clear integration", () => {
     expect(osUpdatesRunning).toBe(false);
   });
 });
+
+describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it("coalesces concurrent calls for the exact same task while waiting on GPS fix", async () => {
+    const gpsGate = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate.promise);
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-g1-same",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+
+    const firstPromise = heartbeat.syncDriverLocationHeartbeat(task);
+    await flushHeartbeatQueue();
+    const secondPromise = heartbeat.syncDriverLocationHeartbeat(task);
+    await flushHeartbeatQueue();
+
+    gpsGate.resolve(createLocation(1_000));
+    const [firstResult, secondResult] = await Promise.all([
+      firstPromise,
+      secondPromise,
+    ]);
+
+    expect(firstResult.status).toBe("active");
+    expect(secondResult.status).toBe("active");
+    expect(watchPositionAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-g1-same");
+  });
+
+  it("resolves earlier call to superseding result when the same task updates status", async () => {
+    const firstPermGate = deferred<{ granted: boolean }>();
+    requestForegroundPermissionsAsync.mockImplementationOnce(
+      () => firstPermGate.promise,
+    );
+    getForegroundPermissionsAsync
+      .mockResolvedValueOnce({ granted: false })
+      .mockResolvedValue({ granted: true });
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const accepted = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "task-g1-status",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    });
+    await flushHeartbeatQueue();
+
+    const onTrip = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "task-g1-status",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+    firstPermGate.resolve({ granted: true });
+
+    const [acceptedResult, onTripResult] = await Promise.all([
+      accepted,
+      onTrip,
+    ]);
+
+    expect(onTripResult.status).toBe("active");
+    expect(acceptedResult.status).toBe("active");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-g1-status");
+  });
+
+  it("returns BACKGROUND_LOCATION_REQUIRED to both concurrent online_available callers", async () => {
+    const bgPermGate = deferred<{ granted: boolean }>();
+    getBackgroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestBackgroundPermissionsAsync.mockImplementationOnce(
+      () => bgPermGate.promise,
+    );
+
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const first = heartbeat.syncDriverOnlineAvailableHeartbeat();
+    await flushHeartbeatQueue();
+    const second = heartbeat.syncDriverOnlineAvailableHeartbeat();
+    await flushHeartbeatQueue();
+
+    bgPermGate.resolve({ granted: false });
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(firstResult.status).toBe("permission_denied");
+    expect(firstResult.reason).toBe("BACKGROUND_LOCATION_REQUIRED");
+    expect(secondResult.status).toBe("permission_denied");
+    expect(secondResult.reason).toBe("BACKGROUND_LOCATION_REQUIRED");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+  });
+
+  it("keeps earlier call idle and does not mutate new state when superseded by stop, another task, or online_available", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+    // 1. Superseded by stopDriverLocationHeartbeat()
+    const gpsGate1 = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate1.promise);
+    const t1BeforeStop = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+    await heartbeat.stopDriverLocationHeartbeat();
+    gpsGate1.resolve(createLocation(1_000));
+    expect((await t1BeforeStop).status).toBe("idle");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
+
+    // 2. Superseded by a different task T2
+    const gpsGate2 = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate2.promise);
+    const t1BeforeT2 = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+    const t2Result = await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    });
+    gpsGate2.resolve(createLocation(2_000));
+    expect(t2Result.status).toBe("active");
+    expect((await t1BeforeT2).status).toBe("idle");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("assigned");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("T2");
+
+    // 3. Superseded by syncDriverOnlineAvailableHeartbeat()
+    const gpsGate3 = deferred<MockLocationObject | null>();
+    getCurrentPositionAsync.mockImplementationOnce(() => gpsGate3.promise);
+    const t2BeforeAvail = heartbeat.syncDriverLocationHeartbeat({
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    });
+    await flushHeartbeatQueue();
+    const availResult = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    gpsGate3.resolve(createLocation(3_000));
+    expect(availResult.status).toBe("active");
+    expect((await t2BeforeAvail).status).toBe("idle");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("available");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBeNull();
+  });
+});
