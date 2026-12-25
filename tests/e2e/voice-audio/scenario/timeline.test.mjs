@@ -117,6 +117,10 @@ for (const [caseId, ...turns] of [
   ["VA-B02", "utt_b02_01", "utt_b02_02"],
   ["VA-B04", "utt_b04_01", "utt_b04_02"],
   ["VA-L01", "utt_l01_01", "utt_l01_02", "utt_l01_03"],
+  ["VA-L05", "utt_l05_01", "utt_l05_02", "utt_l05_03", "utt_l05_04"],
+  ["VA-L06", "utt_l06_01", "utt_l06_02"],
+  ["VA-L07", "utt_l07_01"],
+  ["VA-L08", "utt_l08_01", "utt_l08_02"],
   ["VA-C02", "utt_c02_01", "utt_c02_02"],
   ["VA-C03", "utt_c03_01", "utt_c03_02"],
   ["VA-C04", "utt_c04_01"],
@@ -153,6 +157,31 @@ test("VA-B03 keeps its covered turns but stays blocked on the unscripted negativ
     manifestAudio("VA-B03", "utt_b03_02"),
   ]);
 });
+
+// Recognisers wrote these turns down as other words, so no clip is registered.
+for (const [caseId, gaps, ...turns] of [
+  ["VA-L02", { utt_l02_01: 1 }, "utt_l02_02", "utt_l02_03"],
+  ["VA-L03", { utt_l03_02: 3 }, "utt_l03_01"],
+  ["VA-L04", { utt_l04_01: 1, utt_l04_02: 3, utt_l04_03: 5 }],
+  ["VA-L09", { utt_l09_01: 1, utt_l09_02: 2 }, "utt_l09_03"],
+]) {
+  test(`${caseId} stays blocked on the turns that were not heard correctly`, () => {
+    const plan = compileCase(caseId, realPlaybackIndex);
+    assert.equal(plan.readiness, "blocked");
+    assert.deepEqual(
+      plan.gaps,
+      Object.entries(gaps).map(([turn_id, step]) => ({
+        step,
+        turn_id,
+        reason: "no_playback_asset_for_case_turn",
+      })),
+    );
+    assert.deepEqual(
+      plannedAudio(plan),
+      turns.map((turnId) => manifestAudio(caseId, turnId)),
+    );
+  });
+}
 
 test("a case without corpus speech reports every caller turn as a real gap", () => {
   const plan = compileCase("VA-B05", realPlaybackIndex);
