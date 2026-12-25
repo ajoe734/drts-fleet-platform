@@ -1480,7 +1480,7 @@ test("airport both ways and Travel single and group on one shared dev version", 
   await save();
   let journey: Journey | null = null;
   try {
-    const client = clientFromEnvironment(guard);
+    const client = clientFromEnvironment(guard, "journey");
     const tenantId = required("NONCORE_TENANT_ID");
     const leadMinutes = Number(required("NONCORE_LEAD_MINUTES"));
     const runId = `${required("NONCORE_RUN_ID")}-${randomUUID().slice(0, 8)}`;

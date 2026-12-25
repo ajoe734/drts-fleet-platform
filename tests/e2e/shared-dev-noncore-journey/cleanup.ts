@@ -333,7 +333,10 @@ export async function runCleanup(
   return result();
 }
 
-export function clientFromEnvironment(secrets: SecretGuard): SharedDevClient {
+export function clientFromEnvironment(
+  secrets: SecretGuard,
+  purpose: "journey" | "cleanup",
+): SharedDevClient {
   const missing: string[] = [];
   const env = (name: string) => {
     const value = process.env[name]?.trim() ?? "";
@@ -349,7 +352,7 @@ export function clientFromEnvironment(secrets: SecretGuard): SharedDevClient {
   };
   const origins = values("ORIGIN");
   const tokens = values("ID_TOKEN");
-  const runtimeSha = env("EXPECTED_RUNTIME_SHA");
+  const runtimeSha = purpose === "journey" ? env("EXPECTED_RUNTIME_SHA") : null;
   demand(missing.length === 0, "ENVIRONMENT_MISSING", { missing });
   return new SharedDevClient(origins, runtimeSha, tokens, { secrets });
 }
@@ -363,7 +366,10 @@ async function main() {
   if (ledger) {
     registerLedgerSecrets(guard, ledger.state);
     try {
-      receipt = await runCleanup(clientFromEnvironment(guard), ledger);
+      receipt = await runCleanup(
+        clientFromEnvironment(guard, "cleanup"),
+        ledger,
+      );
     } catch (error) {
       const stop = error instanceof JourneyStop ? error.code : "UNEXPECTED";
       receipt = {

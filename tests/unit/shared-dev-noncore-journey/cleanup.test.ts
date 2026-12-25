@@ -1,0 +1,519 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  emptyLedger,
+  LedgerStore,
+  runCleanup,
+  type Ledger,
+} from "../../e2e/shared-dev-noncore-journey/cleanup";
+import { SecretGuard } from "../../e2e/shared-dev-noncore-journey/evidence";
+import {
+  SharedDevClient,
+  type Data,
+} from "../../e2e/shared-dev-noncore-journey/supply";
+
+const TENANT = "10000000-0000-0000-0000-000000000201";
+const site = (role: string) => `https://${role}.fake.run.app`;
+const ROLES = ["api", "admin", "ops", "partner", "tenant"] as const;
+const perRole = (value: (role: string) => string) =>
+  Object.fromEntries(ROLES.map((role) => [role, value(role)])) as Record<
+    (typeof ROLES)[number],
+    string
+  >;
+
+type Answer = { status?: number; data?: unknown; code?: string };
+type Handler = (call: { body: Data; bearer: string }) => Answer | undefined;
+
+/** State one finished journey leaves on the API, plus per-route faults. */
+class LeftBehind {
+  sha = "a".repeat(40);
+  active = new Set([
+    "admin-token",
+    "ops-token",
+    "tenant-token",
+    "device-token",
+  ]);
+  keys = [
+    { keyId: "key-fleet", slug: "sim-fleet", status: "active" },
+    { keyId: "key-travel", slug: "sim-travel", status: "active" },
+  ];
+  entries = [
+    { entrySlug: "sim-fleet", status: "active", activeFlag: true },
+    { entrySlug: "sim-travel", status: "active", activeFlag: true },
+  ];
+  orders: Data[] = [
+    {
+      orderId: "order-done",
+      partnerEntrySlug: "sim-travel",
+      status: "completed",
+    },
+    {
+      orderId: "order-open",
+      partnerEntrySlug: "sim-travel",
+      status: "created",
+    },
+  ];
+  calls: string[] = [];
+  faults: Record<string, Handler> = {};
+
+  readonly fetcher = (async (input: URL, init: RequestInit) => {
+    const headers = init.headers as Record<string, string>;
+    const key = `${init.method} ${input.pathname}`;
+    this.calls.push(key);
+    const call = {
+      body: init.body ? (JSON.parse(String(init.body)) as Data) : {},
+      bearer: (headers.Authorization ?? "").replace("Bearer ", ""),
+    };
+    const answer = this.faults[key]?.(call) ??
+      this.answer(key, call) ?? { status: 404, code: "FAKE_ROUTE_MISSING" };
+    return new Response(
+      JSON.stringify(
+        answer.code
+          ? { error: { code: answer.code } }
+          : { data: answer.data ?? {} },
+      ),
+      {
+        status: answer.status ?? (init.method === "POST" ? 201 : 200),
+        headers: { "x-drts-candidate-sha": this.sha },
+      },
+    );
+  }) as unknown as typeof fetch;
+
+  private answer(
+    key: string,
+    { body, bearer }: { body: Data; bearer: string },
+  ): Answer | undefined {
+    let m: RegExpMatchArray | null;
+    if (key === "GET /api/auth/session")
+      return this.active.has(bearer)
+        ? { data: { active: true, identity: identityOf(bearer) } }
+        : { status: 401, code: "SESSION_REVOKED" };
+    if (key === "POST /control-plane-proxy/auth/token") {
+      this.active.add("admin-token-2");
+      return { data: { token: "admin-token-2" } };
+    }
+    if (key === "POST /api/auth/sessions/revoke") {
+      this.active.delete(bearer);
+      return {};
+    }
+    if (key === "POST /api/auth/driver/device/revoke") {
+      this.active.delete(bearer);
+      return {};
+    }
+    if (key === "POST /api/auth/driver/device/invite/revoke") return {};
+    if (/work-state$/.test(key)) return {};
+    if (key === "POST /api/identity/step-up-proofs")
+      return {
+        data: {
+          required: true,
+          actionId: body.path.endsWith("/revoke")
+            ? "platform:partner-credentials:revoke"
+            : "platform:partner-entries:deactivate",
+          stepUpReference: "fake-step-up",
+        },
+      };
+    if (key === "GET /api/platform-admin/partner-entries")
+      return { data: { items: this.entries } };
+    if ((m = key.match(/^GET .*partner-entries\/([^/]+)\/credentials$/)))
+      return { data: { items: this.keys.filter((k) => k.slug === m![1]) } };
+    if ((m = key.match(/credentials\/([^/]+)\/revoke$/))) {
+      this.keys.find((k) => k.keyId === m![1])!.status = "revoked";
+      return {};
+    }
+    if ((m = key.match(/partner-entries\/([^/]+)\/deactivate$/))) {
+      Object.assign(this.entries.find((e) => e.entrySlug === m![1])!, {
+        status: "inactive",
+        activeFlag: false,
+      });
+      return {};
+    }
+    if (key === "POST /api/partner/ingress/handoff")
+      return {
+        data: {
+          accessToken: "rider-token",
+          identity: {
+            realm: "partner",
+            actorType: "referral_passenger",
+            tenantId: TENANT,
+            partnerEntrySlug: body.entrySlug,
+          },
+        },
+      };
+    if (key === "GET /api/partner/bookings")
+      return {
+        data: {
+          items: this.orders,
+          pagination: { totalPages: 1, totalItems: this.orders.length },
+        },
+      };
+    if (
+      (m = key.match(/orders\/([^/]+?)(\/cancel|\/resolve-exception-hold)?$/))
+    ) {
+      const order = this.orders.find((item) => item.orderId === m![1])!;
+      if (m[2]) order.status = "cancelled";
+      return { data: order };
+    }
+    return undefined;
+  }
+}
+const identityOf = (bearer: string) => ({
+  sessionId: `${bearer}-id`,
+  ...(bearer.startsWith("admin")
+    ? { realm: "platform", actorType: "platform_admin" }
+    : {}),
+});
+
+const ledger = (change: (state: Ledger) => void = () => undefined) => {
+  const state = emptyLedger("sim-run", TENANT);
+  state.sessions = (["admin", "ops", "tenant"] as const).map((role) => ({
+    role,
+    token: `${role}-token`,
+    sessionId: `${role}-token-id`,
+  }));
+  state.entries = [
+    {
+      entrySlug: "sim-fleet",
+      kind: "fleet",
+      keyId: "key-fleet",
+      apiKey: "fake-api-key-fleet",
+      partnerUserRefs: [],
+    },
+    {
+      entrySlug: "sim-travel",
+      kind: "travel",
+      keyId: "key-travel",
+      apiKey: "fake-api-key-travel",
+      partnerUserRefs: ["SIM-rider"],
+    },
+  ];
+  state.drivers = [{ driverId: "driver-one" }];
+  state.devices = [
+    {
+      driverId: "driver-one",
+      deviceId: "device-one",
+      activationToken: "fake-activation",
+      bindingId: "binding-one",
+      token: "device-token",
+    },
+  ];
+  state.orders = [
+    { orderId: "order-done", bookingId: "b1", entrySlug: "sim-travel" },
+  ];
+  change(state);
+  return new LedgerStore(state, null);
+};
+const clean = async (
+  left: LeftBehind,
+  store = ledger(),
+  options: Parameters<typeof runCleanup>[2] = {},
+) => {
+  const client = new SharedDevClient(
+    perRole(site),
+    null,
+    perRole((r) => `id-${r}`),
+    {
+      secrets: new SecretGuard(() => undefined),
+      fetcher: left.fetcher,
+    },
+  );
+  const receipt = await runCleanup(client, store, options);
+  return {
+    receipt,
+    problems: receipt.steps.filter((step) => step.code),
+    result: (step: string, ref: string) =>
+      receipt.steps.find((item) => item.step === step && item.ref === ref)
+        ?.result,
+  };
+};
+
+describe("complete cleanup", () => {
+  it("ends every order, key, entry, device and session and reads each back", async () => {
+    const left = new LeftBehind();
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(left.orders.map((item) => item.status)).toEqual([
+      "completed",
+      "cancelled",
+    ]);
+    expect(result("order-terminal", "order-done")).toBe("already_done");
+    // Known only to the API: the page never returned this order's id.
+    expect(result("order-terminal", "order-open")).toBe("done");
+    expect(left.keys.every((key) => key.status === "revoked")).toBe(true);
+    expect(left.entries.every((entry) => !entry.activeFlag)).toBe(true);
+    expect([...left.active]).toEqual([]);
+    // Admin is needed by all other steps, so it goes last.
+    expect(receipt.steps.at(-1)).toEqual({
+      step: "session-revoked",
+      ref: "admin",
+      result: "done",
+    });
+  });
+
+  it("changes nothing the second time", async () => {
+    const left = new LeftBehind();
+    const store = ledger();
+    await clean(left, store);
+    left.active.add("admin-token").add("ops-token");
+    const { receipt } = await clean(left, store);
+    expect(receipt.result).toBe("clean");
+    expect(
+      receipt.steps.filter(
+        ({ step, result }) =>
+          !["session-revoked", "driver-offline"].includes(step) &&
+          result !== "already_done",
+      ),
+    ).toEqual([]);
+  });
+
+  it("has nothing to do when the run stopped before its first session", async () => {
+    const left = new LeftBehind();
+    const { receipt } = await clean(
+      left,
+      new LedgerStore(emptyLedger("sim-run", TENANT), null),
+    );
+    expect(receipt).toEqual({ result: "clean", steps: [] });
+    expect(left.calls).toEqual([]);
+  });
+
+  it("signs in again when the journey's Admin session has ended", async () => {
+    const left = new LeftBehind();
+    left.active.delete("admin-token");
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(result("session-ready", "admin")).toBe("done");
+    expect(left.active.size).toBe(0);
+  });
+
+  it("revokes an invitation no device has used", async () => {
+    const left = new LeftBehind();
+    const { receipt } = await clean(
+      left,
+      ledger((state) => {
+        state.devices[0]!.token = null;
+        state.devices[0]!.bindingId = null;
+      }),
+    );
+    expect(receipt.result).toBe("clean");
+    expect(left.calls).toContain("POST /api/auth/driver/device/invite/revoke");
+    expect(left.calls).not.toContain("POST /api/auth/driver/device/revoke");
+  });
+
+  it("accepts an entry whose creation never arrived", async () => {
+    const left = new LeftBehind();
+    left.entries = left.entries.filter((e) => e.entrySlug !== "sim-fleet");
+    const { receipt, result } = await clean(left);
+    expect(receipt.result).toBe("clean");
+    expect(result("entry-deactivated", "sim-fleet")).toBe("absent");
+  });
+
+  it("revokes a key whose issue answer was lost", async () => {
+    const left = new LeftBehind();
+    left.keys.push({ keyId: "key-lost", slug: "sim-fleet", status: "active" });
+    await clean(left);
+    expect(left.keys.at(-1)!.status).toBe("revoked");
+  });
+
+  it("cancels an order in exception hold through its own route", async () => {
+    const left = new LeftBehind();
+    left.orders[1]!.status = "exception_hold";
+    expect((await clean(left)).receipt.result).toBe("clean");
+    expect(left.calls).toContain(
+      "POST /api/orders/order-open/resolve-exception-hold",
+    );
+  });
+});
+
+describe("failed cleanup", () => {
+  const revoke =
+    "POST /api/platform-admin/partner-entries/sim-fleet/credentials/key-fleet/revoke";
+
+  it("is incomplete, names the step and still does all the others", async () => {
+    const left = new LeftBehind();
+    left.faults[revoke] = () => ({ status: 503, code: "UNAVAILABLE" });
+    const { receipt, problems } = await clean(left);
+    expect(receipt.result).toBe("incomplete");
+    expect(problems).toEqual([
+      {
+        step: "credentials-revoked",
+        ref: "sim-fleet",
+        result: "failed",
+        code: "UNAVAILABLE",
+      },
+    ]);
+    expect(left.calls.filter((call) => call === revoke)).toHaveLength(2);
+    expect(left.keys[1]!.status).toBe("revoked");
+    expect(left.entries.every((entry) => !entry.activeFlag)).toBe(true);
+    expect([...left.active]).toEqual([]);
+  });
+
+  it("repeats a step once after a server or network fault", async () => {
+    for (const fault of [
+      (): Answer => ({ status: 502, code: "BAD_GATEWAY" }),
+      (): Answer => {
+        throw new TypeError("fetch failed");
+      },
+    ]) {
+      const left = new LeftBehind();
+      left.faults[revoke] = () => {
+        delete left.faults[revoke];
+        return fault();
+      };
+      expect((await clean(left)).receipt.result).toBe("clean");
+    }
+  });
+
+  it("does not repeat a refusal", async () => {
+    const left = new LeftBehind();
+    const cancel = "POST /api/orders/order-open/cancel";
+    left.faults[cancel] = () => ({ status: 409, code: "ORDER_NOT_CANCELABLE" });
+    const { receipt, problems } = await clean(left);
+    expect(receipt.result).toBe("incomplete");
+    expect(problems).toEqual([
+      {
+        step: "order-terminal",
+        ref: "order-open",
+        result: "failed",
+        code: "ORDER_NOT_CANCELABLE",
+      },
+    ]);
+    expect(left.calls.filter((call) => call === cancel)).toHaveLength(1);
+  });
+
+  it.each([
+    [revoke, "CLEANUP_CREDENTIAL_STILL_ACTIVE"],
+    [
+      "POST /api/platform-admin/partner-entries/sim-fleet/deactivate",
+      "CLEANUP_ENTRY_STILL_ACTIVE",
+    ],
+    ["POST /api/orders/order-open/cancel", "CLEANUP_ORDER_STILL_OPEN"],
+    ["POST /api/auth/driver/device/revoke", "CLEANUP_DEVICE_STILL_ACTIVE"],
+  ])(
+    "does not believe an accepted %s without its effect",
+    async (key, code) => {
+      const left = new LeftBehind();
+      left.faults[key] = () => ({ data: {} });
+      const { receipt, problems } = await clean(left);
+      expect(receipt.result).toBe("incomplete");
+      expect(problems.map((step) => step.code)).toEqual([code]);
+    },
+  );
+
+  it("does not believe a session that stays active", async () => {
+    const left = new LeftBehind();
+    left.faults["POST /api/auth/sessions/revoke"] = () => ({ data: {} });
+    const { problems } = await clean(left);
+    expect(problems.map(({ ref, code }) => `${ref} ${code}`)).toEqual(
+      ["tenant", "ops", "admin"].map(
+        (role) => `${role} CLEANUP_SESSION_STILL_ACTIVE`,
+      ),
+    );
+  });
+
+  it("never cancels an order of another entry", async () => {
+    const left = new LeftBehind();
+    left.orders[1]!.partnerEntrySlug = "somebody-else";
+    const { problems } = await clean(left);
+    expect(problems.map((step) => step.code)).toEqual([
+      "CLEANUP_ORDER_NOT_OWN",
+    ]);
+    expect(left.orders[1]!.status).toBe("created");
+    expect(left.calls.some((call) => call.endsWith("order-open/cancel"))).toBe(
+      false,
+    );
+  });
+
+  it("reports the steps its time budget left out", async () => {
+    let clock = 0;
+    const left = new LeftBehind();
+    const { receipt, problems } = await clean(left, ledger(), {
+      budgetMs: 5,
+      now: () => (clock += 1),
+    });
+    expect(receipt.result).toBe("incomplete");
+    expect(problems.length).toBeGreaterThan(0);
+    for (const step of problems)
+      expect(step).toMatchObject({ result: "not_run", code: "CLEANUP_BUDGET" });
+  });
+
+  it("still revokes everything after another version was deployed", async () => {
+    const left = new LeftBehind();
+    left.sha = "b".repeat(40);
+    expect((await clean(left)).receipt.result).toBe("clean");
+    expect(left.active.size).toBe(0);
+  });
+});
+
+describe("private ledger and command", () => {
+  let directory: string;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "noncore-cleanup-"));
+  });
+  afterEach(() => rm(directory, { recursive: true }));
+
+  it("is on disk before the next request, readable by its owner only", async () => {
+    const path = join(directory, "private", "ledger.json");
+    expect(await LedgerStore.load(path)).toBeNull();
+    const store = new LedgerStore(emptyLedger("sim-run", TENANT), path);
+    await store.update((state) => {
+      state.sessions.push({
+        role: "ops",
+        token: "fake-token",
+        sessionId: null,
+      });
+    });
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect((await LedgerStore.load(path))!.state).toEqual(store.state);
+    await writeFile(path, JSON.stringify({ schema: "other" }));
+    await expect(LedgerStore.load(path)).rejects.toThrow("LEDGER_UNREADABLE");
+  });
+
+  const command = (env: Record<string, string>) =>
+    spawnSync(
+      resolve("node_modules/.bin/tsx"),
+      [resolve("tests/e2e/shared-dev-noncore-journey/cleanup.ts")],
+      {
+        cwd: directory,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: { PATH: process.env.PATH!, HOME: directory, ...env },
+      },
+    );
+  const written = async () =>
+    JSON.parse(
+      await readFile(
+        join(directory, ".artifacts/shared-dev-noncore-journey/cleanup.json"),
+        "utf8",
+      ),
+    );
+
+  it("succeeds without a ledger and fails when it cannot work through one", async () => {
+    const path = join(directory, "ledger.json");
+    expect(command({ NONCORE_LEDGER_PATH: path }).status).toBe(0);
+    expect(await written()).toEqual({ result: "clean", steps: [] });
+
+    await ledger().update(() => undefined);
+    await writeFile(path, JSON.stringify(ledger().state));
+    const failed = command({ NONCORE_LEDGER_PATH: path });
+    expect(failed.status).toBe(1);
+    expect(await written()).toEqual({
+      result: "incomplete",
+      steps: [
+        {
+          step: "cleanup",
+          ref: "run",
+          result: "failed",
+          code: "ENVIRONMENT_MISSING",
+        },
+      ],
+    });
+    // Only add-mask commands may carry a credential.
+    const output = `${failed.stdout}${failed.stderr}`
+      .split("\n")
+      .filter((line) => !line.startsWith("::add-mask::"))
+      .join("\n");
+    expect(output).not.toMatch(/fake-api-key|-token\b|fake-activation/);
+  }, 120_000);
+});

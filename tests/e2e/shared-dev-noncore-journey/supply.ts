@@ -63,7 +63,8 @@ export class SharedDevClient {
 
   constructor(
     readonly origins: Origins,
-    readonly runtimeSha: string,
+    /** null only for cleanup: it must also work after an unexpected deploy. */
+    readonly runtimeSha: string | null,
     private readonly invocation: Record<ServiceRole, string>,
     ports: {
       secrets: SecretGuard;
@@ -72,7 +73,10 @@ export class SharedDevClient {
       sleep?: (ms: number) => Promise<void>;
     },
   ) {
-    demand(/^[a-f0-9]{40}$/.test(runtimeSha), "FULL_RUNTIME_SHA_REQUIRED");
+    demand(
+      runtimeSha === null || /^[a-f0-9]{40}$/.test(runtimeSha),
+      "FULL_RUNTIME_SHA_REQUIRED",
+    );
     for (const value of Object.values(origins)) origin(value);
     this.secrets = ports.secrets;
     for (const value of Object.values(invocation)) this.secrets.add(value);
@@ -99,7 +103,7 @@ export class SharedDevClient {
 
   /** A page or API answer from another version ends the run. */
   requireRuntime(sha: string | null | undefined, stage: string) {
-    if (sha === this.runtimeSha) return;
+    if (this.runtimeSha === null || sha === this.runtimeSha) return;
     throw new JourneyStop(sha ? "RUNTIME_SHA_CHANGED" : "RUNTIME_SHA_MISSING", {
       stage,
     });

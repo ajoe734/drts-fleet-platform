@@ -1,0 +1,941 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { parsePartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
+import { assertSafeOperationalDriverContactFixture } from "../../e2e/operational-document-upload";
+import {
+  emptyLedger,
+  LedgerStore,
+  runCleanup,
+} from "../../e2e/shared-dev-noncore-journey/cleanup";
+import {
+  finalize,
+  GROUP_SHAPE,
+  JourneyStop,
+  registerLedgerSecrets,
+  SecretGuard,
+  type RuntimeSnapshot,
+} from "../../e2e/shared-dev-noncore-journey/evidence";
+import {
+  allocationsOf,
+  buildGroupPlan,
+  DriverDevice,
+  openSession,
+  requirePrerequisites,
+  routeOf,
+  runTravelGroup,
+  SharedDevClient,
+  SupplyBuilder,
+  type Data,
+  type Origins,
+} from "../../e2e/shared-dev-noncore-journey/supply";
+
+const SHA = "a".repeat(40);
+const OTHER_SHA = "b".repeat(40);
+const TENANT = "10000000-0000-0000-0000-000000000201";
+const ORIGINS: Origins = {
+  api: "https://api.fake.run.app",
+  admin: "https://admin.fake.run.app",
+  ops: "https://ops.fake.run.app",
+  partner: "https://partner.fake.run.app",
+  tenant: "https://tenant.fake.run.app",
+};
+const ID_TOKENS = {
+  api: "fake-id-token-api",
+  admin: "fake-id-token-admin",
+  ops: "fake-id-token-ops",
+  partner: "fake-id-token-partner",
+  tenant: "fake-id-token-tenant",
+};
+const TAIPEI = { lat: 25.0375, lng: 121.5637 };
+const AIRPORT = { lat: 25.0797, lng: 121.2342 };
+
+type Reply = { status?: number; data?: unknown; error?: string; raw?: Buffer };
+type Call = { role: string; method: string; path: string; headers: Data };
+
+/**
+ * A real HTTP server that keeps the state of the few API routes this run
+ * uses. Answers are snake_case, as the deployed API writes them.
+ */
+class FakeSharedDev {
+  sha = SHA;
+  calls: Call[] = [];
+  products: Data[] = [
+    "credit_card_airport_transfer",
+    "travel_agency_transfer",
+  ].map((serviceProductType) => ({
+    serviceProductId: `service-product-${serviceProductType}`,
+    serviceProductType,
+    active: true,
+  }));
+  areas: Data[] = [
+    {
+      areaCode: "SIM-TPE",
+      version: 3,
+      status: "active",
+      serviceProductTypes: ["credit_card_airport_transfer"],
+      metadata: { airportIataCode: "TPE" },
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+      effectiveUntil: null,
+    },
+  ];
+  mapMode = "google";
+  serviceable = true;
+  approvalCreatesAffiliation = false;
+  failDispatchAt = 0;
+  hangOn: string | null = null;
+  readonly entries: Data[] = [];
+  readonly credentials: Data[] = [];
+  readonly sessions = new Map<string, Data>();
+  readonly submissions = new Map<string, Data>();
+  readonly affiliations: Data[] = [];
+  readonly orders = new Map<string, Data>();
+  readonly devices: Data[] = [];
+  readonly workStates = new Map<string, string>();
+  readonly driverBodies: Data[] = [];
+  private dispatches = 0;
+  private server: Server | null = null;
+  private readonly files = new Map<string, Buffer>();
+
+  async start() {
+    this.server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const path = request.url!;
+        if (this.hangOn && path.includes(this.hangOn)) return;
+        const role = String(request.headers["x-fake-role"]);
+        const method = request.method!;
+        this.calls.push({ role, method, path, headers: request.headers });
+        const reply = this.answer(role, method, path, request.headers, body);
+        const snake = (value: unknown): unknown =>
+          Array.isArray(value)
+            ? value.map(snake)
+            : value && typeof value === "object"
+              ? Object.fromEntries(
+                  Object.entries(value).map(([key, item]) => [
+                    key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
+                    snake(item),
+                  ]),
+                )
+              : value;
+        response.writeHead(
+          reply.status ?? (reply.error ? 409 : method === "POST" ? 201 : 200),
+          { "x-drts-candidate-sha": this.sha },
+        );
+        response.end(
+          reply.raw ??
+            JSON.stringify(
+              reply.error
+                ? { error: { code: reply.error, message: "fake refusal" } }
+                : { data: snake(reply.data ?? {}) },
+            ),
+        );
+      });
+    });
+    await new Promise<void>((resolve) =>
+      this.server!.listen(0, "127.0.0.1", resolve),
+    );
+  }
+
+  async stop() {
+    this.server?.closeAllConnections();
+    await new Promise((resolve) => this.server?.close(resolve));
+  }
+
+  readonly fetcher = ((input: URL, init: RequestInit) => {
+    const role = Object.entries(ORIGINS).find(
+      ([, value]) => value === input.origin,
+    )![0];
+    const { port } = this.server!.address() as AddressInfo;
+    return fetch(`http://127.0.0.1:${port}${input.pathname}${input.search}`, {
+      ...init,
+      headers: {
+        ...(init.headers as Record<string, string>),
+        "x-fake-role": role,
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  private issue(identity: Data): Data {
+    const token = `fake-session-${randomUUID()}`;
+    this.sessions.set(token, {
+      active: true,
+      identity: { ...identity, sessionId: `session-${randomUUID()}` },
+    });
+    return { token, accessToken: token };
+  }
+
+  private answer(
+    role: string,
+    method: string,
+    url: string,
+    headers: Data,
+    bytes: Buffer,
+  ): Reply {
+    const path = url.split("?")[0]!;
+    const body = (() => {
+      try {
+        return JSON.parse(bytes.toString() || "{}") as Data;
+      } catch {
+        return {};
+      }
+    })();
+    const bearer = String(headers.authorization ?? "").replace("Bearer ", "");
+    const session = this.sessions.get(bearer);
+    const on = (verb: string, pattern: RegExp) =>
+      method === verb ? path.match(pattern) : null;
+    let m: RegExpMatchArray | null;
+
+    if (on("POST", /^\/control-plane-proxy\/auth\/token$/))
+      return {
+        data: this.issue(
+          role === "admin"
+            ? { realm: "platform", actorType: "platform_admin" }
+            : { realm: "ops", actorType: "ops_user" },
+        ),
+      };
+    if (
+      (m = on("POST", /^\/control-plane-proxy\/orders\/([^/]+)\/dispatch$/))
+    ) {
+      this.dispatches += 1;
+      if (this.dispatches === this.failDispatchAt)
+        return { error: "NO_ELIGIBLE_SUPPLY" };
+      this.orders.get(m[1]!)!.status = "assigned";
+      return { data: { dispatchJobId: `job-${m[1]}` } };
+    }
+    if (on("POST", /^\/api\/auth\/token$/))
+      return {
+        data: this.issue({
+          realm: "tenant",
+          actorType: headers["x-actor-type"],
+          tenantId: headers["x-tenant-id"],
+        }),
+      };
+    if (on("GET", /^\/api\/auth\/session$/))
+      return session?.active
+        ? { data: session }
+        : { status: 401, error: "SESSION_REVOKED" };
+    if (on("POST", /^\/api\/auth\/sessions\/revoke$/)) {
+      session!.active = false;
+      return {};
+    }
+    if (on("GET", /^\/api\/admin\/service-products$/))
+      return { data: { items: this.products } };
+    if (on("GET", /^\/api\/service-area\/definitions$/))
+      return { data: { serviceAreas: this.areas, stopPolicies: [] } };
+    if (on("GET", /^\/api\/geo\/health$/))
+      return { data: { mode: this.mapMode, failClosed: false } };
+    if (on("GET", /^\/api\/geo\/search$/))
+      return {
+        data: {
+          candidates: [
+            { location: url.includes("airport") ? AIRPORT : TAIPEI },
+          ],
+        },
+      };
+    const decision = this.serviceable ? "serviceable" : "not_serviceable";
+    if (on("POST", /^\/api\/geo\/route$/))
+      return { data: { serviceAreaEvaluation: { decision } } };
+    if (on("POST", /^\/api\/service-area\/evaluate$/))
+      return { data: { decision } };
+    if (on("POST", /^\/api\/identity\/step-up-proofs$/)) {
+      const actionId = (
+        [
+          [/partner-entries$/, "platform:partner-entries:create"],
+          [/deactivate$/, "platform:partner-entries:deactivate"],
+          [/issue$/, "platform:partner-credentials:issue"],
+          [/revoke$/, "platform:partner-credentials:revoke"],
+          [/approve$/, "platform:regulatory-exclusivities:approve"],
+        ] as const
+      ).find(([pattern]) => pattern.test(body.path))![1];
+      return {
+        data: {
+          required: true,
+          actionId,
+          stepUpReference: `step-up:${body.path}`,
+        },
+      };
+    }
+    const proven =
+      headers["x-drts-step-up-reference"] === `step-up:${path}` ||
+      !/(partner-entries|credentials\/issue|revoke|deactivate|approve)$/.test(
+        path,
+      ) ||
+      path.includes("supply-review") ||
+      path.includes("driver/device");
+    if (method === "POST" && !proven)
+      return { status: 403, error: "STEP_UP_REQUIRED" };
+    const ENTRIES = "/api/platform-admin/partner-entries";
+    if (path === ENTRIES) {
+      if (method === "GET") return { data: { items: this.entries } };
+      const entry = {
+        ...body,
+        partnerId: body.fleetPartnerId ?? `partner-${body.entrySlug}`,
+      };
+      this.entries.push(entry);
+      return { data: entry };
+    }
+    if ((m = on("POST", /partner-entries\/([^/]+)\/credentials\/issue$/))) {
+      const credential = {
+        keyId: `key-${randomUUID()}`,
+        entrySlug: m[1],
+        status: "active",
+        expiresAt: body.expiresAt,
+      };
+      this.credentials.push(credential);
+      return {
+        data: { credential, plaintextKey: `fake-api-key-${randomUUID()}` },
+      };
+    }
+    if ((m = on("GET", /partner-entries\/([^/]+)\/credentials$/)))
+      return {
+        data: {
+          items: this.credentials.filter((item) => item.entrySlug === m![1]),
+        },
+      };
+    if ((m = on("POST", /credentials\/([^/]+)\/revoke$/))) {
+      this.credentials.find((item) => item.keyId === m![1])!.status = "revoked";
+      return {};
+    }
+    if ((m = on("POST", /partner-entries\/([^/]+)\/deactivate$/))) {
+      const entry = this.entries.find((item) => item.entrySlug === m![1])!;
+      Object.assign(entry, { status: "inactive", activeFlag: false });
+      return {};
+    }
+    if (on("POST", /^\/api\/admin\/fleet-partners$/))
+      return { data: { ...body, fleetPartnerId: `fleet-${randomUUID()}` } };
+    if ((m = on("GET", /^\/api\/admin\/fleet-partners\/([^/]+)\/drivers$/)))
+      return {
+        data: {
+          items: this.affiliations.filter(
+            (item) => item.fleetPartnerId === m![1],
+          ),
+        },
+      };
+    if (
+      (m = on("POST", /^\/api\/admin\/drivers\/([^/]+)\/fleet-affiliations$/))
+    ) {
+      this.affiliations.push({ ...body, driverId: m[1] });
+      return {};
+    }
+    if (on("POST", /^\/api\/auth\/partner\/bootstrap-session$/))
+      return {
+        data: {
+          ...this.issue({ realm: "partner" }),
+          partnerEntry: this.entries.find(
+            (item) => item.entrySlug === body.entrySlug,
+          ),
+        },
+      };
+    if (
+      (m = on(
+        "POST",
+        /^\/api\/fleet-partner\/supply-submissions\/(drivers|vehicles)$/,
+      ))
+    ) {
+      if (m[1] === "drivers") this.driverBodies.push(body);
+      const submission = {
+        ...body,
+        kind: m[1],
+        submissionId: `submission-${randomUUID()}`,
+        fleetPartnerId: headers["x-fleet-partner-id"],
+        revisionNo: 1,
+        status: "draft",
+      };
+      this.submissions.set(submission.submissionId, submission);
+      return { data: { submission } };
+    }
+    if ((m = path.match(/(submission-[a-f0-9-]+)(?:\/(.*))?$/))) {
+      const submission = this.submissions.get(m[1]!)!;
+      const rest = m[2] ?? "";
+      if (rest === "documents/upload-url")
+        return {
+          data: {
+            uploadUrl: `/api/uploads/${submission.submissionId}/file?signature=fake`,
+            objectKey: `object-${randomUUID()}`,
+          },
+        };
+      if (rest === "file") {
+        this.files.set(submission.submissionId, bytes);
+        return { data: { scanState: "clean" } };
+      }
+      if (rest === "documents/confirm") {
+        submission.revisionNo += 1;
+        expect(body.checksumSha256).toBe(
+          createHash("sha256")
+            .update(this.files.get(submission.submissionId)!)
+            .digest("hex"),
+        );
+        return { data: { documentId: "document-1" } };
+      }
+      if (rest.endsWith("download"))
+        return { raw: this.files.get(submission.submissionId)! };
+      if (rest === "approve") {
+        submission.status = "approved";
+        if (submission.kind === "drivers") {
+          submission.canonicalDriverId = `driver-${randomUUID()}`;
+          if (this.approvalCreatesAffiliation)
+            this.affiliations.push({
+              driverId: submission.canonicalDriverId,
+              fleetPartnerId: submission.fleetPartnerId,
+              affiliationType: "contracted_under",
+              effectiveFrom: new Date().toISOString(),
+              effectiveUntil: null,
+            });
+        } else
+          Object.assign(submission, {
+            canonicalVehicleId: `vehicle-${randomUUID()}`,
+            canonicalContractId: "contract",
+            canonicalPolicyId: "policy",
+          });
+      }
+      return { data: { submission } };
+    }
+    if ((m = on("POST", /drivers\/([^/]+)\/work-state$/))) {
+      this.workStates.set(m[1]!, body.workState);
+      return {};
+    }
+    if (on("POST", /\/exclusivities\/[^/]+\/(submit-review|approve)$/))
+      return {};
+    if ((m = on("GET", /readiness\/(drivers|vehicles)\/([^/]+)$/))) {
+      const affiliated =
+        m[1] === "vehicles" ||
+        this.affiliations.some((item) => item.driverId === m![2]);
+      return {
+        data: {
+          state: affiliated ? "ready" : "blocked",
+          reasonCodes: affiliated ? [] : ["FLEET_AFFILIATION_MISSING"],
+        },
+      };
+    }
+    if (on("POST", /^\/api\/auth\/driver\/device\/invite$/)) {
+      const activationToken = `fake-activation-${randomUUID()}`;
+      this.devices.push({ driverId: body.driverId, activationToken });
+      return { data: { activationToken } };
+    }
+    if (on("POST", /^\/api\/auth\/driver\/device\/register$/)) {
+      const device = this.devices.find(
+        (item) => item.activationToken === body.activationToken,
+      )!;
+      const issued = this.issue({ realm: "driver", actorId: device.driverId });
+      Object.assign(device, {
+        bindingId: `binding-${randomUUID()}`,
+        token: issued.token,
+        profile: {
+          driverId: device.driverId,
+          updatedAt: "2026-12-25T00:00:00Z",
+        },
+      });
+      return { data: { ...issued, bindingId: device.bindingId } };
+    }
+    if (on("POST", /^\/api\/auth\/driver\/device\/revoke$/)) {
+      session!.active = false;
+      this.devices.find((item) => item.bindingId === body.bindingId)!.revoked =
+        true;
+      return {};
+    }
+    if (path === "/api/driver/profile") {
+      const { profile } = this.devices.find((item) => item.token === bearer)!;
+      return { data: Object.assign(profile, body) };
+    }
+    if (on("POST", /^\/api\/partner\/ingress\/handoff$/))
+      return {
+        data: {
+          ...this.issue({ realm: "partner" }),
+          identity: {
+            realm: "partner",
+            actorType: "referral_passenger",
+            tenantId: TENANT,
+            partnerEntrySlug: body.entrySlug,
+          },
+        },
+      };
+    if (on("GET", /^\/api\/partner\/bookings$/)) {
+      const items = [...this.orders.values()];
+      return {
+        data: {
+          items,
+          pagination: { totalPages: 1, totalItems: items.length },
+        },
+      };
+    }
+    if ((m = path.match(/^\/api\/orders\/([^/]+)(\/cancel)?$/))) {
+      const order = this.orders.get(m[1]!)!;
+      if (m[2]) order.status = "cancelled";
+      return { data: order };
+    }
+    return { status: 404, error: "FAKE_ROUTE_MISSING" };
+  }
+}
+
+let fake: FakeSharedDev;
+let guard: SecretGuard;
+const masked: string[] = [];
+const cleanups: (() => Promise<unknown>)[] = [];
+async function start(overrides: Partial<FakeSharedDev> = {}) {
+  fake = Object.assign(new FakeSharedDev(), overrides);
+  await fake.start();
+  cleanups.push(() => fake.stop());
+  masked.length = 0;
+  guard = new SecretGuard((value) => masked.push(value));
+  return new SharedDevClient(ORIGINS, SHA, ID_TOKENS, {
+    secrets: guard,
+    fetcher: fake.fetcher,
+  });
+}
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+const stopOf = async (run: Promise<unknown>) => {
+  const error = await run.then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(JourneyStop);
+  return error as JourneyStop;
+};
+const memoryLedger = () =>
+  new LedgerStore(emptyLedger("sim-run", TENANT), null);
+const writes = () =>
+  fake.calls.filter(
+    ({ method, path }) =>
+      method !== "GET" && !/auth\/token|geo\/route|evaluate/.test(path),
+  );
+
+describe("prerequisites are read, never set", () => {
+  const check = async (client: SharedDevClient, lead = 1) =>
+    requirePrerequisites(
+      client,
+      await openSession(client, memoryLedger(), "admin"),
+      lead,
+    );
+
+  it("accepts the existing configuration without one write", async () => {
+    const client = await start();
+    await expect(check(client)).resolves.toMatchObject({
+      mapProviderMode: "google",
+      airportAreaCode: "SIM-TPE",
+      airportAreaVersion: 3,
+      points: { city: TAIPEI, airport: AIRPORT },
+      leadMinutes: 1,
+    });
+    expect(writes()).toEqual([]);
+  });
+
+  it("stops on a disabled service product and names every missing setting", async () => {
+    const client = await start();
+    fake.products[0]!.active = false;
+    fake.products.splice(1, 1);
+    fake.areas = [];
+    const stop = await stopOf(check(client, 15));
+    expect(stop.code).toBe("PREREQUISITE_MISSING");
+    expect(stop.facts.missing).toEqual([
+      "BOOKING_LEAD_TIME_TOO_LONG",
+      "SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer",
+      "SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer",
+      "AIRPORT_AREA_NOT_CONFIGURED",
+    ]);
+    expect(writes()).toEqual([]);
+  });
+
+  it.each([
+    [
+      "an unsaved default product",
+      () => {
+        fake.products[0]!.serviceProductId = "seed-airport";
+      },
+      ["SERVICE_PRODUCT_NOT_ACTIVE:credit_card_airport_transfer"],
+    ],
+    [
+      "an expired airport area",
+      () => {
+        fake.areas[0]!.effectiveUntil = "2026-02-01T00:00:00.000Z";
+      },
+      ["AIRPORT_AREA_NOT_CONFIGURED"],
+    ],
+    [
+      "an area without an airport",
+      () => {
+        fake.areas[0]!.metadata = {};
+      },
+      ["AIRPORT_AREA_NOT_CONFIGURED"],
+    ],
+    [
+      "no map provider",
+      () => {
+        fake.mapMode = "disabled";
+      },
+      ["MAP_PROVIDER_UNAVAILABLE"],
+    ],
+    [
+      "routes outside the area",
+      () => {
+        fake.serviceable = false;
+      },
+      [
+        "AIRPORT_ROUTE_NOT_SERVICEABLE:pickup",
+        "AIRPORT_ROUTE_NOT_SERVICEABLE:dropoff",
+        "TRAVEL_ROUTE_NOT_SERVICEABLE",
+      ],
+    ],
+  ])("stops on %s", async (_name, change, missing) => {
+    const client = await start();
+    change();
+    expect((await stopOf(check(client))).facts.missing).toEqual(missing);
+  });
+});
+
+describe("one version, bounded and quiet HTTP", () => {
+  it("stops when the deployed version changes midway", async () => {
+    const client = await start();
+    const admin = await openSession(client, memoryLedger(), "admin");
+    fake.sha = OTHER_SHA;
+    const stop = await stopOf(requirePrerequisites(client, admin, 1));
+    expect(stop.code).toBe("RUNTIME_SHA_CHANGED");
+    expect(stop.message).not.toContain(OTHER_SHA);
+  });
+
+  it("stops on an answer without a version", async () => {
+    const client = await start({ sha: "" });
+    expect(
+      (await stopOf(openSession(client, memoryLedger(), "ops"))).code,
+    ).toBe("RUNTIME_SHA_MISSING");
+  });
+
+  it("ends a request that never answers", async () => {
+    const client = await start({ hangOn: "/api/geo/health" });
+    const stop = await stopOf(
+      client.call("api", "/api/geo/health", { timeoutMs: 150 }),
+    );
+    expect(stop.code).toBe("REQUEST_TIMEOUT");
+    expect(stop.facts.stage).toBe("GET api:/api/geo/health");
+  });
+
+  it("reports a refusal without its message, ids or credentials", async () => {
+    const client = await start();
+    const stop = await stopOf(
+      client.call("api", `/api/unknown/${randomUUID()}?key=fake-secret`, {
+        bearer: "fake-bearer-value",
+      }),
+    );
+    expect(stop.message).toBe(
+      "REQUEST_REFUSED GET api:/api/unknown/:id HTTP 404 FAKE_ROUTE_MISSING",
+    );
+  });
+
+  it("sends each credential to its own site only", async () => {
+    const client = await start();
+    expect(client.headersFor("ops", "session")).toEqual({
+      "X-Serverless-Authorization": `Bearer ${ID_TOKENS.ops}`,
+      "x-drts-authorization": "Bearer session",
+    });
+    expect(client.headersFor("api", "session").Authorization).toBe(
+      "Bearer session",
+    );
+    expect(
+      (await stopOf(client.call("api", "//evil.example.test/steal"))).code,
+    ).toBe("FOREIGN_ORIGIN_REFUSED");
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("stays below the API limits instead of being blocked", async () => {
+    await start();
+    let clock = 0;
+    const slept: number[] = [];
+    const client = new SharedDevClient(ORIGINS, SHA, ID_TOKENS, {
+      secrets: guard,
+      fetcher: fake.fetcher,
+      now: () => clock,
+      sleep: async (ms) => {
+        slept.push(ms);
+        clock += ms;
+      },
+    });
+    for (let index = 0; index < 46; index += 1)
+      await client.call("api", "/api/geo/health", { bearer: "one-session" });
+    expect(slept).toEqual([60_500]);
+    await client.call("api", "/api/geo/health", { bearer: "other-session" });
+    expect(slept).toHaveLength(1);
+  });
+
+  it("removes identifiers from logged routes", () => {
+    expect(routeOf(`/api/orders/${randomUUID()}/cancel?x=1`)).toBe(
+      "/api/orders/:id/cancel",
+    );
+  });
+});
+
+describe("SIM supply", () => {
+  it.each([
+    ["approval creates the affiliation", true, "from_approval"],
+    ["approval leaves it to Admin", false, "created_by_run"],
+  ] as const)("is ready when %s", async (_name, automatic, expected) => {
+    const client = await start({ approvalCreatesAffiliation: automatic });
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    const supply = new SupplyBuilder(client, ledger, admin, {
+      runId: "sim-run",
+      tenantId: TENANT,
+    });
+    const fleet = await supply.fleet();
+    const pair = await supply.pair(fleet, "travel_agency_transfer");
+    expect(pair.affiliation).toBe(expected);
+    expect(fake.affiliations).toHaveLength(1);
+    expect(
+      fake.calls.filter(
+        ({ method, path }) =>
+          method === "POST" && path.endsWith("/fleet-affiliations"),
+      ),
+    ).toHaveLength(automatic ? 0 : 1);
+
+    // Everything a person can see is labelled, and contacts reach nobody.
+    expect(fake.entries[0]!.displayName).toMatch(/^SIM /);
+    expect(pair.plateNo).toMatch(/^SIM-/);
+    const [driver] = fake.driverBodies;
+    expect(driver!.name).toMatch(/^SIM /);
+    expect(() =>
+      assertSafeOperationalDriverContactFixture(driver, "noncore"),
+    ).not.toThrow();
+    expect(masked).toContain(driver!.mobile);
+    const [vehicle] = [...fake.submissions.values()].filter(
+      (item) => item.kind === "vehicles",
+    );
+    expect(vehicle).toMatchObject({ plateNo: pair.plateNo, brand: "SIM" });
+    expect(ledger.state.drivers).toEqual([{ driverId: pair.driverId }]);
+  });
+
+  it("refuses two affiliations of one driver", async () => {
+    const client = await start({ approvalCreatesAffiliation: true });
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    const supply = new SupplyBuilder(client, ledger, admin, {
+      runId: "sim-run",
+      tenantId: TENANT,
+    });
+    const row = {
+      driverId: "driver-1",
+      fleetPartnerId: "fleet-1",
+      effectiveFrom: "2026-01-01T00:00:00.000Z",
+      effectiveUntil: null,
+    };
+    fake.affiliations.push(row, { ...row });
+    expect(
+      (await stopOf(supply.ensureAffiliation("fleet-1", "driver-1"))).code,
+    ).toBe("AFFILIATION_NOT_UNIQUE");
+  });
+
+  it("bounds every issued key in time, in case cleanup never runs", async () => {
+    const client = await start();
+    const ledger = memoryLedger();
+    const admin = await openSession(client, ledger, "admin");
+    const supply = new SupplyBuilder(client, ledger, admin, {
+      runId: "sim-run",
+      tenantId: TENANT,
+    });
+    await supply.bookingEntry("airport");
+    await supply.bookingEntry("travel");
+    expect(fake.credentials).toHaveLength(2);
+    for (const { expiresAt } of fake.credentials)
+      expect(Date.parse(expiresAt) - Date.now()).toBeLessThanOrEqual(
+        2 * 3_600_000,
+      );
+  });
+});
+
+describe("Travel tour", () => {
+  const plan = buildGroupPlan(
+    "sim-run",
+    "2026-12-25T02:00:00.000Z",
+    "2026-12-25T03:00:00.000Z",
+    "0900000099",
+  );
+
+  it("is a plan the booking page accepts, with the declared shape", () => {
+    expect(parsePartnerTravelPlan(JSON.stringify(plan))).toEqual(plan);
+    const allocations = allocationsOf(plan);
+    expect(allocations).toHaveLength(GROUP_SHAPE.vehicles);
+    expect(new Set(allocations.map(({ legId }) => legId)).size).toBe(
+      GROUP_SHAPE.legs,
+    );
+    expect(
+      new Set(allocations.map(({ legId, batchId }) => `${legId}/${batchId}`))
+        .size,
+    ).toBe(GROUP_SHAPE.batches);
+    expect(new Set(allocations.map(({ slot }) => slot)).size).toBe(
+      GROUP_SHAPE.vehicles,
+    );
+  });
+
+  it("keeps the last vehicle open until every other one has completed", async () => {
+    const log: string[] = [];
+    const allocations = allocationsOf(plan);
+    const name = (slot: string) =>
+      String(allocations.findIndex((item) => item.slot === slot) + 1);
+    await runTravelGroup(allocations, {
+      book: async ({ slot }) => void log.push(`book ${name(slot)}`),
+      dispatch: async ({ slot }) => void log.push(`dispatch ${name(slot)}`),
+      drive: async ({ slot }) => void log.push(`drive ${name(slot)}`),
+      complete: async ({ slot }) => void log.push(`complete ${name(slot)}`),
+      readGroup: async (stage, count) => void log.push(`${stage} ${count}`),
+    });
+    const every = (action: string) =>
+      [1, 2, 3, 4, 5, 6].map((n) => `${action} ${n}`);
+    expect(log).toEqual([
+      ...every("book"),
+      "all_booked_before_dispatch 0",
+      ...every("dispatch"),
+      ...[1, 2, 3, 4, 5].flatMap((n) => [
+        `drive ${n}`,
+        `complete ${n}`,
+        `group_still_open ${n}`,
+      ]),
+      "drive 6",
+      "last_vehicle_still_on_trip 5",
+      "complete 6",
+      "all_vehicles_completed 6",
+    ]);
+  });
+
+  it("fails, names the slot and still cleans up when the second vehicle cannot be dispatched", async () => {
+    const client = await start({ failDispatchAt: 2 });
+    const directory = await mkdtemp(join(tmpdir(), "noncore-supply-"));
+    cleanups.push(() => rm(directory, { recursive: true }));
+    const ledgerPath = join(directory, "private", "ledger.json");
+    const ledger = new LedgerStore(emptyLedger("sim-run", TENANT), ledgerPath);
+    const admin = await openSession(client, ledger, "admin");
+    const ops = await openSession(client, ledger, "ops");
+    await openSession(client, ledger, "tenant", {
+      tenantId: TENANT,
+      actorId: "fake-actor",
+      assertion: "fake-google-assertion",
+    });
+    const supply = new SupplyBuilder(client, ledger, admin, {
+      runId: "sim-run",
+      tenantId: TENANT,
+    });
+    const fleet = await supply.fleet();
+    const scope = await supply.bookingEntry("travel");
+    const pair = await supply.pair(fleet, "travel_agency_transfer");
+    await new DriverDevice(client, ledger, admin, pair).register();
+    await ledger.update((state) => {
+      state.entries.at(-1)!.partnerUserRefs.push("SIM-rider");
+    });
+
+    const allocations = allocationsOf(plan);
+    let completions = 0;
+    const stop = await stopOf(
+      runTravelGroup(allocations, {
+        book: async () => {
+          const orderId = `order-${randomUUID()}`;
+          fake.orders.set(orderId, {
+            orderId,
+            bookingId: `booking-${orderId}`,
+            partnerEntrySlug: scope.entrySlug,
+            status: "created",
+          });
+          // The last page lost its answer: only the API knows this order.
+          if (fake.orders.size < allocations.length)
+            await ledger.update((state) => {
+              state.orders.push({
+                orderId,
+                bookingId: `booking-${orderId}`,
+                entrySlug: scope.entrySlug,
+              });
+            });
+          return orderId;
+        },
+        dispatch: async (_slot, orderId) => {
+          await client.call(
+            "ops",
+            `/control-plane-proxy/orders/${orderId}/dispatch`,
+            { method: "POST", bearer: ops, body: { mode: "auto" } },
+          );
+          return orderId;
+        },
+        drive: async () => undefined,
+        complete: async () => void (completions += 1),
+        readGroup: async () => undefined,
+      }),
+    );
+    expect(stop.facts).toMatchObject({
+      apiCode: "NO_ELIGIBLE_SUPPLY",
+      slot: allocations[1]!.slot,
+    });
+    expect(completions).toBe(0);
+
+    // What a later process can do with only the file the run left behind.
+    const saved = await LedgerStore.load(ledgerPath);
+    const cleanup = await runCleanup(client, saved!);
+    expect(cleanup.steps.filter((item) => item.code)).toEqual([]);
+    expect(cleanup.result).toBe("clean");
+    expect([...fake.orders.values()].map((order) => order.status)).toEqual(
+      allocations.map(() => "cancelled"),
+    );
+    expect(fake.credentials.map((item) => item.status)).toEqual([
+      "revoked",
+      "revoked",
+    ]);
+    expect(fake.entries.map((item) => item.status)).toEqual([
+      "inactive",
+      "inactive",
+    ]);
+    expect(fake.devices.every((item) => item.revoked)).toBe(true);
+    expect([...fake.workStates.values()]).toEqual(["offline"]);
+    for (const { token } of saved!.state.sessions)
+      expect(fake.sessions.get(token)!.active).toBe(false);
+
+    const artifacts = join(directory, "artifacts");
+    const runtime = Object.fromEntries(
+      Object.entries(ORIGINS).map(([role, value]) => [
+        role,
+        { service: role, revision: `${role}-1`, sha: SHA, origin: value },
+      ]),
+    ) as RuntimeSnapshot;
+    registerLedgerSecrets(guard, saved!.state);
+    await guard.write(join(artifacts, "journey.json"), {
+      cases: [
+        {
+          caseId: "travel_group",
+          status: "failed",
+          orders: [],
+          failure: { code: stop.code, ...stop.facts },
+        },
+      ],
+      stop: null,
+    });
+    await guard.write(join(artifacts, "cleanup.json"), cleanup);
+    for (const phase of ["before", "after"])
+      await writeFile(
+        join(artifacts, `runtime-${phase}.json`),
+        JSON.stringify(runtime),
+      );
+    const receipt = await finalize({
+      directory: artifacts,
+      runtimeSha: SHA,
+      definitionSha: OTHER_SHA,
+      runUrl: null,
+      guard,
+    });
+    expect(receipt.result).toBe("failed");
+    expect(receipt.reasons).toEqual([
+      "airport_pickup:CASE_MISSING",
+      "airport_dropoff:CASE_MISSING",
+      "travel_single:CASE_MISSING",
+      "travel_group:CASE_FAILED:REQUEST_REFUSED",
+    ]);
+    const text = await readFile(join(artifacts, "receipt.json"), "utf8");
+    for (const secret of [
+      ...Object.values(ID_TOKENS),
+      ...saved!.state.sessions.map((item) => item.token),
+      ...saved!.state.entries.map((item) => item.apiKey!),
+      ...saved!.state.devices.map((item) => item.activationToken),
+    ])
+      expect(text).not.toContain(secret);
+  });
+});
