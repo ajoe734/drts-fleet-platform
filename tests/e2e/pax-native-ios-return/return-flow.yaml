@@ -4,6 +4,10 @@
 # once the server has sent that page, or for `cold_start` once the App has sent a
 # request (or after 3 minutes): the screen is left alone while a web view or the
 # App starts. The step after it still decides on the screen.
+# iOS asks "Open" the first time another program opens the App: the simulator tool
+# in `cold_start_signed_out`, Safari in `cold_start_signed_in`. Both wait for that
+# question, or for the App if nothing is asked. Left unanswered it covers the
+# screen for every later scenario. The optional tap alone gives up after 7 seconds.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-ios-return
 ---
@@ -15,6 +19,9 @@ name: pax-native-ios-return
       - stopApp
       - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
       - openLink: drtspassenger://payment-methods/return?ecpay_3ds=completed
+      - extendedWaitUntil:
+          visible: Open|登入或註冊
+          timeout: 90000
       - tapOn:
           text: Open
           optional: true
@@ -287,6 +294,9 @@ name: pax-native-ios-return
       - takeScreenshot: cold_start_signed_in_safari
       - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
       - tapOn: 返回 App 付款方式
+      - extendedWaitUntil:
+          visible: Open|重新查詢付款方式
+          timeout: 90000
       - tapOn:
           text: Open
           optional: true

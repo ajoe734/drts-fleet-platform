@@ -1996,8 +1996,19 @@ describe("the simulator flow and the checks describe the same steps", () => {
     const link = `- openLink: ${NATIVE_PASSENGER_PAYMENT_RETURN_URI}?ecpay_3ds=completed\n`;
     const tap = "- tapOn: 返回 App 付款方式\n";
     const steps = (first: string, id: string) => first + open + wait + see(id);
-    const outSteps = steps(link, "auth-oauth-line");
-    const inSteps = steps(tap, "native-passenger-application");
+    // The first link from each program: iOS may take long to ask about it.
+    const asked = (screen: string) =>
+      `- extendedWaitUntil:\nvisible: Open|${screen}\ntimeout: 90000\n`;
+    const outSteps = steps(link + asked("登入或註冊"), "auth-oauth-line");
+    const inSteps = steps(
+      tap + asked("重新查詢付款方式"),
+      "native-passenger-application",
+    );
+    expect(
+      read(
+        "apps/passenger-app/components/payment/native-payment-methods-screen.tsx",
+      ),
+    ).toContain('label="重新查詢付款方式"');
     expect(signedOut!.slice(0, outSteps.length)).toBe(outSteps);
     expect(signedIn!.slice(0, inSteps.length)).toBe(inSteps);
     const oldSteps = steps(

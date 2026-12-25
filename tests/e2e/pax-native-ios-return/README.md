@@ -152,8 +152,17 @@ Seconds from the marker to the App's first request, before this wait existed:
 the screen check gave up at 16:13:19, and the App's first log line came at 16:13:29. **Why the start is slow is not
 proven.** These runs all read the screen while the App started, so they cannot show whether that slows it down.
 
-The wait does not help when "Open" is never tapped. In run 51586112602, attempt 1, the simulator did not show that
-question in time; the App did not start and the scenario failed, as it still would.
+### Waiting for the question "Open"
+
+iOS asks `Open in “智行乘客”?` the first time another program opens the App. That happens twice in a run: for the
+simulator tool in `cold_start_signed_out` and for Safari in `cold_start_signed_in`. Later links are not asked about.
+
+The tap on "Open" is optional and gives up after about 7 seconds, which was too soon twice. In run 51586112602, attempt 1,
+the App did not start. In run 51760673748, attempt 1, the link was opened at 09:25:25 and the question came at 09:25:41.
+It was never answered, covered the screen from then on, and all 13 scenarios failed.
+
+Both places now wait up to 90 seconds for the question before they tap, or for the App's own screen if nothing is asked.
+A question that never comes with an App that never starts still fails.
 
 ### Which screen a cold start opens
 

@@ -622,13 +622,33 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
       ].includes(kind),
     );
 
+  /** The wait for the question iOS asks the first time a program opens the App. */
+  const asked = ({ kind, value }: Step) =>
+    kind === "extendedWaitUntil" && /^Open\|/.test(String(value.visible));
+
   it.each(Object.keys(SCENARIOS))(
     "%s: same screens, markers and time limits, in the same order",
     (name) => {
       expect(judged(android(name)).length).toBeGreaterThan(3);
-      expect(judged(android(name))).toEqual(judged(iphone(name)));
+      expect(judged(android(name))).toEqual(
+        judged(iphone(name)).filter((step) => !asked(step)),
+      );
     },
   );
+
+  it("waits for the iPhone question only where iOS asks it, just before the tap", () => {
+    const waits = Object.keys(SCENARIOS).flatMap((name) => {
+      const steps = iphone(name);
+      return steps.flatMap((step, index) =>
+        asked(step) ? [{ name, next: steps[index + 1] }] : [],
+      );
+    });
+    const next = { kind: "tapOn", value: { text: "Open", optional: true } };
+    expect(waits).toEqual([
+      { name: "cold_start_signed_out", next },
+      { name: "cold_start_signed_in", next },
+    ]);
+  });
 
   it("answers no iPhone question and makes no step optional", () => {
     const flow = read(`${ANDROID}/return-flow.yaml`);
