@@ -429,6 +429,7 @@ export type JourneyFailureCode =
   | "second_factor_not_enforced"
   | "replaced_password_accepted"
   | "totp_enrollment_failed"
+  | "recovery_code_sign_in_failed"
   | "session_auth_method_mismatch"
   | "logout_failed"
   | "session_alive_after_logout"
@@ -1190,6 +1191,89 @@ export async function runSharedDevPasswordJourney(
       );
     }
 
+    async function enrollTotp(letter: string, outcome: string) {
+      account.totp = "unknown";
+      const enrollment = await session.beginTotpEnrollment();
+      forbidden.push(enrollment.secret, enrollment.otpauthUri);
+      requireStep(
+        enrollment.status >= 200 && enrollment.status < 300,
+        "totp_enrollment_failed",
+        enrollment.status,
+      );
+      account.totpSecret = enrollment.secret;
+      const confirmed = await session.confirmTotpEnrollment(
+        await totpCode("enroll"),
+      );
+      forbidden.push(...confirmed.recoveryCodes);
+      requireStep(
+        confirmed.status >= 200 &&
+          confirmed.status < 300 &&
+          confirmed.recoveryCodes.length === 10,
+        "totp_enrollment_failed",
+        confirmed.status,
+      );
+      account.recoveryCodes = confirmed.recoveryCodes;
+      account.totp = "enrolled";
+      await record(
+        letter,
+        "/account/security/totp",
+        confirmed.status,
+        outcome,
+        {
+          screenshot: false,
+          totp: true,
+        },
+      );
+    }
+
+    /**
+     * Enterprise shares the tenant member, whose TOTP was enrolled on the
+     * tenant portal. Drops it with a recovery code, so that Enterprise's own
+     * setup page is what enrolls the next one.
+     */
+    async function enrollOnEnterprise() {
+      await signOut("f", true);
+      const removed = await removeTotp("tenant", account);
+      if (removed !== "removed") {
+        account.signInKnown = false;
+        throw new JourneyStop("recovery_code_sign_in_failed");
+      }
+      account.totp = "not_enrolled";
+      account.totpSecret = "";
+      account.recoveryCodes = [];
+      await login(account.password, undefined, 200);
+      await record(
+        "g",
+        "/login",
+        200,
+        "password_only_login_after_recovery_code_removed_the_tenant_totp",
+      );
+      await enrollTotp(
+        "h",
+        "totp_enrolled_on_enterprise_page_and_recovery_codes_issued",
+      );
+      await signOut("i", false);
+      await login(
+        account.password,
+        undefined,
+        401,
+        "second_factor_not_enforced",
+      );
+      await record("i2", "/login", 401, "enrolled_second_factor_is_required");
+      await login(account.password, await totpCode("login"), 200);
+      requireStep(
+        (await session.currentAuthMethods()).includes("otp"),
+        "session_auth_method_mismatch",
+      );
+      await record(
+        "j",
+        "/login",
+        200,
+        "password_and_enterprise_enrolled_totp_login",
+        { totp: true },
+      );
+    }
+
     try {
       if (portal === "enterprise") {
         await record(
@@ -1208,6 +1292,7 @@ export async function runSharedDevPasswordJourney(
         );
         await signOut("c", true);
         await resetAndSignIn("d", "e");
+        await enrollOnEnterprise();
         return;
       }
 
@@ -1262,34 +1347,9 @@ export async function runSharedDevPasswordJourney(
         ENGLISH_PORTALS.has(portal) ? { page: await englishPage() } : {},
       );
 
-      account.totp = "unknown";
-      const enrollment = await session.beginTotpEnrollment();
-      forbidden.push(enrollment.secret, enrollment.otpauthUri);
-      requireStep(
-        enrollment.status >= 200 && enrollment.status < 300,
-        "totp_enrollment_failed",
-        enrollment.status,
-      );
-      account.totpSecret = enrollment.secret;
-      const confirmed = await session.confirmTotpEnrollment(
-        await totpCode("enroll"),
-      );
-      forbidden.push(...confirmed.recoveryCodes);
-      requireStep(
-        confirmed.status >= 200 &&
-          confirmed.status < 300 &&
-          confirmed.recoveryCodes.length === 10,
-        "totp_enrollment_failed",
-        confirmed.status,
-      );
-      account.recoveryCodes = confirmed.recoveryCodes;
-      account.totp = "enrolled";
-      await record(
+      await enrollTotp(
         "c",
-        "/account/security/totp",
-        confirmed.status,
         "totp_enrolled_confirmed_and_recovery_codes_issued",
-        { screenshot: false, totp: true },
       );
 
       await signOut("d", false);

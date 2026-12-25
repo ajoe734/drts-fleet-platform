@@ -1085,6 +1085,7 @@ describe("commands", () => {
     function openPortal(portal: JourneyPortal): PortalSession {
       const log = (event: string) => events.push(`${portal}:${event}`);
       let withCode = false;
+      let enrolled = false;
       let replaced = "";
       let current = "";
       return {
@@ -1107,8 +1108,7 @@ describe("commands", () => {
         async login({ password, totpCode }) {
           log("login");
           current ||= password;
-          const refused =
-            password === replaced || (portal !== "enterprise" && !totpCode);
+          const refused = password === replaced || (enrolled && !totpCode);
           withCode = Boolean(totpCode);
           return world.loginStatus(portal, refused ? 401 : 200);
         },
@@ -1123,6 +1123,7 @@ describe("commands", () => {
         },
         async confirmTotpEnrollment() {
           log("totp-confirm");
+          enrolled = true;
           return {
             status: 201,
             recoveryCodes: Array.from({ length: 10 }, (_, index) =>
@@ -1269,7 +1270,7 @@ describe("commands", () => {
       },
     });
     expect(receipt.portals.map((row) => row.steps.length)).toEqual([
-      11, 6, 12, 11,
+      11, 12, 12, 11,
     ]);
     expect(receipt.cleanup.every((row) => row.reusable)).toBe(true);
     expect(JSON.parse(read("runtime-after.json"))).toEqual(

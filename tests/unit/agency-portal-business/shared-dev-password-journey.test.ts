@@ -736,6 +736,17 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
         "reset-confirm",
         "login+totp",
         "login+totp",
+        "logout",
+      ].map((action) => `enterprise:${action}`),
+      // Enterprise's own setup page needs the shared TOTP gone first.
+      "api:/api/auth/tenant/password-login",
+      ...[
+        "login",
+        "totp-enroll",
+        "totp-confirm",
+        "logout",
+        "login",
+        "login+totp",
         "close",
       ].map((action) => `enterprise:${action}`),
       ...invitedPortal(
@@ -768,7 +779,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     ).toEqual(
       [1, 2, 3, 4].map((number) =>
         (number === 2
-          ? ["a", "b", "c", "d", "d2", "e"]
+          ? ["a", "b", "c", "d", "d2", "e", "f", "g", "h", "i", "i2", "j"]
           : [
               "_invite",
               ...(number === 3 ? ["_page"] : []),
@@ -790,7 +801,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
         status: "passed",
       });
       for (const step of row.steps) {
-        const hidden = /^[134](_invite|a|c)$/.test(step.step);
+        const hidden = /^([134](_invite|a|c)|2h)$/.test(step.step);
         expect(step.screenshot).toBe(
           hidden
             ? null
@@ -835,7 +846,7 @@ describe("PWD-LOGIN-012-DEV: offline journey", () => {
     expect(receipt.generatedAt).toBe(new Date(world.now()).toISOString());
 
     // One save per step, one per portal and the final one.
-    expect(saved).toHaveLength(40 + 4 + 1);
+    expect(saved).toHaveLength(46 + 4 + 1);
     expect(JSON.parse(saved.at(-1)!)).toEqual(receipt);
     expect(world.secrets.length).toBeGreaterThan(40);
     expect(world.mailSentinels.length).toBe(7);
@@ -1264,6 +1275,66 @@ describe("PWD-LOGIN-012-DEV: failures", () => {
       "replaced_password_accepted",
     );
     expect(seen.size).toBe(1);
+  });
+});
+
+describe("PWD-LOGIN-012: TOTP setup on the Enterprise portal itself", () => {
+  const steps = (receipt: JourneyReceipt) =>
+    rowOf(receipt, "enterprise").steps.map((step) => step.step);
+
+  it("signs in with the TOTP enrolled there, not the tenant's", async () => {
+    const { world, options } = createOfflineWorld();
+    const receipt = await runSharedDevPasswordJourney(options);
+    const row = rowOf(receipt, "enterprise");
+    expect(row.steps.find((step) => step.step === "2h")).toEqual({
+      step: "2h",
+      path: "/account/security/totp",
+      status: 201,
+      outcome: "totp_enrolled_on_enterprise_page_and_recovery_codes_issued",
+      screenshot: null,
+      totpSource: SIMULATED_AUTHENTICATOR_DEVICE_LABEL,
+    });
+    expect(row.steps.at(-1)).toMatchObject({ step: "2j", status: 200 });
+    expect(
+      world.calls.filter((call) => call === "enterprise:totp-enroll"),
+    ).toHaveLength(1);
+  });
+
+  it("stops, and signs in no more, when the recovery code is refused", async () => {
+    const { world, options } = createOfflineWorld();
+    world.refuseApi = (path) =>
+      path === "/api/auth/tenant/password-login" ? 401 : null;
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(rowOf(receipt, "enterprise").failure).toEqual({
+      after: "2f",
+      code: "recovery_code_sign_in_failed",
+      status: null,
+    });
+    expect(world.calls).not.toContain("enterprise:totp-enroll");
+    expect(
+      world.calls.filter(
+        (call) => call === "api:/api/auth/tenant/password-login",
+      ),
+    ).toHaveLength(1);
+    expect(receipt.cleanup[0]).toMatchObject({
+      member: "disabled",
+      totp: "not_attempted",
+      reusable: false,
+    });
+  });
+
+  it("fails when the TOTP enrolled there is not asked for", async () => {
+    const { world, options } = createOfflineWorld();
+    const original = world.login;
+    world.login = async (portal, email, password, code) =>
+      portal === "enterprise" && !code
+        ? { status: 200, otp: false }
+        : original(portal, email, password, code);
+    const receipt = await runSharedDevPasswordJourney(options);
+    expect(steps(receipt).at(-1)).toBe("2i");
+    expect(rowOf(receipt, "enterprise").failure?.code).toBe(
+      "second_factor_not_enforced",
+    );
   });
 });
 
