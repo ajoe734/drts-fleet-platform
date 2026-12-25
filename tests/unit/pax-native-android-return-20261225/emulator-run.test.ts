@@ -567,7 +567,7 @@ describe("the receipt of an Android run", () => {
         task: "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV",
       },
     });
-    expect(iphone.scenarios).toHaveLength(11);
+    expect(iphone.scenarios).toHaveLength(13);
     expect(iphone.observations).toEqual({
       coldLoginLinkShowsUnmatchedRoute: false,
     });
@@ -722,6 +722,210 @@ describe("the Android flow asks for the same results as the iPhone flow", () => 
       text.indexOf("app-nav-account"),
     );
     expect(after.map(({ kind }) => kind)).not.toContain("launchApp");
+  });
+});
+
+/**
+ * The flows' own conditions, judged on screens written here. Ids and texts are
+ * whole patterns and an element counts once all its attributes match, as in
+ * Maestro. The screens stand for what the App shows; the App is not run.
+ */
+describe("a wrong screen fails the two scenarios about an unconfirmed check", () => {
+  interface Element {
+    id: string;
+    text?: string;
+    enabled?: boolean;
+  }
+  const see = (id: string, more: Partial<Element> = {}) => ({ id, ...more });
+  const matches = (selector: any, element: Element) =>
+    Object.entries(
+      typeof selector === "string" ? { text: selector } : selector,
+    ).every(([name, wanted]) =>
+      name === "enabled"
+        ? (element.enabled ?? true) === wanted
+        : new RegExp(`^(?:${wanted})$`).test(
+            (element as any)[name === "id" ? "id" : "text"] ?? "",
+          ),
+    );
+  /** Every condition of these steps that this screen does not meet. */
+  function unmet(steps: Step[], screen: Element[]) {
+    const shown = (selector: any) =>
+      screen.some((element) => matches(selector, element));
+    return steps.filter(({ kind, value }) => {
+      const wanted =
+        kind === "extendedWaitUntil"
+          ? value
+          : kind === "assertVisible"
+            ? { visible: value }
+            : kind === "assertNotVisible"
+              ? { notVisible: value }
+              : {};
+      return (
+        (wanted.visible !== undefined && !shown(wanted.visible)) ||
+        (wanted.notVisible !== undefined && shown(wanted.notVisible))
+      );
+    });
+  }
+  const at = (steps: Step[], kind: string, text = "") => {
+    const index = steps.findIndex(
+      (step) => step.kind === kind && JSON.stringify(step.value).includes(text),
+    );
+    expect(index, `${kind} ${text}`).toBeGreaterThan(-1);
+    return index;
+  };
+  /** The steps after a marker, up to the next tap, start or end of the App. */
+  function after(file: string, scenario: string, marker: string, taps = 1) {
+    const steps = stepsOf(file, scenario);
+    let rest = steps.slice(at(steps, "evalScript", `/mark/${marker}'`) + 1);
+    for (let tap = 0; tap < taps; tap += 1)
+      rest = rest.slice(at(rest, "tapOn") + 1);
+    const end = rest.findIndex(({ kind }) =>
+      ["tapOn", "stopApp", "launchApp"].includes(kind),
+    );
+    return end === -1 ? rest : rest.slice(0, end);
+  }
+
+  const SUCCESS = see("payment-success", {
+    text: "付款方式已依伺服器結果更新。",
+  });
+  const PENDING = see("payment-pending", {
+    text: "付款結果待確認，請勿重複送出。",
+  });
+  const CARD_OF_A = see("payment-label-sim-card-own");
+  const CARD_OF_B = see("payment-label-sim-card-b-own");
+  const base = [see("app-nav-account"), see("native-passenger-application")];
+  const paymentScreen = (card: Element) => [
+    ...base,
+    see("payment-refresh"),
+    card,
+    see("payment-add"),
+  ];
+  const flows = [`${IPHONE}/return-flow.yaml`, `${ANDROID}/return-flow.yaml`];
+  const name = "account_switch_pending";
+  // On the iPhone the question "Open" is tapped after each link.
+  const link = (file: string) => (file.startsWith(ANDROID) ? 0 : 1);
+
+  describe.each(flows)("%s", (file) => {
+    it.each([
+      ["b_payment_screen", CARD_OF_B, CARD_OF_A, 1],
+      // The link, then "ask again".
+      ["old_link_opened", CARD_OF_B, CARD_OF_A, 1 + link(file)],
+      ["b_payment_screen_again", CARD_OF_B, CARD_OF_A, 1],
+      ["a_payment_screen", CARD_OF_A, CARD_OF_B, 1],
+    ])(
+      "%s: only the passenger's own card, nothing unconfirmed and no success",
+      (marker, own, other, taps) => {
+        const steps = after(file, name, marker, taps);
+        const right = paymentScreen(own);
+        expect(unmet(steps, right)).toEqual([]);
+        for (const wrong of [other, PENDING, SUCCESS])
+          expect(
+            unmet(steps, [...right, wrong]).map(({ value }) => value),
+          ).toEqual([{ id: wrong.id }]);
+        expect(unmet(steps, paymentScreen(other))).toHaveLength(2);
+        const blocked = right.map((element) =>
+          element.id === "payment-add"
+            ? { ...element, enabled: false }
+            : element,
+        );
+        expect(unmet(steps, blocked).map(({ value }) => value)).toEqual([
+          { id: "payment-add", enabled: true },
+        ]);
+      },
+    );
+
+    it("A's old link starts the App as B on either screen, without A's result", () => {
+      const steps = after(file, name, "cold_start", link(file));
+      const home = [...base, see("home-title", { text: "預約叫車" })];
+      for (const right of [home, paymentScreen(CARD_OF_B)]) {
+        expect(unmet(steps, right)).toEqual([]);
+        for (const wrong of [CARD_OF_A, PENDING, SUCCESS])
+          expect(
+            unmet(steps, [...right, wrong]).map(({ value }) => value),
+          ).toEqual([{ id: wrong.id }]);
+      }
+      expect(
+        unmet(steps, [see("unmatched", { text: "Unmatched Route" })]).length,
+      ).toBeGreaterThan(1);
+    });
+
+    it("opens the link that brought A back, twice, and never binds as B", () => {
+      const steps = stepsOf(file, name);
+      const links = steps.filter(({ kind }) => kind === "openLink");
+      expect(links.map(({ value }) => value)).toEqual(
+        Array(2).fill(
+          "drtspassenger://payment-methods/return?ecpay_3ds=failed",
+        ),
+      );
+      const asB = steps.slice(at(steps, "tapOn", "以第二位乘客登入"));
+      const taps = (list: Step[]) =>
+        list
+          .filter(({ kind }) => kind === "tapOn")
+          .map(({ value }) => value.id ?? value.text ?? value);
+      expect(taps(steps).filter((tap) => tap === "payment-bind")).toHaveLength(
+        1,
+      );
+      const answer = steps[at(steps, "tapOn", "取消驗證")]!.value;
+      expect(runInNewContext(answer.slice(2, -1), { SCENARIO: name })).toBe(
+        "取消驗證",
+      );
+      expect(taps(asB)).not.toContain("payment-bind");
+      expect(taps(asB)).toContain("payment-add");
+      // A, B and A again leave and enter through the App's own screens.
+      expect(
+        taps(steps).filter((tap) =>
+          ["account-logout", "以測試帳號登入", "以第二位乘客登入"].includes(
+            tap,
+          ),
+        ),
+      ).toEqual([
+        "account-logout",
+        "以測試帳號登入",
+        "account-logout",
+        "以第二位乘客登入",
+        "account-logout",
+        "以測試帳號登入",
+      ]);
+    });
+
+    it("pending_dismissed: nothing can be added or removed until it is closed", () => {
+      const dismissed = "pending_dismissed";
+      const REMOVE = see("payment-remove-sim-card-own");
+      const screen = (enabled: boolean, ...more: Element[]) => [
+        ...paymentScreen(CARD_OF_A).filter(({ id }) => id !== "payment-add"),
+        { ...REMOVE, enabled },
+        see("payment-add", { enabled }),
+        ...more,
+      ];
+      const DISMISS = see("payment-dismiss-pending");
+      const before = after(file, dismissed, "cold_start_seen", 2);
+      expect(unmet(before, screen(false, PENDING, DISMISS))).toEqual([]);
+      expect(unmet(before, screen(true, PENDING, DISMISS))).toHaveLength(2);
+      expect(unmet(before, screen(false, DISMISS))).toHaveLength(1);
+      expect(unmet(before, screen(false, PENDING))).toHaveLength(1);
+      expect(
+        unmet(before, screen(false, PENDING, DISMISS, SUCCESS)),
+      ).toHaveLength(1);
+
+      const closed = after(file, dismissed, "dismiss_pending");
+      expect(unmet(closed, screen(true))).toEqual([]);
+      expect(unmet(closed, screen(false))).toHaveLength(2);
+      expect(unmet(closed, screen(true, PENDING))).toHaveLength(1);
+      expect(unmet(closed, screen(true, SUCCESS))).toHaveLength(1);
+
+      const steps = stepsOf(file, dismissed);
+      const bound = steps.slice(at(steps, "evalScript", "dismiss_pending"));
+      const back = bound
+        .slice(at(bound, "tapOn", "返回 App 付款方式") + 1)
+        .filter(({ kind }) => kind !== "takeScreenshot");
+      const NEW_CARD = see("payment-label-sim-card-pending_dismissed");
+      expect(unmet(back, screen(true, SUCCESS, NEW_CARD))).toEqual([]);
+      expect(unmet(back, screen(true, SUCCESS))).toHaveLength(1);
+      expect(unmet(back, screen(true, NEW_CARD))).toHaveLength(1);
+      expect(
+        unmet(back, screen(true, SUCCESS, NEW_CARD, PENDING)),
+      ).toHaveLength(1);
+    });
   });
 });
 

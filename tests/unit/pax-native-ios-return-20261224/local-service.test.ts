@@ -61,6 +61,7 @@ interface RequestEvent {
   status: number | null;
   query?: Record<string, string>;
   note?: {
+    account?: string;
     cards?: number;
     result?: string;
     login?: number | null;
@@ -123,6 +124,9 @@ const {
 )) as LocalServiceModule;
 
 const API_BASE = `https://${HOSTS.api}`;
+/** On the simulated LINE page: the first passenger, and the second one. */
+const A_BUTTON = "以測試帳號登入";
+const B_BUTTON = "以第二位乘客登入";
 
 let service: LocalService;
 let servers: Server[];
@@ -253,6 +257,14 @@ class AppUnderTest {
     fetchFn: this.fetchFn,
   });
 
+  /** What the App's own button does; it forgets the session either way. */
+  async signOut() {
+    expect(await this.session.logout()).toMatchObject({
+      localCleared: true,
+      remoteRevocation: "confirmed",
+    });
+  }
+
   /** Up to the simulated LINE page. */
   async openLine() {
     const start = await this.session.oauthStart({
@@ -270,9 +282,11 @@ class AppUnderTest {
     await this.payment.getMethods();
   }
 
-  async signIn() {
+  async signIn(button = A_BUTTON) {
     const { start, page } = await this.openLine();
-    const link = /href="([^"]+)"/.exec(page.text)![1]!.replace(/&amp;/g, "&");
+    const link = new RegExp(`href="([^"]+)">${button}</a>`)
+      .exec(page.text)![1]!
+      .replace(/&amp;/g, "&");
     expect(link.startsWith(`${OAUTH_CALLBACK_URI}?`)).toBe(true);
     const query = new URLSearchParams(link.split("?")[1]);
     expect(query.get("state")).toBe(start.state);
@@ -460,6 +474,58 @@ async function runReturn(app: AppUnderTest, name: string) {
   return { before, location, after };
 }
 
+/** What return-flow.yaml does in account_switch_pending. */
+async function runAccountSwitch(app: AppUnderTest) {
+  await control("scenario/account_switch_pending");
+  await control("mark/signed_out");
+  await app.signIn();
+  const { after: ofA } = await cancel3ds(app);
+  await app.signOut();
+
+  await app.signIn(B_BUTTON);
+  await app.openHome();
+  await control("mark/b_payment_screen");
+  const { methods: ofB } = await app.payment.getMethods();
+  await app.payment.getBindingSession();
+  await control("mark/old_link_opened");
+  await app.payment.getMethods();
+  await control("mark/cold_start");
+  await app.openHome();
+  await control("mark/cold_start_seen");
+  await control("mark/b_payment_screen_again");
+  await app.payment.getMethods();
+  await app.signOut();
+
+  await app.signIn();
+  await control("mark/a_payment_screen");
+  const { methods: ofAAgain } = await app.payment.getMethods();
+  return { ofA, ofB, ofAAgain };
+}
+/** What return-flow.yaml does in pending_dismissed. */
+async function runPendingDismissed(app: AppUnderTest) {
+  await control("scenario/pending_dismissed");
+  await control("mark/signed_out");
+  await app.signIn();
+  const { before } = await cancel3ds(app);
+  await control("mark/cold_start");
+  await app.openHome();
+  await control("mark/cold_start_seen");
+  await app.payment.getMethods();
+  await control("mark/dismiss_pending");
+  await answer3ds(await app.bind(), "完成驗證");
+  await control("mark/return_tap");
+  const { methods: after } = await app.payment.getMethods();
+  return { before, after };
+}
+async function cancel3ds(app: AppUnderTest) {
+  const { methods: before } = await app.payment.getMethods();
+  await answer3ds(await app.bind(), "取消驗證");
+  await control("mark/return_tap");
+  const { methods: after } = await app.payment.getMethods();
+  return { before, after };
+}
+const SWITCH_SCENARIOS = ["account_switch_pending", "pending_dismissed"];
+
 beforeEach(async () => {
   servers = [];
   const webPort = await listen(passengerWeb);
@@ -538,11 +604,319 @@ describe("the local service satisfies the App's own SDK", () => {
     const app = new AppUnderTest();
     await app.signIn();
     await runReturn(app, "completed");
+    await runAccountSwitch(app);
+    await runPendingDismissed(app);
     for (const name of GOOGLE_SCENARIOS) await runGoogle(app, name);
     const log = JSON.stringify(service.events);
     expect(log).not.toMatch(/sim-(access|refresh|code|state|login|3ds)-/);
     expect(log).not.toContain("simulated-");
     expect(log).not.toContain("drtspassenger.");
+  });
+});
+
+describe("two passengers", () => {
+  const idsOf = async (app: AppUnderTest) =>
+    (await app.payment.getMethods()).methods.map(
+      (card) => card.paymentMethodId,
+    );
+
+  it("keeps the first button and adds one for the second passenger", async () => {
+    const { page } = await new AppUnderTest().openLine();
+    const labels = [...page.text.matchAll(/<a [^>]+>([^<]+)<\/a>/g)];
+    expect(labels.map((match) => match[1])).toEqual([A_BUTTON, B_BUTTON]);
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    expect(await a.signIn()).toMatchObject({
+      drtsPassengerId: "sim-passenger-1",
+    });
+    expect(await b.signIn(B_BUTTON)).toMatchObject({
+      drtsPassengerId: "sim-passenger-2",
+    });
+    const identityOf = async (app: AppUnderTest) =>
+      (await app.passenger.getIdentities()).identities[0]!;
+    const [ofA, ofB] = [await identityOf(a), await identityOf(b)];
+    expect(ofA.drtsPassengerId).toBe("sim-passenger-1");
+    expect(ofB.drtsPassengerId).toBe("sim-passenger-2");
+    expect(ofA.identityId).not.toBe(ofB.identityId);
+  });
+
+  it("never gives B's token a card of A, or the reverse", async () => {
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    await a.signIn();
+    await b.signIn(B_BUTTON);
+    await control("scenario/completed");
+    const ofA = await a.bind();
+    await answer3ds(ofA, "完成驗證");
+    expect(await idsOf(a)).toEqual(["sim-card-completed"]);
+    expect(await idsOf(b)).toEqual([]);
+
+    // Whoever opened 3DS gets the card, not whoever asks first afterwards.
+    const ofB = await b.bind();
+    expect(await idsOf(a)).toHaveLength(1);
+    await answer3ds(ofB, "完成驗證");
+    expect(await idsOf(b)).toEqual(["sim-card-b-completed"]);
+    expect(await idsOf(a)).toEqual(["sim-card-completed"]);
+
+    // A refreshed session still belongs to the same passenger.
+    const refreshed = await b.auth.refresh(b.stored!.refreshToken);
+    const reply = await send(`${API_BASE}/api/passenger-app/payment-methods`, {
+      headers: { Authorization: `Bearer ${refreshed.accessToken}` },
+    });
+    expect(reply.text).toContain("sim-card-b-completed");
+    expect(reply.text).not.toContain("sim-card-completed");
+    const accounts = service.events
+      .filter((event) => event.path.endsWith("/payment-methods"))
+      .map((event) => event.note?.account);
+    expect(new Set(accounts.filter(Boolean))).toEqual(new Set(["A", "B"]));
+  });
+
+  it("starts the new scenarios with one card each, whatever came before", async () => {
+    const [a, b] = [new AppUnderTest(), new AppUnderTest()];
+    await a.signIn();
+    await b.signIn(B_BUTTON);
+    await runReturn(a, "completed");
+    for (const name of SWITCH_SCENARIOS) {
+      await control(`scenario/${name}`);
+      expect(await idsOf(a)).toEqual(["sim-card-own"]);
+      expect(await idsOf(b)).toEqual(["sim-card-b-own"]);
+      await control("deliver-card");
+      expect(await idsOf(a)).toEqual(["sim-card-own", `sim-card-${name}`]);
+      expect(await idsOf(b)).toEqual(["sim-card-b-own"]);
+    }
+  });
+});
+
+describe("another passenger signs in while a 3DS check is unconfirmed", () => {
+  const name = "account_switch_pending";
+  const problems = (events: RequestEvent[]) =>
+    checkScenario(name, events).problems;
+  const isB = (event: RequestEvent) => event.note?.account === "B";
+  const isList = (event: RequestEvent) =>
+    event.method === "GET" &&
+    event.path.endsWith("/payment-methods") &&
+    event.note?.cards !== undefined;
+  const at = (label: string) =>
+    service.events.find((event) => event.path === label)!;
+
+  it("shows each passenger only their own card, in the expected order", async () => {
+    const lists = await runAccountSwitch(new AppUnderTest());
+    const ids = Object.values(lists).map((methods) =>
+      methods.map((card) => card.paymentMethodId),
+    );
+    expect(ids).toEqual([
+      ["sim-card-own"],
+      ["sim-card-b-own"],
+      ["sim-card-own"],
+    ]);
+    const result = checkScenario(name, service.events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    const order = Object.values(result.sequence);
+    expect(order).not.toContain(null);
+    expect(order).toEqual([...order].sort((a, b) => a! - b!));
+  });
+
+  it("does not depend on the passenger who was signed in before", async () => {
+    const app = new AppUnderTest();
+    await app.signIn(B_BUTTON);
+    await runReturn(app, "completed");
+    await control(`scenario/${name}`);
+    await app.openHome();
+    await app.signOut();
+    await runAccountSwitch(app);
+    expect(problems(service.events)).toEqual([]);
+  });
+
+  it("fails when B reads a list that holds a card of A", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const ofB = service.events.filter((event) => isList(event) && isB(event));
+    expect(ofB.length).toBeGreaterThan(3);
+    for (const leaked of ofB)
+      expect(
+        problems(
+          service.events.map((event) =>
+            event === leaked
+              ? { ...event, note: { ...event.note, cards: 2 } }
+              : event,
+          ),
+        ),
+      ).toEqual(["a card list did not hold exactly the passenger's own card"]);
+  });
+
+  it("fails when the App goes on with the session of the other passenger", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const ofA = service.events.find(
+      (event) => isList(event) && event.note!.account === "A",
+    )!;
+    const ofB = service.events.find((event) => isList(event) && isB(event))!;
+    expect(
+      problems([
+        ...service.events,
+        { ...ofA, seq: at("old_link_opened").seq + 0.5 },
+      ]),
+    ).toEqual(["the App used A's session while B was signed in"]);
+    expect(
+      problems([
+        ...service.events,
+        { ...ofB, seq: at("a_payment_screen").seq + 0.5 },
+      ]),
+    ).toEqual(["the App used B's session while A was signed in"]);
+  });
+
+  it("fails when anything is bound as B, accepted or not", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    const bind = service.events.find(
+      (event) => event.method === "POST" && event.note?.result,
+    )!;
+    const seq = at("old_link_opened").seq + 0.5;
+    const accepted = { ...bind, seq, note: { ...bind.note, account: "B" } };
+    const refused: RequestEvent = { ...bind, seq, status: 401 };
+    delete refused.note;
+    for (const asB of [accepted, refused])
+      expect(problems([...service.events, asB])).toEqual([
+        "a card binding was sent that was not A's own",
+      ]);
+    expect(
+      problems([
+        ...service.events,
+        { ...bind, seq: service.events.length + 1 },
+      ]),
+    ).toEqual(["the App sent 2 card bindings, expected 1"]);
+  });
+
+  it("fails when one step is missing", async () => {
+    await runAccountSwitch(new AppUnderTest());
+    for (const label of [
+      "signed_out",
+      "b_payment_screen",
+      "old_link_opened",
+      "cold_start",
+      "cold_start_seen",
+      "b_payment_screen_again",
+      "a_payment_screen",
+    ])
+      expect(
+        problems(service.events.filter((event) => event.path !== label)),
+      ).toEqual([`missing: flow marker ${label}`]);
+    const without = (matches: (event: RequestEvent) => boolean) =>
+      problems(service.events.filter((event) => !matches(event)));
+    const isLogout = (event: RequestEvent) =>
+      event.path.endsWith("/auth/logout");
+    expect(without((event) => isLogout(event) && !isB(event))).toEqual([
+      "missing: sign-out of A in the App",
+    ]);
+    expect(without((event) => isLogout(event) && isB(event))).toEqual([
+      "missing: sign-out of B in the App",
+    ]);
+    expect(without((event) => Boolean(event.query?.binding_session))).toEqual([
+      "missing: card form opened as B",
+    ]);
+    // Only the App's own list read after the link shows what it did with it.
+    const readList = (event: RequestEvent) =>
+      isList(event) &&
+      event.seq > at("old_link_opened").seq &&
+      event.seq < at("cold_start_seen").seq;
+    expect(without(readList)).toEqual(["missing: flow marker cold_start"]);
+  });
+
+  it("fails when the second passenger is A again", async () => {
+    const app = new AppUnderTest();
+    const signIn = app.signIn.bind(app);
+    app.signIn = () => signIn(A_BUTTON);
+    await runAccountSwitch(app);
+    expect(problems(service.events)).toEqual([
+      "missing: App exchanged the returned code as B",
+    ]);
+  });
+});
+
+describe("the passenger closes an unconfirmed 3DS check and binds again", () => {
+  const name = "pending_dismissed";
+  const problems = (events: RequestEvent[]) =>
+    checkScenario(name, events).problems;
+  const at = (label: string) =>
+    service.events.find((event) => event.path === label)!;
+  const isBind = (event: RequestEvent) => event.note?.result !== undefined;
+
+  it("ends with exactly one more card", async () => {
+    const { before, after } = await runPendingDismissed(new AppUnderTest());
+    expect(before.map((card) => card.paymentMethodId)).toEqual([
+      "sim-card-own",
+    ]);
+    expect(after.map((card) => card.paymentMethodId)).toEqual([
+      "sim-card-own",
+      "sim-card-pending_dismissed",
+    ]);
+    const result = checkScenario(name, service.events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    const order = Object.values(result.sequence);
+    expect(order).not.toContain(null);
+    expect(order).toEqual([...order].sort((a, b) => a! - b!));
+  });
+
+  it("fails when a step is missing or the App did not start again", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    for (const label of [
+      "signed_out",
+      "cold_start",
+      "cold_start_seen",
+      "dismiss_pending",
+    ])
+      expect(
+        problems(service.events.filter((event) => event.path !== label)),
+      ).toEqual([`missing: flow marker ${label}`]);
+    const start = at("cold_start").seq;
+    const dismissed = at("dismiss_pending").seq;
+    expect(
+      problems(
+        service.events.filter(
+          (event) => event.seq <= start || event.seq >= dismissed,
+        ),
+      ),
+    ).toEqual(["missing: App read the account after it was opened again"]);
+    expect(
+      problems(service.events.filter((event) => event.seq <= dismissed)),
+    ).toEqual([
+      "missing: card binding that asks for 3DS",
+      "missing: flow marker return_tap",
+    ]);
+  });
+
+  it("fails when a card was bound before the check was closed", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    const bind = service.events.find(isBind)!;
+    expect(
+      problems([
+        ...service.events,
+        { ...bind, seq: at("dismiss_pending").seq - 0.5 },
+      ]),
+    ).toEqual(["the App sent 3 card bindings, expected 2"]);
+  });
+
+  it("fails when the list did not grow by one card", async () => {
+    await runPendingDismissed(new AppUnderTest());
+    const last = service.events.at(-1)!;
+    const withCards = (cards: number) =>
+      problems([
+        ...service.events.slice(0, -1),
+        { ...last, note: { ...last.note, cards } },
+      ]);
+    expect(withCards(2)).toEqual([]);
+    expect(withCards(1)).toEqual([
+      "the list after the return has 0 new card(s), expected 1",
+    ]);
+    expect(withCards(3)).toEqual([
+      "the list after the return has 2 new card(s), expected 1",
+    ]);
+    // The cancelled binding must not have left a card behind either.
+    const again = service.events.filter(isBind).at(-1)!;
+    expect(
+      problems(
+        service.events.map((event) =>
+          event.seq >= again.seq && event.note?.cards !== undefined
+            ? { ...event, note: { ...event.note, cards: event.note.cards + 1 } }
+            : event,
+        ),
+      ),
+    ).toEqual(["the list changed between the two card bindings"]);
   });
 });
 
@@ -1045,18 +1419,19 @@ describe("Android's own scenarios", () => {
   const problems = (name: string, events = service.events) =>
     checkScenario(name, events).problems;
 
-  it("adds three to the eleven that the iPhone runs, each in its place", () => {
+  it("adds three to the thirteen that the iPhone runs, each in its place", () => {
     expect(scenariosOf()).toEqual(Object.keys(SCENARIOS));
-    expect(scenariosOf("ios")).toHaveLength(11);
+    expect(scenariosOf("ios")).toHaveLength(13);
     const android = scenariosOf("android");
-    expect(android).toHaveLength(14);
+    expect(android).toHaveLength(16);
     expect(android.filter((name) => name in SCENARIOS)).toEqual(scenariosOf());
     const own = Object.keys(ANDROID_SCENARIOS);
-    // The first two need the shared sign-in, which the Google ones end.
-    expect(android.slice(7, 11)).toEqual([
+    // The first two need the shared sign-in, which the ones after them end.
+    expect(android.slice(7, 13)).toEqual([
       "cold_start_signed_in",
       own[0],
       own[1],
+      ...SWITCH_SCENARIOS,
       "google_login_return",
     ]);
     expect(android.at(-1)).toBe(own[2]);
@@ -1212,6 +1587,30 @@ describe("waiting for a page without reading the screen", () => {
     await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
     expect(await control("wait/card_form")).toEqual({ served: true });
     await answer3ds(await app.bind(), "完成驗證");
+    expect(await control("wait/three_ds_page")).toEqual({ served: true });
+    expect(await control("wait/return_page")).toEqual({ served: true });
+  });
+});
+
+describe("waiting for a page that a scenario opens twice", () => {
+  it("does not accept the card form, 3DS or return page of the first time", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/pending_dismissed");
+    await app.signIn();
+    await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
+    expect(await control("wait/card_form")).toEqual({ served: true });
+    await answer3ds(await app.bind(), "取消驗證");
+    expect(await control("wait/three_ds_page")).toEqual({ served: true });
+    expect(await control("wait/return_page")).toEqual({ served: true });
+
+    await app.openHome();
+    expect(await control("wait/card_form")).toEqual({ served: false });
+    await send(NATIVE_ECPAY_WEB_SDK_URLS.Stage);
+    expect(await control("wait/card_form")).toEqual({ served: true });
+    const next = await app.bind();
+    expect(await control("wait/three_ds_page")).toEqual({ served: false });
+    expect(await control("wait/return_page")).toEqual({ served: false });
+    await answer3ds(next, "完成驗證");
     expect(await control("wait/three_ds_page")).toEqual({ served: true });
     expect(await control("wait/return_page")).toEqual({ served: true });
   });
@@ -1380,6 +1779,52 @@ describe("the receipt", () => {
     expect(google(swapped)).toEqual(["did_not_return", "not_tested"]);
   });
 
+  it.each([
+    ["account_switch_pending", runAccountSwitch],
+    ["pending_dismissed", runPendingDismissed],
+  ])(
+    "%s: fails when the screen or the requests are missing or wrong",
+    async (name, runScenario) => {
+      await (runScenario as (app: AppUnderTest) => Promise<unknown>)(
+        new AppUnderTest(),
+      );
+      const judge = (ui: Record<string, string>, events = service.events) =>
+        buildReceipt({ build, ui, events }).scenarios.find(
+          (entry: ScenarioResult) => entry.scenario === name,
+        );
+      expect(judge(allScreens)).toMatchObject({
+        screen: "passed",
+        server: "passed",
+        passed: true,
+      });
+      // The scenario was not run on the phone, or its screen was wrong.
+      expect(
+        judge({ ...allScreens, [name]: undefined as never }),
+      ).toMatchObject({ screen: "not_run", server: "passed", passed: false });
+      expect(judge({ ...allScreens, [name]: "failed" })).toMatchObject({
+        server: "passed",
+        passed: false,
+      });
+      // The server never saw it, or saw another order than the screen claims.
+      expect(judge(allScreens, [])).toMatchObject({
+        screen: "passed",
+        server: "failed",
+        problems: expect.arrayContaining(["missing: flow marker signed_out"]),
+        passed: false,
+      });
+      const reversed = service.events.map((event) => ({
+        ...event,
+        seq: service.events.length + 1 - event.seq,
+      }));
+      expect(
+        judge(
+          allScreens,
+          reversed.sort((a, b) => a.seq - b.seq),
+        ),
+      ).toMatchObject({ screen: "passed", server: "failed", passed: false });
+    },
+  );
+
   it("needs both the screen and the requests of every scenario", async () => {
     const app = new AppUnderTest();
     await control("scenario/login_return");
@@ -1477,7 +1922,7 @@ describe("the simulator flow and the checks describe the same steps", () => {
   it("covers every scenario and sends every marker the checks look for", () => {
     for (const name of Object.keys(SCENARIOS))
       expect(flow).toContain(`'${name}'`);
-    const wanted = [...source.matchAll(/\.mark\("(\w+)"\)/g)].map(
+    const wanted = [...source.matchAll(/\.mark(?:After)?\(\s*"(\w+)"/g)].map(
       (match) => match[1]!,
     );
     // Of the Android scenarios; tests/unit/pax-native-android-return-20261225.
@@ -1526,7 +1971,7 @@ describe("the simulator flow and the checks describe the same steps", () => {
 
   it("keeps the Google sign-ins away from the shared one", () => {
     const names = Object.keys(SCENARIOS);
-    expect(names.slice(-GOOGLE_SCENARIOS.length)).toEqual(GOOGLE_SCENARIOS);
+    expect(names.slice(-5)).toEqual([...SWITCH_SCENARIOS, ...GOOGLE_SCENARIOS]);
     // Each signs out before the marker that its checks start from.
     expect(flow.indexOf("id: account-logout")).toBeGreaterThan(0);
     expect(flow.indexOf("id: account-logout")).toBeLessThan(
@@ -1536,8 +1981,8 @@ describe("the simulator flow and the checks describe the same steps", () => {
 
   it("waits for each cold start after opening the link, then reads the screen", () => {
     const starts = flow.split("'/mark/cold_start'").slice(1);
-    expect(starts).toHaveLength(2);
-    const [signedOut, signedIn] = starts.map((rest) =>
+    expect(starts).toHaveLength(4);
+    const [signedOut, signedIn, oldLink, reopened] = starts.map((rest) =>
       rest
         .split("\n")
         .slice(1)
@@ -1555,6 +2000,14 @@ describe("the simulator flow and the checks describe the same steps", () => {
     const inSteps = steps(tap, "native-passenger-application");
     expect(signedOut!.slice(0, outSteps.length)).toBe(outSteps);
     expect(signedIn!.slice(0, inSteps.length)).toBe(inSteps);
+    const oldSteps = steps(
+      link.replace("completed", "failed"),
+      "native-passenger-application",
+    );
+    expect(oldLink!.slice(0, oldSteps.length)).toBe(oldSteps);
+    // Opened by its icon, so there is no question to answer.
+    const iconSteps = "- launchApp\n" + wait + see("app-nav-account");
+    expect(reopened!.slice(0, iconSteps.length)).toBe(iconSteps);
   });
 
   it("opens the return address that the App declares", () => {
