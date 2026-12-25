@@ -1,6 +1,6 @@
 /**
  * Local stand-in for everything outside the passenger App in the iPhone
- * simulator check: sign-in, the payment method list, the card binding session
+ * simulator check, and in the Android emulator check beside it: sign-in, the payment method list, the card binding session
  * and a simulated 3DS page. It also records the order of every request.
  *
  * The pages that send the passenger back to the App, after a payment and after
@@ -24,6 +24,8 @@ export const GOOGLE_TASK_ID =
   "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123-DEV";
 export const GOOGLE_PARENT_TASK_ID =
   "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123";
+export const ANDROID_TASK_ID =
+  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6";
 
 export const HOSTS = Object.freeze({
   api: "api.pax-ios.test",
@@ -35,6 +37,8 @@ export const HOSTS = Object.freeze({
   cardSdk: "ecpg-stage.ecpay.com.tw",
   jquery: "code.jquery.com",
 });
+/** Opened by the phone's browser. The App itself opens the other names. */
+const BROWSER_HOSTS = Object.freeze([HOSTS.web, HOSTS.threeDs, HOSTS.login]);
 /** Mapped to loopback too, and refused: nothing in this check may use them. */
 export const REFUSED_HOSTS = Object.freeze([
   "ecpg.ecpay.com.tw",
@@ -583,8 +587,54 @@ function readGoogleReturn(name, events, byTap) {
   return byTap ? "not_tested" : "did_not_return";
 }
 
+/**
+ * Only what the receipt says differs between the two; scenarios and checks are
+ * the same. See tests/e2e/pax-native-android-return/README.md.
+ */
+const PLATFORMS = Object.freeze({
+  ios: {
+    task: TASK_ID,
+    googleTask: GOOGLE_TASK_ID,
+    environment: "ios_simulator",
+    signing: {
+      signed: false,
+      appleCertificate: false,
+      note: "Ad-hoc simulator signature only; it cannot be installed on a phone.",
+    },
+    observe: () => ({}),
+    notVerified: {},
+  },
+  android: {
+    task: ANDROID_TASK_ID,
+    googleTask: ANDROID_TASK_ID,
+    environment: "android_emulator",
+    signing: {
+      releaseKey: false,
+      googlePlay: false,
+      note: "Signed with the public debug key of Expo's project template, which Google Play refuses.",
+    },
+    observe(events) {
+      const own = events.filter(
+        (event) => event.scenario === "observe_system_ended_app",
+      );
+      let screen = "not_observed";
+      // Sent by run-emulator.sh when Android's own log shows the App's end.
+      if (wasMarked(own, "app_restarted")) {
+        if (wasMarked(own, "system_ended_payment")) screen = "payment_methods";
+        else if (wasMarked(own, "system_ended_home")) screen = "home";
+      }
+      return { afterAndroidEndedTheApp: screen };
+    },
+    notVerified: { releaseSigning: "unverified" },
+  },
+});
+const wasMarked = (events, label) =>
+  events.some((event) => event.caller === "flow" && event.path === label);
+
 /** The external checks stay unverified whatever this run shows. */
-export function buildReceipt({ build, ui, events }) {
+export function buildReceipt({ build, ui, events, platform = "ios" }) {
+  const phone = PLATFORMS[platform];
+  if (!phone) throw new Error(`unknown platform: ${platform}`);
   const scenarios = Object.keys(SCENARIOS).map((name) => {
     const server = checkScenario(name, events);
     const screen = ui[name] ?? "not_run";
@@ -600,15 +650,11 @@ export function buildReceipt({ build, ui, events }) {
   });
   return {
     schemaVersion: 1,
-    task: TASK_ID,
+    task: phone.task,
     parentTask: PARENT_TASK_ID,
-    environment: "ios_simulator",
+    environment: phone.environment,
     ...build,
-    signing: {
-      signed: false,
-      appleCertificate: false,
-      note: "Ad-hoc simulator signature only; it cannot be installed on a phone.",
-    },
+    signing: phone.signing,
     simulated: [
       "passenger API",
       "LINE sign-in",
@@ -618,19 +664,21 @@ export function buildReceipt({ build, ui, events }) {
     ],
     scenarios,
     google: {
-      task: GOOGLE_TASK_ID,
+      task: phone.googleTask,
       parentTask: GOOGLE_PARENT_TASK_ID,
       automaticReturn: readGoogleReturn("google_login_return", events, false),
       returnByLink: readGoogleReturn("google_manual_return", events, true),
       note: "returnByLink: the local service blocked the page's scripts with one added header; page and link come from the production build.",
     },
     observations: {
-      coldLoginLinkShowsUnmatchedRoute: events.some(
-        (event) =>
-          event.caller === "flow" && event.path === "cold_login_link_unmatched",
+      coldLoginLinkShowsUnmatchedRoute: wasMarked(
+        events,
+        "cold_login_link_unmatched",
       ),
+      ...phone.observe(events),
     },
     notVerified: {
+      ...phone.notVerified,
       physicalDevice: "unverified",
       ecpayStage: "unverified",
       googleRegistration: "unverified",
@@ -1027,7 +1075,7 @@ export function createLocalService({
     handleApi("web", request, response, url, "upstream");
   }
 
-  /** For run-simulator.sh and return-flow.yaml only; loopback, no TLS. */
+  /** For the two run scripts and flows only; loopback, no TLS. */
   function handleControl(request, response) {
     const reply = (status, body) =>
       send(response, null, status, json, JSON.stringify(body));
@@ -1086,12 +1134,16 @@ async function serve(env) {
     cert: readFileSync(env.PAX_IOS_TLS_CERT),
     key: readFileSync(env.PAX_IOS_TLS_KEY),
   };
+  const publicServer = https.createServer(tls, service.handlePublic);
+  // Android: the App and the browser trust different CAs. See its README.
+  if (env.PAX_IOS_TLS_BROWSER_CERT)
+    for (const host of BROWSER_HOSTS)
+      publicServer.addContext(host, {
+        cert: readFileSync(env.PAX_IOS_TLS_BROWSER_CERT),
+        key: readFileSync(env.PAX_IOS_TLS_BROWSER_KEY),
+      });
   // macOS lets an ordinary user bind port 443 only on the wildcard address.
-  await listen(
-    https.createServer(tls, service.handlePublic),
-    Number(env.PAX_IOS_TLS_PORT ?? 443),
-    "::",
-  );
+  await listen(publicServer, Number(env.PAX_IOS_TLS_PORT ?? 443), "::");
   await listen(
     http.createServer(service.handleUpstream),
     Number(env.PAX_IOS_UPSTREAM_PORT),
@@ -1104,7 +1156,7 @@ async function serve(env) {
   );
   console.log("local service is ready");
 }
-function writeReceipt([buildFile, uiFile, eventsFile, receiptFile]) {
+function writeReceipt([buildFile, uiFile, eventsFile, receiptFile, platform]) {
   const ui = Object.fromEntries(
     readFileSync(uiFile, "utf8")
       .split("\n")
@@ -1115,6 +1167,7 @@ function writeReceipt([buildFile, uiFile, eventsFile, receiptFile]) {
     build: JSON.parse(readFileSync(buildFile, "utf8")),
     ui,
     events: JSON.parse(readFileSync(eventsFile, "utf8")),
+    platform,
   });
   writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`);
   for (const scenario of receipt.scenarios)
