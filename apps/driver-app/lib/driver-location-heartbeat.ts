@@ -41,7 +41,7 @@ export type HeartbeatBlockReason =
   | "LOCATION_PERMISSION_DENIED"
   | "BACKGROUND_LOCATION_REQUIRED";
 
-type HeartbeatSyncResult = {
+export type HeartbeatSyncResult = {
   status: "idle" | "active" | "permission_denied" | "error";
   message: string | null;
   latestUpdate: HeartbeatLocationUpdate | null;
@@ -166,7 +166,7 @@ function installReviewLocationProducer() {
   setInterval(tick, 3000);
 }
 
-type EnvelopeWorkState = DriverLocationHeartbeatEnvelope["workState"];
+export type EnvelopeWorkState = DriverLocationHeartbeatEnvelope["workState"];
 
 type CadenceConfig = {
   /**

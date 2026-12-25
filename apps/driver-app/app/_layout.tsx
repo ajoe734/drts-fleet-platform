@@ -83,6 +83,7 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
         initializeDriverIdentity,
         isDriverIdentityProvisioned,
         listDriverTasks: () => getDriverClient().listDriverTasks(),
+        listDriverShifts: () => getDriverClient().listShifts(),
         onWarning: (error) => {
           console.warn(
             "Driver heartbeat bootstrap sync failed",

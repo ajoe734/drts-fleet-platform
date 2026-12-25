@@ -1,4 +1,9 @@
 import type { DriverOnboardingRouter } from "@/lib/driver-identity-routing";
+import {
+  syncDriverAvailabilityTrackingFromShifts,
+  type DriverAvailabilityTrackingDeps,
+  type DriverShiftStatusLike,
+} from "@/lib/driver-availability-tracking";
 
 type DriverTaskLike = {
   taskId: string;
@@ -26,6 +31,8 @@ type DriverIdentityBootstrapDeps = {
   initializeDriverIdentity: () => Promise<void>;
   isDriverIdentityProvisioned: () => boolean;
   listDriverTasks: () => Promise<DriverTaskLike[]>;
+  listDriverShifts?: () => Promise<readonly DriverShiftStatusLike[]>;
+  availabilityTrackingDeps?: DriverAvailabilityTrackingDeps;
   onWarning?: (error: unknown) => void;
   resetDriverAppToOnboarding: (router: DriverOnboardingRouter) => void;
   router: DriverOnboardingRouter;
@@ -105,16 +112,45 @@ export async function syncDriverIdentityBootstrap(
         : null,
     });
 
-    await deps.syncDriverLocationHeartbeat(
-      activeTask
-        ? {
-            taskId: activeTask.taskId,
-            driverId: activeTask.driverId,
-            vehicleId: activeTask.vehicleId ?? null,
-            status: activeTask.status,
-          }
-        : null,
-    );
+    if (activeTask) {
+      await deps.syncDriverLocationHeartbeat({
+        taskId: activeTask.taskId,
+        driverId: activeTask.driverId,
+        vehicleId: activeTask.vehicleId ?? null,
+        status: activeTask.status,
+      });
+      return "synced";
+    }
+
+    if (deps.listDriverShifts) {
+      let shiftLookupFailed = false;
+      let shiftLookupError: unknown = null;
+      await syncDriverAvailabilityTrackingFromShifts({
+        listShifts: deps.listDriverShifts,
+        allowTransitionFromTask: true,
+        cancelled: deps.cancelled,
+        deps: deps.availabilityTrackingDeps,
+        onShiftLookupError: (error) => {
+          shiftLookupFailed = true;
+          shiftLookupError = error;
+        },
+      });
+
+      if (shiftLookupFailed) {
+        const unprovisionedIdentityResult = await handleUnprovisionedIdentity();
+        if (unprovisionedIdentityResult === "routed") {
+          return "routed";
+        }
+        if (unprovisionedIdentityResult === "hold") {
+          return "synced";
+        }
+
+        deps.onWarning?.(shiftLookupError);
+      }
+      return "synced";
+    }
+
+    await deps.syncDriverLocationHeartbeat(null);
     return "synced";
   } catch (error) {
     const unprovisionedIdentityResult = await handleUnprovisionedIdentity();

@@ -419,6 +419,45 @@ describe("driver online_available continuous tracking", () => {
     expect(heartbeatModule.getActiveDriverHeartbeatWorkState()).toBeNull();
     expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
   });
+
+  it("keeps existing background updates running on idempotent online_available re-sync", async () => {
+    let osUpdatesRunning = false;
+    hasStartedLocationUpdatesAsync.mockImplementation(
+      async () => osUpdatesRunning,
+    );
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osUpdatesRunning = false;
+    });
+
+    const heartbeatModule = await import("../../lib/driver-location-heartbeat");
+    const first = await heartbeatModule.syncDriverOnlineAvailableHeartbeat();
+    expect(first.status).toBe("active");
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(stopLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    const second = await heartbeatModule.syncDriverOnlineAvailableHeartbeat();
+    expect(second.status).toBe("active");
+    expect(heartbeatModule.getActiveDriverHeartbeatWorkState()).toBe(
+      "available",
+    );
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(stopLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    await taskHandler?.({ data: { locations: [createLocation(31_000)] } });
+    await flushHeartbeatQueue();
+
+    expect(enqueueDriverLocationEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: null,
+        workState: "available",
+        recordedAt: new Date(31_000).toISOString(),
+        transportMode: "background",
+      }),
+    );
+  });
 });
 
 describe("driver heartbeat task and vehicle context", () => {

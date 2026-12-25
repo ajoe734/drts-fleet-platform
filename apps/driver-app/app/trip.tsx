@@ -97,6 +97,7 @@ import {
   subscribeToDriverLocationUpdates,
   syncDriverLocationHeartbeat,
 } from "@/lib/driver-location-heartbeat";
+import { syncDriverAvailabilityTrackingFromShifts } from "@/lib/driver-availability-tracking";
 import {
   formatTrackingGapNotice,
   subscribeTrackingDiagnostic,
@@ -1482,6 +1483,7 @@ export default function TripScreen() {
   const [trackingDiagnostic, setTrackingDiagnostic] =
     useState<TrackingDiagnosticState | null>(null);
   const lastTrackedCoordinateRef = useRef<TripCoordinate | null>(null);
+  const trackedTripTaskIdRef = useRef<string | null>(null);
   const tripStartTimeRef = useRef<number | null>(null);
   const durationIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
@@ -2078,7 +2080,26 @@ export default function TripScreen() {
     setExpenseAttachmentRef("");
   }
 
+  async function syncTrackingAfterTripEnd(options?: {
+    allowTransitionFromTask?: boolean;
+    cancelled?: () => boolean;
+  }) {
+    if (!isDriverIdentityProvisioned()) {
+      await stopDriverLocationHeartbeat();
+      return;
+    }
+    const client = getDriverClient();
+    const driverId = getDriverId();
+    await syncDriverAvailabilityTrackingFromShifts({
+      listShifts: () => client.listShifts(driverId),
+      allowTransitionFromTask: options?.allowTransitionFromTask ?? true,
+      cancelled: options?.cancelled,
+      bestEffort: true,
+    });
+  }
+
   async function routeToOnboardingAfterSessionFailure() {
+    trackedTripTaskIdRef.current = null;
     await stopDriverLocationHeartbeat();
     clearDurationTicker();
     setLocationTrackingState("idle");
@@ -2836,16 +2857,27 @@ export default function TripScreen() {
   }, [isTripInProgress, taskDetail?.taskId, taskDetail?.startedAt]);
 
   useEffect(() => {
+    let cancelled = false;
+
     if (!shouldTrackTripHeartbeat) {
       lastTrackedCoordinateRef.current = null;
       setDriverMapLocation(null);
       setLocationTrackingState("idle");
       setLocationTrackingMessage(null);
-      void stopDriverLocationHeartbeat();
-      return;
+      const hadTrackedTrip = trackedTripTaskIdRef.current !== null;
+      trackedTripTaskIdRef.current = null;
+      if (hadTrackedTrip || (identityReady && !loading)) {
+        void syncTrackingAfterTripEnd({
+          allowTransitionFromTask: hadTrackedTrip,
+          cancelled: () => cancelled,
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
     }
 
-    let cancelled = false;
+    trackedTripTaskIdRef.current = taskDetail?.taskId ?? null;
 
     const beginLocationTracking = async () => {
       setLocationTrackingState("requesting_permission");
@@ -2898,6 +2930,8 @@ export default function TripScreen() {
       cancelled = true;
     };
   }, [
+    identityReady,
+    loading,
     shouldTrackTripHeartbeat,
     taskDetail?.driverId,
     taskDetail?.status,
@@ -3085,7 +3119,8 @@ export default function TripScreen() {
         });
       }
       if (replayedTask.status === "completed") {
-        await stopDriverLocationHeartbeat();
+        trackedTripTaskIdRef.current = null;
+        await syncTrackingAfterTripEnd({ allowTransitionFromTask: true });
         clearDurationTicker();
         setLocationTrackingState("idle");
         setLocationTrackingMessage(null);
@@ -3465,7 +3500,8 @@ export default function TripScreen() {
             updatedTaskReceipt.status !== "completed"));
 
       if (action === "complete" && !completionProofPending) {
-        await stopDriverLocationHeartbeat();
+        trackedTripTaskIdRef.current = null;
+        await syncTrackingAfterTripEnd({ allowTransitionFromTask: true });
         if (!isCurrentTask()) return;
         clearDurationTicker();
         setLocationTrackingState("idle");

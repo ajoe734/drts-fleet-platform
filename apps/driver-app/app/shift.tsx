@@ -23,10 +23,9 @@ import {
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
 import {
-  getActiveDriverHeartbeatWorkState,
-  stopDriverLocationHeartbeat,
-  syncDriverOnlineAvailableHeartbeat,
-} from "@/lib/driver-location-heartbeat";
+  findActiveDriverShift,
+  syncDriverAvailabilityTracking,
+} from "@/lib/driver-availability-tracking";
 import {
   evaluateDriverOnlineGateNow,
   openDriverPermissionSettings,
@@ -423,31 +422,6 @@ export default function ShiftScreen() {
     }
   };
 
-  // online_available continuous tracking (MOB-APP-001 / SA §6.2): an active
-  // shift means the driver is on duty and available for dispatch, so emit
-  // background location at the online_available cadence. An active trip owns its
-  // own tracking, so never override it here.
-  const syncShiftAvailabilityTracking = async (shift: ShiftRecord | null) => {
-    try {
-      const workState = getActiveDriverHeartbeatWorkState();
-      if (!shift) {
-        if (workState === "available") {
-          await stopDriverLocationHeartbeat();
-        }
-        return null;
-      }
-
-      if (workState && workState !== "available") {
-        return null;
-      }
-
-      return await syncDriverOnlineAvailableHeartbeat();
-    } catch {
-      // Best-effort: availability tracking must not block the shift UI.
-      return null;
-    }
-  };
-
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
       setActiveShift(null);
@@ -486,9 +460,9 @@ export default function ShiftScreen() {
             error: () => getErrorMessage(error, driverMessage("m0326")),
           })),
       ]);
-      const active = shifts.find((shift) => shift.status === "active");
-      setActiveShift(active ?? null);
-      void syncShiftAvailabilityTracking(active ?? null);
+      const active = findActiveDriverShift(shifts);
+      setActiveShift(active);
+      void syncDriverAvailabilityTracking(active, { bestEffort: true });
       setPresenceSummary(platformPresenceResult.summary);
       setPresenceError(() => platformPresenceResult.error);
       setScreenError(null);
@@ -496,8 +470,8 @@ export default function ShiftScreen() {
     } catch (error: unknown) {
       setActiveShift(null);
       setPresenceSummary(null);
-      setScreenError(() => () =>
-        getErrorMessage(error, driverMessage("m1090")),
+      setScreenError(
+        () => () => getErrorMessage(error, driverMessage("m1090")),
       );
     } finally {
       setLoading(false);
@@ -596,7 +570,9 @@ export default function ShiftScreen() {
       setActiveShift(result);
       setScreenError(null);
       setNow(Date.now());
-      const tracking = await syncShiftAvailabilityTracking(result);
+      const tracking = await syncDriverAvailabilityTracking(result, {
+        bestEffort: true,
+      });
       if (
         tracking?.status === "permission_denied" &&
         tracking.reason === "BACKGROUND_LOCATION_REQUIRED"
@@ -606,8 +582,8 @@ export default function ShiftScreen() {
         Alert.alert(driverMessage("m0615"), driverMessage("m0131"));
       }
     } catch (error: unknown) {
-      setSubmissionError(() => () =>
-        getErrorMessage(error, driverMessage("m0090")),
+      setSubmissionError(
+        () => () => getErrorMessage(error, driverMessage("m0090")),
       );
     } finally {
       setSubmitting(false);
@@ -636,11 +612,11 @@ export default function ShiftScreen() {
       setOdometer("");
       setActiveShift(null);
       setScreenError(null);
-      await syncShiftAvailabilityTracking(null);
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
       Alert.alert(driverMessage("m0615"), driverMessage("m0132"));
     } catch (error: unknown) {
-      setSubmissionError(() => () =>
-        getErrorMessage(error, driverMessage("m0103")),
+      setSubmissionError(
+        () => () => getErrorMessage(error, driverMessage("m0103")),
       );
     } finally {
       setSubmitting(false);
@@ -804,7 +780,11 @@ export default function ShiftScreen() {
         {activeShift ? (
           <View style={styles.heroCard}>
             <View style={styles.heroStatusRow}>
-              <StatusChip label={driverMessage("m0083")} variant="success" dot />
+              <StatusChip
+                label={driverMessage("m0083")}
+                variant="success"
+                dot
+              />
             </View>
 
             <Text style={styles.heroValue}>
