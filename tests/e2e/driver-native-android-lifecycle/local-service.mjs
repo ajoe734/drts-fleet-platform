@@ -821,13 +821,17 @@ export function observe(log) {
   const ended = log.find(isFact("app", "ended_by_system"));
   const after = "observe_on_duty_after_returning";
   const own = log.filter((entry) => entry.scenario === after);
+  const points = own.filter(isFact("point"));
   return {
     androidRestartedTheProcessByItself: ended?.restartedByAndroid ?? null,
-    onDutyAfterReturningToTheApp: own.some(isFact("point"))
+    onDutyAfterReturningToTheApp: points.length
       ? {
-          places: own.filter(isFact("point")).length,
+          places: points.length,
+          // Not the ones the App still had from the background.
           positions: counted(own).filter(
-            (item) => item.workState === "available",
+            (item) =>
+              item.workState === "available" &&
+              missingPlaces(points, [item]).length < points.length,
           ).length,
         }
       : null,

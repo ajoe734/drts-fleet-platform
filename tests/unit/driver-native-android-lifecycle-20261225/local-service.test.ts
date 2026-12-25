@@ -2,9 +2,11 @@
  * The parts of the driver App's Android emulator check that need no emulator.
  *
  * REAL: the local service answering over HTTP, the judge and the receipt, the
- * App's own queue of positions with a real SQLite file, and run-emulator.sh's
- * own functions. SIMULATED: the phone around that queue (its clock, its network
- * and the driver), and `adb`. The hosted workflow covers the App itself.
+ * App's own queue of positions with a real SQLite file, the way it sends on a
+ * phone (driver-fetch.native.ts and ApiClient), and run-emulator.sh's own
+ * functions. SIMULATED: the phone around that (its clock, its network, the
+ * native half of expo/fetch and the driver), and `adb`. The hosted workflow
+ * covers the App itself.
  *
  * One complete run is played through the service once. Every way it can go wrong
  * is that same log with one thing changed.
@@ -28,11 +30,11 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import type {
-  DriverLocationHeartbeatBatchRequest,
-  DriverLocationHeartbeatBatchResponse,
-  SubmitDriverSosEventCommand,
-} from "@drts/contracts";
+import {
+  createDriverBearerClient,
+  type ApiClientConfig,
+} from "@drts/api-client";
+import type { SubmitDriverSosEventCommand } from "@drts/contracts";
 
 type Position = {
   eventId: string;
@@ -114,6 +116,8 @@ const ROOT = path.resolve(__dirname, "../../..");
 const CHECK = "tests/e2e/driver-native-android-lifecycle";
 const WORKFLOW = ".github/workflows/driver-android-lifecycle-emulator.yml";
 const QUEUE_SOURCE = "apps/driver-app/lib/driver-location-offline-queue.ts";
+/** The one phones get; the web App loads driver-fetch.ts. */
+const FETCH_SOURCE = "apps/driver-app/lib/driver-fetch.native.ts";
 const QUEUE_FILE = "drts-driver-location-queue.db";
 const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
 
@@ -228,19 +232,42 @@ function appModule<T>(file: string, modules: Record<string, unknown> = {}) {
   return module.exports;
 }
 
+type FetchModule = {
+  driverClientOptions: Pick<ApiClientConfig, "fetch" | "timeout">;
+};
+/** What the App uses of expo/fetch. Rejects when no answer comes. */
+type ExpoFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string },
+) => Promise<{
+  status: number;
+  statusText: string;
+  headers: Headers;
+  text(): Promise<string>;
+}>;
+
 /**
  * The App's own queue code in a process of its own: `end` forgets everything
- * except the database file, as the end of an Android process does.
+ * except the database file, as the end of an Android process does. Its requests
+ * go through the App's own fetch for phones, down to `expoFetch`.
  */
 function startApp(
   directory: string,
   now: () => Date,
-  sendBatch: (
-    request: DriverLocationHeartbeatBatchRequest,
-  ) => Promise<DriverLocationHeartbeatBatchResponse>,
+  expoFetch: ExpoFetch,
+  accessToken = "",
 ) {
   let database: DatabaseSync | null = null;
+  const driverFetch = appModule<FetchModule>(FETCH_SOURCE, {
+    "expo/fetch": { fetch: expoFetch },
+  });
+  const client = createDriverBearerClient(
+    `https://${API_HOST}`,
+    accessToken,
+    driverFetch.driverClientOptions,
+  );
   const modules: Record<string, unknown> = {
+    "./driver-fetch": driverFetch,
     "expo-sqlite": {
       async openDatabaseAsync(name: string) {
         const open = new DatabaseSync(path.join(directory, name));
@@ -259,7 +286,7 @@ function startApp(
       },
     },
     "@/lib/api-client": {
-      getDriverClient: () => ({ recordDriverLocationBatch: sendBatch }),
+      getDriverClient: () => client,
       getDriverDeviceId: async () => "sim-device-1",
       getDriverId: () => DRIVER.driverId,
       recoverDriverSessionFromApiError: async () => false,
@@ -268,7 +295,7 @@ function startApp(
   };
   const queue = appModule<QueueModule>(QUEUE_SOURCE, modules);
   queue.__setDriverLocationQueueNowProviderForTests(now);
-  return { queue, end: () => database?.close() };
+  return { client, queue, end: () => database?.close() };
 }
 
 /** Plays the steps of run-emulator.sh, in the same order, on that phone. */
@@ -283,29 +310,29 @@ async function playRun() {
   const directory = mkdtempSync(path.join(work, "phone-"));
 
   let online = true;
-  let authorization = "";
-  const call = async (
-    method: string,
-    url: string,
-    body?: unknown,
-    headers = {},
-  ) => {
-    if (!online) throw new TypeError("Network request failed");
-    const reply = await request(method, url, body, {
-      Authorization: authorization,
-      ...headers,
-    });
-    if (reply.status !== 200) throw new Error(`API error ${reply.status}: `);
-    return reply.body.data;
+  const expoFetch: ExpoFetch = async (url, { method, headers, body }) => {
+    if (!online) throw new Error("Unable to resolve host");
+    const { pathname, search } = new URL(url);
+    const reply = await request(
+      method,
+      pathname + search,
+      body ? JSON.parse(body) : undefined,
+      headers,
+    );
+    return {
+      status: reply.status,
+      statusText: "",
+      headers: new Headers({ "Content-Type": "application/json" }),
+      text: async () => JSON.stringify(reply.body),
+    };
   };
+  let accessToken = "";
   let processId = 1000;
   const start = () => {
     processId += 1;
-    return startApp(directory, now, (batch) =>
-      call("POST", "/api/driver/location-heartbeats/batch", batch),
-    );
+    return startApp(directory, now, expoFetch, accessToken);
   };
-  let app = start();
+  let app!: ReturnType<typeof startApp>;
 
   const fact = (body: object) => control("fact", body);
   const appIs = (state: string, more: object = {}) =>
@@ -384,15 +411,17 @@ async function playRun() {
       deviceLabel: "sim",
     })
   ).body.data;
-  authorization = `Bearer ${session.accessToken}`;
-  await call("GET", `/api/shift-attendance/shifts?driverId=${DRIVER.driverId}`);
+  accessToken = session.accessToken;
+  app = start();
+  await app.client.listShifts(DRIVER.driverId);
   await control("mark/gate_shown");
   await control("mark/clock_in_tapped");
 
   await control("scenario/on_duty");
   await fact({ fact: "permission", foreground: true, background: true });
-  await call("POST", "/api/shift-attendance/clock-in", {
+  await app.client.clockIn({
     driverId: DRIVER.driverId,
+    vehicleId: DRIVER.vehicleId,
   });
   await control("mark/on_duty_shown");
   await drive("available", 1);
@@ -470,9 +499,8 @@ async function playRun() {
     offlineAtTrigger: true,
   };
   const sendSos = () =>
-    call("POST", "/api/driver/sos-events", sos, {
-      "Idempotency-Key": id,
-      "X-Request-Id": id,
+    app.client.submitDriverSosEvent(sos, {
+      headers: { "Idempotency-Key": id, "X-Request-Id": id },
     });
   await expect(sendSos()).rejects.toThrow("Network request failed");
   await control("mark/sos_waiting_shown");
@@ -482,7 +510,7 @@ async function playRun() {
   await control("mark/sos_still_waiting_shown");
   await control("lose/sos");
   await network("online");
-  await expect(sendSos()).rejects.toThrow("socket hang up");
+  await expect(sendSos()).rejects.toThrow("Network request failed");
   pass(15);
   const answer = await sendSos();
   expect(answer.event.eventNo).toBe("SIM-SOS-0001");
@@ -1352,6 +1380,25 @@ describe("a run that went wrong", () => {
     expect(checkScenario("background_on_trip", log).problems).toEqual([]);
     old!.recordedAt = first.at;
     expect(checkScenario("background_on_trip", log).passed).toBe(false);
+  });
+
+  it("counts, after returning on duty, only positions of the places passed then", () => {
+    const after = "observe_on_duty_after_returning";
+    const observed = (log: Entry[]) =>
+      receiptOf(log).observations.onDutyAfterReturningToTheApp;
+    expect(observed(good)).toEqual({ places: 2, positions: 2 });
+    // As in run 51776338100: the App sent nothing from either place, only what
+    // it still had from the background.
+    const log = structuredClone(good);
+    const earlier = batches(
+      log.filter((entry) => entry.scenario === "background_on_duty"),
+    ).slice(-2);
+    const late = batches(log.filter((entry) => entry.scenario === after));
+    late.forEach((entry, i) => {
+      entry.positions = earlier[i]!.positions!;
+      earlier[i]!.positions = [];
+    });
+    expect(observed(log)).toEqual({ places: 2, positions: 0 });
   });
 
   it("does not mind Android looking up the App's own link", () => {

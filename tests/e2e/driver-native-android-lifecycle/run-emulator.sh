@@ -43,7 +43,7 @@ export DRIVER_ANDROID_TLS_KEY="$WORK/tls/app-server.key"
 CONTROL="http://127.0.0.1:$DRIVER_ANDROID_CONTROL_PORT"
 
 # A position waits at most 5 minutes for its next try. In front, the App looks
-# for due ones every 10 seconds.
+# for due ones every 10 seconds; in the background only when a new one comes.
 LONGEST_RETRY=420
 
 # In the background the App keeps a position to itself that comes less than 30

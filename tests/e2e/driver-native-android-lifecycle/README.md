@@ -76,7 +76,14 @@ fails the receipt. The offline tests play one complete run and then change one t
 The button to go on duty takes no tap while the App looks for the phone's place, whatever the permission is, so both
 steps that tap it wait for its label first.
 
+The mark `background` alone does not show that the App was off the screen: with the background permission the App sets it
+in front as well, because Android hands it every position through the same background task. So a scenario counts only
+what the service got after Android named another app as the one on the screen, and before the script opened the App again.
+
 For the whole run: every number the App gave a position arrived exactly once, and the App gave up on none.
+
+In the background the App has no timers, so it looks for positions that are due again only when a new one comes. That is
+why the phone keeps moving in `offline_in_background` after the network is back.
 
 ### What "in order" means
 
@@ -98,7 +105,8 @@ recording time as the driver's position whatever arrives later. The receipt coun
 ### Observations, not pass conditions
 
 - `androidRestartedTheProcessByItself`: whether Android started the App's process again before the driver did.
-- `onDutyAfterReturningToTheApp`: how many positions an available driver sends after looking at the App again.
+- `onDutyAfterReturningToTheApp`: how many places an available driver passes after looking at the App again, and how many
+  positions the App sends from them. Those it still had from the background do not count.
 
 ## Running it
 
