@@ -204,7 +204,8 @@ async function fixture(roleCode = "tenant_admin") {
         } as never);
         const identity = request.identity!;
         // CurrentIdentity supplies this same verified runtime object to commands.
-        const commandIdentity = identity as unknown as contracts.IdentityContext;
+        const commandIdentity =
+          identity as unknown as contracts.IdentityContext;
         let result: unknown;
         if (target.pathname === "/api/auth/session")
           result = controller.getAuthSession(identity);
@@ -652,7 +653,14 @@ describe("Bank managed caller -> production guards/commands/readback", () => {
       status: "suspended",
     });
     expect((await f.request()).status).toBe(401);
-    expect((await f.login()).status).toBeGreaterThanOrEqual(400);
+    const refused = await f.login();
+    expect(refused.status).toBe(307);
+    expect(refused.headers.get("location")).toBe(
+      `${bankOrigin}/login?error=AUTH_SESSION_EXCHANGE_DENIED`,
+    );
+    expect(
+      refused.cookies.get(constants.TENANT_SESSION_COOKIE_NAME),
+    ).toBeUndefined();
   });
   it("keeps callback/cookies on the Bank host and rejects a requested foreign tenant", async () => {
     const f = await fixture();
@@ -666,7 +674,10 @@ describe("Bank managed caller -> production guards/commands/readback", () => {
     expect(sessionCookie).toContain("Secure");
     expect(sessionCookie).not.toContain("Domain=");
     const result = await f.login("other-bank");
-    expect(result.status).toBe(403);
+    expect(result.status).toBe(307);
+    expect(result.headers.get("location")).toBe(
+      `${bankOrigin}/login?error=AUTH_SESSION_EXCHANGE_DENIED`,
+    );
     expect(
       result.cookies.get(constants.TENANT_SESSION_COOKIE_NAME),
     ).toBeUndefined();
