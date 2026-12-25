@@ -69,7 +69,7 @@ function getTraceLogs(service: OwnedMobilityService) {
 
 function createHarness(
   persistImpl: (
-    payload: { orders?: OwnedOrderRecord[] },
+    payload: { orders?: OwnedOrderRecord[]; dispatchTraceLogs?: unknown[] },
     committedOrders: Map<string, OwnedOrderRecord>,
   ) => Promise<void>,
 ) {
@@ -87,9 +87,23 @@ function createHarness(
   const idempotencyService = new IdempotencyService(idempotencyRepository);
 
   const persistChangesMock = vi.fn(
-    async (payload: { orders?: OwnedOrderRecord[] }) => {
+    async (payload: {
+      orders?: OwnedOrderRecord[];
+      dispatchTraceLogs?: unknown[];
+    }) => {
       await persistImpl(payload, committedOrders);
     },
+  );
+  const persistOrderWorkflowMock = vi.fn(
+    async (
+      _executor: unknown,
+      payload: { orders?: OwnedOrderRecord[]; dispatchTraceLogs?: unknown[] },
+    ) => {
+      await persistImpl(payload, committedOrders);
+    },
+  );
+  const withTransactionMock = vi.fn(
+    async <T>(work: (tx: unknown) => Promise<T>) => work({ txId: "mock-tx" }),
   );
   const reportPersistenceFailureMock = vi.fn();
 
@@ -100,6 +114,8 @@ function createHarness(
       return stored ? structuredClone(stored) : null;
     }),
     persistChanges: persistChangesMock,
+    persistOrderWorkflow: persistOrderWorkflowMock,
+    withTransaction: withTransactionMock,
     reportPersistenceFailure: reportPersistenceFailureMock,
   } as unknown as OwnedMobilityRepository;
 
@@ -130,6 +146,8 @@ function createHarness(
     publishOrderCreatedSpy,
     idempotencyRepository,
     persistChangesMock,
+    persistOrderWorkflowMock,
+    withTransactionMock,
     reportPersistenceFailureMock,
     service,
     controller,
@@ -139,7 +157,10 @@ function createHarness(
 describe("Passenger order creation durability (unit)", () => {
   it("does not return 201 before deferred DB write completes, and GET succeeds immediately after 201", async () => {
     let resolveWrite!: () => void;
-    let pendingPayload: { orders?: OwnedOrderRecord[] } | null = null;
+    let pendingPayload: {
+      orders?: OwnedOrderRecord[];
+      dispatchTraceLogs?: unknown[];
+    } | null = null;
 
     const harness = createHarness(async (payload, committedOrders) => {
       pendingPayload = payload;
@@ -175,8 +196,12 @@ describe("Passenger order creation durability (unit)", () => {
     await flushEventLoop();
     await flushEventLoop();
 
-    expect(harness.persistChangesMock).toHaveBeenCalledTimes(1);
+    expect(harness.withTransactionMock).toHaveBeenCalledTimes(1);
+    expect(harness.persistOrderWorkflowMock).toHaveBeenCalledTimes(1);
+    expect(harness.persistChangesMock).not.toHaveBeenCalled();
     expect(pendingPayload).not.toBeNull();
+    expect(pendingPayload?.orders).toHaveLength(1);
+    expect(pendingPayload?.dispatchTraceLogs).toHaveLength(1);
 
     if (settled && resolvedResponse) {
       let readStatus = "unknown";
@@ -306,7 +331,9 @@ describe("Passenger order creation durability (unit)", () => {
     );
     expect(replayed.data.orderId).toBe(retried.data.orderId);
     expect(replayed.data.orderNo).toBe(retried.data.orderNo);
-    expect(harness.persistChangesMock).toHaveBeenCalledTimes(2);
+    expect(harness.withTransactionMock).toHaveBeenCalledTimes(2);
+    expect(harness.persistOrderWorkflowMock).toHaveBeenCalledTimes(2);
+    expect(harness.persistChangesMock).not.toHaveBeenCalled();
     expect(harness.committedOrders.size).toBe(1);
   });
 
@@ -345,6 +372,9 @@ describe("Passenger order creation durability (unit)", () => {
       "idem-direct-1",
     );
     expect(harness.committedOrders.has(retried.orderId)).toBe(true);
+    expect(harness.withTransactionMock).toHaveBeenCalledTimes(2);
+    expect(harness.persistOrderWorkflowMock).toHaveBeenCalledTimes(2);
+    expect(harness.persistChangesMock).not.toHaveBeenCalled();
     expect(harness.service.listOrders()).toHaveLength(1);
     expect(getCreateOrderAudits(harness.auditService)).toHaveLength(1);
     expect(harness.publishOrderCreatedSpy).toHaveBeenCalledTimes(1);

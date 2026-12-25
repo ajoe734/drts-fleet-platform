@@ -1394,6 +1394,10 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       dropoff: { address: "Taipei 101" },
       passenger: { name: "Test", phone: "0912345678" },
     });
+    expect(repository.withTransaction).toHaveBeenCalledTimes(1);
+    expect(repository.persistOrderWorkflow).toHaveBeenCalledTimes(1);
+    repository.withTransaction.mockClear();
+    repository.persistOrderWorkflow.mockClear();
     const dispatchResult = service.dispatchOrder(order.orderId, {
       mode: "auto",
     });

@@ -1235,6 +1235,7 @@ export class OwnedMobilityService
           dispatchTraceLogs: [traceLog],
         },
         "create_passenger_order",
+        { atomic: true },
       ).then(completeCreation);
     }
     return completeCreation();
@@ -16852,6 +16853,7 @@ export class OwnedMobilityService
       consumerNotificationOutbox?: readonly ConsumerNotificationOutboxRecord[];
     },
     context: string,
+    options?: { atomic?: boolean },
   ) {
     if (!this.ownedMobilityRepository) {
       return;
@@ -16914,7 +16916,13 @@ export class OwnedMobilityService
         }));
     }
 
-    const pending = this.ownedMobilityRepository.persistChanges(persistPayload);
+    const repository = this.ownedMobilityRepository;
+    const pending =
+      options?.atomic && repository.isEnabled()
+        ? repository.withTransaction((tx) =>
+            repository.persistOrderWorkflow(tx, persistPayload),
+          )
+        : repository.persistChanges(persistPayload);
     const tracked = pending.then(
       () => undefined,
       () => undefined,
@@ -16923,7 +16931,7 @@ export class OwnedMobilityService
     try {
       await pending;
     } catch (error) {
-      this.ownedMobilityRepository.reportPersistenceFailure(error, context);
+      repository.reportPersistenceFailure(error, context);
       throw error;
     } finally {
       this.pendingWorkflowWrites.delete(tracked);

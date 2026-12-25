@@ -162,6 +162,57 @@ describe.runIf(MUST_RUN_PG)(
       ).dispatchTraceLogs;
     }
 
+    function injectSingleQueryFailure(
+      database: DatabaseService,
+      sqlSubstring: string,
+      errorMessage: string,
+      pgCode: string,
+    ) {
+      const isTarget = (text: unknown) =>
+        String((text as { text?: string })?.text ?? text).includes(
+          sqlSubstring,
+        );
+      let injected = 0;
+      const createFailure = () => {
+        injected += 1;
+        return Object.assign(new Error(errorMessage), { code: pgCode });
+      };
+
+      const originalQuery = database.query.bind(database);
+      vi.spyOn(database, "query").mockImplementation((async (
+        text: string,
+        values?: unknown[],
+      ) => {
+        if (!injected && isTarget(text)) {
+          throw createFailure();
+        }
+        return originalQuery(text, values);
+      }) as typeof database.query);
+
+      // Also cover transactional writes executed via a pooled client.
+      const originalConnect = database.connect.bind(database);
+      vi.spyOn(database, "connect").mockImplementation((async () => {
+        const client = await originalConnect();
+        const originalClientQuery = client.query.bind(client) as (
+          ...args: unknown[]
+        ) => unknown;
+        const originalRelease = client.release.bind(client);
+        (client as unknown as { query: unknown }).query = (
+          ...args: unknown[]
+        ) =>
+          !injected && isTarget(args[0])
+            ? Promise.reject(createFailure())
+            : originalClientQuery(...args);
+        client.release = ((err?: Error | boolean) => {
+          (client as unknown as { query: unknown }).query = originalClientQuery;
+          originalRelease(err);
+        }) as typeof client.release;
+        return client;
+      }) as typeof database.connect);
+
+      return { getInjectedCount: () => injected };
+    }
+
     afterEach(async () => {
       vi.restoreAllMocks();
       const cleanupDb = openDatabase();
@@ -221,15 +272,16 @@ describe.runIf(MUST_RUN_PG)(
       const { phone, idempotencyKey, identity, command } =
         buildFixtureInput("delayed");
 
-      const originalPersistChanges = writer.repository.persistChanges.bind(
-        writer.repository,
-      );
+      const originalPersistOrderWorkflow =
+        writer.repository.persistOrderWorkflow.bind(writer.repository);
+      let persistCalls = 0;
       let persistDone!: Promise<void>;
-      vi.spyOn(writer.repository, "persistChanges").mockImplementation(
-        async (changes) => {
+      vi.spyOn(writer.repository, "persistOrderWorkflow").mockImplementation(
+        async (executor, changes) => {
+          persistCalls += 1;
           const work = (async () => {
             await new Promise((resolve) => setTimeout(resolve, 150));
-            await originalPersistChanges(changes);
+            await originalPersistOrderWorkflow(executor, changes);
           })();
           persistDone = work;
           await work;
@@ -263,6 +315,8 @@ describe.runIf(MUST_RUN_PG)(
 
       // Ensure background write completes before assertions/cleanup.
       await persistDone;
+
+      expect(persistCalls).toBe(1);
 
       expect(
         immediateReadError,
@@ -298,20 +352,12 @@ describe.runIf(MUST_RUN_PG)(
       const { phone, idempotencyKey, identity, command } =
         buildFixtureInput("failure");
 
-      const originalQuery = writerDb.query.bind(writerDb);
-      let injectedFailure = false;
-      vi.spyOn(writerDb, "query").mockImplementation((async (
-        text: string,
-        values?: unknown[],
-      ) => {
-        if (!injectedFailure && text.includes("phase1_owned_orders")) {
-          injectedFailure = true;
-          throw Object.assign(new Error("simulated pg write error"), {
-            code: "40001",
-          });
-        }
-        return originalQuery(text, values);
-      }) as typeof writerDb.query);
+      const failureInjector = injectSingleQueryFailure(
+        writerDb,
+        "phase1_owned_orders",
+        "simulated pg write error",
+        "40001",
+      );
 
       let firstCallError: unknown = null;
       try {
@@ -334,7 +380,7 @@ describe.runIf(MUST_RUN_PG)(
       expect((firstCallError as Error).message).toContain(
         "simulated pg write error",
       );
-      expect(injectedFailure).toBe(true);
+      expect(failureInjector.getInjectedCount()).toBe(1);
       expect(writer.service.listOrders()).toHaveLength(0);
       expect(getTraceLogs(writer.service)).toHaveLength(0);
       expect(getCreateOrderAudits(writer.auditService)).toHaveLength(0);
@@ -391,19 +437,20 @@ describe.runIf(MUST_RUN_PG)(
       const { phone, idempotencyKey, identity, command } =
         buildFixtureInput("concurrent");
 
-      const originalPersistChanges = writer.repository.persistChanges.bind(
-        writer.repository,
-      );
+      const originalPersistOrderWorkflow =
+        writer.repository.persistOrderWorkflow.bind(writer.repository);
       let firstWrite = true;
+      let interceptedWrites = 0;
       const pendingWrites: Promise<void>[] = [];
-      vi.spyOn(writer.repository, "persistChanges").mockImplementation(
-        async (changes) => {
+      vi.spyOn(writer.repository, "persistOrderWorkflow").mockImplementation(
+        async (executor, changes) => {
+          interceptedWrites += 1;
           const work = (async () => {
             if (firstWrite) {
               firstWrite = false;
               await new Promise((resolve) => setTimeout(resolve, 150));
             }
-            await originalPersistChanges(changes);
+            await originalPersistOrderWorkflow(executor, changes);
           })();
           pendingWrites.push(work);
           await work;
@@ -464,6 +511,107 @@ describe.runIf(MUST_RUN_PG)(
       } finally {
         await Promise.allSettled(pendingWrites);
       }
+      expect(interceptedWrites).toBe(1);
+      expect(await countOrdersByPhone(readerDb, phone)).toBe(1);
+    });
+
+    it("rolls back the order row when dispatch trace log insert fails, so same-key retry creates exactly one order", async () => {
+      const writerDb = openDatabase();
+      const readerDb = openDatabase();
+      const writer = buildStack(writerDb);
+      const reader = buildStack(readerDb);
+      const { phone, idempotencyKey, identity, command } =
+        buildFixtureInput("trace-rollback");
+
+      const failureInjector = injectSingleQueryFailure(
+        writerDb,
+        "phase1_dispatch_trace_logs",
+        "simulated trace log write error",
+        "57P01",
+      );
+
+      let firstCallError: unknown = null;
+      try {
+        const early = await writer.controller.createOwnedOrder(
+          command,
+          identity,
+          identity.requestId!,
+          undefined,
+          idempotencyKey,
+        );
+        createdOrderIds.add(early.data.orderId);
+      } catch (error) {
+        firstCallError = error;
+      }
+
+      expect(firstCallError).toBeInstanceOf(Error);
+      expect((firstCallError as Error).message).toContain(
+        "simulated trace log write error",
+      );
+      expect(failureInjector.getInjectedCount()).toBe(1);
+      expect(writer.service.listOrders()).toHaveLength(0);
+      expect(getTraceLogs(writer.service)).toHaveLength(0);
+      expect(getCreateOrderAudits(writer.auditService)).toHaveLength(0);
+      expect(writer.publishOrderCreatedSpy).not.toHaveBeenCalled();
+
+      expect(
+        await countOrdersByPhone(readerDb, phone),
+        "partial order write must roll back when trace log insert fails",
+      ).toBe(0);
+      const listedAfterFailure = (
+        await reader.service.listOrdersForRead()
+      ).filter((order) => order.passenger.phone === phone);
+      expect(listedAfterFailure).toHaveLength(0);
+
+      const idemAfterFail = await readerDb.query(
+        `
+          SELECT 1
+          FROM ops.idempotency_records
+          WHERE scope = 'orders:passenger_create' AND idempotency_key = $1
+        `,
+        [idempotencyKey],
+      );
+      expect(idemAfterFail.rows).toHaveLength(0);
+
+      const retried = await writer.controller.createOwnedOrder(
+        command,
+        identity,
+        `${identity.requestId!}-retry`,
+        undefined,
+        idempotencyKey,
+      );
+      createdOrderIds.add(retried.data.orderId);
+
+      const readBack = await reader.controller.getOrder(
+        retried.data.orderId,
+        "req-read-retry",
+      );
+      expect(readBack.data).toMatchObject({
+        orderId: retried.data.orderId,
+        orderNo: retried.data.orderNo,
+        status: "ready_for_dispatch",
+      });
+      expect(await countOrdersByPhone(readerDb, phone)).toBe(1);
+
+      const traceCount = await readerDb.query<{ cnt: string }>(
+        `
+          SELECT count(*)::text AS cnt
+          FROM ops.phase1_dispatch_trace_logs
+          WHERE order_id = $1
+        `,
+        [retried.data.orderId],
+      );
+      expect(Number(traceCount.rows[0]?.cnt ?? "0")).toBe(1);
+
+      const replayed = await writer.controller.createOwnedOrder(
+        command,
+        identity,
+        `${identity.requestId!}-replay`,
+        undefined,
+        idempotencyKey,
+      );
+      expect(replayed.data.orderId).toBe(retried.data.orderId);
+      expect(replayed.data.orderNo).toBe(retried.data.orderNo);
       expect(await countOrdersByPhone(readerDb, phone)).toBe(1);
     });
   },

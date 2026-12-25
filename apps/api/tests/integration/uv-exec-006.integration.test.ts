@@ -2500,6 +2500,23 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
           writes.push(write);
           return write;
         });
+      const persistWorkflow = repository.persistOrderWorkflow.bind(repository);
+      const persistWorkflowSpy =
+        scenario === "immediate_cancel"
+          ? vi
+              .spyOn(repository, "persistOrderWorkflow")
+              .mockImplementation((executor, changes) => {
+                if (!orderId && changes.orders?.[0]) {
+                  orderId = trackOrder(changes.orders[0].orderId);
+                  const write = gate.then(() =>
+                    persistWorkflow(executor, changes),
+                  );
+                  writes.push(write);
+                  return write;
+                }
+                return persistWorkflow(executor, changes);
+              })
+          : undefined;
       const readSpy = vi.spyOn(repository, "loadOrderCancellationForUpdate");
       const cancelSpy = vi.spyOn(service, "cancelOwnedOrder");
       let pendingCreate: Promise<unknown> | undefined;
@@ -2558,6 +2575,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
             pendingCreate = Promise.resolve(
               service.createPassengerOrder(command),
             );
+            await vi.waitFor(() => expect(orderId).toBeDefined());
           }
           result = service
             .cancelOwnedOrder(orderId!, { reason: "passenger_requested" })
@@ -2606,6 +2624,7 @@ describe("UV-EXEC-006 real service entry points (mixed-entry write path)", () =>
         await pendingCreate;
         await Promise.all(writes);
         persistSpy.mockRestore();
+        persistWorkflowSpy?.mockRestore();
         readSpy.mockRestore();
         cancelSpy.mockRestore();
       }

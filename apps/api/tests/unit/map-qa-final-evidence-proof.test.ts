@@ -102,7 +102,16 @@ function createOwnedMobilityProofService() {
       });
       return payload;
     },
-    persistOrderWorkflow: async (...args: unknown[]) => args,
+    persistOrderWorkflow: async (
+      _executor: unknown,
+      payload: PersistPayload,
+    ) => {
+      persistedWrites.push({
+        context: "persistOrderWorkflow",
+        payload: cloneJson(payload),
+      });
+      return payload;
+    },
     withTransaction: async <T>(work: (tx: unknown) => Promise<T>) => work({}),
     reportPersistenceFailure: vi.fn(),
   };
