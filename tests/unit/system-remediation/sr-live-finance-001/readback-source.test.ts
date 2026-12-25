@@ -1547,6 +1547,54 @@ describe("DEV-FIX-C314F8B6B2595BE1 — Refund CreditDetail/QueryTrade provenance
       { rtnValuePresent: false, Status: "Authorized" },
       { rtnValuePresent: false, closeStatus: "1" },
       { rtnValuePresent: false, CloseStatus: "1" },
+      {
+        rtnValuePresent: false,
+        refundStatus: true,
+        refundStatusSource: "OrderInfo.RefundStatus",
+        refundAmount: "85",
+        refundAmountSource: "OrderInfo.RefundAmount",
+      },
+      {
+        rtnValuePresent: false,
+        refundStatus: "   ",
+        refundStatusSource: "OrderInfo.RefundStatus",
+      },
+      {
+        rtnValuePresent: true,
+        rtnValueCloseDataCount: 0,
+        status: "Refunded",
+        statusSource: "RtnValue.Status",
+        rtnValueAmount: true,
+        rtnValueAmountSource: "RtnValue.amount",
+      },
+      {
+        rtnValuePresent: false,
+        refundStatus: "1",
+        refundStatusSource: "OrderInfo.RefundStatus",
+        refundAmount: "",
+        refundAmountSource: "OrderInfo.RefundAmount",
+      },
+      {
+        rtnValuePresent: true,
+        rtnValueCloseDataCount: 2,
+        rtnValueCloseDataSource: "RtnValue.close_data",
+        rtnValueCloseDataStatuses: "Closed,",
+        rtnValueCloseDataAmounts: "85,85",
+      },
+      {
+        rtnValuePresent: true,
+        rtnValueCloseDataCount: 1,
+        rtnValueCloseDataSource: "RtnValue.close_data",
+        rtnValueCloseDataStatuses: "Closed",
+        rtnValueCloseDataAmounts: "abc",
+      },
+      {
+        rtnValuePresent: false,
+        closeStatus: "1",
+        closeStatusSource: "OrderInfo.CloseStatus",
+        tradeState: "0",
+        tradeStateSource: "OrderInfo.TradeState",
+      },
     ];
     for (const fields of invalidSets) {
       const bad = structuredClone(legacy);

@@ -2585,6 +2585,12 @@ function parseMaskedIntStringOrNaN(raw: unknown): number {
   return NaN;
 }
 
+function isValidMaskedAmountScalar(raw: unknown): boolean {
+  return (
+    raw === "invalid" || Number.isSafeInteger(parseMaskedIntStringOrNaN(raw))
+  );
+}
+
 type CreditLifecycleProvenanceResult =
   | { kind: "legacy" }
   | { kind: "invalid" }
@@ -2674,7 +2680,8 @@ function parseCreditLifecycleWithProvenance(
       if (
         typeof fields.rtnValueAmountSource !== "string" ||
         !ALLOWED_RTN_VALUE_AMOUNT_SOURCES.has(fields.rtnValueAmountSource) ||
-        !hasOwnDefined(fields, "rtnValueAmount")
+        !hasOwnDefined(fields, "rtnValueAmount") ||
+        !isValidMaskedAmountScalar(fields.rtnValueAmount)
       ) {
         return { kind: "invalid" };
       }
@@ -2717,6 +2724,15 @@ function parseCreditLifecycleWithProvenance(
       const statuses = fields.rtnValueCloseDataStatuses.split(",");
       const amounts = fields.rtnValueCloseDataAmounts.split(",");
       if (statuses.length !== count || amounts.length !== count) {
+        return { kind: "invalid" };
+      }
+      if (
+        statuses.some((s) => s.trim() === "") ||
+        amounts.some((a) => {
+          const t = a.trim();
+          return t !== "inherit" && !isValidMaskedAmountScalar(t);
+        })
+      ) {
         return { kind: "invalid" };
       }
     }
@@ -2778,6 +2794,15 @@ function parseCreditLifecycleWithProvenance(
     return { kind: "invalid" };
   }
 
+  // Product CloseStatus shadows TradeState; only RtnValue.CloseStatus may coexist.
+  if (
+    tradeStateSource !== null &&
+    closeStatusSource !== null &&
+    closeStatusSource !== "RtnValue.CloseStatus"
+  ) {
+    return { kind: "invalid" };
+  }
+
   // Validate refundStatus / refundStatusSource
   let refundStatusSource: string | null = null;
   let refundStatusRaw: unknown = undefined;
@@ -2785,7 +2810,13 @@ function parseCreditLifecycleWithProvenance(
     if (
       typeof fields.refundStatusSource !== "string" ||
       !ALLOWED_REFUND_STATUS_SOURCES.has(fields.refundStatusSource) ||
-      !hasOwnDefined(fields, "refundStatus")
+      !hasOwnDefined(fields, "refundStatus") ||
+      !(
+        (typeof fields.refundStatus === "string" &&
+          fields.refundStatus.trim() !== "") ||
+        (typeof fields.refundStatus === "number" &&
+          Number.isFinite(fields.refundStatus))
+      )
     ) {
       return { kind: "invalid" };
     }
@@ -2801,7 +2832,8 @@ function parseCreditLifecycleWithProvenance(
     if (
       typeof fields.refundAmountSource !== "string" ||
       !ALLOWED_REFUND_AMOUNT_SOURCES.has(fields.refundAmountSource) ||
-      !hasOwnDefined(fields, "refundAmount")
+      !hasOwnDefined(fields, "refundAmount") ||
+      !isValidMaskedAmountScalar(fields.refundAmount)
     ) {
       return { kind: "invalid" };
     }
