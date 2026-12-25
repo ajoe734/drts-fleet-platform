@@ -302,10 +302,11 @@ export function PassengerAccountScreen({
   }
   async function finishDeletion() {
     await session.clear();
-    if (!active.current) return;
-    setCleanupPending(false);
     const text = "帳號已刪除，本機登入資料已清除。" + sessionEndNotice.current;
-    setNotice(text);
+    if (active.current) {
+      setCleanupPending(false);
+      setNotice(text);
+    }
     await onSignedOut({ reason: "deleted", message: text });
   }
   async function removeAccount() {
@@ -319,15 +320,18 @@ export function PassengerAccountScreen({
         throw error;
       }
       if (!result.success) throw new Error("服務尚未確認帳號刪除，請重試。");
-      setTerminal("deleted");
-      setAccount(null);
-      setConfirmDelete(false);
-      setProof(null);
-      setCleanupPending(true);
+      if (active.current) {
+        setTerminal("deleted");
+        setAccount(null);
+        setConfirmDelete(false);
+        setProof(null);
+        setCleanupPending(true);
+      }
       try {
         await finishDeletion();
       } catch {
-        setNotice("帳號已刪除；本機登入資料尚未清除，請重試清除。");
+        if (active.current)
+          setNotice("帳號已刪除；本機登入資料尚未清除，請重試清除。");
       }
     });
   }

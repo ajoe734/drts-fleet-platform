@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the passenger App's payment return in an iPhone simulator.
+# Runs the passenger App's payment and sign-in returns in an iPhone simulator.
 #
-#   run-simulator.sh build-web   build the passenger web site (the return page)
+#   run-simulator.sh build-web   build the passenger web site (the return pages)
 #   run-simulator.sh start       certificate, host names, web site, local service
 #   run-simulator.sh build-app   build the App for the simulator, unsigned
 #   run-simulator.sh test        run every scenario and write the receipt
@@ -151,8 +151,11 @@ start() {
         ;;
     esac
   done
-  curl --fail --silent --cacert "$WORK/tls/ca.pem" --output /dev/null \
-    "https://ride.pax-ios.test/account/payment-methods?ecpay_3ds=completed"
+  local page
+  for page in "account/payment-methods?ecpay_3ds=completed" auth/callback/google; do
+    curl --fail --silent --cacert "$WORK/tls/ca.pem" --output /dev/null \
+      "https://ride.pax-ios.test/$page"
+  done
   echo "Every host name answers from this machine."
 }
 
@@ -269,7 +272,8 @@ run_tests() {
   mkdir -p "$OUT/screens" "$OUT/maestro"
 
   # One failure must not hide the others: each scenario starts the App itself,
-  # and each 3DS scenario makes its own binding. Only the sign-in is shared.
+  # and each 3DS scenario makes its own binding. They share the LINE sign-in;
+  # the Google scenarios come after them and each signs out first.
   local name
   for name in $(node "$SERVICE" scenarios); do run_scenario "$name"; done
   run_scenario observe_cold_login_link

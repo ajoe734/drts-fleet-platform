@@ -197,10 +197,34 @@ export function registerDecryptedSecrets(
   return { bindCardId, tradeNo, merchantTradeNo, merchantMemberId };
 }
 
+function collectAmountFieldNames(data: Record<string, unknown>): string[] {
+  const names = new Set<string>();
+  const visited = new WeakSet<object>();
+
+  function visit(obj: Record<string, unknown>, prefix: string, depth: number) {
+    if (depth > 4 || visited.has(obj)) return;
+    visited.add(obj);
+    for (const [key, value] of Object.entries(obj)) {
+      const fullPath = prefix ? `${prefix}.${key}` : key;
+      if (/amount|amt/i.test(key)) {
+        names.add(fullPath);
+      }
+      const nested = asRecord(value);
+      if (nested) {
+        visit(nested, fullPath, depth + 1);
+      }
+    }
+  }
+
+  visit(data, "", 0);
+  return [...names].sort();
+}
+
 /** Extracts only masked/non-sensitive response facts from a decrypted Data. */
 export function maskedResponseFields(
   data: Record<string, unknown>,
   redactor?: Redactor,
+  options?: { includeCaptureAmountFields?: boolean },
 ): Record<string, Scalar> {
   registerDecryptedSecrets(data, redactor);
   const fields: Record<string, Scalar> = {};
@@ -217,6 +241,18 @@ export function maskedResponseFields(
     MerchantTradeNo: "merchantTradeNo_sha12",
     TradeNo: "tradeNo_sha12",
   };
+  const includeCaptureAmountFields =
+    options?.includeCaptureAmountFields === true;
+  const scalarKeys = includeCaptureAmountFields
+    ? [
+        "TradeStatus",
+        "Status",
+        "CloseStatus",
+        "TotalAmount",
+        "TradeAmt",
+        "Amount",
+      ]
+    : ["TradeStatus", "Status", "CloseStatus", "TotalAmount"];
   for (const scope of scopes) {
     for (const [key, outKey] of Object.entries(digestKeys)) {
       const value = stringField(scope[key]);
@@ -226,13 +262,18 @@ export function maskedResponseFields(
     const card4 = stringField(scope.Card4No);
     if (card4 && /^\d{4}$/.test(card4) && fields.card_last4 === undefined)
       fields.card_last4 = card4;
-    for (const key of ["TradeStatus", "Status", "CloseStatus", "TotalAmount"]) {
+    for (const key of scalarKeys) {
       const value = stringField(scope[key]);
       if (value && /^[A-Za-z0-9_一-鿿]{1,24}$/.test(value)) {
         const outKey = `${key.charAt(0).toLowerCase()}${key.slice(1)}`;
         if (fields[outKey] === undefined) fields[outKey] = value;
       }
     }
+  }
+  if (includeCaptureAmountFields) {
+    const amountFieldNames = collectAmountFieldNames(data);
+    fields.responseAmountFieldNames =
+      amountFieldNames.length > 0 ? amountFieldNames.join(",") : "none";
   }
   const threeD = asRecord(data.ThreeDInfo);
   const threeDUrl =
@@ -479,7 +520,11 @@ export function createRecordingFetch(params: {
             typeof unwrapped.data.RtnMsg === "string"
               ? redactor.text(unwrapped.data.RtnMsg)
               : null;
-          record.fields = maskedResponseFields(unwrapped.data, redactor);
+          record.fields = maskedResponseFields(unwrapped.data, redactor, {
+            includeCaptureAmountFields: target.pathname.endsWith(
+              "/Merchant/CreatePaymentWithCardID",
+            ),
+          });
         } catch {
           record.error = record.error ?? "response_envelope_unverifiable";
         }
@@ -522,6 +567,7 @@ export interface SandboxEvidence {
   environment: Record<string, Scalar>;
   callbackDelivery?: Record<string, Scalar>;
   productOrder?: Record<string, Scalar>;
+  paymentOutcome?: Record<string, Scalar>;
   productFindings?: ProductFindingRecord[];
   steps: StepRecord[];
   calls: EcpayCallRecord[];
@@ -590,6 +636,13 @@ export function renderSummaryMarkdown(evidence: SandboxEvidence): string {
     lines.push("## Same Product Order, Receipt & Dual Payment Ledger");
     lines.push("");
     for (const [key, value] of Object.entries(evidence.productOrder))
+      lines.push(`- ${key}: ${cell(value)}`);
+  }
+  if (evidence.paymentOutcome) {
+    lines.push("");
+    lines.push("## Payment Outcome");
+    lines.push("");
+    for (const [key, value] of Object.entries(evidence.paymentOutcome))
       lines.push(`- ${key}: ${cell(value)}`);
   }
   lines.push("");

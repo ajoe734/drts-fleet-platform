@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -204,6 +204,10 @@ export interface IndependentVerifierOutcome {
   signatureVerified: boolean | null;
   signatureStatus: BankSignatureStatus;
   diagnostic?: "INVALID_PDF_MANIFEST" | "INVALID_TEXT_MANIFEST";
+  /** SHA-256 of the supplied key in DER form; null when absent or unreadable. */
+  publicKeyFingerprint: string | null;
+  /** Key ID of the PDF response; null when absent or not a plain identifier. */
+  responseKeyId: string | null;
   stdout: string;
   stderr: string;
 }
@@ -217,13 +221,51 @@ export interface RunIndependentBankVerifierOptions {
   pythonBin?: string;
 }
 
+function fingerprintPublicKey(pem: string | null | undefined): string | null {
+  if (!pem) return null;
+  try {
+    return sha256Hex(
+      createPublicKey(pem).export({ type: "spki", format: "der" }),
+    );
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Pass the original bytes to SR-BANK-003. PDF metadata travels separately
- * from the file and from the externally authorized public key.
+ * Runs SR-BANK-003. Without a verified signature it also logs which key was
+ * supplied, which key the response names and whether the content matches its
+ * own hash, so that a wrong key can be told from altered content.
  */
 export function runIndependentBankVerifier(
   options: RunIndependentBankVerifierOptions,
 ): IndependentVerifierOutcome {
+  const keyId = options.pdfManifest?.keyId ?? "";
+  const outcome: IndependentVerifierOutcome = {
+    ...invokeBankVerifier(options),
+    publicKeyFingerprint: fingerprintPublicKey(options.publicKeyPem),
+    responseKeyId: /^[A-Za-z0-9._:/@-]{1,200}$/.test(keyId) ? keyId : null,
+  };
+  if (!liveSigningGatePassed(outcome)) {
+    const contentMatches = outcome.stdout.includes("SHA-256 Match:    FAILED")
+      ? "no"
+      : outcome.hashMatch
+        ? "yes"
+        : "not checked";
+    console.error(
+      `SR-BANK-003: signature not verified. Supplied public key SHA-256: ${outcome.publicKeyFingerprint ?? "none or unreadable"}. Response key ID: ${outcome.responseKeyId ?? "none or invalid"}. Content matches its SHA-256: ${contentMatches}.`,
+    );
+  }
+  return outcome;
+}
+
+/**
+ * Pass the original bytes to SR-BANK-003. PDF metadata travels separately
+ * from the file and from the externally authorized public key.
+ */
+function invokeBankVerifier(
+  options: RunIndependentBankVerifierOptions,
+): Omit<IndependentVerifierOutcome, "publicKeyFingerprint" | "responseKeyId"> {
   const {
     verifierScriptPath,
     artifactBytes,
@@ -529,11 +571,20 @@ export const TENANT_ACCEPTANCE_IDENTITY = Object.freeze({
 
 export const TENANT_SESSION_ENV_KEY = "SR_LIVE_DOC_TENANT_SESSION_TOKEN";
 
-// Sessions that have no issuing path here. They must be supplied, and the
-// Tenant session above never stands in for one of them.
+/** The console cookie that carries a bank session. */
+export const BANK_SESSION_COOKIE = "drts_bank_console_session";
+
+/** The bank roles the live cases need, each with the input it arrives in. */
+export const BANK_LOGIN_ROLES = Object.freeze({
+  bank_finance: "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+  bank_ops_viewer: "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+});
+
+// The bank sessions come from the source chosen at dispatch. The cross-tenant
+// session has no issuing path here. The Tenant session above never stands in
+// for one of them.
 const SUPPLIED_SESSION_ENV_KEYS = [
-  "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
-  "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+  ...Object.values(BANK_LOGIN_ROLES),
   "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
 ];
 
@@ -560,6 +611,24 @@ export function listMissingLiveInputs(env: NodeJS.ProcessEnv): string[] {
 // command and GITHUB_OUTPUT, so neither may contain whitespace or a newline.
 const CREDENTIAL_PATTERN = /^[A-Za-z0-9._~+/=-]+$/;
 
+// Report the status and the error code only. The rest of a response body is
+// untrusted here and may repeat a credential.
+function describeResponse(status: number, body: any): string {
+  const code = body?.error?.code;
+  const safeCode =
+    typeof code === "string" && /^[A-Z0-9_]{1,80}$/.test(code)
+      ? ` (${code})`
+      : "";
+  return `HTTP ${status}${safeCode}`;
+}
+
+function requireOrigin(env: NodeJS.ProcessEnv, key: string): string {
+  const origin = env[key] ?? "";
+  if (!origin.startsWith("https://") && !isLoopbackHttpOrigin(origin))
+    throw new Error(`${key} must be an https origin.`);
+  return origin;
+}
+
 async function callAuthApi(
   apiOrigin: string,
   path: string,
@@ -572,18 +641,11 @@ async function callAuthApi(
     signal: AbortSignal.timeout(15_000),
   });
   const body = (await response.json().catch(() => null)) as any;
-  // Report the status and the API's error code only. The rest of a response
-  // body is untrusted here and may repeat a credential.
-  const code = body?.error?.code;
-  const safeCode =
-    typeof code === "string" && /^[A-Z0-9_]{1,80}$/.test(code)
-      ? ` (${code})`
-      : "";
   return {
     status: response.status,
     ok: response.ok,
     body,
-    reason: `HTTP ${response.status}${safeCode}`,
+    reason: describeResponse(response.status, body),
   };
 }
 
@@ -728,9 +790,7 @@ export async function runTenantSessionCommand(
       };
   let exitCode = 0;
   try {
-    const apiOrigin = env.SR_LIVE_DOC_LIVE_API_ORIGIN ?? "";
-    if (!apiOrigin.startsWith("https://") && !isLoopbackHttpOrigin(apiOrigin))
-      throw new Error("SR_LIVE_DOC_LIVE_API_ORIGIN must be an https origin.");
+    const apiOrigin = requireOrigin(env, "SR_LIVE_DOC_LIVE_API_ORIGIN");
 
     if (command === "issue") {
       const token = await issueTenantSession(
@@ -756,7 +816,7 @@ export async function runTenantSessionCommand(
       await revokeTenantSession(apiOrigin, token);
       record.revoked = true;
     } else {
-      throw new Error("Expected the command issue or revoke.");
+      throw new Error("Expected the command issue, revoke or bank-login.");
     }
     console.log(`Tenant session ${command}: done.`);
   } catch (error) {
@@ -768,6 +828,162 @@ export async function runTenantSessionCommand(
   mkdirSync(dirname(evidencePath), { recursive: true });
   writeFileSync(evidencePath, JSON.stringify(record, null, 2) + "\n");
   return exitCode;
+}
+
+/** The dispatch choices for the bank sessions, with what each one shows. */
+export const BANK_LOGIN_SOURCES = Object.freeze({
+  stored_cookie:
+    "Cookies stored as secrets. This run did not check who issued them.",
+  shared_dev_demo_login:
+    "The shared dev demo login signs whichever bank and role the caller names, without checking an identity. It does not prove that the production sign-in issues the right role.",
+});
+
+/**
+ * Signs in once through the deployed bank console's own login and returns the
+ * cookie value as the console sent it, which may be URL-encoded.
+ */
+export async function requestBankDemoLogin(
+  options: {
+    targetOrigin: string;
+    idToken: string | undefined;
+    bankCode: string | undefined;
+    candidateSha: string | undefined;
+    role: string;
+  },
+  fetchImpl: FetchLike = fetch,
+): Promise<string> {
+  const { targetOrigin, idToken, bankCode, candidateSha, role } = options;
+  if (!idToken || !CREDENTIAL_PATTERN.test(idToken))
+    throw new Error("Bank demo login has no usable Google ID token.");
+  // Without a bank the console would silently sign in to its default one.
+  if (!bankCode || !/^[A-Za-z0-9_-]+$/.test(bankCode))
+    throw new Error("Bank demo login needs live_bank_code.");
+
+  const response = await fetchImpl(`${targetOrigin}/api/auth/login`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${idToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ bank: bankCode, role }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => {
+    throw new Error(`Bank demo login for ${role} got no answer.`);
+  });
+  if (response.status !== 303) {
+    const body = await response.json().catch(() => null);
+    throw new Error(
+      `Bank demo login for ${role} was refused: ${describeResponse(response.status, body)}.`,
+    );
+  }
+  if (
+    !candidateSha ||
+    response.headers.get("x-drts-candidate-sha") !== candidateSha
+  )
+    throw new Error(
+      `Bank demo login for ${role} was answered by another version than candidate_sha.`,
+    );
+
+  const cookie = response.headers
+    .getSetCookie()
+    .filter((entry) => entry.startsWith(`${BANK_SESSION_COOKIE}=`))
+    .map((entry) => entry.slice(BANK_SESSION_COOKIE.length + 1).split(";")[0]!)
+    .at(-1);
+  if (!cookie)
+    throw new Error(`Bank demo login for ${role} returned no session cookie.`);
+  let session: RegExpMatchArray | null = null;
+  try {
+    session = decodeURIComponent(cookie).match(
+      /^([a-z_]+):([A-Za-z0-9_-]+)\.[0-9a-f]{64}$/,
+    );
+  } catch {
+    // Not URL-encoded text, so not a session either.
+  }
+  if (!session)
+    throw new Error(`Bank demo login for ${role} returned no usable session.`);
+  const mismatches = [
+    ...(session[1] === role ? [] : ["role"]),
+    ...(session[2] === bankCode ? [] : ["bank"]),
+  ];
+  if (mismatches.length > 0)
+    throw new Error(
+      `Bank demo login for ${role} returned a session for another ${mismatches.join(" and ")}.`,
+    );
+  return cookie;
+}
+
+/**
+ * Workflow entry point `bank-login`. Records the source chosen at dispatch in
+ * SR_LIVE_DOC_BANK_LOGIN_EVIDENCE. Only for the demo login does it also sign in
+ * and publish one step output per role; both roles are published, or neither.
+ */
+export async function runBankLoginCommand(
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const evidencePath = env.SR_LIVE_DOC_BANK_LOGIN_EVIDENCE;
+  const outputPath = env.GITHUB_OUTPUT;
+  if (!evidencePath || !outputPath) {
+    console.error(
+      "SR_LIVE_DOC_BANK_LOGIN_EVIDENCE and GITHUB_OUTPUT are required.",
+    );
+    return 1;
+  }
+  const source = env.SR_LIVE_DOC_BANK_LOGIN_SOURCE ?? "";
+  const bankCode = env.SR_LIVE_DOC_LIVE_BANK_CODE;
+  const signedIn: string[] = [];
+  const errors: string[] = [];
+  try {
+    if (!Object.hasOwn(BANK_LOGIN_SOURCES, source))
+      throw new Error(
+        `bank_login_source must be one of: ${Object.keys(BANK_LOGIN_SOURCES).join(", ")}.`,
+      );
+    if (source === "shared_dev_demo_login") {
+      const targetOrigin = requireOrigin(env, "SR_LIVE_DOC_LIVE_TARGET_ORIGIN");
+      const outputs: string[] = [];
+      for (const role of Object.keys(BANK_LOGIN_ROLES)) {
+        const cookie = await requestBankDemoLogin({
+          targetOrigin,
+          idToken: env.SR_LIVE_DOC_ID_TOKEN_TARGET,
+          bankCode,
+          candidateSha: env.CANDIDATE_SHA,
+          role,
+        });
+        const decoded = decodeURIComponent(cookie);
+        const signature = decoded.slice(decoded.lastIndexOf(".") + 1);
+        // `%` starts an escape sequence in a workflow command.
+        for (const value of new Set([cookie, decoded, signature]))
+          console.log(`::add-mask::${value.replaceAll("%", "%25")}`);
+        outputs.push(`${role}=${cookie}\n`);
+        signedIn.push(role);
+      }
+      appendFileSync(outputPath, outputs.join(""));
+    }
+    console.log(`Bank login source ${source}: done.`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown error";
+    errors.push(message);
+    console.error(`::error::${message}`);
+  }
+  mkdirSync(dirname(evidencePath), { recursive: true });
+  writeFileSync(
+    evidencePath,
+    JSON.stringify(
+      {
+        ...resolveRuntimeShaBinding(env),
+        source,
+        limitation:
+          BANK_LOGIN_SOURCES[source as keyof typeof BANK_LOGIN_SOURCES] ?? null,
+        bankCode: bankCode || null,
+        roles: Object.keys(BANK_LOGIN_ROLES),
+        signedIn,
+        errors,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  return errors.length > 0 ? 1 : 0;
 }
 
 export const CROSS_TENANT_SESSION_ENV_KEY =
@@ -1197,6 +1413,10 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 )
-  void runTenantSessionCommand(process.argv[2], process.env).then((code) => {
+  void (
+    process.argv[2] === "bank-login"
+      ? runBankLoginCommand(process.env)
+      : runTenantSessionCommand(process.argv[2], process.env)
+  ).then((code) => {
     process.exitCode = code;
   });

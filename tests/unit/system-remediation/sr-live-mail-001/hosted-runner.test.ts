@@ -8,7 +8,10 @@ import {
   mintTenantAdminSession,
   validateMailSessionInputs,
 } from "../../../e2e/system-remediation/sr-live-mail-001/session-bootstrap";
-import { teardown } from "../../../e2e/system-remediation/sr-live-mail-001/session-teardown";
+import {
+  revokeSessionToken,
+  teardown,
+} from "../../../e2e/system-remediation/sr-live-mail-001/session-teardown";
 import { deepToSnakeCase } from "../../../../apps/api/src/common/snake-case.interceptor";
 import {
   toApiSuccessEnvelope,
@@ -178,5 +181,29 @@ describe("hosted session cleanup", () => {
     const fetcher = vi.fn();
     await teardown(env, fetcher);
     expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("exports revokeSessionToken confirming revocation and rejecting unconfirmed responses", async () => {
+    const okFetcher = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify(
+            deepToSnakeCase(
+              toApiSuccessEnvelope({ revoked: true, loggedOut: true }),
+            ),
+          ),
+        ),
+      );
+    await expect(
+      revokeSessionToken(origin, "approver-session", okFetcher),
+    ).resolves.toBeUndefined();
+    expect(okFetcher.mock.calls[0]?.[0]).toBe(`${origin}/api/auth/logout`);
+
+    const badFetcher = vi
+      .fn()
+      .mockResolvedValue(new Response('{"data":{"revoked":false}}'));
+    await expect(
+      revokeSessionToken(origin, "approver-session", badFetcher),
+    ).rejects.toThrow(/revocation/);
   });
 });

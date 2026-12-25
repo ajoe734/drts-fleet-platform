@@ -223,6 +223,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
     },
     callbackDelivery: {},
     productOrder: {},
+    paymentOutcome: {},
     productFindings,
     steps,
     calls,
@@ -311,6 +312,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
   let refundRecorded = false;
   let refundControllerStatus: number | null = null;
   let refundRecordStatus: string | null = null;
+  let refundIdempotencyKey: string | null = null;
   let unbound: boolean | null = null;
   let unboundViaController = false;
 
@@ -724,6 +726,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
       expect(outcome.cipher_roundtrip).toBe(true);
 
       // Idempotency checks on binding callback / return endpoints:
+      let bindingCallbackReplayCount = 0;
       // 1) Replay POST /api/passenger-app/payment-methods/ecpay/order-result
       const replayOrderResult = await ctx.requestJson<{
         data?: {
@@ -738,6 +741,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
         },
         body: orderResultBody!,
       });
+      bindingCallbackReplayCount += 1;
       expect(replayOrderResult.status).toBe(200);
       expect(replayOrderResult.body?.data?.status).toBe("completed");
       expect(replayOrderResult.body?.data?.method?.payment_method_id).toBe(
@@ -755,6 +759,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
           body: orderResultBody!,
         },
       );
+      bindingCallbackReplayCount += 1;
       expect(replayServerCallback.status).toBe(200);
       expect(replayServerCallback.text).toBe("1|OK");
 
@@ -777,6 +782,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
           ...(bindOperationKey ? { idempotencyKey: bindOperationKey } : {}),
         }),
       });
+      bindingCallbackReplayCount += 1;
       expect(replay3dsComplete.status).toBe(201);
       expect(replay3dsComplete.body?.data?.method?.payment_method_id).toBe(
         paymentMethodId,
@@ -784,9 +790,12 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
 
       const dbAfterReplay = await ctx.inspectDatabaseState();
       expect(dbAfterReplay.pspTokens).toHaveLength(1);
+      expect(bindingCallbackReplayCount).toBe(3);
       bindingIdempotencyVerified = true;
+      outcome.replayCount = bindingCallbackReplayCount;
       outcome.bindingCallbackReplayIdempotent = true;
       outcome.pspTokensRowCountAfterReplay = dbAfterReplay.pspTokens.length;
+      evidence.callbackDelivery!.replayCount = bindingCallbackReplayCount;
     });
 
     await step("08_capture_with_card_id", async (outcome) => {
@@ -877,11 +886,19 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
       // - CertificateSupportService.writeCompletedTrip(event)
       // - PaymentChargeService.onTripCompleted(event) -> EcpayPaymentProvider.capture (/Merchant/CreatePaymentWithCardID)
       const callsBeforeCapture = calls.length;
+      const capturesBefore = ctx.observedCaptures.length;
       const completedTrip = await ctx.completeProductOrder(
         orderId!,
         CHARGE_AMOUNT_MINOR,
       );
       const callsAfterCapture = calls.length;
+      const matchingCaptures = ctx.observedCaptures
+        .slice(capturesBefore)
+        .filter((entry) => entry.idempotencyKey === `pax:capture:${orderId}`);
+      expect(matchingCaptures).toHaveLength(1);
+      const observedCapture = matchingCaptures[0]!;
+      expect(observedCapture.status).toBe("completed");
+      expect(observedCapture.errorCode).toBeNull();
       outcome.outboxStatus = completedTrip.outboxStatus;
       outcome.outboxAttempts = completedTrip.outboxAttempts;
       expect(completedTrip.outboxStatus).toBe("delivered");
@@ -913,6 +930,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
       expect(billingRow.status).toBe("captured");
       expect(billingRow.amount_minor).toBe(CHARGE_AMOUNT_MINOR);
       expect(billingRow.currency).toBe("TWD");
+      expect(chargeRow.currency).toBe(billingRow.currency);
       expect(billingRow.provider_payment_ref).toBe(
         chargeRow.provider_capture_ref,
       );
@@ -963,7 +981,10 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
         expect(row.payment_id).toBe(productPaymentId);
         expect(row.status).toBe("captured");
       }
-      expect(dbAfterCaptureReplay.chargeRecords[0]!.attempt_count).toBe(1);
+      const chargeRowAfterReplay = dbAfterCaptureReplay.chargeRecords[0]!;
+      expect(chargeRowAfterReplay.attempt_count).toBe(1);
+      expect(chargeRowAfterReplay.readback_count).toBe(0);
+      expect(chargeRowAfterReplay.next_operation).toBeNull();
       captureIdempotencyVerified = true;
       ledgerSingleEntryVerified = true;
       captureCompleted = true;
@@ -1058,6 +1079,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
         orderId,
         paymentId: productPaymentId,
         paymentMethodId,
+        currency: chargeRow.currency,
         sameOrderAndPaymentLinked:
           chargeRow.order_id === orderId &&
           billingRow.order_id === orderId &&
@@ -1081,6 +1103,12 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
         receiptHtmlPaymentMethodDisplay: "VISA ••••2222",
         receiptPdfHttpStatus: pdfArtifact.status,
         receiptPdfMagicHeader: "%PDF-1.7",
+      };
+      evidence.paymentOutcome = {
+        status: observedCapture.status,
+        errorCode: observedCapture.errorCode,
+        readbackCount: chargeRowAfterReplay.readback_count,
+        nextOperation: chargeRowAfterReplay.next_operation,
       };
     });
 
@@ -1120,18 +1148,19 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
       const chargeRow = dbAfterRefund.chargeRecords[0]!;
       const billingRow = dbAfterRefund.billingPayments[0]!;
       const refundJournal = dbAfterRefund.idempotencyKeys.find(
-        (row) =>
-          row.operation === "refund" &&
-          row.idempotency_key === `pax:refund:${productOrderId}`,
+        (row) => row.operation === "refund" && row.entity_id === productOrderId,
       );
+      refundIdempotencyKey = refundJournal?.idempotency_key ?? null;
       refundRecordStatus = chargeRow.status;
 
       if (chargeRow.provider_refund_ref) {
         redactor.add(chargeRow.provider_refund_ref);
-        outcome.providerRefundRef_sha12 = digest12(
-          chargeRow.provider_refund_ref,
-        );
       }
+      outcome.refundIdempotencyKey = refundIdempotencyKey;
+      outcome.providerRefundRef_sha12 = chargeRow.provider_refund_ref
+        ? digest12(chargeRow.provider_refund_ref)
+        : null;
+      outcome.refundReplayHttpStatus = null;
 
       if (refundResp.status === 201) {
         // If Stage completes the refund (e.g., via void/cancel on an unclosed trade),
@@ -1232,6 +1261,7 @@ test("ECPay Stage: product session, 3DS bind controller, same product order, cap
     evidence.refund = {
       controllerEndpoint:
         "POST /api/passenger-app/platform/rides/:orderId/refund",
+      refundIdempotencyKey,
       controllerHttpStatus: refundControllerStatus,
       postRefundDbStatus: refundRecordStatus,
       queryTradeHttp: queryTradeCall?.httpStatus ?? null,

@@ -47,6 +47,10 @@ import { PaymentMethodService } from "../../../apps/api/src/modules/passenger-ap
 import { PaymentRefundController } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.controller";
 import { PaymentRefundService } from "../../../apps/api/src/modules/passenger-app/payment/payment-refund.service";
 import type { PaymentRuntime } from "../../../apps/api/src/modules/passenger-app/payment/payment-runtime.config";
+import type {
+  MoneyResult,
+  PaymentProviderPort,
+} from "../../../apps/api/src/modules/passenger-app/payment/payment-provider.port";
 import type { EncryptedPaymentToken } from "../../../apps/api/src/modules/passenger-app/payment/payment-token-cipher";
 import { PassengerReceiptController } from "../../../apps/api/src/modules/passenger-app/receipt/passenger-receipt.controller";
 import { PassengerPushDevicesRepository } from "../../../apps/api/src/modules/passenger-push-devices/passenger-push-devices.repository";
@@ -88,6 +92,43 @@ export const PLATFORM_BILLING_HEADERS = Object.freeze({
   "x-scopes": "billing:write",
   "x-role-families": "platform",
 });
+
+export interface ObservedCaptureOutcome {
+  idempotencyKey: string;
+  status: MoneyResult["status"];
+  errorCode: Extract<MoneyResult, { status: "failed" }>["error"] | null;
+}
+
+/**
+ * Wraps a `PaymentProviderPort` solely to observe `capture`'s actual return
+ * value (`status` and `error` when failed) without altering return values,
+ * thrown errors, or delegation to other methods.
+ */
+export function observeProviderCapture<T extends PaymentProviderPort>(
+  provider: T,
+): { provider: T; observedCaptures: ObservedCaptureOutcome[] } {
+  const observedCaptures: ObservedCaptureOutcome[] = [];
+  const proxy = new Proxy(provider, {
+    get(target, prop) {
+      if (prop === "capture") {
+        return async (
+          command: Parameters<PaymentProviderPort["capture"]>[0],
+        ): Promise<MoneyResult> => {
+          const result = await target.capture(command);
+          observedCaptures.push({
+            idempotencyKey: command.idempotencyKey,
+            status: result.status,
+            errorCode: result.status === "failed" ? result.error : null,
+          });
+          return result;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { provider: proxy, observedCaptures };
+}
 
 export interface ProductOrderDatabaseInspection {
   pspTokens: Array<{
@@ -136,6 +177,8 @@ export interface ProductOrderDatabaseInspection {
     currency: string;
     status: string;
     attempt_count: number;
+    readback_count: number;
+    next_operation: string | null;
     provider_capture_ref: string | null;
     provider_refund_ref: string | null;
     last_error: string | null;
@@ -170,6 +213,7 @@ export interface ProductOrderStageContext {
   multi: MultiTaxiService;
   owned: OwnedMobilityService;
   certificates: CertificateSupportService;
+  observedCaptures: readonly ObservedCaptureOutcome[];
   requestJson<T = Record<string, unknown>>(
     pathname: string,
     init?: RequestInit,
@@ -225,10 +269,16 @@ export async function startProductOrderStageContext(params: {
     throw new Error("payment_capture_policy_not_enabled");
   }
 
+  const captureObserver = observeProviderCapture(params.runtime.provider);
+  const observedRuntime: PaymentRuntime = {
+    ...params.runtime,
+    provider: captureObserver.provider,
+  };
+
   const pg = new PaymentPostgresHarness();
   await pg.open();
   await pg.reset({
-    runtime: params.runtime,
+    runtime: observedRuntime,
     capturePolicy,
   });
 
@@ -741,6 +791,8 @@ export async function startProductOrderStageContext(params: {
         currency: string;
         status: string;
         attempt_count: number;
+        readback_count: number;
+        next_operation: string | null;
         provider_capture_ref: string | null;
         provider_refund_ref: string | null;
         last_error: string | null;
@@ -753,6 +805,8 @@ export async function startProductOrderStageContext(params: {
                 currency,
                 status,
                 attempt_count,
+                readback_count,
+                next_operation,
                 provider_capture_ref,
                 provider_refund_ref,
                 last_error_code AS last_error
@@ -810,6 +864,7 @@ export async function startProductOrderStageContext(params: {
         ...row,
         amount_minor: Number(row.amount_minor),
         attempt_count: Number(row.attempt_count),
+        readback_count: Number(row.readback_count),
       })),
       billingPayments: billingPayments.rows.map((row) => ({
         ...row,
@@ -845,6 +900,7 @@ export async function startProductOrderStageContext(params: {
     multi,
     owned,
     certificates,
+    observedCaptures: captureObserver.observedCaptures,
     requestJson,
     requestRaw,
     createQuote,

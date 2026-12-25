@@ -5,6 +5,8 @@ import {
   resolveCiTenantActorGrant,
   type ResolvedGoogleWorkloadIdentity,
 } from "../../../../apps/api/src/modules/auth/google-workload-identity.adapter";
+import { StepUpProofService } from "../../../../apps/api/src/common/auth/step-up-proof.service";
+import { getTenantRoleScopes } from "../../../../apps/api/src/common/auth/auth.constants";
 
 const tenantId = "10000000-0000-0000-0000-000000000201";
 const actorId = "10000000-0000-0000-0000-000000000901";
@@ -44,5 +46,93 @@ describe("self-provisioned approval identity prerequisite", () => {
     expect(
       resolveCiTenantActorGrant(resolved, { ...grant, actorId: approver }),
     ).toBeNull();
+  });
+
+  it("production decision service accepts the resolved +approve user acting as tenant_ops_admin", async () => {
+    const service = new TenantPartnerService(new AuditNotificationService());
+    Reflect.set(service, "approvalRequests", [
+      {
+        tenantId,
+        approvalRequestId: "approval-request-probe-ok",
+        bookingId: "booking-probe",
+        orderId: "order-probe",
+        evaluationId: "eval-probe",
+        ruleIds: [],
+        status: "pending",
+        approvalMode: "any_of",
+        approvers: [{ kind: "tenant_user", userId: approver }],
+        resolvedApproverUserIds: [approver],
+        previousApprovers: [],
+        decisions: [],
+        evaluationSnapshot: { matchedRules: [] },
+        timeoutAt: new Date(Date.now() + 3_600_000).toISOString(),
+        escalatedAt: null,
+        escalationTarget: null,
+        fallbackPolicy: "escalate_to_tenant_admin",
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      },
+    ]);
+    const result = await service.approveApprovalRequest({
+      tenantId,
+      approvalRequestId: "approval-request-probe-ok",
+      actorUserId: approver,
+      actorRoleCode: "tenant_ops_admin",
+      command: { reasonNote: "unit test" },
+    });
+    expect(result.status).toBe("approved");
+  });
+
+  it("StepUpProofService rejects password-only tenant sessions and accepts OTP-verified tenant_ops_admin sessions", () => {
+    const stepUp = new StepUpProofService();
+    const baseIdentity = {
+      authMode: "jwt_bearer" as const,
+      actorType: "tenant_admin" as const,
+      actorId: approver,
+      principalId: "principal_approver",
+      sessionId: "sess_approver",
+      realm: "tenant" as const,
+      tenantId,
+      roleFamilies: ["tenant" as const],
+      roles: ["tenant_ops_admin"],
+      scopes: [...(getTenantRoleScopes("tenant_ops_admin") ?? [])],
+      authTime: new Date().toISOString(),
+      acr: "aal1",
+      policyVersion: "v1",
+      requestId: null,
+    };
+
+    let denied: unknown;
+    try {
+      stepUp.createProof(
+        { ...baseIdentity, amr: ["pwd"] },
+        { actionId: "tenant:approval-requests:approve" },
+      );
+    } catch (error) {
+      denied = error;
+    }
+    expect(denied).toMatchObject({ status: 403, code: "MFA_REQUIRED" });
+
+    const proof = stepUp.createProof(
+      { ...baseIdentity, amr: ["pwd", "otp"] },
+      { actionId: "tenant:approval-requests:approve" },
+    );
+    expect(proof.required).toBe(true);
+    expect(proof.actionId).toBe("tenant:approval-requests:approve");
+    expect(typeof proof.stepUpReference).toBe("string");
+  });
+
+  it("tenant_ops_admin is the minimal role holding tenant:write without admin-only scopes", () => {
+    expect(getTenantRoleScopes("tenant_viewer")).not.toContain("tenant:write");
+    expect(getTenantRoleScopes("tenant_finance_admin")).not.toContain(
+      "tenant:write",
+    );
+    const opsScopes = getTenantRoleScopes("tenant_ops_admin") ?? [];
+    expect(opsScopes).toContain("tenant:write");
+    expect(opsScopes).not.toContain("identity:sessions:write");
+    expect(opsScopes).not.toContain("tenant:billing:write");
+    const adminScopes = getTenantRoleScopes("tenant_admin") ?? [];
+    expect(adminScopes).toContain("identity:sessions:write");
+    expect(adminScopes).toContain("tenant:billing:write");
   });
 });

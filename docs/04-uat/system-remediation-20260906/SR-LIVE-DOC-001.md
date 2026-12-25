@@ -1,5 +1,17 @@
 # SR-LIVE-DOC-001 銀行對帳單下載與獨立驗簽
 
+## SR-LIVE-DOC-001-DEV-5 驗收流程自行取得銀行財務與銀行檢視者登入（2026-12-24）
+
+**手動觸發 `live-document-acceptance.yml` 時，現在要選擇銀行登入來源 `bank_login_source`：預存 cookie（`stored_cookie`，預設）或共享 dev 示範登入（`shared_dev_demo_login`）。** 兩者不會自動互換。本卡沒有觸發該流程，也沒有重新部署，以下都是開發機的離線結果，不是正式驗收。
+
+選擇示範登入時，流程向已部署的銀行後台登入入口各登入一次銀行財務與銀行檢視者。登入被拒、沒有 cookie、角色或銀行不符、版本不符時，流程以非零結束，不執行後續案例。操作方式、驗簽失敗的判讀、逐項驗收證據都在 [live-document-acceptance-runner.md](live-document-acceptance-runner.md) 的「Bank login source」「Reading a failed signature check」與最後一則更新。
+
+- **基準**：`origin/dev` `5b825772457af952966444ccd6e8f0d0adc8b8a8`，包含 `73fa8070` 與 `79e61b74`，開工前沒有同類修正或 PR。Owner `Claude`，Reviewer `Gemini2`。
+- **待 Claude2 判斷**：示範登入會依呼叫者指定的角色簽發，不核對身分，因此不能證明正式登入會核發正確角色。它能否作為 `role_scoped_artifact_download` 的證據，由 Claude2 在原卡獨審時決定。結果檔 `bank-login.json` 會註明這項限制。
+- **跨租戶登入仍缺**：種子資料有第二個租戶 `...0202`，但版本庫、部署帳號的授權文件與 GitHub 設定名稱中，都找不到可登入它的帳號或授權。共享 dev 資料庫與實際授權內容沒有查看。缺少這個登入時，整次執行仍判定失敗。
+- **預存 cookie 目前也沒有**：GitHub 只有 `SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM`，沒有任何銀行登入的 secret。以預設來源執行，第一個案例會列出缺件並失敗。
+- **接回位置**：合併後由 Supervisor 把完整合併 SHA 記到 `SR-LIVE-DOC-001` 與 `DOC-LIVE-RUNNER-UPGRADE-20261005`。流程會取出與部署版本相同的程式，所以要等共享 dev 部署到包含本修正的版本才能實測。原卡的候選、獨審與四項正式驗收鍵都沒有變更。
+
 ## SR-LIVE-DOC-001-DEV-4 標章與報表角色／跨租戶／簽章拒絕檢查（2026-12-24）
 
 **本機開發機結果：在既有第五個現場案例 `placard and report download via authorized metadata` 內新增六項角色、跨租戶、未登入與連結竄改拒絕檢查（不新增或改名任何案例，不修改 `.github/workflows/live-document-acceptance.yml`、`apps/` 或 `packages/`）。** 所有判斷抽成 `tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts` 的共用函式並先補會失敗的單元測試。完整候選 SHA、乾淨工作樹 `local-stack-acceptance.mjs` 五案實跑證據（初版 `04-final-candidate-evidence.json`／`04-final-candidate.log`；typecheck 修正候選 `06-typecheck-fix-evidence.json`／`06-typecheck-fix.log`／`07-final-typecheck.log`／`08-final-tests.log`）與 sha256 記錄於 `/home/lupin/workspace/drts-fleet-platform/.local/sr-live-doc-001-dev-4/sha256sums.txt` 及本輪 PR #4476 handoff 摘要（避免跑後再修改文件使 `HEAD` 變動）。

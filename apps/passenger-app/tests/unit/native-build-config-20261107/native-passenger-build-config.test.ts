@@ -35,14 +35,38 @@ const appRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const requireApp = createRequire(
   new URL("../../../package.json", import.meta.url),
 );
-const { withStaticPlugin } = requireApp("expo/config-plugins") as Pick<
+const { compileModsAsync, withStaticPlugin } = requireApp(
+  "expo/config-plugins",
+) as Pick<
   typeof import("expo/config-plugins"),
-  "withStaticPlugin"
+  "compileModsAsync" | "withStaticPlugin"
 >;
 const plugin = "./plugins/with-passenger-firebase.cjs";
 const ANDROID_FILE = "/sim-native-build/google-services.json";
 const IOS_FILE = "/sim-native-build/GoogleService-Info.plist";
+const LEGAL_PREFIXES = [
+  "EXPO_PUBLIC_PASSENGER_",
+  "EXPO_PUBLIC_",
+  "NEXT_PUBLIC_",
+] as const;
+const LEGAL_POLICY = {
+  TERMS_URL: "https://legal.example.invalid/terms",
+  PRIVACY_URL: "https://legal.example.invalid/privacy",
+  TERMS_VERSION: "sim-terms-v1",
+  PRIVACY_VERSION: "sim-privacy-v1",
+};
+type LegalItem = keyof typeof LEGAL_POLICY;
+const LEGAL_ITEMS = Object.keys(LEGAL_POLICY) as LegalItem[];
+const LEGAL_URLS = ["TERMS_URL", "PRIVACY_URL"] as const;
+const LEGAL_VERSIONS = ["TERMS_VERSION", "PRIVACY_VERSION"] as const;
+/** All four settings under their first-choice names. */
+const LEGAL_ENVIRONMENT = Object.fromEntries(
+  LEGAL_ITEMS.map((item) => [LEGAL_PREFIXES[0] + item, LEGAL_POLICY[item]]),
+);
 const envKeys = [
+  ...LEGAL_PREFIXES.flatMap((prefix) =>
+    LEGAL_ITEMS.map((item) => prefix + item),
+  ),
   "PASSENGER_GOOGLE_SERVICES_ANDROID_FILE",
   "PASSENGER_GOOGLE_SERVICES_IOS_FILE",
   "PASSENGER_IOS_APS_ENVIRONMENT",
@@ -81,7 +105,7 @@ function originalIdentity(config: ExpoConfig) {
   });
   expect(config.plugins?.slice(0, 2)).toEqual([
     "expo-router",
-    "expo-secure-store",
+    ["expo-secure-store", { faceIDPermission: false }],
   ]);
   expect(config.plugins).toContainEqual([
     "expo-build-properties",
@@ -125,6 +149,7 @@ describe("Passenger EAS connection check", () => {
     "fails the %s build when its API URL or callback is missing",
     (profile) => {
       const configuredEnvironment = {
+        ...LEGAL_ENVIRONMENT,
         EAS_BUILD_PROFILE: profile,
         EXPO_PUBLIC_PASSENGER_MODE: "configured",
       };
@@ -171,6 +196,7 @@ describe("Passenger EAS connection check", () => {
   function checkBothSides(profile: string, apiBaseUrl: string) {
     return {
       build: checkConnection({
+        ...LEGAL_ENVIRONMENT,
         EAS_BUILD_PROFILE: profile,
         EXPO_PUBLIC_PASSENGER_MODE: "configured",
         [API_URL]: apiBaseUrl,
@@ -246,17 +272,247 @@ describe("Passenger EAS connection check", () => {
     },
   );
 
-  it.each(["preview", "preview-simulator"])(
-    "keeps the %s demo build independent of the API and callback",
+  // The build check and configuredLegalPolicy in app.config.ts each read these
+  // settings, so every case below goes through both with the same environment.
+  function checkLegalPolicy(
+    profile: string,
+    environment: Record<string, string>,
+  ) {
+    for (const [name, value] of Object.entries(environment))
+      vi.stubEnv(name, value);
+    return {
+      build: checkConnection({
+        ...environment,
+        EAS_BUILD_PROFILE: profile,
+        EXPO_PUBLIC_PASSENGER_MODE: "configured",
+        [API_URL]: "https://api.example.invalid",
+        EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: CALLBACK,
+      }),
+      policy: passengerAppConfig().extra?.passengerLegalPolicy,
+    };
+  }
+  function expectLegalProblem(
+    profile: string,
+    build: ReturnType<typeof checkConnection>,
+    problem: "Missing" | "Invalid",
+    names: string[],
+  ) {
+    expect(build.status).toBe(profile === "production" ? 1 : 0);
+    expect(build.stderr).toContain(
+      `${problem} Passenger App legal policy configuration: ${names.join(", ")}`,
+    );
+    const output = build.stdout + build.stderr;
+    expect(output.match(/(?:EXPO|NEXT)_PUBLIC_\w+/g)).toEqual(names);
+    for (const value of ["leak-marker", ...Object.values(LEGAL_POLICY)])
+      expect(output).not.toContain(value);
+  }
+  /** Blank names before the chosen one, `value` in it and `later` after it. */
+  function namedFrom(
+    item: LegalItem,
+    chosen: number,
+    value: string,
+    later: string,
+  ) {
+    return {
+      ...LEGAL_ENVIRONMENT,
+      ...Object.fromEntries(
+        LEGAL_PREFIXES.map((prefix, index) => [
+          prefix + item,
+          index < chosen ? " \t" : index === chosen ? value : later,
+        ]),
+      ),
+    };
+  }
+  const byName = <T extends LegalItem>(items: readonly T[]) =>
+    items.flatMap((item) =>
+      LEGAL_PREFIXES.map(
+        (prefix, index) => [prefix + item, item, index] as const,
+      ),
+    );
+  const policyKey = {
+    TERMS_URL: "termsUrl",
+    PRIVACY_URL: "privacyUrl",
+    TERMS_VERSION: "termsVersion",
+    PRIVACY_VERSION: "privacyVersion",
+  } as const;
+
+  describe.each(["configured-preview", "production"])(
+    "%s terms and privacy settings",
     (profile) => {
-      expect(
-        checkConnection({
-          EAS_BUILD_PROFILE: profile,
-          EXPO_PUBLIC_PASSENGER_MODE: "demo",
-        }).status,
-      ).toBe(0);
+      it("reports every missing setting by name", () => {
+        const { build, policy } = checkLegalPolicy(profile, {});
+        expectLegalProblem(
+          profile,
+          build,
+          "Missing",
+          LEGAL_ITEMS.map((item) => LEGAL_PREFIXES[0] + item),
+        );
+        expect(policy).toEqual({ configured: false });
+      });
+
+      it.each(LEGAL_ITEMS)("reports a missing or blank %s alone", (item) => {
+        const name = LEGAL_PREFIXES[0] + item;
+        const withoutItem = { ...LEGAL_ENVIRONMENT };
+        delete withoutItem[name];
+        const absent = checkLegalPolicy(profile, withoutItem);
+        expectLegalProblem(profile, absent.build, "Missing", [name]);
+        expect(absent.policy).toEqual({ configured: false });
+
+        const blank = checkLegalPolicy(profile, namedFrom(item, 3, "", ""));
+        expectLegalProblem(profile, blank.build, "Missing", [name]);
+        expect(blank.policy).toEqual({ configured: false });
+      });
+
+      it.each([...byName(LEGAL_URLS), ...byName(LEGAL_VERSIONS)])(
+        "uses %s once the names before it are blank",
+        (_name, item, index) => {
+          const value = item.endsWith("_URL")
+            ? [
+                "https://chosen.example.invalid/legal?lang=zh-TW#top",
+                "HTTPS://chosen.example.invalid",
+                "https://chosen.example.invalid:8443/條款",
+              ][index]!
+            : `chosen-${index}`;
+          const { build, policy } = checkLegalPolicy(
+            profile,
+            namedFrom(item, index, `  ${value} `, "http://leak-marker.invalid"),
+          );
+          expect(build.stderr).toBe("");
+          expect(build.status).toBe(0);
+          expect(policy).toEqual({
+            configured: true,
+            termsUrl: LEGAL_POLICY.TERMS_URL,
+            privacyUrl: LEGAL_POLICY.PRIVACY_URL,
+            termsVersion: LEGAL_POLICY.TERMS_VERSION,
+            privacyVersion: LEGAL_POLICY.PRIVACY_VERSION,
+            [policyKey[item]]: value,
+          });
+        },
+      );
+
+      it.each(byName(LEGAL_URLS))(
+        "does not fall back past an http %s",
+        (name, item, index) => {
+          const { build, policy } = checkLegalPolicy(
+            profile,
+            namedFrom(
+              item,
+              index,
+              "http://leak-marker.example.invalid",
+              LEGAL_POLICY[item],
+            ),
+          );
+          expectLegalProblem(profile, build, "Invalid", [name]);
+          expect(policy).toEqual({ configured: false });
+        },
+      );
+
+      it.each([
+        ["another scheme", "ftp://leak-marker.example.invalid/terms"],
+        ["no scheme", "leak-marker.example.invalid/terms"],
+        ["scheme-relative", "//leak-marker.example.invalid/terms"],
+        ["no host", "https://"],
+        ["unparseable text", "leak-marker is not a url"],
+        ["unparseable port", "https://leak-marker.example.invalid:99999"],
+        ["unparseable host", "https://leak-marker%zz.example.invalid"],
+      ])("rejects a policy URL with %s", (_name, value) => {
+        const names = LEGAL_URLS.map((item) => LEGAL_PREFIXES[0] + item);
+        const { build, policy } = checkLegalPolicy(profile, {
+          ...LEGAL_ENVIRONMENT,
+          ...Object.fromEntries(names.map((name) => [name, value])),
+        });
+        expectLegalProblem(profile, build, "Invalid", names);
+        expect(policy).toEqual({ configured: false });
+      });
+
+      // URL parsing repairs these, so app.config.ts takes them. The build check
+      // is stricter because the app opens the text exactly as it was entered.
+      it.each([
+        ["no slashes after the scheme", "https:leak-marker.example.invalid"],
+        ["one slash after the scheme", "https:/leak-marker.example.invalid"],
+        ["three slashes", "https:///leak-marker.example.invalid"],
+        ["a user", "https://user@leak-marker.example.invalid"],
+        ["a space", "https://leak-marker.example.invalid/a b"],
+        ["a line break", "https://leak-marker.example.\ninvalid"],
+      ])("rejects a policy URL written with %s", (_name, value) => {
+        const name = `${LEGAL_PREFIXES[0]}TERMS_URL`;
+        const { build } = checkLegalPolicy(profile, {
+          ...LEGAL_ENVIRONMENT,
+          [name]: value,
+        });
+        expectLegalProblem(profile, build, "Invalid", [name]);
+      });
+
+      it("reports missing and invalid settings together", () => {
+        const { build } = checkLegalPolicy(profile, {
+          NEXT_PUBLIC_TERMS_URL: "http://leak-marker.example.invalid",
+          EXPO_PUBLIC_PRIVACY_URL: LEGAL_POLICY.PRIVACY_URL,
+          EXPO_PUBLIC_PASSENGER_TERMS_VERSION: LEGAL_POLICY.TERMS_VERSION,
+        });
+        expect(build.status).toBe(profile === "production" ? 1 : 0);
+        expect(build.stderr).toMatch(
+          /Missing .*: EXPO_PUBLIC_PASSENGER_PRIVACY_VERSION\. Invalid .*: NEXT_PUBLIC_TERMS_URL must/,
+        );
+        expect(build.stderr).not.toContain("leak-marker");
+      });
     },
   );
+
+  it.each(["preview", "preview-simulator"])(
+    "keeps the %s demo build independent of the API, callback and policy",
+    (profile) => {
+      const build = checkConnection({
+        EAS_BUILD_PROFILE: profile,
+        EXPO_PUBLIC_PASSENGER_MODE: "demo",
+      });
+      expect(build.stderr).toBe("");
+      expect(build.status).toBe(0);
+    },
+  );
+});
+
+describe("Passenger secure storage permission text", () => {
+  // Runs the installed expo-secure-store plugin; introspection writes no files.
+  async function generated(entry: NonNullable<ExpoConfig["plugins"]>[number]) {
+    const registered = withStaticPlugin(passengerAppConfig(), {
+      plugin: entry as string | [string, unknown],
+      projectRoot: appRoot,
+    });
+    const compiled = await compileModsAsync(registered, {
+      projectRoot: appRoot,
+      introspect: true,
+    });
+    if (!compiled._internal) throw new Error("introspection gave no result");
+    const { ios, android } = compiled._internal.modResults;
+    return {
+      infoPlist: ios.infoPlist as Record<string, unknown>,
+      application: android.manifest.manifest.application[0].$ as Record<
+        string,
+        string
+      >,
+    };
+  }
+  const FACE_ID = "NSFaceIDUsageDescription";
+  const androidBackupRules = {
+    "android:fullBackupContent": "@xml/secure_store_backup_rules",
+    "android:dataExtractionRules": "@xml/secure_store_data_extraction_rules",
+  };
+
+  it("omits the Face ID text that the plugin adds by default", async () => {
+    const byDefault = await generated("expo-secure-store");
+    const { [FACE_ID]: faceIdText, ...otherSettings } = byDefault.infoPlist;
+    expect(faceIdText).toMatch(/Face ID/);
+    expect(byDefault.application).toMatchObject(androidBackupRules);
+
+    const entry = passengerAppConfig().plugins?.find(
+      (candidate) => [candidate].flat()[0] === "expo-secure-store",
+    );
+    if (!entry) throw new Error("expo-secure-store is not configured");
+    const product = await generated(entry);
+    expect(product.infoPlist).not.toHaveProperty(FACE_ID);
+    expect(product.infoPlist).toEqual(otherSettings);
+    expect(product.application).toEqual(byDefault.application);
+  });
 });
 
 describe("GREEN-only native passenger build config and actual Firebase mod registration", () => {

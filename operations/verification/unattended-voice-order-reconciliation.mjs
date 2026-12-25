@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * UV-EXEC-028-DEV-7: Offline reconciliation for authorized unattended-voice
- * test calls across orders, dispatch outcomes, and sandbox fleet isolation.
+ * UV-EXEC-028-DEV-7 / DEV-FIX-8851D970B0BBA855: Offline reconciliation for
+ * authorized unattended-voice test calls across orders, dispatch outcomes, and
+ * sandbox fleet isolation.
  *
  * Usage:
  *   node operations/verification/unattended-voice-order-reconciliation.mjs
@@ -24,10 +25,41 @@
  *   coordinate (with otherwise matching fields) is reported as unknown under
  *   coordinate_mismatch_unknown rather than inventing a threshold.
  *
- * Known limitation (conservative fail-closed):
- *   Manual customer-support redispatch restarts dispatch round numbering at 1
- *   alongside an earlier job's round 1; when two dispatchResults tie at maxRound
- *   this tool classifies the call as unknown/inconsistent rather than guessing.
+ * Order readback format (schema_version 2; version 1 is refused):
+ *   Every dispatch field below is persisted by apps/api, mostly by
+ *   owned-mobility.service.ts (OMS). `record` is the table's jsonb column.
+ *   dispatchJobs[]        ops.phase1_dispatch_jobs: dispatch_job_id, order_id,
+ *                         status (OMS prepareMatchingJob). Jobs store no
+ *                         resource scope, so it is read from the owning order.
+ *   dispatchAssignments[] ops.phase1_dispatch_assignments: assignment_id,
+ *                         dispatch_job_id, order_id, task_id, status;
+ *                         record.driverId, record.vehicleId,
+ *                         record.bookingQualification.resourceScopeId,
+ *                         round = record.assignmentVersion or null when absent
+ *                         (OMS buildDispatchAssignmentBundle).
+ *   driverTasks[]         ops.phase1_driver_tasks: task_id, order_id,
+ *                         dispatch_job_id, assignment_id, status;
+ *                         record.driverId, record.vehicleId,
+ *                         record.bookingQualification.resourceScopeId
+ *                         (OMS buildDispatchAssignmentBundle).
+ *   dispatchTraces[]      ops.phase1_dispatch_trace_logs rows whose event_type
+ *                         starts with "dispatch.": trace_id, order_id,
+ *                         event_type, record.createdAt; dispatchJobId,
+ *                         reasonCode, assignmentId, taskId, driverId and
+ *                         vehicleId come from the same-named key in
+ *                         record.details, null when that key is absent.
+ *
+ * Reported as unknown rather than guessed:
+ *   - Manual assignment or reassignment stores no assignmentVersion.
+ *   - Rounds can legitimately restart: the executor's startDispatch always
+ *     offers round 1, also after customer support redispatched the order or a
+ *     request_dispatch work item was retried by a restarted worker.
+ *   - Events with equal timestamps cannot be ordered.
+ *   - Customer support redispatched the order and found no supply: OMS
+ *     redispatchOrderDurably stamps dispatch.redispatch_required after the
+ *     no-supply trace of the job it opened, so that trace looks superseded.
+ *   - A no-supply order that was since released, retried, timed out or
+ *     cancelled has no settled dispatch result.
  *
  * stdout emits one de-identified JSON summary only. Exit 0 means offline
  * consistency across all verified candidates, scope checks, and isolation
@@ -95,11 +127,18 @@ const DRIVER_TASK_STATUSES = new Set([
   "rejected",
   "cancelled",
 ]);
-const DISPATCH_RESULT_STATUSES = new Set([
-  "offered",
-  "no_supply",
-  "already_assigned",
-  "terminal",
+// Every "dispatch.*" event type written by owned-mobility.service.ts, and
+// whether its writer always records details.dispatchJobId.
+const DISPATCH_TRACE_EVENT_TYPES = new Map([
+  ["dispatch.matching", true],
+  ["dispatch.assigned", true],
+  ["dispatch.reassigned", true],
+  ["dispatch.failed", true],
+  ["dispatch.no_supply_delayed", true],
+  ["dispatch.no_supply_escalated", true],
+  ["dispatch.no_supply_resolved", false],
+  ["dispatch.redispatch_required", false],
+  ["dispatch.timeout", false],
 ]);
 const RECEIPT_STATUSES = new Set(["pending", "succeeded", "rejected"]);
 const WORK_ITEM_STATUSES = new Set([
@@ -110,16 +149,20 @@ const WORK_ITEM_STATUSES = new Set([
   "dead_letter",
 ]);
 const ACTIVE_WORK_ITEM_STATUSES = new Set(["pending", "leased", "completed"]);
-const DISPATCHED_ORDER_STATUSES = new Set([
-  "assigned",
-  "driver_accepted",
-  "enroute_pickup",
-  "arrived_pickup",
-  "on_trip",
-  "proof_pending",
-  "completed",
+// Order status -> [assignment status, driver task status] as each driver step
+// writes them together. The dispatch job stays "assigned" throughout: only
+// redispatch and cancellation close it, and both also cancel the assignment.
+const DISPATCHED_STATUSES = new Map([
+  ["assigned", ["assigned", "pending_acceptance"]],
+  ["driver_accepted", ["accepted", "accepted"]],
+  ["enroute_pickup", ["accepted", "enroute_pickup"]],
+  ["arrived_pickup", ["accepted", "arrived_pickup"]],
+  ["on_trip", ["accepted", "on_trip"]],
+  ["proof_pending", ["accepted", "proof_pending"]],
+  ["completed", ["completed", "completed"]],
 ]);
-const DISPATCHED_JOB_STATUSES = new Set(["assigned", "closed"]);
+// dispatchGuard refuses to offer or give up while another job is open.
+const OPEN_JOB_STATUSES = new Set(["matching", "reserved", "assigned"]);
 const DISPATCHED_ASSIGNMENT_STATUSES = new Set([
   "assigned",
   "accepted",
@@ -134,13 +177,29 @@ const DISPATCHED_TASK_STATUSES = new Set([
   "proof_pending",
   "completed",
 ]);
-// Production no-supply job:order status pairs from
-// apps/api/src/modules/owned-mobility/owned-mobility.service.ts (applyDispatchNoSupplyPolicy).
-const NO_SUPPLY_STATUS_PAIRS = new Set([
-  "no_supply:no_supply",
-  "no_supply:delayed_queue",
-  "queued:redispatch_required",
-  "failed:exception_hold",
+// Production no-supply job:order status pairs, each with the trace event saved
+// alongside it, from apps/api/src/modules/owned-mobility/owned-mobility.service.ts
+// (applyDispatchNoSupplyPolicy).
+const NO_SUPPLY_STATUS_PAIRS = new Map([
+  ["no_supply:no_supply", "dispatch.no_supply_escalated"],
+  ["no_supply:delayed_queue", "dispatch.no_supply_delayed"],
+  ["queued:redispatch_required", "dispatch.failed"],
+  ["failed:exception_hold", "dispatch.failed"],
+]);
+const NO_SUPPLY_EVENT_TYPES = new Set(NO_SUPPLY_STATUS_PAIRS.values());
+// Order statuses that only applyDispatchNoSupplyPolicy writes, always together
+// with a no-supply trace.
+const NO_SUPPLY_ORDER_STATUSES = new Set([
+  "no_supply",
+  "delayed_queue",
+  "exception_hold",
+  "dispatch_failed",
+]);
+// A reservation leaves dispatch.failed for these without a "dispatch.*" trace:
+// released from exception hold, or reserved on its next job.
+const RESERVATION_RELEASED_STATUSES = new Set([
+  "ready_for_dispatch",
+  "preassigned",
 ]);
 
 const ISOLATION_KEY_ENV = "UNATTENDED_VOICE_ISOLATION_MANIFEST_PUBLIC_KEY";
@@ -559,7 +618,7 @@ function validateOrderReadbackSchema(
       "scope_orders",
       "batches",
     ]) &&
-      readback.schema_version === 1 &&
+      readback.schema_version === 2 &&
       readback.evidence_class === "offline_voice_order_readback" &&
       opaque(readback.readback_id) &&
       readback.candidate_sha === result.candidate_sha &&
@@ -646,6 +705,7 @@ function validateOrderReadbackSchema(
   const seenJobIds = new Set();
   const seenAssignmentIds = new Set();
   const seenTaskIds = new Set();
+  const seenTraceIds = new Set();
   const normalizedBatches = [];
 
   for (const batch of readback.batches) {
@@ -713,9 +773,9 @@ function validateOrderReadbackSchema(
           "orderIds",
           "dispatchWorkItems",
           "dispatchJobs",
-          "dispatchResults",
           "dispatchAssignments",
           "driverTasks",
+          "dispatchTraces",
         ]),
         "invalid_readback",
       );
@@ -738,9 +798,9 @@ function validateOrderReadbackSchema(
           Array.isArray(call.receipts) &&
           Array.isArray(call.dispatchWorkItems) &&
           Array.isArray(call.dispatchJobs) &&
-          Array.isArray(call.dispatchResults) &&
           Array.isArray(call.dispatchAssignments) &&
-          Array.isArray(call.driverTasks),
+          Array.isArray(call.driverTasks) &&
+          Array.isArray(call.dispatchTraces),
         "invalid_readback",
       );
 
@@ -833,50 +893,15 @@ function validateOrderReadbackSchema(
 
       const dispatchJobs = call.dispatchJobs.map((j) => {
         requireEvidence(
-          exactFields(j, [
-            "dispatchJobId",
-            "orderId",
-            "resourceScopeId",
-            "status",
-          ]) &&
+          exactFields(j, ["dispatchJobId", "orderId", "status"]) &&
             opaque(j.dispatchJobId) &&
             !seenJobIds.has(j.dispatchJobId) &&
             opaque(j.orderId) &&
-            opaque(j.resourceScopeId) &&
             DISPATCH_JOB_STATUSES.has(j.status),
           "invalid_readback",
         );
         seenJobIds.add(j.dispatchJobId);
         return j;
-      });
-
-      const seenJobRounds = new Set();
-      const dispatchResults = call.dispatchResults.map((dr) => {
-        requireEvidence(
-          exactFields(dr, [
-            "status",
-            "orderId",
-            "dispatchJobId",
-            "round",
-            "assignmentId",
-            "taskId",
-            "driverId",
-            "vehicleId",
-          ]) &&
-            DISPATCH_RESULT_STATUSES.has(dr.status) &&
-            opaque(dr.orderId) &&
-            opaque(dr.dispatchJobId) &&
-            safePositiveInt(dr.round) &&
-            nullableOpaque(dr.assignmentId) &&
-            nullableOpaque(dr.taskId) &&
-            nullableOpaque(dr.driverId) &&
-            nullableOpaque(dr.vehicleId),
-          "invalid_readback",
-        );
-        const key = `${dr.dispatchJobId}:${dr.round}`;
-        requireEvidence(!seenJobRounds.has(key), "invalid_readback");
-        seenJobRounds.add(key);
-        return dr;
       });
 
       const dispatchAssignments = call.dispatchAssignments.map((a) => {
@@ -889,6 +914,7 @@ function validateOrderReadbackSchema(
             "resourceScopeId",
             "driverId",
             "vehicleId",
+            "round",
             "status",
           ]) &&
             opaque(a.assignmentId) &&
@@ -899,6 +925,7 @@ function validateOrderReadbackSchema(
             opaque(a.resourceScopeId) &&
             opaque(a.driverId) &&
             opaque(a.vehicleId) &&
+            (a.round === null || safePositiveInt(a.round)) &&
             DISPATCH_ASSIGNMENT_STATUSES.has(a.status),
           "invalid_readback",
         );
@@ -933,6 +960,41 @@ function validateOrderReadbackSchema(
         return t;
       });
 
+      const dispatchTraces = call.dispatchTraces.map((t) => {
+        requireEvidence(
+          exactFields(t, [
+            "traceId",
+            "orderId",
+            "eventType",
+            "createdAt",
+            "dispatchJobId",
+            "reasonCode",
+            "assignmentId",
+            "taskId",
+            "driverId",
+            "vehicleId",
+          ]) &&
+            opaque(t.traceId) &&
+            !seenTraceIds.has(t.traceId) &&
+            opaque(t.orderId) &&
+            nullableOpaque(t.dispatchJobId) &&
+            nullableText(t.reasonCode) &&
+            nullableOpaque(t.assignmentId) &&
+            nullableOpaque(t.taskId) &&
+            nullableOpaque(t.driverId) &&
+            nullableOpaque(t.vehicleId),
+          "invalid_readback",
+        );
+        requireEvidence(
+          DISPATCH_TRACE_EVENT_TYPES.has(t.eventType),
+          "unknown_dispatch_event_type",
+        );
+        const createdAtMs = timestamp(t.createdAt);
+        requireEvidence(createdAtMs <= capturedAt, "invalid_readback_window");
+        seenTraceIds.add(t.traceId);
+        return { ...t, createdAtMs };
+      });
+
       const measuredCase = measuredCases.get(call.scenario_id);
       requireEvidence(Boolean(measuredCase), "binding_mismatch");
 
@@ -942,9 +1004,9 @@ function validateOrderReadbackSchema(
         receipts,
         dispatchWorkItems,
         dispatchJobs,
-        dispatchResults,
         dispatchAssignments,
         driverTasks,
+        dispatchTraces,
         measuredOutcome: measuredCase.outcome,
       });
     }
@@ -1032,149 +1094,195 @@ function evaluateOrderAccuracy(order, gt) {
 }
 
 function classifyCallDispatch(call, order, hasCompletedWork) {
+  const unknown = (inconsistent) => ({ outcome: "unknown", inconsistent });
+  if (order === null) return unknown(true);
+
   const jobs = new Map(call.dispatchJobs.map((j) => [j.dispatchJobId, j]));
-  const assignments = new Map(
-    call.dispatchAssignments.map((a) => [a.assignmentId, a]),
-  );
   const tasks = new Map(call.driverTasks.map((t) => [t.taskId, t]));
-
-  const belongsToOrder = (rec) =>
-    order !== null && rec.orderId === order.orderId;
-
-  // Check relational integrity across all dispatch entities for this call.
-  const relationalValid =
-    order !== null &&
-    call.dispatchJobs.every(belongsToOrder) &&
-    call.dispatchAssignments.every(belongsToOrder) &&
-    call.driverTasks.every(belongsToOrder) &&
-    call.dispatchResults.every(belongsToOrder) &&
-    assignments.size === tasks.size &&
-    call.dispatchJobs.every(
-      (j) =>
-        j.status !== "assigned" ||
-        call.dispatchAssignments.some(
-          (a) =>
-            a.dispatchJobId === j.dispatchJobId &&
-            DISPATCHED_ASSIGNMENT_STATUSES.has(a.status),
-        ),
-    ) &&
-    call.dispatchAssignments.every((a) => {
-      const t = tasks.get(a.taskId);
-      return (
-        jobs.has(a.dispatchJobId) &&
-        t !== undefined &&
-        t.assignmentId === a.assignmentId &&
-        t.dispatchJobId === a.dispatchJobId &&
-        t.driverId === a.driverId &&
-        t.vehicleId === a.vehicleId &&
-        t.resourceScopeId === a.resourceScopeId
-      );
-    }) &&
-    call.dispatchResults.every((dr) => {
-      if (!jobs.has(dr.dispatchJobId)) return false;
-      if (dr.status === "offered" || dr.status === "already_assigned") {
-        if (
-          dr.assignmentId === null ||
-          dr.taskId === null ||
-          dr.driverId === null ||
-          dr.vehicleId === null
-        ) {
-          return false;
-        }
-        const a = assignments.get(dr.assignmentId);
-        const t = tasks.get(dr.taskId);
-        return (
-          a !== undefined &&
-          t !== undefined &&
-          a.dispatchJobId === dr.dispatchJobId &&
-          a.taskId === dr.taskId &&
-          a.driverId === dr.driverId &&
-          a.vehicleId === dr.vehicleId &&
-          t.assignmentId === dr.assignmentId &&
-          t.dispatchJobId === dr.dispatchJobId &&
-          t.driverId === dr.driverId &&
-          t.vehicleId === dr.vehicleId
-        );
-      }
-      if (dr.status === "no_supply") {
-        return (
-          dr.assignmentId === null &&
-          dr.taskId === null &&
-          dr.driverId === null &&
-          dr.vehicleId === null
-        );
-      }
-      if (dr.assignmentId !== null || dr.taskId !== null) {
-        if (dr.assignmentId === null || dr.taskId === null) return false;
-        const a = assignments.get(dr.assignmentId);
-        const t = tasks.get(dr.taskId);
-        return (
-          a !== undefined &&
-          t !== undefined &&
-          a.dispatchJobId === dr.dispatchJobId &&
-          a.taskId === dr.taskId
-        );
-      }
-      return true;
-    });
-
-  if (!relationalValid) return { outcome: "unknown", inconsistent: true };
-  if (!hasCompletedWork || call.dispatchResults.length === 0) {
-    return { outcome: "unknown", inconsistent: false };
-  }
-
-  const maxRound = Math.max(...call.dispatchResults.map((dr) => dr.round));
-  const latestResults = call.dispatchResults.filter(
-    (dr) => dr.round === maxRound,
+  const assignedTraces = call.dispatchTraces.filter(
+    (t) => t.eventType === "dispatch.assigned",
   );
-  if (latestResults.length !== 1) {
-    return { outcome: "unknown", inconsistent: true };
-  }
-  const latest = latestResults[0];
-  const job = jobs.get(latest.dispatchJobId);
+  const assignedTraceById = new Map(
+    assignedTraces.map((t) => [t.assignmentId, t]),
+  );
   const activeAssignments = call.dispatchAssignments.filter((a) =>
     DISPATCHED_ASSIGNMENT_STATUSES.has(a.status),
   );
-  const activeTasks = call.driverTasks.filter((t) =>
-    DISPATCHED_TASK_STATUSES.has(t.status),
+  const openJobs = call.dispatchJobs.filter((j) =>
+    OPEN_JOB_STATUSES.has(j.status),
   );
 
-  if (latest.status === "offered" || latest.status === "already_assigned") {
-    const hasExtraneousActive =
-      activeAssignments.some((a) => a.assignmentId !== latest.assignmentId) ||
-      activeTasks.some(
-        (t) =>
-          t.assignmentId !== latest.assignmentId || t.taskId !== latest.taskId,
+  // Check relational integrity across all dispatch entities for this call.
+  const relationalValid =
+    [
+      ...call.dispatchJobs,
+      ...call.dispatchAssignments,
+      ...call.driverTasks,
+      ...call.dispatchTraces,
+    ].every((rec) => rec.orderId === order.orderId) &&
+    openJobs.length <= 1 &&
+    activeAssignments.length <= 1 &&
+    // One driver task and one dispatch.assigned trace per assignment, no more.
+    call.driverTasks.length === call.dispatchAssignments.length &&
+    assignedTraces.length === call.dispatchAssignments.length &&
+    call.dispatchAssignments.every((a) => {
+      const task = tasks.get(a.taskId);
+      const trace = assignedTraceById.get(a.assignmentId);
+      return (
+        a.resourceScopeId === order.resourceScopeId &&
+        task?.resourceScopeId === a.resourceScopeId &&
+        DISPATCHED_ASSIGNMENT_STATUSES.has(a.status) ===
+          DISPATCHED_TASK_STATUSES.has(task.status) &&
+        [task, trace].every(
+          (rec) =>
+            rec?.assignmentId === a.assignmentId &&
+            rec.dispatchJobId === a.dispatchJobId &&
+            rec.taskId === a.taskId &&
+            rec.driverId === a.driverId &&
+            rec.vehicleId === a.vehicleId,
+        )
       );
-    if (hasExtraneousActive) {
-      return { outcome: "unknown", inconsistent: true };
-    }
-    const assignment = assignments.get(latest.assignmentId);
-    const task = tasks.get(latest.taskId);
-    if (
-      DISPATCHED_JOB_STATUSES.has(job.status) &&
-      DISPATCHED_ASSIGNMENT_STATUSES.has(assignment.status) &&
-      DISPATCHED_TASK_STATUSES.has(task.status) &&
-      DISPATCHED_ORDER_STATUSES.has(order.status)
-    ) {
-      return { outcome: "dispatched", inconsistent: false };
-    }
-    return { outcome: "unknown", inconsistent: true };
+    }) &&
+    call.dispatchTraces.every(
+      (t) =>
+        t.createdAtMs >= order.createdAtMs &&
+        (t.dispatchJobId === null
+          ? !DISPATCH_TRACE_EVENT_TYPES.get(t.eventType)
+          : jobs.has(t.dispatchJobId)) &&
+        (t.eventType === "dispatch.assigned" ||
+          (t.assignmentId === null &&
+            t.taskId === null &&
+            t.driverId === null &&
+            t.vehicleId === null)),
+    );
+
+  if (!relationalValid) return unknown(true);
+  if (!hasCompletedWork) return unknown(false);
+
+  // Manual assignment or reassignment has no round to verify.
+  if (
+    call.dispatchAssignments.some((a) => a.round === null) ||
+    call.dispatchTraces.some((t) => t.eventType === "dispatch.reassigned")
+  ) {
+    return unknown(false);
+  }
+  const rounds = new Set(call.dispatchAssignments.map((a) => a.round));
+  // A gap means a missing assignment: each round follows the previous offer.
+  if (Math.max(0, ...rounds) !== rounds.size) return unknown(true);
+  // A repeated round is a legitimate restart, but which one is latest is not
+  // recorded (see the header).
+  if (rounds.size !== call.dispatchAssignments.length) return unknown(false);
+
+  const offerTimes = [...call.dispatchAssignments]
+    .sort((a, b) => a.round - b.round)
+    .map((a) => assignedTraceById.get(a.assignmentId).createdAtMs);
+  if (offerTimes.some((time, i) => i > 0 && time < offerTimes[i - 1])) {
+    return unknown(true);
   }
 
-  if (latest.status === "no_supply") {
+  const [active] = activeAssignments;
+  if (active) {
+    const lastOfferAt = offerTimes.at(-1);
+    // Any other event ends the current offer, so none may follow the last one.
+    const lastEndingAt = Math.max(
+      -Infinity,
+      ...call.dispatchTraces
+        .filter(
+          (t) =>
+            t.eventType !== "dispatch.matching" &&
+            t.eventType !== "dispatch.assigned",
+        )
+        .map((t) => t.createdAtMs),
+    );
     if (
-      activeAssignments.length === 0 &&
-      activeTasks.length === 0 &&
-      NO_SUPPLY_STATUS_PAIRS.has(`${job.status}:${order.status}`)
+      active.round !== rounds.size ||
+      jobs.get(active.dispatchJobId).status !== "assigned" ||
+      !isDeepStrictEqual(DISPATCHED_STATUSES.get(order.status), [
+        active.status,
+        tasks.get(active.taskId).status,
+      ]) ||
+      lastEndingAt > lastOfferAt
     ) {
+      return unknown(true);
+    }
+    if (lastEndingAt === lastOfferAt) return unknown(false);
+    return { outcome: "dispatched", inconsistent: false };
+  }
+
+  const noSupplyTraces = call.dispatchTraces.filter((t) =>
+    NO_SUPPLY_EVENT_TYPES.has(t.eventType),
+  );
+  if (noSupplyTraces.length === 0) {
+    return unknown(DISPATCHED_STATUSES.has(order.status));
+  }
+  const lastNoSupplyAt = Math.max(...noSupplyTraces.map((t) => t.createdAtMs));
+  const last = noSupplyTraces.find((t) => t.createdAtMs === lastNoSupplyAt);
+  const pair = `${jobs.get(last.dispatchJobId).status}:${order.status}`;
+  const pairMatches = NO_SUPPLY_STATUS_PAIRS.get(pair) === last.eventType;
+
+  // Any other event at or after the last no-supply one supersedes it, except
+  // that its own job began matching before it.
+  const later = call.dispatchTraces.filter(
+    (t) => t.createdAtMs > lastNoSupplyAt,
+  );
+  if (later.length === 0) {
+    const sameTime = call.dispatchTraces.some(
+      (t) =>
+        t !== last &&
+        t.createdAtMs === lastNoSupplyAt &&
+        (t.eventType !== "dispatch.matching" ||
+          t.dispatchJobId !== last.dispatchJobId),
+    );
+    if (sameTime) return unknown(false);
+    if (openJobs.length === 0 && pairMatches) {
       return { outcome: "no_supply", inconsistent: false };
     }
-    return { outcome: "unknown", inconsistent: true };
+    return unknown(
+      order.status !== "cancelled" &&
+        !(
+          last.eventType === "dispatch.failed" &&
+          RESERVATION_RELEASED_STATUSES.has(order.status)
+        ),
+    );
   }
 
-  // "terminal" or other non-dispatched/non-no_supply result stays unknown.
-  return { outcome: "unknown", inconsistent: false };
+  // Superseded, so never no_supply. The order may have moved on, but it cannot
+  // still be in a state that only the last no-supply result or an active offer
+  // explains.
+  if (
+    !DISPATCHED_STATUSES.has(order.status) &&
+    !NO_SUPPLY_ORDER_STATUSES.has(order.status) &&
+    !NO_SUPPLY_STATUS_PAIRS.has(pair)
+  ) {
+    return unknown(false);
+  }
+  // A reservation's queued job stays queued while its next job is offered, and
+  // a rejected offer returns the order to redispatch_required.
+  if (
+    order.status === "redispatch_required" &&
+    later.some(
+      (t) =>
+        t.eventType === "dispatch.assigned" &&
+        t.dispatchJobId !== last.dispatchJobId,
+    )
+  ) {
+    return unknown(false);
+  }
+  // redispatchOrderDurably closes every job, opens a new one, and stamps its
+  // own trace last. When the new job finds no supply, that trace is therefore
+  // often a moment newer than the no-supply one it caused.
+  const redispatchedWithoutSupply =
+    pairMatches &&
+    later.length === 1 &&
+    later[0].eventType === "dispatch.redispatch_required" &&
+    jobs.size > 1 &&
+    call.dispatchJobs.every(
+      (j) => j.dispatchJobId === last.dispatchJobId || j.status === "closed",
+    ) &&
+    call.dispatchTraces.every(
+      (t) => t === last || t.dispatchJobId !== last.dispatchJobId,
+    );
+  return unknown(!redispatchedWithoutSupply);
 }
 
 function reconcileOrders(context, output) {
@@ -1384,7 +1492,10 @@ function reconcileOrders(context, output) {
         const order = scopeOrders.get(orderId);
         if (order) flagScope(order.resourceScopeId);
       }
-      for (const j of call.dispatchJobs) flagScope(j.resourceScopeId);
+      // A job without its owning order has no provable scope and must fail.
+      for (const j of call.dispatchJobs) {
+        flagScope(scopeOrders.get(j.orderId)?.resourceScopeId);
+      }
       for (const a of call.dispatchAssignments) {
         flagScope(a.resourceScopeId);
         flagDriver(a.driverId);
@@ -1395,9 +1506,9 @@ function reconcileOrders(context, output) {
         flagDriver(t.driverId);
         flagVehicle(t.vehicleId);
       }
-      for (const dr of call.dispatchResults) {
-        if (dr.driverId !== null) flagDriver(dr.driverId);
-        if (dr.vehicleId !== null) flagVehicle(dr.vehicleId);
+      for (const t of call.dispatchTraces) {
+        if (t.driverId !== null) flagDriver(t.driverId);
+        if (t.vehicleId !== null) flagVehicle(t.vehicleId);
       }
       if (callIsolationViolation) isolationStats.violations++;
 
@@ -1415,9 +1526,9 @@ function reconcileOrders(context, output) {
         const hasDispatchActivity =
           call.dispatchWorkItems.length > 0 ||
           call.dispatchJobs.length > 0 ||
-          call.dispatchResults.length > 0 ||
           call.dispatchAssignments.length > 0 ||
-          call.driverTasks.length > 0;
+          call.driverTasks.length > 0 ||
+          call.dispatchTraces.length > 0;
         if (hasUnexpectedOrder) {
           linkage.unexpected_orders_for_non_booked++;
         } else if (

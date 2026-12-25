@@ -18,7 +18,8 @@ import { executeAndVerifyCase } from "./verification.mjs";
 // nothing here is a hosted call or a human agent.
 //
 // The PBX stand-in keeps the order seen on Asterisk 22.12.0: a server-mode
-// WebSocket channel enters Stasis only after its media client has connected.
+// WebSocket channel enters Stasis only after its media client has connected, and
+// it ends with that client's connection. A later DELETE of it gets a 404.
 
 const APP = "media-spike";
 const SESSION = "stand-in";
@@ -40,6 +41,7 @@ function socket(url) {
     send: (data) => self.sent.push(data),
     close() {
       self.closes++;
+      self.onClose?.();
     },
     addEventListener(type, listener) {
       listeners.set(type, [...(listeners.get(type) ?? []), listener]);
@@ -93,6 +95,8 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
       requests.push({ by, method, path: `${path}${url.search}` });
       if (method === "DELETE") {
         const [, kind, id] = path.split("/");
+        if (kind === "channels" && !channelOf(id))
+          return new Response(null, { status: 404 });
         if (kind === "bridges") bridges.delete(id);
         else {
           // Asterisk ends the SIP dialog of a seat channel it hangs up.
@@ -207,6 +211,10 @@ function createPbx({ seat = "answers", relay = "after_media_connect" } = {}) {
     }
     const connection = pathname.replace("/media/", "");
     const isRelay = connection === "agent-relay";
+    made.onClose = () => {
+      for (const [id, { name }] of channels)
+        if (name.startsWith(`WebSocket/${connection}/`)) channels.delete(id);
+    };
     setImmediate(() => {
       made.open();
       timeline.push(`${connection} socket opened`);
@@ -547,6 +555,27 @@ test("the script transfers through PbxGateway and the handoff Worker, not PbxAge
   );
   assert.match(runner, /status != 0 && status != 3/u);
   assert.match(runner, /status == 3/u);
+  // The package is checked by the one pin that follows the module list, before
+  // it is unpacked. The runner has no other check and no digest of its own.
+  const check =
+    'python3 -B tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py /drts-pbx.tar.gz >"$evidence/pbx-package.json"';
+  assert.equal(runner.split(check).length, 2);
+  assert.ok(runner.indexOf(check) < runner.indexOf("tar -xzf"));
+  assert.doesNotMatch(runner, /verify_capture|[0-9a-f]{64}/u);
+  // That check reads the build's lock, so the container needs it as well.
+  const [, lock] = /^LOCK = ROOT \/ "(.+)"$/mu.exec(
+    readFileSync(
+      new URL("../asterisk/isolated/verify_pbx.py", import.meta.url),
+      "utf8",
+    ),
+  );
+  const [, checkout] = /git sparse-checkout set ((?:.*\\\n)*.*)\n/u.exec(
+    runner,
+  );
+  assert.ok(
+    checkout.split(/[\s\\]+/u).some((path) => lock.startsWith(`${path}/`)),
+    `${lock} is not in the sparse checkout`,
+  );
 });
 
 test(
@@ -708,6 +737,10 @@ test(
         `${resource} was not cleaned`,
       );
     assert.deepEqual(seat.cleanup.left_behind, []);
+    // The relay ended with its media socket, before the Worker's DELETE.
+    const [relay, ...others] = seat.cleanup.already_gone;
+    assert.deepEqual(others, []);
+    assert.ok(relay?.startsWith("channel:") && !relay.endsWith(agent));
     assert.ok(
       seat.cleanup.created.some((resource) => resource.startsWith("bridge:")),
     );

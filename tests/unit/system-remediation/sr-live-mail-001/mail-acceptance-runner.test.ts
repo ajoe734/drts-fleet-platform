@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   MailRunnerInputError,
+  mailExecutionErrorMessage,
+  resolveApprovalHandler,
   runMailAcceptance,
   validateMailRunnerInputs,
   type DeliveryReceipt,
@@ -9,6 +11,7 @@ import {
   type MailRunnerConfig,
   type MailRunnerEnv,
 } from "../../../e2e/system-remediation/sr-live-mail-001/mail-acceptance-runner";
+import { ApprovalProfileError } from "../../../e2e/system-remediation/sr-live-mail-001/approval-profile";
 import { UatEvidenceRecorder } from "../../../e2e/system-remediation/shared";
 
 const VALID_SHA = "a".repeat(40);
@@ -505,5 +508,75 @@ describe("runMailAcceptance", () => {
 
     const serialized = JSON.stringify(result.evidence);
     expect(serialized).not.toContain(secretToken);
+  });
+
+  it("fails the overall run when any approval notification email is missing", async () => {
+    const { issueInvitation, pollDeliveryReceipt } = happyPathDeps(
+      config.candidateSha,
+    );
+    await expect(
+      runMailAcceptance(config, {
+        issueInvitation,
+        pollDeliveryReceipt,
+        observeMailbox: async () => ({ matched_content: true }),
+        lifecycle: async () => {},
+        approval: async () => {
+          throw new Error("Missing approval notification");
+        },
+        expiryVerified: true,
+        retryVerified: true,
+        recorder,
+      }),
+    ).rejects.toThrow(/Missing approval notification/);
+  });
+});
+
+describe("approval handler routing and safe stage errors", () => {
+  it("observes an existing approval_request_id when provided and self-provisions when omitted", async () => {
+    const config = validateMailRunnerInputs(baseEnv());
+    const recorder = new UatEvidenceRecorder({
+      taskId: "sr-live-mail-001",
+      baseSha: config.baseSha,
+    });
+    const observeApprovalFn = vi.fn(async () => {});
+    const runSelfProvisionedApprovalFn = vi.fn(
+      async () => "approval-request-self",
+    );
+
+    const observeHandler = resolveApprovalHandler(
+      config,
+      {
+        DRTS_LIVE_MAIL_APPROVAL_REQUEST_ID:
+          "approval-request-00000000-0000-0000-0000-000000000003",
+      },
+      recorder,
+      { observeApprovalFn, runSelfProvisionedApprovalFn },
+    );
+    await observeHandler();
+    expect(observeApprovalFn).toHaveBeenCalledWith(
+      config,
+      "approval-request-00000000-0000-0000-0000-000000000003",
+      recorder,
+    );
+    expect(runSelfProvisionedApprovalFn).not.toHaveBeenCalled();
+
+    const selfHandler = resolveApprovalHandler(config, {}, recorder, {
+      observeApprovalFn,
+      runSelfProvisionedApprovalFn,
+    });
+    await selfHandler();
+    expect(runSelfProvisionedApprovalFn).toHaveBeenCalledWith(config, recorder);
+  });
+
+  it("maps ApprovalProfileError to fixed stage strings without leaking mutable messages", () => {
+    const valid = new ApprovalProfileError("approval_decide");
+    expect(mailExecutionErrorMessage(valid)).toBe(
+      "Self-provisioned approval failed; stage=approval_decide.",
+    );
+    const tampered = new ApprovalProfileError("secret-leak-stage");
+    tampered.message = "bearer SUPER_SECRET";
+    expect(mailExecutionErrorMessage(tampered)).toBe(
+      "Self-provisioned approval failed; stage=approval_profile_failed.",
+    );
   });
 });

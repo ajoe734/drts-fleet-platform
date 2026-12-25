@@ -176,6 +176,9 @@ export const ALLOWED_DTMF_MODES: ReadonlySet<string> = new Set([
  * GET /ari/asterisk/info, which the Worker reads to identify the PBX instance.
  * bridge_holding.so is the only bridge technology with the holding capability;
  * ARI /channels/{id}/dial parks the agent channel there before sending INVITE.
+ * res_pjsip_caller_id.so copies the caller number from the inbound INVITE to
+ * the channel. Without it CALLERID(num) stays empty. The API needs its dialogue
+ * snapshot key before a PBX with this module is deployed (see README.md).
  *
  * chan_websocket.so (the WebSocket *channel* driver the runbook's
  * chan_websocket configuration depends on) is only available starting
@@ -191,6 +194,7 @@ export const ASTERISK_REQUIRED_MODULES: ReadonlyArray<string> = [
   "res_pjsip_session.so",
   "res_pjsip_outbound_registration.so",
   "res_pjsip_authenticator_digest.so",
+  "res_pjsip_caller_id.so",
   "res_pjsip_dtmf_info.so",
   "res_stasis.so",
   "app_stasis.so",

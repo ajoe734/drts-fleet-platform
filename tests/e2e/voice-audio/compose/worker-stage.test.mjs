@@ -29,6 +29,7 @@ import {
   createManualScheduler,
 } from "./lifecycle.mjs";
 import { RESOURCE_PIN_FIELDS } from "./resource-pins.mjs";
+import { FIELD_STAGES } from "./resource-readback.mjs";
 import { EXIT_CODES, formatReport, runHarness } from "./run-harness.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import {
@@ -1126,7 +1127,7 @@ function assertDrift(run, reason, releaseStatus = "released") {
   return error;
 }
 
-test("every missing or drifted pinned field is refused and stops the Worker once", async () => {
+test("every missing or drifted pinned field is refused once due and stops the Worker once", async () => {
   const digest = id("drifted");
   const drifted = {
     ...Object.fromEntries(PINNED_FIELDS.map((name) => [name, digest])),
@@ -1145,17 +1146,40 @@ test("every missing or drifted pinned field is refused and stops the Worker once
       [undefined, `${field}_missing`],
       [drifted[field], `${field}_${status}`],
     ]) {
+      const observe = (scope) => () => {
+        const observed = { ...readbackOf(scope), [field]: value };
+        if (value === undefined) delete observed[field];
+        return observed;
+      };
       const run = makeRun({
-        worker: ({ scope }) => ({
-          observeResources() {
-            const observed = { ...readbackOf(scope), [field]: value };
-            if (value === undefined) delete observed[field];
-            return observed;
-          },
-        }),
+        worker: ({ scope }) => ({ observeResources: observe(scope) }),
+      });
+      const { provider } = run.options.stageFactories;
+      run.options.stageFactories.provider = () => ({
+        ...provider(),
+        observeResources: observe(run.scope),
       });
       await run.finish();
-      assertDrift(run, reason);
+      // Only the provider's own fields may still be absent here. A value that
+      // differs is refused at once.
+      if (value === undefined && FIELD_STAGES[field] === "provider") {
+        const { firstFailure, status } = run.result;
+        assert.equal(status, "failed", reason);
+        assert.equal(firstFailure.stageId, "provider", reason);
+        assert.equal(firstFailure.error.reason, reason);
+        assert.deepEqual(
+          cleanupOf(run),
+          ["worker:released", ...EARLIER_RELEASED],
+          reason,
+        );
+        assert.equal(
+          run.events.filter((event) => event === "release:provider").length,
+          1,
+          reason,
+        );
+      } else {
+        assertDrift(run, reason);
+      }
       assert.deepEqual(run.child.signalNames, ["SIGTERM"], reason);
     }
   }

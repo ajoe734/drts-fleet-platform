@@ -41,6 +41,17 @@ on:
       live_statement_path:
         description: "Optional: authorized statement download path for live acceptance (e.g. /artifacts/statements/<id>.pdf)"
         required: false
+      bank_login_source:
+        description: "Source of the bank_finance and bank_ops_viewer sessions: stored cookies, or the shared dev demo login of live_target_origin. The run never switches to the other one."
+        required: true
+        type: choice
+        options:
+          - stored_cookie
+          - shared_dev_demo_login
+        default: stored_cookie
+      shared_dev_bank_check_origin:
+        description: "Optional: shared dev bank-console origin for standalone demo-login PDF signature and public-key check (mutually exclusive with live_target_origin; writes separate non-official receipt)"
+        required: false
   # Narrow push trigger, scoped to this task branch and these files only.
   # workflow_dispatch alone cannot be dispatched until this workflow file is
   # registered on the repo's default branch -- push has no such registration
@@ -97,7 +108,11 @@ jobs:
       SR_LIVE_DOC_SHARED_DEV_ROUNDTRIP_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
       SR_LIVE_DOC_EXECUTION_LOG_PATH: ${{ github.workspace }}/.artifacts/live-document-acceptance/execution-log.txt
       SR_LIVE_DOC_TENANT_SESSION_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/tenant-session.json
+      SR_LIVE_DOC_BANK_LOGIN_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/bank-login.json
+      SR_LIVE_DOC_BANK_CHECK_EVIDENCE: ${{ github.workspace }}/.artifacts/live-document-acceptance/shared-dev-bank-check.json
+      SR_LIVE_DOC_BANK_LOGIN_SOURCE: ${{ github.event.inputs.bank_login_source }}
       SR_LIVE_DOC_LIVE_TARGET_ORIGIN: ${{ github.event.inputs.live_target_origin }}
+      SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN: ${{ github.event.inputs.shared_dev_bank_check_origin }}
       SR_LIVE_DOC_LIVE_API_ORIGIN: ${{ github.event.inputs.live_api_origin }}
       SR_LIVE_DOC_LIVE_TENANT_CONSOLE_ORIGIN: ${{ github.event.inputs.live_tenant_console_origin }}
       SR_LIVE_DOC_LIVE_PLATFORM_ADMIN_ORIGIN: ${{ github.event.inputs.live_platform_admin_origin }}
@@ -109,12 +124,10 @@ jobs:
       DEV_REMITTANCE_PROOF_GCS_BUCKET: ${{ vars.DEV_REMITTANCE_PROOF_GCS_BUCKET }}
       DEV_DOCUMENT_ARTIFACT_GCS_BUCKET: ${{ vars.DEV_DOCUMENT_ARTIFACT_GCS_BUCKET }}
       DEV_REMITTANCE_PROOF_SCANNER_URL: ${{ vars.DEV_REMITTANCE_PROOF_SCANNER_URL }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT }}
       SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN }}
       SR_LIVE_DOC_LIVE_BANK_CODE: ${{ github.event.inputs.live_bank_code }}
       SR_LIVE_DOC_LIVE_STATEMENT_PATH: ${{ github.event.inputs.live_statement_path }}
-      SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE }}
       SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH: ${{ github.workspace }}/.artifacts/live-document-acceptance/live-public-key.pem
     steps:
       - name: Validate candidate_sha input
@@ -125,6 +138,14 @@ jobs:
             exit 1
           fi
 
+      - name: Validate mutually exclusive inputs
+        id: validate_inputs
+        run: |
+          if [ -n "$SR_LIVE_DOC_LIVE_TARGET_ORIGIN" ] && [ -n "$SR_LIVE_DOC_SHARED_DEV_BANK_CHECK_ORIGIN" ]; then
+            echo "::error::live_target_origin and shared_dev_bank_check_origin are mutually exclusive; supply only one."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.candidate_sha || github.sha }}
@@ -132,7 +153,7 @@ jobs:
 
       - name: Authenticate to Google Cloud for live testing
         id: auth
-        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
         uses: google-github-actions/auth@v2
         with:
           project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
@@ -140,7 +161,7 @@ jobs:
           service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
 
       - name: Set up Google Cloud SDK
-        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Mint identity token — live target origin
@@ -157,9 +178,23 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
 
+      - name: Mint identity token — shared-dev bank check origin
+        id: id_token_bank_check
+        if: ${{ github.event.inputs.shared_dev_bank_check_origin != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ github.event.inputs.shared_dev_bank_check_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Mint identity token — api origin
         id: id_token_api
-        if: ${{ (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' }}
+        if: ${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' }}
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
@@ -187,7 +222,7 @@ jobs:
 
       - name: Mint identity token — platform admin origin
         id: id_token_platform
-        if: ${{ (github.event.inputs.live_platform_admin_origin || vars.DEV_PLATFORM_ADMIN_ORIGIN) != '' }}
+        if: ${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_platform_admin_origin || vars.DEV_PLATFORM_ADMIN_ORIGIN) != '' }}
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
@@ -217,9 +252,10 @@ jobs:
           fi
 
       - name: Inject ID tokens into environment
-        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' || github.event.inputs.live_api_origin != '' || vars.DEV_CONTROL_PLANE_API_ORIGIN != '' }}
         run: |
           echo "SR_LIVE_DOC_ID_TOKEN_TARGET=${{ steps.id_token_target.outputs.id_token }}" >> "$GITHUB_ENV"
+          echo "SR_LIVE_DOC_ID_TOKEN_BANK_CHECK=${{ steps.id_token_bank_check.outputs.id_token }}" >> "$GITHUB_ENV"
           echo "SR_LIVE_DOC_ID_TOKEN_API=${{ steps.id_token_api.outputs.id_token }}" >> "$GITHUB_ENV"
           echo "SR_LIVE_DOC_ID_TOKEN_TENANT=${{ steps.id_token_tenant.outputs.id_token }}" >> "$GITHUB_ENV"
           echo "SR_LIVE_DOC_ID_TOKEN_PLATFORM=${{ steps.id_token_platform.outputs.id_token }}" >> "$GITHUB_ENV"
@@ -227,12 +263,12 @@ jobs:
         run: mkdir -p .artifacts/live-document-acceptance
 
       - name: Write live public key from secret (only when live acceptance is requested)
-        if: ${{ github.event.inputs.live_target_origin != '' }}
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.shared_dev_bank_check_origin != '' }}
         env:
           LIVE_PUBLIC_KEY_PEM: ${{ secrets.SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM }}
         run: |
           if [ -z "$LIVE_PUBLIC_KEY_PEM" ]; then
-            echo "::error::live_target_origin was supplied but SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM secret is not configured."
+            echo "::error::live_target_origin or shared_dev_bank_check_origin was supplied but SR_LIVE_DOC_LIVE_PUBLIC_KEY_PEM secret is not configured."
             exit 1
           fi
           printf '%s' "$LIVE_PUBLIC_KEY_PEM" > "$SR_LIVE_DOC_LIVE_PUBLIC_KEY_PATH"
@@ -254,6 +290,14 @@ jobs:
         run: |
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee -a .artifacts/live-document-acceptance/execution-log.txt
+
+      # Records the chosen source. Only for the demo login does it sign in, once
+      # per role, before any Tenant session exists. A refusal ends the run, so no
+      # case runs. Not piped into execution-log.txt: it prints add-mask commands.
+      - name: Record the bank login source and sign in when it is the demo login
+        id: bank_login
+        if: ${{ github.event.inputs.live_target_origin != '' || github.event.inputs.bank_login_source == 'shared_dev_demo_login' }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/live-document-runner.ts bank-login
 
       # The API accepts each Google assertion for one exchange only, and two
       # assertions minted in the same second for the same audience can be
@@ -297,6 +341,10 @@ jobs:
         id: harness
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          # A stored cookie is read only when it is the chosen source. Then the
+          # outputs of bank_login are empty, so neither source replaces the other.
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE || steps.bank_login.outputs.bank_finance }}
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
         run: |
           set -o pipefail
           pnpm exec vitest run \
@@ -391,9 +439,16 @@ jobs:
           )
           PY_GATE
 
+      # Standalone non-official check against shared dev's demo login. Not piped
+      # into execution-log.txt because it emits ::add-mask:: commands for cookies.
+      - name: Run shared-dev bank statement signature and key-pair check
+        id: shared_dev_bank_check
+        if: ${{ github.event.inputs.shared_dev_bank_check_origin != '' }}
+        run: ./node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-doc-001/shared-dev-bank-check.mjs
+
       - name: Run shared-dev artifact roundtrip acceptance (SR-GCP-ARTIFACT-ACTIVATION-20261004 item 4)
         id: shared_dev_roundtrip
-        if: ${{ (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' }}
+        if: ${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' }}
         env:
           SR_LIVE_DOC_READBACK_FEE_PLAN_AUDIT: "true"
         run: |
@@ -413,14 +468,23 @@ jobs:
         if: always()
         env:
           SR_LIVE_DOC_TENANT_SESSION_TOKEN: ${{ steps.tenant_session.outputs.token }}
+          # The same two values as in the test step, to remove them from the files.
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE || steps.bank_login.outputs.bank_finance }}
+          SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER: ${{ github.event.inputs.bank_login_source == 'stored_cookie' && secrets.SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER || steps.bank_login.outputs.bank_ops_viewer }}
+          SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE: ${{ steps.shared_dev_bank_check.outputs.bank_finance }}
+          SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER: ${{ steps.shared_dev_bank_check.outputs.bank_ops_viewer }}
+          VALIDATE_INPUTS_OUTCOME: ${{ steps.validate_inputs.outcome }}
+          BANK_LOGIN_OUTCOME: ${{ steps.bank_login.outcome }}
           TENANT_SESSION_OUTCOME: ${{ steps.tenant_session.outcome }}
           TENANT_SESSION_REVOKE_OUTCOME: ${{ steps.tenant_session_revoke.outcome }}
           DOCUMENT_SAMPLES_OUTCOME: ${{ steps.document_samples.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           HARNESS_OUTCOME: ${{ steps.harness.outcome }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
+          SHARED_DEV_BANK_CHECK_OUTCOME: ${{ steps.shared_dev_bank_check.outcome }}
+          SHARED_DEV_BANK_CHECK_ENABLED: ${{ github.event.inputs.shared_dev_bank_check_origin != '' && 'true' || 'false' }}
           SHARED_DEV_ROUNDTRIP_OUTCOME: ${{ steps.shared_dev_roundtrip.outcome }}
-          SHARED_DEV_ROUNDTRIP_ENABLED: ${{ (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' && 'true' || 'false' }}
+          SHARED_DEV_ROUNDTRIP_ENABLED: ${{ github.event.inputs.shared_dev_bank_check_origin == '' && (github.event.inputs.live_api_origin || vars.DEV_CONTROL_PLANE_API_ORIGIN) != '' && 'true' || 'false' }}
           LIVE_TARGET_SUPPLIED: ${{ github.event.inputs.live_target_origin != '' && 'true' || 'false' }}
         run: |
           python3 - <<'PY_STATUS'
@@ -433,12 +497,16 @@ jobs:
           exec_log_path = Path(".artifacts/live-document-acceptance/execution-log.txt")
           evidence_path = Path(".artifacts/live-document-acceptance/evidence-runner-record.json")
           tenant_session_path = Path(".artifacts/live-document-acceptance/tenant-session.json")
+          bank_login_path = Path(".artifacts/live-document-acceptance/bank-login.json")
+          bank_check_path = Path(".artifacts/live-document-acceptance/shared-dev-bank-check.json")
           status_path = Path(".artifacts/live-document-acceptance/run-status.json")
           status_path.parent.mkdir(parents=True, exist_ok=True)
 
           import re
+          from urllib.parse import quote, unquote
           secret_env_keys = [
               "SR_LIVE_DOC_ID_TOKEN_TARGET",
+              "SR_LIVE_DOC_ID_TOKEN_BANK_CHECK",
               "SR_LIVE_DOC_ID_TOKEN_API",
               "SR_LIVE_DOC_ID_TOKEN_TENANT",
               "SR_LIVE_DOC_ID_TOKEN_PLATFORM",
@@ -447,18 +515,29 @@ jobs:
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_CROSS_TENANT",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE_PLATFORM_ADMIN",
               "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+              "SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE",
+              "SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER",
               "SR_LIVE_DOC_LIVE_EXPIRED_INVOICE_PATH",
               "SR_LIVE_DOC_LIVE_PLACARD_PATH",
           ]
-          secret_values = sorted(
-              {
-                  os.environ.get(k, "").strip()
-                  for k in secret_env_keys
-                  if os.environ.get(k, "").strip()
-              },
-              key=len,
-              reverse=True,
-          )
+          secret_values = {
+              os.environ.get(k, "").strip()
+              for k in secret_env_keys
+              if os.environ.get(k, "").strip()
+          }
+          # A bank cookie may also appear decoded, URL-encoded, or as its
+          # signature alone.
+          for key in (
+              "SR_LIVE_DOC_LIVE_SESSION_COOKIE",
+              "SR_LIVE_DOC_LIVE_SESSION_COOKIE_BANK_OPS_VIEWER",
+              "SR_LIVE_DOC_BANK_CHECK_SESSION_FINANCE",
+              "SR_LIVE_DOC_BANK_CHECK_SESSION_VIEWER",
+          ):
+              cookie = unquote(os.environ.get(key, "").strip())
+              signature = cookie.rpartition(".")[2]
+              if re.fullmatch(r"[0-9a-f]{64}", signature):
+                  secret_values |= {cookie, quote(cookie, safe=""), signature}
+          secret_values = sorted(secret_values, key=len, reverse=True)
 
           def redact_artifact_text(content: str) -> str:
               for sec in secret_values:
@@ -505,7 +584,7 @@ jobs:
                   return {key: redact_json(item) for key, item in value.items()}
               return value
 
-          for artifact_file in [report_path, evidence_path, tenant_session_path]:
+          for artifact_file in [report_path, evidence_path, tenant_session_path, bank_login_path, bank_check_path]:
               if artifact_file.exists():
                   raw = artifact_file.read_text(encoding="utf-8", errors="replace")
                   try:
@@ -514,13 +593,21 @@ jobs:
                       sanitized = redact_artifact_text(raw)
                   artifact_file.write_text(sanitized, encoding="utf-8")
 
+          validate_inputs_outcome = os.environ.get("VALIDATE_INPUTS_OUTCOME", "unknown")
           install_outcome = os.environ.get("INSTALL_OUTCOME", "unknown")
           harness_outcome = os.environ.get("HARNESS_OUTCOME", "unknown")
           gate_outcome = os.environ.get("GATE_OUTCOME", "unknown")
+          bank_check_outcome = os.environ.get("SHARED_DEV_BANK_CHECK_OUTCOME", "unknown")
+          bank_check_enabled = os.environ.get("SHARED_DEV_BANK_CHECK_ENABLED") == "true"
           roundtrip_outcome = os.environ.get("SHARED_DEV_ROUNDTRIP_OUTCOME", "unknown")
           roundtrip_enabled = os.environ.get("SHARED_DEV_ROUNDTRIP_ENABLED") == "true"
-          if os.environ.get("LIVE_TARGET_SUPPLIED") == "true":
+          live_target_supplied = os.environ.get("LIVE_TARGET_SUPPLIED") == "true"
+          if validate_inputs_outcome == "failure" or (live_target_supplied and bank_check_enabled):
+              mode = "rejected_inputs"
+          elif live_target_supplied:
               mode = "live_acceptance"
+          elif bank_check_enabled:
+              mode = "shared_dev_bank_check"
           elif roundtrip_enabled:
               mode = "shared_dev_artifact_roundtrip"
           else:
@@ -533,16 +620,36 @@ jobs:
               ("success", "success"),
           )
 
+          bank_check_data = {}
+          if bank_check_path.exists():
+              try:
+                  bank_check_data = json.loads(bank_check_path.read_text(encoding="utf-8", errors="replace"))
+              except Exception:
+                  bank_check_data = {}
+          bank_check_recorded_status = bank_check_data.get("status") if isinstance(bank_check_data, dict) else None
+
+          bank_check_ok = (
+              (not bank_check_enabled)
+              or (
+                  bank_check_outcome == "success"
+                  and bank_check_path.exists()
+                  and bank_check_recorded_status == "passed"
+              )
+          )
+
           roundtrip_ok = (
               (not roundtrip_enabled)
               or (roundtrip_outcome == "success" and roundtrip_path.exists())
           )
 
-          if (
+          if validate_inputs_outcome == "failure" or (live_target_supplied and bank_check_enabled):
+              status = "failed"
+          elif (
               install_outcome == "success"
               and harness_outcome == "success"
               and gate_outcome == "success"
               and tenant_session_ok
+              and bank_check_ok
               and roundtrip_ok
               and report_path.exists()
           ):
@@ -568,9 +675,15 @@ jobs:
               "install_outcome": install_outcome,
               "harness_outcome": harness_outcome,
               "gate_outcome": gate_outcome,
+              "bank_login_source": os.environ.get("SR_LIVE_DOC_BANK_LOGIN_SOURCE") or None,
+              "bank_login_outcome": os.environ.get("BANK_LOGIN_OUTCOME", "unknown"),
               "tenant_session_outcome": tenant_session_outcome,
               "tenant_session_revoke_outcome": tenant_session_revoke_outcome,
               "document_samples_outcome": os.environ.get("DOCUMENT_SAMPLES_OUTCOME", "unknown"),
+              "shared_dev_bank_check_enabled": bank_check_enabled,
+              "shared_dev_bank_check_outcome": bank_check_outcome,
+              "shared_dev_bank_check_status": bank_check_recorded_status,
+              "shared_dev_bank_check_evidence_present": bank_check_path.exists(),
               "shared_dev_roundtrip_enabled": roundtrip_enabled,
               "shared_dev_roundtrip_outcome": roundtrip_outcome,
               "shared_dev_roundtrip_status": roundtrip_recorded_status,
@@ -591,5 +704,15 @@ jobs:
             .artifacts/live-document-acceptance/evidence-runner-record.json
             .artifacts/live-document-acceptance/shared-dev-artifact-roundtrip.json
             .artifacts/live-document-acceptance/tenant-session.json
+            .artifacts/live-document-acceptance/bank-login.json
             .artifacts/live-document-acceptance/run-status.json
+          if-no-files-found: warn
+
+      - name: Upload shared-dev bank check receipt
+        if: ${{ always() && github.event.inputs.shared_dev_bank_check_origin != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-dev-bank-check-${{ github.event.inputs.candidate_sha || github.sha }}
+          path: |
+            .artifacts/live-document-acceptance/shared-dev-bank-check.json
           if-no-files-found: warn

@@ -757,34 +757,35 @@ export function formalHandoff(boundary = nativeBoundary()) {
     /** After the caller hung up: the Worker's cleanup, then the seat's end. */
     async closed(seen) {
       const deadline = AbortSignal.timeout(10_000);
-      const gone = () => {
-        const deleted = new Set(
-          ari
-            .filter(({ method, status }) => method === "DELETE" && status < 300)
-            .map(({ path }) => path.split("?")[0].split("/").at(-1)),
-        );
-        return created().every((resource) =>
-          deleted.has(resource.split(":")[1]),
-        );
+      // The script has no ARI client: every request here is the Worker's. The
+      // relay channel ends with its media socket, which the Worker closes first,
+      // so the PBX can answer the DELETE of it with a 404.
+      const cleanup = () => {
+        const replied = (accepts) => {
+          const ids = ari
+            .filter(
+              ({ method, status }) => method === "DELETE" && accepts(status),
+            )
+            .map(({ path }) => path.split("?")[0].split("/").at(-1));
+          return (resource) => ids.includes(resource.split(":")[1]);
+        };
+        const deleted = replied((status) => status < 300);
+        const missing = replied((status) => status === 404);
+        const all = created();
+        const rest = all.filter((resource) => !deleted(resource));
+        return {
+          created: all,
+          deleted_by_worker: all.filter(deleted),
+          already_gone: rest.filter(missing),
+          left_behind: rest.filter((resource) => !missing(resource)),
+        };
       };
-      while (!gone() && !deadline.aborted)
+      while (cleanup().left_behind.length > 0 && !deadline.aborted)
         await new Promise((resolve) => setTimeout(resolve, 50));
       if (seat.seen("ringing")) await seat.until("ended").catch(() => {});
-      const deleted = ari
-        .filter(({ method, status }) => method === "DELETE" && status < 300)
-        .map(({ path }) => path.split("?")[0].split("/").at(-1));
       return {
         ...seen,
-        cleanup: {
-          created: created(),
-          // The script has no ARI client: every request here is the Worker's.
-          deleted_by_worker: created().filter((resource) =>
-            deleted.includes(resource.split(":")[1]),
-          ),
-          left_behind: created().filter(
-            (resource) => !deleted.includes(resource.split(":")[1]),
-          ),
-        },
+        cleanup: cleanup(),
         exit: await seat.close(),
         frames: seat.frames,
       };

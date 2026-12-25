@@ -34,7 +34,13 @@ import {
   createManualScheduler,
 } from "./lifecycle.mjs";
 import { RESOURCE_PIN_FIELDS } from "./resource-pins.mjs";
-import { EXIT_CODES, formatReport, runHarness } from "./run-harness.mjs";
+import { FIELD_STAGES } from "./resource-readback.mjs";
+import {
+  EXIT_CODES,
+  formatReport,
+  REQUIRED_STAGE_IDS,
+  runHarness,
+} from "./run-harness.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 
 const offline = () => assert.fail("unexpected network activity");
@@ -1126,7 +1132,7 @@ test("missing or drifted dbRun.schema.migrationSha256 rejects even if observeRes
   }
 });
 
-test("omitting any other pinned field rejects api_db and cleans up API and DB once", async () => {
+test("omitting any other pinned field stops the run where it is due and cleans up API and DB once", async () => {
   const fieldsToOmit = [
     "runNamespaceHash",
     ...RESOURCE_PIN_FIELDS.filter((name) => name !== "migrationSha256"),
@@ -1141,6 +1147,7 @@ test("omitting any other pinned field rejects api_db and cleans up API and DB on
     let dbDropped = 0;
     const incomplete = makeReadback(approvedScope);
     delete incomplete[field];
+    const observeResources = () => incomplete;
 
     const apiDbFactory = createApiDbStageFactory({
       env: {},
@@ -1157,22 +1164,46 @@ test("omitting any other pinned field rejects api_db and cleans up API and DB on
       stopApi: async () => {
         apiStopped += 1;
       },
-      observeResources: () => incomplete,
+      observeResources,
     });
 
-    const { factory: asteriskFactory } = makeRealAsteriskFactory(approvedScope);
+    const { factory: asteriskFactory, proc } = makeRealAsteriskFactory(
+      approvedScope,
+      { options: { observeResources } },
+    );
     const result = await runHarness(
       makeHarnessOptions({
         approvedScope,
         apiDbFactory,
         asteriskFactory,
         events,
+        workerOverrides: { observeResources },
+        providerOverrides: { observeResources },
       }),
     );
 
+    const stageId = FIELD_STAGES[field];
+    const started = REQUIRED_STAGE_IDS.slice(
+      0,
+      REQUIRED_STAGE_IDS.indexOf(stageId) + 1,
+    );
+    const stubs = started.filter((id) => ["worker", "provider"].includes(id));
     assert.equal(result.status, "failed", field);
-    assert.equal(result.firstFailure.stageId, "api_db", field);
+    assert.equal(result.firstFailure.stageId, stageId, field);
     assert.equal(result.firstFailure.error.reason, `${field}_missing`, field);
+    assert.deepEqual(
+      events,
+      [
+        ...stubs.map((id) => `acquire:${id}`),
+        ...stubs.map((id) => `release:${id}`).reverse(),
+      ],
+      field,
+    );
+    assert.deepEqual(
+      proc.calls,
+      started.includes("asterisk") ? ["SIGTERM"] : [],
+      field,
+    );
     assert.equal(apiStopped, 1, field);
     assert.equal(dbDropped, 1, field);
   }
