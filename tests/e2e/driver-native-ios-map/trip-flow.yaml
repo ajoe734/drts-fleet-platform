@@ -1,0 +1,383 @@
+# One scenario per run; run-simulator.sh passes SCENARIO, CONTROL, and BUILD_VARIANT.
+# Request order and marker evidence are judged by local-service.mjs, not here.
+appId: com.cctechsupport.drts.driver
+name: driver-native-ios-map
+---
+# --- 1. Formal device registration and opening the Trip screen ----------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'driver_register_and_open_trip'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - extendedWaitUntil:
+          visible: 登記手機號碼
+          timeout: 90000
+      # Scroll the registration form into the upper viewport before opening the
+      # iOS phone/number-pad keyboard so the code field and submit button are
+      # never occluded by the keyboard or driver-bottom-tab-bar (y=869..956).
+      - swipe:
+          start: 50%, 78%
+          end: 50%, 15%
+          duration: 500
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn: "0912 345 678"
+      - inputText: "0900000123"
+      - assertVisible: "0900000123"
+      # Dismiss phone-pad keyboard via the non-interactive label (unique to the
+      # <Text> label, unlike "登記手機號碼" which also matches the phone input).
+      - tapOn: "六位數註冊碼"
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - tapOn: "請輸入六位數註冊碼"
+      - inputText: "654321"
+      # Verify digits were entered into the code field and did not append to the phone field.
+      - assertVisible: "0900000123"
+      # Dismiss number-pad keyboard and ensure the submit button sits well above
+      # driver-bottom-tab-bar before tapping it.
+      - tapOn: "六位數註冊碼"
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - swipe:
+          start: 50%, 65%
+          end: 50%, 20%
+          duration: 400
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - tapOn: 註冊此裝置
+      - evalScript: ${http.get(CONTROL + '/wait/registered')}
+      - extendedWaitUntil:
+          notVisible: 裝置未啟用
+          timeout: 60000
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 60000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 行程地圖
+          timeout: 60000
+      - scrollUntilVisible:
+          element: 台北市信義區市府路 45 號（模擬上車點）
+          timeout: 30000
+      - takeScreenshot: driver_register_and_open_trip
+
+# --- 2. Map provider & pickup/dropoff markers with valid coordinates ----------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'trip_map_with_coordinates'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 停靠點地圖
+          timeout: 60000
+      - runFlow:
+          when:
+            true: ${BUILD_VARIANT == 'apple_map'}
+          commands:
+            - assertVisible: Apple 地圖
+            - assertNotVisible: Google 地圖
+      - runFlow:
+          when:
+            true: ${BUILD_VARIANT == 'google_map_test_key'}
+          commands:
+            - assertVisible: Google 地圖
+            - assertNotVisible: Apple 地圖
+      # Probe whether markers are directly readable from the accessibility tree.
+      - runFlow:
+          when:
+            visible: "1. 上車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_pickup_a11y')}
+      - runFlow:
+          when:
+            visible: "2. 下車點"
+          commands:
+            - evalScript: ${http.get(CONTROL + '/mark/marker_dropoff_a11y')}
+      # Capture screenshot while the native MapView is fully visible in viewport.
+      - waitForAnimationToEnd:
+          timeout: 5000
+      - takeScreenshot: trip_map_with_coordinates
+      # Swipe along the right margin (x=94%, right of MapView bounds [48,331][392,571])
+      # starting below the map and above the sticky footer (y=785..869) so the outer
+      # ScrollView scrolls instead of panning the interactive MapView.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 25%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到上車點
+          timeout: 30000
+      - assertVisible: 台北市信義區市府路 45 號（模擬上車點）
+      - assertVisible: 25.033964, 121.564468
+      - assertVisible: 座標可導航
+      - assertVisible: 用 Google 導航到上車點
+      - assertVisible: 用 Apple 導航到上車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*Apple 導航.*"
+      - runFlow:
+          when:
+            notVisible: 用 Apple 導航到下車點
+          commands:
+            - swipe:
+                start: 94%, 73%
+                end: 94%, 35%
+                duration: 500
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到下車點
+          timeout: 30000
+      - assertVisible: 台北市中正區北平西路 3 號（模擬下車點）
+      - assertVisible: 25.047924, 121.517081
+      - assertVisible: 用 Google 導航到下車點
+      - assertVisible: 用 Apple 導航到下車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*Apple 導航.*"
+      # Scroll back to top along the right margin so the post-scenario hierarchy
+      # dump captures MapView bounds matching trip_map_with_coordinates.png.
+      - swipe:
+          start: 94%, 22%
+          end: 94%, 78%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - runFlow:
+          when:
+            notVisible: 車隊派單
+          commands:
+            - swipe:
+                start: 94%, 22%
+                end: 94%, 78%
+                duration: 600
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - assertVisible: 車隊派單
+      - assertVisible: 停靠點地圖
+
+# --- 3. Google navigation opens simulated www.google.com/maps/dir/ ------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'navigation_google_maps'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 停靠點地圖
+          timeout: 60000
+      # Scroll along the right margin outside MapView so the pickup nav button
+      # moves clear of the sticky footer (y=785..869) before tapping.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 25%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Google 導航到上車點
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_google_nav')}
+      - tapOn: 用 Google 導航到上車點
+      - evalScript: ${http.get(CONTROL + '/wait/google_nav')}
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - extendedWaitUntil:
+          visible: ".*25\\.033964,121\\.564468.*"
+          timeout: 60000
+      - takeScreenshot: navigation_google_maps
+
+# --- 4. Apple navigation opens Apple Maps with dropoff coordinates ------------
+- runFlow:
+    when:
+      true: ${SCENARIO == 'navigation_apple_maps'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 停靠點地圖
+          timeout: 60000
+      # Scroll along the right margin outside MapView to reveal the dropoff nav button.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 20%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - runFlow:
+          when:
+            notVisible: 用 Apple 導航到下車點
+          commands:
+            - swipe:
+                start: 94%, 73%
+                end: 94%, 30%
+                duration: 500
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到下車點
+          timeout: 30000
+      - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
+      - tapOn: 用 Apple 導航到下車點
+      - extendedWaitUntil:
+          notVisible: 用 Apple 導航到下車點
+          timeout: 60000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - runFlow:
+          when:
+            visible: Not Now
+          commands:
+            - tapOn: Not Now
+      - waitForAnimationToEnd:
+          timeout: 5000
+      - takeScreenshot: navigation_apple_maps
+
+# --- 5. Missing coordinates hide nav buttons and keep trip action working -----
+- runFlow:
+    when:
+      true: ${SCENARIO == 'trip_missing_coordinates_and_action'}
+    commands:
+      - launchApp:
+          stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - extendedWaitUntil:
+          visible:
+            id: driver-tab-trip
+          timeout: 90000
+      - tapOn:
+          id: driver-tab-trip
+      - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
+      - extendedWaitUntil:
+          visible: 上下車點還沒有座標
+          timeout: 60000
+      - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Apple 地圖
+      - assertNotVisible: Google 地圖
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*Apple 導航.*"
+      - scrollUntilVisible:
+          element: 新北市板橋區縣民大道二段 7 號（模擬缺座標上車點）
+          timeout: 30000
+      - scrollUntilVisible:
+          element: 這個地點沒有座標，請聯絡派車台。
+          timeout: 30000
+      - assertVisible: 缺少座標
+      - assertVisible: 這個地點沒有座標，請聯絡派車台。
+      - scrollUntilVisible:
+          element: 新北市中和區中山路二段 291 號（模擬缺座標下車點）
+          timeout: 30000
+      - swipe:
+          start: 50%, 68%
+          end: 50%, 40%
+          duration: 400
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*Apple 導航.*"
+      - evalScript: ${http.get(CONTROL + '/mark/tap_trip_action')}
+      - tapOn: 前往接送點
+      - extendedWaitUntil:
+          visible: 成功
+          timeout: 30000
+      - tapOn: OK|好|確定
+      - extendedWaitUntil:
+          visible: 抵達上車點
+          timeout: 30000
+      - takeScreenshot: trip_missing_coordinates_and_action

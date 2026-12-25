@@ -13,6 +13,13 @@ Two mechanisms, both driven by `supervisor.scratch_cleanup` in the config:
 2. Workers also write literal `/tmp/<name>` paths, which TMPDIR cannot
    redirect. A periodic sweep removes those once they are idle and unused.
 
+Two things no idle period expires: a path that a card still open on the board
+refers to, and Git work that exists nowhere else. The first is never removed.
+The second is removed only after a copy in `<report dir>/unsaved-git-archives/`
+has been restored and compared with the original; without such a copy it stays.
+Nothing deletes those copies, and none is made that would leave less than
+`archive_min_free_gb` free.
+
 The sweep walks hundreds of thousands of files, which takes far longer than a
 supervisor tick may. It therefore runs as a child process
 (bin/scratch-cleanup.py) and the supervisor only starts it and reads its report.
@@ -29,6 +36,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -36,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
+from control_plane.domain.task_records import _task_is_open
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
@@ -67,7 +76,10 @@ DEFAULTS: dict[str, Any] = {
     "run_dirs": True,
     "run_dir_idle_hours": 6.0,
     "idle_hours": 24.0,
+    # For paths only a closed card mentions, and before unsaved Git work is
+    # archived and removed. Paths an open card mentions have no limit.
     "protected_idle_hours": 72.0,
+    "archive_min_free_gb": 20.0,
     "pytest_idle_hours": 24.0,
     "pytest_keep_runs": 3,
     "max_runtime_seconds": 1800.0,
@@ -190,6 +202,7 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                     f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
                 ),
                 "removed": report.get("removed"),
+                "archived": report.get("archived"),
                 "bytes": report.get("bytes"),
                 "kept": report.get("kept"),
                 "errors": report.get("errors"),
@@ -241,6 +254,188 @@ def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     return None
 
 
+# --- the board --------------------------------------------------------------
+
+
+def _strings(node: Any) -> Iterable[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield str(key)
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
+
+
+def split_board(status_text: str) -> tuple[str, str]:
+    """(what open cards say, everything else on the board).
+
+    A handoff or blocker follows its card, so a finished handoff of an open
+    card still counts as open. Only without a card does its own status decide.
+    """
+    board = json.loads(status_text)
+    if not isinstance(board, dict):
+        raise ValueError("the status file does not hold an object")
+    is_open: dict[Any, bool] = dict.fromkeys(_strings(board.get("archived_task_ids")), False)
+    texts: tuple[list[str], list[str]] = ([], [])
+    for section in ("tasks", "handoffs", "blockers"):
+        records = board.pop(section, None)
+        for record in records if isinstance(records, list) else [records]:
+            if not isinstance(record, dict):
+                still_open = True
+            elif section == "tasks":
+                still_open = is_open[str(record.get("id"))] = _task_is_open(record)
+            else:
+                still_open = is_open.get(
+                    str(record.get("task_id")),
+                    str(record.get("status") or "").lower() not in {"done", "resolved"},
+                )
+            texts[0 if still_open else 1].extend(_strings(record))
+    texts[1].extend(_strings(board))
+    return "\n".join(texts[0]), "\n".join(texts[1])
+
+
+# --- copies of unsaved Git work ---------------------------------------------
+
+ARCHIVE_DIR_NAME = "unsaved-git-archives"
+_STAGING_PREFIX = ".staging-"
+_GIT_LOCATION_ENV = (
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+# (path, name inside the archive, lstat result)
+Member = tuple[Path, str, os.stat_result]
+
+
+def _run_git(checkout: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Ask `checkout` itself: no repository above it and no inherited GIT_DIR may answer."""
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_LOCATION_ENV}
+    env["GIT_CEILING_DIRECTORIES"] = str(checkout.parent)
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(checkout), *args],
+        capture_output=True, check=False, timeout=120, env=env,
+    )
+
+
+def _git(checkout: Path, *args: str) -> str:
+    result = _run_git(checkout, *args)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()[:160]
+        raise RuntimeError(f"git {args[0]} failed in {checkout}: {detail}")
+    return os.fsdecode(result.stdout)
+
+
+def _rebuildable(checkout: Path) -> set[Path]:
+    """Installed packages that Git ignores: most of a checkout's size, and no one's work."""
+    listed = _git(checkout, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    return {
+        checkout / item.rstrip("/")
+        for item in listed.split("\0")
+        if item.endswith("/") and Path(item).name == "node_modules"
+    }
+
+
+def _members(top: Path, omit: Iterable[Path] = ()) -> list[Member]:
+    """Everything below `top` in a fixed order, or an error if a copy could not hold it."""
+    skipped = set(omit)
+    device = top.lstat().st_dev
+    found: list[Member] = []
+    pending = [top]
+    while pending:
+        for child in os.scandir(pending.pop()):
+            path = Path(child.path)
+            if path in skipped:
+                continue
+            info = child.stat(follow_symlinks=False)
+            relative = path.relative_to(top)
+            if info.st_dev != device:
+                raise RuntimeError(f"{relative} is on another file system")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISLNK(info.st_mode):
+                if ".git" in relative.parts and not path.resolve(strict=False).is_relative_to(top):
+                    raise RuntimeError(f"{relative} links to Git data outside the checkout")
+            elif not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"{relative} is not a file, directory or link")
+            found.append((path, str(relative), info))
+    return sorted(found, key=lambda member: member[1])
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _tree_digest(members: Iterable[Member]) -> str:
+    """One value for the names, types, modes, link targets and contents of a tree."""
+    digest = hashlib.sha256()
+    for path, relative, info in members:
+        if stat.S_ISLNK(info.st_mode):
+            record = [relative, "link", os.readlink(path)]
+        elif stat.S_ISREG(info.st_mode):
+            record = [relative, stat.S_IMODE(info.st_mode), _file_digest(path)]
+        else:
+            record = [relative, stat.S_IMODE(info.st_mode)]
+        digest.update(json.dumps(record).encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def _git_state(checkout: Path, boundary: Path) -> dict[str, Any]:
+    """What Git finds in a checkout, provided it needs nothing outside `boundary`.
+
+    Two trees can be identical and still unusable as a backup: a copied
+    `.git` file, `core.worktree` or alternates entry keeps pointing at the
+    original, which would then answer for its own copy.
+    """
+    git_dir, common_dir, top = (
+        Path(line).resolve(strict=False)
+        for line in _git(
+            checkout, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel",
+        ).splitlines()
+    )
+    boundary = boundary.resolve(strict=False)
+    if top != checkout.resolve(strict=False) or not all(
+        path.is_relative_to(boundary) for path in (git_dir, common_dir)
+    ):
+        raise RuntimeError(f"{checkout} depends on files outside it")
+    if (common_dir / "objects/info/alternates").exists():
+        raise RuntimeError(f"{checkout} borrows objects through alternates")
+    head = _run_git(checkout, "rev-parse", "--verify", "--quiet", "HEAD").stdout.decode().strip()
+    # Lists every object that no remote has, stashes included, and fails when
+    # one of them is missing.
+    objects = _git(
+        checkout, "rev-list", "--objects", "--all", "--reflog", *([head] if head else []), "--not", "--remotes",
+    )
+    return {
+        "head": head,
+        "branch": _run_git(checkout, "symbolic-ref", "--quiet", "HEAD").stdout.decode("utf-8", "replace").strip(),
+        "refs": _git(checkout, "for-each-ref", "--format=%(objectname) %(refname)").splitlines(),
+        "stashes": _git(checkout, "stash", "list").splitlines(),
+        "status": _git(checkout, "status", "--porcelain", "-uall").splitlines(),
+        "unsaved_objects": hashlib.sha256(os.fsencode(objects)).hexdigest(),
+    }
+
+
+def _fsync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def restore_archive(archive: Path, destination: Path) -> None:
+    """Unpack every checkout of `archive` at its old relative place in `destination`."""
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    for checkout in manifest["checkouts"]:
+        target = destination / checkout["path"]
+        target.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive / checkout["file"]) as handle:
+            handle.extractall(target, filter="fully_trusted")
+
+
 class Sweep:
     def __init__(
         self,
@@ -249,9 +444,11 @@ class Sweep:
         repo_root: Path,
         state: dict[str, Any],
         documents: Iterable[str] = (),
+        open_cards: Callable[[], str] = lambda: "",
         apply: bool = False,
         proc: Path = Path("/proc"),
         on_entry: Callable[[dict[str, Any]], None] | None = None,
+        archive_root: Path | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
@@ -259,6 +456,8 @@ class Sweep:
         self.apply = apply
         self.proc = proc
         self._on_entry = on_entry
+        self._read_open_cards = open_cards
+        self.archive_root = archive_root
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
         self._name = re.compile(re.escape(str(self.root)) + r"/([^/\s\"'`:,;)\]}>\\\x00]+)")
@@ -276,13 +475,19 @@ class Sweep:
             if isinstance(worker, dict)
             and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
         }
-        self._busy: tuple[float, set[str]] = (float("-inf"), set())
+        self._forget()
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
         self.removed = 0
+        self.archived = 0
         self.bytes = 0
         self.truncated = False
+
+    def _forget(self) -> None:
+        """Make the next busy() and cited() look again."""
+        self._busy: tuple[float, set[str]] = (float("-inf"), set())
+        self._open: tuple[float, str] = (float("-inf"), "")
 
     # -- evidence that something still needs an entry
 
@@ -342,6 +547,30 @@ class Sweep:
         names |= self._registered_worktrees()
         self._busy = (time.monotonic(), names)
         return names
+
+    def cited(self, name: str) -> bool:
+        """True when an open card refers to `name`, by a board at most 30s old.
+
+        Looks for the name in the text rather than for names in it: only that
+        finds a path with spaces, or one that Chinese text follows directly.
+        """
+        taken, text = self._open
+        if time.monotonic() - taken >= 30.0:
+            text = self._read_open_cards()
+            self._open = (time.monotonic(), text)
+        root = re.escape(f"{self.root}/")
+        whole = r"(?![A-Za-z0-9_-])"
+        forms = [re.escape(name) + whole]
+        parent = os.path.dirname(name)
+        if parent:  # A pytest run: naming the directory of all runs names each.
+            forms.append(re.escape(parent) + r"/?(?![A-Za-z0-9_/-])")
+        if re.search(f"{root}(?:{'|'.join(forms)})", text):
+            return True
+        # `/tmp/round-*` names every round, but `/tmp/*` names nothing in
+        # particular, and a pattern cannot mean one run's hashed directory.
+        return not RUN_DIR_PATTERN.fullmatch(name) and any(
+            name.startswith(prefix) for prefix in re.findall(root + r"([^\s\"'`*?{]+)[*?{]", text)
+        )
 
     def _registered_worktrees(self) -> set[str]:
         result = subprocess.run(
@@ -432,15 +661,97 @@ class Sweep:
             ["stash", "list"],
         ):
             try:
-                result = subprocess.run(
-                    ["git", "--no-optional-locks", "-C", str(checkout), *args],
-                    capture_output=True, text=True, errors="replace", check=False, timeout=120,
-                )
+                result = _run_git(checkout, *args)
             except (OSError, subprocess.SubprocessError):
                 return True
             if result.returncode != 0 or result.stdout.strip():
                 return True
         return False
+
+    # -- copies of unsaved work
+
+    def _archive(self, path: Path, name: str, unsaved: list[Path]) -> Path:
+        """Copy the `unsaved` checkouts in `path` and prove the copy, or raise.
+
+        Returns a staging directory whose `archive` child is that copy. The
+        caller moves it into place or drops it.
+        """
+        if self.archive_root is None:
+            raise RuntimeError("no archive directory is configured")
+        if self.archive_root.resolve(strict=False).is_relative_to(self.root):
+            raise RuntimeError(f"archive directory {self.archive_root} is itself scratch space")
+        self.archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tops = [
+            checkout for checkout in unsaved
+            if not any(other != checkout and checkout.is_relative_to(other) for other in unsaved)
+        ]
+        omit = {
+            directory
+            for checkout in unsaved
+            for directory in _rebuildable(checkout)
+            if not any(other.is_relative_to(directory) for other in unsaved)
+        }
+        trees = {top: _members(top, omit) for top in tops}
+        size = sum(info.st_size for members in trees.values() for _path, _name, info in members)
+        # The copy and its trial restore exist side by side.
+        needed = 2 * size + int(float(self.settings["archive_min_free_gb"]) * 1024 ** 3)
+        free = shutil.disk_usage(self.archive_root).free
+        if free < needed:
+            raise RuntimeError(f"not enough disk space: {free} bytes free, {needed} needed")
+
+        staging = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.archive_root))
+        try:
+            archive = staging / "archive"
+            archive.mkdir(mode=0o700)
+            checkouts: list[dict[str, Any]] = []
+            for number, (top, members) in enumerate(trees.items()):
+                states = {
+                    str(checkout.relative_to(top)): _git_state(checkout, top)
+                    for checkout in unsaved if checkout.is_relative_to(top)
+                }
+                file = archive / f"checkout-{number}.tar.gz"
+                with tarfile.open(file, "w:gz", compresslevel=6) as handle:
+                    for member, relative, _info in members:
+                        handle.add(member, arcname=relative, recursive=False)
+                _fsync(file)
+                checkouts.append({
+                    "path": str(top.relative_to(path)),
+                    "file": file.name,
+                    "sha256": _file_digest(file),
+                    "tree_sha256": _tree_digest(members),
+                    "omitted": sorted(str(item.relative_to(top)) for item in omit if item.is_relative_to(top)),
+                    "repositories": states,
+                })
+            manifest = archive / "manifest.json"
+            manifest.write_text(json.dumps({
+                "source": str(path),
+                "archived_at": utc_now(),
+                "restore": "mkdir -p DIR && tar -xzpf FILE -C DIR",
+                "checkouts": checkouts,
+            }, indent=2) + "\n", encoding="utf-8")
+            _fsync(manifest)
+            _fsync(archive)
+
+            restored = staging / "restored"
+            restore_archive(archive, restored)
+            for checkout in checkouts:
+                top = restored / checkout["path"]
+                states = {name: _git_state(top / name, top) for name in checkout["repositories"]}
+                if _tree_digest(_members(top)) != checkout["tree_sha256"] or states != checkout["repositories"]:
+                    raise RuntimeError(f"the restored copy of {checkout['path']} does not match the original")
+            self._remove(restored)
+            return staging
+        except BaseException:
+            self._remove(staging)
+            raise
+
+    def _publish(self, staging: Path, name: str) -> Path:
+        label = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80]
+        suffix = staging.name.removeprefix(_STAGING_PREFIX)
+        final = staging.parent / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{label}-{suffix}"
+        (staging / "archive").rename(final)
+        _fsync(final.parent)
+        return final
 
     # -- decisions
 
@@ -460,22 +771,55 @@ class Sweep:
             return self.keep("mount")
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
+        if self.cited(name):
+            return self.keep("open_task")
+        unsaved: list[Path] = []
         if newest > now - float(self.settings["protected_idle_hours"]) * 3600.0:
             if name in self.mentioned:
                 return self.keep("mentioned")
             if any(self.unsaved_git(repo.parent) for repo in repos):
                 return self.keep("unsaved_git")
-        if name in self.busy():
-            return self.keep("in_use")
-        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
-        if self.apply:
-            self._emit_entry(entry)
-            self._remove(path)
-            if os.path.lexists(path):
-                self.errors.append(f"{name}: not fully removed")
-                return self.keep("failed")
         else:
+            unsaved = [repo.parent for repo in repos if self.unsaved_git(repo.parent)]
+        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        staging: Path | None = None
+        try:
+            if unsaved and not self.apply:
+                entry["needs_archive"] = True
+            elif unsaved:
+                try:
+                    staging = self._archive(path, name, unsaved)
+                except Exception as exc:
+                    reason = f"archive failed: {type(exc).__name__}: {exc}"[:400]
+                    self.errors.append(f"{name}: {reason}")
+                    self._emit_entry({"event": "archive_failed", "name": name, "reason": reason})
+                    return self.keep("archive_failed")
+            if repos:
+                # Asking Git and archiving can take minutes, and nothing learned
+                # before that shows what happened to the original meanwhile.
+                self._forget()
+            if name in self.busy():
+                return self.keep("in_use")
+            if self.cited(name):
+                return self.keep("open_task")
+            if repos:
+                latest, _size, _repos, mounted = self.inspect(path, newest)
+                if mounted:
+                    return self.keep("mount")
+                if latest > newest:
+                    return self.keep("recent")
+            if staging is not None:
+                entry["archived_to"] = str(self._publish(staging, name))
+                self.archived += 1
             self._emit_entry(entry)
+            if self.apply:
+                self._remove(path)
+                if os.path.lexists(path):
+                    self.errors.append(f"{name}: not fully removed")
+                    return self.keep("failed")
+        finally:
+            if staging is not None:
+                self._remove(staging)
         self.removed += 1
         self.bytes += size
         self.entries.append(entry)
@@ -542,6 +886,10 @@ class Sweep:
         problem = _unsafe_root(self.root, [Path.home(), self.repo_root])
         if problem:
             raise RuntimeError(problem)
+        if self.apply and self.archive_root is not None:
+            # A sweep killed while archiving leaves its staging directory.
+            for stale in self.archive_root.glob(f"{_STAGING_PREFIX}*"):
+                self._remove(stale)
         # Oldest first, so a sweep that runs out of time still makes progress.
         found: list[tuple[float, Path]] = []
         for child in os.scandir(self.root):
@@ -576,6 +924,7 @@ class Sweep:
             "finished_at": utc_now(),
             "applied": self.apply,
             "removed": self.removed,
+            "archived": self.archived,
             "bytes": self.bytes,
             "kept": self.kept,
             "truncated": self.truncated,
