@@ -691,7 +691,7 @@ found.** Nothing was added.
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
 | Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
-| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. The variable for a second tenant in `live-invoice-mail-acceptance.yml` is not set. |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. At that time, `live-invoice-mail-acceptance.yml` did not have a second tenant yet. |
 | Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
 | Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
 
@@ -903,21 +903,22 @@ and `id_token_second_tenant_admin` (audience
 
 **Sequential execution policy.** Live mode shares
 `concurrency.group: shared-dev-password-journey` (`cancel-in-progress: false`)
-with `.github/workflows/shared-dev-password-journey.yml`; all other modes keep
+with `.github/workflows/shared-dev-password-journey.yml` and
+`.github/workflows/live-invoice-mail-acceptance.yml`; all other modes keep
 `live-document-acceptance-<candidate_sha || github.sha>`. Because the test
 mailbox is shared, **`shared-dev-password-journey.yml`,
 `live-invoice-mail-acceptance.yml`, `live-mail-acceptance.yml`,
 `deploy-dev.yml`, and live `live-document-acceptance.yml` must execute
 sequentially (never concurrently).**
 
-**`SR-LIVE-INVOICE-MAIL-20261007` reuse evaluation.** The new dedicated test
-tenant (`tenant-sr-live-doc-second-tenant`) **cannot** be reused as-is by
-`SR-LIVE-INVOICE-MAIL-20261007`: (1) `invoice-fixture.ts:171,202-210` validates
-`DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID` against a strict lowercase UUID regex;
-(2) that workflow needs an active `tenant_admin` registered in dev WIF
-`ciTenantActorGrants` (`SR-LIVE-INVOICE-MAIL-20261007.md:442`), not a temporary
-`tenant_viewer`; and (3) it requires an existing downloadable invoice or eligible
-trips in the past 12 closed months (`SR-LIVE-INVOICE-MAIL-20261007.md:441,457`).
+**`SR-LIVE-INVOICE-MAIL-20261007` reuse.** `SR-LIVE-INVOICE-MAIL-20261007-DEV-3`
+(2026-12-25) wired the invoice mail acceptance to the same dedicated test tenant
+(`tenant-sr-live-doc-second-tenant`) and to the temporary `tenant_viewer` login
+from `second-tenant-session.ts run --`. When DEV-7 was delivered, that workflow
+could not reuse either: it accepted only a UUID tenant ID, needed a
+`tenant_admin` registered in dev WIF, and required the second tenant to have a
+downloadable invoice or eligible trips. All three requirements have been removed.
+See `SR-LIVE-INVOICE-MAIL-20261007.md` for the replacement checks and limits.
 
 #### §0.7 Acceptance evidence (offline, development VM)
 
