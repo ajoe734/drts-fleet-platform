@@ -11,6 +11,7 @@ import {
   type CallbackRecordForSla,
 } from "../../apps/api/src/observability/voice-booking-metrics.service";
 import { voiceAlertMetrics } from "../../apps/api/src/observability/voice-alert-metrics";
+import { VoiceGovernanceController } from "../../apps/api/src/modules/voice-booking/voice-governance.controller";
 import { VoicePolicyService } from "../../apps/api/src/modules/voice-booking/voice-policy.service";
 import { VoiceSessionService } from "../../apps/api/src/modules/voice-booking/voice-session.service";
 import { MetricsController } from "../../apps/api/src/health/metrics.controller";
@@ -978,6 +979,31 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         const expectedHeadingNumber = anchor.slice(0, 1);
         expect(runbookContent).toContain(`### ${expectedHeadingNumber}. `);
       }
+    });
+
+    it("gives kill-switch commands with the deployed route, global prefix included", () => {
+      const read = (file: string) =>
+        fs.readFileSync(path.resolve(__dirname, "../..", file), "utf-8");
+      const prefix = read("apps/api/src/main.ts").match(
+        /setGlobalPrefix\("([^"]+)"/,
+      )?.[1];
+      const route = [
+        prefix,
+        Reflect.getMetadata("path", VoiceGovernanceController),
+        Reflect.getMetadata(
+          "path",
+          VoiceGovernanceController.prototype.setKillSwitch,
+        ),
+      ].join("/");
+      expect(route).toBe("api/admin/voice/governance/kill-switches");
+
+      const mentions = [
+        ...read("docs/03-runbooks/voice-alert-response.md").matchAll(
+          /\S*\/kill-switches/g,
+        ),
+      ].map(([url]) => url.replace(/^"<API_BASE_URL>|^`/, ""));
+      expect(mentions).toHaveLength(6);
+      expect(new Set(mentions)).toEqual(new Set([`/${route}`]));
     });
   });
 
