@@ -726,7 +726,7 @@ class Sweep:
             manifest.write_text(json.dumps({
                 "source": str(path),
                 "archived_at": utc_now(),
-                "restore": "mkdir -p DIR && tar -xzf FILE -C DIR",
+                "restore": "mkdir -p DIR && tar -xzpf FILE -C DIR",
                 "checkouts": checkouts,
             }, indent=2) + "\n", encoding="utf-8")
             _fsync(manifest)

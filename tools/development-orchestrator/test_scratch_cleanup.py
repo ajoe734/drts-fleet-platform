@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -923,13 +924,19 @@ class KeepUnsavedTests(ScratchCase):
         [checkout] = manifest["checkouts"]
         self.assertEqual(checkout["omitted"], ["node_modules"])
 
-        # Restored with plain tar, as whoever needs it back will do.
+        # Restored with the manifest's own command, as whoever needs it back will do. Workers run
+        # under umask 0077, which plain `tar -x` applies to the restored modes.
         restored = self.repo.parent / "restored"
-        restored.mkdir()
-        subprocess.run(["tar", "-xzf", str(archive / checkout["file"]), "-C", str(restored)], check=True)
+        subprocess.run(
+            ["sh", "-c", re.sub(r"\b(DIR|FILE)\b", r'"$\1"', manifest["restore"])],
+            env={**os.environ, "DIR": str(restored), "FILE": str(archive / checkout["file"])},
+            umask=0o077,
+            check=True,
+        )
+        self.assertEqual((restored / "deep/run.sh").stat().st_mode & 0o777, 0o750)
+        self.assertEqual(scratch._tree_digest(scratch._members(restored)), checkout["tree_sha256"])
         self.assertEqual(self.git_state(restored), before)
         self.assertEqual((restored / "deep/er/報告 終.bin").read_bytes(), b"\x00\xff\n")
-        self.assertEqual((restored / "deep/run.sh").stat().st_mode & 0o777, 0o750)
         self.assertEqual(os.readlink(restored / "link"), "deep/er")
         self.assertEqual((restored / ".env").read_text(encoding="utf-8"), "ignored, but not rebuildable\n")
         self.assertFalse((restored / "node_modules").exists())
