@@ -1,4 +1,14 @@
-import { readFileSync } from "node:fs";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import {
   createServer,
   request as httpRequest,
@@ -6,9 +16,12 @@ import {
   type Server,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createDriverBearerClient,
   createPublicClient,
@@ -77,6 +90,12 @@ interface Receipt {
   variant: string;
   signing: { signed: boolean; appleCertificate: boolean; easBuild: boolean };
   markers: MarkerAnalysis;
+  appleMapsLaunch: {
+    tapAt: string;
+    launchedAt: string;
+    signalledAt: string;
+    secondsAfterTap: number;
+  } | null;
   notVerified: {
     physicalDevice: string;
     releaseSigning: string;
@@ -146,7 +165,9 @@ interface LocalServiceModule {
     logText?: string;
     hierarchyText?: string;
     mapsContainer?: string;
+    since?: string | null;
   }): AppleNavProbeResult;
+  findAppleMapsLaunches(streamText: string): string[];
   createLocalService(options?: {
     now?: () => Date;
     waitMs?: number;
@@ -186,8 +207,29 @@ const {
   buildReceipt,
   checkScenario,
   createLocalService,
+  findAppleMapsLaunches,
   parseAppleNavigationProbe,
 } = localService;
+
+const FLOW_FILE = "tests/e2e/driver-native-ios-map/trip-flow.yaml";
+const SCRIPT_FILE = "tests/e2e/driver-native-ios-map/run-simulator.sh";
+const DROPOFF_URL = "http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d";
+
+/** `log stream --style compact` prints the machine's own local time. */
+function logTime(at: Date): string {
+  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+  return (
+    `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
+    `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}.${pad(at.getMilliseconds(), 3)}`
+  );
+}
+const mapsOpensUrl = (at: Date, url = DROPOFF_URL) =>
+  `${logTime(at)} I  Maps[50767:22945] [com.apple.Maps:MapsLaunch] [EP] _openURL: ${url} sceneOptions: (null)`;
+/** What Apple Maps logs on any start, also one without a URL. */
+const mapsStarts = (at: Date) =>
+  `${logTime(at)} I  Maps[50767:22945] [com.apple.Maps:MapsLaunch] [MapsSceneDelegate] -scene:willConnectToSession:withOptions: <UIWindowScene: 0x105d37e00>`;
+const appLogsUrl = (at: Date, url = DROPOFF_URL) =>
+  `${logTime(at)} I  DRTSDriverApp[1:1] openURL ${url}`;
 
 let servers: Server[] = [];
 let publicPort = 0;
@@ -465,6 +507,11 @@ async function runFullHappyPath(): Promise<{
   expect(appleUrls).toEqual([
     "http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d",
   ]);
+  expect(
+    await control("/observe/apple_launch", {
+      launchedAt: new Date().toISOString(),
+    }),
+  ).toEqual({ observed: true });
   await control("/observe/apple_nav", {
     openedApp: "com.apple.Maps",
     url: appleUrls[0],
@@ -839,6 +886,17 @@ describe("F3 Apple Maps navigation log probe", () => {
         caller: "simulator",
         method: "POST",
         host: "control",
+        path: "apple_launch",
+        status: 200,
+        note: { launchedAt: "2026-12-25T00:00:00.900Z" },
+      },
+      {
+        seq: 3,
+        at: "2026-12-25T00:00:02.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "simulator",
+        method: "POST",
+        host: "control",
         path: "apple_nav",
         status: 200,
         note: { ...probe },
@@ -879,6 +937,416 @@ describe("F3 Apple Maps navigation log probe", () => {
       },
     ]);
     expect(check.passed).toBe(false);
+  });
+});
+
+describe("waiting for Apple Maps to start without reading the screen", () => {
+  const scenario = "navigation_apple_maps";
+  const markers: MarkerAnalysis = {
+    method: "accessibility_tree",
+    pickupFound: true,
+    dropoffFound: true,
+    passed: true,
+  };
+  const correct = {
+    openedApp: "com.apple.Maps",
+    url: DROPOFF_URL,
+    latitude: 25.047924,
+    longitude: 121.517081,
+    dirflg: "d",
+    source: "url_daddr",
+  };
+  const build = {
+    variant: "apple_map",
+    googleMapsKeyMode: "absent",
+    googleMapsPodLinked: false,
+  };
+  const problems = () => checkScenario(scenario, service.events).problems;
+  const signal = (at: Date) =>
+    control("/observe/apple_launch", { launchedAt: at.toISOString() });
+
+  /** The service on a fake clock, called directly instead of over HTTP. */
+  function serviceOnFakeClock() {
+    const local = createLocalService();
+    return {
+      ...local,
+      ask(url: string, body?: Record<string, unknown>) {
+        const answer: { body: unknown } = { body: null };
+        local.handleControl(
+          Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
+            url,
+            method: body ? "POST" : "GET",
+          }) as never,
+          {
+            destroyed: false,
+            writeHead: () => undefined,
+            end: (text: string) => (answer.body = JSON.parse(text)),
+          } as never,
+        );
+        return answer;
+      },
+    };
+  }
+
+  it("does not report a start before the signal, 70 seconds after the tap", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ask, events } = serviceOnFakeClock();
+      ask(`/scenario/${scenario}`);
+      ask("/mark/tap_apple_nav");
+      const waiting = ask("/wait/apple_launch");
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(waiting.body).toBeNull();
+
+      const sent = ask("/observe/apple_launch", {
+        launchedAt: new Date().toISOString(),
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sent.body).toEqual({ observed: true });
+      expect(waiting.body).toEqual({ served: true });
+      expect(
+        buildReceipt({ build, events }).appleMapsLaunch?.secondsAfterTap,
+      ).toBe(70);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up after 3 minutes, below Maestro's 5-minute request limit", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ask } = serviceOnFakeClock();
+      ask(`/scenario/${scenario}`);
+      ask("/mark/tap_apple_nav");
+      const waiting = ask("/wait/apple_launch");
+      await vi.advanceTimersByTimeAsync(179_900);
+      expect(waiting.body).toBeNull();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(waiting.body).toEqual({ served: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails the scenario without a signal, even if the screen and the coordinates pass", async () => {
+    await runFullHappyPath();
+    const receipt = (events: RecordedEvent[]) =>
+      buildReceipt({ build, ui: passedUi(), events, markers });
+    expect(receipt(service.events).passed).toBe(true);
+
+    const silent = receipt(
+      service.events.filter((event) => event.path !== "apple_launch"),
+    );
+    expect(silent.passed).toBe(false);
+    expect(silent.appleMapsLaunch).toBeNull();
+    const missing =
+      "missing: Apple Maps start signal after tapping Apple navigation";
+    expect(silent.scenarios.filter((item) => !item.passed)).toMatchObject([
+      { scenario, screen: "passed", problems: [missing] },
+    ]);
+    const nothing = service.events.filter(
+      (event) => !["apple_launch", "apple_nav"].includes(event.path),
+    );
+    expect(checkScenario(scenario, nothing).problems).toEqual([
+      missing,
+      "missing: Apple Maps launch observation after tapping Apple navigation",
+    ]);
+  });
+
+  it("does not take the start signal for the right destination", async () => {
+    await control(`/scenario/${scenario}`);
+    await control("/mark/tap_apple_nav");
+    expect(await signal(new Date())).toEqual({ observed: true });
+    expect(await control("/wait/apple_launch")).toEqual({ served: true });
+    expect(problems()).toEqual([
+      "missing: Apple Maps launch observation after tapping Apple navigation",
+    ]);
+    await control("/observe/apple_nav", { ...correct, latitude: 25 });
+    expect(problems()).toEqual([
+      "Apple navigation URL destination was 25,121.517081, expected 25.047924,121.517081",
+    ]);
+  });
+
+  it("does not count a start from before the tap, from another scenario, or without a time", async () => {
+    await control(`/scenario/${scenario}`);
+    const early = new Date();
+    expect(await signal(early)).toEqual({ observed: false });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await control("/mark/tap_apple_nav");
+    expect(await signal(early)).toEqual({ observed: false });
+    expect(
+      await control("/observe/apple_launch", { launchedAt: "soon" }),
+    ).toEqual({ observed: false });
+    expect(await control("/observe/apple_launch", { url: DROPOFF_URL })).toEqual(
+      { observed: false },
+    );
+    expect(await control("/wait/apple_launch")).toEqual({ served: false });
+
+    expect(await signal(new Date())).toEqual({ observed: true });
+    await control("/scenario/trip_missing_coordinates_and_action");
+    expect(await signal(new Date())).toEqual({ observed: false });
+    expect(await control("/wait/apple_launch")).toEqual({ served: false });
+  });
+
+  it("does not take a destination that Apple Maps logged before the tap", () => {
+    const tap = new Date("2026-12-25T06:00:00.000Z");
+    const before = new Date(tap.getTime() - 1);
+    const stale = mapsOpensUrl(before);
+    const wrong = mapsOpensUrl(
+      tap,
+      "http://maps.apple.com/?daddr=25.000000,121.000000&dirflg=d",
+    );
+    const since = tap.toISOString();
+    expect(
+      parseAppleNavigationProbe({ streamText: stale, logText: stale, since }),
+    ).toMatchObject({ openedApp: null, url: null, latitude: null });
+    expect(
+      parseAppleNavigationProbe({ streamText: `${stale}\n${wrong}`, since }),
+    ).toMatchObject({ latitude: 25, longitude: 121 });
+    expect(
+      parseAppleNavigationProbe({ streamText: mapsOpensUrl(tap), since }),
+    ).toEqual(correct);
+  });
+
+  it("recognises only Apple Maps' own record of opening a URL", () => {
+    const at = new Date("2026-12-25T06:00:01.234Z");
+    const text = [
+      "Timestamp               Ty Process[PID:TID]",
+      mapsStarts(at),
+      appLogsUrl(at),
+      `${logTime(at)} I  DRTSDriverApp[1:1] [com.apple.Maps:MapsLaunch] [EP] _openURL: ${DROPOFF_URL}`,
+      `${logTime(at)} I  Maps[50767:22945] [com.apple.Maps:Other] _openURL: ${DROPOFF_URL}`,
+      `quoted: ${mapsOpensUrl(at)}`,
+    ].join("\n");
+    expect(findAppleMapsLaunches(text)).toEqual([]);
+    expect(findAppleMapsLaunches(`${text}\n${mapsOpensUrl(at)}`)).toEqual([
+      at.toISOString(),
+    ]);
+  });
+
+  it("reports the seconds without judging them", async () => {
+    await runFullHappyPath();
+    const tap = service.events.find((event) => event.path === "tap_apple_nav")!;
+    const withDelay = (seconds: number) => {
+      const launchedAt = new Date(
+        Date.parse(tap.at) + seconds * 1000,
+      ).toISOString();
+      return buildReceipt({
+        build,
+        ui: passedUi(),
+        markers,
+        events: service.events.map((event) =>
+          event.path === "apple_launch"
+            ? { ...event, at: launchedAt, note: { launchedAt } }
+            : event,
+        ),
+      });
+    };
+    for (const seconds of [0.2, 5.9, 76.6, 179]) {
+      const receipt = withDelay(seconds);
+      expect(receipt.appleMapsLaunch).toMatchObject({
+        tapAt: tap.at,
+        secondsAfterTap: seconds,
+      });
+      expect(receipt.passed).toBe(true);
+    }
+  });
+
+  it("waits for the signal directly after the tap and stops the flow without it", () => {
+    const flow = readRepo(FLOW_FILE);
+    const steps = flow
+      .slice(
+        flow.indexOf("      - tapOn: 用 Apple 導航到下車點\n"),
+        flow.indexOf("- takeScreenshot: navigation_apple_maps"),
+      )
+      .split("\n")
+      .filter((line) => line.trim() && !line.trim().startsWith("#"))
+      .slice(0, 6)
+      .map((line) => line.trim());
+    expect(steps).toEqual([
+      "- tapOn: 用 Apple 導航到下車點",
+      "- evalScript: ${output.appleLaunch = json(http.get(CONTROL + '/wait/apple_launch').body)}",
+      "- assertTrue: ${output.appleLaunch.served}",
+      "- extendedWaitUntil:",
+      "notVisible: 用 Apple 導航到下車點",
+      "timeout: 60000",
+    ]);
+  });
+
+  describe("run-simulator.sh", () => {
+    let work = "";
+    let runner: ChildProcess | null = null;
+    const log = () => path.join(work, "simulator.log");
+    const pidFile = (name: string) => path.join(work, `${name}.pid`);
+    const isRunning = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const until = async (what: string, done: () => boolean) => {
+      for (let i = 0; i < 200; i += 1) {
+        if (done()) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`timed out: ${what}`);
+    };
+
+    beforeEach(() => {
+      work = mkdtempSync(path.join(tmpdir(), "driver-ios-map-"));
+      const executable = (file: string, body: string) => {
+        mkdirSync(path.dirname(path.join(work, file)), { recursive: true });
+        writeFileSync(path.join(work, file), `#!/usr/bin/env bash\n${body}`);
+        chmodSync(path.join(work, file), 0o755);
+      };
+      for (const dir of ["screens", "maestro/navigation_apple_maps", "hierarchies"]) {
+        mkdirSync(path.join(work, "evidence", dir), { recursive: true });
+      }
+      writeFileSync(path.join(work, "simulator"), "sim-1\n");
+      writeFileSync(log(), "Timestamp               Ty Process[PID:TID]\n");
+      // Simulator log: `log stream` follows a file, `log show` prints it.
+      executable(
+        "bin/xcrun",
+        `case "$*" in
+  *" log stream "*) exec tail -n +1 -f "$STUB_LOG" ;;
+  *" log show "*) cat "$STUB_LOG" ;;
+esac
+`,
+      );
+      // Maestro: the same requests, in the same order, as trip-flow.yaml.
+      executable(
+        "maestro/bin/maestro",
+        `if [[ "$3" == hierarchy ]]; then echo '{}'; exit 0; fi
+echo $$ > "$STUB_WORK/maestro.pid"
+curl --fail --silent "$STUB_CONTROL/mark/tap_apple_nav"
+curl --fail --silent "$STUB_CONTROL/wait/apple_launch" | grep -q '"served":true'
+`,
+      );
+    });
+
+    afterEach(() => {
+      if (runner?.pid) {
+        try {
+          process.kill(-runner.pid, "SIGKILL");
+        } catch {
+          // The whole group has already ended.
+        }
+      }
+      runner = null;
+      rmSync(work, { recursive: true, force: true });
+    });
+
+    /** The script's own run_scenario, with a stand-in simulator and Maestro. */
+    function runScenario(): Promise<{ code: number | null; output: string }> {
+      const child = spawn(
+        "bash",
+        [
+          "-c",
+          `source <(sed '/^case "\${1:-}" in$/,$d' "$0")
+CONTROL="$STUB_CONTROL"
+run_scenario navigation_apple_maps`,
+          path.join(ROOT, SCRIPT_FILE),
+        ],
+        {
+          detached: true,
+          env: {
+            ...process.env,
+            PATH: `${path.join(work, "bin")}:${process.env.PATH}`,
+            DRIVER_IOS_MAP_ALLOW_LOCAL: "1",
+            DRIVER_IOS_WORK_DIR: work,
+            STUB_WORK: work,
+            STUB_LOG: log(),
+            STUB_CONTROL: `http://127.0.0.1:${controlPort}`,
+          },
+        },
+      );
+      runner = child;
+      let output = "";
+      child.stdout.on("data", (chunk) => (output += chunk));
+      child.stderr.on("data", (chunk) => (output += chunk));
+      return new Promise((resolve) =>
+        child.on("exit", (code) => resolve({ code, output })),
+      );
+    }
+
+    async function startScenario() {
+      const finished = runScenario();
+      await until("Maestro starts", () => existsSync(pidFile("maestro")));
+      const pids = ["apple-nav-stream", "apple-launch-watch"].map((name) =>
+        Number(readFileSync(pidFile(name), "utf8")),
+      );
+      expect(pids.map(isRunning)).toEqual([true, true]);
+      await until("the tap", () =>
+        service.events.some((event) => event.path === "tap_apple_nav"),
+      );
+      return { finished, pids };
+    }
+
+    const screenResult = () =>
+      readFileSync(path.join(work, "evidence/screen-results.tsv"), "utf8");
+
+    it("passes on Apple Maps' own record after the tap and stops what it started", async () => {
+      service = createLocalService({ waitMs: 10_000 });
+      controlPort = await startServer(service.handleControl);
+      // An earlier start, to another place: neither a signal nor a destination.
+      const elsewhere = "http://maps.apple.com/?daddr=25.000000,121.000000";
+      appendFileSync(
+        log(),
+        `${mapsOpensUrl(new Date(Date.now() - 60_000), elsewhere)}\n`,
+      );
+      const { finished, pids } = await startScenario();
+      appendFileSync(log(), `${appLogsUrl(new Date())}\n`);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(
+        service.events.filter((event) => event.path === "apple_launch"),
+      ).toEqual([]);
+
+      const launched = new Date();
+      appendFileSync(log(), `${mapsStarts(launched)}\n${mapsOpensUrl(launched)}\n`);
+      const { code, output } = await finished;
+      expect(output).toContain("navigation_apple_maps: screen passed");
+      expect(code).toBe(0);
+      expect(screenResult()).toBe("navigation_apple_maps\tpassed\n");
+      expect(checkScenario(scenario, service.events)).toMatchObject({
+        passed: true,
+        problems: [],
+      });
+      expect(
+        service.events.find((event) => event.path === "apple_launch")?.note,
+      ).toEqual({ launchedAt: launched.toISOString() });
+      expect(pids.map(isRunning)).toEqual([false, false]);
+    }, 30_000);
+
+    it("fails when Apple Maps never opens the URL, and stops what it started", async () => {
+      service = createLocalService({ waitMs: 2_000 });
+      controlPort = await startServer(service.handleControl);
+      appendFileSync(log(), `${mapsOpensUrl(new Date(Date.now() - 60_000))}\n`);
+      const { finished, pids } = await startScenario();
+      appendFileSync(log(), `${appLogsUrl(new Date())}\n`);
+      const { code } = await finished;
+      expect(code).toBe(0);
+      expect(screenResult()).toBe("navigation_apple_maps\tfailed\n");
+      expect(checkScenario(scenario, service.events).passed).toBe(false);
+      expect(pids.map(isRunning)).toEqual([false, false]);
+    }, 30_000);
+
+    it("stops what it started when it is interrupted", async () => {
+      service = createLocalService({ waitMs: 10_000 });
+      controlPort = await startServer(service.handleControl);
+      const { finished, pids } = await startScenario();
+      runner!.kill("SIGTERM");
+      await finished;
+      await until("both processes end", () => !pids.some(isRunning));
+      expect(existsSync(path.join(work, "evidence/screen-results.tsv"))).toBe(
+        false,
+      );
+    }, 30_000);
+
+    it("has valid shell syntax", async () => {
+      await promisify(execFile)("bash", ["-n", path.join(ROOT, SCRIPT_FILE)]);
+    });
   });
 });
 
@@ -1175,8 +1643,10 @@ describe("workflow, script, flow, and README invariants", () => {
     expect(script).toContain("log stream --level info");
     expect(script).toContain("apple-nav-stream.log");
     expect(script).toContain('stop_process "$WORK/apple-nav-stream.pid"');
+    expect(script).toContain('stop_process "$WORK/apple-launch-watch.pid"');
     expect(script).toContain('node "$SERVICE" probe-apple-nav');
-    expect(script).toContain("\\[com\\.apple\\.Maps:MapsLaunch\\]");
+    // Only local-service.mjs decides what counts as an Apple Maps start.
+    expect(script).not.toContain("MapsLaunch\\]");
     const logShowIdx = script.indexOf('> "$OUT/apple-nav-log.txt"');
     const hierarchyIdx = script.indexOf('> "$OUT/hierarchies/navigation_apple_maps.json"');
     expect(logShowIdx).toBeGreaterThan(-1);
