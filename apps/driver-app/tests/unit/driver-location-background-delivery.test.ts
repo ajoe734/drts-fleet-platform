@@ -500,6 +500,7 @@ afterEach(async () => {
   await queue.__resetDriverLocationOfflineQueueForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   rmSync(phone.documentsDir, { recursive: true, force: true });
 });
@@ -712,10 +713,23 @@ describe("errors of the phone's fetch on the trip screen", () => {
   );
 
   it("ApiClient's own timeout still ends a request in the foreground", async () => {
-    const error = await failure("silent", async () => {
-      await vi.advanceTimersByTimeAsync(30_000);
-    });
-    expect((error as Error).name).toBe("AbortError");
+    // No trip here: the location queue's timer would end the request as well.
+    const driver = await import("@/lib/api-client");
+    await driver.initializeDriverIdentity();
+    server.network.push("silent");
+    let error: unknown = null;
+    void driver
+      .getDriverClient()
+      .get<unknown>("/api/driver/tasks")
+      .catch((reason: unknown) => {
+        error = reason;
+      });
+    await settle();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(error).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(error).toMatchObject({ name: "AbortError" });
     expect((await loadTripErrorCheck())(error)).toBe(true);
   });
 
@@ -741,12 +755,41 @@ describe("errors of the phone's fetch on the trip screen", () => {
   });
 });
 
-describe("fetch of the web App and the other frontends", () => {
+describe("which fetch each App uses", () => {
   const answered = () =>
     vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
       async () =>
         new Response(JSON.stringify({ data: { ok: true } }), { status: 200 }),
     );
+
+  it("no request of the phone App goes through React Native's own fetch", async () => {
+    const ownFetch = answered();
+    vi.stubGlobal("fetch", ownFetch);
+    const driver = await import("@/lib/api-client");
+    await driver.initializeDriverIdentity();
+    await driver.getDriverClient().get("/api/driver/tasks");
+    server.tokenGeneration = 2;
+    await driver.refreshDriverSessionSingleFlight();
+    await driver.revokeDriverDeviceBinding();
+
+    vi.resetModules();
+    vi.stubEnv("EXPO_PUBLIC_DRIVER_ID", "driver-001");
+    const developer = await import("@/lib/api-client");
+    await developer.initializeDriverIdentity();
+    // The server only knows signed-in devices; that it was asked is enough.
+    await developer
+      .getDriverClient()
+      .get("/api/driver/development")
+      .catch(() => undefined);
+
+    expect(server.paths).toEqual([
+      "/api/driver/tasks",
+      REFRESH_PATH,
+      "/api/auth/driver/device/revoke",
+      "/api/driver/development",
+    ]);
+    expect(ownFetch).not.toHaveBeenCalled();
+  });
 
   it("the web version of the driver App uses the browser's fetch", async () => {
     platform = "web";
