@@ -451,7 +451,9 @@ run_scenario() { # name
   fi
   kill "$logcat" 2> /dev/null || true
   wait "$logcat" || true
-  gzip -f "$OUT/logcat-$SCENARIO.log"
+  # A scenario that ends at once can stop `adb logcat` before it made its file.
+  gzip -f "$OUT/logcat-$SCENARIO.log" ||
+    echo "::warning::$SCENARIO: Android's log is missing"
   adb shell dumpsys location > "$OUT/location-$SCENARIO.txt" || true
   # The next one starts with a network whatever happened here.
   [[ "$(adb shell settings get global airplane_mode_on)" == 0 ]] || go_online || true

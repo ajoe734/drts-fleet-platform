@@ -19,6 +19,7 @@ on:
       - "!apps/driver-app/ios/**"
       - "!apps/driver-app/tests/**"
       - packages/api-client/src/**
+      - packages/contracts/src/**
 
 permissions:
   contents: read

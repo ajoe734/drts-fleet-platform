@@ -1915,7 +1915,7 @@ describe("run-emulator.sh", () => {
   // While it looks for the phone's place, the App draws a turning button that has
   // this name but no label and takes no tap: in run 51762955279 nobody went on
   // duty, and "nothing happened without the permission" said nothing.
-  it("taps the button to go on duty only once it can be tapped", () => {
+  it("taps the button to go on duty only once its label is back", () => {
     const ready = { text: "上線打卡", enabled: true };
     for (const step of ["gate", "clock_in"]) {
       const { commands } = flow
@@ -1957,6 +1957,35 @@ describe("run-emulator.sh", () => {
     expect(calls.filter((call) => call.includes("airplane-mode"))).toHaveLength(
       1,
     );
+  });
+
+  // `adb logcat` opens its file in the background, and a scenario can end before
+  // that. Here the file goes missing every time.
+  it("goes on when a scenario left no log of Android", () => {
+    const { status, text, directory } = run(
+      `mkdir -p "$OUT/screens"
+      scenario_one() {
+        for _ in {1..100}; do
+          [[ ! -e "$OUT/logcat-one.log" ]] || break
+          /bin/sleep 0.1
+        done
+        rm "$OUT/logcat-one.log"
+      }
+      scenario_two() { echo two; }
+      run_scenario one
+      run_scenario two
+      echo end`,
+      {
+        adb: '[[ "$*" != *airplane_mode_on* ]] || echo 0',
+        curl: noted,
+      },
+    );
+    expect(text).toContain("::warning::one: Android's log is missing\n");
+    expect(text).toContain("\nend\n");
+    expect(status).toBe(0);
+    expect(
+      readFileSync(path.join(directory, "evidence/steps.tsv"), "utf8"),
+    ).toBe("one\tpassed\ntwo\tpassed\n");
   });
 
   it("keeps Android's log from before Maestro empties it", () => {
@@ -2248,6 +2277,8 @@ describe("the workflow", () => {
         `${CHECK}/**`,
         "tests/e2e/pax-native-android-return/run-emulator.sh",
         "apps/driver-app/**",
+        "packages/api-client/src/**",
+        "packages/contracts/src/**",
       ]),
     );
   });
