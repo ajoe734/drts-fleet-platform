@@ -14,7 +14,10 @@ import {
   isDriverIdentityProvisioned,
   registerProtectedCacheClearHandler,
 } from "@/lib/api-client";
-import { registerDriverAvailabilityHeartbeatAdapter } from "@/lib/driver-availability-tracking";
+import {
+  registerDriverAvailabilityHeartbeatAdapter,
+  resetDriverTrackingDecisionState,
+} from "@/lib/driver-availability-tracking";
 import {
   enqueueDriverLocationEvent,
   initializeDriverLocationOfflineQueue,
@@ -125,6 +128,7 @@ function ensureProtectedCacheClearRegistration() {
   }
   protectedCacheClearUnregister = registerProtectedCacheClearHandler(
     async () => {
+      resetDriverTrackingDecisionState();
       await stopDriverLocationHeartbeat({ skipStateSnapshot: true });
     },
   );
@@ -1142,4 +1146,5 @@ registerDriverAvailabilityHeartbeatAdapter({
   getDriverHeartbeatMutationEpoch,
   stopDriverLocationHeartbeat,
   syncDriverOnlineAvailableHeartbeat,
+  syncDriverLocationHeartbeat,
 });

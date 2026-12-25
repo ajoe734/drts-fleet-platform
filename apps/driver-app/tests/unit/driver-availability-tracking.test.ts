@@ -61,6 +61,8 @@ const enqueueDriverLocationEvent = vi.fn();
 const flushDriverLocationQueue = vi.fn();
 const initializeDriverLocationOfflineQueue = vi.fn();
 const listShiftsMock = vi.fn();
+const clockInMock = vi.fn();
+const clockOutMock = vi.fn();
 const listDriverTasksMock = vi.fn();
 const listUnifiedDriverTasksWithMetaMock = vi.fn();
 const getDriverTaskMock = vi.fn();
@@ -240,6 +242,8 @@ vi.mock("@/lib/api-client", () => ({
     getDriverTaskOrder: getOrderMock,
     getOrder: getOrderMock,
     listShifts: listShiftsMock,
+    clockIn: clockInMock,
+    clockOut: clockOutMock,
     getPlatformPresence: getPlatformPresenceMock,
     isFeatureEnabled: isFeatureEnabledMock,
   }),
@@ -413,6 +417,42 @@ beforeEach(() => {
   getLastKnownPositionAsync.mockResolvedValue(null);
   getCurrentPositionAsync.mockResolvedValue(null);
   listShiftsMock.mockImplementation(async () => nativeState.shiftsResponse);
+  clockInMock.mockImplementation(async () => {
+    const shift = {
+      shiftId: "shift-1",
+      driverId: nativeState.driverId,
+      vehicleId: null,
+      status: "active" as const,
+      clockedInAt: "2026-12-25T12:00:00.000Z",
+      clockedOutAt: null,
+      startLocation: null,
+      endLocation: null,
+      startOdometer: null,
+      endOdometer: null,
+      notes: null,
+      totalHours: null,
+    };
+    nativeState.shiftsResponse = [shift];
+    return shift;
+  });
+  clockOutMock.mockImplementation(async () => {
+    const shift = {
+      shiftId: "shift-1",
+      driverId: nativeState.driverId,
+      vehicleId: null,
+      status: "completed" as const,
+      clockedInAt: "2026-12-25T12:00:00.000Z",
+      clockedOutAt: "2026-12-25T13:00:00.000Z",
+      startLocation: null,
+      endLocation: null,
+      startOdometer: null,
+      endOdometer: null,
+      notes: null,
+      totalHours: 1,
+    };
+    nativeState.shiftsResponse = [shift];
+    return shift;
+  });
   listDriverTasksMock.mockImplementation(async () => nativeState.tasksResponse);
   listUnifiedDriverTasksWithMetaMock.mockResolvedValue({ items: [] });
   getDriverTaskMock.mockImplementation(
@@ -583,33 +623,70 @@ describe("shared driver availability tracking helpers", () => {
     expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
   });
 
-  it("preserves current tracking state on shift lookup error and aborts when cancelled", async () => {
-    const { syncDriverAvailabilityTrackingFromShifts } =
+  it("preserves current tracking state on shift or task lookup error and aborts when cancelled", async () => {
+    const { reconcileDriverTracking } =
       await import("../../lib/driver-availability-tracking");
     const stopHeartbeat = vi.fn().mockResolvedValue(undefined);
     const syncOnlineAvailableHeartbeat = vi.fn();
+    const syncTaskHeartbeat = vi.fn();
     const onShiftLookupError = vi.fn();
+    const onTaskLookupError = vi.fn();
     const lookupError = new Error("network down");
 
-    const errorResult = await syncDriverAvailabilityTrackingFromShifts({
+    const shiftErrorResult = await reconcileDriverTracking({
+      trigger: "foreground",
+      listTasks: async () => [],
       listShifts: async () => {
         throw lookupError;
       },
-      allowTransitionFromTask: true,
       onShiftLookupError,
-      deps: { stopHeartbeat, syncOnlineAvailableHeartbeat },
+      deps: {
+        getActiveWorkState: () => "available",
+        stopHeartbeat,
+        syncOnlineAvailableHeartbeat,
+        syncTaskHeartbeat,
+      },
     });
-    expect(errorResult.outcome).toBe("preserved_on_shift_error");
+    expect(shiftErrorResult.outcome).toBe("preserved_on_shift_error");
+    expect(shiftErrorResult.targetWorkState).toBe("available");
+    expect(shiftErrorResult.targetTaskId).toBeNull();
+    expect(shiftErrorResult.shouldRetry).toBe(true);
     expect(onShiftLookupError).toHaveBeenCalledWith(lookupError);
     expect(stopHeartbeat).not.toHaveBeenCalled();
     expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
 
-    const cancelledResult = await syncDriverAvailabilityTrackingFromShifts({
+    const taskErrorResult = await reconcileDriverTracking({
+      trigger: "trip_end",
+      listTasks: async () => {
+        throw lookupError;
+      },
+      listShifts: async () => [{ status: "active" }],
+      onTaskLookupError,
+      deps: {
+        getActiveWorkState: () => "on_trip",
+        getActiveTaskId: () => "T1",
+        stopHeartbeat,
+        syncOnlineAvailableHeartbeat,
+        syncTaskHeartbeat,
+      },
+    });
+    expect(taskErrorResult.outcome).toBe("preserved_on_task_error");
+    expect(taskErrorResult.targetWorkState).toBe("on_trip");
+    expect(taskErrorResult.targetTaskId).toBe("T1");
+    expect(taskErrorResult.shouldRetry).toBe(true);
+    expect(onTaskLookupError).toHaveBeenCalledWith(lookupError);
+    expect(stopHeartbeat).not.toHaveBeenCalled();
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+
+    const cancelledResult = await reconcileDriverTracking({
+      trigger: "foreground",
+      listTasks: async () => [],
       listShifts: async () => [{ status: "active" }],
       cancelled: () => true,
-      deps: { stopHeartbeat, syncOnlineAvailableHeartbeat },
+      deps: { stopHeartbeat, syncOnlineAvailableHeartbeat, syncTaskHeartbeat },
     });
     expect(cancelledResult.outcome).toBe("cancelled");
+    expect(cancelledResult.shouldRetry).toBe(false);
     expect(stopHeartbeat).not.toHaveBeenCalled();
     expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
   });
@@ -2011,4 +2088,976 @@ describe("R3 review regressions (H1/S1-S3, H2/S5, S7)", () => {
       `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
     ).toBe("on_trip/T1 os=true");
   }, 15_000);
+});
+
+describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift results + mid-query shift changes)", () => {
+  type MatrixTrigger =
+    | "startup"
+    | "foreground"
+    | "periodic"
+    | "trip_end"
+    | "clock_in"
+    | "clock_out";
+  type MatrixTaskState =
+    | "none"
+    | "other_active"
+    | "ended_only"
+    | "task_list_error";
+  type MatrixShiftResult = "active" | "none" | "error";
+
+  type MatrixRow = {
+    trigger: MatrixTrigger;
+    taskState: MatrixTaskState;
+    shiftResult: MatrixShiftResult;
+    expectedTarget: string;
+    expectedShouldRetry: boolean;
+  };
+
+  function makeActiveShiftRecord() {
+    return {
+      shiftId: "shift-1",
+      driverId: nativeState.driverId,
+      vehicleId: null,
+      status: "active" as const,
+      clockedInAt: "2026-12-25T12:00:00.000Z",
+      clockedOutAt: null,
+      startLocation: null,
+      endLocation: null,
+      startOdometer: null,
+      endOdometer: null,
+      notes: null,
+      totalHours: null,
+    };
+  }
+
+  async function mountShiftScreen() {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const { DriverLocaleProvider } =
+      await import("../../lib/driver-locale-context");
+    const { default: ShiftScreen } = await import("../../app/shift");
+    const el = () =>
+      React.createElement(
+        DriverLocaleProvider,
+        null,
+        React.createElement(ShiftScreen),
+      );
+    let renderer!: MountedRenderer;
+    await act(async () => {
+      renderer = create(el()) as unknown as MountedRenderer;
+      mountedRenderers.push(renderer);
+      await flushQueue();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await flushQueue();
+      });
+    }
+    return { heartbeat, renderer };
+  }
+
+  async function pressButton(renderer: MountedRenderer, label: string) {
+    const button = findButtonByText(renderer, label);
+    expect(button, `button "${label}" must exist`).toBeDefined();
+    await act(async () => {
+      await (button!.props.onPress as () => unknown)();
+      await flushQueue();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await flushQueue();
+      });
+    }
+  }
+
+  async function advanceTimerMs(ms: number) {
+    for (let left = ms; left > 0; left -= 100) {
+      const step = Math.min(100, left);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(step);
+        await flushQueue();
+      });
+    }
+  }
+
+  const later =
+    <T>(ms: number, value: () => T) =>
+    () =>
+      new Promise<T>((resolve) => {
+        setTimeout(() => resolve(value()), ms);
+      });
+
+  async function emitForeground() {
+    await act(async () => {
+      for (const listener of [...nativeState.appStateListeners]) {
+        listener("active");
+      }
+      await flushQueue();
+    });
+  }
+
+  function completeButtonState(t: Awaited<ReturnType<typeof mountTripScreen>>) {
+    const button = findButtonByText(t.renderer, "完成行程");
+    return button
+      ? `complete.disabled=${String(Boolean(button.props.disabled))}`
+      : "complete.missing";
+  }
+
+  async function mountRootLayout() {
+    const { default: RootLayout } = await import("../../app/_layout");
+    await act(async () => {
+      mountedRenderers.push(
+        create(React.createElement(RootLayout)) as unknown as MountedRenderer,
+      );
+      await flushQueue();
+    });
+  }
+
+  const MATRIX_TRIGGERS: readonly MatrixTrigger[] = [
+    "startup",
+    "foreground",
+    "periodic",
+    "trip_end",
+    "clock_in",
+    "clock_out",
+  ];
+  const MATRIX_TASK_STATES: readonly MatrixTaskState[] = [
+    "none",
+    "other_active",
+    "ended_only",
+    "task_list_error",
+  ];
+  const MATRIX_SHIFT_RESULTS: readonly MatrixShiftResult[] = [
+    "active",
+    "none",
+    "error",
+  ];
+
+  function expectedCell(
+    trigger: MatrixTrigger,
+    taskState: MatrixTaskState,
+    shiftResult: MatrixShiftResult,
+  ): MatrixRow {
+    if (taskState === "other_active") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "assigned/T2",
+        expectedShouldRetry: false,
+      };
+    }
+    if (taskState === "task_list_error") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "on_trip/T1",
+        expectedShouldRetry: true,
+      };
+    }
+    if (trigger === "clock_in") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "available/null",
+        expectedShouldRetry: false,
+      };
+    }
+    if (trigger === "clock_out") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "null/null",
+        expectedShouldRetry: false,
+      };
+    }
+    if (shiftResult === "active") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "available/null",
+        expectedShouldRetry: false,
+      };
+    }
+    if (shiftResult === "none") {
+      return {
+        trigger,
+        taskState,
+        shiftResult,
+        expectedTarget: "null/null",
+        expectedShouldRetry: false,
+      };
+    }
+    // shiftResult === "error" with no active task: preserve existing state and retry.
+    // `trip_end` starts on `on_trip/T1` before completing T1; startup/foreground/periodic start `available/null` for `none`.
+    return {
+      trigger,
+      taskState,
+      shiftResult,
+      expectedTarget:
+        taskState === "none" && trigger !== "trip_end"
+          ? "available/null"
+          : "on_trip/T1",
+      expectedShouldRetry: true,
+    };
+  }
+
+  const MATRIX_ROWS: MatrixRow[] = MATRIX_TRIGGERS.flatMap((trigger) =>
+    MATRIX_TASK_STATES.flatMap((taskState) =>
+      MATRIX_SHIFT_RESULTS.map((shiftResult) =>
+        expectedCell(trigger, taskState, shiftResult),
+      ),
+    ),
+  );
+
+  it.each(MATRIX_ROWS)(
+    "matrix [$trigger | task=$taskState | shift=$shiftResult] -> $expectedTarget (retry=$expectedShouldRetry)",
+    async ({
+      trigger,
+      taskState,
+      shiftResult,
+      expectedTarget,
+      expectedShouldRetry,
+    }) => {
+      vi.useFakeTimers();
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      const t1OnTrip = {
+        ...makeTask("T1", "on_trip"),
+        availableActions: [{ action: "complete", enabled: true }],
+      };
+      const t1Completed = {
+        ...makeTask("T1", "completed"),
+        availableActions: [{ action: "complete", enabled: false }],
+      };
+      const t2Accepted = {
+        ...makeTask("T2", "accepted"),
+        availableActions: [],
+      };
+      getOrderMock.mockImplementation(async (id: string) =>
+        makeOrder(`order-${id}`),
+      );
+
+      const configureShiftMock = (mode: MatrixShiftResult) => {
+        if (mode === "active") {
+          nativeState.shiftsResponse = [makeActiveShiftRecord()];
+          listShiftsMock.mockImplementation(
+            async () => nativeState.shiftsResponse,
+          );
+        } else if (mode === "none") {
+          nativeState.shiftsResponse = [];
+          listShiftsMock.mockImplementation(
+            async () => nativeState.shiftsResponse,
+          );
+        } else {
+          nativeState.shiftsResponse = [];
+          listShiftsMock.mockRejectedValue(new Error("503 shift lookup"));
+        }
+      };
+
+      const configureTaskList = (state: MatrixTaskState) => {
+        if (state === "none") {
+          nativeState.tasksResponse = [];
+          listDriverTasksMock.mockImplementation(
+            async () => nativeState.tasksResponse,
+          );
+        } else if (state === "other_active") {
+          nativeState.tasksResponse = [t2Accepted];
+          listDriverTasksMock.mockImplementation(
+            async () => nativeState.tasksResponse,
+          );
+        } else if (state === "ended_only") {
+          nativeState.tasksResponse = [t1Completed];
+          listDriverTasksMock.mockImplementation(
+            async () => nativeState.tasksResponse,
+          );
+        } else {
+          listDriverTasksMock.mockRejectedValue(new Error("503 task lookup"));
+        }
+      };
+
+      if (trigger === "trip_end") {
+        // Start on T1 on_trip (opened from job list with taskId=T1), then complete T1.
+        nativeState.shiftsResponse = [makeActiveShiftRecord()];
+        nativeState.tasksResponse =
+          taskState === "other_active" ? [t1OnTrip, t2Accepted] : [t1OnTrip];
+        nativeState.params = { taskId: "T1" };
+        completeDriverTaskMock.mockImplementation(async () => {
+          nativeState.tasksResponse =
+            taskState === "other_active"
+              ? [t2Accepted, t1Completed]
+              : taskState === "ended_only"
+                ? [t1Completed]
+                : [];
+          return {
+            status: "completed",
+            task: t1Completed,
+            actionReceipt: {
+              actionId: "a",
+              auditId: "b",
+              resourceType: "driver_task",
+              resourceId: "T1",
+              status: "completed",
+              message: "ok",
+            },
+          };
+        });
+
+        await mountRootLayout();
+        const t = await mountTripScreen();
+        await advanceTimerMs(1_000);
+        expect(heartbeatState(t.heartbeat)).toBe("on_trip/T1");
+
+        enqueueDriverLocationEvent.mockClear();
+        configureShiftMock(shiftResult);
+        if (taskState === "task_list_error") {
+          listDriverTasksMock.mockRejectedValue(new Error("503 task lookup"));
+        }
+
+        await completeCurrentTrip(t);
+        await advanceTimerMs(1_500);
+
+        expect(heartbeatState(heartbeat)).toBe(expectedTarget);
+        if (taskState === "other_active") {
+          await advanceTimerMs(30_000);
+          await nativeState.taskHandler?.({
+            data: { locations: [createLocation(Date.now(), 25.05, 121.57)] },
+          });
+          await flushQueue();
+          const availableSent = enqueueDriverLocationEvent.mock.calls.filter(
+            ([evt]) => evt.workState === "available",
+          ).length;
+          expect(availableSent).toBe(0);
+        }
+
+        if (expectedShouldRetry) {
+          // Verify recovery once the failing API recovers.
+          configureTaskList("ended_only");
+          configureShiftMock("none");
+          await advanceTimerMs(4_000);
+          expect(heartbeatState(heartbeat)).toBe("null/null");
+        }
+        return;
+      }
+
+      if (trigger === "clock_in" || trigger === "clock_out") {
+        // Preload initial shift state so ShiftScreen displays the expected punch button.
+        nativeState.shiftsResponse =
+          trigger === "clock_out" ? [makeActiveShiftRecord()] : [];
+        nativeState.tasksResponse = [];
+
+        const shiftView = await mountShiftScreen();
+        await advanceTimerMs(500);
+
+        // Seed heartbeat state matching the scenario BEFORE punching.
+        if (taskState === "none") {
+          if (trigger === "clock_out") {
+            await act(async () => {
+              await heartbeat.syncDriverOnlineAvailableHeartbeat();
+              await flushQueue();
+            });
+          } else {
+            await act(async () => {
+              await heartbeat.stopDriverLocationHeartbeat();
+              await flushQueue();
+            });
+          }
+        } else {
+          await act(async () => {
+            await heartbeat.syncDriverLocationHeartbeat({
+              taskId: "T1",
+              driverId: nativeState.driverId,
+              vehicleId: "veh-1",
+              status: "on_trip",
+            });
+            await flushQueue();
+          });
+        }
+
+        configureShiftMock(shiftResult);
+        configureTaskList(taskState);
+
+        await pressButton(
+          shiftView.renderer,
+          trigger === "clock_in" ? "上線打卡" : "下線打卡",
+        );
+        await advanceTimerMs(500);
+
+        expect(heartbeatState(heartbeat)).toBe(expectedTarget);
+
+        if (expectedShouldRetry) {
+          configureTaskList("ended_only");
+          configureShiftMock("none");
+          await advanceTimerMs(4_000);
+          expect(heartbeatState(heartbeat)).toBe(
+            trigger === "clock_in" ? "available/null" : "null/null",
+          );
+        }
+        return;
+      }
+
+      // startup | foreground | periodic
+      if (trigger === "startup") {
+        // Pre-seed tracking before RootLayout starts (simulates restart/resume state).
+        if (taskState === "none") {
+          await act(async () => {
+            await heartbeat.syncDriverOnlineAvailableHeartbeat();
+            await flushQueue();
+          });
+        } else {
+          await act(async () => {
+            await heartbeat.syncDriverLocationHeartbeat({
+              taskId: "T1",
+              driverId: nativeState.driverId,
+              vehicleId: "veh-1",
+              status: "on_trip",
+            });
+            await flushQueue();
+          });
+        }
+        configureTaskList(taskState);
+        configureShiftMock(shiftResult);
+        await mountRootLayout();
+        await advanceTimerMs(1_000);
+        expect(heartbeatState(heartbeat)).toBe(expectedTarget);
+        return;
+      }
+
+      // For foreground / periodic: mount cleanly with initial state, then trigger.
+      nativeState.shiftsResponse = [makeActiveShiftRecord()];
+      nativeState.tasksResponse = taskState === "none" ? [] : [t1OnTrip];
+      await mountRootLayout();
+      await advanceTimerMs(1_000);
+      expect(heartbeatState(heartbeat)).toBe(
+        taskState === "none" ? "available/null" : "on_trip/T1",
+      );
+
+      configureTaskList(taskState);
+      configureShiftMock(shiftResult);
+      if (trigger === "foreground") {
+        await emitForeground();
+        await advanceTimerMs(1_000);
+      } else {
+        await advanceTimerMs(600_500);
+      }
+      expect(heartbeatState(heartbeat)).toBe(expectedTarget);
+    },
+    15_000,
+  );
+
+  it("mid-query J2a: foreground waits on slow listShifts after T1 ended elsewhere, clock-out stops immediately", async () => {
+    vi.useFakeTimers();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [t1];
+    await mountRootLayout();
+    await advanceTimerMs(1_500);
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    expect(heartbeatState(heartbeat)).toBe("on_trip/T1");
+
+    const shiftGate = deferred<Array<Record<string, unknown>>>();
+    nativeState.tasksResponse = [];
+    listShiftsMock.mockImplementationOnce(() => shiftGate.promise);
+    await emitForeground();
+    await advanceTimerMs(1_000);
+
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+    nativeState.shiftsResponse = [];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    expect(
+      `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("null/null os=false");
+
+    // Late old shift response must not restart available tracking.
+    shiftGate.resolve([makeActiveShiftRecord()]);
+    await advanceTimerMs(5_000);
+    expect(
+      `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("null/null os=false");
+  }, 15_000);
+
+  it("mid-query J2b: trip_end with shift lookup continuously failing 503, clock-out stops immediately", async () => {
+    vi.useFakeTimers();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    const t1Done = {
+      ...makeTask("T1", "completed"),
+      availableActions: [{ action: "complete", enabled: false }],
+    };
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [t1];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    completeDriverTaskMock.mockImplementation(async () => {
+      nativeState.tasksResponse = [t1Done];
+      return {
+        status: "completed",
+        task: t1Done,
+        actionReceipt: {
+          actionId: "a",
+          auditId: "b",
+          resourceType: "driver_task",
+          resourceId: "T1",
+          status: "completed",
+          message: "ok",
+        },
+      };
+    });
+
+    await mountRootLayout();
+    const t = await mountTripScreen();
+    await advanceTimerMs(1_000);
+    listShiftsMock.mockRejectedValue(new Error("503"));
+    await completeCurrentTrip(t);
+    await advanceTimerMs(10_000);
+
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+    nativeState.shiftsResponse = [];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    await advanceTimerMs(2_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("null/null os=false");
+  }, 15_000);
+
+  it("mid-query J2 control: T1 truly in progress, clock-out preserves task tracking", async () => {
+    vi.useFakeTimers();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [t1];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    await mountRootLayout();
+    const t = await mountTripScreen();
+    await advanceTimerMs(1_500);
+
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+    nativeState.shiftsResponse = [];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    await advanceTimerMs(5_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning} ${completeButtonState(t)}`,
+    ).toBe("on_trip/T1 os=true complete.disabled=false");
+  }, 15_000);
+
+  it.each(["trip_end", "foreground"] as const)(
+    "mid-query J3 (%s): off-shift slow listShifts returning [] must not stop tracking after clock-in",
+    async (origin) => {
+      vi.useFakeTimers();
+      const t1 = {
+        ...makeTask("T1", "on_trip"),
+        availableActions: [{ action: "complete", enabled: true }],
+      };
+      const t1Done = {
+        ...makeTask("T1", "completed"),
+        availableActions: [{ action: "complete", enabled: false }],
+      };
+      nativeState.shiftsResponse = [];
+      nativeState.tasksResponse = [t1];
+      nativeState.params = { taskId: "T1" };
+      getOrderMock.mockImplementation(async (id: string) =>
+        makeOrder(`order-${id}`),
+      );
+      const shiftGate = deferred<Array<Record<string, unknown>>>();
+
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      if (origin === "trip_end") {
+        completeDriverTaskMock.mockImplementation(async () => {
+          nativeState.tasksResponse = [t1Done];
+          return {
+            status: "completed",
+            task: t1Done,
+            actionReceipt: {
+              actionId: "a",
+              auditId: "b",
+              resourceType: "driver_task",
+              resourceId: "T1",
+              status: "completed",
+              message: "ok",
+            },
+          };
+        });
+        const t = await mountTripScreen();
+        await advanceTimerMs(1_000);
+        listShiftsMock.mockImplementationOnce(() => shiftGate.promise);
+        await completeCurrentTrip(t);
+        await advanceTimerMs(1_000);
+      } else {
+        await mountRootLayout();
+        await advanceTimerMs(1_500);
+        nativeState.tasksResponse = [];
+        listShiftsMock.mockImplementationOnce(() => shiftGate.promise);
+        await emitForeground();
+        await advanceTimerMs(1_000);
+      }
+
+      const { syncDriverAvailabilityTracking } =
+        await import("../../lib/driver-availability-tracking");
+      nativeState.shiftsResponse = [makeActiveShiftRecord()];
+      await act(async () => {
+        await syncDriverAvailabilityTracking(makeActiveShiftRecord(), {
+          bestEffort: true,
+        });
+        await flushQueue();
+      });
+      shiftGate.resolve([]);
+      await advanceTimerMs(10_000);
+      expect(
+        `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+      ).toBe("available/null os=true");
+    },
+    15_000,
+  );
+
+  it("mid-query U4: stale foreground listDriverTasks must not re-track completed T1 or block clock-out", async () => {
+    vi.useFakeTimers();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    const t1Done = {
+      ...makeTask("T1", "completed"),
+      availableActions: [{ action: "complete", enabled: false }],
+    };
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [t1];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    completeDriverTaskMock.mockImplementation(async () => {
+      nativeState.tasksResponse = [t1Done];
+      return {
+        status: "completed",
+        task: t1Done,
+        actionReceipt: {
+          actionId: "a",
+          auditId: "b",
+          resourceType: "driver_task",
+          resourceId: "T1",
+          status: "completed",
+          message: "ok",
+        },
+      };
+    });
+
+    await mountRootLayout();
+    const t = await mountTripScreen();
+    await advanceTimerMs(1_500);
+    const staleTasks = [t1];
+    listShiftsMock.mockImplementation(
+      later(5_000, () => nativeState.shiftsResponse),
+    );
+    listDriverTasksMock.mockImplementationOnce(later(1_500, () => staleTasks));
+    await emitForeground();
+    await completeCurrentTrip(t);
+    await advanceTimerMs(3_000);
+
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+    nativeState.shiftsResponse = [];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    await advanceTimerMs(2_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("null/null os=false");
+  }, 15_000);
+
+  it("mid-query U6: complete T1 -> clock-out -> clock-in while initial shift read is open ends available", async () => {
+    vi.useFakeTimers();
+    const t1 = {
+      ...makeTask("T1", "on_trip"),
+      availableActions: [{ action: "complete", enabled: true }],
+    };
+    const t1Done = {
+      ...makeTask("T1", "completed"),
+      availableActions: [{ action: "complete", enabled: false }],
+    };
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    nativeState.tasksResponse = [t1];
+    nativeState.params = { taskId: "T1" };
+    getOrderMock.mockImplementation(async (id: string) =>
+      makeOrder(`order-${id}`),
+    );
+    completeDriverTaskMock.mockImplementation(async () => {
+      nativeState.tasksResponse = [t1Done];
+      return {
+        status: "completed",
+        task: t1Done,
+        actionReceipt: {
+          actionId: "a",
+          auditId: "b",
+          resourceType: "driver_task",
+          resourceId: "T1",
+          status: "completed",
+          message: "ok",
+        },
+      };
+    });
+
+    const t = await mountTripScreen();
+    await advanceTimerMs(1_000);
+    const shiftGate = deferred<Array<Record<string, unknown>>>();
+    listShiftsMock.mockImplementationOnce(() => shiftGate.promise);
+    await completeCurrentTrip(t);
+    await advanceTimerMs(1_000);
+
+    const { syncDriverAvailabilityTracking } =
+      await import("../../lib/driver-availability-tracking");
+    nativeState.shiftsResponse = [];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(null, { bestEffort: true });
+      await flushQueue();
+    });
+    expect(heartbeatState(t.heartbeat)).toBe("null/null");
+
+    nativeState.shiftsResponse = [makeActiveShiftRecord()];
+    await act(async () => {
+      await syncDriverAvailabilityTracking(makeActiveShiftRecord(), {
+        bestEffort: true,
+      });
+      await flushQueue();
+    });
+    shiftGate.resolve([]);
+    await advanceTimerMs(5_000);
+    expect(
+      `${heartbeatState(t.heartbeat)} os=${nativeState.osUpdatesRunning}`,
+    ).toBe("available/null os=true");
+  }, 15_000);
+
+  it.each(MATRIX_TRIGGERS)(
+    "unprovisioned during %s stops tracking immediately",
+    async (trigger) => {
+      vi.useFakeTimers();
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      nativeState.shiftsResponse = [makeActiveShiftRecord()];
+      nativeState.tasksResponse = [makeTask("T1", "on_trip")];
+      nativeState.params = { taskId: "T1" };
+      getOrderMock.mockImplementation(async (id: string) =>
+        makeOrder(`order-${id}`),
+      );
+
+      if (trigger === "clock_in" || trigger === "clock_out") {
+        await act(async () => {
+          await heartbeat.syncDriverOnlineAvailableHeartbeat();
+          await flushQueue();
+        });
+        nativeState.provisioned = false;
+        const { syncDriverAvailabilityTracking } =
+          await import("../../lib/driver-availability-tracking");
+        await act(async () => {
+          await syncDriverAvailabilityTracking(
+            trigger === "clock_in" ? makeActiveShiftRecord() : null,
+            { bestEffort: true, isProvisioned: () => nativeState.provisioned },
+          );
+          await flushQueue();
+        });
+        expect(
+          `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+        ).toBe("null/null os=false");
+        return;
+      }
+
+      if (trigger === "trip_end") {
+        await mountRootLayout();
+        await mountTripScreen();
+        await advanceTimerMs(1_000);
+        expect(heartbeatState(heartbeat)).toBe("on_trip/T1");
+        nativeState.provisioned = false;
+        nativeState.tasksResponse = [];
+        await emitForeground();
+        await advanceTimerMs(1_000);
+        expect(
+          `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+        ).toBe("null/null os=false");
+        return;
+      }
+
+      await mountRootLayout();
+      await advanceTimerMs(1_000);
+      expect(heartbeatState(heartbeat)).toBe("on_trip/T1");
+      nativeState.provisioned = false;
+      if (trigger === "startup") {
+        await mountRootLayout();
+        await advanceTimerMs(1_000);
+      } else if (trigger === "foreground") {
+        await emitForeground();
+        await advanceTimerMs(1_000);
+      } else {
+        await advanceTimerMs(600_500);
+      }
+      expect(
+        `${heartbeatState(heartbeat)} os=${nativeState.osUpdatesRunning}`,
+      ).toBe("null/null os=false");
+    },
+    15_000,
+  );
+
+  it.each(MATRIX_ROWS)(
+    "reconcileDriverTracking unit matrix [$trigger | task=$taskState | shift=$shiftResult] -> $expectedTarget (retry=$expectedShouldRetry)",
+    async ({
+      trigger,
+      taskState,
+      shiftResult,
+      expectedTarget,
+      expectedShouldRetry,
+    }) => {
+      const { reconcileDriverTracking } =
+        await import("../../lib/driver-availability-tracking");
+      const initialWorkState =
+        taskState === "none" && trigger !== "trip_end"
+          ? ("available" as const)
+          : ("on_trip" as const);
+      const initialTaskId = initialWorkState === "on_trip" ? "T1" : null;
+      let currentWorkState: "available" | "assigned" | "on_trip" | null =
+        initialWorkState;
+      let currentTaskId: string | null = initialTaskId;
+      let mutationEpoch = 1;
+
+      const stopHeartbeat = vi.fn(async () => {
+        currentWorkState = null;
+        currentTaskId = null;
+        mutationEpoch += 1;
+      });
+      const syncOnlineAvailableHeartbeat = vi.fn(async () => {
+        currentWorkState = "available";
+        currentTaskId = null;
+        mutationEpoch += 1;
+        return {
+          status: "active" as const,
+          message: null,
+          latestUpdate: null,
+        };
+      });
+      const syncTaskHeartbeat = vi.fn(
+        async (
+          task: {
+            taskId: string;
+            status: string;
+          } | null,
+        ) => {
+          if (!task) {
+            await stopHeartbeat();
+            return {
+              status: "idle" as const,
+              message: null,
+              latestUpdate: null,
+            };
+          }
+          currentWorkState =
+            task.status === "accepted" ? "assigned" : "on_trip";
+          currentTaskId = task.taskId;
+          mutationEpoch += 1;
+          return {
+            status: "active" as const,
+            message: null,
+            latestUpdate: null,
+          };
+        },
+      );
+
+      const listTasks =
+        taskState === "task_list_error"
+          ? async () => {
+              throw new Error("503 task lookup");
+            }
+          : async () =>
+              taskState === "none"
+                ? []
+                : taskState === "other_active"
+                  ? [
+                      {
+                        taskId: "T2",
+                        driverId: nativeState.driverId,
+                        vehicleId: "veh-1",
+                        status: "accepted",
+                      },
+                      {
+                        taskId: "T1",
+                        driverId: nativeState.driverId,
+                        vehicleId: "veh-1",
+                        status: "completed",
+                      },
+                    ]
+                  : [
+                      {
+                        taskId: "T1",
+                        driverId: nativeState.driverId,
+                        vehicleId: "veh-1",
+                        status: "completed",
+                      },
+                    ];
+
+      const listShifts =
+        shiftResult === "error"
+          ? async () => {
+              throw new Error("503 shift lookup");
+            }
+          : async () =>
+              shiftResult === "active" ? [{ status: "active" }] : [];
+
+      const result = await reconcileDriverTracking({
+        trigger,
+        confirmedEndedTaskId: trigger === "trip_end" ? "T1" : null,
+        isProvisioned: () => true,
+        listTasks,
+        listShifts:
+          trigger === "clock_in" || trigger === "clock_out"
+            ? undefined
+            : listShifts,
+        knownShift:
+          trigger === "clock_in"
+            ? { status: "active" }
+            : trigger === "clock_out"
+              ? null
+              : undefined,
+        deps: {
+          getActiveWorkState: () => currentWorkState,
+          getActiveTaskId: () => currentTaskId,
+          getTrackedOrPendingTaskId: () => currentTaskId,
+          getMutationEpoch: () => mutationEpoch,
+          stopHeartbeat,
+          syncOnlineAvailableHeartbeat,
+          syncTaskHeartbeat,
+        },
+      });
+
+      expect(
+        `${String(result.targetWorkState)}/${String(result.targetTaskId)}`,
+      ).toBe(expectedTarget);
+      expect(`${String(currentWorkState)}/${String(currentTaskId)}`).toBe(
+        expectedTarget,
+      );
+      expect(result.shouldRetry).toBe(expectedShouldRetry);
+    },
+  );
 });

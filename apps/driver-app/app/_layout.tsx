@@ -74,8 +74,11 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       onNoticeChange: setPushNotice,
     });
 
-    const syncWithActiveTrip = async () => {
+    const syncWithActiveTrip = async (
+      trigger: "startup" | "foreground" | "periodic",
+    ) => {
       await syncDriverIdentityBootstrap({
+        trigger,
         allowUnprovisionedRoute: () =>
           allowUnprovisionedDriverRoute(segmentsRef.current),
         cancelled: () => cancelled,
@@ -101,15 +104,15 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       }
     };
 
-    void syncWithActiveTrip();
+    void syncWithActiveTrip("startup");
 
     const subscription = AppState.addEventListener("change", (nextAppState) => {
       if (nextAppState === "active") {
-        void syncWithActiveTrip();
+        void syncWithActiveTrip("foreground");
       }
     });
     const refreshInterval = setInterval(() => {
-      void syncWithActiveTrip();
+      void syncWithActiveTrip("periodic");
     }, DRIVER_SESSION_REVALIDATE_INTERVAL_MS);
 
     return () => {
