@@ -61,6 +61,7 @@ interface HierarchyReport {
   format: string;
   nodeCount: number;
   hasMapAccessibilityNode: boolean;
+  mapAccessibilityLabel: string | null;
   hasNativeMapClass: boolean;
   hasMapComponent: boolean;
   hasGoogleMapLabel: boolean;
@@ -1134,6 +1135,137 @@ describe("inspectAndroidMapHierarchy", () => {
       hasMapComponent: false,
     });
   });
+
+  it("accepts Android Google Maps SDK Google Map accessibility node and rejects TextView spoofing", async () => {
+    const { events } = await runFullHappyPath();
+
+    const sdkMaestroJson = JSON.stringify({
+      attributes: { class: "android.widget.FrameLayout", bounds: "[0,0][1080,2400]" },
+      children: [
+        {
+          attributes: {
+            class: "android.widget.TextView",
+            text: "Google 地圖",
+            bounds: "[126,835][954,877]",
+          },
+        },
+        {
+          attributes: {
+            class: "android.widget.FrameLayout",
+            bounds: "[126,904][954,1534]",
+          },
+          children: [
+            {
+              attributes: {
+                class: "android.view.View",
+                text: "",
+                accessibilityText: "Google Map",
+                bounds: "[126,904][954,1534]",
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const sdkJsonReport = inspectAndroidMapHierarchy(sdkMaestroJson);
+    expect(sdkJsonReport).toMatchObject({
+      format: "maestro_json",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      mapAccessibilityLabel: "Google Map",
+      hasGoogleMapLabel: true,
+      mapBounds: { left: 126, top: 904, right: 954, bottom: 1534 },
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: sdkJsonReport },
+      }).passed,
+    ).toBe(true);
+
+    const sdkXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="" bounds="[0,0][1080,2400]">
+    <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+    <node index="1" text="" resource-id="" class="android.view.View" content-desc="Google Map" bounds="[126,904][954,1534]" />
+  </node>
+</hierarchy>`;
+    const sdkXmlReport = inspectAndroidMapHierarchy(sdkXml);
+    expect(sdkXmlReport).toMatchObject({
+      format: "uiautomator_xml",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      mapAccessibilityLabel: "Google Map",
+      hasGoogleMapLabel: true,
+      mapBounds: { left: 126, top: 904, right: 954, bottom: 1534 },
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: sdkXmlReport },
+      }).passed,
+    ).toBe(true);
+
+    // Label only (no map view) must fail test_key_shows_google_map.
+    const labelOnlyXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+</hierarchy>`;
+    const labelOnlyReport = inspectAndroidMapHierarchy(labelOnlyXml);
+    expect(labelOnlyReport.hasMapComponent).toBe(false);
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: labelOnlyReport },
+      }).passed,
+    ).toBe(false);
+
+    // TextView with text="Google Map" or content-desc="Google Map" must NOT satisfy map node.
+    const textSpoofXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+  <node index="1" text="Google Map" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,904][954,1534]" />
+</hierarchy>`;
+    const textSpoofReport = inspectAndroidMapHierarchy(textSpoofXml);
+    expect(textSpoofReport).toMatchObject({
+      hasMapAccessibilityNode: false,
+      mapAccessibilityLabel: null,
+      hasMapComponent: false,
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: textSpoofReport },
+      }).passed,
+    ).toBe(false);
+
+    const contentDescSpoofXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<hierarchy rotation="0">
+  <node index="0" text="Google 地圖" resource-id="" class="android.widget.TextView" content-desc="" bounds="[126,835][954,877]" />
+  <node index="1" text="" resource-id="" class="android.widget.TextView" content-desc="Google Map" bounds="[126,904][954,1534]" />
+</hierarchy>`;
+    const contentDescSpoofReport =
+      inspectAndroidMapHierarchy(contentDescSpoofXml);
+    expect(contentDescSpoofReport).toMatchObject({
+      hasMapAccessibilityNode: false,
+      mapAccessibilityLabel: null,
+      hasMapComponent: false,
+    });
+    expect(
+      checkScenario("test_key_shows_google_map", events, {
+        build: makeBuild(),
+        hierarchies: { testKey: contentDescSpoofReport },
+      }).passed,
+    ).toBe(false);
+
+    // no_key_trip_without_map must fail if a Google Map android.view.View appears.
+    expect(
+      checkScenario("no_key_trip_without_map", events, {
+        build: makeBuild(),
+        hierarchies: { noKey: sdkXmlReport },
+      }).passed,
+    ).toBe(false);
+  });
 });
 
 describe("structural guardrails for workflow, script, flow, and README", () => {
@@ -1180,6 +1312,8 @@ describe("structural guardrails for workflow, script, flow, and README", () => {
       expect(flow).toContain("用系統導航到下車點");
       expect(flow).toContain(".*Google 導航.*");
       expect(flow).toContain(".*系統導航.*");
+      expect(flow).toContain("Google Map|停靠點地圖");
+      expect(flow).toContain("assertNotVisible: Google Map");
     }
     if (existsSync(path.join(ROOT, readmeRel))) {
       const readme = readRepo(readmeRel);

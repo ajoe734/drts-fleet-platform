@@ -85,6 +85,7 @@ name: driver-native-android-trip-map
       - assertNotVisible: Google 地圖
       - assertNotVisible: Apple 地圖
       - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
       - takeScreenshot: no_key_trip_top
       - scrollUntilVisible:
           element: 台北市信義區市府路 45 號（模擬上車點）
@@ -117,6 +118,7 @@ name: driver-native-android-trip-map
           timeout: 30000
       - assertNotVisible: Google 地圖
       - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
 
 # --- 3. No google.navigation: handler -> web fallback for all 4 taps ---------
 - runFlow:
@@ -293,6 +295,7 @@ name: driver-native-android-trip-map
           visible: 上下車點還沒有座標
           timeout: 60000
       - assertNotVisible: 停靠點地圖
+      - assertNotVisible: Google Map
       - assertNotVisible: Google 地圖
       - assertNotVisible: ".*Google 導航.*"
       - assertNotVisible: ".*系統導航.*"
@@ -338,9 +341,11 @@ name: driver-native-android-trip-map
           id: driver-tab-trip
       - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
       - extendedWaitUntil:
-          visible: 停靠點地圖
+          visible: Google 地圖
           timeout: 60000
-      - assertVisible: Google 地圖
+      - extendedWaitUntil:
+          visible: "Google Map|停靠點地圖"
+          timeout: 60000
       - assertNotVisible: 請用下方按鈕開啟導航
       - assertNotVisible: Apple 地圖
       - waitForAnimationToEnd:

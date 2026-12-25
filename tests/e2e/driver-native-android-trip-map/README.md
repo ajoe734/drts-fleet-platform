@@ -57,7 +57,7 @@ Every scenario requires **both** Maestro `screen === "passed"` and `local-servic
 3. `navigation_web_fallback_all_four` — with no `google.navigation:` handler, all 4 taps open simulated `www.google.com/maps/dir/` with exact fixture coordinates.
 4. `navigation_scheme_handler_and_return_action` — with a `google.navigation:` handler, all 4 taps launch that handler with exact coordinates, and returning to the app completes `前往接送點` (`POST /api/driver/tasks/sim-task-with-coords/depart` received exactly once, refreshed status `enroute_pickup`).
 5. `trip_missing_coordinates` — missing coordinates hide map and navigation buttons, keep both addresses and `這個地點沒有座標，請聯絡派車台。`, emit zero navigation events, and allow `前往接送點` once.
-6. `test_key_shows_google_map` — synthetic-key APK shows `Google 地圖` and `停靠點地圖` with valid bounds in the UI hierarchy and hides `請用下方按鈕開啟導航`.
+6. `test_key_shows_google_map` — synthetic-key APK shows `Google 地圖` and the native Google Maps SDK view verified via its accessibility node (`Google Map` on en-US Android emulator images or `停靠點地圖` from `<MapView accessibilityLabel>`) with non-empty bounds in the UI hierarchy, and hides `請用下方按鈕開啟導航`.
 
 ## Offline Checks
 

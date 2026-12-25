@@ -97,7 +97,7 @@ export const NAVIGATION_TARGETS = Object.freeze([
 ]);
 
 const FIXED_CREATED_AT = "2026-12-25T00:00:00.000Z";
-const MAP_VIEW_A11Y_LABEL = "停靠點地圖";
+const MAP_VIEW_A11Y_LABELS = Object.freeze(["停靠點地圖", "Google Map"]);
 const GOOGLE_MAP_LABEL = "Google 地圖";
 const APPLE_MAP_LABEL = "Apple 地圖";
 const NO_MAP_PROMPT = "請用下方按鈕開啟導航";
@@ -604,6 +604,9 @@ function parseXmlNodes(xmlText) {
       texts: [attrs.text, attrs["content-desc"]]
         .map((v) => String(v ?? "").trim())
         .filter(Boolean),
+      accessibilityTexts: [attrs["content-desc"]]
+        .map((v) => String(v ?? "").trim())
+        .filter(Boolean),
       className: String(attrs.class ?? "").trim(),
       resourceId: String(attrs["resource-id"] ?? "").trim(),
       bounds: parseBoundsValue(attrs.bounds),
@@ -637,6 +640,15 @@ function collectMaestroJsonNodes(value, out = []) {
     .filter(Boolean);
   out.push({
     texts,
+    accessibilityTexts: [
+      attrs.accessibilityText,
+      attrs.accessibilityLabel,
+      attrs["content-desc"],
+      value.accessibilityText,
+    ]
+      .filter((v) => typeof v === "string")
+      .map((v) => v.trim())
+      .filter(Boolean),
     className: String(
       attrs.class ?? attrs.className ?? value.class ?? "",
     ).trim(),
@@ -683,6 +695,7 @@ export function inspectAndroidMapHierarchy(rawText) {
   }
 
   let hasMapAccessibilityNode = false;
+  let mapAccessibilityLabel = null;
   let hasNativeMapClass = false;
   let hasGoogleMapLabel = false;
   let hasAppleMapLabel = false;
@@ -695,8 +708,15 @@ export function inspectAndroidMapHierarchy(rawText) {
     if (node.texts.includes(APPLE_MAP_LABEL)) hasAppleMapLabel = true;
     if (node.texts.includes(NO_MAP_PROMPT)) hasNoMapPrompt = true;
 
-    if (node.texts.includes(MAP_VIEW_A11Y_LABEL) && node.bounds !== null) {
+    const isTextView = node.className === "android.widget.TextView";
+    const matchedMapA11yLabel = !isTextView
+      ? node.accessibilityTexts.find((label) =>
+          MAP_VIEW_A11Y_LABELS.includes(label),
+        )
+      : undefined;
+    if (matchedMapA11yLabel && node.bounds !== null) {
       hasMapAccessibilityNode = true;
+      if (!mapAccessibilityLabel) mapAccessibilityLabel = matchedMapA11yLabel;
       if (!a11yMapBounds) a11yMapBounds = node.bounds;
     }
 
@@ -711,6 +731,7 @@ export function inspectAndroidMapHierarchy(rawText) {
     format,
     nodeCount: nodes.length,
     hasMapAccessibilityNode,
+    mapAccessibilityLabel,
     hasNativeMapClass,
     hasMapComponent: hasMapAccessibilityNode || hasNativeMapClass,
     hasGoogleMapLabel,
@@ -1193,7 +1214,7 @@ function checkTestKeyShowsGoogleMap(events, options = {}) {
     }
     if (hierarchy.hasMapAccessibilityNode !== true) {
       read.problems.push(
-        "testKey build did not expose 停靠點地圖 accessibility node",
+        "testKey build did not expose map accessibility node (停靠點地圖 or Google Map)",
       );
     }
     if (hierarchy.hasGoogleMapLabel !== true) {
