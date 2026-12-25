@@ -1,0 +1,259 @@
+name: Shared Dev Airport and Travel Journey
+
+# Walks airport pickup, airport drop-off, one Travel trip and one Travel tour
+# (two legs, three departures, six vehicles) on the deployed shared dev sites.
+# It creates SIM supply, revokes its credentials, disables its entries and
+# leaves one receipt bound to the deployed version.
+#
+# A pull request runs only the offline tests. The shared run is manual. Before
+# it, stop dispatching deploy-dev until it ends: the guard refuses an overlap it
+# can see, and a version change during the run fails the receipt.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/shared-dev-noncore-journey-acceptance.yml"
+      - "playwright.shared-dev-noncore-journey.config.ts"
+      - "tests/e2e/shared-dev-noncore-journey/**"
+      - "tests/unit/shared-dev-noncore-journey/**"
+  workflow_dispatch:
+    inputs:
+      definition_sha:
+        description: "Full SHA of the selected ref; the code this run uses"
+        required: true
+        type: string
+      expected_runtime_sha:
+        description: "Full SHA now deployed on shared dev"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Offline tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Run the harness against fake HTTP services
+        run: pnpm exec vitest run --reporter=default tests/unit/shared-dev-noncore-journey
+      - name: Run the runtime check against fake service metadata
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests/unit/shared-dev-noncore-journey -p 'test_*.py' -v
+      - name: Load the browser journey without running it
+        run: pnpm exec playwright test -c playwright.shared-dev-noncore-journey.config.ts --list
+
+  shared-dev:
+    name: Shared dev run
+    if: github.event_name == 'workflow_dispatch'
+    needs: offline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    # Shared with the owned Referral and supply renewal runs: they also change
+    # supply. A run in progress is never cancelled; that would skip its cleanup.
+    concurrency:
+      group: shared-dev-owned-referral-business-journey
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      EXPECTED_DEFINITION_SHA: ${{ inputs.definition_sha }}
+      EXPECTED_RUNTIME_SHA: ${{ inputs.expected_runtime_sha }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
+    steps:
+      - name: Validate inputs and the shared dev target
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_DEFINITION_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_RUNTIME_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_DEFINITION_SHA" == "$GITHUB_SHA" ]]
+          [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]]
+          [[ "$DEV_GCP_REGION" == us-central1 ]]
+          # Holds live credentials, so it stays outside the uploaded directory.
+          echo "NONCORE_LEDGER_PATH=$RUNNER_TEMP/noncore-journey/ledger.json" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the checkout
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_DEFINITION_SHA"
+      - uses: pnpm/action-setup@v4
+        with: { version: 10.33.0, run_install: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Authenticate the existing hosted verification identity
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+
+      # Installation takes minutes, so look right before the first write.
+      - name: Refuse overlap with an active or scheduled dev deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/e2e/system-remediation/sr-live-mail-001/deployment-guard.py
+      - name: Bind the five deployed services before the journey
+        id: runtime_before
+        run: python3 tests/e2e/shared-dev-noncore-journey/runtime-check.py --phase before
+
+      # These live one hour; the journey and its cleanup end within it.
+      - name: Mint the API audience proof
+        id: api_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.api_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the private Admin audience proof
+        id: admin_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.admin_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the private Ops audience proof
+        id: ops_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.ops_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the private Partner Booking audience proof
+        id: partner_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.partner_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the Tenant Console audience proof
+        id: tenant_token
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ steps.runtime_before.outputs.tenant_origin }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Walk the four cases
+        id: journey
+        timeout-minutes: 46
+        env:
+          NONCORE_API_ORIGIN: ${{ steps.runtime_before.outputs.api_origin }}
+          NONCORE_API_ID_TOKEN: ${{ steps.api_token.outputs.id_token }}
+          NONCORE_ADMIN_ORIGIN: ${{ steps.runtime_before.outputs.admin_origin }}
+          NONCORE_ADMIN_ID_TOKEN: ${{ steps.admin_token.outputs.id_token }}
+          NONCORE_OPS_ORIGIN: ${{ steps.runtime_before.outputs.ops_origin }}
+          NONCORE_OPS_ID_TOKEN: ${{ steps.ops_token.outputs.id_token }}
+          NONCORE_PARTNER_ORIGIN: ${{ steps.runtime_before.outputs.partner_origin }}
+          NONCORE_PARTNER_ID_TOKEN: ${{ steps.partner_token.outputs.id_token }}
+          NONCORE_TENANT_ORIGIN: ${{ steps.runtime_before.outputs.tenant_origin }}
+          NONCORE_TENANT_ID_TOKEN: ${{ steps.tenant_token.outputs.id_token }}
+          NONCORE_LEAD_MINUTES: ${{ steps.runtime_before.outputs.lead_minutes }}
+          NONCORE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          NONCORE_TENANT_ID: ${{ vars.DRTS_LIVE_MAIL_TEST_TENANT_ID }}
+          NONCORE_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID }}
+          NONCORE_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          NONCORE_WIF_FEDERATED_TOKEN: ${{ steps.auth.outputs.auth_token }}
+        # The line reporter prefixes forwarded output with cursor escapes, which
+        # stops add-mask commands from registering in this public log.
+        run: |
+          set -o pipefail
+          pnpm exec playwright test -c playwright.shared-dev-noncore-journey.config.ts 2>&1 \
+            | python3 -u tests/e2e/owned-referral-business-journey/register-masks.py
+
+      # The browser step only records what it created, so this also covers a
+      # failed, timed-out or killed journey.
+      - name: Revoke this run's credentials and disable its entries
+        id: cleanup
+        if: always() && steps.journey.outcome != 'skipped'
+        timeout-minutes: 10
+        env:
+          NONCORE_API_ORIGIN: ${{ steps.runtime_before.outputs.api_origin }}
+          NONCORE_API_ID_TOKEN: ${{ steps.api_token.outputs.id_token }}
+          NONCORE_ADMIN_ORIGIN: ${{ steps.runtime_before.outputs.admin_origin }}
+          NONCORE_ADMIN_ID_TOKEN: ${{ steps.admin_token.outputs.id_token }}
+          NONCORE_OPS_ORIGIN: ${{ steps.runtime_before.outputs.ops_origin }}
+          NONCORE_OPS_ID_TOKEN: ${{ steps.ops_token.outputs.id_token }}
+          NONCORE_PARTNER_ORIGIN: ${{ steps.runtime_before.outputs.partner_origin }}
+          NONCORE_PARTNER_ID_TOKEN: ${{ steps.partner_token.outputs.id_token }}
+          NONCORE_TENANT_ORIGIN: ${{ steps.runtime_before.outputs.tenant_origin }}
+          NONCORE_TENANT_ID_TOKEN: ${{ steps.tenant_token.outputs.id_token }}
+        run: pnpm exec tsx tests/e2e/shared-dev-noncore-journey/cleanup.ts
+      - name: Require the same deployed revisions after the journey
+        if: always() && steps.runtime_before.outcome == 'success'
+        run: python3 tests/e2e/shared-dev-noncore-journey/runtime-check.py --phase after
+      - name: Decide the result and scan the evidence for secrets
+        id: receipt
+        if: always() && steps.runtime_before.outcome != 'skipped'
+        env:
+          NONCORE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: pnpm exec tsx tests/e2e/shared-dev-noncore-journey/evidence.ts
+      - name: Remove the private ledger
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/noncore-journey"
+      - name: Keep the receipt
+        if: always() && steps.receipt.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-dev-noncore-journey-${{ inputs.expected_runtime_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/shared-dev-noncore-journey/runtime-before.json
+            .artifacts/shared-dev-noncore-journey/runtime-after.json
+            .artifacts/shared-dev-noncore-journey/journey.json
+            .artifacts/shared-dev-noncore-journey/cleanup.json
+            .artifacts/shared-dev-noncore-journey/receipt.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
