@@ -1,10 +1,13 @@
 # One scenario per run; run-emulator.sh passes SCENARIO and CONTROL.
 #
-# The same scenarios, elements, texts and markers as the iPhone flow
+# The iPhone scenarios with the same elements, texts and markers
 # (tests/e2e/pax-native-ios-return/return-flow.yaml); see there for how `/mark/`
 # and `/wait/` work. What the server saw is judged by local-service.mjs. The steps
 # differ only where Android does: it asks nothing before opening the browser or
 # the App, the browser is Chrome, and Chrome stays open when the App ends.
+#
+# Android has three scenarios of its own: reopened_from_recents,
+# system_ended_payment and system_ended_login.
 appId: com.cctechsupport.drts.passenger
 name: pax-native-android-return
 ---
@@ -108,7 +111,7 @@ name: pax-native-android-return
 # --- Every 3DS scenario makes its own binding and opens the 3DS page -----------
 - runFlow:
     when:
-      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in', 'observe_system_ended_app'].includes(SCENARIO)}
+      true: ${['completed_without_card', 'completed', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in', 'reopened_from_recents', 'system_ended_payment'].includes(SCENARIO)}
     commands:
       - launchApp
       - extendedWaitUntil:
@@ -229,17 +232,17 @@ name: pax-native-android-return
 # when memory is short: the process ends, but Android keeps the App's place.
 - runFlow:
     when:
-      true: ${SCENARIO == 'cold_start_signed_in'}
+      true: ${['cold_start_signed_in', 'reopened_from_recents'].includes(SCENARIO)}
     commands:
       - stopApp
 - runFlow:
     when:
-      true: ${SCENARIO == 'observe_system_ended_app'}
+      true: ${SCENARIO == 'system_ended_payment'}
     commands:
       - killApp
 - runFlow:
     when:
-      true: ${['cold_start_signed_in', 'observe_system_ended_app'].includes(SCENARIO)}
+      true: ${['cold_start_signed_in', 'reopened_from_recents', 'system_ended_payment'].includes(SCENARIO)}
     commands:
       - tapOn: 完成驗證
       - evalScript: ${http.get(CONTROL + '/wait/return_page')}
@@ -254,10 +257,6 @@ name: pax-native-android-return
           visible:
             id: native-passenger-application
           timeout: 90000
-- runFlow:
-    when:
-      true: ${SCENARIO == 'cold_start_signed_in'}
-    commands:
       - extendedWaitUntil:
           visible:
             id: payment-refresh
@@ -267,7 +266,7 @@ name: pax-native-android-return
 # --- Still unconfirmed, and the passenger can ask again ------------------------
 - runFlow:
     when:
-      true: ${['completed_without_card', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in'].includes(SCENARIO)}
+      true: ${['completed_without_card', 'cancelled_3ds', 'closed_browser', 'cold_start_signed_in', 'system_ended_payment'].includes(SCENARIO)}
     commands:
       - extendedWaitUntil:
           notVisible:
@@ -308,35 +307,60 @@ name: pax-native-android-return
           id: payment-pending
       - takeScreenshot: completed_without_card_listed_later
 
-# --- Observation only: which screen opens after Android itself ended the App ---
+# --- The App is opened again from the recent apps ------------------------------
+# The link above started the App, so Android keeps it as the App's own. After this
+# part run-emulator.sh ends the process, opens the App from the recent apps and
+# runs the next part. Nothing came back from 3DS this time: home opens.
 - runFlow:
     when:
-      true: ${SCENARIO == 'observe_system_ended_app'}
+      true: ${SCENARIO == 'reopened_from_recents'}
+    commands:
+      - extendedWaitUntil:
+          notVisible:
+            id: payment-loading
+          timeout: 30000
+      - assertVisible:
+          id: payment-pending
+      - takeScreenshot: reopened_from_recents_first
+- runFlow:
+    when:
+      true: ${SCENARIO == 'reopened_from_recents_home'}
     commands:
       - extendedWaitUntil:
           visible:
             id: app-nav-account|payment-refresh
+          timeout: 90000
+      - takeScreenshot: reopened_from_recents_home
+      - assertNotVisible:
+          id: payment-refresh
+      - assertVisible: 預約叫車
+      - assertNotVisible: Unmatched Route
+      - extendedWaitUntil:
+          notVisible:
+            id: booking-loading
+          timeout: 30000
+      # The binding itself is not forgotten, and still not a success.
+      - tapOn:
+          id: app-nav-account
+      - scrollUntilVisible:
+          element:
+            id: app-nav-payment
           timeout: 60000
+      - evalScript: ${http.get(CONTROL + '/mark/open_payment_screen')}
+      - tapOn:
+          id: app-nav-payment
+      - extendedWaitUntil:
+          visible:
+            id: payment-pending
+          timeout: 30000
       - assertNotVisible:
           id: payment-success
-      - takeScreenshot: observe_system_ended_app
-      - runFlow:
-          when:
-            visible:
-              id: payment-refresh
-          commands:
-            - evalScript: ${http.get(CONTROL + '/mark/system_ended_payment')}
-      - runFlow:
-          when:
-            visible:
-              id: app-nav-account
-          commands:
-            - evalScript: ${http.get(CONTROL + '/mark/system_ended_home')}
+      - takeScreenshot: reopened_from_recents_pending
 
-# --- Google: sign out in the App first, then open the simulated Google page ----
+# --- Google, and the last Android scenario: sign out in the App first ----------
 - runFlow:
     when:
-      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled', 'system_ended_login'].includes(SCENARIO)}
     commands:
       - launchApp
       - extendedWaitUntil:
@@ -369,6 +393,12 @@ name: pax-native-android-return
           timeout: 60000
       - assertNotVisible:
           id: app-nav-account
+
+# --- Google: open the simulated Google page ------------------------------------
+- runFlow:
+    when:
+      true: ${['google_login_return', 'google_manual_return', 'google_cancelled'].includes(SCENARIO)}
+    commands:
       - evalScript: ${http.get(CONTROL + '/mark/google_signed_out')}
       - tapOn:
           id: auth-oauth-google
@@ -447,6 +477,49 @@ name: pax-native-android-return
       - assertNotVisible:
           id: payment-refresh
       - takeScreenshot: ${SCENARIO + '_app'}
+
+# --- Android ends the App during a sign-in; its link then starts the App --------
+# That sign-in ended with the App, so the link cannot finish it. The passenger sees
+# the sign-in screen, not the payment one, and signs in again.
+- runFlow:
+    when:
+      true: ${SCENARIO == 'system_ended_login'}
+    commands:
+      - tapOn:
+          id: auth-oauth-line
+      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - killApp
+      - evalScript: ${http.get(CONTROL + '/mark/cold_start')}
+      - tapOn: 以測試帳號登入
+      - evalScript: ${http.get(CONTROL + '/wait/cold_start')}
+      - extendedWaitUntil:
+          visible:
+            id: auth-oauth-line
+            enabled: true
+          timeout: 90000
+      - assertVisible: 登入或註冊
+      - assertNotVisible: Unmatched Route
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: system_ended_login_signed_out
+      - tapOn:
+          id: auth-oauth-line
+      - evalScript: ${http.get(CONTROL + '/wait/login_page')}
+      - extendedWaitUntil:
+          visible: 以測試帳號登入
+          timeout: 60000
+      - tapOn: 以測試帳號登入
+      - extendedWaitUntil:
+          visible:
+            id: app-nav-account
+          timeout: 60000
+      - assertVisible: 預約叫車
+      - assertNotVisible:
+          id: payment-refresh
+      - takeScreenshot: system_ended_login_app
 
 # --- Observation only: a stale sign-in link starts the App ---------------------
 - runFlow:
