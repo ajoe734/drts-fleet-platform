@@ -1194,7 +1194,10 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
         ).resolves.toMatchObject({ mirrorOrderId: ORDER_ID });
       }
       await settle(replica);
-      expect(db().order).toMatchObject({ status: "broadcasted", offerEpoch: 1 });
+      expect(db().order).toMatchObject({
+        status: "broadcasted",
+        offerEpoch: 1,
+      });
       expect(delivered()).toEqual([A, B]);
     });
 
