@@ -51,7 +51,7 @@ export const UNVERIFIED = Object.freeze({
 });
 
 const FORCE_STOP_STATEMENT =
-  "Android does not run an App after a forced stop. No position was recorded or sent until the driver opened it again.";
+  "Android does not run an App after a forced stop. The App recorded and sent no position until the driver opened it again.";
 
 /** A straight road east, one place every 302 m, never the same place twice. */
 export function routePoint(index) {
@@ -569,8 +569,18 @@ function checkForceStopped(run) {
             time(item.recordedAt) > time(stopped.at) + CLOCK_TOLERANCE_MS &&
             time(item.recordedAt) < time(opening.at) - LAST_KNOWN_MS,
         );
+  // Android remembers where the phone was last, and hands that to the App when it
+  // is opened. Then it is one place, the last one, at one time.
+  const last = points.at(-1);
+  const remembered = inside.every(
+    (item) =>
+      last &&
+      distanceM(item, last) <= AT_POINT_M &&
+      time(item.recordedAt) >= time(last.at) - CLOCK_TOLERANCE_MS &&
+      item.recordedAt === inside[0].recordedAt,
+  );
   run.need(
-    inside.length === 0,
+    remembered,
     `${inside.length} positions claim to be from while the App was stopped`,
   );
   const ids = queuedIds(before);
@@ -586,7 +596,9 @@ function checkForceStopped(run) {
   );
   run.facts.queuedBeforeTheStop = ids.length;
   run.facts.placesPassedWhileStopped = points.length;
-  run.facts.positionsWhileStopped = inside.length;
+  run.facts.positionsWhileStopped = remembered ? 0 : inside.length;
+  run.facts.sentAndroidsLastKnownPlaceOnOpening =
+    remembered && inside.length > 0;
   run.facts.requestsWhileStopped = requests;
   run.facts.secondsStopped =
     stopped && opening

@@ -46,6 +46,11 @@ CONTROL="http://127.0.0.1:$DRIVER_ANDROID_CONTROL_PORT"
 # for due ones every 10 seconds.
 LONGEST_RETRY=420
 
+# In the background the App keeps a position to itself that comes less than 30
+# seconds after the last one it sent, and Google Play services hand it each place
+# only once. A phone that moves sooner would lose that place.
+STANDSTILL=32
+
 # ---------------------------------------------------------------- start and build
 
 start_service() {
@@ -134,10 +139,12 @@ served() { # condition, seconds
   [[ "$(control "wait/$1?seconds=$2" | jq -r .served)" == true ]] ||
     { echo "The service waited $2 seconds for $1 in vain." >&2; return 1; }
 }
-step() { # step of lifecycle-flow.yaml
+step() { # step of lifecycle-flow.yaml, number of the place
+  local name="${SCENARIO}_$1${2:+_$2}"
   (cd "$OUT/screens" && "$WORK/maestro/bin/maestro" --device "$ANDROID_SERIAL" test \
-    -e "STEP=$1" -e "SHOT=${SCENARIO}_$1" -e "CONTROL=$CONTROL" \
-    --debug-output "$OUT/maestro/${SCENARIO}_$1" --flatten-debug-output \
+    -e "STEP=$1" -e "SHOT=$name" -e "CONTROL=$CONTROL" \
+    -e "LAT=${LAT:-}" -e "LNG=${LNG:-}" \
+    --debug-output "$OUT/maestro/$name" --flatten-debug-output \
     "$DRIVER_CHECK/lifecycle-flow.yaml")
 }
 
@@ -221,13 +228,20 @@ go_online() {
   wait_for "the network" 60 is_online
 }
 
-# The next place on the route. LNG is where the emulator is now.
+# The next place on the route. LAT and LNG are where the phone is now. `adb emu
+# geo fix` does not reach the App: it asks for a balanced accuracy, for which
+# Google Play services never turn to the emulator's GPS.
 move() {
-  local point lat
+  local point left=0
+  if [[ -f "$WORK/stopped-at" ]]; then
+    left=$((STANDSTILL + $(< "$WORK/stopped-at") - $(date +%s)))
+  fi
+  ((left <= 0)) || sleep "$left"
   point="$(control move)"
+  LAT="$(jq -r .lat <<< "$point")"
   LNG="$(jq -r .lng <<< "$point")"
-  lat="$(jq -r .lat <<< "$point")"
-  adb emu geo fix "$LNG" "$lat"
+  step place "$(jq -r .index <<< "$point")"
+  date +%s > "$WORK/stopped-at"
 }
 # A place nothing arrives from is judged at the end; the next ones still count.
 move_and_deliver() {
@@ -463,6 +477,7 @@ describe_run() {
      android: {release: $release, api: $api, fingerprint: $fingerprint},
      googlePlayServices: $services,
      maestro: $maestro,
+     positions: "given to Google Play services in their mock mode, by Maestro",
      app: {configuration: "Release", project: "apps/driver-app/android",
            architecture: "x86_64", version: $version,
            apkSha256: $apk, bundleSha256: $bundle},

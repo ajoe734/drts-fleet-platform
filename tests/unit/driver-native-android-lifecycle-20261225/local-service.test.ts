@@ -326,10 +326,13 @@ async function playRun() {
     pass(5);
   };
   /** One position, as the App's background task records it. */
-  const position = async (workState: "available" | "on_trip") => {
+  const position = async (
+    workState: "available" | "on_trip",
+    recordedAt = now().toISOString(),
+  ) => {
     await app.queue.enqueueDriverLocationEvent({
       taskId: workState === "on_trip" ? TASK.taskId : null,
-      recordedAt: now().toISOString(),
+      recordedAt,
       lat: place.lat + 0.0001,
       lng: place.lng - 0.0001,
       accuracyM: 20,
@@ -444,8 +447,11 @@ async function playRun() {
   await move();
   pass(40);
   await move();
+  // Android goes on without the App, and hands it the last place on opening.
+  const lastKnown = now().toISOString();
   pass(40);
   await reopen();
+  await position("on_trip", lastKnown);
   await drive("on_trip", 1);
   await wait(320);
 
@@ -533,6 +539,7 @@ describe("a complete run", () => {
         placesPassedWhileStopped: 2,
         requestsWhileStopped: 0,
         positionsWhileStopped: 0,
+        sentAndroidsLastKnownPlaceOnOpening: true,
       },
       sos_offline: { requests: 2, cases: 1 },
     });
@@ -560,7 +567,7 @@ describe("a complete run", () => {
       ({ scenario }) => scenario === "force_stopped",
     )!;
     expect(stopped.facts.statement).toMatch(
-      /^Android does not run an App after a forced stop\. No position /,
+      /^Android does not run an App after a forced stop\. The App recorded and sent no position /,
     );
   });
 
@@ -650,6 +657,14 @@ const never = (log: Entry[], ids: string[]) => {
     entry.positions = entry.positions!.filter(
       ({ eventId }) => !ids.includes(eventId),
     );
+};
+/** The place Android remembered from while the App was stopped. */
+const remembered = (own: Entry[]) => {
+  const from = facts(own, "force_stopped")[0]!.at;
+  const until = facts(own, "opening")[0]!.at;
+  return batches(own)
+    .flatMap((entry) => entry.positions!)
+    .find((item) => item.recordedAt > from && item.recordedAt < until)!;
 };
 const queued = (own: Entry[], label: string) =>
   own.find((entry) => entry.label === label)!.rows!;
@@ -1080,10 +1095,47 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
   [
     "force_stopped",
     "a position from while it was stopped",
-    "1 positions claim to be from while the App was stopped",
+    "2 positions claim to be from while the App was stopped",
     (_log, own) => {
       const stopped = facts(own, "force_stopped")[0]!;
       batches(own).at(-1)!.positions![0]!.recordedAt = later(stopped.at, 30);
+    },
+  ],
+  [
+    "force_stopped",
+    "a position from the first place passed while it was stopped",
+    "1 positions claim to be from while the App was stopped",
+    (_log, own) => {
+      const first = facts(own, "force_stopped")[0]!.seq;
+      const passed = own.filter((e) => e.fact === "point" && e.seq > first)[0]!;
+      Object.assign(remembered(own), { lat: passed.lat, lng: passed.lng });
+    },
+  ],
+  [
+    "force_stopped",
+    "two times for the last place",
+    "2 positions claim to be from while the App was stopped",
+    (log, own) => {
+      const known = remembered(own);
+      const again = {
+        ...known,
+        eventId: `${known.deviceId}:0`,
+        recordedAt: later(known.recordedAt, 10),
+      };
+      const request = batches(own).find((e) => e.positions!.includes(known))!;
+      return insertBehind(log, facts(own, "reopened")[0]!, {
+        ...request,
+        positions: [again],
+      });
+    },
+  ],
+  [
+    "force_stopped",
+    "a position from the last place before the phone was there",
+    "1 positions claim to be from while the App was stopped",
+    (_log, own) => {
+      const known = remembered(own);
+      known.recordedAt = later(known.recordedAt, -30);
     },
   ],
   [
@@ -1656,6 +1708,15 @@ describe("local-service.mjs on the command line", () => {
 
 /* --------------------------------------------------------- run-emulator.sh */
 
+/** Seconds between two positions of an available driver, from the App itself. */
+function availableInterval() {
+  const source = read("apps/driver-app/lib/driver-location-heartbeat.ts");
+  const [, ms] = /case "available":\s*return \{ intervalMs: ([\d_]+)/.exec(
+    source,
+  )!;
+  return Number(ms!.replaceAll("_", "")) / 1000;
+}
+
 describe("run-emulator.sh", () => {
   const script = read(`${CHECK}/run-emulator.sh`);
   const flow = yaml.loadAll(read(`${CHECK}/lifecycle-flow.yaml`));
@@ -1789,7 +1850,7 @@ describe("run-emulator.sh", () => {
     const steps = (from: string, pattern: RegExp) =>
       [...new Set([...from.matchAll(pattern)].map(([, name]) => name!))].sort();
     expect(steps(text, /STEP == '(\w+)'/g)).toEqual(
-      steps(script, /^ {2}step (\w+)$/gm),
+      steps(script, /^ {2}step (\w+)\b/gm),
     );
     expect(steps(text, /\/mark\/(\w+)/g)).toEqual(
       steps(read(`${CHECK}/local-service.mjs`), /isMark\("(\w+)"\)/g),
@@ -1855,6 +1916,66 @@ describe("run-emulator.sh", () => {
       "",
     ]);
   });
+  it("gives each place to the App, and stays long enough between two", () => {
+    const { status, calls, directory } = run(
+      `set -e
+      mkdir -p "$OUT/screens" "$WORK/maestro/bin"
+      cp "$(command -v maestro)" "$WORK/maestro/bin/maestro"
+      ANDROID_SERIAL=emulator-1 SCENARIO=x
+      date() { cat "$HOME/clock"; }
+      echo 1000 > "$HOME/clock"
+      move
+      echo 1005 > "$HOME/clock"
+      move
+      echo 1040 > "$HOME/clock"
+      move`,
+      {
+        maestro: "",
+        curl: `n="$(cat "$HOME/places" 2>/dev/null || echo 3)"; echo $((n + 1)) > "$HOME/places"
+          echo "{\\"index\\":$n,\\"lat\\":25.033,\\"lng\\":121.50$n}"`,
+      },
+    );
+    expect(status).toBe(0);
+    const runs = calls.filter((call) => call.startsWith("maestro "));
+    expect(
+      runs.map((call) => [...call.matchAll(/-e (\S+)/g)].map(([, e]) => e)),
+    ).toEqual(
+      [3, 4, 5].map((n) => [
+        "STEP=place",
+        `SHOT=x_place_${n}`,
+        "CONTROL=http://127.0.0.1:3913",
+        "LAT=25.033",
+        `LNG=121.50${n}`,
+      ]),
+    );
+    expect(runs[0]).toContain(`${directory}/evidence/maestro/x_place_3 `);
+    // Nothing before the first place; 27 of 32 seconds are left before the next
+    // one; the third comes later than that by itself.
+    expect(calls.filter((call) => call.startsWith("sleep "))).toEqual([
+      "sleep 27",
+    ]);
+    // The App asks for a position every 30 seconds while the driver is available.
+    expect(Number(/^STANDSTILL=(\d+)$/m.exec(script)![1])).toBeGreaterThan(
+      availableInterval(),
+    );
+  });
+
+  it("sets the place the script names, and waits less than Maestro's client does", () => {
+    const place = flow
+      .flat()
+      .find((command) =>
+        JSON.stringify(command).includes("STEP == 'place'"),
+      ).runFlow;
+    expect(place.commands).toEqual([
+      { setLocation: { latitude: "${LAT}", longitude: "${LNG}" } },
+      {
+        evalScript:
+          "${http.get(CONTROL + '/wait/position_from_here?seconds=8')}",
+      },
+    ]);
+    expect(script).not.toMatch(/^[^#]*\bgeo fix\b/m);
+  });
+
   it("notes what the phone still holds when nothing arrives from a place", () => {
     const deliver = (served: boolean, readQueue: string) =>
       run(

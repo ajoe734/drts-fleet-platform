@@ -23,17 +23,28 @@ The emulator, its certificates and the host name check are the passenger App's: 
 
 ## What is real
 
-| Part                                                                    | Here                                       |
-| ----------------------------------------------------------------------- | ------------------------------------------ |
-| Driver App, its Android project, queue of positions, saved SOS, sign-in | real, release build                        |
-| Android's permissions, location service, network switch, process ends   | real, in the emulator                      |
-| Google Play services, which hand positions to the App                   | real; the version is in the receipt        |
-| Positions                                                               | set on the emulator, one place every 302 m |
-| Driver API                                                              | simulated by `local-service.mjs`           |
+| Part                                                                    | Here                                     |
+| ----------------------------------------------------------------------- | ---------------------------------------- |
+| Driver App, its Android project, queue of positions, saved SOS, sign-in | real, release build                      |
+| Android's permissions, location service, network switch, process ends   | real, in the emulator                    |
+| Google Play services, which hand positions to the App                   | real; the version is in the receipt      |
+| Positions                                                               | given to Google Play services, see below |
+| Driver API                                                              | simulated by `local-service.mjs`         |
 
 The App differs from the one in a store in five ways, which the receipt lists: signed with the public debug key,
 `x86_64` only, an APK instead of an App Bundle, the simulated API address, and no Firebase or Google Maps settings.
 There is no `expo prebuild`, EAS build or secret. The driver, the vehicle, the trip and the places are invented.
+
+### How the phone is moved
+
+The road has one place every 302 m. Maestro's `setLocation` puts Google Play services in their mock mode and gives them
+the place; they hand it to the App. So this shows what the App does with a position, not how a phone finds one.
+
+- The emulator's own GPS (`geo fix`) does not work here. The App asks for a balanced accuracy, and for that Google Play
+  services never turn to the GPS: in run 51752723210 none of 9 places arrived, and 3 of 3 did with Maestro. Android's own
+  test providers did not reach the App either.
+- The phone stays at least 32 seconds between two places. In the background the App keeps a position to itself that
+  comes less than 30 seconds after the last one it sent, and Google Play services hand it each place only once.
 
 ### Nothing leaves the runner
 
@@ -59,7 +70,7 @@ fails the receipt. The offline tests play one complete run and then change one t
 | `offline_in_background`         | No request gets out while offline; every position the phone kept arrives later, without opening the App                                           |
 | `response_lost`                 | The service takes a position, the answer is lost; the App sends the same `eventId` again after its own waiting time, and it counts once           |
 | `system_ended_offline`          | Android reports the end of the process; the positions are still on the phone after opening the App offline, and arrive once there is a network    |
-| `force_stopped`                 | Between the stop and the next opening there is no request and no position; what was waiting before arrives afterwards                             |
+| `force_stopped`                 | Between the stop and the next opening there is no request and no position of the App; what was waiting before arrives afterwards                  |
 | `sos_offline`                   | The screen says `尚未送達` before and after the process ended; the first answer is lost; one case is opened, and then the screen shows its number |
 
 For the whole run: every number the App gave a position arrived exactly once, and the App gave up on none.
@@ -76,8 +87,10 @@ recording time as the driver's position whatever arrives later. The receipt coun
 - **By the system.** `am kill` leaves an App alone that has a location service, so the process gets the signal Android
   itself uses when memory runs out (`SIGKILL`), and Android's own log must report that this process died.
 - **By force** (`am force-stop`, the button in Android's settings). Android then runs nothing of the App until the
-  driver opens it. The receipt says so and claims no position for that time. On opening, the App may use a position
-  Android still knows, if it is under 15 seconds old.
+  driver opens it. The receipt says so and claims no position for that time. Android itself may still know where the
+  phone was last, and the App sends that one place on opening, with its real time. In run 51752723210 it was 7 minutes
+  old and older than the installation. The receipt then says `sentAndroidsLastKnownPlaceOnOpening`. A second time, or
+  any other place from while the App was stopped, fails the scenario.
 
 ### Observations, not pass conditions
 

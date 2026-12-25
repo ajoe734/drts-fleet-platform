@@ -1,8 +1,8 @@
 # What the driver sees and taps, one STEP per run.
 #
 # run-emulator.sh passes STEP, SHOT (the screenshot's name) and CONTROL. It also
-# does everything outside the screen: it opens the App and its links, moves the
-# emulator, switches the network and ends the App.
+# does everything outside the screen, except for moving the phone: it opens the App
+# and its links, switches the network and ends the App.
 #
 # `/mark/<name>` writes into the same log as the App's requests, so
 # local-service.mjs can compare what was shown with what was sent. Each mark comes
@@ -13,6 +13,18 @@
 appId: com.cctechsupport.drts.driver
 name: driver-native-android-lifecycle
 ---
+# --- The phone comes to a place --------------------------------------------------
+# Google Play services stay in their mock mode until this run of Maestro ends, so
+# it waits for the position to arrive. Without a network it never does.
+- runFlow:
+    when:
+      true: ${STEP == 'place'}
+    commands:
+      - setLocation:
+          latitude: ${LAT}
+          longitude: ${LNG}
+      - evalScript: ${http.get(CONTROL + '/wait/position_from_here?seconds=8')}
+
 # --- Nobody is signed in yet ---------------------------------------------------
 - runFlow:
     when:
