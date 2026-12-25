@@ -28,7 +28,12 @@ export const RTP_SOURCE_BY_DIRECTION = Object.freeze({
 });
 
 const JITTER_TOLERANCE_MS = 1e-9;
-const MIN_EFFECTIVE_JITTER_MS = JITTER_TOLERANCE_MS;
+// Real arrivals always vary. Fewer packets than this do not show by how much.
+const NATURAL_JITTER_SAMPLES = 100;
+// Above four times what 99% of the packets before the trigger did, and more
+// packets than one stall of the sender or of the capture makes late.
+const NATURAL_JITTER_FACTOR = 4;
+const MIN_LATE_PACKETS = 5;
 // A capture clock may differ from the scheduled event by a small arrival
 // offset; equality of floating point offsets is not a clock attestation.
 const EVENT_CLOCK_TOLERANCE_MS = 4;
@@ -291,6 +296,58 @@ function extractUniqueTrackEntries(packets) {
     uniqueEntries.push(entry);
   }
   return { uniqueEntries, firstArrivalBySeq };
+}
+
+/**
+ * The time of a sequence number on the sender's own clock. Asterisk sends
+ * nothing while it has no audio, and goes on with the next sequence number. The
+ * analyzer has already checked those pauses against timestamps and arrivals.
+ */
+function mediaClock({ senderPauses }, { packetizationMs, sampleRateHz }) {
+  const runs = [{ from: -Infinity, skippedMs: 0 }];
+  for (const { sequence, samples } of senderPauses)
+    runs.push({
+      from: sequence,
+      skippedMs: runs.at(-1).skippedMs + (samples * 1000) / sampleRateHz,
+    });
+  const at = (seq) =>
+    seq * packetizationMs + runs.findLast(({ from }) => from <= seq).skippedMs;
+  return {
+    at,
+    /** The sequence number that is due closest to `mediaMs`. */
+    nearest(mediaMs) {
+      const due = runs.map(({ from, skippedMs }, index) =>
+        Math.min(
+          Math.max(Math.round((mediaMs - skippedMs) / packetizationMs), from),
+          (runs[index + 1]?.from ?? Infinity) - 1,
+        ),
+      );
+      return due.reduce((best, seq) =>
+        Math.abs(at(seq) - mediaMs) < Math.abs(at(best) - mediaMs) ? seq : best,
+      );
+    },
+  };
+}
+
+/**
+ * How much the arrivals varied before the trigger. 0 if they kept to the RTP
+ * clock exactly, as made-up packets do. Null if there are too few to tell.
+ */
+function naturalJitterMs(entries, clock) {
+  const steps = entries
+    .slice(1)
+    .map((entry, index) =>
+      Math.abs(
+        entry.arrivalMs -
+          entries[index].arrivalMs -
+          (clock.at(entry.seq) - clock.at(entries[index].seq)),
+      ),
+    )
+    .sort((a, b) => a - b);
+  const share = (part) => steps[Math.floor((steps.length - 1) * part)];
+  // In less than 0.4 s any change counts. Real packets then have no recovery.
+  if (steps.length < 20 || share(0.5) <= JITTER_TOLERANCE_MS) return 0;
+  return steps.length < NATURAL_JITTER_SAMPLES ? null : share(0.99);
 }
 
 function resolveTriggerSequence(rawSequence, minSequence, maxSequence) {
@@ -593,12 +650,17 @@ export function assessRtpFaultMedia({
       return fail("fault", "unverified_rtp_fault");
   }
 
-  const offsetOf = (entry) =>
-    entry.arrivalMs - entry.seq * profile.packetizationMs;
+  const clock = mediaClock(fullTrack.analysis, profile);
+  const offsetOf = (entry) => entry.arrivalMs - clock.at(entry.seq);
   const transitDiffMs = (a, b) =>
-    Math.abs(
-      a.arrivalMs - b.arrivalMs - (a.seq - b.seq) * profile.packetizationMs,
-    );
+    Math.abs(a.arrivalMs - b.arrivalMs - (clock.at(a.seq) - clock.at(b.seq)));
+  const natural = naturalJitterMs(preEntries, clock);
+  const minJitterMs = Math.max(
+    JITTER_TOLERANCE_MS,
+    (natural ?? 0) * NATURAL_JITTER_FACTOR,
+  );
+  if (trigger.kind === "rtp_jitter" && natural === null)
+    return fail("fault", "missing_pre_trigger_window");
   const findMajorityOffset = (entries) => {
     // One sample cannot corroborate a baseline: a later sustained jitter
     // step can coincidentally match its offset while still being impairment.
@@ -607,9 +669,7 @@ export function assessRtpFaultMedia({
       const candidateOffset = offsetOf(candidate);
       let count = 0;
       for (const entry of entries) {
-        if (
-          Math.abs(offsetOf(entry) - candidateOffset) <= MIN_EFFECTIVE_JITTER_MS
-        ) {
+        if (Math.abs(offsetOf(entry) - candidateOffset) <= minJitterMs) {
           count += 1;
         }
       }
@@ -633,8 +693,7 @@ export function assessRtpFaultMedia({
   // each proposed clock before accepting a second witness.
   const inCandidateWindow = (entry, origin) =>
     entry.arrivalMs <= faultWindowEndMs &&
-    origin + entry.seq * profile.packetizationMs <=
-      faultWindowEndMs + JITTER_TOLERANCE_MS;
+    origin + clock.at(entry.seq) <= faultWindowEndMs + JITTER_TOLERANCE_MS;
   if (
     !entriesThroughFaultWindow.some(
       (entry) => entry.arrivalMs >= activeWindowStartMs,
@@ -649,19 +708,16 @@ export function assessRtpFaultMedia({
   // Pinning constrains this inference, but never exempts it from verification.
   const clockCandidates = new Set();
   for (const pre of preEntries) {
-    const candidateSeq =
-      pre.seq +
-      Math.round(
-        (trigger.triggeredAtMs - pre.arrivalMs) / profile.packetizationMs,
-      );
+    const candidateSeq = clock.nearest(
+      clock.at(pre.seq) + trigger.triggeredAtMs - pre.arrivalMs,
+    );
     if (
       candidateSeq <= pre.seq ||
       candidateSeq < minSeq ||
       candidateSeq > maxSeq
     )
       continue;
-    const origin =
-      trigger.triggeredAtMs - candidateSeq * profile.packetizationMs;
+    const origin = trigger.triggeredAtMs - clock.at(candidateSeq);
     if (Math.abs(offsetOf(pre) - origin) > EVENT_CLOCK_TOLERANCE_MS) continue;
     if (
       entriesThroughFaultWindow.some(
@@ -680,9 +736,8 @@ export function assessRtpFaultMedia({
     eventEntries.some((entry) => entry.seq > verifiedEventSeq)
   )
     return fail("fault", "unverified_rtp_fault");
-  const nominalOrigin =
-    trigger.triggeredAtMs - verifiedEventSeq * profile.packetizationMs;
-  const nominalMs = (seq) => nominalOrigin + seq * profile.packetizationMs;
+  const nominalOrigin = trigger.triggeredAtMs - clock.at(verifiedEventSeq);
+  const nominalMs = (seq) => nominalOrigin + clock.at(seq);
   // A packet is available by a window cutoff only when both the capture
   // arrival and the independently verified RTP media clock are in that window.
   // Use the same upper bound for fault attribution and recovery audio: an
@@ -704,7 +759,9 @@ export function assessRtpFaultMedia({
     preActiveEntries.some((entry) => entry.seq < verifiedEventSeq)
   )
     baselineAnchors.push(eventPacket);
-  const verifiedPreBaseline = findMajorityOffset(baselineAnchors);
+  const verifiedPreBaseline = natural
+    ? medianNumber(preActiveEntries.map(offsetOf))
+    : findMajorityOffset(baselineAnchors);
 
   const activeEntries = [];
   for (const entry of uniqueEntries) {
@@ -729,9 +786,16 @@ export function assessRtpFaultMedia({
   for (const entry of otherPreActiveEntries) {
     if (entry.seq > otherMaxPreActiveSeq) otherMaxPreActiveSeq = entry.seq;
   }
-  const otherPreOrigin = medianNumber(otherPreActiveEntries.map(offsetOf));
-  const otherNominalMs = (entry) =>
-    otherPreOrigin + entry.seq * profile.packetizationMs;
+  const otherClock = mediaClock(
+    verified.bidirectional.tracks[otherDirection].analysis,
+    profile,
+  );
+  const otherPreOrigin = medianNumber(
+    otherPreActiveEntries.map(
+      (entry) => entry.arrivalMs - otherClock.at(entry.seq),
+    ),
+  );
+  const otherNominalMs = (entry) => otherPreOrigin + otherClock.at(entry.seq);
   const isOtherInClosedWindow = (entry, startMs, endMs, minExclusiveSeq) => {
     if (
       entry.arrivalMs < startMs ||
@@ -803,27 +867,26 @@ export function assessRtpFaultMedia({
   const activeJitterMs = activeAnalysis.jitterMs;
   let lastActiveJitterIndex = -1;
   for (let i = 1; i < activeEntries.length; i += 1) {
-    if (
-      transitDiffMs(activeEntries[i], activeEntries[i - 1]) >
-      MIN_EFFECTIVE_JITTER_MS
-    ) {
+    if (transitDiffMs(activeEntries[i], activeEntries[i - 1]) > minJitterMs) {
       lastActiveJitterIndex = i;
     }
   }
+  const latePackets = activeEntries.filter(
+    (entry) => Math.abs(offsetOf(entry) - verifiedPreBaseline) > minJitterMs,
+  );
   let lastActiveJitterEntry = null;
   if (lastActiveJitterIndex !== -1) {
     const k = lastActiveJitterIndex;
     const curr = activeEntries[k];
     const prev = activeEntries[k - 1];
-    const sameOffset = (a, b) => transitDiffMs(a, b) <= MIN_EFFECTIVE_JITTER_MS;
+    const sameOffset = (a, b) => transitDiffMs(a, b) <= minJitterMs;
     const prevWasSteadyInActive =
       k >= 2 && sameOffset(prev, activeEntries[k - 2]);
     const returnedToBaseline =
       !prevWasSteadyInActive &&
       verifiedPreBaseline !== null &&
-      Math.abs(offsetOf(curr) - verifiedPreBaseline) <=
-        MIN_EFFECTIVE_JITTER_MS &&
-      Math.abs(offsetOf(prev) - verifiedPreBaseline) > MIN_EFFECTIVE_JITTER_MS;
+      Math.abs(offsetOf(curr) - verifiedPreBaseline) <= minJitterMs &&
+      Math.abs(offsetOf(prev) - verifiedPreBaseline) > minJitterMs;
     lastActiveJitterEntry = returnedToBaseline ? prev : curr;
   }
 
@@ -857,15 +920,16 @@ export function assessRtpFaultMedia({
   } else if (trigger.kind === "rtp_jitter") {
     if (
       !(
-        activeJitterMs > MIN_EFFECTIVE_JITTER_MS &&
-        lastActiveJitterEntry !== null
+        activeJitterMs > JITTER_TOLERANCE_MS &&
+        lastActiveJitterEntry !== null &&
+        (!natural || latePackets.length >= MIN_LATE_PACKETS)
       )
     )
       return fail("fault", "unverified_rtp_fault");
     if (
       Object.hasOwn(fault, "jitterMs") &&
       (!Number.isFinite(fault.jitterMs) ||
-        fault.jitterMs <= MIN_EFFECTIVE_JITTER_MS ||
+        fault.jitterMs <= JITTER_TOLERANCE_MS ||
         Math.abs(fault.jitterMs - activeJitterMs) > JITTER_TOLERANCE_MS)
     )
       return fail("fault", "self_reported_metric_mismatch");

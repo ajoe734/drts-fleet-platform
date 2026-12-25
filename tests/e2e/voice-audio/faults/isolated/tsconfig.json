@@ -1,0 +1,9 @@
+{
+  "extends": "../../../../../apps/api/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@drts/contracts": ["packages/contracts/dist/index.js"],
+      "@drts/control-plane-auth": ["packages/control-plane-auth/dist/index.js"]
+    }
+  }
+}
