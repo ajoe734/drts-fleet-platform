@@ -10723,4 +10723,108 @@ describe("DEV-FIX-2F622F45761AA8DE: confirmation window alignment for ordinary_t
       await service.onModuleDestroy();
     }
   });
+
+  it("drains pendingWorkflowWrites in prepareOrderAction before reloading an order after resolveExceptionHold", async () => {
+    const baseNow = new Date("2026-12-26T08:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(baseNow);
+
+    const { service } = createOwnedMobilityService({ candidates: [] });
+    const order = makeScheduledOrderFixture({
+      orderId: "ord-prepare-drain-race",
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+    });
+    (service as unknown as { orders: OwnedOrderRecord[] }).orders = [order];
+
+    try {
+      await service.dispatchOrder(order.orderId, { mode: "auto" });
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "exception_hold",
+        reservationHoldStatus: "exception_hold",
+      });
+
+      let persistedOrder: OwnedOrderRecord = structuredClone(
+        service.getOrder(order.orderId)!,
+      );
+      let releasePersist!: () => void;
+      let loadCalledBeforePersistSettled = false;
+      let persistSettled = false;
+      const persistStarted = new Promise<void>((resolveStarted) => {
+        const mockRepo = {
+          isEnabled: () => true,
+          persistChanges: (changes: { orders?: readonly OwnedOrderRecord[] }) => {
+            resolveStarted();
+            return new Promise<void>((resolvePersist) => {
+              releasePersist = () => {
+                if (changes.orders?.[0]) {
+                  persistedOrder = structuredClone(changes.orders[0]);
+                }
+                persistSettled = true;
+                resolvePersist();
+              };
+            });
+          },
+          reportPersistenceFailure: vi.fn(),
+          loadOrderActionContext: vi.fn(async () => {
+            if (!persistSettled) {
+              loadCalledBeforePersistSettled = true;
+            }
+            return {
+              orders: [structuredClone(persistedOrder)],
+              dispatchJobs: [],
+              dispatchAttempts: [],
+              dispatchAssignments: [],
+              driverTasks: [],
+              dispatchTraceLogs: [],
+              passengerDisclosureSnapshots: [],
+            };
+          }),
+        };
+        (
+          service as unknown as { ownedMobilityRepository: unknown }
+        ).ownedMobilityRepository = mockRepo;
+      });
+
+      service.resolveExceptionHold(
+        order.orderId,
+        {
+          resolution: "release_to_dispatch",
+          operatorId: "ops-1",
+          reason: "manual supply ready",
+          traceId: "trace-drain-race",
+        },
+        {
+          authMode: "bootstrap_headers",
+          actorType: "ops_user",
+          actorId: "ops-1",
+          realm: "ops",
+          tenantId: null,
+          roleFamilies: ["ops"],
+          roles: ["ops_dispatcher"],
+          scopes: [],
+          requestId: "req-drain-race",
+        },
+      );
+
+      await persistStarted;
+      const prepPromise = service.prepareOrderAction({
+        orderId: order.orderId,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(loadCalledBeforePersistSettled).toBe(false);
+
+      releasePersist();
+      await prepPromise;
+
+      expect(loadCalledBeforePersistSettled).toBe(false);
+      expect(service.getOrder(order.orderId)).toMatchObject({
+        status: "ready_for_dispatch",
+        reservationHoldStatus: "requested",
+      });
+    } finally {
+      await service.onModuleDestroy();
+    }
+  });
 });

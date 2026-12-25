@@ -3165,6 +3165,7 @@ export class OwnedMobilityService
     options: { preparedServiceBuckets?: Set<string> } = {},
   ) {
     if (!this.ownedMobilityRepository?.isEnabled()) return;
+    await Promise.all([...this.pendingWorkflowWrites]);
     const context =
       await this.ownedMobilityRepository.loadOrderActionContext(key);
     if (!context) {
