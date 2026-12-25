@@ -61,7 +61,7 @@ describe("SR-ACCEPT-001-DEV-8 P04 milestone coverage", () => {
     },
   );
 
-  it("cannot reuse a child's receipt for the blocked parent", () => {
+  it("cannot reuse a child's receipt for the full decommission parent", () => {
     const child = row.milestones.find((entry) => entry.includes("PR #4259"))!;
     const milestones = row.milestones.map((entry) =>
       entry.startsWith("完整退役 ")
@@ -69,8 +69,30 @@ describe("SR-ACCEPT-001-DEV-8 P04 milestone coverage", () => {
         : entry,
     );
     expect(reconcileRetirementMilestones({ ...row, milestones })).toContain(
-      "P04:candidate",
+      "PR #4279",
     );
+
+    const blockedSnapshot = retirementMilestones.map((entry) =>
+      entry.id === retirement
+        ? {
+            label: "完整退役",
+            id: retirement,
+            status: "blocked" as const,
+            candidate_sha: null,
+          }
+        : entry,
+    );
+    const blockedSources = row.sources.map((entry) =>
+      entry.startsWith("完整退役 ")
+        ? `完整退役 ${retirement}（blocked）`
+        : entry,
+    );
+    expect(
+      reconcileRetirementMilestones(
+        { ...row, sources: blockedSources, milestones },
+        blockedSnapshot,
+      ),
+    ).toContain("P04:candidate");
   });
 
   it("rejects a duplicated receipt replacing another task without changing the count", () => {
