@@ -5,7 +5,10 @@ import { readFileSync } from "node:fs";
 import { decodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import { readCall, readUdpDatagrams } from "../../rtp/pbx-capture.mjs";
+import { observeCallerSpeech } from "../fault-conversation-media.mjs";
+
 import { RTP_SOURCE_BY_DIRECTION } from "../fault-media-evidence.mjs";
+import { canonical } from "./provider-peer.mjs";
 
 const FRAME_MS = 20;
 const FILE_HEADER = 24;
@@ -27,19 +30,43 @@ export function wholeRecords(bytes) {
   return bytes.subarray(0, end);
 }
 
-/** What the caller has sent up to now, and the PBX port it goes to. */
-export function callerRtp(path) {
-  const sent = readUdpDatagrams(wholeRecords(readFileSync(path))).filter(
-    ({ from }) => from === UA_RTP_PORT,
-  );
-  return {
-    port: sent.at(-1)?.to,
-    packets: sent.map(({ atUs, payload }) => ({
+/** One side of the caller's RTP up to now. `side` is `from` or `to` the UA. */
+const rtpUpToNow = (path, side) =>
+  readUdpDatagrams(wholeRecords(readFileSync(path)))
+    .filter((datagram) => datagram[side] === UA_RTP_PORT)
+    .map(({ atUs, payload, to }) => ({
       ...decodeRtpPacket(payload),
       arrivalMs: atUs / 1000,
-    })),
-  };
+      to,
+    }));
+
+/** What the caller has sent up to now, and the PBX port it goes to. */
+export function callerRtp(path) {
+  const packets = rtpUpToNow(path, "from");
+  return { port: packets.at(-1)?.to, packets };
 }
+
+/**
+ * What the model said, in order. Only the provider's own response gives a
+ * playback its identity, and each response has audio of its own.
+ */
+export const playbacksOf = (notes, hashId) =>
+  notes
+    .filter(({ type }) => type === "spoke")
+    .map(({ prompt, nth, responseId, audio }, at) => ({
+      prompt,
+      nth,
+      playbackIdHash: hashId("playback", responseId),
+      playbackGeneration: at + 1,
+      frames: audio.length / 160,
+      audio: canonical(audio),
+    }));
+
+const isOf = ({ audio }, { payload }) => audio.includes(canonical(payload));
+
+/** The packets of one playback that were sent to the caller up to now. */
+export const heardUpToNow = (path, playback) =>
+  rtpUpToNow(path, "to").filter((packet) => isOf(playback, packet));
 
 /**
  * The newest packet that came when its predecessors make it due. Another one
@@ -82,6 +109,35 @@ export function mediaCapture(pcap, scope) {
       source: RTP_SOURCE_BY_DIRECTION[direction],
       ...scope,
     })),
+  };
+}
+
+/**
+ * The finished call from the end of the playback before `since`, in the form
+ * that the judge of an interruption or echo reads: with the response that each
+ * packet is part of, and with what the Worker's detectors make of the caller.
+ */
+export function conversationCapture(pcap, scope, playbacks, since) {
+  const { callIdHash } = scope;
+  const { packets } = mediaCapture(pcap, scope);
+  const attributed = packets.map((packet) => {
+    const whole = { ...packet, arrivalMs: Math.floor(packet.arrivalMs) };
+    if (packet.direction === "caller") return whole;
+    const playback = playbacks.find((known) => isOf(known, packet));
+    const { playbackIdHash, playbackGeneration } = playback ?? {};
+    return {
+      ...whole,
+      attribution: playback
+        ? { callIdHash, playbackIdHash, playbackGeneration }
+        : null,
+    };
+  });
+  const start = attributed.findLastIndex(
+    ({ attribution }) => attribution?.playbackGeneration < since,
+  );
+  return {
+    ...scope,
+    packets: observeCallerSpeech(attributed.slice(start + 1)),
   };
 }
 

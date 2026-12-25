@@ -12,6 +12,7 @@ import {
 import { createFaultBoundaries } from "../fault-boundaries.mjs";
 import { FAULT_KINDS, scheduleFaults } from "../fault-policy.mjs";
 import { createRtpFaultControls } from "../fault-rtp-controls.mjs";
+import { scenarioFaultEvents } from "../fault-scenario-source.mjs";
 import { createWorkerFaultControls } from "../fault-worker-controls.mjs";
 import {
   bookingAuthority,
@@ -24,8 +25,11 @@ import {
 import {
   assessCallerAudio,
   callerRtp,
+  conversationCapture,
+  heardUpToNow,
   mediaCapture,
   packetOnTime,
+  playbacksOf,
 } from "./media.mjs";
 import { API, ENDPOINT, PRINCIPAL, exited, text } from "./stack.mjs";
 
@@ -48,9 +52,9 @@ const EFFECTS = {
   jobs: 0,
   handoffs: 0,
 };
-const notUsed = (name) => () => {
-  throw new FaultExecutionCancelled(`${name}_not_in_this_case`);
-};
+
+/** 500 ms of a response are heard before something may follow from it. */
+const HEARD_FRAMES = 25;
 
 /** Resolves with the first value of `test`, or rejects when `signal` ends. */
 async function observe(signal, test) {
@@ -72,12 +76,13 @@ export function createCases(run) {
     db.readCall(databaseRun, ENDPOINT, call.channelId());
 
   // ---- The booking ---------------------------------------------------------------
-  async function untilAnswerIsOpen(call) {
+  async function untilAnswerIsOpen(call, whileAsking) {
     await call.until("the provider session", () =>
       call.duplex.find(({ kind }) => kind === "session_ready"),
     );
     call.effectsBefore = await db.countEffects(databaseRun);
     call.play(script.request);
+    await whileAsking?.();
     await call.until(
       "the readback was heard and armed",
       () =>
@@ -198,9 +203,26 @@ export function createCases(run) {
       stopTimeoutMs: 20_000,
     });
     call.currentWorker = workers.current;
-    const unused = (names) =>
-      Object.fromEntries(names.map((name) => [name, notUsed(name)]));
-    const media = { transcoded_sha256: run.interruptionSha256 };
+    // The caller has to hear something before speaking over it, and a line can
+    // only return what it was sent.
+    const plays = (clip) => ({
+      media: { transcoded_sha256: run.sha256(clip) },
+      async play(_trigger, { signal }) {
+        await observe(
+          signal,
+          () => heardUpToNow(call.pcapPath, call.answer).length >= HEARD_FRAMES,
+        );
+        call.play(clip);
+      },
+      async started(_trigger, { signal }) {
+        const earlier = call.ua.length;
+        const { sha256, startedAtMs } = await observe(signal, () =>
+          call.ua.slice(earlier).find(({ type }) => type === "played"),
+        );
+        return { callIdHash: call.callIdHash, sha256, atMs: startedAtMs };
+      },
+    });
+
     const controls = {
       connection: () => connection(call),
       hangup: {
@@ -210,8 +232,8 @@ export function createCases(run) {
           return { callIdHash: call.callIdHash, atMs };
         },
       },
-      barge_in: { media, ...unused(["play", "started"]) },
-      echo: { media, ...unused(["play", "started"]) },
+      barge_in: plays(script.interruption),
+      echo: plays("echo_other"),
       ...createRtpFaultControls({
         clock,
         run: (file, args) => text(file, args),
@@ -252,18 +274,20 @@ export function createCases(run) {
   }
 
   // ---- One tool fault ----------------------------------------------------------------
+  const planOf = (call, kind, atMs, authority) => ({
+    seed: `${run.seed}:${kind}`,
+    faults: [kind],
+    startedAtMs: call.startedAtMs,
+    handoff: null,
+    ...LIMITS,
+    triggerTimeoutMs: atMs - call.startedAtMs + 1000,
+    ...authority,
+  });
+
   /** Schedules the fault from what was observed and hands it to its boundary. */
-  function execute(call, kind, plan, event, observed) {
+  function execute(call, kind, authority, event, observed) {
     const [trigger] = scheduleFaults(
-      {
-        seed: `${run.seed}:${kind}`,
-        faults: [kind],
-        startedAtMs: call.startedAtMs,
-        handoff: null,
-        ...LIMITS,
-        triggerTimeoutMs: event.atMs - call.startedAtMs + 1000,
-        ...plan,
-      },
+      planOf(call, kind, event.atMs, authority),
       [event],
       clock.now(),
     );
@@ -343,6 +367,52 @@ export function createCases(run) {
       observed,
     );
     call.stream = stream;
+  }
+
+  /** A fault of what the caller hears, from the start of a response onwards. */
+  async function injectIntoAnswer(call, kind, observed) {
+    call.answer = await hears(call, "other", 1);
+    const { playbackIdHash, playbackGeneration, startedAtMs } = call.answer;
+    const { callIdHash, sessionIdHash, generation, operationRef } =
+      call.authority;
+    call.scope = {
+      callIdHash,
+      sessionIdHash,
+      generation,
+      channelIdHash: channelHash(call),
+    };
+    const authority = { ...call.scope, operationRef };
+    const atMs = clock.now();
+    const { events, refused } = scenarioFaultEvents(
+      planOf(call, kind, startedAtMs, authority),
+      {
+        playbacks: [
+          {
+            receivedAtMs: atMs,
+            playback: {
+              phase: "playing",
+              atMs,
+              startedAtMs,
+              playbackIdHash,
+              playbackGeneration,
+              callIdHash,
+              sessionIdHash,
+            },
+          },
+        ],
+        connections: [
+          {
+            ...call.scope,
+            atMs: generationOf(call, openDialogue(call)).atMs,
+          },
+        ],
+      },
+      atMs,
+    );
+    if (events.length !== 1)
+      throw new Error(`No trigger: ${refused[0]?.reason}`);
+    execute(call, kind, authority, events[0], observed);
+    return injected(call);
   }
 
   /**
@@ -513,12 +583,37 @@ export function createCases(run) {
     call.until("the confirming call got its result", () =>
       told(call, "respond_to_confirmation"),
     );
-  const begin = async (call) => {
+  const begin = async (call, whileAsking) => {
     call.startedAtMs = clock.now();
     call.boundaries = boundariesOf(call);
-    await untilAnswerIsOpen(call);
+    await untilAnswerIsOpen(call, whileAsking);
     call.play(script.consent);
   };
+  const injected = async (call) => {
+    const { outcome, reason } = await call.attempt.promise;
+    if (outcome?.status !== "succeeded")
+      throw new Error(`Not injected: ${reason}`);
+    return outcome;
+  };
+
+  /** Waits until the caller has heard so much of a response of the model. */
+  const hears = (call, prompt, nth, frames = 1) =>
+    call.until(
+      `the caller hears "${prompt}" ${nth}`,
+      () => {
+        const playback = playbacksOf(call.peer, hashId).find(
+          (said) => said.prompt === prompt && said.nth === nth,
+        );
+        const heard = playback ? heardUpToNow(call.pcapPath, playback) : [];
+        return (
+          heard.length >= frames && {
+            ...playback,
+            startedAtMs: Math.floor(heard[0].arrivalMs),
+          }
+        );
+      },
+      60_000,
+    );
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   /** Takes the call to its booking and injects the fault that follows it. */
@@ -530,9 +625,7 @@ export function createCases(run) {
       await answered(call);
       await inject(call, kind);
     }
-    const { outcome, reason } = await call.attempt.promise;
-    if (outcome?.status !== "succeeded")
-      throw new Error(`Not injected: ${reason}`);
+    const outcome = await injected(call);
     call.observed.fault = {
       ...call.authority,
       type,
@@ -545,8 +638,11 @@ export function createCases(run) {
     return outcome;
   }
 
-  /** The caller speaks, and the model's side is seen to hear it. */
-  async function speaks(call) {
+  /**
+   * The caller speaks, and the model's side is seen to hear it.
+   * @param say Starts the clip, unless a boundary does.
+   */
+  async function speaks(call, say = () => call.play(script.interruption)) {
     const { interruption } = script;
     const heard = () =>
       call.peer.filter(
@@ -554,7 +650,7 @@ export function createCases(run) {
       );
     const before = heard().length;
     const played = call.ua.filter(({ type }) => type === "played").length;
-    call.play(interruption);
+    await say();
     const note = await call.until(
       "the model heard the caller",
       () => heard()[before],
@@ -575,15 +671,10 @@ export function createCases(run) {
       );
       await injectRtp(call, kind);
       const during = await speaks(call);
-      const { outcome, reason } = await call.attempt.promise;
-      if (outcome?.status !== "succeeded")
-        throw new Error(`Not injected: ${reason}`);
-      const at = {
-        ...call.scope,
-        ...call.stream,
-        triggerId: call.trigger.triggerId,
-      };
-      call.observed.fault = { ...at, type, atMs: outcome.atMs };
+      const { atMs } = await injected(call);
+      const { triggerId } = call.trigger;
+      const at = { ...call.scope, ...call.stream, triggerId };
+      call.observed.fault = { ...at, type, atMs };
       await call.until("the model answers", () =>
         call.peer.find(
           ({ type: seen, prompt }) => seen === "spoke" && prompt === "other",
@@ -591,44 +682,167 @@ export function createCases(run) {
       );
       await pause(700); // The answer is on its way to the caller.
       const after = await speaks(call);
-      call.resent = await resend(call);
-      const { booking } = await readBooking(call);
-      const { wrote, ...commands } = await readCommands(call);
-      call.wrote = wrote;
-      call.observed.recovery = {
-        ...at,
-        type: "audio_resumed",
-        booking,
-        ...commands,
-        handoff: null,
-        atMs: after.heardAtMs,
-      };
+      await resumed(call, { ...at, atMs: after.heardAtMs });
       call.speech = { during, after };
     },
     measure(call) {
-      const { observed, scope, speech, stream } = call;
+      const { observed, scope, stream } = call;
+      const { channelIdHash } = stream;
       observed.mediaCapture = mediaCapture(call.pcap, {
         ...scope,
-        channelIdHash: stream.channelIdHash,
+        channelIdHash,
       });
-      const audio = (sinceMs, untilMs) =>
-        assessCallerAudio(observed.mediaCapture, {
-          sinceMs,
-          untilMs,
-          clipId: script.interruption,
-          recognise: run.recognise,
-        });
-      const { echoAssessment, ...resumed } = audio(
-        speech.after.startedAtMs,
-        speech.after.heardAtMs,
-      );
-      Object.assign(observed.recovery, { echoAssessment });
-      call.measured = {
-        during: audio(speech.during.startedAtMs, speech.during.heardAtMs),
-        resumed: { ...resumed, echoAssessment },
-      };
+      call.measured = heardSpeech(call);
     },
   });
+
+  /** Reads the booking back once the caller and the model talk again. */
+  async function resumed(call, at) {
+    call.resent = await resend(call);
+    const { booking } = await readBooking(call);
+    const { wrote, ...commands } = await readCommands(call);
+    call.wrote = wrote;
+    call.observed.recovery = {
+      ...at,
+      type: "audio_resumed",
+      booking,
+      ...commands,
+      handoff: null,
+    };
+  }
+
+  /** Whose audio it was each time the caller spoke, from the packets alone. */
+  function heardSpeech({ observed, speech }) {
+    const measured = Object.fromEntries(
+      Object.entries(speech).map(([when, { startedAtMs, heardAtMs }]) => [
+        when,
+        assessCallerAudio(observed.mediaCapture, {
+          sinceMs: startedAtMs,
+          untilMs: heardAtMs,
+          clipId: script.interruption,
+          recognise: run.recognise,
+        }),
+      ]),
+    );
+    observed.recovery.echoAssessment = measured.after.echoAssessment;
+    return measured;
+  }
+
+  /** Of the triggered response, what the caller got to hear. */
+  function cutOff(call) {
+    const { answer, observed } = call;
+    const heard = observed.mediaCapture.packets.filter(
+      ({ attribution }) =>
+        attribution?.playbackIdHash === answer.playbackIdHash,
+    );
+    return {
+      framesHeard: heard.length,
+      framesSaid: answer.frames,
+      lastFrameAtMs: heard.at(-1).arrivalMs,
+    };
+  }
+  const answerCapture = (call) =>
+    conversationCapture(
+      call.pcap,
+      call.scope,
+      playbacksOf(call.peer, hashId),
+      call.trigger.playbackGeneration,
+    );
+  const recoveredIn = ({ playbackIdHash, playbackGeneration }) => ({
+    playbackIdHash,
+    playbackGeneration,
+  });
+
+  /** The caller speaks while the model does. The model stops and answers. */
+  const bargeIn = {
+    async active(call) {
+      await begin(call);
+      await answered(call);
+      const { observed } = await readBefore(call);
+      await speaks(call);
+      const after = await speaks(call, () =>
+        injectIntoAnswer(call, "barge_in", observed),
+      );
+      const next = await hears(call, "other", 2, HEARD_FRAMES);
+      const { triggerId } = call.trigger;
+      const at = { ...call.scope, triggerId };
+      await resumed(call, { ...at, ...recoveredIn(next), atMs: clock.now() });
+      call.speech = { after };
+      observed.fault = { ...at, type: "barge_in" };
+    },
+    measure(call) {
+      const { observed, speech } = call;
+      observed.mediaCapture = answerCapture(call);
+      const cut = cutOff(call);
+      Object.assign(observed.fault, {
+        // One packet later at the latest, the caller hears that it stopped.
+        atMs: cut.lastFrameAtMs + 20,
+        assistantPlaying: cut.lastFrameAtMs >= speech.after.startedAtMs,
+        outputCleared: cut.framesHeard < cut.framesSaid,
+      });
+      call.measured = {
+        ...heardSpeech(call),
+        ...cut,
+        stoppedAfterMs: cut.lastFrameAtMs - speech.after.startedAtMs,
+      };
+    },
+  };
+
+  /**
+   * The caller's line returns what it was sent: once during the question, where
+   * it must not count as an answer, and once during an answer of the model.
+   */
+  const echo = {
+    async active(call) {
+      await begin(call, async () => {
+        await hears(call, "readback", 1, HEARD_FRAMES);
+        call.play("echo_readback");
+      });
+      const judgedBefore = call.peer.filter(({ type }) => type === "judged");
+      await answered(call);
+      const { observed } = await readBefore(call);
+      await speaks(call);
+      const { atMs } = await injectIntoAnswer(call, "echo", observed);
+      await call.until("the model made nothing of the echo", () =>
+        call.peer.find(
+          (note) =>
+            note.type === "heard" && note.atMs > atMs && note.clip === null,
+        ),
+      );
+      const during = await speaks(call);
+      const next = await hears(call, "other", 2, HEARD_FRAMES);
+      const after = await speaks(call);
+      const { triggerId } = call.trigger;
+      const at = { ...call.scope, triggerId };
+      await resumed(call, {
+        ...at,
+        ...recoveredIn(next),
+        atMs: after.heardAtMs,
+      });
+      call.speech = { during, after };
+      call.judgedDuringQuestion = judgedBefore.length;
+      observed.fault = { ...at, type: "echo_observed" };
+    },
+    measure(call) {
+      const { observed } = call;
+      observed.mediaCapture = answerCapture(call);
+      const echoes = observed.mediaCapture.packets.filter(
+        ({ speech }) => speech?.likelyEcho,
+      );
+      observed.fault.atMs = echoes.at(-1)?.arrivalMs;
+      const [question] = playbacksOf(call.peer, hashId);
+      call.measured = {
+        ...heardSpeech(call),
+        ...cutOff(call),
+        echoFrames: echoes.length,
+        question: {
+          framesHeard: heardUpToNow(call.pcapPath, question).length,
+          framesSaid: question.frames,
+          answersTaken: call.judgedDuringQuestion,
+        },
+      };
+    },
+  };
 
   /** Reads everything back. `fields` is what what this kind had to show on its own. */
   async function reconcile(call, type, fields) {
@@ -830,6 +1044,8 @@ export function createCases(run) {
       },
     },
 
+    barge_in: bargeIn,
+    echo,
     rtp_loss: rtpFault("rtp_loss", "packet_loss"),
     rtp_jitter: rtpFault("rtp_jitter", "packet_jitter"),
     rtp_reorder: rtpFault("rtp_reorder", "packet_reorder"),

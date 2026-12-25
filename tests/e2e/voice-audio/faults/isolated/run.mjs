@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   readFileSync,
@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { audioTurns } from "../../../../fixtures/voice-audio-e2e/sources.mjs";
 import { validateCorpus } from "../../../../fixtures/voice-audio-e2e/validate.mjs";
 import { startIdentityServer } from "../../asterisk/isolated/google-identity.mjs";
@@ -17,7 +18,7 @@ import {
 } from "../fault-postgres-store.mjs";
 import { runCall } from "./call.mjs";
 import { createCases } from "./cases.mjs";
-import { createRecogniser } from "./provider-peer.mjs";
+import { createRecogniser, echoOf, voice } from "./provider-peer.mjs";
 import {
   EMAIL,
   ENDPOINT,
@@ -49,7 +50,7 @@ const SEED = "voice-fault-20261225";
 const script = {
   request: "utt_b01_01",
   consent: "utt_b01_02",
-  interruption: "utt_c04_01",
+  interruption: "utt_g05_02",
   stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
 };
 const placesOf = ({ pickup, dropoff }) => [
@@ -87,6 +88,20 @@ const clip = (turnId) => {
 };
 const clips = [script.request, script.consent, script.interruption].map(clip);
 
+// What the caller's line can return of what it was sent.
+const echoes = ["readback", "other"].map((prompt) => {
+  const ulaw = echoOf(voice(prompt));
+  const path = `${work}/echo-${prompt}.ulaw`;
+  writeFileSync(path, ulaw, { mode: 0o600 });
+  return {
+    id: `echo_${prompt}`,
+    sha256: createHash("sha256").update(ulaw).digest("hex"),
+    location: pathToFileURL(path).href,
+  };
+});
+const sha256Of = (id) =>
+  [...clips, ...echoes].find((known) => known.id === id).sha256;
+
 const failures = [];
 function fail(prefix, error) {
   failures.push(`${prefix}${error.message}`);
@@ -104,6 +119,7 @@ const debug = (name, value) =>
       (key, inner) =>
         [
           "raw",
+          "audio",
           "call_authority_token",
           "token",
           "boundaries",
@@ -191,7 +207,7 @@ try {
         readback: db.bindVoiceAudioReadback(databaseRun, fixture),
         queryReceipt: db.createReceiptQuery(databaseRun),
         recognise: createRecogniser(clips),
-        interruptionSha256: clips.at(-1).sha256,
+        sha256: sha256Of,
         receipts,
       });
       const context = {
@@ -203,9 +219,12 @@ try {
         clock,
         hashId,
         corpus: {
-          playbackAssets,
+          playbackAssets: [
+            ...playbackAssets,
+            ...echoes.map((transcoded) => ({ transcoded })),
+          ],
           assetRoot,
-          sha256: (id) => clips.find((known) => known.id === id).sha256,
+          sha256: sha256Of,
         },
         clips,
         script,

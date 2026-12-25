@@ -6,13 +6,14 @@
 // What it does depends on the audio that arrived. An utterance is only known if
 // its bytes are those of a corpus clip. It says nothing about a real provider.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { upgradeLoopbackWebSocket } from "../../../../../tools/voice-d2-live-provider/loopback-ws.mjs";
 import {
   computeUlawRms,
   linear16SampleToUlaw,
+  ulawSampleToLinear16,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 
 const RATE = 8000;
@@ -24,26 +25,31 @@ const SILENCE_FRAMES = 40;
 const KNOWN_SHARE = 0.6;
 const SAMPLED_EVERY = 4;
 
-/** Tones stand for speech, one per prompt, so a capture shows which was heard. */
-export const PROMPTS = Object.freeze({
-  readback: { hz: 700, ms: 3000 },
-  booked: { hz: 950, ms: 4000 },
-  restored: { hz: 850, ms: 2500 },
-  other: { hz: 450, ms: 3000 },
-});
+/** What it can say, by the length in ms. */
+const PROMPTS = { readback: 2000, booked: 4000, restored: 2500, other: 3000 };
 
-export function tone({ hz, ms }) {
-  return Buffer.from(
-    Array.from({ length: (ms * RATE) / 1000 }, (_, i) =>
-      linear16SampleToUlaw(
-        Math.round(9000 * Math.sin((2 * Math.PI * hz * i) / RATE)),
-      ),
-    ),
-  );
+/**
+ * Noise stands for speech. The `nth` use of a prompt always sounds the same and
+ * like nothing else, so a capture shows which response the caller heard.
+ */
+export function voice(prompt, nth = 1) {
+  const outputLength = (PROMPTS[prompt] * RATE) / 1000;
+  return createHash("shake256", { outputLength })
+    .update(`${prompt}:${nth}`)
+    .digest()
+    .map((byte) => linear16SampleToUlaw((byte - 128) * 40));
 }
 
+/** What a bad line returns of it: its first 400 ms at half the level. */
+export const echoOf = (audio) =>
+  audio
+    .subarray(0, 20 * FRAME)
+    .map((byte) =>
+      linear16SampleToUlaw(Math.round(ulawSampleToLinear16(byte) / 2)),
+    );
+
 // 0x7f and 0xff both decode to zero, and an encoder may write either.
-const canonical = (ulaw) =>
+export const canonical = (ulaw) =>
   Buffer.from(ulaw.map((b) => (b === 0x7f ? 255 : b)));
 const loud = (frame) => computeUlawRms(frame) >= LOUD_RMS;
 
@@ -170,15 +176,19 @@ class Session {
   }
 
   say(prompt, metadata) {
-    this.peer.note("spoke", this, { prompt });
+    const { said } = this.peer;
+    const nth = (said[prompt] = (said[prompt] ?? 0) + 1);
+    const audio = voice(prompt, nth);
     this.respond(metadata, (response_id) => {
+      const spoken = { prompt, nth, responseId: response_id, audio };
+      this.peer.note("spoke", this, spoken);
       const part = {
         response_id,
         item_id: `item_${randomUUID()}`,
         output_index: 0,
         content_index: 0,
       };
-      const audio = tone(PROMPTS[prompt]);
+
       for (let at = 0; at < audio.length; at += 5 * FRAME)
         this.send({
           type: "response.output_audio.delta",
@@ -443,6 +453,7 @@ export async function startProviderPeer({ port, clips, script, now, onNote }) {
   const sessions = [];
   const peer = {
     script,
+    said: {},
     recognise: createRecogniser(clips),
     note: (type, session, fields = {}) =>
       onNote({ type, atMs: now(), session, ...fields }),
