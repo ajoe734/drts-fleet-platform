@@ -421,10 +421,22 @@ stays in the stage modules.
 | `worker`   | The candidate's Worker image with its own command                                                                                  | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
 
 A container counts as ended only when Docker no longer lists it. If its client ends
-first, it is removed and reported as killed. Containers run without capabilities, with
-a read-only root and as the calling user. Secrets are made for each run and go into a
-container's environment by name, so no command line holds one. Output goes to private
-files in the log directory.
+first, it is removed and reported as killed.
+
+A run can be cancelled while Docker is still creating a container. `docker rm --force`
+succeeds then and removes nothing, so it is repeated until `docker run` has ended.
+`run.mjs` exits once it has reported, which ends these attempts too. A stage that fails
+to start therefore reports only after its container is gone, or after another 60 s with
+the code `<stage>_container_not_removed`. A release that fails with the container still
+there has the same code. After that code, look for the container named like its log file
+in `VOICE_COMPOSE_LOGS`. The harness has two more reports that leave this open:
+`release_deadline_elapsed`, and `releaseStatus: release_failed` of a stage that was
+refused for its readback. Codes such as `cancel_timeout` and `cleanup_unconfirmed` say
+that a stage's own limit was too short. The container was removed after it.
+
+Containers run without capabilities, with a read-only root and as the calling user.
+Secrets are made for each run and go into a container's environment by name, so no
+command line holds one. Output goes to private files in the log directory.
 
 Settings come from the environment and are read when `api_db` starts. A missing or
 unsuitable one stops the run there with `api_db_env_failed`.
@@ -442,7 +454,10 @@ unsuitable one stops the run there with `api_db_env_failed`.
 
 The working directory must be the root of the checkout. `postgres-run.ts` is loaded
 through the `tsx` of `apps/api` only when the database is needed, so a refused request
-needs neither an install nor a build of the workspace packages.
+needs neither an install nor a build of the workspace packages. The wiring sets
+`TSX_TSCONFIG_PATH` itself, to
+[`asterisk/isolated/tsconfig.json`](../asterisk/isolated/tsconfig.json). With the one of
+`apps/api` the workspace packages load without values and the seed fails.
 
 [`run-isolated.sh`](./run-isolated.sh) prepares all of this for a committed candidate
 and calls [`isolated-check.mjs`](./isolated-check.mjs). It is a check of the wiring and
@@ -476,16 +491,17 @@ for its first request in a call, so they come with the call driver.
 
 ### Time limits
 
-| Limit               |             ms | Basis                                                                                                                                                                                             |
-| ------------------- | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy     |
-| `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                             |
-| `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                               |
-| `provider` stage    |         15,000 | Reserved                                                                                                                                                                                          |
-| `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                               |
-| `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                         |
-| `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two |
-| **Worst case**      |        880,000 | 280 + 10 × 45 + 10 + 4 × 35 s, within the 900 s of `EXECUTION_ENVELOPE`. A test adds this up from `run.mjs`                                                                                       |
+| Limit               |             ms | Basis                                                                                                                                                                                                                                                                  |
+| ------------------- | -------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy                                                                          |
+| `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                                                                                                  |
+| `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                                                                                                    |
+| `provider` stage    |         15,000 | Reserved                                                                                                                                                                                                                                                               |
+| `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                                                                                                    |
+| `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                                                                                              |
+| `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two                                                                      |
+| `lateRemoval`       |         60,000 | Only after a failed start, for a container that Docker is still creating. Not measured, chosen well above the 9 s that the API needed to start. Such a run makes no call, so it ends after at most 280 s and the releases. The late stage needs up to 93 s beside them |
+| **Worst case**      |        880,000 | 280 + 10 × 45 + 10 + 4 × 35 s, within the 900 s of `EXECUTION_ENVELOPE`. A test adds this up from `run.mjs`                                                                                                                                                            |
 
 ### Call driver
 
@@ -549,13 +565,32 @@ delivery and external acceptance. This card changed neither it nor its candidate
 | Before, `e1d7b71510` |    2 | `request`, `api_db`, `missing_stage`   |
 | Now                  |    2 | `request`, `provider`, `missing_stage` |
 
-| Acceptance                                     | Evidence                                                                                                                                                                                                |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Refused before anything starts                 | `run-harness.test.mjs` runs `run.mjs` with complete settings while every way to start a process, open a connection or listen is reported. A second test shows that this guard sees what the wiring uses |
-| Readers use running parts only                 | `isolated-wiring.test.mjs`: other approved values give the same readback, other running parts give another one, and unreadable ones are missing                                                         |
-| Cleanup after cancel, timeout and failed start | The same file, for each of the three stages, with the real stage modules and doubles for Docker, PostgreSQL and HTTP. No container, database or PBX directory may be left                               |
-| `COMPOSE` is still missing                     | `ci/hosted-plan.test.mjs` asks `run.mjs` for all four stages and the call driver. Six partly wired forms count as missing                                                                               |
-| Real run                                       | `run-isolated.sh` on the development VM. The commit, times and digests of the receipt are in the handoff of this card. It is neither a hosted nor a live result                                         |
+| Acceptance                                     | Evidence                                                                                                                                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Refused before anything starts                 | `run-harness.test.mjs` runs `run.mjs` with complete settings while every way to start a process, open a connection or listen is reported. A second test shows that this guard sees what the wiring uses                          |
+| Readers use running parts only                 | `isolated-wiring.test.mjs`: other approved values give the same readback, other running parts give another one, and unreadable ones are missing                                                                                  |
+| Cleanup after cancel, timeout and failed start | The same file, for each of the three stages, with the real stage modules and doubles for Docker, PostgreSQL and HTTP. No container, database or PBX directory may be left. The same while Docker is still creating the container |
+| A leftover is told apart                       | The same file. Only a container that may still be there gives `<stage>_container_not_removed` in the printed report                                                                                                              |
+| The product loads with its packages            | The same file loads it in a new process as `run.mjs` would, and finds values in `@drts/contracts`                                                                                                                                |
+| `COMPOSE` is still missing                     | `ci/hosted-plan.test.mjs` asks `run.mjs` for all four stages and the call driver. Six partly wired forms count as missing                                                                                                        |
+| Real run                                       | `run-isolated.sh` on the development VM. The commit, times and digests of the receipt are in the handoff of this card. It is neither a hosted nor a live result                                                                  |
+
+The review of `8ab08b5a3` found two defects, both in `isolated-wiring.mjs`:
+
+| Finding                                                                | Cause                                                                                                                        | Now                                                                                                |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| With only the settings listed above, seeding failed                    | The default `TSX_TSCONFIG_PATH` led to type declarations. `run-isolated.sh` set another one, so the real run did not show it | The wiring sets the right one, and `run-isolated.sh` sets none                                     |
+| A cancelled run could leave its container, and the report looked clean | `docker rm --force` was sent once, before Docker had created the container. The double failed there, but Docker succeeds     | Repeated until `docker run` ends, waited for before the report, and reported if that is not enough |
+
+With real Docker and `docker run` held back, then cancelled after 0.5 s. The process
+ends right after its report, as `run.mjs` does:
+
+| Held back                                                              | `8ab08b5a3`                                            | Now                                                        |
+| ---------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
+| `api_db`, 12 s                                                         | Container left                                         | Nothing left                                               |
+| `asterisk`, 7 s                                                        | PBX and its directory left                             | Nothing left                                               |
+| `api_db`, `asterisk` 20 s, `worker` 25 s, longer than their own limits | Repeating alone was tried for `api_db`: container left | Nothing left                                               |
+| `api_db`, 30 s, with `lateRemoval` cut to 5 s                          | Not run                                                | Container left, reported as `api_db_container_not_removed` |
 
 Not covered: a call, the provider stage, a hosted run and a comparison of all 19
 fields. [What each field still needs](./resource-readback.md#fields-without-a-source).

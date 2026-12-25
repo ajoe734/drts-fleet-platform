@@ -3,6 +3,7 @@
 // the HTTP answers and the PBX package are doubles, so nothing real is started.
 // The real run is isolated-check.mjs.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   existsSync,
@@ -20,6 +21,8 @@ import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, afterEach, mock, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   artifactRef,
   DETERMINISTIC,
@@ -112,7 +115,8 @@ let pids = 5000;
  * The outside world of one run. `behaviour[stage]` changes what its container
  * does: `never` answers, `ignores` SIGTERM, is `deaf` to the first signals,
  * `exits` at once with that code, `lingers` after its client has ended, or
- * `missing` Docker client.
+ * `missing` Docker client. `late` gets a promise for the first removal that found
+ * no container and returns one for when Docker creates it.
  */
 function world(behaviour = {}, limits = {}) {
   const root = mkdtempSync(join(scratch, "run-"));
@@ -122,7 +126,9 @@ function world(behaviour = {}, limits = {}) {
     containers: new Map(),
     started: [],
     commands: [],
+    queries: [],
     events: [],
+    removedNothing: Promise.withResolvers(),
     secrets: [],
     ports: [],
     passwordDuringStaging: undefined,
@@ -167,21 +173,26 @@ function world(behaviour = {}, limits = {}) {
       return client;
     }
     client.pid = pids++;
-    seen.events.push(`${stage}:started`);
-    seen.containers.set(name, {
-      stage,
-      labels,
-      client,
-      image: args.find((value) => value === images[stage]),
-      env: Object.fromEntries(
-        valuesOf("--env")
-          .filter((key) => !key.includes("="))
-          .map((key) => [key, options.env[key]]),
-      ),
-    });
-    if (behaves(stage, "exits") !== undefined) {
-      setImmediate(() => gone(name, behaves(stage, "exits")));
-    }
+    const create = () => {
+      seen.events.push(`${stage}:started`);
+      seen.containers.set(name, {
+        stage,
+        labels,
+        client,
+        image: args.find((value) => value === images[stage]),
+        env: Object.fromEntries(
+          valuesOf("--env")
+            .filter((key) => !key.includes("="))
+            .map((key) => [key, options.env[key]]),
+        ),
+      });
+      if (behaves(stage, "exits") !== undefined) {
+        setImmediate(() => gone(name, behaves(stage, "exits")));
+      }
+    };
+    const late = behaves(stage, "late");
+    if (late) late(seen.removedNothing.promise).then(create);
+    else create();
     return client;
   }
 
@@ -242,7 +253,8 @@ function world(behaviour = {}, limits = {}) {
   }
 
   const database = {
-    async query(sql) {
+    async query(sql, params) {
+      seen.queries.push([sql, params]);
       if (behaviour.database?.fails)
         throw new Error(`no answer from ${DB_URL}`);
       if (sql.includes("schema_migrations")) {
@@ -254,6 +266,11 @@ function world(behaviour = {}, limits = {}) {
   };
   const fixture = {
     dnis: "886200000001",
+    tenantId: "tenant",
+    scopeId: "scope",
+    serviceAreaId: "area",
+    vehicleId: "vehicle",
+    driverId: "driver",
     brandId: "brand",
     queueId: "queue",
     routeProfileId: "profile",
@@ -299,6 +316,7 @@ function world(behaviour = {}, limits = {}) {
       apiStopGrace: 100,
       asteriskStopGrace: 100,
       asteriskStop: 500,
+      lateRemoval: 5_000,
       ...limits,
     }),
     environment: {
@@ -326,6 +344,12 @@ function world(behaviour = {}, limits = {}) {
         return { stdout: JSON.stringify([inspect(verb, args.at(-1))]) };
       }
       const container = seen.containers.get(args.at(-1));
+      if (!container && verb === "rm") {
+        // As Docker 29 does with `--force`.
+        assert.equal(second, "--force");
+        seen.removedNothing.resolve();
+        return { stdout: "" };
+      }
       if (!container) throw new Error("No such container");
       if (behaves(container.stage, "deaf") > 0) {
         behaviour[container.stage].deaf -= 1;
@@ -580,6 +604,52 @@ test("a port that is already in use fails the start and drops the database", asy
   ]);
 });
 
+test("the product is loaded with workspace packages that hold values", async () => {
+  // Needs the packages that the API imports to be built, as the workflow does.
+  const wiring = new URL("./isolated-wiring.mjs", import.meta.url);
+  const script = `
+    import { createRequire } from "node:module";
+    const { isolatedSystem } = await import(${JSON.stringify(wiring.href)});
+    const product = isolatedSystem.loadProduct();
+    const { cache } = createRequire(import.meta.url);
+    const packages = Object.values(cache)
+      .map(({ filename, exports }) => ({ filename, exports }))
+      .filter(({ filename }) => /\\/packages\\/[^/]+\\/dist\\/index\\./u.test(filename))
+      .map(({ filename, exports }) => [
+        filename.replace(/^.*\\/packages\\//u, "").replace(/\\?.*$/u, ""),
+        Object.values(exports).filter((value) => value !== undefined).length,
+        exports.SERVICE_PRODUCT_TYPES,
+      ]);
+    const seeds = typeof product.seedVoiceAudioRun === "function";
+    process.stdout.write(JSON.stringify({ seeds, packages }), () => process.exit());
+  `;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--input-type=module", "--eval", script],
+    {
+      // The API's own tsconfig leads to type declarations. A setting that is
+      // left over from another tool must not bring them back.
+      env: {
+        ...process.env,
+        TSX_TSCONFIG_PATH: fileURLToPath(
+          new URL("../../../../apps/api/tsconfig.json", import.meta.url),
+        ),
+      },
+    },
+  );
+  const { seeds, packages } = JSON.parse(stdout);
+  assert.equal(seeds, true);
+  const contracts = packages.find(
+    ([file]) => file === "contracts/dist/index.js",
+  );
+  // seedVoiceAudioRun reads this list before it writes its first service area.
+  assert.ok(contracts?.[2].includes("taxi_realtime"), stdout);
+  for (const [file, values] of packages) {
+    assert.match(file, /\.js$/u);
+    assert.ok(values > 0, `${file} is empty`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // One good run
 // ---------------------------------------------------------------------------
@@ -725,6 +795,33 @@ test("the readers do not take a value from the approved scope", async () => {
     }
   }
   assert.deepEqual(second.observed, first.observed);
+});
+
+test("dataSha256 covers the 15 tables that a run seeds, by its own IDs", async () => {
+  const outside = world();
+  await runStages(outside);
+  const read = outside.seen.queries.flatMap(([sql, params]) => {
+    const [, table] = /^SELECT \* FROM (\S+) WHERE /u.exec(sql) ?? [];
+    return table ? [[table, params]] : [];
+  });
+  // The list that a comparison with all tables of a seeded database gave.
+  assert.deepEqual(Object.fromEntries(read), {
+    "core.tenants": ["tenant"],
+    "voice.resource_scope": ["scope"],
+    "voice.line_binding": ["brand"],
+    "voice.route_profile": ["profile"],
+    "ops.service_area_boundaries": ["area"],
+    "reg.phase1_registry_vehicles": ["vehicle"],
+    "reg.phase1_registry_drivers": ["driver"],
+    "reg.phase1_registry_supply_pairs": ["vehicle"],
+    "reg.phase1_registry_contracts": ["vehicle"],
+    "reg.phase1_registry_policies": ["vehicle"],
+    "reg.phase1_registry_exclusivities": ["vehicle"],
+    "ops.phase1_driver_locations": ["driver"],
+    "ops.phase1_service_products": [],
+    "ops.runtime_profile_service_product_policies": [],
+    "admin.feature_flags": ["brand"],
+  });
 });
 
 const changedSources = [
@@ -898,6 +995,97 @@ for (const stageId of ["api_db", "asterisk"]) {
       stageId === "api_db" ? "release_failed" : "released",
     );
     assertNothingLeft(outside);
+  });
+}
+
+// Docker can take longer to create a container than its stage waits for it. A
+// `docker rm --force` that comes too early succeeds and removes nothing.
+for (const stageId of ["api_db", "asterisk"]) {
+  const code = `${stageId}_container_not_removed`;
+  const gone = async ({ seen }) => {
+    const deadline = performance.now() + 5_000;
+    while (!seen.events.includes(`${stageId}:gone`)) {
+      assert.ok(performance.now() < deadline, "the container is still there");
+      await sleep(10);
+    }
+    await sleep(10);
+  };
+  /** Cancels during the start and returns what ../run.mjs prints about it. */
+  async function cancelBeforeCreation(outside) {
+    const result = await runStages(outside, { cancelIn: stageId });
+    assert.equal(result.status, "cancelled");
+    assert.deepEqual(
+      result.cleanup,
+      released(...(stageId === "api_db" ? [] : ["api_db"])),
+    );
+    const { firstFailure, cleanup, lateArrivals } = result;
+    const report = formatReport({ firstFailure, cleanup, lateArrivals });
+    const [late, ...others] = JSON.parse(report).lateArrivals;
+    assert.deepEqual(others, []);
+    assert.equal(late.status, "late_failed");
+    return late.error;
+  }
+
+  for (const [when, late, limits] of [
+    ["after the first SIGKILL", (removal) => removal, {}],
+    [
+      "after the stage gave up",
+      (removal) => removal.then(() => sleep(400)),
+      { apiKillGrace: 50, asteriskStop: 200 },
+    ],
+  ]) {
+    test(`a cancelled ${stageId} container that Docker creates ${when} is removed`, async () => {
+      const outside = world(
+        { [stageId]: { late, never: true } },
+        { apiStart: 15_000, ...limits },
+      );
+      const error = await cancelBeforeCreation(outside);
+      // The report came after the removal, because ../run.mjs then exits.
+      assert.ok(outside.seen.events.includes(`${stageId}:gone`));
+      assertNothingLeft(outside);
+      assert.notEqual(error.code, code);
+    });
+  }
+
+  test(`a cancelled ${stageId} container that may still appear is reported as such`, async () => {
+    const reported = Promise.withResolvers();
+    const outside = world(
+      { [stageId]: { late: () => reported.promise, never: true } },
+      {
+        ...{ apiStart: 15_000, apiKillGrace: 50, asteriskStop: 200 },
+        lateRemoval: 50,
+      },
+    );
+    try {
+      const error = await cancelBeforeCreation(outside);
+      assert.equal(error.code, code);
+      assert.equal(error.reason, "container_not_removed");
+    } finally {
+      // As long as this process lives, the attempts go on.
+      reported.resolve();
+    }
+    await gone(outside);
+    assertNothingLeft(outside);
+  });
+
+  test(`a release that leaves the ${stageId} container behind says so`, async () => {
+    const behaviour = { [stageId]: {} };
+    const outside = world(behaviour, { apiKillGrace: 50, asteriskStop: 200 });
+    try {
+      const { cleanup } = await runStages(outside, {
+        whileReady() {
+          behaviour[stageId].deaf = Infinity;
+        },
+      });
+      const report = cleanup.find(({ id: found }) => found === stageId);
+      assert.equal(report.status, "release_failed");
+      assert.equal(report.error.code, code);
+      assert.equal(outside.seen.containers.size, 1);
+    } finally {
+      behaviour[stageId].deaf = 0;
+    }
+    await gone(outside);
+    assert.equal(outside.seen.containers.size, 0);
   });
 }
 

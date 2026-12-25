@@ -204,7 +204,6 @@ docker exec \
     status=0
     VOICE_AUDIO_HOSTED_PG=1 \
       VOICE_AUDIO_PG_CONTROL_URL="postgresql://postgres:$(cat /pg/password)@127.0.0.1:5432/voice_audio_control" \
-      TSX_TSCONFIG_PATH="/repo/$1/asterisk/isolated/tsconfig.json" \
       node "$1/compose/isolated-check.mjs" /evidence || status=$?
     pg_ctl --pgdata=/pg/data --mode=fast --wait stop >/dev/null
     if [[ -n $(ss -Hnlut) ]]; then

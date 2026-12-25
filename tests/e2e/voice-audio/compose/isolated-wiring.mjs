@@ -38,7 +38,9 @@ import { createWorkerStageFactory } from "./worker-stage.mjs";
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const API_PACKAGE = here("../../../../apps/api/package.json");
-const API_TSCONFIG = here("../../../../apps/api/tsconfig.json");
+// The tsconfig of apps/api maps the workspace packages to type declarations,
+// which load as empty modules. This one maps them to what `pnpm build` wrote.
+const PRODUCT_TSCONFIG = here("../asterisk/isolated/tsconfig.json");
 const PRODUCT = here("../asterisk/isolated/database.ts");
 const VERIFY_PBX = here("../asterisk/isolated/verify_pbx.py");
 const FIXTURE = here("../../../fixtures/voice-customer-service/cases-86.json");
@@ -68,6 +70,8 @@ export const LIMITS = Object.freeze({
   // One Docker command, HTTP request or package check.
   command: 5_000,
   packageCheck: 20_000,
+  // For a container that Docker still creates when its stage has given up.
+  lateRemoval: 60_000,
   poll: 100,
 });
 
@@ -117,7 +121,7 @@ export const isolatedSystem = Object.freeze({
    * call. Loaded when a run needs it, so a refused request needs no install.
    */
   loadProduct() {
-    process.env.TSX_TSCONFIG_PATH ??= API_TSCONFIG;
+    process.env.TSX_TSCONFIG_PATH = PRODUCT_TSCONFIG;
     const requireApi = createRequire(API_PACKAGE);
     // Its services log to stdout, which belongs to the report of ../run.mjs.
     requireApi("@nestjs/common").Logger.overrideLogger(false);
@@ -177,7 +181,11 @@ class ContainerProcess extends EventEmitter {
     client.once("exit", async (code, signal) => {
       // `--rm` has removed the container before a client ends on its own.
       const alone = await this.#removed();
-      if (!alone && !(await this.#removeLeftover())) return;
+      while (!alone) {
+        await this.#docker(["rm", "--force", this.#name]);
+        if (await this.#removed()) break;
+        await this.#system.sleep(this.#system.limits.poll);
+      }
       onGone?.();
       this.exitCode = alone ? code : null;
       this.signalCode = alone ? signal : "SIGKILL";
@@ -193,8 +201,14 @@ class ContainerProcess extends EventEmitter {
     return this.exitCode !== null || this.signalCode !== null;
   }
 
-  /** Repeats until Docker took the signal: the container may not run yet. */
+  /**
+   * Docker may still be creating the container. SIGTERM is repeated until Docker
+   * took it. `docker rm --force` succeeds without a container too, so SIGKILL is
+   * repeated until the client has ended.
+   */
   kill(signal) {
+    // Already being repeated.
+    if (this.#requested === "SIGKILL") return true;
     this.#requested = signal;
     void this.#deliver(signal);
     return true;
@@ -210,7 +224,7 @@ class ContainerProcess extends EventEmitter {
       (client.exitCode ?? client.signalCode) === null &&
       this.#requested === signal
     ) {
-      if (await this.#docker(args)) return;
+      if ((await this.#docker(args)) && signal !== "SIGKILL") return;
       await this.#system.sleep(this.#system.limits.poll);
     }
   }
@@ -230,14 +244,15 @@ class ContainerProcess extends EventEmitter {
     ]);
     return found !== null && found.stdout.trim() === "";
   }
+}
 
-  async #removeLeftover() {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      await this.#docker(["rm", "--force", this.#name]);
-      if (await this.#removed()) return true;
-      await this.#system.sleep(this.#system.limits.poll);
-    }
-    return false;
+/** Not the same as a stage that failed and left nothing behind. */
+class ContainerNotRemovedError extends Error {
+  constructor(stageId, cause) {
+    super(`The ${stageId} container is still there`, { cause });
+    this.name = "ContainerNotRemovedError";
+    this.code = `${stageId}_container_not_removed`;
+    this.reason = "container_not_removed";
   }
 }
 
@@ -253,7 +268,7 @@ const docker = (system, args, options) =>
  */
 function startContainer(
   system,
-  { settings, runNamespaceHash },
+  { settings, runNamespaceHash, containers },
   { name, stage, image, environment = {}, options = [], command = [], onGone },
 ) {
   const output = openSync(`${settings.logs}/${name}.log`, "ax", 0o600);
@@ -281,7 +296,10 @@ function startContainer(
         detached: true,
       },
     );
-    return new ContainerProcess(system, name, client, onGone);
+    const container = new ContainerProcess(system, name, client, onGone);
+    // Without a process ID there is nothing to wait for.
+    if (client.pid !== undefined) containers.set(stage, container);
+    return container;
   } finally {
     closeSync(output);
   }
@@ -396,7 +414,6 @@ async function startApi(
     }
     await system.sleep(system.limits.poll);
   }
-  current.api = container;
   return Object.freeze({
     baseUrl: `http://${at(PORTS.api)}/api`,
     fixture: Object.freeze({ ...fixture }),
@@ -697,8 +714,9 @@ function openRun(system, { runId, approvedScope }) {
     // The only value taken from the scope: the run puts it on what it starts.
     runNamespaceHash: approvedScope.runNamespaceHash,
     nameOf: (stage) => `drts-voice-e2e-${stage.replace("_", "-")}-${runId}`,
+    // By stage, from the start of each one.
+    containers: new Map(),
     settings: null,
-    api: null,
     archive: null,
     corpus: null,
     ariPassword: null,
@@ -716,13 +734,40 @@ export function createIsolatedStageFactories({
 } = {}) {
   const system = { ...isolatedSystem, ...replacements };
   const runs = new Map();
-  const forRun = (createFactory) => (input) => {
+  const forRun = (stageId, createFactory) => (input) => {
     if (!runs.has(input.runId)) runs.set(input.runId, openRun(system, input));
-    return createFactory(runs.get(input.runId))(input);
+    const current = runs.get(input.runId);
+    const stage = createFactory(current)(input);
+
+    // ../run.mjs exits once it has reported, and with it the attempts to remove
+    // a container. So a stage has not failed before its container is gone, or
+    // before the failure says that it may still be there.
+    async function removedOnFailure(work, waitMs) {
+      try {
+        return await work;
+      } catch (error) {
+        const container = current.containers.get(stageId);
+        if (container && !container.ended) {
+          container.kill("SIGKILL");
+          if (!(await ended(system, container, waitMs))) {
+            throw new ContainerNotRemovedError(stageId, error);
+          }
+        }
+        throw error;
+      }
+    }
+    return {
+      ...stage,
+      acquireResource: (ctx) =>
+        removedOnFailure(stage.acquireResource(ctx), system.limits.lateRemoval),
+      // Its limits already use up `releaseMs`, and its container was running.
+      releaseResource: (resource, info) =>
+        removedOnFailure(stage.releaseResource(resource, info), 0),
+    };
   };
 
   return {
-    api_db: forRun((current) =>
+    api_db: forRun("api_db", (current) =>
       createApiDbStageFactory({
         env() {
           current.settings = readSettings(system.environment);
@@ -731,13 +776,13 @@ export function createIsolatedStageFactories({
         withDatabase: (env, use) =>
           system.loadProduct().withVoiceAudioDatabase(env, use),
         startApi: (request) => startApi(system, current, request),
-        stopApi: () => stopApi(system, current.api),
+        stopApi: () => stopApi(system, current.containers.get("api_db")),
         observeResources: current.readback.api_db,
         timeoutMs: system.limits.apiDbStage,
       }),
     ),
 
-    asterisk: forRun((current) =>
+    asterisk: forRun("asterisk", (current) =>
       createAsteriskStageFactory({
         ari: {
           httpBaseUrl: `http://${at(PORTS.ari)}`,
@@ -760,7 +805,7 @@ export function createIsolatedStageFactories({
       }),
     ),
 
-    worker: forRun((current) =>
+    worker: forRun("worker", (current) =>
       createWorkerStageFactory({
         stasisApp: APP,
         ariUsername: APP,

@@ -109,8 +109,14 @@ already hands over.
 
 ## Definitions to confirm
 
-The repository had no definition of these. They are proposals for the independent
-review, not settled choices.
+The repository had no definition of these. The independent review of `DEV-27`
+([#4714](https://github.com/ajoe734/drts-fleet-platform/pull/4714)) accepted
+`dataSha256` and what `configSha256` covers. Before a `configSha256` is frozen as an
+approved value, `VOICE-E2E-COMPOSE-001` has to correct two things in
+`resource-readback.mjs`. Neither changes the value of today's settings:
+
+- An empty `password=` in a PBX file masks the line after it as well.
+- `…_USE_METADATA_TOKEN` is masked as a secret, so `true` and `false` give one digest.
 
 **`schemaVersion`** is the highest applied migration version. `scopeShape` wants a
 leading digit, so the `V` is dropped. Older migrations that are missing show in
