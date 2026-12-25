@@ -77,7 +77,10 @@ import {
   type ResolveLocationToolInput,
   type SpokenStop,
 } from "../geo/voice-location.service";
-import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  newVoiceOrderDefaults,
+  resolveVoiceReservationHold,
+} from "../owned-mobility/voice-order-preparation";
 import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
 import {
   DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
@@ -6483,9 +6486,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           principalId: context.claims.servicePrincipalId,
         },
       };
+      const reservationHold = resolveVoiceReservationHold({
+        timingMode: qualification.timingMode,
+        reservationWindowStart,
+        reservationWindowEnd,
+      });
       const order: OwnedOrderRecord &
         typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
         ...newVoiceOrderDefaults(),
+        ...reservationHold,
         ...confirmationMetadata,
         orderId,
         orderNo: `VOICE-${orderId}`,
@@ -6994,6 +7003,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 "Order changed concurrently before confirmation commit.",
               );
             }
+            const nextReservationWindowStart = scheduledTimingWindow
+              ? scheduledTimingWindow.requestedAtIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowStart;
+            const nextReservationWindowEnd = scheduledTimingWindow
+              ? scheduledTimingWindow.windowEndIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowEnd;
+            const reservationHold = resolveVoiceReservationHold({
+              timingMode: nextQualification.timingMode,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              existing: {
+                reservationHoldStatus: current.reservationHoldStatus,
+                reservationHoldId: current.reservationHoldId,
+                reservationHoldExpiresAt: current.reservationHoldExpiresAt,
+              },
+              dispatched: isDispatched(current),
+              timingChanged: Boolean(changedTimingInput),
+            });
             const nextOrder: OwnedOrderRecord = {
               ...current,
               bookingQualification: nextQualification,
@@ -7007,16 +7038,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                   ? "reservation"
                   : "realtime",
               serviceProductCode: nextQualification.serviceProductCode,
-              reservationWindowStart: scheduledTimingWindow
-                ? scheduledTimingWindow.requestedAtIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowStart,
-              reservationWindowEnd: scheduledTimingWindow
-                ? scheduledTimingWindow.windowEndIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowEnd,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              ...reservationHold,
               ...(typeof changes.passenger_instructions === "string"
                 ? { notes: changes.passenger_instructions }
                 : {}),
