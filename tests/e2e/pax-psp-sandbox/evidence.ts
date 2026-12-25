@@ -1219,25 +1219,81 @@ function callsTo(
   return calls.filter((call) => call.endpoint === endpoint);
 }
 
-function hasCapturePrimaryAmount(
-  fields: Record<string, Scalar> | undefined,
+export interface CaptureResponseAmounts {
+  hasPrimaryAmount: boolean;
+  values: unknown[];
+}
+
+function hasPresentField(
+  fields: Record<string, unknown>,
+  key: string,
 ): boolean {
-  if (!fields) return false;
-  if (stringField(fields.totalAmount) !== null) return true;
-  if (stringField(fields.tradeAmt) === null) return false;
-  const rawNames = stringField(fields.responseAmountFieldNames);
-  if (!rawNames || rawNames.toLowerCase() === "none") return false;
-  const tradeAmtPaths = rawNames
+  return (
+    Object.hasOwn(fields, key) &&
+    fields[key] !== undefined &&
+    fields[key] !== null
+  );
+}
+
+function parseResponseAmountFieldNames(raw: unknown): string[] {
+  if (typeof raw !== "string") {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "none") {
+    return [];
+  }
+  return trimmed
     .split(",")
     .map((entry) => entry.trim())
-    .filter((entry) => {
-      if (!entry) return false;
-      const dot = entry.lastIndexOf(".");
-      return (dot === -1 ? entry : entry.slice(dot + 1)) === "TradeAmt";
-    });
-  return (
-    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt"
+    .filter((entry) => entry.length > 0);
+}
+
+function fieldPathLeaf(fieldPath: string): string {
+  const dot = fieldPath.lastIndexOf(".");
+  return dot === -1 ? fieldPath : fieldPath.slice(dot + 1);
+}
+
+/**
+ * Extracts verifiable capture response amount values from masked
+ * `08_capture_with_card_id` call fields without renaming raw fields:
+ * - `totalAmount` is always accepted as a primary amount (legacy contract).
+ * - `tradeAmt` is primary only when `responseAmountFieldNames` uniquely maps
+ *   `TradeAmt` to `OrderInfo.TradeAmt`.
+ * - `amount` is cross-check only (never primary) when
+ *   `responseAmountFieldNames` uniquely maps `Amount` to `CardInfo.Amount`.
+ */
+export function extractCaptureResponseAmounts(
+  fields: Record<string, unknown>,
+): CaptureResponseAmounts {
+  const fieldNames = parseResponseAmountFieldNames(
+    fields.responseAmountFieldNames,
   );
+  const tradeAmtPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "TradeAmt",
+  );
+  const amountPaths = fieldNames.filter(
+    (name) => fieldPathLeaf(name) === "Amount",
+  );
+  const hasOrderInfoTradeAmt =
+    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt";
+  const hasUniqueCardInfoAmount =
+    amountPaths.length === 1 && amountPaths[0] === "CardInfo.Amount";
+
+  const values: unknown[] = [];
+  let hasPrimaryAmount = false;
+  if (hasPresentField(fields, "totalAmount")) {
+    hasPrimaryAmount = true;
+    values.push(fields.totalAmount);
+  }
+  if (hasOrderInfoTradeAmt && hasPresentField(fields, "tradeAmt")) {
+    hasPrimaryAmount = true;
+    values.push(fields.tradeAmt);
+  }
+  if (hasUniqueCardInfoAmount && hasPresentField(fields, "amount")) {
+    values.push(fields.amount);
+  }
+  return { hasPrimaryAmount, values };
 }
 
 /** Lists absent evaluator fields. It never fills one in. */
@@ -1257,7 +1313,10 @@ export function findMissingScenarioFields(
   const capture = callsTo(receipt.calls, CAPTURE_ENDPOINT)[0];
   if (
     receipt.scenario === "duplicate_callback" &&
-    !hasCapturePrimaryAmount(capture?.fields)
+    !(
+      capture?.fields &&
+      extractCaptureResponseAmounts(capture.fields).hasPrimaryAmount
+    )
   )
     missing.add("calls.08_capture_with_card_id.totalAmount");
   if (receipt.scenario === "declined") {

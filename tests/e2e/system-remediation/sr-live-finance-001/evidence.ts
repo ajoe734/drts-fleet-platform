@@ -48,6 +48,12 @@ import {
   EVIDENCE_SCHEMA,
   STAGE_TEST_CARD,
   digest12,
+  extractCaptureResponseAmounts,
+} from "../../pax-psp-sandbox/evidence";
+
+export {
+  extractCaptureResponseAmounts,
+  type CaptureResponseAmounts,
 } from "../../pax-psp-sandbox/evidence";
 
 export const SR_LIVE_FINANCE_PARENT_TASK_ID = "SR-LIVE-FINANCE-001" as const;
@@ -6121,83 +6127,6 @@ function parseWholeTwdScalar(value: unknown): number | null {
     return Number.isSafeInteger(parsed) ? parsed : null;
   }
   return null;
-}
-
-export interface CaptureResponseAmounts {
-  hasPrimaryAmount: boolean;
-  values: unknown[];
-}
-
-function hasPresentField(
-  fields: Record<string, unknown>,
-  key: string,
-): boolean {
-  return (
-    Object.hasOwn(fields, key) &&
-    fields[key] !== undefined &&
-    fields[key] !== null
-  );
-}
-
-function parseResponseAmountFieldNames(raw: unknown): string[] {
-  if (typeof raw !== "string") {
-    return [];
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.toLowerCase() === "none") {
-    return [];
-  }
-  return trimmed
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
-function fieldPathLeaf(fieldPath: string): string {
-  const dot = fieldPath.lastIndexOf(".");
-  return dot === -1 ? fieldPath : fieldPath.slice(dot + 1);
-}
-
-/**
- * Extracts verifiable capture response amount values from masked
- * `08_capture_with_card_id` call fields without renaming raw fields:
- * - `totalAmount` is always accepted as a primary amount (legacy contract).
- * - `tradeAmt` is primary only when `responseAmountFieldNames` uniquely maps
- *   `TradeAmt` to `OrderInfo.TradeAmt`.
- * - `amount` is cross-check only (never primary) when
- *   `responseAmountFieldNames` uniquely maps `Amount` to `CardInfo.Amount`.
- */
-export function extractCaptureResponseAmounts(
-  fields: Record<string, unknown>,
-): CaptureResponseAmounts {
-  const fieldNames = parseResponseAmountFieldNames(
-    fields.responseAmountFieldNames,
-  );
-  const tradeAmtPaths = fieldNames.filter(
-    (name) => fieldPathLeaf(name) === "TradeAmt",
-  );
-  const amountPaths = fieldNames.filter(
-    (name) => fieldPathLeaf(name) === "Amount",
-  );
-  const hasOrderInfoTradeAmt =
-    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt";
-  const hasUniqueCardInfoAmount =
-    amountPaths.length === 1 && amountPaths[0] === "CardInfo.Amount";
-
-  const values: unknown[] = [];
-  let hasPrimaryAmount = false;
-  if (hasPresentField(fields, "totalAmount")) {
-    hasPrimaryAmount = true;
-    values.push(fields.totalAmount);
-  }
-  if (hasOrderInfoTradeAmt && hasPresentField(fields, "tradeAmt")) {
-    hasPrimaryAmount = true;
-    values.push(fields.tradeAmt);
-  }
-  if (hasUniqueCardInfoAmount && hasPresentField(fields, "amount")) {
-    values.push(fields.amount);
-  }
-  return { hasPrimaryAmount, values };
 }
 
 function validateBindingCancelAttemptSequence(
