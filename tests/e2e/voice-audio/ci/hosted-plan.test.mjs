@@ -13,7 +13,7 @@ import {
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, describe, mock, test } from "node:test";
+import { after, before, describe, mock, test } from "node:test";
 import { EXECUTION_ENVELOPE } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   LIVE,
@@ -633,7 +633,11 @@ test("the offline job runs the single entry for the selected candidate and keeps
 // The job's own command and the real entry, on a small repository in place of
 // the real list. Every outcome other than a full pass has to fail the job.
 describe("the offline job on a small list", { concurrency: true }, () => {
-  const scratch = mkdtempSync(join(tmpdir(), "voice-hosted-plan-"));
+  // In a hook, because collection runs suite bodies but no clean-up.
+  let scratch;
+  before(() => {
+    scratch = mkdtempSync(join(tmpdir(), "voice-hosted-plan-"));
+  });
   after(() => rmSync(scratch, { recursive: true, force: true }));
   const kept = 'import { test } from "node:test";\ntest("kept", () => {});\n';
 
