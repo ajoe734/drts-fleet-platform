@@ -129,26 +129,60 @@ name: driver-native-ios-map
       - waitForAnimationToEnd:
           timeout: 5000
       - takeScreenshot: trip_map_with_coordinates
-      - scrollUntilVisible:
-          element: 用 Apple 導航到上車點
+      # Swipe along the right margin (x=94%, right of MapView bounds [48,331][392,571])
+      # starting below the map and above the sticky footer (y=785..869) so the outer
+      # ScrollView scrolls instead of panning the interactive MapView.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 25%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到上車點
           timeout: 30000
       - assertVisible: 台北市信義區市府路 45 號（模擬上車點）
       - assertVisible: 25.033964, 121.564468
       - assertVisible: 座標可導航
       - assertVisible: 用 Google 導航到上車點
       - assertVisible: 用 Apple 導航到上車點
-      - scrollUntilVisible:
-          element: 用 Apple 導航到下車點
+      - runFlow:
+          when:
+            notVisible: 用 Apple 導航到下車點
+          commands:
+            - swipe:
+                start: 94%, 73%
+                end: 94%, 35%
+                duration: 500
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到下車點
           timeout: 30000
       - assertVisible: 台北市中正區北平西路 3 號（模擬下車點）
       - assertVisible: 25.047924, 121.517081
       - assertVisible: 用 Google 導航到下車點
       - assertVisible: 用 Apple 導航到下車點
-      # Scroll back so the post-scenario hierarchy dump captures MapView bounds.
-      - scrollUntilVisible:
-          element: 停靠點地圖
-          direction: UP
-          timeout: 30000
+      # Scroll back to top along the right margin so the post-scenario hierarchy
+      # dump captures MapView bounds matching trip_map_with_coordinates.png.
+      - swipe:
+          start: 94%, 22%
+          end: 94%, 78%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - runFlow:
+          when:
+            notVisible: 車隊派單
+          commands:
+            - swipe:
+                start: 94%, 22%
+                end: 94%, 78%
+                duration: 600
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - assertVisible: 車隊派單
+      - assertVisible: 停靠點地圖
 
 # --- 3. Google navigation opens simulated www.google.com/maps/dir/ ------------
 - runFlow:
@@ -174,10 +208,20 @@ name: driver-native-ios-map
       - tapOn:
           id: driver-tab-trip
       - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
-      - scrollUntilVisible:
-          element: 用 Google 導航到上車點
-          centerElement: true
+      - extendedWaitUntil:
+          visible: 停靠點地圖
           timeout: 60000
+      # Scroll along the right margin outside MapView so the pickup nav button
+      # moves clear of the sticky footer (y=785..869) before tapping.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 25%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Google 導航到上車點
+          timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_google_nav')}
       - tapOn: 用 Google 導航到上車點
       - evalScript: ${http.get(CONTROL + '/wait/google_nav')}
@@ -220,10 +264,29 @@ name: driver-native-ios-map
       - tapOn:
           id: driver-tab-trip
       - evalScript: ${http.get(CONTROL + '/wait/trip_loaded')}
-      - scrollUntilVisible:
-          element: 用 Apple 導航到下車點
-          centerElement: true
+      - extendedWaitUntil:
+          visible: 停靠點地圖
           timeout: 60000
+      # Scroll along the right margin outside MapView to reveal the dropoff nav button.
+      - swipe:
+          start: 94%, 73%
+          end: 94%, 20%
+          duration: 600
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - runFlow:
+          when:
+            notVisible: 用 Apple 導航到下車點
+          commands:
+            - swipe:
+                start: 94%, 73%
+                end: 94%, 30%
+                duration: 500
+            - waitForAnimationToEnd:
+                timeout: 3000
+      - extendedWaitUntil:
+          visible: 用 Apple 導航到下車點
+          timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
       - tapOn: 用 Apple 導航到下車點
       - extendedWaitUntil:

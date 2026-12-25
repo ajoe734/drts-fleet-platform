@@ -349,7 +349,7 @@ probe_apple_navigation() { # sim, start_timestamp
   local maps_container=""
 
   xcrun simctl spawn "$sim" log show --start "$start_ts" --info --debug --style compact \
-    --predicate 'eventMessage CONTAINS "maps.apple.com" OR eventMessage CONTAINS "com.apple.Maps" OR eventMessage CONTAINS "daddr="' \
+    --predicate 'eventMessage CONTAINS "maps.apple.com" OR eventMessage CONTAINS "com.apple.Maps" OR eventMessage CONTAINS "daddr=" OR (process == "Maps" AND (eventMessage CONTAINS "daddr" OR eventMessage CONTAINS "dirflg" OR eventMessage CONTAINS "destination" OR eventMessage CONTAINS "Directions" OR eventMessage CONTAINS "openURL" OR eventMessage CONTAINS "coordinate" OR eventMessage CONTAINS "MapItem"))' \
     > "$log_file" 2>/dev/null || true
   maps_container="$(xcrun simctl get_app_container "$sim" com.apple.Maps data 2>/dev/null || true)"
 
@@ -359,6 +359,12 @@ const path = require("node:path");
 const logText = fs.existsSync(process.argv[1]) ? fs.readFileSync(process.argv[1], "utf8") : "";
 const hierarchyText = fs.existsSync(process.argv[2]) ? fs.readFileSync(process.argv[2], "utf8") : "";
 const mapsContainer = process.argv[3] || "";
+
+// Skip the fixed simulator GPS origin set in create_simulator().
+const SIM_ORIGIN = { lat: 25.0375, lng: 121.5637 };
+const isSimOrigin = (lat, lng) =>
+  Math.abs(lat - SIM_ORIGIN.lat) <= 0.0005 &&
+  Math.abs(lng - SIM_ORIGIN.lng) <= 0.0005;
 
 let openedApp = null;
 let url = null;
@@ -374,7 +380,7 @@ if (urlMatch) {
   try {
     const parsed = new URL(url);
     const daddr = parsed.searchParams.get("daddr") || parsed.searchParams.get("ll") || "";
-    const pair = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec(daddr.trim());
+    const pair = /^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/.exec(daddr.trim());
     if (pair) {
       latitude = Number(pair[1]);
       longitude = Number(pair[2]);
@@ -384,21 +390,48 @@ if (urlMatch) {
   } catch {}
 }
 
-if (/com\.apple\.Maps/i.test(logText) || /com\.apple\.Maps/i.test(hierarchyText)) {
+if (latitude === null || longitude === null) {
+  const daddrPattern = /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i;
+  const daddrMatch = daddrPattern.exec(logText) || daddrPattern.exec(hierarchyText);
+  if (daddrMatch) {
+    latitude = Number(daddrMatch[1]);
+    longitude = Number(daddrMatch[2]);
+    source = "url_daddr";
+  }
+}
+
+if (
+  /com\.apple\.Maps/i.test(logText) ||
+  /com\.apple\.Maps/i.test(hierarchyText) ||
+  /"(?:text|accessibilityText)"\s*:\s*"Maps"/.test(hierarchyText)
+) {
   openedApp = "com.apple.Maps";
 }
 
+function findNonOriginCoord(text) {
+  const coordPattern = /([+-]?\d{1,2}\.\d{3,8})\s*(?:°\s*[NS]?)?\s*,\s*([+-]?\d{1,3}\.\d{3,8})\s*(?:°\s*[EW]?)?/g;
+  let match;
+  while ((match = coordPattern.exec(text)) !== null) {
+    const lat = Number(match[1]);
+    const lng = Number(match[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+    if (isSimOrigin(lat, lng)) continue;
+    return { lat, lng };
+  }
+  return null;
+}
+
 if (latitude === null || longitude === null) {
-  const coordPattern = /(25\.0\d{2,6})\s*(?:°\s*[NS]?)?\s*,\s*(121\.5\d{2,6})\s*(?:°\s*[EW]?)?/;
-  const logCoord = coordPattern.exec(logText);
-  const treeCoord = coordPattern.exec(hierarchyText);
+  const logCoord = findNonOriginCoord(logText);
+  const treeCoord = findNonOriginCoord(hierarchyText);
   if (logCoord) {
-    latitude = Number(logCoord[1]);
-    longitude = Number(logCoord[2]);
+    latitude = logCoord.lat;
+    longitude = logCoord.lng;
     source = "simulator_log_coord";
   } else if (treeCoord) {
-    latitude = Number(treeCoord[1]);
-    longitude = Number(treeCoord[2]);
+    latitude = treeCoord.lat;
+    longitude = treeCoord.lng;
     source = "maps_ui_coord";
   }
 }
@@ -406,11 +439,12 @@ if (latitude === null || longitude === null) {
 if ((latitude === null || longitude === null) && mapsContainer && fs.existsSync(mapsContainer)) {
   const stack = [mapsContainer];
   const checked = [];
-  while (stack.length > 0 && checked.length < 40) {
+  while (stack.length > 0 && checked.length < 200) {
     const current = stack.pop();
     let entries = [];
     try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
+      if (checked.length >= 200) break;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) { stack.push(full); continue; }
       if (!entry.isFile()) continue;
@@ -425,7 +459,7 @@ if ((latitude === null || longitude === null) && mapsContainer && fs.existsSync(
         openedApp = "com.apple.Maps";
         try {
           const parsed = new URL(url);
-          const pair = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/.exec((parsed.searchParams.get("daddr") || "").trim());
+          const pair = /^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/.exec((parsed.searchParams.get("daddr") || "").trim());
           if (pair) {
             latitude = Number(pair[1]);
             longitude = Number(pair[2]);
@@ -434,6 +468,14 @@ if ((latitude === null || longitude === null) && mapsContainer && fs.existsSync(
             break;
           }
         } catch {}
+      }
+      const dm = /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i.exec(content);
+      if (dm) {
+        openedApp = "com.apple.Maps";
+        latitude = Number(dm[1]);
+        longitude = Number(dm[2]);
+        source = "maps_container_url";
+        break;
       }
     }
     if (latitude !== null && longitude !== null) break;
@@ -472,6 +514,10 @@ run_scenario() { # name
     xcrun simctl io "$sim" screenshot "$OUT/screens/${name}_failed.png" || true
     find "$OUT/maestro/$name" -name device-simulator.log -exec gzip {} + || true
   fi
+
+  # Maestro 2.13.0 writes takeScreenshot output under --debug-output instead of cwd.
+  find "$OUT/maestro/$name" -path '*/takeScreenshot/*.png' -type f \
+    -exec cp -f {} "$OUT/screens/" \; || true
 
   if [[ "$name" == "trip_map_with_coordinates" ]]; then
     "$WORK/maestro/bin/maestro" --device "$sim" hierarchy \

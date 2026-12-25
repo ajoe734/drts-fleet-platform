@@ -530,15 +530,16 @@ function scanPinClusters(
       const b = png.pixels[idx + 2];
       const a = png.pixels[idx + 3];
       if (a < 200) continue;
-      // Pickup marker uses driverCanvasTheme.success (#0F7B5A); also matches MapKit/GMS green pins.
-      if (g >= 70 && g > r + 25 && g > b + 5) {
+      // Pickup marker uses driverCanvasTheme.success (#0F7B5A, teal-green); also matches
+      // MapKit/GMS rendered pins while excluding pastel park/forest greens (~175,226,140).
+      if (r < 115 && g >= 100 && g - r >= 45 && b - r >= 25 && g >= b) {
         greenCount += 1;
         greenSumX += x;
         greenSumY += y;
         continue;
       }
       // Dropoff marker uses driverCanvasTheme.danger (#B42318); also matches MapKit/GMS red pins.
-      if (r >= 110 && r > g + 35 && r > b + 35) {
+      if (r >= 140 && r - g >= 50 && r - b >= 50) {
         redCount += 1;
         redSumX += x;
         redSumY += y;

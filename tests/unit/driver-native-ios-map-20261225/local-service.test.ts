@@ -581,6 +581,21 @@ describe("marker analysis", () => {
     expect(result.passed).toBe(true);
   });
 
+  it("ignores Apple Maps pastel park green when no pickup or dropoff pins exist", () => {
+    const hierarchy = {
+      attributes: { bounds: "[0,0][120,120]" },
+      children: [
+        { attributes: { accessibilityText: "停靠點地圖", bounds: "[10,10][110,110]" } },
+      ],
+    };
+    const parkOnlyPng = makeTestPng(120, 120, () => [175, 226, 140, 255]);
+    const result = analyzeMarkers({ hierarchy, screenshotBuffer: parkOnlyPng });
+    expect(result.method).toBe("not_observed");
+    expect(result.pickupFound).toBe(false);
+    expect(result.dropoffFound).toBe(false);
+    expect(result.passed).toBe(false);
+  });
+
   it("fails strictly when MapView exists but neither accessibility tree nor screenshot shows pins", () => {
     const hierarchy = {
       attributes: { bounds: "[0,0][100,100]" },
@@ -856,16 +871,24 @@ describe("workflow, script, flow, and README invariants", () => {
     expect(readme).toContain("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6");
   });
 
-  it("hardens trip-flow.yaml against missed phone input, number-pad hideKeyboard failure, and OS alerts", () => {
+  it("hardens trip-flow.yaml against missed phone input, number-pad hideKeyboard failure, MapView scroll hijacking, and OS alerts", () => {
     const flow = readRepo("tests/e2e/driver-native-ios-map/trip-flow.yaml");
     expect(flow).not.toContain("hideKeyboard");
     expect(flow).toContain('tapOn: "0912 345 678"');
     expect(flow).toContain('assertVisible: "0900000123"');
     expect(flow).toContain('tapOn: "請輸入六位數註冊碼"');
     expect(flow).toContain('tapOn: "六位數註冊碼"');
-    expect(flow).toContain("centerElement: true");
+    expect(flow).toContain("start: 94%, 73%");
+    expect(flow).toContain("assertVisible: 車隊派單");
+    expect(flow).toContain("assertVisible: 停靠點地圖");
     expect(flow).toContain("notVisible: 裝置未啟用");
     expect(flow).toContain("visible: Allow");
+  });
+
+  it("copies Maestro takeScreenshot output into evidence screens directory", () => {
+    const script = readRepo("tests/e2e/driver-native-ios-map/run-simulator.sh");
+    expect(script).toContain("find \"$OUT/maestro/$name\" -path '*/takeScreenshot/*.png'");
+    expect(script).toContain('"$OUT/screens/"');
   });
 
   it("sets extended Maestro driver startup timeout and disables update check", () => {
