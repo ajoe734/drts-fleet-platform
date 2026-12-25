@@ -321,12 +321,12 @@ described the blocker only as "an authorized operator must dispatch the workflow
 traced this further and found a concrete **source defect**, not just a provisioning gap:
 `.github/workflows/live-invoice-mail-acceptance.yml` never set
 `DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST`, which `session-bootstrap.ts:474-480`
-(`bootstrapMailSession`) requires to contain the derived `+invoice` alias before it will mint a mail
+(`bootstrapMailSession`) requires to contain the derived recipient alias before it will mint a mail
 session — so the harness as merged could not pass even with every external value supplied.
 
 **F15 [P1, NEW: workflow never wires the observed allowlist the harness requires]**
 - Trigger: `deriveAliasRecipient` (session-bootstrap.ts:334-360) computes
-  `<drts-dev-smtp-username local-part>+invoice@<domain>` at run time, then
+  an alias of the `drts-dev-smtp-username` mailbox at run time, then
   `bootstrapMailSession` (session-bootstrap.ts:474-480) throws
   `"Derived recipient is not present in the observed effective allowlist."` unless
   `env.DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST` already contains that address or its domain. The
@@ -359,116 +359,16 @@ session — so the harness as merged could not pass even with every external val
   mailbox access, or VM product/browser/Playwright/Compose process was performed, per the VM restriction
   and this task's dispatch guardrails.
 
-**Still outstanding (external decision, not resolvable by this cycle):** per
-`SR-LIVE-INVOICE-MAIL-20261007-UNBLOCK-PLANNING-DECISION.md` §3 and §5, dispatching the now-wiring-complete
-workflow still requires the user to (1) add two new WIF grants (a `tenant_viewer`/`tenant:billing:read`-only
-actor under tenant `...0201`, and a `tenant_admin` actor under a second, distinct tenant) to
-`drts-dev-workload-identity-google-service-principals`, (2) seed or choose one real dev invoice row under
-each of the three fixture tenants, (3) extend `drts-dev-smtp-recipient-allowlist` to include the
-`+invoice` alias of the existing dev SMTP mailbox, and (4) set the 11 `DRTS_LIVE_INVOICE_MAIL_*` repository
-variables and flip `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED=true`. None of these are Secret Manager/GitHub
-secret writes or authorization-gate flips this agent is permitted to perform (see project memory
-`project-live-acceptance-infrastructure` §"What Claude cannot do here"). All four `required_acceptance`
-keys (`reviewed_invoice_live_harness_same_sha_ci`, `authorized_invoice_runtime_recipient_and_fixture`,
-`genuine_invoice_mail_provider_inbox_and_download`, `invoice_idempotency_failure_readback_and_cleanup`)
-remain NOT satisfied pending that decision and a subsequent hosted dispatch of workflow `377833148`.
+**Outstanding at that time:** the manual fixtures, grants and variables listed in
+`SR-LIVE-INVOICE-MAIL-20261007-UNBLOCK-PLANNING-DECISION.md` §3 and §5. Superseded on 2026-12-25, see
+「仍需人工提供的設定」 at the end of this document.
 
-## Runner provisioning checklist correction (2026-11-12)
+## Runner provisioning checklist (2026-11-12, superseded)
 
-This technical checklist supersedes the earlier **11-variable** count in this document and in
-`support/unblock/SR-LIVE-INVOICE-MAIL-20261007/SR-LIVE-INVOICE-MAIL-20261007-UNBLOCK-PLANNING-DECISION.md`
-section 5. The executable references are `.github/workflows/live-invoice-mail-acceptance.yml` and
-`tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-bootstrap.ts`, checked at
-`70e942958a8d3e52e4ec9fc00539f966bcd3eb68`. This correction documents the existing harness; it does not
-change its authorization, role, fixture, recipient, deployment-window or acceptance gates.
-
-### Fourteen manually supplied repository variables
-
-The required `DRTS_LIVE_INVOICE_MAIL_*` repository inputs are:
-
-- `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED`
-- `DRTS_LIVE_INVOICE_MAIL_API_ORIGIN`
-- `DRTS_LIVE_INVOICE_MAIL_PORTAL_ORIGIN`
-- `DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS`
-- `DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID`
-- `DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID`
-- `DRTS_LIVE_INVOICE_MAIL_TEST_INVOICE_ID`
-- `DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID`
-- `DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_INVOICE_ID`
-- `DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID`
-- `DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID`
-- `DRTS_LIVE_INVOICE_MAIL_READ_ONLY_INVOICE_ID`
-- `DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID`
-- `DRTS_LIVE_INVOICE_MAIL_INVITATION_ROLE_CODE`
-
-This count covers repository variables only. The immutable candidate and existing scenario inputs retain
-the requirements declared by `workflow_dispatch`.
-
-`TEST_AUTHORIZED` is one of these fourteen, not a fifteenth input. Obtain API and portal origins,
-allowed targets, tenant/actor identifiers, invoice identifiers and the invitation role code from the
-approved shared-dev configuration and normal application records. `PORTAL_ORIGIN` must identify the
-existing tenant console serving `/invoices` and its control-plane proxy. Reusing an existing approved
-setting requires verifying its current target and authority; this checklist supplies no live values.
-
-The workflow also references `DRTS_LIVE_INVOICE_MAIL_READ_ONLY_RECIPIENT`, but the bootstrap derives the
-controlled `+invoice` alias from the dedicated mailbox and exports that recipient for both primary and
-read-only checks through `GITHUB_ENV`. It is **not** an additional manually chosen recipient or a
-fifteenth provisioning input. The non-allowlisted recipient is generated by the harness using its
-reserved-domain negative fixture. Session tokens and step-up references are produced by the existing
-hosted authentication flow, rather than supplied as repository variable values.
-
-### Tenant actors, roles and normal provisioning paths
-
-Use real, approved dev tenant memberships. An authorized operator should first determine whether
-suitable dedicated tenants and actors already exist. Create or invite a tenant user through the
-existing tenant-console user flow or `POST /api/tenant/users`, preserving its identity, invitation and
-step-up checks. If another tenant is needed, use the existing tenant onboarding and approval flow
-represented by `apps/platform-admin-web/app/tenants` and
-`apps/api/src/modules/platform-admin/tenants.controller.ts`. Do not replace these flows with hand-written
-inserts into `iam.*`, fixed assumed identifiers or changes to the identity authorization contract.
-
-The existing WIF principal needs an exact `ciTenantActorGrants` tuple for each actor it will mint:
-`{ tenantId, actorType, actorId }`, as matched by `resolveCiTenantActorGrant` in
-`apps/api/src/modules/auth/google-workload-identity.adapter.ts`. The bootstrap sends the literal
-`actorType: "tenant_admin"` for primary, read-only and non-allowlisted mint requests. This request field
-is **not** permission to give the read-only user administrator rights. The actual read-only session
-must resolve to `tenant_viewer`, contain `tenant:billing:read`, and exclude `tenant:billing:write`;
-primary and non-allowlisted sessions must satisfy their existing `tenant_admin` role and billing-scope
-checks. A registry entry alone does not provision a real membership or establish those role proofs.
-Registry or identity changes remain with the already-authorized operator and normal application paths.
-
-### Invoice and recipient fixtures
-
-`TEST_INVOICE_ID`, `READ_ONLY_INVOICE_ID` and `NON_ALLOWLISTED_INVOICE_ID` identify three **scenarios**;
-they do not require three distinct invoice rows. Primary and read-only checks can use the same invoice
-when both actors belong to that invoice's tenant and the read-only actor passes the existing scope and
-recipient-profile checks. Use a separate, approved tenant and its invoice for the non-allowlisted and
-cross-tenant denial scenario. Preserve the dedicated-fixture preflight: the primary and non-allowlisted
-tenants must each expose exactly their single selected invoice. Do not create extra rows to satisfy an
-obsolete three-distinct-invoices interpretation or weaken the fixture checks.
-
-Select suitable existing dev invoice records, or have an authorized billing actor create them through
-`POST /api/tenant/invoices/generate` in
-`apps/api/src/modules/billing-settlement/billing-settlement.controller.ts`, with the normal
-`tenant:billing:write` authorization and billing prerequisites. A real invoice's tenant, billing profile,
-artifact and controlled-download evidence must satisfy the existing preflight. Direct SQL seeding or
-invented IDs do not establish that contract. Preserve the primary/read-only profile's binding to the
-derived controlled recipient and the negative profile's non-allowlisted recipient checks.
-
-The workflow already contains **Resolve observed SMTP recipient allowlist**, which reads the observed
-allowlist and exports `DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST` before bootstrap. The earlier F15
-wiring repair is present; do not repeat it or treat it as a remaining source defect. The controlled
-`+invoice` alias must still be present in the actual approved allowlist. Existing mailbox, secret and
-repository-variable changes, including setting `TEST_AUTHORIZED=true`, remain explicit external
-provisioning actions; this documentation change performs or authorizes none of them.
-
-### Evidence and dispatch boundary
-
-After those prerequisites are actually satisfied, the authorized operator or Supervisor follows the
-existing reviewed, immutable-candidate `workflow_dispatch` path and deployment-window checks. Code
-review, green CI, a merge or a completed checklist document does not substitute for observed live role,
-provider, inbox, download, idempotency, failure-readback and cleanup evidence. All four original
-`required_acceptance` keys remain mandatory; this correction records no new live acceptance credit.
+The checklist of fourteen repository variables, three invoices and two extra identities no longer applies.
+The run prepares them itself since 2026-12-25; the settings still needed are listed in
+「仍需人工提供的設定」 at the end of this document. All four original `required_acceptance` keys remain
+mandatory, and neither a merge nor a green CI run substitutes for the live evidence.
 
 ## 2026-12-24：信箱遮罩改在 Playwright 啟動前登記（SR-LIVE-INVOICE-MAIL-20261007-DEV）
 
@@ -487,7 +387,7 @@ provider, inbox, download, idempotency, failure-readback and cleanup evidence. A
 ^[[1A^[[2K::add-mask::FAKE-from@drts-unit.com
 ```
 
-第一行剛好在行首，後面的密碼與寄件地址都不在行首。修正後讀信程式不再印任何遮罩指令，收件別名也不印。workflow 在雲端驗證與 `setup-gcloud` 之後、讀取收件白名單之前，由 shell 步驟登記帳號、密碼、寄件地址與 `+invoice` 別名。
+第一行剛好在行首，後面的密碼與寄件地址都不在行首。修正後讀信程式不再印任何遮罩指令，收件別名也不印。workflow 在雲端驗證與 `setup-gcloud` 之後、讀取收件白名單之前，由 shell 步驟登記帳號、密碼、寄件地址與當時的收件別名（2026-12-25 起是 `+approve`）。
 
 這個步驟比真郵件版多一項檢查：秘密值是空的或跨多行時直接停止，不印出內容。原因是多行值只有第一行會成為遮罩指令，其餘會照原樣印出。
 
@@ -524,3 +424,95 @@ provider, inbox, download, idempotency, failure-readback and cleanup evidence. A
 ### 接回位置
 
 合併後把完整 SHA 與測試結果回報 `SR-LIVE-INVOICE-MAIL-20261007`。該版部署到共享 dev 之前，不得執行帳單真郵件實測，因為 `candidate_sha` 必須等於已部署的版本。
+
+## 2026-12-25：收件人、帳單與唯讀帳號改由流程自行準備（SR-LIVE-INVOICE-MAIL-20261007-DEV-2）
+
+- 原卡：`SR-LIVE-INVOICE-MAIL-20261007`。原卡的交付、四個 `required_acceptance` 與外部驗收都不變，本卡不登錄其中任何一項。
+- 基準：`origin/dev` `7bd3d8251fdece9cc03d592d79dc5ed3891e2d93`，已含 `647773ad` 與 `6e7c4c68`。開工時重核，沒有其他提交做過同樣的事。
+- 沒有觸發 `live-invoice-mail-acceptance` 或 `live-mail-acceptance`，沒有寄出真郵件，沒有讀取秘密，也沒有改 GitHub 變數、收件白名單、IAM、`pnpm-lock.yaml` 或產品程式。`sr-live-mail-001` 只被匯入，沒有修改。
+
+### 仍需人工提供的設定
+
+新增的設定只有三項，都是 GitHub repository variable：
+
+| 變數 | 用途 | 條件 |
+| --- | --- | --- |
+| `DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED` | 帳單實測的獨立授權，值為 `true` | 真郵件驗收的授權不能代替它，也不會傳進這個流程 |
+| `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID` | 第二租戶，只用於跨租戶檢查 | 小寫 UUID，不可與主要租戶相同。該租戶要有可下載的帳單，或過去 12 個已結束的月份內有合格行程 |
+| `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID` | 第二租戶的管理者 | 該租戶啟用中的 `tenant_admin` 使用者，並已登記在 dev WIF 的 `ciTenantActorGrants`。未登記時 API 回 401 `TENANT_SESSION_SUBJECT_INVALID` |
+
+第二租戶的兩項缺少、格式錯誤或與主要租戶相同時，主要租戶的檢查照常執行，但整體判定失敗，`run-status.json` 的 `missing_inputs` 會列出缺項。
+
+沿用既有設定，不必另外準備：`DRTS_LIVE_MAIL_API_ORIGIN`、`DRTS_LIVE_MAIL_ALLOWED_TARGETS`、`DRTS_LIVE_MAIL_TEST_TENANT_ID`、`DRTS_LIVE_MAIL_TENANT_ACTOR_ID`、`DEV_TENANT_CONSOLE_ORIGIN`、`DEV_GCP_*` 與 dev WIF 的兩個秘密。這些變數目前是否都有值沒有查到結果，執行前要先確認。
+
+收件人是已在白名單的 `+approve` 別名。流程只讀白名單；別名不在白名單時停在 `recipient_not_allowlisted`。
+
+### 執行順序
+
+1. **準備**（`session-bootstrap.ts`）：建立主要租戶的管理者工作階段、確認收件人、選定主要租戶的帳單、建立第二租戶的工作階段並選定其帳單。最後才把 `+approve` 帳號改為 `tenant_viewer`、重寄邀請、讀信、用一次性密碼接受並登入。
+2. **驗收**（`live-invoice-mail.spec.ts`）：保存帳單設定原值，改成保留網域地址跑非白名單案例，再改成 `+approve` 跑正常寄送、冪等重試與重寄，接著讀信、下載並檢查入口頁面。
+3. **清理**（`session-teardown.ts`，`always()`）：用新的管理者工作階段還原帳單設定與 `+approve` 帳號，讀回核對，再撤銷所有工作階段。任何一步失敗，整個流程就失敗。
+4. **判定**（`gate-evidence.py`）：20 項具名檢查，用實際選定的識別碼交叉比對工作階段、API 讀回、信箱、下載與清理結果。
+
+帳單優先選既有且真的能下載的一張。沒有時由新到舊，對過去 12 個已結束的月份呼叫產生 API；都沒有合格行程就停在 `primary_invoice_no_eligible_trips` 或 `second_tenant_invoice_no_eligible_trips`，不建立行程。
+
+兩份原值只存在 `RUNNER_TEMP/live-invoice-mail-private/` 的 0600 檔案，不在上傳範圍。讀不到或存不了原值時，流程不做任何修改。
+
+### 驗收對照
+
+| 驗收項 | 位置 | 舊版 → 修正版 | 證據 |
+| --- | --- | --- | --- |
+| 沿用真郵件驗收的租戶、API 來源與入口變數，授權獨立 | `invoice-fixture.ts` 的 `asMailEnv`、`invoiceMailTarget`；workflow `env` | 14 個專用變數 → 3 個；只給郵件授權時停止 | `spec-guards.test.ts` 的 `primary tenant preflight`、`test_bootstrap_teardown.py` |
+| 收件人是 `+approve`，專用別名全部移除，不改白名單 | `session-bootstrap.ts` 的 `recipient` 階段、`mailbox_observer.py`、遮罩步驟 | 專用別名要先加進白名單 → 用既有別名 | `test_nothing_of_the_old_manual_setup_is_left`、`test_never_changes_the_allowlist_or_names_the_invite_account` |
+| 不碰 `+invite` 帳號 | `findApproveAccount`、`checkApproveAlias` | 新增 | `bootstrap.test.ts` 的假 API 內有 `+invite` 帳號，整輪與各種中斷後都沒有任何請求指向它；直接傳入該別名會被拒絕 |
+| 選用或產生帳單，沒有合格行程時停止 | `selectInvoice` | 人工填三個帳單編號 → 自行選定 | `invoice-fixture.test.ts` 的 `invoice selection` |
+| 帳單設定還原 | `captureBillingProfile`、`overrideBillingEmail`、`restoreBillingProfile` | 流程不改設定，靠人工備妥 → 保存、修改、還原並讀回 | 成功、失敗、強制中止三種情境都在 `bootstrap.test.ts`；另逐一丟失整輪的每一個請求 |
+| 非白名單案例 | spec 與判定的 `non_allowlisted_send` | 另一個租戶 → 主要租戶加保留網域地址 | 錯誤碼不是 `SMTP_RECIPIENT_NOT_ALLOWLISTED` 或標示可重試時判定失敗 |
+| 唯讀工作階段與帳號還原 | `provisionViewer`、`restoreApproveAccount` | 額外身分 → 暫用 `+approve`，結束後改回 `tenant_ops_admin` 並撤銷所有工作階段 | `+approve account`、`always cleans up` |
+| 跨租戶檢查缺項 | `missingSecondTenantInputs`、判定的 `second_tenant_inputs` | 新增 | `which fails and names the inputs when the second tenant is missing` |
+| 多張帳單 | spec 的越權連結檢查、判定的 `read_only_portal` | 超過一張就失敗 → 只有不在該租戶清單內的連結才算越權 | `foreign download links`；`test_an_invoice_created_during_the_run_is_not_foreign` |
+| 與真郵件驗收不同時執行 | workflow `concurrency` | 各自的群組 → 共用 `live-mail-authorized-aliases` | `test_never_runs_beside_the_mail_acceptance` |
+| 日誌與成品不含私密值 | 全部 | 新增 | 以假的信箱、權杖、密碼與帳單設定原值檢查所有輸出與證據檔 |
+
+### 開工後發現的三個既有缺陷
+
+這三項在基準版就有，任何一項都會讓實測失敗。
+
+**P1：Playwright 載入不了 spec。** spec 匯入的 `session-bootstrap.ts` 用到 `import.meta`，但根目錄的 `package.json` 不是 ES module。基準版執行 `playwright test -c playwright.live-invoice-mail.config.ts --list` 得到 `exports is not defined in ES module scope` 與 `Total: 0 tests in 0 files`。vitest 載入同一檔案不會出錯，所以原有測試沒有發現。現在 spec 只匯入不含 `import.meta` 的 `invoice-fixture.ts`，並由 `is loaded by Playwright itself` 以真正的 Playwright 載入。
+
+**P2：`afterEach((_, testInfo) => …)` 被 Playwright 拒絕。** 第一個參數必須是解構寫法。改用 `test.info()`。
+
+**P3：點擊下載後讀不到 PDF 內容。** 無介面的 Chromium 會把新分頁的 PDF 存成下載檔，`response.body()` 會失敗。改讀瀏覽器實際存下的檔案，再核對雜湊。
+
+### 本機完整走查
+
+環境是本 VM：編譯後的真 API 與 PostGIS、`remote-smtp` 傳輸接到本機 TLS 收信程式、租戶入口的 production build、無介面 Chromium。gcloud、Google 身分與 IMAP 用替身。程式版本 `@@CODE@@`。這些結果只證明流程在本機可行，**不是共享 dev 的驗收證據**。
+
+| 情境 | 結果 |
+| --- | --- |
+| 沒有帳單，也沒有 `+approve` 帳號 | 準備、驗收、清理與判定全部通過 |
+| 已有帳單與 `+approve` 帳號 | 通過 |
+| 主要租戶有兩張帳單 | 通過，越權連結 0 |
+| 缺少第二租戶 | 判定失敗並列出兩項缺項 |
+| 帳單設定是保留網域地址時強制中止 Playwright | 清理還原帳單設定與角色並撤銷所有工作階段，判定失敗 |
+| 逐一丟失或擋掉請求（18 種） | 還原完成，或以固定代碼失敗 |
+
+### 檢查結果
+
+@@CHECKS@@
+
+尚未驗證：GitHub 託管環境、共享 dev、真正的郵件供應商與信箱。這些要等原卡取得授權後執行才看得到。
+
+### 限制與人工修復
+
+- **帳單設定原本不存在時**，產品沒有刪除 API。清理會寫回 API 原本回報的預設值，因此會留下一筆內容相同的紀錄，證據中的 `storedBefore` 為 `false`。
+- **清理時連管理者工作階段都建立不了**（例如 API 停擺超過重試時間），測試地址與 `tenant_viewer` 角色會留著。流程會失敗，下一次執行也會拒絕開始：
+  - `billing_profile_left_by_interrupted_run`：帳單設定還是測試地址。由該租戶的帳單管理者在租戶入口改回正確的收件 email，其他欄位沒有被改過。
+  - `approve_account_unexpected_state`：`+approve` 帳號不是 `tenant_ops_admin`。由租戶管理者在使用者頁面改回該角色，角色變更會同時撤銷它的工作階段。修好之前，真郵件驗收也會拒絕使用這個帳號。
+- **`approve_account_not_owned`**：該地址的帳號不是測試建立的，流程不會動它。
+- 執行期間不要部署 dev。清理仍會還原，但判定會因版本不同而失敗。
+- 步驟與工作時限：準備 10 分鐘、驗收 18 分鐘、清理 10 分鐘，整個工作 60 分鐘。
+
+### 接回位置
+
+合併後把完整 SHA 與「仍需人工提供的設定」回報 `SR-LIVE-INVOICE-MAIL-20261007` 與 `INVOICE-MAIL-LIVE-WIRE-CONTRACT-20261123`。真實寄送要等該版本部署到共享 dev、三項設定到位，而且真郵件驗收（包含 `+invite` 帳號在 2026-12-25T18:14:33Z 的真實過期）已跑完之後才執行。
