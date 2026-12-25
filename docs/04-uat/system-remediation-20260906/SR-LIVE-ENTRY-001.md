@@ -362,3 +362,155 @@ pnpm exec tsx tests/e2e/system-remediation/sr-live-entry-001/entry-receipt-recon
 3. 收據核對結果：run `51703659526`（SHA-256 `53d2c6a99fe193d40ff54f671cd8d1e0d18d0be4dccce4a3f8aa519abe2176fb`）與舊 run `51640145495`（SHA-256 `7d486e4e8aec2432de8059f02cdb090effa109bc19d0172c8b4ffaec5b4b4d23`）皆無法通過合併版 10 步規則；需由 Supervisor 以合併版 `297b68ab` 安排重跑 `shared-dev-password-journey.yml`。
 4. §5.2 `2026-12-25T07:16:51Z` 公開網域唯讀讀回缺件、§7.2 `verify-iam-staging-live.mjs` 匿名請求私有網址缺口（含行號）、§7.3 尚缺 `DRTS_LIVE_ENTRY_*` 變數與非 `tenant_admin` 角色 WIF 授權。
 5. Google OIDC／Cloud Run IAP 真人登入與四項 `required_acceptance` 仍由 `SR-LIVE-ENTRY-001` 依原生流程登錄。
+
+---
+
+## 10. `SR-LIVE-ENTRY-001-DEV-4`：以部署版 `a8a8440a` 重查入口（2026-12-25）
+
+- 本卡：`SR-LIVE-ENTRY-001-DEV-4`（Owner：`Claude`，Reviewer：`Claude2`）。原卡與接回位置：`SR-LIVE-ENTRY-001`。本節不登錄四項驗收鍵。
+- 受測部署版：`a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`，部署 run [`51767835731`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51767835731)，`2026-12-25T13:35:32Z` 結束，21 個 job 全部成功。
+- 工具版本：`992b9b922f93cc0e1ab828eace9ba6718fbff18e`，即開工時的 `origin/dev`，已含 `ef049e8182b46c172f37043cf32ae5a58046d4ba`。
+- 原始收據與讀回：主檢出 `.local/sr-live-entry-001-dev-4/`，不進版本庫。
+
+### 10.1 舊收據重讀（只當歷史對照）
+
+兩份收據都綁 `1e57a548`。以工具版本的 `entry-receipt-reconciliation.ts` 核對，工具未修改。
+
+| Run           | 收據 SHA-256                                                       | 退出碼 | 不符項目                                                             |
+| ------------- | ------------------------------------------------------------------ | ------ | -------------------------------------------------------------------- |
+| `51640145495` | `7d486e4e8aec2432de8059f02cdb090effa109bc19d0172c8b4ffaec5b4b4d23` | `1`    | 企業入口缺 `2b`、`2d2`、`2e`、`2f2`、`2g` 與 `2c`、`2d`、`2e2`、`2f` |
+| `51690273324` | `71109e14a5377de000fb3c2202c3a56f3e445f6606c780a86b9490fbe64d9dbf` | `1`    | 同上                                                                 |
+
+兩份的租戶、機關、車行入口、API、版本不變與成員清理都是 `passed`。
+
+### 10.2 部署版與工具版本比對
+
+- 走訪流程檔、`shared-dev-password-journey.ts`、`shared-dev-password-journey-live.ts`、驗證器模擬程式與部署防護程式，兩個版本的內容相同。
+- 部署版含 `297b68ab90b81e3faf5a26b6ded36f7f28afef5a`，也有企業入口的 `app/account/security/totp/page.tsx`，所以企業入口可自行註冊驗證器。
+- 兩版之間，登入、身分、租戶與企業、機關入口的程式及資料庫遷移都沒有差異。車行入口只差供給頁與譯文，平台管理只差供給審核頁與譯文，共用 API 用戶端只新增可選的 `fetch` 設定。走訪不依賴部署版缺少的行為。
+
+### 10.3 四入口走訪
+
+對現行部署版正式送出一次，結果通過，沒有重跑。
+
+| 項目           | 結果                                                                                                                                                                                           |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run 與 job     | Run [`51846612545`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51846612545)，第 1 次執行，job `160289531465`，`success`。`20:54:19Z` 送出，`20:58:36Z` 開始，`21:03:34Z` 結束 |
+| 成品           | ID `17872881058`，1,509,481 bytes，SHA-256 `f160ce86f1ef0bf3df49962f0c67e1130f81c484c080c8356ff5fb6abf4d7800`，`2027-01-08T21:03:29Z` 到期                                                     |
+| 收據           | SHA-256 `4f4608952dd25afea5d10e349ca543b35d31d0f6c9538f49c86ed6bf625b3f6a`                                                                                                                     |
+| 以工具版本核對 | 退出碼 `0`，`receiptCheckStatus: passed`，`formalAcceptance: not_decided_here`，沒有缺少的步驟                                                                                                 |
+| 前後版本       | 六項服務的 SHA 與修訂都相同；`runtime-before.json` 與 `runtime-after.json` 的 SHA-256 都是 `1612b991ce309c80a9eef89540b0b331eed643fb8c81a7a8208fad37399980a4`                                  |
+| 清理           | 租戶、機關、車行三個測試成員都是 `disabled`，驗證器都是 `removed`；管理工作階段已關閉                                                                                                          |
+| 個資與憑證     | 流程的掃描結果是 `clean`；另掃公開日誌，沒有電子郵件或權杖                                                                                                                                     |
+
+| 入口                       | 結果            | 修訂                                          | 走過的內容                                                                        |
+| -------------------------- | --------------- | --------------------------------------------- | --------------------------------------------------------------------------------- |
+| `tenant-console-web`       | `passed`，11 步 | `drts-dev-tenant-console-web-00258-lk6`       | 邀請、設密碼、註冊驗證器、登入、登出、重設密碼；缺第二因素與舊密碼都以 `401` 拒絕 |
+| `enterprise-dispatch-web`  | `passed`，10 步 | `drts-dev-enterprise-dispatch-web-00258-pj7`  | 沿用租戶邀請與密碼；`2c` 在企業入口自行註冊驗證器；同樣驗過兩種 `401`             |
+| `agency-portal-web`        | `passed`，12 步 | `drts-dev-agency-portal-web-00110-5xl`        | 同租戶，另含邀請頁                                                                |
+| `fleet-partner-portal-web` | `passed`，11 步 | `drts-dev-fleet-partner-portal-web-00258-wd6` | 同租戶                                                                            |
+
+另外兩項服務是 `drts-dev-api-00397-tv2` 與 `drts-dev-platform-admin-web-00258-zj7`。§3 要求的「以合併版重跑」由這次執行完成，舊收據缺少的企業入口步驟都已補上。
+
+送出前三項查核（`20:54:14Z` 至 `20:54:18Z`）：
+
+| 查核                   | 結果                                                                                                                                                                                             |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 部署流程               | 沒有執行中或排隊                                                                                                                                                                                 |
+| 其他共享驗收或郵件驗收 | 沒有執行中或排隊。機場與 Travel 旅程 run `51843935205` 已在 `20:53:59Z` 結束；兩筆手動 `ci-integ` 的共享環境 job 都已結束或略過。`20:54:26Z` 再查一次，仍沒有重疊                                |
+| 六項服務的部署版       | API、租戶、企業、機關、車行入口都以 `200` 讀回 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`。平台管理是私有服務，不匿名呼叫；走訪流程在建立任何資料前讀取 Cloud Run 服務設定，確認六項都是這個版本 |
+
+### 10.4 公開網域（`2026-12-25T18:58:28Z`）
+
+| 網域                       | DNS                          | 憑證有效期（GMT）        | HTTP 與 `x-drts-candidate-sha`   | 目前歸屬                                    |
+| -------------------------- | ---------------------------- | ------------------------ | -------------------------------- | ------------------------------------------- |
+| `ride.smarttransport.tw`   | CNAME `ghs.googlehosted.com` | 2026-12-18 至 2027-03-18 | `200`，`a8a8440a…`               | 共享 dev                                    |
+| `api.smarttransport.tw`    | CNAME `ghs.googlehosted.com` | 2026-12-06 至 2027-03-06 | `/api/health` `200`，`a8a8440a…` | 共享 dev；變數名稱屬正式環境                |
+| `partners`、`channel`      | A `8.233.119.14`             | 2026-10-18 至 2027-01-17 | `307`，`5a7a5a95…`               | 正式環境                                    |
+| `dispatch`、`bank`         | 同上                         | 同上                     | `200`，`5a7a5a95…`               | 正式環境                                    |
+| `tenant`                   | 同上                         | 同上                     | `307` 至 `/login`，`5a7a5a95…`   | 正式環境                                    |
+| `refer`                    | 同上                         | 同上                     | `307`，`unconfigured`            | 正式環境                                    |
+| `fleets`、`ops`            | 同上                         | 同上                     | `302` 至 Google 登入，無版本標頭 | 正式環境（依 IP、憑證與 `PROD_*` 變數判定） |
+| `agency.smarttransport.tw` | 無紀錄                       | 無                       | 無法連線                         | 缺件                                        |
+
+有憑證的網域都通過主機名稱驗證。正式環境的完整 SHA 是 `5a7a5a95c08d8e7f7f1a8710d97d093e6ede3570`。
+
+**`api.smarttransport.tw` 的歸屬**：
+
+- 目前由共享 dev 回應。網域 runbook §1 也把它對應到 `drts-dev-api`。
+- `PROD_CONTROL_PLANE_API_ORIGIN` 與 `PROD_RUNTIME_API_ORIGIN` 仍指向這個網域，正式負載平衡器的憑證也仍包含它。使用這兩個變數的正式建置會連到共享 dev。
+- `2026-12-04T07:25Z` 的讀回沒有網域對應（`NOT_FOUND`），現行憑證自 `2026-12-06T13:27:05Z` 生效，12 月 9 日已由共享 dev 回應。切換發生在 12 月 4 日至 9 日之間。
+- `domain-mappings-dev.yml` 在這段期間沒有執行紀錄，任務板、任務封存與 12 月 3 日至 9 日的活動紀錄也查不到授權。**授權來源列為缺件。**
+
+### 10.5 入口開放設定、IAP 與授權來源
+
+來源有三個：
+
+- **唯讀讀回**：`ci-integ` run [`51846716282`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51846716282) 的 `readonly-dev-metadata`（job `160289851570`，`success`），`2026-12-25T21:18:30Z`。成品 ID `17872464785`，`snapshot.json` 的 SHA-256 是 `1e0017b469411a1177def639c5b876cdea6a0495e11ce58d3e95317e1810eadb`。讀取期間沒有變更，也沒有呼叫產品網址。
+- **變數比對**：以 `21:19:57Z` 的 GitHub 變數執行 `read-dev-cloud-metadata.py --compare-exposure`，退出碼 `0`，13 項服務的實際設定都與變數或流程檔預設值相符。
+- **部署紀錄與匿名讀取**：部署 run `51767835731` 的 `Deploy services`（job `160063809386`），以及 `2026-12-25T19:01:47Z` 對公開服務的讀取。
+
+| 服務                                                                  | 設定               | 本版證據                               | 授權來源                                                                                                              |
+| --------------------------------------------------------------------- | ------------------ | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `platform-admin-web`、`ops-console-web`、`channel-partner-portal-web` | 私有               | 讀回與部署步驟都確認沒有 `allUsers`    | 使用者 2026-10-05 同意，見 `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005`（`ai-task-archive.jsonl`）                       |
+| `partner-booking-web`                                                 | 私有（預設）       | 同上                                   | 流程檔預設值                                                                                                          |
+| `bank-console-web`                                                    | 私有（預設）       | 變數未設定；讀回確認沒有 `allUsers`    | 流程檔預設值                                                                                                          |
+| `tenant-console-web`、`enterprise-dispatch-web`                       | 公開，產品強制登入 | 讀回有 `allUsers`；匿名 `/login` `200` | 使用者 2026-11-14 決定，見 PR `#3239`                                                                                 |
+| `fleet-partner-portal-web`                                            | 公開，產品強制登入 | 讀回有 `allUsers`；匿名 `/login` `200` | 同上；取代 2026-10-05 的私有設定                                                                                      |
+| `passenger-app-web`                                                   | 公開               | 讀回有 `allUsers`；匿名 `/login` `200` | 使用者 2026-10-18 要求，見 `docs/03-runbooks/passenger-bureau-browser-entry-20261018.md`                              |
+| `agency-portal-web`                                                   | 公開               | 讀回有 `allUsers`；匿名 `/login` `200` | 設計 `docs/02-architecture/bureau-agency-readonly-20261024.md` §3 為公開且不經 IAP；2026-10-25 開啟變數的指示**缺件** |
+| `drts-dev-api`、`referral-embed-web`                                  | 公開               | 讀回有 `allUsers`；匿名 `200`、`307`   | `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005` 驗收第三項：維持現狀                                                        |
+
+- **IAP**：13 項服務都未啟用 IAP。`DEV_IAP_CLIENT_ID` 仍未設定，部署流程也沒有啟用 IAP 的步驟。
+- **IAM**：公開的 7 項都只有 `allUsers` 的 `roles/run.invoker`，其餘 6 項（含 `voice-media-worker`）沒有服務層級的綁定。讀回不含個人帳號；專案層級的授權不在讀取範圍。
+- **Google 登入**：本版 API 已啟用 OIDC，使用 Google 端點，模擬模式關閉。這只證明設定存在，不代表真人登入通過。
+- **網域對應**：沒有直接讀回。hosted 流程沒有唯讀的網域對應讀取，`domain-mappings-dev.yml` 會改設定，所以沒有使用；本機 `gcloud` 需要帳號本人重新驗證，也沒有改用其他憑證。目前以 10.4 的版本標頭佐證 `ride` 與 `api` 由共享 dev 回應。
+- **匿名請求紀錄**：本次核對版本時，對私有的 `platform-admin-web` 送出過一次匿名請求，得到 `403`。原卡 2026-10-05 的規則要求驗收程式不得匿名呼叫私有網址，之後沒有再送。
+
+### 10.6 短效登入流程的前置缺件
+
+以目前的變數執行 `entry-session.ts --preflight`，在輸入檢查階段停止，退出碼 `1`，沒有換發工作階段。
+
+| 項目                                                                                                                                                                                                                                                              | 現況                                                                                         |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `DEV_WIF_PROVIDER`、`DEV_WIF_SERVICE_ACCOUNT`、`DEV_GCP_PROJECT_ID`                                                                                                                                                                                               | 已具備                                                                                       |
+| 測試租戶與 `tenant_admin` 身分編號                                                                                                                                                                                                                                | 已具備，沿用 `DRTS_LIVE_MAIL_*`                                                              |
+| `DEV_WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED`                                                                                                                                                                                                                   | 已具備，`true`                                                                               |
+| `DRTS_LIVE_ENTRY_` 開頭的 `ALLOWED_TARGETS`、`API_ORIGIN`、`TENANT_ORIGIN`、`PLATFORM_ORIGIN`、`OPS_ORIGIN`、`AUTHORIZED_ROLES`、`AUTHORIZED_ROLE`、`POSITIVE_ROUTE`、`POSITIVE_EXPECTED_STATUS`、`NEGATIVE_ROUTE`、`NEGATIVE_EXPECTED_STATUS`、`FORBIDDEN_ROUTE` | 12 項都缺                                                                                    |
+| 含本流程的部署版                                                                                                                                                                                                                                                  | 缺。流程以 `candidate_sha` 同時取出程式並比對部署版本，而 `a8a8440a` 沒有 `entry-session.ts` |
+| `tenant_admin` 以外的角色                                                                                                                                                                                                                                         | 缺授權                                                                                       |
+
+需要新增變數，因此本卡沒有執行。
+
+### 10.7 四個驗收鍵現況
+
+| 驗收鍵                          | 已證實                                                                                                                | 仍缺                                                                           |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `authorized_environment_change` | 10.5 所列有來源的開放設定                                                                                             | `api` 網域切換與機關入口開啟的授權；IAP 啟用與具名人員；OAuth 回呼網址變更紀錄 |
+| `public_dns_tls_readback`       | `ride` 與 `api` 由共享 dev 回應，憑證有效                                                                             | 四個走訪入口、平台管理與營運都沒有共享 dev 的公開網域；`agency` 沒有 DNS       |
+| `legitimate_role_accounts`      | 三個測試帳號在四個入口走完密碼與驗證器流程：`tenant_viewer`（租戶、企業共用）、`agency_exporter`、`fleet_partner_ops` | 真人 Google 登入、IAP 員工登入、實體驗證器、§6.2 其餘角色與未授權帳號          |
+| `live_candidate_sha`            | 13 項部署服務都綁 `a8a8440a`；走訪的六項服務前後版本與修訂一致                                                        | 走訪以外入口的實際登入；公開網域只有 `ride` 與 `api`                           |
+
+- 走訪使用程式模擬的驗證器，不是實體手機。
+- 真人 Google 登入**未驗**，IAP 員工登入**未驗**。
+
+### 10.8 本卡驗收對照
+
+| 驗收項                         | 結果                                                                                                 | 證據     |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------- | -------- |
+| 基準 SHA                       | `992b9b922f93cc0e1ab828eace9ba6718fbff18e`，`git merge-base --is-ancestor ef049e81… HEAD` 退出碼 `0` | 本節開頭 |
+| 舊收據重讀                     | 兩份都是退出碼 `1`，工具未修改                                                                       | 10.1     |
+| 送出前三項查核                 | 三項都通過，附 UTC 時間                                                                              | 10.3     |
+| 走訪一次、版本一致、清理       | 送出一次並通過；前後一致；三個成員已停用、驗證器已移除                                               | 10.3     |
+| 新收據核對                     | 退出碼 `0`，編號與雜湊已列出                                                                         | 10.3     |
+| 公開網域重查                   | 11 個網域已重查並標示歸屬                                                                            | 10.4     |
+| 開放設定、IAP、網域對應        | 13 項設定與 IAP 已讀回；授權缺件已標示；網域對應未直接讀回，以公開網域佐證                           | 10.5     |
+| 短效登入流程                   | 缺 12 個變數、合用的部署版與其他角色授權，未執行                                                     | 10.6     |
+| 四鍵現況                       | 已並列；未登錄驗收鍵                                                                                 | 10.7     |
+| 真人 Google 登入、IAP 員工登入 | **未驗**，需要帳號本人的身分                                                                         | 10.7     |
+
+本卡只改這份文件，沒有部署，也沒有修改 GitHub 變數、IAM、OAuth 或 DNS。
+
+### 10.9 接回
+
+合併後把合併 SHA、10.3 的 run 與收據雜湊、10.7 的缺件回報原卡 `SR-LIVE-ENTRY-001`。10.4 的 `api` 網域歸屬與 10.5 的 Google 入口設定一併通知 `ENTRY-TENANT-GOOGLE-OIDC-20261005`。
