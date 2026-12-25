@@ -11,7 +11,11 @@ import { AuditNotificationService } from "../../src/modules/audit-notification/a
 import { BillingSettlementController } from "../../src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementRepository } from "../../src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../src/modules/billing-settlement/billing-settlement.service";
-import type { PaymentRecoveryPort } from "../../src/modules/billing-settlement/payment-recovery.port";
+import {
+  PassengerCoreManualPaymentRecoveryPort,
+  type PaymentRecoveryPort,
+} from "../../src/modules/billing-settlement/payment-recovery.port";
+import type { PaymentChargeService } from "../../src/modules/passenger-app/payment/payment-charge.service";
 
 const platformIdentity: BootstrapRequestIdentity = {
   authMode: "bootstrap_headers",
@@ -47,7 +51,7 @@ function createExecutionContext(
 }
 
 describe("multi-taxi payment exception read authority", () => {
-  it("queries only safe payment fields and parses backend action descriptors", async () => {
+  it("queries only safe payment fields and ignores stored action descriptors", async () => {
     const query = vi.fn(async (sql: string) => {
       if (sql.includes("FROM billing.multi_taxi_passenger_payments")) {
         return {
@@ -61,6 +65,7 @@ describe("multi-taxi payment exception read authority", () => {
               amount_minor: 35500,
               currency: "NTD",
               attempt_count: 3,
+              pending_operation: "readback",
               available_actions: [
                 {
                   action: "retry_capture",
@@ -105,19 +110,33 @@ describe("multi-taxi payment exception read authority", () => {
 
     const paymentSql = String(query.mock.calls[0]?.[0]);
     expect(paymentSql).not.toContain("payment_method_token_ref");
+    expect(paymentSql).not.toContain("available_actions");
     expect(payment).toEqual(
       expect.objectContaining({
         orderId: "ZX-240720-0186",
         attemptCount: 3,
-        availableActions: [
-          expect.objectContaining({ action: "retry_capture", enabled: true }),
-        ],
+        pendingOperation: "readback",
       }),
     );
     expect(payment).not.toHaveProperty("paymentMethodTokenRef");
+    expect(payment).not.toHaveProperty("availableActions");
     expect(timeline).toEqual([
       expect.objectContaining({
         actionName: "payment_capture_failed",
+      }),
+    ]);
+
+    // The row above still offers retry_capture and mark_paid as enabled; only
+    // the server's own two actions, with its own decision, reach the view.
+    const view = await new BillingSettlementService(
+      new AuditNotificationService(),
+      repository,
+    ).getMultiTaxiPaymentException("ZX-240720-0186", platformWriteIdentity);
+    expect(view.availableActions).toEqual([
+      expect.objectContaining({ action: "retry_capture", enabled: false }),
+      expect.objectContaining({
+        action: "begin_manual_recovery",
+        enabled: false,
       }),
     ]);
   });
@@ -222,13 +241,7 @@ describe("multi-taxi payment exception read authority", () => {
         amountMinor: 35500,
         currency: "NTD",
         attemptCount: 3,
-        availableActions: [
-          {
-            action: "retry_capture",
-            enabled: true,
-            riskLevel: "medium",
-          },
-        ],
+        pendingOperation: null,
         recoveryState: null,
         lastRecoveryAction: null,
         updatedAt: "2026-07-20T07:12:00.000Z",
@@ -263,6 +276,11 @@ describe("multi-taxi payment exception read authority", () => {
         enabled: false,
         disabledReasonCode: "payment_recovery_write_authority_required",
       }),
+      expect.objectContaining({
+        action: "begin_manual_recovery",
+        enabled: false,
+        disabledReasonCode: "payment_recovery_write_authority_required",
+      }),
     ]);
     expect(view.auditTimeline).toHaveLength(1);
     expect(auditService.getAuditLogsSnapshot()[0]).toMatchObject({
@@ -284,13 +302,7 @@ describe("multi-taxi payment exception read authority", () => {
         amountMinor: 35500,
         currency: "NTD",
         attemptCount: 3,
-        availableActions: [
-          {
-            action: "retry_capture",
-            enabled: true,
-            riskLevel: "medium",
-          },
-        ],
+        pendingOperation: null,
         recoveryState: null,
         lastRecoveryAction: null,
         updatedAt: "2026-07-20T07:12:00.000Z",
@@ -313,8 +325,172 @@ describe("multi-taxi payment exception read authority", () => {
         enabled: false,
         disabledReasonCode: "payment_recovery_provider_not_provisioned",
       }),
+      expect.objectContaining({
+        action: "begin_manual_recovery",
+        enabled: false,
+        disabledReasonCode: "payment_recovery_provider_not_provisioned",
+      }),
     ]);
   });
+
+  it.each([
+    // status, latest recovery, pending operation, captures on, identity, reason
+    ["failed", null, null, true, platformWriteIdentity, null],
+    ["failed", "failed", null, true, platformWriteIdentity, null],
+    ["failed", null, "capture", false, platformWriteIdentity, null],
+    ["failed", null, "readback", false, platformWriteIdentity, null],
+    [
+      "failed",
+      null,
+      "readback",
+      true,
+      platformWriteIdentity,
+      "payment_recovery_outcome_check_pending",
+    ],
+    [
+      "failed",
+      null,
+      "capture",
+      true,
+      platformWriteIdentity,
+      "payment_recovery_automatic_capture_pending",
+    ],
+    [
+      "failed",
+      "processing",
+      null,
+      false,
+      platformWriteIdentity,
+      "payment_recovery_pending",
+    ],
+    [
+      "failed",
+      "accepted",
+      null,
+      false,
+      platformWriteIdentity,
+      "payment_recovery_pending",
+    ],
+    [
+      "failed",
+      null,
+      null,
+      false,
+      platformIdentity,
+      "payment_recovery_write_authority_required",
+    ],
+    [
+      "failed",
+      null,
+      null,
+      false,
+      { ...platformWriteIdentity, realm: "ops" },
+      "payment_recovery_write_authority_required",
+    ],
+    ...(
+      [
+        "not_selected",
+        "authorized",
+        "captured",
+        "refunded",
+        "manual_recovery",
+      ] as const
+    ).map(
+      (status) =>
+        [
+          status,
+          null,
+          null,
+          false,
+          platformWriteIdentity,
+          "payment_recovery_status_not_eligible",
+        ] as const,
+    ),
+  ] as const)(
+    "decides manual recovery for a %s payment (recovery %s, pending %s, captures on: %s) and never offers recapture",
+    async (
+      status,
+      recoveryState,
+      pendingOperation,
+      capturesOn,
+      identity,
+      reason,
+    ) => {
+      const beginManualRecovery = vi.fn(async () => true);
+      const claim = vi.fn();
+      const service = new BillingSettlementService(
+        new AuditNotificationService(),
+        {
+          isEnabled: () => true,
+          findMultiTaxiPaymentException: vi.fn(async () => ({
+            paymentId: "payment-001",
+            orderId: "ZX-240720-0186",
+            tripId: null,
+            providerPaymentRef: null,
+            status,
+            amountMinor: 35500,
+            currency: "TWD",
+            attemptCount: 1,
+            pendingOperation,
+            recoveryState,
+            lastRecoveryAction: null,
+            updatedAt: "2026-07-20T07:12:00.000Z",
+          })),
+          listMultiTaxiPaymentAuditTrail: vi.fn(async () => []),
+          findMultiTaxiPaymentRecoveryCommand: vi.fn(async () => null),
+          claimMultiTaxiPaymentRecoveryCommand: claim,
+        } as never,
+        undefined,
+        new PassengerCoreManualPaymentRecoveryPort({
+          isCaptureConfigured: () => capturesOn,
+          beginManualRecovery,
+        } as unknown as PaymentChargeService),
+      );
+
+      const view = await service.getMultiTaxiPaymentException(
+        "ZX-240720-0186",
+        identity as BootstrapRequestIdentity,
+      );
+      expect(view.availableActions).toEqual([
+        {
+          action: "retry_capture",
+          enabled: false,
+          disabledReasonCode: "payment_recapture_policy_not_approved",
+          riskLevel: "medium",
+        },
+        {
+          action: "begin_manual_recovery",
+          enabled: reason === null,
+          ...(reason ? { disabledReasonCode: reason } : {}),
+          riskLevel: "medium",
+        },
+      ]);
+
+      // Execution follows the same decision; only an operator with write
+      // authority gets past the 403 to learn the payment's own reason.
+      const refused = [
+        ["retry_capture", "payment_recapture_policy_not_approved"],
+        ...(reason ? [["begin_manual_recovery", reason]] : []),
+      ] as [string, string][];
+      for (const [action, code] of refused) {
+        await expect(
+          service.executeMultiTaxiPaymentRecovery(
+            "ZX-240720-0186",
+            action,
+            undefined,
+            identity as BootstrapRequestIdentity,
+            { idempotencyKey: `idem-${action}` },
+          ),
+        ).rejects.toMatchObject(
+          identity === platformWriteIdentity
+            ? { status: 409, response: { error: { code } } }
+            : { status: 403 },
+        );
+      }
+      expect(claim).not.toHaveBeenCalled();
+      expect(beginManualRecovery).not.toHaveBeenCalled();
+    },
+  );
 
   it("executes an enabled recovery through the port and durably records its receipt", async () => {
     const completeCommand = vi.fn(async () => undefined);
@@ -329,13 +505,7 @@ describe("multi-taxi payment exception read authority", () => {
         amountMinor: 35500,
         currency: "NTD",
         attemptCount: 3,
-        availableActions: [
-          {
-            action: "retry_capture",
-            enabled: true,
-            riskLevel: "medium",
-          },
-        ],
+        pendingOperation: null,
         recoveryState: null,
         lastRecoveryAction: null,
         updatedAt: "2026-07-20T07:12:00.000Z",
@@ -361,6 +531,8 @@ describe("multi-taxi payment exception read authority", () => {
     const recover = vi.fn(async () => ({ status: "completed" as const }));
     const recoveryPort: PaymentRecoveryPort = {
       isAvailable: () => true,
+      policyHoldReasonCode: () => null,
+      runsPendingOperations: () => false,
       recover,
     };
     const service = new BillingSettlementService(
@@ -429,13 +601,7 @@ describe("multi-taxi payment exception read authority", () => {
         amountMinor: 35500,
         currency: "NTD",
         attemptCount: 4,
-        availableActions: [
-          {
-            action: "retry_capture",
-            enabled: true,
-            riskLevel: "medium",
-          },
-        ],
+        pendingOperation: null,
         recoveryState: "completed",
         lastRecoveryAction: "retry_capture",
         updatedAt: "2026-07-24T00:00:00.000Z",
@@ -458,6 +624,8 @@ describe("multi-taxi payment exception read authority", () => {
       undefined,
       {
         isAvailable: () => true,
+        policyHoldReasonCode: () => null,
+        runsPendingOperations: () => false,
         recover,
       },
     );
@@ -484,6 +652,8 @@ describe("multi-taxi payment exception read authority", () => {
       undefined,
       {
         isAvailable: () => true,
+        policyHoldReasonCode: () => null,
+        runsPendingOperations: () => false,
         recover: vi.fn(),
       },
     );
