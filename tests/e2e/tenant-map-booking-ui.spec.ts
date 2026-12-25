@@ -146,9 +146,12 @@ async function openBooking(
   decision: Parameters<typeof stubGeoProvider>[1],
 ) {
   await stubGeoProvider(page, decision);
-  await page.route("**/api/bookings/policy-preview", (route) =>
-    route.fulfill({ json: {} }),
-  );
+  const policyPreview = { requested: 0, answered: 0 };
+  await page.route("**/api/bookings/policy-preview", async (route) => {
+    policyPreview.requested += 1;
+    await route.fulfill({ json: {} });
+    policyPreview.answered += 1;
+  });
   const posts: CreateTenantBookingCommand[] = [];
   await page.route("**/api/bookings/create", async (route) => {
     expect(route.request().method()).toBe("POST");
@@ -181,13 +184,51 @@ async function openBooking(
     exact: true,
   });
   async function submitOnce() {
+    // The form requests one policy preview 300 ms after it becomes complete and
+    // disables the submit button until the answer is shown. A click that meets
+    // that moment is lost without an error, so let the preview finish first.
+    // Moving a pin requests no further preview: the address text stays filled
+    // in, and the preview does not depend on the coordinates.
+    const onlyPreviewDone = { requested: 1, answered: 1 };
+    await expect
+      .poll(() => policyPreview, {
+        message: "policy preview requested and answered before submitting",
+      })
+      .toEqual(onlyPreviewDone);
+    // This label reads "Refreshing" for as long as the button is held back.
+    await expect(page.getByText("Auto preview", { exact: true })).toBeVisible();
     await expect(submit).toBeEnabled();
     await submit.click();
-    await expect(
-      page.getByText("Booking command accepted.", { exact: false }),
-    ).toBeVisible();
+    try {
+      await expect(
+        page.getByText("Booking command accepted.", { exact: false }),
+      ).toBeVisible();
+    } catch (error) {
+      const buttons = await page
+        .locator('button[type="submit"]')
+        .evaluateAll((found) =>
+          (found as HTMLButtonElement[]).map(
+            (button) =>
+              `"${button.textContent?.trim()}" ${button.disabled ? "disabled" : "enabled"}`,
+          ),
+        )
+        .catch((reason: unknown) => [`unreadable (${String(reason)})`]);
+      throw new Error(
+        [
+          "No booking confirmation after one click on the submit button.",
+          `create requests: ${posts.length}`,
+          `policy previews: ${policyPreview.requested} requested, ${policyPreview.answered} answered`,
+          `submit button: ${buttons.join("; ") || "not on the page"}`,
+          error instanceof Error ? error.message : String(error),
+        ].join("\n"),
+        { cause: error },
+      );
+    }
     await expect(page).toHaveURL(/\/bookings\/BK-123$/);
     expect(posts).toHaveLength(1);
+    // The form stays open for 1.2 s after acceptance, longer than the 300 ms
+    // delay, so a preview caused by the last edit would be counted by now.
+    expect(policyPreview).toEqual(onlyPreviewDone);
     return posts[0]!;
   }
   return { ...pickers(page), posts, submit, submitOnce };
@@ -201,6 +242,17 @@ async function displayedPoint(picker: Locator) {
 }
 
 test.describe("tenant console booking map alignment", () => {
+  // `next dev` compiles a page on its first request, and that alone can outlast
+  // the redirect check after the first booking. Compile the page the redirect
+  // opens before the tests start.
+  test.beforeAll(async ({ request }) => {
+    const response = await request.get("/bookings/BK-123", {
+      headers: { cookie: "drts_tenant_session=mock-session-token" },
+    });
+    expect(response.ok()).toBe(true);
+    expect(response.url()).toMatch(/\/bookings\/BK-123$/);
+  });
+
   test.beforeEach(async ({ context }) => {
     await context.addCookies([
       {
