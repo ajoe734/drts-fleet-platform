@@ -146,6 +146,8 @@ import {
 import type { SupplyDocumentType } from "@drts/contracts";
 import {
   R14_PRIOR_TARGET_MANIFEST_PATH,
+  assertR14DriverFleetAffiliationUniqueActive,
+  assertR14StageAReadinessReady,
   buildR14StageAProjection,
   captureR14UiPost,
   installR14FleetPageRoute,
@@ -153,6 +155,7 @@ import {
   runR14StageBRenewalLifecycle,
   type R14ExpectedContext,
   type R14PriorTargetManifest,
+  type R14ReadinessObservation,
   type R14StageAApprovalFact,
   type R14StageADocumentFact,
   type R14StageAProjection,
@@ -1253,6 +1256,14 @@ test(journeyName, async ({ browser, request }) => {
           ),
           revisionNo: integer(approvedDriver.revisionNo),
         };
+        const driverAffiliations = await adminControl(
+          `/admin/fleet-partners/${encodeURIComponent(FLEET)}/drivers`,
+        );
+        assertR14DriverFleetAffiliationUniqueActive(driverAffiliations, {
+          driverId,
+          fleetPartnerId: FLEET,
+          asOf: now(),
+        });
         const ownPlateNo =
           (supply.plateNo = `SIM-${randomUUID().slice(0, 8).toUpperCase()}`);
         const vehicleDraft = await call(
@@ -1348,6 +1359,15 @@ test(journeyName, async ({ browser, request }) => {
           preCandidates: ObjectData[];
         },
       ): Promise<ObjectData[]> => {
+        const recordR14Readiness = (observation: R14ReadinessObservation) =>
+          evidence.record({
+            stage: `r14-${observation.phase}-${observation.subjectType}-readiness`,
+            ...(observation.subjectType === "driver"
+              ? { driverId: observation.subjectId }
+              : { vehicleId: observation.subjectId }),
+            code: observation.code,
+            result: "observed",
+          });
         if (phase === "provision") {
           const currentUtcDate = todayUtc();
           const expected: R14ExpectedContext = {
@@ -1380,10 +1400,32 @@ test(journeyName, async ({ browser, request }) => {
               todayUtc() === currentUtcDate,
               "r14-stage-a:utc-day-changed-before-approval",
             );
-            const [contracts, policies] = await Promise.all([
+            const [
+              contracts,
+              policies,
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+            ] = await Promise.all([
               adminControl("/regulatory-registry/contracts"),
               adminControl("/regulatory-registry/policies"),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/drivers/${encodeURIComponent(text(firstSupply.driverId))}`,
+              ),
+              call(
+                "fleet",
+                `/control-plane-proxy/fleet-partner/readiness/vehicles/${encodeURIComponent(text(firstSupply.vehicleId))}`,
+              ),
             ]);
+            assertR14StageAReadinessReady(
+              driverReadinessStageA,
+              vehicleReadinessStageA,
+              {
+                driverId: text(firstSupply.driverId),
+                vehicleId: text(firstSupply.vehicleId),
+              },
+              { onReadinessObserved: recordR14Readiness },
+            );
             const ownContract = records(contracts.items).find(
               (c) => c.contractId === firstSupply.canonicalContractId,
             );
@@ -1886,6 +1928,7 @@ test(journeyName, async ({ browser, request }) => {
               );
               return postRenewalCandidates;
             },
+            onReadinessObserved: recordR14Readiness,
           });
           evidence.record({
             stage: "r14-stage-b-expiry-denial-and-renewal-dispatch-restored",
