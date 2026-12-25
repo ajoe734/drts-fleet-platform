@@ -11,6 +11,7 @@ import {
   type CallbackRecordForSla,
 } from "../../apps/api/src/observability/voice-booking-metrics.service";
 import { voiceAlertMetrics } from "../../apps/api/src/observability/voice-alert-metrics";
+import { VoiceGovernanceController } from "../../apps/api/src/modules/voice-booking/voice-governance.controller";
 import { VoicePolicyService } from "../../apps/api/src/modules/voice-booking/voice-policy.service";
 import { VoiceSessionService } from "../../apps/api/src/modules/voice-booking/voice-session.service";
 import { MetricsController } from "../../apps/api/src/health/metrics.controller";
@@ -348,11 +349,18 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       });
 
       // 2 calls had no discernible intent: unrecognized (1) and no audio (1)
-      expect(report.supportedScopeProportion.separateReporting.unrecognizedIntentCount).toBe(1);
-      expect(report.supportedScopeProportion.separateReporting.noAudioCount).toBe(1);
+      expect(
+        report.supportedScopeProportion.separateReporting
+          .unrecognizedIntentCount,
+      ).toBe(1);
+      expect(
+        report.supportedScopeProportion.separateReporting.noAudioCount,
+      ).toBe(1);
 
       // 7 calls had discernible intent (calls 1-7), all 7 were supported needs
-      expect(report.supportedScopeProportion.denominatorDiscernibleIntent).toBe(7);
+      expect(report.supportedScopeProportion.denominatorDiscernibleIntent).toBe(
+        7,
+      );
       expect(report.supportedScopeProportion.numeratorInScope).toBe(7);
       expect(report.supportedScopeProportion.rate).toBe(1.0);
     });
@@ -366,19 +374,34 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       });
 
       // Expressed booking intent: calls 1, 2, 3, 4, 5, 6 = 6 calls
-      expect(report.unattendedEffectiveIntake.denominatorExpressedBookingIntent).toBe(6);
+      expect(
+        report.unattendedEffectiveIntake.denominatorExpressedBookingIntent,
+      ).toBe(6);
 
       // Completed valid intakes: calls 1 and 2 = 2 calls
       expect(report.unattendedEffectiveIntake.numeratorValidIntakes).toBe(2);
-      expect(report.unattendedEffectiveIntake.rate).toBe(Number((2 / 6).toFixed(4)));
+      expect(report.unattendedEffectiveIntake.rate).toBe(
+        Number((2 / 6).toFixed(4)),
+      );
 
       // Denominator retained failures:
-      expect(report.unattendedEffectiveIntake.retainedFailuresInDenominator.callerHangupsAfterIntent).toBe(1);
-      expect(report.unattendedEffectiveIntake.retainedFailuresInDenominator.toolFailures).toBe(1);
-      expect(report.unattendedEffectiveIntake.retainedFailuresInDenominator.handoffs).toBe(1);
+      expect(
+        report.unattendedEffectiveIntake.retainedFailuresInDenominator
+          .callerHangupsAfterIntent,
+      ).toBe(1);
+      expect(
+        report.unattendedEffectiveIntake.retainedFailuresInDenominator
+          .toolFailures,
+      ).toBe(1);
+      expect(
+        report.unattendedEffectiveIntake.retainedFailuresInDenominator.handoffs,
+      ).toBe(1);
 
       // Passenger refused confirmation reported separately:
-      expect(report.unattendedEffectiveIntake.separateReporting.passengerRefusedConfirmationCount).toBe(1);
+      expect(
+        report.unattendedEffectiveIntake.separateReporting
+          .passengerRefusedConfirmationCount,
+      ).toBe(1);
     });
 
     it("strictly separates autonomous booking intake from actual driver dispatch completion", () => {
@@ -392,20 +415,32 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       // Valid intakes = 2 (order-101 and order-102)
       // Immediate dispatch orders = 2
       // Only order-101 had driver acceptance! order-102 had no_car_available.
-      expect(report.unattendedDispatchCompletion.denominatorImmediateDispatchOrders).toBe(2);
-      expect(report.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders).toBe(1);
+      expect(
+        report.unattendedDispatchCompletion.denominatorImmediateDispatchOrders,
+      ).toBe(2);
+      expect(
+        report.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders,
+      ).toBe(1);
       expect(report.unattendedDispatchCompletion.rate).toBe(0.5);
-      expect(report.unattendedDispatchCompletion.retainedFailuresInDenominator.noCarAvailableCount).toBe(1);
-      expect(report.unattendedDispatchCompletion.separationNote).toContain("Autonomous booking intake is strictly separated");
+      expect(
+        report.unattendedDispatchCompletion.retainedFailuresInDenominator
+          .noCarAvailableCount,
+      ).toBe(1);
+      expect(report.unattendedDispatchCompletion.separationNote).toContain(
+        "Autonomous booking intake is strictly separated",
+      );
     });
 
     it("slices cohort across languages, route profile versions, and providers", () => {
       const metricsService = new VoiceBookingMetricsService();
-      const multi = metricsService.evaluateMultiDimensionalCohort(fixedCohortRecords, {
-        windowStart: "2026-09-01T00:00:00Z",
-        windowEnd: "2026-09-01T23:59:59Z",
-        observationWindowClosed: true,
-      });
+      const multi = metricsService.evaluateMultiDimensionalCohort(
+        fixedCohortRecords,
+        {
+          windowStart: "2026-09-01T00:00:00Z",
+          windowEnd: "2026-09-01T23:59:59Z",
+          observationWindowClosed: true,
+        },
+      );
 
       expect(multi.overall).toBeDefined();
       expect(multi.byLanguage["zh-TW"]).toBeDefined();
@@ -414,8 +449,13 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
 
       // Hakka had 1 call (call-003, hangup after intent)
       const hakkaReport = multi.byLanguage["hak"];
-      expect(hakkaReport?.unattendedEffectiveIntake.denominatorExpressedBookingIntent).toBe(1);
-      expect(hakkaReport?.unattendedEffectiveIntake.numeratorValidIntakes).toBe(0);
+      expect(
+        hakkaReport?.unattendedEffectiveIntake
+          .denominatorExpressedBookingIntent,
+      ).toBe(1);
+      expect(hakkaReport?.unattendedEffectiveIntake.numeratorValidIntakes).toBe(
+        0,
+      );
 
       // Profile version 2 had calls 2 and 3
       const v2Report = multi.byRouteProfileVersion[2];
@@ -463,9 +503,13 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         observationWindowClosed: false,
       });
 
-      expect(openReport.costPerSuccessfulDispatch.status).toBe("pending_observation_window");
+      expect(openReport.costPerSuccessfulDispatch.status).toBe(
+        "pending_observation_window",
+      );
       expect(openReport.costPerSuccessfulDispatch.cost).toBeNull();
-      expect(openReport.costPerSuccessfulDispatch.pendingReason).toContain("Observation window still open");
+      expect(openReport.costPerSuccessfulDispatch.pendingReason).toContain(
+        "Observation window still open",
+      );
 
       // Window CLOSED
       const closedReport = metricsService.evaluateCohortMetrics(records, {
@@ -608,7 +652,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       });
 
       expect(unverifiedCard.unverified).toBe(true);
-      expect(unverifiedCard.unverifiedReasons).toContain("Supplier quotation pending procurement approval");
+      expect(unverifiedCard.unverifiedReasons).toContain(
+        "Supplier quotation pending procurement approval",
+      );
     });
   });
 
@@ -726,7 +772,7 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         serviceType: "telephony",
         billingUnit: "minute",
         quantity: 180,
-        estimatedCost: 1.80, // estimate: 3 mins @ 0.60 = 1.80
+        estimatedCost: 1.8, // estimate: 3 mins @ 0.60 = 1.80
       });
 
       const rec2 = usageService.recordUsage({
@@ -747,7 +793,7 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
           serviceType: "telephony",
           quantity: 180,
           billingUnit: "minute",
-          billedCost: 1.80, // Exact match
+          billedCost: 1.8, // Exact match
           currency: "TWD",
           invoiceRef: "INV-2026-09-001",
           invoiceDate: "2026-09-05",
@@ -769,7 +815,7 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
           serviceType: "telephony",
           quantity: 60,
           billingUnit: "minute",
-          billedCost: 0.60, // Unmatched line
+          billedCost: 0.6, // Unmatched line
           currency: "TWD",
           invoiceRef: "INV-2026-09-001",
           invoiceDate: "2026-09-05",
@@ -784,8 +830,8 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
 
       // 1. Invariant: estimatedCost is NEVER overwritten!
       const updatedRec1 = usageService.getUsageRecord(rec1.usageId);
-      expect(updatedRec1?.estimatedCost).toBe(1.80);
-      expect(updatedRec1?.actualCost).toBe(1.80);
+      expect(updatedRec1?.estimatedCost).toBe(1.8);
+      expect(updatedRec1?.actualCost).toBe(1.8);
       expect(updatedRec1?.reconciliationAdjustment).toBe(0);
 
       const updatedRec2 = usageService.getUsageRecord(rec2.usageId);
@@ -894,12 +940,20 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       expect(slaReport.cancelledCount).toBe(1);
       expect(slaReport.breachedCount).toBe(2); // cb-2 and cb-4
       expect(slaReport.slaComplianceRate).toBe(0.5); // 2/4 = 50%
-      expect(slaReport.averageTimeToFirstContactSeconds).toBe(Math.round((120 + 450) / 2));
+      expect(slaReport.averageTimeToFirstContactSeconds).toBe(
+        Math.round((120 + 450) / 2),
+      );
     });
 
     it("verifies all alert rules in infra/monitoring/voice-alerts.yaml point to valid runbook anchors", () => {
-      const alertYamlPath = path.resolve(__dirname, "../../infra/monitoring/voice-alerts.yaml");
-      const runbookPath = path.resolve(__dirname, "../../docs/03-runbooks/voice-alert-response.md");
+      const alertYamlPath = path.resolve(
+        __dirname,
+        "../../infra/monitoring/voice-alerts.yaml",
+      );
+      const runbookPath = path.resolve(
+        __dirname,
+        "../../docs/03-runbooks/voice-alert-response.md",
+      );
 
       expect(fs.existsSync(alertYamlPath)).toBe(true);
       expect(fs.existsSync(runbookPath)).toBe(true);
@@ -908,7 +962,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       const runbookContent = fs.readFileSync(runbookPath, "utf-8");
 
       // Extract all runbook_url values
-      const runbookUrlMatches = [...alertYaml.matchAll(/runbook_url:\s*"([^"]+)"/g)];
+      const runbookUrlMatches = [
+        ...alertYaml.matchAll(/runbook_url:\s*"([^"]+)"/g),
+      ];
       expect(runbookUrlMatches.length).toBe(9); // All 9 alerts must have a runbook_url
 
       for (const match of runbookUrlMatches) {
@@ -923,6 +979,31 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         const expectedHeadingNumber = anchor.slice(0, 1);
         expect(runbookContent).toContain(`### ${expectedHeadingNumber}. `);
       }
+    });
+
+    it("gives kill-switch commands with the deployed route, global prefix included", () => {
+      const read = (file: string) =>
+        fs.readFileSync(path.resolve(__dirname, "../..", file), "utf-8");
+      const prefix = read("apps/api/src/main.ts").match(
+        /setGlobalPrefix\("([^"]+)"/,
+      )?.[1];
+      const route = [
+        prefix,
+        Reflect.getMetadata("path", VoiceGovernanceController),
+        Reflect.getMetadata(
+          "path",
+          VoiceGovernanceController.prototype.setKillSwitch,
+        ),
+      ].join("/");
+      expect(route).toBe("api/admin/voice/governance/kill-switches");
+
+      const mentions = [
+        ...read("docs/03-runbooks/voice-alert-response.md").matchAll(
+          /\S*\/kill-switches/g,
+        ),
+      ].map(([url]) => url.replace(/^"<API_BASE_URL>|^`/, ""));
+      expect(mentions).toHaveLength(6);
+      expect(new Set(mentions)).toEqual(new Set([`/${route}`]));
     });
   });
 
@@ -974,7 +1055,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       expect(view.costPerEffectiveIntakeFormatted).not.toBe("0.00 TWD");
       expect(view.costPerEffectiveIntakeFormatted).toBe("N/A (尚無成本資料)");
       expect(view.costPerSuccessfulDispatchFormatted).not.toBe("0.00 TWD");
-      expect(view.costPerSuccessfulDispatchFormatted).toBe("N/A (尚無成本資料)");
+      expect(view.costPerSuccessfulDispatchFormatted).toBe(
+        "N/A (尚無成本資料)",
+      );
     });
 
     it("adapts backend VoiceCohortMetricsReport and maps usage records to UI types", () => {
@@ -984,13 +1067,29 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
           windowEnd: "2026-09-02T00:00:00.000Z",
           observationWindowClosed: true,
         },
-        allCallCoverage: { rate: 90, numeratorEnteredAi: 90, denominatorRealIngress: 100 },
+        allCallCoverage: {
+          rate: 90,
+          numeratorEnteredAi: 90,
+          denominatorRealIngress: 100,
+        },
         unattendedEffectiveIntake: { rate: 80, numeratorValidIntakes: 72 },
-        unattendedDispatchCompletion: { rate: 70, numeratorDriverAcceptedUniqueOrders: 56 },
+        unattendedDispatchCompletion: {
+          rate: 70,
+          numeratorDriverAcceptedUniqueOrders: 56,
+        },
         humanTransfer: { rate: 10 },
         errorBooking: { rate: 1 },
-        costPerEffectiveIntake: { cost: 15.5, totalVoiceCost: 1116, denominatorValidIntakes: 72 },
-        costPerSuccessfulDispatch: { cost: 19.93, status: "settled", totalVoiceCost: 1116, denominatorDriverAcceptedOrders: 56 },
+        costPerEffectiveIntake: {
+          cost: 15.5,
+          totalVoiceCost: 1116,
+          denominatorValidIntakes: 72,
+        },
+        costPerSuccessfulDispatch: {
+          cost: 19.93,
+          status: "settled",
+          totalVoiceCost: 1116,
+          denominatorDriverAcceptedOrders: 56,
+        },
       };
 
       const uiView = adaptCohortReportToUiView(report);
@@ -1092,9 +1191,16 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
             windowEnd: window.windowEnd,
             observationWindowClosed: false,
           },
-          allCallCoverage: { rate: 90, numeratorEnteredAi: 90, denominatorRealIngress: 100 },
+          allCallCoverage: {
+            rate: 90,
+            numeratorEnteredAi: 90,
+            denominatorRealIngress: 100,
+          },
           unattendedEffectiveIntake: { rate: 80, numeratorValidIntakes: 72 },
-          unattendedDispatchCompletion: { rate: 70, numeratorDriverAcceptedUniqueOrders: 56 },
+          unattendedDispatchCompletion: {
+            rate: 70,
+            numeratorDriverAcceptedUniqueOrders: 56,
+          },
           humanTransfer: { rate: 10 },
           errorBooking: { rate: 1 },
           costPerEffectiveIntake: { cost: 15.5, denominatorValidIntakes: 72 },
@@ -1120,10 +1226,15 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         }),
       });
 
-      const result = await loadVoiceCohortAndUsage(client, window, {}, {
-        serverCohort: null,
-        usageRecords: [],
-      });
+      const result = await loadVoiceCohortAndUsage(
+        client,
+        window,
+        {},
+        {
+          serverCohort: null,
+          usageRecords: [],
+        },
+      );
 
       expect(client.calls).toEqual([
         `/api/callcenter/voice/metrics/cohort?${buildVoiceCohortQueryParams(window, {}).toString()}`,
@@ -1181,10 +1292,15 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         },
       ];
 
-      const result = await loadVoiceCohortAndUsage(client, window, {}, {
-        serverCohort: previousCohort,
-        usageRecords: previousUsage,
-      });
+      const result = await loadVoiceCohortAndUsage(
+        client,
+        window,
+        {},
+        {
+          serverCohort: previousCohort,
+          usageRecords: previousUsage,
+        },
+      );
 
       // Real failure must be surfaced explicitly, never as error=null/healthy.
       expect(result.cohortStatus).toBe("stale");
@@ -1208,10 +1324,15 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         },
       });
 
-      const result = await loadVoiceCohortAndUsage(client, window, {}, {
-        serverCohort: null,
-        usageRecords: [],
-      });
+      const result = await loadVoiceCohortAndUsage(
+        client,
+        window,
+        {},
+        {
+          serverCohort: null,
+          usageRecords: [],
+        },
+      );
 
       expect(result.cohortStatus).toBe("unavailable");
       expect(result.usageStatus).toBe("unavailable");
@@ -1270,11 +1391,14 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         totalCallCost: 20.0,
       };
 
-      const report = metricsService.evaluateCohortMetrics([callAccA, callAccB], {
-        windowStart: "2026-09-09T00:00:00Z",
-        windowEnd: "2026-09-09T23:59:59Z",
-        observationWindowClosed: true,
-      });
+      const report = metricsService.evaluateCohortMetrics(
+        [callAccA, callAccB],
+        {
+          windowStart: "2026-09-09T00:00:00Z",
+          windowEnd: "2026-09-09T23:59:59Z",
+          observationWindowClosed: true,
+        },
+      );
 
       // Distinct accounts must NOT collapse into 1 call
       expect(report.deduplicationSummary.rawRecordsCount).toBe(2);
@@ -1318,7 +1442,10 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       );
 
       // Only 1 of 3 was a true human intervention
-      expect(report.allIngressHumanIntervention.numeratorHumanInterventionUniqueCalls).toBe(1);
+      expect(
+        report.allIngressHumanIntervention
+          .numeratorHumanInterventionUniqueCalls,
+      ).toBe(1);
       expect(report.allIngressHumanIntervention.rate).toBeCloseTo(1 / 3, 2);
     });
 
@@ -1341,19 +1468,29 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         dispatchFailureReason: "no_car_available",
       };
 
-      const report = metricsService.evaluateCohortMetrics([interruptedIntakeWithDispatch], {
-        windowStart: "2026-09-09T00:00:00Z",
-        windowEnd: "2026-09-09T23:59:59Z",
-        observationWindowClosed: true,
-      });
+      const report = metricsService.evaluateCohortMetrics(
+        [interruptedIntakeWithDispatch],
+        {
+          windowStart: "2026-09-09T00:00:00Z",
+          windowEnd: "2026-09-09T23:59:59Z",
+          observationWindowClosed: true,
+        },
+      );
 
       // Effective intake is 0 because intake did not complete/confirm
       expect(report.unattendedEffectiveIntake.numeratorValidIntakes).toBe(0);
 
       // But dispatch denominator MUST include the durable order dispatch request!
-      expect(report.unattendedDispatchCompletion.denominatorImmediateDispatchOrders).toBe(1);
-      expect(report.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders).toBe(0);
-      expect(report.unattendedDispatchCompletion.retainedFailuresInDenominator.noCarAvailableCount).toBe(1);
+      expect(
+        report.unattendedDispatchCompletion.denominatorImmediateDispatchOrders,
+      ).toBe(1);
+      expect(
+        report.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders,
+      ).toBe(0);
+      expect(
+        report.unattendedDispatchCompletion.retainedFailuresInDenominator
+          .noCarAvailableCount,
+      ).toBe(1);
     });
 
     it("intake evidence projection: requires confirmation evidence for valid intake count", () => {
@@ -1377,13 +1514,18 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         playbackAckReceived: true,
       };
 
-      const report = metricsService.evaluateCohortMetrics([unconfirmedIntake, confirmedIntake], {
-        windowStart: "2026-09-09T00:00:00Z",
-        windowEnd: "2026-09-09T23:59:59Z",
-        observationWindowClosed: true,
-      });
+      const report = metricsService.evaluateCohortMetrics(
+        [unconfirmedIntake, confirmedIntake],
+        {
+          windowStart: "2026-09-09T00:00:00Z",
+          windowEnd: "2026-09-09T23:59:59Z",
+          observationWindowClosed: true,
+        },
+      );
 
-      expect(report.unattendedEffectiveIntake.denominatorExpressedBookingIntent).toBe(2);
+      expect(
+        report.unattendedEffectiveIntake.denominatorExpressedBookingIntent,
+      ).toBe(2);
       expect(report.unattendedEffectiveIntake.numeratorValidIntakes).toBe(1); // Only confirmed one counts
     });
 
@@ -1398,7 +1540,11 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
 
       expect(cost.unverified).toBe(true);
       expect(cost.unverifiedReasons).toBeDefined();
-      expect(cost.unverifiedReasons?.some((r) => r.includes("missing active rate card"))).toBe(true);
+      expect(
+        cost.unverifiedReasons?.some((r) =>
+          r.includes("missing active rate card"),
+        ),
+      ).toBe(true);
       // Must not default to free 0
       expect(cost.totalEstimatedCost).toBeGreaterThan(0);
     });
@@ -1410,7 +1556,7 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         rateCardId: "rc-seasonal-promo",
         provider: "twm-tariff",
         serviceType: "telephony",
-        unitPrice: 0.40,
+        unitPrice: 0.4,
         billingUnit: "minute",
         effectiveFrom: "2026-09-01T00:00:00Z",
         effectiveUntil: "2026-09-10T00:00:00Z",
@@ -1420,7 +1566,7 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         rateCardId: "rc-standard-tariff",
         provider: "twm-tariff",
         serviceType: "telephony",
-        unitPrice: 0.70,
+        unitPrice: 0.7,
         billingUnit: "minute",
         effectiveFrom: "2026-09-10T00:00:00Z",
       });
@@ -1431,8 +1577,10 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         durationSeconds: 60,
         usageTimestamp: "2026-09-05T12:00:00Z",
       });
-      const telephonyItemPromo = costPromo.items.find((i) => i.serviceType === "telephony");
-      expect(telephonyItemPromo?.cost).toBe(0.40);
+      const telephonyItemPromo = costPromo.items.find(
+        (i) => i.serviceType === "telephony",
+      );
+      expect(telephonyItemPromo?.cost).toBe(0.4);
 
       // September 15th: should pick standard 0.70
       const costStandard = usageService.calculateCallCost({
@@ -1440,8 +1588,10 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         durationSeconds: 60,
         usageTimestamp: "2026-09-15T12:00:00Z",
       });
-      const telephonyItemStandard = costStandard.items.find((i) => i.serviceType === "telephony");
-      expect(telephonyItemStandard?.cost).toBe(0.70);
+      const telephonyItemStandard = costStandard.items.find(
+        (i) => i.serviceType === "telephony",
+      );
+      expect(telephonyItemStandard?.cost).toBe(0.7);
     });
 
     it("mixed currency support: calculates per-currency totals and converts to base currency", () => {
@@ -1521,9 +1671,19 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
 
       expect(mockRepo.listRateCards).toHaveBeenCalledTimes(1);
       expect(mockRepo.listUsageRecords).toHaveBeenCalledTimes(1);
-      expect(repoUsageService.getRateCard("rc-db-hydrated")?.unitPrice).toBe(0.88);
-      expect(repoUsageService.getUsageRecord("f4a50001-0000-4000-8000-000000000001")?.quantity).toBe(2);
-      expect(repoUsageService.findUsageByProviderRef("twm-acc-hydrated", "ref-hydrated-01")?.usageId).toBe("f4a50001-0000-4000-8000-000000000001");
+      expect(repoUsageService.getRateCard("rc-db-hydrated")?.unitPrice).toBe(
+        0.88,
+      );
+      expect(
+        repoUsageService.getUsageRecord("f4a50001-0000-4000-8000-000000000001")
+          ?.quantity,
+      ).toBe(2);
+      expect(
+        repoUsageService.findUsageByProviderRef(
+          "twm-acc-hydrated",
+          "ref-hydrated-01",
+        )?.usageId,
+      ).toBe("f4a50001-0000-4000-8000-000000000001");
 
       repoUsageService.publishRateCard({
         rateCardId: "rc-repo-test",
@@ -1534,7 +1694,10 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         effectiveFrom: "2026-09-01T00:00:00Z",
       });
       expect(mockRepo.insertRateCard).toHaveBeenCalledWith(
-        expect.objectContaining({ rateCardId: ensureUuid("rc-repo-test"), unitPrice: 1.5 }),
+        expect.objectContaining({
+          rateCardId: ensureUuid("rc-repo-test"),
+          unitPrice: 1.5,
+        }),
       );
 
       const usageRec = repoUsageService.recordUsage({
@@ -1594,7 +1757,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       expect(output).toContain("drts_voice_error_or_duplicate_bookings_total");
       expect(output).toContain("drts_voice_cross_scope_denials_total");
       expect(output).toContain("drts_voice_pending_command_timeouts_total");
-      expect(output).toContain("drts_voice_recording_checkpoint_failures_total");
+      expect(output).toContain(
+        "drts_voice_recording_checkpoint_failures_total",
+      );
       expect(output).toContain("drts_voice_provider_overflow_total");
       expect(output).toContain("drts_voice_handoff_queue_unanswered_count");
       expect(output).toContain("drts_voice_dispatch_unavailable_total");
@@ -1659,7 +1824,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       });
 
       // Must return existing record without inserting new row
-      expect(duplicateRecord.usageId).toBe("d0000001-0000-4000-8000-000000000001");
+      expect(duplicateRecord.usageId).toBe(
+        "d0000001-0000-4000-8000-000000000001",
+      );
       expect(mockRepo.insertUsageRecord).not.toHaveBeenCalled();
     });
 
@@ -1668,7 +1835,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
         isEnabled: vi.fn().mockReturnValue(true),
         insertRateCard: vi.fn(),
         insertUsageRecord: vi.fn().mockResolvedValue({ usageId: "u-async-1" }),
-        updateUsageRecordReconciliation: vi.fn().mockResolvedValue({ usageId: "u-async-1" }),
+        updateUsageRecordReconciliation: vi
+          .fn()
+          .mockResolvedValue({ usageId: "u-async-1" }),
       };
 
       const usageService = new VoiceUsageService(mockRepo as any);
@@ -1711,38 +1880,69 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       );
     });
 
-    it("VoicePolicyService records provider capacity exceeded alert and persists admission row on overflow", async () => {
+    it("VoicePolicyService records provider capacity exceeded alert when durable brand kill switch blocks PBX admission", async () => {
       voiceAlertMetrics.resetForTest();
-      const mockRepo = {
-        insertCallAdmission: vi.fn().mockResolvedValue({ admissionId: "adm-overflow-1" }),
+      const flags = new Map<string, boolean>([
+        ["voice.admissionStopped", false],
+      ]);
+      const db = {
+        query: vi.fn(async (sql: string, values: unknown[] = []) => {
+          const text = sql.replace(/\s+/g, " ").trim();
+          if (text.startsWith("INSERT INTO admin.feature_flags")) {
+            const [flagKey, enabled, description] = values as [
+              string,
+              boolean,
+              string,
+            ];
+            flags.set(flagKey, enabled);
+            return {
+              rows: [
+                {
+                  flag_key: flagKey,
+                  enabled,
+                  description,
+                  updated_at: new Date(),
+                },
+              ],
+              rowCount: 1,
+            };
+          }
+          if (text.includes("flag_key = $1 AND tenant_id IS NULL FOR SHARE")) {
+            const key = String(values[0]);
+            return flags.has(key)
+              ? { rows: [{ enabled: flags.get(key) }], rowCount: 1 }
+              : { rows: [], rowCount: 0 };
+          }
+          if (text.includes("flag_key = ANY($1::text[])")) {
+            const keys = (values[0] as string[]) ?? [];
+            const rows = keys
+              .filter((key) => flags.has(key))
+              .map((key) => ({ flag_key: key, enabled: flags.get(key) }));
+            return { rows, rowCount: rows.length };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
       };
 
-      const policyService = new VoicePolicyService(mockRepo as any);
-      policyService.activateKillSwitch({
+      const policyService = new VoicePolicyService();
+      await policyService.setKillSwitchDurable(db as never, {
         scope: "brand",
         scopeId: "brand-overflow-test",
+        active: true,
         reason: "Simulated load overflow",
-        activatedBy: "test-operator",
-        fallbackRoute: "transfer_human_callcenter",
+        actorId: "test-operator",
       });
 
-      const decision = await policyService.evaluateCallAdmission({
-        providerAccountId: "twm-acc-overflow",
-        providerCallId: "twm-call-overflow-1",
-        dnis: "0800000123",
-        brandId: "brand-overflow-test",
-        language: "zh-TW",
-      });
-
-      expect(decision.admitted).toBe(false);
-      expect(decision.outcome).toBe("overflow");
-      expect(mockRepo.insertCallAdmission).toHaveBeenCalledWith(
-        expect.objectContaining({
-          providerAccountId: "twm-acc-overflow",
-          providerCallId: "twm-call-overflow-1",
-          outcome: "overflow",
+      await expect(
+        policyService.assertPbxAdmissionAllowed(db as never, {
+          brandId: "brand-overflow-test",
+          lineId: "line-overflow-1",
+          dnis: "0800000123",
         }),
-      );
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "VOICE_PBX_ADMISSION_STOPPED",
+      });
 
       const prometheus = voiceAlertMetrics.toPrometheusFormat();
       expect(prometheus).toContain("drts_voice_provider_overflow_total");
@@ -1803,7 +2003,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       const controller = new MetricsController(mockMetricsService as any);
       const result = await controller.getMetrics();
 
-      expect(mockMetricsService.syncActiveAlertMetrics).toHaveBeenCalledTimes(1);
+      expect(mockMetricsService.syncActiveAlertMetrics).toHaveBeenCalledTimes(
+        1,
+      );
       expect(typeof result).toBe("string");
       expect(result).toContain("drts_voice_");
     });
@@ -1888,9 +2090,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
           acknowledgedByCustomer: true,
           bookingId: "booking-cov-2",
         }),
-        findActiveReservationsForOrder: vi.fn().mockResolvedValue([
-          { reservationId: "res-cov-2" },
-        ]),
+        findActiveReservationsForOrder: vi
+          .fn()
+          .mockResolvedValue([{ reservationId: "res-cov-2" }]),
         listSessionEvents: vi.fn().mockResolvedValue([
           {
             eventType: "playback_terminal",
@@ -1911,7 +2113,9 @@ describe("UV-EXEC-022 All-Call Metrics, Complete Cost Ledger & Dimensional Alert
       expect(cohort.allCallCoverage.capacityOverflowCount).toBe(1);
       expect(cohort.allCallCoverage.rate).toBe(0.5);
       expect(cohort.unattendedEffectiveIntake.numeratorValidIntakes).toBe(1);
-      expect(cohort.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders).toBe(1);
+      expect(
+        cohort.unattendedDispatchCompletion.numeratorDriverAcceptedUniqueOrders,
+      ).toBe(1);
       expect(cohort.costPerEffectiveIntake.totalVoiceCost).toBe(12.5);
     });
   });

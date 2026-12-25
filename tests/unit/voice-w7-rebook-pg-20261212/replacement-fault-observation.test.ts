@@ -458,6 +458,7 @@ function operations(created = false): RebookRows {
 // Leave the domain tool, confirmation, actual receipt INSERT, #3817 fault
 // injector, and repository transaction/rollback intact. Never call h.open().
 function fixture() {
+  const lineBindingId = "line-rebook-1";
   const before = operations();
   const after = operations();
   // Every checkout gets its own event buffer, including a second dispatch
@@ -466,13 +467,27 @@ function fixture() {
     const staged: VoiceApplicationEventRecord[] = [];
     return {
       staged,
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
         if (sql === "COMMIT") events.push(...staged.splice(0));
         if (sql === "ROLLBACK") staged.length = 0;
+        let rows: unknown[] = [];
+        if (sql.includes("FROM admin.feature_flags")) {
+          rows = sql.includes("ANY($1") ? [] : [{ enabled: false }];
+        } else if (sql.includes("FROM voice.line_binding")) {
+          rows = [
+            {
+              line_binding_id: String(params?.[0] ?? lineBindingId),
+              dnis: "0255501001",
+              brand_id: session.brandId,
+            },
+          ];
+        } else if (
+          sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")
+        ) {
+          rows = [{ record: matrix }];
+        }
         return {
-          rows: sql.includes("FROM admin.phase1_vehicle_eligibility_matrix")
-            ? [{ record: matrix }]
-            : [],
+          rows,
           command: sql,
         };
       }),
@@ -597,6 +612,7 @@ function fixture() {
       return {
         ...trusted,
         callId: session.callId,
+        lineBindingId,
         inputEpoch: 0,
         dialogState: "confirming",
         activeConfirmationId: answer.confirmationId,

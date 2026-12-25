@@ -1656,6 +1656,22 @@ function domain(
           .map((p) => ({ proposal_ref: p.proposalRef })),
       };
     }
+    if (sql.includes("FROM voice.line_binding")) {
+      return {
+        rows: [
+          {
+            line_binding_id: String(args[0] ?? "line"),
+            dnis: "0255501001",
+            brand_id: "brand",
+          },
+        ],
+      };
+    }
+    if (sql.includes("FROM admin.feature_flags")) {
+      return sql.includes("ANY($1")
+        ? { rows: [] }
+        : { rows: [{ enabled: false }] };
+    }
     return { rows: [] };
   });
   const stored = new VoiceBookingRepository({
@@ -1710,6 +1726,7 @@ function domain(
     findSessionById: async () => ({
       ...claims,
       callId: "call",
+      lineBindingId: "line",
       controlOwner: "ai",
       conversationMode: "active",
       sessionVersion: f.session.session_version,
