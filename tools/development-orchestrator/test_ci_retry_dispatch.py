@@ -64,7 +64,7 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(self.task["reviewed_sha"], SHA)
         self.assertFalse(self.task.get("merge_sha"))
 
-    def reviewed_candidate_on_disk(self, **metadata):
+    def reviewed_candidate_on_disk(self, *, depends_on="", approve=True, **metadata):
         """Exercise both GitHub bus and worker transactions on a detached board."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
@@ -82,17 +82,17 @@ class RetryDispatchTest(unittest.TestCase):
         git("worktree", "add", "-q", "-b", "feature", str(owner))
         self.observation["headRefOid"] = self.run["head_sha"] = sha
 
-        def read():
-            return json.loads(path.read_text())["tasks"][0]
+        def read(task_id="T"):
+            return next(row for row in json.loads(path.read_text())["tasks"] if row["id"] == task_id)
 
-        def execute(command, *args, actor="Supervisor", run_id="", **env):
+        def execute(command, *args, actor="Supervisor", run_id="", task_id="T", **env):
             if run_id:
-                task = read()
-                env.update(ORCH_RUN_ID=run_id, ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID="T",
+                task = read(task_id)
+                env.update(ORCH_RUN_ID=run_id, ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID=task_id,
                            ORCH_DISPATCH_ROLE="owner" if actor == "Codex" else "reviewer",
                            ORCH_DISPATCH_CANDIDATE_SHA=task.get("candidate_sha", ""),
                            ORCH_DISPATCH_CANDIDATE_GENERATION=task.get("candidate_generation", ""))
-            result = bus.run_task_board_command(config, command, ["T", *args], environ=dict(env, AI_NAME=actor))
+            result = bus.run_task_board_command(config, command, [task_id, *args], environ=dict(env, AI_NAME=actor))
             self.assertTrue(result.ok, result.error)
 
         def poll():
@@ -103,15 +103,105 @@ class RetryDispatchTest(unittest.TestCase):
                 return bus.reconcile_candidate_lifecycle(
                     config, {}, json.loads(path.read_text()), REPO, runtime_state=self.runtime)
 
-        execute("assign", "Codex", "Codex2", "CI retry", TASK_METADATA_JSON=json.dumps(metadata))
+        execute("assign", "Codex", "Codex2", "CI retry", TASK_METADATA_JSON=json.dumps(metadata),
+                TASK_DEPENDS_ON=depends_on)
         execute("start", "Implement", actor="Codex", run_id="author")
         execute("handoff", "Codex2", "Ready", actor="Codex", run_id="author",
                 CANDIDATE_SHA=sha, CANDIDATE_BRANCH="feature", PR_URL=URL)
         original = read()
-        execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
+        if approve:
+            execute("approve", "Independent review", actor="Codex2", run_id="review", REVIEWED_SHA=sha)
         self.root, self.config, self.git = root, config, git
         self.read, self.execute, self.poll = read, execute, poll
         return original
+
+    def finish_on_disk(self, task_id):
+        """Take a report card to done with the same commands a worker uses."""
+        self.execute("assign", "Codex", "Codex2", "Report", task_id=task_id, TASK_MUTATES_CANONICAL="false")
+        self.execute("start", "Write", actor="Codex", run_id=task_id, task_id=task_id)
+        self.execute("handoff", "Codex2", "Ready", actor="Codex", run_id=task_id, task_id=task_id)
+        self.execute("approve", "Checked", actor="Codex2", run_id=task_id + "-review", task_id=task_id)
+
+    def board_on_disk(self):
+        return json.loads((self.root / "ai-status.json").read_text())
+
+    def failed_candidate_with_archived_dependency(self, **options):
+        """The dependency finishes, CI fails, and normal pruning then archives the dependency."""
+        original = self.reviewed_candidate_on_disk(depends_on="D", **options)
+        settings = self.root / ".orchestrator/config.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(json.dumps({"supervisor": {"task_keep_count": 1}}))
+        self.finish_on_disk("D")
+        self.assertEqual(self.read("D")["status"], "done")
+        with mock.patch.dict(self.run, run_attempt=1, conclusion="failure"), \
+                mock.patch.dict(self.check, conclusion="FAILURE"):
+            self.assertTrue(self.poll())
+        self.assertEqual((self.read()["status"], self.read()["ci_status"]), ("in_progress", "failure"))
+        self.finish_on_disk("LATER")
+        board = self.board_on_disk()
+        self.assertEqual([row["id"] for row in board["tasks"]], ["T", "LATER"])
+        self.assertEqual(board["archived_task_ids"], ["D"])
+        archive = (self.root / "ai-task-archive.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in archive], ["D"])
+        self.assertEqual(self.read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        return original
+
+    def assert_same_candidate(self, task, original):
+        for key in ("owner", "reviewer", "depends_on", "candidate_review_handoff", "candidate_sha",
+                    "candidate_generation", "candidate_branch", "pr_url"):
+            self.assertEqual(task[key], original[key])
+        for key in ("merge_sha", "acceptance_evidence"):
+            self.assertNotIn(key, task)
+
+    def test_archived_dependency_returns_approved_candidate_to_integration_on_disk(self):
+        original = self.failed_candidate_with_archived_dependency()
+        approval = self.read()["worker_outcomes"]["review"]
+        self.poll()
+        task = self.read()
+        self.assertEqual((task["status"], task["ci_status"]), ("integrating", "success"))
+        self.assertEqual(task["reviewed_sha"], original["candidate_sha"])
+        self.assertEqual(task["worker_outcomes"]["review"], approval)
+        self.assert_same_candidate(task, original)
+
+    def test_archived_dependency_returns_unapproved_candidate_to_review_only(self):
+        original = self.failed_candidate_with_archived_dependency(approve=False)
+        self.poll()
+        task = self.read()
+        self.assertEqual((task["status"], task["ci_status"]), ("review", "success"))
+        self.assertFalse(task.get("reviewed_sha"))
+        self.assert_same_candidate(task, original)
+        events = [json.loads(line)["type"] for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()
+                  if json.loads(line).get("task_id") == "T"]
+        self.assertNotIn("candidate_approved", events)
+
+    def test_owner_start_keeps_approved_handoff_when_dependency_is_archived(self):
+        original = self.failed_candidate_with_archived_dependency()
+        self.execute("start", "Check existing retry", actor="Codex", run_id="retry")
+        self.assertEqual(self.read()["candidate_review_handoff"], original["candidate_review_handoff"])
+        self.execute("progress", "Await existing checks", actor="Codex", run_id="retry")
+        self.assertTrue(self.poll())
+        task = self.read()
+        self.assertEqual((task["status"], task["reviewed_sha"]), ("integrating", original["candidate_sha"]))
+        self.assert_same_candidate(task, original)
+
+    def test_dependency_in_neither_place_or_reopened_still_refuses_on_disk(self):
+        self.failed_candidate_with_archived_dependency()
+        path = self.root / "ai-status.json"
+        archived = self.board_on_disk()
+        row = dict(next(row for row in archived["tasks"] if row["id"] == "LATER"), id="D")
+        for case, ids, rows in (
+            ("unknown", [], []),
+            ("another_card_archived", ["OTHER"], []),
+            ("back_on_board_unfinished", ["D"], [dict(row, status="in_progress")]),
+            ("back_on_board_superseded", ["D"], [dict(row, status="superseded")]),
+        ):
+            with self.subTest(case=case):
+                path.write_text(json.dumps(dict(archived, archived_task_ids=ids, tasks=archived["tasks"] + rows)))
+                before = path.read_bytes()
+                self.assertFalse(self.poll())
+                self.assertEqual(path.read_bytes(), before)
+                self.execute("start", "Check existing retry", actor="Codex", run_id="retry")
+                self.assertIsNone(self.read()["candidate_review_handoff"])
 
     def test_unlinked_failure_cannot_recover_on_lint_alone(self):
         self.reviewed_candidate_on_disk()
@@ -448,6 +538,24 @@ class RetryDispatchTest(unittest.TestCase):
                 before = copy.deepcopy(self.board)
                 self.apply(observed)
                 self.assertEqual(self.board, before)
+
+    def test_rechecks_archived_dependency_under_lock(self):
+        self.task.update(reviewed_sha=SHA, depends_on=["D"])
+        dependency = dict(id="D", status="done")
+        self.board["tasks"].append(dependency)
+        observed = self.reconcile()
+        # The board can change between the GitHub read and the locked write.
+        self.board["tasks"].remove(dependency)
+        for case, archived, rows in (("unknown", [], []), ("another_card_archived", ["OTHER"], []),
+                                     ("reopened", ["D"], [dict(id="D", status="todo")])):
+            with self.subTest(case=case), mock.patch.dict(
+                    self.board, archived_task_ids=archived, tasks=[self.task, *rows]):
+                before = copy.deepcopy(self.board)
+                self.apply(observed)
+                self.assertEqual(self.board, before)
+        self.board["archived_task_ids"] = ["D"]
+        self.apply(observed)
+        self.assertEqual((self.task["status"], self.task["reviewed_sha"]), ("integrating", SHA))
 
     def progress(self):
         self.task = dict(id="T", owner="Codex", status="in_progress", next=f"CI for {SHA}")

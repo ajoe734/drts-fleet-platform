@@ -57,6 +57,7 @@ from control_plane.domain.unblock_resolution import (  # noqa: E402
     HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    dependencies_recorded_done,
     has_unfinished_unblock_helper,
     held_recheck_due,
     acceptance_review_request_blocks_resume,
@@ -981,8 +982,9 @@ def prune_state_for_size(state: dict[str, Any]) -> None:
     """Bound the unbounded audit tails (done handoffs, done tasks, resolved
     blockers) in place as part of the canonical status transaction. Pending
     handoffs and open blockers are never trimmed, and dropped done-task ids are
-    recorded in ``archived_task_ids`` (dependency-safe because
-    ``dependencies_satisfied`` treats a missing dep as archived/done).
+    recorded in ``archived_task_ids``. Ordinary dispatch accepts any missing dep
+    (``dependencies_satisfied``); recovery and transfer accept a missing dep only
+    when its id is in that record (``dependencies_recorded_done``).
     Dropped done-task bodies are appended to ``ai-task-archive.jsonl`` first so
     their detail stays auditable (see ``archive_task_bodies``)."""
     keeps = _retention_keeps()
@@ -2065,7 +2067,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     acceptance_move = (
         status == "acceptance" and expected and owner_changed and not reviewer_changed
         and transferable_acceptance(task) and not os.environ.get("TASK_REASSIGN_REOPEN")
-        and all((get_task(state, dep) or {}).get("status") == "done" for dep in task.get("depends_on", []))
+        and dependencies_recorded_done(state, task)
     )
     if owner_changed and status not in {"backlog", "todo", "in_progress"} and not acceptance_move:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
