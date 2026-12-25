@@ -209,12 +209,24 @@ type QueueModule = {
   flushDriverLocationQueue(): Promise<void>;
   __setDriverLocationQueueNowProviderForTests(now: () => Date): void;
 };
-const queueCode = ts.transpileModule(read(QUEUE_SOURCE), {
-  compilerOptions: {
-    module: ts.ModuleKind.CommonJS,
-    target: ts.ScriptTarget.ES2022,
-  },
-}).outputText;
+/** One of the App's own source files, with what it imports given here. */
+function appModule<T>(file: string, modules: Record<string, unknown> = {}) {
+  const code = ts.transpileModule(read(file), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  const module = { exports: {} as T };
+  // No timer of its own: the phone below decides when the App looks again.
+  new Function("require", "module", "exports", "setInterval", code)(
+    (id: string) => modules[id],
+    module,
+    module.exports,
+    () => 0,
+  );
+  return module.exports;
+}
 
 /**
  * The App's own queue code in a process of its own: `end` forgets everything
@@ -254,15 +266,9 @@ function startApp(
       formatDriverError: String,
     },
   };
-  const module = { exports: {} as QueueModule };
-  new Function("require", "module", "exports", "setInterval", queueCode)(
-    (id: string) => modules[id],
-    module,
-    module.exports,
-    () => 0,
-  );
-  module.exports.__setDriverLocationQueueNowProviderForTests(now);
-  return { queue: module.exports, end: () => database?.close() };
+  const queue = appModule<QueueModule>(QUEUE_SOURCE, modules);
+  queue.__setDriverLocationQueueNowProviderForTests(now);
+  return { queue, end: () => database?.close() };
 }
 
 /** Plays the steps of run-emulator.sh, in the same order, on that phone. */
@@ -628,6 +634,8 @@ const marked = (log: Entry[], mark: string) =>
   log.find((entry) => entry.mark === mark)!;
 const without = (log: Entry[], ...gone: Entry[]) =>
   log.filter((entry) => !gone.includes(entry));
+const last = (log: Entry[], match: (entry: Entry) => unknown) =>
+  log.filter(match).at(-1)!;
 const later = (at: string, seconds: number) =>
   new Date(Date.parse(at) + seconds * 1000).toISOString();
 /** Moves an entry behind another one, as if it had happened then. */
@@ -691,7 +699,7 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
         app({
           method: "POST",
           path: LOCATIONS,
-          positions: structuredClone(batches(log)[0]!.positions),
+          positions: structuredClone(batches(log)[0]!.positions!),
         }),
       ),
   ],
@@ -722,6 +730,13 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     "the screen never showed the shift",
     "missing or in the wrong order: the screen showed the shift",
     (log, own) => without(log, marked(own, "on_duty_shown")),
+  ],
+  [
+    "on_duty",
+    "the permission was missing",
+    "missing or in the wrong order: Android reports background permission",
+    (_log, own) =>
+      void (own.find((e) => e.fact === "permission")!.background = false),
   ],
   // Background.
   [
@@ -900,6 +915,24 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
         state: "front",
       }),
   ],
+  [
+    "offline_in_background",
+    "the App never left the screen",
+    "missing or in the wrong order: the App went to the background",
+    (log, own) => without(log, facts(own, "background")[0]!),
+  ],
+  [
+    "offline_in_background",
+    "the network was never off",
+    "missing or in the wrong order: the network was switched off",
+    (log, own) => without(log, facts(own, "offline")[0]!),
+  ],
+  [
+    "offline_in_background",
+    "the network never came back",
+    "missing or in the wrong order: the network was switched on again",
+    (log, own) => without(log, facts(own, "online")[0]!),
+  ],
   // A lost answer.
   [
     "response_lost",
@@ -938,7 +971,6 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     " was sent again with other content",
     (_log, own) => {
       const i = batches(own).findIndex((e) => e.status !== 200);
-      batches(own)[i + 1]!.positions![0]!.accuracyM = 1;
       batches(own)[i + 1]!.positions![0]!.lat += 0.0001;
     },
   ],
@@ -1132,21 +1164,19 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     "sos_offline",
     "two cases",
     "2 cases were opened instead of 1",
-    (_log, own) => void (own.findLast((e) => e.sos)!.sos!.duplicate = false),
+    (_log, own) => void (last(own, (e) => e.sos).sos!.duplicate = false),
   ],
   [
     "sos_offline",
     "a second number",
     "the SOS was sent under more than one number",
-    (_log, own) =>
-      void (own.findLast((e) => e.sos)!.sos!.clientEventId = "other"),
+    (_log, own) => void (last(own, (e) => e.sos).sos!.clientEventId = "other"),
   ],
   [
     "sos_offline",
     "another idempotency key",
     "an SOS request had another idempotency key",
-    (_log, own) =>
-      void (own.findLast((e) => e.sos)!.sos!.idempotencyKey = "other"),
+    (_log, own) => void (last(own, (e) => e.sos).sos!.idempotencyKey = "other"),
   ],
   [
     "sos_offline",
@@ -1158,17 +1188,18 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     "sos_offline",
     "never answered",
     "no SOS was answered",
-    (log, own) => without(log, own.findLast((e) => e.sos)!),
+    (log, own) =>
+      without(
+        log,
+        last(own, (e) => e.sos),
+      ),
   ],
   [
     "sos_offline",
     "sent again at once by the network library",
     "the SOS came again too soon to be the App's own retry",
     (_log, own) =>
-      void (own.findLast((e) => e.sos)!.at = later(
-        own.find((e) => e.sos)!.at,
-        1,
-      )),
+      void (last(own, (e) => e.sos).at = later(own.find((e) => e.sos)!.at, 1)),
   ],
   [
     "sos_offline",
@@ -1213,18 +1244,20 @@ describe("a run that went wrong", () => {
       "the App gave up on a position",
       "positions the App gave up on: sim-device-1:1",
       (log) =>
-        void log
-          .findLast((e) => e.label === "final")!
-          .rows!.push({
-            eventId: "sim-device-1:1",
-            sequenceNo: 1,
-            status: "failed_permanent",
-          }),
+        void last(log, (e) => e.label === "final").rows!.push({
+          eventId: "sim-device-1:1",
+          sequenceNo: 1,
+          status: "failed_permanent",
+        }),
     ],
     [
       "nobody looked at the phone at the end",
       "the phone's queue was not read at the end",
-      (log) => without(log, log.findLast((e) => e.label === "final")!),
+      (log) =>
+        without(
+          log,
+          last(log, (e) => e.label === "final"),
+        ),
     ],
     [
       "an SOS left this run",
@@ -1248,6 +1281,21 @@ describe("a run that went wrong", () => {
     expect(receiptOf(changed).passed).toBe(false);
   });
 
+  it("judges the background by what was recorded there", () => {
+    const log = structuredClone(good);
+    const own = log.filter((entry) => entry.scenario === "background_on_trip");
+    const [before, first] = batches(own) as [Entry, Entry];
+    // Still on the phone from the time in front, and sent along later.
+    const [old] = structuredClone(before.positions!);
+    old!.appState = old!.transportMode = "foreground";
+    old!.workState = "available";
+    before.positions = [];
+    first.positions!.unshift(old!);
+    expect(checkScenario("background_on_trip", log).problems).toEqual([]);
+    old!.recordedAt = first.at;
+    expect(checkScenario("background_on_trip", log).passed).toBe(false);
+  });
+
   it("does not mind Android looking up the App's own link", () => {
     const log = insertBehind(structuredClone(good), good.at(-1)!, {});
     log.at(-1)!.caller = "outside";
@@ -1257,5 +1305,672 @@ describe("a run that went wrong", () => {
       path: "/.well-known/assetlinks.json",
     });
     expect(checkRun(log).problems).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------ the service */
+
+describe("the simulated driver API", () => {
+  let clock = Date.parse("2026-12-25T08:00:00.000Z");
+  const now = () => new Date(clock);
+  const signedIn = async () => {
+    const service = await serve(now);
+    const session = await service.app(
+      "POST",
+      "/api/auth/driver/device/register",
+      { activationToken: DRIVER.activationToken, deviceId: "sim-device-1" },
+    );
+    const headers = {
+      Authorization: `Bearer ${session.body.data.accessToken}`,
+    };
+    return { ...service, session: session.body.data, headers };
+  };
+  const item = (sequenceNo: number, recordedAt = now().toISOString()) => ({
+    eventId: `sim-device-1:${sequenceNo}`,
+    deviceId: "sim-device-1",
+    driverId: DRIVER.driverId,
+    vehicleId: null,
+    taskId: null,
+    sequenceNo,
+    recordedAt,
+    lat: 25.033,
+    lng: 121.5,
+    accuracyM: 5,
+    workState: "available",
+    appState: "background",
+    transportMode: "background",
+    networkType: "unknown",
+  });
+
+  it("lets nobody in without this run's activation, and logs no token", async () => {
+    const { app: call, log, session, headers } = await signedIn();
+    const wrong = { activationToken: "wrong", deviceId: "sim-device-1" };
+    expect(
+      (await call("POST", "/api/auth/driver/device/register", wrong)).status,
+    ).toBe(401);
+    expect((await call("GET", "/api/driver/tasks")).status).toBe(401);
+    const forged = { Authorization: "Bearer forged" };
+    expect(
+      (await call("GET", "/api/driver/tasks", undefined, forged)).status,
+    ).toBe(401);
+    expect(
+      (await call("GET", "/api/driver/tasks", undefined, headers)).status,
+    ).toBe(200);
+
+    const renewed = await call("POST", "/api/auth/driver/device/refresh", {
+      refreshToken: session.refreshToken,
+    });
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.data).toMatchObject({ driverId: DRIVER.driverId });
+
+    const text = JSON.stringify(log);
+    for (const secret of [
+      DRIVER.activationToken,
+      session.accessToken,
+      session.refreshToken,
+      renewed.body.data.accessToken,
+      "forged",
+    ])
+      expect(text).not.toContain(secret);
+  });
+
+  it.each(REFUSED_HOSTS)(
+    "refuses and reports a request to %s",
+    async (host) => {
+      const { app: call, log, headers } = await signedIn();
+      const reply = await call(
+        "POST",
+        "/api/driver/sos-events",
+        { clientEventId: "x" },
+        { ...headers, Host: host },
+      );
+      expect(reply.status).toBe(421);
+      expect(log.at(-1)).toMatchObject({
+        caller: "outside",
+        method: "POST",
+        host,
+        path: "/api/driver/sos-events",
+      });
+      expect(log.some((entry) => entry.sos)).toBe(false);
+    },
+  );
+
+  it("counts an eventId once and moves the driver only forward", async () => {
+    const { app: call, headers } = await signedIn();
+    const post = async (...items: object[]) =>
+      (await call("POST", LOCATIONS, { items }, headers)).body.data.items;
+    expect(await post(item(2, "2026-12-25T08:02:00.000Z"))).toMatchObject([
+      { duplicate: false, currentLocationUpdated: true },
+    ]);
+    expect(
+      await post(
+        item(1, "2026-12-25T08:01:00.000Z"),
+        item(2, "2026-12-25T08:02:00.000Z"),
+        item(3, "2026-12-25T08:03:00.000Z"),
+      ),
+    ).toMatchObject([
+      { accepted: true, duplicate: false, currentLocationUpdated: false },
+      { accepted: true, duplicate: true, currentLocationUpdated: false },
+      { accepted: true, duplicate: false, currentLocationUpdated: true },
+    ]);
+    const other = { ...item(4), driverId: "someone-else" };
+    expect(
+      (await call("POST", LOCATIONS, { items: [other] }, headers)).status,
+    ).toBe(403);
+  });
+
+  it("takes a request whose answer is lost, and keeps losing for five seconds", async () => {
+    const { app: call, control, log, headers } = await signedIn();
+    const post = () => call("POST", LOCATIONS, { items: [item(1)] }, headers);
+    await control("lose/positions");
+    clock += 60_000; // The clock starts with the first answer, not here.
+    await expect(post()).rejects.toThrow("socket hang up");
+    clock += 4_900;
+    await expect(post()).rejects.toThrow("socket hang up");
+    clock += 100;
+    expect((await post()).body.data.items).toMatchObject([{ duplicate: true }]);
+    expect(
+      log
+        .filter((entry) => entry.path === LOCATIONS)
+        .map(({ status, positions }) => [status, positions![0]!.duplicate]),
+    ).toEqual([
+      ["answer_lost", false],
+      ["answer_lost", true],
+      [200, true],
+    ]);
+  });
+
+  it("answers what the App asks for at its start, with a trip only in its turn", async () => {
+    const { app: call, control, headers } = await signedIn();
+    for (const url of [
+      "/api/admin/flags",
+      "/api/admin/flags/driver-app.shift/enabled",
+      "/api/identity/context",
+      "/api/driver/tasks",
+      "/api/driver/task-views",
+      "/api/platform-presence",
+      `/api/driver-settings/${DRIVER.driverId}`,
+      "/api/driver/platform-notices",
+      "/api/driver/platform-notices/notifications",
+      "/api/notifications",
+      "/api/shift-attendance/shifts",
+    ])
+      expect((await call("GET", url, undefined, headers)).status, url).toBe(
+        200,
+      );
+    const trips = async (scenario: string) => {
+      await control(`scenario/${scenario}`);
+      const { body } = await call(
+        "GET",
+        "/api/driver/tasks",
+        undefined,
+        headers,
+      );
+      return body.data.items.map((task: { status: string }) => task.status);
+    };
+    expect(await trips("background_on_duty")).toEqual([]);
+    expect(await trips("observe_on_duty_after_returning")).toEqual([]);
+    expect(await trips("background_on_trip")).toEqual(["on_trip"]);
+    expect(await trips("sos_offline")).toEqual(["on_trip"]);
+  });
+
+  it("does not let a fact rewrite when and where it was noted", async () => {
+    const { control, log } = await signedIn();
+    await control("fact", {
+      fact: "network",
+      state: "online",
+      seq: 1,
+      at: "2020-01-01T00:00:00.000Z",
+      scenario: "sos_offline",
+      caller: "app",
+    });
+    expect(log.at(-1)).toMatchObject({
+      seq: log.length,
+      at: now().toISOString(),
+      scenario: "setup",
+      caller: "script",
+    });
+  });
+
+  it("tells the script what has arrived in this scenario, and what has not", async () => {
+    const { app: call, control, headers } = await signedIn();
+    const served = async (condition: string) =>
+      (await control(`wait/${condition}?seconds=0`)).served;
+    expect(await served("registered")).toBe(true);
+    await control("scenario/on_duty");
+    expect(await served("registered")).toBe(false);
+    const { lat, lng } = await control("move");
+    expect(await served("position_from_here")).toBe(false);
+    expect(await served("position_on_duty")).toBe(false);
+    const here = { ...item(1), lat, lng: lng + 0.0001 };
+    await call("POST", LOCATIONS, { items: [here] }, headers);
+    expect(await served("position_from_here")).toBe(true);
+    expect(await served("position_on_duty")).toBe(true);
+    expect(await served("position_on_trip")).toBe(false);
+    expect(await served("queue_delivered")).toBe(false);
+    const rows = [{ eventId: here.eventId }];
+    await control("fact", { fact: "queue", label: "offline", rows });
+    expect(await served("queue_delivered")).toBe(true);
+    await control("fact", {
+      fact: "queue",
+      label: "offline",
+      rows: [...rows, { eventId: "sim-device-1:2" }],
+    });
+    expect(await served("queue_delivered")).toBe(false);
+    expect(await control("wait/no_such_condition")).toEqual({
+      error: "unknown control action",
+    });
+  });
+});
+
+/* ------------------------------------------------------- the command line */
+
+describe("local-service.mjs on the command line", () => {
+  const cli = (...args: string[]) => {
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      ["--no-warnings", `${CHECK}/local-service.mjs`, ...args],
+      { cwd: ROOT, encoding: "utf8" },
+    );
+    return { status, stdout, stderr };
+  };
+  const file = (name: string, content: unknown) => {
+    const target = path.join(work, name);
+    writeFileSync(
+      target,
+      typeof content === "string" ? content : JSON.stringify(content),
+    );
+    return target;
+  };
+  const receipt = (log: Entry[], steps: string) => {
+    const target = path.join(work, "receipt.json");
+    rmSync(target, { force: true });
+    const result = cli(
+      "receipt",
+      file("build.json", BUILD),
+      file("steps.tsv", steps),
+      file("log.json", log),
+      target,
+    );
+    return {
+      ...result,
+      receipt: JSON.parse(readFileSync(target, "utf8")) as Receipt,
+    };
+  };
+  const steps = NAMES.map((name) => `${name}\tpassed\n`).join("");
+
+  it("ends with 0 only for a run that passed", () => {
+    const passed = receipt(good, steps);
+    expect(passed).toMatchObject({ status: 0, receipt: { passed: true } });
+    expect(passed.stdout.match(/^PASS /gm)).toHaveLength(NAMES.length);
+
+    const failed = receipt(
+      good,
+      steps.replace("on_trip\tpassed", "on_trip\tfailed"),
+    );
+    expect(failed).toMatchObject({ status: 1, receipt: { passed: false } });
+    expect(failed.stdout).toContain(
+      "FAIL background_on_trip (emulator failed, requests passed)",
+    );
+  });
+
+  it("does not let a later success undo a failure", () => {
+    const again = receipt(good, `sos_offline\tfailed\n${steps}`);
+    expect(again).toMatchObject({ status: 1, receipt: { passed: false } });
+  });
+
+  it("reads the App's own database", async () => {
+    const directory = mkdtempSync(path.join(work, "queue-"));
+    const { queue, end } = startApp(
+      directory,
+      () => new Date(),
+      async () => {
+        throw new TypeError("Network request failed");
+      },
+    );
+    for (const lng of [121.5, 121.503])
+      await queue.enqueueDriverLocationEvent({
+        taskId: null,
+        recordedAt: new Date().toISOString(),
+        lat: 25.033,
+        lng,
+        accuracyM: 5,
+        workState: "available",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      });
+    await queue.flushDriverLocationQueue();
+    const { status, stdout } = cli("queue", path.join(directory, QUEUE_FILE));
+    end();
+    expect(status).toBe(0);
+    const rows = JSON.parse(stdout);
+    expect(rows).toMatchObject([
+      { lat: 25.033, lng: 121.5, retryCount: 1, status: "failed_retryable" },
+      { lat: 25.033, lng: 121.503 },
+    ]);
+    expect(rows[0].eventId).toBe(`sim-device-1:${rows[0].sequenceNo}`);
+    expect(rows[1].sequenceNo).toBe(rows[0].sequenceNo + 1);
+  });
+
+  it("names every API address the App knows", () => {
+    const sources = [
+      ...["app", "lib", "components"].flatMap((folder) =>
+        readdirSync(path.join(ROOT, "apps/driver-app", folder), {
+          recursive: true,
+          encoding: "utf8",
+        }).map((name) => `apps/driver-app/${folder}/${name}`),
+      ),
+      ...["app.config.ts", "app.json", "eas.json"].map(
+        (name) => `apps/driver-app/${name}`,
+      ),
+      "packages/api-client/src/index.ts",
+    ].filter((name) => /\.(ts|tsx|json)$/.test(name));
+    const found = new Set(
+      sources.flatMap((name) =>
+        [...read(name).matchAll(/(?:https?|wss?):\/\/([\w.-]+)/g)].map(
+          ([, host]) => host!,
+        ),
+      ),
+    );
+    // Opened by another app, or never a real address.
+    for (const known of ["maps.apple.com", "www.google.com", "proof.invalid"])
+      expect(found.delete(known), known).toBe(true);
+    expect([...found].sort()).toEqual([...REFUSED_HOSTS].sort());
+    expect(cli("hosts").stdout.trim().split("\n")).toEqual([
+      API_HOST,
+      ...REFUSED_HOSTS,
+    ]);
+  });
+
+  it("gives the App a link it accepts", () => {
+    const { routeDriverActivationLink, takeDriverActivationToken } = appModule<{
+      routeDriverActivationLink(link: string): string;
+      takeDriverActivationToken(): string | null;
+    }>("apps/driver-app/lib/driver-activation-link.ts");
+    const link = cli("activation-link").stdout.trim();
+    expect(routeDriverActivationLink(link)).toBe("/driver-activate");
+    expect(takeDriverActivationToken()).toBe(DRIVER.activationToken);
+  });
+});
+
+/* --------------------------------------------------------- run-emulator.sh */
+
+describe("run-emulator.sh", () => {
+  const script = read(`${CHECK}/run-emulator.sh`);
+  const flow = yaml.loadAll(read(`${CHECK}/lifecycle-flow.yaml`));
+
+  /** Loads the script as the workflow does, with `adb` and friends replaced. */
+  const run = (
+    commands: string,
+    programs: Record<string, string> = {},
+    env: Record<string, string> = { DRIVER_ANDROID_ALLOW_LOCAL: "1" },
+  ) => {
+    const directory = mkdtempSync(path.join(work, "script-"));
+    const bin = path.join(directory, "bin");
+    mkdirSync(bin);
+    // Nothing here may reach a real emulator, network or build.
+    const all = {
+      adb: "",
+      sudo: "",
+      pnpm: "",
+      sleep: "",
+      curl: "cat",
+      ...programs,
+    };
+    for (const [name, body] of Object.entries(all)) {
+      const program = `#!/usr/bin/env bash\necho "${name} \${*//$'\\n'/ }" >> "$CALLS"\n${body}\n`;
+      writeFileSync(path.join(bin, name), program);
+      chmodSync(path.join(bin, name), 0o755);
+    }
+    const calls = path.join(directory, "calls");
+    writeFileSync(calls, "");
+    const { status, stdout, stderr } = spawnSync(
+      "bash",
+      ["-c", `source ${CHECK}/run-emulator.sh\n${commands}`],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: {
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: directory,
+          CALLS: calls,
+          DRIVER_ANDROID_WORK_DIR: directory,
+          ...env,
+        },
+      },
+    );
+    return {
+      status,
+      text: stdout + stderr,
+      calls: readFileSync(calls, "utf8").split("\n").filter(Boolean),
+      directory,
+    };
+  };
+  /** The facts the script noted, from what it handed to `curl`. */
+  const noted = `[[ "$*" != */fact ]] || cat >> "$HOME/facts"`;
+  const notes = (directory: string) =>
+    readFileSync(path.join(directory, "facts"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+  it("does nothing on a machine that did not ask for it", () => {
+    const { status, text, calls } = run("start", {}, {});
+    expect(status).toBe(2);
+    expect(text).toContain("DRIVER_ANDROID_ALLOW_LOCAL=1");
+    expect(calls).toEqual([]);
+  });
+
+  const reaching = (address: string) => `
+    case "$*" in
+      *"ping -c 1 -w 1 ${REFUSED_HOSTS[1]} "*) echo "PING x (${address}) 56(84) bytes of data." ;;
+      *ping*) echo "PING x (10.0.2.2) 56(84) bytes of data." ;;
+    esac`;
+  it("builds nothing while one API name leads outside", () => {
+    const { status, text, calls } = run(
+      'echo app-ca.pem > "$WORK/app-ca-name"\nanswers_over_https() { echo "asked $1"; }\nbuild_app\necho built',
+      { adb: reaching("34.143.77.2") },
+    );
+    expect(status).not.toBe(0);
+    expect(text).toContain(
+      `${REFUSED_HOSTS[1]} resolves to 34.143.77.2 instead of this runner`,
+    );
+    expect(text).not.toContain("asked");
+    expect(text).not.toContain("built");
+    expect(calls.filter((call) => !call.startsWith("adb "))).toEqual([]);
+  });
+  it("asks every API name for an answer of this run", () => {
+    const { status, text } = run(
+      'echo app-ca.pem > "$WORK/app-ca-name"\nanswers_over_https() { echo "asked $1"; }\ncheck_host_names',
+      { adb: reaching("10.0.2.2") },
+    );
+    expect(status).toBe(0);
+    expect(text.match(/asked .*/g)).toEqual(
+      [API_HOST, ...REFUSED_HOSTS].map((name) => `asked ${name}`),
+    );
+  });
+
+  it("has steps for every scenario, and a screen for every mark", () => {
+    const functions = [...script.matchAll(/^scenario_(\w+)\(\)/gm)].map(
+      ([, name]) => name!,
+    );
+    expect(functions.filter((name) => name in SCENARIOS)).toEqual(NAMES);
+    const text = JSON.stringify(flow);
+    const steps = (from: string, pattern: RegExp) =>
+      [...new Set([...from.matchAll(pattern)].map(([, name]) => name!))].sort();
+    expect(steps(text, /STEP == '(\w+)'/g)).toEqual(
+      steps(script, /^ {2}step (\w+)$/gm),
+    );
+    expect(steps(text, /\/mark\/(\w+)/g)).toEqual(
+      steps(read(`${CHECK}/local-service.mjs`), /isMark\("(\w+)"\)/g),
+    );
+    // It would grant the permission the first scenario is about.
+    expect(text).not.toContain("launchApp");
+  });
+
+  it("goes on after a failed scenario, and restores the network", () => {
+    const { status, text, directory, calls } = run(
+      `mkdir -p "$OUT/screens"
+      scenario_one() { echo one; false; echo "went on"; }
+      scenario_two() { echo two; }
+      is_online() { true; }
+      run_scenario one
+      run_scenario two
+      echo end`,
+      {
+        adb: '[[ "$*" != *airplane_mode_on* ]] || echo "$([[ -e "$HOME/was-on" ]] && echo 0 || echo 1)"; [[ "$*" != *"airplane-mode disable"* ]] || touch "$HOME/was-on"',
+        curl: noted,
+      },
+    );
+    expect(text).not.toContain("went on");
+    expect(text).toContain("end\n");
+    expect(status).toBe(0);
+    expect(
+      readFileSync(path.join(directory, "evidence/steps.tsv"), "utf8"),
+    ).toBe("one\tfailed\ntwo\tpassed\n");
+    expect(calls.filter((call) => call.includes("airplane-mode"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("notes the end of the network after it, and its return before it", () => {
+    const { status, directory, calls } = run(
+      "answers_over_https() { true; }\ngo_offline\ngo_online",
+      {
+        adb: `case "$*" in
+          *"airplane-mode enable") touch "$HOME/off" ;;
+          *"airplane-mode disable") rm "$HOME/off" ;;
+          *"dumpsys connectivity") [[ -e "$HOME/off" ]] && echo "Active default network: none" || echo "Active default network: 101" ;;
+        esac`,
+        curl: noted,
+      },
+    );
+    expect(status).toBe(0);
+    expect(notes(directory)).toEqual([
+      { fact: "network", state: "offline" },
+      { fact: "network", state: "online" },
+    ]);
+    expect(
+      calls.map((call) =>
+        call
+          .replace(/^adb shell (cmd|dumpsys) connectivity ?/, "")
+          .replace(/^curl .*/, "noted"),
+      ),
+    ).toEqual([
+      "airplane-mode enable",
+      "",
+      "noted",
+      "noted",
+      "airplane-mode disable",
+      "",
+    ]);
+  });
+  it("does not call it offline while Android still has a network", () => {
+    const { status, text } = run("wait_for x 2 is_offline; echo went on", {
+      adb: 'echo "Active default network: 101"',
+    });
+    expect(text).toContain("x did not become ready");
+    expect(text).not.toContain("went on");
+    expect(status).not.toBe(0);
+    expect(run("is_offline").status).not.toBe(0);
+  });
+
+  it("believes an ended process only from Android's own report", () => {
+    const ended = (line: string) =>
+      run("is_reported_ended 4321", { adb: `echo '${line}'` }).status;
+    const report = (user: number, process: number, app: string) =>
+      `12-25 08:00:00.000  600  700 I am_proc_died: [${user},${process},${app},200,4]`;
+    expect(ended(report(0, 4321, "com.cctechsupport.drts.driver"))).toBe(0);
+    expect(ended(report(0, 432, "com.cctechsupport.drts.driver"))).not.toBe(0);
+    expect(ended(report(0, 4321, "com.android.chrome"))).not.toBe(0);
+    expect(ended("")).not.toBe(0);
+  });
+  it("ends the process with a signal and notes the one that ended", () => {
+    const { status, directory, calls } = run("end_as_system 4321", {
+      adb: `case "$*" in
+        *"logcat -b events -d") echo "I am_proc_died: [0,4321,com.cctechsupport.drts.driver,200,4]" ;;
+        *pidof*) echo 5000 ;;
+      esac`,
+      curl: noted,
+    });
+    expect(status).toBe(0);
+    expect(calls).toContain("adb shell kill -9 4321");
+    expect(notes(directory)).toEqual([
+      {
+        fact: "app",
+        state: "ended_by_system",
+        processId: "4321",
+        reported: true,
+        restartedByAndroid: true,
+      },
+    ]);
+  });
+  it("tells a forced stop from an App that only has no process", () => {
+    const stopped = (flags: string, process = "") =>
+      run("is_force_stopped", {
+        adb: `case "$*" in
+          *pidof*) echo "${process}" ;;
+          *"dumpsys package"*) echo "    User 0: installed=true ${flags} enabled=0" ;;
+        esac`,
+      }).status;
+    expect(stopped("stopped=true notLaunched=false")).toBe(0);
+    expect(stopped("stopped=false notLaunched=false")).not.toBe(0);
+    expect(stopped("stopped=true notLaunched=false", "4321")).not.toBe(0);
+  });
+
+  it("reads which app is on the screen", () => {
+    const front = (app: string) =>
+      `echo "  topResumedActivity=ActivityRecord{1a2b3c u0 ${app}/.MainActivity t12}"`;
+    const both = (adb: string) =>
+      ["app_in_front", "app_in_background"].map(
+        (question) => run(question, { adb }).status === 0,
+      );
+    expect(both(front("com.cctechsupport.drts.driver"))).toEqual([true, false]);
+    expect(both(front("com.google.android.apps.nexuslauncher"))).toEqual([
+      false,
+      true,
+    ]);
+    // Android not answering is neither.
+    expect(both("exit 1")).toEqual([false, false]);
+  });
+
+  it("notes what Android says about the location permission", () => {
+    const permission = (background: boolean) => {
+      const { directory } = run("note_permission", {
+        adb: `cat <<'TEXT'
+      runtime permissions:
+        android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED]
+        android.permission.ACCESS_BACKGROUND_LOCATION: granted=${background}, flags=[ RESTRICTION_INSTALLER_EXEMPT]
+TEXT`,
+        curl: noted,
+      });
+      return notes(directory);
+    };
+    expect(permission(false)).toEqual([
+      { fact: "permission", foreground: true, background: false },
+    ]);
+    expect(permission(true)).toEqual([
+      { fact: "permission", foreground: true, background: true },
+    ]);
+  });
+});
+
+describe("the workflow", () => {
+  const text = read(WORKFLOW);
+  const workflow = yaml.load(text);
+  const steps: { name?: string; uses?: string; run?: string }[] =
+    workflow.jobs.emulator.steps;
+  const commands = steps.map((step) => step.run ?? "").join("\n");
+
+  it("costs nothing and needs no secret", () => {
+    expect(workflow.jobs.emulator.if).toBe(
+      "${{ !github.event.repository.private }}",
+    );
+    expect(workflow.jobs.emulator["runs-on"]).toBe("ubuntu-24.04");
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    expect(text).not.toMatch(/\bsecrets\.|\bvars\./);
+  });
+
+  it("tests the candidate with the Android project of this repository", () => {
+    expect(steps[0]).toMatchObject({
+      with: { ref: "${{ github.event.pull_request.head.sha }}" },
+    });
+    const script = read(`${CHECK}/run-emulator.sh`).replace(/^\s*#.*$/gm, "");
+    for (const source of [commands, script])
+      expect(source).not.toMatch(/\bprebuild\b|\beas\b|--clear|keystore/i);
+    expect(script).toContain("./gradlew :app:assembleRelease");
+  });
+
+  it("uses only pinned actions, and always cleans up and keeps the evidence", () => {
+    for (const { uses } of steps)
+      if (uses) expect(uses).toMatch(/^[\w./-]+@[0-9a-f]{40}$/);
+    expect(commands.match(/\$RUN [\w-]+/g)).toEqual([
+      "$RUN start",
+      "$RUN build-app",
+      "$RUN test",
+      "$RUN stop",
+    ]);
+    const always = steps.filter((step) => "if" in step);
+    expect(always).toMatchObject([
+      { run: "$RUN stop", if: "${{ always() }}" },
+      {
+        uses: expect.stringContaining("upload-artifact"),
+        if: "${{ always() }}",
+      },
+    ]);
+  });
+
+  it("runs when anything it loads changes", () => {
+    const { paths } = workflow.on.pull_request;
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        WORKFLOW,
+        `${CHECK}/**`,
+        "tests/e2e/pax-native-android-return/run-emulator.sh",
+        "apps/driver-app/**",
+      ]),
+    );
   });
 });

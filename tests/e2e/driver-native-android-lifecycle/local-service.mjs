@@ -247,19 +247,13 @@ function reader(name, log) {
   };
 }
 
-/** At least one counted position at each of these places. */
-function missingPlaces(points, positions) {
-  return points
-    .filter(
-      (point) =>
-        !positions.some(
-          (item) =>
-            distanceM(item, point) <= AT_POINT_M &&
-            time(item.recordedAt) >= time(point.at) - CLOCK_TOLERANCE_MS,
-        ),
+/** The places without a position. Each place is passed only once. */
+const missingPlaces = (points, positions) =>
+  points
+    .filter((point) =>
+      positions.every((item) => distanceM(item, point) > AT_POINT_M),
     )
     .map((point) => point.index);
-}
 
 /** The emulator was really offline: the script saw it, and nothing got out. */
 function checkOffline(run, from) {
