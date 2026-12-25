@@ -40,6 +40,22 @@
  *   9. Negative 8 (concurrent write during export): `REPEATABLE READ READ ONLY`
  *      snapshot excludes post-snapshot committed order and trace rows, and
  *      rejects writes inside the exporter transaction with SQLSTATE 25006.
+ *  10. Negative 9 (Finding #1 — in-window order missing `resourceScopeId`,
+ *      unlinked to registered calls): fails closed with exit 1 listing
+ *      `scope_orders[].resourceScopeId` without creating an output file.
+ *  11. Negative 10 (Finding #2 — second registered call linked to first call's
+ *      order via `voice.call_resource_link`): exports faithfully with both
+ *      calls retaining the shared orderId in `orderIds`; reconciler fails with
+ *      `shared_order_across_calls: 1`.
+ *  12. Negative 11 (Finding #3 — surrounding whitespace, empty strings, and
+ *      non-strings): exports raw persisted values verbatim without trimming or
+ *      coercing to `null`; reconciler fails on every case.
+ *  13. Negative 12 (Finding #4 — DB connection terminated mid-query): still emits
+ *      de-identified JSON summary on stdout, keeps stderr empty, leaks no URL,
+ *      creates no output file, and exits 1 with `database_query_failed`.
+ *  14. Negative 13 (Finding #6 — in-scope order from unregistered voice call):
+ *      resolves `voiceSessionId` via `voice.intent` and `voice.session` by
+ *      `call_id`; reconciler fails with `unattributed_orders: 2`.
  */
 import { execFile } from "node:child_process";
 import {
@@ -61,14 +77,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  afterAll,
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-} from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const requireFromApi = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -124,9 +133,7 @@ async function applyOfficialMigrations(targetPool: InstanceType<typeof Pool>) {
   const v0034End = v0034.indexOf("-- §4.8 Eligibility Decisions");
   await targetPool.query(v0034.slice(v0034Start, v0034End));
 
-  const v0056 = migration(
-    "V0056__multi_taxi_runtime_compliance_closure.sql",
-  );
+  const v0056 = migration("V0056__multi_taxi_runtime_compliance_closure.sql");
   await targetPool.query(
     v0056.slice(
       v0056.indexOf("ALTER TABLE ops.phase1_owned_orders"),
@@ -218,17 +225,13 @@ interface ScenarioFixture {
   calls: Array<{ call_id: string; scenario_id: string; outcome: string }>;
   reconcileBaseArgs: string[];
   exportArgs: string[];
-  runExporter: (
-    dbUrl: string,
-  ) => Promise<{
+  runExporter: (dbUrl: string) => Promise<{
     code: number;
     stdout: string;
     stderr: string;
     json: Record<string, unknown>;
   }>;
-  signAndReconcile: (
-    readbackPath: string,
-  ) => Promise<{
+  signAndReconcile: (readbackPath: string) => Promise<{
     code: number;
     stdout: string;
     stderr: string;
@@ -578,6 +581,10 @@ describe.skipIf(!connectionString)(
   "UV-EXEC-028-DEV-9 r03 real PostgreSQL order readback exporter",
   () => {
     const adminPool = new Pool({ connectionString });
+    adminPool.on("error", () => {});
+    adminPool.on("connect", (client) => {
+      client.on("error", () => {});
+    });
     let dbName: string;
     let testDbUrl: string;
     let pool: InstanceType<typeof Pool>;
@@ -600,6 +607,10 @@ describe.skipIf(!connectionString)(
       parsed.pathname = `/${dbName}`;
       testDbUrl = parsed.toString();
       pool = new Pool({ connectionString: testDbUrl });
+      pool.on("error", () => {});
+      pool.on("connect", (client) => {
+        client.on("error", () => {});
+      });
       await applyOfficialMigrations(pool);
 
       routeProfileId = randomUUID();
@@ -630,11 +641,23 @@ describe.skipIf(!connectionString)(
         await pool.end();
       }
       if (created) {
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [dbName],
-        );
-        await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          try {
+            await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+            lastError = null;
+            break;
+          } catch (err) {
+            lastError = err;
+            if ((err as { code?: string })?.code !== "55006") {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+        if (lastError) {
+          throw lastError;
+        }
         created = false;
       }
     });
@@ -681,7 +704,8 @@ describe.skipIf(!connectionString)(
       dropoffAddress?: string;
       scenario?: HoldoutScenario;
     }) {
-      const gt = params.scenario?.ground_truth ?? holdoutScenarios[0]!.ground_truth;
+      const gt =
+        params.scenario?.ground_truth ?? holdoutScenarios[0]!.ground_truth;
       const record: Record<string, unknown> = {
         orderId: params.orderId,
         orderNo: `VOICE-${params.orderId}`,
@@ -1678,10 +1702,7 @@ describe.skipIf(!connectionString)(
       const exporterUrl = pathToFileURL(exporterCli).href;
       const exporterMod = (await import(exporterUrl)) as {
         parseCli: (argv: string[]) => unknown;
-        loadAndVerifyInputs: (
-          cli: unknown,
-          env: NodeJS.ProcessEnv,
-        ) => unknown;
+        loadAndVerifyInputs: (cli: unknown, env: NodeJS.ProcessEnv) => unknown;
         exportReadbackFromDatabase: (
           inputs: unknown,
           opts: {
@@ -1760,6 +1781,422 @@ describe.skipIf(!connectionString)(
         scope_orders: 1,
         dispatch_traces: 1,
       });
+    });
+
+    it("negative 9 (Finding #1 — in-window order missing resourceScopeId, unlinked to registered calls): fails closed listing scope_orders[].resourceScopeId", async () => {
+      const fx = createScenarioFixture();
+      for (const call of fx.calls) {
+        await seedVoiceSession(call.call_id);
+      }
+
+      await pool.query(
+        `INSERT INTO ops.phase1_owned_orders (
+           order_id, order_no, status, order_source, service_bucket,
+           dispatch_semantics, created_at, updated_at, record
+         ) VALUES ('ord-ghost-no-scope', 'G-1', 'assigned', 'phone', 'standard_taxi', 'realtime', $1, $1, $2::jsonb)`,
+        [
+          at(1000),
+          JSON.stringify({
+            orderId: "ord-ghost-no-scope",
+            callId: "CALL-unregistered",
+            status: "assigned",
+          }),
+        ],
+      );
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(1);
+      expect(exp.stderr).toBe("");
+      expect(exp.json.status).toBe("missing_persisted_fields");
+      expect(exp.json.error).toBe("missing_persisted_fields");
+      expect(exp.json.missing_persisted_fields).toEqual([
+        "scope_orders[].resourceScopeId",
+      ]);
+      expect(existsSync(fx.outputPath)).toBe(false);
+    });
+
+    it("negative 10 (Finding #2 — second registered call linked to first call's order): exports both calls with shared orderId and reconciler fails", async () => {
+      const sc = holdoutScenarios[0]!;
+      const fx = createScenarioFixture({ [sc.id]: "booked" });
+      const seededCalls: Array<{ call_id: string; sid: string }> = [];
+      for (const call of fx.calls) {
+        const sid = await seedVoiceSession(call.call_id);
+        seededCalls.push({ call_id: call.call_id, sid });
+      }
+      const primary = seededCalls[0]!;
+      const secondary = seededCalls[1]!;
+
+      const orderId = "ord-shared";
+      const jobId = "job-shared";
+      await seedBookedVoiceChain({
+        callId: primary.call_id,
+        voiceSessionId: primary.sid,
+        orderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: sc,
+      });
+      await seedDispatchJob({
+        dispatchJobId: jobId,
+        orderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-shared-matching",
+        orderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: jobId },
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-shared-1",
+        dispatchJobId: jobId,
+        orderId,
+        taskId: "task-shared-1",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-shared-assigned",
+        orderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: jobId,
+          assignmentId: "asgn-shared-1",
+          taskId: "task-shared-1",
+          driverId: DRIVER_APPROVED,
+          vehicleId: VEHICLE_APPROVED,
+        },
+      });
+      await pool.query(
+        `INSERT INTO voice.call_resource_link (voice_session_id, call_id, resource_type, resource_ref, ownership_source)
+         VALUES ($1, $2, 'order', $3, 'grant_bound_operation')`,
+        [secondary.sid, secondary.call_id, orderId],
+      );
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(0);
+      expect(exp.stderr).toBe("");
+      expect(existsSync(fx.outputPath)).toBe(true);
+
+      const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      expect(readback.scope_orders).toHaveLength(1);
+      expect(readback.scope_orders[0].voiceSessionId).toBe(primary.sid);
+
+      const exportedPrimary = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === primary.call_id,
+      );
+      const exportedSecondary = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === secondary.call_id,
+      );
+      expect(exportedPrimary.orderIds).toEqual([orderId]);
+      expect(exportedSecondary.orderIds).toEqual([orderId]);
+      expect(exportedPrimary.dispatchJobs).toHaveLength(1);
+      expect(exportedPrimary.dispatchAssignments).toHaveLength(1);
+      expect(exportedPrimary.driverTasks).toHaveLength(1);
+      expect(exportedPrimary.dispatchTraces).toHaveLength(2);
+      expect(exportedSecondary.dispatchJobs).toEqual([]);
+      expect(exportedSecondary.dispatchAssignments).toEqual([]);
+      expect(exportedSecondary.driverTasks).toEqual([]);
+      expect(exportedSecondary.dispatchTraces).toEqual([]);
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(1);
+      expect(rec.json.status).toBe("inconsistent");
+      expect(
+        (rec.json.scope_checks as Record<string, number>)
+          .shared_order_across_calls,
+      ).toBe(1);
+    });
+
+    it("negative 11 (Finding #3 — surrounding whitespace, empty strings, and non-strings): exports raw values verbatim and reconciler fails", async () => {
+      const sc = holdoutScenarios[0]!;
+      const fx = createScenarioFixture({ [sc.id]: "booked" });
+      const seededCalls: Array<{ call_id: string; sid: string }> = [];
+      for (const call of fx.calls) {
+        const sid = await seedVoiceSession(call.call_id);
+        seededCalls.push({ call_id: call.call_id, sid });
+      }
+      const primary = seededCalls[0]!;
+      const orderId = "ord-raw-vals";
+      const jobId = "job-raw-vals";
+      const paddedDriver = `${DRIVER_APPROVED} `;
+
+      await seedBookedVoiceChain({
+        callId: primary.call_id,
+        voiceSessionId: primary.sid,
+        orderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: sc,
+      });
+      await pool.query(
+        `UPDATE ops.phase1_owned_orders
+            SET record = jsonb_set(record, '{pickup,address}', to_jsonb((record->'pickup'->>'address') || '  '))
+          WHERE order_id = $1`,
+        [orderId],
+      );
+      await seedDispatchJob({
+        dispatchJobId: jobId,
+        orderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-raw-matching",
+        orderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: jobId },
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-raw",
+        dispatchJobId: jobId,
+        orderId,
+        taskId: "task-raw",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: paddedDriver,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-raw-assigned",
+        orderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: jobId,
+          assignmentId: "asgn-raw",
+          taskId: "task-raw",
+          driverId: paddedDriver,
+          vehicleId: VEHICLE_APPROVED,
+        },
+      });
+
+      // (a) Trailing spaces preserved in driverId and pickup.address.
+      const exp1 = await fx.runExporter(testDbUrl);
+      expect(exp1.code).toBe(0);
+      const rb1 = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      expect(rb1.scope_orders[0].pickup.address.endsWith("  ")).toBe(true);
+      const call1 = rb1.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === primary.call_id,
+      );
+      expect(call1.dispatchAssignments[0].driverId).toBe(paddedDriver);
+      expect(call1.driverTasks[0].driverId).toBe(paddedDriver);
+      expect(call1.dispatchTraces[1].driverId).toBe(paddedDriver);
+      const rec1 = await fx.signAndReconcile(fx.outputPath);
+      expect(rec1.code).toBe(1);
+      expect(rec1.json.status).toBe("unverified");
+      expect(rec1.json.reason).toBe("invalid_readback");
+
+      // (b) Fix driverId only; trailing spaces in pickup.address must cause wrong_orders === 1.
+      const fixTx = await pool.connect();
+      try {
+        await fixTx.query("BEGIN");
+        await fixTx.query(
+          `UPDATE ops.dispatch_resource_reservations
+              SET resource_id = $1
+            WHERE assignment_id = 'asgn-raw' AND resource_type = 'driver'`,
+          [DRIVER_APPROVED],
+        );
+        await fixTx.query(
+          `UPDATE ops.phase1_dispatch_assignments
+              SET record = jsonb_set(record, '{driverId}', to_jsonb($1::text))
+            WHERE assignment_id = 'asgn-raw'`,
+          [DRIVER_APPROVED],
+        );
+        await fixTx.query(
+          `UPDATE ops.phase1_driver_tasks
+              SET record = jsonb_set(record, '{driverId}', to_jsonb($1::text))
+            WHERE task_id = 'task-raw'`,
+          [DRIVER_APPROVED],
+        );
+        await fixTx.query(
+          `UPDATE ops.phase1_dispatch_trace_logs
+              SET record = jsonb_set(record, '{details,driverId}', to_jsonb($1::text))
+            WHERE trace_id = 'trc-raw-assigned'`,
+          [DRIVER_APPROVED],
+        );
+        await fixTx.query("COMMIT");
+      } finally {
+        fixTx.release();
+      }
+      const exp2 = await fx.runExporter(testDbUrl);
+      expect(exp2.code).toBe(0);
+      const rec2 = await fx.signAndReconcile(fx.outputPath);
+      expect(rec2.code).toBe(1);
+      expect(rec2.json.status).toBe("inconsistent");
+      expect(
+        (
+          rec2.json.profiles as Array<{
+            order_accuracy: Record<string, number>;
+          }>
+        )[0]!.order_accuracy.wrong_orders,
+      ).toBe(1);
+
+      // (c) Empty string and non-string values must NOT be coerced to null.
+      await pool.query(
+        `UPDATE ops.phase1_owned_orders SET record = jsonb_set(record, '{pickup,addressName}', '""'::jsonb) WHERE order_id = $1`,
+        [orderId],
+      );
+      await pool.query(
+        `UPDATE ops.phase1_dispatch_trace_logs SET record = jsonb_set(record, '{details,reasonCode}', '123'::jsonb) WHERE trace_id = 'trc-raw-matching'`,
+      );
+      const exp3 = await fx.runExporter(testDbUrl);
+      expect(exp3.code).toBe(0);
+      const rb3 = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      expect(rb3.scope_orders[0].pickup.addressName).toBe("");
+      const call3 = rb3.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === primary.call_id,
+      );
+      expect(call3.dispatchTraces[0].reasonCode).toBe(123);
+      const rec3 = await fx.signAndReconcile(fx.outputPath);
+      expect(rec3.code).toBe(1);
+      expect(rec3.json.status).toBe("unverified");
+      expect(rec3.json.reason).toBe("invalid_readback");
+    });
+
+    it("negative 12 (Finding #4 — DB connection terminated mid-query): emits de-identified JSON summary and exits 1 without leaking URL", async () => {
+      const fx = createScenarioFixture();
+      for (const call of fx.calls) {
+        await seedVoiceSession(call.call_id);
+      }
+
+      const locker = await pool.connect();
+      try {
+        await locker.query("BEGIN");
+        await locker.query("LOCK TABLE voice.session IN ACCESS EXCLUSIVE MODE");
+
+        const childResult = new Promise<{
+          code: number;
+          stdout: string;
+          stderr: string;
+        }>((res) => {
+          execFile(
+            process.execPath,
+            [exporterCli, ...fx.exportArgs],
+            {
+              env: {
+                ...fx.env,
+                UNATTENDED_VOICE_READBACK_DATABASE_URL: testDbUrl,
+              },
+              timeout: 20_000,
+            },
+            (err, stdout, stderr) => {
+              const code =
+                err && "code" in err && typeof err.code === "number"
+                  ? err.code
+                  : err
+                    ? 1
+                    : 0;
+              res({ code, stdout, stderr });
+            },
+          );
+        });
+
+        let pid = 0;
+        for (let i = 0; i < 100 && !pid; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          const q = await adminPool.query<{ pid: number }>(
+            `SELECT pid FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'`,
+            [dbName],
+          );
+          pid = q.rows[0]?.pid ?? 0;
+        }
+        expect(pid).toBeGreaterThan(0);
+        await adminPool.query("SELECT pg_terminate_backend($1)", [pid]);
+
+        const out = await childResult;
+        expect(out.code).toBe(1);
+        expect(out.stderr).toBe("");
+        expect(out.stdout + out.stderr).not.toContain(dbName);
+        expect(out.stdout + out.stderr).not.toContain("postgresql://");
+        const summary = JSON.parse(out.stdout) as Record<string, unknown>;
+        expect(summary.status).toBe("failed");
+        expect(summary.error).toBe("database_query_failed");
+        expect(summary.signed).toBe(false);
+        expect(summary.valid_as_sandbox_dispatch_isolation_evidence).toBe(
+          false,
+        );
+        expect(existsSync(fx.outputPath)).toBe(false);
+      } finally {
+        try {
+          await locker.query("ROLLBACK");
+        } catch {
+          // Ignore rollback error if locker was closed.
+        }
+        locker.release();
+      }
+    });
+
+    it("negative 13 (Finding #6 — in-scope order from unregistered voice call): resolves voiceSessionId via intent and call_id and reconciler fails unattributed_orders", async () => {
+      const fx = createScenarioFixture();
+      for (const call of fx.calls) {
+        await seedVoiceSession(call.call_id);
+      }
+
+      const sid1 = await seedVoiceSession("call-unregistered-intent");
+      const intent1 = randomUUID();
+      await seedOrder({
+        orderId: "ord-unreg-intent",
+        callId: "call-unregistered-intent",
+        voiceSessionId: null,
+        voiceIntentId: intent1,
+        customerConfirmationId: null,
+        resourceScopeId: SCOPE_ALLOWED,
+        status: "created",
+        createdAt: at(1000),
+      });
+      await pool.query(
+        `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status, bound_order_id)
+         VALUES ($1, $2, 'create_owned_order', 0, 'committed', 'ord-unreg-intent')`,
+        [intent1, sid1],
+      );
+
+      const sid2 = await seedVoiceSession("call-unregistered-callonly");
+      await seedOrder({
+        orderId: "ord-unreg-callonly",
+        callId: "call-unregistered-callonly",
+        voiceSessionId: null,
+        voiceIntentId: null,
+        customerConfirmationId: null,
+        resourceScopeId: SCOPE_ALLOWED,
+        status: "created",
+        createdAt: at(1100),
+      });
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(0);
+      expect(exp.stderr).toBe("");
+
+      const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      const ordIntent = readback.scope_orders.find(
+        (o: { orderId: string }) => o.orderId === "ord-unreg-intent",
+      );
+      const ordCallOnly = readback.scope_orders.find(
+        (o: { orderId: string }) => o.orderId === "ord-unreg-callonly",
+      );
+      expect(ordIntent.voiceSessionId).toBe(sid1);
+      expect(ordCallOnly.voiceSessionId).toBe(sid2);
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(1);
+      expect(rec.json.status).toBe("inconsistent");
+      expect(
+        (rec.json.scope_checks as Record<string, number>).unattributed_orders,
+      ).toBe(2);
     });
   },
 );

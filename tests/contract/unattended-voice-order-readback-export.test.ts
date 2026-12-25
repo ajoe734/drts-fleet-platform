@@ -339,7 +339,9 @@ describe("unattended-voice-order-readback-export contract", () => {
     expect(source).toContain("voice.confirmation");
     expect(source).toContain("voice.command_receipt");
     expect(source).toContain("voice.work_item");
-    expect(source).toContain("Prior Persistence Gaps — Verified Resolution (v2 Contract)");
+    expect(source).toContain(
+      "Prior Persistence Gaps — Verified Resolution (v2 Contract)",
+    );
     expect(source).toContain("dispatchResults");
     expect(source).toContain("dispatchJobs[].resourceScopeId");
     expect(source).toContain("DEV-FIX-42B616105B5429B3");
@@ -539,9 +541,17 @@ describe("unattended-voice-order-readback-export contract", () => {
       // windowStart >= windowEnd
       [at(durationMs + 1000), at(-500), "invalid_readback_window"],
       // windowEnd in the future
-      [at(-500), new Date(Date.now() + 60_000).toISOString(), "invalid_readback_window"],
+      [
+        at(-500),
+        new Date(Date.now() + 60_000).toISOString(),
+        "invalid_readback_window",
+      ],
       // non-canonical timestamp (missing .000)
-      [at(-500).replace(/\.\d{3}Z$/, "Z"), at(durationMs + 1000), "invalid_timestamp"],
+      [
+        at(-500).replace(/\.\d{3}Z$/, "Z"),
+        at(durationMs + 1000),
+        "invalid_timestamp",
+      ],
     ];
 
     for (const [start, end, expectedError] of cases) {
