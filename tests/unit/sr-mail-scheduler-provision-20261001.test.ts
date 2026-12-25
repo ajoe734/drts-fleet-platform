@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -352,16 +353,15 @@ describe("SR-MAIL-SCHEDULER-PROVISION-20261001: entry C enforced end to end thro
         method: "POST",
         originalUrl: "/api/internal/scheduled-tasks/regulatory-expiry/run",
       };
-      const error = await guard
-        .canActivate({
-          switchToHttp: () => ({ getRequest: () => request }),
-          getHandler: () => function handler() {},
-          getClass: () => class GuardTarget {},
-        } as unknown as Parameters<BootstrapAuthGuard["canActivate"]>[0])
-        .then(
-          () => null,
-          (reason: { code: string; getStatus(): number }) => reason,
-        );
+      const context = {
+        switchToHttp: () => ({ getRequest: () => request }),
+        getHandler: () => function handler() {},
+        getClass: () => class GuardTarget {},
+      } as unknown as Parameters<BootstrapAuthGuard["canActivate"]>[0];
+      const error = await Promise.resolve(guard.canActivate(context)).then(
+        () => null,
+        (reason: { code: string; getStatus(): number }) => reason,
+      );
       expect(error?.code).toBe(rejection.code);
       expect(error?.getStatus()).toBe(rejection.status);
       expect(warn.mock.calls.map(([message]) => message)).toEqual(
@@ -665,6 +665,8 @@ function runConfirmJobAttempt(
       output: `${execError.stdout ?? ""}${execError.stderr ?? ""}`,
       calls: readCalls(),
     };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -976,7 +978,8 @@ describe("DEV-FIX-B65A58A40C8EB615: a confirmed failure also shows why the API r
     ]);
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain("reason=WORKLOAD_ROUTE_SCOPE_DENIED");
-    expect(result.output).not.toMatch(/@|ya29|access_token|\u001b/);
+    expect(result.output).not.toMatch(/@|ya29|access_token/);
+    expect(result.output).not.toContain("\u001b");
   });
 
   it("finds a log entry that only becomes readable on a later lookup", () => {
@@ -1148,7 +1151,7 @@ describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry ins
       input: `${options.answer ?? "yes"}\n`,
       encoding: "utf8",
     });
-    return {
+    const outcome = {
       exitCode: result.status,
       output: `${result.stdout}${result.stderr}`,
       added: existsSync(addedPath)
@@ -1156,6 +1159,8 @@ describe("DEV-FIX-B65A58A40C8EB615: runbook step 2 adds to the live registry ins
         : null,
       leftovers: readdirSync(work),
     };
+    rmSync(dir, { recursive: true, force: true });
+    return outcome;
   }
 
   it("adds the missing route and scope and keeps every other live entry, route, scope and field", () => {
