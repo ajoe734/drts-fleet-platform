@@ -1,5 +1,6 @@
 "use client";
-import { usePassengerMessages } from "../../lib/i18n";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import { passengerFetch } from "../../lib/runtime-fetch";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
@@ -94,6 +95,12 @@ export function PaymentMethodsScreen({
   nativeReturnUri,
 }: PaymentMethodsScreenProps) {
   const { payment: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+  const cardLabel = (method: PassengerPaymentMethod) =>
+    paymentMethodLabel({
+      ...method,
+      cardType: localizePassengerText(method.cardType, locale),
+    });
 
   const readReturnStatus = () =>
     ecpay3dsReturn !== undefined
@@ -472,7 +479,7 @@ export function PaymentMethodsScreen({
                 >
                   <div>
                     <div style={{ fontFamily: P5.mono, fontWeight: 700 }}>
-                      {paymentMethodLabel(method)}
+                      {cardLabel(method)}
                     </div>
                     <p style={{ color: P5.mut, fontSize: 12 }}>
                       {T.expiry} {method.expiryMonth}/{method.expiryYear}
@@ -536,7 +543,7 @@ export function PaymentMethodsScreen({
         <>
           <h2>{T.removeQuestion}</h2>
           <p style={{ fontFamily: P5.mono, fontWeight: 700 }}>
-            {paymentMethodLabel(target)}
+            {cardLabel(target)}
           </p>
           <P5Btn
             disabled={busy}

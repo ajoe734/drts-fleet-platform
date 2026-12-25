@@ -779,7 +779,7 @@ export function mapPassengerRideAuthorityToFixture(
                 state: "rated",
                 scoreText:
                   locale === "en-US"
-                    ? `${view.rating.score} stars`
+                    ? `${view.rating.score} ${view.rating.score === 1 ? "star" : "stars"}`
                     : `${view.rating.score} 星`,
                 countText: liveText(locale, "評價已送出", "Rating submitted"),
               }

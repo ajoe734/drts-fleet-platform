@@ -14,7 +14,7 @@ import { localizePassengerText } from "../../lib/locale-presentation";
 
 /** Passenger-facing card name: the nonproduction PSP's internal card type
  * "synthetic" reads 測試卡 and a brandless card reads 信用卡; real brands
- * (VISA, JCB…) and the demo's 示意卡 are shown as issued. */
+ * (VISA, JCB…) are shown as issued; the demo's 示意卡 follows the language. */
 export function passengerCardLabel(
   method: PassengerPaymentMethod,
   locale: PassengerLocale = "zh-TW",
@@ -25,7 +25,7 @@ export function passengerCardLabel(
     ? BOOK_T.testCard
     : !type || /^credit$/i.test(type)
       ? T.creditCards
-      : type;
+      : localizePassengerText(type, locale);
   return paymentMethodLabel({ ...method, cardType });
 }
 

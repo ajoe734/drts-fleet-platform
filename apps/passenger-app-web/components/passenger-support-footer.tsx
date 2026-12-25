@@ -19,6 +19,7 @@ export function PassengerSupportFooter() {
           alignItems: "center",
           minHeight: 44,
           color: "inherit",
+          marginInlineEnd: 12,
         }}
       >
         {booking.supportPhone(PASSENGER_SUPPORT_PHONE)}

@@ -4,6 +4,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { PASSENGER_SUPPORT_PHONE } from "@drts/passenger-client";
 import { P5Header, P5Phone } from "../p5-ui";
 import { P5 } from "../auth/ui";
+import { PassengerLanguageSwitch } from "../passenger-language-switch";
 
 /** Public 費用與優惠說明 (E-19a) and 計費說明 (E-05) routes. */
 export const FEES_PATH = "/fees";
@@ -72,35 +73,41 @@ export const PLAN = {
 };
 
 /** The plan's in-app footer. The global layout footer hides itself while an
- * element carrying data-pax-footer is on the page. */
+ * element carrying data-pax-footer is on the page, so the language switch
+ * follows it here. */
 export function PlanFooter() {
   const { booking: T } = usePassengerMessages();
 
   const quiet: CSSProperties = { color: "inherit", textDecoration: "none" };
   return (
-    <div
-      data-pax-footer
-      style={{
-        marginTop: "auto",
-        padding: "14px 14px 16px",
-        fontSize: 11,
-        lineHeight: 1.7,
-        color: P5.dim,
-        textAlign: "center",
-        flexShrink: 0,
-      }}
-    >
-      <div>
-        <a href={`tel:${PASSENGER_SUPPORT_PHONE}`} style={quiet}>
-          {T.supportPhone(PASSENGER_SUPPORT_PHONE)}
-        </a>
-        {" · "}
-        <a href="tel:1999" style={quiet}>
-          {T.authorityComplaint}
-        </a>
+    <>
+      <div
+        data-pax-footer
+        style={{
+          marginTop: "auto",
+          padding: "14px 14px 8px",
+          fontSize: 11,
+          lineHeight: 1.7,
+          color: P5.dim,
+          textAlign: "center",
+          flexShrink: 0,
+        }}
+      >
+        <div>
+          <a href={`tel:${PASSENGER_SUPPORT_PHONE}`} style={quiet}>
+            {T.supportPhone(PASSENGER_SUPPORT_PHONE)}
+          </a>
+          {" · "}
+          <a href="tel:1999" style={quiet}>
+            {T.authorityComplaint}
+          </a>
+        </div>
+        <div>{T.reservationOnly}</div>
       </div>
-      <div>{T.reservationOnly}</div>
-    </div>
+      <div style={{ padding: "0 14px 16px", textAlign: "center" }}>
+        <PassengerLanguageSwitch />
+      </div>
+    </>
   );
 }
 

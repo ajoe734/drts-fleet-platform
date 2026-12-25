@@ -1833,7 +1833,11 @@ function RatingStars({
           <button
             key={value}
             type="button"
-            aria-label={locale === "en-US" ? `${value} stars` : `${value} 星`}
+            aria-label={
+              locale === "en-US"
+                ? `${value} ${value === 1 ? "star" : "stars"}`
+                : `${value} 星`
+            }
             aria-pressed={selectedScore === value}
             onClick={() => onSelect(value)}
             style={{

@@ -1,6 +1,7 @@
 "use client";
 
 import { usePassengerLocale, usePassengerMessages } from "../lib/i18n";
+import { P5 } from "./auth/ui";
 
 export function PassengerLanguageSwitch() {
   const { locale, setLocale } = usePassengerLocale();
@@ -13,8 +14,13 @@ export function PassengerLanguageSwitch() {
       style={{
         minHeight: 44,
         padding: "8px 12px",
-        borderRadius: 8,
-        marginInlineStart: 12,
+        border: `1px solid ${P5.line}`,
+        borderRadius: 10,
+        background: P5.surface,
+        color: P5.ink,
+        fontFamily: "inherit",
+        fontSize: 13,
+        fontWeight: 700,
       }}
     >
       {locale === "en-US" ? "繁體中文" : "English"}

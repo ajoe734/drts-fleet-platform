@@ -18,7 +18,17 @@ import {
   EcpayHostedFields,
   type EcpaySdkGlobal,
 } from "../components/payment/ecpay-hosted-fields";
-import { PassengerPaymentStatus } from "../components/payment/payment-summary";
+import {
+  passengerCardLabel,
+  PassengerPaymentStatus,
+} from "../components/payment/payment-summary";
+import { PaymentMethodsScreen } from "../components/payment/payment-methods-screen";
+import { PlanScreen } from "../components/booking/plan-screen";
+import type { PassengerPaymentMethod } from "@drts/contracts";
+import type {
+  PassengerClient,
+  PassengerPaymentClient,
+} from "@drts/passenger-client";
 const server = vi.hoisted(() => ({ locale: "en", headers: new Headers() }));
 vi.mock("next/headers", () => ({
   cookies: async () => ({ get: () => ({ value: server.locale }) }),
@@ -134,6 +144,73 @@ it("changes app-owned PSP status while preserving the initialized English provid
   expect(screen.getByTestId("ecpay-hosted-fields-container")).toBe(fields);
   expect(initialize).toHaveBeenCalledTimes(1);
   expect(addBindingCard).toHaveBeenCalledTimes(1);
+});
+it("offers the language switch on the plan screens, whose own footer replaces the shared one", () => {
+  render(
+    React.createElement(PassengerLocaleProvider, {
+      initialLocale: "zh-TW",
+      children: React.createElement(PlanScreen, {
+        title: "test-title",
+        children: React.createElement("input", { defaultValue: "draft" }),
+      }),
+    }),
+  );
+  const field = screen.getByRole("textbox");
+  const footer = document.querySelector("[data-pax-footer]")!;
+  expect(footer.textContent).toBe(
+    "客服 02-2944-0985 · 主管機關申訴 1999本服務僅提供預約叫車",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "切換為英文" }));
+  expect(
+    screen.getByRole("button", { name: "Switch to Traditional Chinese" }),
+  ).toBeTruthy();
+  expect(footer.textContent).not.toMatch(/\p{Script=Han}/u);
+  expect(document.documentElement.lang).toBe("en-US");
+  expect(screen.getByRole("textbox")).toBe(field);
+});
+it("names the demo card in the chosen language and leaves real card brands as issued", async () => {
+  const card = (cardType: string, last4: string): PassengerPaymentMethod => ({
+    paymentMethodId: `card-${last4}`,
+    cardType,
+    last4,
+    expiryMonth: "12",
+    expiryYear: "2099",
+    isDefault: false,
+  });
+  const methods = [card("示意卡", "0000"), card("VISA", "4242")];
+  expect(methods.map((method) => passengerCardLabel(method, "en-US"))).toEqual([
+    "Demo card •••• 0000",
+    "VISA •••• 4242",
+  ]);
+  expect(passengerCardLabel(methods[0]!, "zh-TW")).toBe("示意卡 •••• 0000");
+  const client = {
+    getMethods: vi.fn(async () => ({ methods })),
+  };
+  const accountClient = {
+    getAccount: vi.fn(async () => ({
+      status: "active",
+      drtsPassengerId: "passenger-test",
+    })),
+  };
+  render(
+    React.createElement(PassengerLocaleProvider, {
+      initialLocale: "en-US",
+      children: React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Switch),
+        React.createElement(PaymentMethodsScreen, {
+          client: client as unknown as PassengerPaymentClient,
+          accountClient: accountClient as unknown as PassengerClient,
+        }),
+      ),
+    }),
+  );
+  await screen.findByText("Demo card •••• 0000");
+  expect(screen.getByText("VISA •••• 4242")).toBeTruthy();
+  fireEvent.click(screen.getByText("toggle-locale"));
+  expect(screen.getByText("示意卡 •••• 0000")).toBeTruthy();
+  expect(screen.getByText("VISA •••• 4242")).toBeTruthy();
 });
 it("keeps canonical payment status while rendering its English meaning", () => {
   render(
