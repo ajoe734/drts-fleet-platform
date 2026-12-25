@@ -6,9 +6,16 @@ import type {
   UnifiedDriverTaskView,
 } from "@drts/contracts";
 
-import { DriverPushService } from "../driver-profile/driver-push.service";
+import {
+  DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS,
+  DriverPushService,
+  type DriverTaskOfferSnapshot,
+} from "../driver-profile/driver-push.service";
 import { deriveDriverOpsInstructions } from "../incident/driver-ops-instruction";
-import { ForwarderRepository } from "./forwarder.repository";
+import {
+  ForwarderRepository,
+  resolveEffectiveForwardedOfferEpoch,
+} from "./forwarder.repository";
 
 /**
  * Every write stamps the order at least 1 ms after the previous one, so writes
@@ -17,7 +24,7 @@ import { ForwarderRepository } from "./forwarder.repository";
  */
 const MAX_MONOTONIC_LEAD_MS = 1_000;
 
-export interface ForwardedOrderTerminalPush {
+export interface ForwardedOrderPush {
   /** The order exactly as committed. */
   order: ForwardedOrderRecord;
   driverIds: readonly string[];
@@ -30,9 +37,9 @@ export interface ForwardedOrderTerminalPush {
 }
 
 /**
- * Hands a newly committed platform cancellation or lost race to the urgent
- * driver push service. Callers invoke it only after COMMIT; delivery is best
- * effort and never reports back into the status sync that triggered it.
+ * Hands a newly committed broadcast, platform cancellation or lost race to the
+ * urgent driver push service. Callers invoke it only after COMMIT; delivery is
+ * best effort and never reports back into the write that triggered it.
  */
 @Injectable()
 export class ForwarderUrgentPushDispatcher {
@@ -43,9 +50,30 @@ export class ForwarderUrgentPushDispatcher {
     private readonly forwarderRepository: ForwarderRepository,
   ) {}
 
-  dispatchTerminalStatus(push: ForwardedOrderTerminalPush): void {
-    for (const driverId of push.driverIds) {
-      void this.sendTerminalStatus(driverId, push).catch((error: unknown) => {
+  dispatchTaskOffered(push: ForwardedOrderPush): void {
+    this.dispatch(push, (driverId) => this.sendTaskOffered(driverId, push));
+  }
+
+  dispatchTerminalStatus(push: ForwardedOrderPush): void {
+    this.dispatch(push, (driverId) => this.sendTerminalStatus(driverId, push));
+  }
+
+  private dispatch(
+    push: ForwardedOrderPush,
+    send: (driverId: string) => Promise<void>,
+  ): void {
+    const sendIfEnabled = async (driverId: string) => {
+      // Checked here so a disabled deployment does not audit every order as
+      // blocked. Without a database there is no committed order to re-read.
+      if (
+        this.driverPushService.isEnabled() &&
+        this.forwarderRepository.isEnabled()
+      )
+        await send(driverId);
+    };
+    // A broadcast command may name the same driver twice.
+    for (const driverId of new Set(push.driverIds)) {
+      void sendIfEnabled(driverId).catch((error: unknown) => {
         // Transport and SQL errors can echo row or token content; log the type only.
         const errorName = error instanceof Error ? error.name : "UnknownError";
         this.logger.warn(
@@ -55,18 +83,46 @@ export class ForwarderUrgentPushDispatcher {
     }
   }
 
-  private async sendTerminalStatus(
-    driverId: string,
-    push: ForwardedOrderTerminalPush,
-  ) {
-    // Checked here so a disabled deployment does not audit every order as
-    // blocked. Without a database there is no committed order to re-read.
-    if (
-      !this.driverPushService.isEnabled() ||
-      !this.forwarderRepository.isEnabled()
-    )
-      return;
+  /**
+   * Same `driver.task.offered.v1` event as an owned assignment. Every broadcast
+   * opens a new offer epoch, which stands in for the assignment id.
+   */
+  private async sendTaskOffered(driverId: string, push: ForwardedOrderPush) {
+    const { order, requestId } = push;
+    const offerEpoch = resolveEffectiveForwardedOfferEpoch(order);
+    const assignedAt = this.resolveEffectiveAt(order);
+    const offer: DriverTaskOfferSnapshot = {
+      driverId,
+      taskId: order.mirrorOrderId,
+      orderId: order.mirrorOrderId,
+      assignmentId: `${order.mirrorOrderId}:${offerEpoch}`,
+      assignedAt,
+      // Platforms give no acceptance deadline, so the notice expires like any
+      // other urgent push. The offer itself stays open.
+      acceptanceDeadline: new Date(
+        Date.parse(assignedAt) + DEFAULT_URGENT_INSTRUCTION_TTL_SECONDS * 1000,
+      ).toISOString(),
+    };
 
+    await this.driverPushService.sendTaskOffer({
+      ...offer,
+      resolveLatestOffer: async () => {
+        const stored = await this.forwarderRepository.findOrderByMirrorId(
+          order.mirrorOrderId,
+        );
+        // Another driver's reject rewrites the order without ending this round,
+        // so compare the round and what this driver may still do.
+        return stored &&
+          resolveEffectiveForwardedOfferEpoch(stored) === offerEpoch &&
+          push.toTaskView(stored, driverId)?.allowedActions.includes("accept")
+          ? offer
+          : null;
+      },
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+
+  private async sendTerminalStatus(driverId: string, push: ForwardedOrderPush) {
     const { order, requestId } = push;
     // Fixed once per send: the push service refuses a future instruction and
     // requires the re-read one to carry the same effective time.
@@ -112,7 +168,7 @@ export class ForwarderUrgentPushDispatcher {
   private deriveInstruction(
     driverId: string,
     order: ForwardedOrderRecord,
-    push: ForwardedOrderTerminalPush,
+    push: ForwardedOrderPush,
     effectiveAt: string,
   ): DriverOpsInstruction | null {
     const view = push.toTaskView(order, driverId);

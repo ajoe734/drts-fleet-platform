@@ -66,7 +66,10 @@ import {
   lockAndCheckOwnedTrip,
   lockDriverAcceptance,
 } from "../driver-settings/driver-acceptance-lock";
-import { ForwarderUrgentPushDispatcher } from "./forwarder-urgent-push.dispatcher";
+import {
+  ForwarderUrgentPushDispatcher,
+  type ForwardedOrderPush,
+} from "./forwarder-urgent-push.dispatcher";
 import { GRAB_TAIWAN_PLATFORM_CODE } from "./grab-taiwan.adapter";
 import { FORWARDER_SANDBOX_PLATFORM_CODE } from "./sandbox.fixtures";
 
@@ -2186,6 +2189,13 @@ export class ForwarderService implements OnModuleInit {
           txOutcome.value.nextOfferEpoch,
         );
         this.orderAcceptRequestIds.delete(committedTx.mirrorOrderId);
+        this.urgentPushDispatcher?.dispatchTaskOffered(
+          this.buildOrderPush(
+            committedTx,
+            committedTx.candidateDriverIds,
+            requestId,
+          ),
+        );
         this.recordAudit(
           {
             actorId: null,
@@ -4658,7 +4668,17 @@ export class ForwarderService implements OnModuleInit {
     driverIds: readonly string[],
     requestId?: string,
   ) {
-    this.urgentPushDispatcher?.dispatchTerminalStatus({
+    this.urgentPushDispatcher?.dispatchTerminalStatus(
+      this.buildOrderPush(order, driverIds, requestId),
+    );
+  }
+
+  private buildOrderPush(
+    order: ForwardedOrderRecord,
+    driverIds: readonly string[],
+    requestId?: string,
+  ): ForwardedOrderPush {
+    return {
       order,
       driverIds,
       requestId,
@@ -4668,7 +4688,7 @@ export class ForwarderService implements OnModuleInit {
           ? this.mapForwardedOrderToView(record, undefined, driverId)
           : null;
       },
-    });
+    };
   }
 
   async syncNativeStatus(
