@@ -19,8 +19,17 @@ concurrency:
 jobs:
   mail-acceptance:
     runs-on: ubuntu-24.04
-    # Leaves the cleanup step its full time after every other step limit.
-    timeout-minutes: 60
+    # The cross-tenant step uses the +pwd-tenant mailbox alias and the dedicated
+    # tenant, as shared-dev-password-journey.yml and the live mode of
+    # live-document-acceptance.yml do. Nothing else asks for both groups, so the
+    # two cannot wait for each other.
+    concurrency:
+      group: shared-dev-password-journey
+      cancel-in-progress: false
+    # Google's tokens live one hour, and the last cleanup needs one. Up to 10
+    # minutes of preparation, checked before anything shared is changed, and 48
+    # minutes of step limits after it: 58 in all.
+    timeout-minutes: 59
     permissions:
       contents: read
       actions: read
@@ -39,14 +48,12 @@ jobs:
       DRTS_LIVE_MAIL_TEST_TENANT_ID: ${{ vars.DRTS_LIVE_MAIL_TEST_TENANT_ID }}
       DRTS_LIVE_MAIL_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID }}
       DEV_TENANT_CONSOLE_ORIGIN: ${{ vars.DEV_TENANT_CONSOLE_ORIGIN }}
-      # Cross-tenant check only. Without both, the run fails and names them.
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID }}
-      DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID }}
       DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
       DEV_GCP_REGION: ${{ vars.DEV_GCP_REGION }}
     steps:
       - name: Validate immutable candidate
         run: |
+          echo "PREPARATION_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$DEV_GCP_PROJECT_ID" == drts-dev-devcc-20260825 ]] || exit 1
           [[ "$DEV_GCP_REGION" == us-central1 ]] || exit 1
@@ -142,23 +149,58 @@ jobs:
         id: resources
         run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/provider-metadata.py
 
+      # For second-tenant-session.ts only, which sends them as Cloud Run invoker
+      # identity. Minted here, before the first change, so that its cleanup can
+      # run whatever happens in between. The audiences are the origins in
+      # shared-dev-password-journey-live.ts.
+      - name: Mint the API identity token for the second tenant's login
+        id: id_token_second_tenant_api
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-api-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the platform admin identity token for the second tenant's login
+        id: id_token_second_tenant_admin
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
       # Before the sessions: nothing slow may run while they are open.
       - name: Install Playwright browsers
         run: pnpm exec playwright install --with-deps chromium
 
       # Installation/metadata checks take time: check again before auth/token.
-      # Operator must not dispatch deploy-dev until this run's teardown ends.
+      # Operator must not dispatch deploy-dev until this run's cleanups end.
+      # Preparation that took too long ends the run here, with nothing changed.
       - name: Recheck deployment immediately before mail session issuance
         id: session_guard
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/deployment-guard.py
+        run: |
+          python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/deployment-guard.py
+          if (( $(date +%s) - PREPARATION_STARTED_AT > 600 )); then
+            echo "Preparation took more than 10 minutes; start a new run." >&2
+            exit 1
+          fi
 
-      # Selects or generates the invoices, and turns the +approve test account
+      # Selects or generates the invoice, and turns the +approve test account
       # into a tenant_viewer. Its original state is saved in RUNNER_TEMP first.
-      - name: Prepare sessions, invoices and the read-only account
+      - name: Prepare sessions, the invoice and the read-only account
         id: sessions
-        timeout-minutes: 10
+        timeout-minutes: 8
         env:
           DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
           # Use the original federated identity (same as auth@v2's IAM call),
@@ -172,12 +214,14 @@ jobs:
       # be masked up front. Remove it from the output and keep the exit code.
       # --output is needed: the config's own outputDir is four levels above the
       # checkout, where the runner may not write, and the worker cannot start.
+      # --timeout (10 minutes) ends the test before the step, so that it still
+      # writes its evidence.
       - name: Run invoice mail, mailbox and browser observations
         id: runner
-        timeout-minutes: 18
+        timeout-minutes: 12
         run: |
           set -o pipefail
-          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts --output .artifacts/live-invoice-mail-acceptance/playwright 2>&1 |
+          pnpm exec playwright test -c playwright.live-invoice-mail.config.ts --grep-invert @cross-tenant --timeout 600000 --output .artifacts/live-invoice-mail-acceptance/playwright 2>&1 |
             sed -uE "s/(sig(nature)?(=|%3D))[^&\"'[:space:]]+/\1REDACTED/Ig"
 
       # Also runs after a failure, a timeout or a cancelled run. It needs a new
@@ -193,8 +237,44 @@ jobs:
           DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN: ${{ steps.auth.outputs.auth_token }}
         run: ./apps/api/node_modules/.bin/tsx --tsconfig tests/e2e/system-remediation/sr-live-invoice-mail-20261007/tsconfig.live.json tests/e2e/system-remediation/sr-live-invoice-mail-20261007/session-teardown.ts
 
+      # The other tenant's view of the same invoice. second-tenant-session.ts
+      # (SR-LIVE-DOC-001-DEV-7) invites a tenant_viewer into its dedicated test
+      # tenant, signs in, hands the login to this one command as an environment
+      # variable, then closes the login and suspends the account. No person has
+      # to provide a second tenant. It runs last, after the primary tenant is
+      # restored: if it fails, the evidence above it stays and the run fails.
+      # The limits, inside out: test 2 minutes, command 2.5, step 11 with about
+      # 7 for the invitation and login and 1 to close them.
+      - name: Check from another tenant that the invoice is out of reach
+        id: cross_tenant
+        timeout-minutes: 11
+        env:
+          EXPECTED_RUNTIME_SHA: ${{ inputs.candidate_sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_second_tenant_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_second_tenant_admin.outputs.id_token }}
+          SECOND_TENANT_TIME_LIMIT_SECONDS: "150"
+        run: |
+          set -o pipefail
+          node --import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run -- \
+            pnpm exec playwright test -c playwright.live-invoice-mail.config.ts --grep @cross-tenant --timeout 120000 --output .artifacts/live-invoice-mail-acceptance/playwright-cross-tenant 2>&1 |
+            sed -uE "s/(sig(nature)?(=|%3D))[^&\"'[:space:]]+/\1REDACTED/Ig"
+
+      # The command above closes its own login. This one also runs after a
+      # failure, a timeout or a cancelled run, looks the account up again and
+      # suspends it if it is still open.
+      - name: Make sure the second tenant's account is suspended
+        if: always() && steps.install.outcome == 'success'
+        id: cross_tenant_cleanup
+        timeout-minutes: 5
+        env:
+          EXPECTED_RUNTIME_SHA: ${{ inputs.candidate_sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_second_tenant_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_second_tenant_admin.outputs.id_token }}
+        run: node --import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts cleanup
+
       - name: Record fail-closed acceptance status
         if: always()
+        timeout-minutes: 1
         env:
           DEPLOYMENT_GUARD_OUTCOME: ${{ steps.deployment_guard.outcome }}
           SESSION_GUARD_OUTCOME: ${{ steps.session_guard.outcome }}
@@ -205,10 +285,13 @@ jobs:
           SESSIONS_OUTCOME: ${{ steps.sessions.outcome }}
           RUNNER_OUTCOME: ${{ steps.runner.outcome }}
           TEARDOWN_OUTCOME: ${{ steps.teardown.outcome }}
+          CROSS_TENANT_OUTCOME: ${{ steps.cross_tenant.outcome }}
+          CROSS_TENANT_CLEANUP_OUTCOME: ${{ steps.cross_tenant_cleanup.outcome }}
         run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/gate-evidence.py
 
       - name: Upload redacted observations even on failure
         if: always()
+        timeout-minutes: 1
         uses: actions/upload-artifact@v4
         with:
           name: live-invoice-mail-acceptance-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -217,6 +300,9 @@ jobs:
             .artifacts/live-invoice-mail-acceptance/evidence-provider.json
             .artifacts/live-invoice-mail-acceptance/evidence-bootstrap.json
             .artifacts/live-invoice-mail-acceptance/evidence-teardown.json
+            .artifacts/live-invoice-mail-acceptance/evidence-cross-tenant.json
             .artifacts/live-invoice-mail-acceptance/run-status.json
+            .artifacts/shared-dev-second-tenant/receipt.json
+            .artifacts/shared-dev-second-tenant/cleanup.json
           if-no-files-found: error
           retention-days: 30

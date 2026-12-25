@@ -1,7 +1,10 @@
 /**
  * SR-LIVE-INVOICE-MAIL-20261007: prepares everything the live invoice mail run
  * needs, in this order: primary tenant_admin session, authorized recipient,
- * primary invoice, second tenant session and invoice, read-only account.
+ * primary invoice, read-only account.
+ *
+ * The cross-tenant check needs nothing from here but the invoice id: its login
+ * comes from shared-dev-second-tenant/second-tenant-session.ts.
  *
  * Session minting, target validation and alias derivation are imported from
  * SR-LIVE-MAIL-001. The primary tenant and the API origin come from that
@@ -41,7 +44,6 @@ import {
   SESSION_KEYS,
   asMailEnv,
   check,
-  missingSecondTenantInputs,
   must,
   portalOrigin,
   privateStatePath,
@@ -454,11 +456,9 @@ export async function bootstrapInvoiceMail(
     candidateSha: env.DRTS_CANDIDATE_SHA,
     completed: false,
     failure: null as { stage: string; code: string } | null,
-    missing_inputs: [] as string[],
     issued_sessions: [] as ReturnType<typeof observedSession>[],
     recipient_hmac: null as string | null,
     primary_invoice: null as ReturnType<typeof publicSelection> | null,
-    second_tenant_invoice: null as ReturnType<typeof publicSelection> | null,
     viewer: null as { user_id: string; role: string; scopes: string[] } | null,
   };
   let writeEvidence = () => {};
@@ -490,30 +490,18 @@ export async function bootstrapInvoiceMail(
       evidence.issued_sessions.push(observedSession(exportKey, token));
       writeEvidence();
     };
-    evidence.missing_inputs = missingSecondTenantInputs(env, config.tenantId);
-    const assertions = deps.assertions(config);
-    const admin = async (
-      name: string,
-      target: MailSessionConfig,
-      exportKey: string,
-    ): Promise<FixtureApi> => ({
-      apiOrigin: target.apiOrigin,
-      candidateSha: target.candidateSha,
-      tenantId: target.tenantId,
+    const primary: FixtureApi = {
+      apiOrigin: config.apiOrigin,
+      candidateSha: config.candidateSha,
+      tenantId: config.tenantId,
       token: await mintAdminSession(
-        target,
-        assertions,
+        config,
+        deps.assertions(config),
         deps.mask,
-        recordSession(exportKey),
-        (step) => (stage = `${name}/${step}`),
+        recordSession(SESSION_KEYS.primary),
+        (step) => (stage = `primary-session/${step}`),
       ),
-    });
-
-    const primary = await admin(
-      "primary-session",
-      config,
-      SESSION_KEYS.primary,
-    );
+    };
 
     stage = "recipient";
     const mailbox = deps.readMailbox(config).trim();
@@ -534,32 +522,9 @@ export async function bootstrapInvoiceMail(
     evidence.recipient_hmac = recipientHmac(primary.token, recipient);
 
     stage = "primary-invoice";
-    const primaryInvoice = await selectInvoice(primary, "primary", deps.now);
+    const primaryInvoice = await selectInvoice(primary, deps.now);
     evidence.primary_invoice = publicSelection(primaryInvoice);
     exportValue("DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", primaryInvoice.invoiceId);
-
-    if (evidence.missing_inputs.length === 0) {
-      const second = await admin(
-        "second-tenant-session",
-        {
-          ...config,
-          tenantId: env.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ID!.trim(),
-          actorId: env.DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_ACTOR_ID!.trim(),
-        },
-        SESSION_KEYS.secondTenant,
-      );
-      stage = "second-tenant-invoice";
-      const secondInvoice = await selectInvoice(
-        second,
-        "second_tenant",
-        deps.now,
-      );
-      evidence.second_tenant_invoice = publicSelection(secondInvoice);
-      exportValue(
-        "DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT_INVOICE_ID",
-        secondInvoice.invoiceId,
-      );
-    }
 
     // Last: it is the first change this run makes to a shared account.
     stage = "read-only-account";
@@ -626,7 +591,7 @@ async function main(): Promise<void> {
   console.log(
     preflightOnly
       ? "Invoice mail bootstrap: authorization and deployed SHA verified."
-      : "Invoice mail bootstrap: sessions, invoices and read-only account are ready.",
+      : "Invoice mail bootstrap: sessions, invoice and read-only account are ready.",
   );
 }
 
