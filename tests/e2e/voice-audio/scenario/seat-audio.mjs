@@ -386,7 +386,6 @@ export function bindConnection({
   )?.bridgeIdHash;
   need(
     callerBridges.length === 1 &&
-      callerBridgeId !== bridgeId &&
       callerBridgeIdHash === hashId("bridge", callerBridgeId) &&
       callerMembers.size === 2 &&
       seatMembers.size === 2 &&

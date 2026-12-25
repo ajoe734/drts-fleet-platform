@@ -214,18 +214,21 @@ test("AI audio that arrives after the ACK is found on either side", () => {
   const held = line([7_000, toneOf({ ...LATE_AI, ms: 200 })]);
   refused(connect({ caller: ["seat", held] }), ["caller_heard_late_ai"]);
   refused(connect({ seat: ["caller", held] }), ["seat_heard_late_ai"]);
-  // On the wire only, for example because the UA missed it.
+  // In a recording only, or on the wire only because the UA missed it.
   const clean = connect();
-  refused(
-    {
-      ...clean,
-      wire: {
-        ...clean.wire,
-        toCaller: connect({ caller: ["ai", "seat"] }).wire.toCaller,
-      },
-    },
-    ["caller_heard_late_ai", "sound_in_quiet_window"],
-  );
+  for (const [party, heard, wire] of [
+    ["caller", "callerHeard", "toCaller"],
+    ["seat", "seatHeard", "toSeat"],
+  ]) {
+    const other = party === "caller" ? "seat" : "caller";
+    const leaked = connect({ [party]: [other, held] });
+    const reasons = [`${party}_heard_late_ai`];
+    refused({ ...clean, [heard]: leaked[heard] }, reasons);
+    refused(
+      { ...clean, wire: { ...clean.wire, [wire]: leaked.wire[wire] } },
+      reasons,
+    );
+  }
   // An older prompt has another pitch, and is still no silence.
   const prompt = line([300, toneOf({ hz: 450, ms: 400 })]);
   refused(connect({ caller: ["seat", prompt] }), ["sound_in_quiet_window"]);
@@ -436,6 +439,17 @@ test("an identity from another attempt, channel or bridge is refused", () => {
       (it) => it.members.get("b2").delete("relay-channel"),
       (it) => it.members.get("b1").add("somebody-else"),
       (it) => it.members.set("b3", new Set(["seat-channel"])),
+      (it) => it.members.set("b3", new Set(["relay-channel"])),
+      (it) => it.members.set("b3", new Set(["caller-channel"])),
+      // Each in one bridge of two, but not in the same one.
+      (it) => {
+        it.members.set("b2", new Set(["seat-channel", "x"]));
+        it.members.set("b3", new Set(["relay-channel", "y"]));
+      },
+      (it) => {
+        it.members.set("b2", new Set(["relay-channel", "x"]));
+        it.members.set("b3", new Set(["seat-channel", "y"]));
+      },
       (it) => it.members.clear(),
     ],
     acknowledged_before_the_answer: [(it) => (it.recording[2].atMs = 40)],
