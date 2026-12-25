@@ -1411,7 +1411,8 @@ export function createLocalService({
           html,
           htmlPage(
             "模擬 Google 導航（非 Google）",
-            `<p>目的地座標：<code>${escapeHtml(destination)}</code></p>` +
+            `<h2 id="nav-destination">${escapeHtml(destination)}</h2>` +
+              `<p>目的地座標：<code>${escapeHtml(destination)}</code></p>` +
               `<p>交通方式：<code>${escapeHtml(travelmode)}</code></p>`,
           ),
         );

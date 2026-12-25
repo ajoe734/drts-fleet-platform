@@ -338,6 +338,7 @@ create_simulator() {
   # Grant location permissions upfront so OS dialogs do not interrupt Maestro.
   xcrun simctl privacy "$sim" grant location-always "$BUNDLE_ID" || true
   xcrun simctl privacy "$sim" grant location com.apple.Maps || true
+  xcrun simctl privacy "$sim" grant location com.apple.Maps.GeneralMapsWidget || true
   xcrun simctl location "$sim" set 25.0375,121.5637 || true
 }
 
@@ -388,7 +389,7 @@ if (/com\.apple\.Maps/i.test(logText) || /com\.apple\.Maps/i.test(hierarchyText)
 }
 
 if (latitude === null || longitude === null) {
-  const coordPattern = /(25\.0\d{2,6})\s*,\s*(121\.5\d{2,6})/;
+  const coordPattern = /(25\.0\d{2,6})\s*(?:°\s*[NS]?)?\s*,\s*(121\.5\d{2,6})\s*(?:°\s*[EW]?)?/;
   const logCoord = coordPattern.exec(logText);
   const treeCoord = coordPattern.exec(hierarchyText);
   if (logCoord) {
@@ -494,7 +495,8 @@ run_scenario() { # name
 run_tests() {
   validate_variant
   export MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
-  export MAESTRO_DRIVER_STARTUP_TIMEOUT=240000
+  export MAESTRO_DISABLE_UPDATE_CHECK=true
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT=420000
 
   # Download Maestro BEFORE mapping www.google.com to loopback.
   install_maestro

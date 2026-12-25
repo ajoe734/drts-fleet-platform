@@ -852,4 +852,30 @@ describe("workflow, script, flow, and README invariants", () => {
     expect(readme).toContain(BASELINE_ORIGIN_DEV_SHA);
     expect(readme).toContain("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6");
   });
+
+  it("hardens trip-flow.yaml against missed phone input, number-pad hideKeyboard failure, and OS alerts", () => {
+    const flow = readRepo("tests/e2e/driver-native-ios-map/trip-flow.yaml");
+    expect(flow).not.toContain("hideKeyboard");
+    expect(flow).toContain('tapOn: "0912 345 678"');
+    expect(flow).toContain('assertVisible: "0900000123"');
+    expect(flow).toContain("notVisible: 裝置未啟用");
+    expect(flow).toContain("visible: Allow");
+  });
+
+  it("sets extended Maestro driver startup timeout and disables update check", () => {
+    const script = readRepo("tests/e2e/driver-native-ios-map/run-simulator.sh");
+    expect(script).toContain("MAESTRO_DRIVER_STARTUP_TIMEOUT=420000");
+    expect(script).toContain("MAESTRO_DISABLE_UPDATE_CHECK=true");
+  });
+
+  it("exposes standalone nav-destination heading on simulated /maps/dir/ page", async () => {
+    await control("/scenario/navigation_google_maps");
+    const reply = await sendRaw(
+      `https://${HOSTS.googleNav}/maps/dir/?api=1&destination=25.033964%2C121.564468&travelmode=driving`,
+    );
+    expect(reply.status).toBe(200);
+    expect(reply.text).toContain(
+      '<h2 id="nav-destination">25.033964,121.564468</h2>',
+    );
+  });
 });

@@ -10,25 +10,47 @@ name: driver-native-ios-map
     commands:
       - launchApp:
           stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
       - extendedWaitUntil:
           visible: 登記手機號碼
           timeout: 90000
       - scrollUntilVisible:
-          element: 登記手機號碼
+          element: "0912 345 678"
           timeout: 30000
-      - tapOn: 登記手機號碼
+      - tapOn: "0912 345 678"
       - inputText: "0900000123"
+      - assertVisible: "0900000123"
       - scrollUntilVisible:
           element: 裝置註冊碼
           timeout: 30000
       - tapOn: 裝置註冊碼
       - inputText: "654321"
-      - hideKeyboard
+      - tapOn: 裝置註冊
+      - runFlow:
+          when:
+            visible:
+              id: UIKeyboardLayoutStar Preview
+          commands:
+            - swipe:
+                start: 50%, 45%
+                end: 50%, 88%
       - scrollUntilVisible:
           element: 註冊此裝置
           timeout: 30000
       - tapOn: 註冊此裝置
       - evalScript: ${http.get(CONTROL + '/wait/registered')}
+      - extendedWaitUntil:
+          notVisible: 裝置未啟用
+          timeout: 60000
       - extendedWaitUntil:
           visible:
             id: driver-tab-trip
@@ -51,6 +73,16 @@ name: driver-native-ios-map
     commands:
       - launchApp:
           stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
       - extendedWaitUntil:
           visible:
             id: driver-tab-trip
@@ -85,17 +117,21 @@ name: driver-native-ios-map
           commands:
             - evalScript: ${http.get(CONTROL + '/mark/marker_dropoff_a11y')}
       # Capture screenshot while the native MapView is fully visible in viewport.
+      - waitForAnimationToEnd:
+          timeout: 5000
       - takeScreenshot: trip_map_with_coordinates
       - scrollUntilVisible:
-          element: 台北市信義區市府路 45 號（模擬上車點）
+          element: 用 Apple 導航到上車點
           timeout: 30000
+      - assertVisible: 台北市信義區市府路 45 號（模擬上車點）
       - assertVisible: 25.033964, 121.564468
       - assertVisible: 座標可導航
       - assertVisible: 用 Google 導航到上車點
       - assertVisible: 用 Apple 導航到上車點
       - scrollUntilVisible:
-          element: 台北市中正區北平西路 3 號（模擬下車點）
+          element: 用 Apple 導航到下車點
           timeout: 30000
+      - assertVisible: 台北市中正區北平西路 3 號（模擬下車點）
       - assertVisible: 25.047924, 121.517081
       - assertVisible: 用 Google 導航到下車點
       - assertVisible: 用 Apple 導航到下車點
@@ -112,6 +148,16 @@ name: driver-native-ios-map
     commands:
       - launchApp:
           stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
       - extendedWaitUntil:
           visible:
             id: driver-tab-trip
@@ -125,8 +171,18 @@ name: driver-native-ios-map
       - evalScript: ${http.get(CONTROL + '/mark/tap_google_nav')}
       - tapOn: 用 Google 導航到上車點
       - evalScript: ${http.get(CONTROL + '/wait/google_nav')}
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
       - extendedWaitUntil:
-          visible: 25.033964,121.564468
+          visible: ".*25\\.033964,121\\.564468.*"
           timeout: 60000
       - takeScreenshot: navigation_google_maps
 
@@ -137,6 +193,16 @@ name: driver-native-ios-map
     commands:
       - launchApp:
           stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
       - extendedWaitUntil:
           visible:
             id: driver-tab-trip
@@ -149,18 +215,31 @@ name: driver-native-ios-map
           timeout: 60000
       - evalScript: ${http.get(CONTROL + '/mark/tap_apple_nav')}
       - tapOn: 用 Apple 導航到下車點
-      - tapOn:
-          text: Continue
-          optional: true
-      - tapOn:
-          text: Not Now
-          optional: true
-      - tapOn:
-          text: Allow While Using App
-          optional: true
       - extendedWaitUntil:
           notVisible: 行程地圖
           timeout: 30000
+      - runFlow:
+          when:
+            visible: Continue
+          commands:
+            - tapOn: Continue
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
+      - runFlow:
+          when:
+            visible: Not Now
+          commands:
+            - tapOn: Not Now
+      - waitForAnimationToEnd:
+          timeout: 5000
       - takeScreenshot: navigation_apple_maps
 
 # --- 5. Missing coordinates hide nav buttons and keep trip action working -----
@@ -170,6 +249,16 @@ name: driver-native-ios-map
     commands:
       - launchApp:
           stopApp: true
+      - runFlow:
+          when:
+            visible: Allow
+          commands:
+            - tapOn: Allow
+      - runFlow:
+          when:
+            visible: Allow While Using App
+          commands:
+            - tapOn: Allow While Using App
       - extendedWaitUntil:
           visible:
             id: driver-tab-trip
@@ -187,6 +276,9 @@ name: driver-native-ios-map
       - assertNotVisible: Apple 導航
       - scrollUntilVisible:
           element: 新北市板橋區縣民大道二段 7 號（模擬缺座標上車點）
+          timeout: 30000
+      - scrollUntilVisible:
+          element: 這個地點沒有座標，請聯絡派車台。
           timeout: 30000
       - assertVisible: 缺少座標
       - assertVisible: 這個地點沒有座標，請聯絡派車台。
