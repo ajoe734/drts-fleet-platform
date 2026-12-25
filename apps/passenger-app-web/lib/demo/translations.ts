@@ -36,6 +36,8 @@ export const DEMO_T = {
     "此頁用於展示首次登入的同意流程。請使用虛構資料；同意操作只存於目前瀏覽器的示範資料，不代表開通正式服務。",
   privacyBody:
     "示範帳號、預約、示意卡、評價與客訴會儲存在此瀏覽器。重新體驗會重設這些示範資料。外部身分驗證、簡訊及付款均以模擬方式執行。",
+  receiptTitle: "示意乘車證明",
+  receiptTotal: "總額",
 } as const;
 
 export const enUS: LocalizedResource<typeof DEMO_T> = {
@@ -78,4 +80,6 @@ export const enUS: LocalizedResource<typeof DEMO_T> = {
     "This page demonstrates first-sign-in consent. Use fictional data. Consent is stored only in this browser demo and does not activate production service.",
   privacyBody:
     "The demo account, bookings, simulated cards, ratings and complaints are stored in this browser. Restarting clears the demo data. External identity verification, SMS and payment are simulated.",
+  receiptTitle: "Simulated ride receipt",
+  receiptTotal: "Total",
 };

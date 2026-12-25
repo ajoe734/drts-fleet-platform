@@ -6,6 +6,7 @@ import type { CreatePassengerComplaintResponse } from "@drts/contracts";
 import { useId, useState, useRef } from "react";
 import { CORE_FOREGROUNDS } from "@drts/ui-tokens";
 import { passengerChrome } from "../../lib/passenger-presentation";
+import { P5Icon } from "../p5-ui";
 import { requestPassengerRideAction } from "../../lib/ride/passenger-live";
 
 const shellInset = 14;
@@ -39,11 +40,9 @@ function P5Header({
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            fontSize: 13,
-            fontWeight: 700,
           }}
         >
-          {t.Vehicle}
+          <P5Icon name="car" size={14} />
         </span>
         <span style={{ fontSize: 13, fontWeight: 700 }}>{t.AppTitle}</span>
         <span style={{ flex: 1 }} />

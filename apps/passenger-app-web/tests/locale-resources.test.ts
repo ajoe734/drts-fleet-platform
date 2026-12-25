@@ -319,6 +319,93 @@ describe("complete consumed catalog and disclosure resources", () => {
     expect(fare).toEqual(before);
   });
 
+  it("fills every value of the ride wording that carries numbers or times in both languages", () => {
+    const zh = getPassengerMessages("zh-TW").ride;
+    const en = getPassengerMessages("en-US").ride;
+    const wording = (t: typeof zh) => [
+      t.LocationUpdatedAgo(5),
+      t.VehicleModelYear(2025),
+      t.VehicleDoorCount(4),
+      t.FareBaseLabel(1.25),
+      t.FareDistanceLabel(200),
+      t.FareDelayLabel(60),
+      t.FareNightLabel("23:00", "06:00"),
+      t.FareNightValue(20),
+      t.StarCount(1),
+      t.StarCount(5),
+      t.RideUnavailableDetail("RAW_CODE"),
+      t.PickupEta(3),
+      t.PickupEtaDetail("10/17 13:24", "13:27"),
+      t.DropoffEta("13:40"),
+      t.DropoffEtaDetail("4.2", "10/17 13:24"),
+      t.RouteDistance("4.0"),
+      t.RouteDuration(15),
+      t.TripDistance("4.0"),
+      t.TripDuration(35),
+    ];
+    expect(wording(zh)).toEqual([
+      "位置更新於 5 秒前",
+      "2025 年出廠",
+      "4 門",
+      "起程運價（1.25 公里）",
+      "續程運價（每 200 公尺）",
+      "延滯計時（每 60 秒）",
+      "夜間加成（23:00–06:00）",
+      "每趟加 NT$ 20",
+      "1 星",
+      "5 星",
+      "請稍後重新整理頁面。錯誤代碼：RAW_CODE",
+      "預計 3 分鐘抵達",
+      "更新於 10/17 13:24 · 約 13:27 抵達",
+      "約 13:40 抵達目的地",
+      "剩餘 4.2 公里 · 更新於 10/17 13:24",
+      "約 4.0 公里",
+      "約 15 分鐘",
+      "4.0 公里",
+      "35 分鐘",
+    ]);
+    expect(wording(en)).toEqual([
+      "Location updated 5 seconds ago",
+      "Model year 2025",
+      "4 doors",
+      "Base fare (1.25 km)",
+      "Distance fare (per 200 m)",
+      "Delay fare (per 60 seconds)",
+      "Night surcharge (23:00–06:00)",
+      "Additional NT$ 20 per trip",
+      "1 star",
+      "5 stars",
+      "Refresh the page later. Error code: RAW_CODE",
+      "Arriving in 3 min",
+      "Updated 10/17 13:24 · Arriving around 13:27",
+      "Arriving at destination around 13:40",
+      "4.2 km remaining · Updated 10/17 13:24",
+      "About 4.0 km",
+      "About 15 min",
+      "4.0 km",
+      "35 min",
+    ]);
+  });
+
+  it("separates English words from the numbers and evidence IDs next to them", () => {
+    for (const entry of [
+      ...BUREAU_REVIEW_CASES_EN,
+      ...BUREAU_REVIEW_CURRENT_CASES_EN,
+    ])
+      for (const text of [
+        entry.title,
+        entry.status,
+        ...Object.values(entry).flatMap((value) =>
+          Array.isArray(value) ? value : [value],
+        ),
+      ]) {
+        // attempt1 / attempt2 are recorded payment attempt identifiers.
+        const words = String(text).replace(/\battempt[12]\b/g, "");
+        if (!words.includes(" ")) continue;
+        expect(words).not.toMatch(/\b[A-Z]?[a-z]+\d|[;,][^\s\d]|;\d/);
+      }
+  });
+
   it("keeps all historical and current Bureau scenarios, steps and evidence totals separate", () => {
     expect(BUREAU_REVIEW_CASES).toHaveLength(16);
     expect(BUREAU_REVIEW_CASES_EN).toHaveLength(16);

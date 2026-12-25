@@ -50,6 +50,7 @@ import { usePassengerMapConfig } from "../map/map-config-context";
 import { ComplaintForm } from "./complaint-form";
 import { PassengerTripMap } from "./passenger-trip-map";
 import { ReceiptShareActions } from "./receipt-share-actions";
+import { PassengerLanguageSwitch } from "../passenger-language-switch";
 import { P5Icon, P5Notice } from "../p5-ui";
 
 type PassengerFixtureRenderer = (
@@ -588,9 +589,7 @@ function MapCard({ fixture }: { fixture: PassengerRideFixture }) {
             fontWeight: 700,
           }}
         >
-          {locale === "en-US"
-            ? `Location updated ${elapsedSeconds} seconds ago`
-            : `位置更新於 ${elapsedSeconds} 秒前`}
+          {t.LocationUpdatedAgo(elapsedSeconds)}
         </div>
       ) : null}
       {_isStale ? (
@@ -815,12 +814,8 @@ function VehicleCard({
   const assignment = fixture.assignment;
   const rated = assignment.rating?.displayState === "rated";
   const vehicleDetails = [
-    locale === "en-US"
-      ? `Model year ${assignment.vehicle?.modelYear}`
-      : `${assignment.vehicle?.modelYear} 年出廠`,
-    locale === "en-US"
-      ? `${assignment.vehicle?.doorCount} doors`
-      : `${assignment.vehicle?.doorCount} 門`,
+    t.VehicleModelYear(assignment.vehicle?.modelYear),
+    t.VehicleDoorCount(assignment.vehicle?.doorCount),
     assignment.vehicle?.color,
   ].filter((value): value is string => Boolean(value));
 
@@ -911,9 +906,7 @@ function VehicleCard({
             flexShrink: 0,
           }}
         >
-          {(
-            assignment.driver.displayName || (locale === "en-US" ? "D" : "駕")
-          ).slice(0, 1)}
+          {(assignment.driver.displayName || t.DriverInitial).slice(0, 1)}
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div
@@ -1142,30 +1135,23 @@ function PublicFareCard() {
         </div>
         {[
           [
-            locale === "en-US"
-              ? `Base fare (${fare.baseDistanceMeters / 1000} km)`
-              : `起程運價（${fare.baseDistanceMeters / 1000} 公里）`,
+            t.FareBaseLabel(fare.baseDistanceMeters / 1000),
             `NT$ ${fare.baseFare}`,
           ],
           [
-            locale === "en-US"
-              ? `Distance fare (per ${fare.distanceIncrementMeters} m)`
-              : `續程運價（每 ${fare.distanceIncrementMeters} 公尺）`,
+            t.FareDistanceLabel(fare.distanceIncrementMeters),
             `NT$ ${fare.distanceRate}`,
           ],
           [
-            locale === "en-US"
-              ? `Delay fare (per ${fare.delayIncrementSeconds} seconds)`
-              : `延滯計時（每 ${fare.delayIncrementSeconds} 秒）`,
+            t.FareDelayLabel(fare.delayIncrementSeconds),
             `NT$ ${fare.delayRate}`,
           ],
           [
-            locale === "en-US"
-              ? `Night surcharge (${fare.nightSurchargeWindowStart}–${fare.nightSurchargeWindowEnd})`
-              : `夜間加成（${fare.nightSurchargeWindowStart}–${fare.nightSurchargeWindowEnd}）`,
-            locale === "en-US"
-              ? `Additional NT$ ${fare.nightSurcharge} per trip`
-              : `每趟加 NT$ ${fare.nightSurcharge}`,
+            t.FareNightLabel(
+              fare.nightSurchargeWindowStart,
+              fare.nightSurchargeWindowEnd,
+            ),
+            t.FareNightValue(fare.nightSurcharge),
           ],
         ].map(([label, value], index) => (
           <div
@@ -1824,7 +1810,7 @@ function RatingStars({
   selectedScore: number;
   onSelect: (score: number) => void;
 }) {
-  const { locale } = usePassengerLocale();
+  const { ride: t } = usePassengerMessages();
   return (
     <div style={{ display: "flex", justifyContent: "center", gap: 10 }}>
       {[1, 2, 3, 4, 5].map((value) => {
@@ -1833,11 +1819,7 @@ function RatingStars({
           <button
             key={value}
             type="button"
-            aria-label={
-              locale === "en-US"
-                ? `${value} ${value === 1 ? "star" : "stars"}`
-                : `${value} 星`
-            }
+            aria-label={t.StarCount(value)}
             aria-pressed={selectedScore === value}
             onClick={() => onSelect(value)}
             style={{
@@ -2411,8 +2393,17 @@ function SeatbeltNotice() {
   );
 }
 
+/** The plan's footer hides the layout's shared one, so the language switch
+ * that lives there follows it here (as in the booking screens). */
 function FooterNotice() {
-  return <P5Notice />;
+  return (
+    <>
+      <P5Notice />
+      <div style={{ padding: "0 14px 16px", textAlign: "center" }}>
+        <PassengerLanguageSwitch />
+      </div>
+    </>
+  );
 }
 
 function buttonStyle(kind: "primary" | "secondary" | "ghost", danger = false) {
@@ -3557,6 +3548,7 @@ export function PassengerRidePage({
   kind: "ride" | "fares" | "receipt";
 }) {
   const { locale } = usePassengerLocale();
+  const { ride: t } = usePassengerMessages();
 
   const [liveSnapshot, setLiveSnapshot] =
     useState<PassengerFixtureSnapshot | null>(null);
@@ -3868,9 +3860,7 @@ export function PassengerRidePage({
             }
             detail={
               authorityError
-                ? locale === "en-US"
-                  ? `Refresh the page later. Error code: ${authorityError}`
-                  : `請稍後重新整理頁面。錯誤代碼：${authorityError}`
+                ? t.RideUnavailableDetail(authorityError)
                 : localizePassengerText("正在向派車系統確認最新狀態。", locale)
             }
           />

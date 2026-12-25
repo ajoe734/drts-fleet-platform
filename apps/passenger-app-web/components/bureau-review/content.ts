@@ -613,7 +613,7 @@ export const BUREAU_REVIEW_CASES_EN: readonly BureauReviewCase[] = [
     expected:
       "Repayment retains the original order and payment IDs. It does not recreate the order or resubmit completion to charge twice.",
     verified:
-      "B's same paymentId changed from failed/attempt1 to captured/attempt2 for TWD85. Booking refusal while in debt and repayment were verified.",
+      "B's same paymentId changed from failed/attempt1 to captured/attempt2 for TWD 85. Booking refusal while in debt and repayment were verified.",
     missing:
       "This result uses a simulated PSP. Real-card authorization, settlement, duplicate callbacks, refunds and other production payment behavior require separate verification.",
   },

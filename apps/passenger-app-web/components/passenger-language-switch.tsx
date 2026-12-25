@@ -1,16 +1,18 @@
 "use client";
 
 import { usePassengerLocale, usePassengerMessages } from "../lib/i18n";
+import { PASSENGER_LOCALE_NAMES } from "../lib/locale-config";
 import { P5 } from "./auth/ui";
 
 export function PassengerLanguageSwitch() {
   const { locale, setLocale } = usePassengerLocale();
   const { ui } = usePassengerMessages();
+  const other = locale === "en-US" ? "zh-TW" : "en-US";
   return (
     <button
       type="button"
       aria-label={locale === "en-US" ? ui.toChinese : ui.toEnglish}
-      onClick={() => setLocale(locale === "en-US" ? "zh-TW" : "en-US")}
+      onClick={() => setLocale(other)}
       style={{
         minHeight: 44,
         padding: "8px 12px",
@@ -23,7 +25,7 @@ export function PassengerLanguageSwitch() {
         fontWeight: 700,
       }}
     >
-      {locale === "en-US" ? "繁體中文" : "English"}
+      {PASSENGER_LOCALE_NAMES[other]}
     </button>
   );
 }

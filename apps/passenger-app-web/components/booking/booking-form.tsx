@@ -78,6 +78,8 @@ export function BookingForm({
     () => ({ ...baseTheme, surfaceName: T.realmName }),
     [T.realmName],
   );
+  // The pickers get translated labels but no `locale`: that value reaches the
+  // map provider, which would then return an English address for the order.
   const labels = T.picker;
 
   // Optional provider health/evaluator operations are deliberately omitted.
@@ -94,6 +96,15 @@ export function BookingForm({
       } catch (reason) {
         if (reason instanceof PassengerApiError && reason.status === 401)
           router.push("/login");
+        // The shared picker shows this message exactly as it receives it.
+        if (reason instanceof PassengerApiError)
+          throw new PassengerApiError(
+            reason.status,
+            reason.code,
+            localizePassengerText(reason.message, locale),
+            reason.details,
+            reason.retryable,
+          );
         throw reason;
       }
     }
@@ -105,7 +116,7 @@ export function BookingForm({
       reverse: (command: Parameters<PassengerBookingClient["reverse"]>[0]) =>
         authenticated(client.reverse(command)),
     };
-  }, [client, router]);
+  }, [client, router, locale]);
   // A real Google map in the picker's map slot when this origin may use the
   // browser key; otherwise (or after any script/key failure) the picker keeps
   // its built-in grid.
@@ -223,7 +234,6 @@ export function BookingForm({
               surface="passenger_entry"
               theme={theme}
               labels={labels}
-              locale={locale}
               value={draft.origin}
               onChange={(change) =>
                 patchDraft({
@@ -247,7 +257,6 @@ export function BookingForm({
             surface="passenger_entry"
             theme={theme}
             labels={labels}
-            locale={locale}
             value={draft.destination}
             onChange={(change) =>
               patchDraft({

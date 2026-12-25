@@ -473,10 +473,10 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     id: "UC04",
     title: "Invalid booking times and quote expiry",
     status:
-      "Shared midnight draft checked for this version;15-minute quote expiry listed separately",
+      "Shared midnight draft checked for this version; 15-minute quote expiry listed separately",
     scenarios: "D I",
     preconditions:
-      "Keep the original 15-minute quote validity and actual advance-booking policy. The rehearsal1-minute setting is not a formal operating rule.",
+      "Keep the original 15-minute quote validity and actual advance-booking policy. The rehearsal 1-minute setting is not a formal operating rule.",
     steps: [
       "Enter a past time in the original form. Verify rejection without a quote request.",
       "Enter a future time that does not meet the minimum lead time and verify rejection.",
@@ -488,9 +488,9 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     expected:
       "Reject invalid times and expired quotes. Recover the original draft; an expired quote creates no order, and the new quote creates only one.",
     verified:
-      "The 4cf8 shared run checked saving, reloading and requoting a valid midnight draft. The separate 2fd897 isolated verification actually waited15 minutes for quote expiry and recovery; this was not part of the eight shared tests in this run.",
+      "The 4cf8 shared run checked saving, reloading and requoting a valid midnight draft. The separate 2fd897 isolated verification actually waited 15 minutes for quote expiry and recovery; this was not part of the eight shared tests in this run.",
     missing:
-      "The complete15-minute quote-expiry flow has not run in this shared version. Complete cross-device, cross-time-zone and formal lead-time combinations remain outside full coverage.",
+      "The complete 15-minute quote-expiry flow has not run in this shared version. Complete cross-device, cross-time-zone and formal lead-time combinations remain outside full coverage.",
   },
   {
     id: "UC05",
@@ -507,7 +507,7 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
       "For H, after driver arrival, dismiss the cancellation confirmation first, then reopen and confirm it.",
       "Read cancellation history and check for payment or rating records. Confirm the original driver and vehicle can serve the next order.",
       "On a separate normally started ride, verify that in-ride cancellation is disabled with an explanation. An absent button is not evidence of a checked disabled state.",
-      "Verification staff send a cancellation request directly using the same passenger session. Check409 and that the original order, task, fare and payment stay unchanged. Record GitHub-isolated verification separately from shared execution on the same version.",
+      "Verification staff send a cancellation request directly using the same passenger session. Check 409 and that the original order, task, fare and payment stay unchanged. Record GitHub-isolated verification separately from shared execution on the same version.",
     ],
     expected:
       "Dismissing confirmation does not cancel. Confirming gives all three roles the same cancellation outcome, prevents continuation of the old task and retains original order history.",
@@ -521,7 +521,7 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     title:
       "No vehicle, driver rejection, acceptance timeout and assignment recovery",
     status:
-      "Shared90-second matching recovery checked for this version;60-second acceptance and rejected assignment listed separately",
+      "Shared 90-second matching recovery checked for this version; 60-second acceptance and rejected assignment listed separately",
     scenarios: "C G K L",
     preconditions:
       "Distinguish a 90-second matching job without assignment from a 60-second acceptance deadline for an assigned task. Keep the original background scheduling; do not trigger timeouts manually.",
@@ -537,9 +537,9 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     expected:
       "No supply, rejection, timeout and changed qualifications have understandable states. Recovery retains the original order and prevents continuation of old tasks.",
     verified:
-      "The 4cf8 shared run used the existing ordinary immediate-order flow, actually waited for the 90-second policy and background scheduler, read timeout after 103723 milliseconds and recovered, accepted and cancelled the same original order. Separate2fd897 isolated results cover60-second acceptance timeout and assignment-rejection recovery. No immediate-service option was added to the passenger booking entry.",
+      "The 4cf8 shared run used the existing ordinary immediate-order flow, actually waited for the 90-second policy and background scheduler, read timeout after 103723 milliseconds and recovered, accepted and cancelled the same original order. Separate 2fd897 isolated results cover 60-second acceptance timeout and assignment-rejection recovery. No immediate-service option was added to the passenger booking entry.",
     missing:
-      "This shared run did not execute60-second acceptance timeout or rejected-assignment409 recovery. Candidates without assignment are not no supply. Synthetic supply control does not establish a real market or real passenger transport.",
+      "This shared run did not execute 60-second acceptance timeout or rejected-assignment 409 recovery. Candidates without assignment are not no supply. Synthetic supply control does not establish a real market or real passenger transport.",
   },
   {
     id: "UC07",
@@ -559,7 +559,7 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     expected:
       "The updated plate is clear and complete. The old driver cannot perform the new task, and the order stays unique.",
     verified:
-      "In4cf8 shared execution, the original driver's task was cancelled and the new driver accepted, departed, arrived and started. The same order completed normally after offline recovery. Readbacks linking passenger, both drivers and dispatch, and original images of the main completion/tracking-ended page, were retained.",
+      "In 4cf8 shared execution, the original driver's task was cancelled and the new driver accepted, departed, arrived and started. The same order completed normally after offline recovery. Readbacks linking passenger, both drivers and dispatch, and original images of the main completion/tracking-ended page, were retained.",
     missing:
       "Real drivers, vehicles, physical credentials and an in-person pre-boarding check remain. Synthetic plates do not replace them.",
   },
@@ -646,7 +646,7 @@ export const BUREAU_REVIEW_CURRENT_CASES_EN: readonly BureauReviewCase[] = [
     expected:
       "Payment retry retains the original order and payment IDs. Recreating the order or resubmitting completion must not cause duplicate charges.",
     verified:
-      "The 4cf8 shared normal completed ride had a rehearsal payment of 85. The B failure and retry were not separately executed. The 61fa B result retains the same payment record from first failure to second success, unpaid-balance booking refusal and repayment;2fd897 original core and additional isolated results are listed separately.",
+      "The 4cf8 shared normal completed ride had a rehearsal payment of 85. The B failure and retry were not separately executed. The 61fa B result retains the same payment record from first failure to second success, unpaid-balance booking refusal and repayment; 2fd897 original core and additional isolated results are listed separately.",
     missing:
       "The B failed-payment/retry original page and same-payment readback have not executed in this shared version. Real card authorization, settlement, refunds, duplicate payment notifications and concurrent processing require separate verification. Simulated payments do not establish formal acceptance.",
   },

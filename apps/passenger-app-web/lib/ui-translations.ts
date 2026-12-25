@@ -168,6 +168,7 @@ export const UI_T = {
   copy167: "正在為您改派",
   copy168: "派車逾時",
   copy169: "行程狀態更新中",
+  addressSearchFailed: "目前無法搜尋地址，請稍後重試。",
   paymentUnselected: "尚未選擇付款方式",
   paymentAuthorized: "付款已授權，尚未扣款",
   paymentCaptured: "付款完成",
@@ -378,6 +379,8 @@ export const enUS: LocalizedResource<typeof UI_T> = {
   copy167: "Reassigning your vehicle",
   copy168: "Dispatch timed out",
   copy169: "Updating ride status",
+  addressSearchFailed:
+    "Address search is currently unavailable. Please try again later.",
   paymentUnselected: "Payment method not selected",
   paymentAuthorized: "Payment authorized, not charged",
   paymentCaptured: "Payment complete",

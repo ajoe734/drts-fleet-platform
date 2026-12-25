@@ -1,5 +1,11 @@
 export type PassengerLocale = "zh-TW" | "en-US";
 
+/** Each language under its own name; the same in every display language. */
+export const PASSENGER_LOCALE_NAMES: Record<PassengerLocale, string> = {
+  "zh-TW": "繁體中文",
+  "en-US": "English",
+};
+
 export const DEFAULT_PASSENGER_LOCALE: PassengerLocale = "zh-TW";
 export const PASSENGER_LOCALE_COOKIE = "drts-locale-v2";
 export const PASSENGER_LOCALE_STORAGE_KEY = "drts-locale-v2";

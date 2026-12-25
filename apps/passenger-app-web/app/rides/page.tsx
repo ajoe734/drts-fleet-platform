@@ -1,6 +1,7 @@
 "use client";
 import type { PassengerLocale } from "../../lib/locale-config";
 import { localizePassengerText } from "../../lib/locale-presentation";
+import { getPassengerMessages } from "../../lib/translations";
 import { usePassengerMessages, usePassengerLocale } from "../../lib/i18n";
 
 import { useEffect, useState } from "react";
@@ -29,7 +30,7 @@ function formatFare(
     ride.assignment?.routeFare?.estimatedFareMinor ??
     (ride.order as any)?.estimatedFareMinor;
   if (fareMinor !== undefined && fareMinor !== null) {
-    return `${locale === "en-US" ? "Fare" : "車資"} NT$ ${Math.round(fareMinor / 100)}`;
+    return `${getPassengerMessages(locale).ride.SummaryFare} NT$ ${Math.round(fareMinor / 100)}`;
   }
   return localizePassengerText("車資 --", locale);
 }

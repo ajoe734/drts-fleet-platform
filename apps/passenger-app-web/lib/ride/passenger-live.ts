@@ -1,5 +1,6 @@
 import { isIso8601InstantWithTimezone } from "@drts/contracts";
 import type { PassengerLocale } from "../locale-config";
+import { getPassengerMessages } from "../translations";
 
 import type {
   ApiSuccessEnvelope,
@@ -485,6 +486,7 @@ export function mapPassengerRideAuthorityToFixture(
   quoteAnomalyCode?: string | null,
   locale: PassengerLocale = "zh-TW",
 ): PassengerRideFixture {
+  const { ride: t } = getPassengerMessages(locale);
   const view = (rawView as any)?.ride || rawView;
   const assignment =
     view.order.status === "dispatch_timeout" ? null : view.assignment;
@@ -627,42 +629,32 @@ export function mapPassengerRideAuthorityToFixture(
       : {}),
     ...(canShowPickupEta
       ? {
-          etaMain:
-            locale === "en-US"
-              ? `Arriving in ${pickupMinutes} min`
-              : `預計 ${pickupMinutes} 分鐘抵達`,
-          etaSub:
-            locale === "en-US"
-              ? `Updated ${formatDateTime(pickupEta.calculatedAt, locale)} · Arriving around ${pickupClock}`
-              : `更新於 ${formatDateTime(pickupEta.calculatedAt, locale)} · 約 ${pickupClock} 抵達`,
+          etaMain: t.PickupEta(pickupMinutes),
+          etaSub: t.PickupEtaDetail(
+            formatDateTime(pickupEta.calculatedAt, locale),
+            pickupClock,
+          ),
         }
       : canShowDropoffRoute
         ? {
-            etaMain:
-              locale === "en-US"
-                ? `Arriving at destination around ${routeClock}`
-                : `約 ${routeClock} 抵達目的地`,
-            etaSub:
-              locale === "en-US"
-                ? `${(route.remainingDistanceMeters / 1000).toFixed(1)} km remaining · Updated ${formatDateTime(route.generatedAt, locale)}`
-                : `剩餘 ${(route.remainingDistanceMeters / 1000).toFixed(1)} 公里 · 更新於 ${formatDateTime(route.generatedAt, locale)}`,
+            etaMain: t.DropoffEta(routeClock),
+            etaSub: t.DropoffEtaDetail(
+              (route.remainingDistanceMeters / 1000).toFixed(1),
+              formatDateTime(route.generatedAt, locale),
+            ),
           }
         : {}),
     ...(distanceMeters === null
       ? {}
       : {
-          routeDistanceKm:
-            locale === "en-US"
-              ? `About ${(distanceMeters / 1000).toFixed(1)} km`
-              : `約 ${(distanceMeters / 1000).toFixed(1)} 公里`,
+          routeDistanceKm: t.RouteDistance((distanceMeters / 1000).toFixed(1)),
         }),
     ...(durationSeconds === null
       ? {}
       : {
-          routeDurationMinutes:
-            locale === "en-US"
-              ? `About ${Math.ceil(durationSeconds / 60)} min`
-              : `約 ${Math.ceil(durationSeconds / 60)} 分鐘`,
+          routeDurationMinutes: t.RouteDuration(
+            Math.ceil(durationSeconds / 60),
+          ),
         }),
     routeFareMode: screenId === "A04" ? "anomaly" : "range",
     ...(view.order.status === "cancelled"
@@ -777,10 +769,7 @@ export function mapPassengerRideAuthorityToFixture(
           ratingSummary: view.rating
             ? {
                 state: "rated",
-                scoreText:
-                  locale === "en-US"
-                    ? `${view.rating.score} ${view.rating.score === 1 ? "star" : "stars"}`
-                    : `${view.rating.score} 星`,
+                scoreText: t.StarCount(view.rating.score),
                 countText: liveText(locale, "評價已送出", "Rating submitted"),
               }
             : {
@@ -1082,10 +1071,9 @@ export function mapPassengerCertificate(
     },
     {
       label: liveText(locale, "行駛里程", "Distance traveled"),
-      value:
-        locale === "en-US"
-          ? `${(distanceMeters / 1000).toFixed(1)} km`
-          : `${(distanceMeters / 1000).toFixed(1)} 公里`,
+      value: getPassengerMessages(locale).ride.TripDistance(
+        (distanceMeters / 1000).toFixed(1),
+      ),
       mono: true,
     },
     {
@@ -1298,7 +1286,7 @@ function formatTaipeiTimeRange(
 /** Whole minutes, as the supplement's E-04 shows 行駛時間 (35 分鐘). */
 function formatDuration(seconds: number, locale: PassengerLocale) {
   const minutes = Math.max(1, Math.round(seconds / 60));
-  return locale === "en-US" ? `${minutes} min` : `${minutes} 分鐘`;
+  return getPassengerMessages(locale).ride.TripDuration(minutes);
 }
 
 function readText(record: Record<string, unknown>, key: string) {

@@ -190,6 +190,28 @@ export const t = {
   ShareUnsupported: "此瀏覽器不支援檔案分享，請改用「下載 PDF」",
   ShareFailed: "分享失敗，請重試或改用「下載 PDF」",
   ShareRetry: "重試準備分享",
+  LocationUpdatedAgo: (seconds: number) => `位置更新於 ${seconds} 秒前`,
+  VehicleModelYear: (year: number) => `${year} 年出廠`,
+  VehicleDoorCount: (count: number) => `${count} 門`,
+  DriverInitial: "駕",
+  FareBaseLabel: (kilometers: number) => `起程運價（${kilometers} 公里）`,
+  FareDistanceLabel: (meters: number) => `續程運價（每 ${meters} 公尺）`,
+  FareDelayLabel: (seconds: number) => `延滯計時（每 ${seconds} 秒）`,
+  FareNightLabel: (start: string, end: string) => `夜間加成（${start}–${end}）`,
+  FareNightValue: (amount: number) => `每趟加 NT$ ${amount}`,
+  StarCount: (score: number) => `${score} 星`,
+  RideUnavailableDetail: (code: string) =>
+    `請稍後重新整理頁面。錯誤代碼：${code}`,
+  PickupEta: (minutes: number | null) => `預計 ${minutes} 分鐘抵達`,
+  PickupEtaDetail: (updatedAt: string, clock: string | null) =>
+    `更新於 ${updatedAt} · 約 ${clock} 抵達`,
+  DropoffEta: (clock: string | null) => `約 ${clock} 抵達目的地`,
+  DropoffEtaDetail: (kilometers: string, updatedAt: string) =>
+    `剩餘 ${kilometers} 公里 · 更新於 ${updatedAt}`,
+  RouteDistance: (kilometers: string) => `約 ${kilometers} 公里`,
+  RouteDuration: (minutes: number) => `約 ${minutes} 分鐘`,
+  TripDistance: (kilometers: string) => `${kilometers} 公里`,
+  TripDuration: (minutes: number) => `${minutes} 分鐘`,
 };
 
 export const enUS: LocalizedResource<typeof t> = {
@@ -263,7 +285,8 @@ export const enUS: LocalizedResource<typeof t> = {
   ArrangingAnother: "Arranging another vehicle for you",
   Unassigned: "Assignment cancelled",
   DriverContact: "Contact driver",
-  Vehicle: "Vehicle",
+  // Shown inside the 26 px map marker.
+  Vehicle: "Car",
   GettingDriverLocation: "Getting driver location",
   RideMap: "Ride map",
   PickupLabel: "Pickup: ",
@@ -367,4 +390,29 @@ export const enUS: LocalizedResource<typeof t> = {
     "This browser does not support file sharing. Use Download PDF instead.",
   ShareFailed: "Sharing failed. Try again or use Download PDF.",
   ShareRetry: "Retry preparing the file to share",
+  LocationUpdatedAgo: (seconds: number) =>
+    `Location updated ${seconds} seconds ago`,
+  VehicleModelYear: (year: number) => `Model year ${year}`,
+  VehicleDoorCount: (count: number) => `${count} doors`,
+  DriverInitial: "D",
+  FareBaseLabel: (kilometers: number) => `Base fare (${kilometers} km)`,
+  FareDistanceLabel: (meters: number) => `Distance fare (per ${meters} m)`,
+  FareDelayLabel: (seconds: number) => `Delay fare (per ${seconds} seconds)`,
+  FareNightLabel: (start: string, end: string) =>
+    `Night surcharge (${start}–${end})`,
+  FareNightValue: (amount: number) => `Additional NT$ ${amount} per trip`,
+  StarCount: (score: number) => `${score} ${score === 1 ? "star" : "stars"}`,
+  RideUnavailableDetail: (code: string) =>
+    `Refresh the page later. Error code: ${code}`,
+  PickupEta: (minutes: number | null) => `Arriving in ${minutes} min`,
+  PickupEtaDetail: (updatedAt: string, clock: string | null) =>
+    `Updated ${updatedAt} · Arriving around ${clock}`,
+  DropoffEta: (clock: string | null) =>
+    `Arriving at destination around ${clock}`,
+  DropoffEtaDetail: (kilometers: string, updatedAt: string) =>
+    `${kilometers} km remaining · Updated ${updatedAt}`,
+  RouteDistance: (kilometers: string) => `About ${kilometers} km`,
+  RouteDuration: (minutes: number) => `About ${minutes} min`,
+  TripDistance: (kilometers: string) => `${kilometers} km`,
+  TripDuration: (minutes: number) => `${minutes} min`,
 };

@@ -1,5 +1,6 @@
 import { resolvePassengerLocale } from "../locale-config";
 import { localizePassengerText } from "../locale-presentation";
+import { getPassengerMessages } from "../translations";
 import type {
   AuthProvider,
   CreatePassengerRideCommand,
@@ -630,9 +631,8 @@ export async function demoFetch(
           );
           const display = (value: string) =>
             localizePassengerText(value, locale);
-          const title =
-            locale === "en-US" ? "Simulated ride receipt" : "示意乘車證明";
-          const total = locale === "en-US" ? "Total" : "總額";
+          const { receiptTitle: title, receiptTotal: total } =
+            getPassengerMessages(locale).demoLocal;
           const rows = receipt.lines
             .map(
               (line) =>
