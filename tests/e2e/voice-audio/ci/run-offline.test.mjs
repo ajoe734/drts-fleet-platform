@@ -304,6 +304,38 @@ test("one command selects, collects, pins, executes, encodes and verifies", asyn
   assert.match(repeated.output, /--out: not_empty/u);
 });
 
+test("four Node files run at once, each in its own process", async () => {
+  // Each file waits for the other three, so fewer at once cannot pass.
+  const names = ["a", "b", "c", "d"];
+  const waiting = (name) => `
+import assert from "node:assert/strict";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+test("meets the others", async () => {
+  mkdirSync("trace/met", { recursive: true });
+  writeFileSync("trace/met/${name}", String(process.pid));
+  const deadline = Date.now() + 15_000;
+  while (readdirSync("trace/met").length < ${names.length}) {
+    assert.ok(Date.now() < deadline, "the other files never started");
+    await delay(20);
+  }
+});
+`;
+  const source = sample(
+    Object.fromEntries(
+      names.map((name) => [`${suite}/meet-${name}.test.mjs`, waiting(name)]),
+    ),
+  );
+  const result = await command(source);
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.summary.result.passed, cases + names.length);
+  const pids = names.map((name) =>
+    readFileSync(join(source.repo, "trace/met", name), "utf8"),
+  );
+  assert.equal(new Set(pids).size, names.length);
+});
+
 describe("collection fails closed", () => {
   test("an empty selection", async () => {
     const { repo } = sample();
