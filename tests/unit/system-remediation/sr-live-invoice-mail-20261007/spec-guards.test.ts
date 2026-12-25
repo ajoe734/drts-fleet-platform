@@ -128,8 +128,9 @@ describe("the browser run", () => {
         JSON.parse(readFileSync(join(artifacts, "evidence-mail.json"), "utf8")),
       ).toMatchObject({ status: "failed", httpCalls: [] });
       expect(readFileSync(earlier, "utf8")).toBe("from the step before");
-      expect(readdirSync(root)).toEqual(["runner"]);
-      expect(readdirSync(join(checkout, ".."))).toEqual(["project"]);
+      // Nothing was written beside the checkout, at any level.
+      for (const folder of ["", "runner", "runner/work", "runner/work/project"])
+        expect(readdirSync(join(root, folder)), folder).toHaveLength(1);
     } finally {
       chmodSync(root, 0o755);
       rmSync(root, { recursive: true, force: true });
