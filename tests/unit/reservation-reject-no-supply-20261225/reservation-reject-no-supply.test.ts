@@ -616,6 +616,72 @@ describe("reservation left without a driver after its hold was released", () => 
       });
       expect(service.getDriverTask(taskId).status).toBe("cancelled");
     });
+
+    it.each(
+      windows.flatMap(([label, pickupAt]) =>
+        activeStatuses.map((status) => [status, label, pickupAt] as const),
+      ),
+    )("%s, %s (only current driver eligible)", async (status, _label, pickupAt) => {
+      const { service, supply, auditNotificationService } = setup();
+      const orderId = await book(service, pickupAt);
+      const { taskId } = await offer(service, orderId);
+      await advanceTo(service, taskId, status);
+      expect(service.getOrder(orderId)).toMatchObject({
+        status,
+        reservationHoldStatus: "released",
+      });
+
+      supply.splice(0, supply.length, driverA);
+      const before = rows(service, orderId);
+      const auditCalls = auditNotificationService.recordAuditLog.mock.calls.length;
+      const noticeCalls =
+        auditNotificationService.recordNotification.mock.calls.length;
+
+      const error = await Promise.resolve()
+        .then(() =>
+          service.redispatchOrder(orderId, { reasonCode: "operator" }),
+        )
+        .then(
+          () => null,
+          (caught: unknown) => caught as { code?: string },
+        );
+
+      expect(error).toMatchObject({ code: "ORDER_NOT_READY_FOR_DISPATCH" });
+      expect(rows(service, orderId)).toEqual(before);
+      expect(service.getDriverTask(taskId).status).not.toBe("cancelled");
+      expect(service.getActiveDispatchAssignmentForOrder(orderId)?.status).toBe(
+        "accepted",
+      );
+      expect(auditNotificationService.recordAuditLog.mock.calls).toHaveLength(
+        auditCalls,
+      );
+      expect(
+        auditNotificationService.recordNotification.mock.calls,
+      ).toHaveLength(noticeCalls);
+    });
+
+    it("still redispatches an on_trip reservation when both the current driver and another driver are eligible", async () => {
+      const { service, supply } = setup();
+      const orderId = await book(service, INSIDE_WINDOW);
+      const { taskId } = await offer(service, orderId);
+      await advanceTo(service, taskId, "on_trip");
+      expect(service.getOrder(orderId)).toMatchObject({
+        status: "on_trip",
+        reservationHoldStatus: "released",
+      });
+
+      supply.splice(0, supply.length, driverA, driverB);
+      const job = await service.redispatchOrder(orderId, {
+        reasonCode: "operator",
+      });
+
+      expect(job.status).toBe("reserved");
+      expect(service.getOrder(orderId)).toMatchObject({
+        status: "preassigned",
+        reservationHoldStatus: "released",
+      });
+      expect(service.getDriverTask(taskId).status).toBe("cancelled");
+    });
   });
 });
 

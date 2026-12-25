@@ -7021,7 +7021,11 @@ export class OwnedMobilityService
       return this.afterMaybePromise(
         this.automaticDispatchCandidates(order),
         (candidates) => {
-          if (candidates.length === 0) {
+          const currentDriverId =
+            this.getActiveDispatchAssignmentForOrder(orderId)?.driverId;
+          if (
+            !this.hasEligibleReplacementDriver(candidates, currentDriverId)
+          ) {
             throw this.buildActiveTripNoSupplyRedispatchError(
               order,
               previousStatus,
@@ -7051,6 +7055,15 @@ export class OwnedMobilityService
     return (
       order.dispatchSemantics === "reservation" &&
       OwnedMobilityService.ACTIVE_TRIP_ORDER_STATUSES.has(status)
+    );
+  }
+
+  private hasEligibleReplacementDriver(
+    candidates: readonly DispatchCandidate[],
+    currentDriverId: string | null | undefined,
+  ): boolean {
+    return candidates.some(
+      (candidate) => candidate.driverId !== currentDriverId,
     );
   }
 
@@ -7127,7 +7140,12 @@ export class OwnedMobilityService
       let precomputedCandidates: DispatchCandidate[] | undefined;
       if (this.isActiveTripReservation(order, previousStatus)) {
         precomputedCandidates = await this.automaticDispatchCandidates(order);
-        if (precomputedCandidates.length === 0) {
+        if (
+          !this.hasEligibleReplacementDriver(
+            precomputedCandidates,
+            current.assignment?.driverId,
+          )
+        ) {
           throw this.buildActiveTripNoSupplyRedispatchError(
             order,
             previousStatus,

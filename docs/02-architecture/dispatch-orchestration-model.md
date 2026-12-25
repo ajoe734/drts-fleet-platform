@@ -98,8 +98,9 @@ order status does. Redispatch refuses `cancelled`, `completed`, and
 `proof_pending` orders with `ORDER_NOT_READY_FOR_DISPATCH` before any hold
 transition is evaluated. For an active-trip reservation (`driver_accepted`,
 `enroute_pickup`, `arrived_pickup`, or `on_trip`), operator redispatch checks
-eligible replacement supply before cancelling the active assignment or task: if
-no eligible replacement driver is available, it refuses with
+eligible replacement supply before cancelling the active assignment or task: the
+driver currently assigned to the active trip does not count as a replacement
+driver, so if no other eligible driver is available, redispatch refuses with
 `ORDER_NOT_READY_FOR_DISPATCH` and leaves the order, active assignment, driver
 task, and resource reservations untouched instead of moving the hold to
 `redispatch_queue` or `exception_hold`. Active-trip reservations that do have an
