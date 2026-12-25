@@ -7,10 +7,13 @@ name: Live Document Acceptance (SR-LIVE-DOC-RUNNER-001)
 # genuinely downloaded bytes, and separately exercises the real
 # ControlledDownloadController for tenant-invoice/report/placard coverage.
 #
-# This checks out one immutable candidate SHA, proves the checkout did not
-# move, runs the runner-validation suite (test doubles only -- an ephemeral
-# loopback HTTP listener standing in for the still-blocked live deployment;
-# see SR-RELEASE-001), and uploads evidence even when the run fails. It does
+# This checks out one immutable candidate SHA (except in standalone
+# shared-dev bank check mode, which checks out the reviewed workflow SHA
+# on origin/dev while still binding the target deployment via
+# candidate_sha), proves the checkout did not move, runs the
+# runner-validation suite (test doubles only -- an ephemeral loopback HTTP
+# listener standing in for the still-blocked live deployment; see
+# SR-RELEASE-001), and uploads evidence even when the run fails. It does
 # not run on every PR and is not part of ci-integ; it is invoked once per
 # candidate that needs this acceptance evidence, and -- once real deployed
 # targets and credentials exist -- can additionally be dispatched with the
@@ -696,14 +699,17 @@ jobs:
           candidate_sha = os.environ.get("CANDIDATE_SHA", "")
           workflow_sha = os.environ.get("WORKFLOW_SHA", "")
           if mode == "rejected_inputs":
+              tool_sha = None
               checkout_target = None
               offline_tests_subject = None
               offline_tests_sha = None
           elif bank_check_enabled:
+              tool_sha = workflow_sha
               checkout_target = "workflow_sha"
               offline_tests_subject = "tool_version"
               offline_tests_sha = workflow_sha
           else:
+              tool_sha = candidate_sha
               checkout_target = "candidate_sha"
               offline_tests_subject = "candidate_version"
               offline_tests_sha = candidate_sha
@@ -742,7 +748,7 @@ jobs:
           status_path.write_text(json.dumps({
               "candidate_sha": candidate_sha,
               "workflow_sha": workflow_sha,
-              "tool_sha": workflow_sha,
+              "tool_sha": tool_sha,
               "checkout_target": checkout_target,
               "checked_out_sha": checked_out_sha,
               "offline_tests_subject": offline_tests_subject,

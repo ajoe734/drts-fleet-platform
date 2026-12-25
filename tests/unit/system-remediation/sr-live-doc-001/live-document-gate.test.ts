@@ -31,6 +31,7 @@ type Step = {
   uses?: string;
   if?: string;
   run?: string;
+  "continue-on-error"?: boolean;
   env?: Record<string, string>;
   with?: Record<string, unknown>;
 };
@@ -840,6 +841,9 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
   const checkoutStep = steps.find(
     (step) => step.uses === "actions/checkout@v4",
   )!;
+  const validateInputsStep = steps.find(
+    (step) => step.id === "validate_inputs",
+  )!;
   const verifyCheckoutStep = steps.find(
     (step) =>
       step.id === "verify_checkout" || step.name?.startsWith("Verify checkout"),
@@ -1090,6 +1094,18 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
     ).toBe("b".repeat(40));
 
     expect(verifyCheckoutStep.id).toBe("verify_checkout");
+    expect(validateInputsStep?.id).toBe("validate_inputs");
+    expect(verifyCheckoutStep["continue-on-error"]).not.toBe(true);
+    expect(jobs.acceptance.env.WORKFLOW_SHA).toBe("${{ github.sha }}");
+    expect(jobs.acceptance.env.CANDIDATE_SHA).toBe(
+      "${{ github.event.inputs.candidate_sha || github.sha }}",
+    );
+    expect(statusStep.env?.VERIFY_CHECKOUT_OUTCOME).toBe(
+      "${{ steps.verify_checkout.outcome }}",
+    );
+    expect(statusStep.env?.VALIDATE_INPUTS_OUTCOME).toBe(
+      "${{ steps.validate_inputs.outcome }}",
+    );
     const checkoutIdx = stepIndex(
       (step) => step.uses === "actions/checkout@v4",
     );
@@ -1244,7 +1260,7 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
       expect(validationStatus).toMatchObject({
         candidate_sha: fixture.deployedSha,
         workflow_sha: fixture.toolSha,
-        tool_sha: fixture.toolSha,
+        tool_sha: fixture.deployedSha,
         checkout_target: "candidate_sha",
         checked_out_sha: fixture.deployedSha,
         offline_tests_subject: "candidate_version",
@@ -1253,6 +1269,38 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
         verify_artifact_sha256: fixture.verifyArtifactSha256,
         verify_checkout_outcome: "success",
         mode: "runner_validation",
+        status: "passed",
+      });
+
+      // Live acceptance mode: tool_sha matches candidate_sha that actually ran.
+      const liveStatus = runRecordStatus(fixture.work, {
+        CANDIDATE_SHA: fixture.deployedSha,
+        WORKFLOW_SHA: fixture.toolSha,
+        VALIDATE_INPUTS_OUTCOME: "success",
+        VERIFY_CHECKOUT_OUTCOME: "success",
+        INSTALL_OUTCOME: "success",
+        HARNESS_OUTCOME: "success",
+        GATE_OUTCOME: "success",
+        TENANT_SESSION_OUTCOME: "skipped",
+        TENANT_SESSION_REVOKE_OUTCOME: "skipped",
+        SHARED_DEV_ROUNDTRIP_ENABLED: "false",
+        SHARED_DEV_ROUNDTRIP_OUTCOME: "skipped",
+        SHARED_DEV_BANK_CHECK_ENABLED: "false",
+        SHARED_DEV_BANK_CHECK_OUTCOME: "skipped",
+        LIVE_TARGET_SUPPLIED: "true",
+      });
+      expect(liveStatus).toMatchObject({
+        candidate_sha: fixture.deployedSha,
+        workflow_sha: fixture.toolSha,
+        tool_sha: fixture.deployedSha,
+        checkout_target: "candidate_sha",
+        checked_out_sha: fixture.deployedSha,
+        offline_tests_subject: "candidate_version",
+        offline_tests_sha: fixture.deployedSha,
+        verify_artifact_path: VERIFY_ARTIFACT_PATH,
+        verify_artifact_sha256: fixture.verifyArtifactSha256,
+        verify_checkout_outcome: "success",
+        mode: "live_acceptance",
         status: "passed",
       });
 
@@ -1298,6 +1346,8 @@ describe("DOC-LIVE-RUNNER-UPGRADE-20261005-DEV-6: standalone bank check runs fro
       expect(rejected).toMatchObject({
         mode: "rejected_inputs",
         status: "failed",
+        workflow_sha: fixture.toolSha,
+        tool_sha: null,
         checkout_target: null,
         offline_tests_subject: null,
         offline_tests_sha: null,
