@@ -444,22 +444,27 @@ pnpm exec tsx tests/e2e/system-remediation/sr-live-entry-001/entry-receipt-recon
 
 ### 10.5 入口開放設定、IAP 與授權來源
 
-來源是部署 run `51767835731` 的 `Deploy services`（job `160063809386`）與 `2026-12-25T19:01:47Z` 的匿名讀取。
+來源有三個：
 
-| 服務                                                                  | 設定               | 本版證據                     | 授權來源                                                                                                              |
-| --------------------------------------------------------------------- | ------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `platform-admin-web`、`ops-console-web`、`channel-partner-portal-web` | 私有               | 部署步驟確認沒有 `allUsers`  | 使用者 2026-10-05 同意，見 `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005`（`ai-task-archive.jsonl`）                       |
-| `partner-booking-web`                                                 | 私有（預設）       | 同上                         | 流程檔預設值                                                                                                          |
-| `bank-console-web`                                                    | 私有（預設）       | 變數未設定；本版沒有另外讀回 | 流程檔預設值                                                                                                          |
-| `tenant-console-web`、`enterprise-dispatch-web`                       | 公開，產品強制登入 | 匿名 `/login` `200`          | 使用者 2026-11-14 決定，見 PR `#3239`                                                                                 |
-| `fleet-partner-portal-web`                                            | 公開，產品強制登入 | 匿名 `/login` `200`          | 同上；取代 2026-10-05 的私有設定                                                                                      |
-| `passenger-app-web`                                                   | 公開               | 匿名 `/login` `200`          | 使用者 2026-10-18 要求，見 `docs/03-runbooks/passenger-bureau-browser-entry-20261018.md`                              |
-| `agency-portal-web`                                                   | 公開               | 匿名 `/login` `200`          | 設計 `docs/02-architecture/bureau-agency-readonly-20261024.md` §3 為公開且不經 IAP；2026-10-25 開啟變數的指示**缺件** |
-| `drts-dev-api`、`referral-embed-web`                                  | 公開               | 匿名 `200`、`307`            | `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005` 驗收第三項：維持現狀                                                        |
+- **唯讀讀回**：`ci-integ` run [`51846716282`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51846716282) 的 `readonly-dev-metadata`（job `160289851570`，`success`），`2026-12-25T21:18:30Z`。成品 ID `17872464785`，`snapshot.json` 的 SHA-256 是 `1e0017b469411a1177def639c5b876cdea6a0495e11ce58d3e95317e1810eadb`。讀取期間沒有變更，也沒有呼叫產品網址。
+- **變數比對**：以 `21:19:57Z` 的 GitHub 變數執行 `read-dev-cloud-metadata.py --compare-exposure`，退出碼 `0`，13 項服務的實際設定都與變數或流程檔預設值相符。
+- **部署紀錄與匿名讀取**：部署 run `51767835731` 的 `Deploy services`（job `160063809386`），以及 `2026-12-25T19:01:47Z` 對公開服務的讀取。
 
-- **IAP**：13 項服務在 `2026-12-25T01:17Z` 的讀回都未啟用 IAP（run `51699797975`，當時部署版 `1e57a548`）。本版沒有直接讀回；`DEV_IAP_CLIENT_ID` 仍未設定，部署流程也沒有啟用 IAP 的步驟。
+| 服務                                                                  | 設定               | 本版證據                               | 授權來源                                                                                                              |
+| --------------------------------------------------------------------- | ------------------ | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `platform-admin-web`、`ops-console-web`、`channel-partner-portal-web` | 私有               | 讀回與部署步驟都確認沒有 `allUsers`    | 使用者 2026-10-05 同意，見 `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005`（`ai-task-archive.jsonl`）                       |
+| `partner-booking-web`                                                 | 私有（預設）       | 同上                                   | 流程檔預設值                                                                                                          |
+| `bank-console-web`                                                    | 私有（預設）       | 變數未設定；讀回確認沒有 `allUsers`    | 流程檔預設值                                                                                                          |
+| `tenant-console-web`、`enterprise-dispatch-web`                       | 公開，產品強制登入 | 讀回有 `allUsers`；匿名 `/login` `200` | 使用者 2026-11-14 決定，見 PR `#3239`                                                                                 |
+| `fleet-partner-portal-web`                                            | 公開，產品強制登入 | 讀回有 `allUsers`；匿名 `/login` `200` | 同上；取代 2026-10-05 的私有設定                                                                                      |
+| `passenger-app-web`                                                   | 公開               | 讀回有 `allUsers`；匿名 `/login` `200` | 使用者 2026-10-18 要求，見 `docs/03-runbooks/passenger-bureau-browser-entry-20261018.md`                              |
+| `agency-portal-web`                                                   | 公開               | 讀回有 `allUsers`；匿名 `/login` `200` | 設計 `docs/02-architecture/bureau-agency-readonly-20261024.md` §3 為公開且不經 IAP；2026-10-25 開啟變數的指示**缺件** |
+| `drts-dev-api`、`referral-embed-web`                                  | 公開               | 讀回有 `allUsers`；匿名 `200`、`307`   | `CI-DEPLOY-DEV-PRIVATE-CONSOLES-20261005` 驗收第三項：維持現狀                                                        |
+
+- **IAP**：13 項服務都未啟用 IAP。`DEV_IAP_CLIENT_ID` 仍未設定，部署流程也沒有啟用 IAP 的步驟。
+- **IAM**：公開的 7 項都只有 `allUsers` 的 `roles/run.invoker`，其餘 6 項（含 `voice-media-worker`）沒有服務層級的綁定。讀回不含個人帳號；專案層級的授權不在讀取範圍。
 - **Google 登入**：本版 API 已啟用 OIDC，使用 Google 端點，模擬模式關閉。這只證明設定存在，不代表真人登入通過。
-- **未能讀回**：本機 `gcloud` 需要帳號本人重新驗證，五項讀取都以退出碼 `1` 結束，所以本版的 IAM、IAP 與網域對應清單沒有直接讀回。沒有改用其他憑證。
+- **網域對應**：沒有直接讀回。hosted 流程沒有唯讀的網域對應讀取，`domain-mappings-dev.yml` 會改設定，所以沒有使用；本機 `gcloud` 需要帳號本人重新驗證，也沒有改用其他憑證。目前以 10.4 的版本標頭佐證 `ride` 與 `api` 由共享 dev 回應。
 - **匿名請求紀錄**：本次核對版本時，對私有的 `platform-admin-web` 送出過一次匿名請求，得到 `403`。原卡 2026-10-05 的規則要求驗收程式不得匿名呼叫私有網址，之後沒有再送。
 
 ### 10.6 短效登入流程的前置缺件
@@ -484,7 +489,7 @@ pnpm exec tsx tests/e2e/system-remediation/sr-live-entry-001/entry-receipt-recon
 | `authorized_environment_change` | 10.5 所列有來源的開放設定                                                                                             | `api` 網域切換與機關入口開啟的授權；IAP 啟用與具名人員；OAuth 回呼網址變更紀錄 |
 | `public_dns_tls_readback`       | `ride` 與 `api` 由共享 dev 回應，憑證有效                                                                             | 四個走訪入口、平台管理與營運都沒有共享 dev 的公開網域；`agency` 沒有 DNS       |
 | `legitimate_role_accounts`      | 三個測試帳號在四個入口走完密碼與驗證器流程：`tenant_viewer`（租戶、企業共用）、`agency_exporter`、`fleet_partner_ops` | 真人 Google 登入、IAP 員工登入、實體驗證器、§6.2 其餘角色與未授權帳號          |
-| `live_candidate_sha`            | API 與 6 個公開入口讀回 `a8a8440a`；走訪的六項服務前後版本與修訂一致                                                  | 走訪以外入口的實際登入；公開網域只有 `ride` 與 `api`                           |
+| `live_candidate_sha`            | 13 項部署服務都綁 `a8a8440a`；走訪的六項服務前後版本與修訂一致                                                        | 走訪以外入口的實際登入；公開網域只有 `ride` 與 `api`                           |
 
 - 走訪使用程式模擬的驗證器，不是實體手機。
 - 真人 Google 登入**未驗**，IAP 員工登入**未驗**。
@@ -499,7 +504,7 @@ pnpm exec tsx tests/e2e/system-remediation/sr-live-entry-001/entry-receipt-recon
 | 走訪一次、版本一致、清理       | 送出一次並通過；前後一致；三個成員已停用、驗證器已移除                                               | 10.3     |
 | 新收據核對                     | 退出碼 `0`，編號與雜湊已列出                                                                         | 10.3     |
 | 公開網域重查                   | 11 個網域已重查並標示歸屬                                                                            | 10.4     |
-| 開放設定、IAP、網域對應        | 有來源的已列出，缺件已標示；本版 IAM 與 IAP 補讀中                                                   | 10.5     |
+| 開放設定、IAP、網域對應        | 13 項設定與 IAP 已讀回；授權缺件已標示；網域對應未直接讀回，以公開網域佐證                           | 10.5     |
 | 短效登入流程                   | 缺 12 個變數、合用的部署版與其他角色授權，未執行                                                     | 10.6     |
 | 四鍵現況                       | 已並列；未登錄驗收鍵                                                                                 | 10.7     |
 | 真人 Google 登入、IAP 員工登入 | **未驗**，需要帳號本人的身分                                                                         | 10.7     |
