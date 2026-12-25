@@ -267,10 +267,11 @@ live execution and dispatch requirements.
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
 prints one JSON result on stdout.
 
-**It cannot run a call yet.** The real stage factories and call driver belong
-to `VOICE-E2E-COMPOSE-001`. Until they are added to `wiring` in `run.mjs`,
-every otherwise valid request is refused with `missing_stage`. The command line
-has no option for supplying substitutes.
+**It cannot run a call yet.** The `api_db`, `asterisk` and `worker` factories
+exist, but `wiring` in `run.mjs` is still empty. Filling it, the `provider`
+factory and the call driver belong to `VOICE-E2E-COMPOSE-001`. Until then every
+otherwise valid request is refused with `missing_stage`. The command line has no
+option for supplying substitutes.
 
 ```sh
 node tests/e2e/voice-audio/run.mjs \
@@ -294,7 +295,9 @@ controller and must never be copied from the request:
    `preflightHostedPlan`. Refuse any live run, a candidate mismatch, a missing
    stage or an invalid stage. Nothing has been acquired at this point.
 2. Acquire `api_db`, `asterisk`, `worker` and `provider` in that order. Each is a
-   `createPinnedResourceStage` run by `runLifecycle`.
+   `createPinnedResourceStage` run by `runLifecycle`. It compares every field that
+   is [due](./resource-pins.md#when-each-field-is-due) by then, so `provider`
+   compares all 19 before the first call.
 3. Call the driver once per smoke step, in plan order. The first failure stops
    the run. A `blocked` or `not_run` step does not.
 4. Release in reverse order in `finally`, then return the result.
@@ -310,13 +313,13 @@ card replaces that refusal with the real authorization check.
 only describes its stage. It must not start anything, because all four run
 before the first acquisition.
 
-| Part                              | Contract                                                                                                                                                                                                                                      |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Factory input                     | `{ runId, candidateSha, profile, approvedScope }`. The scope is a private copy.                                                                                                                                                               |
-| Factory output                    | `{ timeoutMs, acquireResource, observeResources, releaseResource }`. `timeoutMs` is a positive integer covering both acquisition and readback.                                                                                                |
-| `acquireResource(ctx)`            | Returns the resource. `ctx` has `cancelled()`, `now()` and `resources`, a `Map` of the stages already acquired. If it rejects, it must first undo its own partial work, because there is no resource to release.                              |
-| `observeResources(resource, ctx)` | Returns every pinned field, read back from what is deployed and never copied from `approvedScope`. Each stage is compared with the whole scope, so each readback must be complete.                                                            |
-| `releaseResource(resource, info)` | Called at most once per acquired resource, and must verify its own teardown. `info.lateArrival` is true when acquisition finished after its deadline or a cancellation. After `releaseMs` it counts as `release_failed` and cleanup moves on. |
+| Part                              | Contract                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Factory input                     | `{ runId, candidateSha, profile, approvedScope }`. The scope is a private copy.                                                                                                                                                                                                                            |
+| Factory output                    | `{ timeoutMs, acquireResource, observeResources, releaseResource }`. `timeoutMs` is a positive integer covering both acquisition and readback.                                                                                                                                                             |
+| `acquireResource(ctx)`            | Returns the resource. `ctx` has `cancelled()`, `now()` and `resources`, a `Map` of the stages already acquired. If it rejects, it must first undo its own partial work, because there is no resource to release.                                                                                           |
+| `observeResources(resource, ctx)` | Returns the pinned fields that can be read by now, from what is running and never copied from `approvedScope`. Leave out what cannot be read yet. A field that is due and absent, or that differs, stops the run. [`resource-readback.mjs`](./resource-readback.md) supplies this function for each stage. |
+| `releaseResource(resource, info)` | Called at most once per acquired resource, and must verify its own teardown. `info.lateArrival` is true when acquisition finished after its deadline or a cancellation. After `releaseMs` it counts as `release_failed` and cleanup moves on.                                                              |
 
 `runLifecycle` never abandons a pending acquisition, so `acquireResource` must
 bound its own waits and watch `ctx.cancelled()`. If it never settles, the run
@@ -327,8 +330,81 @@ keeps it alive.
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `api_db`   | [`withVoiceAudioDatabase`](../api-db/postgres-run.ts). It takes a callback, so acquisition resolves inside that callback, and release ends the callback and awaits the outer promise. Stop the API before that.          |
 | `asterisk` | [`startRuntime` / `stopRuntime`](../asterisk/runtime.mjs), which already check the build and pre-start readiness. Both resolve with a `status` on failure, so the factory must reject unless it is `ready` or `stopped`. |
-| `worker`   | The production Worker `main()`, given its API and ARI endpoints from `ctx.resources`.                                                                                                                                    |
+| `worker`   | [`createWorkerStageFactory`](./worker-stage.mjs) runs the production Worker `main()`. See [The `worker` stage](#the-worker-stage).                                                                                       |
 | `provider` | The provider session, with [`checkPreflightAndWorkerProfile`](../provider/worker-profile.ts) once live runs are authorized.                                                                                              |
+
+### The `worker` stage
+
+[`createWorkerStageFactory`](./worker-stage.mjs) starts one Worker process, waits
+until it can take calls and stops it. The injected functions only do the I/O.
+The stage owns the deadlines, the signals and the verdict.
+
+```js
+import { spawn } from "node:child_process";
+import { createWorkerStageFactory } from "./worker-stage.mjs";
+
+const worker = createWorkerStageFactory({
+  stasisApp: "media-spike",
+  ariUsername: "media-spike",
+  // Only what the Worker needs. `process.env` itself is refused.
+  env: {
+    PATH: process.env.PATH,
+    VOICE_MEDIA_PORT: "18091",
+    VOICE_PBX_CARRIER_ENDPOINT_NAME: "spike-endpoint",
+    VOICE_PBX_NEGOTIATED_FORMAT: "ulaw",
+  },
+  secrets: () => ({ ariPassword, internalKey }),
+  startWorker: ({ entry, cwd, env }) =>
+    spawn(process.execPath, [entry], { cwd, env, stdio: "ignore" }),
+  probeReady, // ({ api, ari, stasisApp, child, signal }) => { ariSubscribed, stasisApplication }
+  observeResources, // createResourceReadback(readers).worker
+});
+```
+
+| Option             | Contract                                                                                                                                                                                                                                                                                           |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env`              | Plain object, or a function that returns one. Without the two `VOICE_PBX_*` values above the Worker never connects to ARI. Variables the stage sets itself are refused (`reserved_env_key`).                                                                                                       |
+| `secrets`          | Synchronous. The ARI password and the internal key go into the Worker's environment and nowhere else.                                                                                                                                                                                              |
+| `startWorker`      | Returns the `ChildProcess`. It must run `entry`, the built `apps/voice-media-worker/dist/server.js`, or a wrapper that calls the same `main()`, such as [`worker-entry.mjs`](../asterisk/isolated/worker-entry.mjs) with its provider double. If it returns a promise, it must limit its own wait. |
+| `probeReady`       | Called every 50 ms until `ariSubscribed` is `true` and `stasisApplication` equals `stasisApp`. For example, read `pbx.ariConnected` from the Worker's `/status` and the name from ARI's `/applications/{app}`. An error means "not yet". A hanging probe is not repeated, so limit each request.   |
+| `stopWorker`       | Optional `(child, { signal, lateArrival })`. Sends that one signal. The default is `child.kill(signal)`.                                                                                                                                                                                           |
+| `observeResources` | As in the table above. The result is passed on unchanged, so a missing field stays missing. It must finish within `timeoutMs`.                                                                                                                                                                     |
+
+**Endpoints.** The API is `ctx.resources.get("api_db").api.baseUrl`, so
+`startApi` must return a handle with `baseUrl`, including the `/api` prefix. The
+Worker's token audience is that URL's origin. ARI is
+`ctx.resources.get("asterisk").ari`. A missing endpoint, or one with
+credentials, a query or a fragment, stops the run before a process exists.
+
+**Resource.** `{ pid, stasisApp, api: { baseUrl }, ari, waitedMs, isRunning() }`,
+frozen. The `provider` stage and the call driver get it from
+`ctx.resources.get("worker")` and `resources.get("worker")`. It holds neither
+the process handle nor the environment.
+
+| Time limit            |  Default | Reason                                                                                                                                              |
+| --------------------- | -------: | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeoutMs`           | `25_000` | The [budget below](#180-s-migration-timeout-vs-runmjs-acquirems).                                                                                   |
+| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                                      |
+| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits.                |
+| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                                     |
+| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the current `releaseMs` of 25 s and the recommended 35 s. Keep it below both. |
+
+Release succeeds only if the Worker was still running, got `SIGTERM` and exited
+with code 0. The Worker also exits with 0 when its own drain ran out of time, so
+that shows only in its log. Every error is a `WorkerStageError` with a fixed code
+and reason:
+
+| Code                      | Reasons                                                                                                                                  |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker_endpoint_failed`  | `api_endpoint_missing`, `api_endpoint_invalid`, `ari_endpoint_missing`, `ari_endpoint_invalid`                                           |
+| `worker_env_failed`       | `env_failed`, `invalid_env`, `reserved_env_key`                                                                                          |
+| `worker_secrets_failed`   | `secrets_failed`, `invalid_secrets`                                                                                                      |
+| `worker_start_failed`     | `start_threw`, `invalid_handle`, `spawn_failed`, `exited_during_startup`, `ready_timeout`, `ready_probe_failed`. The process is gone.    |
+| `worker_cancelled`        | `cancelled`. The process is gone.                                                                                                        |
+| `worker_cleanup_failed`   | `cleanup_unconfirmed`: startup failed, and the process did not end after `SIGKILL` either.                                               |
+| `worker_readback_failed`  | `readback_failed`, `no_observation`, `readback_exited`, `readback_cancelled`, `readback_expired`                                         |
+| `worker_stop_failed`      | `stop_unconfirmed`, `forced_kill`, `exited_before_release`, `signal_exit`, `nonzero_exit`. The harness reports each as `release_failed`. |
+| `worker_unknown_resource` | `unknown_resource`                                                                                                                       |
 
 ### Call driver
 
@@ -380,6 +456,296 @@ and provider errors can contain credentials or caller data. Stage factories and
 the driver must keep their own controlled diagnostics.
 
 ## Offline verification
+
+### Readback and staged comparison (`VOICE-E2E-COMPOSE-001-DEV-25`)
+
+Each pinned field is compared from the first stage that can read it, and all 19 are
+compared before a call. The rule is in
+[`resource-pins.md`](./resource-pins.md#when-each-field-is-due). The source of each
+field, the results and what is still missing are in
+[`resource-readback.md`](./resource-readback.md#verification).
+
+### `worker` stage factory (`VOICE-E2E-COMPOSE-001-DEV-24`)
+
+The base was `origin/dev` at `83db0860580ae1c937caebb55ac47373b1af1e49`, which
+includes `b6099bd16994ad03574ced200eb0832e48697bf6` (`DEV-23`). No branch or pull
+request had a `worker-stage.mjs`. `run.mjs`, `provider/`, `api-db/`, `asterisk/`
+and the workflows are unchanged.
+
+[`worker-stage.test.mjs`](./worker-stage.test.mjs) runs `runHarness` with the real
+`api_db` and `asterisk` factories on one manual clock. The Worker is a process
+double, except in one test that stops real Node child processes.
+
+Node v22.23.2 on the development VM, offline:
+
+| Check                                                      | Expected | Executed | Passed | Failed | Skipped | Exit |
+| ---------------------------------------------------------- | -------: | -------: | -----: | -----: | ------: | ---: |
+| `compose/worker-stage.test.mjs`, before the module existed |       31 |        0 |      0 | 1 file |       0 |    1 |
+| `compose/worker-stage.test.mjs`                            |       31 |       31 |     31 |      0 |       0 |    0 |
+| `compose/*.test.mjs` (1,197 existing + 31 new)             |    1,228 |    1,228 |  1,228 |      0 |       0 |    0 |
+| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}`  |       99 |       99 |     99 |      0 |       0 |    0 |
+
+```sh
+d=tests/e2e/voice-audio
+timeout 60s node --test "$d/compose/worker-stage.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+Each of 65 single faults put into a copy of `worker-stage.mjs` made the suite
+fail or hang, and the unchanged copy passed. The first round let three through:
+filling the readback from `approvedScope`, a handle without `kill`, and an await
+that turns ENOENT into an uncaught error. The tests now cover them.
+
+The stage also ran the real built Worker on the VM, against a loopback stand-in
+for ARI and no API. This is a local probe and is not part of the suite:
+
+| Case                                  | Result                                                        | Exit      |
+| ------------------------------------- | ------------------------------------------------------------- | --------- |
+| Normal start and stop                 | Ready after 644 ms, `released` after 18 ms                    | 0         |
+| `SIGKILL` from outside during the run | `worker_stop_failed` / `exited_before_release`                | `SIGKILL` |
+| Process frozen with `SIGSTOP`         | `worker_stop_failed` / `forced_kill` after the 1.5 s set here | `SIGKILL` |
+| ARI refuses the subscription          | `worker_start_failed` / `ready_timeout`                       | 0         |
+| No carrier endpoint configured        | `worker_start_failed` / `ready_timeout`                       | 0         |
+| Port already in use                   | `worker_start_failed` / `exited_during_startup`               | 1         |
+
+No process was left behind, and the Worker's logs held neither credential.
+
+| Acceptance                                             | Source                                           | Tests                                                                                                                                                                          | Not verified here                   |
+| ------------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- |
+| Synchronous, starts nothing                            | `createWorkerStageFactory`                       | Construction, option and input checks                                                                                                                                          |                                     |
+| Endpoints only from `ctx.resources`                    | `endpointsFrom`, `STAGE_ENV_KEYS`                | Missing and unsafe API and ARI endpoints, nine reserved variables: no start                                                                                                    | Real API and PBX                    |
+| Alive, subscribed and registered before handover       | `untilReady`, `waitFor`                          | Seven incomplete answers, readiness from a dead Worker                                                                                                                         | Real Asterisk                       |
+| Cleaned up before a refusal                            | `acquireResource`, `terminate`                   | Exit, timeout, hanging and failing probe, cancellation, unstoppable process                                                                                                    |                                     |
+| `SIGTERM` first, `SIGKILL` only after the grace period | `terminate`                                      | Double: exactly 20,000 ms apart, a 15.5 s drain is not killed. Real child processes                                                                                            | Drain with active calls             |
+| Forced or non-zero end is `release_failed`             | `stopAndJudge`                                   | Forced, non-zero, signalled, early and unconfirmed ends                                                                                                                        |                                     |
+| Released once, late resources too                      | `releasePromise`                                 | Three releases send one `SIGTERM`. `late_released` and `late_release_failed`                                                                                                   |                                     |
+| Drift refused, nothing copied from the scope           | `observeResources`, existing `resource-pins.mjs` | All 19 pinned fields, each drifted, and each missing once it is due                                                                                                            | Real readback sources               |
+| No credentials in errors or reports                    | `WorkerStageError`, resource fields              | Result, report and resource searched for the ARI password, internal key, provider key, token and database URL after the passing run and each refusal, drift and failed release | Logs, which belong to `startWorker` |
+| Formal `runHarness` with real earlier stages           | `makeRun` in the test                            | The results above, before and after                                                                                                                                            | Hosted run                          |
+| `run.mjs` unchanged                                    | None                                             | The command line still exits 2 with `missing_stage`                                                                                                                            |                                     |
+| Independent review, CI and merge                       | Pull request to `dev`                            |                                                                                                                                                                                | Pending `Claude2`, CI and merge     |
+
+Pull request CI does not run `compose/*.test.mjs` yet. These offline results
+count toward neither hosted nor live acceptance. `VOICE-E2E-COMPOSE-001` keeps
+the `provider` stage, the call driver, the wiring in `run.mjs`, the real readback
+sources, the hosted run and its five acceptance keys.
+
+### `api_db` and `asterisk` stage factories (`VOICE-E2E-COMPOSE-001-DEV-23`)
+
+The starting `origin/dev` was `77a083fe93e312db5f02518e9098bd860a9a7789`,
+including both `b1e557e6325879c4837eafc663b1f54aa018f9c2` (`DEV-22`) and
+`7cee5ce5fc81bc3aaabd400e916ddab3374328b9` (`ASTERISK`). Neither
+`api-db-stage.mjs` nor `asterisk-stage.mjs` existed in `compose/` or open PRs.
+`VOICE-E2E-CI-001-DEV-23` (PR #4517) was still open during this round and was
+not touched. `run.mjs`, `api-db/`, `asterisk/`, `ci/`, and `.github/workflows/`
+are unchanged.
+
+#### Usage in `runHarness` / `run.mjs`
+
+```js
+import { createApiDbStageFactory } from "./api-db-stage.mjs";
+import { createAsteriskStageFactory } from "./asterisk-stage.mjs";
+
+const stageFactories = {
+  api_db: createApiDbStageFactory({
+    env, // required: process.env, plain object, or ({ runId, candidateSha, profile }) => env
+    withDatabase, // api-db/postgres-run.ts withVoiceAudioDatabase
+    startApi, // ({ runId, candidateSha, profile, dbRunId, database, connectionString, schema, ctx }) => apiHandle with baseUrl
+    stopApi, // (apiHandle, { lateArrival }) => void | Promise<void>
+    observeResources, // createResourceReadback(readers).api_db (migrationSha256 is overridden from dbRun.schema)
+    timeoutMs: 180_000, // optional; defaults to DEFAULT_API_DB_TIMEOUT_MS
+  }),
+  asterisk: createAsteriskStageFactory({
+    build, // plain object or ({ runId, candidateSha, profile, runNamespaceHash, resources }) => buildAttestation
+    driver, // driver object or factory returning { spawn, probePreStart, now?, sleep?, pollIntervalMs?, stopGraceMs? }
+    ari, // required: credential-free { httpBaseUrl, wsBaseUrl } or ({ runId, candidateSha, profile, runNamespaceHash, resources }) => ({ httpBaseUrl, wsBaseUrl })
+    observeResources, // createResourceReadback(readers).asterisk (never copied from approvedScope)
+    timeoutMs: 40_000, // optional; defaults to DEFAULT_ASTERISK_TIMEOUT_MS (matches asterisk/isolated/run.mjs)
+    readyTimeoutMs, // optional; defaults to timeoutMs
+    stopTimeoutMs, // optional; passed through to runtime.startRuntime
+    // runtime defaults to { startRuntime, cancelRuntime, stopRuntime } from ../asterisk/runtime.mjs
+  }),
+  // worker: see "The `worker` stage". provider remains VOICE-E2E-COMPOSE-001 work.
+};
+```
+
+Both `create*StageFactory` and the returned factory are synchronous and start
+nothing when called. Neither retains `approvedScope` in closures: `api_db`
+always supplies `migrationSha256` from `dbRun.schema.migrationSha256` (so a
+spoofed readback cannot mask a missing or drifted schema), and `asterisk`
+retains only the validated `runNamespaceHash`. Errors thrown to `runLifecycle`
+are sanitized `ApiDbStageError` / `AsteriskStageError` instances with fixed
+codes and safe slug reasons only (never raw DB URLs, credentials, or tokens).
+`api_db` requires `env` explicitly (accepting `process.env` directly or via a
+factory function, plain objects, and `Object.create(null)`, copying it into a
+fresh object without mutating `process.env`), because the real
+`withVoiceAudioDatabase` requires `VOICE_AUDIO_HOSTED_PG=1` and
+`VOICE_AUDIO_PG_CONTROL_URL` and an empty default would always fail. `api_db`
+does not expose `connectionString` on the handed-out resource object; only
+`startApi` receives it. On release, `api_db` always stops the API first, ends
+the `withDatabase` callback, and awaits the outer promise before reporting
+success. `asterisk` rejects unless `startRuntime` resolves with
+`status === "ready"`, rejects with
+`AsteriskStageError("asterisk_cleanup_failed", "cleanup_unconfirmed")` if a
+non-`ready` start result carries `cleanupConfirmed === false` (preserving the
+original failure reason when cleanup is confirmed), and reports `release_failed`
+unless `stopRuntime` resolves with `status === "stopped"`. `asterisk` also
+validates and attaches a frozen, credential-free
+`ari: { httpBaseUrl, wsBaseUrl }` object (rejecting extra keys, URL userinfo,
+queries, fragments, or mismatched protocols) onto its handed-out resource so the
+`worker` stage can read API (`ctx.resources.get("api_db").api`) and ARI
+(`ctx.resources.get("asterisk").ari`) endpoints from `ctx.resources`.
+
+`startApi` and `stopApi` must enforce their own internal time limits, and
+`startApi` must observe `ctx.cancelled()`. Because `runLifecycle` never abandons
+a pending acquisition, a `startApi` call that never settles prevents the run from
+returning a JSON report. Because `api_db` waits for `stopApi` before ending the
+`withDatabase` callback, a `stopApi` call that never settles hits `releaseMs`
+without ending the callback and leaves the per-run database behind; `stopApi`
+should bound graceful shutdown plus `SIGKILL` escalation well below `releaseMs`
+to leave time for `DROP DATABASE`.
+
+#### Loading `api-db/postgres-run.ts` from `run.mjs` (Node v22.23.2 probes)
+
+| Loader tried                                                                                                                      | Result on `77a083fe9`                                                                                                                                                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plain `node -e 'import("./tests/e2e/voice-audio/api-db/postgres-run.ts")'`                                                        | Failed: `ERR_UNSUPPORTED_DIR_IMPORT` on `apps/api/src/common/db`                                                                                                                                                                       |
+| `node --experimental-strip-types`                                                                                                 | Failed: same `ERR_UNSUPPORTED_DIR_IMPORT` on `apps/api/src/common/db`                                                                                                                                                                  |
+| Global `tsx` with `TSX_TSCONFIG_PATH=apps/api/tsconfig.json`                                                                      | Loaded `postgres-run.ts` as `{ default }`, but broke `asterisk/readiness.mjs`: `SyntaxError: The requested module '../../../../infra/gcp/voice-pbx/lib/constants.ts' does not provide an export named 'ASTERISK_PILOT_CUSTOM_MODULES'` |
+| Plain `node` + scoped `createRequire(resolve("apps/api/package.json"))("tsx/cjs/api").require(...)` (without `TSX_TSCONFIG_PATH`) | Failed in esbuild: `apps/api/src/common/db/database.service.ts:55:14: ERROR: Parameter decorators only work when experimental decorators are enabled`                                                                                  |
+| **Plain `node` + scoped `tsx/cjs/api` + `TSX_TSCONFIG_PATH=apps/api/tsconfig.json`**                                              | **Passed**: returned `['hostedControlUrl', 'withVoiceAudioDatabase']` (both `function`) and loaded `asterisk/readiness.mjs` (`checkBuild`, `checkPreStart`) in the same plain Node process                                             |
+
+When `VOICE-E2E-COMPOSE-001` wires `run.mjs`, run `run.mjs` on plain `node`
+with `TSX_TSCONFIG_PATH=apps/api/tsconfig.json` and load `postgres-run.ts`
+through the scoped `tsx/cjs/api` `require` (matching
+[`asterisk/isolated/run.mjs`](../asterisk/isolated/run.mjs#L37-L45) and
+[`asterisk/isolated/run-isolated.sh`](../asterisk/isolated/run-isolated.sh#L94)).
+Ensure `apps/api/node_modules` has intact `tsx`, `@nestjs/common`, and `pg`
+installs (in this worktree `node_modules/.bin/tsx` had a dangling symlink to
+another worktree, so the probe used the intact pnpm store paths via
+`NODE_PATH` without running `pnpm install`).
+
+#### `180 s` migration timeout vs. `run.mjs` `acquireMs`
+
+`api-db/postgres-run.ts:54` allows up to `180_000 ms` for `db-apply.sh` alone,
+while `run.mjs:28` sets `acquireMs: 180_000` for all four stages combined.
+Two manual-scheduler tests in [`api-db-stage.test.mjs`](./api-db-stage.test.mjs)
+confirm the collision:
+
+- A migration taking `180_000 ms` hits `stage_deadline_elapsed` on `api_db` and
+  cleans up the late arrival once (`late_released`).
+- A `170_000 ms` migration leaves only `10_000 ms` for `asterisk` (even with
+  `timeoutMs: 15_000`), timing out `asterisk` and unwinding `api_db`.
+
+Recommended `run.mjs` budget (not edited by this card) staying within
+`EXECUTION_ENVELOPE.taskTimeoutSeconds = 900`:
+
+- `acquireMs: 280_000`:
+  - `api_db: 200_000` (`180_000 ms` `db-apply.sh` ceiling in
+    `api-db/postgres-run.ts:54` + `20_000 ms` API startup)
+  - `asterisk: 40_000` (matches `readyTimeoutMs: 40_000` in
+    `asterisk/isolated/run.mjs:579` and `DEFAULT_ASTERISK_TIMEOUT_MS`)
+  - `worker: 25_000` (matches `20_000 ms` ARI subscribe + `5_000 ms` Stasis
+    application wait in `asterisk/isolated/run.mjs:629,640`)
+  - `provider: 15_000`
+- `callMs: 45_000` (10 × 45 s = 450 s)
+- `drainMs: 10_000`
+- `releaseMs: 35_000` (4 × 35 s = 140 s; covers `stopApi` `10_000 ms` grace in
+  `asterisk/isolated/run.mjs:114` + single `DROP DATABASE` `20_000 ms`
+  `statement_timeout` in `api-db/postgres-run.ts:130` + `5_000 ms` headroom for
+  `onModuleDestroy`/OID checks, and exceeds `stopTimeoutMs: 15_000` in
+  `asterisk/isolated/run.mjs:580`)
+- Worst case: `280 + 450 + 10 + 140 = 880 s <= 900 s`.
+- Note: if `VOICE-E2E-COMPOSE-001` requires both full `60_000 ms` API startup
+  (`asterisk/isolated/run.mjs:261`) and `60_000 ms` per call (worst-case sum
+  `1,070 s`), it must tune individual ceilings from hosted measurements or
+  expand `EXECUTION_ENVELOPE`.
+
+#### `migrationSha256` algorithm evidence
+
+`api-db/postgres-run.ts:107` computes:
+
+```ts
+migrationSha256: sha256(JSON.stringify(rows));
+```
+
+over `SELECT version, file_name, checksum FROM admin.schema_migrations ORDER BY version`
+(compact JSON in query column order, no trailing newline).
+`evidence/format.mjs:206` validates `migrationSha256` only as a 64-hex `hash`,
+whereas `manifestSha256(rows)` (`evidence/format.mjs:194`) uses sorted object
+keys plus a trailing `\n`. For `[{ version: "V1", file_name: "V1__init.sql", checksum: "a".repeat(64) }]`,
+the two algorithms differ:
+
+- `sha256(JSON.stringify(rows))`: `72be75a6318f04513528d2113c7fc76c7caf056d257c25930a9a60d1a55a8448`
+- `manifestSha256(rows)`: `31690ae11c954ae0546aef17fe82cd68153290589e09b6f7934a6e08ed2abe68`
+
+Neither side was modified. `VOICE-E2E-COMPOSE-001` must freeze
+`approvedScope.migrationSha256` using `postgres-run.ts`'s
+`sha256(JSON.stringify(rows))` algorithm (matching `voice-audio-d1.json`).
+
+#### Offline verification results (`VOICE-E2E-COMPOSE-001-DEV-23`)
+
+Node v22.23.2, offline (both test files guard `globalThis.fetch` and
+`Socket.prototype.connect` and assert zero calls). Pull request CI does not run
+`compose/*.test.mjs` yet; `Claude2` should re-run these commands during
+independent review.
+
+```sh
+d=tests/e2e/voice-audio
+timeout 15s node --check "$d/compose/api-db-stage.mjs" "$d/compose/api-db-stage.test.mjs" "$d/compose/asterisk-stage.mjs" "$d/compose/asterisk-stage.test.mjs"
+timeout 60s node --test "$d/compose/api-db-stage.test.mjs"
+timeout 60s node --test "$d/compose/asterisk-stage.test.mjs"
+timeout 100s node --test "$d"/compose/*.test.mjs
+timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,discovery,discovery-paths}.test.mjs
+```
+
+| Suite                                                     | Expected | Executed | Passed | Failed | Skipped | Cancelled | Exit |
+| --------------------------------------------------------- | -------: | -------: | -----: | -----: | ------: | --------: | ---: |
+| `compose/api-db-stage.test.mjs`                           |       22 |       22 |     22 |      0 |       0 |         0 |    0 |
+| `compose/asterisk-stage.test.mjs`                         |       19 |       19 |     19 |      0 |       0 |         0 |    0 |
+| `compose/*.test.mjs` (1,156 existing + 41 new)            |    1,197 |    1,197 |  1,197 |      0 |       0 |         0 |    0 |
+| `case-map` + `ci/{hosted-plan,discovery,discovery-paths}` |       85 |       85 |     85 |      0 |       0 |         0 |    0 |
+
+#### Review remediation for `6f64add8c` (PR #4519, `Claude2`)
+
+| Finding / recommendation                                                           | Source location & fix                                                                                                        | Prior `6f64add8c` → fixed result                                                                                                                                                                                                                            | Verification command / status                                                                             | Limits / remaining work               |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Mandatory #1: Canonical consistency CI failure (missing workflow path)             | `compose/README.md` handback item 3 (removed nonexistent full workflow path)                                                 | `check_canonical_consistency.py` exit 1 (1 finding) → exit 0 (0 findings)                                                                                                                                                                                   | `python3 tools/ci/git/check_canonical_consistency.py --ci --base origin/dev --head HEAD`                  | None                                  |
+| Mandatory #2: Unconfirmed Asterisk cleanup hidden behind start reason              | `compose/asterisk-stage.mjs` (`startResult?.status !== "ready"` checks `cancel_timeout` and `cleanupConfirmed === false`)    | Unkillable `ready_timeout`/`pre_start_rejected`/`pre_start_probe_error` returned `asterisk_start_failed` → returns `asterisk_cleanup_failed / cleanup_unconfirmed`; killable controls keep original reason                                                  | `compose/asterisk-stage.test.mjs` via `runHarness` (`19/19` pass)                                         | Real OS process test in parent card   |
+| Mandatory #3: `asterisk` resource missing credential-free ARI endpoints            | `compose/asterisk-stage.mjs` (`ari` option, `normalizeAriEndpoints`, `resource.ari`) & `compose/README.md`                   | Resource had no ARI endpoints → frozen `{ httpBaseUrl, wsBaseUrl }` validated credential-free (rejects extra keys, userinfo, query/hash, bad scheme); `worker` reads `ctx.resources.get("asterisk").ari`                                                    | `compose/asterisk-stage.test.mjs` static/factory/negative tests via `runHarness` (`19/19` pass)           | Real ARI server wiring in parent card |
+| Mandatory #4: `process.env` rejected as `env` & README called `env` optional       | `compose/api-db-stage.mjs` (`isEnvObject`, required `env`) & `compose/README.md`                                             | Direct `process.env` threw `TypeError` and `() => process.env` gave `invalid_env` → both accepted and shallow-copied without mutating `process.env`; missing/array/null rejected                                                                            | `compose/api-db-stage.test.mjs` direct/`() => process.env`/negative tests via `runHarness` (`22/22` pass) | Real PostgreSQL env in hosted CI      |
+| Mandatory #5: Two cleanup guards lacked failing tests                              | `compose/asterisk-stage.test.mjs` (`as_stopped_post_ready`) & `compose/api-db-stage.test.mjs` (`db_cancel_stop_fail_hidden`) | Both mutations survived on `6f64add8c` → both caught (`exit=1`) by dedicated tests (post-ready cancel non-`stopped`/throw; cancel during `startApi` with `stopApi` failure)                                                                                 | `.local/voice-compose-dev23-review-claude2-6f64add8c/one.sh` (`2/2` caught)                               | None                                  |
+| Rec #1: 9 other previously surviving guards                                        | `compose/asterisk-stage.test.mjs` (7 guards) & `compose/api-db-stage.test.mjs` (2 guards)                                    | All 9 survived on `6f64add8c` → all 9 caught (`exit=1`) covering pre-cancel, cancel-before-spawn, `stopGraceMs`/`readyTimeoutMs` forwarding, invalid driver, start/cancel throw, callback-not-invoked, invalid `dbRun`                                      | `.local/voice-compose-dev23-review-claude2-6f64add8c/one.sh` (`9/9` caught)                               | None                                  |
+| Rec #2: `startApi`/`stopApi` self-bounding requirement undocumented                | `compose/README.md` ("Usage in `runHarness` / `run.mjs`")                                                                    | Undocumented → explicitly documents internal deadlines, `ctx.cancelled()`, and `DROP DATABASE` headroom below `releaseMs`                                                                                                                                   | Documentation update                                                                                      | Parent card implements real hooks     |
+| Rec #3: Timeout budget (`asterisk: 25_000`, `releaseMs: 20_000`) under-provisioned | `compose/asterisk-stage.mjs` (`DEFAULT_ASTERISK_TIMEOUT_MS = 40_000`) & `compose/README.md` budget table                     | Below `asterisk/isolated/run.mjs` (`40_000`) and single `DROP` (`20_000`) → `acquireMs: 280_000` (`api_db: 200_000`, `asterisk: 40_000`, `worker: 25_000`, `provider: 15_000`), `callMs: 45_000`, `drainMs: 10_000`, `releaseMs: 35_000` (`880 s <= 900 s`) | Code-cited against `postgres-run.ts:54,130` & `isolated/run.mjs:114,579,580,629,640`                      | Parent card tunes from hosted timings |
+
+| Acceptance                                                              | Source & verification                                                                                                                                                                                         | Status / remaining work                 |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| Synchronous factories start nothing                                     | `createApiDbStageFactory`, `createAsteriskStageFactory` tests verify 0 callback invocations & sync option validation                                                                                          | Offline pass                            |
+| Formal `runHarness` wiring with real `api_db` + `asterisk`              | Both suites run formal `runHarness` with real `api-db-stage.mjs`, real `asterisk-stage.mjs`, and real `asterisk/runtime.mjs`; only `worker`, `provider`, `driveCall`, and low-level I/O doubles are synthetic | Offline pass                            |
+| `api_db` stops API before ending DB callback & awaiting outer promise   | Event-order assertions in happy path, `stopApi` failure, DB cleanup failure, and double-release tests                                                                                                         | Offline pass                            |
+| DB cleanup failure fails run and is never `released`                    | Direct cleanup failure and reverse-unwind cleanup failure tests assert `release_failed`                                                                                                                       | Offline pass                            |
+| `asterisk` rejects non-`ready` start and fails release on non-`stopped` | Real `build_rejected`, `pre_start_rejected`, `process_exited_before_ready`, `ready_timeout`, `process_authorization_mismatch`, `stop_timeout`, and injected non-`stopped` tests                               | Offline pass                            |
+| Duplicate `runNamespaceHash` rejected in same process                   | Negative test runs two `runHarness` calls with the same hash; run 2 rejects `namespace_already_used` with 0 `spawn` calls and unwinds `api_db`                                                                | Offline pass                            |
+| Cancel/timeout cleanup and single release                               | Pre-cancel, mid-migration cancel, mid-`startApi` cancel, `cancel_timeout`, post-ready cancel, 180 s/170 s+15 s timeouts, late arrival cleanup, and double `releaseResource` tests                             | Offline pass                            |
+| Complete readback, never copied from `approvedScope`                    | Missing/drifted `dbRun.schema.migrationSha256` (even when spoofed) and single-field omission of all 19 pinned fields, each refused where it is due + cross-run namespace                                      | Offline pass                            |
+| No DB URL/credentials in error output                                   | Redaction assertions across `result`, `formatReport(result)`, and `util.inspect(result, { depth: 8 })`                                                                                                        | Offline pass                            |
+| `run.mjs` wiring unchanged                                              | Child-process CLI test still exits 2 with `status: "blocked"`, `firstFailure.reason: "missing_stage"`                                                                                                         | Offline pass                            |
+| Independent review, CI, `dev` merge                                     | Draft PR targeting `dev`                                                                                                                                                                                      | Pending `Claude2` review, CI, and merge |
+
+#### Handback to `VOICE-E2E-COMPOSE-001`
+
+These offline results grant zero hosted or live acceptance credit.
+`VOICE-E2E-COMPOSE-001` still owns:
+
+1. The readers for [`resource-readback.mjs`](./resource-readback.md), which
+   `DEV-25` delivered, and the
+   [sources that do not exist yet](./resource-readback.md#handback-to-voice-e2e-compose-001).
+2. Real `provider` stage factory and `driveCall`. `DEV-24` delivered `worker`.
+3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
+   budget above) and the dedicated hosted voice-audio E2E workflow.
+4. Hosted execution and external acceptance.
 
 ### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
 

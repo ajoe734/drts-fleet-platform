@@ -209,6 +209,29 @@ export interface AccessReviewCampaignRecord {
   updatedAt: string;
 }
 
+/** Why a review item cannot be removed or reduced right now. */
+export type AccessReviewRemediationBlockReason =
+  /** The item was already removed or reduced. */
+  | "already_remediated"
+  /** The role is set in the deployment environment and returns at sign-in. */
+  | "environment_managed"
+  /** The account's role is no longer the one that was put up for review. */
+  | "role_changed"
+  /** The reviewed role has already ended. */
+  | "role_ended"
+  /** The item covers a membership without a role. */
+  | "no_role_binding"
+  /** No role of the same realm has strictly fewer permissions. */
+  | "no_lower_role";
+
+/** What a reviewer can do with an item. Worked out on read, never stored. */
+export interface AccessReviewItemRemediation {
+  removeBlockedReason: AccessReviewRemediationBlockReason | null;
+  /** Roles with strictly fewer permissions; empty when reduce is blocked. */
+  reducibleRoleCodes: string[];
+  reduceBlockedReason: AccessReviewRemediationBlockReason | null;
+}
+
 export interface AccessReviewItemRecord {
   reviewId: string;
   campaignId: string;
@@ -227,6 +250,7 @@ export interface AccessReviewItemRecord {
   version: number;
   createdAt: string;
   updatedAt: string;
+  remediation?: AccessReviewItemRemediation;
 }
 
 export interface AccessReviewEvidenceRecord {
@@ -258,9 +282,24 @@ export interface CreateAccessReviewCampaignCommand {
 export interface IamAccessReviewDecisionCommand {
   reviewId: string;
   decision: "certify" | "reduce" | "remove" | "revoke" | "defer";
+  /** Required for "reduce": one of the item's `reducibleRoleCodes`. */
   reducedRoleCode?: string | null;
   mutation: IamMutationMetadata;
 }
+
+/** Refusals of a review decision, besides IAM_LAST_ADMIN_PROTECTION. */
+export const ACCESS_REVIEW_DECISION_ERROR_CODES = [
+  "ACCESS_REVIEW_DECISION_INVALID",
+  "ACCESS_REVIEW_REDUCED_ROLE_REQUIRED",
+  "ACCESS_REVIEW_REDUCED_ROLE_NOT_ALLOWED",
+  "ACCESS_REVIEW_ALREADY_REMEDIATED",
+  "ACCESS_REVIEW_ROLE_CHANGED",
+  "ACCESS_REVIEW_ENVIRONMENT_MANAGED",
+  "ACCESS_REVIEW_TENANT_AUTHORITY_UNAVAILABLE",
+] as const;
+
+export type AccessReviewDecisionErrorCode =
+  (typeof ACCESS_REVIEW_DECISION_ERROR_CODES)[number];
 
 export interface IamBreakGlassActivationCommand {
   requestId: string;

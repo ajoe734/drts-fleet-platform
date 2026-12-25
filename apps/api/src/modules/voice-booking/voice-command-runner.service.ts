@@ -35,8 +35,104 @@ import {
 import type { VoiceQueryExecutor } from "./voice-booking.repository";
 import {
   readFinalizedCallRecording,
+  readVerifiedConfirmationCheckpoint,
   readVoiceRecordingContext,
 } from "./voice-recording-context";
+
+/**
+ * Feature-owned wait limits for a `request_dispatch` work item waiting on call
+ * recording evidence before failing into the existing ops repair flow.
+ *
+ * These limits are independent of PBX call-authority token TTL
+ * (`VOICE_PBX_CALL_AUTHORITY_TTL_SECONDS`, which only bounds presenting an
+ * unused admission token) and ASR stream duration limits (`maxDurationMs` in
+ * `provider-composition.ts`), neither of which defines call lifetime:
+ * - `DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS` (5 min): maximum
+ *   post-call wait measured from call end or `finalize_recording` creation.
+ * - `DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS` (60 min): total safety cap
+ *   measured from `request_dispatch` work item creation (or last ops repair),
+ *   preventing unbounded waiting if a call never closes.
+ */
+export const DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS = 300_000;
+export const DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS = 3_600_000;
+export const VOICE_DISPATCH_RECORDING_WAIT_POLL_DELAY_SECONDS = 5;
+export const VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX =
+  "VOICE_DISPATCH_WAITING_FOR_RECORDING";
+export const VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX =
+  "VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT";
+export const VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX =
+  "VOICE_DISPATCH_RECORDING_FINALIZE_FAILED";
+
+function resolvePositiveWaitMs(
+  overrideMs: number | undefined,
+  fallbackMs: number,
+): number {
+  if (
+    typeof overrideMs === "number" &&
+    Number.isFinite(overrideMs) &&
+    overrideMs > 0
+  ) {
+    return Math.floor(overrideMs);
+  }
+  return fallbackMs;
+}
+
+function readRecordingOnlyComplianceBlock(error: unknown): {
+  message: string;
+  orderId?: string;
+} | null {
+  if (
+    !(error instanceof ApiRequestError) ||
+    error.code !== "DISPATCH_COMPLIANCE_BLOCKED"
+  ) {
+    return null;
+  }
+  const response = error.getResponse();
+  const envelope =
+    response && typeof response === "object"
+      ? (
+          response as {
+            error?: {
+              code?: unknown;
+              message?: unknown;
+              details?: Record<string, unknown>;
+            };
+          }
+        ).error
+      : undefined;
+  const details = envelope?.details;
+  const gateTypes = details?.gateTypes;
+  if (
+    !Array.isArray(gateTypes) ||
+    gateTypes.length === 0 ||
+    !gateTypes.every((gateType) => gateType === "recording")
+  ) {
+    return null;
+  }
+  const message =
+    typeof envelope?.message === "string" && envelope.message.trim().length > 0
+      ? envelope.message.trim()
+      : "Order cannot dispatch until recording compliance gate is cleared.";
+  const orderId =
+    typeof details?.orderId === "string" && details.orderId.trim().length > 0
+      ? details.orderId.trim()
+      : undefined;
+  return orderId ? { message, orderId } : { message };
+}
+
+function nextOrderAggregateVersion(
+  rawVersion: number | string | null | undefined,
+  recordVersion: unknown,
+): number {
+  const candidate = rawVersion ?? recordVersion;
+  const currentVersion =
+    typeof candidate === "number" || typeof candidate === "string"
+      ? Number(candidate)
+      : 1;
+  return Number.isFinite(currentVersion) && currentVersion > 0
+    ? Math.trunc(currentVersion) + 1
+    : 2;
+}
 
 export class LeaseFencedError extends Error {
   constructor(
@@ -56,6 +152,7 @@ export interface VoiceWorkItemRecord {
   payloadRef?: string | null;
   leaseEpoch: number;
   attempt: number;
+  createdAt?: string | null;
 }
 
 export interface VoiceWorkExecutionResult {
@@ -66,6 +163,7 @@ export interface VoiceWorkExecutionResult {
   result?: unknown;
   error?: string;
   fenced?: boolean;
+  deferred?: boolean;
 }
 
 export type CustomWorkItemHandler = (
@@ -753,44 +851,56 @@ export class VoiceCommandRunnerService
         const order = (
           typeof rawOrder === "string" ? JSON.parse(rawOrder) : (rawOrder ?? {})
         ) as Partial<OwnedOrderRecord> & { recordingEvidenceRef?: string };
+        const canWakeDispatch =
+          order.status !== "cancelled" && order.status !== "completed";
         const complianceFlags = boundRecordingFlags(order.complianceFlags);
-        if (
+        const alreadyBound =
           order.recordingId === recordingId &&
           order.recordingEvidenceRef === manifestEvidenceRef &&
           order.status !== "recording_pending" &&
-          isDeepStrictEqual(order.complianceFlags, complianceFlags)
-        )
-          continue;
+          isDeepStrictEqual(order.complianceFlags, complianceFlags);
+        if (!alreadyBound) {
+          const nextVersion = nextOrderAggregateVersion(
+            orderRow.rows[0].aggregate_version,
+            order.aggregateVersion,
+          );
 
-        const rawVersion =
-          orderRow.rows[0].aggregate_version ?? order.aggregateVersion;
-        const currentVersion =
-          typeof rawVersion === "number" || typeof rawVersion === "string"
-            ? Number(rawVersion)
-            : 1;
-        const nextVersion =
-          Number.isFinite(currentVersion) && currentVersion > 0
-            ? Math.trunc(currentVersion) + 1
-            : 2;
+          const patch = {
+            recordingId,
+            recordingEvidenceRef: manifestEvidenceRef,
+            complianceFlags,
+            ...(order.status === "recording_pending"
+              ? { status: "ready_for_dispatch" }
+              : {}),
+            aggregateVersion: nextVersion,
+            updatedAt: new Date().toISOString(),
+          };
+          await tx.query(
+            `UPDATE ops.phase1_owned_orders
+             SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb,
+                 status = COALESCE($2::jsonb ->> 'status', status),
+                 updated_at = ($2::jsonb ->> 'updatedAt')::timestamptz
+             WHERE order_id = $1`,
+            [orderId, JSON.stringify(patch)],
+          );
+        }
 
-        const patch = {
-          recordingId,
-          recordingEvidenceRef: manifestEvidenceRef,
-          complianceFlags,
-          ...(order.status === "recording_pending"
-            ? { status: "ready_for_dispatch" }
-            : {}),
-          aggregateVersion: nextVersion,
-          updatedAt: new Date().toISOString(),
-        };
-        await tx.query(
-          `UPDATE ops.phase1_owned_orders
-           SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb,
-               status = COALESCE($2::jsonb ->> 'status', status),
-               updated_at = ($2::jsonb ->> 'updatedAt')::timestamptz
-           WHERE order_id = $1`,
-          [orderId, JSON.stringify(patch)],
-        );
+        if (canWakeDispatch) {
+          await tx.query(
+            `UPDATE voice.work_item w
+             SET run_after = now(),
+                 last_error = CASE
+                   WHEN w.last_error LIKE $2 THEN NULL
+                   ELSE w.last_error
+                 END
+             FROM voice.command_receipt r
+             WHERE w.command_id = r.command_id
+               AND r.order_id = $1
+               AND w.work_type = 'request_dispatch'
+               AND w.status = 'pending'`,
+            [orderId, `${VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX}%`],
+          );
+        }
       }
     }
 
@@ -1074,6 +1184,8 @@ export class VoiceCommandRunnerService
   async runOnce(options?: {
     supportedTypes?: string[] | undefined;
     maxAttempts?: number | undefined;
+    recordingWaitMaxMs?: number | undefined;
+    recordingFinalizeWaitMaxMs?: number | undefined;
   }): Promise<VoiceWorkExecutionResult | null> {
     if (this.isDraining) {
       return null;
@@ -1093,9 +1205,19 @@ export class VoiceCommandRunnerService
   private async executeNextWorkItem(options?: {
     supportedTypes?: string[] | undefined;
     maxAttempts?: number | undefined;
+    recordingWaitMaxMs?: number | undefined;
+    recordingFinalizeWaitMaxMs?: number | undefined;
   }): Promise<VoiceWorkExecutionResult | null> {
     const repository = this.commands.repository;
     const maxAttempts = options?.maxAttempts ?? 5;
+    const recordingWaitMaxMs = resolvePositiveWaitMs(
+      options?.recordingWaitMaxMs,
+      DEFAULT_VOICE_DISPATCH_RECORDING_WAIT_MAX_MS,
+    );
+    const recordingFinalizeWaitMaxMs = resolvePositiveWaitMs(
+      options?.recordingFinalizeWaitMaxMs,
+      DEFAULT_VOICE_DISPATCH_RECORDING_FINALIZE_WAIT_MAX_MS,
+    );
 
     const supportedTypes = options?.supportedTypes ?? null;
 
@@ -1111,6 +1233,7 @@ export class VoiceCommandRunnerService
         payload_ref: string | null;
         lease_epoch: number;
         attempt: number;
+        created_at?: Date | string | null;
       }>(
         `
         WITH candidate AS (
@@ -1121,7 +1244,7 @@ export class VoiceCommandRunnerService
         ) UPDATE voice.work_item w SET status = 'leased', attempt = attempt + 1,
           lease_epoch = lease_epoch + 1, leased_until = now() + interval '30 seconds'
           FROM candidate c WHERE w.work_id = c.work_id
-          RETURNING w.work_id, w.command_id, w.voice_session_id, w.work_type, w.dedupe_key, w.payload_ref, w.lease_epoch, w.attempt`,
+          RETURNING w.work_id, w.command_id, w.voice_session_id, w.work_type, w.dedupe_key, w.payload_ref, w.lease_epoch, w.attempt, w.created_at`,
         [supportedTypes],
       );
       return rows.rows[0];
@@ -1149,6 +1272,12 @@ export class VoiceCommandRunnerService
       payloadRef: work.payload_ref,
       leaseEpoch: work.lease_epoch,
       attempt: work.attempt,
+      createdAt:
+        work.created_at instanceof Date
+          ? work.created_at.toISOString()
+          : typeof work.created_at === "string"
+            ? work.created_at
+            : null,
     };
 
     const executePromise = this.dispatchWorkItem(record);
@@ -1195,6 +1324,16 @@ export class VoiceCommandRunnerService
           fenced: true,
           error: error.message,
         };
+      }
+
+      if (record.workType === "request_dispatch") {
+        const recordingBlock = readRecordingOnlyComplianceBlock(error);
+        if (recordingBlock) {
+          return this.handleRecordingBlockedDispatch(record, recordingBlock, {
+            totalWaitMaxMs: recordingWaitMaxMs,
+            finalizeWaitMaxMs: recordingFinalizeWaitMaxMs,
+          });
+        }
       }
 
       const errorMsg = error instanceof Error ? error.message : String(error);
@@ -1272,6 +1411,14 @@ export class VoiceCommandRunnerService
           );
         if (!this.dispatchExecutor)
           throw new Error("Automatic dispatch executor is unavailable");
+        const precheck = await this.prepareOrderForRequestDispatch(work, {
+          orderId: receipt.orderId,
+          callId: receipt.callId,
+          brandId: receipt.brandId,
+        });
+        if (precheck.skipResult) {
+          return precheck.skipResult;
+        }
         return this.dispatchExecutor.requestDispatch(receipt.orderId, {
           requestId: receipt.commandId,
         });
@@ -1290,6 +1437,591 @@ export class VoiceCommandRunnerService
           `Unhandled or unsupported work_type: ${work.workType}; stub execution forbidden`,
         );
     }
+  }
+
+  private async prepareOrderForRequestDispatch(
+    work: VoiceWorkItemRecord,
+    receipt: { orderId: string; callId: string; brandId: string },
+  ): Promise<{ skipResult: unknown | null }> {
+    return this.commands.repository.withTransaction(async (tx) => {
+      await tx.query("SET LOCAL lock_timeout = '2s'");
+      await tx.query("SET LOCAL statement_timeout = '5s'");
+
+      const leaseRes = await tx.query<{
+        work_id?: string;
+        status?: string;
+        lease_epoch?: number;
+      }>(
+        `SELECT work_id, status, lease_epoch
+         FROM voice.work_item
+         WHERE work_id = $1`,
+        [work.workId],
+      );
+      if (leaseRes.rowCount === 0) {
+        throw new LeaseFencedError(
+          `Work item ${work.workId} no longer exists; execution fenced`,
+        );
+      }
+      const leaseRow = leaseRes.rows[0];
+      if (
+        leaseRow &&
+        ((typeof leaseRow.status === "string" &&
+          leaseRow.status !== "leased") ||
+          (typeof leaseRow.lease_epoch === "number" &&
+            leaseRow.lease_epoch !== work.leaseEpoch))
+      ) {
+        throw new LeaseFencedError(
+          `Work item ${work.workId} was overtaken by another revision/lease (expected epoch ${work.leaseEpoch}, found ${leaseRow.lease_epoch ?? "unknown"})`,
+        );
+      }
+
+      const orderRes = await tx.query<{
+        status?: string | null;
+        record?:
+          | (Partial<OwnedOrderRecord> & {
+              recordingEvidenceRef?: string;
+              customerConfirmationId?: string;
+            })
+          | string
+          | null;
+        aggregate_version?: number | string | null;
+      }>(
+        `SELECT status, record, aggregate_version
+         FROM ops.phase1_owned_orders
+         WHERE order_id = $1
+         FOR UPDATE`,
+        [receipt.orderId],
+      );
+      const orderRow = orderRes.rows[0];
+      if (
+        !orderRow ||
+        (typeof orderRow.status !== "string" && orderRow.record == null)
+      ) {
+        return { skipResult: null };
+      }
+      const order = (
+        typeof orderRow.record === "string"
+          ? JSON.parse(orderRow.record)
+          : (orderRow.record ?? {})
+      ) as Partial<OwnedOrderRecord> & {
+        recordingEvidenceRef?: string;
+        customerConfirmationId?: string;
+      };
+      const effectiveStatus =
+        typeof orderRow.status === "string" ? orderRow.status : order.status;
+      if (effectiveStatus === "cancelled" || effectiveStatus === "completed") {
+        return {
+          skipResult: {
+            status: "terminal",
+            reason:
+              effectiveStatus === "cancelled"
+                ? "order_cancelled"
+                : "order_completed",
+            orderId: receipt.orderId,
+          },
+        };
+      }
+
+      const hasRecordingId =
+        typeof order.recordingId === "string" &&
+        order.recordingId.trim().length > 0;
+      if (hasRecordingId) {
+        return { skipResult: null };
+      }
+      if (order.callId && order.callId !== receipt.callId) {
+        return { skipResult: null };
+      }
+
+      const finalized = await readFinalizedCallRecording(tx, receipt.callId);
+      const confirmationId =
+        typeof order.customerConfirmationId === "string" &&
+        order.customerConfirmationId.trim().length > 0
+          ? order.customerConfirmationId.trim()
+          : null;
+      const verifiedCheckpoint =
+        !finalized && confirmationId
+          ? await readVerifiedConfirmationCheckpoint(tx, {
+              callId: receipt.callId,
+              brandId: receipt.brandId,
+              voiceSessionId: work.voiceSessionId ?? null,
+              confirmationId,
+            })
+          : null;
+      const evidence = finalized ?? verifiedCheckpoint;
+      if (
+        !evidence ||
+        !evidence.recordingId.trim() ||
+        !evidence.recordingEvidenceRef.trim()
+      ) {
+        return { skipResult: null };
+      }
+
+      const nextVersion = nextOrderAggregateVersion(
+        orderRow.aggregate_version,
+        order.aggregateVersion,
+      );
+      const patch = {
+        recordingId: evidence.recordingId.trim(),
+        recordingEvidenceRef: evidence.recordingEvidenceRef.trim(),
+        complianceFlags: boundRecordingFlags(order.complianceFlags),
+        ...(effectiveStatus === "recording_pending"
+          ? { status: "ready_for_dispatch" }
+          : {}),
+        aggregateVersion: nextVersion,
+        updatedAt: new Date().toISOString(),
+      };
+      await tx.query(
+        `UPDATE ops.phase1_owned_orders
+         SET record = COALESCE(record, '{}'::jsonb) || $2::jsonb,
+             status = COALESCE($2::jsonb ->> 'status', status),
+             updated_at = ($2::jsonb ->> 'updatedAt')::timestamptz
+         WHERE order_id = $1`,
+        [receipt.orderId, JSON.stringify(patch)],
+      );
+      return { skipResult: null };
+    });
+  }
+
+  private async handleRecordingBlockedDispatch(
+    record: VoiceWorkItemRecord,
+    block: { message: string; orderId?: string },
+    limits: { totalWaitMaxMs: number; finalizeWaitMaxMs: number },
+  ): Promise<VoiceWorkExecutionResult> {
+    const repository = this.commands.repository;
+    return repository.withTransaction(async (tx) => {
+      await tx.query("SET LOCAL lock_timeout = '2s'");
+      await tx.query("SET LOCAL statement_timeout = '5s'");
+
+      let orderId = block.orderId ?? null;
+      if (!orderId && record.commandId) {
+        const receiptRow = await tx.query<{ order_id: string | null }>(
+          `SELECT order_id FROM voice.command_receipt WHERE command_id = $1 LIMIT 1`,
+          [record.commandId],
+        );
+        orderId = receiptRow.rows[0]?.order_id ?? null;
+      }
+
+      if (orderId) {
+        // Lock the order row so finalize_recording cannot commit a binding
+        // between this order read and the finalize_recording status read below.
+        const orderRes = await tx.query<{
+          status?: string | null;
+          record?: Partial<OwnedOrderRecord> | string | null;
+          aggregate_version?: number | string | null;
+        }>(
+          `SELECT status, record, aggregate_version
+           FROM ops.phase1_owned_orders
+           WHERE order_id = $1
+           FOR UPDATE`,
+          [orderId],
+        );
+        const orderRow = orderRes.rows[0];
+        if (orderRow) {
+          const order = (
+            typeof orderRow.record === "string"
+              ? JSON.parse(orderRow.record)
+              : (orderRow.record ?? {})
+          ) as Partial<OwnedOrderRecord>;
+          const effectiveStatus =
+            typeof orderRow.status === "string"
+              ? orderRow.status
+              : order.status;
+          if (
+            effectiveStatus === "cancelled" ||
+            effectiveStatus === "completed"
+          ) {
+            const completeRes = await tx.query(
+              `UPDATE voice.work_item
+               SET status = 'completed', leased_until = NULL, last_error = NULL
+               WHERE work_id = $1 AND status = 'leased' AND lease_epoch = $2
+               RETURNING work_id`,
+              [record.workId, record.leaseEpoch],
+            );
+            if (completeRes.rowCount !== 1) {
+              const message =
+                "Work item lease was superseded while handling cancelled order";
+              await this.recordAttemptAudit(tx, {
+                workId: record.workId,
+                attemptNo: record.attempt,
+                leaseEpoch: record.leaseEpoch,
+                attemptStage: "terminal",
+                outcome: "fenced",
+                errorMessage: message,
+              });
+              return {
+                workId: record.workId,
+                workType: record.workType,
+                commandId: record.commandId,
+                success: false,
+                fenced: true,
+                error: message,
+              };
+            }
+            await this.recordAttemptAudit(tx, {
+              workId: record.workId,
+              attemptNo: record.attempt,
+              leaseEpoch: record.leaseEpoch,
+              attemptStage: "terminal",
+              outcome: "completed",
+            });
+            return {
+              workId: record.workId,
+              workType: record.workType,
+              commandId: record.commandId,
+              success: true,
+              result: {
+                status: "terminal",
+                reason:
+                  effectiveStatus === "cancelled"
+                    ? "order_cancelled"
+                    : "order_completed",
+                orderId,
+              },
+            };
+          }
+
+          if (
+            typeof order.recordingId === "string" &&
+            order.recordingId.trim().length > 0
+          ) {
+            const wakeRes = await tx.query(
+              `UPDATE voice.work_item
+               SET status = 'pending',
+                   attempt = GREATEST(attempt - 1, 0),
+                   leased_until = NULL,
+                   run_after = now(),
+                   last_error = NULL
+               WHERE work_id = $1 AND status = 'leased' AND lease_epoch = $2
+               RETURNING work_id`,
+              [record.workId, record.leaseEpoch],
+            );
+            if (wakeRes.rowCount !== 1) {
+              const message =
+                "Work item lease was superseded while waking bound recording dispatch";
+              await this.recordAttemptAudit(tx, {
+                workId: record.workId,
+                attemptNo: record.attempt,
+                leaseEpoch: record.leaseEpoch,
+                attemptStage: "terminal",
+                outcome: "fenced",
+                errorMessage: message,
+              });
+              return {
+                workId: record.workId,
+                workType: record.workType,
+                commandId: record.commandId,
+                success: false,
+                fenced: true,
+                error: message,
+              };
+            }
+            await this.recordAttemptAudit(tx, {
+              workId: record.workId,
+              attemptNo: record.attempt,
+              leaseEpoch: record.leaseEpoch,
+              attemptStage: "terminal",
+              outcome: "failed",
+              errorMessage: `${VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX}: recording bound concurrently; retrying immediately`,
+            });
+            return {
+              workId: record.workId,
+              workType: record.workType,
+              commandId: record.commandId,
+              success: false,
+              deferred: true,
+              error: `${VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX}: ${block.message}`,
+            };
+          }
+        }
+      }
+
+      let terminalFailureReason: string | null = null;
+      let sessionEnded = false;
+      let sessionEndedElapsedMs: number | null = null;
+      let finalizeWorkElapsedMs: number | null = null;
+      if (record.voiceSessionId) {
+        const sessionRes = await tx.query<{
+          recording_state: string | null;
+          dialog_state?: string | null;
+          media_state?: string | null;
+          updated_at?: Date | string | null;
+          updated_elapsed_ms?: number | string | null;
+        }>(
+          `SELECT recording_state,
+                  dialog_state,
+                  media_state,
+                  updated_at,
+                  EXTRACT(EPOCH FROM (now() - updated_at)) * 1000 AS updated_elapsed_ms
+           FROM voice.session
+           WHERE voice_session_id = $1
+           LIMIT 1`,
+          [record.voiceSessionId],
+        );
+        const sessionRow = sessionRes.rows[0];
+        const recordingState = sessionRow?.recording_state ?? null;
+        if (recordingState === "failed" || recordingState === "expired") {
+          terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: Voice session ${record.voiceSessionId} recording_state is '${recordingState}'.`;
+        }
+        sessionEnded =
+          sessionRow != null &&
+          (sessionRow.dialog_state === "closed" ||
+            sessionRow.media_state === "ended" ||
+            sessionRow.recording_state === "finalizing");
+        if (sessionEnded && sessionRow) {
+          const rawUpdatedElapsed = sessionRow.updated_elapsed_ms;
+          if (rawUpdatedElapsed !== null && rawUpdatedElapsed !== undefined) {
+            const parsed = Number(rawUpdatedElapsed);
+            if (Number.isFinite(parsed)) {
+              sessionEndedElapsedMs = parsed;
+            }
+          } else if (sessionRow.updated_at != null) {
+            const parsed =
+              Date.now() -
+              (sessionRow.updated_at instanceof Date
+                ? sessionRow.updated_at.getTime()
+                : Date.parse(sessionRow.updated_at));
+            if (Number.isFinite(parsed)) {
+              sessionEndedElapsedMs = parsed;
+            }
+          }
+        }
+
+        if (!terminalFailureReason) {
+          const finalizeRes = await tx.query<{
+            work_id: string;
+            status: string;
+            last_error: string | null;
+            created_at?: Date | string | null;
+            elapsed_ms?: number | string | null;
+          }>(
+            `SELECT work_id,
+                    status,
+                    last_error,
+                    created_at,
+                    EXTRACT(EPOCH FROM (now() - created_at)) * 1000 AS elapsed_ms
+             FROM voice.work_item
+             WHERE voice_session_id = $1 AND work_type = 'finalize_recording'
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [record.voiceSessionId],
+          );
+          const finalizeRow = finalizeRes.rows[0];
+          if (finalizeRow) {
+            if (
+              finalizeRow.status === "failed" ||
+              finalizeRow.status === "dead_letter"
+            ) {
+              terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: finalize_recording work ${finalizeRow.work_id} ended with status '${finalizeRow.status}'${finalizeRow.last_error ? ` (${finalizeRow.last_error})` : ""}.`;
+            } else if (finalizeRow.status === "completed") {
+              terminalFailureReason = `${VOICE_DISPATCH_RECORDING_FINALIZE_FAILED_ERROR_PREFIX}: finalize_recording work ${finalizeRow.work_id} completed without binding recording evidence.`;
+            } else {
+              const rawFinalizeElapsed = finalizeRow.elapsed_ms;
+              if (
+                rawFinalizeElapsed !== null &&
+                rawFinalizeElapsed !== undefined
+              ) {
+                const parsed = Number(rawFinalizeElapsed);
+                if (Number.isFinite(parsed)) {
+                  finalizeWorkElapsedMs = parsed;
+                }
+              } else if (finalizeRow.created_at != null) {
+                const parsed =
+                  Date.now() -
+                  (finalizeRow.created_at instanceof Date
+                    ? finalizeRow.created_at.getTime()
+                    : Date.parse(finalizeRow.created_at));
+                if (Number.isFinite(parsed)) {
+                  finalizeWorkElapsedMs = parsed;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!terminalFailureReason) {
+        const elapsedRes = await tx.query<{
+          created_at?: Date | string | null;
+          elapsed_ms?: number | string | null;
+        }>(
+          `SELECT created_at,
+                  EXTRACT(EPOCH FROM (now() - created_at)) * 1000 AS elapsed_ms
+           FROM voice.work_item
+           WHERE work_id = $1`,
+          [record.workId],
+        );
+        let repairElapsedMs: number | null = null;
+        const repairTableCheck = await tx
+          .query<{
+            exists: boolean;
+          }>(
+            `SELECT to_regclass('voice.phase1_work_item_repair_audits') IS NOT NULL AS exists`,
+          )
+          .catch(() => ({ rows: [{ exists: false }] }));
+        if (repairTableCheck.rows[0]?.exists) {
+          const repairRes = await tx.query<{
+            repaired_at?: Date | string | null;
+            repair_elapsed_ms?: number | string | null;
+          }>(
+            `SELECT MAX(created_at) AS repaired_at,
+                    EXTRACT(EPOCH FROM (now() - MAX(created_at))) * 1000 AS repair_elapsed_ms
+             FROM voice.phase1_work_item_repair_audits
+             WHERE work_id = $1`,
+            [record.workId],
+          );
+          const rawRepairElapsed = repairRes.rows[0]?.repair_elapsed_ms;
+          if (rawRepairElapsed !== null && rawRepairElapsed !== undefined) {
+            const parsed = Number(rawRepairElapsed);
+            if (Number.isFinite(parsed)) {
+              repairElapsedMs = parsed;
+            }
+          }
+        }
+        const rawWorkElapsed = elapsedRes.rows[0]?.elapsed_ms;
+        const rawWorkElapsedMs =
+          rawWorkElapsed !== null && rawWorkElapsed !== undefined
+            ? Number(rawWorkElapsed)
+            : record.createdAt
+              ? Date.now() - Date.parse(record.createdAt)
+              : 0;
+
+        const rawFinalizeElapsedMs =
+          finalizeWorkElapsedMs ??
+          (sessionEnded ? sessionEndedElapsedMs : null);
+        if (
+          rawFinalizeElapsedMs !== null &&
+          Number.isFinite(rawFinalizeElapsedMs)
+        ) {
+          const finalizeElapsedMs =
+            repairElapsedMs !== null
+              ? Math.min(rawFinalizeElapsedMs, repairElapsedMs)
+              : rawFinalizeElapsedMs;
+          if (finalizeElapsedMs >= limits.finalizeWaitMaxMs) {
+            terminalFailureReason = `${VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX}: Waited ${Math.floor(finalizeElapsedMs)}ms after call end/finalize start (finalize limit ${limits.finalizeWaitMaxMs}ms) for call recording evidence.`;
+          }
+        }
+
+        if (!terminalFailureReason) {
+          const totalElapsedMs =
+            repairElapsedMs !== null
+              ? Math.min(rawWorkElapsedMs, repairElapsedMs)
+              : rawWorkElapsedMs;
+          if (
+            Number.isFinite(totalElapsedMs) &&
+            totalElapsedMs >= limits.totalWaitMaxMs
+          ) {
+            terminalFailureReason = `${VOICE_DISPATCH_RECORDING_WAIT_TIMEOUT_ERROR_PREFIX}: Waited ${Math.floor(totalElapsedMs)}ms since dispatch work creation (total limit ${limits.totalWaitMaxMs}ms) for call recording evidence.`;
+          }
+        }
+      }
+
+      if (terminalFailureReason) {
+        this.logger.error(
+          `[VoiceRunner] Failed ${record.workType} (${record.workId}): ${terminalFailureReason}`,
+        );
+        const failRes = await tx.query(
+          `UPDATE voice.work_item
+           SET status = 'failed',
+               leased_until = NULL,
+               last_error = $3
+           WHERE work_id = $1 AND status = 'leased' AND lease_epoch = $2
+           RETURNING work_id`,
+          [record.workId, record.leaseEpoch, terminalFailureReason],
+        );
+        if (failRes.rowCount !== 1) {
+          const message =
+            "Work item lease was superseded while failing recording-wait dispatch";
+          await this.recordAttemptAudit(tx, {
+            workId: record.workId,
+            attemptNo: record.attempt,
+            leaseEpoch: record.leaseEpoch,
+            attemptStage: "terminal",
+            outcome: "fenced",
+            errorMessage: message,
+          });
+          return {
+            workId: record.workId,
+            workType: record.workType,
+            commandId: record.commandId,
+            success: false,
+            fenced: true,
+            error: message,
+          };
+        }
+        await this.recordAttemptAudit(tx, {
+          workId: record.workId,
+          attemptNo: record.attempt,
+          leaseEpoch: record.leaseEpoch,
+          attemptStage: "terminal",
+          outcome: "failed",
+          errorMessage: terminalFailureReason,
+        });
+        return {
+          workId: record.workId,
+          workType: record.workType,
+          commandId: record.commandId,
+          success: false,
+          error: terminalFailureReason,
+        };
+      }
+
+      const waitingMsg = `${VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX}: ${block.message}`;
+      this.logger.warn(
+        `[VoiceRunner] Deferring ${record.workType} (${record.workId}): ${waitingMsg}`,
+      );
+      const deferRes = await tx.query(
+        `UPDATE voice.work_item
+         SET status = 'pending',
+             attempt = GREATEST(attempt - 1, 0),
+             leased_until = NULL,
+             run_after = now() + (interval '1 second' * $3),
+             last_error = $4
+         WHERE work_id = $1 AND status = 'leased' AND lease_epoch = $2
+         RETURNING work_id`,
+        [
+          record.workId,
+          record.leaseEpoch,
+          VOICE_DISPATCH_RECORDING_WAIT_POLL_DELAY_SECONDS,
+          waitingMsg,
+        ],
+      );
+      if (deferRes.rowCount !== 1) {
+        const message =
+          "Work item lease was superseded while deferring recording-wait dispatch";
+        await this.recordAttemptAudit(tx, {
+          workId: record.workId,
+          attemptNo: record.attempt,
+          leaseEpoch: record.leaseEpoch,
+          attemptStage: "terminal",
+          outcome: "fenced",
+          errorMessage: message,
+        });
+        return {
+          workId: record.workId,
+          workType: record.workType,
+          commandId: record.commandId,
+          success: false,
+          fenced: true,
+          error: message,
+        };
+      }
+      await this.recordAttemptAudit(tx, {
+        workId: record.workId,
+        attemptNo: record.attempt,
+        leaseEpoch: record.leaseEpoch,
+        attemptStage: "terminal",
+        outcome: "failed",
+        errorMessage: waitingMsg,
+      });
+      return {
+        workId: record.workId,
+        workType: record.workType,
+        commandId: record.commandId,
+        success: false,
+        deferred: true,
+        error: waitingMsg,
+      };
+    });
   }
 
   private async handleNotifyBookingResult(work: VoiceWorkItemRecord) {

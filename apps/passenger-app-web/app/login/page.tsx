@@ -2,6 +2,7 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { AuthProvider } from "@drts/passenger-client";
+import { P5Title } from "../../components/p5-ui";
 import { createAuthClient } from "../../lib/auth/client";
 import { redirectToProvider } from "../../lib/auth/navigation";
 import { authError } from "../../lib/auth/otp-state";
@@ -93,7 +94,7 @@ function LoginContent() {
     );
   if (redirecting)
     return (
-      <AuthScreen title={t("oauth")}>
+      <AuthScreen title={<P5Title>{t("oauth")}</P5Title>}>
         <div
           role="status"
           style={{ color: P5.mut, textAlign: "center", margin: "auto 0" }}
@@ -103,7 +104,7 @@ function LoginContent() {
       </AuthScreen>
     );
   return (
-    <AuthScreen title={t("login")} entry>
+    <AuthScreen title={<P5Title>{t("login")}</P5Title>} entry>
       {!loaded ? (
         <>
           <div role="status">{t("load")}</div>
@@ -183,7 +184,7 @@ export default function LoginPage() {
   return (
     <Suspense
       fallback={
-        <AuthScreen title={t("login")} entry>
+        <AuthScreen title={<P5Title>{t("login")}</P5Title>} entry>
           <div role="status">{t("load")}</div>
         </AuthScreen>
       }

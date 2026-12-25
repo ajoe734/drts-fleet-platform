@@ -2,6 +2,7 @@
 // judge accepts and refuses. They are not evidence of a real Asterisk call.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -618,4 +619,46 @@ test("the UA refuses a WAV with a wrong sample rate before it places a call", ()
     ["wait", "wait", "end", "end", "end", "end"],
     true,
   ]);
+});
+
+test("the isolated RTP runner checks the PBX package with verify_pbx.py before creating evidence", () => {
+  const runner = readFileSync(
+    new URL("run-isolated.sh", import.meta.url),
+    "utf8",
+  );
+  // The package is checked by the shared verifier before the evidence
+  // directory is created or the archive is unpacked. The runner keeps no
+  // package digest of its own.
+  const check =
+    'pbx_package=$(python3 -B "$root/tests/e2e/voice-audio/asterisk/isolated/verify_pbx.py" "$package")';
+  const mkdir = 'mkdir -m 700 -- "$evidence"';
+  const save = 'printf \'%s\\n\' "$pbx_package" >"$evidence/pbx-package.json"';
+  assert.equal(runner.split(check).length, 2);
+  assert.equal(runner.split(mkdir).length, 2);
+  assert.equal(runner.split(save).length, 2);
+  assert.ok(runner.indexOf(check) < runner.indexOf(mkdir));
+  assert.ok(runner.indexOf(mkdir) < runner.indexOf(save));
+  assert.ok(runner.indexOf(check) < runner.indexOf("tar -xzf"));
+  assert.doesNotMatch(
+    runner,
+    /PBX_PACKAGE_SHA256|sha256sum\s+--check|verify_capture|[0-9a-f]{64}/iu,
+  );
+  // The verifier reads the release-build lock, so uncommitted changes there
+  // must block a run and containers must receive it in sparse-checkout.
+  const [, lock] = /^LOCK = ROOT \/ "(.+)"$/mu.exec(
+    readFileSync(
+      new URL("../asterisk/isolated/verify_pbx.py", import.meta.url),
+      "utf8",
+    ),
+  );
+  const [, inputsBlock] = /^inputs=\(([\s\S]*?)^\)/mu.exec(runner);
+  const inputsList = inputsBlock.trim().split(/\s+/u);
+  assert.ok(
+    inputsList.some((path) => lock === path || lock.startsWith(`${path}/`)),
+    `${lock} is not in inputs`,
+  );
+  assert.match(
+    runner,
+    /git -C "\$root" status --porcelain -- "\$\{inputs\[@\]\}"/u,
+  );
 });

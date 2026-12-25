@@ -605,4 +605,50 @@ describe("Native optional FCM lifecycle using actual SDK clients with injected b
     expect(h.fetchFn).toHaveBeenCalledTimes(count);
     h.lifecycle.stop();
   });
+  it("clearAfterAccountDeleted clears only the deleted account's unconfirmed record so a new account can register after cold restart", async () => {
+    const h = setup();
+    await h.lifecycle.start();
+    h.deleteFalse();
+    expect(await h.lifecycle.beforeLogout()).toEqual({
+      status: "unregister_unconfirmed",
+      deviceId: "server-device-1",
+    });
+    expect(h.stored()).toEqual({
+      deviceId: "server-device-1",
+      accountId,
+      appId: "com.cctechsupport.drts.passenger",
+    });
+
+    await h.lifecycle.clearAfterAccountDeleted("different-account");
+    expect(h.stored()).toEqual({
+      deviceId: "server-device-1",
+      accountId,
+      appId: "com.cctechsupport.drts.passenger",
+    });
+
+    await h.lifecycle.clearAfterAccountDeleted(accountId);
+    expect(h.stored()).toBeNull();
+
+    // Simulate a cold restart with a fresh lifecycle (no captured old authorization)
+    // signed in as a different passenger account.
+    const restarted = setup();
+    restarted.changeAccount();
+    expect(await restarted.lifecycle.start()).toEqual({
+      status: "registered",
+      deviceId: "server-device-1",
+    });
+    expect(restarted.postCalls()).toHaveLength(1);
+    expect(restarted.postCalls()[0]?.[1]?.headers?.Authorization).toBe(
+      "Bearer synthetic-access-two",
+    );
+    expect(
+      JSON.parse(restarted.postCalls()[0]![1]!.body!).previousDeviceId,
+    ).toBeUndefined();
+    expect(restarted.stored()).toEqual({
+      deviceId: "server-device-1",
+      accountId: "synthetic-account-two",
+      appId: "com.cctechsupport.drts.passenger",
+    });
+    restarted.lifecycle.stop();
+  });
 });

@@ -39,6 +39,69 @@ function explainedEnergy(
   return first + (residualDot * residualDot) / residualPower;
 }
 
+// Whether that fit certainly stays below what is needed. Without divisions
+// this settles all but a few pairs. The rest is up to the exact fit.
+function fallsShort(
+  xx: number,
+  xy: number,
+  zz: number,
+  zy: number,
+  xz: number,
+  needed: number,
+): boolean {
+  const both = xx * zz;
+  const det = both - xz * xz;
+  return (
+    xx > 0 &&
+    det > 1e-6 * both &&
+    xy * xy * zz + zy * zy * xx - 2 * xy * zy * xz < 0.999 * needed * det
+  );
+}
+
+/** Products of n samples of x with those of y, for as many delays as fit into
+ * the result. Four sums at a time, since each has to wait for its last term:
+ * that takes a third of the time. G.711 products add up exactly in Float64. */
+const PRODUCTS_AT_ONCE = 3;
+const PAIR_COST = 6; // raw products per pair of delays in a fit, as measured
+function products(
+  x: Float64Array,
+  y: Float64Array,
+  n: number,
+  into: Float64Array,
+) {
+  const size = into.length;
+  let j = 0;
+  for (; j + 4 <= size; j += 4) {
+    let a = 0,
+      b = 0,
+      c = 0,
+      d = 0;
+    let next = y[j]!,
+      after = y[j + 1]!,
+      last = y[j + 2]!;
+    for (let t = 0; t < n; t++) {
+      const value = x[t]!;
+      const now = next;
+      next = after;
+      after = last;
+      last = y[j + 3 + t]!;
+      a += value * now;
+      b += value * next;
+      c += value * after;
+      d += value * last;
+    }
+    into[j] = a;
+    into[j + 1] = b;
+    into[j + 2] = c;
+    into[j + 3] = d;
+  }
+  for (; j < size; j++) {
+    let a = 0;
+    for (let t = 0; t < n; t++) a += x[t]! * y[j + t]!;
+    into[j] = a;
+  }
+}
+
 // A strong two-path projection is one reason to check a third path.
 // Destructive interference can make *all* pairs weak. Independently look
 // for delayed copies in the sample differences, then fit the original PCM.
@@ -235,10 +298,359 @@ function excludesThreePaths(
   return false;
 }
 
+// Three free gains and delays can reproduce the few strong low harmonics of
+// any voiced speech over 60 ms, up to a correlation of 0.95. A copy also
+// repeats everything below them. Whitening a window by its own short-term
+// predictor weighs both alike.
+const PREDICTOR_ORDER = 10;
+const PREDICTOR_FLOOR = 1e-3; // of the power, against codec noise
+// Below this share of the power only codec noise is left. Speech keeps at
+// least 1/540, a steady tone at most 1/690. Nothing can be told from a tone.
+const MIN_WHITENED = 1 / 600;
+// At least one path of a return correlates by itself. Unrelated speech
+// rarely does anywhere in two seconds of playback.
+const WHITENED_PEAK = 0.18;
+// The share of the fitted gains found in the whitened window, plus its
+// correlation with the fitted copies. A clean copy reaches 2. Unrelated
+// speech rarely exceeds 0.65, noisy or cut off copies rarely miss 0.9.
+const WHITENED_EVIDENCE = 0.65;
+// The 160 ms windows search everything we said, and somewhere in it another
+// voice of the same pitch is bound to follow the caller. So take the copies
+// away. An echo loses what could not be predicted from its own past, somebody
+// else's words get ours on top: at least 0.68 of that power was left.
+const MAX_UNEXPLAINED = 0.67;
+// Loud hiss on an echo stays, too. It is known by its flat spectrum: hardly any
+// of it can be predicted, but most of what the words of another voice leave.
+// With hiss 18 dB below those words, 0.81 and more was left.
+const MIN_HISS = 0.5; // unpredictable share of what is left
+const MAX_UNEXPLAINED_HISS = 0.76;
+// In a room, three paths can explain as little as this of the raw samples. The
+// limits above are then lower: an echo left 0.8 of them, other words 0.92.
+const MIN_EXPLAINED = 0.55;
+const WEAK_FIT = 0.8;
+const SILENT_SAMPLE = 16;
+
+interface WhitenedWindow {
+  filter: Float64Array;
+  samples: Float64Array;
+  start: number;
+  end: number;
+  energy: number;
+  /** Turn raw products with the carrier into the whitened one: weights per
+   * delay, then for the sum of the carrier, then for its samples from
+   * PREDICTOR_ORDER before the window to as many after it. The latter are
+   * zero in between, from `start` to PREDICTOR_ORDER before `end`. */
+  weights: Float64Array;
+  offset: number;
+  edges: Float64Array;
+}
+
+// Whitens [first, end) by its own short-term predictor. The samples start
+// where that has seen enough of the past.
+function predict(input: ArrayLike<number>, first: number, end: number) {
+  const P = PREDICTOR_ORDER;
+  let mean = 0;
+  for (let i = first; i < end; i++) mean += input[i]! / (end - first);
+  const r = new Float64Array(P + 1);
+  for (let k = 0; k <= P; k++) {
+    let product = 0;
+    for (let i = first + k; i < end; i++)
+      product += (input[i]! - mean) * (input[i - k]! - mean);
+    r[k] = product;
+  }
+  // Levinson-Durbin recursion.
+  const filter = new Float64Array(P + 1);
+  filter[0] = 1;
+  let error = r[0]! * (1 + PREDICTOR_FLOOR);
+  for (let i = 1; i <= P; i++) {
+    let dot = r[i]!;
+    for (let k = 1; k < i; k++) dot += filter[k]! * r[i - k]!;
+    const reflection = -dot / error;
+    const before = filter.slice();
+    for (let k = 1; k <= i; k++)
+      filter[k] = before[k]! + reflection * before[i - k]!;
+    error *= 1 - reflection * reflection;
+  }
+  const samples = new Float64Array(input.length);
+  let energy = 0;
+  for (let i = first + P; i < end; i++) {
+    let sample = 0;
+    for (let k = 0; k <= P; k++) sample += filter[k]! * (input[i - k]! - mean);
+    samples[i] = sample;
+    energy += sample * sample;
+  }
+  return { filter, samples, mean, power: r[0]!, energy };
+}
+
+// An echo can stop or start inside a packet. That step is not part of what
+// we sent, so compare [start, end) only: without silence at either end, and
+// without the samples whose prediction would reach across the step.
+function whiten(input: Int16Array): WhitenedWindow | undefined {
+  const P = PREDICTOR_ORDER;
+  let first = 0;
+  let end = input.length;
+  while (first < end && Math.abs(input[first]!) <= SILENT_SAMPLE) first++;
+  while (end > first && Math.abs(input[end - 1]!) <= SILENT_SAMPLE) end--;
+  const start = first + P;
+  const { filter, samples, mean, power, energy } = predict(input, first, end);
+  if (!(energy > MIN_WHITENED * power)) return undefined;
+  // Whitening both sides weighs the raw products at nearby delays by the
+  // autocorrelation of the predictor. That is exact except where the
+  // predictor would reach across either end of the window.
+  const weights = new Float64Array(P + 1);
+  let gain = 0;
+  for (let k = 0; k <= P; k++) {
+    gain += filter[k]!;
+    for (let j = 0; j + k <= P; j++) weights[j]! += filter[k]! * filter[j + k]!;
+  }
+  const offset = -mean * gain * gain;
+  const edges = new Float64Array(input.length + 2 * P);
+  for (let i = -P; i < input.length + P; i++) {
+    if (i === start) i = Math.max(i, end - P);
+    let edge = i >= 0 && i < input.length ? -offset : 0;
+    for (let k = 0; k <= P; k++) edge += filter[k]! * (samples[i + k] ?? 0);
+    for (let k = -P; k <= P; k++)
+      edge -= weights[Math.abs(k)]! * (input[i + k] ?? 0);
+    edges[i + P] = edge;
+  }
+  return {
+    filter,
+    samples,
+    start,
+    end,
+    energy,
+    weights,
+    offset,
+    edges,
+  };
+}
+
+/** The whitened product at delay a, from the raw ones and from the sum of the
+ * carrier there. That takes about 60 multiplications instead of 1280. */
+function whitenedProduct(
+  pcm: Int16Array,
+  { filter, samples, start, end, weights, offset, edges }: WhitenedWindow,
+  a: number,
+  raw: Float64Array,
+  sum: number,
+): number {
+  const P = PREDICTOR_ORDER;
+  const n = samples.length;
+  let dot = 0;
+  if (a < P) {
+    // The raw products do not reach back this far.
+    for (let i = start; i < end; i++)
+      for (let k = 0; k <= P; k++)
+        dot += samples[i]! * filter[k]! * (pcm[a + i - k] ?? 0);
+    return dot;
+  }
+  dot = weights[0]! * raw[a]! + offset * sum;
+  for (let k = 1; k <= P; k++) dot += weights[k]! * (raw[a - k]! + raw[a + k]!);
+  for (let i = -P; i < n + P; i++) {
+    if (i === start) i = Math.max(i, end - P);
+    dot += edges[i + P]! * (pcm[a + i] ?? 0);
+  }
+  return dot;
+}
+const productCost = (a: number, { samples, start, end }: WhitenedWindow) =>
+  a < PREDICTOR_ORDER
+    ? (PREDICTOR_ORDER + 1) * (end - start)
+    : 5 * PREDICTOR_ORDER + start + samples.length - end;
+
+type Paths = readonly (readonly [at: number, gain: number])[];
+/** Whether the input loses its unpredictable part along with these copies of
+ * the carrier. `scale` lowers the limits for a weak fit. */
+function explains(
+  pcm: Int16Array,
+  input: Int16Array,
+  { start, end, energy }: WhitenedWindow,
+  paths: Paths,
+  scale: number,
+): boolean {
+  const rest = new Float64Array(input);
+  for (const [at, gain] of paths)
+    for (let i = 0; i < rest.length; i++) rest[i]! -= gain * pcm[at + i]!;
+  const left = predict(rest, start - PREDICTOR_ORDER, end);
+  rest.fill(0);
+  left.samples.fill(0);
+  const most =
+    left.energy >= MIN_HISS * left.power
+      ? MAX_UNEXPLAINED_HISS
+      : MAX_UNEXPLAINED;
+  // Nothing left at all has no prediction, and compares as NaN.
+  return !(left.energy > scale * most * energy);
+}
+
+/** The products of all copies with each other and, last, with the target. Four
+ * sums at a time here, too. */
+function gram(copies: readonly Float64Array[], target: Float64Array) {
+  const all = [...copies, target];
+  const rows = copies.map(() => new Float64Array(all.length));
+  for (const [i, x] of copies.entries())
+    for (let j = i; j < all.length; j += 4) {
+      const [y0, y1 = y0, y2 = y0, y3 = y0] = all.slice(j, j + 4);
+      let a = 0,
+        b = 0,
+        c = 0,
+        d = 0;
+      for (let t = 0; t < x.length; t++) {
+        const value = x[t]!;
+        a += value * y0![t]!;
+        b += value * y1![t]!;
+        c += value * y2![t]!;
+        d += value * y3![t]!;
+      }
+      [a, b, c, d].forEach((sum, k) => {
+        if (j + k < all.length) rows[i]![j + k] = sum;
+        if (j + k < copies.length) rows[j + k]![i] = sum;
+      });
+    }
+  return rows;
+}
+
+/** The gains with which the copies come closest to the target. */
+function solve(products: readonly Float64Array[]): number[] {
+  // Eliminate one copy after the other, then solve backwards.
+  const rows = products.map((row) => row.slice());
+  const size = rows.length;
+  // A copy of the copies before it adds nothing.
+  const adds = (i: number) => rows[i]![i]! > 1e-9 * products[i]![i]!;
+  for (let i = 0; i < size; i++)
+    for (let j = i + 1; j < size; j++) {
+      const ratio = adds(i) ? rows[j]![i]! / rows[i]![i]! : 0;
+      for (let k = i; k <= size; k++) rows[j]![k]! -= ratio * rows[i]![k]!;
+    }
+  const gains = new Array<number>(size).fill(0);
+  for (let i = size - 1; i >= 0; i--) {
+    let rest = rows[i]![size]!;
+    for (let k = i + 1; k < size; k++) rest -= rows[i]![k]! * gains[k]!;
+    if (adds(i)) gains[i] = rest / rows[i]![i]!;
+  }
+  return gains;
+}
+
+/** The delays of these paths and those next to them, with the gains that fit
+ * the whitened samples best. That makes a short filter of every path. */
+function refit(
+  pcm: Int16Array,
+  { filter, samples, start, end }: WhitenedWindow,
+  paths: Paths,
+): Paths {
+  const n = end - start;
+  const copies = paths.flatMap(([at]) => {
+    const copy = whitenedCarrier(pcm, filter, at - 1 + start, n + 2);
+    return [0, 1, 2].map((i) => copy.subarray(i, i + n));
+  });
+  const gains = solve(gram(copies, samples.subarray(start, end)));
+  return paths.flatMap(([at], i) =>
+    [0, 1, 2].map((k) => [at - 1 + k, gains[3 * i + k]!] as const),
+  );
+}
+
+function whitenedCarrier(
+  pcm: Int16Array,
+  filter: Float64Array,
+  from: number,
+  size: number,
+) {
+  const copy = new Float64Array(size);
+  for (let i = 0; i < size; i++) {
+    let sample = 0;
+    for (let k = 0; k <= PREDICTOR_ORDER; k++)
+      sample += filter[k]! * (pcm[from + i - k] ?? 0);
+    copy[i] = sample;
+  }
+  return copy;
+}
+
+// The carrier around one fixed path, whitened like the input. Offsets count
+// from the first window of the neighbourhood.
+class WhitenedCopies {
+  readonly #copies: Float64Array;
+  readonly #powers: Float64Array;
+  readonly #dots: Float64Array;
+  readonly #cross: Float64Array;
+  readonly #length: number;
+  readonly #energy: number;
+  #mix = 0;
+
+  constructor(
+    pcm: Int16Array,
+    first: number,
+    size: number,
+    private readonly anchor: number,
+    { filter, samples, start, end, energy }: WhitenedWindow,
+  ) {
+    const length = (this.#length = end - start);
+    this.#energy = energy;
+    const copies = (this.#copies = new Float64Array(size + length));
+    for (let i = 0; i < copies.length; i++)
+      for (let k = 0; k <= PREDICTOR_ORDER; k++)
+        copies[i]! += filter[k]! * pcm[first + start + i - k]!;
+    this.#powers = new Float64Array(size);
+    this.#dots = new Float64Array(size);
+    this.#cross = new Float64Array(size);
+    products(samples.subarray(start), copies, length, this.#dots);
+    products(copies.subarray(anchor), copies, length, this.#cross);
+    for (let j = 0; j < size; j++) {
+      let power = 0;
+      for (let i = 0; i < length; i++) power += copies[j + i]! ** 2;
+      this.#powers[j] = power;
+    }
+  }
+
+  // Slides the product of copies j and j + d, like the raw one.
+  slide(j: number, d: number) {
+    const copies = this.#copies;
+    const n = this.#length;
+    if (j)
+      this.#mix +=
+        copies[j + n - 1]! * copies[j + n - 1 + d]! -
+        copies[j - 1]! * copies[j - 1 + d]!;
+    else {
+      this.#mix = 0;
+      for (let i = 0; i < n; i++) this.#mix += copies[i]! * copies[i + d]!;
+    }
+  }
+
+  // Whether the copies at the anchor, j and k make up the input with about
+  // the gains fitted to the raw samples. A path that colours the echo keeps
+  // the correlation but not the gains, so count both.
+  explain(j: number, k: number, ga: number, gj: number, gk: number): boolean {
+    const mix = this.#mix;
+    const aa = this.#powers[this.anchor]!;
+    const jj = this.#powers[j]!;
+    const kk = this.#powers[k]!;
+    const ay = this.#dots[this.anchor]!;
+    const jy = this.#dots[j]!;
+    const ky = this.#dots[k]!;
+    const aj = this.#cross[j]!;
+    const ak = this.#cross[k]!;
+    const power =
+      ga * ga * aa +
+      gj * gj * jj +
+      gk * gk * kk +
+      2 * (ga * gj * aj + ga * gk * ak + gj * gk * mix);
+    if (!(power > 0 && aa > 0)) return false;
+    const gain = (ga * ay + gj * jy + gk * ky) / power;
+    const explained =
+      (ay * ay) / aa +
+      explainedEnergy(
+        jj - (aj * aj) / aa,
+        jy - (aj * ay) / aa,
+        kk - (ak * ak) / aa,
+        ky - (ak * ay) / aa,
+        mix - (aj * ak) / aa,
+      );
+    return gain + Math.sqrt(explained / this.#energy) >= WHITENED_EVIDENCE;
+  }
+}
+
 // Fix one path x. Remove its projection from y and every neighbouring
 // window, then solve for *both* remaining paths together. No threshold on
 // the fit of any pair is needed. For each separation slide the raw cross
 // product one sample at a time instead of fitting every triple from scratch.
+// With a whitened input, find out instead whether any of these fits holds.
 function fitNeighbourhood(
   pcm: Int16Array,
   input: Int16Array,
@@ -253,6 +665,7 @@ function fitNeighbourhood(
     dots: Float64Array;
     cross: Float64Array;
   },
+  whitened?: WhitenedWindow,
 ): boolean | undefined {
   const n = input.length;
   let sx = 0,
@@ -269,10 +682,13 @@ function fitNeighbourhood(
   xy -= (sx * sum) / n;
   const base = (xy * xy) / xx;
   const size = last - first + 1;
+  // Scaled so that their products need no division for every pair.
   const sums = new Float64Array(size);
+  const cross = new Float64Array(size);
+  const sumScale = 1 / Math.sqrt(n);
+  const crossScale = 1 / Math.sqrt(xx);
   const powers = new Float64Array(size);
   const dots = new Float64Array(size);
-  const cross = new Float64Array(size);
   for (let j = 0; j < size; j++) {
     let sz = 0,
       zz = 0,
@@ -294,32 +710,138 @@ function fitNeighbourhood(
       }
     }
     xz -= (sx * sz) / n;
-    sums[j] = sz;
-    cross[j] = xz;
+    sums[j] = sz * sumScale;
+    cross[j] = xz * crossScale;
     powers[j] = zz - (sz * sz) / n - (xz * xz) / xx;
     dots[j] = zy - (sz * sum) / n - (xz * xy) / xx;
   }
+  const copies =
+    whitened && new WhitenedCopies(pcm, first, size, anchor - first, whitened);
+  const carrier = new Float64Array(pcm.subarray(first, first + size + n));
+  const starts = new Float64Array(
+    Math.min(size - 1, MAX_EXTENDED_REFLECTION_DELAY),
+  );
+  products(carrier, carrier.subarray(1), n, starts);
+  const needed = AMBIGUOUS_SQUARED * variance;
   let ambiguous = false;
-  for (let d = 1; d < size && d <= MAX_EXTENDED_REFLECTION_DELAY; d++) {
-    let mix = 0;
-    for (let i = first; i < first + n; i++) mix += pcm[i]! * pcm[i + d]!;
+  for (let d = 1; d <= starts.length; d++) {
+    let mix = starts[d - 1]!;
     for (let j = 0; j < size - d; j++) {
-      if (j) {
-        const i = first + j - 1;
-        mix += pcm[i + n]! * pcm[i + n + d]! - pcm[i]! * pcm[i + d]!;
-      }
+      if (j)
+        mix +=
+          carrier[j + n - 1]! * carrier[j + n - 1 + d]! -
+          carrier[j - 1]! * carrier[j - 1 + d]!;
+      copies?.slide(j, d);
       const k = j + d;
       if (first + j === anchor || first + k === anchor) continue;
-      const residual =
-        mix - (sums[j]! * sums[k]!) / n - (cross[j]! * cross[k]!) / xx;
-      const fit =
-        base +
-        explainedEnergy(powers[j]!, dots[j]!, powers[k]!, dots[k]!, residual);
+      const residual = mix - sums[j]! * sums[k]! - cross[j]! * cross[k]!;
+      const pj = powers[j]!,
+        pk = powers[k]!,
+        dj = dots[j]!,
+        dk = dots[k]!;
+      if (fallsShort(pj, dj, pk, dk, residual, needed - base)) continue;
+      const fit = base + explainedEnergy(pj, dj, pk, dk, residual);
+      if (fit < needed) continue;
+      if (copies) {
+        const det = pj * pk - residual * residual;
+        // Collinear copies share one gain.
+        const gk = det > 0 ? (dk * pj - dj * residual) / det : 0;
+        const gj = pj > 0 ? (dj - gk * residual) / pj : 0;
+        const ga =
+          (xy * crossScale - gj * cross[j]! - gk * cross[k]!) * crossScale;
+        if (copies.explain(j, k, ga, gj, gk)) return true;
+        continue;
+      }
       if (fit >= MATCH_SQUARED * variance) return true;
-      if (fit >= AMBIGUOUS_SQUARED * variance) ambiguous = true;
+      ambiguous = true;
     }
   }
   return ambiguous ? undefined : false;
+}
+
+interface Neighbourhood {
+  /** Raw products of the carrier with the input and with the anchor. */
+  dots: Float64Array;
+  cross: Float64Array;
+  /** Running sums of the carrier and of its squares. */
+  sum: Float64Array;
+  power: Float64Array;
+}
+
+/** Of the fits fitNeighbourhood would try, the closest one that is close enough,
+ * and how much of the input it explains. */
+function closestFit(
+  pcm: Int16Array,
+  input: Int16Array,
+  inputSum: number,
+  variance: number,
+  anchor: number,
+  first: number,
+  { dots: sent, cross, sum, power }: Neighbourhood,
+): { paths: Paths; explained: number } | undefined {
+  const n = input.length;
+  const size = sent.length;
+  const self = anchor - first;
+  const sx = sum[anchor + n]! - sum[anchor]!;
+  const xx = power[anchor + n]! - power[anchor]! - (sx * sx) / n;
+  if (xx <= 0) return undefined;
+  const xy = sent[self]! - (sx * inputSum) / n;
+  // Remove the path at the anchor from the others and from the input. Scale
+  // what that takes to be subtracted without another division.
+  const sums = new Float64Array(size);
+  const parts = new Float64Array(size);
+  const powers = new Float64Array(size);
+  const dots = new Float64Array(size);
+  for (let j = 0; j < size; j++) {
+    const k = first + j;
+    const sz = sum[k + n]! - sum[k]!;
+    const xz = cross[j]! - (sx * sz) / n;
+    sums[j] = sz / Math.sqrt(n);
+    parts[j] = xz / Math.sqrt(xx);
+    powers[j] = power[k + n]! - power[k]! - sums[j]! ** 2 - parts[j]! ** 2;
+    dots[j] = sent[j]! - (sz * inputSum) / n - (xz * xy) / xx;
+  }
+  const carrier = new Float64Array(pcm.subarray(first, first + size + n));
+  const starts = new Float64Array(
+    Math.min(size - 1, MAX_EXTENDED_REFLECTION_DELAY),
+  );
+  products(carrier, carrier.subarray(1), n, starts);
+  const base = (xy * xy) / xx;
+  let least = MIN_EXPLAINED * variance;
+  let closest: { paths: Paths; explained: number } | undefined;
+  for (let d = 1; d <= starts.length; d++) {
+    let mix = starts[d - 1]!;
+    for (let j = 0, k = d; k < size; j++, k++) {
+      if (j)
+        mix +=
+          carrier[j + n - 1]! * carrier[k + n - 1]! -
+          carrier[j - 1]! * carrier[k - 1]!;
+      const residual = mix - sums[j]! * sums[k]! - parts[j]! * parts[k]!;
+      const pj = powers[j]!,
+        pk = powers[k]!,
+        dj = dots[j]!,
+        dk = dots[k]!;
+      if (fallsShort(pj, dj, pk, dk, residual, least - base)) continue;
+      if (j === self || k === self) continue;
+      const explained = base + explainedEnergy(pj, dj, pk, dk, residual);
+      if (explained < least) continue;
+      least = explained;
+      // Collinear copies share one gain.
+      const det = pj * pk - residual * residual;
+      const gk = det > 0 ? (dk * pj - dj * residual) / det : 0;
+      const gj = pj > 0 ? (dj - gk * residual) / pj : 0;
+      const ga = (xy - (gj * parts[j]! + gk * parts[k]!) * Math.sqrt(xx)) / xx;
+      closest = {
+        paths: [
+          [anchor, ga],
+          [first + j, gj],
+          [first + k, gk],
+        ],
+        explained,
+      };
+    }
+  }
+  return closest;
 }
 
 // Use the sums of adjacent pairs to screen long 20 ms frames. The squared
@@ -446,14 +968,9 @@ function butterflies4(block: Float64Array, inverse: boolean) {
 
 // Forward decimation in frequency and inverse decimation in time use the
 // same bit-reversed frequency order. Normalisation is done on extraction.
-function transform(block: Float64Array, inverse: boolean) {
+function transform(block: Float64Array) {
   const N = FFT_SIZE;
-  if (inverse) butterflies4(block, true);
-  for (
-    let half = inverse ? 4 : N / 2;
-    half >= 4 && half < N;
-    half = inverse ? half * 2 : half / 2
-  ) {
+  for (let half = N / 2; half >= 4; half /= 2) {
     const step = N / (2 * half);
     for (let start = 0; start < N; start += 2 * half) {
       for (let a = start, k = 0; a < start + half; a++, k += step) {
@@ -464,23 +981,65 @@ function transform(block: Float64Array, inverse: boolean) {
           bi = block[b + N]!;
         const c = cos[k]!,
           s = sin[k]!;
-        if (inverse) {
-          const re = br * c - bi * s,
-            im = bi * c + br * s;
-          block[a] = ar + re;
-          block[a + N] = ai + im;
-          block[b] = ar - re;
-          block[b + N] = ai - im;
-        } else {
-          block[a] = ar + br;
-          block[a + N] = ai + bi;
-          block[b] = (ar - br) * c + (ai - bi) * s;
-          block[b + N] = (ai - bi) * c - (ar - br) * s;
-        }
+        block[a] = ar + br;
+        block[a + N] = ai + bi;
+        block[b] = (ar - br) * c + (ai - bi) * s;
+        block[b + N] = (ai - bi) * c - (ar - br) * s;
       }
     }
   }
-  if (!inverse) butterflies4(block, false);
+  butterflies4(block, false);
+}
+
+// Takes two stages at a time, which halves the passes through memory. Every
+// caller packet needs this for all that we sent.
+function invert(block: Float64Array) {
+  const N = FFT_SIZE;
+  butterflies4(block, true);
+  for (let half = 4; half < N; half *= 4) {
+    const step = N / (4 * half);
+    for (let start = 0; start < N; start += 4 * half) {
+      for (let a = start, k = 0; a < start + half; a++, k += step) {
+        const b = a + half,
+          c = b + half,
+          d = c + half;
+        const c1 = cos[k]!,
+          s1 = sin[k]!,
+          c2 = cos[2 * k]!,
+          s2 = sin[2 * k]!;
+        const ar = block[a]!,
+          ai = block[a + N]!,
+          br = block[b]!,
+          bi = block[b + N]!,
+          cr = block[c]!,
+          ci = block[c + N]!,
+          dr = block[d]!,
+          di = block[d + N]!;
+        // a with b, and c with d.
+        const re1 = br * c2 - bi * s2,
+          im1 = bi * c2 + br * s2,
+          re2 = dr * c2 - di * s2,
+          im2 = di * c2 + dr * s2;
+        // Then their sums, and their differences a quarter turn apart.
+        const sumR = cr + re2,
+          sumI = ci + im2,
+          difR = cr - re2,
+          difI = ci - im2;
+        const re3 = sumR * c1 - sumI * s1,
+          im3 = sumI * c1 + sumR * s1,
+          re4 = difR * c1 - difI * s1,
+          im4 = difI * c1 + difR * s1;
+        block[a] = ar + re1 + re3;
+        block[a + N] = ai + im1 + im3;
+        block[c] = ar + re1 - re3;
+        block[c + N] = ai + im1 - im3;
+        block[b] = ar - re1 - im4;
+        block[b + N] = ai - im1 + re4;
+        block[d] = ar - re1 + im4;
+        block[d + N] = ai - im1 - re4;
+      }
+    }
+  }
 }
 
 const NEAR_FRAMES = 3;
@@ -492,6 +1051,18 @@ const TURN_SAMPLES = FRAME * FAR_FRAMES;
 // At most 192 neighbourhoods, each with <= 481 raw correlations and
 // sharing a snapshot of at most eight packets with its sibling fits.
 const MAX_PENDING_FITS = 192;
+// Strongest whitened peaks of a 160 ms window to fit within every 30 ms.
+const PEAKS_PER_NEIGHBOURHOOD = 2;
+// Squared correlations from which a delay is a candidate, of the differences
+// between samples and of the samples, and how many delays to screen at once.
+const DIFFERENCE_SCREEN = 1 / 9;
+const RAW_SCREEN = 0.55 ** 2;
+const SCREENED_AT_ONCE = 32;
+// What it takes to check the closest fit, in raw products per sample.
+const CHECK_COST = 200;
+// Share of the packet budget for fits, of which the costliest takes 2.5
+// million. The others wait for the next packets.
+const MAX_FIT_PRODUCTS = 4_000_000;
 // Reusing cross products must not allow unbounded triple enumeration.
 const MAX_FITS_PER_PACKET = 12;
 interface PendingFit {
@@ -502,6 +1073,7 @@ interface PendingFit {
   left: number;
   dots: Float64Array;
   lagCost: number;
+  whitened: WhitenedWindow | undefined;
 }
 
 class AnswerEchoScan {
@@ -512,9 +1084,15 @@ class AnswerEchoScan {
   readonly #sum = new Float64Array(MAX_SAMPLES + 2 * FRAME + 1);
   readonly #power = new Float64Array(this.#sum.length);
   readonly #deltaPower = new Float64Array(this.#sum.length);
+  // Raw products of the last 60 ms and 160 ms at every delay, and the running
+  // power of the carrier whitened like the window being scanned.
+  readonly #near = new Float64Array(this.#sum.length);
+  readonly #far = new Float64Array(this.#sum.length);
+  readonly #whitenedPower = new Float64Array(this.#sum.length);
   readonly #input = new Int16Array(TURN_SAMPLES);
   readonly #arrivals = new Float64Array(FAR_FRAMES);
   readonly #dots: Float64Array[] = [];
+  #spare: Float64Array | undefined;
   #count = 0;
   #speech = 0;
   #strictChecks = 0;
@@ -538,7 +1116,7 @@ class AnswerEchoScan {
       this.pcm.subarray(start + STRIDE, start + STRIDE + FFT_SIZE),
       FFT_SIZE,
     );
-    transform(block, false);
+    transform(block);
     this.#spectra.push(block);
   }
 
@@ -596,7 +1174,7 @@ class AnswerEchoScan {
     if (this.#remaining < 0) return false;
     y.fill(0);
     y.set(input);
-    transform(y, false);
+    transform(y);
     for (let j = 0; j < blocks; j++) {
       const start = j * 2 * STRIDE;
       if (j >= cached) this.#block(start);
@@ -605,12 +1183,12 @@ class AnswerEchoScan {
         z[i] = x[i]! * y[i]! + x[i + N]! * y[i + N]!;
         z[i + N] = x[i + N]! * y[i]! - x[i]! * y[i + N]!;
       }
-      transform(z, true);
+      invert(z);
       // G.711 decodes to multiples of four. Rounding back to integer
       // products removes FFT noise before centring or accumulating.
       for (let i = 0; i < STRIDE; i++) {
-        dots[start + i] = Math.round(z[i]! / N);
-        dots[start + i + STRIDE] = Math.round(z[i + N]! / N);
+        dots[start + i] = Math.round(z[i]! * (1 / N));
+        dots[start + i + STRIDE] = Math.round(z[i + N]! * (1 / N));
       }
     }
     this.#spectra.length = cached;
@@ -620,6 +1198,24 @@ class AnswerEchoScan {
   #clearPending() {
     for (const packet of this.#pending) packet.fill(0);
     this.#pending.length = 0;
+  }
+
+  // The 160 ms window moves on by one packet. So its products at a delay are
+  // those at one packet less before, without the oldest and with the newest.
+  // They are exact, and three arrays are read instead of eight.
+  #slide(newest: Float64Array, oldest: Float64Array | undefined) {
+    const far = this.#far;
+    const ahead = TURN_SAMPLES - FRAME;
+    for (let i = newest.length - ahead - 1; i >= FRAME; i--)
+      far[i] =
+        far[i - FRAME]! -
+        (oldest ? oldest[i - FRAME]! : 0) +
+        newest[i + ahead]!;
+    for (let i = 0; i < FRAME; i++) {
+      far[i] = 0;
+      for (const [k, dots] of this.#dots.entries())
+        far[i]! += dots[i + ahead - k * FRAME]!;
+    }
   }
 
   // After seven quiet packets even the longest future window starts
@@ -659,12 +1255,16 @@ class AnswerEchoScan {
     );
   }
 
+  #wipe({ input, dots, whitened }: PendingFit) {
+    input.fill(0);
+    dots.fill(0);
+    whitened?.samples.fill(0);
+    whitened?.edges.fill(0);
+  }
+
   reset() {
     this.#clearPending();
-    for (const fit of this.#fits) {
-      fit.input.fill(0);
-      fit.dots.fill(0);
-    }
+    for (const fit of this.#fits) this.#wipe(fit);
     this.#fits.length = 0;
     this.#speech = 0;
     this.#strictChecks = 0;
@@ -674,7 +1274,11 @@ class AnswerEchoScan {
     this.#input.fill(0);
     this.#kernel.fill(0);
     this.#scratch.fill(0);
+    const size = this.#dots[0]?.length ?? 0;
+    for (const products of [this.#near, this.#far, this.#whitenedPower])
+      products.fill(0, 0, size);
     this.#dots.length = 0;
+    this.#spare = undefined;
   }
 
   // False permits continued collection only. The turn cannot qualify
@@ -722,12 +1326,8 @@ class AnswerEchoScan {
     this.#indexed = indexed;
     this.#input.copyWithin(0, FRAME);
     this.#input.set(input, TURN_SAMPLES - FRAME);
-    const dots =
-      this.#dots.length === FAR_FRAMES
-        ? this.#dots.pop()!
-        : new Float64Array(size);
+    const dots = this.#spare ?? new Float64Array(size);
     if (dots.length !== size) return undefined;
-    this.#dots.unshift(dots);
     let sum = 0,
       power = 0;
     for (const x of input) {
@@ -737,6 +1337,10 @@ class AnswerEchoScan {
     this.#remaining -= FRAME;
     if (power === 0) dots.fill(0);
     else if (!this.#correlate(input, size, dots)) return undefined;
+    this.#dots.unshift(dots);
+    this.#spare = this.#dots[FAR_FRAMES];
+    this.#dots.length = Math.min(this.#dots.length, FAR_FRAMES);
+    this.#slide(dots, this.#spare);
 
     if (voiced) {
       const variance = power - (sum * sum) / FRAME;
@@ -759,6 +1363,7 @@ class AnswerEchoScan {
     // this scratch vector or a reference to the rolling FFT into a new call.
     let previous: PendingFit | undefined;
     let cross: Float64Array | undefined;
+    this.#remaining = Math.min(this.#remaining, MAX_FIT_PRODUCTS);
     for (let i = 0; i < MAX_FITS_PER_PACKET && this.#fits.length; i++) {
       const fit = this.#fits[0]!;
       const { lagCost, input, sum, variance, anchor, left, dots } = fit;
@@ -767,46 +1372,139 @@ class AnswerEchoScan {
         previous &&
         previous.input === input &&
         previous.dots.length === dots.length &&
+        anchor > previous.anchor &&
         anchor - previous.anchor === left - previous.left
           ? anchor - previous.anchor
           : n;
-      const slide = 2 * step < n;
-      const cost = lagCost + 2 * n + dots.length * (slide ? 2 * step : n);
+      const all = n / PRODUCTS_AT_ONCE;
+      const slide = 2 * step < all;
+      const cost = lagCost + 2 * n + dots.length * (slide ? 2 * step : all);
       if (cost > this.#remaining) break;
       this.#remaining -= cost;
       cross ??= new Float64Array(2 * MAX_EXTENDED_REFLECTION_DELAY + 1);
       const pcm = this.pcm;
-      for (let j = 0; j < dots.length; j++) {
-        let raw = 0;
-        const k = left + j;
-        if (slide) {
-          raw = cross[j]!;
-          for (let t = -step; t < 0; t++)
-            raw +=
+      if (slide)
+        for (let j = 0; j < dots.length; j++)
+          for (let t = -step, k = left + j; t < 0; t++)
+            cross[j]! +=
               pcm[anchor + n + t]! * pcm[k + n + t]! -
               pcm[anchor + t]! * pcm[k + t]!;
-        } else {
-          for (let t = 0; t < n; t++) raw += pcm[anchor + t]! * pcm[k + t]!;
-        }
-        cross[j] = raw;
-      }
+      else
+        products(
+          new Float64Array(pcm.subarray(anchor, anchor + n)),
+          new Float64Array(pcm.subarray(left, left + dots.length + n)),
+          n,
+          cross.subarray(0, dots.length),
+        );
       previous = fit;
-      const result = fitNeighbourhood(
-        this.pcm,
-        input,
-        sum,
-        variance,
-        anchor,
-        left,
-        left + dots.length - 1,
-        { sum: this.#sum, power: this.#power, dots, cross },
-      );
+      const { whitened } = fit;
+      if (whitened && n === TURN_SAMPLES) {
+        const closest = closestFit(pcm, input, sum, variance, anchor, left, {
+          dots,
+          cross,
+          sum: this.#sum,
+          power: this.#power,
+        });
+        if (closest) {
+          // The fit stays queued until a later packet can afford this, and a
+          // turn with a queued fit cannot qualify.
+          if (CHECK_COST * n > this.#remaining) break;
+          this.#remaining -= CHECK_COST * n;
+          const { paths, explained } = closest;
+          const scale = explained < AMBIGUOUS_SQUARED * variance ? WEAK_FIT : 1;
+          // A path can colour the echo. Its loud low harmonics then get gains
+          // that do not hold for the rest.
+          if (
+            explains(pcm, input, whitened, paths, scale) ||
+            explains(pcm, input, whitened, refit(pcm, whitened, paths), scale)
+          )
+            return explained >= MATCH_SQUARED * variance || undefined;
+        }
+        this.#fits.shift();
+        this.#drop(fit);
+        continue;
+      }
+      const search = (whitened?: WhitenedWindow) =>
+        fitNeighbourhood(
+          this.pcm,
+          input,
+          sum,
+          variance,
+          anchor,
+          left,
+          left + dots.length - 1,
+          { sum: this.#sum, power: this.#power, dots, cross: cross! },
+          whitened,
+        );
+      let result = search();
+      if (result !== false && fit.whitened) {
+        const again =
+          2 * lagCost +
+          2 * n +
+          (PREDICTOR_ORDER + 1) * (dots.length + n) +
+          3 * dots.length * n;
+        // The fit stays queued until a later packet can afford this, and a
+        // turn with a queued fit cannot qualify.
+        if (again > this.#remaining) break;
+        this.#remaining -= again;
+        // This decides whether the verdict stands, never which one it is.
+        if (!search(fit.whitened)) result = false;
+      }
       if (result !== false) return result;
       this.#fits.shift();
-      dots.fill(0);
-      if (this.#fits[0]?.input !== input) input.fill(0);
+      this.#drop(fit);
     }
     return false;
+  }
+
+  // Fits of the same window share its samples.
+  #drop(fit: PendingFit) {
+    fit.dots.fill(0);
+    if (!this.#fits.some(({ input }) => input === fit.input)) this.#wipe(fit);
+  }
+
+  /** Whether any of the delays [from, to) can pass the two screens for a
+   * candidate. The bounds hold for all of them, so most need no test. */
+  #mayPass(
+    total: Float64Array,
+    input: Int16Array,
+    from: number,
+    to: number,
+    mean: number,
+    variance: number,
+    delta: number,
+  ): boolean {
+    const n = input.length;
+    const sums = this.#sum;
+    const powers = this.#power;
+    const deltaPowers = this.#deltaPower;
+    let product = 0,
+      bend = 0,
+      sum = 0;
+    let before = total[from - 1]!,
+      current = total[from]!;
+    for (let a = from; a < to; a++) {
+      const next = total[a + 1]!;
+      product = Math.max(product, Math.abs(current));
+      bend = Math.max(bend, Math.abs(2 * current - before - next));
+      sum = Math.max(sum, Math.abs(sums[a + n]! - sums[a]!));
+      before = current;
+      current = next;
+    }
+    // What all of these windows share is the least power of any.
+    const power = powers[from + n]! - powers[to - 1]! - (sum * sum) / n;
+    const change = deltaPowers[from + n]! - deltaPowers[to]!;
+    // The largest step at either end of the windows.
+    const ends =
+      Math.abs(input[0]!) * Math.sqrt(deltaPowers[to]! - deltaPowers[from]!) +
+      Math.abs(input[n - 1]!) *
+        Math.sqrt(deltaPowers[to + n]! - deltaPowers[from + n]!);
+    const slack = 0.999; // for rounding
+    return (
+      (bend + ends) ** 2 >= slack * change * (delta * DIFFERENCE_SCREEN) ||
+      (product + sum * Math.abs(mean)) ** 2 >=
+        slack * power * (variance * RAW_SCREEN)
+    );
   }
 
   #reflections(frames: number, end: number): boolean | undefined {
@@ -839,49 +1537,105 @@ class AnswerEchoScan {
     if (last <= first) return false;
     this.#remaining -= 8 * (last - first);
     if (this.#remaining < 0) return undefined;
-    const dots = this.#dots;
     const pcm = this.pcm;
     const mean = sum / n;
-    const [d0, d1, d2, d3, d4, d5, d6, d7] = dots;
-    const total = (i: number) =>
-      frames === NEAR_FRAMES
-        ? d2![i]! + d1![i + FRAME]! + d0![i + 2 * FRAME]!
-        : d7![i]! +
-          d6![i + FRAME]! +
-          d5![i + 2 * FRAME]! +
-          d4![i + 3 * FRAME]! +
-          d3![i + 4 * FRAME]! +
-          d2![i + 5 * FRAME]! +
-          d1![i + 6 * FRAME]! +
-          d0![i + 7 * FRAME]!;
+    // The raw product at every delay, summed over the packets of the window.
+    const P = PREDICTOR_ORDER;
+    const total = frames === NEAR_FRAMES ? this.#near : this.#far;
+    if (frames === NEAR_FRAMES) {
+      const [d0, d1, d2] = this.#dots;
+      for (let i = Math.max(0, first - P - 1); i <= last + P; i++)
+        total[i] = d2![i]! + d1![i + FRAME]! + d0![i + 2 * FRAME]!;
+    }
+    this.#remaining -= 5 * (P + 1) * n;
+    if (this.#remaining < 0) return undefined;
+    const whitened = whiten(input);
+    // The share of the whitened window that a copy at one delay explains.
+    // The scan ascends, so the carrier is filtered once. After a gap its
+    // running power starts anew.
+    const whitenedPower = this.#whitenedPower;
+    let filled = 0;
+    const compare = (a: number, window: WhitenedWindow) => {
+      const { filter, start, end } = window;
+      if (filled < a + start) whitenedPower[(filled = a + start)] = 0;
+      this.#remaining -= (P + 1) * (a + end - filled) + productCost(a, window);
+      if (this.#remaining < 0) return undefined;
+      for (; filled < a + end; filled++) {
+        let x = 0;
+        for (let k = 0; k <= P; k++) x += filter[k]! * (pcm[filled - k] ?? 0);
+        whitenedPower[filled + 1] = whitenedPower[filled]! + x * x;
+      }
+      const power = whitenedPower[a + end]! - whitenedPower[a + start]!;
+      const sum = this.#sum[a + n]! - this.#sum[a]!;
+      const dot = whitenedProduct(pcm, window, a, total, sum);
+      return dot ** 2 / (power * window.energy);
+    };
     // Finish the direct scan even on overflow. Never retain total or its
     // rolling FFT buffers. The reference prefix sums remain valid until
     // extend invalidates the entire turn.
     let snapshot: Int16Array | undefined;
     let overflow = false;
-    let prev = total(first - 1),
-      current = total(first);
+    const peaks: { a: number; share: number }[] = [];
+    const sums = this.#sum;
+    const powers = this.#power;
+    const deltaPowers = this.#deltaPower;
+    const add = (a: number) => {
+      const delay = MAX_EXTENDED_REFLECTION_DELAY;
+      const left = Math.max(first, a - delay),
+        right = Math.min(last - 1, a + delay);
+      const width = right - left + 1;
+      const lags = Math.min(delay, width - 1);
+      const pairs = lags * (width - (lags + 1) / 2);
+      const fit: PendingFit = {
+        input: (snapshot ??= input.slice()),
+        sum,
+        variance,
+        anchor: a,
+        left,
+        dots: total.slice(left, right + 1),
+        lagCost: (lags * n) / PRODUCTS_AT_ONCE + PAIR_COST * pairs,
+        whitened,
+      };
+      if (this.#fits.length === MAX_PENDING_FITS) return false;
+      this.#fits.push(fit);
+      return true;
+    };
     for (let a = first; a < last; a++) {
-      const next = total(a + 1);
+      if ((a - first) % SCREENED_AT_ONCE === 0) {
+        const to = Math.min(last, a + SCREENED_AT_ONCE);
+        if (!this.#mayPass(total, input, a, to, mean, variance, delta)) {
+          a = to - 1;
+          continue;
+        }
+      }
+      const current = total[a]!;
       // <diff(x),diff(y)> from the adjacent raw correlations, including
       // the two endpoint corrections. A differentiated peak can expose
       // cancelling copies even when the raw peak is small.
       const diff =
         2 * current -
-        prev -
-        next +
+        total[a - 1]! -
+        total[a + 1]! +
         input[0]! * (pcm[a - 1]! - pcm[a]!) +
         input[n - 1]! * (pcm[a + n]! - pcm[a + n - 1]!);
-      const dx = this.#deltaPower[a + n]! - this.#deltaPower[a + 1]!;
-      const sx = this.#sum[a + n]! - this.#sum[a]!;
-      const xx = this.#power[a + n]! - this.#power[a]! - (sx * sx) / n;
+      const dx = deltaPowers[a + n]! - deltaPowers[a + 1]!;
+      const sx = sums[a + n]! - sums[a]!;
+      const xx = powers[a + n]! - powers[a]! - (sx * sx) / n;
       const xy = current - sx * mean;
-      prev = current;
-      current = next;
       // A single path has the same duration and timing constraints as
       // reflections. Recheck the combined dot on the original PCM, even
-      // when the search interval is too narrow for two other paths.
-      if (xx > 0 && xy * xy >= xx * (variance * AMBIGUOUS_SQUARED)) {
+      // when the search interval is too narrow for two other paths. Two
+      // vowels of about the same pitch reach this correlation as well, but
+      // only a copy still explains much once whitened. Whatever does not is
+      // a candidate like any other.
+      let share: number | undefined;
+      let copied = xx > 0 && xy * xy >= xx * (variance * AMBIGUOUS_SQUARED);
+      if (copied && whitened) {
+        share = compare(a, whitened);
+        if (share === undefined) return undefined;
+        copied = share >= 1 - MAX_UNEXPLAINED;
+      }
+      if (copied) {
         this.#remaining -= n;
         if (this.#remaining < 0) return undefined;
         let raw = 0;
@@ -895,32 +1649,39 @@ class AnswerEchoScan {
       // power, uncorrelated three-path value 1/sqrt(3). Cancellation or
       // interference can hide all actual paths in both projections.
       if (
-        !(dx > 0 && diff * diff >= dx * (delta / 9)) &&
-        !(xx > 0 && xy * xy >= xx * (variance * 0.55 ** 2))
+        !(dx > 0 && diff * diff >= dx * (delta * DIFFERENCE_SCREEN)) &&
+        !(xx > 0 && xy * xy >= xx * (variance * RAW_SCREEN))
       )
         continue;
-      if (this.#fits.length === MAX_PENDING_FITS) {
-        overflow = true;
-        continue;
+      if (whitened) {
+        share ??= compare(a, whitened);
+        if (share === undefined) return undefined;
+        if (!(share >= WHITENED_PEAK ** 2)) continue;
+        if (frames === FAR_FRAMES) {
+          peaks.push({ a, share });
+          continue;
+        }
       }
-      const delay = MAX_EXTENDED_REFLECTION_DELAY;
-      const left = Math.max(first, a - delay),
-        right = Math.min(last - 1, a + delay);
-      const width = right - left + 1;
-      const lags = Math.min(delay, width - 1);
-      // Each lag needs one full dot and width - lag - 1 sliding updates.
-      const lagCost = lags * (n + 2 * (width - 1) - (lags + 1));
-      const local = new Float64Array(width);
-      for (let j = 0; j < width; j++) local[j] = total(left + j);
-      this.#fits.push({
-        input: (snapshot ??= input.slice()),
-        sum,
-        variance,
-        anchor: a,
-        left,
-        dots: local,
-        lagCost,
-      });
+      if (!add(a)) overflow = true;
+    }
+    // Any anchor fits a return over two paths near it, and one over three if
+    // it is one of them. The strongest peaks nearby always include one, so
+    // the other multiples of a shared pitch need no fit of their own.
+    for (const [i, { a, share }] of peaks.entries()) {
+      let stronger = 0;
+      for (const step of [-1, 1])
+        for (
+          let j = i + step;
+          stronger < PEAKS_PER_NEIGHBOURHOOD &&
+          Math.abs((peaks[j]?.a ?? Infinity) - a) <=
+            MAX_EXTENDED_REFLECTION_DELAY;
+          j += step
+        ) {
+          this.#remaining--;
+          if (peaks[j]!.share > share) stronger++;
+        }
+      if (this.#remaining < 0) return undefined;
+      if (stronger < PEAKS_PER_NEIGHBOURHOOD && !add(a)) overflow = true;
     }
     return overflow ? undefined : false;
   }

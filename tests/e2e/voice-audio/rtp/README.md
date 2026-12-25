@@ -828,7 +828,7 @@ node tests/e2e/voice-audio/rtp/judge-saved.mjs 證據目錄   # 不需 PBX，重
 timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 ```
 
-- 執行前必須先 commit。容器從該 commit 取出原始碼，PBX 套件須符合 #3866 的 SHA-256。
+- 執行前必須先 commit。容器從該 commit 取出原始碼，並在建立證據目錄前以 [verify_pbx.py](../asterisk/isolated/verify_pbx.py) 核對現行 45 模組 PBX 套件，檢查結果寫入證據目錄的 `pbx-package.json`。
 - 九個情境分在三個容器同時執行，約 1 分鐘。容器只有 loopback（`--network none`）、唯讀、非 root。只有建立映像時會連網。
 - 證據目錄含合成語音、SIP Call-ID 與完整封包，只留在 `.local/`。`report.json` 只有雜湊與統計。ARI 密碼每次隨機產生，結束時檢查它沒有進入證據。
 
@@ -902,7 +902,7 @@ timeout 60s node --test tests/e2e/voice-audio/rtp/pbx-evaluate.test.mjs
 | 分析器拒絕真 Asterisk 的回程                           | 一般橋停送後 timestamp 跳過實際經過時間，舊版拋出 `timestamp_inconsistent_with_sequence_*`                                                            | [sender-pause.test.mjs](./sender-pause.test.mjs) 在舊版 12 項中 5 項失敗，修正後全過                                        |
 | 截止量測把混音橋自己的靜音當成歸屬不明                 | `drts_paired` 會連續補靜音                                                                                                                            | 新增 `bridgeSilence` 歸屬，帶可聽內容者拒絕，見 [playback-cutoff.md](./playback-cutoff.md)                                  |
 | 證據格式無法表示停頓                                   | [validate.mjs](../evidence/validate.mjs) 以封包數推算末包 timestamp 與時長                                                                            | `buildTrackEvidence` 明確拒絕（`sender_pause_outside_evidence_contract`）。一般橋的通話要進 bundle，須由該格式的 owner 擴充 |
-| **產品缺陷**：worker 無法解析釘選 PBX 的 `MEDIA_START` | 22.12.0 多了 `channel_id`、`passthrough`、`unbuffered`。把實際問候傳入 `parseMediaStartFrame` 得到 `null`，`stasis-call-controller.ts` 便拒絕該媒體腿 | 已由 `8ae09aa83`（#4418）修正，worker 能解析 22.12.0 的問候。測試對端仍自行解析，其餘指令沿用 worker                        |
+| **產品缺陷**：worker 無法解析釘選 PBX 的 `MEDIA_START` | 22.12.0 多了 `channel_id`、`passthrough`、`unbuffered`。把實際問候傳入 `parseMediaStartFrame` 得到 `null`，`stasis-call-controller.ts` 便拒絕該媒體腿 | 已由 `8ae09aa83ddc2dcd81b2d3c6c86f70c801607e63`（#4418）與 `31eb75c8c51fddfe6682a3b5770beeacc2a108be`（#4457）修正，worker 能解析 22.12.0 的問候。測試對端改用 worker 的 `parseMediaStartFrame`，其餘指令沿用 worker                        |
 | 觀察：回音比對耗時                                     | 參考音 4 秒時，單幀比對在本 VM 約需 40–130 ms，是截止時間的主要部分。worker 只在確認回讀期間執行這項比對                                              | 不判定為缺陷，因為尚無標準。已回報 Supervisor                                                                               |
 | Asterisk 的 `rxploss` 落後                             | 只隨 RTCP 更新，`loss` 情境掛斷前讀到的值小於實際遺失數                                                                                               | 遺失數改用送出數減收到數，並以同一段封包的 PCAP 缺號核對                                                                    |
 

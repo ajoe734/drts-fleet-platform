@@ -1250,10 +1250,17 @@ export class VoiceConfirmationService {
           message: "通話版本已變更，請先查詢換車操作結果。",
         };
       }
-      if (
-        input.decision === "confirm" &&
-        (proposal.status === "consumed" || proposal.status === "executed")
-      ) {
+      // The operation is stored, also after the proposal's lifetime. No answer
+      // changes that. An unclear one reads its receipt just as a repeated
+      // confirm does. A rejection or correction cannot take it back.
+      if (proposal.status === "consumed" || proposal.status === "executed") {
+        if (input.decision === "reject" || input.decision === "correct")
+          return {
+            ok: false,
+            errorCode: "CONFIRMATION_NOT_ARMED",
+            message:
+              "This proposal was already submitted, and this answer did not cancel or change it. Check get_operation_status before telling the caller.",
+          };
         const recoveredReceipt =
           await this.repository.findOperationReceiptByExecutionRef(
             input.voiceSessionId,

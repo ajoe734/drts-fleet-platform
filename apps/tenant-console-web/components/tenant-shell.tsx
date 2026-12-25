@@ -22,6 +22,7 @@ import {
   findNavItem,
 } from "@/lib/navigation";
 import { useTranslation } from "@/lib/i18n";
+import { isTenantPublicEntryPath } from "@/lib/public-entry-paths";
 import { getBrowserApiBaseUrl, getRuntimeEnv } from "@/lib/runtime-config";
 import type { Locale } from "@/lib/translations";
 
@@ -996,7 +997,7 @@ export function TenantShell({
   const activeItem = findNavItem(pathname, navEntries);
   const activeKey = activeItem?.key;
 
-  if (pathname.startsWith("/partner") || pathname.startsWith("/login")) {
+  if (isTenantPublicEntryPath(pathname)) {
     return <>{children}</>;
   }
 

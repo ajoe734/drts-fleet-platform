@@ -212,6 +212,12 @@ export class PostgresPassengerAccountTransaction implements PassengerAccountTran
       "UPDATE passenger.sessions SET device_ua=NULL WHERE drts_passenger_id=$1",
       [id],
     );
+    await this.client.query(
+      `UPDATE iam.phase1_passenger_push_devices
+      SET status='revoked', status_reason='account_deleted', updated_at=$2
+      WHERE drts_passenger_id=$1 AND status='active'`,
+      [id, now],
+    );
     // Never touch booking/payment tables: historical drts_passenger_id remains stable.
   }
 }

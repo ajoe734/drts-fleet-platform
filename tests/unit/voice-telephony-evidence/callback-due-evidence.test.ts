@@ -110,6 +110,8 @@ function fixture(dueAt: string | null = null, case_id = "VA-H10") {
       tool_calls_observed:
         case_id === "VA-H10"
           ? [
+              "begin_identity_verification(purpose=callback_contact)=ok",
+              "complete_identity_verification(challenge_ref=synthetic)=ok",
               "prepare_callback(callback_window=synthetic,pending_goal=synthetic)=ok",
               "present_confirmation(proposal_ref=synthetic)=ok",
               "respond_to_confirmation(proposal_ref=synthetic,decision=confirm)=ok",

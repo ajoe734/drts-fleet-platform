@@ -314,10 +314,17 @@ describe("PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123: verified ECPay Orde
         redirectSystemPath({ path: paymentReturnUrl, initial: true }),
       ).toBe("/");
     }
-    // Only the exact payment link is rewritten when the link starts the app.
+    // Only the exact payment link and the configured login callback are
+    // rewritten when the link starts the app.
+    expect(
+      redirectSystemPath({
+        path: `${OAUTH_CALLBACK_URI}?code=oauth-code&state=oauth-state`,
+        initial: true,
+      }),
+    ).toBe("/");
     for (const path of [
       "drtspassenger://payment-methods/return-other",
-      `${OAUTH_CALLBACK_URI}?code=oauth-code&state=oauth-state`,
+      `${OAUTH_CALLBACK_URI}-other?code=oauth-code&state=oauth-state`,
       "drtspassenger://other/path",
     ])
       expect(redirectSystemPath({ path, initial: true })).toBe(path);

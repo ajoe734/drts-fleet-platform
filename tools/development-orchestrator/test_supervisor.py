@@ -15,8 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 from adapters.base import DeliveryResult
+from control_plane.infra import review_source
 from control_plane.runtime import supervisor_runtime as supervisor
 from orchestrator_test_support import EvidenceOutputIsolation
+from test_ai_status import ai_status
 from common import load_rotation_cooldowns
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
@@ -837,30 +839,54 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertNotIn("must not start product development servers", request.message)
             self.assertEqual(request.metadata["workspace_root"], str(workspace))
 
+    def _workspace_repo(self, tmpdir: str) -> Path:
+        root = Path(tmpdir).resolve() / "repo"
+        root.mkdir()
+        self._init_repo(root)
+        (root / ".gitignore").write_text("node_modules\n.artifacts\nai-*\n", encoding="utf-8")
+        _pnpm_checkout(root)
+        _git(root, "add", ".")
+        _git(root, "commit", "-m", "add workspace packages")
+        return root
+
+    def test_an_install_in_any_dispatched_worktree_leaves_the_canonical_checkout_unchanged(self) -> None:
+        """No command check is involved, so this holds for lanes that approve
+        every command themselves as much as for lanes that ask."""
+        cases = {
+            "created_worktree": {"task_id": "T-1", "metadata": {"mode": "execution"}},
+            "created_review_worktree": {
+                "task_id": "T-1", "metadata": {"mode": "execution"}, "reason": "review_ready_dispatch",
+            },
+            "created_coordination_worktree": {
+                "task_id": None, "metadata": {"mode": "coordination", "workspace_key": "audit"},
+            },
+        }
+        for expected_source, fields in cases.items():
+            for agent, delivery in (("gemini", "antigravity"), ("codex2", "codex"), ("claude2", "claude_cli")):
+                with self.subTest(source=expected_source, agent=agent), tempfile.TemporaryDirectory() as tmpdir:
+                    root = self._workspace_repo(tmpdir)
+                    _git(root, "branch", f"{agent}/t-1")
+                    before = _installed_state(root)
+                    request = supervisor.DeliveryRequest(
+                        agent_id=agent, provider=agent, delivery_mode=delivery, message="wake", **copy.deepcopy(fields),
+                    )
+                    workspace, _, _, source = supervisor.ensure_execution_workspace(
+                        self._repo_config(root), request, supervisor.route_task("T-1"),
+                    )
+
+                    self.assertEqual(source, expected_source)
+                    self.assertTrue((workspace / "apps/web/node_modules/tool/run.sh").is_file())
+                    self.assertEqual(_git(workspace, "status", "--porcelain").stdout, "")
+                    _install_like_pnpm(workspace)
+                    self.assertEqual(_installed_state(root), before)
+                    _git(root, "worktree", "remove", "--force", str(workspace))
+                    self.assertEqual(_installed_state(root), before)
+
     def test_provisions_node_modules_for_created_and_reused_coordination_worktrees(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir) / "repo"
-            root.mkdir()
-            self._init_repo(root)
-            (root / ".gitignore").write_text("node_modules\n.artifacts\n", encoding="utf-8")
-            for rel_pkg in ("apps/api", "packages/contracts", "packages/control-plane-auth"):
-                pkg_dir = root / rel_pkg
-                pkg_dir.mkdir(parents=True, exist_ok=True)
-                (pkg_dir / "package.json").write_text("{}\n", encoding="utf-8")
-            _git(root, "add", ".gitignore", "apps/api/package.json", "packages/contracts/package.json", "packages/control-plane-auth/package.json")
-            _git(root, "commit", "-m", "add workspace package manifests")
-
-            (root / "node_modules" / ".bin").mkdir(parents=True)
-            nest_dir = root / "apps" / "api" / "node_modules" / "@nestjs" / "common"
-            nest_dir.mkdir(parents=True)
-            (nest_dir / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
-            zod_dir = root / "packages" / "contracts" / "node_modules" / "zod"
-            zod_dir.mkdir(parents=True)
-            (zod_dir / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
-            (root / "packages" / "control-plane-auth" / "node_modules" / "jose").mkdir(parents=True)
-
+            root = self._workspace_repo(tmpdir)
             config = self._repo_config(root)
-            root_status_before = _git(root, "status", "--porcelain").stdout
+            before = _installed_state(root)
             request = supervisor.DeliveryRequest(
                 agent_id="gemini",
                 provider="gemini",
@@ -879,31 +905,24 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertIsNone(branch)
             self.assertEqual(base_branch, "dev")
             self.assertEqual(source, "created_coordination_worktree")
-            self.assertTrue((workspace / "node_modules").is_symlink())
-            self.assertEqual((workspace / "node_modules").resolve(), (root / "node_modules").resolve())
-            self.assertTrue((workspace / "apps" / "api" / "node_modules").is_symlink())
-            self.assertEqual(
-                (workspace / "apps" / "api" / "node_modules").resolve(),
-                (root / "apps" / "api" / "node_modules").resolve(),
-            )
-            self.assertTrue((workspace / "packages" / "contracts" / "node_modules").is_symlink())
-            self.assertEqual(
-                (workspace / "packages" / "contracts" / "node_modules").resolve(),
-                (root / "packages" / "contracts" / "node_modules").resolve(),
-            )
-            self.assertTrue((workspace / "packages" / "control-plane-auth" / "node_modules").is_symlink())
-            self.assertTrue((workspace / "apps" / "api" / "node_modules" / "@nestjs" / "common" / "index.js").is_file())
-            self.assertTrue((workspace / "packages" / "contracts" / "node_modules" / "zod" / "index.js").is_file())
-            self.assertEqual(_git(root, "status", "--porcelain").stdout, root_status_before)
-            self.assertEqual(_git(workspace, "status", "--porcelain").stdout.strip(), "")
+            for top in NODE_MODULES_DIRS:
+                self.assertTrue((workspace / top).is_dir())
+                self.assertFalse((workspace / top).is_symlink())
+            self.assertTrue((workspace / "node_modules/tool/run.sh").is_file())
+            self.assertTrue((workspace / "packages/lib/node_modules/@scope/lib/index.js").is_file())
+            self.assertEqual(_git(root, "status", "--porcelain").stdout, "")
+            self.assertEqual(_git(workspace, "status", "--porcelain").stdout, "")
 
-            # Simulate an existing coordination worktree missing one workspace link
-            # and holding a real node_modules directory in another (no-clobber).
-            (workspace / "packages" / "contracts" / "node_modules").unlink()
-            (workspace / "apps" / "api" / "node_modules").unlink()
-            custom_nm = workspace / "apps" / "api" / "node_modules"
+            # Simulate an existing coordination worktree missing one package's
+            # node_modules and holding its own install in another (no-clobber).
+            shutil.rmtree(workspace / "packages/lib/node_modules")
+            shutil.rmtree(workspace / "apps/web/node_modules")
+            custom_nm = workspace / "apps/web/node_modules"
             custom_nm.mkdir()
             (custom_nm / "local-marker.txt").write_text("keep\n", encoding="utf-8")
+            # The canonical install breaks between the two dispatches.
+            (root / "node_modules/tool").unlink()
+            (root / "node_modules/tool").symlink_to(root / ".artifacts/worktrees/auto/gone/tool")
 
             reused_workspace, reused_branch, reused_base, reused_source = supervisor.ensure_execution_workspace(
                 config,
@@ -914,12 +933,18 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertIsNone(reused_branch)
             self.assertEqual(reused_base, "dev")
             self.assertEqual(reused_source, "existing_coordination_worktree")
-            self.assertTrue((workspace / "packages" / "contracts" / "node_modules").is_symlink())
-            self.assertTrue((workspace / "packages" / "contracts" / "node_modules" / "zod" / "index.js").is_file())
-            self.assertFalse((workspace / "apps" / "api" / "node_modules").is_symlink())
-            self.assertTrue((workspace / "apps" / "api" / "node_modules" / "local-marker.txt").is_file())
+            self.assertFalse((workspace / "packages/lib/node_modules").is_symlink())
+            self.assertTrue((workspace / "packages/lib/node_modules/@scope/lib/index.js").is_file())
+            self.assertEqual([path.name for path in custom_nm.iterdir()], ["local-marker.txt"])
+            self.assertTrue((workspace / "node_modules/tool/run.sh").is_file())
+            records = [
+                json.loads(line) for line in (root / "ai-activity-log.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([record["type"] for record in records], ["canonical_node_modules_links_broken"])
+            (root / "node_modules/tool").unlink()
+            (root / "node_modules/tool").symlink_to(".pnpm/tool@1/node_modules/tool")
 
-            # Canonical fallback must be a no-op and never turn canonical node_modules into symlinks.
+            # Canonical fallback must be a no-op and never change the canonical node_modules.
             bad_config = self._repo_config(root)
             bad_config["branch_strategy"]["worker_worktrees"]["coordination_base_branch"] = "nonexistent-base-branch"
             fallback_request = supervisor.DeliveryRequest(
@@ -936,10 +961,9 @@ class ExecutionWorkspaceTests(unittest.TestCase):
                 fallback_request,
                 None,
             )
-            self.assertEqual(fallback_workspace, root.resolve())
+            self.assertEqual(fallback_workspace, root)
             self.assertEqual(fallback_source, "fallback_canonical")
-            self.assertFalse((root / "node_modules").is_symlink())
-            self.assertFalse((root / "apps" / "api" / "node_modules").is_symlink())
+            self.assertEqual(_installed_state(root), before)
 
     def test_review_dispatch_ignores_owner_execution_branch_override(self) -> None:
         """SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 regression.
@@ -1808,19 +1832,46 @@ class ExecutionWorkspaceTests(unittest.TestCase):
 
         `mutates_canonical=false`, `candidate_sha`/`candidate_branch`
         `not_applicable` -- the `not_applicable` sentinel from
-        `candidate_required()` (bin/ai_status.py), not a Git ref.
+        `candidate_required()` (bin/ai_status.py), not a Git ref -- together
+        with a matching `candidate_review_handoff` record written by
+        `command_handoff`.
         """
         task = {
-            "owner": "gemini",
-            "reviewer": "codex2",
+            "owner": "Gemini",
+            "reviewer": "Codex2",
             "task_class": "report",
             "mutates_canonical": False,
             "candidate_sha": "not_applicable",
             "candidate_branch": "not_applicable",
+            "candidate_generation": "fixture-generation",
         }
         if extra_task:
             task.update(extra_task)
-        return self._start_review_dispatch(config, task)
+        if "candidate_review_handoff" not in (extra_task or {}):
+            task["candidate_review_handoff"] = {
+                key: task[key]
+                for key in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+            }
+        roster = {
+            **config,
+            "agents": {
+                **config.get("agents", {}),
+                "gemini": {
+                    "id": "gemini",
+                    "display_name": "Gemini",
+                    "provider": "gemini",
+                    "adapter": "gemini",
+                },
+                "codex2": {
+                    "id": "codex2",
+                    "display_name": "Codex2",
+                    "provider": "codex2",
+                    "adapter": "codex",
+                },
+            },
+        }
+        with mock.patch.object(review_source, "load_config", return_value=roster):
+            return self._start_review_dispatch(config, task)
 
     def test_report_review_without_owner_ref_still_delivers(self) -> None:
         """SR-ORCH-REVIEW-WORKTREE-ISOLATION-20260923 R5-N1 regression.
@@ -1961,6 +2012,175 @@ class ExecutionWorkspaceTests(unittest.TestCase):
                 config, r4, canonical_root, None, None, "fallback_canonical",
             )
             self.assertTrue(notice_present(r4.message), "report/evidence review missing acceptance notice")
+
+    def test_node_dependency_preparation_notice_present_for_owner_and_reviewer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            self._init_repo(root)
+            config = self._repo_config(root)
+            canonical_root = root.resolve()
+            owner_wt = root / ".artifacts/worktrees/auto/gemini2-t1"
+            owner_wt.mkdir(parents=True)
+            reviewer_wt = root / ".artifacts/worktrees/auto/claude2-review"
+            reviewer_wt.mkdir(parents=True)
+            coord_wt = root / ".artifacts/worktrees/auto/gemini2-coord"
+            coord_wt.mkdir(parents=True)
+
+            cases = [
+                (
+                    "owner isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
+                        message="wake", task_id="T-1", reason="owned_in_progress_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    owner_wt, "gemini2/t-1", "dev", "created_worktree", str(owner_wt),
+                ),
+                (
+                    "reviewer isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-1", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    reviewer_wt, "deadbeefcafe", "dev", "created_review_worktree", str(reviewer_wt),
+                ),
+                (
+                    "reviewer canonical fallback",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-2", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    canonical_root, "deadbeefcafe", "dev", "fallback_canonical", "<worktree-path>",
+                ),
+                (
+                    "reviewer unresolvable",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-3", reason="review_ready_dispatch",
+                        metadata={"mode": "execution"},
+                    ),
+                    canonical_root, "deadbeefcafe", "dev", "unresolvable_pinned_candidate", "<worktree-path>",
+                ),
+                (
+                    "reviewer noncanonical report",
+                    supervisor.DeliveryRequest(
+                        agent_id="claude2", provider="claude2", delivery_mode="claude_cli",
+                        message="wake", task_id="T-4", reason="review_ready_dispatch",
+                        metadata={"mode": "execution", "task": {"task_class": "report", "mutates_canonical": False}},
+                    ),
+                    canonical_root, None, None, "fallback_canonical", "<worktree-path>",
+                ),
+                (
+                    "coordination isolated",
+                    supervisor.DeliveryRequest(
+                        agent_id="gemini2", provider="gemini2", delivery_mode="antigravity",
+                        message="wake", task_id=None, reason="coordination:audit",
+                        metadata={"mode": "coordination"},
+                    ),
+                    coord_wt, None, "dev", "created_coordination_worktree", str(coord_wt),
+                ),
+            ]
+            for label, req, ws, branch, base_branch, source, expected_root in cases:
+                with self.subTest(case=label):
+                    supervisor.attach_workspace_metadata(config, req, ws, branch, base_branch, source)
+                    msg = req.message
+                    self.assertIn(
+                        f"python3 tools/development-orchestrator/bin/ensure-local-node-modules.py repair --root {expected_root}",
+                        msg,
+                    )
+                    self.assertIn("docs-only or Python-only", msg)
+                    self.assertIn("df -h /", msg)
+                    self.assertIn("20G", msg)
+                    self.assertIn("20480M", msg)
+                    self.assertIn("Do NOT run `pnpm install` directly", msg)
+                    self.assertIn("packages/control-plane-auth", msg)
+                    self.assertIn("pnpm --filter @drts/control-plane-auth build", msg)
+
+    def test_workspace_provisioning_never_runs_pnpm_install_in_dispatch_loop(self) -> None:
+        cases = [
+            (
+                "created_worktree",
+                {
+                    "agent_id": "gemini2",
+                    "provider": "gemini2",
+                    "delivery_mode": "antigravity",
+                    "task_id": "T-NO-INSTALL",
+                    "metadata": {"mode": "execution"},
+                },
+                False,
+            ),
+            (
+                "created_review_worktree",
+                {
+                    "agent_id": "claude2",
+                    "provider": "claude2",
+                    "delivery_mode": "claude_cli",
+                    "task_id": "T-NO-INSTALL",
+                    "reason": "review_ready_dispatch",
+                    "metadata": {
+                        "mode": "execution",
+                        "task": {"owner": "gemini2", "execution_branch": "gemini2/t-no-install"},
+                    },
+                },
+                False,
+            ),
+            (
+                "created_coordination_worktree",
+                {
+                    "agent_id": "gemini2",
+                    "provider": "gemini2",
+                    "delivery_mode": "antigravity",
+                    "task_id": None,
+                    "reason": "coordination:audit",
+                    "metadata": {"mode": "coordination", "workspace_key": "audit"},
+                },
+                True,
+            ),
+        ]
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+        for expected_source, fields, reuse_check in cases:
+            with self.subTest(source=expected_source), tempfile.TemporaryDirectory() as tmpdir:
+                root = self._workspace_repo(tmpdir)
+                _git(root, "branch", "gemini2/t-no-install")
+                config = self._repo_config(root)
+                request = supervisor.DeliveryRequest(message="wake", **copy.deepcopy(fields))
+                routing = supervisor.route_task(request.task_id) if request.task_id else None
+                commands: list[list[str]] = []
+
+                def _record(cmd) -> None:
+                    if isinstance(cmd, (list, tuple)):
+                        commands.append([str(part) for part in cmd])
+                    else:
+                        commands.append([str(cmd)])
+
+                def spy_run(cmd, *args, **kwargs):
+                    _record(cmd)
+                    return real_run(cmd, *args, **kwargs)
+
+                def spy_popen(cmd, *args, **kwargs):
+                    _record(cmd)
+                    return real_popen(cmd, *args, **kwargs)
+
+                with (
+                    mock.patch.object(subprocess, "run", side_effect=spy_run),
+                    mock.patch.object(subprocess, "Popen", side_effect=spy_popen),
+                ):
+                    workspace, _, _, source = supervisor.ensure_execution_workspace(config, request, routing)
+                    self.assertEqual(source, expected_source)
+                    self.assertTrue(workspace.is_dir())
+                    if reuse_check:
+                        reused_ws, _, _, reused_source = supervisor.ensure_execution_workspace(config, request, routing)
+                        self.assertEqual(reused_source, "existing_coordination_worktree")
+                        self.assertEqual(reused_ws, workspace)
+
+                for cmd in commands:
+                    joined = " ".join(cmd)
+                    self.assertNotIn("pnpm", joined)
+                    self.assertNotIn("ensure-local-node-modules", joined)
 
 
 class RunOnceSupervisorStateTests(unittest.TestCase):
@@ -4053,39 +4273,205 @@ class ProactiveReassignmentAntiFlapTests(unittest.TestCase):
         self.assertIsNone(plan)
 
 
+NODE_MODULES_DIRS = ("node_modules", "apps/web/node_modules", "packages/lib/node_modules")
+
+
+def _pnpm_checkout(root: Path) -> None:
+    """A checkout as pnpm leaves it: links into .pnpm, and launcher files in .bin."""
+    for path, text in {
+        "apps/web/package.json": "{}\n",
+        "packages/lib/package.json": "{}\n",
+        "packages/lib/index.js": "canonical\n",
+        "node_modules/.modules.yaml": '{"virtualStoreDir": ".pnpm"}\n',
+        "node_modules/.pnpm/tool@1/node_modules/tool/run.sh": 'echo "tool ran: $1"\n',
+        "node_modules/.pnpm/@scope+lib@1/node_modules/@scope/lib/index.js": "scoped\n",
+    }.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    for link, target in {
+        "node_modules/tool": ".pnpm/tool@1/node_modules/tool",
+        "node_modules/@scope/lib": "../.pnpm/@scope+lib@1/node_modules/@scope/lib",
+        "apps/web/node_modules/tool": "../../../node_modules/.pnpm/tool@1/node_modules/tool",
+        "apps/web/node_modules/@drts/lib": "../../../../packages/lib",
+        "packages/lib/node_modules/@scope/lib": "../../../../node_modules/.pnpm/@scope+lib@1/node_modules/@scope/lib",
+    }.items():
+        (root / link).parent.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(target)
+    for directory in ("node_modules/.bin", "apps/web/node_modules/.bin"):
+        launcher = root / directory / "tool"
+        launcher.parent.mkdir()
+        launcher.write_text('#!/bin/sh\nexec sh "$(dirname "$0")/../tool/run.sh" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+
+
+def _installed_state(root: Path) -> dict[str, str]:
+    """Every link, file and directory of the checkout's node_modules, contents included."""
+    state = {}
+    for top in NODE_MODULES_DIRS:
+        for path in [root / top, *(root / top).rglob("*")]:
+            key = str(path.relative_to(root))
+            if path.is_symlink():
+                state[key] = f"-> {os.readlink(path)}"
+            else:
+                state[key] = "directory" if path.is_dir() else path.read_text(encoding="utf-8")
+    return state
+
+
+def _install_like_pnpm(worktree: Path) -> None:
+    """What `pnpm install`/`add` does to a tree, plus writing over launchers in place."""
+    store = worktree / "node_modules" / ".pnpm"
+    for name in ("tool", "added"):
+        (store / name).mkdir(parents=True)
+        (store / name / "run.sh").write_text("echo worktree\n", encoding="utf-8")
+    (worktree / "node_modules" / ".modules.yaml").write_text("worktree\n", encoding="utf-8")
+    for top in NODE_MODULES_DIRS:
+        for link, target in {"tool": "tool", "added": "added", "@scope/lib": "added", "@new/pkg": "added"}.items():
+            entry = worktree / top / link
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            if entry.is_symlink():
+                entry.unlink()
+            entry.symlink_to(store / target)
+        (worktree / top / ".bin").mkdir(exist_ok=True)
+        for tool in ("tool", "added"):
+            with (worktree / top / ".bin" / tool).open("w", encoding="utf-8") as launcher:
+                launcher.write("echo worktree\n")
+
+
 class WorktreeNodeModulesProvisioningTests(unittest.TestCase):
-    """RCA fix: fresh task worktrees must get node_modules (symlinked from the
-    canonical checkout) so workers can typecheck/build at closeout instead of
-    stranding `blocked` on a missing/slow per-worktree install."""
+    """A fresh task worktree can typecheck and build without an install, and an
+    install in it stays in it. Linking the canonical directories whole gave the
+    first and broke the second: on 2026-12-24 one `pnpm install` in a worktree
+    repointed 251 canonical links, which died with that worktree."""
 
-    def _mk(self):
-        import shutil
-        root = Path(tempfile.mkdtemp()); self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
-        (root / "node_modules").mkdir()
-        (root / "apps" / "foo").mkdir(parents=True); (root / "apps" / "foo" / "node_modules").mkdir()
-        (root / "packages" / "bar").mkdir(parents=True); (root / "packages" / "bar" / "node_modules").mkdir()
-        dest = Path(tempfile.mkdtemp()); self.addCleanup(lambda: shutil.rmtree(dest, ignore_errors=True))
-        (dest / "apps" / "foo").mkdir(parents=True); (dest / "packages" / "bar").mkdir(parents=True)
-        return root, dest
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.worktree = Path(tmp.name).resolve() / "repo", Path(tmp.name).resolve() / "worktree"
+        _pnpm_checkout(self.root)
+        for path, text in {"apps/web/package.json": "{}\n", "packages/lib/index.js": "worktree\n"}.items():
+            (self.worktree / path).parent.mkdir(parents=True)
+            (self.worktree / path).write_text(text, encoding="utf-8")
+        self.config = {
+            "paths": {"activity_log": str(self.root / "ai-activity-log.jsonl")},
+            "agents": {"gemini": {"display_name": "Gemini"}},
+        }
 
-    def test_symlinks_root_and_workspace_node_modules(self):
-        root, dest = self._mk()
-        supervisor._provision_worktree_node_modules(root, dest)
-        self.assertTrue((dest / "node_modules").is_symlink())
-        self.assertEqual((dest / "node_modules").resolve(), (root / "node_modules").resolve())
-        self.assertTrue((dest / "apps" / "foo" / "node_modules").is_symlink())
-        self.assertTrue((dest / "packages" / "bar" / "node_modules").is_symlink())
+    def _provision(self, destination: Path | None = None) -> list[dict]:
+        request = supervisor.DeliveryRequest(
+            agent_id="gemini", provider="gemini", delivery_mode="antigravity", message="wake", task_id="T-1",
+        )
+        supervisor._provision_worktree_node_modules(
+            self.config, request, self.root, destination or self.worktree,
+        )
+        log = self.root / "ai-activity-log.jsonl"
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
-    def test_noop_on_canonical_root(self):
-        root, _ = self._mk()
-        supervisor._provision_worktree_node_modules(root, root)
-        self.assertFalse((root / "node_modules").is_symlink())
+    def test_packages_resolve_and_tools_run_without_an_install(self) -> None:
+        self.assertEqual(self._provision(), [])
 
-    def test_does_not_clobber_existing_node_modules(self):
-        root, dest = self._mk()
-        (dest / "node_modules").mkdir()
-        supervisor._provision_worktree_node_modules(root, dest)
-        self.assertFalse((dest / "node_modules").is_symlink())
+        for path, text in {
+            "node_modules/tool/run.sh": 'echo "tool ran: $1"\n',
+            "node_modules/@scope/lib/index.js": "scoped\n",
+            "apps/web/node_modules/tool/run.sh": 'echo "tool ran: $1"\n',
+            "packages/lib/node_modules/@scope/lib/index.js": "scoped\n",
+            # The worktree's own package, so a change to it is what gets tested.
+            "apps/web/node_modules/@drts/lib/index.js": "worktree\n",
+        }.items():
+            self.assertEqual((self.worktree / path).read_text(encoding="utf-8"), text, path)
+        for directory in ("node_modules", "apps/web/node_modules"):
+            ran = subprocess.run(
+                [str(self.worktree / directory / ".bin/tool"), "ok"], text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(ran.stdout, "tool ran: ok\n")
+
+    def test_an_install_in_the_worktree_leaves_the_canonical_checkout_unchanged(self) -> None:
+        before = _installed_state(self.root)
+        self._provision()
+
+        _install_like_pnpm(self.worktree)
+
+        self.assertEqual(_installed_state(self.root), before)
+        for top in NODE_MODULES_DIRS:
+            self.assertEqual((self.worktree / top / "tool/run.sh").read_text(encoding="utf-8"), "echo worktree\n")
+        # Purging the tree, as pnpm does before a reinstall, unlinks only.
+        for top in NODE_MODULES_DIRS:
+            shutil.rmtree(self.worktree / top)
+        self.assertEqual(_installed_state(self.root), before)
+
+    def test_only_packages_are_linked_and_every_directory_is_the_worktrees(self) -> None:
+        self._provision()
+
+        store = self.root / "node_modules/.pnpm"
+        for top in NODE_MODULES_DIRS:
+            for path in [self.worktree / top, *(self.worktree / top).rglob("*")]:
+                if path.is_symlink():
+                    self.assertTrue(
+                        path.resolve().is_relative_to(store) or path.resolve() == self.worktree / "packages/lib", path,
+                    )
+        for name in (".pnpm", ".modules.yaml"):
+            self.assertFalse(os.path.lexists(self.worktree / "node_modules" / name))
+        self.assertFalse((self.worktree / "node_modules/.bin/tool").is_symlink())
+
+    def test_unusable_canonical_links_are_recorded_and_left_out(self) -> None:
+        gone = self.root / ".artifacts/worktrees/auto/gone"
+        live = self.root / ".artifacts/worktrees/auto/live"
+        (live / "node_modules/.pnpm/lib").mkdir(parents=True)
+        for link, target in {
+            "node_modules/tool": gone / "node_modules/.pnpm/tool@1/node_modules/tool",
+            # Still resolves, but would die with a worktree that is not ours.
+            "packages/lib/node_modules/@scope/lib": live / "node_modules/.pnpm/lib",
+        }.items():
+            (self.root / link).unlink()
+            (self.root / link).symlink_to(target)
+        before = _installed_state(self.root)
+
+        records = self._provision()
+
+        self.assertEqual([record["type"] for record in records], ["canonical_node_modules_links_broken"])
+        self.assertEqual((records[0]["count"], records[0]["task_id"], records[0]["target_agent"]), (2, "T-1", "Gemini"))
+        for name in ("node_modules/tool", "packages/lib/node_modules/@scope/lib"):
+            self.assertIn(name, records[0]["message"])
+            self.assertFalse(os.path.lexists(self.worktree / name))
+        self.assertTrue((self.worktree / "node_modules/@scope/lib/index.js").is_file())
+        self.assertEqual(_installed_state(self.root), before, "the canonical checkout is reported, never repaired here")
+
+        # A canonical directory that is itself a dead link is reported as well.
+        shutil.rmtree(self.root / "apps/web/node_modules")
+        (self.root / "apps/web/node_modules").symlink_to(gone / "apps/web/node_modules")
+        self.assertIn("apps/web/node_modules", self._provision()[-1]["message"])
+
+    def test_a_linked_launcher_is_reported_not_linked(self) -> None:
+        launcher = self.root / "node_modules/.bin/linked"
+        launcher.symlink_to("../tool/run.sh")
+        records = self._provision()
+        self.assertIn("node_modules/.bin/linked", records[0]["message"])
+        self.assertFalse(os.path.lexists(self.worktree / "node_modules/.bin/linked"))
+
+    def test_an_interrupted_preparation_is_recorded_and_does_not_stop_dispatch(self) -> None:
+        with mock.patch.object(supervisor.shutil, "copy2", side_effect=OSError(28, "No space left on device")):
+            records = self._provision()
+        self.assertEqual([record["type"] for record in records], ["worker_workspace_node_modules_incomplete"])
+        self.assertIn("No space left on device", records[0]["message"])
+
+    def test_noop_on_canonical_root(self) -> None:
+        before = _installed_state(self.root)
+        self.assertEqual(self._provision(self.root), [])
+        self.assertEqual(_installed_state(self.root), before)
+
+    def test_does_not_touch_existing_node_modules(self) -> None:
+        # An own install, and the whole-directory link an older worktree still
+        # has. A dead one must not stop the rest from being prepared either.
+        (self.worktree / "node_modules").mkdir()
+        link = self.worktree / "apps/web/node_modules"
+        for target in (self.root / "apps/web/node_modules", self.root / "gone"):
+            with self.subTest(target=target.name):
+                link.unlink(missing_ok=True)
+                link.symlink_to(target)
+                shutil.rmtree(self.worktree / "packages/lib/node_modules", ignore_errors=True)
+                self.assertEqual(self._provision(), [])
+                self.assertEqual(list((self.worktree / "node_modules").iterdir()), [])
+                self.assertEqual(link.readlink(), target)
+                self.assertTrue((self.worktree / "packages/lib/node_modules/@scope/lib/index.js").is_file())
 
 
 class AntigravityModelRotationTests(unittest.TestCase):
@@ -4473,6 +4859,254 @@ class SupervisorTickContainmentTests(unittest.TestCase):
 
         self.assertEqual(calls, 1)
         self.assertEqual(code, 128 + 15)
+
+
+class ReportReviewEndToEndDispatchTests(unittest.TestCase):
+    """Exercise an isolated board from handoff -> dispatch_ready_tasks -> approve."""
+
+    def _isolated_env(self, root: Path) -> tuple[dict, dict]:
+        status_file = root / "ai-status.json"
+        log_file = root / "ai-activity-log.jsonl"
+        archive_file = root / "ai-task-archive.jsonl"
+        current_work = root / "current-work.md"
+        dashboard_dir = root / "dashboard"
+        event_queue = root / "event-queue.jsonl"
+        task_briefs_dir = root / "task-briefs"
+        evidence_dir = root / "evidence"
+        dashboard_dir.mkdir(exist_ok=True)
+        task_briefs_dir.mkdir(exist_ok=True)
+        evidence_dir.mkdir(exist_ok=True)
+        config = {
+            "paths": {
+                "status_file": str(status_file),
+                "activity_log": str(log_file),
+                "current_work": str(current_work),
+                "event_queue": str(event_queue),
+                "task_briefs_dir": str(task_briefs_dir),
+                "evidence_dir": str(evidence_dir),
+            },
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+            },
+            "ready_dispatcher": {"enabled": True},
+            "agents": {
+                "codex": {"id": "codex", "display_name": "Codex", "provider": "codex", "adapter": "codex"},
+                "claude2": {"id": "claude2", "display_name": "Claude2", "provider": "claude2", "adapter": "claude"},
+                "codex2": {"id": "codex2", "display_name": "Codex2", "provider": "codex2", "adapter": "codex"},
+            },
+            "providers": {
+                "codex": {"delivery_mode": "codex"},
+                "claude2": {"delivery_mode": "claude"},
+                "codex2": {"delivery_mode": "codex"},
+            },
+        }
+        ai_status_patches = {
+            "ROOT": root,
+            "STATUS_FILE": status_file,
+            "LOG_FILE": log_file,
+            "TASK_ARCHIVE_FILE": archive_file,
+            "CURRENT_WORK_FILE": current_work,
+            "DASHBOARD_DIR": dashboard_dir,
+        }
+        return config, ai_status_patches
+
+    def test_report_review_handoff_dispatches_once_and_approves(self) -> None:
+        for case_name, required_acceptance, expected_status in (
+            ("without_required_acceptance", [], "done"),
+            ("with_unmet_required_acceptance", ["external_smoke"], "acceptance"),
+        ):
+            with self.subTest(case_name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                config, ai_status_patches = self._isolated_env(root)
+                task_id = f"RPT-E2E-{expected_status.upper()}"
+                initial_state = ai_status.default_state()
+                initial_state["tasks"] = [
+                    {
+                        "id": task_id,
+                        "phase": "report-review-test",
+                        "title": "Noncanonical report review",
+                        "summary_zh": "Report review",
+                        "owner": "Codex",
+                        "reviewer": "Claude2",
+                        "status": "in_progress",
+                        "task_class": "report",
+                        "mutates_canonical": False,
+                        "depends_on": [],
+                        "required_acceptance": list(required_acceptance),
+                        "eligible_agents": {"owner": ["Codex"], "reviewer": ["Claude2"]},
+                    }
+                ]
+                initial_state["agents"] = []
+                initial_state["handoffs"] = []
+                initial_state["blockers"] = []
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(initial_state, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+                runtime_state: dict = {"workers": {}, "queue": {"events": {}}}
+                with (
+                    mock.patch.multiple(ai_status, **ai_status_patches),
+                    mock.patch.object(review_source, "load_config", return_value=config),
+                ):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORCH_STATUS_ROOT": str(root),
+                            "AI_STATUS_ROOT": str(root),
+                            "AI_NAME": "Codex",
+                            "CANDIDATE_SHA": "",
+                            "CANDIDATE_BRANCH": "",
+                        },
+                        clear=True,
+                    ):
+                        ai_status.execute_command("handoff", [task_id, "Claude2", "Report ready for review"])
+
+                    after_handoff = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    handed_task = after_handoff["tasks"][0]
+                    self.assertEqual(handed_task["status"], "review")
+                    self.assertEqual(handed_task["candidate_sha"], "not_applicable")
+                    self.assertEqual(handed_task["candidate_branch"], "not_applicable")
+                    self.assertEqual(
+                        handed_task["candidate_review_handoff"],
+                        {
+                            k: handed_task[k]
+                            for k in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+                        },
+                    )
+
+                    # Round 1 dispatches exactly once to the assigned reviewer.
+                    self.assertTrue(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    events = supervisor.load_event_queue(config)
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0]["task_id"], task_id)
+                    self.assertEqual(events[0]["target_agent"], "claude2")
+                    self.assertEqual(events[0]["target_display_name"], "Claude2")
+                    self.assertEqual(events[0]["reason"], "review_ready_dispatch")
+
+                    # Consecutive rounds do not re-dispatch the same review.
+                    self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                    self.assertEqual(len(supervisor.load_event_queue(config)), 1)
+
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORCH_STATUS_ROOT": str(root),
+                            "AI_STATUS_ROOT": str(root),
+                            "AI_NAME": "Claude2",
+                            "REVIEWED_SHA": "not_applicable",
+                        },
+                        clear=True,
+                    ):
+                        ai_status.execute_command("approve", [task_id, "Verified noncanonical report"])
+
+                    after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    approved_task = after_approve["tasks"][0]
+                    self.assertEqual(approved_task["status"], expected_status)
+                    self.assertEqual(approved_task["reviewed_sha"], "not_applicable")
+                    self.assertEqual(approved_task["merge_sha"], "not_applicable")
+
+    def test_former_owner_same_account_alias_blocked_from_dispatch_and_approve_but_distinct_account_succeeds(self) -> None:
+        for case_name, same_account in (("same_account", True), ("distinct_account", False)):
+            with self.subTest(case_name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                config, ai_status_patches = self._isolated_env(root)
+                config["agents"]["claude"] = {
+                    "id": "claude",
+                    "display_name": "Claude",
+                    "provider": "claude",
+                    "adapter": "claude",
+                }
+                config["providers"]["claude"] = {"delivery_mode": "claude"}
+                if same_account:
+                    config["agents"]["claude"]["account_pool"] = "shared-claude"
+                    config["agents"]["claude2"]["account_pool"] = "shared-claude"
+
+                task_id = "RPT-ALIAS-E2E"
+                initial_state = ai_status.default_state()
+                initial_state["tasks"] = [
+                    {
+                        "id": task_id,
+                        "phase": "report-review-test",
+                        "title": "Noncanonical report review",
+                        "summary_zh": "Report review",
+                        "owner": "Claude",
+                        "reviewer": "Claude2",
+                        "status": "todo",
+                        "task_class": "report",
+                        "mutates_canonical": False,
+                        "depends_on": [],
+                        "required_acceptance": [],
+                        "eligible_agents": {"owner": ["Codex", "Claude"], "reviewer": ["Claude2"]},
+                    }
+                ]
+                initial_state["agents"] = []
+                initial_state["handoffs"] = []
+                initial_state["blockers"] = []
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(initial_state, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+                runtime_state: dict = {"workers": {}, "queue": {"events": {}}}
+                base_env = {
+                    "ORCH_STATUS_ROOT": str(root),
+                    "AI_STATUS_ROOT": str(root),
+                    "CANDIDATE_SHA": "",
+                    "CANDIDATE_BRANCH": "",
+                }
+                with (
+                    mock.patch.multiple(ai_status, **ai_status_patches),
+                    mock.patch.object(review_source, "load_config", return_value=config),
+                ):
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Claude"}, clear=True):
+                        ai_status.execute_command("start", [task_id, "Start report"])
+                        ai_status.execute_command("progress", [task_id, "Drafted report"])
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Supervisor"}, clear=True):
+                        ai_status.execute_command("reassign", [task_id, "Codex", "Claude2", "Reassign owner"])
+                    with mock.patch.dict(os.environ, {**base_env, "AI_NAME": "Codex"}, clear=True):
+                        ai_status.execute_command("handoff", [task_id, "Claude2", "Report ready"])
+
+                    after_handoff = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                    handed_task = after_handoff["tasks"][0]
+                    self.assertIn("Claude", handed_task.get("previous_owners", []))
+                    self.assertEqual(handed_task["status"], "review")
+
+                    if same_account:
+                        self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        self.assertEqual(supervisor.load_event_queue(config), [])
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                {**base_env, "AI_NAME": "Claude2", "REVIEWED_SHA": "not_applicable"},
+                                clear=True,
+                            ),
+                            self.assertRaises(SystemExit),
+                        ):
+                            ai_status.execute_command("approve", [task_id, "Attempt approve"])
+                        after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                        self.assertEqual(after_approve["tasks"][0]["status"], "review")
+                        self.assertNotIn("reviewed_sha", after_approve["tasks"][0])
+                    else:
+                        self.assertTrue(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        events = supervisor.load_event_queue(config)
+                        self.assertEqual(len(events), 1)
+                        self.assertEqual(events[0]["target_agent"], "claude2")
+                        self.assertEqual(events[0]["reason"], "review_ready_dispatch")
+                        self.assertFalse(supervisor.dispatch_ready_tasks(config, runtime_state, provider_report={}))
+                        with mock.patch.dict(
+                            os.environ,
+                            {**base_env, "AI_NAME": "Claude2", "REVIEWED_SHA": "not_applicable"},
+                            clear=True,
+                        ):
+                            ai_status.execute_command("approve", [task_id, "Approved report"])
+                        after_approve = json.loads(Path(config["paths"]["status_file"]).read_text(encoding="utf-8"))
+                        approved_task = after_approve["tasks"][0]
+                        self.assertEqual(approved_task["status"], "done")
+                        self.assertEqual(approved_task["reviewed_sha"], "not_applicable")
+                        self.assertEqual(approved_task["merge_sha"], "not_applicable")
 
 
 if __name__ == "__main__":

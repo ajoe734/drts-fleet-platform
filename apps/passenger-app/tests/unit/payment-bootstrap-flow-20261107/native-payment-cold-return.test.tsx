@@ -1202,11 +1202,26 @@ describe("Cold-start payment 3DS return via real +native-intent, NativePassenger
         await killProcess(nextProc.tree!);
       }
 
+      // The configured login callback is not a page either: a cold start from
+      // it opens home, and the code/state in the link is never used.
+      {
+        const sdk = createProcessSdk();
+        const loginLink = `${CALLBACK}?code=cold-code&state=cold-state`;
+        external.initialURL = loginLink;
+        const resolved = await sdk.linking.getInitialURL();
+        expect(resolved).toBe("/");
+        const state = sdk.linking.getStateFromPath(
+          sdk.extractPath([], String(resolved)),
+          sdk.linking.config,
+        );
+        expect(JSON.stringify(state)).not.toContain("+not-found");
+      }
+
       // Unrelated cold URLs stay untouched (resolve to +not-found) and warm
       // payment return continues to return "" while demo mode passes through.
       for (const unrelated of [
         `${PAYMENT_RETURN}-other?ecpay_3ds=completed`,
-        `${CALLBACK}?code=cold-code&state=cold-state`,
+        `${CALLBACK}-other?code=cold-code&state=cold-state`,
       ]) {
         const sdk = createProcessSdk();
         external.initialURL = unrelated;

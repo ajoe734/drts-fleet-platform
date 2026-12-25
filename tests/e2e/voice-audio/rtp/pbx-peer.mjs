@@ -56,30 +56,18 @@ const opened = (socket) =>
   });
 
 /**
- * Checks the greeting of the pinned Asterisk 22.12.0. This peer reads the fields
- * itself, so it does not exercise the worker's own parser, which accepts only
- * the 22.12.0 greeting.
+ * Checks the greeting of the pinned Asterisk 22.12.0 with the worker's own
+ * parser, then applies the carrier contract and this peer's fixed profile.
  */
-function checkMediaStart(text, connectionId) {
-  const [event, ...pairs] = text.trim().split(" ");
-  const fields = Object.fromEntries(
-    pairs.map((pair) => {
-      const colon = pair.indexOf(":");
-      return [pair.slice(0, colon), pair.slice(colon + 1)];
-    }),
-  );
-  const problems = externalMedia.validateMediaStartAgainstCarrierContract({
-    format: fields.format,
-    optimalFrameSize: Number(fields.optimal_frame_size),
-    ptimeMs: Number(fields.ptime),
-  });
+export function checkMediaStart(text, connectionId) {
+  const parsed = externalMedia.parseMediaStartFrame(text);
   if (
-    event !== externalMedia.MEDIA_START ||
-    fields.connection_id !== connectionId ||
-    fields.format !== "ulaw" ||
-    fields.ptime !== "20" ||
-    fields.optimal_frame_size !== String(FRAME_BYTES) ||
-    problems.length > 0
+    !parsed ||
+    parsed.connectionId !== connectionId ||
+    parsed.format !== "ulaw" ||
+    parsed.ptimeMs !== 20 ||
+    parsed.optimalFrameSize !== FRAME_BYTES ||
+    externalMedia.validateMediaStartAgainstCarrierContract(parsed).length > 0
   ) {
     throw new Error("peer_unexpected_media_start");
   }

@@ -16,6 +16,7 @@ vi.mock("react-native", () => ({
     OS: "ios",
     select: (obj: Record<string, unknown>) => obj.ios ?? obj.default,
   },
+  KeyboardAvoidingView: "KeyboardAvoidingView",
   Pressable: "Pressable",
   StyleSheet: { create: <T>(styles: T) => styles },
   Text: "Text",
@@ -28,7 +29,8 @@ vi.mock("@expo/vector-icons", () => ({
   Ionicons: "Ionicons",
 }));
 
-vi.mock("react-native-safe-area-context", () => ({
+vi.mock("react-native-safe-area-context", async () => ({
+  SafeAreaInsetsContext: (await import("react")).createContext(null),
   useSafeAreaInsets: () => ({ bottom: 34, top: 47, left: 0, right: 0 }),
 }));
 

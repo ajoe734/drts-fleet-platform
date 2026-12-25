@@ -445,7 +445,7 @@ export class IdentityRepository implements OnModuleInit {
         )
       : [];
     const existingRoleBinding = existingBindings.find(
-      (b) => b.roleBindingId === "role_binding_platform_admin_default",
+      (b) => b.sourceRef === "platform_admin_default:role_binding",
     );
 
     const now = new Date().toISOString();
@@ -458,7 +458,10 @@ export class IdentityRepository implements OnModuleInit {
       email: "platform-admin@platform.drts",
       emailVerified: true,
       displayName: "Platform Admin",
-      status: "active",
+      // Only a new account starts active with its default role. An existing one
+      // keeps its status, role and end date: this runs on every start and must
+      // not give back access that was taken away.
+      status: existingPrincipal?.status ?? "active",
       createdAt: existingPrincipal?.createdAt ?? now,
       updatedAt: existingPrincipal?.updatedAt ?? now,
     };
@@ -471,7 +474,7 @@ export class IdentityRepository implements OnModuleInit {
       scopeRef: "platform:root",
       tenantId: null,
       partnerId: null,
-      status: "active",
+      status: existingMembership?.status ?? "active",
       invitedByPrincipalId: null,
       invitationId: null,
       createdAt: existingMembership?.createdAt ?? now,
@@ -482,11 +485,11 @@ export class IdentityRepository implements OnModuleInit {
       roleBindingId: "role_binding_platform_admin_default",
       sourceRef: "platform_admin_default:role_binding",
       membershipId: membershipDraft.membershipId,
-      roleCode: "platform_admin",
-      grantedByPrincipalId: null,
+      roleCode: existingRoleBinding?.roleCode ?? "platform_admin",
+      grantedByPrincipalId: existingRoleBinding?.grantedByPrincipalId ?? null,
       approvalId: null,
       validFrom: existingRoleBinding?.validFrom ?? now,
-      validTo: null,
+      validTo: existingRoleBinding?.validTo ?? null,
       createdAt: existingRoleBinding?.createdAt ?? now,
       updatedAt: existingRoleBinding?.updatedAt ?? now,
     };
@@ -552,6 +555,16 @@ export class IdentityRepository implements OnModuleInit {
       (m) => m.realm === "ops" && m.scopeRef === "ops",
     );
 
+    const existingRoleBinding = existingMembership
+      ? (
+          await this.findRoleBindingsByMembershipId(
+            existingMembership.membershipId,
+          )
+        ).find(
+          (b) => b.sourceRef === "live_map_observer:role_binding:ops_observer",
+        )
+      : undefined;
+
     const now = new Date().toISOString();
     const principalDraft: CanonicalIdentityPrincipalRecord = {
       principalId: "live-map-observer",
@@ -562,7 +575,8 @@ export class IdentityRepository implements OnModuleInit {
       email: null,
       emailVerified: false,
       displayName: "Live Map Observer (E2E)",
-      status: "active",
+      // Existing access is kept as it is; see ensureDefaultPlatformAccount.
+      status: existingPrincipal?.status ?? "active",
       createdAt: existingPrincipal?.createdAt ?? now,
       updatedAt: existingPrincipal?.updatedAt ?? now,
     };
@@ -576,7 +590,7 @@ export class IdentityRepository implements OnModuleInit {
       scopeRef: "ops",
       tenantId: null,
       partnerId: null,
-      status: "active",
+      status: existingMembership?.status ?? "active",
       invitedByPrincipalId: null,
       invitationId: null,
       createdAt: existingMembership?.createdAt ?? now,
@@ -584,16 +598,18 @@ export class IdentityRepository implements OnModuleInit {
     };
 
     const roleBindingDraft: CanonicalIdentityRoleBindingRecord = {
-      roleBindingId: `role_binding_ops_${randomUUID()}`,
-      sourceRef: "live_map_observer:role_binding:ops_observer",
+      ...(existingRoleBinding ?? {
+        roleBindingId: `role_binding_ops_${randomUUID()}`,
+        sourceRef: "live_map_observer:role_binding:ops_observer",
+        roleCode: "ops_observer",
+        grantedByPrincipalId: null,
+        approvalId: null,
+        validFrom: now,
+        validTo: null,
+        createdAt: now,
+        updatedAt: now,
+      }),
       membershipId: membershipDraft.membershipId,
-      roleCode: "ops_observer",
-      grantedByPrincipalId: null,
-      approvalId: null,
-      validFrom: now,
-      validTo: null,
-      createdAt: now,
-      updatedAt: now,
     };
 
     if (!this.isEnabled()) {
@@ -637,8 +653,10 @@ export class IdentityRepository implements OnModuleInit {
     }
   }
 
+  /** With `callerClient` the writes join the caller's transaction. */
   async syncLegacyTenantUserRole(
     userRole: TenantUserRoleRecord,
+    callerClient?: PoolClient,
   ): Promise<CanonicalTenantUserIdentitySnapshot> {
     const oidcUser = userRole as OidcBoundTenantUser;
     const normalizedEmail = userRole.email.trim().toLowerCase();
@@ -755,9 +773,10 @@ export class IdentityRepository implements OnModuleInit {
       };
     }
 
-    const client = await this.databaseService!.connect();
+    const client = callerClient ?? (await this.databaseService!.connect());
+    const ownsTransaction = !callerClient;
     try {
-      await client.query("BEGIN");
+      if (ownsTransaction) await client.query("BEGIN");
       const principal = await this.upsertPrincipal(
         client,
         principalDraft,
@@ -810,7 +829,7 @@ export class IdentityRepository implements OnModuleInit {
             true,
           )
         : membership;
-      await client.query("COMMIT");
+      if (ownsTransaction) await client.query("COMMIT");
       return {
         principal,
         membership: persistedMembership,
@@ -818,10 +837,10 @@ export class IdentityRepository implements OnModuleInit {
         invitation: persistedInvitation,
       };
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (ownsTransaction) await client.query("ROLLBACK");
       throw error;
     } finally {
-      client.release();
+      if (ownsTransaction) client.release();
     }
   }
 
@@ -2701,7 +2720,8 @@ export class IdentityRepository implements OnModuleInit {
         principal.principalId,
       );
       const membership = memberships.find(
-        (candidate) => candidate.realm === realm && candidate.status === "active",
+        (candidate) =>
+          candidate.realm === realm && candidate.status === "active",
       );
       if (membership) return { principal, membership };
     }
@@ -2957,6 +2977,349 @@ export class IdentityRepository implements OnModuleInit {
 
       return true;
     });
+  }
+
+  // Role changes decided by an access review (AccessReviewService). `client` is
+  // the review's open transaction; only without a database is it left out, and
+  // then the in-memory records change.
+
+  /**
+   * The reviewed account, locked until the caller's transaction ends. Locks in
+   * the order the other identity writers use: principal, membership, roles.
+   */
+  async lockAccountForRoleChange(
+    membershipId: string,
+    client?: PoolClient,
+  ): Promise<{
+    principal: CanonicalIdentityPrincipalRecord;
+    membership: CanonicalIdentityMembershipRecord;
+    roleBindings: CanonicalIdentityRoleBindingRecord[];
+  } | null> {
+    if (!client) {
+      if (this.isEnabled())
+        throw new Error("A role change needs the caller's transaction.");
+      const membership = this.fallbackMemberships.get(membershipId);
+      const principal = membership
+        ? this.fallbackPrincipals.get(membership.principalId)
+        : undefined;
+      if (!membership || !principal) return null;
+      return {
+        principal: { ...principal },
+        membership: { ...membership },
+        roleBindings: [...this.fallbackRoleBindings.values()]
+          .filter((binding) => binding.membershipId === membershipId)
+          .map((binding) => ({ ...binding })),
+      };
+    }
+
+    const read = async <T>(text: string, value: string, source: string) =>
+      (await client.query<JsonRecordRow>(text, [value])).rows.map((row) =>
+        this.parseRecord<T>(row.record, source),
+      );
+    const [principal] = await read<CanonicalIdentityPrincipalRecord>(
+      `SELECT record FROM iam.identity_principals
+        WHERE principal_id = (
+          SELECT principal_id FROM iam.identity_memberships WHERE membership_id = $1
+        )
+        FOR UPDATE`,
+      membershipId,
+      "iam.identity_principals",
+    );
+    const [membership] = await read<CanonicalIdentityMembershipRecord>(
+      "SELECT record FROM iam.identity_memberships WHERE membership_id = $1 FOR UPDATE",
+      membershipId,
+      "iam.identity_memberships",
+    );
+    if (!principal || !membership) return null;
+    return {
+      principal,
+      membership,
+      roleBindings: await read<CanonicalIdentityRoleBindingRecord>(
+        `SELECT record FROM iam.identity_role_bindings
+          WHERE membership_id = $1 ORDER BY role_binding_id FOR UPDATE`,
+        membershipId,
+        "iam.identity_role_bindings",
+      ),
+    };
+  }
+
+  /**
+   * Ends a role but keeps its row. `updatedAt` always moves forward: every
+   * mirror and "ensure" write is ignored when its timestamp is older, which is
+   * what stops them from opening the role again. Pass `notBefore` when another
+   * table's row is the source those writes copy their timestamp from.
+   */
+  async endRoleBinding(
+    binding: CanonicalIdentityRoleBindingRecord,
+    change: { endedAt: string; notBefore?: string; sourceRef?: string },
+    client?: PoolClient,
+  ): Promise<CanonicalIdentityRoleBindingRecord> {
+    const ended: CanonicalIdentityRoleBindingRecord = {
+      ...binding,
+      sourceRef: change.sourceRef ?? binding.sourceRef,
+      validTo: change.endedAt,
+      updatedAt: this.laterThan(
+        change.endedAt,
+        binding.updatedAt,
+        change.notBefore,
+      ),
+    };
+    if (!client) {
+      if (binding.sourceRef && ended.sourceRef !== binding.sourceRef)
+        this.fallbackRoleBindingSourceRefs.delete(binding.sourceRef);
+      if (ended.sourceRef)
+        this.fallbackRoleBindingSourceRefs.set(
+          ended.sourceRef,
+          ended.roleBindingId,
+        );
+      this.fallbackRoleBindings.set(ended.roleBindingId, { ...ended });
+      return ended;
+    }
+    await client.query(
+      `UPDATE iam.identity_role_bindings
+          SET source_ref = $2, valid_to = $3, updated_at = $4, record = $5::jsonb
+        WHERE role_binding_id = $1`,
+      [
+        ended.roleBindingId,
+        ended.sourceRef,
+        ended.validTo,
+        ended.updatedAt,
+        JSON.stringify(ended),
+      ],
+    );
+    return ended;
+  }
+
+  /**
+   * Replaces a role with a lower one: the old row ends and the new row takes
+   * over its sourceRef, because the fleet login, the tenant mirror and the
+   * built-in accounts all look the role up by that reference. A time limit on
+   * the old role still applies to the new one.
+   */
+  async replaceRoleBinding(
+    binding: CanonicalIdentityRoleBindingRecord,
+    change: {
+      roleCode: string;
+      grantedByPrincipalId: string | null;
+      supersededSourceRef: string;
+      changedAt: string;
+      notBefore?: string;
+    },
+    client?: PoolClient,
+  ): Promise<{
+    ended: CanonicalIdentityRoleBindingRecord;
+    created: CanonicalIdentityRoleBindingRecord;
+  }> {
+    const ended = await this.endRoleBinding(
+      binding,
+      {
+        endedAt: change.changedAt,
+        sourceRef: change.supersededSourceRef,
+        ...(change.notBefore ? { notBefore: change.notBefore } : {}),
+      },
+      client,
+    );
+    const draft: CanonicalIdentityRoleBindingRecord = {
+      roleBindingId: `role_binding_${randomUUID()}`,
+      sourceRef: binding.sourceRef,
+      membershipId: binding.membershipId,
+      roleCode: change.roleCode,
+      grantedByPrincipalId: change.grantedByPrincipalId,
+      approvalId: null,
+      validFrom: change.changedAt,
+      validTo: binding.validTo,
+      createdAt: change.changedAt,
+      updatedAt: ended.updatedAt,
+    };
+    return {
+      ended,
+      created: client
+        ? await this.upsertRoleBinding(client, draft, true)
+        : this.upsertFallbackRoleBinding(draft),
+    };
+  }
+
+  async disableMembership(
+    membership: CanonicalIdentityMembershipRecord,
+    change: { disabledAt: string; notBefore?: string },
+    client?: PoolClient,
+  ): Promise<CanonicalIdentityMembershipRecord> {
+    const disabled: CanonicalIdentityMembershipRecord = {
+      ...membership,
+      status: "disabled",
+      updatedAt: this.laterThan(
+        change.disabledAt,
+        membership.updatedAt,
+        change.notBefore,
+      ),
+    };
+    if (!client) {
+      this.fallbackMemberships.set(disabled.membershipId, { ...disabled });
+      return disabled;
+    }
+    await client.query(
+      `UPDATE iam.identity_memberships
+          SET membership_status = $2, updated_at = $3, record = $4::jsonb
+        WHERE membership_id = $1`,
+      [
+        disabled.membershipId,
+        disabled.status,
+        disabled.updatedAt,
+        JSON.stringify(disabled),
+      ],
+    );
+    return disabled;
+  }
+
+  /** An invitation nobody accepted yet would hand the old role out again. */
+  async revokePendingInvitations(
+    membershipId: string,
+    revokedAt: string,
+    client?: PoolClient,
+  ): Promise<void> {
+    if (!client) {
+      for (const [id, invitation] of this.fallbackInvitations)
+        if (
+          invitation.membershipId === membershipId &&
+          !invitation.acceptedAt &&
+          !invitation.revokedAt
+        )
+          this.fallbackInvitations.set(id, {
+            ...invitation,
+            revokedAt,
+            updatedAt: revokedAt,
+          });
+      return;
+    }
+    await client.query(
+      `UPDATE iam.identity_invitations
+          SET revoked_at = $2::timestamptz, updated_at = $2::timestamptz,
+              record = record || jsonb_build_object('revokedAt', $2::text, 'updatedAt', $2::text)
+        WHERE membership_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL`,
+      [membershipId, revokedAt],
+    );
+  }
+
+  /**
+   * How many people could still administer the platform (`tenantId` null) or the
+   * tenant once the excluded role and grants are gone. The built-in account does
+   * not count, as in first-platform-admin-bootstrap.ts: it exists in every
+   * environment and belongs to nobody.
+   */
+  async countRemainingAdmins(
+    query: {
+      realm: string;
+      tenantId: string | null;
+      adminRoleCodes: readonly string[];
+      /** Role about to end; the same person may hold another admin role. */
+      excludedRoleBindingId: string;
+      excludedGrantIds: readonly string[];
+      /** Read after the locks; NOW() is the time the transaction began. */
+      at: string;
+    },
+    client?: PoolClient,
+  ): Promise<number> {
+    // Tenant memberships written by the startup mirror are migration_pending
+    // and can sign in; a workforce login accepts only active ones.
+    const statuses =
+      query.realm === "tenant" ? ["active", "migration_pending"] : ["active"];
+    const builtIn = "principal_platform_admin_default";
+    if (!client) {
+      const now = Date.parse(query.at);
+      const effective = (entry: {
+        validFrom: string;
+        validTo?: string | null;
+      }) =>
+        Date.parse(entry.validFrom) <= now &&
+        (!entry.validTo || now < Date.parse(entry.validTo));
+      const people = new Set<string>();
+      for (const membership of this.fallbackMemberships.values()) {
+        const principal = this.fallbackPrincipals.get(membership.principalId);
+        if (
+          membership.realm !== query.realm ||
+          (membership.tenantId ?? null) !== query.tenantId ||
+          !statuses.includes(membership.status) ||
+          !principal ||
+          !statuses.includes(principal.status) ||
+          principal.principalType !== "human" ||
+          principal.principalId === builtIn
+        )
+          continue;
+        const byRole = [...this.fallbackRoleBindings.values()].some(
+          (binding) =>
+            binding.membershipId === membership.membershipId &&
+            binding.roleBindingId !== query.excludedRoleBindingId &&
+            query.adminRoleCodes.includes(binding.roleCode) &&
+            effective(binding),
+        );
+        const byGrant = [...this.fallbackPrivilegedRoleGrants.values()].some(
+          (grant) =>
+            grant.status === "active" &&
+            !query.excludedGrantIds.includes(grant.grantId) &&
+            query.adminRoleCodes.includes(grant.roleCode) &&
+            (grant.targetMembershipId
+              ? grant.targetMembershipId === membership.membershipId
+              : grant.targetUserId === membership.principalId) &&
+            effective(grant),
+        );
+        if (byRole || byGrant) people.add(membership.principalId);
+      }
+      return people.size;
+    }
+
+    const result = await client.query<{ remaining: number }>(
+      `
+        SELECT count(DISTINCT p.principal_id)::int AS remaining
+        FROM iam.identity_memberships m
+        JOIN iam.identity_principals p ON p.principal_id = m.principal_id
+        WHERE m.realm = $1
+          AND m.tenant_id IS NOT DISTINCT FROM $2::text
+          AND m.membership_status = ANY($3::text[])
+          AND p.account_status = ANY($3::text[])
+          AND p.principal_type = 'human'
+          AND p.principal_id <> $4
+          AND (
+            EXISTS (
+              SELECT 1 FROM iam.identity_role_bindings b
+              WHERE b.membership_id = m.membership_id
+                AND b.role_binding_id <> $5
+                AND b.role_code = ANY($6::text[])
+                AND b.valid_from <= $8::timestamptz
+                AND (b.valid_to IS NULL OR b.valid_to > $8::timestamptz)
+            )
+            OR EXISTS (
+              SELECT 1 FROM iam.privileged_role_grants g
+              WHERE COALESCE(g.target_membership_id, m.membership_id) = m.membership_id
+                AND (g.target_membership_id IS NOT NULL OR g.target_user_id = m.principal_id)
+                AND g.tenant_id IS NOT DISTINCT FROM m.tenant_id
+                AND g.status = 'active'
+                AND NOT (g.grant_id = ANY($7::text[]))
+                AND g.role_code = ANY($6::text[])
+                AND g.valid_from <= $8::timestamptz
+                AND (g.valid_to IS NULL OR g.valid_to > $8::timestamptz)
+            )
+          )
+      `,
+      [
+        query.realm,
+        query.tenantId,
+        statuses,
+        builtIn,
+        query.excludedRoleBindingId,
+        query.adminRoleCodes,
+        query.excludedGrantIds,
+        query.at,
+      ],
+    );
+    return result.rows[0]?.remaining ?? 0;
+  }
+
+  /** `at`, or just after the newest of `versions` when a clock runs ahead. */
+  private laterThan(at: string, ...versions: Array<string | undefined>) {
+    const later = versions
+      .map((version) => (version ? Date.parse(version) + 1 : NaN))
+      .filter((time) => !Number.isNaN(time));
+    return new Date(Math.max(Date.parse(at), ...later)).toISOString();
   }
 
   async upsertWorkforceIdentity(
@@ -3233,10 +3596,20 @@ export class IdentityRepository implements OnModuleInit {
     }
   }
 
+  /**
+   * Revokes every active session (and refresh family) of a principal.
+   * When `callerClient` is given the statements run on the caller's
+   * transaction: no BEGIN/COMMIT/ROLLBACK and no release happen here, so the
+   * caller's rollback also restores the sessions. Without it the method opens
+   * and commits its own transaction.
+   * `revokedByPrincipalId` must be a real iam.identity_principals id or
+   * omitted (stored as NULL); system sources belong in `reason`.
+   */
   async revokeAllSessionsForPrincipal(
     principalId: string,
     reason: string,
-    revokedByPrincipalId?: string,
+    revokedByPrincipalId?: string | null,
+    callerClient?: PoolClient,
   ): Promise<number> {
     const revokedAt = new Date().toISOString();
 
@@ -3273,9 +3646,12 @@ export class IdentityRepository implements OnModuleInit {
       return count;
     }
 
-    const client = await this.databaseService!.connect();
+    const client = callerClient ?? (await this.databaseService!.connect());
+    const ownsTransaction = !callerClient;
     try {
-      await client.query("BEGIN");
+      if (ownsTransaction) {
+        await client.query("BEGIN");
+      }
       const result = await client.query<{ session_id: string }>(
         `
           UPDATE iam.identity_sessions
@@ -3317,25 +3693,33 @@ export class IdentityRepository implements OnModuleInit {
         );
       }
 
-      await client.query("COMMIT");
+      if (ownsTransaction) {
+        await client.query("COMMIT");
+      }
       return revokedSessionIds.length;
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (ownsTransaction) {
+        await client.query("ROLLBACK");
+      }
       throw error;
     } finally {
-      client.release();
+      if (ownsTransaction) {
+        client.release();
+      }
     }
   }
 
   async revokeSessionsForPrincipal(
     principalId: string,
     reason: string,
-    revokedByPrincipalId?: string,
+    revokedByPrincipalId?: string | null,
+    callerClient?: PoolClient,
   ): Promise<number> {
     return this.revokeAllSessionsForPrincipal(
       principalId,
       reason,
       revokedByPrincipalId,
+      callerClient,
     );
   }
 
@@ -6105,13 +6489,13 @@ export class IdentityRepository implements OnModuleInit {
       const entrySlug = parseFleetScopeRef(invitation?.scopeRef);
       return Boolean(
         invitation &&
-          entrySlug &&
-          invitation.realm === "partner" &&
-          !invitation.acceptedAt &&
-          !invitation.revokedAt &&
-          Date.parse(invitation.expiresAt) > nowMs &&
-          invitation.email.toLowerCase() === email &&
-          (!proof.entrySlug || proof.entrySlug === entrySlug),
+        entrySlug &&
+        invitation.realm === "partner" &&
+        !invitation.acceptedAt &&
+        !invitation.revokedAt &&
+        Date.parse(invitation.expiresAt) > nowMs &&
+        invitation.email.toLowerCase() === email &&
+        (!proof.entrySlug || proof.entrySlug === entrySlug),
       );
     };
     const validMembership = (
@@ -6120,19 +6504,19 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         membership &&
-          membership.realm === "partner" &&
-          membership.status === "invited" &&
-          membership.scopeRef === invitation.scopeRef &&
-          membership.membershipId === invitation.membershipId,
+        membership.realm === "partner" &&
+        membership.status === "invited" &&
+        membership.scopeRef === invitation.scopeRef &&
+        membership.membershipId === invitation.membershipId,
       );
     const validPrincipal = (
       principal: CanonicalIdentityPrincipalRecord | undefined | null,
     ) =>
       Boolean(
         principal &&
-          principal.status === "invited" &&
-          principal.issuer === FLEET_INVITATION_ISSUER &&
-          principal.email?.toLowerCase() === email,
+        principal.status === "invited" &&
+        principal.issuer === FLEET_INVITATION_ISSUER &&
+        principal.email?.toLowerCase() === email,
       );
     const hasActiveAccess = (
       entrySlug: string,
@@ -6143,7 +6527,8 @@ export class IdentityRepository implements OnModuleInit {
       bindings.some(
         (binding) =>
           binding.roleCode === invitation.roleCode &&
-          binding.sourceRef === buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
+          binding.sourceRef ===
+            buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
           Number.isFinite(Date.parse(binding.validFrom)) &&
           Date.parse(binding.validFrom) <= nowMs &&
           (!binding.validTo ||
@@ -6224,7 +6609,9 @@ export class IdentityRepository implements OnModuleInit {
           "iam.identity_role_bindings",
         ),
       );
-      if (!hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)) {
+      if (
+        !hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)
+      ) {
         await client.query("ROLLBACK");
         return null;
       }
@@ -6322,11 +6709,11 @@ export class IdentityRepository implements OnModuleInit {
       const entrySlug = parseFleetScopeRef(invitation?.scopeRef);
       return Boolean(
         invitation &&
-          entrySlug &&
-          invitation.realm === "partner" &&
-          !invitation.acceptedAt &&
-          !invitation.revokedAt &&
-          Date.parse(invitation.expiresAt) > nowMs,
+        entrySlug &&
+        invitation.realm === "partner" &&
+        !invitation.acceptedAt &&
+        !invitation.revokedAt &&
+        Date.parse(invitation.expiresAt) > nowMs,
       );
     };
     const validMembership = (
@@ -6335,10 +6722,10 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         membership &&
-          membership.realm === "partner" &&
-          membership.status === "invited" &&
-          membership.scopeRef === invitation.scopeRef &&
-          membership.membershipId === invitation.membershipId,
+        membership.realm === "partner" &&
+        membership.status === "invited" &&
+        membership.scopeRef === invitation.scopeRef &&
+        membership.membershipId === invitation.membershipId,
       );
     const validPrincipal = (
       principal: CanonicalIdentityPrincipalRecord | undefined | null,
@@ -6346,9 +6733,9 @@ export class IdentityRepository implements OnModuleInit {
     ) =>
       Boolean(
         principal &&
-          principal.status === "invited" &&
-          principal.issuer === FLEET_INVITATION_ISSUER &&
-          principal.email?.toLowerCase() === invitation.email.toLowerCase(),
+        principal.status === "invited" &&
+        principal.issuer === FLEET_INVITATION_ISSUER &&
+        principal.email?.toLowerCase() === invitation.email.toLowerCase(),
       );
     const hasActiveAccess = (
       entrySlug: string,
@@ -6359,7 +6746,8 @@ export class IdentityRepository implements OnModuleInit {
       bindings.some(
         (binding) =>
           binding.roleCode === invitation.roleCode &&
-          binding.sourceRef === buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
+          binding.sourceRef ===
+            buildFleetRoleBindingSourceRef(entrySlug, principalId) &&
           Number.isFinite(Date.parse(binding.validFrom)) &&
           Date.parse(binding.validFrom) <= nowMs &&
           (!binding.validTo ||
@@ -6440,7 +6828,9 @@ export class IdentityRepository implements OnModuleInit {
           "iam.identity_role_bindings",
         ),
       );
-      if (!hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)) {
+      if (
+        !hasActiveAccess(entrySlug, principal.principalId, bindings, invitation)
+      ) {
         await client.query("ROLLBACK");
         return null;
       }

@@ -12,7 +12,10 @@ import { ServiceProductService } from "../../../../apps/api/src/modules/service-
 import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voice-booking/voice-booking-command.service";
 import { VoiceBookingRepository } from "../../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 import { VoiceCheckpointRepository } from "../../../../apps/api/src/modules/voice-booking/voice-checkpoint.repository";
-import { VoiceCommandRunnerService } from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
+import {
+  VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX,
+  VoiceCommandRunnerService,
+} from "../../../../apps/api/src/modules/voice-booking/voice-command-runner.service";
 import { VoiceEvidenceService } from "../../../../apps/api/src/modules/voice-booking/voice-evidence.service";
 import { VoiceHandoffService } from "../../../../apps/api/src/modules/voice-booking/voice-handoff.service";
 import { VoiceSessionRepository } from "../../../../apps/api/src/modules/voice-booking/voice-session.repository";
@@ -95,11 +98,15 @@ export function recordingFixture(
   const events: { occurred_at: Date }[] = [];
   const jobs: {
     work_id: string;
+    work_type: string;
+    order_id?: string | null;
     dedupe_key: string;
     payload_ref: string;
     status: string;
     attempt: number;
     lease_epoch: number;
+    run_after?: Date;
+    last_error?: string | null;
   }[] = [];
   const journal: { payload: VoiceRecordingContinuationEvent }[] = [];
   const audits: unknown[] = [];
@@ -210,7 +217,10 @@ export function recordingFixture(
     }
     if (sql.includes("FROM voice.work_item WHERE dedupe_key"))
       return rows(...jobs.filter((job) => job.dedupe_key === p[0]));
-    if (sql.includes("work_type = 'finalize_recording'")) return rows(...jobs);
+    if (sql.includes("work_type = 'finalize_recording'"))
+      return rows(
+        ...jobs.filter((job) => job.work_type === "finalize_recording"),
+      );
     if (sql.startsWith("INSERT INTO voice.recording_continuation_event")) {
       journal.push({ payload: JSON.parse(String(p[5])) });
       return rows(journal.at(-1));
@@ -289,6 +299,36 @@ export function recordingFixture(
       patches.push(patch);
       Object.assign(order, patch);
       return rows();
+    }
+    if (
+      sql.startsWith("UPDATE voice.work_item w SET run_after = now(),") &&
+      sql.includes("WHEN w.last_error LIKE $2 THEN NULL") &&
+      sql.includes("FROM voice.command_receipt r") &&
+      sql.includes("WHERE w.command_id = r.command_id") &&
+      sql.includes("AND r.order_id = $1") &&
+      sql.includes("AND w.work_type = 'request_dispatch'") &&
+      sql.includes("AND w.status = 'pending'")
+    ) {
+      expect(p).toEqual([
+        order.orderId,
+        `${VOICE_DISPATCH_WAITING_FOR_RECORDING_ERROR_PREFIX}%`,
+      ]);
+      const prefix = String(p[1]).replace(/%$/, "");
+      let woken = 0;
+      for (const item of jobs) {
+        if (
+          item.work_type === "request_dispatch" &&
+          item.status === "pending" &&
+          item.order_id === p[0]
+        ) {
+          item.run_after = new Date();
+          if (item.last_error?.startsWith(prefix)) {
+            item.last_error = null;
+          }
+          woken++;
+        }
+      }
+      return { rows: [], rowCount: woken };
     }
     return bookingQuery(text, p);
   }

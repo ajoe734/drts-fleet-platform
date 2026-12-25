@@ -21,6 +21,10 @@ import { VoiceBookingCommandService } from "../../../../apps/api/src/modules/voi
 import { VoiceConfirmationService } from "../../../../apps/api/src/modules/voice-booking/voice-confirmation.service";
 import { VoiceDomainToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports";
 import { VoiceHandoffToolPorts } from "../../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports";
+import { VoicePolicyService } from "../../../../apps/api/src/modules/voice-booking/voice-policy.service";
+import { PassengerKnowledgeRepository } from "../../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge.repository";
+import { PassengerKnowledgeRetrievalService } from "../../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-retrieval.service";
+import type { PassengerKnowledgeAuditSink } from "../../../../apps/api/src/modules/voice-passenger-knowledge/passenger-knowledge-tool";
 import { OwnedMobilityRepository } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
@@ -101,10 +105,15 @@ async function applyBaseSchemasAndMigrations(
   );
 }
 
-export function createJourneyHarness(shared?: {
-  pool: InstanceType<typeof Pool>;
-  paymentRefund: PaymentRefundService;
-}) {
+export function createJourneyHarness(
+  shared?: {
+    pool: InstanceType<typeof Pool>;
+    paymentRefund: PaymentRefundService;
+  },
+  // Omitted: search_service_knowledge stays unavailable. Passed: it runs the
+  // real retrieval over this database's corpus and reports to this sink.
+  knowledgeAudit?: PassengerKnowledgeAuditSink,
+) {
   const databaseName = `voice_r03_${randomUUID().replaceAll("-", "")}`;
   const admin = new Pool({ connectionString });
   let pool: InstanceType<typeof Pool>;
@@ -250,7 +259,13 @@ export function createJourneyHarness(shared?: {
       commands,
     },
     undefined,
-    undefined,
+    knowledgeAudit && {
+      retrieval: new PassengerKnowledgeRetrievalService(
+        new PassengerKnowledgeRepository(database),
+      ),
+      policy: new VoicePolicyService(),
+      audit: knowledgeAudit,
+    },
     {
       ownedMobility: service,
       ownedMobilityRepository: orders,

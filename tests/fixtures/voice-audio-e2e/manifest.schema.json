@@ -330,6 +330,12 @@
       }
     },
     "tts_synthesis": {
+      "oneOf": [
+        { "$ref": "#/$defs/espeak_synthesis" },
+        { "$ref": "#/$defs/kokoro_synthesis" }
+      ]
+    },
+    "espeak_synthesis": {
       "type": "object",
       "additionalProperties": false,
       "required": ["command", "version", "input_sha256"],
@@ -339,6 +345,26 @@
         },
         "version": {
           "const": "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)"
+        },
+        "input_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "kokoro_synthesis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "version", "model_sha256", "input_sha256"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+        },
+        "version": {
+          "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
+        },
+        "model_sha256": {
+          "const": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed"
         },
         "input_sha256": {
           "$ref": "#/$defs/sha256"

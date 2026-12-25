@@ -167,11 +167,14 @@ export class PlatformAdminIamClient {
 
   async createAccessReviewCampaign(
     command: CreateAccessReviewCampaignCommand,
-  ): Promise<AccessReviewCampaignRecord> {
-    return this.client.post<AccessReviewCampaignRecord>(
-      "/platform-admin/access-reviews/campaigns",
-      { body: command },
-    );
+  ): Promise<{
+    campaign: AccessReviewCampaignRecord;
+    items: AccessReviewItemRecord[];
+  }> {
+    return this.client.post<{
+      campaign: AccessReviewCampaignRecord;
+      items: AccessReviewItemRecord[];
+    }>("/platform-admin/access-reviews/campaigns", { body: command });
   }
 
   async getAccessReviewCampaignDetail(campaignId: string): Promise<{
@@ -186,13 +189,28 @@ export class PlatformAdminIamClient {
     );
   }
 
+  /** Needs a recent sign-in: the API accepts it only with a step-up proof. */
   async decideAccessReview(
     reviewId: string,
     command: IamAccessReviewDecisionCommand,
-  ): Promise<AccessReviewItemRecord> {
-    return this.client.post<AccessReviewItemRecord>(
+  ): Promise<{
+    item: AccessReviewItemRecord;
+    evidence: AccessReviewEvidenceRecord;
+  }> {
+    const proof = await this.createStepUpProof({
+      actionId: "platform:access-reviews:decide",
+    });
+    return this.client.post<{
+      item: AccessReviewItemRecord;
+      evidence: AccessReviewEvidenceRecord;
+    }>(
       `/platform-admin/access-reviews/${encodeURIComponent(reviewId)}/decision`,
-      { body: command },
+      {
+        body: command,
+        ...(proof.stepUpReference
+          ? { headers: { "x-drts-step-up-reference": proof.stepUpReference } }
+          : {}),
+      },
     );
   }
 

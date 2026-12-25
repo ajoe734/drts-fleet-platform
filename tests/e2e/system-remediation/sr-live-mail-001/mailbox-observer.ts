@@ -55,6 +55,8 @@ export interface MailboxProbe {
   required_text: string[];
   acceptance?: "accepted" | "denied" | "expired";
   user_id?: string;
+  /** Strictly ephemeral in-memory stdin input; never logged or recorded. */
+  acceptance_password?: string;
 }
 
 export function observeMailbox(

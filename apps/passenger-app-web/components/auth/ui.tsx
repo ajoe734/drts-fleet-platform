@@ -101,7 +101,7 @@ export function AuthScreen({
   entry = false,
   account = false,
 }: {
-  title: string;
+  title: ReactNode;
   children: ReactNode;
   entry?: boolean;
   account?: boolean;

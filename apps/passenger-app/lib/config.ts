@@ -42,12 +42,23 @@ function firstNonEmpty(
   return undefined;
 }
 
-function isSafePolicyUrl(value: string): boolean {
+function isHttpsUrl(value: string): boolean {
   try {
     return new URL(value).protocol === "https:";
   } catch {
     return false;
   }
+}
+
+/**
+ * Requests append their path to this value as text, so its spelling is checked
+ * as well as whether it parses. Keep in step with scripts/check-build-connection.mjs.
+ */
+function isApiBaseUrl(value: string): boolean {
+  return (
+    /^https:\/\/[^\s\\/?#@]+(?:\/[^\s\\?#]*)?$/i.test(value) &&
+    isHttpsUrl(value)
+  );
 }
 
 /** Validates complete https legal policy settings; never fabricates URLs or versions. */
@@ -68,8 +79,8 @@ export function readNativePassengerLegalPolicy(
     !privacyUrl ||
     !termsVersion ||
     !privacyVersion ||
-    !isSafePolicyUrl(termsUrl) ||
-    !isSafePolicyUrl(privacyUrl)
+    !isHttpsUrl(termsUrl) ||
+    !isHttpsUrl(privacyUrl)
   )
     return undefined;
   return { termsUrl, privacyUrl, termsVersion, privacyVersion };
@@ -110,7 +121,7 @@ export function readNativePassengerBootstrapConfig(
     throw new Error("passenger_mode_unconfigured");
   const baseUrl = environment.apiBaseUrl?.trim();
   const callbackUri = environment.callbackUri?.trim();
-  if (!baseUrl || !callbackUri)
+  if (!baseUrl || !callbackUri || !isApiBaseUrl(baseUrl))
     throw new Error("passenger_connection_unconfigured");
   const notificationConsentVersion =
     environment.notificationConsentVersion?.trim();

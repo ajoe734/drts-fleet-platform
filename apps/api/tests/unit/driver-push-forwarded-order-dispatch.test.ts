@@ -18,6 +18,7 @@ import {
   DRIVER_PUSH_FCM_PROJECT_ID_ENV,
 } from "../../src/modules/driver-profile/driver-push.provider";
 import { DriverPushService } from "../../src/modules/driver-profile/driver-push.service";
+import { ForwarderUrgentPushDispatcher } from "../../src/modules/forwarder/forwarder-urgent-push.dispatcher";
 import { ForwarderModule } from "../../src/modules/forwarder/forwarder.module";
 import { ForwarderRepository } from "../../src/modules/forwarder/forwarder.repository";
 import { ForwarderService } from "../../src/modules/forwarder/forwarder.service";
@@ -286,6 +287,12 @@ vi.mock("pg", () => {
   return { Pool, default: { Pool } };
 });
 
+const registry = {
+  getEligibleCandidates: vi.fn(() =>
+    [A, B, VIEWER].map((driverId) => ({ driverId })),
+  ),
+};
+
 const ownedMobility = {
   registerForwarderSource: vi.fn(),
   findDriverTaskForRead: vi.fn(async () => null),
@@ -299,7 +306,7 @@ const ownedMobility = {
   imports: [DatabaseModule, AuditNotificationModule, DriverProfileModule],
   providers: [
     ...Reflect.getMetadata("providers", ForwarderModule),
-    { provide: RegulatoryRegistryService, useValue: {} },
+    { provide: RegulatoryRegistryService, useValue: registry },
     { provide: OwnedMobilityService, useValue: ownedMobility },
   ],
 })
@@ -323,9 +330,11 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     db().log = [];
     return {
       forwarder: app.get(ForwarderService),
+      dispatcher: app.get(ForwarderUrgentPushDispatcher),
       push,
       audit: app.get(AuditNotificationService),
       send: vi.spyOn(push, "sendUrgentInstruction"),
+      offer: vi.spyOn(push, "sendTaskOffer"),
     };
   }
   type Replica = Awaited<ReturnType<typeof boot>>;
@@ -346,8 +355,8 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     for (let i = 0; i < 5; i += 1)
       await new Promise((resolve) => setImmediate(resolve));
     const settled = await Promise.allSettled(
-      replicas.flatMap(({ send }) =>
-        send.mock.results.map((item) => item.value),
+      replicas.flatMap(({ send, offer }) =>
+        [...send.mock.results, ...offer.mock.results].map((item) => item.value),
       ),
     );
     await new Promise((resolve) => setImmediate(resolve));
@@ -1089,6 +1098,311 @@ describe("DRIVER-PUSH-NOTIFICATION-CODE-20261209-DEV-9 forwarded order push", ()
     await settle(replica);
     expect(replica.send).not.toHaveBeenCalled();
   });
+
+  describe("new task offers", () => {
+    const received = (patch: Partial<Order> = {}) =>
+      seedOrder({
+        status: "received",
+        candidateDriverIds: [],
+        offerEpoch: 0,
+        ...patch,
+      });
+    const broadcast = (replica: Replica, candidateDriverIds = [A, B]) =>
+      replica.forwarder.broadcastOrder(
+        ORDER_ID,
+        { candidateDriverIds },
+        "req-broadcast",
+      );
+
+    it("offers a committed broadcast once to each driver it names", async () => {
+      const replica = await boot(received());
+      await expect(broadcast(replica)).resolves.toMatchObject({
+        status: "broadcasted",
+        candidateDriverIds: [A, B],
+      });
+      await settle(replica);
+
+      expect(delivered()).toEqual([A, B]);
+      expect(db().log).toEqual(["COMMIT", "FCM", "FCM"]);
+      const { updatedAt } = db().order;
+      for (const { body } of fcmPosts) {
+        expect(body.message.notification).toEqual({
+          title: "新任務通知",
+          body: "您有一筆新任務待接單，請開啟司機 App 確認",
+        });
+        expect(body.message.data).toEqual({
+          event_id: expect.stringMatching(/^evt:[0-9a-f]{32}$/),
+          resource_type: "driver_task",
+          resource_id: ORDER_ID,
+          instruction_id: `task_offer:${ORDER_ID}:1`,
+          event: "driver.task.offered.v1",
+          kind: "task_offered",
+          severity: "critical",
+          effective_at: updatedAt,
+          expires_at: new Date(Date.parse(updatedAt) + 300_000).toISOString(),
+          task_id: ORDER_ID,
+          order_id: ORDER_ID,
+        });
+      }
+      const written = JSON.stringify([
+        fcmPosts,
+        replica.audit
+          .listAuditLogs()
+          .filter((log) => log.actionName === "send_driver_urgent_push"),
+      ]);
+      for (const text of [...PRIVATE_TEXT, EXTERNAL_ID])
+        expect(written).not.toContain(text);
+      expect(replica.send).not.toHaveBeenCalled();
+      expect(replica.offer.mock.calls.map(([c]) => c.requestId)).toEqual([
+        "req-broadcast",
+        "req-broadcast",
+      ]);
+    });
+
+    it("sends a new notice for every offer round", async () => {
+      const replica = await boot(received());
+      for (let round = 0; round < 2; round += 1) {
+        await broadcast(replica, [A]);
+        await settle(replica);
+      }
+      const sent = fcmPosts.map(({ body }) => body.message.data);
+      expect(sent.map((data) => data.instruction_id)).toEqual([
+        `task_offer:${ORDER_ID}:1`,
+        `task_offer:${ORDER_ID}:2`,
+      ]);
+      expect(new Set(sent.map((data) => data.event_id)).size).toBe(2);
+    });
+
+    it("notifies a driver once when the broadcast names them twice", async () => {
+      const replica = await boot(received());
+      await broadcast(replica, [A, B, A]);
+      await settle(replica);
+      expect(delivered()).toEqual([A, B]);
+    });
+
+    it("does not notify again when the platform repeats the order in the same round", async () => {
+      const replica = await boot(received());
+      await broadcast(replica);
+      await settle(replica);
+      for (const { forwarder } of [replica, await boot()]) {
+        await expect(
+          forwarder.ingestExternalOrder({
+            platformCode: PLATFORM_CODE_FORWARDER_SANDBOX,
+            externalOrderId: EXTERNAL_ID,
+            payload: { serviceBucket: "standard_taxi" },
+          }),
+        ).resolves.toMatchObject({ mirrorOrderId: ORDER_ID });
+      }
+      await settle(replica);
+      expect(db().order).toMatchObject({
+        status: "broadcasted",
+        offerEpoch: 1,
+      });
+      expect(delivered()).toEqual([A, B]);
+    });
+
+    it("keeps one event id and collapse id when the same round is sent again", async () => {
+      const replica = await boot(received());
+      const dispatch = vi.spyOn(replica.dispatcher, "dispatchTaskOffered");
+      await broadcast(replica, [A]);
+      await settle(replica);
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5_000 });
+      replica.dispatcher.dispatchTaskOffered(dispatch.mock.calls[0]![0]);
+      await settle(replica);
+
+      const [first, again] = fcmPosts.map(({ body }) => body.message);
+      expect(fcmPosts).toHaveLength(2);
+      expect(again.data).toEqual(first.data);
+      expect(again.android.collapse_key).toBe(first.android.collapse_key);
+      expect(again.apns.headers["apns-collapse-id"]).toBe(
+        first.apns.headers["apns-collapse-id"],
+      );
+    });
+
+    it("never dates the offer ahead of the clock", async () => {
+      const now = Date.now();
+      vi.useFakeTimers({ now, toFake: ["Date"] });
+      const at = new Date(now).toISOString();
+      const replica = await boot(received({ updatedAt: at }));
+      await broadcast(replica, [A]);
+      await settle(replica);
+      expect(Date.parse(db().order.updatedAt)).toBeGreaterThan(now);
+      expect(fcmPosts[0]!.body.message.data.effective_at).toBe(at);
+    });
+
+    it("still reaches the others after one driver rejects", async () => {
+      const replica = await boot(received());
+      db().onCommitted = () =>
+        db().patch({
+          candidateDriverIds: [B],
+          updatedAt: new Date(Date.now() + 1).toISOString(),
+        });
+      await broadcast(replica);
+      await settle(replica);
+      expect(delivered()).toEqual([B]);
+    });
+
+    it.each<[string, () => void]>([
+      ["offered in a later round", () => db().patch({ offerEpoch: 2 })],
+      [
+        "awarded to a driver",
+        () => db().patch({ status: "accept_pending", acceptedDriverId: B }),
+      ],
+      [
+        "accepted by this driver",
+        () => db().patch({ acceptRelayClaims: claims(claim(A)) }),
+      ],
+      ["lost", () => db().patch({ status: "lost_race" })],
+      ["cancelled", () => db().patch({ status: "cancelled_by_platform" })],
+      ["held by a sync failure", () => db().patch({ status: "sync_failed" })],
+      ["removed", () => db().committed.clear()],
+    ])(
+      "does not post when the stored offer was already %s",
+      async (_name, change) => {
+        const replica = await boot(received());
+        db().onCommitted = change;
+        await broadcast(replica, [A]);
+        const [delivery] = await settle(replica);
+        expect(delivery).toMatchObject({
+          status: "rejected",
+          reason: "instruction_not_eligible",
+        });
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, Partial<Order>]>([
+      ["cancelled", { status: "cancelled_by_platform" }],
+      ["awarded", { status: "accept_pending", acceptedDriverId: B }],
+      ["offered again", { offerEpoch: 2 }],
+    ])(
+      "does not post when the order is %s between the first read and the send",
+      async (_name, change) => {
+        const replica = await boot(received());
+        const run = db().run.bind(db());
+        vi.spyOn(db(), "run").mockImplementation((pending, sql, values) => {
+          // Device lookup sits between the first order read and the last one.
+          if (sql.includes("FROM iam.driver_push_device_targets"))
+            db().patch(change);
+          return run(pending, sql, values);
+        });
+        await broadcast(replica, [A]);
+        const [delivery] = await settle(replica);
+        expect(delivery).toMatchObject({
+          status: "rejected",
+          reason: "ineligible_before_send",
+        });
+        expect(db().order).toMatchObject(change);
+        expect(fcmPosts).toEqual([]);
+      },
+    );
+
+    it("does not offer a rolled back broadcast, then offers the retry once", async () => {
+      const replica = await boot(received());
+      db().failCommits = 2;
+      await expect(broadcast(replica, [A])).rejects.toThrow();
+      await settle(replica);
+      expect(replica.offer).not.toHaveBeenCalled();
+      db().failCommits = 0;
+      await broadcast(replica, [A]);
+      await settle(replica);
+      expect(delivered()).toEqual([A]);
+    });
+
+    it("offers only to the drivers the broadcast kept", async () => {
+      const replica = await boot(received());
+      await broadcast(replica, ["ineligible-driver", A]);
+      await settle(replica);
+      expect(replica.offer.mock.calls.map(([c]) => c.driverId)).toEqual([A]);
+      expect(delivered()).toEqual([A]);
+    });
+
+    it("does not offer when no driver is eligible", async () => {
+      const replica = await boot(received());
+      await expect(
+        broadcast(replica, ["unknown-driver"]),
+      ).rejects.toMatchObject({
+        code: "NO_ELIGIBLE_FORWARDER_CANDIDATES",
+      });
+      await settle(replica);
+      expect(replica.offer).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, (replica: Replica) => void]>([
+      [
+        "an FCM rejection",
+        () => {
+          fcmResponse = () => new Response("{}", { status: 503 });
+        },
+      ],
+      [
+        "an order readback failure",
+        () => {
+          db().onCommitted = () => {
+            db().failReads = true;
+          };
+        },
+      ],
+      [
+        "a broken push configuration",
+        ({ push }) => {
+          vi.spyOn(push, "isEnabled").mockImplementation(() => {
+            throw new Error("broken configuration");
+          });
+        },
+      ],
+    ])("keeps the broadcast on %s", async (_name, fault) => {
+      const replica = await boot(received());
+      fault(replica);
+      await expect(broadcast(replica)).resolves.toMatchObject({
+        status: "broadcasted",
+      });
+      await settle(replica);
+      expect(db().order.status).toBe("broadcasted");
+      expect(unhandled).toEqual([]);
+    });
+
+    it("answers the broadcast without waiting for a hanging provider", async () => {
+      const replica = await boot(received());
+      let release!: (response: Response) => void;
+      fcmResponse = () => new Promise((resolve) => (release = resolve));
+      await expect(broadcast(replica, [A])).resolves.toMatchObject({
+        status: "broadcasted",
+      });
+      await vi.waitFor(() => expect(fcmPosts).toHaveLength(1));
+      release(new Response("{}", { status: 503 }));
+      await settle(replica);
+      expect(unhandled).toEqual([]);
+    });
+
+    it.each<[string, string, string | undefined]>([
+      ["the push flag is unset", DRIVER_PUSH_FCM_ENABLED_ENV, undefined],
+      ["the push flag is off", DRIVER_PUSH_FCM_ENABLED_ENV, "false"],
+      ["the provider is unconfigured", DRIVER_PUSH_FCM_PROJECT_ID_ENV, ""],
+      ["there is no database", "DATABASE_URL", ""],
+    ])("neither sends nor audits when %s", async (_name, name, value) => {
+      vi.stubEnv(name, value);
+      const replica = await boot();
+      const { mirrorOrderId } = await replica.forwarder.ingestExternalOrder({
+        platformCode: PLATFORM_CODE_FORWARDER_SANDBOX,
+        externalOrderId: EXTERNAL_ID,
+        payload: { serviceBucket: "standard_taxi" },
+      });
+      await expect(
+        replica.forwarder.broadcastOrder(mirrorOrderId, {
+          candidateDriverIds: [A],
+        }),
+      ).resolves.toMatchObject({ status: "broadcasted" });
+      await settle(replica);
+      expect(replica.offer).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(
+        replica.audit
+          .listAuditLogs()
+          .filter((log) => log.actionName === "send_driver_urgent_push"),
+      ).toEqual([]);
+    });
+  });
 });
 
 // Needs the migrated database that hosted CI `product_api_unit` provides.
@@ -1099,6 +1413,8 @@ describe.skipIf(!REAL_DATABASE_URL)(
   () => {
     const databases: DatabaseService[] = [];
     let pushes: Array<{ driverId: string; sent: any; latest: any }>;
+    let offers: Array<{ sent: any; latest: any }>;
+    let beforeOfferRead: () => Promise<unknown>;
 
     async function replica() {
       const { Pool } = await vi.importActual<typeof import("pg")>("pg");
@@ -1111,7 +1427,7 @@ describe.skipIf(!REAL_DATABASE_URL)(
       const repository = new ForwarderRepository(database);
       const adapter = new SandboxAdapter();
       const forwarder = new ForwarderService(
-        {} as never,
+        registry as never,
         new AuditNotificationService(),
         [adapter],
         repository,
@@ -1133,6 +1449,10 @@ describe.skipIf(!REAL_DATABASE_URL)(
                 latest: latest.instruction,
               });
             },
+            sendTaskOffer: async ({ resolveLatestOffer, ...sent }: any) => {
+              await beforeOfferRead();
+              offers.push({ sent, latest: await resolveLatestOffer() });
+            },
           } as never,
           repository,
         ),
@@ -1142,6 +1462,8 @@ describe.skipIf(!REAL_DATABASE_URL)(
 
     beforeEach(() => {
       pushes = [];
+      offers = [];
+      beforeOfferRead = async () => undefined;
     });
 
     it.each(TERMINALS)(
@@ -1234,6 +1556,90 @@ describe.skipIf(!REAL_DATABASE_URL)(
           instructionId: `inst:task:${mirrorOrderId}:cancelled_by_platform`,
         });
         expect(pushes[0]!.latest).toEqual(pushes[0]!.sent);
+      } finally {
+        await database.query(
+          "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
+          [mirrorOrderId],
+        );
+        for (const item of databases.splice(0)) await item.onModuleDestroy();
+      }
+    });
+
+    it("gives concurrent broadcasts their own rounds and keeps the last one open", async () => {
+      const mirrorOrderId = randomUUID();
+      const replicas = [await replica(), await replica()] as const;
+      const [{ repository, database }] = replicas;
+      try {
+        await repository.persistChanges({
+          forwardedOrders: [
+            seedOrder({
+              mirrorOrderId,
+              externalOrderId: mirrorOrderId,
+              status: "received",
+              candidateDriverIds: [],
+              offerEpoch: 0,
+            }),
+          ],
+        });
+        for (const { forwarder } of replicas) await forwarder.onModuleInit();
+        await Promise.all(
+          replicas.map(({ forwarder }) =>
+            forwarder.broadcastOrder(mirrorOrderId, {
+              candidateDriverIds: [A, B],
+            }),
+          ),
+        );
+        await vi.waitFor(() => expect(offers).toHaveLength(4));
+        const round = (epoch: number) =>
+          offers.filter(
+            ({ sent }) => sent.assignmentId === `${mirrorOrderId}:${epoch}`,
+          );
+        expect(round(1).map(({ sent }) => sent.driverId)).toEqual([A, B]);
+        expect(round(2).map(({ sent }) => sent.driverId)).toEqual([A, B]);
+        for (const { sent, latest } of round(2)) expect(sent).toEqual(latest);
+      } finally {
+        await database.query(
+          "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
+          [mirrorOrderId],
+        );
+        for (const item of databases.splice(0)) await item.onModuleDestroy();
+      }
+    }, 20_000);
+
+    it("keeps the offer open for the others after one driver rejects", async () => {
+      const mirrorOrderId = randomUUID();
+      const { forwarder, repository, database } = await replica();
+      const { forwarder: other } = await replica();
+      try {
+        await repository.persistChanges({
+          forwardedOrders: [
+            seedOrder({
+              mirrorOrderId,
+              externalOrderId: mirrorOrderId,
+              status: "received",
+              candidateDriverIds: [],
+              offerEpoch: 0,
+            }),
+          ],
+        });
+        await forwarder.onModuleInit();
+        let rejected: Promise<unknown> | undefined;
+        beforeOfferRead = () =>
+          (rejected ??= other
+            .onModuleInit()
+            .then(() => other.rejectForwardedOrder(mirrorOrderId, A)));
+        await forwarder.broadcastOrder(mirrorOrderId, {
+          candidateDriverIds: [A, B],
+        });
+        await vi.waitFor(() => expect(offers).toHaveLength(2));
+        const latest = (driverId: string) =>
+          offers.find(({ sent }) => sent.driverId === driverId)!.latest;
+        expect(latest(A)).toBeNull();
+        expect(latest(B)).toMatchObject({
+          driverId: B,
+          taskId: mirrorOrderId,
+          assignmentId: `${mirrorOrderId}:1`,
+        });
       } finally {
         await database.query(
           "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",

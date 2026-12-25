@@ -144,22 +144,29 @@ export function createNativeToolCallExecutor(
     requireCurrentConnection();
     // The model's own arguments cannot vouch for what the caller said. This
     // only ever lowers a confirm. Every other decision passes unchanged.
-    let call = toolCall;
-    if (heard && call.name === "respond_to_confirmation") {
-      const consented = isExplicitConsent(await heard);
+    let consented = true;
+    if (heard) {
+      consented = isExplicitConsent(await heard);
       requireCurrentConnection();
-      if (!consented)
-        call = { ...call, args: { ...call.args, decision: "unclear" } };
     }
-    const lowered = call !== toolCall;
     // Zero marks an unknown transport generation. Playback has its own fence.
     const generation = meta?.providerConnectionGeneration ?? 0;
     const hasGeneration = Number.isSafeInteger(generation) && generation > 0;
     // A new onset or ownership change during either await invalidates the
-    // queued decision. Let the API reject the unproven call without consuming.
+    // queued decision. An isolated confirm is lowered then, also if its
+    // evidence was gone before this call. The API rejects any other one.
     const current =
       meta?.isConfirmationCurrent?.(session.leaseEpoch) &&
       !meta?.confirmationSignal?.aborted;
+    const unproven =
+      meta?.isolatedConfirmation && !(current && meta.confirmationUtterance);
+    const call: typeof toolCall =
+      toolCall.name === "respond_to_confirmation" &&
+      toolCall.args.decision === "confirm" &&
+      (!consented || unproven)
+        ? { ...toolCall, args: { ...toolCall.args, decision: "unclear" } }
+        : toolCall;
+    const lowered = call !== toolCall;
     // A lowered decision keeps its source, but no longer attests consent.
     const evidence =
       current && !lowered ? meta?.confirmationUtterance : undefined;

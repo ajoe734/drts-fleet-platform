@@ -1,7 +1,9 @@
 import "../../../apps/api/node_modules/reflect-metadata";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PoolClient } from "pg";
+import { inspect } from "node:util";
 import {
+  PassengerPushDeviceAccountDeletedError,
   PassengerPushDevicesRepository,
   type WriteFirstPartyRouteCommand,
 } from "../../../apps/api/src/modules/passenger-push-devices/passenger-push-devices.repository";
@@ -531,6 +533,61 @@ describe("Existing account/session and owned push device API facade", () => {
     ).rejects.toMatchObject({ status: 404 });
     expect(f.revoke).not.toHaveBeenCalled();
     expect(f.register).not.toHaveBeenCalled();
+  });
+  it("maps deleted-account registration refusal to 401 unauthorized without leaking token or touching device", async () => {
+    const f = deviceApi();
+    f.register.mockRejectedValueOnce(
+      new PassengerPushDeviceAccountDeletedError(),
+    );
+    let caught: unknown;
+    try {
+      await f.controller.upsert(f.identity, f.body);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({ status: 401, code: "unauthorized" });
+    expect(inspect(caught)).not.toContain(f.body.token);
+    expect(f.touch).not.toHaveBeenCalled();
+
+    // Also exercise the real repository -> service -> controller path.
+    const client = {
+      query: vi.fn(async (sql: string) =>
+        sql.includes("FROM passenger.accounts")
+          ? { rows: [{ status: "deleted" }] }
+          : { rows: [] },
+      ),
+      release: vi.fn(),
+    };
+    const realDevices = new PassengerPushDevicesService(
+      new PassengerPushDevicesRepository({
+        isEnabled: () => true,
+        connect: vi.fn().mockResolvedValue(client),
+      } as never),
+    );
+    const touchSpy = vi.spyOn(realDevices, "touchDevice");
+    const realService = new PassengerPushService(
+      {
+        getMe: vi.fn(async () => ({ account: { drtsPassengerId: owner } })),
+      } as never,
+      realDevices,
+      { isEnabled: () => true, query: f.query } as never,
+    );
+    const realController = new PassengerPushController(realService);
+    let endToEndError: unknown;
+    try {
+      await realController.upsert(f.identity, f.body);
+    } catch (error) {
+      endToEndError = error;
+    }
+    expect(endToEndError).toMatchObject({ status: 401, code: "unauthorized" });
+    expect(inspect(endToEndError)).not.toContain(f.body.token);
+    expect(
+      JSON.stringify(
+        (endToEndError as { getResponse(): unknown }).getResponse(),
+      ),
+    ).not.toContain(f.body.token);
+    expect(touchSpy).not.toHaveBeenCalled();
+    expect(client.query.mock.calls.at(-1)?.[0]).toBe("ROLLBACK");
   });
 });
 

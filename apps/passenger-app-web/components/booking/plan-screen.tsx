@@ -152,7 +152,7 @@ export function PlanScreen({
   overlay,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   right?: string | undefined;
   url?: string;
   overlay?: ReactNode;

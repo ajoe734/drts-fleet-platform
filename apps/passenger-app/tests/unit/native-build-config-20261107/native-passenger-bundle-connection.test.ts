@@ -356,6 +356,36 @@ describe("Native Passenger Expo production transform config readback", () => {
     }
   }, 60_000);
 
+  it.each([
+    ["http", "http://synth-http.example.invalid"],
+    ["no scheme", "synth-no-scheme.example.invalid"],
+    ["unparseable port", "https://synth-port.example.invalid:99999"],
+    ["credentials", "https://user:pw@synth-credentials.example.invalid"],
+    ["query", "https://synth-query.example.invalid?key=value"],
+    ["fragment", "https://synth-fragment.example.invalid#part"],
+  ])(
+    "rejects a bundled API URL with %s instead of connecting or falling back to demo",
+    (_name, apiBaseUrl) => {
+      const result = transformAndReadBackInIsolatedProcess({
+        platform: "android",
+        minify: true,
+        publicEnv: {
+          EXPO_PUBLIC_PASSENGER_MODE: "configured",
+          EXPO_PUBLIC_PASSENGER_API_BASE_URL: apiBaseUrl,
+          EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI:
+            "drtspassenger://oauth/rejected-api",
+        },
+      });
+      expect(result.hasExpoPublicProcessEnvRef).toBe(false);
+      expect(result.outcome).toEqual({
+        status: "error",
+        errorName: "Error",
+        errorMessage: "passenger_connection_unconfigured",
+      });
+    },
+    60_000,
+  );
+
   it("preserves explicit demo mode control without leaking configured host endpoints", () => {
     vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
     const result = transformAndReadBackInIsolatedProcess({

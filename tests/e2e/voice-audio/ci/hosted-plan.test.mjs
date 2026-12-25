@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
 import { EXECUTION_ENVELOPE } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -437,7 +438,10 @@ test("the offline job runs the single entry for the selected candidate and keeps
   // The entry's own parser accepts the command the job would run.
   const request = parseRequest(argv, "/repo");
   assert.equal(request.candidateSha, candidateSha);
-  assert.deepEqual(request.missingModules, missingModules.split(","));
+  assert.deepEqual(
+    request.missingModules,
+    missingModules === "none" ? [] : missingModules.split(","),
+  );
   assert.deepEqual(request.sources, {
     workerSha: "/repo/apps/voice-media-worker",
     apiSha: "/repo/apps/api",
@@ -492,5 +496,268 @@ test("every adapter that is not connected still fails closed", () => {
       assert.deepEqual(commands, ["exit 1"], name);
       assert.equal(shell(script).status, 1, name);
     }
+  }
+});
+
+// Missing-module consistency (VOICE-E2E-CI-001-DEV-23).
+const repoRoot = new URL("../../../../", import.meta.url).pathname;
+const voiceDir = join(repoRoot, "tests/e2e/voice-audio");
+const readRepo = (path) => readFileSync(join(repoRoot, path), "utf8");
+
+function listSourceFiles(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory())
+      return entry.name === "node_modules" ? [] : listSourceFiles(path);
+    return /\.(mjs|ts|js)$/u.test(entry.name) && !/\.test\./u.test(entry.name)
+      ? [path]
+      : [];
+  });
+}
+
+// Whether each module's required runtime exists, read from the actual tree.
+// Each module name found in either document must have a probe here; a name
+// with no probe fails the check, so a new module cannot pass unexamined.
+const { FAULT_KINDS } = await import("../faults/fault-policy.mjs");
+const stripComments = (text) =>
+  text.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/(^|\s)\/\/.*$/gmu, "$1");
+// A real boundary adapter imports executeFault or maps several fault kinds
+// to functions. Comments never count.
+function wiresFault(text) {
+  const code = stripComments(text);
+  if (
+    /import\s*\{[^}]*\b(executeFault|createFaultBoundaries)\b[^}]*\}/u.test(
+      code,
+    )
+  )
+    return true;
+  const mapped = FAULT_KINDS.filter((kind) =>
+    new RegExp(
+      `\\b${kind}\\s*(:\\s*(async\\s*)?(\\(|function|\\w+\\s*=>)|\\()`,
+      "u",
+    ).test(code),
+  );
+  return mapped.length > 1;
+}
+
+function delivered(exists, sources) {
+  return {
+    ASTERISK: () =>
+      exists("tests/e2e/voice-audio/asterisk/isolated/run.mjs") &&
+      exists("tests/e2e/voice-audio/asterisk/isolated/run-isolated.sh"),
+    COMPOSE: () =>
+      exists(".github/workflows/voice-audio-e2e.yml") &&
+      !/stageFactories:\s*\{\s*\}/u.test(sources.run),
+    FAULT: () => sources.faultCallers.some(wiresFault),
+    RTP: () => exists("tests/e2e/voice-audio/rtp/run-isolated.sh"),
+    SCENARIO: () => exists("tests/e2e/voice-audio/scenario/call-source.mjs"),
+  };
+}
+
+function checkMissingModules({ workflow, readme, exists, sources }) {
+  const errors = [];
+  const proposal = workflow.match(/^ +MISSING_MODULES: (.+)$/mu)?.[1];
+  if (!proposal) return ["workflow: MISSING_MODULES not found"];
+  const listed = proposal === "none" ? [] : proposal.split(",");
+  const section = readme.split("### 缺件模組")[1]?.split("\n### ")[0] ?? "";
+  const rows = [...section.matchAll(/^\| ([A-Z]+) +\| (是|否) +\|(.*)\|$/gmu)];
+  const table = Object.fromEntries(
+    rows.map(([, name, flag, rest]) => [name, { flag, rest }]),
+  );
+  const tableMissing = rows.filter((r) => r[2] === "是").map((r) => r[1]);
+  const sample = readme.match(/^ *--missing-modules (\S+) \\$/mu)?.[1];
+  if ([...listed].sort().join() !== [...tableMissing].sort().join())
+    errors.push(`workflow ${listed} differs from README table ${tableMissing}`);
+  if (sample !== proposal)
+    errors.push(
+      `README sample ${sample ?? "(missing)"} differs from workflow ${proposal}`,
+    );
+
+  const probes = delivered(exists, sources);
+  for (const name of Object.keys(probes)) {
+    if (!table[name]) errors.push(`${name}: no README row`);
+  }
+  for (const name of new Set([...Object.keys(table), ...listed])) {
+    if (name !== "none" && !probes[name])
+      errors.push(`${name}: no delivery probe for this module`);
+  }
+  for (const [name, probe] of Object.entries(probes)) {
+    const done = probe();
+    if (done && listed.includes(name))
+      errors.push(`${name}: required files exist but still listed missing`);
+    if (!done && !listed.includes(name))
+      errors.push(`${name}: required files absent but not listed missing`);
+    const row = table[name];
+    const absent = row?.rest.split("|").at(-1).trim() ?? "";
+    if (row?.flag === "是" && (absent === "" || absent === "無"))
+      errors.push(`${name}: missing row does not name what is absent`);
+  }
+  return errors;
+}
+
+const actualInputs = () => ({
+  workflow: readRepo("tests/e2e/voice-audio/ci/hosted-workflow.yml.example"),
+  readme: readRepo("tests/e2e/voice-audio/ci/README.md"),
+  exists: (path) => existsSync(join(repoRoot, path)),
+  sources: {
+    run: readRepo("tests/e2e/voice-audio/run.mjs"),
+    faultCallers: listSourceFiles(voiceDir)
+      .filter((path) => !path.endsWith("faults/fault-boundaries.mjs"))
+      .map((path) => readFileSync(path, "utf8")),
+  },
+});
+
+test("the workflow proposal, the README table and the tree agree on missing modules", () => {
+  assert.deepEqual(checkMissingModules(actualInputs()), []);
+});
+
+// Fixed documents and tree for the cases below, so a correct delivery of a real
+// module does not change what they test.
+const ADAPTER = 'import { executeFault } from "./fault-execution.mjs";';
+function moduleInputs(missing = ["COMPOSE", "FAULT"]) {
+  const value = missing.join(",") || "none";
+  const names = Object.keys(delivered(() => false, {}));
+  return {
+    workflow: `          MISSING_MODULES: ${value}\n`,
+    readme: [
+      `  --missing-modules ${value} \\`,
+      "### 缺件模組",
+      ...names.map((name) =>
+        missing.includes(name)
+          ? `| ${name} | 是 | x | y |`
+          : `| ${name} | 否 | x | 無 |`,
+      ),
+    ].join("\n"),
+    exists: (path) =>
+      !(missing.includes("COMPOSE") && path.endsWith("voice-audio-e2e.yml")),
+    sources: {
+      run: `stageFactories: {${missing.includes("COMPOSE") ? "" : " a: 1 "}},`,
+      faultCallers: missing.includes("FAULT") ? [] : [ADAPTER],
+    },
+  };
+}
+
+test("documents updated after a correct delivery pass", () => {
+  for (const missing of [["COMPOSE", "FAULT"], ["COMPOSE"], ["FAULT"], []])
+    assert.deepEqual(checkMissingModules(moduleInputs(missing)), []);
+});
+
+test("a proposal that differs from the README table fails", () => {
+  const input = moduleInputs();
+  input.workflow = input.workflow.replace(
+    /MISSING_MODULES: .+/u,
+    "MISSING_MODULES: ASTERISK,COMPOSE,FAULT,RTP,SCENARIO",
+  );
+  assert.ok(
+    checkMissingModules(input).some((e) => /differs from README/u.test(e)),
+  );
+});
+
+test("a module whose files exist but is still listed missing fails", () => {
+  const input = moduleInputs();
+  const exists = input.exists;
+  input.exists = (path) => path.endsWith("voice-audio-e2e.yml") || exists(path);
+  input.sources = { ...input.sources, run: "stageFactories: { a: 1 }" };
+  assert.ok(
+    checkMissingModules(input).some((e) =>
+      /COMPOSE: required files exist/u.test(e),
+    ),
+  );
+});
+
+test("a module whose files are absent but is not listed fails", () => {
+  const input = moduleInputs();
+  input.exists = () => false;
+  assert.ok(
+    checkMissingModules(input).some((e) =>
+      /ASTERISK: required files absent/u.test(e),
+    ),
+  );
+});
+
+test("clearing the list without a delivered module fails", () => {
+  const input = moduleInputs();
+  input.workflow = input.workflow.replace(
+    /MISSING_MODULES: .+/u,
+    "MISSING_MODULES: none",
+  );
+  assert.ok(checkMissingModules(input).length > 0);
+});
+
+const fault = (extra) => {
+  const input = moduleInputs();
+  input.sources = {
+    ...input.sources,
+    faultCallers: [...input.sources.faultCallers, extra],
+  };
+  return checkMissingModules(input);
+};
+
+test("an adapter in faults/ that imports executeFault counts as delivered", () => {
+  const errors = fault('import { executeFault } from "./fault-execution.mjs";');
+  assert.ok(errors.some((e) => /FAULT: required files exist/u.test(e)));
+});
+
+test("an adapter that maps fault kinds to boundary functions counts as delivered", () => {
+  const errors = fault(
+    "export const b = () => ({ hangup: (t) => ari.hangup(t), worker_restart: async () => w.restart() });",
+  );
+  assert.ok(errors.some((e) => /FAULT: required files exist/u.test(e)));
+});
+
+test("a comment that only mentions executeFault is not delivery", () => {
+  assert.deepEqual(fault("// executeFault is not called here yet"), []);
+});
+
+test("a blank missing column fails", () => {
+  const input = moduleInputs();
+  input.readme = input.readme.replace(
+    /^(\| FAULT +\| 是 +\|.*\|)[^|]*\|$/mu,
+    "$1  |",
+  );
+  assert.ok(
+    checkMissingModules(input).some((e) => /FAULT: missing row/u.test(e)),
+  );
+});
+
+test("a module in both documents without a probe fails", () => {
+  const input = moduleInputs();
+  input.workflow = input.workflow.replace(
+    /MISSING_MODULES: .+/u,
+    (m) => `${m},NEWMOD`,
+  );
+  input.readme = input.readme.replace(
+    /^(\| FAULT .*)$/mu,
+    "$1\n| NEWMOD   | 是   | x | y |",
+  );
+  assert.ok(
+    checkMissingModules(input).some((e) =>
+      /NEWMOD: no delivery probe/u.test(e),
+    ),
+  );
+});
+
+test("an adapter that imports createFaultBoundaries counts as delivered", () => {
+  const errors = fault(
+    'import { createFaultBoundaries } from "../faults/fault-boundaries.mjs";',
+  );
+  assert.ok(errors.some((e) => /FAULT: required files exist/u.test(e)));
+});
+
+test("a README table that differs from the proposal fails", () => {
+  const input = moduleInputs();
+  input.readme = input.readme.replace(/^\| FAULT \| 是 \|/mu, "| FAULT | 否 |");
+  assert.ok(
+    checkMissingModules(input).some((e) => /differs from README/u.test(e)),
+  );
+});
+
+test("a README sample that differs from the proposal, or is absent, fails", () => {
+  for (const value of ["  --missing-modules ASTERISK \\", ""]) {
+    const input = moduleInputs();
+    input.readme = input.readme.replace(/^ *--missing-modules .*$/mu, value);
+    const errors = checkMissingModules(input);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /^README sample/u);
   }
 });
