@@ -112,6 +112,11 @@ fi
 asterisk 5s -rx "core show channels count" >"$evidence/pbx-after.txt"
 asterisk 5s -rx "bridge show all" >>"$evidence/pbx-after.txt"
 grep -q '^0 active channels' "$evidence/pbx-after.txt"
+# The bridge list is the last thing in the file. After its heading comes one line for each bridge.
+if [[ $(tail -n 1 "$evidence/pbx-after.txt") != Bridge-ID* ]]; then
+  echo "Bridges remain in the PBX." >&2
+  exit 1
+fi
 asterisk 10s -rx "core stop now" >/dev/null 2>&1 || true
 wait "$pbx_pid"
 if [[ -n $(ss -Hnlutp) ]]; then

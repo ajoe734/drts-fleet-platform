@@ -479,7 +479,7 @@ export class PaymentChargeRepository {
       client,
       orderId,
       this.notices,
-      this.noticeExpiry ?? null,
+      this.isRecoveryNoticeConfigured() ? (this.noticeExpiry ?? null) : null,
     );
   }
 

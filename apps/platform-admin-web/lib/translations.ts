@@ -214,6 +214,7 @@ const supplyReviewEn = {
     "Taxi Reg. Expiry · registration expiry",
   "supplyReview.diff.canonicalTargetId": "Canonical Target ID · target id",
   "supplyReview.diff.notCreated": "— (Not created)",
+  "supplyReview.diff.notProvided": "Original value not provided",
   "supplyReview.diff.expired": "Expired",
 
   // Document Types & Statuses
@@ -471,6 +472,7 @@ const supplyReviewZh: Record<keyof typeof supplyReviewEn, string> = {
   "supplyReview.diff.registrationExpiry": "執照到期日",
   "supplyReview.diff.canonicalTargetId": "主檔目標 ID",
   "supplyReview.diff.notCreated": "— (未建立)",
+  "supplyReview.diff.notProvided": "原值未提供",
   "supplyReview.diff.expired": "已過期",
 
   // Document Types & Statuses

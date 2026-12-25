@@ -58,6 +58,7 @@ import {
   SECOND_TENANT_ID,
   SECOND_TENANT_MEMBER,
   SECOND_TENANT_SESSION_ENV,
+  SECOND_TENANT_SPEC,
   listenForInterrupt,
   runSecondTenantCommand,
   type SecondTenantReceipt,
@@ -125,7 +126,8 @@ class World {
   readonly printed: string[] = [];
   readonly directory = mkdtempSync(path.join(tmpdir(), "second-tenant-"));
   readonly allowed = new Set(["pwd-tenant"]);
-  readonly tenants = new TenantsService(new AuditNotificationService());
+  readonly audit = new AuditNotificationService();
+  readonly tenants = new TenantsService(this.audit);
   readonly identity = new IdentityRepository();
   readonly partner: TenantPartnerService;
   readonly jwt: JwtAuthService;
@@ -142,7 +144,7 @@ class World {
   private readonly guard: BootstrapAuthGuard;
   private readonly controllers: readonly object[];
 
-  constructor() {
+  constructor(options: { createTenant?: boolean } = {}) {
     worlds.push(this);
     const delivery = new TenantInvitationDeliveryService();
     delivery.send = async ({ rawToken, ...rest }) => {
@@ -212,7 +214,11 @@ class World {
       new BillingSettlementController(this.billing),
       new ReportingFilingController(this.reporting),
     ];
-    this.setTenant(SECOND_TENANT_ID, "active");
+    if (options.createTenant !== false)
+      this.setTenant(SECOND_TENANT_ID, "active", {
+        code: SECOND_TENANT_SPEC.code,
+        name: SECOND_TENANT_SPEC.name,
+      });
     this.setTenant(OWN_TENANT, "active");
     this.mailbox = async (request) => this.answerMailbox(request);
   }
@@ -263,14 +269,23 @@ class World {
   }
   private adminVersion = 0;
 
-  /** The directory's API can only make `tenant-<code>` ids. */
-  setTenant(id: string, status: "active" | "paused" | null) {
+  /** Seeds or removes a tenant row directly in the in-memory directory. */
+  setTenant(
+    id: string,
+    status: "active" | "paused" | null,
+    overrides: Partial<{ code: string; name: string }> = {},
+  ) {
     const rows = (
-      this.tenants as unknown as { tenants: Map<string, { id: string }> }
+      this.tenants as unknown as {
+        tenants: Map<
+          string,
+          { id: string; code: string; name: string; status: string }
+        >;
+      }
     ).tenants;
     const [seed] = rows.values();
     if (status === null) rows.delete(id);
-    else rows.set(id, { ...seed!, id, status } as never);
+    else rows.set(id, { ...seed!, id, status, ...overrides } as never);
   }
 
   members(tenantId: string = SECOND_TENANT_ID) {
@@ -604,7 +619,8 @@ class World {
     return this.routes.filter(
       (route) =>
         route.includes(" POST ") &&
-        route.includes("/api/tenant/users") &&
+        (route.includes("/api/tenant/users") ||
+          route.includes("/api/platform-admin/tenants")) &&
         !route.includes("auth/token"),
     );
   }
@@ -754,7 +770,7 @@ describe("a complete run", () => {
     expect(world.mails).toHaveLength(1);
 
     // The tenant is read before anything is written.
-    const tenantRead = `api GET /api/platform-admin/tenants/${SECOND_TENANT_ID}`;
+    const tenantRead = "api GET /api/platform-admin/tenants";
     expect(world.routes.indexOf(tenantRead)).toBeGreaterThan(-1);
     expect(world.routes.indexOf(tenantRead)).toBeLessThan(
       world.routes.indexOf(world.writes[0]!),
@@ -763,7 +779,9 @@ describe("a complete run", () => {
       evidenceClass: "offline_test",
       formalAcceptance: "not_decided_here",
       expectedSha: SHA,
+      tenantCode: SECOND_TENANT_SPEC.code,
       tenantId: SECOND_TENANT_ID,
+      tenant: "reused",
       role: "tenant_viewer",
       outcome: "passed",
       failure: null,
@@ -777,6 +795,92 @@ describe("a complete run", () => {
         confirmed: true,
       },
     });
+  });
+
+  it("creates the dedicated test tenant once with reserved contact email and zero tenant-creation emails, then reuses it", async () => {
+    const world = new World({ createTenant: false });
+    const countBefore = world.tenants.list().length;
+    const recordAuditSpy = vi.spyOn(world.audit, "recordAuditLog");
+    const mailCountAtTenantCreate: number[] = [];
+    world.tamper = async (route, answer) => {
+      const response = await answer();
+      if (route === "api POST /api/platform-admin/tenants")
+        mailCountAtTenantCreate.push(world.mails.length);
+      return response;
+    };
+
+    expect(await world.run()).toBe(0);
+    expect(mailCountAtTenantCreate).toEqual([0]);
+    expect(world.mails).toHaveLength(1);
+    const created = world.tenants.get(SECOND_TENANT_ID);
+    expect(created).toMatchObject({
+      id: SECOND_TENANT_ID,
+      code: SECOND_TENANT_SPEC.code,
+      name: SECOND_TENANT_SPEC.name,
+      status: "active",
+    });
+    expect(created.bootstrapDefaults.billingBaseline.email).toBe(
+      SECOND_TENANT_SPEC.contactEmail,
+    );
+    expect(created.bootstrapDefaults.billingBaseline.email).toMatch(
+      /\.invalid$/,
+    );
+    expect(recordAuditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actionName: "create_platform_tenant",
+        resourceId: SECOND_TENANT_ID,
+      }),
+    );
+    expect(world.receipt()).toMatchObject({
+      tenantCode: SECOND_TENANT_SPEC.code,
+      tenantId: SECOND_TENANT_ID,
+      tenant: "created",
+      member: "created",
+      outcome: "passed",
+    });
+    const tenantWritesAfterFirst = world.routes.filter(
+      (route) => route === "api POST /api/platform-admin/tenants",
+    );
+    expect(tenantWritesAfterFirst).toHaveLength(1);
+    expect(world.tenants.list()).toHaveLength(countBefore + 1);
+
+    // Second run reuses the dedicated tenant without creating a second one.
+    expect(await world.run()).toBe(0);
+    expect(world.receipt()).toMatchObject({
+      tenantCode: SECOND_TENANT_SPEC.code,
+      tenantId: SECOND_TENANT_ID,
+      tenant: "reused",
+      member: "taken_over",
+      outcome: "passed",
+    });
+    expect(
+      world.routes.filter(
+        (route) => route === "api POST /api/platform-admin/tenants",
+      ),
+    ).toHaveLength(1);
+    expect(world.tenants.list()).toHaveLength(countBefore + 1);
+    await expectClosed(world);
+  });
+
+  it("sends zero emails when tenant creation runs directly through product code", async () => {
+    const world = new World({ createTenant: false });
+    const recordAuditSpy = vi.spyOn(world.audit, "recordAuditLog");
+    const tenant = await world.tenants.create({
+      code: SECOND_TENANT_SPEC.code,
+      name: SECOND_TENANT_SPEC.name,
+      status: "active",
+      enabledModules: ["enterprise_dispatch", "billing", "reporting"],
+      bootstrapAdminEmail: SECOND_TENANT_SPEC.contactEmail,
+    });
+    expect(tenant.id).toBe(SECOND_TENANT_ID);
+    expect(world.mails).toHaveLength(0);
+    expect(recordAuditSpy).toHaveBeenCalledTimes(1);
+    expect(recordAuditSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        moduleName: "platform-admin",
+        actionName: "create_platform_tenant",
+      }),
+    );
   });
 
   it("does not touch the same mailbox's member in another tenant", async () => {
@@ -832,22 +936,48 @@ describe("a complete run", () => {
 describe("nothing is changed when", () => {
   const cases: [string, (world: World) => unknown, string][] = [
     [
-      "the tenant does not exist",
-      (world) => world.setTenant(SECOND_TENANT_ID, null),
-      "tenant_not_found",
+      "the same code exists with a different name",
+      (world) =>
+        world.setTenant(SECOND_TENANT_ID, "active", {
+          code: SECOND_TENANT_SPEC.code,
+          name: "Existing Customer Tenant",
+        }),
+      "tenant_name_mismatch",
     ],
     [
       "the tenant is paused",
-      (world) => world.setTenant(SECOND_TENANT_ID, "paused"),
+      (world) =>
+        world.setTenant(SECOND_TENANT_ID, "paused", {
+          code: SECOND_TENANT_SPEC.code,
+          name: SECOND_TENANT_SPEC.name,
+        }),
       "tenant_not_active",
     ],
     [
       "the API answers with another tenant",
       (world) => {
         world.tamper = async (route, answer) => {
-          if (!route.includes("/platform-admin/tenants/")) return answer();
+          if (route !== "api GET /api/platform-admin/tenants") return answer();
           const { response, body } = await json(answer);
-          body.data.id = OWN_TENANT;
+          const item = body.data.items.find(
+            (row: { code: string }) => row.code === SECOND_TENANT_SPEC.code,
+          );
+          item.id = OWN_TENANT;
+          return replaceBody(response, body);
+        };
+      },
+      "tenant_mismatch",
+    ],
+    [
+      "two tenants match the dedicated code or ID",
+      (world) => {
+        world.tamper = async (route, answer) => {
+          if (route !== "api GET /api/platform-admin/tenants") return answer();
+          const { response, body } = await json(answer);
+          const item = body.data.items.find(
+            (row: { code: string }) => row.code === SECOND_TENANT_SPEC.code,
+          );
+          body.data.items.push({ ...item, name: "Duplicate" });
           return replaceBody(response, body);
         };
       },
@@ -917,8 +1047,18 @@ describe("nothing is changed when", () => {
       "the tenant cannot be read",
       (world) => {
         world.tamper = async (route, answer) =>
-          route.includes("/platform-admin/tenants/")
+          route === "api GET /api/platform-admin/tenants"
             ? withSha(Response.json({}, { status: 503 }))
+            : answer();
+      },
+      "tenant_unreadable",
+    ],
+    [
+      "the tenant list is malformed",
+      (world) => {
+        world.tamper = async (route, answer) =>
+          route === "api GET /api/platform-admin/tenants"
+            ? withSha(Response.json({ data: {} }))
             : answer();
       },
       "tenant_unreadable",
@@ -1013,6 +1153,64 @@ describe("nothing is changed when", () => {
     expect(world.printed.join("\n")).toMatch(/allowlist.*: pwd-tenant\./);
   });
 
+  it("stops with tenant_mismatch and invites no member when tenant creation returns another tenant ID", async () => {
+    const world = new World({ createTenant: false });
+    world.tamper = async (route, answer) => {
+      if (route !== "api POST /api/platform-admin/tenants") return answer();
+      const { response, body } = await json(answer);
+      body.data.id = OWN_TENANT;
+      return replaceBody(response, body);
+    };
+    expect(await world.run()).toBe(1);
+    expect(world.receipt()).toMatchObject({
+      outcome: "failed",
+      failure: { step: "tenant", code: "tenant_mismatch", httpStatus: 201 },
+      member: "not_touched",
+      cleanup: {
+        session: "not_opened",
+        member: "not_touched",
+        confirmed: true,
+      },
+    });
+    expect(world.mails).toHaveLength(0);
+    expect(
+      world.routes.filter((route) => route.includes("/api/tenant/users")),
+    ).toEqual([]);
+  });
+
+  it("stops with tenant_create_failed and invites no member when tenant creation is refused", async () => {
+    const world = new World({ createTenant: false });
+    world.tamper = async (route, answer) =>
+      route === "api POST /api/platform-admin/tenants"
+        ? withSha(
+            Response.json(
+              { error: { code: "TENANT_CODE_CONFLICT" } },
+              { status: 409 },
+            ),
+          )
+        : answer();
+    expect(await world.run()).toBe(1);
+    expect(world.receipt()).toMatchObject({
+      outcome: "failed",
+      tenant: "not_touched",
+      failure: {
+        step: "tenant",
+        code: "tenant_create_failed",
+        httpStatus: 409,
+      },
+      member: "not_touched",
+      cleanup: {
+        session: "not_opened",
+        member: "not_touched",
+        confirmed: true,
+      },
+    });
+    expect(world.mails).toHaveLength(0);
+    expect(
+      world.routes.filter((route) => route.includes("/api/tenant/users")),
+    ).toEqual([]);
+  });
+
   it.each([
     ["GITHUB_ACTIONS", undefined],
     ["DEV_GCP_PROJECT_ID", "another-project"],
@@ -1047,8 +1245,11 @@ describe("nothing is changed when", () => {
 
 describe("the version of every response", () => {
   /** Every route a complete run uses, read from a run and not from a list. */
-  async function routesOfARun(prepare?: (world: World) => Promise<unknown>) {
-    const world = new World();
+  async function routesOfARun(
+    createTenant: boolean,
+    prepare?: (world: World) => Promise<unknown>,
+  ) {
+    const world = new World({ createTenant });
     await prepare?.(world);
     expect(await world.run()).toBe(0);
     return [...new Set(world.routes)];
@@ -1060,10 +1261,11 @@ describe("the version of every response", () => {
   ])(
     "stops the run when it %s",
     async (_name, sha) => {
-      const fresh = await routesOfARun();
-      const again = await routesOfARun((world) =>
+      const fresh = await routesOfARun(false);
+      const again = await routesOfARun(true, (world) =>
         world.addSignedInMember(SECOND_TENANT_ID),
       );
+      expect(fresh).toContain("api POST /api/platform-admin/tenants");
       expect(fresh).toContain("tenant POST /api/auth/tenant/password-login");
       expect(again).toContain(
         "api POST /api/tenant/users/:id/invitation/resend",
@@ -1074,7 +1276,7 @@ describe("the version of every response", () => {
         [again.filter((route) => !fresh.includes(route)), true],
       ] as const)
         for (const route of routes) {
-          const world = new World();
+          const world = new World({ createTenant: leftover });
           if (leftover) await world.addSignedInMember(SECOND_TENANT_ID);
           const afterCommand =
             route === "api POST /api/auth/logout" ||
@@ -1104,14 +1306,14 @@ describe("the version of every response", () => {
           for (const token of world.memberTokens)
             expect(await world.sessionStatus(token)).toBe(401);
           // Whoever was made before the stop is closed all the same.
-          if (world.writes.length > 0)
+          if (world.writes.some((entry) => entry.includes("/api/tenant/users")))
             expect([route, world.members().map((row) => row.status)]).toEqual([
               route,
               ["suspended"],
             ]);
           checked.push(route);
         }
-      expect(checked.length).toBeGreaterThanOrEqual(10);
+      expect(checked.length).toBeGreaterThanOrEqual(11);
     },
     60_000,
   );
@@ -1601,6 +1803,36 @@ describe("the separate cleanup command", () => {
       expect(await world.sessionStatus(token)).toBe(401);
   });
 
+  it("does nothing when the dedicated tenant does not exist yet", async () => {
+    const world = new World({ createTenant: false });
+    expect(await world.command(["cleanup"])).toBe(0);
+    expect(world.receipt("cleanup.json")).toMatchObject({
+      command: "cleanup",
+      outcome: "passed",
+      cleanup: { member: "not_found", confirmed: true },
+    });
+    expect(world.writes).toEqual([]);
+  });
+
+  it("refuses to touch a same-code tenant with a different name during cleanup", async () => {
+    const world = new World({ createTenant: false });
+    world.setTenant(SECOND_TENANT_ID, "active", {
+      code: SECOND_TENANT_SPEC.code,
+      name: "Existing Customer Tenant",
+    });
+    expect(await world.command(["cleanup"])).toBe(1);
+    expect(world.receipt("cleanup.json")).toMatchObject({
+      command: "cleanup",
+      outcome: "failed",
+      failure: { step: "cleanup", code: "cleanup_not_confirmed" },
+      cleanup: { member: "unknown", confirmed: false },
+    });
+    expect(
+      world.routes.filter((route) => route.includes("/api/tenant/users")),
+    ).toEqual([]);
+    expect(world.writes).toEqual([]);
+  });
+
   it("has nothing to do when there is no member or it is already closed", async () => {
     const world = new World();
     expect(await world.command(["cleanup"])).toBe(0);
@@ -1741,7 +1973,7 @@ describe("the product facts this relies on", () => {
   });
 
   it("answers tenant_viewer with the expected 404 and 403 for the other tenant's documents", async () => {
-    const world = new World();
+    const world = new World({ createTenant: false });
     const { invoiceId, jobId } = await otherTenantsDocuments(world);
     let server: Server | undefined;
     try {

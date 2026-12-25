@@ -451,6 +451,8 @@ export interface ApiClientConfig {
   timeout?: number;
   /** Optional path transform applied before concatenating with baseUrl. */
   pathTransform?: (path: string) => string;
+  /** Sends the requests. Default: the global fetch, looked up at each call. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface RequestOptions {
@@ -695,6 +697,7 @@ export class ApiClient {
   readonly defaultHeaders: Record<string, string>;
   readonly timeout: number;
   readonly pathTransform: ((path: string) => string) | undefined;
+  private readonly customFetch: ApiClientConfig["fetch"];
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, "");
@@ -704,6 +707,12 @@ export class ApiClient {
     };
     this.timeout = config.timeout ?? 30000;
     this.pathTransform = config.pathTransform;
+    this.customFetch = config.fetch;
+  }
+
+  private send(url: string, init: RequestInit): Promise<Response> {
+    const { customFetch } = this;
+    return customFetch ? customFetch(url, init) : fetch(url, init);
   }
 
   /**
@@ -827,7 +836,7 @@ export class ApiClient {
         init.body = JSON.stringify(options.body);
       }
 
-      const response = await fetch(url, init);
+      const response = await this.send(url, init);
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -2968,7 +2977,7 @@ export class ApiClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+      const response = await this.send(`${this.baseUrl}${requestPath}`, {
         method: "GET",
         cache: "no-store",
         redirect: "error",
@@ -3196,7 +3205,7 @@ export class ApiClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const response = await fetch(`${this.baseUrl}${requestPath}`, {
+      const response = await this.send(`${this.baseUrl}${requestPath}`, {
         method: "GET",
         cache: "no-store",
         redirect: "error",
@@ -5786,8 +5795,10 @@ export function createOpsClient(baseUrl: string, actorId: string): ApiClient {
 export function createDriverClient(
   baseUrl: string,
   driverId: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
 ): ApiClient {
   return new ApiClient({
+    ...options,
     baseUrl,
     defaultHeaders: {
       "x-actor-type": "driver_user",
@@ -5800,8 +5811,10 @@ export function createDriverClient(
 export function createDriverBearerClient(
   baseUrl: string,
   accessToken: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
 ): ApiClient {
   return new ApiClient({
+    ...options,
     baseUrl,
     defaultHeaders: {
       Authorization: `Bearer ${accessToken}`,
@@ -5849,8 +5862,11 @@ export function createFleetPartnerPortalClient(
   });
 }
 
-export function createPublicClient(baseUrl: string): ApiClient {
-  return new ApiClient({ baseUrl });
+export function createPublicClient(
+  baseUrl: string,
+  options?: Pick<ApiClientConfig, "fetch" | "timeout">,
+): ApiClient {
+  return new ApiClient({ ...options, baseUrl });
 }
 
 export function createPlatformAdminClient(
