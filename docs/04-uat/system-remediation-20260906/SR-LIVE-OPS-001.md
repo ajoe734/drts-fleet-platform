@@ -938,3 +938,76 @@ Unchanged from R1 review pass: `.github/workflows/ci-integ.yml` (still +2
 inputs, 18/25, single manual-only `readonly-scheduler-restart-export` job) and
 `assess_scheduler_restart.py` (zero modifications). Full offline suite expanded
 from `82` to `87` tests (`72` existing + `15` `SchedulerRestartExportTest`).
+
+## First live read-only Scheduler restart export (SR-LIVE-OPS-001-DEV-4)
+
+Owner **Gemini2**, reviewer **Claude2**, parent task **SR-LIVE-OPS-001**.
+Branch `gemini2/sr-live-ops-001-dev-4`, `origin/dev` base SHA
+`b90c9cad6a487ee05959a01d69b4ed8999927281`. Verified ancestors of `origin/dev`:
+
+- `4cb6f2b8d4c3f8a970f196211b91a52bc89f8aeb` (`SR-LIVE-OPS-001-DEV-3`, PR #4553,
+  read-only exporter and manual workflow job)
+- `57871ed825a615ae15d224b821d473e1b5a2812a` (`SR-LIVE-OPS-001-DEV-2`, PR #4362,
+  offline assessor)
+
+This card performs the first read-only live export from shared dev via the
+existing `ci-integ.yml` `readonly-scheduler-restart-export` job and records the
+resulting offline assessment. It does not deploy, restart services, trigger
+Cloud Scheduler jobs, create clones, run restore drills/load tests/`--check-ready`,
+modify IAM or GitHub variables, touch production, or register
+`scheduled_job_restart_proof` on `SR-LIVE-OPS-001`.
+
+### Pre-committed target deployment and observation window (locked before export)
+
+Verified read-only via GitHub API (`gh run view 51560880604`) before dispatching
+any export, with no active or queued `Deploy — Dev` run:
+
+- **Target workflow**: `Deploy — Dev`
+- **Target run ID / attempt**: `51560880604` / attempt `1`
+- **Event / source ref**: `push` / `publish/v2026.12.24.0`
+- **Deployed full SHA**: `1e57a54869ea6a17f5418d46a9ce986a2087b65e`
+- **Run status / conclusion**: `completed` / `success` (`22/22` jobs `success`)
+- **Run created / updated (UTC)**: `2026-12-24T09:59:41Z` / `2026-12-24T11:14:53Z`
+- **Deploy job**: `Deploy services`, job ID `159363921018` (`success`,
+  `2026-12-24T10:14:36Z`–`2026-12-24T10:21:57Z`)
+- **API deploy step**: step 11 `Deploy — api` (`success`,
+  `2026-12-24T10:15:39Z`–`2026-12-24T10:17:22Z`), followed by API reconcile steps
+  12, 34, and 37 ending `2026-12-24T10:21:34Z`
+- **Observation target (`project` / `region` / `service`)**:
+  `drts-dev-devcc-20260825` / `us-central1` / `drts-dev-api`
+
+Observation window rule (locked directly to `export_scheduler_restart.py`
+defaults: `min_intervals_each_side = 2`, `scheduler_limit = 2500`,
+`run_limit = 2500`):
+
+- `deploy_window_start = 2026-12-24T10:15:39Z` (step 11 `Deploy — api`
+  `startedAt`)
+- `deploy_window_end = 2026-12-24T10:21:57Z` (`Deploy services` job
+  `completedAt`)
+- `max_interval_seconds`: derived strictly from live `gcloud scheduler jobs list`
+  output (no hardcoded fallback)
+- `max_grace_seconds = min(60, max_interval_seconds // 2)`
+- `span_seconds = max(2 * max_interval_seconds + max_grace_seconds, 1800)`
+- `pre_anchor = floor_sec(min(deploy_window_start, restarted_at))`
+  (`2026-12-24T10:15:39Z` when `restarted_at >= deploy_window_start`)
+- `window_start = pre_anchor - span_seconds`
+- `window_end = floor_sec(restarted_at) + span_seconds`
+
+Under the provisioned 15-minute maximum schedule (`*/15 * * * *`,
+`max_interval_seconds = 900`, `max_grace_seconds = 60`), `span_seconds = 1860s`
+(31 minutes), giving `window_start = 2026-12-24T09:44:39Z` and `window_end`
+within `[2026-12-24T10:46:39Z, 2026-12-24T10:52:57Z]`. That ends more than 16
+hours before the scheduled `2026-12-25T03:00:00Z` shared-dev rollout, so no
+records from the next release can enter this window.
+
+This target deployment and observation window rule are committed before reading
+any live Scheduler or Cloud Run export results and will not be changed or
+re-selected afterward.
+
+Dispatch plan: trigger `ci-integ.yml` `readonly-scheduler-restart-export` once
+from branch `gemini2/sr-live-ops-001-dev-4` with `ref` pinned to this anchor
+commit's full SHA, `readonly_scheduler_restart_export=true`,
+`expected_runtime_sha=1e57a54869ea6a17f5418d46a9ce986a2087b65e`, and
+`scheduler_deploy_run_id=51560880604`. Running from this task branch avoids
+sharing the `dev` concurrency group (`ci-integ-refs/heads/dev`). No push will
+be made to `gemini2/sr-live-ops-001-dev-4` while the export run is active.
