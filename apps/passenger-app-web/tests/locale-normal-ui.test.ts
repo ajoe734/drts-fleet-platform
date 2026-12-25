@@ -39,6 +39,7 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 import RootLayout, { generateMetadata } from "../app/layout";
+import AccountDeletionPage from "../app/account-deletion/page";
 
 beforeEach(() => {
   localStorage.clear();
@@ -167,6 +168,25 @@ it("offers the language switch on the plan screens, whose own footer replaces th
   expect(footer.textContent).not.toMatch(/\p{Script=Han}/u);
   expect(document.documentElement.lang).toBe("en-US");
   expect(screen.getByRole("textbox")).toBe(field);
+});
+it("renders the public account deletion page in the chosen language", () => {
+  render(
+    React.createElement(PassengerLocaleProvider, {
+      initialLocale: "en-US",
+      children: React.createElement(AccountDeletionPage),
+    }),
+  );
+  const main = screen.getByRole("main");
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+    "How to delete your account",
+  );
+  expect(main.textContent!.replace("繁體中文", "")).not.toMatch(
+    /\p{Script=Han}/u,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Chinese/ }));
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+    "刪除帳號說明與申請入口",
+  );
 });
 it("names the demo card in the chosen language and leaves real card brands as issued", async () => {
   const card = (cardType: string, last4: string): PassengerPaymentMethod => ({

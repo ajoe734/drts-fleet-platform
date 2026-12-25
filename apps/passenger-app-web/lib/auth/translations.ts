@@ -143,9 +143,6 @@ export function t(key: keyof typeof zhTW) {
 export function providerLabel(provider: string) {
   return zhTW[provider as keyof typeof zhTW] ?? provider;
 }
-export function supportCallLabel(phone: string) {
-  return `${zhTW.accountDeletionSupportCall} ${phone}`;
-}
 
 export { zhTW };
 
