@@ -12,9 +12,10 @@
  * recorded in events or receipts.
  */
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
 
@@ -506,23 +507,120 @@ export function decodePng(buffer) {
   return { width, height, pixels };
 }
 
+function findLargestCluster(mask, width, height, x0, y0) {
+  const visited = new Uint8Array(width * height);
+  const qx = new Int32Array(width * height);
+  const qy = new Int32Array(width * height);
+  let best = null;
+
+  for (let ly = 0; ly < height; ly += 1) {
+    for (let lx = 0; lx < width; lx += 1) {
+      const start = ly * width + lx;
+      if (!mask[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      visited[start] = 1;
+      qx[tail] = lx;
+      qy[tail] = ly;
+      tail += 1;
+
+      let minX = lx;
+      let maxX = lx;
+      let minY = ly;
+      let maxY = ly;
+      let sumX = 0;
+      let sumY = 0;
+      let count = 0;
+
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head += 1;
+        count += 1;
+        sumX += cx + x0;
+        sumY += cy + y0;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        if (cx + 1 < width) {
+          const ni = cy * width + (cx + 1);
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx + 1;
+            qy[tail] = cy;
+            tail += 1;
+          }
+        }
+        if (cx - 1 >= 0) {
+          const ni = cy * width + (cx - 1);
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx - 1;
+            qy[tail] = cy;
+            tail += 1;
+          }
+        }
+        if (cy + 1 < height) {
+          const ni = (cy + 1) * width + cx;
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx;
+            qy[tail] = cy + 1;
+            tail += 1;
+          }
+        }
+        if (cy - 1 >= 0) {
+          const ni = (cy - 1) * width + cx;
+          if (mask[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = cx;
+            qy[tail] = cy - 1;
+            tail += 1;
+          }
+        }
+      }
+
+      if (!best || count > best.pixels) {
+        best = {
+          pixels: count,
+          width: maxX - minX + 1,
+          height: maxY - minY + 1,
+          centroid: {
+            x: Math.round(sumX / count),
+            y: Math.round(sumY / count),
+          },
+        };
+      }
+    }
+  }
+  return best;
+}
+
 function scanPinClusters(
   png,
   cropBounds,
-  { minPinPixels = 8, minSeparationPx = 12 } = {},
+  {
+    pixelScale = 1,
+    minPinPixels = Math.round(100 * pixelScale * pixelScale),
+    minPinDimensionPx = Math.round(10 * pixelScale),
+    minSeparationPx = Math.round(12 * pixelScale),
+  } = {},
 ) {
   const x0 = Math.max(0, Math.floor(cropBounds.left));
   const y0 = Math.max(0, Math.floor(cropBounds.top));
   const x1 = Math.min(png.width, Math.ceil(cropBounds.right));
   const y1 = Math.min(png.height, Math.ceil(cropBounds.bottom));
+  const width = Math.max(0, x1 - x0);
+  const height = Math.max(0, y1 - y0);
+  const greenMask = new Uint8Array(width * height);
+  const redMask = new Uint8Array(width * height);
   let greenCount = 0;
-  let greenSumX = 0;
-  let greenSumY = 0;
   let redCount = 0;
-  let redSumX = 0;
-  let redSumY = 0;
 
   for (let y = y0; y < y1; y += 1) {
+    const rowOffset = (y - y0) * width;
     for (let x = x0; x < x1; x += 1) {
       const idx = (y * png.width + x) * 4;
       const r = png.pixels[idx];
@@ -533,66 +631,78 @@ function scanPinClusters(
       // Pickup marker uses driverCanvasTheme.success (#0F7B5A, teal-green); also matches
       // MapKit/GMS rendered pins while excluding pastel park/forest greens (~175,226,140).
       if (r < 115 && g >= 100 && g - r >= 45 && b - r >= 25 && g >= b) {
+        greenMask[rowOffset + (x - x0)] = 1;
         greenCount += 1;
-        greenSumX += x;
-        greenSumY += y;
         continue;
       }
       // Dropoff marker uses driverCanvasTheme.danger (#B42318); also matches MapKit/GMS red pins.
       if (r >= 140 && r - g >= 50 && r - b >= 50) {
+        redMask[rowOffset + (x - x0)] = 1;
         redCount += 1;
-        redSumX += x;
-        redSumY += y;
       }
     }
   }
 
-  const greenCentroid =
-    greenCount > 0 ? { x: greenSumX / greenCount, y: greenSumY / greenCount } : null;
-  const redCentroid =
-    redCount > 0 ? { x: redSumX / redCount, y: redSumY / redCount } : null;
+  const pickupLargestCluster = findLargestCluster(greenMask, width, height, x0, y0);
+  const dropoffLargestCluster = findLargestCluster(redMask, width, height, x0, y0);
+  const pickupCentroid = pickupLargestCluster?.centroid ?? null;
+  const dropoffCentroid = dropoffLargestCluster?.centroid ?? null;
   const centroidDistancePx =
-    greenCentroid && redCentroid
+    pickupCentroid && dropoffCentroid
       ? Math.hypot(
-          greenCentroid.x - redCentroid.x,
-          greenCentroid.y - redCentroid.y,
+          pickupCentroid.x - dropoffCentroid.x,
+          pickupCentroid.y - dropoffCentroid.y,
         )
       : 0;
-  const separated = centroidDistancePx >= minSeparationPx;
+  const separated = Boolean(
+    pickupCentroid && dropoffCentroid && centroidDistancePx >= minSeparationPx,
+  );
+  const pickupFound = Boolean(
+    pickupLargestCluster &&
+      pickupLargestCluster.pixels >= minPinPixels &&
+      pickupLargestCluster.width >= minPinDimensionPx &&
+      pickupLargestCluster.height >= minPinDimensionPx,
+  );
+  const dropoffFound = Boolean(
+    dropoffLargestCluster &&
+      dropoffLargestCluster.pixels >= minPinPixels &&
+      dropoffLargestCluster.width >= minPinDimensionPx &&
+      dropoffLargestCluster.height >= minPinDimensionPx,
+  );
   return {
     cropBounds: { left: x0, top: y0, right: x1, bottom: y1 },
+    pixelScale: Number(pixelScale.toFixed(2)),
     pickupGreenPixels: greenCount,
     dropoffRedPixels: redCount,
-    pickupCentroid: greenCentroid
-      ? { x: Math.round(greenCentroid.x), y: Math.round(greenCentroid.y) }
-      : null,
-    dropoffCentroid: redCentroid
-      ? { x: Math.round(redCentroid.x), y: Math.round(redCentroid.y) }
-      : null,
+    pickupLargestCluster,
+    dropoffLargestCluster,
+    pickupCentroid,
+    dropoffCentroid,
     centroidDistancePx: Number(centroidDistancePx.toFixed(1)),
     separated,
     minPinPixels,
+    minPinDimensionPx,
     minSeparationPx,
-    pickupFound: greenCount >= minPinPixels,
-    dropoffFound: redCount >= minPinPixels,
-    passed:
-      greenCount >= minPinPixels && redCount >= minPinPixels && separated,
+    pickupFound,
+    dropoffFound,
+    passed: pickupFound && dropoffFound && separated,
   };
 }
 
 /**
  * Checks whether pickup and dropoff markers are present.
- * 1. Accessibility tree first (Maestro hierarchy + flow markers).
- * 2. Pure-Node PNG pin pixel cluster analysis inside the map bounds if either
- *    marker is not readable from the accessibility tree.
+ * 1. Accessibility tree first (requires native MapView node + both markers).
+ * 2. Pure-Node PNG contiguous pin cluster analysis strictly inside the
+ *    `停靠點地圖` node bounds (never falls back to full-screen scanning).
  * Never passes on MapView element existence alone.
  */
 export function analyzeMarkers({
   hierarchy = null,
   screenshotBuffer = null,
   events = [],
-  minPinPixels = 8,
-  minSeparationPx = 12,
+  minPinPixels,
+  minPinDimensionPx,
+  minSeparationPx,
 } = {}) {
   const nodes = collectHierarchyNodes(hierarchy);
   const allTexts = nodes.flatMap(nodeTextCandidates);
@@ -626,7 +736,11 @@ export function analyzeMarkers({
     },
   };
 
-  if (accessibilityTree.pickupFound && accessibilityTree.dropoffFound) {
+  if (
+    accessibilityTree.mapViewPresent &&
+    accessibilityTree.pickupFound &&
+    accessibilityTree.dropoffFound
+  ) {
     return {
       method: "accessibility_tree",
       pickupFound: true,
@@ -638,6 +752,27 @@ export function analyzeMarkers({
   }
 
   if (screenshotBuffer) {
+    const rootBounds =
+      nodes.map(readNodeBounds).find((bounds) => bounds !== null) ?? null;
+    const rawMapBounds = mapNode ? readNodeBounds(mapNode) : null;
+    if (!hierarchy || !mapNode || !rawMapBounds || !rootBounds) {
+      return {
+        method: "not_observed",
+        pickupFound: accessibilityTree.pickupFound,
+        dropoffFound: accessibilityTree.dropoffFound,
+        passed: false,
+        accessibilityTree,
+        screenshotAnalysis: {
+          skipped: true,
+          reason: !hierarchy
+            ? "missing_hierarchy"
+            : !mapNode
+              ? "missing_map_node"
+              : "missing_map_bounds",
+        },
+      };
+    }
+
     let png;
     try {
       png = decodePng(screenshotBuffer);
@@ -654,30 +789,44 @@ export function analyzeMarkers({
       };
     }
 
-    const rootBounds = nodes
-      .map(readNodeBounds)
-      .find((bounds) => bounds !== null) ?? {
-      left: 0,
-      top: 0,
-      right: png.width,
-      bottom: png.height,
+    const scaleX = png.width / (rootBounds.right - rootBounds.left);
+    const scaleY = png.height / (rootBounds.bottom - rootBounds.top);
+    const cropBounds = {
+      left: Math.max(0, (rawMapBounds.left - rootBounds.left) * scaleX),
+      top: Math.max(0, (rawMapBounds.top - rootBounds.top) * scaleY),
+      right: Math.min(png.width, (rawMapBounds.right - rootBounds.left) * scaleX),
+      bottom: Math.min(
+        png.height,
+        (rawMapBounds.bottom - rootBounds.top) * scaleY,
+      ),
     };
-    const rawMapBounds = mapNode ? readNodeBounds(mapNode) : null;
-    let cropBounds = { left: 0, top: 0, right: png.width, bottom: png.height };
-    if (rawMapBounds) {
-      const scaleX = png.width / (rootBounds.right - rootBounds.left);
-      const scaleY = png.height / (rootBounds.bottom - rootBounds.top);
-      cropBounds = {
-        left: (rawMapBounds.left - rootBounds.left) * scaleX,
-        top: (rawMapBounds.top - rootBounds.top) * scaleY,
-        right: (rawMapBounds.right - rootBounds.left) * scaleX,
-        bottom: (rawMapBounds.bottom - rootBounds.top) * scaleY,
+    if (
+      cropBounds.right <= cropBounds.left ||
+      cropBounds.bottom <= cropBounds.top
+    ) {
+      return {
+        method: "not_observed",
+        pickupFound: accessibilityTree.pickupFound,
+        dropoffFound: accessibilityTree.dropoffFound,
+        passed: false,
+        accessibilityTree,
+        screenshotAnalysis: {
+          skipped: true,
+          reason: "empty_map_bounds",
+        },
       };
     }
-    const screenshotAnalysis = scanPinClusters(png, cropBounds, {
-      minPinPixels,
-      minSeparationPx,
-    });
+
+    const pixelScale = Math.max(1, Math.min(scaleX, scaleY));
+    const clusterOptions = { pixelScale };
+    if (minPinPixels !== undefined) clusterOptions.minPinPixels = minPinPixels;
+    if (minPinDimensionPx !== undefined) {
+      clusterOptions.minPinDimensionPx = minPinDimensionPx;
+    }
+    if (minSeparationPx !== undefined) {
+      clusterOptions.minSeparationPx = minSeparationPx;
+    }
+    const screenshotAnalysis = scanPinClusters(png, cropBounds, clusterOptions);
     if (screenshotAnalysis.passed) {
       return {
         method: "screenshot_pin_analysis",
@@ -708,6 +857,178 @@ export function analyzeMarkers({
     accessibilityTree,
     screenshotAnalysis: null,
   };
+}
+
+/* ----------------------------------------------------- Apple Maps log probe */
+
+const MAPS_LAUNCH_LINE =
+  /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\S+\s+Maps\[\d+:[^\]]+\]\s+\[com\.apple\.Maps:MapsLaunch\]/;
+const MAPS_LAUNCH_URL_LINE =
+  /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\S+\s+Maps\[\d+:[^\]]+\]\s+\[com\.apple\.Maps:MapsLaunch\].*(?:_openURL:|taskForURL)\s+/;
+
+function parseMapsUrl(candidate) {
+  try {
+    const parsed = new URL(candidate);
+    const daddr =
+      parsed.searchParams.get("daddr") || parsed.searchParams.get("ll") || "";
+    const pair =
+      /^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/.exec(daddr.trim());
+    if (pair) {
+      return {
+        url: candidate,
+        latitude: Number(pair[1]),
+        longitude: Number(pair[2]),
+        dirflg: parsed.searchParams.get("dirflg"),
+      };
+    }
+  } catch {
+    // Ignore malformed URL candidate.
+  }
+  return null;
+}
+
+/**
+ * Extracts Apple Maps launch destination strictly from `Maps[pid:tid]
+ * [com.apple.Maps:MapsLaunch]` `_openURL:` / `taskForURL` lines (or Apple Maps'
+ * own sandbox container). Ignores log filter headers and lines emitted by any
+ * other process.
+ */
+export function parseAppleNavigationProbe({
+  streamText = "",
+  logText = "",
+  hierarchyText = "",
+  mapsContainer = "",
+} = {}) {
+  const allLines = `${streamText}\n${logText}`.split(/\r?\n/);
+  const mapsLaunchUrlLines = allLines.filter((line) =>
+    MAPS_LAUNCH_URL_LINE.test(line),
+  );
+  const hasMapsLaunchActivity = allLines.some((line) =>
+    MAPS_LAUNCH_LINE.test(line),
+  );
+
+  let openedApp = null;
+  let url = null;
+  let latitude = null;
+  let longitude = null;
+  let dirflg = null;
+  let source = "unknown";
+
+  const urlPattern = /https?:\/\/maps\.apple\.com\/[^\s"'<>\\]+/gi;
+  let firstUrl = null;
+  for (const line of mapsLaunchUrlLines) {
+    urlPattern.lastIndex = 0;
+    let match;
+    while ((match = urlPattern.exec(line)) !== null) {
+      if (!firstUrl) firstUrl = match[0];
+      const parsed = parseMapsUrl(match[0]);
+      if (parsed) {
+        openedApp = "com.apple.Maps";
+        url = parsed.url;
+        latitude = parsed.latitude;
+        longitude = parsed.longitude;
+        dirflg = parsed.dirflg;
+        source = "url_daddr";
+        break;
+      }
+    }
+    if (latitude !== null && longitude !== null) break;
+  }
+  if (!url && firstUrl) {
+    openedApp = "com.apple.Maps";
+    url = firstUrl;
+  }
+
+  if (latitude === null || longitude === null) {
+    const daddrPattern =
+      /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i;
+    for (const line of mapsLaunchUrlLines) {
+      const daddrMatch = daddrPattern.exec(line);
+      if (daddrMatch) {
+        openedApp = "com.apple.Maps";
+        latitude = Number(daddrMatch[1]);
+        longitude = Number(daddrMatch[2]);
+        source = "url_daddr";
+        break;
+      }
+    }
+  }
+
+  if (
+    (latitude === null || longitude === null) &&
+    mapsContainer &&
+    existsSync(mapsContainer)
+  ) {
+    const stack = [mapsContainer];
+    const checked = [];
+    while (stack.length > 0 && checked.length < 200) {
+      const current = stack.pop();
+      let entries = [];
+      try {
+        entries = readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (checked.length >= 200) break;
+        const full = join(current, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        let buf;
+        try {
+          buf = readFileSync(full);
+        } catch {
+          continue;
+        }
+        if (buf.length > 2 * 1024 * 1024) continue;
+        const content = buf.toString("latin1");
+        checked.push(full);
+        const m = /maps\.apple\.com\/[A-Za-z0-9\-._~:/?#[\]@!$&()*+,;=%]+/i.exec(
+          content,
+        );
+        if (m) {
+          const candidateUrl = m[0].startsWith("http")
+            ? m[0]
+            : `http://${m[0]}`;
+          const parsed = parseMapsUrl(candidateUrl);
+          if (parsed) {
+            openedApp = "com.apple.Maps";
+            url = parsed.url;
+            latitude = parsed.latitude;
+            longitude = parsed.longitude;
+            dirflg = parsed.dirflg;
+            source = "maps_container_url";
+            break;
+          }
+        }
+        const dm = /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i.exec(
+          content,
+        );
+        if (dm) {
+          openedApp = "com.apple.Maps";
+          latitude = Number(dm[1]);
+          longitude = Number(dm[2]);
+          source = "maps_container_url";
+          break;
+        }
+      }
+      if (latitude !== null && longitude !== null) break;
+    }
+  }
+
+  if (
+    !openedApp &&
+    (hasMapsLaunchActivity ||
+      /com\.apple\.Maps/i.test(hierarchyText) ||
+      /"(?:text|accessibilityText)"\s*:\s*"Maps"/.test(hierarchyText))
+  ) {
+    openedApp = "com.apple.Maps";
+  }
+
+  return { openedApp, url, latitude, longitude, dirflg, source };
 }
 
 /* ------------------------------------------------------------------ checks */
@@ -876,10 +1197,7 @@ function checkNavigationAppleMaps(events) {
   );
   if (observation) {
     const note = observation.note ?? {};
-    const openedMaps =
-      note.openedApp === "com.apple.Maps" ||
-      (typeof note.url === "string" &&
-        note.url.startsWith("http://maps.apple.com/"));
+    const openedMaps = note.openedApp === "com.apple.Maps";
     if (!openedMaps) {
       read.problems.push(
         `Apple navigation did not open Apple Maps (openedApp=${note.openedApp ?? "none"})`,
@@ -1217,6 +1535,23 @@ export function createLocalService({
 
     if (route === "GET /api/shift-attendance/shifts") {
       return ok({ items: [] });
+    }
+
+    const settingsMatch = /^GET \/api\/driver-settings\/([^/]+)$/.exec(route);
+    if (settingsMatch) {
+      const driverId = decodeURIComponent(settingsMatch[1]);
+      if (driverId !== session.driverId) {
+        return fail(403, "FORBIDDEN", "Cannot access another driver's settings");
+      }
+      return ok({
+        driverId: SIM_DRIVER.driverId,
+        language: "zh-TW",
+        notificationsEnabled: true,
+        autoAcceptEnabled: false,
+        maxAcceptRadius: null,
+        preferredAreas: [],
+        updatedAt: nowIso,
+      });
     }
 
     if (
@@ -1610,6 +1945,27 @@ function writeReceiptCli([buildFile, uiFile, eventsFile, markersFile, receiptFil
   if (!receipt.passed) process.exitCode = 1;
 }
 
+function probeAppleNavCli([
+  streamFile,
+  logFile,
+  hierarchyFile,
+  mapsContainer,
+  outFile,
+]) {
+  const readText = (p) =>
+    p && p !== "-" && existsSync(p) ? readFileSync(p, "utf8") : "";
+  const payload = parseAppleNavigationProbe({
+    streamText: readText(streamFile),
+    logText: readText(logFile),
+    hierarchyText: readText(hierarchyFile),
+    mapsContainer: mapsContainer && mapsContainer !== "-" ? mapsContainer : "",
+  });
+  writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`);
+  console.log(
+    `apple-nav: openedApp=${payload.openedApp ?? "none"} source=${payload.source} lat=${payload.latitude ?? "null"} lng=${payload.longitude ?? "null"}`,
+  );
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
@@ -1617,6 +1973,7 @@ if (
   const [command, ...rest] = process.argv.slice(2);
   if (command === "serve") await serve(process.env);
   else if (command === "inspect-markers") inspectMarkersCli(rest);
+  else if (command === "probe-apple-nav") probeAppleNavCli(rest);
   else if (command === "receipt") writeReceiptCli(rest);
   else if (command === "hosts-api") console.log(API_HOSTS.join("\n"));
   else if (command === "hosts-nav") console.log(POST_BUILD_HOSTS.join("\n"));
@@ -1627,7 +1984,7 @@ if (
   else if (command === "scenarios") console.log(Object.keys(SCENARIOS).join("\n"));
   else {
     console.error(
-      "usage: local-service.mjs serve|inspect-markers|receipt|hosts-api|hosts-nav|hosts-cert|scenarios",
+      "usage: local-service.mjs serve|inspect-markers|probe-apple-nav|receipt|hosts-api|hosts-nav|hosts-cert|scenarios",
     );
     process.exitCode = 2;
   }

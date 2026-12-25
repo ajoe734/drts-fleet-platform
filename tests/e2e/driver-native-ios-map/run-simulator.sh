@@ -356,163 +356,12 @@ probe_apple_navigation() { # sim, [start_timestamp]
   fi
   maps_container="$(xcrun simctl get_app_container "$sim" com.apple.Maps data 2>/dev/null || true)"
 
-  node -e '
-const fs = require("node:fs");
-const path = require("node:path");
-const streamText = fs.existsSync(process.argv[1]) ? fs.readFileSync(process.argv[1], "utf8") : "";
-const logText = fs.existsSync(process.argv[2]) ? fs.readFileSync(process.argv[2], "utf8") : "";
-const hierarchyText = fs.existsSync(process.argv[3]) ? fs.readFileSync(process.argv[3], "utf8") : "";
-const mapsContainer = process.argv[4] || "";
-const combinedLogs = streamText + "\n" + logText;
-
-// Skip the fixed simulator GPS origin set in create_simulator().
-const SIM_ORIGIN = { lat: 25.0375, lng: 121.5637 };
-const isSimOrigin = (lat, lng) =>
-  Math.abs(lat - SIM_ORIGIN.lat) <= 0.0005 &&
-  Math.abs(lng - SIM_ORIGIN.lng) <= 0.0005;
-
-let openedApp = null;
-let url = null;
-let latitude = null;
-let longitude = null;
-let dirflg = null;
-let source = "unknown";
-
-function parseMapsUrl(candidate) {
-  try {
-    const parsed = new URL(candidate);
-    const daddr = parsed.searchParams.get("daddr") || parsed.searchParams.get("ll") || "";
-    const pair = /^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/.exec(daddr.trim());
-    if (pair) {
-      return {
-        url: candidate,
-        latitude: Number(pair[1]),
-        longitude: Number(pair[2]),
-        dirflg: parsed.searchParams.get("dirflg"),
-      };
-    }
-  } catch {}
-  return null;
-}
-
-const urlPattern = /https?:\/\/maps\.apple\.com\/[^\s"'\''<>\\]+/gi;
-let firstUrl = null;
-for (const haystack of [combinedLogs, hierarchyText]) {
-  urlPattern.lastIndex = 0;
-  let match;
-  while ((match = urlPattern.exec(haystack)) !== null) {
-    if (!firstUrl) firstUrl = match[0];
-    const parsed = parseMapsUrl(match[0]);
-    if (parsed) {
-      url = parsed.url;
-      latitude = parsed.latitude;
-      longitude = parsed.longitude;
-      dirflg = parsed.dirflg;
-      source = "url_daddr";
-      break;
-    }
-  }
-  if (latitude !== null && longitude !== null) break;
-}
-if (!url && firstUrl) {
-  url = firstUrl;
-}
-
-if (latitude === null || longitude === null) {
-  const daddrPattern = /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i;
-  const daddrMatch = daddrPattern.exec(combinedLogs) || daddrPattern.exec(hierarchyText);
-  if (daddrMatch) {
-    latitude = Number(daddrMatch[1]);
-    longitude = Number(daddrMatch[2]);
-    source = "url_daddr";
-  }
-}
-
-if (
-  /com\.apple\.Maps/i.test(combinedLogs) ||
-  /com\.apple\.Maps/i.test(hierarchyText) ||
-  /"(?:text|accessibilityText)"\s*:\s*"Maps"/.test(hierarchyText)
-) {
-  openedApp = "com.apple.Maps";
-}
-
-function findNonOriginCoord(text) {
-  const coordPattern = /([+-]?\d{1,2}\.\d{3,8})\s*(?:°\s*[NS]?)?\s*,\s*([+-]?\d{1,3}\.\d{3,8})\s*(?:°\s*[EW]?)?/g;
-  let match;
-  while ((match = coordPattern.exec(text)) !== null) {
-    const lat = Number(match[1]);
-    const lng = Number(match[2]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-    if (Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
-    if (isSimOrigin(lat, lng)) continue;
-    return { lat, lng };
-  }
-  return null;
-}
-
-if (latitude === null || longitude === null) {
-  const logCoord = findNonOriginCoord(combinedLogs);
-  const treeCoord = findNonOriginCoord(hierarchyText);
-  if (logCoord) {
-    latitude = logCoord.lat;
-    longitude = logCoord.lng;
-    source = "simulator_log_coord";
-  } else if (treeCoord) {
-    latitude = treeCoord.lat;
-    longitude = treeCoord.lng;
-    source = "maps_ui_coord";
-  }
-}
-
-if ((latitude === null || longitude === null) && mapsContainer && fs.existsSync(mapsContainer)) {
-  const stack = [mapsContainer];
-  const checked = [];
-  while (stack.length > 0 && checked.length < 200) {
-    const current = stack.pop();
-    let entries = [];
-    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
-    for (const entry of entries) {
-      if (checked.length >= 200) break;
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) { stack.push(full); continue; }
-      if (!entry.isFile()) continue;
-      let buf;
-      try { buf = fs.readFileSync(full); } catch { continue; }
-      if (buf.length > 2 * 1024 * 1024) continue;
-      const content = buf.toString("latin1");
-      checked.push(full);
-      const containerUrlPattern = /maps\.apple\.com\/[^\x00-\x20"'\''<>\\]+/gi;
-      let cm;
-      while ((cm = containerUrlPattern.exec(content)) !== null) {
-        const candidate = cm[0].startsWith("http") ? cm[0] : "http://" + cm[0];
-        const parsed = parseMapsUrl(candidate);
-        if (parsed) {
-          url = parsed.url;
-          openedApp = "com.apple.Maps";
-          latitude = parsed.latitude;
-          longitude = parsed.longitude;
-          dirflg = parsed.dirflg;
-          source = "maps_container_url";
-          break;
-        }
-      }
-      if (latitude !== null && longitude !== null) break;
-      const dm = /daddr=([+-]?\d+(?:\.\d+)?)(?:,|%2C)([+-]?\d+(?:\.\d+)?)/i.exec(content);
-      if (dm) {
-        openedApp = "com.apple.Maps";
-        latitude = Number(dm[1]);
-        longitude = Number(dm[2]);
-        source = "maps_container_url";
-        break;
-      }
-    }
-    if (latitude !== null && longitude !== null) break;
-  }
-}
-
-const payload = { openedApp, url, latitude, longitude, dirflg, source };
-fs.writeFileSync(process.argv[5], JSON.stringify(payload, null, 2) + "\n");
-' "$stream_file" "$log_file" "$hierarchy_file" "$maps_container" "$probe_file"
+  node "$SERVICE" probe-apple-nav \
+    "$stream_file" \
+    "$log_file" \
+    "$hierarchy_file" \
+    "${maps_container:--}" \
+    "$probe_file"
 
   curl --fail --silent --show-error -X POST \
     -H "Content-Type: application/json" \
@@ -553,8 +402,13 @@ run_scenario() { # name
     -exec cp -f {} "$OUT/screens/" \; || true
 
   if [[ "$name" == "trip_map_with_coordinates" ]]; then
-    "$WORK/maestro/bin/maestro" --device "$sim" hierarchy \
-      > "$OUT/hierarchies/trip_map_with_coordinates.json" 2>/dev/null || true
+    if ! "$WORK/maestro/bin/maestro" --device "$sim" hierarchy \
+      > "$OUT/hierarchies/trip_map_with_coordinates.json" \
+      2> "$OUT/hierarchies/trip_map_with_coordinates.err"; then
+      echo "::warning::maestro hierarchy failed for trip_map_with_coordinates" >&2
+      rm -f "$OUT/hierarchies/trip_map_with_coordinates.json"
+      result=failed
+    fi
     if [[ ! -f "$OUT/screens/trip_map_with_coordinates.png" ]]; then
       xcrun simctl io "$sim" screenshot "$OUT/screens/trip_map_with_coordinates.png" || true
     fi
@@ -562,7 +416,7 @@ run_scenario() { # name
 
   if [[ "$name" == "navigation_apple_maps" ]]; then
     for ((attempt = 0; attempt < 20; attempt += 1)); do
-      if grep -qE 'daddr=[+-]?[0-9]|maps\.apple\.com/\?' "$OUT/apple-nav-stream.log" 2>/dev/null; then
+      if grep -qE 'Maps\[[0-9]+:.*\].*\[com\.apple\.Maps:MapsLaunch\].*(_openURL:|taskForURL)' "$OUT/apple-nav-stream.log" 2>/dev/null; then
         break
       fi
       sleep 1

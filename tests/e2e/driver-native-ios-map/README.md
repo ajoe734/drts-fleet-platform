@@ -41,9 +41,9 @@ The workflow runs both variants without `needs:` between them, so a failure in o
 | `apps/driver-app/ios` native project, `Podfile`, `DRTSDriverMapConfig`, `DriverTripMap` | Real Release build, ad-hoc signature (`CODE_SIGN_IDENTITY=-`, `DEVELOPMENT_TEAM=`), simulator entitlements |
 | iOS Keychain, SecureStore, React Native Maps (`AIRMap` / `AIRGoogleMap`) | Real in iPhone 16 Pro Max (iOS 18.5) simulator |
 | HTTPS verification | Real; simulator trusts an ephemeral CA whose private key is deleted immediately |
-| Driver API (`POST /api/auth/driver/device/register`, `/api/driver/tasks`, `/api/driver/task-views`, `/api/driver/tasks/:id/order`, `/api/driver/tasks/:id/depart`, etc.) | Simulated by `local-service.mjs` using synthetic fixtures matching `packages/contracts` |
+| Driver API (`POST /api/auth/driver/device/register`, `/api/driver/tasks`, `/api/driver/task-views`, `/api/driver/tasks/:id/order`, `/api/driver/tasks/:id/depart`, `/api/driver-settings/:driverId`, etc.) | Simulated by `local-service.mjs` using synthetic fixtures matching `packages/contracts` |
 | `www.google.com/maps/dir/` fallback target | Simulated by `local-service.mjs` (only mapped **after** `build-app` and Maestro download finish) |
-| Apple Maps handoff (`http://maps.apple.com/?daddr=...&dirflg=d`) | Real simulator `com.apple.Maps` launch probed via logs, hierarchy, and container |
+| Apple Maps handoff (`http://maps.apple.com/?daddr=...&dirflg=d`) | Real simulator `com.apple.Maps` launch probed via `node local-service.mjs probe-apple-nav`, parsing only `Maps[pid:tid] [com.apple.Maps:MapsLaunch]` `_openURL:` / `taskForURL` lines (ignoring log filter headers and other processes) or Apple Maps' own sandbox container |
 
 ## Why `www.google.com` Is Mapped After Build
 
@@ -53,9 +53,13 @@ Mapping `api.driver-ios.test` happens in `start` and is verified to resolve to `
 
 MapView element presence alone **never** passes marker verification:
 
-1. **Accessibility tree first**: inspects Maestro hierarchy JSON and flow markers for `1. 上車點` and `2. 下車點`.
-2. **Screenshot pin analysis fallback**: if either marker cannot be read from the accessibility tree, decodes `trip_map_with_coordinates.png` in pure Node, crops to the `停靠點地圖` node bounds, and checks for spatially separated green (pickup) and red (dropoff) pin pixel clusters.
+1. **Accessibility tree first**: requires a native `停靠點地圖` node plus both `1. 上車點` and `2. 下車點` markers in Maestro hierarchy JSON / flow markers.
+2. **Screenshot pin analysis fallback**: if either marker cannot be read from the accessibility tree, strictly requires the `停靠點地圖` node and valid bounds (missing hierarchy, missing map node, or missing/empty bounds immediately return `not_observed` — never scans the full screenshot). Decodes `trip_map_with_coordinates.png` in pure Node, crops to the `停靠點地圖` node bounds, and checks for scale-aware spatially separated single **contiguous** green (pickup) and red (dropoff) pin clusters (rejecting small map logos such as the Google logo).
 3. Receipt records the exact `method` (`accessibility_tree`, `screenshot_pin_analysis`, or `not_observed`) and raw measurements.
+
+## Navigation Button Assertions
+
+Maestro `2.13.0` evaluates text selectors as full-string regex matches. `trip-flow.yaml` uses `".*Google 導航.*"` and `".*Apple 導航.*"` both positively in `trip_map_with_coordinates` (matching the actual `用 Google 導航到上車點` / `用 Apple 導航到下車點` accessibility labels) and negatively in `trip_missing_coordinates_and_action` (before and after scrolling the dropoff card clear of the sticky footer).
 
 ## Scenarios
 

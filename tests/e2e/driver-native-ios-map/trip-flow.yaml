@@ -146,6 +146,8 @@ name: driver-native-ios-map
       - assertVisible: 座標可導航
       - assertVisible: 用 Google 導航到上車點
       - assertVisible: 用 Apple 導航到上車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*Apple 導航.*"
       - runFlow:
           when:
             notVisible: 用 Apple 導航到下車點
@@ -163,6 +165,8 @@ name: driver-native-ios-map
       - assertVisible: 25.047924, 121.517081
       - assertVisible: 用 Google 導航到下車點
       - assertVisible: 用 Apple 導航到下車點
+      - assertVisible: ".*Google 導航.*"
+      - assertVisible: ".*Apple 導航.*"
       # Scroll back to top along the right margin so the post-scenario hierarchy
       # dump captures MapView bounds matching trip_map_with_coordinates.png.
       - swipe:
@@ -346,8 +350,8 @@ name: driver-native-ios-map
       - assertNotVisible: 停靠點地圖
       - assertNotVisible: Apple 地圖
       - assertNotVisible: Google 地圖
-      - assertNotVisible: Google 導航
-      - assertNotVisible: Apple 導航
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*Apple 導航.*"
       - scrollUntilVisible:
           element: 新北市板橋區縣民大道二段 7 號（模擬缺座標上車點）
           timeout: 30000
@@ -359,8 +363,14 @@ name: driver-native-ios-map
       - scrollUntilVisible:
           element: 新北市中和區中山路二段 291 號（模擬缺座標下車點）
           timeout: 30000
-      - assertNotVisible: Google 導航
-      - assertNotVisible: Apple 導航
+      - swipe:
+          start: 50%, 68%
+          end: 50%, 40%
+          duration: 400
+      - waitForAnimationToEnd:
+          timeout: 2000
+      - assertNotVisible: ".*Google 導航.*"
+      - assertNotVisible: ".*Apple 導航.*"
       - evalScript: ${http.get(CONTROL + '/mark/tap_trip_action')}
       - tapOn: 前往接送點
       - extendedWaitUntil:

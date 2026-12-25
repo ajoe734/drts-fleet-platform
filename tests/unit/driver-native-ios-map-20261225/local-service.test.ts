@@ -42,6 +42,22 @@ interface MarkerAnalysis {
   pickupFound: boolean;
   dropoffFound: boolean;
   passed: boolean;
+  screenshotAnalysis?: {
+    skipped?: boolean;
+    reason?: string;
+    pickupFound?: boolean;
+    dropoffFound?: boolean;
+    passed?: boolean;
+  } | null;
+}
+
+interface AppleNavProbeResult {
+  openedApp: string | null;
+  url: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  dirflg: string | null;
+  source: string;
 }
 
 interface ScenarioCheck {
@@ -122,8 +138,15 @@ interface LocalServiceModule {
     screenshotBuffer?: Buffer | null;
     events?: RecordedEvent[];
     minPinPixels?: number;
+    minPinDimensionPx?: number;
     minSeparationPx?: number;
   }): MarkerAnalysis;
+  parseAppleNavigationProbe(input?: {
+    streamText?: string;
+    logText?: string;
+    hierarchyText?: string;
+    mapsContainer?: string;
+  }): AppleNavProbeResult;
   createLocalService(options?: {
     now?: () => Date;
     waitMs?: number;
@@ -163,6 +186,7 @@ const {
   buildReceipt,
   checkScenario,
   createLocalService,
+  parseAppleNavigationProbe,
 } = localService;
 
 let servers: Server[] = [];
@@ -361,6 +385,15 @@ async function runFullHappyPath(): Promise<{
   expect(session.tokenType).toBe("Bearer");
 
   const authed = createDriverBearerClient(baseUrl, session.accessToken);
+  const settings = await authed.getDriverSettings(SIM_DRIVER.driverId);
+  expect(settings).toMatchObject({
+    driverId: SIM_DRIVER.driverId,
+    language: "zh-TW",
+    notificationsEnabled: true,
+    autoAcceptEnabled: false,
+    maxAcceptRadius: null,
+    preferredAreas: [],
+  });
   const flags = await authed.getFeatureFlags();
   expect(flags.flags.length).toBeGreaterThan(0);
   expect(await authed.isFeatureEnabled("driver-app.shift")).toBe(false);
@@ -545,6 +578,17 @@ describe("driver native iOS map local-service contracts", () => {
     });
     expect(result.status).toBe("missing_coordinates");
   });
+
+  it("forbids reading another driver's settings (403)", async () => {
+    const { sessionToken } = await runFullHappyPath();
+    const other = await sendRaw(
+      `https://${HOSTS.api}/api/driver-settings/other-driver`,
+      {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      },
+    );
+    expect(other.status).toBe(403);
+  });
 });
 
 describe("marker analysis", () => {
@@ -607,6 +651,234 @@ describe("marker analysis", () => {
     const result = analyzeMarkers({ hierarchy, screenshotBuffer: blankPng });
     expect(result.method).toBe("not_observed");
     expect(result.passed).toBe(false);
+  });
+
+  it("F2 regression: rejects screenshot fallback when hierarchy is missing (never scans full screen)", () => {
+    const uiWithHugeGreenAndRed = makeTestPng(120, 120, (x, y) => {
+      if (x >= 10 && x < 40 && y >= 10 && y < 40) return [15, 123, 90, 255];
+      if (x >= 70 && x < 100 && y >= 70 && y < 100) return [180, 35, 24, 255];
+      return [242, 242, 242, 255];
+    });
+    const result = analyzeMarkers({
+      hierarchy: null,
+      screenshotBuffer: uiWithHugeGreenAndRed,
+    });
+    expect(result.method).toBe("not_observed");
+    expect(result.passed).toBe(false);
+    expect(result.screenshotAnalysis?.skipped).toBe(true);
+    expect(result.screenshotAnalysis?.reason).toBe("missing_hierarchy");
+  });
+
+  it("F2 regression: rejects screenshot fallback when hierarchy has no 停靠點地圖 node", () => {
+    const hierarchyWithoutMap = {
+      attributes: { bounds: "[0,0][120,120]" },
+      children: [
+        { attributes: { accessibilityText: "1. 上車點: 缺少座標", bounds: "[10,10][50,30]" } },
+        { attributes: { accessibilityText: "2. 下車點: 缺少座標", bounds: "[60,10][110,30]" } },
+      ],
+    };
+    const uiWithHugeGreenAndRed = makeTestPng(120, 120, (x, y) => {
+      if (x >= 10 && x < 40 && y >= 10 && y < 40) return [15, 123, 90, 255];
+      if (x >= 70 && x < 100 && y >= 70 && y < 100) return [180, 35, 24, 255];
+      return [242, 242, 242, 255];
+    });
+    const result = analyzeMarkers({
+      hierarchy: hierarchyWithoutMap,
+      screenshotBuffer: uiWithHugeGreenAndRed,
+    });
+    expect(result.method).toBe("not_observed");
+    expect(result.passed).toBe(false);
+    expect(result.screenshotAnalysis?.skipped).toBe(true);
+    expect(result.screenshotAnalysis?.reason).toBe("missing_map_node");
+  });
+
+  it("F2 regression: rejects fallback pinRow labels when 停靠點地圖 node is absent", () => {
+    const fallbackPinRowHierarchy = {
+      attributes: { bounds: "[0,0][120,120]" },
+      children: [
+        { attributes: { accessibilityText: "1. 上車點" } },
+        { attributes: { accessibilityText: "2. 下車點" } },
+      ],
+    };
+    const result = analyzeMarkers({ hierarchy: fallbackPinRowHierarchy });
+    expect(result.method).toBe("not_observed");
+    expect(result.passed).toBe(false);
+  });
+
+  it("F2 regression: rejects Google-logo-sized colored glyphs when map pins are absent at 3x Retina scale", () => {
+    // Mirrors run 51721732472 Google screenshot geometry: root [0,0][120,120] scaled 3x to 360x360.
+    // Google logo 'l' green bar is 5x36 (~180 px), 'o'/'e' red letters are 25x25 (~300-362 px each).
+    const hierarchy = {
+      attributes: { bounds: "[0,0][120,120]" },
+      children: [
+        { attributes: { accessibilityText: "停靠點地圖", bounds: "[10,10][110,110]" } },
+      ],
+    };
+    const googleLogoOnlyPng = makeTestPng(360, 360, (x, y) => {
+      // Green 'l' glyph (5x36)
+      if (x >= 120 && x < 125 && y >= 260 && y < 296) return [15, 123, 90, 255];
+      // Three separated red glyphs (25x25 each; >900 total pixels if summed, but each cluster is only 625 px and 25 px wide < 30 px)
+      if (x >= 40 && x < 65 && y >= 270 && y < 295) return [219, 68, 55, 255];
+      if (x >= 72 && x < 97 && y >= 270 && y < 295) return [219, 68, 55, 255];
+      if (x >= 132 && x < 157 && y >= 270 && y < 295) return [219, 68, 55, 255];
+      return [242, 242, 242, 255];
+    });
+    const result = analyzeMarkers({ hierarchy, screenshotBuffer: googleLogoOnlyPng });
+    expect(result.method).toBe("not_observed");
+    expect(result.pickupFound).toBe(false);
+    expect(result.dropoffFound).toBe(false);
+    expect(result.passed).toBe(false);
+  });
+});
+
+describe("F3 Apple Maps navigation log probe", () => {
+  const HEADER =
+    'Filtering the log data using "subsystem == "com.apple.Maps" OR composedMessage CONTAINS "maps.apple.com" OR composedMessage CONTAINS "daddr=""';
+
+  it("rejects header-only log stream output", () => {
+    const probe = parseAppleNavigationProbe({ streamText: `${HEADER}\n` });
+    expect(probe.openedApp).toBeNull();
+    expect(probe.url).toBeNull();
+    expect(probe.latitude).toBeNull();
+    expect(probe.longitude).toBeNull();
+
+    const check = checkScenario("navigation_apple_maps", [
+      {
+        seq: 1,
+        at: "2026-12-25T00:00:00.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "flow",
+        method: "GET",
+        host: "control",
+        path: "tap_apple_nav",
+        status: 200,
+      },
+      {
+        seq: 2,
+        at: "2026-12-25T00:00:01.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "simulator",
+        method: "POST",
+        host: "control",
+        path: "apple_nav",
+        status: 200,
+        note: { ...probe },
+      },
+    ]);
+    expect(check.passed).toBe(false);
+  });
+
+  it("rejects URL logged by another process (e.g. DRTSDriverApp)", () => {
+    const streamText = [
+      HEADER,
+      "2026-12-25 04:33:56.500 I  DRTSDriverApp[1:1] openURL http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d failed",
+    ].join("\n");
+    const probe = parseAppleNavigationProbe({ streamText });
+    expect(probe.openedApp).toBeNull();
+    expect(probe.url).toBeNull();
+    expect(probe.latitude).toBeNull();
+    expect(probe.longitude).toBeNull();
+
+    const check = checkScenario("navigation_apple_maps", [
+      {
+        seq: 1,
+        at: "2026-12-25T00:00:00.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "flow",
+        method: "GET",
+        host: "control",
+        path: "tap_apple_nav",
+        status: 200,
+      },
+      {
+        seq: 2,
+        at: "2026-12-25T00:00:01.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "simulator",
+        method: "POST",
+        host: "control",
+        path: "apple_nav",
+        status: 200,
+        note: { ...probe },
+      },
+    ]);
+    expect(check.passed).toBe(false);
+  });
+
+  it("accepts genuine Maps[pid:tid] [com.apple.Maps:MapsLaunch] _openURL / taskForURL lines", () => {
+    const streamText = [
+      HEADER,
+      "2026-12-25 04:33:56.524 I  Maps[45847:1f829] [com.apple.Maps:MapsLaunch] [EP] _openURL: http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d sceneOptions: (null)",
+      "2026-12-25 04:33:56.524 I  Maps[45847:1f829] [com.apple.Maps:MapsLaunch] taskForURL http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d",
+    ].join("\n");
+    const probe = parseAppleNavigationProbe({ streamText });
+    expect(probe).toEqual({
+      openedApp: "com.apple.Maps",
+      url: "http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d",
+      latitude: 25.047924,
+      longitude: 121.517081,
+      dirflg: "d",
+      source: "url_daddr",
+    });
+
+    const check = checkScenario("navigation_apple_maps", [
+      {
+        seq: 1,
+        at: "2026-12-25T00:00:00.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "flow",
+        method: "GET",
+        host: "control",
+        path: "tap_apple_nav",
+        status: 200,
+      },
+      {
+        seq: 2,
+        at: "2026-12-25T00:00:01.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "simulator",
+        method: "POST",
+        host: "control",
+        path: "apple_nav",
+        status: 200,
+        note: { ...probe },
+      },
+    ]);
+    expect(check.passed).toBe(true);
+  });
+
+  it("rejects checkScenario when openedApp is null even if url starts with maps.apple.com", () => {
+    const check = checkScenario("navigation_apple_maps", [
+      {
+        seq: 1,
+        at: "2026-12-25T00:00:00.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "flow",
+        method: "GET",
+        host: "control",
+        path: "tap_apple_nav",
+        status: 200,
+      },
+      {
+        seq: 2,
+        at: "2026-12-25T00:00:01.000Z",
+        scenario: "navigation_apple_maps",
+        caller: "simulator",
+        method: "POST",
+        host: "control",
+        path: "apple_nav",
+        status: 200,
+        note: {
+          openedApp: null,
+          url: "http://maps.apple.com/?daddr=25.047924,121.517081&dirflg=d",
+          latitude: 25.047924,
+          longitude: 121.517081,
+          dirflg: "d",
+          source: "url_daddr",
+        },
+      },
+    ]);
+    expect(check.passed).toBe(false);
   });
 });
 
@@ -903,10 +1175,78 @@ describe("workflow, script, flow, and README invariants", () => {
     expect(script).toContain("log stream --level info");
     expect(script).toContain("apple-nav-stream.log");
     expect(script).toContain('stop_process "$WORK/apple-nav-stream.pid"');
+    expect(script).toContain('node "$SERVICE" probe-apple-nav');
+    expect(script).toContain("\\[com\\.apple\\.Maps:MapsLaunch\\]");
     const logShowIdx = script.indexOf('> "$OUT/apple-nav-log.txt"');
     const hierarchyIdx = script.indexOf('> "$OUT/hierarchies/navigation_apple_maps.json"');
     expect(logShowIdx).toBeGreaterThan(-1);
     expect(hierarchyIdx).toBeGreaterThan(logShowIdx);
+  });
+
+  it("F1 regression: uses full-string regex patterns matching actual StopCoordinateCard labels both positively and negatively", () => {
+    const flow = readRepo("tests/e2e/driver-native-ios-map/trip-flow.yaml");
+    const withCoordsStart = flow.indexOf("SCENARIO == 'trip_map_with_coordinates'");
+    const withCoordsEnd = flow.indexOf("SCENARIO == 'navigation_google_maps'");
+    const withCoordsSection = flow.slice(withCoordsStart, withCoordsEnd);
+
+    const missingStart = flow.indexOf("SCENARIO == 'trip_missing_coordinates_and_action'");
+    const missingSection = flow.slice(missingStart);
+
+    const unquote = (raw: string) => raw.trim().replace(/^["']|["']$/g, "");
+    const extractPatterns = (section: string, command: string) =>
+      [...section.matchAll(new RegExp(`- ${command}:\\s*(.+)$`, "gm"))].map((m) =>
+        unquote(m[1]!),
+      );
+
+    const positivePatterns = extractPatterns(withCoordsSection, "assertVisible");
+    const negativePatterns = extractPatterns(missingSection, "assertNotVisible");
+    const googleNeg = negativePatterns.filter((p) => p.includes("Google 導航"));
+    const appleNeg = negativePatterns.filter((p) => p.includes("Apple 導航"));
+
+    expect(googleNeg.length).toBeGreaterThanOrEqual(2);
+    expect(appleNeg.length).toBeGreaterThanOrEqual(2);
+    for (const pattern of [...googleNeg, ...appleNeg]) {
+      expect(positivePatterns).toContain(pattern);
+    }
+
+    const fullMatch = (pattern: string, text: string) =>
+      new RegExp(`^(?:${pattern})$`, "i").test(text);
+
+    // Old unanchored literals fail Maestro full-string matching against actual button labels.
+    expect(fullMatch("Google 導航", "用 Google 導航到上車點")).toBe(false);
+    expect(fullMatch("Apple 導航", "用 Apple 導航到上車點")).toBe(false);
+
+    const googlePattern = googleNeg[0]!;
+    const applePattern = appleNeg[0]!;
+    expect(fullMatch(googlePattern, "用 Google 導航到上車點")).toBe(true);
+    expect(fullMatch(googlePattern, "用 Google 導航到下車點")).toBe(true);
+    expect(fullMatch(googlePattern, "用 Apple 導航到上車點")).toBe(false);
+    expect(fullMatch(applePattern, "用 Apple 導航到上車點")).toBe(true);
+    expect(fullMatch(applePattern, "用 Apple 導航到下車點")).toBe(true);
+    expect(fullMatch(applePattern, "用 Google 導航到下車點")).toBe(false);
+
+    const missingScreenTexts = [
+      "上下車點還沒有座標",
+      "這個地點沒有座標，請聯絡派車台。",
+      "座標資料不完整；畫面保留地址與替代指引，導航按鈕僅在座標有效時啟用。",
+      "缺少座標",
+    ];
+    for (const text of missingScreenTexts) {
+      expect(fullMatch(googlePattern, text)).toBe(false);
+      expect(fullMatch(applePattern, text)).toBe(false);
+    }
+  });
+
+  it("F2 regression: fails trip_map_with_coordinates when maestro hierarchy dump fails", () => {
+    const script = readRepo("tests/e2e/driver-native-ios-map/run-simulator.sh");
+    const start = script.indexOf('if [[ "$name" == "trip_map_with_coordinates" ]]; then');
+    const end = script.indexOf('if [[ "$name" == "navigation_apple_maps" ]]; then', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = script.slice(start, end);
+    expect(block).not.toContain('trip_map_with_coordinates.json" 2>/dev/null || true');
+    expect(block).toContain('rm -f "$OUT/hierarchies/trip_map_with_coordinates.json"');
+    expect(block).toContain("result=failed");
   });
 
   it("sets extended Maestro driver startup timeout and disables update check", () => {
