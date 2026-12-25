@@ -7,6 +7,7 @@ import {
   audioTurns,
   proceduralNoiseWav,
   synthesisInput,
+  synthesisRecipe,
   ttsSeeds,
 } from "./sources.mjs";
 import { transcodeWavToPcmu } from "./wav.mjs";
@@ -157,7 +158,7 @@ function checkSource(entry, controlledStore) {
     );
   }
 
-  // Both approved eSpeak recipes are clean, single-voice Mandarin.
+  // Every approved TTS recipe is clean, single-voice Mandarin.
   // A different script label or partition cannot change the rendered audio.
   if (source_type === "synthetic_tts") {
     check(
@@ -420,7 +421,7 @@ export async function validateCorpus(
       );
       check(bytes.equals(target), "transcode_bytes_mismatch");
       if (entry.source_type === "synthetic_tts") {
-        // The verified script, WAV and PCMU must match one approved synthesis.
+        // The verified script, recipe, WAV and PCMU must match one approved seed.
         check(
           ttsSeeds.some(
             (seed) =>
@@ -428,6 +429,9 @@ export async function validateCorpus(
               seed.turnId === entry.turn_id &&
               seed.source === entry.source_ref &&
               seed.inputSha256 === entry.synthesis.input_sha256 &&
+              Object.entries(synthesisRecipe(seed)).every(
+                ([key, value]) => entry.synthesis[key] === value,
+              ) &&
               seed.wavSha256 === entry.original.sha256 &&
               seed.pcmuSha256 === entry.transcoded.sha256,
           ),

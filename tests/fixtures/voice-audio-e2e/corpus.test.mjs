@@ -19,7 +19,27 @@ const checkedIn = () =>
   JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
 const bucket = "voice-corpus-unit-test";
 const license = "voice_e2e_internal_evaluation";
-const sourceTypes = [...Array(25).fill("synthetic_tts"), "noise_overlay"];
+// Kokoro recordings that both offline recognisers heard correctly.
+const kokoroTurns = [
+  "utt_l02_02",
+  "utt_l02_03",
+  "utt_l03_01",
+  "utt_l03_02",
+  "utt_l05_01",
+  "utt_l05_02",
+  "utt_l05_03",
+  "utt_l05_04",
+  "utt_l06_01",
+  "utt_l06_02",
+  "utt_l07_01",
+  "utt_l08_01",
+  "utt_l08_02",
+  "utt_l09_03",
+];
+const sourceTypes = [
+  ...Array(25 + kokoroTurns.length).fill("synthetic_tts"),
+  "noise_overlay",
+];
 const manifestFor = (...utterances) => ({
   schema_version: "1.0.0",
   utterances,
@@ -156,7 +176,7 @@ test("only consented final speech enters human_holdout, independent of script pa
     controlledStore,
   });
   assert.deepEqual(sourceCounts, {
-    synthetic: 25,
+    synthetic: 25 + kokoroTurns.length,
     human_tuning: 1,
     human_holdout: 1,
   });
@@ -242,8 +262,8 @@ const metadataRejections = [
   [
     "TTS for an unregistered turn even with its correct script hash",
     (entry) => {
-      entry.case_id = "VA-L02";
-      entry.turn_id = "utt_l02_01";
+      entry.case_id = "VA-B07";
+      entry.turn_id = "utt_b07_01";
       entry.synthesis.input_sha256 = sha256(
         synthesisInput(entry.source_ref, entry.case_id, entry.turn_id),
       );
@@ -399,6 +419,7 @@ test("every registered TTS script is synthesized verbatim from its own audio tur
       "utt_c05_01",
       "utt_h05_01",
       "utt_h08_01",
+      ...kokoroTurns,
     ],
   );
   for (const { case_id, turn_id, synthesis } of speech) {
@@ -450,7 +471,7 @@ test("rejects registered TTS clips moved to another registered turn or swapped i
 
 // Replacing one side of a clip must fail the whole manifest, both when the
 // stored bytes no longer match the hash and when the row is updated to match.
-test("rejects the full manifest when either file of a DEV-12 clip is replaced", async (t) => {
+test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is replaced", async (t) => {
   const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
   t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
   cpSync(new URL("seeds", here), join(assetRoot, "seeds"), { recursive: true });
@@ -466,6 +487,7 @@ test("rejects the full manifest when either file of a DEV-12 clip is replaced", 
     "utt_c05_01",
     "utt_h05_01",
     "utt_h08_01",
+    ...kokoroTurns,
   ]) {
     const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
     const entry = utterances[index];
@@ -494,6 +516,61 @@ test("rejects the full manifest when either file of a DEV-12 clip is replaced", 
         `${turnId} ${side} rehashed`,
       );
       writeFileSync(path, bytes);
+    }
+  }
+});
+
+// The recording decides the generator, so a row cannot name another one.
+test("rejects a TTS clip that claims another generator, voice or model", async () => {
+  const speech = checkedIn().utterances.filter(
+    ({ source_type }) => source_type === "synthetic_tts",
+  );
+  const kokoro = speech.filter(({ synthesis }) => synthesis.model_sha256);
+  assert.deepEqual(
+    kokoro.map(({ turn_id }) => turn_id),
+    kokoroTurns,
+  );
+  const [espeak] = speech;
+  const relabel = (entry, recipe) =>
+    validateCorpus(
+      manifestFor({
+        ...entry,
+        synthesis: { ...recipe, input_sha256: entry.synthesis.input_sha256 },
+      }),
+    );
+  await assert.rejects(
+    relabel(espeak, kokoro[0].synthesis),
+    /tts_recipe_audio_mismatch/,
+  );
+  for (const entry of kokoro) {
+    const { command, version, model_sha256 } = entry.synthesis;
+    await relabel(entry, { command, version, model_sha256 });
+    await assert.rejects(
+      relabel(entry, espeak.synthesis),
+      /tts_recipe_audio_mismatch/,
+      entry.turn_id,
+    );
+    const otherVoice = command.replace(/--sid=(\d+)/, (_, sid) =>
+      sid === "3" ? "--sid=4" : "--sid=3",
+    );
+    assert.notEqual(otherVoice, command);
+    await assert.rejects(
+      relabel(entry, { command: otherVoice, version, model_sha256 }),
+      /tts_recipe_audio_mismatch/,
+      entry.turn_id,
+    );
+    for (const patch of [
+      { model_sha256: "0".repeat(64) },
+      { model_sha256: undefined },
+      { version: "sherpa-onnx 2.0.5 with kokoro-multi-lang-v1_1" },
+      { command: command.replace("--num-threads=1", "--num-threads=2") },
+      { command: command.replace(/--sid=\d+/, "--sid=103") },
+    ]) {
+      await assert.rejects(
+        relabel(entry, { command, version, model_sha256, ...patch }),
+        /manifest_schema_invalid/,
+        entry.turn_id,
+      );
     }
   }
 });

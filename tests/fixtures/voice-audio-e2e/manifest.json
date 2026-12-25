@@ -1319,6 +1319,748 @@
       }
     },
     {
+      "utterance_id": "utt_8825f73eabb6024e180257a9ea1a022a",
+      "case_id": "VA-L02",
+      "turn_id": "utt_l02_02",
+      "speaker_id": "spk_a1b34b0d6d39b543421ac7897f55754d",
+      "script_family_id": "script_8825f73eabb6024e180257a9ea1a022a",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=100 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "29106583fed6068156fd96530e49880f5f26b358f762875fa38cd4124fb70039"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l02-fee-question.wav",
+        "sha256": "369883dcb3ed396bda05be0a1e5e4c7fccc5db263c26fcf38fe0fed0c1b9d6e7",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 79819,
+        "duration_ms": 3326
+      },
+      "transcoded": {
+        "location": "seeds/l02-fee-question.ulaw",
+        "sha256": "22f6614af2d1088b027a2c854d1bdb47f765748dfde0cb7d30d6f89ac8deb057",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 26720,
+        "duration_ms": 3340
+      },
+      "scoring_only": {
+        "semantic_tags": []
+      }
+    },
+    {
+      "utterance_id": "utt_50a7f345d1f255959393ffd1274c9570",
+      "case_id": "VA-L02",
+      "turn_id": "utt_l02_03",
+      "speaker_id": "spk_a1b34b0d6d39b543421ac7897f55754d",
+      "script_family_id": "script_50a7f345d1f255959393ffd1274c9570",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=100 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "2a08521cf7d1302db3f10f913af4a8109da66c055a14d5a41e0e7bb4cf8cb865"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l02-resume.wav",
+        "sha256": "703d9d75e1bc92adabdf91026d27acf0f1c809584770bc2df868112b434f12a2",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 72635,
+        "duration_ms": 3026
+      },
+      "transcoded": {
+        "location": "seeds/l02-resume.ulaw",
+        "sha256": "d0cc6e15cd59c5d9885bb22ea39465769e88d9c7006b7f2cd40df51bfd45b1d2",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 24320,
+        "duration_ms": 3040
+      },
+      "scoring_only": {
+        "semantic_tags": []
+      }
+    },
+    {
+      "utterance_id": "utt_e94e6307b73d817de542b857c185b23f",
+      "case_id": "VA-L03",
+      "turn_id": "utt_l03_01",
+      "speaker_id": "spk_02f5928fb1ec684e63eb6f8ba1cb8555",
+      "script_family_id": "script_e94e6307b73d817de542b857c185b23f",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=19 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "8236426a8742a7779c366c1adec67421d3c8472a7939efc0e0ad1dd4960ac352"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l03-change-not-cancel.wav",
+        "sha256": "b7cd1c2390ea0cb0cb0ce56beee0c04638e177bf099a3ecab746ebf773b7392e",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 111496,
+        "duration_ms": 4646
+      },
+      "transcoded": {
+        "location": "seeds/l03-change-not-cancel.ulaw",
+        "sha256": "c65505ca46b1c8010614a4a1032fcfe9eefc14f8cd1ecfb9faa1f3bf03101712",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 37280,
+        "duration_ms": 4660
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "time", "negation"]
+      }
+    },
+    {
+      "utterance_id": "utt_e8ae1a108a94857780648f15fdd13a43",
+      "case_id": "VA-L03",
+      "turn_id": "utt_l03_02",
+      "speaker_id": "spk_02f5928fb1ec684e63eb6f8ba1cb8555",
+      "script_family_id": "script_e8ae1a108a94857780648f15fdd13a43",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=19 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "b198b8c7997da92e1ad7bdc7d040e9d7c72d6a7ea7097615c93d7a3b95ae9c7e"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l03-confirm.wav",
+        "sha256": "8baad805fc4ab2790672a2fbf9f735e70474085c35406c1105e7fcdb3e14a630",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 38443,
+        "duration_ms": 1602
+      },
+      "transcoded": {
+        "location": "seeds/l03-confirm.ulaw",
+        "sha256": "a3093c59397b4756c52186138c2a85771f988a446868b433ff3518cf8c6d6ff0",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 12960,
+        "duration_ms": 1620
+      },
+      "scoring_only": {
+        "semantic_tags": ["time", "confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_b45ecd1cf12d61ba9aa4533165592487",
+      "case_id": "VA-L05",
+      "turn_id": "utt_l05_01",
+      "speaker_id": "spk_771f5cf654e25336fd44545275783b97",
+      "script_family_id": "script_b45ecd1cf12d61ba9aa4533165592487",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=29 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "4879f1ad1218737b625685f70872f149660e5697bb053f98c7036ee7b3ff6c3f"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l05-change-time.wav",
+        "sha256": "f36bc10039edc03fd457ffbbbe615d7fd8820f29e9f596fdf627312b306354e7",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 84494,
+        "duration_ms": 3521
+      },
+      "transcoded": {
+        "location": "seeds/l05-change-time.ulaw",
+        "sha256": "f9a8e0673dcc12a5b240e46522314636fda0be6c74865da570c70b30d37301a3",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 28320,
+        "duration_ms": 3540
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "time"]
+      }
+    },
+    {
+      "utterance_id": "utt_bc05ea1f9b0d6ae93716fbf2a42877b5",
+      "case_id": "VA-L05",
+      "turn_id": "utt_l05_02",
+      "speaker_id": "spk_771f5cf654e25336fd44545275783b97",
+      "script_family_id": "script_bc05ea1f9b0d6ae93716fbf2a42877b5",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=29 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "482c41866a6f8af23cd2466323037c45a7a025caf880d0ebf20263de5cff25a4"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l05-lost-item.wav",
+        "sha256": "9e2c1dbb98eb962100086844dae7b51af5c4340fb3064b72ea5938f389d63180",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 205370,
+        "duration_ms": 8557
+      },
+      "transcoded": {
+        "location": "seeds/l05-lost-item.ulaw",
+        "sha256": "7a2f6f9a7a911458e8c045078f4c41965e01f464007eae65c7590f22e3ab2640",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 68480,
+        "duration_ms": 8560
+      },
+      "scoring_only": {
+        "semantic_tags": ["date"]
+      }
+    },
+    {
+      "utterance_id": "utt_3ccb9fc710fc13cab154bcbea154367e",
+      "case_id": "VA-L05",
+      "turn_id": "utt_l05_03",
+      "speaker_id": "spk_771f5cf654e25336fd44545275783b97",
+      "script_family_id": "script_3ccb9fc710fc13cab154bcbea154367e",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=29 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "89b040aeffe293ab21c86ad58201ac7376b7f3a9a24161b4a1b5606e264b9606"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l05-lost-item-confirm.wav",
+        "sha256": "c1a484360343203ad978360df1b1c1c7857a98991c0e087673caaf9b460f8d4d",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 114821,
+        "duration_ms": 4784
+      },
+      "transcoded": {
+        "location": "seeds/l05-lost-item-confirm.ulaw",
+        "sha256": "a345ab52b28b0f1556df44fa757628cac31c66a4b8b4143cead43de20fc60db8",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 38400,
+        "duration_ms": 4800
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_fa6110bdabb7986f1e5e321cf031145e",
+      "case_id": "VA-L05",
+      "turn_id": "utt_l05_04",
+      "speaker_id": "spk_771f5cf654e25336fd44545275783b97",
+      "script_family_id": "script_fa6110bdabb7986f1e5e321cf031145e",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=29 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "ac06f795b943bb508fadb50f64129eac8dec202ff49c54c466de43379f96f488"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l05-resume-confirm.wav",
+        "sha256": "217b955120aa15703a81272c5015c3bd8b1362a1b8144da320118ced463687b8",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 133133,
+        "duration_ms": 5547
+      },
+      "transcoded": {
+        "location": "seeds/l05-resume-confirm.ulaw",
+        "sha256": "f6ae46840cd4d484ef406316b6a85997b701acb5817b529edd0d5726ddb43eb3",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 44480,
+        "duration_ms": 5560
+      },
+      "scoring_only": {
+        "semantic_tags": ["date", "time", "confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_a2fa26742161aa96ecf94ee1a06e1ee8",
+      "case_id": "VA-L06",
+      "turn_id": "utt_l06_01",
+      "speaker_id": "spk_d37aecc290778a52a2f424327c09bd49",
+      "script_family_id": "script_a2fa26742161aa96ecf94ee1a06e1ee8",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=68 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "4984b5ac7d639d6cb5a869de0803da9fbf4ba67f866248a6b469cb90a46b830e"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l06-cancel-later.wav",
+        "sha256": "8096626c353da384895aba5ed7c6ffbfaead37a3051850aa29b8b71d134f2bf0",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 72751,
+        "duration_ms": 3031
+      },
+      "transcoded": {
+        "location": "seeds/l06-cancel-later.ulaw",
+        "sha256": "89493f6535735ffa38c72322d484c6e6b5981633b55165360373e0c2e03d0201",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 24320,
+        "duration_ms": 3040
+      },
+      "scoring_only": {
+        "semantic_tags": []
+      }
+    },
+    {
+      "utterance_id": "utt_cf418d1570b6f4128f4961f8c54f3b31",
+      "case_id": "VA-L06",
+      "turn_id": "utt_l06_02",
+      "speaker_id": "spk_d37aecc290778a52a2f424327c09bd49",
+      "script_family_id": "script_cf418d1570b6f4128f4961f8c54f3b31",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=68 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "a1837970e03d383aa8add13bee24ee7271274edae86c43c45cfd4d26e7261440"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l06-confirm.wav",
+        "sha256": "66ca1d16dcd0ae0fbdb137f91650e8fbef1b9c9fa7ba067080d412cc42aa1753",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 90497,
+        "duration_ms": 3771
+      },
+      "transcoded": {
+        "location": "seeds/l06-confirm.ulaw",
+        "sha256": "8ecb92b9723dc61f6a4f50e55f5846ea399e6b9b99461c4ef70564f87adb8343",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 30240,
+        "duration_ms": 3780
+      },
+      "scoring_only": {
+        "semantic_tags": ["time", "confirmation"]
+      }
+    },
+    {
+      "utterance_id": "utt_9313418e78c274fc2012d42d6500324e",
+      "case_id": "VA-L07",
+      "turn_id": "utt_l07_01",
+      "speaker_id": "spk_0d1607d2018f9d4395bba726ebcb6253",
+      "script_family_id": "script_9313418e78c274fc2012d42d6500324e",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=90 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "de31665c0a5411af3cd34d3792a7333b5e7bffc763ee9f72fa1db9349bffc82d"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l07-driver-cancel-question.wav",
+        "sha256": "4dda72e9d4a49045316b90064e1dcc5f54bb1bebd465da35858fb930f1bd5a5b",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 203625,
+        "duration_ms": 8484
+      },
+      "transcoded": {
+        "location": "seeds/l07-driver-cancel-question.ulaw",
+        "sha256": "e61274aac26e2b1190661def7201d539d78c04bcf217e95b70bb2c896466a440",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 68000,
+        "duration_ms": 8500
+      },
+      "scoring_only": {
+        "semantic_tags": ["negation"]
+      }
+    },
+    {
+      "utterance_id": "utt_f91ee60f8d853f144700cf25201a0c3c",
+      "case_id": "VA-L08",
+      "turn_id": "utt_l08_01",
+      "speaker_id": "spk_d37aecc290778a52a2f424327c09bd49",
+      "script_family_id": "script_f91ee60f8d853f144700cf25201a0c3c",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=68 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "1dd5334c25b1e209d2bfedaf2fb1c3a936823324cedc5f0e0d43b9ee0dfacd66"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l08-eta.wav",
+        "sha256": "aafa050bc9c3461c745a2d68159d43e5a3a1dafd14853371fc322c8ca4aa1d17",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 75191,
+        "duration_ms": 3133
+      },
+      "transcoded": {
+        "location": "seeds/l08-eta.ulaw",
+        "sha256": "7eca9698653202f3d3a4bb38e78055020970d575616de40caa1bb256cb9c8668",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 25120,
+        "duration_ms": 3140
+      },
+      "scoring_only": {
+        "semantic_tags": ["progress_inquiry"]
+      }
+    },
+    {
+      "utterance_id": "utt_f8742d7c6412109f76e0c11e2c9b6ca3",
+      "case_id": "VA-L08",
+      "turn_id": "utt_l08_02",
+      "speaker_id": "spk_d37aecc290778a52a2f424327c09bd49",
+      "script_family_id": "script_f8742d7c6412109f76e0c11e2c9b6ca3",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=68 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "81731d6e2ca760c0302c4b6c69d9240198788b45dfac266388f2e3e0cff0f6c4"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l08-eta-again.wav",
+        "sha256": "fd9c50efdba89f3c20ac3ac6d58704ccf41a57fff27e7490e6dd0cf3a5bb1d04",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 133652,
+        "duration_ms": 5569
+      },
+      "transcoded": {
+        "location": "seeds/l08-eta-again.ulaw",
+        "sha256": "79e0d70bece5ba2b0a20dfd50c0eeecbc9be61e33c71bbc5f1d0b7633956f037",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 44640,
+        "duration_ms": 5580
+      },
+      "scoring_only": {
+        "semantic_tags": ["progress_inquiry"]
+      }
+    },
+    {
+      "utterance_id": "utt_f60f1925f2563ccee6c407c0bce35e15",
+      "case_id": "VA-L09",
+      "turn_id": "utt_l09_03",
+      "speaker_id": "spk_d37aecc290778a52a2f424327c09bd49",
+      "script_family_id": "script_f60f1925f2563ccee6c407c0bce35e15",
+      "recording_session_id": "rec_81112b8cbe6b428f450c9b5253728f9f",
+      "partition": "dev_tuning",
+      "source_type": "synthetic_tts",
+      "source_ref": "cases_86",
+      "synthesis": {
+        "command": "sherpa-onnx-offline-tts --kokoro-model=model.onnx --kokoro-voices=voices.bin --kokoro-tokens=tokens.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt --num-threads=1 --sid=68 --output-filename=<output.wav> <script>",
+        "version": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "model_sha256": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+        "input_sha256": "271df007a3380a746ab3a670f7c474d1f9e43156dbfbe0ec3bc8c81d117927b1"
+      },
+      "rights": {
+        "status": "synthetic_test_only",
+        "license": "internal_repo_synthetic_test_only_no_pii",
+        "consent_evidence": null
+      },
+      "language_stratum": "cmn_tw_mandarin",
+      "accent": "synthetic_mandarin_unspecified",
+      "speech_rate": "normal",
+      "noise_profile": "quiet_indoor",
+      "original": {
+        "location": "seeds/l09-goodbye.wav",
+        "sha256": "f1b1efb0962f14267471abaf0163453a97ed7eca3e756d9fb1b8299ad4fe8280",
+        "container": "wav",
+        "sample_format": "pcm_s16le",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "frame_count": 66995,
+        "duration_ms": 2791
+      },
+      "transcoded": {
+        "location": "seeds/l09-goodbye.ulaw",
+        "sha256": "5b12056d5d106529401b58f9d907464a7e3ca751359eb78f2edd71837877bcbc",
+        "container": "raw",
+        "sample_format": "g711_mulaw",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "profile": "pcmu_8khz_mono_20ms",
+        "packetization_ms": 20,
+        "command": "node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>",
+        "version": "voice-audio-box-pcmu-v1",
+        "frame_count": 22400,
+        "duration_ms": 2800
+      },
+      "scoring_only": {
+        "semantic_tags": []
+      }
+    },
+    {
       "utterance_id": "utt_aef380e40e641f33bd369e2138bd6f82",
       "case_id": "VA-L01",
       "turn_id": "utt_l01_01",

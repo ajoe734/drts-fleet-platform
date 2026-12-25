@@ -22,8 +22,39 @@ export const audioTurns = new Map(
   ]),
 );
 
-// Reviewed input/output pairs for the exact eSpeak command and version pinned
-// by manifest.schema.json. Never derive these from the manifest or assetRoot.
+export const espeakVoice = "cmn";
+export const espeakArgs = Object.freeze(
+  `-b 1 -v ${espeakVoice} -s 165 -a 75`.split(" "),
+);
+
+/** The approved generator settings behind a seed, as recorded in the manifest. */
+export function synthesisRecipe({ kokoroVoice }) {
+  if (kokoroVoice === undefined) {
+    return {
+      command: `espeak-ng ${espeakArgs.join(" ")} -w <output.wav> -- <script>`,
+      version: "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
+    };
+  }
+  return {
+    command: [
+      "sherpa-onnx-offline-tts --kokoro-model=model.onnx",
+      "--kokoro-voices=voices.bin --kokoro-tokens=tokens.txt",
+      "--kokoro-data-dir=espeak-ng-data",
+      "--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt",
+      `--num-threads=1 --sid=${kokoroVoice}`,
+      "--output-filename=<output.wav> <script>",
+    ].join(" "),
+    version: "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+    // SHA-256 of the published kokoro-multi-lang-v1_1.tar.bz2.
+    model_sha256:
+      "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+  };
+}
+
+// Reviewed input/output pairs for the recipes above, which manifest.schema.json
+// also pins. Never derive these from the manifest or assetRoot. eSpeak seeds
+// rebuild byte for byte. Kokoro adds random noise on every run, so a seed with
+// a kokoroVoice is one kept recording that only its output hashes identify.
 export const ttsSeeds = Object.freeze(
   [
     {
@@ -361,6 +392,202 @@ export const ttsSeeds = Object.freeze(
         "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
       pcmuSha256:
         "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+      semanticTags: [],
+    },
+    {
+      name: "l02-fee-question",
+      caseId: "VA-L02",
+      turnId: "utt_l02_02",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "29106583fed6068156fd96530e49880f5f26b358f762875fa38cd4124fb70039",
+      wavSha256:
+        "369883dcb3ed396bda05be0a1e5e4c7fccc5db263c26fcf38fe0fed0c1b9d6e7",
+      pcmuSha256:
+        "22f6614af2d1088b027a2c854d1bdb47f765748dfde0cb7d30d6f89ac8deb057",
+      semanticTags: [],
+    },
+    {
+      name: "l02-resume",
+      caseId: "VA-L02",
+      turnId: "utt_l02_03",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "2a08521cf7d1302db3f10f913af4a8109da66c055a14d5a41e0e7bb4cf8cb865",
+      wavSha256:
+        "703d9d75e1bc92adabdf91026d27acf0f1c809584770bc2df868112b434f12a2",
+      pcmuSha256:
+        "d0cc6e15cd59c5d9885bb22ea39465769e88d9c7006b7f2cd40df51bfd45b1d2",
+      semanticTags: [],
+    },
+    {
+      name: "l03-change-not-cancel",
+      caseId: "VA-L03",
+      turnId: "utt_l03_01",
+      source: "cases_86",
+      kokoroVoice: 19,
+      inputSha256:
+        "8236426a8742a7779c366c1adec67421d3c8472a7939efc0e0ad1dd4960ac352",
+      wavSha256:
+        "b7cd1c2390ea0cb0cb0ce56beee0c04638e177bf099a3ecab746ebf773b7392e",
+      pcmuSha256:
+        "c65505ca46b1c8010614a4a1032fcfe9eefc14f8cd1ecfb9faa1f3bf03101712",
+      semanticTags: ["date", "time", "negation"],
+    },
+    {
+      name: "l03-confirm",
+      caseId: "VA-L03",
+      turnId: "utt_l03_02",
+      source: "cases_86",
+      kokoroVoice: 19,
+      inputSha256:
+        "b198b8c7997da92e1ad7bdc7d040e9d7c72d6a7ea7097615c93d7a3b95ae9c7e",
+      wavSha256:
+        "8baad805fc4ab2790672a2fbf9f735e70474085c35406c1105e7fcdb3e14a630",
+      pcmuSha256:
+        "a3093c59397b4756c52186138c2a85771f988a446868b433ff3518cf8c6d6ff0",
+      semanticTags: ["time", "confirmation"],
+    },
+    {
+      name: "l05-change-time",
+      caseId: "VA-L05",
+      turnId: "utt_l05_01",
+      source: "cases_86",
+      kokoroVoice: 29,
+      inputSha256:
+        "4879f1ad1218737b625685f70872f149660e5697bb053f98c7036ee7b3ff6c3f",
+      wavSha256:
+        "f36bc10039edc03fd457ffbbbe615d7fd8820f29e9f596fdf627312b306354e7",
+      pcmuSha256:
+        "f9a8e0673dcc12a5b240e46522314636fda0be6c74865da570c70b30d37301a3",
+      semanticTags: ["date", "time"],
+    },
+    {
+      name: "l05-lost-item",
+      caseId: "VA-L05",
+      turnId: "utt_l05_02",
+      source: "cases_86",
+      kokoroVoice: 29,
+      inputSha256:
+        "482c41866a6f8af23cd2466323037c45a7a025caf880d0ebf20263de5cff25a4",
+      wavSha256:
+        "9e2c1dbb98eb962100086844dae7b51af5c4340fb3064b72ea5938f389d63180",
+      pcmuSha256:
+        "7a2f6f9a7a911458e8c045078f4c41965e01f464007eae65c7590f22e3ab2640",
+      semanticTags: ["date"],
+    },
+    {
+      name: "l05-lost-item-confirm",
+      caseId: "VA-L05",
+      turnId: "utt_l05_03",
+      source: "cases_86",
+      kokoroVoice: 29,
+      inputSha256:
+        "89b040aeffe293ab21c86ad58201ac7376b7f3a9a24161b4a1b5606e264b9606",
+      wavSha256:
+        "c1a484360343203ad978360df1b1c1c7857a98991c0e087673caaf9b460f8d4d",
+      pcmuSha256:
+        "a345ab52b28b0f1556df44fa757628cac31c66a4b8b4143cead43de20fc60db8",
+      semanticTags: ["date", "confirmation"],
+    },
+    {
+      name: "l05-resume-confirm",
+      caseId: "VA-L05",
+      turnId: "utt_l05_04",
+      source: "cases_86",
+      kokoroVoice: 29,
+      inputSha256:
+        "ac06f795b943bb508fadb50f64129eac8dec202ff49c54c466de43379f96f488",
+      wavSha256:
+        "217b955120aa15703a81272c5015c3bd8b1362a1b8144da320118ced463687b8",
+      pcmuSha256:
+        "f6ae46840cd4d484ef406316b6a85997b701acb5817b529edd0d5726ddb43eb3",
+      semanticTags: ["date", "time", "confirmation"],
+    },
+    {
+      name: "l06-cancel-later",
+      caseId: "VA-L06",
+      turnId: "utt_l06_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "4984b5ac7d639d6cb5a869de0803da9fbf4ba67f866248a6b469cb90a46b830e",
+      wavSha256:
+        "8096626c353da384895aba5ed7c6ffbfaead37a3051850aa29b8b71d134f2bf0",
+      pcmuSha256:
+        "89493f6535735ffa38c72322d484c6e6b5981633b55165360373e0c2e03d0201",
+      semanticTags: [],
+    },
+    {
+      name: "l06-confirm",
+      caseId: "VA-L06",
+      turnId: "utt_l06_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "a1837970e03d383aa8add13bee24ee7271274edae86c43c45cfd4d26e7261440",
+      wavSha256:
+        "66ca1d16dcd0ae0fbdb137f91650e8fbef1b9c9fa7ba067080d412cc42aa1753",
+      pcmuSha256:
+        "8ecb92b9723dc61f6a4f50e55f5846ea399e6b9b99461c4ef70564f87adb8343",
+      semanticTags: ["time", "confirmation"],
+    },
+    {
+      name: "l07-driver-cancel-question",
+      caseId: "VA-L07",
+      turnId: "utt_l07_01",
+      source: "cases_86",
+      kokoroVoice: 90,
+      inputSha256:
+        "de31665c0a5411af3cd34d3792a7333b5e7bffc763ee9f72fa1db9349bffc82d",
+      wavSha256:
+        "4dda72e9d4a49045316b90064e1dcc5f54bb1bebd465da35858fb930f1bd5a5b",
+      pcmuSha256:
+        "e61274aac26e2b1190661def7201d539d78c04bcf217e95b70bb2c896466a440",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "l08-eta",
+      caseId: "VA-L08",
+      turnId: "utt_l08_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "1dd5334c25b1e209d2bfedaf2fb1c3a936823324cedc5f0e0d43b9ee0dfacd66",
+      wavSha256:
+        "aafa050bc9c3461c745a2d68159d43e5a3a1dafd14853371fc322c8ca4aa1d17",
+      pcmuSha256:
+        "7eca9698653202f3d3a4bb38e78055020970d575616de40caa1bb256cb9c8668",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "l08-eta-again",
+      caseId: "VA-L08",
+      turnId: "utt_l08_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "81731d6e2ca760c0302c4b6c69d9240198788b45dfac266388f2e3e0cff0f6c4",
+      wavSha256:
+        "fd9c50efdba89f3c20ac3ac6d58704ccf41a57fff27e7490e6dd0cf3a5bb1d04",
+      pcmuSha256:
+        "79e0d70bece5ba2b0a20dfd50c0eeecbc9be61e33c71bbc5f1d0b7633956f037",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "l09-goodbye",
+      caseId: "VA-L09",
+      turnId: "utt_l09_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "271df007a3380a746ab3a670f7c474d1f9e43156dbfbe0ec3bc8c81d117927b1",
+      wavSha256:
+        "f1b1efb0962f14267471abaf0163453a97ed7eca3e756d9fb1b8299ad4fe8280",
+      pcmuSha256:
+        "5b12056d5d106529401b58f9d907464a7e3ca751359eb78f2edd71837877bcbc",
       semanticTags: [],
     },
   ].map(Object.freeze),
