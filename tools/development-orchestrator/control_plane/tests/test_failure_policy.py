@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import os
+import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from control_plane.domain.failure_policy import (
     FailureKind,
@@ -9,6 +14,17 @@ from control_plane.domain.failure_policy import (
     infer_pause_resume_at,
     retry_settings,
 )
+
+
+@contextmanager
+def host_timezone(name: str) -> Iterator[None]:
+    """Run the body as if the dispatching host used this local timezone."""
+    try:
+        with mock.patch.dict(os.environ, {"TZ": name}):
+            time.tzset()
+            yield
+    finally:
+        time.tzset()
 
 
 class FailurePolicyTests(unittest.TestCase):
@@ -179,6 +195,135 @@ class FailurePolicyTests(unittest.TestCase):
             resume_at,
             (paused_at + timedelta(hours=29, minutes=35, seconds=13)).timestamp(),
         )
+
+
+class HostTimezoneResetHintTests(unittest.TestCase):
+    """A provider CLI prints a zoneless reset time in its host's local time."""
+
+    def assert_resumes_at(
+        self,
+        host: str,
+        reason: str,
+        expected: datetime,
+        *,
+        paused_at: datetime | None = None,
+    ) -> None:
+        with self.subTest(host=host, reason=reason), host_timezone(host):
+            resume_at = infer_pause_resume_at(reason, paused_at=paused_at)
+            self.assertIsNotNone(resume_at)
+            self.assertEqual(
+                datetime.fromtimestamp(resume_at, tz=timezone.utc).isoformat(),
+                expected.isoformat(),
+            )
+
+    def test_one_codex_reset_reported_by_two_hosts_is_one_moment(self) -> None:
+        # Both lines were printed for the same exhausted Codex quota pool.
+        expected = datetime(2026, 12, 26, 22, 11, tzinfo=timezone.utc)
+        prefix = (
+            "You\u2019ve hit your usage limit. Visit "
+            "https://chatgpt.com/settings/usage to purchase more credits or "
+        )
+        self.assert_resumes_at(
+            "UTC", prefix + "try again at Dec 26th, 2026 10:11 PM.", expected
+        )
+        self.assert_resumes_at(
+            "Asia/Taipei", prefix + "try again at Dec 27th, 2026 6:11 AM.", expected
+        )
+
+    def test_daylight_saving_host_uses_the_offset_of_the_reset_date(self) -> None:
+        # New York 2026: UTC-5 until Mar 8 2 AM, UTC-4 until Nov 1 2 AM. Each
+        # pause starts on the other side of the switch from its reset, so
+        # applying the offset in force at pause time would be an hour off.
+        for reason, paused_at, expected in (
+            (
+                "try again at Mar 8th, 2026 1:59 AM",
+                datetime(2026, 7, 1, tzinfo=timezone.utc),
+                datetime(2026, 3, 8, 6, 59, tzinfo=timezone.utc),
+            ),
+            (
+                "try again at Mar 8th, 2026 3:00 AM",
+                datetime(2026, 3, 5, tzinfo=timezone.utc),
+                datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc),
+            ),
+            (
+                "try again at Nov 1st, 2026 12:59 AM",
+                datetime(2026, 12, 1, tzinfo=timezone.utc),
+                datetime(2026, 11, 1, 4, 59, tzinfo=timezone.utc),
+            ),
+            (
+                "try again at Nov 1st, 2026 2:00 AM",
+                datetime(2026, 10, 29, tzinfo=timezone.utc),
+                datetime(2026, 11, 1, 7, 0, tzinfo=timezone.utc),
+            ),
+        ):
+            self.assert_resumes_at(
+                "America/New_York", reason, expected, paused_at=paused_at
+            )
+
+    def test_repeated_hour_resumes_at_its_later_occurrence(self) -> None:
+        # 1:30 AM happens twice on Nov 1 (05:30Z and 06:30Z) and the text does
+        # not say which. Waking at the earlier one could retry an hour early.
+        self.assert_resumes_at(
+            "America/New_York",
+            "try again at Nov 1st, 2026 1:30 AM",
+            datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
+        )
+
+    def test_explicit_utc_or_gmt_ignores_the_host_timezone(self) -> None:
+        expected = datetime(2026, 12, 26, 22, 11, tzinfo=timezone.utc)
+        for host in ("UTC", "Asia/Taipei", "America/New_York"):
+            for zone in ("UTC", "(UTC)", "GMT", "(GMT)"):
+                self.assert_resumes_at(
+                    host, f"resets at Dec 26, 2026 10:11 PM {zone}", expected
+                )
+
+    def test_yearless_reset_across_new_year_uses_the_nearest_year(self) -> None:
+        for host, reason, paused_at, expected in (
+            # Paused in the old year, resets in the new one.
+            (
+                "UTC",
+                "resets Jan 2, 6:11 AM",
+                datetime(2026, 12, 30, tzinfo=timezone.utc),
+                datetime(2027, 1, 2, 6, 11, tzinfo=timezone.utc),
+            ),
+            (
+                "Asia/Taipei",
+                "resets Jan 1, 6:11 AM",
+                datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 31, 22, 11, tzinfo=timezone.utc),
+            ),
+            # Taipei is already in 2027 here, but a UTC host is not.
+            (
+                "UTC",
+                "resets Dec 31, 11:00 PM",
+                datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 31, 23, 0, tzinfo=timezone.utc),
+            ),
+            # UTC is still in 2026 here, but a Taipei host is not.
+            (
+                "Asia/Taipei",
+                "resets Jan 1, 7:00 AM",
+                datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 31, 23, 0, tzinfo=timezone.utc),
+            ),
+            # Printed before midnight, read after it: already over, not a
+            # pause that lasts until next December.
+            (
+                "UTC",
+                "resets Dec 31, 11:59 PM",
+                datetime(2027, 1, 1, 0, 0, 30, tzinfo=timezone.utc),
+                datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc),
+            ),
+        ):
+            self.assert_resumes_at(host, reason, expected, paused_at=paused_at)
+
+    def test_unusable_date_gives_no_hint_instead_of_raising(self) -> None:
+        for reason in (
+            "try again at Feb 30th, 2026 1:00 AM",
+            "try again at Dec 31st, 9999 11:59 PM",
+        ):
+            with self.subTest(reason=reason), host_timezone("UTC"):
+                self.assertIsNone(infer_pause_resume_at(reason))
 
 
 if __name__ == "__main__":
