@@ -621,7 +621,7 @@ describe("prerequisites are read, never set", () => {
     expect(stop.facts.missing).toEqual(["BOOKING_LEAD_TIME_TOO_LONG"]);
   });
 
-  it.each([
+  it.each<[string, () => void, string[]]>([
     [
       "a Travel product that nobody saved",
       () => {
@@ -691,15 +691,18 @@ describe("prerequisites are read, never set", () => {
       },
       ["MAP_PROVIDER_UNAVAILABLE"],
     ],
-    [
-      "an address the map does not know",
+    // The city is looked up first, then the airport.
+    ...[1, 2].map((nth): [string, () => void, string[]] => [
+      `address ${nth} unknown to the map`,
       () => {
+        let searches = 0;
         fake.tamper = (route, reply) => {
-          if (route.endsWith("/geo/search")) reply.data.candidates = [];
+          if (route.endsWith("/geo/search") && (searches += 1) === nth)
+            reply.data.candidates = [];
         };
       },
       ["AIRPORT_ADDRESS_NOT_FOUND"],
-    ],
+    ]),
     [
       "routes outside the area",
       () => {

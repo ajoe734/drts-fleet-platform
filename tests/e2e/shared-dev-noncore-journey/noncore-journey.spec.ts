@@ -140,9 +140,8 @@ async function interactive(page: Page) {
         ...document.querySelectorAll(
           "button, input:not([type=hidden]), select, textarea",
         ),
-      ].every(
-        (control) =>
-          Object.keys(control).some((key) => key.startsWith("__reactProps$")),
+      ].every((control) =>
+        Object.keys(control).some((key) => key.startsWith("__reactProps$")),
       ),
     undefined,
     { timeout: 30_000 },

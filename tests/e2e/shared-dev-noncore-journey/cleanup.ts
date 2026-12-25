@@ -248,7 +248,7 @@ export async function runCleanup(
           // Bookings close for a plain cancel an hour or more before the trip,
           // so this run's never open. Ops takes the vehicle back instead; with
           // no supply left the order goes on hold, and a hold may be cancelled.
-          // Once a driver has accepted, the API refuses this too. Such an order
+          // Once a vehicle is assigned, the API refuses this too. Such an order
           // stays open: finishing a trip nobody drove would be a false record.
           await post("ops", `${path}/redispatch`, {
             reasonCode: "sim_acceptance_cleanup",

@@ -58,7 +58,7 @@ class LeftBehind {
     },
   ];
   /** As in production once a booking is too close to its trip. */
-  closedForCancel: "no" | "waiting" | "accepted" = "no";
+  closedForCancel: "no" | "waiting" | "assigned" = "no";
   /** Lives 30 days, so it can outlast the device's access token. */
   refreshable = true;
   offline = false;
@@ -173,7 +173,7 @@ class LeftBehind {
       if (m[2] === "/cancel" && this.closedForCancel !== "no")
         return { status: 409, code: "ORDER_NOT_CANCELABLE" };
       if (m[2] === "/redispatch") {
-        if (this.closedForCancel === "accepted")
+        if (this.closedForCancel === "assigned")
           return { status: 409, code: "INVALID_HOLD_TRANSITION" };
         order.status = this.offline ? "exception_hold" : "preassigned";
       } else if (m[2]) order.status = "cancelled";
@@ -437,9 +437,9 @@ describe("failed cleanup", () => {
     expect(result("session-revoked", "ops")).toBe("done");
   });
 
-  it("names an accepted order, which the API cannot end, once", async () => {
+  it("names an assigned order, which the API cannot end, once", async () => {
     const left = new LeftBehind();
-    left.closedForCancel = "accepted";
+    left.closedForCancel = "assigned";
     const { receipt, problems, result } = await clean(left);
     expect(receipt.result).toBe("incomplete");
     expect(problems).toEqual([
