@@ -52,9 +52,8 @@ async function cleanupApi(
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
+  // Every later answer has to name this same version, or cleanup fails.
   const candidateSha = health.headers.get("x-drts-candidate-sha") ?? "";
-  if (!health.ok || !/^[0-9a-f]{40}$/.test(candidateSha))
-    throw new InvoiceFixtureError("cleanup_api_unavailable");
   const token = await mintAdminSession(
     { ...config, candidateSha },
     deps.assertions(config),

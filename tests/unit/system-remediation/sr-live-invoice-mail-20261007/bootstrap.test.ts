@@ -139,6 +139,8 @@ class FakeApi {
     [SECOND]: ["2026-10"],
   };
   deployedSha = SHA;
+  /** How many of the next assertions another workflow has already used. */
+  replays = 0;
   minutes = 0;
   private tokens = 0;
 
@@ -226,6 +228,7 @@ class FakeApi {
   ): { status: number; data?: unknown; code?: string } {
     if (route === "GET /health") return reply({ status: "ok" });
     if (route === "POST /api/auth/token") {
+      if (this.replays-- > 0) return refuse(409, "WORKLOAD_ASSERTION_REPLAYED");
       const tenantId = headers.get("x-tenant-id")!;
       const actorId = headers.get("x-actor-id")!;
       if (![TENANT + ADMIN, SECOND + SECOND_ADMIN].includes(tenantId + actorId))
@@ -236,6 +239,7 @@ class FakeApi {
       };
     }
     if (route === "POST /api/auth/tenant/password-login") {
+      if (headers.has("authorization")) return refuse(400, "ALREADY_SIGNED_IN");
       const user = this.users.find(
         (item) => item.email === body.email && item.tenantId === body.tenantId,
       );
@@ -755,12 +759,19 @@ describe("live invoice mail preparation and cleanup", () => {
       [{ DRTS_LIVE_MAIL_TEST_TENANT_ID: SECOND }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: undefined }],
       [{ DEV_TENANT_CONSOLE_ORIGIN: "http://portal.drts-unit.com" }],
+      [{ DEV_TENANT_CONSOLE_ORIGIN: `${PORTAL}/invoices` }],
       [{ GITHUB_ACTIONS: undefined }],
     ])(
       "without this card's own authorization and target: %j",
       async (change) => {
         await fails("input-validation", "stage_failed", change);
+        await teardown();
         expect(api.calls).toEqual([]);
+        expect(evidence("teardown")).toMatchObject({
+          success: true,
+          billing_profile: { status: "not_changed" },
+          approve_account: { status: "not_changed" },
+        });
       },
     );
 
@@ -789,6 +800,15 @@ describe("live invoice mail preparation and cleanup", () => {
         expect(evidence("bootstrap").completed).toBe(true);
       },
     );
+
+    it("when three assertions in a row were already used, but not after two", async () => {
+      api.replays = 3;
+      await fails("primary-session/token-exchange", "stage_failed");
+      expect(api.replays).toBe(0);
+      api.replays = 2;
+      await bootstrap();
+      expect(evidence("bootstrap").completed).toBe(true);
+    });
 
     it("when the primary tenant has no eligible trips", async () => {
       api.trips[TENANT] = [];

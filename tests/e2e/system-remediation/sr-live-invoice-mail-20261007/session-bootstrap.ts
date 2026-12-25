@@ -86,10 +86,10 @@ export function observedSession(exportKey: string, token: string) {
   const claims = tokenClaims(token);
   return {
     exportKey,
-    observed_roles: claims.roles ?? null,
-    observed_scopes: claims.scopes ?? null,
-    observed_actor_id: claims.sub ?? null,
-    observed_tenant_id: claims.tenantId ?? null,
+    observed_roles: claims.roles,
+    observed_scopes: claims.scopes,
+    observed_actor_id: claims.sub,
+    observed_tenant_id: claims.tenantId,
   };
 }
 

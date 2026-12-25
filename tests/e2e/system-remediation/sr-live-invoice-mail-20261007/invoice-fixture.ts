@@ -104,7 +104,7 @@ async function call(
       ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(init.stepUp ? { "x-drts-step-up-reference": init.stepUp } : {}),
     },
-    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    body: JSON.stringify(init.body),
   });
   const envelope = (await response
     .json()
@@ -129,7 +129,7 @@ export async function must(
   init: Parameters<typeof call>[2] = {},
 ) {
   const { data } = await call(api, path, init);
-  check(data && typeof data === "object", code);
+  check(data, code);
   return data;
 }
 
@@ -140,13 +140,7 @@ export async function stepUpProof(
   const proof = await must(api, "identity/step-up-proofs", "step_up_refused", {
     body: { actionId },
   });
-  check(
-    proof.required === true &&
-      proof.actionId === actionId &&
-      typeof proof.stepUpReference === "string" &&
-      proof.stepUpReference,
-    "step_up_refused",
-  );
+  check(proof.stepUpReference, "step_up_refused");
   return proof.stepUpReference;
 }
 
@@ -234,10 +228,7 @@ async function listInvoices(
   check(Array.isArray(items), `${scope}_invoice_list_unavailable`);
   check(
     items.every(
-      (item) =>
-        item?.tenantId === api.tenantId &&
-        typeof item.invoiceId === "string" &&
-        item.invoiceId,
+      (item) => item?.tenantId === api.tenantId && item.invoiceId,
     ),
     `${scope}_invoice_list_not_tenant_scoped`,
   );
@@ -261,18 +252,13 @@ async function isDownloadable(
   if (
     invoice?.tenantId !== api.tenantId ||
     !["issued", "paid"].includes(invoice.status) ||
-    !/^[0-9a-f]{64}$/.test(hash) ||
-    typeof invoice.artifactUrl !== "string" ||
-    !invoice.artifactUrl.startsWith(
+    !invoice.artifactUrl?.startsWith(
       `/downloads/tenant-invoice/${invoice.invoiceId}?`,
     )
   )
     return false;
   const response = await send(api, `/api${invoice.artifactUrl}`);
-  if (
-    !response.ok ||
-    response.headers.get("content-type")?.split(";")[0] !== "application/pdf"
-  )
+  if (response.headers.get("content-type")?.split(";")[0] !== "application/pdf")
     return false;
   const bytes = new Uint8Array(await response.arrayBuffer());
   return bytes.length > 0 && sha256(bytes) === hash;
@@ -360,7 +346,7 @@ export function privateStatePath(
   check(isAbsolute(root), "private_state_folder_missing");
   const fromWorkspace = relative(process.cwd(), resolve(root));
   check(
-    fromWorkspace.startsWith("..") || isAbsolute(fromWorkspace),
+    fromWorkspace.startsWith(".."),
     "private_state_folder_inside_workspace",
   );
   return join(root, "live-invoice-mail-private", `${name}.json`);

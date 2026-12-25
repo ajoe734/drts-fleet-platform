@@ -45,7 +45,13 @@ const api = {
 };
 const wait = async () => {};
 
-type Answer = { data?: unknown; status?: number; code?: string; pdf?: string };
+type Answer = {
+  data?: unknown;
+  status?: number;
+  code?: string;
+  pdf?: string;
+  type?: string;
+};
 type Route = Answer | ((body: any) => Answer);
 let folder: string;
 let calls: { route: string; body: any }[];
@@ -72,7 +78,7 @@ function serve(routes: Record<string, Route>) {
     const headers = { "x-drts-candidate-sha": sha };
     if (answer.pdf !== undefined)
       return new Response(answer.pdf, {
-        headers: { ...headers, "content-type": "application/pdf" },
+        headers: { ...headers, "content-type": answer.type ?? "application/pdf" },
       });
     return Response.json(
       answer.code
@@ -146,14 +152,21 @@ describe("invoice selection", () => {
     const items = [
       invoice("draft", { status: "draft" }),
       invoice("off", {
-        availableActions: [{ action: "download_artifact", enabled: false }],
+        availableActions: [
+          { action: "download_artifact", enabled: false },
+          { action: "send_mail", enabled: true },
+        ],
       }),
       invoice("no-actions", { availableActions: undefined }),
       invoice("gone"),
       invoice("altered"),
       invoice("other-link", {
         artifactUrl: "/downloads/tenant-invoice/good?sig=FAKE",
+        artifactDownloadMetadata: { manifestHash: hash("%PDF-good") },
       }),
+      invoice("no-link", { artifactUrl: null }),
+      invoice("web-page"),
+      invoice("empty", { artifactDownloadMetadata: { manifestHash: hash("") } }),
       invoice("no-hash", { artifactDownloadMetadata: null }),
       invoice("good"),
       invoice("later"),
@@ -161,6 +174,11 @@ describe("invoice selection", () => {
     serve({
       "GET tenant/invoices": { data: { items } },
       "GET downloads/tenant-invoice/altered": { pdf: "%PDF-something-else" },
+      "GET downloads/tenant-invoice/web-page": {
+        pdf: "%PDF-web-page",
+        type: "text/html",
+      },
+      "GET downloads/tenant-invoice/empty": { pdf: "" },
       ...pdf("draft"),
       ...pdf("off"),
       ...pdf("no-hash"),
@@ -222,12 +240,18 @@ describe("invoice selection", () => {
     [{ status: 403, code: "VALIDATION_ERROR" }, "generate_failed", 1],
     [{ status: 400, code: "PERIOD_NOT_CLOSED" }, "generate_failed", 1],
     [{ status: 201, data: invoice("broken") }, "not_downloadable", 12],
+    [
+      { status: 201, data: invoice("foreign", { tenantId: OTHER }) },
+      "not_downloadable",
+      12,
+    ],
   ])(
     "does not call another failure missing trips: %j",
     async (answer, code, tries) => {
       serve({
         "GET tenant/invoices": { data: { items: [] } },
         [GENERATE]: answer,
+        ...pdf("foreign"),
       });
       await fails(
         selectInvoice(api, "primary", NOW),
@@ -249,6 +273,8 @@ describe("invoice selection", () => {
       serve({ "GET tenant/invoices": { data } });
       await fails(listTenantInvoiceIds(api), `primary_invoice_${code}`);
     }
+    serve({ "GET tenant/invoices": { status: 500, data: { items: [] } } });
+    await fails(listTenantInvoiceIds(api), "primary_invoice_list_unavailable");
     serve({
       "GET tenant/invoices": { data: { items: [] } },
       [GENERATE]: { status: 201, data: invoice("unlisted") },
@@ -420,8 +446,12 @@ describe("billing profile", () => {
           : { status: 201, data: shown };
       },
     });
-    await restoreBillingProfile(api, path(), wait);
+    const waits: number[] = [];
+    await restoreBillingProfile(api, path(), async (ms) => {
+      waits.push(ms);
+    });
     expect(sentTo(UPDATE)).toHaveLength(2);
+    expect(waits).toEqual([2_000]);
   });
 });
 
