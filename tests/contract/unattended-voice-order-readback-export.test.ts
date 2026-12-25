@@ -338,6 +338,11 @@ describe("unattended-voice-order-readback-export contract", () => {
     expect(source).toContain("assignmentVersion");
     expect(source).toContain("voice.confirmation");
     expect(source).toContain("voice.command_receipt");
+    expect(source).toContain("voice.booking_audit_intent");
+    expect(source).toContain("voice.passenger_proof");
+    expect(source).toContain("target_resource_ref");
+    expect(source).toContain("record.commandId");
+    expect(source).toContain("record.bookingActor.voiceSessionId");
     expect(source).toContain("voice.work_item");
     expect(source).toContain(
       "Prior Persistence Gaps — Verified Resolution (v2 Contract)",

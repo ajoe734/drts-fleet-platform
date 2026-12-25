@@ -29,6 +29,7 @@
  *   - `voice.call_resource_link` (V0147)
  *   - `voice.confirmation` (V0086, V0147)
  *   - `voice.command_receipt` (V0086)
+ *   - `voice.booking_audit_intent` (V0092)
  *   - `voice.work_item` (V0086)
  *
  * Legacy canonical V0006 tables (`ops.orders`, `ops.dispatch_jobs`,
@@ -54,8 +55,44 @@
  *   window.end                 <- --window-end CLI flag (validated >= report.finished_at, <= now)
  *   covered_resource_scope_ids <- signed isolation manifest.allowed_resource_scope_ids
  *
- * `scope_orders[]` (all rows in `covered_resource_scope_ids` within `[window.start, window.end]`,
- * including rows with `call_id IS NULL`, plus any row linked to a registered call):
+ * `scope_orders[]` inclusion rule:
+ *   All rows in `covered_resource_scope_ids` within `[window.start, window.end]`
+ *   (including rows with `call_id IS NULL`, plus any in-window row with missing,
+ *   blank, or non-string `resourceScopeId` so we fail closed), PLUS any row
+ *   linked to a registered call via ANY persisted order-to-call link (out-of-window
+ *   handling preserved unchanged):
+ *     - Order-side links (`ops.phase1_owned_orders`): `call_id`, `voice_intent_id`,
+ *       `customer_confirmation_id`, `record.voiceSessionId`,
+ *       `record.bookingActor.voiceSessionId`, and `record.commandId` (mapped back
+ *       to its call via `voice.command_receipt.command_id`). JSON fields are
+ *       compared strictly as text with empty string treated as absent (never cast
+ *       to `uuid`), so malformed/empty JSON values never abort export.
+ *     - Cross-table links: `voice.command_receipt.order_id`,
+ *       `voice.intent.bound_order_id`, `voice.intent.target_resource_ref`
+ *       (`target_resource_type = 'order'`, or any non-empty ref matching an actual
+ *       `ops.phase1_owned_orders.order_id`), `voice.call_resource_link`
+ *       (`resource_type = 'order'`), `crm.phase1_call_sessions.linked_order_id`,
+ *       and `voice.booking_audit_intent.order_id`.
+ *
+ * Explicit link inclusion/exclusion decisions:
+ *   - `voice.booking_audit_intent.order_id` — INCLUDED: append-only audit intent
+ *     (V0092) written in the same booking commit transaction by both production
+ *     writers (`recordBookingAuditAndEnqueueFollowUp` in
+ *     `apps/api/src/modules/voice-booking/voice-command-runner.service.ts:211-232`)
+ *     with FKs to `voice.command_receipt(command_id)` and
+ *     `ops.phase1_owned_orders(order_id)`. Ensures an order committed by a
+ *     registered call's command is captured even if `voice.command_receipt.order_id`
+ *     or order-side `call_id` is absent/corrupted.
+ *   - `voice.passenger_proof.order_id` — EXCLUDED: (1) unused in runtime
+ *     production code (0 readers/writers in `apps/api/src/`; V0147 superseded
+ *     identity verification with `voice.identity_grant`), and (2) semantically
+ *     records a short-lived caller verification/read-access proof (`method`,
+ *     `verified_contact_ref`, `allowed_actions`, `order_scope`) rather than
+ *     booking creation or order ownership; pulling access-proof rows into
+ *     `scope_orders` / `call.orderIds` would conflate read-access verification
+ *     with order creation/mutation and risk pulling unrelated pre-window orders.
+ *
+ * `scope_orders[]` columns:
  *   orderId                    <- ops.phase1_owned_orders.order_id
  *   callId                     <- ops.phase1_owned_orders.call_id (generated from record->>'callId')
  *   voiceSessionId             <- direct ownership precedence (including unregistered calls):
@@ -64,7 +101,10 @@
  *                                 voice.intent.voice_session_id (by voice_intent_id or bound_order_id),
  *                                 voice.session.voice_session_id (by call_id),
  *                                 crm.phase1_call_sessions.voice_session_id (by call_id),
- *                                 voice.call_resource_link.voice_session_id (by order_id + call_id, or unique by order_id)
+ *                                 voice.call_resource_link.voice_session_id (by order_id + call_id),
+ *                                 voice.confirmation.voice_session_id (by customer_confirmation_id),
+ *                                 voice.command_receipt / work_item session (by record.commandId),
+ *                                 or unique session across orderSessionIds (by order_id)
  *   voiceIntentId              <- ops.phase1_owned_orders.voice_intent_id (generated from record->>'voiceIntentId')
  *   customerConfirmationId     <- ops.phase1_owned_orders.customer_confirmation_id (generated from record->>'customerConfirmationId')
  *   resourceScopeId            <- COALESCE(record->>'resourceScopeId', record->'bookingQualification'->>'resourceScopeId')
@@ -87,8 +127,12 @@
  *   scenario_id                <- signed source registry.batches[].calls[].scenario_id
  *   input_audio_sha256         <- signed source registry.batches[].calls[].input_audio_sha256
  *   voiceSessionId             <- voice.session.voice_session_id (by call_id) or crm.phase1_call_sessions.voice_session_id
- *   orderIds                   <- sorted distinct order_ids associated via ops.phase1_owned_orders.call_id,
- *                                 voice.intent.bound_order_id, voice.command_receipt.order_id,
+ *   orderIds                   <- sorted distinct order_ids associated via all included links:
+ *                                 ops.phase1_owned_orders.{call_id,voice_intent_id,customer_confirmation_id,
+ *                                 record.voiceSessionId,record.bookingActor.voiceSessionId,record.commandId},
+ *                                 voice.intent.{bound_order_id,target_resource_ref},
+ *                                 voice.command_receipt.order_id,
+ *                                 voice.booking_audit_intent.order_id,
  *                                 voice.call_resource_link (resource_type='order'),
  *                                 crm.phase1_call_sessions.linked_order_id (no deduplication of distinct orders)
  *
@@ -985,18 +1029,21 @@ export async function exportReadbackFromDatabase(
       callBySessionId.set(row.voice_session_id, row.call_id);
     }
 
+    const initialSessionIds = [...new Set(sessionByCallId.values())];
     const crmSessionsRes = await client.query(
       `SELECT call_id, voice_session_id, linked_order_id
          FROM crm.phase1_call_sessions
         WHERE call_id = ANY($1::varchar[])
+           OR voice_session_id = ANY($2::uuid[])
         ORDER BY call_id ASC`,
-      [callIds],
+      [callIds, initialSessionIds],
     );
     const crmSessionIdByCallId = new Map();
     const orderIdsByCallId = new Map();
     const orderSessionIds = new Map();
     for (const row of crmSessionsRes.rows) {
-      if (row.voice_session_id) {
+      const isRegisteredCall = inputs.callScenarioMap.has(row.call_id);
+      if (isRegisteredCall && row.voice_session_id) {
         const vs = sessionByCallId.get(row.call_id);
         if (vs && vs !== row.voice_session_id) {
           throw new ExportRefusal("inconsistent_db_linkage");
@@ -1008,13 +1055,18 @@ export async function exportReadbackFromDatabase(
         }
       }
       if (row.linked_order_id) {
-        addToSetMap(orderIdsByCallId, row.call_id, row.linked_order_id);
-        if (row.voice_session_id) {
-          addToSetMap(
-            orderSessionIds,
-            row.linked_order_id,
-            row.voice_session_id,
-          );
+        const registeredCallId = isRegisteredCall
+          ? row.call_id
+          : row.voice_session_id
+            ? callBySessionId.get(row.voice_session_id)
+            : undefined;
+        if (registeredCallId) {
+          addToSetMap(orderIdsByCallId, registeredCallId, row.linked_order_id);
+          const sid =
+            row.voice_session_id ?? sessionByCallId.get(registeredCallId);
+          if (sid) {
+            addToSetMap(orderSessionIds, row.linked_order_id, sid);
+          }
         }
       }
     }
@@ -1025,7 +1077,8 @@ export async function exportReadbackFromDatabase(
     const intentsRes =
       sessionIds.length > 0
         ? await client.query(
-            `SELECT intent_id, voice_session_id, bound_order_id
+            `SELECT intent_id, voice_session_id, bound_order_id,
+                    target_resource_type, target_resource_ref
                FROM voice.intent
               WHERE voice_session_id = ANY($1::uuid[])
               ORDER BY created_at ASC, intent_id ASC`,
@@ -1033,19 +1086,46 @@ export async function exportReadbackFromDatabase(
           )
         : { rows: [] };
     const intentSessionMap = new Map();
+    const registeredCallByIntentId = new Map();
+    const candidateTargetRefLinks = new Map();
     for (const row of intentsRes.rows) {
       intentSessionMap.set(row.intent_id, row.voice_session_id);
+      const callId = callBySessionId.get(row.voice_session_id);
+      if (callId) {
+        registeredCallByIntentId.set(row.intent_id, callId);
+      }
       if (row.bound_order_id) {
-        const callId = callBySessionId.get(row.voice_session_id);
         if (callId) {
           addToSetMap(orderIdsByCallId, callId, row.bound_order_id);
         }
         addToSetMap(orderSessionIds, row.bound_order_id, row.voice_session_id);
       }
+      if (
+        typeof row.target_resource_ref === "string" &&
+        row.target_resource_ref !== ""
+      ) {
+        if (row.target_resource_type === "order") {
+          if (callId) {
+            addToSetMap(orderIdsByCallId, callId, row.target_resource_ref);
+          }
+          addToSetMap(
+            orderSessionIds,
+            row.target_resource_ref,
+            row.voice_session_id,
+          );
+        } else {
+          let list = candidateTargetRefLinks.get(row.target_resource_ref);
+          if (!list) {
+            list = [];
+            candidateTargetRefLinks.set(row.target_resource_ref, list);
+          }
+          list.push({ callId, voiceSessionId: row.voice_session_id });
+        }
+      }
     }
 
     const linksRes = await client.query(
-      `SELECT voice_session_id, call_id, resource_ref
+      `SELECT voice_session_id, call_id, intent_id, resource_ref
          FROM voice.call_resource_link
         WHERE resource_type = 'order'
           AND (call_id = ANY($1::varchar[]) OR voice_session_id = ANY($2::uuid[]))
@@ -1053,17 +1133,26 @@ export async function exportReadbackFromDatabase(
       [callIds, sessionIds],
     );
     for (const row of linksRes.rows) {
-      const mappedCall =
-        row.call_id || callBySessionId.get(row.voice_session_id);
-      if (mappedCall) {
+      const mappedCall = inputs.callScenarioMap.has(row.call_id)
+        ? row.call_id
+        : callBySessionId.get(row.voice_session_id);
+      if (mappedCall && row.resource_ref) {
         addToSetMap(orderIdsByCallId, mappedCall, row.resource_ref);
       }
-      if (row.voice_session_id) {
+      if (row.voice_session_id && row.resource_ref) {
         addToSetMap(orderSessionIds, row.resource_ref, row.voice_session_id);
+      }
+      if (
+        mappedCall &&
+        row.intent_id &&
+        !registeredCallByIntentId.has(row.intent_id)
+      ) {
+        registeredCallByIntentId.set(row.intent_id, mappedCall);
       }
     }
 
-    // 4. Load voice.confirmation, voice.command_receipt, voice.work_item (request_dispatch).
+    // 4. Load voice.confirmation, voice.command_receipt, voice.work_item (request_dispatch),
+    //    and voice.booking_audit_intent.
     const confirmationsRes =
       sessionIds.length > 0
         ? await client.query(
@@ -1077,9 +1166,22 @@ export async function exportReadbackFromDatabase(
           )
         : { rows: [] };
     const confirmationsByCallId = new Map();
+    const registeredCallByConfirmationId = new Map();
+    const confirmationSessionMap = new Map();
+    const commandCallById = new Map();
+    const commandSessionById = new Map();
     for (const row of confirmationsRes.rows) {
       const callId = callBySessionId.get(row.voice_session_id);
       if (!callId) continue;
+      registeredCallByConfirmationId.set(row.confirmation_id, callId);
+      confirmationSessionMap.set(row.confirmation_id, row.voice_session_id);
+      if (row.intent_id && !registeredCallByIntentId.has(row.intent_id)) {
+        registeredCallByIntentId.set(row.intent_id, callId);
+      }
+      if (row.consumed_command_id) {
+        commandCallById.set(row.consumed_command_id, callId);
+        commandSessionById.set(row.consumed_command_id, row.voice_session_id);
+      }
       let list = confirmationsByCallId.get(callId);
       if (!list) {
         list = [];
@@ -1098,28 +1200,36 @@ export async function exportReadbackFromDatabase(
       });
     }
 
-    const intentIds = [...intentSessionMap.keys()];
+    const intentIds = [...registeredCallByIntentId.keys()];
+    const consumedCommandIds = [...commandCallById.keys()];
     const receiptsRes = await client.query(
       `SELECT command_id, brand_id, call_id, intent_id, action, payload_hash,
               status, order_id, result_version, updated_at
          FROM voice.command_receipt
         WHERE call_id = ANY($1::varchar[])
            OR intent_id = ANY($2::uuid[])
+           OR command_id = ANY($3::uuid[])
         ORDER BY created_at ASC, command_id ASC`,
-      [callIds, intentIds],
+      [callIds, intentIds, consumedCommandIds],
     );
     const receiptsByCallId = new Map();
-    const receiptCommandIds = [];
     for (const row of receiptsRes.rows) {
       const callId = inputs.callScenarioMap.has(row.call_id)
         ? row.call_id
-        : callBySessionId.get(intentSessionMap.get(row.intent_id));
+        : (registeredCallByIntentId.get(row.intent_id) ??
+          commandCallById.get(row.command_id));
       if (!callId) continue;
-      receiptCommandIds.push(row.command_id);
+      const sid =
+        intentSessionMap.get(row.intent_id) ?? sessionByCallId.get(callId);
+      commandCallById.set(row.command_id, callId);
+      if (sid) {
+        commandSessionById.set(row.command_id, sid);
+      }
+      if (row.intent_id && !registeredCallByIntentId.has(row.intent_id)) {
+        registeredCallByIntentId.set(row.intent_id, callId);
+      }
       if (row.order_id) {
         addToSetMap(orderIdsByCallId, callId, row.order_id);
-        const sid =
-          intentSessionMap.get(row.intent_id) ?? sessionByCallId.get(callId);
         if (sid) addToSetMap(orderSessionIds, row.order_id, sid);
       }
       let list = receiptsByCallId.get(callId);
@@ -1142,7 +1252,7 @@ export async function exportReadbackFromDatabase(
     }
 
     const workItemsRes =
-      sessionIds.length > 0 || receiptCommandIds.length > 0
+      sessionIds.length > 0 || commandCallById.size > 0
         ? await client.query(
             `SELECT work_id, command_id, voice_session_id, work_type,
                     dedupe_key, payload_ref, status
@@ -1153,13 +1263,9 @@ export async function exportReadbackFromDatabase(
                   OR command_id = ANY($2::uuid[])
                 )
               ORDER BY created_at ASC, work_id ASC`,
-            [sessionIds, receiptCommandIds],
+            [sessionIds, [...commandCallById.keys()]],
           )
         : { rows: [] };
-    const receiptCallByCommandId = new Map();
-    for (const [callId, list] of receiptsByCallId.entries()) {
-      for (const r of list) receiptCallByCommandId.set(r.commandId, callId);
-    }
     const workItemsByCallId = new Map();
     for (const row of workItemsRes.rows) {
       if (row.command_id === null || row.command_id === undefined) {
@@ -1170,8 +1276,13 @@ export async function exportReadbackFromDatabase(
       }
       const callId =
         callBySessionId.get(row.voice_session_id) ??
-        receiptCallByCommandId.get(row.command_id);
+        commandCallById.get(row.command_id);
       if (!callId) continue;
+      if (!commandCallById.has(row.command_id)) {
+        commandCallById.set(row.command_id, callId);
+        const sid = row.voice_session_id ?? sessionByCallId.get(callId);
+        if (sid) commandSessionById.set(row.command_id, sid);
+      }
       let list = workItemsByCallId.get(callId);
       if (!list) {
         list = [];
@@ -1188,14 +1299,44 @@ export async function exportReadbackFromDatabase(
       });
     }
 
+    // 4d. Load voice.booking_audit_intent (V0092) for registered command_ids.
+    const registeredCommandIds = [...commandCallById.keys()];
+    if (registeredCommandIds.length > 0) {
+      const auditIntentsRes = await client.query(
+        `SELECT command_id, order_id
+           FROM voice.booking_audit_intent
+          WHERE command_id = ANY($1::uuid[])
+          ORDER BY created_at ASC, command_id ASC`,
+        [registeredCommandIds],
+      );
+      for (const row of auditIntentsRes.rows) {
+        const callId = commandCallById.get(row.command_id);
+        if (callId && row.order_id) {
+          addToSetMap(orderIdsByCallId, callId, row.order_id);
+          const sid =
+            commandSessionById.get(row.command_id) ??
+            sessionByCallId.get(callId);
+          if (sid) addToSetMap(orderSessionIds, row.order_id, sid);
+        }
+      }
+    }
+
     // 5. Load ops.phase1_owned_orders:
     //    - ALL orders in covered_resource_scope_ids created within [window.start, window.end]
     //      (including orders with call_id IS NULL),
     //    - ALL in-window orders missing or having invalid/blank resourceScopeId (so we fail closed
     //      instead of silently treating them as out of scope), PLUS
-    //    - ALL orders linked to registered calls (even if outside covered scopes or duplicated).
+    //    - ALL orders linked to registered calls via ANY persisted link (even if outside covered
+    //      scopes or duplicated). JSON fields are compared as text with empty string treated as absent.
     const preAssociatedOrderIds = [
       ...new Set([...orderIdsByCallId.values()].flatMap((set) => [...set])),
+    ];
+    const candidateOrderIds = [
+      ...new Set([...preAssociatedOrderIds, ...candidateTargetRefLinks.keys()]),
+    ];
+    const registeredIntentIds = [...registeredCallByIntentId.keys()];
+    const registeredConfirmationIds = [
+      ...registeredCallByConfirmationId.keys(),
     ];
     const ordersRes = await client.query(
       `SELECT o.order_id, o.status, o.call_id, o.voice_intent_id,
@@ -1228,13 +1369,35 @@ export async function exportReadbackFromDatabase(
         )
         OR o.call_id = ANY($4::varchar[])
         OR o.order_id = ANY($5::varchar[])
+        OR o.voice_intent_id::text = ANY($6::text[])
+        OR o.customer_confirmation_id::text = ANY($7::text[])
+        OR (
+          jsonb_typeof(o.record) = 'object'
+          AND jsonb_typeof(o.record->'voiceSessionId') = 'string'
+          AND NULLIF(o.record->>'voiceSessionId', '') = ANY($8::text[])
+        )
+        OR (
+          jsonb_typeof(o.record) = 'object'
+          AND jsonb_typeof(o.record->'bookingActor') = 'object'
+          AND jsonb_typeof(o.record->'bookingActor'->'voiceSessionId') = 'string'
+          AND NULLIF(o.record->'bookingActor'->>'voiceSessionId', '') = ANY($8::text[])
+        )
+        OR (
+          jsonb_typeof(o.record) = 'object'
+          AND jsonb_typeof(o.record->'commandId') = 'string'
+          AND NULLIF(o.record->>'commandId', '') = ANY($9::text[])
+        )
         ORDER BY o.created_at ASC, o.order_id ASC`,
       [
         coveredScopes,
         inputs.windowStartIso,
         inputs.windowEndIso,
         callIds,
-        preAssociatedOrderIds,
+        candidateOrderIds,
+        registeredIntentIds,
+        registeredConfirmationIds,
+        sessionIds,
+        registeredCommandIds,
       ],
     );
 
@@ -1244,6 +1407,18 @@ export async function exportReadbackFromDatabase(
     const exportedOrderIds = [
       ...new Set(ordersRes.rows.map((r) => r.order_id)),
     ];
+    for (const orderId of exportedOrderIds) {
+      const targetLinks = candidateTargetRefLinks.get(orderId);
+      if (!targetLinks) continue;
+      for (const link of targetLinks) {
+        if (link.callId) {
+          addToSetMap(orderIdsByCallId, link.callId, orderId);
+        }
+        if (link.voiceSessionId) {
+          addToSetMap(orderSessionIds, orderId, link.voiceSessionId);
+        }
+      }
+    }
     const extraCallIds = [
       ...new Set(
         ordersRes.rows
@@ -1380,6 +1555,64 @@ export async function exportReadbackFromDatabase(
         !Array.isArray(record.bookingActor)
           ? nullablePersistedValue(record.bookingActor.voiceSessionId)
           : null;
+      const recordCommandId = nullablePersistedValue(record.commandId);
+
+      if (
+        row.voice_intent_id !== null &&
+        row.voice_intent_id !== undefined &&
+        registeredCallByIntentId.has(row.voice_intent_id)
+      ) {
+        addToSetMap(
+          orderIdsByCallId,
+          registeredCallByIntentId.get(row.voice_intent_id),
+          row.order_id,
+        );
+      }
+      if (
+        row.customer_confirmation_id !== null &&
+        row.customer_confirmation_id !== undefined &&
+        registeredCallByConfirmationId.has(row.customer_confirmation_id)
+      ) {
+        addToSetMap(
+          orderIdsByCallId,
+          registeredCallByConfirmationId.get(row.customer_confirmation_id),
+          row.order_id,
+        );
+      }
+      if (
+        typeof directSessionId === "string" &&
+        directSessionId !== "" &&
+        callBySessionId.has(directSessionId)
+      ) {
+        addToSetMap(
+          orderIdsByCallId,
+          callBySessionId.get(directSessionId),
+          row.order_id,
+        );
+      }
+      if (
+        typeof actorSessionId === "string" &&
+        actorSessionId !== "" &&
+        callBySessionId.has(actorSessionId)
+      ) {
+        addToSetMap(
+          orderIdsByCallId,
+          callBySessionId.get(actorSessionId),
+          row.order_id,
+        );
+      }
+      if (
+        typeof recordCommandId === "string" &&
+        recordCommandId !== "" &&
+        commandCallById.has(recordCommandId)
+      ) {
+        addToSetMap(
+          orderIdsByCallId,
+          commandCallById.get(recordCommandId),
+          row.order_id,
+        );
+      }
+
       if (directSessionId !== null) {
         voiceSessionId = directSessionId;
       } else if (actorSessionId !== null) {
@@ -1407,6 +1640,24 @@ export async function exportReadbackFromDatabase(
             voiceSessionId = [...callLinks][0];
           }
         }
+      }
+      if (
+        voiceSessionId === null &&
+        row.customer_confirmation_id !== null &&
+        row.customer_confirmation_id !== undefined &&
+        confirmationSessionMap.has(row.customer_confirmation_id)
+      ) {
+        voiceSessionId = confirmationSessionMap.get(
+          row.customer_confirmation_id,
+        );
+      }
+      if (
+        voiceSessionId === null &&
+        typeof recordCommandId === "string" &&
+        recordCommandId !== "" &&
+        commandSessionById.has(recordCommandId)
+      ) {
+        voiceSessionId = commandSessionById.get(recordCommandId);
       }
       if (voiceSessionId === null) {
         const linkedSessions = orderSessionIds.get(row.order_id);

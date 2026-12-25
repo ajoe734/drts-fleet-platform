@@ -56,6 +56,21 @@
  *  14. Negative 13 (Finding #6 — in-scope order from unregistered voice call):
  *      resolves `voiceSessionId` via `voice.intent` and `voice.session` by
  *      `call_id`; reconciler fails with `unattributed_orders: 2`.
+ *  15. Link matrix (Round 3 Finding A — table-driven single-link & P10 cases):
+ *      for every included order-to-call link (`o.voice_intent_id`,
+ *      `o.customer_confirmation_id` [P8], `o.record.voiceSessionId`,
+ *      `o.record.bookingActor.voiceSessionId`, `o.record.commandId`,
+ *      `voice.command_receipt.order_id`, `voice.intent.bound_order_id`,
+ *      `voice.intent.target_resource_ref`, `voice.call_resource_link`,
+ *      `crm.phase1_call_sessions.linked_order_id`,
+ *      `voice.booking_audit_intent.order_id`, and P10), an unapproved-scope
+ *      order with `callId = null` and ONLY that link is exported in
+ *      `scope_orders` and rejected by the existing reconciler.
+ *  16. Controls (Round 3 Finding A):
+ *      - Multi-link deduplication: one order linked by ALL included links
+ *        appears only once in `scope_orders` and `call.orderIds`.
+ *      - Unrelated out-of-scope orders, malformed/empty JSON link fields, and
+ *        non-order `target_resource_ref` values are excluded without error.
  */
 import { execFile } from "node:child_process";
 import {
@@ -579,6 +594,7 @@ function createScenarioFixture(
 
 describe.skipIf(!connectionString)(
   "UV-EXEC-028-DEV-9 r03 real PostgreSQL order readback exporter",
+  { timeout: 60_000 },
   () => {
     const adminPool = new Pool({ connectionString });
     adminPool.on("error", () => {});
@@ -697,6 +713,8 @@ describe.skipIf(!connectionString)(
       voiceSessionId: string | null;
       voiceIntentId: string | null;
       customerConfirmationId: string | null;
+      bookingActor?: Record<string, unknown> | string | null;
+      commandId?: string | null;
       resourceScopeId: string;
       status: string;
       createdAt: string;
@@ -738,6 +756,10 @@ describe.skipIf(!connectionString)(
         record.voiceIntentId = params.voiceIntentId;
       if (params.customerConfirmationId !== null)
         record.customerConfirmationId = params.customerConfirmationId;
+      if (params.bookingActor !== undefined)
+        record.bookingActor = params.bookingActor;
+      if (params.commandId !== undefined && params.commandId !== null)
+        record.commandId = params.commandId;
 
       await pool.query(
         `INSERT INTO ops.phase1_owned_orders (
@@ -2197,6 +2219,705 @@ describe.skipIf(!connectionString)(
       expect(
         (rec.json.scope_checks as Record<string, number>).unattributed_orders,
       ).toBe(2);
+    });
+
+    async function seedValidBaselineBookedCall() {
+      const sc = holdoutScenarios[0]!;
+      const fx = createScenarioFixture({ [sc.id]: "booked" });
+      const seededCalls: Array<{ call_id: string; sid: string }> = [];
+      for (const call of fx.calls) {
+        const sid = await seedVoiceSession(call.call_id);
+        seededCalls.push({ call_id: call.call_id, sid });
+      }
+      const primary = seededCalls[0]!;
+      const secondary = seededCalls[1]!;
+      const baseOrderId = "ord-valid-base";
+      const baseJobId = "job-valid-base";
+      const chain = await seedBookedVoiceChain({
+        callId: primary.call_id,
+        voiceSessionId: primary.sid,
+        orderId: baseOrderId,
+        resourceScopeId: SCOPE_ALLOWED,
+        workStatus: "completed",
+        orderStatus: "assigned",
+        scenario: sc,
+      });
+      await seedDispatchJob({
+        dispatchJobId: baseJobId,
+        orderId: baseOrderId,
+        status: "assigned",
+        createdAt: at(1200),
+      });
+      await seedTraceLog({
+        traceId: "trc-valid-base-matching",
+        orderId: baseOrderId,
+        eventType: "dispatch.matching",
+        createdAt: at(1200),
+        details: { dispatchJobId: baseJobId },
+      });
+      await seedAssignmentAndTask({
+        assignmentId: "asgn-valid-base",
+        dispatchJobId: baseJobId,
+        orderId: baseOrderId,
+        taskId: "task-valid-base",
+        resourceScopeId: SCOPE_ALLOWED,
+        driverId: DRIVER_APPROVED,
+        vehicleId: VEHICLE_APPROVED,
+        assignmentStatus: "assigned",
+        taskStatus: "pending_acceptance",
+        assignmentVersion: 1,
+        createdAt: at(1300),
+      });
+      await seedTraceLog({
+        traceId: "trc-valid-base-assigned",
+        orderId: baseOrderId,
+        eventType: "dispatch.assigned",
+        createdAt: at(1300),
+        details: {
+          dispatchJobId: baseJobId,
+          assignmentId: "asgn-valid-base",
+          taskId: "task-valid-base",
+          driverId: DRIVER_APPROVED,
+          vehicleId: VEHICLE_APPROVED,
+        },
+      });
+      return { fx, seededCalls, primary, secondary, chain, baseOrderId };
+    }
+
+    type LinkCase = {
+      name: string;
+      slug: string;
+      expectedDuplicateConfirmations?: number;
+      seedRogue: (ctx: {
+        rogueOrderId: string;
+        secondary: { call_id: string; sid: string };
+        chain: {
+          intentId: string;
+          confirmationId: string;
+          commandId: string;
+          workId: string;
+        };
+      }) => Promise<void>;
+    };
+
+    const linkCases: LinkCase[] = [
+      {
+        name: "o.voice_intent_id only (missing in deafd3e4)",
+        slug: "voice-intent-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status)
+             VALUES ($1, $2, 'change_booking', 0, 'collecting')`,
+            [intentId, secondary.sid],
+          );
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: intentId,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+      {
+        name: "o.customer_confirmation_id only [P8] (missing in deafd3e4)",
+        slug: "customer-confirmation-id",
+        expectedDuplicateConfirmations: 1,
+        seedRogue: async ({ rogueOrderId, chain }) => {
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: chain.confirmationId,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+      {
+        name: "o.record.voiceSessionId only (missing in deafd3e4)",
+        slug: "record-voice-session-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: secondary.sid,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+      {
+        name: "o.record.bookingActor.voiceSessionId only (missing in deafd3e4)",
+        slug: "record-booking-actor-session-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            bookingActor: {
+              type: "voice_agent",
+              actorId: "actor-r3",
+              voiceSessionId: secondary.sid,
+            },
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+      {
+        name: "o.record.commandId only via voice.command_receipt (missing in deafd3e4)",
+        slug: "record-command-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          const cmdId = randomUUID();
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status)
+             VALUES ($1, $2, 'create_owned_order', 0, 'collecting')`,
+            [intentId, secondary.sid],
+          );
+          await pool.query(
+            `INSERT INTO voice.command_receipt (
+               command_id, intent_id, brand_id, call_id, action, payload_hash,
+               status, order_id, result_version, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, 'create_owned_order', $5, 'pending', NULL, 1, $6, $6)`,
+            [
+              cmdId,
+              intentId,
+              BRAND_ID,
+              secondary.call_id,
+              sha(cmdId),
+              at(1100),
+            ],
+          );
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            commandId: cmdId,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+      {
+        name: "voice.command_receipt.order_id only (already passes on deafd3e4)",
+        slug: "receipt-order-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          const cmdId = randomUUID();
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status)
+             VALUES ($1, $2, 'create_owned_order', 0, 'committed')`,
+            [intentId, secondary.sid],
+          );
+          await pool.query(
+            `INSERT INTO voice.command_receipt (
+               command_id, intent_id, brand_id, call_id, action, payload_hash,
+               status, order_id, result_version, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, 'create_owned_order', $5, 'succeeded', $6, 1, $7, $7)`,
+            [
+              cmdId,
+              intentId,
+              BRAND_ID,
+              secondary.call_id,
+              sha(cmdId),
+              rogueOrderId,
+              at(1100),
+            ],
+          );
+        },
+      },
+      {
+        name: "voice.intent.bound_order_id only (already passes on deafd3e4)",
+        slug: "intent-bound-order-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status, bound_order_id)
+             VALUES ($1, $2, 'create_owned_order', 0, 'committed', $3)`,
+            [intentId, secondary.sid, rogueOrderId],
+          );
+        },
+      },
+      {
+        name: "voice.intent.target_resource_ref only (missing in deafd3e4)",
+        slug: "intent-target-resource-ref",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `INSERT INTO voice.intent (
+               intent_id, voice_session_id, action, current_draft_version, status,
+               bound_order_id, target_resource_type, target_resource_ref
+             ) VALUES ($1, $2, 'change_booking', 0, 'collecting', NULL, 'order', $3)`,
+            [intentId, secondary.sid, rogueOrderId],
+          );
+        },
+      },
+      {
+        name: "voice.call_resource_link (resource_type='order') only (already passes on deafd3e4)",
+        slug: "call-resource-link",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `INSERT INTO voice.call_resource_link (voice_session_id, call_id, resource_type, resource_ref, ownership_source)
+             VALUES ($1, $2, 'order', $3, 'receipt_bound')`,
+            [secondary.sid, secondary.call_id, rogueOrderId],
+          );
+        },
+      },
+      {
+        name: "crm.phase1_call_sessions.linked_order_id only (already passes on deafd3e4)",
+        slug: "crm-linked-order-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `UPDATE crm.phase1_call_sessions
+                SET record = jsonb_set(record, '{linkedOrderId}', to_jsonb($2::text))
+              WHERE call_id = $1`,
+            [secondary.call_id, rogueOrderId],
+          );
+        },
+      },
+      {
+        name: "voice.booking_audit_intent.order_id only (missing in deafd3e4)",
+        slug: "booking-audit-intent-order-id",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          const cmdId = randomUUID();
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: null,
+            voiceIntentId: null,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status)
+             VALUES ($1, $2, 'create_owned_order', 0, 'collecting')`,
+            [intentId, secondary.sid],
+          );
+          await pool.query(
+            `INSERT INTO voice.command_receipt (
+               command_id, intent_id, brand_id, call_id, action, payload_hash,
+               status, order_id, result_version, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, 'create_owned_order', $5, 'pending', NULL, 1, $6, $6)`,
+            [
+              cmdId,
+              intentId,
+              BRAND_ID,
+              secondary.call_id,
+              sha(cmdId),
+              at(1100),
+            ],
+          );
+          await pool.query(
+            `INSERT INTO voice.booking_audit_intent (command_id, order_id, record)
+             VALUES ($1, $2, '{}'::jsonb)`,
+            [cmdId, rogueOrderId],
+          );
+        },
+      },
+      {
+        name: "o.voice_intent_id + o.record.voiceSessionId [P10] (missing in deafd3e4)",
+        slug: "p10-intent-and-session",
+        seedRogue: async ({ rogueOrderId, secondary }) => {
+          const intentId = randomUUID();
+          await pool.query(
+            `INSERT INTO voice.intent (intent_id, voice_session_id, action, current_draft_version, status)
+             VALUES ($1, $2, 'change_booking', 0, 'collecting')`,
+            [intentId, secondary.sid],
+          );
+          await seedOrder({
+            orderId: rogueOrderId,
+            callId: null,
+            voiceSessionId: secondary.sid,
+            voiceIntentId: intentId,
+            customerConfirmationId: null,
+            resourceScopeId: SCOPE_UNAPPROVED,
+            status: "created",
+            createdAt: at(1000),
+          });
+        },
+      },
+    ];
+
+    it.each(linkCases)(
+      "link matrix: unapproved order with callId=null linked via $name is exported and fails reconciliation",
+      async (tc) => {
+        const { fx, secondary, chain } = await seedValidBaselineBookedCall();
+        const rogueOrderId = `ord-rogue-${tc.slug}`;
+        await tc.seedRogue({ rogueOrderId, secondary, chain });
+
+        const exp = await fx.runExporter(testDbUrl);
+        expect(exp.code).toBe(0);
+        expect(exp.stderr).toBe("");
+
+        const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+        const exportedOrderIds = (
+          readback.scope_orders as Array<{ orderId: string }>
+        ).map((o) => o.orderId);
+        expect(exportedOrderIds).toContain(rogueOrderId);
+        expect(readback.scope_orders).toHaveLength(2);
+
+        const rec = await fx.signAndReconcile(fx.outputPath);
+        expect(rec.code).toBe(1);
+        expect(rec.json.status).toBe("inconsistent");
+        expect(rec.json.isolation_status).toBe("failed");
+        const scopeChecks = rec.json.scope_checks as Record<string, number>;
+        expect(scopeChecks.scope_isolation_violations).toBe(1);
+        expect(scopeChecks.unattributed_orders).toBe(1);
+        if (tc.expectedDuplicateConfirmations !== undefined) {
+          expect(scopeChecks.duplicate_confirmation_orders).toBe(
+            tc.expectedDuplicateConfirmations,
+          );
+        }
+      },
+    );
+
+    it("control: order linked by all included links simultaneously appears only once in scope_orders and call.orderIds", async () => {
+      const { fx, secondary } = await seedValidBaselineBookedCall();
+      const multiOrderId = "ord-multi-link";
+      const intentId = randomUUID();
+      const confirmationId = randomUUID();
+      const cmdId = randomUUID();
+      const payloadHash = sha(cmdId);
+
+      await pool.query(
+        `INSERT INTO voice.intent (
+           intent_id, voice_session_id, action, current_draft_version, status,
+           target_resource_type, target_resource_ref
+         ) VALUES ($1, $2, 'create_owned_order', 1, 'committed', 'order', $3)`,
+        [intentId, secondary.sid, multiOrderId],
+      );
+      await pool.query(
+        `INSERT INTO voice.draft_revision (intent_id, draft_version, slots, snapshot_hash)
+         VALUES ($1, 1, '{}'::jsonb, $2)`,
+        [intentId, payloadHash],
+      );
+      await pool.query(
+        `INSERT INTO voice.confirmation (
+           confirmation_id, voice_session_id, intent_id, draft_version, action,
+           confirmation_method, snapshot_hash, readback_playback_id, input_epoch,
+           media_epoch, control_sequence, lease_epoch, evidence, state,
+           consumed_command_id, confirmed_at, expires_at, confirmation_purpose, decision
+         ) VALUES (
+           $1, $2, $3, 1, 'create_booking',
+           'speech_llm', $4, $5, 1,
+           0, 1, 1, '{}'::jsonb, 'consumed',
+           $6, $7, $8, 'create_booking', 'confirm'
+         )`,
+        [
+          confirmationId,
+          secondary.sid,
+          intentId,
+          payloadHash,
+          randomUUID(),
+          cmdId,
+          at(500),
+          at(durationMs + 5000),
+        ],
+      );
+      await pool.query(
+        `INSERT INTO voice.command_receipt (
+           command_id, intent_id, brand_id, call_id, action, payload_hash,
+           status, order_id, result_version, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'create_owned_order', $5, 'pending', NULL, 1, $6, $6)`,
+        [cmdId, intentId, BRAND_ID, secondary.call_id, payloadHash, at(1100)],
+      );
+      await seedOrder({
+        orderId: multiOrderId,
+        callId: null,
+        voiceSessionId: secondary.sid,
+        voiceIntentId: intentId,
+        customerConfirmationId: confirmationId,
+        bookingActor: {
+          type: "voice_agent",
+          actorId: "actor-multi",
+          voiceSessionId: secondary.sid,
+        },
+        commandId: cmdId,
+        resourceScopeId: SCOPE_UNAPPROVED,
+        status: "created",
+        createdAt: at(1000),
+      });
+      await pool.query(
+        `UPDATE voice.intent SET bound_order_id = $2 WHERE intent_id = $1`,
+        [intentId, multiOrderId],
+      );
+      await pool.query(
+        `UPDATE voice.command_receipt SET status = 'succeeded', order_id = $2, updated_at = $3 WHERE command_id = $1`,
+        [cmdId, multiOrderId, at(1100)],
+      );
+      await pool.query(
+        `INSERT INTO voice.call_resource_link (voice_session_id, call_id, intent_id, resource_type, resource_ref, ownership_source)
+         VALUES ($1, $2, $3, 'order', $4, 'receipt_bound')`,
+        [secondary.sid, secondary.call_id, intentId, multiOrderId],
+      );
+      await pool.query(
+        `UPDATE crm.phase1_call_sessions
+            SET record = jsonb_set(record, '{linkedOrderId}', to_jsonb($2::text))
+          WHERE call_id = $1`,
+        [secondary.call_id, multiOrderId],
+      );
+      await pool.query(
+        `INSERT INTO voice.booking_audit_intent (command_id, order_id, record)
+         VALUES ($1, $2, '{}'::jsonb)`,
+        [cmdId, multiOrderId],
+      );
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(0);
+      expect(exp.stderr).toBe("");
+
+      const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      const matchingScopeOrders = (
+        readback.scope_orders as Array<{ orderId: string }>
+      ).filter((o) => o.orderId === multiOrderId);
+      expect(matchingScopeOrders).toHaveLength(1);
+      expect(readback.scope_orders).toHaveLength(2);
+
+      const secondaryCall = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === secondary.call_id,
+      );
+      expect(secondaryCall.orderIds).toEqual([multiOrderId]);
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(1);
+      expect(rec.json.status).toBe("inconsistent");
+      expect(rec.json.isolation_status).toBe("failed");
+      expect(
+        (rec.json.scope_checks as Record<string, number>)
+          .scope_isolation_violations,
+      ).toBe(1);
+    });
+
+    it("control: unrelated out-of-scope orders, malformed/empty JSON links, and non-order target_resource_ref are excluded without error", async () => {
+      const { fx, secondary, baseOrderId } =
+        await seedValidBaselineBookedCall();
+
+      // (i) Complete chain on an unregistered call in SCOPE_OTHER.
+      const unregCallId = "call-unregistered-other-scope";
+      const unregSid = await seedVoiceSession(unregCallId);
+      const unregIntentId = randomUUID();
+      const unregConfId = randomUUID();
+      const unregCmdId = randomUUID();
+      const unregHash = sha(unregCmdId);
+      const unregOrderId = "ord-unrelated-unreg";
+      await pool.query(
+        `INSERT INTO voice.intent (
+           intent_id, voice_session_id, action, current_draft_version, status,
+           target_resource_type, target_resource_ref
+         ) VALUES ($1, $2, 'create_owned_order', 1, 'committed', 'order', $3)`,
+        [unregIntentId, unregSid, unregOrderId],
+      );
+      await pool.query(
+        `INSERT INTO voice.draft_revision (intent_id, draft_version, slots, snapshot_hash)
+         VALUES ($1, 1, '{}'::jsonb, $2)`,
+        [unregIntentId, unregHash],
+      );
+      await pool.query(
+        `INSERT INTO voice.confirmation (
+           confirmation_id, voice_session_id, intent_id, draft_version, action,
+           confirmation_method, snapshot_hash, readback_playback_id, input_epoch,
+           media_epoch, control_sequence, lease_epoch, evidence, state,
+           consumed_command_id, confirmed_at, expires_at, confirmation_purpose, decision
+         ) VALUES (
+           $1, $2, $3, 1, 'create_booking',
+           'speech_llm', $4, $5, 1,
+           0, 1, 1, '{}'::jsonb, 'consumed',
+           $6, $7, $8, 'create_booking', 'confirm'
+         )`,
+        [
+          unregConfId,
+          unregSid,
+          unregIntentId,
+          unregHash,
+          randomUUID(),
+          unregCmdId,
+          at(500),
+          at(durationMs + 5000),
+        ],
+      );
+      await seedOrder({
+        orderId: unregOrderId,
+        callId: unregCallId,
+        voiceSessionId: unregSid,
+        voiceIntentId: unregIntentId,
+        customerConfirmationId: unregConfId,
+        bookingActor: {
+          type: "voice_agent",
+          actorId: "actor-unreg",
+          voiceSessionId: unregSid,
+        },
+        commandId: unregCmdId,
+        resourceScopeId: SCOPE_OTHER,
+        status: "created",
+        createdAt: at(1000),
+      });
+      await pool.query(
+        `UPDATE voice.intent SET bound_order_id = $2 WHERE intent_id = $1`,
+        [unregIntentId, unregOrderId],
+      );
+      await pool.query(
+        `INSERT INTO voice.command_receipt (
+           command_id, intent_id, brand_id, call_id, action, payload_hash,
+           status, order_id, result_version, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'create_owned_order', $5, 'succeeded', $6, 1, $7, $7)`,
+        [
+          unregCmdId,
+          unregIntentId,
+          BRAND_ID,
+          unregCallId,
+          unregHash,
+          unregOrderId,
+          at(1100),
+        ],
+      );
+      await pool.query(
+        `INSERT INTO voice.booking_audit_intent (command_id, order_id, record)
+         VALUES ($1, $2, '{}'::jsonb)`,
+        [unregCmdId, unregOrderId],
+      );
+      await pool.query(
+        `INSERT INTO voice.call_resource_link (voice_session_id, call_id, intent_id, resource_type, resource_ref, ownership_source)
+         VALUES ($1, $2, $3, 'order', $4, 'receipt_bound')`,
+        [unregSid, unregCallId, unregIntentId, unregOrderId],
+      );
+      await pool.query(
+        `UPDATE crm.phase1_call_sessions
+            SET record = jsonb_set(record, '{linkedOrderId}', to_jsonb($2::text))
+          WHERE call_id = $1`,
+        [unregCallId, unregOrderId],
+      );
+
+      // (ii) Out-of-scope order with non-UUID strings and empty bookingActor.voiceSessionId.
+      await seedOrder({
+        orderId: "ord-unrelated-bad-json",
+        callId: null,
+        voiceSessionId: "not-a-uuid",
+        voiceIntentId: null,
+        customerConfirmationId: null,
+        bookingActor: {
+          type: "voice_agent",
+          actorId: "x",
+          voiceSessionId: "",
+        },
+        commandId: "also-not-a-uuid",
+        resourceScopeId: SCOPE_OTHER,
+        status: "created",
+        createdAt: at(1000),
+      });
+
+      // (iii) Out-of-scope order with empty strings and non-object bookingActor.
+      await seedOrder({
+        orderId: "ord-unrelated-empty-json",
+        callId: null,
+        voiceSessionId: "",
+        voiceIntentId: null,
+        customerConfirmationId: null,
+        bookingActor: "not-an-object",
+        commandId: "",
+        resourceScopeId: SCOPE_OTHER,
+        status: "created",
+        createdAt: at(1000),
+      });
+
+      // (iv) Non-order target_resource_ref on a registered call.
+      await pool.query(
+        `INSERT INTO voice.intent (
+           intent_id, voice_session_id, action, current_draft_version, status,
+           target_resource_type, target_resource_ref
+         ) VALUES ($1, $2, 'schedule_callback', 0, 'collecting', 'callback', 'cb-non-order-123')`,
+        [randomUUID(), secondary.sid],
+      );
+
+      const exp = await fx.runExporter(testDbUrl);
+      expect(exp.code).toBe(0);
+      expect(exp.stderr).toBe("");
+
+      const readback = JSON.parse(readFileSync(fx.outputPath, "utf8"));
+      expect(
+        (readback.scope_orders as Array<{ orderId: string }>).map(
+          (o) => o.orderId,
+        ),
+      ).toEqual([baseOrderId]);
+
+      const secondaryCall = readback.batches[0].calls.find(
+        (c: { call_id: string }) => c.call_id === secondary.call_id,
+      );
+      expect(secondaryCall.orderIds).toEqual([]);
+
+      const rec = await fx.signAndReconcile(fx.outputPath);
+      expect(rec.code).toBe(0);
+      expect(rec.json.status).toBe("consistent");
+      expect(rec.json.isolation_status).toBe("passed");
     });
   },
 );
