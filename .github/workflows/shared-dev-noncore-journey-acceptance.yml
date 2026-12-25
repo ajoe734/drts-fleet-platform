@@ -8,6 +8,9 @@ name: Shared Dev Airport and Travel Journey
 # A pull request runs only the offline tests. The shared run is manual. Before
 # it, stop dispatching deploy-dev until it ends: the guard refuses an overlap it
 # can see, and a version change during the run fails the receipt.
+#
+# The API cannot end a reservation once a vehicle is assigned. If the run stops
+# after that, cleanup still closes all access, names the open order and fails.
 on:
   pull_request:
     paths:
