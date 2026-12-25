@@ -7,8 +7,9 @@ import { verifyPostgisReceipt } from "./postgis-receipt.mjs";
 // commits can therefore all pass. Here one locked candidate covers the three.
 const lanes = {
   offline({ control, bytes }) {
+    const result = verifyOfflineReceipt(control, bytes);
     // Case rows stay with the caller. Only the totals are reported.
-    const { observed, ...result } = verifyOfflineReceipt(control, bytes);
+    delete result.observed;
     return { passed: result.offlinePassed, result };
   },
   postgis({ control, source }) {

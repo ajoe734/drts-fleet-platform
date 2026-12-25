@@ -4,6 +4,14 @@
 
 ## 基線與可用 ref
 
+**2026-12-25 重查**（`VOICE-E2E-CI-001`），以 `gh api`、`gh workflow list --all` 及兩個 ref 的 `git ls-tree` 核對。下方第二、三點是 12/15 的紀錄，其中 main 的部分已被本段取代。
+
+- 預設分支仍是 `main`，位於 `9a39214850edec8d63216aba708de79bab31feea`，main 與 dev 都受保護。
+- main 的 `ci.yml` 已有 `voice-audio-d1`，觸發條件與 dev 相同，草稿 PR 也會執行。
+- `voice-d2-live-provider-probe.yml` 與 `voice-sip-llm-sim.yml` 已在 main，也已登錄並啟用。它們仍是各自卡片的入口，不能當作本提案的授權或結果。
+- 兩個 ref 都沒有 `voice-audio-e2e.yml`，本提案仍無已啟用入口。
+- GitHub 環境沒有 `voice-audio-d2`。D2 工作要等有權限的人建立這個環境並指定核准人。工作流若引用不存在的環境，GitHub 會自動建立一個沒有保護規則的環境，所以 COMPOSE 接線前必須先建好並讀回保護規則。
+
 - `eb593b7c5d3272c31c563809f3cb30466c13679c` (#4002) 是基線祖先，至基線的 `ci/` 無差異。沿用 [discovery](README.md) 的獨立收集與逐案比對。[COMPOSE](../compose/smoke-plan.mjs) 的 `buildSmokePlan(loadCaseMap())` 只投影十步，維持 `not_run`，第 3 步沿用第 2 步收據，R04 仍只支援 D1。不能把已定價的 R03 預檢推算成 smoke 或 77 案 D2 通過。
 - 以 `gh repo view --json defaultBranchRef`、`gh workflow list --all` 及兩個 ref 的 `git ls-tree` 核對。預設分支 `main` 位於 `35cf3d43d0b3e3965809ad8219b7f0f5639702e5`，已登錄 [ci.yml](../../../../.github/workflows/ci.yml)。此版 main 沒有 dev 的 `voice-audio-d1` job。dev 上該 job 僅在 PR 且 `scope.outputs.voice_audio_api_db` 為 true 時執行，檢查 PR head tree 是否有 api-db。
 - dev 的 [舊 probe](../../../../.github/workflows/voice-d2-live-provider-probe.yml) 只有手動觸發，[SIP 模擬](../../../../.github/workflows/voice-sip-llm-sim.yml) 有路徑限定 PR 與手動觸發。兩者在上述 main 與 workflow 清單均缺席，不能假定指定 dev 就可 dispatch，亦不可借用其授權或結果。本提案在兩個 ref 均無已啟用入口。
