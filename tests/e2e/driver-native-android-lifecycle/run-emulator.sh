@@ -423,6 +423,7 @@ run_scenario() { # name
   if [[ $status -ne 0 ]]; then
     adb exec-out screencap -p > "$OUT/screens/${SCENARIO}_failed.png" || true
     adb shell dumpsys activity services "$APP_ID" > "$OUT/services-$SCENARIO.txt" || true
+    note_queue after_failure || true
   fi
   adb logcat -b all -d | gzip > "$OUT/logcat-$SCENARIO.log.gz" || true
   adb shell dumpsys location > "$OUT/location-$SCENARIO.txt" || true
