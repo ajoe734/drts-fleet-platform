@@ -5,6 +5,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { ServiceAreaController } from "../../../apps/api/src/modules/service-area/service-area.controller";
+import { ServiceAreaService } from "../../../apps/api/src/modules/service-area/service-area.service";
+import { ServiceProductController } from "../../../apps/api/src/modules/service-product/service-product.controller";
+import { ServiceProductService } from "../../../apps/api/src/modules/service-product/service-product.service";
 import { parsePartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
 import { assertSafeOperationalDriverContactFixture } from "../../e2e/operational-document-upload";
 import {
@@ -54,39 +59,58 @@ const ID_TOKENS = {
 };
 const TAIPEI = { lat: 25.0375, lng: 121.5637 };
 const AIRPORT = { lat: 25.0797, lng: 121.2342 };
+const configuredArea = (
+  areaCode: string,
+  center: typeof TAIPEI,
+  metadata: Data,
+): Data => ({
+  serviceAreaId: `area-${areaCode}`,
+  areaCode,
+  displayName: areaCode,
+  version: 3,
+  status: "active",
+  geometry: { type: "circle", center, radiusMeters: 3_000 },
+  serviceProductTypes: ["credit_card_airport_transfer"],
+  metadata,
+  effectiveFrom: "2026-01-01T00:00:00.000Z",
+  effectiveUntil: null,
+});
 
 type Reply = { status?: number; data?: any; error?: string; raw?: Buffer };
 type Call = { role: string; method: string; path: string; headers: Data };
 
 /**
  * A real HTTP server that keeps the state of the few API routes this run
- * uses. Answers are snake_case, as the deployed API writes them.
+ * uses. Answers are snake_case, as the deployed API writes them. Service
+ * products and service areas are the API's own controllers and services.
  */
 class FakeSharedDev {
   sha = SHA;
   calls: Call[] = [];
-  products: Data[] = [
-    "credit_card_airport_transfer",
-    "travel_agency_transfer",
-  ].map((serviceProductType) => ({
-    serviceProductId: `service-product-${serviceProductType}`,
-    serviceProductType,
-    active: true,
-    timing: "reservation",
-    defaultBillingMode: "partner_settlement",
-  }));
+  private readonly productService = new ServiceProductService({
+    recordAuditLog: (log: Data) => ({ auditId: randomUUID(), ...log }),
+  } as never);
+  private readonly areaService = new ServiceAreaService();
+  private readonly productApi = new ServiceProductController(
+    this.productService,
+  );
+  private readonly areaApi = new ServiceAreaController(this.areaService);
+  /** Saved records only, as in the API's own list. */
+  get products(): Data[] {
+    return this.productService["records"];
+  }
+  set products(value: Data[]) {
+    this.productService["records"] = value as never;
+  }
+  get areas(): Data[] {
+    return this.areaService["serviceAreas"];
+  }
+  set areas(value: Data[]) {
+    this.areaService["serviceAreas"] = value as never;
+  }
+  /** What a deployed API without any saved area starts with. */
+  readonly seededAreas = this.areaService.listServiceAreas();
   tariffs: Data[] = [{ status: "active", effectiveUntil: null }];
-  areas: Data[] = [
-    {
-      areaCode: "SIM-TPE",
-      version: 3,
-      status: "active",
-      serviceProductTypes: ["credit_card_airport_transfer"],
-      metadata: { airportIataCode: "TPE" },
-      effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: null,
-    },
-  ];
   mapMode = "google";
   serviceable = true;
   approvalCreatesAffiliation = false;
@@ -106,20 +130,47 @@ class FakeSharedDev {
   tamper: ((route: string, reply: Reply) => unknown) | null = null;
   private dispatches = 0;
   private server: Server | null = null;
+
+  constructor() {
+    this.products = [
+      "credit_card_airport_transfer",
+      "travel_agency_transfer",
+    ].map((serviceProductType) => ({
+      serviceProductId: `service-product-${serviceProductType}`,
+      serviceProductType,
+      displayName: serviceProductType,
+      description: null,
+      active: true,
+      timing: "reservation",
+      allowedLicenseTypes: ["business_vehicle"],
+      meterRequired: false,
+      fixedFareAllowed: true,
+      defaultBillingMode: "partner_settlement",
+      defaultProofRequirements: ["photo"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    }));
+    this.areas = [
+      configuredArea("SIM-TPE", AIRPORT, { airportIataCode: "TPE" }),
+      configuredArea("SIM-CITY", TAIPEI, {}),
+    ];
+  }
   private readonly files = new Map<string, Buffer>();
 
   async start() {
     this.server = createServer((request, response) => {
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
-      request.on("end", () => {
+      request.on("end", async () => {
         const body = Buffer.concat(chunks);
         const path = request.url!;
         if (this.hangOn && path.includes(this.hangOn)) return;
         const role = String(request.headers["x-fake-role"]);
         const method = request.method!;
         this.calls.push({ role, method, path, headers: request.headers });
-        let reply = this.answer(role, method, path, request.headers, body);
+        let reply =
+          (await this.settings(method, path, body)) ??
+          this.answer(role, method, path, request.headers, body);
         if (this.tamper) {
           reply = { ...reply, data: structuredClone(reply.data) };
           this.tamper(`${method} ${path.split("?")[0]}`, reply);
@@ -180,6 +231,62 @@ class FakeSharedDev {
       identity: { ...identity, sessionId: `session-${randomUUID()}` },
     });
     return { token, accessToken: token };
+  }
+
+  private async settings(
+    method: string,
+    url: string,
+    bytes: Buffer,
+  ): Promise<Reply | null> {
+    const [, area, id, rest = ""] =
+      url.match(
+        /^\/api\/(?:(service-area)|admin\/service-products(?:\/([^/]+))?$)\/?(.*)$/,
+      ) ?? [];
+    const body = () => JSON.parse(bytes.toString()) as never;
+    const [products, areas] = [this.productApi, this.areaApi];
+    const own = rest.match(
+      /^admin\/service-areas(?:\/([^/]+)\/(publish|retire))?$/,
+    );
+    try {
+      let envelope: { data: unknown } | null = null;
+      if (url.startsWith("/api/admin/service-products"))
+        envelope =
+          method === "GET"
+            ? await products.listServiceProducts()
+            : method === "PUT"
+              ? await products.updateServiceProduct(id!, body())
+              : await products.createServiceProduct(body());
+      else if (area && rest === "definitions")
+        envelope = areas.listDefinitions();
+      else if (area && rest === "evaluate")
+        envelope = areas.evaluateServiceArea(body());
+      else if (own?.[2] === "publish")
+        envelope = await areas.publishServiceArea(own[1]!, body(), null);
+      else if (own?.[2] === "retire")
+        envelope = await areas.retireServiceArea(own[1]!, body(), null);
+      else if (own) envelope = await areas.createServiceArea(body(), null);
+      else if (url === "/api/geo/route") {
+        const { origin, destination, airportTransfer } = body() as Data;
+        envelope = {
+          data: {
+            serviceAreaEvaluation:
+              this.areaService.evaluateAirportTransferRoute({
+                direction: airportTransfer.direction,
+                pickup: origin,
+                dropoff: destination,
+              }),
+          },
+        };
+      }
+      if (!envelope) return null;
+      const data = envelope.data as Data;
+      if (!this.serviceable && /evaluate|route/.test(url))
+        (data.serviceAreaEvaluation ?? data).decision = "not_serviceable";
+      return { data };
+    } catch (error) {
+      if (!(error instanceof ApiRequestError)) throw error;
+      return { status: error.getStatus(), error: error.code };
+    }
   }
 
   private answer(
@@ -250,12 +357,8 @@ class FakeSharedDev {
       session!.active = false;
       return {};
     }
-    if (on("GET", /^\/api\/admin\/service-products$/))
-      return { data: { items: this.products } };
     if (on("GET", /^\/api\/platform-admin\/multi-taxi\/fare-versions$/))
       return { data: { items: this.tariffs } };
-    if (on("GET", /^\/api\/service-area\/definitions$/))
-      return { data: { serviceAreas: this.areas, stopPolicies: [] } };
     if (on("GET", /^\/api\/geo\/health$/))
       return { data: { mode: this.mapMode, failClosed: false } };
     if (on("GET", /^\/api\/geo\/search$/))
@@ -266,11 +369,6 @@ class FakeSharedDev {
           ],
         },
       };
-    const decision = this.serviceable ? "serviceable" : "not_serviceable";
-    if (on("POST", /^\/api\/geo\/route$/))
-      return { data: { serviceAreaEvaluation: { decision } } };
-    if (on("POST", /^\/api\/service-area\/evaluate$/))
-      return { data: { decision } };
     if (on("POST", /^\/api\/identity\/step-up-proofs$/)) {
       const actionId = (
         [
@@ -613,6 +711,17 @@ describe("prerequisites are read, never set", () => {
       "SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer",
       "AIRPORT_AREA_NOT_CONFIGURED",
     ]);
+    expect(writes()).toEqual([]);
+  });
+
+  it("names what shared dev lacked in run 51843935205", async () => {
+    const client = await start();
+    fake.products.pop();
+    fake.areas = fake.seededAreas;
+    const stop = await stopOf(check(client));
+    expect(stop.message).toBe(
+      "PREREQUISITE_MISSING prerequisites missing=SERVICE_PRODUCT_NOT_ACTIVE:travel_agency_transfer,AIRPORT_AREA_NOT_CONFIGURED",
+    );
     expect(writes()).toEqual([]);
   });
 
