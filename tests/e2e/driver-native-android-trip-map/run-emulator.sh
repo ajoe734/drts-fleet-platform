@@ -73,7 +73,7 @@ control() {
 
 front_app() {
   adb shell dumpsys activity activities |
-    sed -n 's/.*topResumedActivity=ActivityRecord{[^ ]* u0 \([^/ ]*\)\/.*/\1/p' |
+    sed -n -E 's/.*(topResumedActivity=|mResumedActivity: )ActivityRecord\{[^ ]* u0 ([^/ ]+)\/.*/\2/p' |
     tr -d '\r' |
     head -n 1
 }
@@ -124,6 +124,48 @@ prepare_driver_phone() {
     -d https://www.google.com/ | tr -d '\r' | tail -n 1)"
   [[ "$opener" == "$BROWSER_ID"/* ]] ||
     fail "web pages open in $opener instead of $BROWSER_ID"
+}
+
+# Overrides the sourced check_host_names() from pax-native-android-return/run-emulator.sh
+# because `pidof zygote64` can transiently return multiple PIDs during a fork,
+# causing unquoted `cmp $seen/hosts $PHONE_FILES/hosts` to word-split.
+check_host_names() {
+  local app_ca_name
+  app_ca_name="$(cat "$WORK/app-ca-name")"
+  # Android starts every app from zygote, so what zygote sees is what counts.
+  adb shell "set -e
+    zygote_pid=''
+    for p in \$(pidof zygote64); do
+      if [ -r \"/proc/\$p/status\" ] && grep -Eq '^PPid:[[:space:]]*1\$' \"/proc/\$p/status\"; then
+        zygote_pid=\"\$p\"
+        break
+      fi
+    done
+    if [ -z \"\$zygote_pid\" ]; then
+      set -- \$(pidof zygote64)
+      zygote_pid=\"\${1:-}\"
+    fi
+    [ -n \"\$zygote_pid\" ]
+    seen=\"/proc/\$zygote_pid/root/system/etc\"
+    cmp \"\$seen/hosts\" \"$PHONE_FILES/hosts\"
+    cmp \"\$seen/security/cacerts/$app_ca_name\" \"$PHONE_FILES/app-ca.pem\"" ||
+    fail "apps in the emulator do not get the host names or the certificate" || return 1
+
+  local names name answer address
+  names="$(node "$SERVICE" hosts)"
+  [[ -n "$names" ]] || fail "there is no host name to check" || return 1
+  for name in $names; do
+    answer="$(ping_in_emulator "$name")"
+    address="$(sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p' <<< "$answer")"
+    [[ "$address" == "$RUNNER_ADDRESS" ]] ||
+      fail "$name resolves to ${address:-nothing} instead of this runner (${answer%%$'\n'*})" || return 1
+  done
+  # Connect only now that no name leads anywhere else.
+  for name in $names; do
+    answers_over_https "$name" ||
+      fail "$name does not answer over HTTPS in the emulator" || return 1
+  done
+  echo "Every host name answers from this runner."
 }
 
 start() {

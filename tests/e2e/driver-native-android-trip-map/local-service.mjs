@@ -668,6 +668,18 @@ export function inspectAndroidMapHierarchy(rawText) {
       format = "invalid_json";
       nodes = [];
     }
+  } else {
+    const jsonStart = input.indexOf("{");
+    if (jsonStart > 0) {
+      try {
+        const parsed = JSON.parse(input.slice(jsonStart));
+        format = "maestro_json";
+        nodes = collectMaestroJsonNodes(parsed);
+      } catch {
+        format = "invalid_json";
+        nodes = [];
+      }
+    }
   }
 
   let hasMapAccessibilityNode = false;

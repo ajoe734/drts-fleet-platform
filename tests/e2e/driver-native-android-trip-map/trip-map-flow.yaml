@@ -250,11 +250,8 @@ name: driver-native-android-trip-map
       true: ${STEP == 'return_trip_action'}
     commands:
       - extendedWaitUntil:
-          visible: 行程地圖
+          visible: 前往接送點
           timeout: 60000
-      - scrollUntilVisible:
-          element: 前往接送點
-          timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/returned_from_nav_tap_depart')}
       - tapOn: 前往接送點
       - evalScript: ${http.get(CONTROL + '/wait/departed')}
@@ -300,8 +297,8 @@ name: driver-native-android-trip-map
           timeout: 30000
       - assertNotVisible: ".*Google 導航.*"
       - assertNotVisible: ".*系統導航.*"
-      - scrollUntilVisible:
-          element: 前往接送點
+      - extendedWaitUntil:
+          visible: 前往接送點
           timeout: 30000
       - evalScript: ${http.get(CONTROL + '/mark/tap_missing_coords_depart')}
       - tapOn: 前往接送點

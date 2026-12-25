@@ -1109,6 +1109,21 @@ describe("inspectAndroidMapHierarchy", () => {
       hasGoogleMapLabel: true,
     });
 
+    const jsonWithPreamble = `Checking device status...\n${jsonTree}`;
+    expect(inspectAndroidMapHierarchy(jsonWithPreamble)).toMatchObject({
+      format: "maestro_json",
+      hasMapComponent: true,
+      hasMapAccessibilityNode: true,
+      hasGoogleMapLabel: true,
+    });
+    expect(
+      inspectAndroidMapHierarchy("Checking device status...\n{not json"),
+    ).toMatchObject({
+      format: "invalid_json",
+      nodeCount: 0,
+      hasMapComponent: false,
+    });
+
     expect(inspectAndroidMapHierarchy("")).toMatchObject({
       nodeCount: 0,
       hasMapComponent: false,
@@ -1138,7 +1153,12 @@ describe("structural guardrails for workflow, script, flow, and README", () => {
       expect(script).toContain("pax-native-android-return/run-emulator.sh");
       expect(nonCommentScript).not.toContain("expo prebuild");
       expect(script).toContain("AIza*");
-      expect(script).toContain("check_host_names");
+      expect(script).toContain("check_host_names()");
+      expect(script).toContain("pidof zygote64");
+      expect(script).toContain("PPid:");
+      expect(script).toContain(
+        'cmp \\"\\$seen/hosts\\" \\"$PHONE_FILES/hosts\\"',
+      );
       expect(script).toContain("app-no-key.apk");
       expect(script).toContain("app-test-key.apk");
     }
