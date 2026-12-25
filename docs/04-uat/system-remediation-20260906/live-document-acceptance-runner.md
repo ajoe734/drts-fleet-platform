@@ -691,7 +691,7 @@ found.** Nothing was added.
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Demo data                               | `S0002__demo_operational_seed.sql` defines tenant `...0202` (`TEN_PREMIUMCARD`). All four seeded tenant users (`V0029`, `V0085`) belong to `...0201`.          |
 | Tenant session of the deploy account    | The documented grants (`internal-key-exceptions.md` §7.9.1) are two actors, both in `...0201`.                                                                 |
-| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. `live-invoice-mail-acceptance.yml` had no second tenant configured on that date.   |
+| Test members created by other workflows | `shared-dev-password-journey.yml` and the live mail workflow use `...0201`. At that time, `live-invoice-mail-acceptance.yml` did not have a second tenant yet. |
 | Repository secrets, names only          | No cross-tenant session. The only `SR_LIVE_DOC_` secret is the bank public key.                                                                                |
 | Bank console demo login                 | It signs a bank console cookie. The invoice and report cases need a Tenant console session, so it does not help here.                                          |
 

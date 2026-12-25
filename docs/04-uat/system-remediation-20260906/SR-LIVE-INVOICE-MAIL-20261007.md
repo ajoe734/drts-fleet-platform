@@ -674,7 +674,7 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 | 10 收尾 | workflow `cross_tenant_cleanup`、判定 `second_tenant_closed` | 新增 | `test_the_second_login_is_closed_whatever_happens`；走查 1008 | GitHub 上的逾時與取消 |
 | 11 收據核對 | 判定 `second_tenant_session`、`second_tenant_closed` | 新增 | `test_hosted_gate.py` 對每個欄位各有負向案例；`bootstrap.test.ts` 以真的離線收據確認會被拒絕 | 無 |
 | 12 既有項目不放寬 | 判定 | 見「判定項目對照」 | 原有 20 個名稱都在；逐一拿掉條件的結果見「檢查結果」 | 無 |
-| 13 不同時執行 | workflow `concurrency` 與 `entry_guard` | 只和真郵件驗收互斥 → 三個流程都互斥，並與入口檢查互相拒絕啟動 | `test_never_runs_beside_another_user_of_its_accounts`、`test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them`、`test_does_not_start_beside_the_entry_check`（執行中與排隊、查詢失敗、沒有執行）、`test_the_entry_check_is_looked_for_before_any_login_and_looks_back`；修正前的失敗輸出在 `05-entry-guard-red.txt` | GitHub 上實際重疊的情況 |
+| 13 不同時執行 | workflow `concurrency` 與 `entry_guard` | 只和真郵件驗收互斥 → 三個流程都互斥，並與入口檢查互相拒絕啟動 | `test_never_runs_beside_another_user_of_its_accounts`、`test_nobody_else_holds_both_groups_or_borrows_the_second_tenant_outside_them`、`test_does_not_start_beside_the_entry_check`（執行中與排隊、查詢失敗、沒有執行）、`test_the_entry_check_is_looked_for_before_any_login_and_looks_back`；修正前的失敗輸出在 `.local/sr-live-invoice-mail-20261007-dev-3/05-entry-guard-red.txt` | GitHub 上實際重疊的情況 |
 | 14 時限 | workflow 各步驟 | 10 + 18 + 10，工作上限 60 → 58，工作上限 59 | `test_every_limit_fits_into_the_hour_of_the_google_tokens`、`test_preparation_that_took_too_long_stops_before_the_sessions` | 託管環境實際耗時 |
 | 15 不外洩 | 上傳清單、日誌 | 5 個檔案 → 8 個，新增跨租戶結果與兩份收據 | `test_only_the_eight_evidence_files_are_uploaded`；`bootstrap.test.ts` 以假的權杖、信箱、密碼與邀請連結檢查輸出與證據檔；`test_mailbox_observer.py` 核對兩個 Playwright 步驟都遮蔽下載簽章；走查的結果檔與日誌（扣除遮罩指令）沒有這些值 | GitHub 日誌的實際遮罩 |
 | 16 檢查全過 | 全部 | 不適用 | 見「檢查結果」 | 無 |
@@ -696,19 +696,20 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 
 ### 檢查結果
 
-在本 VM 對併入送審基準後的 `420f27c0e0a5c0cde11323d785b280cfd34cf605` 執行，工作副本以 git 逐檔核對與該提交相同。之後的提交只改文件；送審的完整 SHA 會再跑一次，結果寫在交接紀錄。併入前以 `c5d4bbf62` 試合併的結果與下表相同。
+在本 VM 對併入送審基準並加入 `entry_guard` 後的 `a0cf61640768846cdb01743bd5456e45d5ab1730` 執行，工作副本以 git 逐檔核對與該提交相同。之後的提交只改文件；送審的完整 SHA 會再跑一次，結果寫在交接紀錄。
 
 本機走查沒有重跑。走查版本到送審基準之間，API 的帳務、租戶與登入程式、租戶入口和第二租戶登入程式都沒有差異；共用的 `packages/api-client` 多了可選的自訂 `fetch` 參數，沒有傳入時行為不變。之後加入的 `entry_guard` 步驟不在走查內，另以真的 GitHub 執行清單唯讀執行過一次（見下表）。
 
 | 檢查 | 結果 |
 | --- | --- |
 | `vitest run tests/unit/system-remediation/sr-live-invoice-mail-20261007` | 231 個通過，零略過 |
-| `python3 -m unittest`：`test_hosted_gate.py`、`test_bootstrap_teardown.py`、`test_mailbox_observer.py` | 15、16、11，共 42 個通過，零略過 |
+| `python3 -m unittest`：`test_hosted_gate.py`、`test_bootstrap_teardown.py`、`test_mailbox_observer.py` | 15、18、11，共 44 個通過，零略過 |
 | `tsc`：`tsconfig.live.json`，以及用根目錄設定檢查本卡的程式與測試 | 0 個錯誤 |
 | `eslint --max-warnings=0` | 通過 |
 | `prettier --check`：workflow、程式與測試 | 通過。本文件的表格在基準版就沒有套用 prettier，沿用原寫法 |
 | `vitest run tests/unit/shared-dev-second-tenant`（本卡借用的登入程式，未修改） | 110 個通過，零略過 |
-| workflow：YAML 解析、`bash -n`（25 個步驟中有指令的 17 個）、`tools/ci` 的 workflow、測試涵蓋與文件一致性規則（6 個檔案，75 個測試） | 通過 |
+| workflow：YAML 解析、`bash -n`（26 個步驟中有指令的 18 個）、`tools/ci` 的 workflow、測試涵蓋與文件一致性規則（6 個檔案，75 個測試） | 通過 |
+| `entry_guard` 的指令原文，對真的 GitHub 執行清單唯讀執行 | 沒有執行中的入口檢查：exit 0。改查不存在的工作流：exit 1，訊息是無法確認。改查有結果的狀態：exit 1，訊息是已有執行 |
 
 另外逐一拿掉條件，確認測試會失敗：
 
@@ -717,6 +718,7 @@ Google 身分權杖有效一小時，清理也要用，所以整個工作必須�
 | `gate-evidence.py` 全部條件 | 200 | 198 | 2 個在基準版就有，拿掉後結果相同（後面的檢查仍會拒絕） |
 | spec 的跨租戶檢查 | 35 | 34 | 1 個與下一行的 `Array.isArray` 判斷重複 |
 | workflow 的群組、時限、清理、指令、權杖與上傳清單 | 34 | 34 | 無 |
+| `entry_guard` 步驟、它的位置與判定，以及入口檢查的反向保護 | 23 | 23 | 無 |
 
 全庫搜尋 `DRTS_LIVE_INVOICE_MAIL_SECOND_TENANT|SECOND_TENANT_INPUTS|missingSecondTenantInputs|second_tenant_inputs|missing_inputs`：
 
