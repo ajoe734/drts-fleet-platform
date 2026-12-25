@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -237,9 +244,31 @@ process.stdout.write(JSON.stringify(events));
       cwd: dir,
       env,
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 40_000,
     }),
   );
+}
+
+// Stops a test file for good, and leaves a mark when it gets there.
+const hang = `new Promise(r=>{process.getBuiltinModule("node:fs").writeFileSync("hanging","");setTimeout(r,60_000)})`;
+
+// Cuts a hanging file off with a run-level timeout or abort. A limit that lands
+// before the file has hung for a moment cuts off its start-up instead, so a
+// loaded machine gets a longer limit. Only the setup is repeated.
+function cutOffRealNodeFile(dir, source, option) {
+  const mark = join(dir, "hanging");
+  for (const limit of [600, 3_000, 15_000]) {
+    rmSync(mark, { force: true });
+    const cutOffAfter = Date.now() + limit;
+    const events = runRealNodeFiles(
+      dir,
+      { [nodeFile]: source },
+      { [option]: limit },
+    );
+    if (existsSync(mark) && statSync(mark).mtimeMs + 200 < cutOffAfter)
+      return events;
+  }
+  return assert.fail("the file never reached the point where it hangs");
 }
 
 function runRealNodeFile(dir, source) {
@@ -1302,12 +1331,10 @@ test("post-summary wrapper testTimeoutFailure stays file-level without duplicati
   const soloPlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
 
   // Unmodified native process timeout after failing 1:1 leaf + beforeExit timer.
-  const timeoutEvents = runRealNodeFiles(
+  const timeoutEvents = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
-    },
-    { timeout: 600 },
+    `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\nprocess.once("beforeExit", () => ${hang});\n`,
+    "timeout",
   );
   const summary = timeoutEvents.find(
     (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -1364,13 +1391,11 @@ test("post-summary wrapper testTimeoutFailure stays file-level without duplicati
   assert.equal(receipt.failed, 1);
   assert.ok(!receipt.issues.includes("duplicate_test"));
 
-  // Companion A: passing 1:1 test + beforeExit hang + timeout=600 -> contradictory_file_outcome.
-  const passTimeoutEvents = runRealNodeFiles(
+  // Companion A: passing 1:1 test + beforeExit hang + run-level timeout -> contradictory_file_outcome.
+  const passTimeoutEvents = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
-    },
-    { timeout: 600 },
+    `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.once("beforeExit", () => ${hang});\n`,
+    "timeout",
   );
   const passSummary = passTimeoutEvents.find(
     (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -1731,12 +1756,10 @@ test("post-summary wrapper cannot consume a pre-summary real 1:1 test start acro
     tests: collected,
     missingModules: [],
   });
-  const events = runRealNodeFiles(
+  const events = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\ntest("A", () => {});\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
-    },
-    { timeout: 600 },
+    `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\ntest("A", () => {});\nprocess.once("beforeExit", () => ${hang});\n`,
+    "timeout",
   );
   const summaryIdx = events.findIndex(
     (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -1822,13 +1845,11 @@ test("native AbortSignal post-summary testAborted wrapper stays file-level witho
   const absF = join(dir, f);
   const soloPlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
 
-  // Subcase 4A: unmodified native run({ signal: AbortSignal.timeout(600) }) after failing 1:1 leaf + beforeExit hang.
-  const abortEvents = runRealNodeFiles(
+  // Subcase 4A: unmodified native run({ signal }) after failing 1:1 leaf + beforeExit hang.
+  const abortEvents = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
-    },
-    { abortTimeoutMs: 600 },
+    `test(${JSON.stringify(f)}, () => { throw Error("fail"); });\nimport { test } from "node:test";\nprocess.once("beforeExit", () => ${hang});\n`,
+    "abortTimeoutMs",
   );
   const summary = abortEvents.find(
     (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -1884,12 +1905,10 @@ test("native AbortSignal post-summary testAborted wrapper stays file-level witho
   assert.ok(!receipt4A.issues.includes("duplicate_test"));
 
   // Subcase 4B: passing 1:1 leaf + beforeExit hang + AbortSignal -> contradictory_file_outcome.
-  const passAbortEvents = runRealNodeFiles(
+  const passAbortEvents = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.once("beforeExit", () => setTimeout(() => {}, 1500));\n`,
-    },
-    { abortTimeoutMs: 600 },
+    `test(${JSON.stringify(f)}, () => {});\nimport { test } from "node:test";\nprocess.once("beforeExit", () => ${hang});\n`,
+    "abortTimeoutMs",
   );
   const passSummary = passAbortEvents.find(
     (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -4752,14 +4771,14 @@ test("native pre-summary timeout and abort FileTest wrappers stay file-level wit
   const soloPlan = buildSingleNodePlan("A", { file: f, planCwd: dir });
   const source = [
     `import {describe,it,test,before,after} from "node:test";`,
-    `test("A",()=>{});after(()=>new Promise(r=>setTimeout(r,1500)));`,
+    `test("A",()=>{});after(()=>${hang});`,
   ].join("\n");
 
-  for (const [kind, opts, expectedFailureType] of [
-    ["timeout", { timeout: 600 }, "testTimeoutFailure"],
-    ["abort", { abortTimeoutMs: 1200 }, "testAborted"],
+  for (const [kind, option, expectedFailureType] of [
+    ["timeout", "timeout", "testTimeoutFailure"],
+    ["abort", "abortTimeoutMs", "testAborted"],
   ]) {
-    const events = runRealNodeFiles(dir, { [f]: `${source}\n` }, opts);
+    const events = cutOffRealNodeFile(dir, `${source}\n`, option);
     assert.equal(
       events.some(
         (event) => event.type === "test:summary" && event.data?.file === absF,
@@ -4874,14 +4893,12 @@ test("native pre-summary timeout and abort FileTest wrappers stay file-level wit
     );
   }
 
-  // Control 3: real 1:1 same-named passing test + after() hang + timeout=600 stays [f] passed, file failed.
+  // Control 3: real 1:1 same-named passing test + after() hang + run-level timeout stays [f] passed, file failed.
   const sameNamePlan = buildSingleNodePlan(f, { file: f, planCwd: dir });
-  const sameNamePassEvents = runRealNodeFiles(
+  const sameNamePassEvents = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${JSON.stringify(f)}, () => {});\nimport { test, after } from "node:test";\nafter(() => new Promise((r) => setTimeout(r, 1500)));\n`,
-    },
-    { timeout: 600 },
+    `test(${JSON.stringify(f)}, () => {});\nimport { test, after } from "node:test";\nafter(() => ${hang});\n`,
+    "timeout",
   );
   const sameNameMapped = mapNodeTestResults(sameNamePassEvents, [f], {
     cwd: dir,
@@ -5268,7 +5285,7 @@ test("native pre-summary timeout and abort FileTest wrappers stay separated from
   const variants = [
     {
       name: "describe-F",
-      source: `describe(${fLit},()=>{it("A",()=>{});after(()=>new Promise(r=>setTimeout(r,1800)));});\nimport {describe,it,test,before,after} from "node:test";\n`,
+      source: `describe(${fLit},()=>{it("A",()=>{});after(()=>${hang});});\nimport {describe,it,test,before,after} from "node:test";\n`,
       collected: describeCollected,
       snapshot: describeSnapshot,
       expectedTests: [{ file: f, namePath: [f, "A"], status: "passed" }],
@@ -5283,7 +5300,7 @@ test("native pre-summary timeout and abort FileTest wrappers stay separated from
     },
     {
       name: "test-F",
-      source: `test(${fLit},async t=>{await t.test("A",()=>{});await new Promise(r=>setTimeout(r,1800));});\nimport {describe,it,test,before,after} from "node:test";\n`,
+      source: `test(${fLit},async t=>{await t.test("A",()=>{});await ${hang};});\nimport {describe,it,test,before,after} from "node:test";\n`,
       collected: testCollected,
       snapshot: testSnapshot,
       expectedTests: [
@@ -5302,15 +5319,15 @@ test("native pre-summary timeout and abort FileTest wrappers stay separated from
   ];
 
   const runConfigs = [
-    ["timeout", { timeout: 600 }, "testTimeoutFailure"],
-    ["abort", { abortTimeoutMs: 900 }, "testAborted"],
+    ["timeout", "timeout", "testTimeoutFailure"],
+    ["abort", "abortTimeoutMs", "testAborted"],
   ];
 
   for (const variant of variants) {
-    for (const [kind, opts, expectedFailureType] of runConfigs) {
+    for (const [kind, option, expectedFailureType] of runConfigs) {
       let lastEvents;
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const events = runRealNodeFiles(dir, { [f]: variant.source }, opts);
+        const events = cutOffRealNodeFile(dir, variant.source, option);
         lastEvents = events;
         assert.equal(
           events.some(
@@ -5451,13 +5468,11 @@ test("native pre-summary timeout and abort FileTest wrappers stay separated from
     }
   }
 
-  // Control 4: real 1:1 leaf own timeout (100ms) followed by after() hang under run({ timeout: 600 }).
-  const leafOwnTimeoutHang = runRealNodeFiles(
+  // Control 4: real 1:1 leaf own timeout (100ms) followed by after() hang under a run-level timeout.
+  const leafOwnTimeoutHang = cutOffRealNodeFile(
     dir,
-    {
-      [f]: `test(${fLit},{timeout:100},()=>new Promise(r=>setTimeout(r,1500)));\nimport {test,after} from "node:test";\nafter(()=>new Promise(r=>setTimeout(r,1500)));\n`,
-    },
-    { timeout: 600 },
+    `test(${fLit},{timeout:100},()=>new Promise(r=>setTimeout(r,1500)));\nimport {test,after} from "node:test";\nafter(()=>${hang});\n`,
+    "timeout",
   );
   assert.equal(
     leafOwnTimeoutHang.some(
