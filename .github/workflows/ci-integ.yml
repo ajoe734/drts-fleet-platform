@@ -2571,13 +2571,12 @@ jobs:
           # Same authoritative normal tenant/admin fixture used by Tenant UAT.
           ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-qa-tenant-001/appmodule-acceptance-seed.ts
       - name: Run the real three-role shared-order journeys
-        run: |
-          # Run pax-review-shared-order-demo.spec.ts (Passenger realm, pax-review-driver-a/b)
-          # and pax-review-shared-order-travel.spec.ts (Partner realm, dynamic UUID supply)
-          # in parallel with one worker per file while fullyParallel: false keeps tests
-          # inside each file strictly serial. Passing --workers=2 here leaves the shared
-          # noncore config (and airport config importing it) completely unchanged.
-          pnpm exec playwright test -c playwright.pax-review-noncore-shared-order.config.ts --workers=2
+        env:
+          # Overlaps the Passenger file with the single Partner journeys, then
+          # runs the travel group case alone. See the config for why. The
+          # airport job spreads the same config and does not set this.
+          PAX_REVIEW_NONCORE_PARALLEL_LANES: "true"
+        run: pnpm exec playwright test -c playwright.pax-review-noncore-shared-order.config.ts
       - name: Run additional real booking, accepted-cancellation and no-contact rating branches
         run: pnpm exec playwright test -c playwright.pax-review-additional-branches.config.ts
       - name: Upload additional passenger branch evidence
