@@ -1065,6 +1065,23 @@ const CHECK_COST = 200;
 const MAX_FIT_PRODUCTS = 4_000_000;
 // Reusing cross products must not allow unbounded triple enumeration.
 const MAX_FITS_PER_PACKET = 12;
+
+// In a room that echoes more than it lets through, no three paths explain a
+// return. Its strongest path still stays where it is for the whole turn, while
+// another voice only resembles ours for a moment. So give the voiced packets of
+// a turn to two groups, two at a time, and correlate each group with all that we
+// said. Both have to agree at one delay: 1 is a clean copy, and the turn is an
+// echo from the value for its number of voiced packets. Real answers reached
+// 0.05 from eight packets on, but 0.5 with three, where one vowel is all there is.
+const GROUPED_PACKETS = 2;
+const AGREEMENT = [
+  1, 1, 1, 0.65, 0.45, 0.36, 0.27, 0.25, 0.18, 0.15, 0.13, 0.11, 0.1,
+];
+// What we said is not more than 30 dB louder when it comes back.
+const MAX_ECHO_GAIN = 1_000;
+// Within a word it is quiet for less than that.
+const PAUSE_PACKETS = 3;
+const AGREEMENT_COST = 16; // raw products per delay
 interface PendingFit {
   input: Int16Array;
   sum: number;
@@ -1102,6 +1119,13 @@ class AnswerEchoScan {
   #voiced = 0;
   #indexed = 0;
   #remaining = 0;
+  // Raw products of the two groups at every delay, counted from the start of
+  // the turn, and those of the turn with itself up to two samples apart.
+  readonly #groups = [0, 1].map(() => new Float64Array(this.#sum.length));
+  readonly #own = new Float64Array(3);
+  #turnStart = 0;
+  #turnEnd = 0;
+  #comparedSpeech = 0;
 
   constructor(
     private readonly pcm: Int16Array,
@@ -1275,8 +1299,15 @@ class AnswerEchoScan {
     this.#kernel.fill(0);
     this.#scratch.fill(0);
     const size = this.#dots[0]?.length ?? 0;
-    for (const products of [this.#near, this.#far, this.#whitenedPower])
+    for (const products of [
+      this.#near,
+      this.#far,
+      this.#whitenedPower,
+      ...this.#groups,
+    ])
       products.fill(0, 0, size);
+    this.#own.fill(0);
+    this.#comparedSpeech = 0;
     this.#dots.length = 0;
     this.#spare = undefined;
   }
@@ -1345,6 +1376,14 @@ class AnswerEchoScan {
     if (voiced) {
       const variance = power - (sum * sum) / FRAME;
       if (variance < FRAME * MIN_VARIANCE) return undefined;
+      this.#group(dots);
+    } else if (
+      this.#comparedSpeech < this.#speech &&
+      (quietPacketsLeft <= 0 || (this.#voiced & (2 ** PAUSE_PACKETS - 1)) === 0)
+    ) {
+      // The turn may end here. At the last of its quiet packets it does.
+      if (!this.#groupsDiffer(end)) return undefined;
+      this.#comparedSpeech = this.#speech;
     }
     for (const frames of [NEAR_FRAMES, FAR_FRAMES]) {
       // The elapsed speech span includes internal sub-VAD packets. Do
@@ -1354,6 +1393,68 @@ class AnswerEchoScan {
       if (result !== false) return result;
     }
     return this.#drainFits();
+  }
+
+  /** Adds the newest packet, which is voiced, to its group. */
+  #group(dots: Float64Array) {
+    if (this.#speech === 1) this.#turnStart = this.#count;
+    this.#turnEnd = this.#count;
+    const start = (this.#count - this.#turnStart) * FRAME;
+    const nth = Math.floor((this.#speech - 1) / GROUPED_PACKETS);
+    const group = this.#groups[nth % 2]!;
+    this.#remaining -= dots.length;
+    for (let i = start; i < dots.length; i++) group[i - start]! += dots[i]!;
+    // The packet before it counts only if it was voiced.
+    const input = this.#input;
+    const first = TURN_SAMPLES - FRAME;
+    const before = this.#voiced & 2 ? 2 : 0;
+    for (let k = 0; k < 3; k++)
+      for (let i = first + Math.max(0, k - before); i < TURN_SAMPLES; i++)
+        this.#own[k]! += input[i]! * input[i - k]!;
+  }
+
+  /** Whether no delay explains both groups of the turn, whitened by a predictor
+   * of two samples. That takes three products for each. */
+  #groupsDiffer(end: number): boolean {
+    const least = AGREEMENT[Math.min(this.#speech, AGREEMENT.length - 1)]!;
+    if (least >= 1) return true;
+    const [r0, r1, r2] = this.#own as unknown as [number, number, number];
+    const det = r0 * r0 - r1 * r1;
+    if (!(det > 0)) return false;
+    const f1 = (r1 * r2 - r0 * r1) / det;
+    const f2 = (r1 * r1 - r0 * r2) / det;
+    const w0 = 1 + f1 * f1 + f2 * f2;
+    const w1 = f1 + f1 * f2;
+    const w2 = f2;
+    const energy = w0 * r0 + 2 * (w1 * r1 + w2 * r2);
+    if (!(energy > 0)) return false;
+    this.#remaining -= AGREEMENT_COST * end;
+    if (this.#remaining < 0) return false;
+    const [one, two] = this.#groups as [Float64Array, Float64Array];
+    const pcm = this.pcm;
+    const span = (this.#turnEnd - this.#turnStart + 1) * FRAME;
+    const floor = energy / MAX_ECHO_GAIN;
+    const needed = (least * energy) / 4;
+    // Power of the whitened carrier over the span at each delay. The filter
+    // reaches two samples past either end.
+    const sent = (i: number) =>
+      (pcm[i]! + f1 * pcm[i - 1]! + f2 * pcm[i - 2]!) ** 2;
+    const reach = span + 2;
+    let power = 0;
+    for (let i = 2; i < 2 + reach && i < end; i++) power += sent(i);
+    for (let a = 2; a < end; a++) {
+      const both =
+        (w0 * one[a]! +
+          w1 * (one[a - 1]! + one[a + 1]!) +
+          w2 * (one[a - 2]! + one[a + 2]!)) *
+        (w0 * two[a]! +
+          w1 * (two[a - 1]! + two[a + 1]!) +
+          w2 * (two[a - 2]! + two[a + 2]!));
+      if (both > needed * floor && both > needed * power) return false;
+      power -= sent(a);
+      if (a + reach < end) power += sent(a + reach);
+    }
+    return true;
   }
 
   #drainFits(): boolean | undefined {
