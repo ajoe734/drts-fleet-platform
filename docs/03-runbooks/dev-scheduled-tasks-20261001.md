@@ -181,7 +181,9 @@ echo "The version before this change was ${BEFORE}."
 For the regulatory expiry fix, expect `added_routes` to list
 `POST internal/scheduled-tasks/regulatory-expiry/run`. `added_scopes` lists
 `regulatory:write` only if the scope is missing too; the log cannot show that
-in advance, because the API checks the route first.
+in advance, because the API checks the route first. If the block reports that
+nothing is missing, the API may still be running with an older value, so
+redeploy it and check again.
 
 - **No `dev-scheduler` entry:** the block stops. Add the single entry from
   `internal-key-exceptions.md` §8.1 to the end of the live array and keep every
