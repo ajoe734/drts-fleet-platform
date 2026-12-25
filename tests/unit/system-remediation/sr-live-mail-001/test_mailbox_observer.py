@@ -463,6 +463,63 @@ class InvitationConsumptionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'expected user'):
             observer.accept_invitation(self.body(datetime.now(timezone.utc) + timedelta(hours=1)), {**self.request, 'acceptance': 'accepted'}, opener)
 
+    def test_approve_flow_accepts_ephemeral_password_without_leaking_it(self):
+        ephemeral = 'EphemeralPass_1234567890'
+        decoded = self.smtp_body(self.body(datetime.now(timezone.utc) + timedelta(hours=24)))
+        opener = Mock()
+        opener.open.return_value = self.response(201, {'data': {
+            'user_id': self.request['user_id'],
+            'tenant_id': '10000000-0000-0000-0000-000000000201',
+            'status': 'active',
+        }})
+        result = observer.accept_invitation(
+            decoded,
+            {**self.request, 'flow': 'approve', 'acceptance': 'accepted', 'acceptance_password': ephemeral},
+            opener,
+        )
+        call = opener.open.call_args.args[0]
+        sent = json.loads(call.data)
+        self.assertEqual(sent['password'], ephemeral)
+        self.assertEqual(result['acceptance'], 'accepted')
+        self.assertNotIn(ephemeral, str(result))
+        self.assertNotIn(self.token, str(result))
+
+    def test_approve_flow_preflight_rejects_non_accepted_or_invalid_password(self):
+        invalid_requests = [
+            {'flow': 'approve', 'acceptance': 'denied', 'acceptance_password': 'ValidPassword_123456'},
+            {'flow': 'approve', 'acceptance': 'expired', 'acceptance_password': 'ValidPassword_123456'},
+            {'flow': 'approve', 'acceptance': 'accepted'},
+            {'flow': 'approve', 'acceptance': 'accepted', 'acceptance_password': 'short'},
+            {'flow': 'approve', 'acceptance': 'accepted', 'acceptance_password': 'ValidPassword_123456\nEvil'},
+        ]
+        health = MagicMock()
+        health.__enter__.return_value = health
+        health.status = 200
+        health.headers = {'x-drts-candidate-sha': 'a' * 40}
+        for override in invalid_requests:
+            with self.subTest(override=override):
+                request = {
+                    'candidate_sha': 'a' * 40,
+                    'api_origin': 'https://drts-dev-api-r6ykdme3wa-uc.a.run.app',
+                    'delivery_id': '11111111-1111-1111-1111-111111111111',
+                    'subject': 'Invitation',
+                    'required_text': ['Business id 123'],
+                    **override,
+                }
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.dict(observer.os.environ, {'GITHUB_ACTIONS': 'true', 'DEV_GCP_PROJECT_ID': observer.PROJECT}), \
+                     patch.object(observer.sys, 'stdin', io.StringIO(json.dumps(request))), \
+                     patch.object(observer.sys, 'stdout', output), patch.object(observer.sys, 'stderr', errors), \
+                     patch.object(observer, 'secret') as get_secret, \
+                     patch.object(observer.urllib.request, 'build_opener') as opener, \
+                     patch.object(observer.imaplib, 'IMAP4_SSL') as connect:
+                    opener.return_value.open.return_value = health
+                    code = observer.run_cli()
+                self.assertEqual((code, json.loads(output.getvalue())), (1, {'error': {'stage': 'mailbox_preflight_failed'}}))
+                self.assertNotIn('ValidPassword', output.getvalue() + errors.getvalue())
+                get_secret.assert_not_called()
+                connect.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

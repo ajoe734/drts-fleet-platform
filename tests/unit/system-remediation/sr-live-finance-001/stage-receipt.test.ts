@@ -1028,3 +1028,199 @@ describe("SR-LIVE-FINANCE-001-DEV-3 Stage receipt: acceptance entry", () => {
     }
   }, 120_000);
 });
+
+describe("PAX-PAYMENT-CORE-20261009-DEV-2 Stage receipt: newly recorded fields & nullable handling", () => {
+  const REFUND_KEY = `pax:refund:${ORDER_ID}`;
+
+  function buildRecordedStageReceipt(): Json {
+    const receipt = buildStageReceipt();
+    receipt.productOrder.currency = "TWD";
+    receipt.callbackDelivery.replayCount = 3;
+    receipt.paymentOutcome = {
+      status: "completed",
+      errorCode: null,
+      readbackCount: 0,
+      nextOperation: null,
+    };
+    const refundStep = stepOutcome(receipt, "09_refund_attempt");
+    refundStep.refundIdempotencyKey = REFUND_KEY;
+    receipt.refund.refundIdempotencyKey = REFUND_KEY;
+    return receipt;
+  }
+
+  function recordedEdited(edit: (receipt: Json) => void): Json {
+    const receipt = buildRecordedStageReceipt();
+    edit(receipt);
+    return receipt;
+  }
+
+  it.each<[target: string, set: (receipt: Json, value: unknown) => void]>([
+    ["productOrder.currency", (r, v) => (r.productOrder.currency = v)],
+    [
+      "callbackDelivery.replayCount",
+      (r, v) => (r.callbackDelivery.replayCount = v),
+    ],
+    ["paymentOutcome.status", (r, v) => (r.paymentOutcome.status = v)],
+    [
+      "paymentOutcome.readbackCount",
+      (r, v) => (r.paymentOutcome.readbackCount = v),
+    ],
+  ])(
+    "moves %s as recorded and lists it when null or undefined",
+    (target, set) => {
+      const marked = scenarioOf(recordedEdited((r) => set(r, "marker-value")));
+      expect(marked).toHaveProperty(target, "marker-value");
+
+      for (const absent of [null, undefined]) {
+        const receipt = recordedEdited((r) => set(r, absent));
+        const { missingScenarioFields } = convertStageReceipt(
+          receipt,
+          CANDIDATE_SHA,
+        );
+        expect(missingScenarioFields).toContain(target);
+        expect(load(receipt).items.scenarios.success.codes).toContain(
+          gap(target),
+        );
+      }
+    },
+  );
+
+  it.each<[field: "errorCode" | "nextOperation", nonNullValue: string]>([
+    ["errorCode", "card_declined"],
+    ["nextOperation", "readback"],
+  ])(
+    "distinguishes recorded null from omitted undefined for paymentOutcome.%s",
+    (field, nonNullValue) => {
+      const target = `paymentOutcome.${field}`;
+
+      const withNull = buildRecordedStageReceipt();
+      expect(withNull.paymentOutcome[field]).toBeNull();
+      const nullConversion = convertStageReceipt(withNull, CANDIDATE_SHA);
+      expect(nullConversion.missingScenarioFields).not.toContain(target);
+      expect(
+        (nullConversion.bundle.scenarios[0] as unknown as Json).paymentOutcome,
+      ).toHaveProperty(field, null);
+
+      const withOmitted = recordedEdited((r) => delete r.paymentOutcome[field]);
+      const omittedConversion = convertStageReceipt(withOmitted, CANDIDATE_SHA);
+      expect(omittedConversion.missingScenarioFields).toContain(target);
+      expect(
+        (omittedConversion.bundle.scenarios[0] as unknown as Json)
+          .paymentOutcome,
+      ).not.toHaveProperty(field);
+
+      const withValue = recordedEdited(
+        (r) => (r.paymentOutcome[field] = nonNullValue),
+      );
+      const valueConversion = convertStageReceipt(withValue, CANDIDATE_SHA);
+      expect(valueConversion.missingScenarioFields).not.toContain(target);
+      expect(
+        (valueConversion.bundle.scenarios[0] as unknown as Json).paymentOutcome,
+      ).toHaveProperty(field, nonNullValue);
+    },
+  );
+
+  it("moves refundRecord only when refundIdempotencyKey and all required fields are recorded", () => {
+    const receipt = buildRecordedStageReceipt();
+    const converted = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(converted.missingRefundFields).toEqual([]);
+    expect(converted.bundle.refundRecord).toEqual({
+      candidateSha: CANDIDATE_SHA,
+      orderId: ORDER_ID,
+      paymentId: `pax-payment:${ORDER_ID}`,
+      controllerEndpoint: REFUND_ENDPOINT,
+      refundIdempotencyKey: REFUND_KEY,
+      controllerHttpStatus: 201,
+      refundReplayHttpStatus: 201,
+      dbChargeStatusAfterRefund: "refunded",
+      dbBillingStatusAfterRefund: "refunded",
+      dbRefundJournalOutcome: "completed",
+      providerRefundRef_sha12: sha12("refund-ref"),
+      errorCode: null,
+      classification: "stage_refund_succeeded_via_product_controller",
+    });
+
+    const loaded = load(receipt);
+    expect(loaded.items.refund).toBe("stage_refund_receipt_recorded");
+    expect(loaded.items).toMatchObject({
+      issuerEligibility: "missing_issuer_contract_or_evidence",
+      paymentRecovery: "missing_payment_recovery_evidence",
+      erpReconciliation: "missing_erp_contract_or_receipt",
+    });
+    expectNothingAccepted(loaded);
+
+    for (const absent of [null, undefined]) {
+      const missingKey = recordedEdited((r) => {
+        stepOutcome(r, "09_refund_attempt").refundIdempotencyKey = absent;
+        r.refund.refundIdempotencyKey = absent;
+      });
+      const conv = convertStageReceipt(missingKey, CANDIDATE_SHA);
+      expect(conv.bundle.refundRecord).toBeNull();
+      expect(conv.missingRefundFields).toContain(
+        "refundRecord.refundIdempotencyKey",
+      );
+    }
+
+    const omittedErrorCode = recordedEdited(
+      (r) => delete stepOutcome(r, "09_refund_attempt").errorCode,
+    );
+    const errConv = convertStageReceipt(omittedErrorCode, CANDIDATE_SHA);
+    expect(errConv.bundle.refundRecord).toBeNull();
+    expect(errConv.missingRefundFields).toContain("refundRecord.errorCode");
+  });
+
+  it("keeps calls.08_capture_with_card_id.totalAmount missing when only TradeAmt/Amount are returned", () => {
+    const receipt = recordedEdited((r) => {
+      Object.assign(r.calls[0].fields, {
+        responseAmountFieldNames: "CardInfo.Amount,OrderInfo.TradeAmt",
+        amount: "85",
+        tradeAmt: "85",
+      });
+    });
+
+    const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(conv.missingScenarioFields).toEqual([
+      "calls.08_capture_with_card_id.totalAmount",
+    ]);
+    expect(conv.missingRefundFields).toEqual([]);
+    const scenario = conv.bundle.scenarios[0] as unknown as Json;
+    expect(scenario.calls[0].fields.totalAmount).toBeUndefined();
+    expect(scenario.calls[0].fields.tradeAmt).toBe("85");
+    expect(scenario.calls[0].fields.amount).toBe("85");
+
+    const loaded = load(receipt);
+    expect(loaded.rejectionCodes).not.toContain(
+      "deidentification_leak_detected",
+    );
+    expect(loaded.items.scenarios.success.status).toBe("rejected");
+    expect(loaded.items.scenarios.success.codes).toContain(
+      "ledger_amount_mismatch",
+    );
+    expect(loaded.items.scenarios.success.codes).toContain(
+      gap("calls.08_capture_with_card_id.totalAmount"),
+    );
+    expectNothingAccepted(loaded);
+  });
+
+  it("correlates success and refund with zero missing fields once all recorded fields and totalAmount exist", () => {
+    const receipt = recordedEdited((r) => {
+      r.calls[0].fields.totalAmount = "85";
+      r.calls[0].fields.responseAmountFieldNames = "OrderInfo.TotalAmount";
+    });
+    const conv = convertStageReceipt(receipt, CANDIDATE_SHA);
+    expect(conv.missingScenarioFields).toEqual([]);
+    expect(conv.missingRefundFields).toEqual([]);
+
+    const report = evaluateSrLiveFinanceEvidence(conv.bundle, {
+      expectedCandidateSha: CANDIDATE_SHA,
+    });
+    expect(report.scenarioResults.success).toMatchObject({
+      valid: true,
+      rejectionCodes: [],
+    });
+    expect(report.refundClassification.category).toBe(
+      "stage_refund_receipt_recorded",
+    );
+    expect(report.liveAcceptancePassed).toBe(false);
+  });
+});

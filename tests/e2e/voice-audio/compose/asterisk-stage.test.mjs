@@ -28,7 +28,12 @@ import {
   createManualScheduler,
 } from "./lifecycle.mjs";
 import { RESOURCE_PIN_FIELDS } from "./resource-pins.mjs";
-import { formatReport, runHarness } from "./run-harness.mjs";
+import { FIELD_STAGES } from "./resource-readback.mjs";
+import {
+  formatReport,
+  REQUIRED_STAGE_IDS,
+  runHarness,
+} from "./run-harness.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 
 const offline = () => assert.fail("unexpected network activity");
@@ -1093,7 +1098,7 @@ test("direct repeated releaseResource calls stopRuntime only once", async () => 
 // 7. Readback pins: never copied from approvedScope; every missing field fails
 // ---------------------------------------------------------------------------
 
-test("omitting any pinned field or cross-run namespace rejects asterisk and stops process once", async () => {
+test("omitting any pinned field stops the run where it is due, a cross-run namespace rejects asterisk, and the process stops once", async () => {
   const fieldsToOmit = [
     "runNamespaceHash",
     ...RESOURCE_PIN_FIELDS,
@@ -1108,6 +1113,7 @@ test("omitting any pinned field or cross-run namespace rejects asterisk and stop
     const clock = makeClock();
     const incomplete = makeReadback(approvedScope);
     delete incomplete[field];
+    const observeResources = () => incomplete;
 
     const asteriskFactory = createAsteriskStageFactory({
       ari: DEFAULT_ARI,
@@ -1122,21 +1128,41 @@ test("omitting any pinned field or cross-run namespace rejects asterisk and stop
         sleep: clock.sleep,
         pollIntervalMs: 5,
       },
-      observeResources: () => incomplete,
+      observeResources,
       timeoutMs: 5000,
     });
 
-    const result = await runHarness(
-      makeHarnessOptions({ approvedScope, asteriskFactory, events }),
-    );
+    const options = makeHarnessOptions({
+      approvedScope,
+      asteriskFactory,
+      events,
+      workerOverrides: { observeResources },
+    });
+    options.stageFactories.provider = () => ({
+      ...makeStubStageFactory("provider", approvedScope, events)(),
+      observeResources,
+    });
+    const result = await runHarness(options);
 
+    // The api_db stage before this one has a complete readback.
+    const stageId =
+      FIELD_STAGES[field] === "api_db" ? "asterisk" : FIELD_STAGES[field];
+    const earlier = REQUIRED_STAGE_IDS.slice(
+      0,
+      REQUIRED_STAGE_IDS.indexOf(stageId),
+    );
     assert.equal(result.status, "failed", field);
-    assert.equal(result.firstFailure.stageId, "asterisk", field);
+    assert.equal(result.firstFailure.stageId, stageId, field);
     assert.equal(result.firstFailure.error.reason, `${field}_missing`, field);
     assert.deepEqual(proc.calls, ["SIGTERM"], field);
     assert.deepEqual(
       result.cleanup,
-      [{ id: "api_db", status: "released" }],
+      earlier.reverse().map((id) => ({ id, status: "released" })),
+      field,
+    );
+    assert.equal(
+      events.some((event) => event.startsWith("call:")),
+      false,
       field,
     );
   }

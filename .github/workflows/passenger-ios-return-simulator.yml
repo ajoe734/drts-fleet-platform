@@ -1,11 +1,12 @@
 name: Passenger iOS payment return (simulator)
 
 # Builds the passenger App for an iPhone simulator and drives it back from the
-# payment browser. See tests/e2e/pax-native-ios-return/README.md.
+# payment and sign-in browser. See tests/e2e/pax-native-ios-return/README.md.
 #
 # It uses GitHub's standard macOS runner, which is free only while this
 # repository is public. It needs no secret, Apple certificate or EAS build, and
-# it does not contact ECPay. A pass does not replace the check on a phone.
+# it does not contact ECPay or Google. A pass does not replace the check on a
+# phone.
 on:
   pull_request:
     paths:
@@ -16,6 +17,11 @@ on:
       - apps/passenger-app-web/app/account/payment-methods/**
       - apps/passenger-app-web/app/api/passenger-app/**
       - apps/passenger-app-web/components/payment/**
+      # The page a Google sign-in returns to, and the rules its script runs under.
+      - apps/passenger-app-web/app/auth/**
+      - apps/passenger-app-web/lib/auth/**
+      - apps/passenger-app-web/components/auth/**
+      - apps/passenger-app-web/next.config.ts
 
 permissions:
   contents: read

@@ -2,7 +2,8 @@
  * The parts of the iPhone simulator check that can be judged without a Mac.
  *
  * REAL: the App's SDK clients and session, its card form bridge, its return
- * address, and the passenger web site's own 3DS return route.
+ * address, the passenger web site's own 3DS return route and its rule for
+ * returning a Google sign-in to the App, and the API's Google state and address.
  * SIMULATED: the token store, the browser (this test follows the links) and
  * TLS. The hosted workflow covers the App itself.
  */
@@ -25,12 +26,21 @@ import {
   createNativeEcpayFieldsBridge,
   createNativeEcpayHostedFieldsHtml,
 } from "../../../apps/passenger-app/lib/payment/native-ecpay-fields-bridge";
+import {
+  encodeNativePassengerOAuthState,
+  resolveOAuthProviderRedirectUri,
+} from "../../../apps/api/src/modules/passenger-app/oauth/oauth-provider.config";
 import * as bff from "../../../apps/passenger-app-web/app/api/passenger-app/[...path]/route";
+import {
+  buildNativePassengerOAuthReturnUrl,
+  resolveNativePassengerOAuthCallbackUriFromState,
+} from "../../../apps/passenger-app-web/app/auth/native-oauth-return";
 import {
   ECPAY_ACTION_ORIGINS,
   ECPAY_JQUERY_URL,
   ECPAY_SCRIPT_ORIGINS,
 } from "../../../apps/passenger-app-web/components/payment/ecpay-csp";
+import { t as authText } from "../../../apps/passenger-app-web/lib/auth/translations";
 import {
   NativePassengerSession,
   PassengerClient,
@@ -50,7 +60,12 @@ interface RequestEvent {
   path: string;
   status: number | null;
   query?: Record<string, string>;
-  note?: { cards?: number; result?: string };
+  note?: {
+    cards?: number;
+    result?: string;
+    login?: number | null;
+    scripts?: string;
+  };
 }
 interface ScenarioResult {
   scenario: string;
@@ -69,6 +84,8 @@ interface LocalServiceModule {
   REFUSED_HOSTS: string[];
   SCENARIOS: Record<string, { acceptance: string }>;
   OAUTH_CALLBACK_URI: string;
+  GOOGLE_REDIRECT_URI: string;
+  encodeGoogleState(rawState: string): string;
   CARD_SDK_SCRIPT: string;
   createLocalService(options: {
     webPort: number;
@@ -91,6 +108,8 @@ const {
   REFUSED_HOSTS,
   SCENARIOS,
   OAUTH_CALLBACK_URI,
+  GOOGLE_REDIRECT_URI,
+  encodeGoogleState,
   CARD_SDK_SCRIPT,
   createLocalService,
   checkScenario,
@@ -118,6 +137,7 @@ async function listen(handler: RequestListener): Promise<number> {
 interface Reply {
   status: number;
   location: string | undefined;
+  policy: string | undefined;
   text: string;
 }
 /** What host names and the simulator's certificate do on the Mac. */
@@ -146,6 +166,9 @@ function send(
           resolve({
             status: incoming.statusCode ?? 0,
             location: incoming.headers.location,
+            policy: incoming.headers["content-security-policy"] as
+              | string
+              | undefined,
             text: Buffer.concat(chunks).toString("utf8"),
           }),
         );
@@ -169,6 +192,7 @@ const control = async (action: string) => {
   return response.json();
 };
 
+const WEB_POLICY = "script-src 'self'";
 /** The passenger web site: its real 3DS return route, and an empty page. */
 const passengerWeb: RequestListener = (request, response) => {
   const chunks: Buffer[] = [];
@@ -177,6 +201,7 @@ const passengerWeb: RequestListener = (request, response) => {
     void (async () => {
       const url = new URL(request.url!, `http://${request.headers.host}`);
       if (!url.pathname.startsWith("/api/passenger-app/")) {
+        response.setHeader("Content-Security-Policy", WEB_POLICY);
         response.end("return page");
         return;
       }
@@ -242,6 +267,38 @@ class AppUnderTest {
       transactionId: start.transactionId,
     });
     return this.passenger.getAccount();
+  }
+
+  /** Up to Google's page. */
+  async openGoogle() {
+    const start = await this.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    return { start, page: await send(start.authUrl) };
+  }
+
+  /** What the App does with the address that the formal page opened. */
+  async finishGoogle(
+    transactionId: string,
+    returned: { code: string; state: string },
+  ) {
+    await this.session.oauthCallback({
+      provider: "google",
+      ...returned,
+      transactionId,
+    });
+    return this.passenger.getAccount();
+  }
+
+  async signInWithGoogle() {
+    const { start, page } = await this.openGoogle();
+    const { fields } = await answerGoogle(page, "以測試帳號登入");
+    return this.finishGoogle(start.transactionId, {
+      code: fields.get("code")!,
+      state: fields.get("state")!,
+    });
   }
 
   /** Runs the simulated card SDK against the App's real card form bridge. */
@@ -323,6 +380,52 @@ async function answer3ds(url: string, label: "完成驗證" | "取消驗證") {
   expect((await send(answer.location!)).status).toBe(200);
   return answer.location;
 }
+
+/**
+ * Presses a link on the simulated Google page, loads the passenger web site's
+ * page behind it, and applies that page's own rule for returning to the App.
+ */
+async function answerGoogle(page: Reply, label: "以測試帳號登入" | "取消登入") {
+  const link = new RegExp(`<a href="([^"]+)">${label}</a>`)
+    .exec(page.text)![1]!
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCharCode(Number(code)));
+  const formal = await send(link);
+  expect(formal.status).toBe(200);
+  const returned = buildNativePassengerOAuthReturnUrl(
+    "google",
+    new URL(link).searchParams,
+  )!;
+  expect(returned.split("?")[0]).toBe(OAUTH_CALLBACK_URI);
+  return {
+    link,
+    formal,
+    fields: new URLSearchParams(returned.split("?")[1]),
+  };
+}
+
+/** What return-flow.yaml does in one Google scenario. */
+async function runGoogle(app: AppUnderTest, name: string) {
+  await control(`scenario/${name}`);
+  await control("mark/google_signed_out");
+  if (name === "google_cancelled") {
+    const { page } = await app.openGoogle();
+    await answerGoogle(page, "取消登入");
+    await control("mark/google_cancel_shown");
+  }
+  if (name !== "google_manual_return") return app.signInWithGoogle();
+  const { start, page } = await app.openGoogle();
+  const { fields } = await answerGoogle(page, "以測試帳號登入");
+  await control("mark/google_return_tap");
+  return app.finishGoogle(start.transactionId, {
+    code: fields.get("code")!,
+    state: fields.get("state")!,
+  });
+}
+const GOOGLE_SCENARIOS = [
+  "google_login_return",
+  "google_manual_return",
+  "google_cancelled",
+];
 
 /** What return-flow.yaml does in one 3DS scenario. */
 async function runReturn(app: AppUnderTest, name: string) {
@@ -419,9 +522,363 @@ describe("the local service satisfies the App's own SDK", () => {
     const app = new AppUnderTest();
     await app.signIn();
     await runReturn(app, "completed");
+    for (const name of GOOGLE_SCENARIOS) await runGoogle(app, name);
     const log = JSON.stringify(service.events);
     expect(log).not.toMatch(/sim-(access|refresh|code|state|login|3ds)-/);
     expect(log).not.toContain("simulated-");
+    expect(log).not.toContain("drtspassenger.");
+  });
+});
+
+describe("a Google sign-in through the web site's return page", () => {
+  const FIVE = ["start", "page", "returnPage", "exchange", "account"];
+  const inOrder = (values: (number | null)[]) =>
+    values.every(
+      (value, index) => value !== null && value > (values[index - 1] ?? 0),
+    );
+  const own = (name: string) =>
+    service.events.filter((event) => event.scenario === name);
+
+  it("leaves the five requests of one transaction in order", async () => {
+    const app = new AppUnderTest();
+    expect(await runGoogle(app, "google_login_return")).toMatchObject({
+      drtsPassengerId: "sim-passenger-1",
+    });
+    expect((await app.passenger.getIdentities()).identities).toMatchObject([
+      { provider: "google" },
+    ]);
+    const result = checkScenario("google_login_return", service.events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    const found = FIVE.map((step) => result.sequence[step]!);
+    expect(inOrder(found)).toBe(true);
+    const events = found.map(
+      (seq) => service.events.find((event) => event.seq === seq)!,
+    );
+    expect(events.map((event) => [event.caller, event.host])).toEqual([
+      ["app", HOSTS.api],
+      ["browser", HOSTS.login],
+      ["browser", HOSTS.web],
+      ["app", HOSTS.api],
+      ["app", HOSTS.api],
+    ]);
+    expect(events[2]!.path).toBe("/auth/callback/google");
+  });
+
+  it("fails when any of the five is missing, late or from another sign-in", async () => {
+    await runGoogle(new AppUnderTest(), "google_login_return");
+    const events = own("google_login_return");
+    const { sequence } = checkScenario("google_login_return", events);
+    const last = events.at(-1)!.seq;
+    const missing = {
+      start: "Google sign-in started by the App",
+      page: "simulated Google page opened in the browser",
+      returnPage: "formal /auth/callback/google page with a code",
+      exchange: "App exchanged the returned code",
+      account: "App read the account after signing in",
+    };
+    for (const [step, what] of Object.entries(missing)) {
+      const change = (edit: (event: RequestEvent) => RequestEvent[]) =>
+        checkScenario(
+          "google_login_return",
+          events
+            .flatMap((event) =>
+              event.seq === sequence[step] ? edit(event) : [event],
+            )
+            .sort((a, b) => a.seq - b.seq),
+        ).problems;
+      expect(change(() => [])).toEqual([`missing: ${what}`]);
+      if (step !== "account")
+        expect(change((event) => [{ ...event, seq: last + 1 }])).toHaveLength(
+          1,
+        );
+      if (step !== "start")
+        expect(
+          change((event) => [{ ...event, note: { ...event.note, login: 99 } }]),
+        ).toEqual([`missing: ${what}`]);
+    }
+    expect(
+      checkScenario(
+        "google_login_return",
+        events.map((event) =>
+          event.note?.result === "code"
+            ? { ...event, note: { ...event.note, result: "access_denied" } }
+            : event,
+        ),
+      ).problems,
+    ).toEqual([`missing: ${missing.returnPage}`]);
+  });
+
+  it("uses the API's own state format and HTTPS address", async () => {
+    vi.stubEnv(
+      "OAUTH_REDIRECT_ALLOWLIST",
+      `${OAUTH_CALLBACK_URI},${GOOGLE_REDIRECT_URI}`,
+    );
+    const { start } = await new AppUnderTest().openGoogle();
+    const rawState = start.state.split(".").at(-1)!;
+    expect(start.state).toBe(
+      encodeNativePassengerOAuthState(rawState, OAUTH_CALLBACK_URI),
+    );
+    // As long and with the same characters as the API's own random part.
+    const apiRaw = "Ab3_-".repeat(7).slice(0, 32);
+    expect(encodeGoogleState(apiRaw)).toBe(
+      encodeNativePassengerOAuthState(apiRaw, OAUTH_CALLBACK_URI),
+    );
+    expect(resolveNativePassengerOAuthCallbackUriFromState(start.state)).toBe(
+      OAUTH_CALLBACK_URI,
+    );
+    expect(new URL(start.authUrl).searchParams.get("redirect_uri")).toBe(
+      resolveOAuthProviderRedirectUri("google", OAUTH_CALLBACK_URI)!
+        .providerRedirectUri,
+    );
+  });
+
+  it("returns only to the registered HTTPS address, never to the App", async () => {
+    const { start, page } = await new AppUnderTest().openGoogle();
+    const links = [...page.text.matchAll(/href="([^"]+)"/g)].map((m) => m[1]!);
+    expect(links).toHaveLength(2);
+    for (const link of links)
+      expect(link.startsWith(`${GOOGLE_REDIRECT_URI}?`)).toBe(true);
+    for (const redirectUri of [
+      OAUTH_CALLBACK_URI,
+      "drtspassenger://auth/callback",
+      GOOGLE_REDIRECT_URI.replace("https:", "http:"),
+      `${GOOGLE_REDIRECT_URI}/`,
+      `https://${HOSTS.api}/auth/callback/google`,
+      "",
+    ]) {
+      const url = new URL(start.authUrl);
+      url.searchParams.set("redirect_uri", redirectUri);
+      const refused = await send(url.href);
+      expect(refused).toMatchObject({
+        status: 400,
+        text: "redirect_uri_mismatch",
+      });
+    }
+    // A LINE sign-in cannot be finished on Google's page either.
+    const line = await new AppUnderTest().session.oauthStart({
+      provider: "line",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    const url = new URL(start.authUrl);
+    url.searchParams.set("state", line.state);
+    expect((await send(url.href)).status).toBe(400);
+  });
+
+  it("starts only for the App's own return address and one provider", async () => {
+    const post = (step: string, body: object) =>
+      send(`${API_BASE}/api/passenger-app/auth/oauth/google/${step}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    const start = {
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    };
+    for (const change of [
+      { provider: "line" },
+      { redirectUri: GOOGLE_REDIRECT_URI },
+      { redirectUri: "drtspassenger://payment-methods/return" },
+    ])
+      expect((await post("start", { ...start, ...change })).status).toBe(400);
+
+    const app = new AppUnderTest();
+    const signIn = await app.openGoogle();
+    const { fields } = await answerGoogle(signIn.page, "以測試帳號登入");
+    const refused = await post("callback", {
+      ...Object.fromEntries(fields),
+      provider: "line",
+      transactionId: signIn.start.transactionId,
+    });
+    expect(refused.status).toBe(401);
+  });
+
+  it("refuses a reused or mismatched state, code or transaction", async () => {
+    const app = new AppUnderTest();
+    const begin = async () => {
+      const { start, page } = await app.openGoogle();
+      const { fields } = await answerGoogle(page, "以測試帳號登入");
+      return {
+        transactionId: start.transactionId,
+        code: fields.get("code")!,
+        state: fields.get("state")!,
+      };
+    };
+    const refuse = async (
+      command: Awaited<ReturnType<typeof begin>>,
+      provider: "google" | "line" = "google",
+    ) => {
+      await expect(
+        app.session.oauthCallback({ provider, ...command }),
+      ).rejects.toMatchObject({ status: 401, code: "invalid_grant" });
+      expect(app.stored).toBeNull();
+    };
+    const other = await begin();
+    for (const field of ["state", "code", "transactionId"] as const) {
+      const mine = await begin();
+      await refuse({ ...mine, [field]: `${mine[field]}x` });
+      await refuse({ ...(await begin()), [field]: other[field] });
+    }
+    await refuse(await begin(), "line");
+    // A refused attempt uses the transaction up, as in the API.
+    const spoiled = await begin();
+    await refuse({ ...spoiled, code: "wrong" });
+    await refuse(spoiled);
+
+    const good = await begin();
+    await app.session.oauthCallback({ provider: "google", ...good });
+    expect(app.stored).not.toBeNull();
+    app.stored = null;
+    await refuse(good);
+  });
+
+  it("gives no session after a cancellation and lets the passenger try again", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/google_cancelled");
+    await control("mark/google_signed_out");
+    const { start, page } = await app.openGoogle();
+    const { link, fields } = await answerGoogle(page, "取消登入");
+    expect(link.startsWith(`${GOOGLE_REDIRECT_URI}?error=access_denied&`)).toBe(
+      true,
+    );
+    expect(Object.fromEntries(fields)).toEqual({
+      error: "access_denied",
+      state: start.state,
+    });
+    expect(app.stored).toBeNull();
+    await control("mark/google_cancel_shown");
+    expect(checkScenario("google_cancelled", service.events).problems).toEqual([
+      "missing: Google sign-in started by the App",
+    ]);
+
+    await app.signInWithGoogle();
+    const events = own("google_cancelled");
+    const { sequence, ...result } = checkScenario("google_cancelled", events);
+    expect(result).toMatchObject({ passed: true, problems: [] });
+    expect(
+      inOrder(
+        [
+          ...["signedOut", "start", "page", "returnPage", "shown"],
+          ...["startAgain", "pageAgain", "returnPageAgain"],
+          ...["exchange", "account"],
+        ].map((step) => sequence[step]!),
+      ),
+    ).toBe(true);
+
+    const shown = events.find((event) => event.path === "google_cancel_shown")!;
+    for (const path of ["auth/oauth/google/callback", "auth/refresh", "me"]) {
+      const early = {
+        ...events.at(-1)!,
+        path: `/api/passenger-app/${path}`,
+        seq: shown.seq - 0.5,
+      };
+      expect(
+        checkScenario("google_cancelled", [...events, early]).problems,
+      ).toEqual(["the App asked for a session after the cancellation"]);
+    }
+    expect(
+      checkScenario(
+        "google_cancelled",
+        events.map((event) =>
+          event.note?.result === "access_denied"
+            ? { ...event, note: { ...event.note, result: "code" } }
+            : event,
+        ),
+      ).problems,
+    ).toEqual([
+      "missing: formal /auth/callback/google page with access_denied",
+    ]);
+    expect(
+      checkScenario("google_cancelled", [
+        ...events.filter((event) => event !== shown),
+        { ...shown, seq: sequence.page! + 0.5 },
+      ]).problems,
+    ).toEqual(["the sign-in screen was read before the cancellation"]);
+  });
+
+  it("blocks the return page's scripts only where the link is tested", async () => {
+    const app = new AppUnderTest();
+    for (const name of GOOGLE_SCENARIOS) {
+      await control(`scenario/${name}`);
+      const { page } = await app.openGoogle();
+      const { formal } = await answerGoogle(page, "以測試帳號登入");
+      // The site's own policy stays; the second one can only take away.
+      expect(formal.policy).toBe(
+        name === "google_manual_return"
+          ? `${WEB_POLICY}, script-src 'none'`
+          : WEB_POLICY,
+      );
+      expect(formal.text).toBe("return page");
+    }
+    await control("scenario/google_manual_return");
+    const payment = await send(`https://${HOSTS.web}/account/payment-methods`);
+    expect(payment.policy).toBe(WEB_POLICY);
+  });
+
+  it("never counts a tapped link as an automatic return, or the reverse", async () => {
+    const app = new AppUnderTest();
+    await runGoogle(app, "google_manual_return");
+    const manual = own("google_manual_return");
+    expect(checkScenario("google_manual_return", manual)).toMatchObject({
+      passed: true,
+      problems: [],
+    });
+    const problems = (events: RequestEvent[]) =>
+      checkScenario("google_manual_return", events).problems;
+    const tap = manual.find((event) => event.path === "google_return_tap")!;
+    expect(problems(manual.filter((event) => event !== tap))).toEqual([
+      "missing: flow marker google_return_tap",
+    ]);
+    expect(
+      problems([
+        ...manual.filter((event) => event !== tap),
+        { ...tap, seq: manual.at(-1)!.seq + 1 },
+      ]),
+    ).toEqual(["the App signed in before the link was tapped"]);
+    expect(
+      problems(
+        manual.map((event) =>
+          event.note?.scripts
+            ? { ...event, note: { ...event.note, scripts: "allowed" } }
+            : event,
+        ),
+      ),
+    ).toEqual(["the return page could still open the App by itself"]);
+    expect(
+      problems([
+        ...manual.filter((event) => event !== tap),
+        { ...tap, seq: 0.5 },
+      ]),
+    ).toEqual(["the link was tapped before the return page loaded"]);
+    expect(
+      checkScenario(
+        "google_login_return",
+        manual.map((event) => ({ ...event, scenario: "google_login_return" })),
+      ).problems,
+    ).toEqual(["the link was tapped, so the return was not automatic"]);
+  });
+
+  it("waits for the pages of the last Google sign-in only", async () => {
+    const app = new AppUnderTest();
+    await control("scenario/google_cancelled");
+    expect(await control("wait/google_page")).toEqual({ served: false });
+    const first = await app.openGoogle();
+    expect(await control("wait/google_page")).toEqual({ served: true });
+    expect(await control("wait/login_page")).toEqual({ served: false }); // LINE
+    expect(await control("wait/google_return_page")).toEqual({ served: false });
+    await answerGoogle(first.page, "取消登入");
+    expect(await control("wait/google_return_page")).toEqual({ served: true });
+    const second = await app.session.oauthStart({
+      provider: "google",
+      redirectUri: OAUTH_CALLBACK_URI,
+      purpose: "login",
+    });
+    expect(await control("wait/google_page")).toEqual({ served: false });
+    expect(await control("wait/google_return_page")).toEqual({ served: false });
+    await answerGoogle(await send(second.authUrl), "以測試帳號登入");
+    expect(await control("wait/google_page")).toEqual({ served: true });
+    expect(await control("wait/google_return_page")).toEqual({ served: true });
   });
 });
 
@@ -719,11 +1176,57 @@ describe("the receipt", () => {
       commit: build.commit,
       parentTask: "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123",
       signing: { signed: false, appleCertificate: false },
-      notVerified: { physicalDevice: "unverified", ecpayStage: "unverified" },
+      notVerified: {
+        physicalDevice: "unverified",
+        ecpayStage: "unverified",
+        googleRegistration: "unverified",
+        production: "unverified",
+      },
+      google: {
+        parentTask: "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123",
+        automaticReturn: "not_tested",
+        returnByLink: "not_tested",
+      },
       observations: { coldLoginLinkShowsUnmatchedRoute: false },
       // Screens alone are not enough: the server saw nothing here.
       passed: false,
     });
+  });
+
+  it("lists the automatic return and the link separately", async () => {
+    const google = (events: RequestEvent[]) => {
+      const receipt = buildReceipt({ build, ui: allScreens, events });
+      return [receipt.google.automaticReturn, receipt.google.returnByLink];
+    };
+    const app = new AppUnderTest();
+    await runGoogle(app, "google_manual_return");
+    expect(google(service.events)).toEqual(["not_tested", "returned"]);
+    await runGoogle(app, "google_login_return");
+    expect(google(service.events)).toEqual(["returned", "returned"]);
+
+    // The page came, but nothing reached the App afterwards.
+    const stuck = (name: string) =>
+      service.events.filter(
+        (event) =>
+          event.scenario !== name || !event.path.endsWith("/google/callback"),
+      );
+    expect(google(stuck("google_login_return"))).toEqual([
+      "did_not_return",
+      "returned",
+    ]);
+    expect(google(stuck("google_manual_return"))).toEqual([
+      "returned",
+      "did_not_return",
+    ]);
+    // Exchanging the two runs must not turn either into the other's result.
+    const swapped = service.events.map((event) => ({
+      ...event,
+      scenario:
+        event.scenario === "google_login_return"
+          ? "google_manual_return"
+          : "google_login_return",
+    }));
+    expect(google(swapped)).toEqual(["did_not_return", "not_tested"]);
   });
 
   it("needs both the screen and the requests of every scenario", async () => {
@@ -791,6 +1294,29 @@ describe("nothing can reach ECPay or a real account", () => {
     }
     expect(script).toMatch(/MAESTRO_SHA256=[0-9a-f]{64}/);
   });
+
+  it("runs again when the Google return page or what it imports changes", () => {
+    const web = "apps/passenger-app-web";
+    const page = `${web}/app/auth/callback/[provider]/page.tsx`;
+    const imported = [...read(page).matchAll(/from "(\.[^"]+)"/g)].map(
+      (match) => path.posix.join(path.posix.dirname(page), match[1]!),
+    );
+    expect(imported).toContain(`${web}/app/auth/native-oauth-return`);
+    const paths = [
+      ...read(".github/workflows/passenger-ios-return-simulator.yml").matchAll(
+        /^ {6}- (\S+)$/gm,
+      ),
+    ].map((match) => match[1]!);
+    for (const file of [page, ...imported])
+      expect(
+        paths.filter(
+          (entry) =>
+            entry.endsWith("/**") && file.startsWith(entry.slice(0, -2)),
+        ),
+        file,
+      ).not.toEqual([]);
+    expect(paths).toContain(`${web}/next.config.ts`);
+  });
 });
 
 describe("the simulator flow and the checks describe the same steps", () => {
@@ -816,10 +1342,41 @@ describe("the simulator flow and the checks describe the same steps", () => {
         "three_ds_page",
         "return_page",
         "cold_start",
+        "google_page",
+        "google_return_page",
       ]),
     );
     // `control` expects 200; an unknown name would answer 404 at once.
     for (const name of new Set(waits)) await control(`wait/${name}`);
+  });
+
+  it("taps the return link only in the scenario that tests it", () => {
+    const link = authText("returnToPassengerApp");
+    const blocks = flow
+      .split(/^(?=- runFlow:)/m)
+      .filter((block) => block.includes(link));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain("true: ${SCENARIO == 'google_manual_return'}");
+    expect(blocks[0]).toContain(
+      `'/mark/google_return_tap')}\n      - tapOn: ${link}\n`,
+    );
+    expect(blocks[0]).toContain(`visible: ${authText("oauth")}\n`);
+    // The App's own words for a sign-in that did not finish.
+    const message = "第三方登入未完成，請重新嘗試。";
+    expect(flow).toContain(`text: ${message}`);
+    expect(
+      read("apps/passenger-app/components/auth/passenger-login-screen.tsx"),
+    ).toContain(message);
+  });
+
+  it("keeps the Google sign-ins away from the shared one", () => {
+    const names = Object.keys(SCENARIOS);
+    expect(names.slice(-GOOGLE_SCENARIOS.length)).toEqual(GOOGLE_SCENARIOS);
+    // Each signs out before the marker that its checks start from.
+    expect(flow.indexOf("id: account-logout")).toBeGreaterThan(0);
+    expect(flow.indexOf("id: account-logout")).toBeLessThan(
+      flow.indexOf("'/mark/google_signed_out'"),
+    );
   });
 
   it("waits for each cold start after opening the link, then reads the screen", () => {

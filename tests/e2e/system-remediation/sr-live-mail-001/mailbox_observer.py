@@ -185,6 +185,17 @@ def invitation_from_body(body):
     return codes[0], expiry
 
 
+def validate_acceptance_password(password):
+    require(
+        isinstance(password, str)
+        and 15 <= len(password) <= 128
+        and "\r" not in password
+        and "\n" not in password,
+        "Invalid acceptance password",
+    )
+    return password
+
+
 def accept_invitation(body, request, opener=None):
     token, expiry = invitation_from_body(body)
     expected = request["acceptance"]
@@ -196,8 +207,14 @@ def accept_invitation(body, request, opener=None):
     # the same 403, so it can neither activate the viewer nor tell a used,
     # revoked or expired token from a valid one. The password branch
     # (PWD-LOGIN-004) is the non-Google acceptance path that still judges the
-    # token itself. The password is random per call, never stored or emitted.
-    payload = json.dumps({"invitationToken": token, "password": secrets.token_urlsafe(24)}).encode()
+    # token itself. Callers may supply an ephemeral in-memory password (for
+    # +approve password-login); otherwise generate a random one per call.
+    # Neither password nor token is ever stored or emitted.
+    if "acceptance_password" in request and request["acceptance_password"] is not None:
+        password = validate_acceptance_password(request["acceptance_password"])
+    else:
+        password = secrets.token_urlsafe(24)
+    payload = json.dumps({"invitationToken": token, "password": password}).encode()
     call = urllib.request.Request(request["api_origin"] + ACCEPT_PATH,
                                   data=payload, headers={"Content-Type": "application/json"}, method="POST")
     started = time.monotonic()
@@ -268,7 +285,16 @@ def main():
         require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", delivery_id), "Invalid delivery ID")
         flow = request["flow"]
         require(flow in ("invite", "approve"), "Unauthorized alias")
-        require(not request.get("acceptance") or flow == "invite", "Only invitation mail can be consumed")
+        acceptance = request.get("acceptance")
+        if acceptance:
+            if flow == "invite":
+                require(acceptance in ("accepted", "denied", "expired"), "Invalid acceptance probe")
+                if "acceptance_password" in request and request["acceptance_password"] is not None:
+                    validate_acceptance_password(request["acceptance_password"])
+            else:
+                require(acceptance == "accepted", "Approve flow only supports accepted invitations")
+                require("acceptance_password" in request and request["acceptance_password"] is not None, "Approve acceptance requires an ephemeral password")
+                validate_acceptance_password(request["acceptance_password"])
     with observation_stage("mailbox_credentials_failed"):
         username = secret("drts-dev-smtp-username")
         recipient = derive_alias_recipient(username, flow)

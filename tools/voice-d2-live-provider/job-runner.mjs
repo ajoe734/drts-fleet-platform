@@ -293,6 +293,22 @@ export function caseFailureCode(error) {
     : "post_connect_exception";
 }
 
+/**
+ * Has the worker close the provider connection VA-R06 must lose, once the
+ * bridge names it. Whether it closed comes back over IPC. A request the worker
+ * never answers stays "requested".
+ */
+export function requestProviderDisconnect({ bridge, worker, workerBoot }) {
+  const connection = bridge.takeProviderDisconnectTarget();
+  if (!connection) return;
+  workerBoot.provider_disconnect = "requested";
+  worker.send(
+    { kind: "close_provider_connection", connection_sha256: connection },
+    // A worker that already exited has nothing left to close.
+    () => {},
+  );
+}
+
 async function runJob() {
   const startedAtMs = Date.now();
   const executedAt = new Date(startedAtMs).toISOString();
@@ -388,6 +404,7 @@ async function runJob() {
     exit_code: null,
     executed_synthetic_calls: 0,
     case_failure_codes: {},
+    provider_disconnect: "not_requested",
   };
   let defaultNotRunReason = inputs.dry_run ? "dry_run" : "no_hosted_evidence";
 
@@ -433,18 +450,10 @@ async function runJob() {
         ariWsConnected = true;
       });
 
-      // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 3, [R2-F5]: once
-      // this run's own genuine API observations show VA-R06's isolated
-      // receipt+expired-proposal precondition, fire the harness's own
-      // precondition-gated, single-shot fault marker (see
-      // live-observation-bridge.mjs's triggerTestHarnessFaultDisconnect
-      // doc comment) -- a no-op for every other selected case/run, and a
-      // no-op for VA-R06 itself once already triggered or not yet eligible.
+      // The proxy's only client is the worker spawned below.
       const onObservation = (obs) => {
         bridge.onApiObservation(obs);
-        if (inputs.cases.includes("VA-R06")) {
-          bridge.triggerTestHarnessFaultDisconnect("VA-R06");
-        }
+        requestProviderDisconnect({ bridge, worker: workerChild, workerBoot });
       };
       const apiProxy = await startApiObserverProxy({
         upstreamBaseUrl: process.env.VOICE_API_BASE_URL.trim(),
@@ -519,6 +528,9 @@ async function runJob() {
             if (observation) bridge.onProviderSchemaRejection(observation);
           } else if (row?.kind === "provider_wire_observation") {
             bridge.onProviderWireObservation(row.event);
+          } else if (row?.kind === "provider_connection_close_result") {
+            workerBoot.provider_disconnect =
+              row.closed === true ? "closed" : "not_closed";
           }
         });
       }

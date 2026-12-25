@@ -10,10 +10,11 @@
 | 第一張開發卡 | `SR-LIVE-FINANCE-001-DEV`，PR #3901，候選 `9854a5d99a77c0567883b53029a854525c5c7404`，合併為 `fad0ce3ecef6e2c9ad5162b5f7a8d8a158abcb76`。交付離線判定器 `evidence.ts` |
 | 第二張開發卡 | `SR-LIVE-FINANCE-001-DEV-2`，PR #4479。補上原卡檢查指令缺少的 `.spec.ts`、證據載入程式、負向測試與本文件                                                              |
 | 第三張開發卡 | `SR-LIVE-FINANCE-001-DEV-3`，PR #4518，合併為 `9d16482a3193d938e666843fd082ff0f840ddf0b`。把既有綠界 Stage 收據接到同一個判定入口，逐項列出缺件（第 4 節）            |
-| 本卡         | `DEV-FIX-DA6F4B60F1876174`，Owner Claude2，Reviewer Gemini。判定器接受綁卡回應沒有操作鍵（第 5.1、8 節）                                                              |
-| 接回         | 本卡合併後，把完整合併 SHA 回報 `SR-LIVE-FINANCE-001` 與 `PAX-PAYMENT-CORE-20261009`。兩張原卡的驗收鍵與外部條件不變                                                  |
+| 第四張開發卡 | `DEV-FIX-DA6F4B60F1876174`，Owner Claude2，Reviewer Gemini。判定器接受綁卡回應沒有操作鍵（第 5.1、8 節）                                                              |
+| 本卡         | `PAX-PAYMENT-CORE-20261009-DEV-2`，Owner Gemini2，Reviewer Claude2。補齊 Stage 收據漏記欄位與轉換程式，並由同一 PR 取得同版收據（第 5.1、9 節）                       |
+| 接回         | 本卡合併後，把完整合併 SHA、新收據編號／雜湊與逐項缺件回報 `PAX-PAYMENT-CORE-20261009` 與 `SR-LIVE-FINANCE-001`。兩張原卡的驗收鍵與外部條件不變                       |
 
-四張開發卡都只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。
+前四張開發卡只跑限時離線測試，沒有呼叫綠界、發卡行或 ERP，沒有操作交易，也沒有部署。`PAX-PAYMENT-CORE-20261009-DEV-2` 只以既有 PR 自動觸發的 `psp-sandbox-acceptance.yml` 取得同版 Stage 收據（原始收據不進版本庫，保存於 `.local/`）；離線檢查同樣不呼叫發卡行或 ERP，也不宣告任何驗收鍵通過。
 
 ## 2. 執行方式
 
@@ -58,7 +59,7 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 ## 3. 檢查結果（`SR-LIVE-FINANCE-001-DEV-2`）
 
-`SR-LIVE-FINANCE-001-DEV-3` 的結果在第 7 節，`DEV-FIX-DA6F4B60F1876174` 的結果在第 8 節。
+`SR-LIVE-FINANCE-001-DEV-3` 的結果在第 7 節，`DEV-FIX-DA6F4B60F1876174` 的結果在第 8 節，`PAX-PAYMENT-CORE-20261009-DEV-2` 的結果在第 9 節。
 
 - 基準：`origin/dev` `b92928433b229c2abcfcfc9257ff067a97c6010e`
 - 程式碼提交：`b9c2bff0922d4a497477e9a0d8d5b9c7957e38ad`。下表是這個版本的結果。其後的程式變更只有第 3.1 節的測試修正，最終候選 SHA 以交審紀錄為準
@@ -180,11 +181,11 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 
 `SR-LIVE-FINANCE-001-DEV-3` 用真實收據核對後找到三個原因。`DEV-FIX-DA6F4B60F1876174` 修正了其中一個，**其餘兩個還在**。因此即使重跑 Stage，只要收據產生器不變，`success` 仍會被拒絕。
 
-| 原因                                                             | 狀態       | 位置                                                                  | 處理                                                                                                     |
-| ---------------------------------------------------------------- | ---------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| 判定器要求 `operationKey_present` 為真，三份真實收據都是 `false` | **已修正** | `evidence.ts:3669-3675`，代碼 `pax_source_step_mismatch`              | 產品的綁卡回應沒有 operation key，`false` 是正常值。判定器改為接受布林 `true` 或 `false`，其他型別仍拒絕 |
-| 第 4.3 節的欄位沒有寫進收據                                      | 未處理     | `tests/e2e/pax-psp-sandbox/ecpay-stage-sandbox.spec.ts` 步驟 07 至 09 | 由產生器記錄。**修改這個檔案的 PR 會觸發 Stage 交易**，需先安排                                          |
-| 判定器要求成功的扣款回應帶有金額，三份真實收據都沒有             | 未處理     | `evidence.ts:7087-7089`，代碼 `ledger_amount_mismatch`                | 先確認綠界回應是否提供金額，再決定由產生器記錄，或改以其他已記錄的金額核對                               |
+| 原因                                                             | 狀態                         | 位置                                                                                                                  | 處理                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 判定器要求 `operationKey_present` 為真，三份真實收據都是 `false` | **已修正**                   | `evidence.ts:3669-3675`，代碼 `pax_source_step_mismatch`                                                              | 產品的綁卡回應沒有 operation key，`false` 是正常值。判定器改為接受布林 `true` 或 `false`，其他型別仍拒絕                                                                                                                                                           |
+| 第 4.3 節的欄位沒有寫進收據                                      | **已補齊（待同版實測）**     | `tests/e2e/pax-psp-sandbox/ecpay-stage-sandbox.spec.ts` 步驟 07 至 09、`product-order-harness.ts`、`stage-receipt.ts` | `PAX-PAYMENT-CORE-20261009-DEV-2` 由產生器補記並更新轉換程式；舊三份收據仍列原缺件。正式結果以 PR 觸發的同版 Stage 收據為準                                                                                                                                        |
+| 判定器要求成功的扣款回應帶有金額，三份真實收據都沒有             | **只記錄欄位名，判定器未改** | `evidence.ts:7087-7089`，代碼 `ledger_amount_mismatch`                                                                | 綠界站內付 2.0 官方文件載有 `OrderInfo.TradeAmt`／`CardInfo.Amount`（非 `TotalAmount`）；`maskedResponseFields` 僅對 `/Merchant/CreatePaymentWithCardID` 加記 `responseAmountFieldNames`、`tradeAmt`、`amount`，不改 `totalAmount` 也不放寬判定器（建議見第 9 節） |
 
 `false` 是正常值的依據：
 
@@ -277,3 +278,54 @@ pnpm exec playwright test -c playwright.system-remediation.config.ts sr-live-fin
 另外暫時改壞判定器 8 種方式，包含還原舊判斷、不檢查型別、放行 `null`、只接受 `false`，以及分別拿掉步驟狀態、端點、HTTP 狀態與 3DS 網域檢查。每一種都有測試失敗，未改動的對照組全部通過。改動只在測試載入時套用，沒有寫入檔案。
 
 完整輸出與重跑腳本在開發 VM 的 `.local/dev-fix-da6f4b60f1876174-20261224/`（`before/`、`after/`、`checks/`、`real-*.txt`、`mutations.txt`、`harness/`）。
+
+## 9. 驗收項對照（`PAX-PAYMENT-CORE-20261009-DEV-2`）
+
+- 基準：`origin/dev` `72f78fb581dfb9eabaeeb2887ebf7a0b425892e3`，已包含 `dbba245f527c3625ce0b8d84aae3f99f0d5f886e`。開工時 `dev` 尚無本卡修正。
+- 環境：開發 VM 的任務工作樹，Node v22.23.2，2026-12-24。離線檢查未呼叫綠界、未啟動瀏覽器或 PostgreSQL；未修改 `sr-live-finance-001/evidence.ts`、`.github/workflows/psp-sandbox-acceptance.yml` 或產品碼。
+- **不宣告任何驗收鍵通過**：`authorized_financial_sandbox`、`issuer_eligibility_receipts`、`payment_recovery_reconciliation`、`live_candidate_sha` 與原卡 `PAX-PAYMENT-CORE-20261009` 的外部條件均維持待驗；正式扣款政策、通知期限與合法通知路由、部分退款規則、實體手機推播、正式特店證據仍留原卡。
+
+### 9.1 前查：run `47519622642` 與 workflow 語法
+
+- `.github/workflows/psp-sandbox-acceptance.yml` 經 PyYAML 驗證語法有效、workflow 狀態為 `active`，且與成功 run `47441559851`（`c3b97066e17a6db4a5ec1c8f8750b49b4e1ad30b`）及 `31079e707f42ad186b1916d955ecb1327ba35cd9` 完全逐字相同。
+- run `47519622642` 沒有任何 job，原因是它由 `github-actions[bot]` 透過 `hourly-promote.yml` 開立的 `PR #3615`（`auto-promote: publish/v2026.12.05.0 → main`）觸發：同一 commit 的 6 個 `pull_request` workflow（`47519622597`、`47519622642`、`47519622534`、`47519622689`、`47519622662`、`47519622758`）皆停在 0 job，並於 `2026-12-05T12:53:58Z`（PR #3615 inline merge `12:53:57Z` 後 1 秒）同時標記失敗，符合 `hourly-promote.yml:303` 所述 `GITHUB_TOKEN` PR 事件限制。對 `dev` 的一般 PR 會正常執行 `ecpay-stage-sandbox`。
+
+### 9.2 補記欄位與轉換規則
+
+| 欄位                                                           | 來源                                                                                                                                                                            |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `productOrder.currency`                                        | `passenger.payment_charge_records.currency`（並斷言與 `billing.multi_taxi_passenger_payments.currency` 相同）                                                                   |
+| `callbackDelivery.replayCount`                                 | 步驟 `07_bound_card_masked` 實際送出的綁卡回呼重送請求計數（`/ecpay/order-result`、`/ecpay/callback`、`/3ds-complete` 各一次，共 `3`）                                          |
+| `paymentOutcome.status`、`paymentOutcome.errorCode`            | `product-order-harness.ts` 的 `observeProviderCapture` 以 `Proxy` 唯讀觀察 `provider.capture` 實際回傳，原樣回傳與拋錯，不使用扣款日誌 `outcome`                                |
+| `paymentOutcome.readbackCount`、`paymentOutcome.nextOperation` | `inspectDatabaseState` 補讀 `passenger.payment_charge_records` 的 `readback_count` 與 `next_operation`（V0115 第 61、62 行）                                                    |
+| `refund.refundIdempotencyKey`、步驟 09 `refundIdempotencyKey`  | `passenger.payment_idempotency_keys` 實際 `operation = 'refund'` 且 `entity_id = productOrderId` 的列                                                                           |
+| 扣款回應金額欄位                                               | `maskedResponseFields` 僅在 `includeCaptureAmountFields: true`（`createRecordingFetch` 限 `/Merchant/CreatePaymentWithCardID`）時加記 `responseAmountFieldNames`（符合 `/amount | amt/i`的鍵名路徑，無則記`"none"`）與官方欄位 `tradeAmt`／`amount`，**絕不**改名寫入 `totalAmount`，也不影響 `QueryTrade`／`DoAction` 的既有遮罩契約 |
+
+`stage-receipt.ts` 調整：`FieldMove` 支援 `allowNull: true`；`paymentOutcome.errorCode`、`paymentOutcome.nextOperation` 與 `refundRecord` 中可為空值的欄位在**明確記錄為 `null`** 時保留並視為已記錄，**省略（`undefined`）** 時仍列為缺件。`refundRecord` 只有在 `acceptance.refund_recorded === true` 且必要欄位齊備（含 `refundIdempotencyKey`）時才填入，否則維持 `null` 並列出缺件。`calls.08_capture_with_card_id.totalAmount` 維持原規則，不以請求金額、帳本金額或 `tradeAmt`／`amount` 代入。
+
+### 9.3 判定器對扣款回應金額欄位的處理建議（未自行修改 `evidence.ts`）
+
+- 綠界「站內付 2.0」`CreatePaymentWithCardID` 官方文件載有 `OrderInfo.TradeAmt` 與 `CardInfo.Amount`，並非請求端使用的 `OrderInfo.TotalAmount`。
+- 若本次同版 Stage 收據的 `calls[0].fields.responseAmountFieldNames` 確認含有 `OrderInfo.TradeAmt` 或 `CardInfo.Amount`：建議另開獨立開發卡更新 `sr-live-finance-001/evidence.ts`，依綠界實際回傳的欄位名稱核對整數 TWD 金額（同時保留既有 `totalAmount` 路徑與 `ledger_amount_mismatch` 負向保護）。
+- 若實測確認 `responseAmountFieldNames` 為 `"none"`（綠界 Stage 完全不回傳金額）：建議原卡維持缺件判定，由財會與開發線決議是否改以「`CreatePaymentWithCardID` 成功 `RtnCode=1` + `CreditDetail/QueryTrade` 實測回傳金額」交叉核對，不得逕自以請求金額或帳本金額放寬 `ledger_amount_mismatch`。
+
+### 9.4 離線檢查結果
+
+| 指令                                                                                                     | 修正前                    | 修正後                                   | 修正後退出碼 |
+| -------------------------------------------------------------------------------------------------------- | ------------------------- | ---------------------------------------- | ------------ |
+| `vitest run tests/e2e/pax-psp-sandbox/product-order-stage-flow.test.ts`                                  | 3 失敗、4 通過、1 略過，1 | 7 通過、1 略過（`hostedPaymentEnabled`） | 0            |
+| `vitest run tests/unit/system-remediation/sr-live-finance-001/stage-receipt.test.ts`                     | 7 失敗、76 通過，1        | 83 通過                                  | 0            |
+| `vitest run tests/unit/system-remediation/sr-live-finance-001/evidence.test.ts`                          | 未變動（既有 142）        | 142 通過                                 | 0            |
+| `vitest run tests/unit/system-remediation/sr-live-finance-001/load-evidence.test.ts`                     | 未變動（既有 17）         | 17 通過                                  | 0            |
+| `npx eslint --max-warnings=0`（6 個修改之 `.ts` 檔）                                                     | 未執行                    | 無錯誤                                   | 0            |
+| `npx tsc -p <窄範圍設定> --noEmit`（6 個修改之 `.ts` 檔）                                                | 未執行                    | 無錯誤（全庫型別檢查由 hosted CI 執行）  | 0            |
+| `npx prettier --check`（7 個修改檔）                                                                     | 未執行                    | 通過                                     | 0            |
+| Playwright 正式入口判讀 3 份舊真實 Stage 收據（`15897292449`、`15896255332`、`14791603165`，各配原 SHA） | 皆 4 失敗，退出碼 1       | 皆 4 失敗、0 略過，仍列出原 8 項缺件     | 1            |
+
+修正中曾發現若在所有 ECPay 呼叫預設加記 `responseAmountFieldNames`，會破壞 `evidence.test.ts` 5 個對 `QueryTrade`／`DoAction` `fields` 的精確斷言（及 `QueryTrade` 遮罩省略語意）；改以 `includeCaptureAmountFields` 限縮於 `/Merchant/CreatePaymentWithCardID` 後，全部 242 個 `sr-live-finance-001` 單元測試通過且未改動 `evidence.test.ts`。
+
+離線輸出位於開發 VM 的 `.local/pax-payment-core-20261009-dev-2-20261224/`（`before/`、`after/`、`checks/`）。
+
+### 9.5 同版 Stage 收據（不進版本庫）
+
+本 PR 推送後由 `psp-sandbox-acceptance.yml` 自動觸發一次 Stage 執行。**執行成功後不再推送任何收據文件**，以免候選 SHA 改變而造成收據不同版；原始收據保存於開發 VM `.local/pax-payment-core-20261009-dev-2-20261224/`，run ID、attempt、成品 ID、各檔 `sha256`、測試卡解除綁定狀態與正式財務驗收入口的逐項缺件／代碼判讀附於本卡交審訊息。
