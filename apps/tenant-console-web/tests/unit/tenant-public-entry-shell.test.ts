@@ -340,6 +340,67 @@ describe("Tenant public entry shell exemption", () => {
     });
   });
 
+  describe.each(["zh", "en"] as const)(
+    "/login explains a failed Google sign-in (locale=%s)",
+    (locale) => {
+      async function renderLogin(searchParams: Record<string, string>) {
+        mockState.pathname = TENANT_LOGIN_PATH;
+        mockState.locale = locale;
+        const LoginPage = createAppModuleLoader()<{
+          default: (props: {
+            searchParams?: Promise<Record<string, string>>;
+          }) => Promise<React.ReactElement>;
+        }>(resolve(APP_ROOT, "app/login/page.tsx")).default;
+        return renderToStaticMarkup(
+          await LoginPage({ searchParams: Promise.resolve(searchParams) }),
+        );
+      }
+      const alertPattern = /<div role="alert"[^>]*>([^<]*)<\/div>/;
+      const alertText = (html: string) =>
+        alertPattern.exec(html)?.[1]?.replaceAll("&#x27;", "'");
+
+      it.each([
+        ["AUTH_SESSION_EXCHANGE_DENIED", "login.error.exchangeDenied"],
+        ["AUTH_LOGIN_CANCELLED", "login.error.cancelled"],
+        ["AUTH_LOGIN_FAILED", "login.error.default"],
+        ["AUTH_STATE_EXPIRED", "login.error.stateExpired"],
+        ["AUTH_STATE_MISMATCH", "login.error.stateMismatch"],
+        ["AUTH_CALLBACK_UNAVAILABLE", "login.error.unavailable"],
+        ["<b>canary-from-url</b>", "login.error.default"],
+        ["constructor", "login.error.default"],
+      ])("explains %s without showing the code", async (code, key) => {
+        const html = await renderLogin({
+          error: code,
+          message: "canary-message-from-url",
+        });
+        expect(alertText(html)).toBe(t(key, locale));
+        expect(t(key, locale)).not.toBe(key);
+        expect(html).not.toContain(code);
+        expect(html).not.toContain("canary");
+      });
+
+      it("shows no alert without an error", async () => {
+        const plain = await renderLogin({});
+        expect(plain).not.toContain('role="alert"');
+        const failed = await renderLogin({ error: "AUTH_LOGIN_FAILED" });
+        expect(failed.replace(alertPattern, "")).toBe(plain);
+      });
+    },
+  );
+
+  it("asks for a new invitation without saying whether the account exists", () => {
+    expect(t("login.error.exchangeDenied", "zh")).toMatch(/管理員重新寄送邀請/);
+    expect(t("login.error.exchangeDenied", "en")).toMatch(
+      /ask your administrator to send a new one/,
+    );
+    expect(t("login.error.exchangeDenied", "zh")).not.toMatch(
+      /不存在|未註冊|未綁定|未開通|停用/,
+    );
+    expect(t("login.error.exchangeDenied", "en")).not.toMatch(
+      /not (found|registered|linked|bound)|does not exist|no account|disabled|suspended/i,
+    );
+  });
+
   describe("TenantShell subpath, signed-in, and similar-prefix behavior", () => {
     it.each([
       "/login/callback",
