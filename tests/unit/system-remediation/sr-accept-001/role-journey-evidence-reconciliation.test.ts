@@ -1244,3 +1244,165 @@ describe("agreement with the acceptance spec", () => {
     expect(config).toContain("test-results/operational-browser/report.json");
   });
 });
+
+describe("empty files, skipped cases and SHA mismatches are never counted as covered", () => {
+  const emptySha256 =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const directories: string[] = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const directory of directories.splice(0))
+      fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  function writeSampleFiles(value: Sample) {
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "sr-accept-001-dev-11-"),
+    );
+    directories.push(directory);
+    const manifest = path.join(directory, "manifest.json");
+    const evidence = path.join(directory, "operational-browser-evidence.json");
+    const report = path.join(directory, "report.json");
+    fs.writeFileSync(manifest, JSON.stringify(value.manifest));
+    fs.writeFileSync(evidence, JSON.stringify(value.evidence));
+    fs.writeFileSync(report, JSON.stringify(value.report));
+    return { manifest, evidence, report };
+  }
+
+  function invoke(argv: string[]) {
+    const lines: string[] = [];
+    const capture = (...parts: unknown[]) => {
+      lines.push(parts.map(String).join(" "));
+    };
+    vi.spyOn(console, "log").mockImplementation(capture);
+    vi.spyOn(console, "error").mockImplementation(capture);
+    const code = main(argv);
+    const printed = JSON.parse(lines.join("\n")) as Reconciliation & {
+      inputSha256: Record<"manifest" | "evidence" | "report", string | null>;
+    };
+    return { code, printed };
+  }
+
+  const passedCoveredJourneys = (result: Reconciliation) =>
+    result.covered
+      .flatMap(({ journeys }) => journeys)
+      .filter(({ status }) => status === "passed");
+
+  it.each(["evidence", "report", "manifest"] as const)(
+    "never counts a 0-byte %s file as covered",
+    (key) => {
+      const paths = writeSampleFiles(sample());
+      fs.writeFileSync(paths[key], "");
+      const { code, printed } = invoke([
+        "--sha",
+        sha,
+        "--manifest",
+        paths.manifest,
+        "--evidence",
+        paths.evidence,
+        "--report",
+        paths.report,
+      ]);
+      expect(code).toBe(1);
+      expect(printed.verdict).toBe("unverified");
+      expect(printed.problems).toContain(`input:${key}:malformed`);
+      expect(printed.inputSha256[key]).toBe(emptySha256);
+      expect(printed.counts.checks.passed).toBe(0);
+      expect(passedCoveredJourneys(printed)).toEqual([]);
+    },
+  );
+
+  it("never counts a skipped journey or all-skipped suite as covered", () => {
+    const singleSkip = sample();
+    setOutcome(singleSkip, operationTitle("bank-statement-download"), "skip");
+    const singlePaths = writeSampleFiles(singleSkip);
+    const singleResult = invoke([
+      "--sha",
+      sha,
+      "--manifest",
+      singlePaths.manifest,
+      "--evidence",
+      singlePaths.evidence,
+      "--report",
+      singlePaths.report,
+    ]);
+    expect(singleResult.code).toBe(1);
+    expect(singleResult.printed.verdict).toBe("rejected");
+    expect(singleResult.printed.counts.tests).toMatchObject({
+      executed: 16,
+      skipped: 1,
+    });
+    const bankEntry = singleResult.printed.covered.find(
+      ({ application }) => application === "bank-console-web",
+    );
+    expect(bankEntry?.journeys).toEqual([
+      {
+        id: "bank-statement-download",
+        actorScope: "bank_program_admin",
+        status: "skipped",
+      },
+    ]);
+
+    const allSkipped = sample();
+    for (const spec of specsOf(allSkipped))
+      setOutcome(allSkipped, spec.title, "skip");
+    const allPaths = writeSampleFiles(allSkipped);
+    const allResult = invoke([
+      "--sha",
+      sha,
+      "--manifest",
+      allPaths.manifest,
+      "--evidence",
+      allPaths.evidence,
+      "--report",
+      allPaths.report,
+    ]);
+    expect(allResult.code).toBe(1);
+    expect(allResult.printed.verdict).toBe("rejected");
+    expect(allResult.printed.counts.tests).toMatchObject({
+      executed: 0,
+      skipped: 17,
+    });
+    expect(allResult.printed.counts.checks.passed).toBe(0);
+    expect(passedCoveredJourneys(allResult.printed)).toEqual([]);
+  });
+
+  it.each([
+    ["expected SHA differs", () => otherSha],
+    [
+      "evidence candidateSha differs",
+      (value: Sample) => {
+        value.evidence.candidateSha = otherSha;
+        return sha;
+      },
+    ],
+    [
+      "report gitCommit hash differs",
+      (value: Sample) => {
+        value.report.config.metadata.gitCommit!.hash = otherSha;
+        return sha;
+      },
+    ],
+  ] as const)("never counts coverage when %s", (_label, mutate) => {
+    const value = sample();
+    const expectedSha = mutate(value);
+    const paths = writeSampleFiles(value);
+    const { code, printed } = invoke([
+      "--sha",
+      expectedSha,
+      "--manifest",
+      paths.manifest,
+      "--evidence",
+      paths.evidence,
+      "--report",
+      paths.report,
+    ]);
+    expect(code).toBe(1);
+    expect(printed.verdict).toBe("rejected");
+    expect(printed.counts.checks.passed).toBe(0);
+    expect(passedCoveredJourneys(printed)).toEqual([]);
+    for (const journey of printed.covered.flatMap(({ journeys }) => journeys))
+      expect(journey.status).toBe("missing");
+  });
+});

@@ -309,3 +309,92 @@ PY
 3. **接回位置與交付範圍**：
    - 依 `git show ffbef55066ee3f6a3568df140df697515ee1a726:docs/03-runbooks/project-supervisor-continuation-20261216.md`（C01/C15/C16）新建離線對帳總表 [final-acceptance.md](final-acceptance.md) 與離線單元測試 [final-acceptance-reconciliation.test.ts](../../../tests/unit/system-remediation/sr-accept-001/final-acceptance-reconciliation.test.ts)。
    - **本交付僅完成離線彙整與對帳測試，未代行外部操作，不改原卡或其候選，保留母卡 `SR-ACCEPT-001` 全部 20 項相依與外部 live 驗收義務，不得宣稱母卡外部 live 驗收完成。**
+
+## SR-ACCEPT-001-DEV-11 06dfb32b 部署成品旅程核對紀錄（2026-12-24）
+
+本節由 `SR-ACCEPT-001-DEV-11`（owner `Gemini2`、reviewer `Claude`）於基準 `origin/dev`（`6d8cacca458aa99857e47ab8cca0563a99c8b09d`，已確認含 `SR-ACCEPT-001-DEV-10` 合併提交 `137ddad88dcf7b36e4a0444ca269d0971dc5ce21`）追加。**完整保留上方既有前置表、44 項問題映射與 `SR-ACCEPT-001-DEV-6` 紀錄（第 1–311 行零改動）**；原始成品僅唯讀下載至 `.local/sr-accept-001-dev-11/run-50708287957/`（已被 `.gitignore` 排除，不進版本庫），本節不含任何個資、權杖、工作階段內容、原始 Cloud Run 網址、查詢參數或訂單 UUID。
+
+- **綁定工作流程與版本**：`Deploy — Dev` run [`50708287957`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/50708287957)（`publish/v2026.12.20.0`，`2026-12-21T01:33:44Z`–`2026-12-21T05:39:27Z`），完整 SHA `06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d`。
+- **執行邊界**：不重新部署、不重跑旅程、不以模擬資料補缺。真實成品 `17407703912` 格式與既有 `role-journey-evidence-reconciliation.ts` 完全相符，故**未修改核對工具**；僅於 `role-journey-evidence-reconciliation.test.ts` 補齊空檔案（0-byte）、略過案例與 SHA 不符之負向涵蓋測試。
+- **接回位置**：合併後由母卡 `SR-ACCEPT-001` 從本節接回 shared-dev run `50708287957`（`06dfb32b`）之逐項旅程證據與未涵蓋清單；**本卡不代簽母卡或任何前置卡的驗收**。
+
+### 六份部署成品清單與 SHA-256
+
+六份成品皆已完成唯讀下載，zip SHA-256 均與 GitHub Actions artifact digest 相符，解壓後所有檔案均非空（**0 個 0-byte 空檔案**）。正式旅程清單 `tests/e2e/fixtures/operational-browser-journeys.json` 在 `06dfb32b` 與 `HEAD` 的 Git blob 同為 `ee6f459942b09ed2a1ed53b3df3dac93557a37d4`（50,169 bytes，SHA-256 `21e5eaa0097bc4a8da1076eed870e26d8185b511242f1fff7f74baf4d572a67c`）。
+
+| 成品 ID | 成品名稱 | zip 大小 (bytes) | zip SHA-256（與 API digest 一致） | 關鍵解壓 JSON 檔案與 SHA-256 |
+| --- | --- | --- | --- | --- |
+| `17407703912` | `operational-browser-evidence-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 33,722 | `09cd40c8dcc4ba5bdce437fb1d39f3a719a09e5c098a531335398019176f6ee1` | `report.json` (36,301 B): `e2dc97fc3edbfc6d9fd68687bfed83fc9df52de7e6b83ce53b13f892973ab50b`<br>`operational-browser-evidence.json` (321,565 B): `35da1cab762a703111a834f393e71999a74db19c1e65b1c589cedc43ddd1af54`<br>`role-sessions-cleanup-evidence.json` (414 B): `a61c526eb5b3e75e4a21cb9890e87111aecf3f19afe754e7fab03bb203099e5f`<br>journal `.jsonl` (258,704 B): `03d69cb0dc8b3ec46d8d496e1dcbaf5f60f33c72030cd982df77f183b25730ce` |
+| `17409833105` | `shared-dev-pax-review-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 8,052,821 | `facf816410b46b88afee096872aa7db653306f59623116c48b5590fa366d8e40` | `report.json` (10,977,137 B): `42eb44302c2b0bc146d047317851a6525dc9b3061e581f723834c6857f377566`<br>2 份 `safe-progress.json`: `ceffdb5c3039a9a1955dfcd8aa4ae4a1dc173f4cd5a3df327c7c3b4f92329fb6` (57 stages)、`e18217e6fae62722efd51314c39b08b9d78dd43ad7f698057915f8ed3c8c0c94` (22 stages)<br>`.last-run.json` (45 B): `91d1c43004802cd49950d78eb11c8fa7d05da8ffffe219a8b13b2f561bc00903` |
+| `17409588325` | `shared-dev-pax-additional-branches-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 4,659,219 | `8fa33e8b8b954724a52b1d5ed7cc00f60d85d86ae62e47f66b624dd2ccab0ec7` | `report.json` (6,489,020 B): `4bd751203878e5fa53940ceddaf2191599eab11e4ca92a62cb36cbb7e64eff26`<br>`safe-progress.json` (94,535 B): `ed31428d6075f64649306ce8dd6f64c9f72ed3d51a7def35f3d4cfd4f97c8406` (59 stages) |
+| `17410645639` | `shared-dev-pax-real-dispatch-timeout-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 993,066 | `aacc7ccdc425557902d5d8facfb941a2a4e583adeaf4f1233ea9beb3fa2a230a` | `report.json` (1,386,510 B): `b75023b11ef88887b6f551c0d54f39b777a42be3750e056b52dbbc4ce8fd1f9d`<br>`safe-progress.json` (28,003 B): `330d2ef8afa3f6268f630255b9f00c4551da161b0dd72ac2f2d48407209bab53` (20 stages) |
+| `17410685426` | `shared-dev-ops-review-recovery-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 891,319 | `a9f5afc3b6eba817986c50ee472aacc8f878a5fd76ebf91ba8da8fa3f7fbff12` | `report.json` (1,239,917 B): `eca0387eb40f006bcd9b8f0f59149a54f003ccd2b4cfd76b3646f26a7b3adb65`<br>`safe-progress.json` (16,672 B): `c92c1e89bcbbde6de57b72656f2bc9e0a3288b59d298ea886ea26e19e7c423f2` (20 stages) |
+| `17408767220` | `shared-dev-pax-real-quote-expiry-06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d` | 705,909 | `5a6605b5acbc95716db904b63bdcbabfb5701441e804bfa1fce6c8e769d08905` | `report.json` (992,971 B): `a1009227f79cf3e388fa17fef517456a53560ebebd32843295fed36c386cb18b`<br>`safe-progress.json` (11,242 B): `e9378eb7bfa91e03192da88f05501a4e08b80fd49389888d277df5c3784372b9` (30 stages)<br>`safe-confirmation-progress.json` (1,809 B): `8bff41a7b50338bebf810cd23cdc00b2267943bfe915acbc32a4a44d1778d3ea` (17 stages) |
+
+### 核對工具輸出與伴隨 Playwright 成品結果
+
+1. **正式核對工具（`role-journey-evidence-reconciliation.ts`）對 `17407703912`**：
+   - 退出碼 `0`、`verdict: "passed"`、`problems: []`、`expectedSha: "06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d"`。
+   - `counts.tests`：宣告 `17`、實跑 `17`、通過 `17`、失敗 `0`、略過 `0`、缺少 `0`（1 項 manifest-contract、7 項 journey、1 項 C125 document-role-matrix、7 項 route、1 項 retired-surface）。
+   - `counts.checks`：宣告 `94`、實跑 `94`、通過 `94`、失敗 `0`、略過 `0`、缺少 `0`（明細：7 個 journey 共 17 項檢查、C125 文件矩陣 69 項、7 條 route、1 項退役介面 `concierge` HTTP 404）。
+   - 同成品附帶之 `role-sessions-cleanup-evidence.json`（已去識別 driver_id）：`candidate_sha` 與 `06dfb32b` 一致、`status: "passed"`，`driver_revoked`、`ops_session_revoked`、`foreign_fleet_session_revoked`、`foreign_fleet_key_revoked`、`foreign_fleet_entry_revoked`、`foreign_fleet_master_deactivated`、`admin_session_revoked` 全為 `true`、`driver_recovery: "consumed-invitation"`。
+   - `parentAcceptance` 工具輸出強制維持 `full_system_role_journey_evidence: "not-concluded"`、`full_system_candidate_sha: "not-concluded"`。
+2. **五份伴隨 shared-dev Playwright 成品**（屬獨立 Playwright 測試套件，未產出 `operational-browser-evidence.json`，亦未宣告於 `operational-browser-journeys.json`）：
+   - 全部 5 份 `report.json` 之 `config.metadata.gitCommit.hash` 與 `ci.commitHash` 均為 `06dfb32bc7bb8697c1198f05a2c0b4bf26706f8d`，`ci.buildHref` 均指向 run `50708287957`，`errors` 為空（`0`），`.last-run.json` 均為 `passed`，合計實跑 **6**、通過 **6**、失敗 **0**、略過 **0**。
+   - `17409833105`（`pax-review-shared-order-demo.spec.ts`）：2/2 通過（0 敗 0 略過）；`safe-progress.json` 階段 57/57 passed（含 Passenger/Ops/Driver 與 Platform Admin `/audit`）、22/22 passed（輪椅單 Passenger/Ops/Driver）。
+   - `17409588325`（`pax-review-additional-branches.spec.ts`）：1/1 通過（0 敗 0 略過）；`safe-progress.json` 59/59 passed（Passenger/Ops/Driver）。
+   - `17410645639`（`pax-real-dispatch-timeout.spec.ts`）：1/1 通過（0 敗 0 略過）；`safe-progress.json` 20/20 passed（Passenger/Ops/Driver）。
+   - `17410685426`（`ops-review-recovery.spec.ts`）：1/1 通過（0 敗 0 略過）；`safe-progress.json` 20/20 passed（Passenger/Ops/Driver）。
+   - `17408767220`（`pax-real-quote-expiry.spec.ts`）：1/1 通過（0 敗 0 略過）；`safe-progress.json` 30/30 passed（Passenger/Ops）、`safe-confirmation-progress.json` 17/17 passed（cleanup `close-passed` × 2）。
+
+### 各角色介面涵蓋矩陣（`apps/*` 16 項＋退役介面）
+
+| 介面／應用 | 正式工具判定（`17407703912`） | 伴隨成品涵蓋（5 份） | 對應案例與角色範圍 | 實跑 / 通過 / 失敗 / 略過（與 check 數） |
+| --- | --- | --- | --- | --- |
+| `bank-console-web` | 已涵蓋 | 無 | `bank-statement-download`（journey + route；`bank_program_admin`） | 正式：2 / 2 / 0 / 0（checks: 2） |
+| `channel-partner-portal-web` | 已涵蓋 | 無 | `channel-statement-download`（journey + route；`channel partner`） | 正式：2 / 2 / 0 / 0（checks: 2） |
+| `enterprise-dispatch-web` | 已涵蓋 | 無 | `enterprise-create-read-update-cancel`（journey + route；`tenant_admin`） | 正式：2 / 2 / 0 / 0（journey 3 + route 1） |
+| `fleet-partner-portal-web` | 已涵蓋 | 無 | `fleet-submit-read-withdraw-resubmit`（journey + route；`fleet partner`）＋ C125 文件矩陣（`fleet_partner_and_platform_reviewer`） | 正式：2 / 2 / 0 / 0（journey 3 + route 1）＋共用 C125 matrix 1/1（69 checks） |
+| `platform-admin-web` | 已涵蓋 | 另含 `17409833105` `/audit` | `admin-review-approve-readback`（journey + route；`platform_admin`）＋ C125 文件矩陣 | 正式：2 / 2 / 0 / 0（journey 1 + route 1）＋共用 C125 matrix 1/1（69 checks）；伴隨：1 / 1 / 0 / 0 |
+| `referral-embed-web` | 已涵蓋 | 無 | `referral-create-read-cancel-receipt`（journey + route；`partner-scoped referral passenger`） | 正式：2 / 2 / 0 / 0（journey 7 + route 1） |
+| `tenant-console-web` | 已涵蓋 | 無 | `tenant-ops-dispatch-intent`（journey + route；`tenant_admin`） | 正式：2 / 2 / 0 / 0（journey 1 + route 1） |
+| `ops-console-web` | 未涵蓋（`link-target-only`） | 已涵蓋（`/review`、`/complaints`、`/review-driver`） | `17409833105` (2)、`17409588325` (1)、`17410645639` (1)、`17410685426` (1)、`17408767220` (1) | 正式：0 / 0 / 0 / 0；伴隨：6 / 6 / 0 / 0（無正式 manifest 綁定） |
+| `passenger-app-web` | 未涵蓋（`no-declared-journey`） | 已涵蓋 | `17409833105` (2)、`17409588325` (1)、`17410645639` (1)、`17410685426` (1)、`17408767220` (1) | 正式：0 / 0 / 0 / 0；伴隨：6 / 6 / 0 / 0（無正式 manifest 綁定） |
+| `agency-portal-web` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（僅部署與 health check） | 0 / 0 / 0 / 0 |
+| `partner-booking-web` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（僅部署與 health check） | 0 / 0 / 0 / 0 |
+| `driver-app` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（伴隨測試使用 `ops-console-web` 之 `/review-driver` 網頁版，非原生 `driver-app`） | 0 / 0 / 0 / 0 |
+| `passenger-app` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（伴隨測試使用 `passenger-app-web`，非原生 `passenger-app`） | 0 / 0 / 0 / 0 |
+| `roc-console-web` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（未列入 `deploy-dev.yml` 部署） | 0 / 0 / 0 / 0 |
+| `voice-media-worker` | 未涵蓋（`no-declared-journey`） | 未涵蓋 | 無（僅部署與 health check，無 PSTN／語音旅程） | 0 / 0 / 0 / 0 |
+| `api` | 未涵蓋（`no-declared-journey`） | 間接呼叫 | 後端服務；無獨立瀏覽器角色旅程 | 0 / 0 / 0 / 0 |
+| `concierge`（`apps/assisted-entry-web` 文件橋接） | 已驗證退役不可達（`retired-surface`） | 無 | `retired Concierge remains unreachable`（預期 HTTP 404） | 正式：1 / 1 / 0 / 0（checks: 1） |
+
+（`17407703912` 正式工具合計另含 `formal-manifest` 契約檢查 1/1 通過，共 17 個測試、94 項 check。）
+
+### Run `50708287957` 略過項目照實紀錄（含 DB migration）
+
+- **`DB migration`（job `156512788559`）：`skipped`（略過，不得寫成通過）** — run `50708287957` 未執行同版資料庫遷移，須在後續版本另取得同 SHA migration 執行收據。
+- **`Build & push images` 建置步驟（如 job `156494017131` 等）：`skipped`** — 因 Artifact Registry 已存在 `06dfb32b` 映像，故跳過重編並沿用既有映像。
+- **`Candidate SHA operational acceptance`（job `156542755839`）內兩項補救清理步驟：`skipped`** — `Refresh identity token — driver provisioning cleanup (operational candidate)` 與 `Revoke operational role sessions and driver device invitation` 因行內清理已成功產出 `role-sessions-cleanup-evidence.json`（`status: "passed"`）而條件略過。
+
+### 母卡 `SR-ACCEPT-001` 待驗鍵與仍缺證據
+
+- `full_system_candidate_sha`：**待驗（`not-concluded`）**
+- `full_system_role_journey_evidence`：**待驗（`not-concluded`）**
+
+仍缺之證據：
+1. **同版 `DB migration` 實跑收據**：run `50708287957` 中為 `skipped`，不得計入通過。
+2. **未涵蓋網頁／角色介面旅程**：`agency-portal-web`（Agency 五角色同單）、`partner-booking-web`、`roc-console-web`（或正式退役處置），以及 `ops-console-web`／`passenger-app-web` 納入正式 manifest 與證據日誌。
+3. **原生行動 App 與實體裝置**：`driver-app`、`passenger-app`（原生建置、商店發布、實機推播與 3DS 流程）。
+4. **外部真實 Provider 與法遵／機關身分**：真 PSTN／`voice-media-worker`、真實金流 PSP／3DS、真實 SMS／郵件／推播送達收據、交通局九身分驗收。
+5. **目標發布／正式環境同版驗收**：`06dfb32b` 僅為 shared-dev 快照且已落後目前 `origin/dev`（`6d8cacca`）。
+6. **母卡前置任務**：`SR-ACCEPT-001` 既有前置任務仍有多項處於 `blocked`／`acceptance`，本卡不代簽任何前置卡。
+
+### SR-ACCEPT-001-DEV-11 交付與驗證證據表（`AI_COLLABORATION_GUIDE` §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 綁定 run `50708287957`／SHA `06dfb32b` 與 6 份成品 SHA-256 | 本節「六份部署成品清單與 SHA-256」；原始成品留 `.local/sr-accept-001-dev-11/run-50708287957/`（未入版控） | 基準無 DEV-11 核對紀錄 → 6 份 zip digest 全符、0 空檔、manifest blob 與 `06dfb32b` 一致 | `gh api .../artifacts/<ID>/zip` ＋ `sha256sums.txt`（exit `0`）；基準 `6d8cacca`（含 `137ddad8`） | 僅唯讀下載與離線核對，不重部署或重跑旅程 |
+| 逐一列出各角色介面與實跑／略過數 | 本節「各角色介面涵蓋矩陣」；`role-journey-evidence-reconciliation.ts`（未修改） | 基準未執行工具核對真實成品 → `17407703912` 17/17 測試與 94/94 check 全過，5 份伴隨成品 6/6 全過，明確列出 7 正式涵蓋／2 僅伴隨涵蓋／7 未涵蓋／1 退役不可達 | `npx tsx tests/unit/system-remediation/sr-accept-001/role-journey-evidence-reconciliation.ts --sha 06dfb32b...`（exit `0`）；`.local/.../reconciliation-output.json`、`companion-summary.json` | 伴隨 5 份成品無正式 manifest 綁定；原生 App、Agency、Partner Booking、ROC、PSTN 未涵蓋 |
+| 空檔案、略過案例、SHA 不符負向測試 | `tests/unit/system-remediation/sr-accept-001/role-journey-evidence-reconciliation.test.ts`（新增 7 項負向測試） | 原測試未涵蓋 CLI 0-byte 空檔與 `covered` 陣列零誤計 → 新增 0-byte `evidence`/`report`/`manifest`、單例／全套略過、3 種 SHA 不符情境，全斷言 `counts.checks.passed === 0` 或對應項目為 `skipped`/`missing` | `pnpm exec vitest run tests/unit/system-remediation/sr-accept-001/`（8 files、`297/297` passed、0 failed、0 skipped，exit `0`）；`eslint --max-warnings=0`（exit `0`）；`prettier --check`（exit `0`） | 離線單元測試不代表正式環境驗收 |
+| `DB migration` 略過照實紀錄與母卡兩鍵維持待驗 | 本節「略過項目照實紀錄」與「母卡 `SR-ACCEPT-001` 待驗鍵與仍缺證據」 | 明確標示 job `156512788559` `skipped`（不得寫通過）、`full_system_candidate_sha` 與 `full_system_role_journey_evidence` 維持待驗並列出 6 類缺證 | GitHub API `actions/runs/50708287957/jobs` 核對紀錄（exit `0`）；保留 `SR-ACCEPT-001.md` 第 1–311 行零改動 | 同版 migration、未涵蓋介面、外部 provider 與正式環境待補 |

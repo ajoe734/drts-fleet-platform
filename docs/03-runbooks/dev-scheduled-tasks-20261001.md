@@ -304,13 +304,25 @@ SMS):
      `drts-dev-smtp-port`, `drts-dev-smtp-username`, `drts-dev-smtp-password`,
      `drts-dev-smtp-from-email`, `drts-dev-smtp-recipient-allowlist`) mounted
      as `REMOTE_SMTP_*` and `NOTIFICATION_FROM_EMAIL`.
-  4. Complete existing Twilio SMS secret group
-     (`${DEV_SECRET_PREFIX:-drts-dev}-twilio-account-sid`,
-     `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-sid`,
-     `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-secret`,
-     `${DEV_SECRET_PREFIX:-drts-dev}-twilio-from-number`) mounted as
-     `TWILIO_ACCOUNT_SID`, `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`, and
-     `TWILIO_FROM_NUMBER`.
+  4. One complete SMS provider secret group. The choice is the same one the
+     passenger SMS mounts and the API (`createSmsPortFromEnv`) make, so driver
+     and passenger SMS always use the same provider:
+     - **Mitake** is selected as soon as either
+       `${DEV_SECRET_PREFIX:-drts-dev}-mitake-username` or
+       `${DEV_SECRET_PREFIX:-drts-dev}-mitake-password` exists. Both must then
+       exist; with only one, the deploy stops and names the missing secret,
+       even if the Twilio group is complete. They are mounted as
+       `MITAKE_USERNAME` and `MITAKE_PASSWORD`.
+       `${DEV_SECRET_PREFIX:-drts-dev}-mitake-api-url` is optional and is
+       mounted as `MITAKE_API_URL` only when it exists. No `TWILIO_*` secret is
+       mounted for driver onboarding.
+     - **Twilio** is selected only when neither Mitake credential exists. All
+       four secrets are required: `${DEV_SECRET_PREFIX:-drts-dev}-twilio-account-sid`,
+       `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-sid`,
+       `${DEV_SECRET_PREFIX:-drts-dev}-twilio-api-key-secret`, and
+       `${DEV_SECRET_PREFIX:-drts-dev}-twilio-from-number`, mounted as
+       `TWILIO_ACCOUNT_SID`, `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`, and
+       `TWILIO_FROM_NUMBER`.
   5. `DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS` (via
      `DEV_DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS` or
      `DRIVER_ONBOARDING_ANDROID_CERT_FINGERPRINTS`): comma-separated SHA-256

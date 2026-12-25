@@ -9,6 +9,8 @@ Task: `VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211`；原設計 Codex，設計�
 
 `VCS-INTEGRATION-001-DEV-5`（Claude2，2026-12-24）：VA-R06 改為真的關閉隔離 Job 內的供應商連線。`provider_disconnected` 只來自 Worker 的實際觀測，工具不再自行寫入。做法、離線證據與仍缺的資料準備見 §7.3。本次沒有連供應商、觸發 workflow 或部署，也沒有產生費用。
 
+`VOICE-R03-D2-LIVE-PROVIDER-HARNESS-20261211`（Gemini2，2026-12-25，條件 7 log 隱私退修）：移除 workflow 層 `env` 中以 `vars.*` 傳入的執行身分與合成 DNIS（原導致 GitHub Actions 在遮罩步驟前之步驟標頭印出明文）。改為：(1) GCP WIF 登入後於 shell step 以 `gcloud run services describe`（優先 `drts-dev-voice-media-worker`，空值回退 `api_service`）讀取 `spec.template.spec.serviceAccountName`，先 `::add-mask::` 再執行「執行身分不得等於部署身分」檢查與雜湊；(2) `VOICE_D2_SYNTHETIC_DNIS` 改為只讀 `secrets.VOICE_D2_SYNTHETIC_DNIS`（禁用 `vars.*` 或 `secrets || vars`），dry-run 在未設該 secret 時維持可執行，live run 需由 Supervisor 先行建立該 repo secret；(3) 新增 `tests/d2/voice-customer-service/workflow-log-privacy.test.mjs` 靜態檢查與 `runtime_identity` shell 行為測試；(4) 條件 7 隱私掃描須一併涵蓋原始 job log（`gh api --allow-escape-sequences /repos/<owner>/<repo>/actions/jobs/<job_id>/logs`）與成品／文件。本次未修改 repo secrets／vars，未觸發 workflow 或付費呼叫。
+
 ## 1. 執行位置、版本與身分
 
 新增 `.github/workflows/voice-d2-live-provider-probe.yml`，只有 `workflow_dispatch`；輸入 `candidate_sha`（完整小寫 40 hex）、`cases`（八案 allowlist、去重、拒絕未知值）與 `dry_run`（預設 true）。workflow 先驗輸入再 checkout 該 SHA、核對 `git rev-parse HEAD`。runner 工具版本與被測產品版本分別記錄，不以 workflow branch 名稱充當產品版本。

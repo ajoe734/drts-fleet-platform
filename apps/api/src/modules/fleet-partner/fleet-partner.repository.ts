@@ -47,6 +47,48 @@ type Queryable = {
   ): Promise<QueryResult<T>>;
 };
 
+export type FleetPartnerQueryExecutor = Queryable;
+
+export async function upsertDriverFleetAffiliation(
+  executor: FleetPartnerQueryExecutor,
+  affiliation: DriverFleetAffiliationRecord,
+): Promise<void> {
+  await executor.query(
+    `
+      INSERT INTO admin.phase1_driver_fleet_affiliations (
+        affiliation_id,
+        fleet_partner_id,
+        driver_id,
+        affiliation_type,
+        effective_from,
+        effective_until,
+        updated_at,
+        record
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8::jsonb
+      )
+      ON CONFLICT (affiliation_id) DO UPDATE SET
+        fleet_partner_id = EXCLUDED.fleet_partner_id,
+        driver_id = EXCLUDED.driver_id,
+        affiliation_type = EXCLUDED.affiliation_type,
+        effective_from = EXCLUDED.effective_from,
+        effective_until = EXCLUDED.effective_until,
+        updated_at = EXCLUDED.updated_at,
+        record = EXCLUDED.record
+    `,
+    [
+      affiliation.affiliationId,
+      affiliation.fleetPartnerId,
+      affiliation.driverId,
+      affiliation.affiliationType,
+      affiliation.effectiveFrom,
+      affiliation.effectiveUntil,
+      new Date().toISOString(),
+      JSON.stringify(affiliation),
+    ],
+  );
+}
+
 @Injectable()
 export class FleetPartnerRepository {
   private readonly logger = new Logger(FleetPartnerRepository.name);
@@ -297,40 +339,7 @@ export class FleetPartnerRepository {
 
     for (const affiliation of changes.driverAffiliations ?? []) {
       writes.push(
-        this.databaseService!.query(
-          `
-            INSERT INTO admin.phase1_driver_fleet_affiliations (
-              affiliation_id,
-              fleet_partner_id,
-              driver_id,
-              affiliation_type,
-              effective_from,
-              effective_until,
-              updated_at,
-              record
-            ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7, $8::jsonb
-            )
-            ON CONFLICT (affiliation_id) DO UPDATE SET
-              fleet_partner_id = EXCLUDED.fleet_partner_id,
-              driver_id = EXCLUDED.driver_id,
-              affiliation_type = EXCLUDED.affiliation_type,
-              effective_from = EXCLUDED.effective_from,
-              effective_until = EXCLUDED.effective_until,
-              updated_at = EXCLUDED.updated_at,
-              record = EXCLUDED.record
-          `,
-          [
-            affiliation.affiliationId,
-            affiliation.fleetPartnerId,
-            affiliation.driverId,
-            affiliation.affiliationType,
-            affiliation.effectiveFrom,
-            affiliation.effectiveUntil,
-            new Date().toISOString(),
-            JSON.stringify(affiliation),
-          ],
-        ),
+        upsertDriverFleetAffiliation(this.databaseService!, affiliation),
       );
     }
 

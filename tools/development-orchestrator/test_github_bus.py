@@ -113,7 +113,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
+            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
         ]
 
     def ready_argv(self):
@@ -4119,6 +4119,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.status_path.write_text(json.dumps(state), encoding="utf-8")
 
         self.merge_calls: list[list[str]] = []
+        self.merge_scripts: list[Any] = []
         self.view_scripts: dict[int, list[Any]] = {}
         self.list_scripts: dict[str, list[Any]] = {}
         self.review_scripts: dict[int, list[Any]] = {}
@@ -4229,7 +4230,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             return self._respond(args, payload)
         if args[0] == "pr" and args[1] == "merge":
             self.merge_calls.append(list(args))
-            return self._respond(args, None)
+            return self._respond(args, self.merge_scripts.pop(0) if self.merge_scripts else None)
         if args[0] == "pr" and args[1] == "ready":
             number = int(args[2])
             script = self.ready_scripts.get(number)
@@ -8485,6 +8486,7 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
              mock.patch.object(github_bus, "candidate_pr_for_task", return_value=7), \
              mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("abc123")), \
              mock.patch.object(github_bus, "write_activity_log") as log, \
+             mock.patch.object(github_bus, "run_ai_status"), \
              mock.patch.object(github_bus, "run_gh") as run_gh:
             github_bus.request_candidate_auto_merge(config, bus_state, status, "o/r")
         return run_gh, log, bus_state
@@ -8509,6 +8511,7 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
              mock.patch.object(github_bus, "candidate_pr_for_task", return_value=7), \
              mock.patch.object(github_bus, "candidate_pr_observation", return_value=_merge_ready_observation("abc123")), \
              mock.patch.object(github_bus, "write_activity_log") as log, \
+             mock.patch.object(github_bus, "run_ai_status") as board, \
              mock.patch.object(github_bus, "run_gh"):
             for _ in range(4):
                 github_bus.request_candidate_auto_merge(config, bus_state, status, "o/r")
@@ -8516,6 +8519,7 @@ class PreMergeIntegrationGateTests(unittest.TestCase):
         failures = [c for c in log.call_args_list
                     if c.args[1].get("type") == "candidate_premerge_check_failed"]
         self.assertEqual(len(failures), 1, "a stuck candidate logged on every tick")
+        self.assertEqual([c.args[1:3] for c in board.call_args_list], [("note", "T-1")])
 
     def test_auto_merge_refuses_a_pr_head_that_drifted_after_review(self) -> None:
         config = {"github_bus": {"repo": "o/r", "auto_merge": {"enabled": True}}}
@@ -9353,6 +9357,296 @@ class UnchangedCiStallReasonTests(unittest.TestCase):
         self._write_task()
         self._round(0, shape)
         self.assertTrue(self._round(61, shape)["next"].endswith("; and 13 more."))
+
+
+class RequestedMergeOutcomeTests(unittest.TestCase):
+    """DEV-FIX-44FD182AFACD244C (`approved-candidate-merge-request-without-outcome`).
+
+    An approved, green candidate must either merge or say on its card why it
+    has not. Every case drives the real `sync_github_bus` with real board
+    transactions; only `gh`, the outbound PR sync and the pre-merge suite are
+    replaced.
+    """
+
+    REPO = "example/repo"
+    SHA = "a" * 40
+    BRANCH = "owner/merge-outcome-sample"
+    TASK = "MERGE-OUTCOME"
+    PR = 6001
+    REQUIRED_PATH = f"repos/{REPO}/branches/dev/protection/required_status_checks"
+    REQUIRED = {
+        "strict": False,
+        "contexts": ["Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"],
+    }
+    AUTO_MERGE_ON = {"enabledAt": "2026-12-24T20:02:10Z", "mergeMethod": "SQUASH"}
+    FULL_RUN, DRAFT_RUN = 9102, 9103
+    MISSING_CI_INTEG = (
+        f'"ci-integ" is reported by run {FULL_RUN} but not by run {DRAFT_RUN}, the newest run of that workflow'
+    )
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        self.runs, self.checks = self._live_4516_ci()
+        self.base_next = f"GitHub reconciled candidate {self.SHA[:12]} from PR #{self.PR}."
+        self.harness.write_tasks([{
+            "id": self.TASK, "title": self.TASK, "phase": "test", "summary_zh": self.TASK,
+            "owner": "Gemini2", "reviewer": "Claude2", "status": "integrating",
+            "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "approved", "last_update": "2026-12-24T19:58:46Z",
+            "candidate_generation": "gen-1", "candidate_sha": self.SHA, "candidate_branch": self.BRANCH,
+            "pr_url": f"https://github.com/{self.REPO}/pull/{self.PR}", "reviewed_sha": self.SHA,
+            "ci_sha": self.SHA, "ci_status": "success",
+            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/{self.FULL_RUN}/job/7008",
+        }])
+
+    # -- fixture helpers ---------------------------------------------------
+
+    def _live_4516_ci(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """De-identified CI of PR #4516 as it stood when its merge was requested.
+
+        The full trunk run was created first and passed on its second attempt.
+        A push made while the PR was still a draft was delivered late, so the
+        newest trunk run is a draft checkpoint without a `ci-integ` check.
+        """
+        day = "2026-12-24T"
+
+        def run(run_id: int, name: str, workflow: int, created: str, conclusion: str, attempt: int = 1) -> dict[str, Any]:
+            return {
+                "id": run_id, "name": name, "workflow_id": workflow, "event": "pull_request",
+                "run_attempt": attempt, "head_branch": self.BRANCH, "head_sha": self.SHA,
+                "pull_requests": [{"number": self.PR}], "created_at": day + created,
+                "status": "completed", "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def check(of: dict[str, Any], name: str, job: int, completed: str, conclusion: str = "SUCCESS") -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": day + completed, "completedAt": day + completed,
+                "detailsUrl": f"{of['html_url']}/job/{job}",
+            }
+
+        old_ci = run(9100, "CI", 101, "14:21:32Z", "cancelled")
+        ci = run(9101, "CI", 101, "14:22:59Z", "success")
+        full = run(self.FULL_RUN, "CI (integration trunk)", 102, "14:21:32Z", "success", attempt=2)
+        draft = run(self.DRAFT_RUN, "CI (integration trunk)", 102, "14:22:59Z", "success")
+        return [draft, ci, full, old_ci], [
+            check(old_ci, "Commit trailers", 7001, "14:22:05Z"),
+            check(old_ci, "Runtime mirror guard", 7002, "14:22:02Z"),
+            check(old_ci, "Smoke acceptance", 7003, "14:23:15Z", "FAILURE"),
+            check(ci, "Commit trailers", 7004, "14:23:47Z"),
+            check(ci, "Runtime mirror guard", 7005, "14:23:36Z"),
+            check(ci, "Smoke acceptance", 7006, "14:42:40Z"),
+            check(draft, "ci-integ (draft checkpoint)", 7007, "14:25:25Z"),
+            check(full, "ci-integ", 7008, "15:22:46Z"),
+        ]
+
+    def _view(self, **overrides: Any) -> dict[str, Any]:
+        return {
+            "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
+            "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+            "mergeCommit": None, "autoMergeRequest": None, "statusCheckRollup": copy.deepcopy(self.checks),
+            **overrides,
+        }
+
+    def _sync(self, *views: dict[str, Any], required: Any = None) -> dict[str, Any]:
+        """Run one sync over exactly these PR reads and return the card.
+
+        Reconciliation reads the PR twice; a third view is the merge gate's
+        own fresh read. An unread view fails the next round.
+        """
+        self.harness.queue_view(self.PR, *views)
+        with_checks = [view for view in views if view["state"] == "OPEN" and view["statusCheckRollup"]]
+        self.harness.queue_actions_runs(self.SHA, *[[{"workflow_runs": self.runs}]] * len(with_checks))
+        self.harness.queue_api(self.REQUIRED_PATH, *([] if required is None else [required]))
+        self.harness.sync()
+        self.assertEqual(self.harness.view_scripts[self.PR], [], "a PR read was skipped")
+        self.assertEqual(self.harness.api_scripts[self.REQUIRED_PATH], [], "the required checks were not read")
+        state = json.loads(self.harness.bus_state_path.read_text())
+        self.assertIsNone(state["last_error"])
+        return self.harness.read_task(self.TASK)
+
+    def _logs(self, kind: str) -> list[dict[str, Any]]:
+        return [row for row in self.harness.read_logs() if row.get("type") == kind and row.get("task_id") == self.TASK]
+
+    def _request(self) -> None:
+        self._sync(*[self._view()] * 3)
+        self.assertEqual(len(self.harness.merge_calls), 1)
+
+    # -- the live case: auto-merge on, GitHub still missing a check --------
+
+    def test_active_auto_merge_names_the_check_github_is_missing_once_without_resending(self) -> None:
+        self._request()
+        waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
+
+        for _ in range(4):
+            task = self._sync(waiting, waiting, required=self.REQUIRED)
+
+        self.assertIn(self.MISSING_CI_INTEG, task["next"])
+        self.assertIn("BLOCKED", task["next"])
+        self.assertNotIn("Smoke acceptance", task["next"])
+        self.assertEqual(len(self._logs("note")), 1)
+        self.assertEqual(len(self._logs("candidate_auto_merge_deferred")), 1)
+        self.assertEqual(len(self.harness.merge_calls), 1)
+        self.assertEqual(task["status"], "integrating")
+
+
+    def test_waiting_reason_gives_way_to_the_merge_result(self) -> None:
+        self._request()
+        waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
+        for _ in range(2):
+            self._sync(waiting, waiting, required=self.REQUIRED)
+        merged = self._view(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": "c" * 40})
+
+        # The first reconciliation pass completes the task, so nothing reads it again.
+        task = self._sync(merged)
+
+        self.assertEqual(task["merge_sha"], "c" * 40)
+        self.assertNotIn("ci-integ", task["next"])
+        self.assertEqual(len(self.harness.merge_calls), 1)
+
+    def test_a_new_ci_run_replaces_the_waiting_reason_until_it_finishes(self) -> None:
+        self._request()
+        waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
+        for _ in range(2):
+            self._sync(waiting, waiting, required=self.REQUIRED)
+        rerun = {**self.runs[0], "id": 9104, "created_at": "2026-12-25T01:45:49Z", "status": "in_progress",
+                 "conclusion": None, "html_url": f"https://github.com/{self.REPO}/actions/runs/9104"}
+        self.runs.insert(0, rerun)
+
+        task = self._sync(waiting, waiting)
+
+        self.assertEqual((task["ci_status"], task["next"]), ("running", self.base_next))
+        self.assertEqual(len(self.harness.merge_calls), 1)
+
+    def test_waiting_reason_says_when_the_required_checks_cannot_be_read(self) -> None:
+        self._request()
+        waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
+        refused = subprocess.CompletedProcess(["gh"], 1, "", "gh: Not Found for someone@example.test (HTTP 404)")
+
+        for _ in range(3):
+            task = self._sync(waiting, waiting, required=refused)
+
+        self.assertIn("could not be read (github_http_404)", task["next"])
+        self.assertNotIn("someone@example.test", json.dumps(self.harness.read_logs()) + task["next"])
+        self.assertEqual(len(self._logs("note")), 1)
+
+    def test_auto_merge_someone_else_turned_on_is_followed_without_a_request(self) -> None:
+        self.checks[-2]["name"] = "ci-integ"
+        waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
+
+        for _ in range(3):
+            task = self._sync(waiting, waiting, required=self.REQUIRED)
+
+        self.assertIn("no required check is missing", task["next"])
+        self.assertEqual(self.harness.merge_calls, [])
+
+    # -- a request GitHub has dropped --------------------------------------
+
+    def test_dropped_auto_merge_is_rechecked_and_requested_once_more_only(self) -> None:
+        self._request()
+
+        # Off again: the gate re-reads the PR and repeats the request once.
+        self._sync(*[self._view()] * 3)
+        self.assertEqual(len(self.harness.merge_calls), 2)
+        for _ in range(3):
+            task = self._sync(*[self._view()] * 3)
+
+        self.assertEqual(len(self.harness.merge_calls), 2)
+        self.assertEqual(github_bus.integrates_cleanly_with_dev.call_count, 2)
+        self.assertIn("turned off again", task["next"])
+        self.assertEqual(len(self._logs("note")), 1)
+        self.assertEqual(len(self._logs("candidate_auto_merge_requested")), 2)
+
+        # A fresh handoff of the same SHA is new evidence and may ask again.
+        task["candidate_generation"] = "gen-2"
+        self.harness.write_tasks([task])
+        self._sync(*[self._view()] * 3)
+        self.assertEqual(len(self.harness.merge_calls), 3)
+
+    def test_dropped_auto_merge_is_not_repeated_unless_every_gate_passes_again(self) -> None:
+        failed = copy.deepcopy(self.checks)
+        failed[-1]["conclusion"] = "FAILURE"
+        cases = {
+            "closed": ({"state": "CLOSED"}, "no longer open"),
+            "draft": ({"isDraft": True}, "draft status is not confirmed false"),
+            "head": ({"headRefOid": "b" * 40}, "no longer matches reviewed candidate"),
+            "ci": ({"statusCheckRollup": failed}, "no longer reports success CI (failure)"),
+            "unreadable": ({"autoMergeRequest": {}}, "does not report whether auto-merge is still on"),
+        }
+        self._request()
+        fresh_board = self.harness.read_task(self.TASK)
+        fresh_bus = self.harness.bus_state_path.read_text()
+        for case, (drift, reason) in cases.items():
+            with self.subTest(case=case):
+                self.harness.write_tasks([copy.deepcopy(fresh_board)])
+                self.harness.bus_state_path.write_text(fresh_bus)
+                notes = len(self._logs("note"))
+                fresh = self._view(**drift)
+                if case == "head":
+                    # Runs of the reviewed head cannot vouch for another one.
+                    fresh["statusCheckRollup"] = []
+                for _ in range(3):
+                    task = self._sync(self._view(), self._view(), fresh)
+                self.assertIn(reason, task["next"])
+                self.assertEqual(len(self._logs("note")), notes + 1)
+                self.assertEqual(len(self.harness.merge_calls), 1)
+
+    # -- the request never went out ----------------------------------------
+
+    def test_failed_premerge_check_reaches_the_card_once_without_its_raw_output(self) -> None:
+        github_bus.integrates_cleanly_with_dev.return_value = (
+            False, "orchestrator suite fails on top of origin/dev:\nKeyError: /home/someone/secret-path")
+
+        for _ in range(3):
+            task = self._sync(*[self._view()] * 3)
+
+        self.assertIn("orchestrator suite fails on top of origin/dev", task["next"])
+        self.assertNotIn("secret-path", task["next"])
+        self.assertEqual(len(self._logs("note")), 1)
+        self.assertEqual(len(self._logs("candidate_premerge_check_failed")), 1)
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # A different cause is a new reason; passing again sends the request.
+        github_bus.integrates_cleanly_with_dev.return_value = (
+            False, "candidate does not merge into origin/dev cleanly")
+        self.assertIn("does not merge into origin/dev cleanly", self._sync(*[self._view()] * 3)["next"])
+        github_bus.integrates_cleanly_with_dev.return_value = (True, "Ran 1 test")
+        self.assertIn("Requested auto-merge", self._sync(*[self._view()] * 3)["next"])
+        self.assertEqual(len(self.harness.merge_calls), 1)
+
+    def test_refused_merge_request_reaches_the_card_once_without_raw_github_text(self) -> None:
+        cases = {
+            "GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)": "already mergeable",
+            "GraphQL: Something new for someone@example.test (enablePullRequestAutoMerge)": "unrecognized reason",
+            "HTTP 422: Validation Failed for someone@example.test": "github_http_422",
+        }
+        fresh_board = self.harness.read_task(self.TASK)
+        for raw, reason in cases.items():
+            with self.subTest(reason=reason):
+                self.harness.write_tasks([copy.deepcopy(fresh_board)])
+                self.harness.bus_state_path.unlink(missing_ok=True)
+                notes = len(self._logs("note"))
+                self.harness.merge_scripts = [subprocess.CompletedProcess(["gh"], 1, "", raw)] * 3
+                for _ in range(3):
+                    task = self._sync(*[self._view()] * 3)
+                self.assertIn(reason, task["next"])
+                self.assertNotIn("someone@example.test", task["next"])
+                self.assertEqual(len(self._logs("note")), notes + 1)
+
+    def test_a_refusal_that_clears_next_round_stays_off_the_card(self) -> None:
+        self.harness.merge_scripts = [subprocess.CompletedProcess(
+            ["gh"], 1, "", "GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)")]
+
+        self._sync(*[self._view()] * 3)
+        task = self._sync(*[self._view()] * 3)
+
+        self.assertEqual(len(self.harness.merge_calls), 2)
+        self.assertEqual(task["next"], "approved")
+        self.assertEqual(self._logs("note"), [])
 
 
 class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):

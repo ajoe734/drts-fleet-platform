@@ -272,11 +272,26 @@ log_ok "Driver approval provisioned canonical driver ${CANON_DRIVER}"
 chain_set "regulatory-registry" "canonical_driver_id" "$CANON_DRIVER"
 
 use_admin_actor
-post_json \
-  "/admin/drivers/${CANON_DRIVER}/fleet-affiliations" \
-  "{\"fleetPartnerId\":\"${FLEET_PARTNER_ID}\",\"affiliationType\":\"contracted_under\",\"effectiveFrom\":\"2026-06-21T00:00:00.000Z\",\"effectiveUntil\":null,\"driverGroupId\":null}"
-assert_status "200|201"
-log_ok "Canonical driver affiliated to fleet partner"
+http_call GET "/admin/fleet-partners/${FLEET_PARTNER_ID}/drivers"
+assert_status "200"
+ADMIN_AFF_COUNT=$(echo "$RESP_BODY" | jq -r --arg d "$CANON_DRIVER" \
+  '[.data.items[]? | select(.driver_id == $d)] | length')
+[[ "$ADMIN_AFF_COUNT" == "1" ]] || { log_fail "Expected 1 approval-provisioned driver affiliation in admin list for ${CANON_DRIVER}, got ${ADMIN_AFF_COUNT}"; log_fail "Body: ${RESP_BODY}"; exit 1; }
+ADMIN_AFF_MATCH=$(echo "$RESP_BODY" | jq -r --arg d "$CANON_DRIVER" --arg f "$FLEET_PARTNER_ID" \
+  '[.data.items[]? | select(.driver_id == $d and .fleet_partner_id == $f and .affiliation_type == "contracted_under" and (.effective_from | length > 0) and .effective_until == null)] | length')
+[[ "$ADMIN_AFF_MATCH" == "1" ]] || { log_fail "Approval-provisioned driver affiliation metadata mismatch in admin list"; log_fail "Body: ${RESP_BODY}"; exit 1; }
+log_ok "Admin driver affiliation list contains unique approval-provisioned record for ${CANON_DRIVER}"
+
+use_partner_actor
+http_call GET "/fleet-partner/drivers"
+assert_status "200"
+PORTAL_AFF_COUNT=$(echo "$RESP_BODY" | jq -r --arg d "$CANON_DRIVER" \
+  '[.data.items[]? | select(.driver_id == $d)] | length')
+[[ "$PORTAL_AFF_COUNT" == "1" ]] || { log_fail "Expected 1 approval-provisioned driver in portal list for ${CANON_DRIVER}, got ${PORTAL_AFF_COUNT}"; log_fail "Body: ${RESP_BODY}"; exit 1; }
+PORTAL_AFF_MATCH=$(echo "$RESP_BODY" | jq -r --arg d "$CANON_DRIVER" --arg f "$FLEET_PARTNER_ID" \
+  '[.data.items[]? | select(.driver_id == $d and .fleet_partner_id == $f and .affiliation_type == "contracted_under" and (.effective_from | length > 0) and .effective_until == null)] | length')
+[[ "$PORTAL_AFF_MATCH" == "1" ]] || { log_fail "Approval-provisioned driver metadata mismatch in portal list"; log_fail "Body: ${RESP_BODY}"; exit 1; }
+log_ok "Fleet partner driver list contains unique approval-provisioned driver ${CANON_DRIVER}"
 
 log_surface "Fleet Partner Portal — withdraw path"
 log_step "LEG 2 — submit and withdraw a disposable driver submission"
