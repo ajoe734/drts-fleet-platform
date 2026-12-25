@@ -108,7 +108,7 @@ function reconcile(markdown: string): string[] {
         !runbook.includes(`| P04 | ${row.summary} | [C13](#c13) |`) ||
         /已合併|已驗收|已完成/.test(history) ||
         conclusion !==
-          "未解。完整退役未驗收。退休 host 404 尚未線上實測。禁止臆造工作 ID。"
+          "未解。完整退役主卡（PR #4279）已合併歸檔，惟子卡不得冒充完整退役；退休 host 404 尚未線上實測（待驗）。禁止臆造工作 ID。"
       )
         errors.push("P04:retirement");
     } else {
@@ -196,18 +196,29 @@ describe("SR-ACCEPT-001 continuation sources", () => {
       "integrating",
       "RETIRED-WEB-SHELLS-TEST-MIGRATION-20261220",
     ],
-    ["P04", "blocked", "done", retirement],
-    ["P04", "尚無正式候選", "以子卡候選交審", "P04:candidate"],
-    ["P04", "未合併", "已合併", "P04:candidate"],
-    ["P04", "未解。", "未解。完整退役已合併。", "P04:retirement"],
     [
       "P04",
-      "完整退役未驗收",
-      "完整退役未驗收。子卡合併即完整退役",
-      "P04:retirement",
+      "完整退役 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220`（`done`）",
+      "完整退役 `RETIRED-WEB-SHELLS-DECOMMISSION-20261220`（`blocked`）",
+      retirement,
     ],
-    ["P04", "尚未線上實測", "線上實測通過", "P04:retirement"],
-    ["P04", "完整退役未驗收", "完整退役驗收通過", "P04:retirement"],
+    ["P04", "PR #4279", "PR #4259", "PR #4279"],
+    [
+      "P04",
+      "bc2cdad0321b83a136aaa54f99e70f94975d4f14",
+      "cca23b73a646b004945948b436661dd919a8f365",
+      "PR #4279",
+    ],
+    [
+      "P04",
+      "2dbddac6c45e6c934cb239bcdf304a4f8b6a583e",
+      "17f421cb1d96b44bfbdc2f8b8b4a3a331e507bc5",
+      "PR #4279",
+    ],
+    ["P04", "惟子卡不得冒充完整退役", "子卡合併即完整退役", "P04:retirement"],
+    ["P04", "尚未線上實測（待驗）", "線上實測通過", "P04:retirement"],
+    ["P04", "已合併歸檔", "驗收通過", "P04:retirement"],
+    ["P04", "未解。", "已解。", "P04:history"],
     ["P10", avHead, avMerge, "PR #4232"],
     ["P10", "Pi 同版獨審通過", "Codex2 同版獨審通過", "PR #4232"],
     ["P10", "50702460116", "50702460120", "PR #4232"],
