@@ -55,6 +55,11 @@
  *     offers round 1, also after customer support redispatched the order or a
  *     request_dispatch work item was retried by a restarted worker.
  *   - Events with equal timestamps cannot be ordered.
+ *   - Customer support redispatched the order and found no supply: OMS
+ *     redispatchOrderDurably stamps dispatch.redispatch_required after the
+ *     no-supply trace of the job it opened, so that trace looks superseded.
+ *   - A no-supply order that was since released, retried, timed out or
+ *     cancelled has no settled dispatch result.
  *
  * stdout emits one de-identified JSON summary only. Exit 0 means offline
  * consistency across all verified candidates, scope checks, and isolation
@@ -182,6 +187,20 @@ const NO_SUPPLY_STATUS_PAIRS = new Map([
   ["failed:exception_hold", "dispatch.failed"],
 ]);
 const NO_SUPPLY_EVENT_TYPES = new Set(NO_SUPPLY_STATUS_PAIRS.values());
+// Order statuses that only applyDispatchNoSupplyPolicy writes, always together
+// with a no-supply trace.
+const NO_SUPPLY_ORDER_STATUSES = new Set([
+  "no_supply",
+  "delayed_queue",
+  "exception_hold",
+  "dispatch_failed",
+]);
+// A reservation leaves dispatch.failed for these without a "dispatch.*" trace:
+// released from exception hold, or reserved on its next job.
+const RESERVATION_RELEASED_STATUSES = new Set([
+  "ready_for_dispatch",
+  "preassigned",
+]);
 
 const ISOLATION_KEY_ENV = "UNATTENDED_VOICE_ISOLATION_MANIFEST_PUBLIC_KEY";
 const READBACK_KEY_ENV = "UNATTENDED_VOICE_ORDER_READBACK_PUBLIC_KEY";
@@ -1160,10 +1179,10 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
   if (offerTimes.some((time, i) => i > 0 && time < offerTimes[i - 1])) {
     return unknown(true);
   }
-  const lastOfferAt = offerTimes.at(-1) ?? -Infinity;
 
   const [active] = activeAssignments;
   if (active) {
+    const lastOfferAt = offerTimes.at(-1);
     // Any other event ends the current offer, so none may follow the last one.
     const lastEndingAt = Math.max(
       -Infinity,
@@ -1197,19 +1216,73 @@ function classifyCallDispatch(call, order, hasCompletedWork) {
     return unknown(DISPATCHED_STATUSES.has(order.status));
   }
   const lastNoSupplyAt = Math.max(...noSupplyTraces.map((t) => t.createdAtMs));
-  const [last, tied] = noSupplyTraces.filter(
-    (t) => t.createdAtMs === lastNoSupplyAt,
-  );
-  if (tied || lastNoSupplyAt === lastOfferAt) return unknown(false);
+  const last = noSupplyTraces.find((t) => t.createdAtMs === lastNoSupplyAt);
   const pair = `${jobs.get(last.dispatchJobId).status}:${order.status}`;
-  if (
-    lastNoSupplyAt > lastOfferAt &&
-    openJobs.length === 0 &&
-    NO_SUPPLY_STATUS_PAIRS.get(pair) === last.eventType
-  ) {
-    return { outcome: "no_supply", inconsistent: false };
+  const pairMatches = NO_SUPPLY_STATUS_PAIRS.get(pair) === last.eventType;
+
+  // Any other event at or after the last no-supply one supersedes it, except
+  // that its own job began matching before it.
+  const later = call.dispatchTraces.filter(
+    (t) => t.createdAtMs > lastNoSupplyAt,
+  );
+  if (later.length === 0) {
+    const sameTime = call.dispatchTraces.some(
+      (t) =>
+        t !== last &&
+        t.createdAtMs === lastNoSupplyAt &&
+        (t.eventType !== "dispatch.matching" ||
+          t.dispatchJobId !== last.dispatchJobId),
+    );
+    if (sameTime) return unknown(false);
+    if (openJobs.length === 0 && pairMatches) {
+      return { outcome: "no_supply", inconsistent: false };
+    }
+    return unknown(
+      order.status !== "cancelled" &&
+        !(
+          last.eventType === "dispatch.failed" &&
+          RESERVATION_RELEASED_STATUSES.has(order.status)
+        ),
+    );
   }
-  return unknown(true);
+
+  // Superseded, so never no_supply. The order may have moved on, but it cannot
+  // still be in a state that only the last no-supply result or an active offer
+  // explains.
+  if (
+    !DISPATCHED_STATUSES.has(order.status) &&
+    !NO_SUPPLY_ORDER_STATUSES.has(order.status) &&
+    !NO_SUPPLY_STATUS_PAIRS.has(pair)
+  ) {
+    return unknown(false);
+  }
+  // A reservation's queued job stays queued while its next job is offered, and
+  // a rejected offer returns the order to redispatch_required.
+  if (
+    order.status === "redispatch_required" &&
+    later.some(
+      (t) =>
+        t.eventType === "dispatch.assigned" &&
+        t.dispatchJobId !== last.dispatchJobId,
+    )
+  ) {
+    return unknown(false);
+  }
+  // redispatchOrderDurably closes every job, opens a new one, and stamps its
+  // own trace last. When the new job finds no supply, that trace is therefore
+  // often a moment newer than the no-supply one it caused.
+  const redispatchedWithoutSupply =
+    pairMatches &&
+    later.length === 1 &&
+    later[0].eventType === "dispatch.redispatch_required" &&
+    jobs.size > 1 &&
+    call.dispatchJobs.every(
+      (j) => j.dispatchJobId === last.dispatchJobId || j.status === "closed",
+    ) &&
+    call.dispatchTraces.every(
+      (t) => t === last || t.dispatchJobId !== last.dispatchJobId,
+    );
+  return unknown(!redispatchedWithoutSupply);
 }
 
 function reconcileOrders(context, output) {
