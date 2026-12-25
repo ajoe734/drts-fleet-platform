@@ -294,6 +294,7 @@ type TripExportsRouteStateReceipt = (
 type RealRecordFn = ((
   label: string,
   action: () => Promise<Record<string, unknown>>,
+  options?: { prerequisiteChecks?: string[] },
 ) => Promise<Record<string, unknown> | null>) & {
   getCheck: (label: string) => Record<string, unknown> | null;
   getChecks: () => Array<Record<string, unknown>>;
@@ -399,22 +400,47 @@ const {
   verifyRouteStateReceiptSet: VerifyRouteStateReceiptSet;
 };
 
-const { main: runLocaleProbeMain, verifyViewerTripExportsForbidden } =
-  (await import(localeProbePath)) as {
-    main: () => Promise<void>;
-    verifyViewerTripExportsForbidden: (
-      page: unknown,
-      cfg: Record<string, unknown>,
-      locale: Locale,
-      expectImpl?: unknown,
-    ) => Promise<Record<string, unknown>>;
-  };
+const {
+  main: runLocaleProbeMain,
+  verifyLocaleDetail,
+  verifyViewerTripExportsForbidden,
+} = (await import(localeProbePath)) as {
+  main: () => Promise<void>;
+  verifyLocaleDetail: (
+    page: unknown,
+    cfg: Record<string, unknown>,
+    row: Record<string, unknown>,
+    locale: Locale,
+    expectImpl?: unknown,
+  ) => Promise<Record<string, unknown>>;
+  verifyViewerTripExportsForbidden: (
+    page: unknown,
+    cfg: Record<string, unknown>,
+    locale: Locale,
+    expectImpl?: unknown,
+  ) => Promise<Record<string, unknown>>;
+};
 
 const {
+  CASCADING_FAILURE_REASON,
+  PROBE_FAILURE_CODES,
+  check: probeCheck,
+  classifyProbeFailureReason,
   probe,
   cloudHeaders,
   save: saveLocaleProbeReceipt,
 } = (await import(tripRecordProbePath)) as {
+  CASCADING_FAILURE_REASON: string;
+  PROBE_FAILURE_CODES: {
+    NAVIGATION_TIMEOUT: string;
+    ELEMENT_NOT_FOUND: string;
+    TEXT_MISMATCH: string;
+    CONNECTION_FAILED: string;
+    HTTP_STATUS_MISMATCH: string;
+    UNKNOWN: string;
+  };
+  check: (condition: unknown, code: string) => void;
+  classifyProbeFailureReason: (error: unknown) => string;
   probe: RealProbe;
   cloudHeaders: () => Record<string, string>;
   save: (name: string, value: unknown) => void;
@@ -2829,7 +2855,8 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
       "locale-failed-invite-repro",
       async (_browser, _cfg, record) => {
         await record("anonymous:/invite:zh", async () => {
-          throw new Error("missing-token-alert-absent");
+          probeCheck(false, "missing-token-alert-absent");
+          return {};
         });
         await record("anonymous:matrix:route-state:invite:zh", async () =>
           publicRouteStateReceipt("invite", "zh", record),
@@ -2846,6 +2873,9 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
       check: "anonymous:/invite:zh",
       status: "fail",
       reason: "missing-token-alert-absent",
+      failureOrigin: "independent",
+      startedOffsetMs: expect.any(Number),
+      durationMs: expect.any(Number),
     });
     const receipt = byCheck.get("anonymous:matrix:route-state:invite:zh")!;
     expect(receipt.status).toBe("fail");
@@ -2984,7 +3014,8 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
         for (const bounceCheck of REDIRECT_URI_BOUNCE_CHECKS) {
           if (bounceCheck === "matrix:redirect-uri-bounce:tripRecords") {
             await record(bounceCheck, async () => {
-              throw new Error("redirect-bounce-uri-mismatch");
+              probeCheck(false, "redirect-bounce-uri-mismatch");
+              return {};
             });
           } else {
             await record(bounceCheck, async () => ({ noSessionCookie: true }));
@@ -3016,7 +3047,8 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
         );
         await record("viewer:invalid:en", async () => ({ apiStatus: 400 }));
         await record("viewer:window:en", async () => {
-          throw new Error("report-rejection-code");
+          probeCheck(false, "report-rejection-code");
+          return {};
         });
         await record("viewer:matrix:route-state:operations:en", () =>
           pathRouteStateReceipt(
@@ -3077,7 +3109,8 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
 
         // 4. TripRecordDetail: viewer:detail:en failed -> normal=fail while direct 404 error=verified.
         await record("viewer:detail:en", async () => {
-          throw new Error("detail-locale-refresh-sha");
+          probeCheck(false, "detail-locale-refresh-sha");
+          return {};
         });
         const { page: detailPage } = createShellPageStub({
           headings: {
@@ -3382,7 +3415,6 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
                 ) {
                   return {
                     __text: () => null,
-                    __textErrorCode: "missing-token-alert-absent",
                   };
                 }
                 if (
@@ -3491,7 +3523,10 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
       expect(byCheck.get("anonymous:/invite:zh")).toEqual({
         check: "anonymous:/invite:zh",
         status: "fail",
-        reason: "missing-token-alert-absent",
+        reason: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+        failureOrigin: "independent",
+        startedOffsetMs: expect.any(Number),
+        durationMs: expect.any(Number),
       });
       expect(byCheck.get("anonymous:/invite:en")?.status).toBe("pass");
 
@@ -3500,6 +3535,8 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
         "anonymous:matrix:route-state:invite:zh",
       )!;
       expect(inviteZhReceipt.status).toBe("fail");
+      expect(inviteZhReceipt.failureOrigin).toBe("cascading");
+      expect(inviteZhReceipt.cascadedFrom).toEqual(["anonymous:/invite:zh"]);
       expect(
         (inviteZhReceipt.routeStates as Record<string, Record<string, unknown>>)
           .error,
@@ -3512,7 +3549,7 @@ describe("real probe()/record() receipt serialization and mixed-result preservat
           {
             check: "anonymous:/invite:zh",
             status: "fail",
-            reason: "missing-token-alert-absent",
+            reason: PROBE_FAILURE_CODES.TEXT_MISMATCH,
           },
         ],
       });
@@ -5999,6 +6036,599 @@ describe("shared-dev-locale.mjs matrix:platform-admin-audit-chain integration", 
     } finally {
       process.chdir(originalCwd);
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DEV-FIX-0E07152987158BAC probe failure reason codes, timing, cascading separation, and secret non-leakage", () => {
+  async function runOfflineProbe(
+    probeName: string,
+    operation: Parameters<RealProbe>[1],
+  ) {
+    const originalCwd = process.cwd();
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const gitDir = resolve(
+      originalCwd,
+      execFileSync("git", ["rev-parse", "--git-dir"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+    const tmpDir = mkdtempSync(join(tmpdir(), "agency-failure-codes-"));
+    const savedEnv: Record<string, string | undefined> = {};
+    const fixture = {
+      agencyId: "agency_1f1710fc6d5041e785f9ed529d2fcdd0",
+      recordId: "mtr_fixture_failure_codes",
+      orderId: "order_fixture_failure_codes",
+      tripId: "trip_fixture_failure_codes",
+      serviceDate: "2026-11-20",
+    };
+    const nextEnv: Record<string, string> = {
+      GITHUB_ACTIONS: "true",
+      GITHUB_SHA: headSha,
+      EXPECTED_DEFINITION_SHA: headSha,
+      EXPECTED_RUNTIME_SHA: headSha,
+      DEV_GCP_PROJECT_ID: "drts-dev-devcc-20260825",
+      DEV_GCP_REGION: "us-central1",
+      AGENCY_SHARED_FIXTURE: JSON.stringify(fixture),
+      GITHUB_RUN_ID: "9990042",
+      GITHUB_RUN_ATTEMPT: "1",
+      GIT_DIR: gitDir,
+    };
+    mkdirSync(join(tmpDir, ".artifacts", "agency-shared"), { recursive: true });
+    writeFileSync(
+      join(tmpDir, ".artifacts", "agency-shared", "runtime-before.json"),
+      JSON.stringify({
+        definitionSha: headSha,
+        runtimeSha: headSha,
+        services: { agency: { origin: CFG.origin } },
+      }),
+    );
+    for (const [key, value] of Object.entries(nextEnv)) {
+      savedEnv[key] = process.env[key];
+      process.env[key] = value;
+    }
+    let caughtError: Error | null = null;
+    try {
+      process.chdir(tmpDir);
+      try {
+        await probe(probeName, operation);
+      } catch (error) {
+        caughtError = error as Error;
+      }
+      const raw = readFileSync(
+        join(tmpDir, ".artifacts", "agency-shared", `${probeName}.json`),
+        "utf8",
+      );
+      return {
+        raw,
+        serialized: JSON.parse(raw) as {
+          status: string;
+          pendingChecks?: string[];
+          checks: Array<Record<string, unknown>>;
+        },
+        caughtError,
+      };
+    } finally {
+      process.chdir(originalCwd);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it("distinguishes navigation timeout from text mismatch instead of collapsing both to native-browser-or-contract-check-failed", async () => {
+    const { serialized, caughtError } = await runOfflineProbe(
+      "locale-reason-red-repro",
+      async (_browser, _cfg, record) => {
+        await record("exporter:matrix:complaints:en", async () => {
+          throw new Error(
+            'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/reports/complaints?token=fake-query-token", waiting until "load"',
+          );
+        });
+        await record("exporter:matrix:operations:en", async () => {
+          throw new Error(
+            'Error: Timed out 5000ms waiting for expect(locator).toHaveText(expected)\nLocator: getByRole("heading")\nExpected string: "Monthly Complaint Statistics"\nReceived string: "Wrong Heading"',
+          );
+        });
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    const complaints = serialized.checks.find(
+      (c) => c.check === "exporter:matrix:complaints:en",
+    );
+    const operations = serialized.checks.find(
+      (c) => c.check === "exporter:matrix:operations:en",
+    );
+    expect(complaints?.reason).toBe("navigation-timeout");
+    expect(operations?.reason).toBe("text-mismatch");
+  });
+
+  it("classifies all five fixed failure codes and falls back to the generic code only for unclassifiable or untrusted errors", async () => {
+    const cases: Array<{ label: string; error: unknown; expected: string }> = [
+      {
+        label: "nav-goto-timeout",
+        error: new Error(
+          'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/reports/complaints?token=fake-secret", waiting until "load"',
+        ),
+        expected: PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT,
+      },
+      {
+        label: "nav-reload-timeout",
+        error: new Error("page.reload: Timeout 60000ms exceeded."),
+        expected: PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT,
+      },
+      {
+        label: "nav-wait-for-url-timeout",
+        error: new Error("page.waitForURL: Timeout 30000ms exceeded."),
+        expected: PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT,
+      },
+      {
+        label: "elem-to-be-visible",
+        error: new Error(
+          "Error: expect(locator).toBeVisible() failed\nExpected: visible\nReceived: <element(s) not found>",
+        ),
+        expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "elem-click-timeout",
+        error: new Error(
+          'locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for getByRole("button", { name: "Sign out" })',
+        ),
+        expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "elem-to-have-text-missing",
+        error: new Error(
+          'Error: expect(locator).toHaveText(expected)\nExpected: "Trip Records"\nReceived: <element(s) not found>',
+        ),
+        expected: PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+      },
+      {
+        label: "text-to-have-text",
+        error: new Error(
+          'Error: expect(locator).toHaveText(expected)\nExpected string: "Trip Records"\nReceived string: "Wrong Title"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "text-to-contain-text",
+        error: new Error(
+          'Error: expect(locator).toContainText(expected)\nExpected substring: "250 TWD"\nReceived string: "Not provided"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "text-to-have-attribute",
+        error: new Error(
+          'Error: expect(locator).toHaveAttribute(expected)\nExpected string: "en"\nReceived string: "zh-Hant"',
+        ),
+        expected: PROBE_FAILURE_CODES.TEXT_MISMATCH,
+      },
+      {
+        label: "conn-refused",
+        error: new Error("page.goto: net::ERR_CONNECTION_REFUSED at https://x"),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "conn-reset",
+        error: new Error("net::ERR_CONNECTION_RESET"),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "conn-econnrefused",
+        error: new Error("connect ECONNREFUSED 127.0.0.1:443"),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "conn-fetch-cause",
+        error: new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "conn-socket-hang-up",
+        error: new Error("socket hang up"),
+        expected: PROBE_FAILURE_CODES.CONNECTION_FAILED,
+      },
+      {
+        label: "http-net-err",
+        error: new Error(
+          "page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at https://x",
+        ),
+        expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      },
+      {
+        label: "http-to-be-ok",
+        error: new Error("expect(response).toBeOK() failed with status 503"),
+        expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      },
+      {
+        label: "http-unexpected-status",
+        error: new Error("Unexpected HTTP status 502 (expected 200)"),
+        expected: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      },
+      {
+        label: "unknown-unclassifiable",
+        error: new Error("something completely unexpected happened"),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+      {
+        label: "unknown-hyphenated-fake-secret",
+        error: new Error("synth-viewer-secret-value"),
+        expected: PROBE_FAILURE_CODES.UNKNOWN,
+      },
+    ];
+
+    for (const item of cases) {
+      expect(classifyProbeFailureReason(item.error)).toBe(item.expected);
+    }
+
+    const { serialized, caughtError } = await runOfflineProbe(
+      "locale-all-codes",
+      async (_browser, _cfg, record) => {
+        for (const item of cases) {
+          await record(`check:${item.label}`, async () => {
+            throw item.error;
+          });
+        }
+      },
+    );
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    for (const item of cases) {
+      const entry = serialized.checks.find(
+        (c) => c.check === `check:${item.label}`,
+      );
+      expect(entry).toMatchObject({
+        status: "fail",
+        reason: item.expected,
+        failureOrigin: "independent",
+      });
+    }
+  });
+
+  it("reports http-status-mismatch with observed httpStatus when verifyLocaleDetail reload returns HTTP 503", async () => {
+    const row = {
+      record_id: "mtr_fixture_reload_503",
+      order_id: "order_fixture_reload_503",
+      trip_id: "trip_fixture_reload_503",
+      collected_fare_minor: 25000,
+      currency: "TWD",
+      payment_status: "captured",
+      toll_minor: 0,
+      reserved_at: "2026-11-19T21:01:00.000Z",
+    };
+    const fakePage = {
+      url: () => `${CFG.origin}/trip-records/${row.record_id}`,
+      setViewportSize: async () => {},
+      keyboard: { press: async () => {} },
+      evaluate: async () => true,
+      getByRole: () => ({
+        focus: async () => {},
+        evaluate: async () => ({
+          focused: true,
+          visible: true,
+          inViewport: true,
+        }),
+      }),
+      locator: (selector: string) => {
+        if (selector === "main dt") {
+          return {
+            filter: (opts: { hasText: RegExp }) => ({
+              locator: () => {
+                const re = opts.hasText;
+                let text = "";
+                if (re.test("Collected Fare")) text = "250 TWD";
+                else if (re.test("Toll")) text = "0 TWD";
+                else if (re.test("Reserved Time"))
+                  text = "11/20/2026, 05:01:00";
+                return { __text: () => text };
+              },
+            }),
+          };
+        }
+        return {};
+      },
+      reload: async () => ({
+        status: () => 503,
+        headers: () => ({ "x-drts-candidate-sha": CFG.runtimeSha }),
+      }),
+    };
+    const expectStub = (target: Record<string, unknown>) => ({
+      toContainText: async (expected: string) => {
+        const text = (target.__text as (() => string) | undefined)?.() ?? "";
+        if (!text.includes(expected)) {
+          throw new Error(`expected "${text}" to contain "${expected}"`);
+        }
+      },
+      not: {
+        toContainText: async (unexpected: string) => {
+          const text = (target.__text as (() => string) | undefined)?.() ?? "";
+          if (text.includes(unexpected)) {
+            throw new Error(
+              `expected "${text}" not to contain "${unexpected}"`,
+            );
+          }
+        },
+      },
+      toHaveText: async (expected: string) => {
+        const text = (target.__text as (() => string) | undefined)?.() ?? "";
+        if (text !== expected) {
+          throw new Error(`expected "${text}" to equal "${expected}"`);
+        }
+      },
+      toBeVisible: async () => {},
+    });
+
+    const { serialized, caughtError } = await runOfflineProbe(
+      "locale-reload-503",
+      async (_browser, cfg, record) => {
+        await record("exporter:detail:en", () =>
+          verifyLocaleDetail(fakePage, cfg, row, "en", expectStub),
+        );
+      },
+    );
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    const entry = serialized.checks.find(
+      (c) => c.check === "exporter:detail:en",
+    );
+    expect(entry).toMatchObject({
+      status: "fail",
+      reason: PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+      httpStatus: 503,
+      failureOrigin: "independent",
+    });
+  });
+
+  it("records monotonically non-decreasing startedOffsetMs and durationMs on pass, pending, and fail checks", async () => {
+    const { serialized, caughtError } = await runOfflineProbe(
+      "locale-timing-fields",
+      async (_browser, _cfg, record) => {
+        await record("step:pass-delayed", async () => {
+          await new Promise((resolveFn) => setTimeout(resolveFn, 25));
+          return { ok: true };
+        });
+        await record("step:pending", async () => ({
+          status: "pending",
+          reason: "awaiting-sample",
+        }));
+        await record("step:fail", async () => {
+          throw new Error("page.goto: Timeout 60000ms exceeded.");
+        });
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    expect(serialized.checks).toHaveLength(3);
+    let prevOffset = 0;
+    for (const entry of serialized.checks) {
+      expect(Number.isInteger(entry.startedOffsetMs)).toBe(true);
+      expect(Number.isInteger(entry.durationMs)).toBe(true);
+      expect(entry.startedOffsetMs as number).toBeGreaterThanOrEqual(
+        prevOffset,
+      );
+      expect(entry.durationMs as number).toBeGreaterThanOrEqual(0);
+      prevOffset = entry.startedOffsetMs as number;
+    }
+    expect(serialized.checks[0]!.durationMs as number).toBeGreaterThan(0);
+    expect(serialized.checks[1]!.startedOffsetMs as number).toBeGreaterThan(
+      serialized.checks[0]!.startedOffsetMs as number,
+    );
+  });
+
+  it("separates cascading route-state and prerequisite failures from independent failures without retrying", async () => {
+    const complaintsEntry = AUTHENTICATED_PATHS.find(
+      (candidate) => candidate.key === "complaints",
+    ) as PathEntry;
+    const bounceCheck = "matrix:redirect-uri-bounce:complaints";
+
+    const buildComplaintsPage = () =>
+      createShellPageStub({
+        headings: {
+          "/reports/complaints": {
+            zh: MATRIX_COPY.zh.complaints,
+            en: MATRIX_COPY.en.complaints,
+          },
+        },
+        apiGetHandler: (url) =>
+          url.searchParams.has("periodMonthFrom") &&
+          url.searchParams.get("periodMonthFrom") === "2099-13"
+            ? {
+                status: 400,
+                body: { error: { code: "AGENCY_QUERY_INVALID" } },
+              }
+            : {
+                status: 200,
+                body: { data: { items: [], total: 0 } },
+              },
+        textNodeCounts: { [MATRIX_COPY.en.empty]: 1 },
+        alertText: MATRIX_COPY.en.queryInvalid,
+      }).page;
+
+    // Case A: route-state cascades from primary failure; Case B: both independent;
+    // Case C: prerequisite check cascades from prior detail-via-list failure.
+    let primaryAttempts = 0;
+    let independentAttempts = 0;
+    const { serialized, caughtError } = await runOfflineProbe(
+      "locale-cascade-separation",
+      async (_browser, _cfg, record) => {
+        await record(bounceCheck, async () => ({ noSessionCookie: true }));
+
+        // Case A: exact complaints:en pair (primary timeout -> route-state cascading)
+        await record("exporter:matrix:complaints:en", async () => {
+          primaryAttempts += 1;
+          throw new Error(
+            'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/reports/complaints"',
+          );
+        });
+        await record("exporter:matrix:route-state:complaints:en", () =>
+          pathRouteStateReceipt(
+            buildComplaintsPage(),
+            CFG,
+            complaintsEntry,
+            "en",
+            createExpectImpl(),
+            "exporter",
+            record,
+          ),
+        );
+
+        // Case B: independent failure on route-state itself
+        await record("exporter:matrix:operations:en", async () => {
+          throw new Error("page.goto: Timeout 60000ms exceeded.");
+        });
+        await record("exporter:matrix:route-state:operations:en", async () => {
+          independentAttempts += 1;
+          throw new Error(
+            'Error: expect(locator).toHaveText(expected)\nExpected string: "Six-Month Operations Summary"\nReceived string: "Unexpected"',
+          );
+        });
+
+        // Case C: prerequisite failure cascades from failed list lookup
+        await record("exporter:locale-detail-via-list", async () => {
+          throw new TypeError("fetch failed", {
+            cause: { code: "ECONNREFUSED" },
+          });
+        });
+        await record(
+          "exporter:detail:zh",
+          async () => {
+            probeCheck(false, "detail-prerequisite");
+            return {};
+          },
+          { prerequisiteChecks: ["exporter:locale-detail-via-list"] },
+        );
+      },
+    );
+
+    expect(caughtError?.message).toBe("probe-has-failed-checks");
+    expect(serialized.status).toBe("fail");
+    expect(primaryAttempts).toBe(1);
+    expect(independentAttempts).toBe(1);
+
+    const byName = new Map(
+      serialized.checks.map((entry) => [String(entry.check), entry]),
+    );
+    const primary = byName.get("exporter:matrix:complaints:en")!;
+    expect(primary.status).toBe("fail");
+    expect(primary.reason).toBe(PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT);
+    expect(primary.failureOrigin).toBe("independent");
+    expect(primary.cascadedFrom).toBeUndefined();
+
+    const cascadedRouteState = byName.get(
+      "exporter:matrix:route-state:complaints:en",
+    )!;
+    expect(cascadedRouteState.status).toBe("fail");
+    expect(cascadedRouteState.failureOrigin).toBe("cascading");
+    expect(cascadedRouteState.cascadedFrom).toEqual([
+      "exporter:matrix:complaints:en",
+    ]);
+    expect(cascadedRouteState.reason).toBe(CASCADING_FAILURE_REASON);
+    const normalState = (
+      cascadedRouteState.routeStates as Record<string, Record<string, unknown>>
+    ).normal!;
+    expect(
+      (normalState.sourceChecks as Array<Record<string, unknown>>)[0]?.reason,
+    ).toBe(PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT);
+
+    const independentRouteState = byName.get(
+      "exporter:matrix:route-state:operations:en",
+    )!;
+    expect(independentRouteState.status).toBe("fail");
+    expect(independentRouteState.failureOrigin).toBe("independent");
+    expect(independentRouteState.cascadedFrom).toBeUndefined();
+    expect(independentRouteState.reason).toBe(
+      PROBE_FAILURE_CODES.TEXT_MISMATCH,
+    );
+
+    const listCheck = byName.get("exporter:locale-detail-via-list")!;
+    expect(listCheck.reason).toBe(PROBE_FAILURE_CODES.CONNECTION_FAILED);
+    expect(listCheck.failureOrigin).toBe("independent");
+
+    const detailCheck = byName.get("exporter:detail:zh")!;
+    expect(detailCheck.reason).toBe("detail-prerequisite");
+    expect(detailCheck.failureOrigin).toBe("cascading");
+    expect(detailCheck.cascadedFrom).toEqual([
+      "exporter:locale-detail-via-list",
+    ]);
+  });
+
+  it("never leaks raw error text, URL query params, emails, tokens, or PII into receipts or logs", async () => {
+    const fakeEmail = "fake-agency-secret@example.invalid";
+    const fakeBearer = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.sig123";
+    const fakeQuery = `?token=fake-secret-tok&email=${fakeEmail}`;
+    const fakeNationalId = "A123456789";
+    const fakePhone = "0912-345-678";
+    const fakeHyphenSecret = "synth-viewer-secret-value";
+    const rawMarker = "RAW_ERROR_DETAIL_MUST_NOT_APPEAR";
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { raw, serialized, caughtError } = await runOfflineProbe(
+        "locale-secret-nonleak",
+        async (_browser, _cfg, record) => {
+          await record("exporter:matrix:complaints:en", async () => {
+            throw new Error(
+              `page.goto: Timeout 60000ms exceeded. navigating to "https://fixture.invalid/reports/complaints${fakeQuery}" ${fakeBearer} ${fakeNationalId} ${fakePhone} ${rawMarker}`,
+            );
+          });
+          await record("exporter:matrix:operations:en", async () => {
+            throw new Error(fakeHyphenSecret);
+          });
+          await record("exporter:matrix:tripRecords:en", async () => {
+            throw new Error(
+              `expect(locator).toHaveText() failed: received ${fakeEmail} ${fakeBearer} ${fakeNationalId} ${fakePhone} ${rawMarker}`,
+            );
+          });
+        },
+      );
+
+      expect(caughtError?.message).toBe("probe-has-failed-checks");
+      expect(serialized.status).toBe("fail");
+      expect(findSensitiveReceiptLeaks(serialized)).toEqual([]);
+
+      const logged = [
+        ...errSpy.mock.calls.flat(),
+        ...logSpy.mock.calls.flat(),
+      ].join("\n");
+      for (const secret of [
+        fakeEmail,
+        fakeBearer,
+        "fake-secret-tok",
+        fakeNationalId,
+        fakePhone,
+        fakeHyphenSecret,
+        rawMarker,
+      ]) {
+        expect(raw).not.toContain(secret);
+        expect(logged).not.toContain(secret);
+      }
+      expect(
+        serialized.checks.find(
+          (c) => c.check === "exporter:matrix:complaints:en",
+        )?.reason,
+      ).toBe(PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT);
+      expect(
+        serialized.checks.find(
+          (c) => c.check === "exporter:matrix:operations:en",
+        )?.reason,
+      ).toBe(PROBE_FAILURE_CODES.UNKNOWN);
+      expect(
+        serialized.checks.find(
+          (c) => c.check === "exporter:matrix:tripRecords:en",
+        )?.reason,
+      ).toBe(PROBE_FAILURE_CODES.TEXT_MISMATCH);
+    } finally {
+      errSpy.mockRestore();
+      logSpy.mockRestore();
     }
   });
 });

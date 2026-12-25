@@ -30,6 +30,7 @@ const REGION = "us-central1";
 // Existing fictional agency used by the authorized Nov 19 hosted probes.
 const AGENCY = "agency_1f1710fc6d5041e785f9ed529d2fcdd0";
 const TRUSTED_CHECK_CODE = Symbol("trustedCheckCode");
+const OBSERVED_HTTP_STATUS = Symbol("observedHttpStatus");
 export const check = (condition, code) => {
   if (!condition) {
     const error = new Error(code);
@@ -44,6 +45,29 @@ export const check = (condition, code) => {
     throw error;
   }
 };
+export function assertHttpStatus(response, expectedStatus, code) {
+  const actual = readResponseHttpStatus(response);
+  if (actual !== expectedStatus) {
+    const error = new Error(code);
+    if (typeof code === "string") {
+      Object.defineProperty(error, TRUSTED_CHECK_CODE, {
+        value: code,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    if (actual !== null) {
+      Object.defineProperty(error, OBSERVED_HTTP_STATUS, {
+        value: actual,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    throw error;
+  }
+}
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 const LOCALE_REDIRECT_BOUNCE_CHECK_RE =
@@ -365,9 +389,10 @@ function runtime(phase) {
 }
 
 export async function body(response, status = 200) {
-  check(
-    response.status() === status,
-    `http-${response.status()}-expected-${status}`,
+  assertHttpStatus(
+    response,
+    status,
+    `http-${readResponseHttpStatus(response) ?? "unknown"}-expected-${status}`,
   );
   const envelope = await response.json();
   check(
@@ -389,9 +414,10 @@ export async function readApiResponse(
   status = 200,
   { forwardedToApi = false } = {},
 ) {
-  check(
-    response.status() === status,
-    `http-${response.status()}-expected-${status}`,
+  assertHttpStatus(
+    response,
+    status,
+    `http-${readResponseHttpStatus(response) ?? "unknown"}-expected-${status}`,
   );
   const envelope = await response.json();
   check(
@@ -457,7 +483,7 @@ export async function visit(page, path, cfg, { onResponse } = {}) {
   if (typeof onResponse === "function") {
     onResponse(response);
   }
-  check(response?.status() === 200, "ui-http-200-required");
+  assertHttpStatus(response, 200, "ui-http-200-required");
   check(
     response.headers()["x-drts-candidate-sha"] === cfg.runtimeSha,
     "served-ui-sha-mismatch",
@@ -605,6 +631,256 @@ const ALLOWED_LOGIN_STEPS = new Set([
   "open-role",
 ]);
 const SAFE_REASON_RE = /^[a-zA-Z0-9-]{1,100}$/;
+const SAFE_CHECK_LABEL_RE = /^[A-Za-z0-9:/_-]{1,160}$/;
+
+export const PROBE_FAILURE_CODES = Object.freeze({
+  NAVIGATION_TIMEOUT: "navigation-timeout",
+  ELEMENT_NOT_FOUND: "element-not-found",
+  TEXT_MISMATCH: "text-mismatch",
+  CONNECTION_FAILED: "connection-failed",
+  HTTP_STATUS_MISMATCH: "http-status-mismatch",
+  UNKNOWN: "native-browser-or-contract-check-failed",
+});
+
+export const CASCADING_FAILURE_REASON = "cascaded-from-prior-check-failure";
+
+const INTERNAL_NON_CHECK_REASON_PATTERNS = [
+  /^sensitive-field-detected-in-receipt$/,
+  /^narrow-[a-z0-9-]+-restore-failed$/,
+  /^unknown-public-route-[a-z0-9-]+$/,
+  /^(?:invalid|unsupported|operation)-[a-z0-9-]+$/,
+];
+
+const PREREQUISITE_CHECK_CODES = new Set([
+  "detail-prerequisite",
+  "second-detail-prerequisite",
+]);
+
+function extractObservedHttpStatus(error) {
+  if (!error || typeof error !== "object") return null;
+  return normalizeHttpStatus(error[OBSERVED_HTTP_STATUS]);
+}
+
+function readErrorTextParts(error) {
+  if (!error) return { name: "", code: "", message: "", combined: "" };
+  const name = typeof error.name === "string" ? error.name : "";
+  const code = typeof error.code === "string" ? error.code : "";
+  const message =
+    typeof error === "string"
+      ? error
+      : typeof error.message === "string"
+        ? error.message
+        : "";
+  const cause =
+    error &&
+    typeof error === "object" &&
+    error.cause &&
+    typeof error.cause === "object"
+      ? error.cause
+      : null;
+  const causeName = cause && typeof cause.name === "string" ? cause.name : "";
+  const causeCode = cause && typeof cause.code === "string" ? cause.code : "";
+  const causeMessage =
+    cause && typeof cause.message === "string" ? cause.message : "";
+  const combined = [name, code, message, causeName, causeCode, causeMessage]
+    .filter(Boolean)
+    .join("\n");
+  return { name, code, message, combined };
+}
+
+export function classifyProbeFailureReason(error) {
+  if (error == null) return PROBE_FAILURE_CODES.UNKNOWN;
+
+  const trustedCode = extractTrustedCheckCode(error);
+  if (
+    trustedCode &&
+    SAFE_REASON_RE.test(trustedCode) &&
+    findSensitiveReceiptLeaks(trustedCode).length === 0
+  ) {
+    return trustedCode;
+  }
+
+  const { message, combined } = readErrorTextParts(error);
+
+  if (combined) {
+    // 1. HTTP status mismatch (must precede connection errors for ERR_HTTP_RESPONSE_CODE_FAILURE).
+    if (
+      /\bnet::ERR_HTTP_RESPONSE_CODE_FAILURE\b/i.test(combined) ||
+      /\bexpect\([^)]*\)\.toBeOK\b/i.test(combined) ||
+      /\b(?:unexpected\s+)?http(?:\s+response)?\s+status(?:\s+code)?(?:\s+mismatch|\s+error|\s*[:=]?\s*[1-5]\d{2})\b/i.test(
+        combined,
+      ) ||
+      /\b(?:received|got|returned|expected)\s+(?:http\s+)?status(?:\s+code)?\s+[1-5]\d{2}\b/i.test(
+        combined,
+      ) ||
+      /\bhttp\s+[45]\d{2}\b/i.test(combined) ||
+      /\bstatus\s+code\s+[1-5]\d{2}\b/i.test(combined)
+    ) {
+      return PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH;
+    }
+
+    // 2. Connection / network failure.
+    if (
+      /\bnet::ERR_[A-Z0-9_]+\b/.test(combined) ||
+      /\b(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ESOCKETTIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/.test(
+        combined,
+      ) ||
+      /\b(?:fetch failed|socket hang up|connection refused|connection reset|connection closed|network error|dns lookup failed|unable to connect|failed to fetch)\b/i.test(
+        combined,
+      )
+    ) {
+      return PROBE_FAILURE_CODES.CONNECTION_FAILED;
+    }
+
+    // 3. Navigation timeout.
+    if (
+      /(?:page|frame)\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        combined,
+      ) ||
+      /\b(?:timeout|timed\s+out|exceeded)\b[\s\S]*\b(?:navigating\s+to|navigation|page\.(?:goto|reload|waitForURL|waitForNavigation|waitForLoadState)|waiting\s+for\s+(?:navigation|load\s+state|url))\b/i.test(
+        combined,
+      ) ||
+      /\b(?:navigation|page\s+load|load\s+state)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        combined,
+      ) ||
+      /^wait-for-url-timeout$/.test(message)
+    ) {
+      return PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT;
+    }
+
+    // 4. Element not found (must precede text mismatch because toHaveText reports <element(s) not found>).
+    if (
+      /element\(s\)\s+not\s+found/i.test(combined) ||
+      /locator\s+resolved\s+to\s+0\s+elements/i.test(combined) ||
+      /\bexpect\([^)]*\)\.(?:toBeVisible|toBeAttached|toBeEnabled|toBeEditable|toBeInViewport)\b/i.test(
+        combined,
+      ) ||
+      /\bexpect\([^)]*\)\.toHaveCount\b[\s\S]*\bReceived:\s*0\b/i.test(
+        combined,
+      ) ||
+      /\b(?:locator|page|frame)\.(?:click|fill|focus|waitFor|textContent|innerText|getAttribute|hover|check|uncheck|selectOption|press|tap|type)\b[\s\S]*\b(?:timeout|timed\s+out|exceeded)\b/i.test(
+        combined,
+      ) ||
+      /\bwaiting\s+for\s+(?:locator|selector|getByRole|getByText|getByLabel|getByTestId|element)\b/i.test(
+        combined,
+      ) ||
+      (!/\bexpect\([^)]*\)\.(?:toHaveText|toContainText|toHaveAttribute|toHaveValue|toHaveTitle)\b/i.test(
+        combined,
+      ) &&
+        /\b(?:timeout|timed\s+out|exceeded)\b[\s\S]*\b(?:locator|selector|getByRole|getByText|getByLabel|getByTestId|toBeVisible|visible|attached)\b/i.test(
+          combined,
+        )) ||
+      /\b(?:element|node|heading|button|link|input|selector|locator)\b[\s\S]*\b(?:not\s+found|not\s+visible|not\s+attached|detached|hidden)\b/i.test(
+        combined,
+      ) ||
+      /^(?:heading-not-visible-or-mismatched|text-node-not-visible|element-not-visible)$/.test(
+        message,
+      )
+    ) {
+      return PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND;
+    }
+
+    // 5. Text / attribute / value mismatch.
+    if (
+      /\bexpect\([^)]*\)\.(?:toHaveText|toContainText|toHaveAttribute|toHaveValue|toHaveTitle)\b/i.test(
+        combined,
+      ) ||
+      /\bexpected\s+(?:string|substring|pattern|text|alert\s+text|lang|attr|attribute|title|heading|value)\b[\s\S]*\b(?:received|to\s+equal|to\s+contain|to\s+be|got)\b/i.test(
+        combined,
+      ) ||
+      /\b(?:text|content)\s+mismatch\b/i.test(combined)
+    ) {
+      return PROBE_FAILURE_CODES.TEXT_MISMATCH;
+    }
+  }
+
+  if (
+    SAFE_REASON_RE.test(message) &&
+    findSensitiveReceiptLeaks(message).length === 0 &&
+    INTERNAL_NON_CHECK_REASON_PATTERNS.some((re) => re.test(message))
+  ) {
+    return message;
+  }
+
+  return PROBE_FAILURE_CODES.UNKNOWN;
+}
+
+function isSafeRecordedCheckLabel(label) {
+  return (
+    typeof label === "string" &&
+    SAFE_CHECK_LABEL_RE.test(label) &&
+    findSensitiveReceiptLeaks(label).length === 0
+  );
+}
+
+function resolveCascadedSourceChecks(facts, getCheck) {
+  if (
+    !facts ||
+    typeof facts !== "object" ||
+    !Array.isArray(facts.failedConditions) ||
+    facts.failedConditions.length === 0 ||
+    (Array.isArray(facts.unobservedConditions) &&
+      facts.unobservedConditions.length > 0)
+  ) {
+    return { failureOrigin: "independent", cascadedFrom: [] };
+  }
+  const deps = new Set();
+  for (const condition of facts.failedConditions) {
+    if (
+      !condition ||
+      typeof condition !== "object" ||
+      condition.reason !== "source-check-failed" ||
+      !Array.isArray(condition.sourceChecks)
+    ) {
+      return { failureOrigin: "independent", cascadedFrom: [] };
+    }
+    const failedSources = condition.sourceChecks.filter(
+      (source) => source?.status === "fail" && typeof source.check === "string",
+    );
+    if (failedSources.length === 0) {
+      return { failureOrigin: "independent", cascadedFrom: [] };
+    }
+    for (const source of failedSources) {
+      if (
+        !isSafeRecordedCheckLabel(source.check) ||
+        getCheck(source.check)?.status !== "fail"
+      ) {
+        return { failureOrigin: "independent", cascadedFrom: [] };
+      }
+      deps.add(source.check);
+    }
+  }
+  if (deps.size === 0) {
+    return { failureOrigin: "independent", cascadedFrom: [] };
+  }
+  return { failureOrigin: "cascading", cascadedFrom: [...deps] };
+}
+
+function resolveThrownPrerequisiteCascade(
+  reason,
+  prerequisiteChecks,
+  getCheck,
+) {
+  if (!PREREQUISITE_CHECK_CODES.has(reason)) {
+    return { failureOrigin: "independent", cascadedFrom: [] };
+  }
+  const failedDeps = [];
+  for (const dep of Array.isArray(prerequisiteChecks)
+    ? prerequisiteChecks
+    : []) {
+    if (
+      isSafeRecordedCheckLabel(dep) &&
+      getCheck(dep)?.status === "fail" &&
+      !failedDeps.includes(dep)
+    ) {
+      failedDeps.push(dep);
+    }
+  }
+  if (failedDeps.length === 0) {
+    return { failureOrigin: "independent", cascadedFrom: [] };
+  }
+  return { failureOrigin: "cascading", cascadedFrom: failedDeps };
+}
 
 export function normalizeHttpStatus(status) {
   return typeof status === "number" &&
@@ -2025,6 +2301,8 @@ export async function probe(name, operation) {
   cfg.origin = binding.services.agency.origin;
   const { chromium } = await import("@playwright/test");
   const browser = await chromium.launch();
+  const probeStartedAtMs = Date.now();
+  const probeStartedPerfMs = performance.now();
   const result = {
     schemaVersion: 1,
     probe: name,
@@ -2033,9 +2311,28 @@ export async function probe(name, operation) {
     runAttempt: process.env.GITHUB_RUN_ATTEMPT,
     checks: [],
     status: "running",
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(probeStartedAtMs).toISOString(),
   };
-  const record = async (label, action) => {
+  const getRecordedCheck = (label) => {
+    const matches = result.checks.filter((entry) => entry.check === label);
+    if (matches.length === 0) return null;
+    const reversed = [...matches].reverse();
+    const failed = reversed.find((entry) => entry.status === "fail");
+    if (failed) return { ...failed };
+    const pending = reversed.find((entry) => entry.status === "pending");
+    if (pending) return { ...pending };
+    return { ...reversed[0] };
+  };
+  const record = async (label, action, options = {}) => {
+    const checkStartPerfMs = performance.now();
+    const startedOffsetMs = Math.max(
+      0,
+      Math.round(checkStartPerfMs - probeStartedPerfMs),
+    );
+    const buildTiming = () => ({
+      startedOffsetMs,
+      durationMs: Math.max(0, Math.round(performance.now() - checkStartPerfMs)),
+    });
     try {
       const facts = await action();
       if (
@@ -2046,6 +2343,8 @@ export async function probe(name, operation) {
           check: label,
           status: "fail",
           reason: "sensitive-field-detected-in-receipt",
+          failureOrigin: "independent",
+          ...buildTiming(),
         });
         return null;
       }
@@ -2055,7 +2354,40 @@ export async function probe(name, operation) {
           : facts?.status === "pending"
             ? "pending"
             : "pass";
-      result.checks.push({ check: label, ...facts, status });
+      if (status === "fail") {
+        const cascade = resolveCascadedSourceChecks(facts, getRecordedCheck);
+        const entry = {
+          check: label,
+          ...facts,
+          status: "fail",
+          ...(cascade.failureOrigin === "cascading" && !facts?.reason
+            ? { reason: CASCADING_FAILURE_REASON }
+            : {}),
+          failureOrigin: cascade.failureOrigin,
+          ...(cascade.cascadedFrom.length > 0
+            ? { cascadedFrom: cascade.cascadedFrom }
+            : {}),
+          ...buildTiming(),
+        };
+        if (hasDisallowedReceiptLeaks(name, entry, { checkLabel: label })) {
+          result.checks.push({
+            check: label,
+            status: "fail",
+            reason: "sensitive-field-detected-in-receipt",
+            failureOrigin: "independent",
+            ...buildTiming(),
+          });
+          return null;
+        }
+        result.checks.push(entry);
+        return facts;
+      }
+      result.checks.push({
+        check: label,
+        ...facts,
+        status,
+        ...buildTiming(),
+      });
       return facts;
     } catch (error) {
       const loginFailureReceipt = extractSafeLoginFailureReceipt(error);
@@ -2064,25 +2396,53 @@ export async function probe(name, operation) {
           check: label,
           ...loginFailureReceipt,
           status: "fail",
+          failureOrigin: "independent",
+          ...buildTiming(),
         };
         if (hasDisallowedReceiptLeaks(name, entry, { checkLabel: label })) {
           result.checks.push({
             check: label,
             status: "fail",
             reason: "sensitive-field-detected-in-receipt",
+            failureOrigin: "independent",
+            ...buildTiming(),
           });
         } else {
           result.checks.push(entry);
         }
         return null;
       }
-      result.checks.push({
+      const reason = classifyProbeFailureReason(error);
+      const observedHttpStatus = extractObservedHttpStatus(error);
+      const cascade = resolveThrownPrerequisiteCascade(
+        reason,
+        options?.prerequisiteChecks,
+        getRecordedCheck,
+      );
+      const entry = {
         check: label,
         status: "fail",
-        reason: SAFE_REASON_RE.test(error.message ?? "")
-          ? error.message
-          : "native-browser-or-contract-check-failed",
-      });
+        reason,
+        ...(observedHttpStatus !== null
+          ? { httpStatus: observedHttpStatus }
+          : {}),
+        failureOrigin: cascade.failureOrigin,
+        ...(cascade.cascadedFrom.length > 0
+          ? { cascadedFrom: cascade.cascadedFrom }
+          : {}),
+        ...buildTiming(),
+      };
+      if (hasDisallowedReceiptLeaks(name, entry, { checkLabel: label })) {
+        result.checks.push({
+          check: label,
+          status: "fail",
+          reason: "sensitive-field-detected-in-receipt",
+          failureOrigin: "independent",
+          ...buildTiming(),
+        });
+      } else {
+        result.checks.push(entry);
+      }
       return null;
     } finally {
       save(name, result);
@@ -2093,16 +2453,7 @@ export async function probe(name, operation) {
   // outcomes without re-running product actions or mutating result.checks.
   Object.defineProperties(record, {
     getCheck: {
-      value: (label) => {
-        const matches = result.checks.filter((entry) => entry.check === label);
-        if (matches.length === 0) return null;
-        const reversed = [...matches].reverse();
-        const failed = reversed.find((entry) => entry.status === "fail");
-        if (failed) return { ...failed };
-        const pending = reversed.find((entry) => entry.status === "pending");
-        if (pending) return { ...pending };
-        return { ...reversed[0] };
-      },
+      value: getRecordedCheck,
       enumerable: false,
     },
     getChecks: {
@@ -2113,7 +2464,16 @@ export async function probe(name, operation) {
   try {
     await operation(browser, cfg, record);
   } catch {
-    result.checks.push({ check: "probe-aborted", status: "fail" });
+    result.checks.push({
+      check: "probe-aborted",
+      status: "fail",
+      failureOrigin: "independent",
+      startedOffsetMs: Math.max(
+        0,
+        Math.round(performance.now() - probeStartedPerfMs),
+      ),
+      durationMs: 0,
+    });
   } finally {
     await browser.close();
     const hasFailed =
@@ -2185,6 +2545,7 @@ export async function main() {
               opened.roleBinding,
             );
           },
+          { prerequisiteChecks: [`${role}:R11-detail-refresh`] },
         );
         if (Array.isArray(exportFacts?.operations)) {
           operations.push(...exportFacts.operations);
@@ -3009,6 +3370,68 @@ export async function selfTest() {
     }).reason,
     "native-browser-or-contract-check-failed",
   );
+  // Socket-free probe failure classification controls.
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        'page.goto: Timeout 60000ms exceeded.\nCall log:\n  - navigating to "https://fixture.invalid/reports/complaints?token=fake-secret"',
+      ),
+    ),
+    PROBE_FAILURE_CODES.NAVIGATION_TIMEOUT,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        "Error: expect(locator).toBeVisible() failed\nExpected: visible\nReceived: <element(s) not found>",
+      ),
+    ),
+    PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        'Error: expect(locator).toHaveText(expected)\nExpected: "Trips"\nReceived: <element(s) not found>',
+      ),
+    ),
+    PROBE_FAILURE_CODES.ELEMENT_NOT_FOUND,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error(
+        'Error: expect(locator).toHaveText(expected)\nExpected string: "Trips"\nReceived string: "Wrong"',
+      ),
+    ),
+    PROBE_FAILURE_CODES.TEXT_MISMATCH,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }),
+    ),
+    PROBE_FAILURE_CODES.CONNECTION_FAILED,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error("net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+    ),
+    PROBE_FAILURE_CODES.HTTP_STATUS_MISMATCH,
+  );
+  assert.equal(
+    classifyProbeFailureReason(new Error("synth-viewer-secret-value")),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      new Error("unexpected raw error fake-agency-secret@example.invalid"),
+    ),
+    PROBE_FAILURE_CODES.UNKNOWN,
+  );
+  let trustedError;
+  try {
+    check(false, "detail-prerequisite");
+  } catch (caught) {
+    trustedError = caught;
+  }
+  assert.equal(classifyProbeFailureReason(trustedError), "detail-prerequisite");
   console.log(
     "PASS: socket-free fixture, runtime, RFC4180, CSV bytes/hash/readback, masked collision, pagination, null/zero and non-owned export refusal controls",
   );
