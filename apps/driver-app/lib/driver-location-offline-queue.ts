@@ -12,7 +12,7 @@ import {
   getDriverId,
   recoverDriverSessionFromApiError,
 } from "@/lib/api-client";
-import { abortOverdueDriverRequests } from "@/lib/driver-fetch";
+import { abortOverdueDriverRequests } from "./driver-fetch";
 
 const DRIVER_LOCATION_QUEUE_DB = "drts-driver-location-queue.db";
 const FLUSH_INTERVAL_MS = 10_000;

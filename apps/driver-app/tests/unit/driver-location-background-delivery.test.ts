@@ -133,6 +133,7 @@ class DriverServer {
   readonly locationRequests: string[][] = [];
   readonly stored: DriverLocationHeartbeatEnvelope[] = [];
   readonly paths: string[] = [];
+  readonly bodies: string[] = [];
   refreshes = 0;
   tokenGeneration = 1;
   open = 0;
@@ -145,6 +146,7 @@ class DriverServer {
   ): { status: number; body: string } {
     const requestPath = url.slice(API.length);
     this.paths.push(requestPath);
+    this.bodies.push(body);
     if (requestPath === REFRESH_PATH) {
       const { refreshToken } = JSON.parse(body) as { refreshToken: string };
       if (refreshToken !== `refresh-${this.tokenGeneration - 1}`) {
@@ -340,15 +342,21 @@ class NativeRequest {
 
   async start(
     url: string,
-    init: { headers: [string, string][] },
-    body: Uint8Array | null,
+    init: { headers: [string, string][]; method: string },
+    requestBody: Uint8Array | null,
   ) {
     const response = this.response;
+    const needsBody = ["POST", "PUT", "PATCH"].includes(init.method);
+    if (requestBody && !needsBody) {
+      throw new Error(`method ${init.method} must not have a request body.`);
+    }
+    // byteArrayOf(0) in NativeRequest.kt is one zero byte, not an empty body.
+    const body = requestBody ?? Uint8Array.from(needsBody ? [0] : []);
     response.become("STARTED");
     this.close = exchange(
       url,
       Object.fromEntries(init.headers),
-      new TextDecoder().decode(body ?? new Uint8Array()),
+      new TextDecoder().decode(body),
       {
         head: (status) => {
           response.status = status;
@@ -789,6 +797,18 @@ describe("which fetch each App uses", () => {
       "/api/driver/development",
     ]);
     expect(ownFetch).not.toHaveBeenCalled();
+  });
+
+  it("a phone sends no body where the App gives none", async () => {
+    const driver = await import("@/lib/api-client");
+    await driver.initializeDriverIdentity();
+    const client = driver.getDriverClient();
+    await client.get("/api/driver/tasks");
+    await client.post("/api/driver/without-body");
+    await client.post("/api/driver/with-body", { body: { note: "收到" } });
+    await client.delete("/api/driver/removed");
+
+    expect(server.bodies).toEqual(["", "", '{"note":"收到"}', ""]);
   });
 
   it("the web version of the driver App uses the browser's fetch", async () => {

@@ -3,6 +3,7 @@ import {
   clearDriverJobsSnapshot,
   setDriverJobsCacheSession,
 } from "./driver-jobs-cache";
+import { driverClientOptions } from "./driver-fetch";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -37,7 +38,6 @@ import {
   noteDriverSosSignedIn,
   setDriverSosOutboxSession,
 } from "./driver-sos-outbox";
-import { driverClientOptions } from "@/lib/driver-fetch";
 
 type DriverExpoExtra = {
   apiBaseUrl?: string;

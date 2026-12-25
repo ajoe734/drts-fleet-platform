@@ -41,10 +41,19 @@ async function exchange(
   init: RequestInit,
   signal: AbortSignal,
 ): Promise<Response> {
+  // Without a body expo/fetch on Android posts one zero byte, which the API
+  // refuses as invalid JSON.
+  const emptyBody = ["POST", "PUT", "PATCH"].includes(init.method ?? "GET")
+    ? ""
+    : undefined;
   let response: Awaited<ReturnType<typeof expoFetch>>;
   let body: string;
   try {
-    response = await expoFetch(url, { ...init, signal } as FetchRequestInit);
+    response = await expoFetch(url, {
+      ...init,
+      body: init.body ?? emptyBody,
+      signal,
+    } as FetchRequestInit);
     body = await response.text();
   } catch {
     throw connectionError();
