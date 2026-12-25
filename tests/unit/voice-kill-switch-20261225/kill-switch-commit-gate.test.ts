@@ -632,16 +632,29 @@ describe("UV-EXEC-029-DEV-2 VoiceConfirmationService kill-switch commit gate", (
     }
   });
 
-  it.each([
+  const guardedEffects = [
+    "create_booking",
+    "change_booking",
+    "execute_policy_refund",
+  ] as const;
+  const unreadableCases = [
     ["flag query error", { flagQueryThrows: true }],
     ["scoped query error", { scopedQueryThrows: true }],
     ["missing global flag", { missingGlobalFlag: true }],
     ["malformed global flag", { globalStopped: "false" }],
     ["missing line binding", { lineBindingMissing: true }],
-  ] as const)(
-    "fails closed when kill-switch state is unreadable (%s)",
-    async (_label, overrides) => {
-      const h = makeHarness({ effect: "create_booking", ...overrides });
+  ] as const;
+
+  it.each(
+    guardedEffects.flatMap((effect) =>
+      unreadableCases.map(
+        ([label, overrides]) => [effect, label, overrides] as const,
+      ),
+    ),
+  )(
+    "fails closed for %s when kill-switch state is unreadable (%s)",
+    async (effect, _label, overrides) => {
+      const h = makeHarness({ effect, ...overrides });
       const armed = await h.presentAndArm();
       const result = await h.confirmation.respondToProposalConfirmation({
         voiceSessionId: h.sid,
