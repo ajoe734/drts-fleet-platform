@@ -37,6 +37,13 @@ export type HostedSocketConstructor = NetworkTransportSocketConstructor;
 type Observer = (event: NativeProviderObservation) => void;
 const observers = new Map<symbol, Observer>();
 
+/** Open connections a current subscriber observes, by the digest in its
+ * events. */
+const observedConnections = new Map<
+  string,
+  { readonly subscriptions: readonly symbol[]; readonly close: () => void }
+>();
+
 /** Subscribe before starting the hosted run. Only new connections in this
  * process are observed. Unsubscribe also detaches from existing connections. */
 export function subscribeNativeProviderObservation(
@@ -46,15 +53,40 @@ export function subscribeNativeProviderObservation(
   observers.set(key, observer);
   return () => {
     observers.delete(key);
+    for (const [connection, { subscriptions }] of observedConnections)
+      if (!subscriptions.some((other) => observers.has(other)))
+        observedConnections.delete(connection);
   };
 }
 
-function observeConnection(provider: HostedNativeVoiceTarget["provider"]) {
+/** Closes one open connection through the transport's own close, so the call
+ * handles it like any provider disconnect. Only a caller in this process can
+ * reach it, and only while the connection has a subscriber. Returns false and
+ * closes nothing for an unknown or already closed connection. */
+export function closeObservedNativeProviderConnection(
+  connectionSha256: string,
+): boolean {
+  const connection = observedConnections.get(connectionSha256);
+  connection?.close();
+  return connection !== undefined;
+}
+
+function observeConnection(
+  provider: HostedNativeVoiceTarget["provider"],
+  close: () => void,
+) {
   if (!observers.size) return undefined;
   // Keep subscription keys only, so stopping releases the listener even
   // while an old socket is open. Later subscribers cannot inherit its calls.
   const subscriptions = [...observers.keys()];
   const project = createNativeProviderProjection(provider, (event) => {
+    if (event.event_type === "provider_connected")
+      observedConnections.set(event.connection_sha256, {
+        subscriptions,
+        close,
+      });
+    else if (event.event_type === "provider_disconnected")
+      observedConnections.delete(event.connection_sha256);
     for (const key of subscriptions) {
       const observer = observers.get(key);
       if (!observer) continue;
@@ -158,13 +190,14 @@ export function createHostedNativeVoiceTransportFactory(
       socket = new Constructor(endpoint, {
         headers: { Authorization: authorization },
       });
-      return new FramedNetworkTransport(
+      const transport: FramedNetworkTransport = new FramedNetworkTransport(
         socket,
         expiresAt,
         signal,
         vertexModel ? (data) => validVertexSetup(data, vertexModel) : undefined,
-        observeConnection(pinned.provider),
+        observeConnection(pinned.provider, () => transport.close()),
       );
+      return transport;
     } catch {
       try {
         socket?.close(1000);

@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 
 import { NotificationDeliveryService } from "../notification-delivery/notification-delivery.service";
 
@@ -66,6 +66,7 @@ export class AuditNotificationEmailAdapter {
 
   constructor(
     @Optional()
+    @Inject(NotificationDeliveryService)
     private readonly deliveryService: NotificationDeliveryService | null = null,
   ) {}
 
