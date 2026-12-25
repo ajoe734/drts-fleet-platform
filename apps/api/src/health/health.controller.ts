@@ -12,6 +12,9 @@ export function buildHealthPayload(env: NodeJS.ProcessEnv = process.env) {
     service: "api",
     status: "ok",
     candidateSha: getCandidateSha(env),
+    // Only DRTS_ENV names the deployment. The API image always sets
+    // NODE_ENV=production, so NODE_ENV and APP_ENV must not fill in for it.
+    environment: env.DRTS_ENV?.trim() || "unknown",
     mode: "phase1_foundation",
     execution_mode: "supervisor_managed_execution",
     timestamp: new Date().toISOString(),

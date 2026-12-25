@@ -10,6 +10,8 @@ import { OpsDispatchEventsService } from "../../src/common/ops-dispatch-events.s
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
 import { DriverProfileService } from "../../src/modules/driver-profile/driver-profile.service";
 import { FleetPartnerController } from "../../src/modules/fleet-partner/fleet-partner.controller";
+import { FleetPartnerRepository } from "../../src/modules/fleet-partner/fleet-partner.repository";
+import { FleetPartnerService } from "../../src/modules/fleet-partner/fleet-partner.service";
 import { SupplyReadinessService } from "../../src/modules/fleet-partner/supply-readiness.service";
 import { SupplyReviewService } from "../../src/modules/fleet-partner/supply-review.service";
 import { SupplySubmissionRepository } from "../../src/modules/fleet-partner/supply-submission.repository";
@@ -42,25 +44,30 @@ function buildServices(db?: DatabaseService) {
     audit,
     idempotencyService,
   );
-  const reviewService = new SupplyReviewService(registry, submissionRepo, audit);
-  const fleetPartnerServiceStub = {
-    getFleetPartner: async (fleetPartnerId: string) => ({
-      fleetPartnerId,
-      active: true,
-    }),
-    listCanonicalFleetPartnerDrivers: async () => [],
-  };
+  const fleetPartnerRepo = new FleetPartnerRepository(db);
+  const fleetPartnerService = new FleetPartnerService(
+    {} as never,
+    {} as never,
+    registry,
+    fleetPartnerRepo,
+  );
+  const reviewService = new SupplyReviewService(
+    registry,
+    submissionRepo,
+    undefined,
+    fleetPartnerService,
+  );
   const vehicleEligibilityServiceStub = {
     resolveRuntimeVehicleCapability: () => ({ trainingRequired: false }),
   };
   const readinessService = new SupplyReadinessService(
-    fleetPartnerServiceStub as never,
+    fleetPartnerService,
     registry,
     vehicleEligibilityServiceStub as never,
     submissionRepo,
   );
   const controller = new FleetPartnerController(
-    {} as never,
+    fleetPartnerService,
     submissionService,
     undefined as never,
     reviewService,
@@ -74,6 +81,8 @@ function buildServices(db?: DatabaseService) {
     events,
     registryRepo,
     registry,
+    fleetPartnerRepo,
+    fleetPartnerService,
     submissionRepo,
     idempotencyRepo,
     idempotencyService,
@@ -169,10 +178,11 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
       partnerIdentity.actorId,
       { expectedRevisionNo: initialDetail.submission.revisionNo },
     );
-    const initialSubmitted = await s.submissionService.getSupplySubmissionDetail(
-      fleetPartnerId,
-      initialSubId,
-    );
+    const initialSubmitted =
+      await s.submissionService.getSupplySubmissionDetail(
+        fleetPartnerId,
+        initialSubId,
+      );
     const initialInReview = await s.reviewService.startSubmissionReview(
       initialSubId,
       {
@@ -224,19 +234,18 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
         firstHeaders[name.toLowerCase()] = value;
       },
     };
-    const createdEnvelope =
-      await s.controller.createSupplyRenewalSubmission(
-        fleetPartnerId,
-        undefined,
-        {
-          submissionType: "insurance_update",
-          subjectVehicleId: canonicalVehicleId,
-        },
-        "req-create-ren-1",
-        partnerIdentity,
-        "idem-ren-int-001",
-        firstRes,
-      );
+    const createdEnvelope = await s.controller.createSupplyRenewalSubmission(
+      fleetPartnerId,
+      undefined,
+      {
+        submissionType: "insurance_update",
+        subjectVehicleId: canonicalVehicleId,
+      },
+      "req-create-ren-1",
+      partnerIdentity,
+      "idem-ren-int-001",
+      firstRes,
+    );
     const renewalSubId = createdEnvelope.data.submission.submissionId;
     expect(firstRes.statusCode).toBe(201);
     expect(firstHeaders["x-idempotent-replay"]).toBeUndefined();
@@ -258,19 +267,18 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
         replayHeaders[name.toLowerCase()] = value;
       },
     };
-    const replayedEnvelope =
-      await s.controller.createSupplyRenewalSubmission(
-        fleetPartnerId,
-        undefined,
-        {
-          submissionType: "insurance_update",
-          subjectVehicleId: canonicalVehicleId,
-        },
-        "req-create-ren-1-replay",
-        partnerIdentity,
-        "idem-ren-int-001",
-        replayRes,
-      );
+    const replayedEnvelope = await s.controller.createSupplyRenewalSubmission(
+      fleetPartnerId,
+      undefined,
+      {
+        submissionType: "insurance_update",
+        subjectVehicleId: canonicalVehicleId,
+      },
+      "req-create-ren-1-replay",
+      partnerIdentity,
+      "idem-ren-int-001",
+      replayRes,
+    );
     expect(replayRes.statusCode).toBe(201);
     expect(replayHeaders["x-idempotent-replay"]).toBe("true");
     expect(replayedEnvelope.data.submission.submissionId).toBe(renewalSubId);
@@ -353,11 +361,10 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
     );
 
     // 5. Platform Reviewer starts review and approves
-    const detailSubmitted =
-      await s.submissionService.getSupplySubmissionDetail(
-        fleetPartnerId,
-        renewalSubId,
-      );
+    const detailSubmitted = await s.submissionService.getSupplySubmissionDetail(
+      fleetPartnerId,
+      renewalSubId,
+    );
     const inReview = await s.reviewService.startSubmissionReview(
       renewalSubId,
       {
@@ -416,10 +423,22 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
               const fpIds = [...createdFleetPartnerIds];
               await cleanup.query(
                 "DELETE FROM ops.idempotency_records WHERE scope = ANY($1::text[])",
-                [fpIds.map((fp) => `fleet-partner:${fp}:supply_renewal_create`)],
+                [
+                  fpIds.map(
+                    (fp) => `fleet-partner:${fp}:supply_renewal_create`,
+                  ),
+                ],
               );
               await cleanup.query(
                 "DELETE FROM fleet.vehicle_fleet_affiliations WHERE fleet_partner_id = ANY($1::text[])",
+                [fpIds],
+              );
+              await cleanup.query(
+                "DELETE FROM admin.phase1_driver_fleet_affiliations WHERE fleet_partner_id = ANY($1::text[])",
+                [fpIds],
+              );
+              await cleanup.query(
+                "DELETE FROM admin.phase1_fleet_partners WHERE fleet_partner_id = ANY($1::text[])",
                 [fpIds],
               );
             }
@@ -736,7 +755,9 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
             client.query = (async (...args: unknown[]) => {
               if (
                 failOnce &&
-                String(args[0]).includes("INSERT INTO fleet.supply_review_events")
+                String(args[0]).includes(
+                  "INSERT INTO fleet.supply_review_events",
+                )
               ) {
                 failOnce = false;
                 throw new Error("INJECTED_REVIEW_EVENT_WRITE_FAILURE");
@@ -810,6 +831,431 @@ describe("INT-SUP-REN-001 approved supply renewal integration", () => {
           "DELETE FROM reg.phase1_registry_expiry_events WHERE event_id = $1",
           [preexpiryEventId],
         );
+      });
+
+      it("provisions driver fleet affiliation atomically with driver_onboarding approval in PostgreSQL and rolls back on write failure", async () => {
+        const db = createDb();
+        const s = buildServices(db);
+        const fleetPartnerId = `fleet-pg-drv-aff-${randomUUID().slice(0, 8)}`;
+        createdFleetPartnerIds.add(fleetPartnerId);
+
+        await s.fleetPartnerRepo.persistChanges({
+          fleetPartners: [
+            {
+              fleetPartnerId,
+              legalName: `PG Driver Aff Fleet ${fleetPartnerId}`,
+              displayName: `PG Driver Aff Fleet`,
+              businessRegistrationNo: "24567890",
+              contactName: "PG Ops",
+              contactPhone: "+886-2-5550-0099",
+              active: true,
+              partnershipType: "fleet_management",
+            },
+          ],
+        });
+        await s.fleetPartnerService.onModuleInit();
+        await s.submissionService.onModuleInit();
+        await s.reviewService.onModuleInit();
+
+        const attachDriverDocs = async (
+          submissionId: string,
+          docTypes: readonly SupplyDocumentRecord["documentType"][],
+        ) => {
+          const sub = s.submissionService.requireScopedSubmission(
+            submissionId,
+            fleetPartnerId,
+          );
+          for (const docType of docTypes) {
+            s.submissionService.replaceDocument({
+              documentId: randomUUID(),
+              fleetPartnerId,
+              submissionId,
+              documentType: docType,
+              fileObjectKey: `fleet-supply/${fleetPartnerId}/${submissionId}/${docType}.pdf`,
+              originalFileName: `${docType}.pdf`,
+              contentType: "application/pdf",
+              fileSize: 1024,
+              checksumSha256: "c".repeat(64),
+              effectiveFrom: "2026-01-01",
+              effectiveUntil: "2030-12-31",
+              reviewStatus: "pending",
+              reviewComment: null,
+              uploadedBy: "fleet-actor-pg",
+              uploadedAt: new Date().toISOString(),
+            });
+          }
+          s.submissionService.bumpRevisionForSubmission(sub);
+          await s.submissionService.persistSubmissionAndDocuments(
+            sub,
+            s.submissionService.listDocumentsForSubmission(submissionId),
+            "pg_attach_driver_docs",
+          );
+        };
+
+        const uniqueSuffix = randomUUID().slice(0, 8);
+        const driverName = `PG 隸屬測試司機 ${uniqueSuffix}`;
+        const licenseNo = `PDL-PG-${uniqueSuffix}`;
+        const regNo = `REG-PG-${uniqueSuffix}`;
+        const mobile = "0912000999";
+        const driverCreated = await s.submissionService.createDriverDraft(
+          fleetPartnerId,
+          "fleet-actor-pg",
+          {
+            name: driverName,
+            mobile,
+            professionalDriverLicenseNo: licenseNo,
+            professionalDriverLicenseExpiry: "2030-12-31",
+            taxiDriverRegistrationNo: regNo,
+            taxiDriverRegistrationArea: "台北市",
+            taxiDriverRegistrationExpiry: "2030-12-31",
+            supportedServiceProductCodes: ["taxi_realtime"],
+            preferredVehicleSubmissionId: null,
+          },
+        );
+        const driverSubId = driverCreated.submission.submissionId;
+        createdSubmissionIds.add(driverSubId);
+
+        await attachDriverDocs(driverSubId, [
+          "professional_driver_license",
+          "taxi_driver_registration",
+        ]);
+        const detailBeforeSubmit =
+          await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            driverSubId,
+          );
+        await s.submissionService.submitSupplySubmission(
+          fleetPartnerId,
+          driverSubId,
+          "fleet-actor-pg",
+          { expectedRevisionNo: detailBeforeSubmit.submission.revisionNo },
+        );
+        const submitted = await s.submissionService.getSupplySubmissionDetail(
+          fleetPartnerId,
+          driverSubId,
+        );
+        const inReview = await s.reviewService.startSubmissionReview(
+          driverSubId,
+          {
+            expectedRevisionNo: submitted.submission.revisionNo,
+            reasonCode: "manual_screening",
+          },
+          "reviewer-pg-drv-1",
+        );
+
+        const origConnect = db.connect.bind(db);
+
+        // Test A: failing to write admin.phase1_driver_fleet_affiliations must fail approval (never skip)
+        const failAffSpy = vi
+          .spyOn(db, "connect")
+          .mockImplementation(async () => {
+            const client = await origConnect();
+            const origQuery = client.query.bind(client);
+            const hooked = Object.create(client) as typeof client;
+            hooked.query = (async (...args: unknown[]) => {
+              if (
+                String(args[0]).includes(
+                  "INSERT INTO admin.phase1_driver_fleet_affiliations",
+                )
+              ) {
+                throw new Error("INJECTED_DRIVER_AFFILIATION_WRITE_FAILURE");
+              }
+              return (origQuery as (...a: unknown[]) => unknown)(...args);
+            }) as typeof client.query;
+            return hooked;
+          });
+
+        await expect(
+          s.reviewService.approveSubmission(
+            driverSubId,
+            {
+              expectedRevisionNo: inReview.revisionNo,
+              reasonCode: "all_documents_valid",
+            },
+            "reviewer-pg-drv-1",
+          ),
+        ).rejects.toThrow("INJECTED_DRIVER_AFFILIATION_WRITE_FAILURE");
+        failAffSpy.mockRestore();
+
+        const checkRollbackState = async () => {
+          const rows = await db.query<{
+            sub_status: string;
+            canonical_driver_id: string | null;
+            driver_count: number;
+            credential_count: number;
+            affiliation_count: number;
+          }>(
+            `SELECT
+               (SELECT status FROM fleet.supply_submissions WHERE submission_id = $1) AS sub_status,
+               (SELECT canonical_driver_id FROM fleet.supply_submissions WHERE submission_id = $1) AS canonical_driver_id,
+               (SELECT count(*)::int FROM reg.phase1_registry_drivers WHERE record->>'name' = $2) AS driver_count,
+               (SELECT count(*)::int FROM reg.driver_public_registration_credentials WHERE source_submission_id = $1) AS credential_count,
+               (SELECT count(*)::int FROM admin.phase1_driver_fleet_affiliations WHERE fleet_partner_id = $3) AS affiliation_count`,
+            [driverSubId, driverName, fleetPartnerId],
+          );
+          expect(rows.rows[0]).toEqual({
+            sub_status: "in_review",
+            canonical_driver_id: null,
+            driver_count: 0,
+            credential_count: 0,
+            affiliation_count: 0,
+          });
+          expect(
+            s.audit
+              .getAuditLogsSnapshot()
+              .some(
+                (entry) =>
+                  entry.actionName === "create_driver_fleet_affiliation",
+              ),
+          ).toBe(false);
+          expect(
+            s.fleetPartnerService.listFleetPartnerDrivers(fleetPartnerId),
+          ).toHaveLength(0);
+        };
+        await checkRollbackState();
+
+        // Test B: subsequent write failure (supply_review_events) rolls back submission, driver master, AND driver affiliation
+        let sawAffiliationInsert = false;
+        const failEventSpy = vi
+          .spyOn(db, "connect")
+          .mockImplementation(async () => {
+            const client = await origConnect();
+            const origQuery = client.query.bind(client);
+            const hooked = Object.create(client) as typeof client;
+            hooked.query = (async (...args: unknown[]) => {
+              const sql = String(args[0]);
+              if (
+                sql.includes(
+                  "INSERT INTO admin.phase1_driver_fleet_affiliations",
+                )
+              ) {
+                const res = await (
+                  origQuery as (...a: unknown[]) => Promise<unknown>
+                )(...args);
+                sawAffiliationInsert = true;
+                return res;
+              }
+              if (sql.includes("INSERT INTO fleet.supply_review_events")) {
+                throw new Error("INJECTED_REVIEW_EVENT_WRITE_FAILURE");
+              }
+              return (origQuery as (...a: unknown[]) => unknown)(...args);
+            }) as typeof client.query;
+            return hooked;
+          });
+
+        await expect(
+          s.reviewService.approveSubmission(
+            driverSubId,
+            {
+              expectedRevisionNo: inReview.revisionNo,
+              reasonCode: "all_documents_valid",
+            },
+            "reviewer-pg-drv-1",
+          ),
+        ).rejects.toThrow("INJECTED_REVIEW_EVENT_WRITE_FAILURE");
+        failEventSpy.mockRestore();
+        expect(sawAffiliationInsert).toBe(true);
+        await checkRollbackState();
+
+        // Test C: normal approval commits all three atomically
+        const approvedDriver = await s.reviewService.approveSubmission(
+          driverSubId,
+          {
+            expectedRevisionNo: inReview.revisionNo,
+            reasonCode: "all_documents_valid",
+          },
+          "reviewer-pg-drv-1",
+        );
+        expect(approvedDriver.status).toBe("approved");
+        const canonicalDriverId = approvedDriver.canonicalDriverId!;
+        expect(canonicalDriverId).toBeTruthy();
+        createdDriverIds.add(canonicalDriverId);
+
+        const pgAff = await db.query<{
+          fleet_partner_id: string;
+          driver_id: string;
+          affiliation_type: string;
+          effective_from: Date | string;
+          effective_until: Date | string | null;
+        }>(
+          `SELECT fleet_partner_id, driver_id, affiliation_type, effective_from, effective_until
+           FROM admin.phase1_driver_fleet_affiliations
+           WHERE fleet_partner_id = $1 AND driver_id = $2`,
+          [fleetPartnerId, canonicalDriverId],
+        );
+        expect(pgAff.rows).toHaveLength(1);
+        expect(pgAff.rows[0]).toMatchObject({
+          fleet_partner_id: fleetPartnerId,
+          driver_id: canonicalDriverId,
+          affiliation_type: "contracted_under",
+          effective_until: null,
+        });
+        expect(pgAff.rows[0]!.effective_from).toBeTruthy();
+
+        const canonicalDrivers =
+          await s.fleetPartnerService.listCanonicalFleetPartnerDrivers(
+            fleetPartnerId,
+          );
+        expect(
+          canonicalDrivers.filter((d) => d.driverId === canonicalDriverId),
+        ).toHaveLength(1);
+        const portalDrivers =
+          await s.fleetPartnerService.listCanonicalPortalDrivers(
+            fleetPartnerId,
+          );
+        expect(
+          portalDrivers.filter((d) => d.driverId === canonicalDriverId),
+        ).toHaveLength(1);
+
+        const readiness = await s.readinessService.getDriverReadiness(
+          fleetPartnerId,
+          canonicalDriverId,
+        );
+        expect(readiness.state).toBe("ready");
+        expect(readiness.reasonCodes).toEqual([]);
+
+        const auditEntry = s.audit
+          .getAuditLogsSnapshot()
+          .find(
+            (entry) => entry.actionName === "create_driver_fleet_affiliation",
+          );
+        expect(auditEntry?.newValuesSummary).toMatchObject({
+          driverId: canonicalDriverId,
+          fleetPartnerId,
+          sourceSubmissionId: driverSubId,
+          affiliationType: "contracted_under",
+          effectiveUntil: null,
+        });
+        const auditJson = JSON.stringify(auditEntry);
+        expect(auditJson).not.toContain(licenseNo);
+        expect(auditJson).not.toContain(regNo);
+        expect(auditJson).not.toContain(mobile);
+
+        // Renewal (profile_correction) must NOT add a second driver affiliation
+        await s.submissionService.syncState();
+        const renewalCreated = await s.submissionService.createRenewalDraft(
+          fleetPartnerId,
+          "fleet-actor-pg",
+          {
+            submissionType: "profile_correction",
+            subjectDriverId: canonicalDriverId,
+            driverDraft: {
+              professionalDriverLicenseExpiry: "2031-12-31",
+              taxiDriverRegistrationExpiry: "2031-12-31",
+            },
+          },
+        );
+        const renewalSubId = renewalCreated.submission.submissionId;
+        createdSubmissionIds.add(renewalSubId);
+        await attachDriverDocs(renewalSubId, ["professional_driver_license"]);
+        const renBeforeSubmit =
+          await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            renewalSubId,
+          );
+        await s.submissionService.submitSupplySubmission(
+          fleetPartnerId,
+          renewalSubId,
+          "fleet-actor-pg",
+          { expectedRevisionNo: renBeforeSubmit.submission.revisionNo },
+        );
+        const renSubmitted =
+          await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            renewalSubId,
+          );
+        const renInReview = await s.reviewService.startSubmissionReview(
+          renewalSubId,
+          {
+            expectedRevisionNo: renSubmitted.submission.revisionNo,
+            reasonCode: "manual_screening",
+          },
+          "reviewer-pg-drv-2",
+        );
+        await s.reviewService.approveSubmission(
+          renewalSubId,
+          {
+            expectedRevisionNo: renInReview.revisionNo,
+            reasonCode: "all_documents_valid",
+          },
+          "reviewer-pg-drv-2",
+        );
+        const pgAffAfterRenewal = await db.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+           FROM admin.phase1_driver_fleet_affiliations
+           WHERE fleet_partner_id = $1 AND driver_id = $2`,
+          [fleetPartnerId, canonicalDriverId],
+        );
+        expect(pgAffAfterRenewal.rows[0]?.count).toBe(1);
+
+        // Second driver_onboarding with driver_management_contract writes affiliation_type = 'managed_by'
+        const managedCreated = await s.submissionService.createDriverDraft(
+          fleetPartnerId,
+          "fleet-actor-pg",
+          {
+            name: "PG 代管司機",
+            mobile: "0912000888",
+            professionalDriverLicenseNo: `PDL-PG-M-${randomUUID().slice(0, 8)}`,
+            professionalDriverLicenseExpiry: "2030-12-31",
+            taxiDriverRegistrationNo: `REG-PG-M-${randomUUID().slice(0, 8)}`,
+            taxiDriverRegistrationArea: "台北市",
+            taxiDriverRegistrationExpiry: "2030-12-31",
+            supportedServiceProductCodes: ["taxi_realtime"],
+            preferredVehicleSubmissionId: null,
+          },
+        );
+        const managedSubId = managedCreated.submission.submissionId;
+        createdSubmissionIds.add(managedSubId);
+        await attachDriverDocs(managedSubId, [
+          "professional_driver_license",
+          "taxi_driver_registration",
+          "driver_management_contract",
+        ]);
+        const managedBeforeSubmit =
+          await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            managedSubId,
+          );
+        await s.submissionService.submitSupplySubmission(
+          fleetPartnerId,
+          managedSubId,
+          "fleet-actor-pg",
+          { expectedRevisionNo: managedBeforeSubmit.submission.revisionNo },
+        );
+        const managedSubmitted =
+          await s.submissionService.getSupplySubmissionDetail(
+            fleetPartnerId,
+            managedSubId,
+          );
+        const managedInReview = await s.reviewService.startSubmissionReview(
+          managedSubId,
+          {
+            expectedRevisionNo: managedSubmitted.submission.revisionNo,
+            reasonCode: "manual_screening",
+          },
+          "reviewer-pg-drv-3",
+        );
+        const managedApproved = await s.reviewService.approveSubmission(
+          managedSubId,
+          {
+            expectedRevisionNo: managedInReview.revisionNo,
+            reasonCode: "all_documents_valid",
+          },
+          "reviewer-pg-drv-3",
+        );
+        createdDriverIds.add(managedApproved.canonicalDriverId!);
+        const managedPgAff = await db.query<{
+          affiliation_type: string;
+          effective_until: string | null;
+        }>(
+          `SELECT affiliation_type, effective_until
+           FROM admin.phase1_driver_fleet_affiliations
+           WHERE fleet_partner_id = $1 AND driver_id = $2`,
+          [fleetPartnerId, managedApproved.canonicalDriverId],
+        );
+        expect(managedPgAff.rows).toEqual([
+          { affiliation_type: "managed_by", effective_until: null },
+        ]);
       });
     },
   );

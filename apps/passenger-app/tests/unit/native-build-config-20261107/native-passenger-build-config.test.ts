@@ -7,6 +7,7 @@ import type {
   ExportedConfig,
   ExportedConfigWithProps,
 } from "expo/config-plugins";
+import { PassengerNativeAuthClient } from "@drts/passenger-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // GREEN-only: these modules are new configuration wiring, not causal RED inputs.
@@ -132,17 +133,106 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
+const HEALTH_PATH = "/health";
+const PROVIDERS_PATH = "/api/passenger-app/auth/providers";
+type ApiAnswer = {
+  status?: number;
+  body?: string;
+  fault?: "refused" | "silent" | "stalled body";
+};
+type ApiAnswers = Record<typeof HEALTH_PATH | typeof PROVIDERS_PATH, ApiAnswer>;
+type ApiRequest = {
+  url: string;
+  method: string;
+  headers: string[];
+  credentials?: string;
+  redirect?: string;
+  timeoutMs?: number;
+};
+const PRODUCTION_API: ApiAnswers = {
+  [HEALTH_PATH]: { body: JSON.stringify({ environment: "production" }) },
+  [PROVIDERS_PATH]: {
+    body: JSON.stringify({ data: { providers: ["email"] } }),
+  },
+};
+
+/**
+ * Runs in the child before the build check. No socket can open, and fetch
+ * answers from SIM_API. Requests go to a pipe of their own, so stdout and
+ * stderr hold only what a build log would show.
+ */
+const SIMULATED_NETWORK = `
+  import { writeSync } from "node:fs";
+  import { Socket } from "node:net";
+  const { answers, production } = JSON.parse(process.env.SIM_API);
+  const record = (request) => writeSync(3, JSON.stringify(request) + "\\n");
+  Socket.prototype.connect = () => {
+    record({ url: "a real socket" });
+    throw new Error("SIM: no network");
+  };
+  // Keeps the length the check asked for, but does not make the test wait.
+  const shortTimeout = AbortSignal.timeout.bind(AbortSignal, 50);
+  let timeoutMs;
+  AbortSignal.timeout = (ms) => ((timeoutMs = ms), shortTimeout());
+  globalThis.fetch = async (url, options = {}) => {
+    const { method = "GET", headers, credentials, redirect, signal } = options;
+    record({
+      url,
+      method,
+      headers: [...new Headers(headers).keys()],
+      credentials,
+      redirect,
+      timeoutMs,
+    });
+    const path = Object.keys(answers).find((path) => url.endsWith(path));
+    let { status = 200, body = "", fault } = answers[path];
+    if (fault === "refused")
+      throw new TypeError("fetch failed", {
+        cause: new Error("connect ECONNREFUSED leak-marker " + url),
+      });
+    const waitForTimeout = () =>
+      new Promise((_resolve, reject) => {
+        setInterval(() => {}, 1000); // an open connection keeps Node running
+        signal?.addEventListener("abort", () => reject(signal.reason));
+      });
+    if (fault === "silent") return waitForTimeout();
+    // Following a redirect would reach an answer that looks right.
+    if (status === 302 && redirect !== "manual")
+      ({ status = 200, body } = production[path]);
+    const response = new Response(body, { status });
+    if (fault === "stalled body") response.json = waitForTimeout;
+    return response;
+  };
+`;
+
 describe("Passenger EAS connection check", () => {
-  function checkConnection(environment: Record<string, string>) {
-    return spawnSync(
+  function checkConnection(
+    environment: Record<string, string>,
+    answers: ApiAnswers = PRODUCTION_API,
+  ) {
+    const result = spawnSync(
       process.execPath,
-      [resolve(appRoot, "scripts/check-build-connection.mjs")],
+      [
+        "--import",
+        `data:text/javascript,${encodeURIComponent(SIMULATED_NETWORK)}`,
+        resolve(appRoot, "scripts/check-build-connection.mjs"),
+      ],
       {
-        env: { NODE_ENV: "test", ...environment },
+        env: {
+          NODE_ENV: "test",
+          SIM_API: JSON.stringify({ answers, production: PRODUCTION_API }),
+          ...environment,
+        },
         encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
         timeout: 5_000,
       },
     );
+    const requests = (result.output[3] ?? "")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as ApiRequest);
+    return { ...result, requests };
   }
 
   it.each(["configured-preview", "production"])(
@@ -160,6 +250,7 @@ describe("Passenger EAS connection check", () => {
       });
       expect(missingApi.status).toBe(1);
       expect(missingApi.stderr).toContain("EXPO_PUBLIC_PASSENGER_API_BASE_URL");
+      expect(missingApi.requests).toEqual([]);
 
       const missingCallback = checkConnection({
         ...configuredEnvironment,
@@ -170,6 +261,7 @@ describe("Passenger EAS connection check", () => {
       expect(missingCallback.stderr).toContain(
         "EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI",
       );
+      expect(missingCallback.requests).toEqual([]);
 
       expect(
         checkConnection({
@@ -243,6 +335,7 @@ describe("Passenger EAS connection check", () => {
           expect(build.status).toBe(1);
           expect(build.stderr).toContain(`${API_URL} must be an absolute`);
           expect(build.stdout + build.stderr).not.toContain("leak-marker");
+          expect(build.requests).toEqual([]);
           expect(start).toThrow(/^passenger_connection_unconfigured$/);
         },
       );
@@ -258,7 +351,7 @@ describe("Passenger EAS connection check", () => {
         ["IPv6 host", "https://[2001:db8::1]:8443"],
       ])(
         "accepts %s in the build check and keeps it unchanged at startup",
-        (_name, apiBaseUrl) => {
+        async (_name, apiBaseUrl) => {
           const { build, start } = checkBothSides(profile, apiBaseUrl);
           expect(build.stderr).toBe("");
           expect(build.status).toBe(0);
@@ -267,10 +360,164 @@ describe("Passenger EAS connection check", () => {
             baseUrl: apiBaseUrl.trim(),
             callbackUri: CALLBACK,
           });
+
+          // The addresses that the App itself would call with this setting.
+          let appUrl = "";
+          await new PassengerNativeAuthClient({
+            baseUrl: apiBaseUrl.trim(),
+            fetchFn: async (url) => {
+              appUrl = url;
+              return { ok: true, status: 200, json: async () => ({}) };
+            },
+          }).getProviders();
+          expect(appUrl.endsWith(PROVIDERS_PATH)).toBe(true);
+          expect(build.requests.map(({ url }) => url)).toEqual(
+            profile === "production"
+              ? [appUrl.replace(PROVIDERS_PATH, HEALTH_PATH), appUrl]
+              : [],
+          );
         },
       );
     },
   );
+
+  describe("production API check", () => {
+    function checkApi(
+      answers: Partial<ApiAnswers>,
+      profile = "production",
+      mode = "configured",
+    ) {
+      return checkConnection(
+        {
+          ...LEGAL_ENVIRONMENT,
+          EAS_BUILD_PROFILE: profile,
+          EXPO_PUBLIC_PASSENGER_MODE: mode,
+          [API_URL]: "https://leak-marker.example.invalid",
+          EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: CALLBACK,
+        },
+        { ...PRODUCTION_API, ...answers },
+      );
+    }
+    function expectApiProblem(
+      build: ReturnType<typeof checkConnection>,
+      problem: string,
+      requestedPaths: string[],
+    ) {
+      expect(build.status).toBe(1);
+      expect(build.stdout).toBe("");
+      expect(build.stderr).toContain(
+        `Error: ${API_URL} failed the production API check: ${problem}`,
+      );
+      expect(build.stderr).not.toMatch(/leak-marker|example\.invalid|https?:/);
+      expect(build.requests.map(({ url }) => new URL(url).pathname)).toEqual(
+        requestedPaths,
+      );
+    }
+    const healthBody = (body: unknown) => ({
+      [HEALTH_PATH]: { body: JSON.stringify(body) },
+    });
+    const NOT_REPORTED = "/health does not report an environment;";
+    const NOT_PRODUCTION =
+      "/health reports an environment other than production.";
+
+    it("reads both answers without credentials or redirects, with a time limit", () => {
+      const build = checkApi({});
+      expect(build.stderr).toBe("");
+      expect(build.status).toBe(0);
+      expect(build.requests).toEqual(
+        [HEALTH_PATH, PROVIDERS_PATH].map((path) => ({
+          url: `https://leak-marker.example.invalid${path}`,
+          method: "GET",
+          headers: [],
+          credentials: "omit",
+          redirect: "manual",
+          timeoutMs: 30_000,
+        })),
+      );
+    });
+
+    it.each([
+      ["development", { environment: "development" }, NOT_PRODUCTION],
+      ["staging", { environment: "staging" }, NOT_PRODUCTION],
+      ["another value", { environment: "leak-marker" }, NOT_PRODUCTION],
+      ["a longer value", { environment: "production-like" }, NOT_PRODUCTION],
+      ["a list", { environment: ["production"] }, NOT_PRODUCTION],
+      ["unknown", { environment: "unknown" }, NOT_REPORTED],
+      ["blank", { environment: "" }, NOT_REPORTED],
+      ["null", { environment: null }, NOT_REPORTED],
+      // What the API answered before /health had the field.
+      [
+        "only the map provider's",
+        { status: "ok", map_provider: { environment: "production" } },
+        NOT_REPORTED,
+      ],
+      ["no object", null, NOT_REPORTED],
+    ])(
+      "fails when the reported environment is %s",
+      (_name, health, problem) => {
+        const build = checkApi(healthBody(health));
+        expectApiProblem(build, problem, [HEALTH_PATH]);
+        expect(build.stderr).not.toMatch(/development|staging|production-like/);
+      },
+    );
+
+    it.each([
+      ["an empty list", { data: { providers: [] } }],
+      ["no list", { data: {} }],
+      ["text instead of a list", { data: { providers: "leak-marker" } }],
+      ["no data", { error: "leak-marker" }],
+      ["no object", null],
+    ])("fails when the login providers are %s", (_name, body) => {
+      expectApiProblem(
+        checkApi({ [PROVIDERS_PATH]: { body: JSON.stringify(body) } }),
+        `${PROVIDERS_PATH} lists no login provider.`,
+        [HEALTH_PATH, PROVIDERS_PATH],
+      );
+    });
+
+    describe.each([
+      [HEALTH_PATH, [HEALTH_PATH]],
+      [PROVIDERS_PATH, [HEALTH_PATH, PROVIDERS_PATH]],
+    ] as const)("%s", (path, requestedPaths) => {
+      const { body = "" } = PRODUCTION_API[path];
+      it.each<[string, ApiAnswer, string]>([
+        ["never answers", { fault: "silent" }, "timed out."],
+        ["stops inside the body", { fault: "stalled body" }, "timed out."],
+        ["is unreachable", { fault: "refused" }, "could not be reached."],
+        ["redirects", { status: 302, body }, "returned HTTP 302 instead"],
+        ["answers 201", { status: 201, body }, "returned HTTP 201 instead"],
+        ["answers 401", { status: 401, body }, "returned HTTP 401 instead"],
+        ["answers 503", { status: 503, body }, "returned HTTP 503 instead"],
+        [
+          "answers with a page",
+          { body: "<p>leak-marker</p>" },
+          "did not return JSON.",
+        ],
+        ["answers with nothing", { body: "" }, "did not return JSON."],
+      ])("fails when it %s", (_name, answer, problem) => {
+        expectApiProblem(checkApi({ [path]: answer }), `${path} ${problem}`, [
+          ...requestedPaths,
+        ]);
+      });
+    });
+
+    // The iOS and Android simulator runs build with configured-preview.
+    it.each([
+      ["configured-preview", "configured"],
+      ["preview", "demo"],
+      ["preview-simulator", "demo"],
+    ])("sends no request for the %s build", (profile, mode) => {
+      for (const health of [
+        { body: JSON.stringify({ environment: "development" }) },
+        { fault: "refused" },
+      ] satisfies ApiAnswer[]) {
+        const build = checkApi({ [HEALTH_PATH]: health }, profile, mode);
+        expect(build.stderr).toBe("");
+        expect(build.status).toBe(0);
+        expect(build.requests).toEqual([]);
+      }
+    });
+  });
 
   // The build check and configuredLegalPolicy in app.config.ts each read these
   // settings, so every case below goes through both with the same environment.
@@ -305,6 +552,7 @@ describe("Passenger EAS connection check", () => {
     expect(output.match(/(?:EXPO|NEXT)_PUBLIC_\w+/g)).toEqual(names);
     for (const value of ["leak-marker", ...Object.values(LEGAL_POLICY)])
       expect(output).not.toContain(value);
+    expect(build.requests).toEqual([]);
   }
   /** Blank names before the chosen one, `value` in it and `later` after it. */
   function namedFrom(
@@ -467,6 +715,7 @@ describe("Passenger EAS connection check", () => {
       });
       expect(build.stderr).toBe("");
       expect(build.status).toBe(0);
+      expect(build.requests).toEqual([]);
     },
   );
 });

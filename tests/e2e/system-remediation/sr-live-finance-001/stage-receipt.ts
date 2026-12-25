@@ -14,6 +14,7 @@ import {
   PAX_PSP_STAGE_RECEIPT_SCHEMA,
   SR_LIVE_FINANCE_EVIDENCE_SCHEMA,
   SR_LIVE_FINANCE_PARENT_TASK_ID,
+  extractCaptureResponseAmounts,
   type PaymentScenarioReceipt,
   type RefundRecordEvidence,
   type SrLiveFinanceEvidenceBundle,
@@ -240,7 +241,17 @@ const SUCCESS_FIELDS: readonly FieldMove[] = [
 ];
 
 /** Read by the evaluator from the kept `calls` section, so checked in place. */
-const CAPTURE_CALL_FIELDS = ["calls/08_capture_with_card_id/totalAmount"];
+const CAPTURE_CALL_FIELDS: readonly {
+  reportAs: string;
+  step: string;
+  present: (fields: JsonObject) => boolean;
+}[] = [
+  {
+    reportAs: "calls.08_capture_with_card_id.totalAmount",
+    step: "08_capture_with_card_id",
+    present: (fields) => extractCaptureResponseAmounts(fields).hasPrimaryAmount,
+  },
+];
 
 /**
  * Fields the evaluator needs for a separate refund record. The refund stays in
@@ -343,6 +354,18 @@ function read(receipt: JsonObject, fieldPath: string): unknown {
     : undefined;
 }
 
+function readSingleCallFields(
+  receipt: JsonObject,
+  stepName: string,
+): JsonObject | null {
+  const entries = receipt.calls;
+  const matches = Array.isArray(entries)
+    ? entries.filter((entry) => child(entry, "step") === stepName)
+    : [];
+  const fields = matches.length === 1 ? child(matches[0], "fields") : undefined;
+  return isJsonObject(fields) ? fields : null;
+}
+
 /** True for every path outside `steps`. */
 function didStepRun(receipt: JsonObject, fieldPath: string): boolean {
   const [head, stepName] = fieldPath.split("/");
@@ -439,11 +462,12 @@ function buildSuccessScenario(receipt: JsonObject): {
       write(scenario, to, value);
     }
   }
-  missingFields.push(
-    ...CAPTURE_CALL_FIELDS.filter((field) => isAbsent(receipt, field)).map(
-      toDotted,
-    ),
-  );
+  for (const { reportAs, step, present } of CAPTURE_CALL_FIELDS) {
+    const fields = readSingleCallFields(receipt, step);
+    if (!fields || !present(fields)) {
+      missingFields.push(reportAs);
+    }
+  }
   return {
     scenario: scenario as unknown as PaymentScenarioReceipt,
     missingFields,

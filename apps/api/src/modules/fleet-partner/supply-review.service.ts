@@ -16,6 +16,7 @@ import { ApiRequestError } from "../../common/api-envelope";
 import { DriverOnboardingDeliveryService } from "../driver-onboarding/driver-onboarding-delivery.service";
 import { driverCredentialExpiryMs } from "../regulatory-registry/driver-credential-expiry";
 import { RegulatoryRegistryService } from "../regulatory-registry/regulatory-registry.service";
+import { FleetPartnerService } from "./fleet-partner.service";
 import {
   type SubmissionApprovalArtifacts,
   type SupplySubmissionQueryExecutor,
@@ -450,6 +451,8 @@ export class SupplyReviewService implements OnModuleInit {
     private readonly supplySubmissionRepository?: SupplySubmissionRepository,
     @Optional()
     private readonly driverOnboardingDelivery?: DriverOnboardingDeliveryService,
+    @Optional()
+    private readonly fleetPartnerService?: FleetPartnerService,
   ) {}
 
   async onModuleInit() {
@@ -895,6 +898,11 @@ export class SupplyReviewService implements OnModuleInit {
               ...(approvedDocuments.length > 0
                 ? { documents: approvedDocuments }
                 : {}),
+              ...(canonical?.driverAffiliation
+                ? {
+                    driverAffiliations: [canonical.driverAffiliation],
+                  }
+                : {}),
               ...(canonical?.vehicleAffiliation
                 ? {
                     vehicleAffiliations: [canonical.vehicleAffiliation],
@@ -905,6 +913,7 @@ export class SupplyReviewService implements OnModuleInit {
           return {
             updated,
             canonical,
+            driverAffiliation: canonical?.driverAffiliation ?? null,
             vehicleAffiliation: canonical?.vehicleAffiliation ?? null,
             supplyPair: canonical?.supplyPair ?? null,
           };
@@ -917,6 +926,16 @@ export class SupplyReviewService implements OnModuleInit {
       } else {
         this.regulatoryRegistryService?.publishCommittedSupplyPair(
           result.supplyPair,
+        );
+      }
+      if (result.driverAffiliation) {
+        this.fleetPartnerService?.publishCommittedDriverAffiliation(
+          result.driverAffiliation,
+        );
+        this.regulatoryRegistryService?.recordDriverFleetAffiliationCreated(
+          result.driverAffiliation,
+          result.updated.submissionId,
+          reviewerId,
         );
       }
       if (result.vehicleAffiliation) {
@@ -1011,6 +1030,9 @@ export class SupplyReviewService implements OnModuleInit {
         ...(approvedDocuments.length > 0
           ? { documents: approvedDocuments }
           : {}),
+        ...(canonical?.driverAffiliation
+          ? { driverAffiliations: [canonical.driverAffiliation] }
+          : {}),
         ...(canonical?.vehicleAffiliation
           ? { vehicleAffiliations: [canonical.vehicleAffiliation] }
           : {}),
@@ -1021,6 +1043,16 @@ export class SupplyReviewService implements OnModuleInit {
         );
       } else {
         this.regulatoryRegistryService?.publishCommittedSupplyPair(null);
+      }
+      if (canonical?.driverAffiliation) {
+        this.fleetPartnerService?.publishCommittedDriverAffiliation(
+          canonical.driverAffiliation,
+        );
+        this.regulatoryRegistryService?.recordDriverFleetAffiliationCreated(
+          canonical.driverAffiliation,
+          updated.submissionId,
+          reviewerId,
+        );
       }
       if (canonical?.vehicleAffiliation) {
         this.regulatoryRegistryService?.recordVehicleFleetAffiliationCreated(
@@ -1107,6 +1139,16 @@ export class SupplyReviewService implements OnModuleInit {
           (document) => !approvedDocumentIds.has(document.documentId),
         ),
       ];
+    }
+    if (canonical?.driverAffiliation) {
+      this.fleetPartnerService?.publishCommittedDriverAffiliation(
+        canonical.driverAffiliation,
+      );
+      this.regulatoryRegistryService?.recordDriverFleetAffiliationCreated(
+        canonical.driverAffiliation,
+        updated.submissionId,
+        reviewerId,
+      );
     }
     if (canonical?.vehicleAffiliation) {
       this.vehicleAffiliations = [
