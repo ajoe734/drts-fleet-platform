@@ -1586,7 +1586,7 @@ describe("the phone is picked up but its media does not start", () => {
     const refused: Array<[string, Partial<typeof next>]> = [
       ["a human owner", { ...next, controlOwner: "human" }],
       ["a coordinator", { ...next, controlOwner: "coordinator" }],
-      ["the system", { ...next, controlOwner: "system" }],
+      ["no owner", { ...next, controlOwner: "none" }],
       [
         "a call that does not wait",
         { ...next, conversationMode: "active", dialogState: "collecting" },
