@@ -76,6 +76,9 @@ import { VoiceHandoffToolPorts } from "../../../apps/api/src/modules/voice-booki
 import { VoiceSessionRepository } from "../../../apps/api/src/modules/voice-booking/voice-session.repository";
 import { VoiceSessionService } from "../../../apps/api/src/modules/voice-booking/voice-session.service";
 import { VoiceToolGatewayService } from "../../../apps/api/src/modules/voice-booking/voice-tool-gateway.service";
+import { computePayloadHash } from "../../../apps/api/src/common/idempotency/canonical-json";
+import { createJourneyHarness } from "./w7-journey-geo/postgres-harness";
+import { prepareAssignedRebook } from "./w7-rebook/assigned-taxi";
 
 const require = createRequire(
   new URL("../../../apps/api/package.json", import.meta.url),
@@ -2978,14 +2981,14 @@ describe.skipIf(!connectionString)(
         }
 
         /** Every stored row, so a refusal can prove that it wrote none. */
-        async function everyRow() {
-          const { rows: tables } = await pool.query<{ name: string }>(
+        async function everyRow(db: Pick<typeof pool, "query"> = pool) {
+          const { rows: tables } = await db.query<{ name: string }>(
             `SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables
            WHERE schemaname IN ('voice','ops','crm','admin') ORDER BY 1`,
           );
           const all: Record<string, string[]> = {};
           for (const { name } of tables) {
-            const { rows } = await pool.query<{ row: string }>(
+            const { rows } = await db.query<{ row: string }>(
               `SELECT to_jsonb(t)::text AS row FROM ${name} t ORDER BY 1`,
             );
             all[name] = rows.map(({ row }) => row);
@@ -2994,8 +2997,11 @@ describe.skipIf(!connectionString)(
         }
 
         /** Tables that differ from `before`. */
-        async function changedSince(before: Record<string, string[]>) {
-          const after = await everyRow();
+        async function changedSince(
+          before: Record<string, string[]>,
+          db: Pick<typeof pool, "query"> = pool,
+        ) {
+          const after = await everyRow(db);
           return Object.keys(after).filter(
             (name) => after[name]!.join("\n") !== before[name]!.join("\n"),
           );
@@ -3636,6 +3642,231 @@ describe.skipIf(!connectionString)(
             version: 2,
           });
         });
+
+        /** A taxi that the call books through the production ports. */
+        async function bookedTaxi(h: ReturnType<typeof createJourneyHarness>) {
+          const session = await h.seedSession();
+          const access = new VoiceBookingAuthorizationService(
+            h.repository,
+            h.orders,
+          );
+          async function context() {
+            const ctx = h.makeCtx(session, randomUUID());
+            const now = (await h.repository.findSessionById(session.sid))!;
+            Object.assign(ctx.trustedContext, {
+              sessionVersion: now.sessionVersion,
+              inputEpoch: now.inputEpoch,
+            });
+            ctx.authorizedOrderIds = await access.listAuthorizedOrderIds(
+              session.sid,
+              session.scopeId,
+            );
+            return ctx;
+          }
+          const task_ref = randomUUID();
+          async function stop(field: "pickup" | "dropoff", lat: number) {
+            const place = h.place(`Synthetic ${field}`, lat, 121.525);
+            const saved = await h.repository.upsertLocationTask({
+              voiceSessionId: session.sid,
+              taskRef: task_ref,
+              field,
+              locationTaskRef: randomUUID(),
+              resolutionState: "operationally_validated",
+              currentClues: [],
+              rejectedCandidateRefs: [],
+              candidates: [],
+              selectedCandidateRef: place.selectedCandidateId,
+              locationRef: randomUUID(),
+              locationKind: "street_address",
+              resolvedLocation: place,
+              pickupPlan: null,
+              operationalStatus: "eligible",
+              expiresAt: place.validUntil,
+            });
+            return saved!.locationRef!;
+          }
+          const stops = {
+            pickup_location_ref: await stop("pickup", 25.055),
+            dropoff_location_ref: await stop("dropoff", 25.0375),
+          };
+          const prepared = await h.ports.executeToolCall(
+            {
+              name: "prepare_booking",
+              args: {
+                task_ref,
+                ...stops,
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+                product_preference: "ordinary_taxi",
+              },
+            },
+            await context(),
+          );
+          expect(prepared.outcome, prepared.error_message).toBe("ok");
+          const proposal_ref = String(prepared.data.proposal_ref);
+          const shown = await h.ports.executeToolCall(
+            { name: "present_confirmation", args: { proposal_ref } },
+            await context(),
+          );
+          const confirmationId = String(shown.data.confirmation_id);
+          const answer = await captureR03CallerEvidence(
+            session.sid,
+            confirmationId,
+            (playback) =>
+              h.confirmation.markProposalReadbackCompleted({
+                voiceSessionId: session.sid,
+                confirmationId,
+                ...playback,
+              }),
+          );
+          const ctx = await context();
+          Object.assign(ctx.trustedContext, answer);
+          const created = await h.ports.executeToolCall(
+            {
+              name: "respond_to_confirmation",
+              args: { proposal_ref, decision: "confirm" },
+            },
+            ctx,
+          );
+          expect(created.outcome, created.error_message).toBe("ok");
+          const { intentId, operationRef } =
+            (await h.repository.findProposalByRef(proposal_ref))!;
+          return {
+            keys: {
+              session,
+              original: { intentId, operationRef },
+              originalOrderId: String(created.data.booking_ref),
+              leaseEpoch: 1,
+            },
+            stops,
+            context,
+          };
+        }
+
+        // The caller confirms the cancellation first and the new order second.
+        // Either answer may arrive after the scope was given to another unit, or
+        // belong to a pair from before proposals named the owner of their scope.
+        it.each([
+          ["cancellation", "names no owner", "CAPABILITY_UNAVAILABLE"],
+          ["cancellation", "changed hands", "RESOURCE_NOT_ACCESSIBLE"],
+          ["new order", "names no owner", "RESOURCE_NOT_ACCESSIBLE"],
+          ["new order", "changed hands", "RESOURCE_NOT_ACCESSIBLE"],
+        ])(
+          "refuses the confirmed %s of a rebooking whose new order %s",
+          async (step, how, code) => {
+            const h = createJourneyHarness();
+            try {
+              await h.open();
+              const taxi = await bookedTaxi(h);
+              const { session, originalOrderId } = taxi.keys;
+              const execute = h.ports.executeToolCall.bind(h.ports);
+
+              const spoil = async () => {
+                if (how !== "names no owner")
+                  return h
+                    .read()
+                    .query(
+                      "UPDATE voice.resource_scope SET operating_unit_id = 'unit_b' WHERE scope_id = $1",
+                      [session.scopeId],
+                    );
+                const { rows } = await h.read().query(
+                  `SELECT proposal_id AS id, payload FROM voice.proposal
+                   WHERE voice_session_id = $1 AND payload ?| ARRAY['rebook', 'replacementHash']
+                   ORDER BY payload ? 'replacementHash'`,
+                  [session.sid],
+                );
+                expect(rows).toHaveLength(2);
+                const [{ payload: plan }, { payload: cancellation }] = rows;
+                expect(cancellation.replacementHash).toBe(
+                  computePayloadHash(plan),
+                );
+                expect(plan.scopeOwner).toEqual({
+                  brandId: session.brandId,
+                  operatingUnitId: null,
+                });
+                delete plan.scopeOwner;
+                cancellation.replacementHash = computePayloadHash(plan);
+                for (const { id, payload } of rows)
+                  await h.read().query(
+                    `WITH stored AS (
+                       UPDATE voice.proposal SET payload = $2, payload_hash = $3
+                       WHERE proposal_id = $1 RETURNING proposal_id
+                     )
+                     UPDATE voice.confirmation c SET snapshot_hash = $3
+                     FROM stored WHERE c.proposal_id = stored.proposal_id`,
+                    [id, payload, computePayloadHash(payload)],
+                  );
+              };
+
+              let refusal: unknown;
+              async function refused(
+                ...[call, ctx]: Parameters<typeof h.ports.executeToolCall>
+              ) {
+                await spoil();
+                const before = await everyRow(h.read());
+                const { error_code } = await execute(call, ctx);
+                refusal = [error_code, await changedSince(before, h.read())];
+              }
+
+              if (step === "cancellation") {
+                const answered = new Error("the cancellation was answered");
+                vi.spyOn(h.ports, "executeToolCall").mockImplementation(
+                  async (call, ctx) => {
+                    if (call.name !== "respond_to_confirmation")
+                      return execute(call, ctx);
+                    await refused(call, ctx);
+                    throw answered;
+                  },
+                );
+                await expect(prepareAssignedRebook(h, taxi)).rejects.toBe(
+                  answered,
+                );
+              } else {
+                const { pair, answer } = await prepareAssignedRebook(h, taxi);
+                const { proposal_ref } = pair.replacement.proposal;
+                await refused(
+                  {
+                    name: "respond_to_confirmation",
+                    args: { proposal_ref, decision: "confirm" },
+                  },
+                  await answer(),
+                );
+              }
+              expect(refusal).toEqual([
+                code,
+                [
+                  "voice.application_event",
+                  "voice.confirmation",
+                  "voice.intent",
+                  "voice.proposal",
+                  "voice.session",
+                ],
+              ]);
+
+              const { rows: orders } = await h
+                .read()
+                .query(
+                  "SELECT order_id, status, aggregate_version AS version FROM ops.phase1_owned_orders WHERE call_id = $1",
+                  [session.callId],
+                );
+              expect(orders).toEqual([
+                step === "cancellation"
+                  ? {
+                      order_id: originalOrderId,
+                      status: "assigned",
+                      version: 1,
+                    }
+                  : {
+                      order_id: originalOrderId,
+                      status: "cancelled",
+                      version: 2,
+                    },
+              ]);
+            } finally {
+              await h.close();
+            }
+          },
+        );
       },
     );
   },
