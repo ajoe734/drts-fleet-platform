@@ -34,6 +34,7 @@ const kokoroTurns = [
   "utt_l08_01",
   "utt_l08_02",
   "utt_l09_03",
+  "utt_c12_01",
 ];
 const sourceTypes = [
   ...Array(25 + kokoroTurns.length).fill("synthetic_tts"),

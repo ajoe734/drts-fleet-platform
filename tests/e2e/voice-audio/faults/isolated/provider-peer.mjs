@@ -283,7 +283,14 @@ class Session {
       const { audio } = input[0].content[0];
       const { id, heard } = this.peer.recognise(Buffer.from(audio, "base64"));
       const { proposal_ref } = JSON.parse(instructions.split("\n").at(-1));
-      const decision = id === this.peer.script.consent ? "confirm" : "unclear";
+      // Only the recognised refusal clip may reject. A missed, noisy or
+      // unrelated answer is unclear, never consent or refusal by default.
+      const decision =
+        id === this.peer.script.consent
+          ? "confirm"
+          : this.peer.script.reject && id === this.peer.script.reject
+            ? "reject"
+            : "unclear";
       this.peer.note("judged", this, { clip: id, heard, decision });
       return this.call(
         "respond_to_confirmation",
@@ -454,7 +461,9 @@ class Dialogue {
 
 /**
  * @param clips `{ id, text, ulaw }` of every clip the caller can play.
- * @param script `request` and `consent` are clip IDs, `stops` the two addresses.
+ * @param script `request`, `consent` and optional `reject` are registered clip IDs;
+ *   `stops` holds the two addresses. Without a registered reject clip, all
+ *   non-consent answers remain unclear.
  * @param onNote `(note)` for each step, in memory only: it holds raw IDs.
  */
 export async function startProviderPeer({ port, clips, script, now, onNote }) {
