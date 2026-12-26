@@ -4747,7 +4747,7 @@ def proactive_claim_plan_for_idle_agent(
     claim_role = "reviewer" if reason == "review_ready_dispatch" else "owner"
 
     if state is not None and redispatch_is_deferred(
-        state.get("workers", {}), task["id"], assigned_agent, task=task, tasks_by_id=task_map
+        state.get("workers", {}), task["id"], assigned_agent, config=config, task=task, tasks_by_id=task_map
     ):
         return None
     if not task_is_dispatch_eligible_for_agent(task, idle_agent_name, claim_role):
@@ -5587,6 +5587,19 @@ def record_progress_streak(
     return count
 
 
+def acceptance_poll_seconds(config: dict[str, Any]) -> int:
+    """Read an independent, positive interval for off-board acceptance checks."""
+    default = 6 * 3600
+    value = (config.get("supervisor") or {}).get("acceptance_poll_seconds", default)
+    try:
+        seconds = int(str(value))
+        # Reject unrepresentable timestamps before constructing a worker deadline.
+        datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    except (ValueError, OverflowError):
+        return default
+    return seconds if seconds > 0 else default
+
+
 def unchanged_acceptance_wait(
     worker: dict[str, Any], receipt: dict[str, Any], task: dict[str, Any], streak: int,
 ) -> bool:
@@ -5606,7 +5619,7 @@ def unchanged_acceptance_wait(
             and any(isinstance(key, str) and key.strip() and not evidence.get(key) for key in required))
 
 
-def redispatch_is_deferred(workers, task_id, agent_id, *, now=None, task=None, tasks_by_id=None):
+def redispatch_is_deferred(workers, task_id, agent_id, *, config=None, now=None, task=None, tasks_by_id=None):
     """Recover a committed acceptance wait even after worker records are pruned."""
     if (task and task.get("status") == "acceptance" and tasks_by_id is not None
             and task.get("id") == task_id and task.get("owner")
@@ -5636,7 +5649,7 @@ def redispatch_is_deferred(workers, task_id, agent_id, *, now=None, task=None, t
                 at = parse_runtime_timestamp(latest.get("at"))
                 current = parse_runtime_timestamp(now) if isinstance(now, str) else now
                 current = current or datetime.now(timezone.utc)
-                if at and at <= current < at + timedelta(hours=6):
+                if at and 0 <= (current - at).total_seconds() < acceptance_poll_seconds(config or {}):
                     return True
     return attempt_is_deferred(
         workers, task_id, agent_id, now=now, task=task, tasks_by_id=tasks_by_id,
@@ -5681,7 +5694,7 @@ def consume_progress_outcome(
         if unchanged_acceptance_wait(worker, outcome, task, streak):
             # A clock is still necessary for external receipts that have no
             # native change event. Notes do not renew the deadline.
-            delay = max(delay, 6 * 3600)
+            delay = acceptance_poll_seconds(config)
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
         worker["redispatch_after"] = retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -7209,7 +7222,7 @@ def higher_priority_ready_task_exists(
         if not task_is_dispatch_eligible_for_agent(task, agent_name):
             continue
         if state is not None and redispatch_is_deferred(
-            state.get("workers", {}), task_id, agent_name, task=task, tasks_by_id=task_map
+            state.get("workers", {}), task_id, agent_name, config=config, task=task, tasks_by_id=task_map
         ):
             continue
         if state is not None and task_waiting_on_chair_reassignment(
@@ -10385,7 +10398,7 @@ def dispatch_ready_tasks(
                 if not task_id or task.get("external_gate") or task.get("waiting_for"):
                     continue
                 if redispatch_is_deferred(
-                    state.get("workers", {}), task_id, target_agent, task=task, tasks_by_id=task_map
+                    state.get("workers", {}), task_id, target_agent, config=config, task=task, tasks_by_id=task_map
                 ):
                     continue
                 task_status = str(task.get("status") or "").lower()
