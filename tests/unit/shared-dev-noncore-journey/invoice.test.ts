@@ -73,12 +73,8 @@ const utc = (taipei: string) => new Date(`${taipei}+08:00`).toISOString();
 const shift = (taipei: string, ms: number) =>
   new Date(Date.parse(`${taipei}Z`) + ms).toISOString().slice(0, -1);
 
+/** One connection pool per API instance, for the whole file. */
 const databases: DatabaseService[] = [];
-const connect = () => {
-  const database = new DatabaseService();
-  databases.push(database);
-  return database;
-};
 afterAll(() =>
   Promise.all(databases.map((database) => database.onModuleDestroy())),
 );
@@ -95,11 +91,13 @@ describe.each([
     let turn: number;
     let answers: number[];
 
-    function instance(): Instance {
+    function instance(index = 0): Instance {
       const audit = new AuditNotificationService();
       const store = new InMemoryDocumentArtifactStore();
       const repository = postgres
-        ? new BillingSettlementRepository(connect())
+        ? new BillingSettlementRepository(
+            (databases[index] ??= new DatabaseService()),
+          )
         : undefined;
       const service = new BillingSettlementService(
         audit,
@@ -227,7 +225,7 @@ describe.each([
     beforeEach(() => {
       page.revalidate.mockReset();
       tenantId = `tenant-noncore-${randomUUID()}`;
-      instances = postgres ? [instance(), instance()] : [instance()];
+      instances = postgres ? [instance(0), instance(1)] : [instance()];
       identity = {
         realm: "tenant",
         tenantId,
