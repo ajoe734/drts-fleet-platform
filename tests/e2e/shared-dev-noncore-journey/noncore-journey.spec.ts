@@ -15,6 +15,7 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
+  type Request,
 } from "@playwright/test";
 import { PARTNER_LOCALE_COOKIE } from "../../../apps/partner-booking-web/lib/locale-config";
 import type { PartnerTravelPlan } from "../../../apps/partner-booking-web/lib/partner-booking-form";
@@ -26,6 +27,7 @@ import { clientFromEnvironment, emptyLedger, LedgerStore } from "./cleanup";
 import {
   ARTIFACT_DIRECTORY,
   demand,
+  invoiceStop,
   JourneyStop,
   safeStop,
   SecretGuard,
@@ -1131,131 +1133,189 @@ async function complete(
   return completed;
 }
 
+/** This tenant's invoices for exactly this period. */
+async function invoicesFor(journey: Journey, start: string, end: string) {
+  const { items } = await journey.api("tenant", "/api/tenant/invoices");
+  return (items as Data[]).filter(
+    (item) => item.periodStart === start && item.periodEnd === end,
+  );
+}
+
+/**
+ * Sends one period through the tenant's own billing form and returns the ID of
+ * the invoice page it opens. When that page does not open, the stop names the
+ * step that failed. It is never sent again here: the invoice may exist.
+ */
+async function submitInvoice(
+  journey: Journey,
+  page: Page,
+  start: number,
+  end: number,
+): Promise<string> {
+  const { tenant } = journey.client.origins;
+  await journey.open(page, "tenant", "/billing");
+  const form = page.getByRole("form", { name: "Generate invoice", ...exact });
+  await fillAndKeep(page, [
+    [form.getByLabel("Period start (Taipei time)", exact), localInput(start)],
+    [form.getByLabel("Period end (Taipei time)", exact), localInput(end)],
+  ]);
+  let request: Request | null = null;
+  const seen = (sent: Request) => {
+    if (sent.method() === "POST" && sent.url() === `${tenant}/billing`)
+      request ??= sent;
+  };
+  page.on("request", seen);
+  const alert = form.getByRole("alert");
+  const limit = { timeout: 45_000 };
+  const opened = page
+    .waitForURL(
+      (url) =>
+        url.origin === tenant &&
+        url.pathname === "/invoices" &&
+        Boolean(url.searchParams.get("invoiceId")),
+      limit,
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  const refused = alert.waitFor(limit).then(
+    () => false,
+    () => opened,
+  );
+  await form
+    .getByRole("button", { name: "Generate invoice", ...exact })
+    .click();
+  const reached = await Promise.race([opened, refused]);
+  page.off("request", seen);
+  if (reached) return new URL(page.url()).searchParams.get("invoiceId")!;
+  const sent = request as Request | null;
+  const failed = await alert.isVisible();
+  throw invoiceStop({
+    sent: sent !== null,
+    status: (await sent?.response().catch(() => null))?.status() ?? null,
+    shown: failed
+      ? "refused"
+      : (await form.getByRole("status").isVisible())
+        ? "created"
+        : null,
+    refusalCode: failed ? await alert.getAttribute("data-refusal-code") : null,
+    // The site answers a form without a session by redirecting it to sign-in.
+    signedOut: [page.url(), sent?.redirectedTo()?.url()].some(
+      (url) => url && new URL(url).pathname === "/login",
+    ),
+    recorded: await invoicesFor(
+      journey,
+      new Date(start).toISOString(),
+      new Date(end).toISOString(),
+    ).then(
+      (found) => found.length > 0,
+      () => null,
+    ),
+  });
+}
+
 /**
  * One ordinary tenant invoice for these orders, read back on both sites. The
- * period starts at the first completion, not at a rounded minute: an earlier
- * case would otherwise be billed a second time.
+ * period starts at the first completion, not at a rounded minute, to keep other
+ * work of this tenant off it.
  */
 async function invoice(
   journey: Journey,
   orders: { slot: string; done: Completed }[],
 ): Promise<OrderReceipt[]> {
-  const { origins } = journey.client;
   const periodStart = Math.min(
     ...orders.map(({ done }) => Date.parse(done.task.completedAt)),
   );
-  const issued = await journey.step(
-    "tenant generates the invoice",
+  const periodEnd = Date.now() - 1;
+  demand(
+    orders.every(({ done }) => Date.parse(done.task.completedAt) < periodEnd),
+    "INVOICE_PERIOD_TOO_SHORT",
+  );
+  const page = await journey.page("tenant", undefined, [
+    {
+      name: TENANT_SESSION_COOKIE_NAME,
+      value: journey.sessions.tenant,
+      httpOnly: true,
+    },
+    { name: TENANT_LOCALE_COOKIE, value: "en" },
+  ]);
+  const invoiceId = await journey.step("tenant generates the invoice", () =>
+    submitInvoice(journey, page, periodStart, periodEnd),
+  );
+  const issued = await journey.step("tenant reads the invoice", async () => {
+    demand((await page.reload())?.status() === 200, "PAGE_NOT_AVAILABLE");
+    const record = await journey.api(
+      "tenant",
+      `/api/tenant/invoices/${enc(invoiceId)}`,
+    );
+    demand(
+      record.invoiceId === invoiceId &&
+        record.periodStart === new Date(periodStart).toISOString() &&
+        record.periodEnd === new Date(periodEnd).toISOString(),
+      "INVOICE_READBACK",
+    );
+    const amount = (value: Data) =>
+      `${value.currency === "TWD" ? "NT$" : value.currency} ${new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(value.amountMinor / 100)}`;
+    const selected = page
+      .getByText("Selected invoice", exact)
+      .locator("xpath=ancestor::section[1]");
+    await expect(
+      selected.getByText(invoiceId, exact).and(selected.locator("div")),
+    ).toBeVisible();
+    await expect(
+      selected.locator("dl").getByText(amount(record.amount), exact),
+    ).toBeVisible();
+    const context = page
+      .getByText("Cross-app context", exact)
+      .locator("xpath=ancestor::section[1]");
+    for (const { done } of orders) {
+      const line = context
+        .getByText(`orderId: ${done.orderId}`, exact)
+        .locator("xpath=../..");
+      await expect(line).toHaveCount(1);
+      await expect(line.getByText(amount(done.task.fare), exact)).toBeVisible();
+    }
+    return record;
+  });
+  const invoicesForPeriod = await journey.step(
+    "tenant sends the same period again",
     async () => {
-      const page = await journey.page("tenant", undefined, [
-        {
-          name: TENANT_SESSION_COOKIE_NAME,
-          value: journey.sessions.tenant,
-          httpOnly: true,
-        },
-        { name: TENANT_LOCALE_COOKIE, value: "en" },
-      ]);
-      const periodEnd = Date.now() - 1;
-      demand(
-        orders.every(
-          ({ done }) => Date.parse(done.task.completedAt) < periodEnd,
-        ),
-        "INVOICE_PERIOD_TOO_SHORT",
-      );
-      await journey.open(page, "tenant", "/billing");
-      const form = page.getByRole("form", {
-        name: "Generate invoice",
-        ...exact,
-      });
-      await fillAndKeep(page, [
-        [
-          form.getByLabel("Period start (Taipei time)", exact),
-          localInput(periodStart),
-        ],
-        [
-          form.getByLabel("Period end (Taipei time)", exact),
-          localInput(periodEnd),
-        ],
-      ]);
-      const alert = form.getByRole("alert");
-      const redirectPromise = page
-        .waitForURL(
-          (url) =>
-            url.origin === origins.tenant &&
-            url.pathname === "/invoices" &&
-            Boolean(url.searchParams.get("invoiceId")),
-        )
-        .then(() => ({ kind: "redirected" as const }));
-      const alertPromise = alert
-        .waitFor({ state: "visible", timeout: 45_000 })
-        .then(async () => ({
-          kind: "alert" as const,
-          text: (await alert.innerText()).replace(/\s+/g, " ").trim(),
-        }))
-        .catch(() => new Promise<never>(() => {}));
-      await form
-        .getByRole("button", { name: "Generate invoice", ...exact })
-        .click();
-      const outcome = await Promise.race([redirectPromise, alertPromise]);
-      if (outcome.kind === "alert") {
-        // Never keep raw page text in receipts; classify against known static
-        // billing alert strings only so no PII/token can reach evidence.
-        const text = outcome.text;
-        const apiCode = text.startsWith(
-          "Enter a valid start and end date and time",
-        )
-          ? "INVOICE_PERIOD_INVALID"
-          : text.startsWith("The server did not return an invoice ID")
-            ? "INVOICE_ID_MISSING"
-            : text.includes("Billing period must be closed")
-              ? "INVOICE_PERIOD_NOT_CLOSED"
-              : text.includes("No eligible trips found")
-                ? "INVOICE_NO_ELIGIBLE_TRIPS"
-                : text.startsWith("The invoice could not be confirmed")
-                  ? "INVOICE_REQUEST_FAILED"
-                  : "INVOICE_ALERT_UNKNOWN";
-        throw new JourneyStop("INVOICE_GENERATION_ALERT", {
-          stage: "tenant generates the invoice",
-          apiCode,
-        });
-      }
-      const invoiceId = new URL(page.url()).searchParams.get("invoiceId")!;
-      demand((await page.reload())?.status() === 200, "PAGE_NOT_AVAILABLE");
-      const record = await journey.api(
-        "tenant",
-        `/api/tenant/invoices/${enc(invoiceId)}`,
-      );
-      demand(
-        record.invoiceId === invoiceId &&
-          record.periodStart === new Date(periodStart).toISOString() &&
-          record.periodEnd === new Date(periodEnd).toISOString(),
-        "INVOICE_READBACK",
-      );
-      const amount = (value: Data) =>
-        `${value.currency === "TWD" ? "NT$" : value.currency} ${new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(value.amountMinor / 100)}`;
-      const selected = page
-        .getByText("Selected invoice", exact)
-        .locator("xpath=ancestor::section[1]");
-      await expect(
-        selected.getByText(invoiceId, exact).and(selected.locator("div")),
-      ).toBeVisible();
-      await expect(
-        selected.locator("dl").getByText(amount(record.amount), exact),
-      ).toBeVisible();
-      const context = page
-        .getByText("Cross-app context", exact)
-        .locator("xpath=ancestor::section[1]");
-      for (const { done } of orders) {
-        const line = context
-          .getByText(`orderId: ${done.orderId}`, exact)
-          .locator("xpath=../..");
-        await expect(line).toHaveCount(1);
-        await expect(
-          line.getByText(amount(done.task.fare), exact),
-        ).toBeVisible();
+      const again = await submitInvoice(journey, page, periodStart, periodEnd);
+      demand(again === invoiceId, "INVOICE_REPEATED");
+      return (await invoicesFor(journey, issued.periodStart, issued.periodEnd))
+        .length;
+    },
+  );
+  const timesInvoiced = await journey.step(
+    "tenant sends the same trips with a later end",
+    async () => {
+      try {
+        // An invoice may only open here if it bills other work than ours.
+        await submitInvoice(journey, page, periodStart, periodEnd + 1);
+      } catch (error) {
+        const refused =
+          error instanceof JourneyStop &&
+          error.code === "INVOICE_API_REFUSED" &&
+          error.facts.apiCode === "VALIDATION_ERROR";
+        if (!refused) throw error;
       }
       await page.context().close();
-      return record;
+      const { items } = await journey.api("tenant", "/api/tenant/invoices");
+      const billed = (items as Data[]).flatMap((item) =>
+        (item.lines as Data[]).map((line) => line.orderId as string),
+      );
+      const times = new Map(
+        orders.map(({ done: { orderId } }) => [
+          orderId,
+          billed.filter((id) => id === orderId).length,
+        ]),
+      );
+      demand(
+        [...times.values()].every((count) => count === 1),
+        "ORDER_BILLED_TWICE",
+      );
+      return times;
     },
   );
   const lines = issued.lines as Data[];
@@ -1341,11 +1401,15 @@ async function invoice(
       },
       invoice: {
         invoiceId: issued.invoiceId,
+        periodStart: issued.periodStart,
+        periodEnd: issued.periodEnd,
         lineAmount: asMoney(own[0]!.amount),
         invoiceAmount: asMoney(issued.amount),
         lineCount: lines.length,
         otherLineCount,
         linesSumToTotal,
+        invoicesForPeriod,
+        timesInvoiced: timesInvoiced.get(orderId)!,
         tenantPageRead: true,
         opsPageRead: true,
       },

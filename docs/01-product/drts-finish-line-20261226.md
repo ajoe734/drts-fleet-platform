@@ -40,11 +40,11 @@
 | F16  | 正式文件可下載並驗證真偽                 | 五個正式文件案例都通過                                               | 未走通   | run `51895070684`：獨立銀行檢查、Placard、Report、登入與撤銷皆過；五案缺驗收租戶 `...0201` 已結束月份之商務派車發票樣本                                                            |
 | F17  | 監理報表與行程紀錄                       | 查詢、匯出都正確，無失敗                                             | 部分走通 | 語系 91 過、38 待驗；行程紀錄 11 過、4 待驗；無失敗                                                                                                                                |
 | F18  | 各後台登入與權限隔離                     | 四個入口能登入，不同租戶與角色看不到彼此資料                         | 已走通   | 無（run `51909851236`：跨租戶、跨角色與未登入共 14/14 隔離探針全通過，搭配既有四入口密碼登入）                                                                                     |
-| F19  | 邀請與簽核通知信                         | 真的寄到測試信箱，連結可用                                           | 未走通   | 2026-12-24 實測失敗                                                                                                                                                                |
+| F19  | 邀請與簽核通知信                         | 真的寄到測試信箱，連結可用                                           | 部分走通 | run `51954443676`（`e4836a03`）：邀請與三封簽核通知都寄到，未開信中連結；連結在較早的 `a8a8440a` 走通（run `51846612545`）。還差同一版的連結走訪                                   |
 | F20  | 電話語音叫車                             | 打進來能完成叫車，不同意就不建單                                     | 部分走通 | 國語整通已在隔離環境走通；真實電話線見 W03                                                                                                                                         |
 | F21  | 資料備份能還原                           | 還原演練成功一次，並記錄花費時間                                     | 未走通   | 最近一次演練（2026-10-13）失敗                                                                                                                                                     |
 
-小計：已走通 10 項、部分走通 6 項、未走通 5 項。
+小計：已走通 10 項、部分走通 7 項、未走通 4 項。
 
 ## 二、等外部條件
 
@@ -79,4 +79,4 @@
 - [綠界測試環境](../04-uat/passenger-app-20261009/PAX-PSP-SANDBOX-EVIDENCE-20261101.md)
 - [語音叫車實測](../04-uat/unattended-voice-live-telephony-evidence.md) 第十節
 - [乘客 App 決定](../01-decisions/SD-DP-20261009-001-first-party-passenger-app.md)
-- 2026-12-26 實測紀錄：`deploy-dev` run [`51767835731`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51767835731)（F04）、綠界測試環境 run [`51801478398`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51801478398)（F03）、正式文件 run [`51895070684`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51895070684)（F16）、F11／F14／F18 與 F02／F03 讀回 run [`51909851236`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51909851236)、機場與旅行社 run [`51913549271`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51913549271) 與 [`51914353293`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51914353293)（F07／F08）
+- 2026-12-26 實測紀錄：`deploy-dev` run [`51767835731`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51767835731)（F04）、綠界測試環境 run [`51801478398`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51801478398)（F03）、正式文件 run [`51895070684`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51895070684)（F16）、F11／F14／F18 與 F02／F03 讀回 run [`51909851236`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51909851236)、機場與旅行社 run [`51913549271`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51913549271) 與 [`51914353293`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51914353293)（F07／F08）、真郵件 run [`51954443676`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51954443676)（部署版 `e4836a038d684cbf89bf6740021d4f7a267954aa`）與四入口走訪 run [`51846612545`](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51846612545)（部署版 `a8a8440a91ed3a017dd55e4f47660e9f7bf948ef`）（F19，見[真郵件驗收](../04-uat/system-remediation-20260906/SR-LIVE-MAIL-001.md) §0.10）
