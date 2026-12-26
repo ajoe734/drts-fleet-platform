@@ -470,6 +470,13 @@ test("the API observer never files another operation's state under the one asked
     const observed = observeAnswer("get_operation_status", asked, data);
     assert.equal("operation_status" in observed, false, JSON.stringify(data));
   }
+  // A confirmation is not asked about an operation: its answer has to name one.
+  const unnamed = observeAnswer(
+    "respond_to_confirmation",
+    { proposal_ref: "proposal", decision: "confirm" },
+    { receipt_status: "succeeded" },
+  );
+  assert.equal("operation_status" in unnamed, false);
 });
 
 /**
