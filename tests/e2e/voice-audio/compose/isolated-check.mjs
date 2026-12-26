@@ -48,7 +48,7 @@ const system = {
     return value;
   },
   spawn(...args) {
-    starts += 1;
+    if (args[0] === "docker") starts += 1;
     return spawn(...args);
   },
 };
@@ -362,7 +362,11 @@ if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
   );
-  const frozen = { ...scope, ...measured };
+  const frozen = {
+    ...scope,
+    ...measured,
+    runNamespaceHash: randomBytes(32).toString("hex"),
+  };
   save("freeze.json", {
     fields,
     scopeSha256: manifestSha256(frozen),

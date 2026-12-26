@@ -23,8 +23,16 @@ if [[ -n $(git -C "$root" status --porcelain) ]]; then
   exit 2
 fi
 # 20 GiB must stay free on the development VM. The build needs up to 6 GiB for a while.
-if (( $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) < 26 * 1024 )); then
-  echo "Less than 26 GiB is free on /." >&2
+reserve=26
+# Reuse a populated build directory and builder only for unchanged image inputs.
+if [[ -n $builder && -d $build/.git && -d $build/node_modules ]] &&
+  previous=$(git -C "$build" rev-parse HEAD) &&
+  git -C "$root" diff --quiet "$previous" HEAD -- .dockerignore package.json pnpm-lock.yaml \
+    pnpm-workspace.yaml turbo.json tsconfig.base.json patches packages apps/api apps/voice-media-worker; then
+  reserve=23
+fi
+if (( $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) < reserve * 1024 )); then
+  echo "Less than $reserve GiB is free on /." >&2
   exit 2
 fi
 python3 -B "$here/../asterisk/isolated/verify_pbx.py" "$package" >/dev/null

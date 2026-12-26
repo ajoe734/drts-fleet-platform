@@ -269,13 +269,14 @@ export async function openCall({
     });
     ua.stdin.on("error", () => {});
     createInterface({ input: ua.stdout }).on("line", (line) => {
+      if (!line.startsWith("{")) return; // PJSIP also writes a startup banner.
       try {
         Object.assign(caller, JSON.parse(line));
       } catch {
         failed = true;
       }
     });
-    await waitFor(() => {
+    const negotiated = await waitFor(() => {
       check();
       if (!caller.call_id || !peer.state.id || !peer.state.session)
         return false;
@@ -291,7 +292,7 @@ export async function openCall({
       runId,
       candidateSha,
       close,
-      audioProfile,
+      audioProfile: () => negotiated,
       content: () => state.content,
       profile: () => sessionProfile(state),
       async diagnose(signal) {
