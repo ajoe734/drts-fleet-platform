@@ -70,6 +70,7 @@ export class VoiceHandoffToolPorts {
   dormant:
     '/** DRTS_REALTIME_TOOLS */\nexport const target = "INSERT INTO voice.intent";',
   doc: "歷史版本已移除 VoiceIntentRouter",
+  auditRow: "| 舊版 | #3625 VoiceIntentRouter |",
   runbook: "export VOICE_ENGINE_V1=private-marker",
   instructions:
     "## 使用方式\n- `POST /callcenter/voice/sessions/:sessionId/handoffs`",
@@ -350,6 +351,33 @@ it("separates trailing YAML comments from quoted values and keys on each line", 
   expect(
     references.filter((ref) => ref.file === file && ref.kind === "comment"),
   ).toHaveLength(3);
+});
+
+it("keeps Markdown issue numbers separate from comments inside configuration examples", () => {
+  const files = fixture();
+  const file = "docs/operations.md";
+  files.set(
+    file,
+    [
+      examples.auditRow,
+      "## 使用方式",
+      "```yaml",
+      "# " + examples.env,
+      examples.yaml,
+      "```",
+      "## 歷史",
+      examples.settings,
+    ].join("\n"),
+  );
+  const { references } = auditReferences(files);
+  expect(
+    references.filter((ref) => ref.file === file).map((ref) => ref.kind),
+  ).toEqual([
+    "historical_document",
+    "comment",
+    "document_dependency",
+    "historical_document",
+  ]);
 });
 
 it("distinguishes adjacent guards, comments, strings, aliases, hidden config and test dependencies", () => {

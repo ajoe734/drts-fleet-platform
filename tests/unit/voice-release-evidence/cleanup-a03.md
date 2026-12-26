@@ -34,11 +34,22 @@ jq -r '.references[] | [.file, .line, .column, .kind, .rule] | @tsv' "$report"
 - `references` 逐處列相對檔名、行列與分類。行列從 1 起，0 表示檔名本身。區分註解、既有防回歸斷言、OTP fixture、盤點中繼資料、歷史文件、一般文件引用與可疑執行相依。報告省略命中原文、設定值和原始業務資料。文件分類採文字線索，須覆核操作指示是否仍有效。具名搜尋無法排除任意拼接、改名或同義實作。路由只查靜態宣告，未啟動服務。
 - 報告固定 `independent_review_required=true`、`full_acceptance_pass_credit=false`。不更新候選、F5、核准、帳本或 [86 案證據核對](./README.md)。正式 hosted 收據及外部責任照舊。
 
+## 逐處判讀
+
+| 核對對象                      | 何時需要追查                                                                                          | 可區分的保留用途                                                                                        |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| I11 的舊別名 `requestHandoff` | client、controller 重新提供同名出口，或應用與測試仍依賴該名稱。不能辨識用途時也列待解                 | `handoff_port` 為轉接工具或協調介面，`callback_fixture` 為回撥測試輔助函式或同區塊建立的測試物件呼叫    |
+| 通用轉接路徑                  | 以 session 為範圍的檔案路由即使沒有內文路徑也查檔名。同一行的測試呼叫會另列                           | 具名 PBX 子路由保留。檔名命中不計入控制器註冊數。`test_resource` 只涵蓋資源比較或特定拒絕案例中的端點值 |
+| 文件與設定                    | 操作清單的 HTTP 指令或環境變數指定值列 `document_dependency`。設定檔行內引號中的井號仍屬於值          | 已退役說明、歷史章節與既有稽核紀錄另列。設定檔依同一行的引號和井號位置辨識註解，跨行語法仍須覆核        |
+| 處置欄                        | 略過 Markdown 強調、行內程式碼標記和連結網址後，以待辦開頭的處置會產生 `ID:disposition` 並回傳 `null` | 保留原文行號，供審查者核對處置內容及其依據                                                              |
+
 ## 交接核對
 
 基線 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872` 尚無此入口。原本只比對具名路徑的檢查會漏掉以 session 變數組成的通用路徑。基線的 [D2 代理測試](../../d2/voice-customer-service/loopback-and-scenarios.test.mjs#L793)、[故障注入代理測試](../../e2e/voice-audio/faults/fault-api-controls.test.mjs#L693) 與 [觀測器](../../../tools/voice-d2-live-provider/api-observer-proxy.mjs#L219) 仍有對應引用。這三處交獨審判讀，無法據此推論正式 API 仍註冊通用路由。
 
 [合成測試](./cleanup-a03.test.ts) 用小型本機 Git 儲存庫驗證乾淨版、錯版、替換物件、暫存與未追蹤變更、缺失 blob、解碼與解析錯誤。另測同檔正反例、公開回報去識別、處置缺漏與重複、前端範圍、舊模組和路由重新引入。環境、命令、最終 SHA、數量與清場見開發 VM 的 `.local/vcs-release-001-dev-6/`。`same_sha_independent_review_ci_dev_merge` 由原卡同一候選的獨立審查、正式 CI 及合併紀錄核對。
+
+PR #4819 的 Codex 獨審退回 `3496a74f770b576fdd5d9fe6f830cbe03c3fbc6f`。在該版檢查器加入上表的 11 個案例後，原有 5 案通過，新增 11 案均重現缺陷。修正版與實際 dev 的逐項結果見同一證據目錄下的 `review-3496a74f/`。
 
 ```sh
 D=tests/unit/voice-release-evidence
