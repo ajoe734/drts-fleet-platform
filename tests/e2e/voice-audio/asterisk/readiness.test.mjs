@@ -614,7 +614,7 @@ test("PINS reflects the real infra constants and #3866 lock, not a second hardco
   assert.ok(PINS.requiredModules.includes("res_ari_asterisk.so"));
   assert.ok(PINS.requiredModules.includes("bridge_holding.so"));
   assert.ok(PINS.requiredModules.includes("res_pjsip_caller_id.so"));
-  assert.equal(PINS.sourceCommit, "e2a050ce44ad88c033103d53d654e17a991fce78");
+  assert.equal(PINS.sourceCommit, "1b4585bdb7ca6a7d097416aa811929ecfd77074b");
 });
 
 // --- CLI -----------------------------------------------------------------
