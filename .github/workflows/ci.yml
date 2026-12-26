@@ -69,6 +69,283 @@ jobs:
       run_full_ci: ${{ steps.gate.outputs.run_full_ci }}
       approval_verified: ${{ steps.gate.outputs.approval_verified }}
     steps:
+      - id: gate
+        name: Determine whether full CI should run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$EXPECTED_SHA" ]; then
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$EXPECTED_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Manual dispatch expected_sha ($EXPECTED_SHA) does not match checked-out commit ($GITHUB_SHA)."
+              exit 1
+            fi
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$PR_DRAFT" = "true" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+            echo "Draft PR head: running fast checks only; full CI starts after same-SHA review approval."
+          elif [ "$BASE_REF" != "dev" ]; then
+            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_ACTION" != "ready_for_review" ]; then
+            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+            echo "Unapproved non-ready_for_review dev PR event: running fast checks only; full CI starts after same-SHA review approval."
+          else
+            approved="$(python3 - <<'PY'
+          from datetime import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+          MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def parse_iso_utc(raw):
+              if not isinstance(raw, str):
+                  return None
+              text = raw.strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  dt = datetime.fromisoformat(text)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  return None
+              return dt
+          def fetch_json(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path, "--paginate", "--slurp"],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "[]")
+                      if not isinstance(payload, list):
+                          raise ValueError("expected list")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_object(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "{}")
+                      if not isinstance(payload, dict):
+                          raise ValueError("expected object")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_list(path):
+              payload = fetch_json(path)
+              items = []
+              for page in payload:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  else:
+                      items.append(page)
+              return items
+          def fetch_workflow_runs(path):
+              payload = fetch_json(path)
+              runs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
+                      runs.extend(page["workflow_runs"])
+                  elif isinstance(page, list):
+                      runs.extend(page)
+                  else:
+                      raise ValueError("expected workflow_runs list")
+              return runs
+          def fetch_jobs(path):
+              payload = fetch_json(path)
+              jobs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                      jobs.extend(page["jobs"])
+                  elif isinstance(page, list):
+                      jobs.extend(page)
+                  else:
+                      raise ValueError("expected jobs list")
+              return jobs
+          try:
+              repo = os.environ.get("REPO", "").strip()
+              pr_raw = os.environ.get("PR_NUMBER", "").strip()
+              head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+              head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
+              run_id_raw = os.environ.get("RUN_ID", "").strip()
+              if (
+                  not repo
+                  or not re.fullmatch(r"[1-9][0-9]*", pr_raw)
+                  or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                  or not re.fullmatch(r"[1-9][0-9]*", run_id_raw)
+              ):
+                  raise ValueError("invalid PR metadata")
+              pr_number = int(pr_raw)
+              current_run_id = int(run_id_raw)
+              reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
+              decisive = [
+                  r for r in reviews
+                  if isinstance(r, dict)
+                  and r.get("author_association") in TRUSTED
+                  and isinstance((r.get("user") or {}).get("login"), str)
+                  and (r.get("user") or {}).get("login").strip()
+                  and r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+              ]
+              decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
+              latest = {}
+              for r in decisive:
+                  latest[r["user"]["login"].strip().lower()] = r
+              has_changes_requested = any(
+                  r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              review_approved = (not has_changes_requested) and any(
+                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
+                  for r in latest.values()
+              )
+              last_directive = None
+              if bool(head_repo) and head_repo == repo:
+                  comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+                  trusted_comments = [
+                      c for c in comments
+                      if isinstance(c, dict) and c.get("author_association") in TRUSTED
+                  ]
+                  trusted_comments.sort(key=lambda c: int(c.get("id") or 0))
+                  for c in trusted_comments:
+                      body = c.get("body")
+                      if not isinstance(body, str):
+                          continue
+                      for match in MARKER_RE.finditer(body):
+                          kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
+                          if marker_pr == pr_number:
+                              last_directive = (kind, marker_pr, marker_sha)
+              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
+              bridge_approved = False
+              if (
+                  (not review_approved)
+                  and (not attestation_approved)
+                  and (not has_changes_requested)
+                  and bool(head_repo)
+                  and head_repo == repo
+                  and last_directive != ("revoked", pr_number, head_sha)
+              ):
+                  runs = fetch_workflow_runs(
+                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
+                  )
+                  current_run = next(
+                      (r for r in runs if isinstance(r, dict) and r.get("id") == current_run_id),
+                      None,
+                  )
+                  if current_run is None:
+                      current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
+                  current_created_at = parse_iso_utc(
+                      current_run.get("created_at") if isinstance(current_run, dict) else None
+                  )
+                  if current_created_at is None:
+                      raise ValueError("missing current run created_at")
+                  matching_runs = []
+                  for r in runs:
+                      if not isinstance(r, dict):
+                          continue
+                      rid = r.get("id")
+                      if not isinstance(rid, int) or isinstance(rid, bool) or rid >= current_run_id:
+                          continue
+                      if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
+                          continue
+                      run_path = str(r.get("path") or "").strip()
+                      run_name = str(r.get("name") or "").strip()
+                      if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
+                          continue
+                      run_status = str(r.get("status") or "").strip().lower()
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_status != "completed" or run_conclusion not in {"success", "cancelled"}:
+                          continue
+                      prs = r.get("pull_requests")
+                      if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
+                          continue
+                      matching_runs.append(r)
+                  matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
+                  for r in matching_runs[:10]:
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_conclusion == "success":
+                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
+                          if bridge_done_at is None or bridge_done_at > current_created_at:
+                              continue
+                      else:
+                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          bridge_started = [
+                              dt for dt in (
+                                  parse_iso_utc(j.get("started_at"))
+                                  for j in jobs
+                                  if isinstance(j, dict)
+                                  and j.get("name") == "Await local approval (transition bridge)"
+                                  and str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                              )
+                              if dt is not None
+                          ]
+                          if not bridge_started or min(bridge_started) > current_created_at:
+                              continue
+                      approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
+                      if any(
+                          isinstance(a, dict)
+                          and str(a.get("state") or "").lower() == "approved"
+                          and isinstance((a.get("user") or {}).get("login"), str)
+                          and (a.get("user") or {}).get("login").strip()
+                          and any(
+                              isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
+                              for e in (a.get("environments") or [])
+                          )
+                          for a in approvals
+                      ):
+                          bridge_approved = True
+                          break
+              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
+          except Exception as exc:
+              print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
+              print("error")
+          PY
+            )"
+            if [ "$approved" = "true" ]; then
+              echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=true" >> "$GITHUB_OUTPUT"
+              echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
+            elif [ "$approved" = "false" ]; then
+              echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
+              echo "approval_verified=false" >> "$GITHUB_OUTPUT"
+              echo "Unapproved ready_for_review dev PR head: running fast checks only; full CI starts only after same-SHA review approval."
+            else
+              echo "::error::Unable to verify same-SHA approval for PR #$PR_NUMBER head $PR_HEAD_SHA (GitHub API query error); failing gate so it can be retried without emitting draft-only success."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -128,197 +405,6 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - id: gate
-        name: Determine whether full CI should run
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_ACTION: ${{ github.event.action }}
-          BASE_REF: ${{ github.base_ref }}
-          PR_DRAFT: ${{ github.event.pull_request.draft }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          REPO: ${{ github.repository }}
-          GITHUB_SHA: ${{ github.sha }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$EXPECTED_SHA" ]; then
-            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$EXPECTED_SHA" != "$GITHUB_SHA" ]; then
-              echo "::error::Manual dispatch expected_sha ($EXPECTED_SHA) does not match checked-out commit ($GITHUB_SHA)."
-              exit 1
-            fi
-          fi
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
-            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
-          elif [ "$PR_DRAFT" = "true" ]; then
-            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
-            echo "Draft PR head: running fast checks only; full CI starts after same-SHA review approval."
-          elif [ "$BASE_REF" != "dev" ]; then
-            echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
-            echo "approval_verified=not_applicable" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_ACTION" != "ready_for_review" ]; then
-            echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-            echo "approval_verified=false" >> "$GITHUB_OUTPUT"
-            echo "Unapproved non-ready_for_review dev PR event: running fast checks only; full CI starts after same-SHA review approval."
-          else
-            approved="$(python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          import time
-          TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
-          MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
-          def fetch_json(path):
-              last_err = None
-              for attempt in range(2):
-                  proc = subprocess.run(
-                      ["gh", "api", path, "--paginate", "--slurp"],
-                      capture_output=True, text=True, timeout=30, check=False,
-                  )
-                  if proc.returncode == 0:
-                      payload = json.loads(proc.stdout or "[]")
-                      if not isinstance(payload, list):
-                          raise ValueError("expected list")
-                      return payload
-                  last_err = f"gh api failed: {proc.returncode}"
-                  if attempt == 0:
-                      time.sleep(0.05)
-              raise RuntimeError(last_err or "gh api failed")
-          def fetch_list(path):
-              payload = fetch_json(path)
-              items = []
-              for page in payload:
-                  if isinstance(page, list):
-                      items.extend(page)
-                  else:
-                      items.append(page)
-              return items
-          def fetch_workflow_runs(path):
-              payload = fetch_json(path)
-              runs = []
-              for page in payload:
-                  if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list):
-                      runs.extend(page["workflow_runs"])
-                  elif isinstance(page, list):
-                      runs.extend(page)
-                  else:
-                      raise ValueError("expected workflow_runs list")
-              return runs
-          try:
-              repo = os.environ.get("REPO", "").strip()
-              pr_raw = os.environ.get("PR_NUMBER", "").strip()
-              head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
-              head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
-              if not repo or not re.fullmatch(r"[1-9][0-9]*", pr_raw) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-                  raise ValueError("invalid PR metadata")
-              pr_number = int(pr_raw)
-              reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
-              decisive = [
-                  r for r in reviews
-                  if isinstance(r, dict)
-                  and r.get("author_association") in TRUSTED
-                  and isinstance((r.get("user") or {}).get("login"), str)
-                  and (r.get("user") or {}).get("login").strip()
-                  and r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
-              ]
-              decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
-              latest = {}
-              for r in decisive:
-                  latest[r["user"]["login"].strip().lower()] = r
-              has_changes_requested = any(
-                  r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
-                  for r in latest.values()
-              )
-              review_approved = (not has_changes_requested) and any(
-                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
-                  for r in latest.values()
-              )
-              last_directive = None
-              if bool(head_repo) and head_repo == repo:
-                  comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
-                  trusted_comments = [
-                      c for c in comments
-                      if isinstance(c, dict) and c.get("author_association") in TRUSTED
-                  ]
-                  trusted_comments.sort(key=lambda c: int(c.get("id") or 0))
-                  for c in trusted_comments:
-                      body = c.get("body")
-                      if not isinstance(body, str):
-                          continue
-                      for match in MARKER_RE.finditer(body):
-                          kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
-                          if marker_pr == pr_number:
-                              last_directive = (kind, marker_pr, marker_sha)
-              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
-              bridge_approved = False
-              if (
-                  (not review_approved)
-                  and (not attestation_approved)
-                  and (not has_changes_requested)
-                  and bool(head_repo)
-                  and head_repo == repo
-                  and last_directive != ("revoked", pr_number, head_sha)
-              ):
-                  runs = fetch_workflow_runs(
-                      f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
-                  )
-                  matching_runs = []
-                  for r in runs:
-                      if not isinstance(r, dict):
-                          continue
-                      rid = r.get("id")
-                      if not isinstance(rid, int) or isinstance(rid, bool):
-                          continue
-                      if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
-                          continue
-                      run_path = str(r.get("path") or "").strip()
-                      run_name = str(r.get("name") or "").strip()
-                      if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
-                          continue
-                      prs = r.get("pull_requests")
-                      if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
-                          continue
-                      matching_runs.append(r)
-                  matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
-                  for r in matching_runs[:10]:
-                      approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
-                      if any(
-                          isinstance(a, dict)
-                          and str(a.get("state") or "").lower() == "approved"
-                          and isinstance((a.get("user") or {}).get("login"), str)
-                          and (a.get("user") or {}).get("login").strip()
-                          and any(
-                              isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
-                              for e in (a.get("environments") or [])
-                          )
-                          for a in approvals
-                      ):
-                          bridge_approved = True
-                          break
-              print("true" if (review_approved or attestation_approved or bridge_approved) else "false")
-          except Exception as exc:
-              print(f"approval query error: {type(exc).__name__}", file=sys.stderr)
-              print("error")
-          PY
-            )"
-            if [ "$approved" = "true" ]; then
-              echo "run_full_ci=true" >> "$GITHUB_OUTPUT"
-              echo "approval_verified=true" >> "$GITHUB_OUTPUT"
-              echo "Same-SHA approval verified for PR #$PR_NUMBER head $PR_HEAD_SHA: running full CI."
-            elif [ "$approved" = "false" ]; then
-              echo "run_full_ci=false" >> "$GITHUB_OUTPUT"
-              echo "approval_verified=false" >> "$GITHUB_OUTPUT"
-              echo "Unapproved ready_for_review dev PR head: running fast checks only; full CI starts only after same-SHA review approval."
-            else
-              echo "::error::Unable to verify same-SHA approval for PR #$PR_NUMBER head $PR_HEAD_SHA (GitHub API query error); failing gate so it can be retried without emitting draft-only success."
-              exit 1
-            fi
           fi
       - id: classify
         name: Classify product and internal-tool changes

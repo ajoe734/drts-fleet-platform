@@ -1166,6 +1166,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           GITHUB_SHA: ${{ github.sha }}
           INPUT_REF: ${{ inputs.ref }}
         run: |
@@ -1182,6 +1183,7 @@ jobs:
             echo "Unapproved PR head (draft or non-ready_for_review PR event): running fast checkpoint only; full CI starts after same-SHA review approval."
           else
             approved="$(python3 - <<'PY'
+          from datetime import datetime
           import json
           import os
           import re
@@ -1190,6 +1192,21 @@ jobs:
           import time
           TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
           MARKER_RE = re.compile(r"<!--\s*pantheon-full-ci-(approval|revoked)\s+pr=([1-9][0-9]*)\s+sha=([0-9a-f]{40})\s*-->")
+          def parse_iso_utc(raw):
+              if not isinstance(raw, str):
+                  return None
+              text = raw.strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  dt = datetime.fromisoformat(text)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  return None
+              return dt
           def fetch_json(path):
               last_err = None
               for attempt in range(2):
@@ -1201,6 +1218,22 @@ jobs:
                       payload = json.loads(proc.stdout or "[]")
                       if not isinstance(payload, list):
                           raise ValueError("expected list")
+                      return payload
+                  last_err = f"gh api failed: {proc.returncode}"
+                  if attempt == 0:
+                      time.sleep(0.05)
+              raise RuntimeError(last_err or "gh api failed")
+          def fetch_object(path):
+              last_err = None
+              for attempt in range(2):
+                  proc = subprocess.run(
+                      ["gh", "api", path],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      payload = json.loads(proc.stdout or "{}")
+                      if not isinstance(payload, dict):
+                          raise ValueError("expected object")
                       return payload
                   last_err = f"gh api failed: {proc.returncode}"
                   if attempt == 0:
@@ -1226,14 +1259,32 @@ jobs:
                   else:
                       raise ValueError("expected workflow_runs list")
               return runs
+          def fetch_jobs(path):
+              payload = fetch_json(path)
+              jobs = []
+              for page in payload:
+                  if isinstance(page, dict) and isinstance(page.get("jobs"), list):
+                      jobs.extend(page["jobs"])
+                  elif isinstance(page, list):
+                      jobs.extend(page)
+                  else:
+                      raise ValueError("expected jobs list")
+              return jobs
           try:
               repo = os.environ.get("REPO", "").strip()
               pr_raw = os.environ.get("PR_NUMBER", "").strip()
               head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
               head_repo = os.environ.get("PR_HEAD_REPO", "").strip()
-              if not repo or not re.fullmatch(r"[1-9][0-9]*", pr_raw) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+              run_id_raw = os.environ.get("RUN_ID", "").strip()
+              if (
+                  not repo
+                  or not re.fullmatch(r"[1-9][0-9]*", pr_raw)
+                  or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                  or not re.fullmatch(r"[1-9][0-9]*", run_id_raw)
+              ):
                   raise ValueError("invalid PR metadata")
               pr_number = int(pr_raw)
+              current_run_id = int(run_id_raw)
               reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
               decisive = [
                   r for r in reviews
@@ -1284,12 +1335,23 @@ jobs:
                   runs = fetch_workflow_runs(
                       f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
                   )
+                  current_run = next(
+                      (r for r in runs if isinstance(r, dict) and r.get("id") == current_run_id),
+                      None,
+                  )
+                  if current_run is None:
+                      current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
+                  current_created_at = parse_iso_utc(
+                      current_run.get("created_at") if isinstance(current_run, dict) else None
+                  )
+                  if current_created_at is None:
+                      raise ValueError("missing current run created_at")
                   matching_runs = []
                   for r in runs:
                       if not isinstance(r, dict):
                           continue
                       rid = r.get("id")
-                      if not isinstance(rid, int) or isinstance(rid, bool):
+                      if not isinstance(rid, int) or isinstance(rid, bool) or rid >= current_run_id:
                           continue
                       if r.get("event") != "pull_request" or r.get("head_sha") != head_sha:
                           continue
@@ -1297,12 +1359,36 @@ jobs:
                       run_name = str(r.get("name") or "").strip()
                       if not (run_path == ".github/workflows/ci-integ.yml" or (not run_path and run_name == "CI (integration trunk)")):
                           continue
+                      run_status = str(r.get("status") or "").strip().lower()
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_status != "completed" or run_conclusion not in {"success", "cancelled"}:
+                          continue
                       prs = r.get("pull_requests")
                       if not isinstance(prs, list) or not any(isinstance(p, dict) and p.get("number") == pr_number for p in prs):
                           continue
                       matching_runs.append(r)
                   matching_runs.sort(key=lambda r: int(r["id"]), reverse=True)
                   for r in matching_runs[:10]:
+                      run_conclusion = str(r.get("conclusion") or "").strip().lower()
+                      if run_conclusion == "success":
+                          bridge_done_at = parse_iso_utc(r.get("updated_at"))
+                          if bridge_done_at is None or bridge_done_at > current_created_at:
+                              continue
+                      else:
+                          jobs = fetch_jobs(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")
+                          bridge_started = [
+                              dt for dt in (
+                                  parse_iso_utc(j.get("started_at"))
+                                  for j in jobs
+                                  if isinstance(j, dict)
+                                  and j.get("name") == "Await local approval (transition bridge)"
+                                  and str(j.get("status") or "").strip().lower() == "completed"
+                                  and str(j.get("conclusion") or "").strip().lower() in {"success", "cancelled"}
+                              )
+                              if dt is not None
+                          ]
+                          if not bridge_started or min(bridge_started) > current_created_at:
+                              continue
                       approvals = fetch_list(f"repos/{repo}/actions/runs/{r['id']}/approvals")
                       if any(
                           isinstance(a, dict)
@@ -1394,69 +1480,183 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          bridge_state="$(python3 - <<'PY'
+          python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
+          import sys
+          import time
+
+          MAX_ATTEMPTS = 3
+          RETRY_DELAYS = (0.5, 1.5)
+          ENV_NAME = "ui-e2e-after-approval"
+          MUTATION = "mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }"
+
           repo = os.environ.get("REPO", "").strip()
           run_id = os.environ.get("RUN_ID", "").strip()
-          if not repo or not run_id:
-              print("unapproved")
-          else:
+          pr_number = os.environ.get("PR_NUMBER", "").strip()
+          pr_node_id = os.environ.get("PR_NODE_ID", "").strip()
+          expected_head_sha = os.environ.get("EXPECTED_HEAD_SHA", "").strip()
+
+          if (
+              not repo
+              or not re.fullmatch(r"[1-9][0-9]*", run_id)
+              or not re.fullmatch(r"[1-9][0-9]*", pr_number)
+              or not pr_node_id
+              or not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha)
+          ):
+              print("::error::Invalid PR/run metadata for approval-bridge draft transition.", file=sys.stderr)
+              sys.exit(1)
+
+          def fail(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def run_gh_json(args, *, expect_type, label):
+              last_err = ""
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  proc = subprocess.run(
+                      ["gh", *args],
+                      capture_output=True, text=True, timeout=30, check=False,
+                  )
+                  if proc.returncode == 0:
+                      try:
+                          payload = json.loads(proc.stdout or "")
+                      except ValueError as exc:
+                          last_err = f"{label} returned invalid JSON ({type(exc).__name__})"
+                      else:
+                          if isinstance(payload, expect_type):
+                              return payload
+                          last_err = f"{label} returned unexpected JSON type {type(payload).__name__}"
+                  else:
+                      detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                      snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                      last_err = f"{label} failed (rc={proc.returncode}): {snippet}"
+                  if attempt < MAX_ATTEMPTS:
+                      time.sleep(RETRY_DELAYS[attempt - 1])
+              fail(f"{last_err} after {MAX_ATTEMPTS} attempts.")
+
+          def fetch_pr_state():
+              meta = run_gh_json(
+                  ["pr", "view", pr_number, "--repo", repo, "--json", "state,isDraft,headRefOid"],
+                  expect_type=dict,
+                  label=f"PR #{pr_number} view",
+              )
+              state = meta.get("state")
+              is_draft = meta.get("isDraft")
+              head_oid = meta.get("headRefOid")
+              if not isinstance(state, str) or not isinstance(is_draft, bool) or not isinstance(head_oid, str):
+                  fail(f"PR #{pr_number} view returned invalid state/isDraft/headRefOid fields.")
+              return state, is_draft, head_oid
+
+          payload = run_gh_json(
+              ["api", f"repos/{repo}/actions/runs/{run_id}/approvals", "--paginate", "--slurp"],
+              expect_type=list,
+              label=f"run {run_id} approvals query",
+          )
+          items = []
+          for page in payload:
+              if isinstance(page, list):
+                  items.extend(page)
+              elif isinstance(page, dict):
+                  items.append(page)
+              else:
+                  fail(f"run {run_id} approvals query returned unexpected page type {type(page).__name__}.")
+
+          approved = any(
+              isinstance(a, dict)
+              and str(a.get("state") or "").lower() == "approved"
+              and isinstance((a.get("user") or {}).get("login"), str)
+              and (a.get("user") or {}).get("login").strip()
+              and any(
+                  isinstance(e, dict) and e.get("name") == ENV_NAME
+                  for e in (a.get("environments") or [])
+              )
+              for a in items
+          )
+          if not approved:
+              print(
+                  f"::warning::No {ENV_NAME} deployment approval recorded on run {run_id} "
+                  "(environment protection rules may be absent); skipping draft conversion to "
+                  "avoid ready/draft flapping while keeping full CI blocked."
+              )
+              print("Skipping draft conversion (bridge_state=unapproved).")
+              sys.exit(0)
+
+          print(f"Transition bridge approval observed on run {run_id} for PR #{pr_number} head {expected_head_sha}.")
+          last_mutation_err = ""
+          for attempt in range(1, MAX_ATTEMPTS + 1):
+              state, is_draft, head_oid = fetch_pr_state()
+              if state != "OPEN" or is_draft is True or head_oid != expected_head_sha:
+                  if attempt == 1:
+                      print(
+                          f"Skipping draft conversion (PR already draft, closed, or head advanced: "
+                          f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid})."
+                      )
+                  elif state == "OPEN" and is_draft is True and head_oid == expected_head_sha:
+                      print(
+                          f"Verified ready dev PR #{pr_number} is now draft for head {expected_head_sha} "
+                          f"(bridge_state=approved, verified on retry attempt {attempt})."
+                      )
+                  else:
+                      print(
+                          f"Skipping draft conversion retry (PR closed or head advanced: "
+                          f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid})."
+                      )
+                  sys.exit(0)
+
               proc = subprocess.run(
-                  ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/approvals", "--paginate", "--slurp"],
+                  ["gh", "api", "graphql", "-f", f"query={MUTATION}", "-f", f"id={pr_node_id}"],
                   capture_output=True, text=True, timeout=30, check=False,
               )
-              approved = False
               if proc.returncode == 0:
                   try:
-                      payload = json.loads(proc.stdout or "[]")
-                  except ValueError:
-                      payload = []
-                  items = []
-                  if isinstance(payload, list):
-                      for page in payload:
-                          if isinstance(page, list):
-                              items.extend(page)
-                          else:
-                              items.append(page)
-                  approved = any(
-                      isinstance(a, dict)
-                      and str(a.get("state") or "").lower() == "approved"
-                      and isinstance((a.get("user") or {}).get("login"), str)
-                      and (a.get("user") or {}).get("login").strip()
-                      and any(
-                          isinstance(e, dict) and e.get("name") == "ui-e2e-after-approval"
-                          for e in (a.get("environments") or [])
+                      body = json.loads(proc.stdout or "")
+                  except ValueError as exc:
+                      last_mutation_err = f"convertPullRequestToDraft returned invalid JSON ({type(exc).__name__})"
+                  else:
+                      errors = body.get("errors") if isinstance(body, dict) else None
+                      pr_data = (
+                          ((body.get("data") or {}).get("convertPullRequestToDraft") or {}).get("pullRequest")
+                          if isinstance(body, dict)
+                          else None
                       )
-                      for a in items
-                  )
-              print("approved" if approved else "unapproved")
+                      if not errors and isinstance(pr_data, dict) and pr_data.get("isDraft") is True:
+                          print(
+                              f"Converted ready dev PR #{pr_number} back to draft for head "
+                              f"{expected_head_sha} (bridge_state=approved)."
+                          )
+                          sys.exit(0)
+                      if errors:
+                          last_mutation_err = "convertPullRequestToDraft returned GraphQL errors"
+                      else:
+                          last_mutation_err = "convertPullRequestToDraft did not confirm isDraft=true"
+              else:
+                  detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                  snippet = detail[0][:160] if detail else f"exit {proc.returncode}"
+                  last_mutation_err = f"convertPullRequestToDraft failed (rc={proc.returncode}): {snippet}"
+              if attempt < MAX_ATTEMPTS:
+                  time.sleep(RETRY_DELAYS[attempt - 1])
+
+          state, is_draft, head_oid = fetch_pr_state()
+          if state == "OPEN" and is_draft is True and head_oid == expected_head_sha:
+              print(
+                  f"Verified ready dev PR #{pr_number} is now draft for head {expected_head_sha} "
+                  "(bridge_state=approved, verified after final check)."
+              )
+              sys.exit(0)
+          if state != "OPEN" or head_oid != expected_head_sha:
+              print(
+                  f"Skipping draft conversion after head move or close: "
+                  f"state={state}, isDraft={str(is_draft).lower()}, headRefOid={head_oid}."
+              )
+              sys.exit(0)
+          fail(
+              f"Failed to convert approved ready dev PR #{pr_number} back to draft for head "
+              f"{expected_head_sha} after {MAX_ATTEMPTS} attempts: {last_mutation_err}."
+          )
           PY
-          )"
-          if [ "$bridge_state" != "approved" ]; then
-            echo "::warning::No ui-e2e-after-approval deployment approval recorded on run $RUN_ID (environment protection rules may be absent); skipping draft conversion to avoid ready/draft flapping while keeping full CI blocked."
-            echo "Skipping draft conversion (bridge_state=$bridge_state)."
-            exit 0
-          fi
-          echo "Transition bridge approval observed on run $RUN_ID for PR #$PR_NUMBER head $EXPECTED_HEAD_SHA."
-          meta="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state,isDraft,headRefOid)"
-          should_undo="$(python3 -c '
-          import json, sys
-          d = json.loads(sys.argv[1])
-          print("true" if d.get("state") == "OPEN" and d.get("isDraft") is False and d.get("headRefOid") == sys.argv[2] else "false")
-          ' "$meta" "$EXPECTED_HEAD_SHA")"
-          if [ "$should_undo" != "true" ]; then
-            echo "Skipping draft conversion (PR already draft, closed, or head advanced)."
-            exit 0
-          fi
-          if gh api graphql \
-            -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
-            -f id="$PR_NODE_ID"; then
-            echo "Converted ready dev PR #$PR_NUMBER back to draft for head $EXPECTED_HEAD_SHA (bridge_state=$bridge_state)."
-          else
-            echo "::warning::Unable to convert PR #$PR_NUMBER back to draft via GITHUB_TOKEN; orchestrator bus will handle draft/ready transition."
-          fi
 
   # One fail-safe classifier owns product/tool scope for both CI workflows.
   # Unknown paths, workflow changes, empty diffs, and non-PR events run the full

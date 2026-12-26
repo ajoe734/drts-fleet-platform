@@ -10824,12 +10824,32 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def _load_installed_release_github_bus(self, module_name: str) -> Any | None:
+        rel = (
+            Path(".artifacts/releases/orchestrator-530995a72802641d8f3f0a364ab05de67f37e9bf")
+            / "tools/development-orchestrator/github_bus.py"
+        )
+        for parent in Path(__file__).resolve().parents:
+            candidate = parent / rel
+            if candidate.is_file():
+                import importlib.util
+                import sys
+                spec = importlib.util.spec_from_file_location(module_name, candidate)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        return None
+
     def _event_checks_from_real_workflows(
         self, sha: str, *, event_action: str, is_draft: bool, base_ref: str = "dev",
         reviews: list[dict[str, Any]] | None = None,
         comments: list[dict[str, Any]] | None = None,
         workflow_runs: list[dict[str, Any]] | None = None,
         run_approvals: dict[int, list[dict[str, Any]]] | None = None,
+        run_jobs: dict[int, list[dict[str, Any]]] | None = None,
+        run_created_at: str | None = None,
         ci_gh_fail: bool = False,
         integ_gh_fail: bool = False,
         include_waiting_bridge: bool = False,
@@ -10837,16 +10857,21 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
     ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
         """Run the REAL ci.yml and ci-integ.yml `id: gate` scripts and job `name:` expressions."""
         contract = self._workflow_contract()
+        effective_created_at = run_created_at if run_created_at is not None else (
+            "2026-12-26T17:19:00Z" if run_id_offset > 0 else "2026-12-26T17:15:00Z"
+        )
         ci_out = contract.run_workflow_gate(
             "ci.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
             pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
             reviews=reviews, comments=comments, workflow_runs=workflow_runs, run_approvals=run_approvals,
+            run_jobs=run_jobs, run_created_at=effective_created_at,
             gh_fail=ci_gh_fail, expect_rc=(1 if ci_gh_fail else 0),
         )
         integ_out = contract.run_workflow_gate(
             "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
             pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
             reviews=reviews, comments=comments, workflow_runs=workflow_runs, run_approvals=run_approvals,
+            run_jobs=run_jobs, run_created_at=effective_created_at,
             gh_fail=integ_gh_fail, expect_rc=(1 if integ_gh_fail else 0),
         )
         ci_run_full = "" if ci_gh_fail else ci_out["run_full_ci"]
@@ -12314,7 +12339,9 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             self.assertIn("convertPullRequestToDraft", log_path.read_text(encoding="utf-8"))
 
         # 4. Old bus sees draft PR and calls `gh pr ready` once. Both real gates verify the
-        #    run approval with ZERO GitHub reviews and ZERO attestation comments -> full CI once!
+        #    completed prior bridge run's approval with ZERO GitHub reviews and ZERO attestation comments -> full CI once!
+        integ_bridge_run["status"] = "completed"
+        integ_bridge_run["conclusion"] = "success"
         full_obs, full_runs, full_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
             reviews=[], comments=[],
@@ -12357,19 +12384,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         # with include_waiting_bridge=False, pending_deployments=[], approvals=[[]].
         # approval-bridge must skip draft conversion so old bus calls `pr ready` once (no flapping),
         # zero comments/approvals POSTs occur, gates remain false/false, and zero required names appear.
-        release_path = (
-            Path(__file__).resolve().parents[4]
-            / ".artifacts/releases/orchestrator-530995a72802641d8f3f0a364ab05de67f37e9bf"
-            / "tools/development-orchestrator/github_bus.py"
-        )
-        old_bus_mod = None
-        if release_path.is_file():
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("old_release_github_bus_no_rules", release_path)
-            assert spec is not None and spec.loader is not None
-            old_bus_mod = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = old_bus_mod
-            spec.loader.exec_module(old_bus_mod)
+        old_bus_mod = self._load_installed_release_github_bus("old_release_github_bus_no_rules")
         if old_bus_mod is not None:
             self._reset_harness()
             h = self.harness
@@ -12802,3 +12817,335 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             c = h.read_task(self.TASK)
             self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
             self.assertEqual(h.merge_calls, [])
+
+    def test_transition_bridge_staggered_gates_prevent_duplicate_full_ci_on_same_ready(self) -> None:
+        old = self._load_installed_release_github_bus("old_release_github_bus_staggered")
+        if old is None:
+            return
+        self._reset_harness()
+        h = self.harness
+        contract = self._workflow_contract()
+        bridge_block = contract.job_block(contract.INTEG, "approval-bridge")
+        bridge_step = contract.step_block(bridge_block, "Return ready dev PR to draft after transition bridge approval")
+        bridge_run_lines = bridge_step.split("        run: |\n", 1)[1].splitlines()
+        bridge_script = "\n".join(line[10:] for line in bridge_run_lines if not line or line.startswith("          "))
+
+        old_state = old.default_bus_state()
+        draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+        h.queue_view(self.PR, copy.deepcopy(draft_obs))
+        h.queue_actions_runs(self.SHA1, {"workflow_runs": copy.deepcopy(draft_runs)})
+        with mock.patch.object(old, "run_gh_process", side_effect=h._gh_process):
+            old.sync_outbound(h.config, old_state, {"tasks": [self._task(status="review")]}, {}, self.REPO)
+        self.assertEqual(len(h.ready_calls), 1)
+
+        o, r, m = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[], comments=[], include_waiting_bridge=True,
+        )
+        self.assertEqual(m["integ_run_full_ci"], "false")
+        ir = r[1]
+        pending_path = f"repos/{self.REPO}/actions/runs/{ir['id']}/pending_deployments"
+        h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+        posted: list[list[str]] = []
+        orig_gh = h._gh_process
+
+        def capture_gh(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                posted.append(list(args))
+                return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+            return orig_gh(args, timeout_seconds=timeout_seconds)
+
+        entry: dict[str, Any] = {}
+        with mock.patch.object(old, "run_gh_process", side_effect=capture_gh):
+            self.assertFalse(old.release_ui_e2e(
+                h.config, entry, self.REPO, self._task(status="review"), {**o, "workflowRuns": r},
+            ))
+        with mock.patch.object(old, "run_gh_process", side_effect=capture_gh):
+            self.assertTrue(old.release_ui_e2e(
+                h.config, entry, self.REPO,
+                self._task(status="integrating", reviewed_sha=self.SHA1),
+                {**o, "workflowRuns": r},
+            ))
+        self.assertEqual(len(posted), 1)
+
+        bridge_approval = [{
+            "state": "approved", "user": {"login": "ajoe734"},
+            "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+        }]
+
+        # Normal ID order (ci_id < ir_id) while both runs are in_progress -> ci.yml gate stays false.
+        r_stagger_normal = copy.deepcopy(r)
+        r_stagger_normal[0]["status"] = "in_progress"
+        r_stagger_normal[0]["conclusion"] = None
+        r_stagger_normal[1]["status"] = "in_progress"
+        r_stagger_normal[1]["conclusion"] = None
+        ci_r1_normal = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_repo=self.REPO, repo=self.REPO,
+            reviews=[], comments=[], workflow_runs=r_stagger_normal,
+            run_approvals={ir["id"]: bridge_approval},
+            run_id=r_stagger_normal[0]["id"], run_created_at="2026-12-26T17:15:00Z",
+        )
+        self.assertEqual((ci_r1_normal["run_full_ci"], m["integ_run_full_ci"]), ("false", "false"))
+
+        # Inverted ID order (ci_id > ir_id) while ir is in_progress -> still false.
+        ci_r1_inv_ip = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_repo=self.REPO, repo=self.REPO,
+            reviews=[], comments=[], workflow_runs=r_stagger_normal,
+            run_approvals={ir["id"]: bridge_approval},
+            run_id=ir["id"] + 1, run_created_at="2026-12-26T17:15:00Z",
+        )
+        self.assertEqual(ci_r1_inv_ip["run_full_ci"], "false")
+
+        # Inverted ID order (ci_id > ir_id) even after ir completed success AFTER ci.created_at -> still false.
+        r_stagger_inv_done = copy.deepcopy(r_stagger_normal)
+        r_stagger_inv_done[1]["status"] = "completed"
+        r_stagger_inv_done[1]["conclusion"] = "success"
+        r_stagger_inv_done[1]["updated_at"] = "2026-12-26T17:18:00Z"
+        ci_r1_inv_done = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_repo=self.REPO, repo=self.REPO,
+            reviews=[], comments=[], workflow_runs=r_stagger_inv_done,
+            run_approvals={ir["id"]: bridge_approval},
+            run_id=ir["id"] + 1, run_created_at="2026-12-26T17:15:00Z",
+        )
+        self.assertEqual(ci_r1_inv_done["run_full_ci"], "false")
+
+        for heavy_job in ("product_fast_checks", "product_api_unit", "voice-audio-d1"):
+            self.assertFalse(contract.enabled(contract.job_block(contract.CI, heavy_job), 4, {
+                "github.event_name": "pull_request", "github.base_ref": "dev",
+                "github.event.pull_request.draft": False,
+                "needs.scope.outputs.product": "true",
+                "needs.scope.outputs.voice_audio_api_db": "true",
+                "needs.scope.outputs.run_full_ci": ci_r1_normal["run_full_ci"],
+            }), heavy_job)
+
+        # Bridge converts PR to draft, then old bus issues ready #2 -> both gates return true once.
+        with tempfile.TemporaryDirectory(prefix="bridge-stagger-") as tmp:
+            approvals_path = Path(tmp) / "approvals.json"
+            approvals_path.write_text(json.dumps([bridge_approval]), encoding="utf-8")
+            gh_bin = Path(tmp) / "gh"
+            gh_bin.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then cat {approvals_path}; exit 0; fi\n"
+                f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then printf '{{\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"{self.SHA1}\"}}'; exit 0; fi\n"
+                f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'; exit 0; fi\n"
+                f"exit 9\n",
+                encoding="utf-8",
+            )
+            gh_bin.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-e", "-c", bridge_script], capture_output=True, text=True,
+                env={
+                    **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "stub",
+                    "PR_NUMBER": str(self.PR), "PR_NODE_ID": "PR_node_7001",
+                    "EXPECTED_HEAD_SHA": self.SHA1, "REPO": self.REPO, "RUN_ID": str(ir["id"]),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        draft_again = {**copy.deepcopy(o), "isDraft": True}
+        ir_done = copy.deepcopy(ir)
+        ir_done["status"] = "completed"
+        ir_done["conclusion"] = "success"
+        ir_done["updated_at"] = "2026-12-26T17:18:00Z"
+        h.queue_view(self.PR, draft_again)
+        h.queue_actions_runs(self.SHA1, {"workflow_runs": [r[0], ir_done]})
+        with mock.patch.object(old, "run_gh_process", side_effect=h._gh_process):
+            old.sync_outbound(
+                h.config, old_state, {"tasks": [self._task(status="integrating", reviewed_sha=self.SHA1)]}, {}, self.REPO,
+            )
+        self.assertEqual(len(h.ready_calls), 2)
+
+        full_obs, _, full_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[], comments=[], workflow_runs=[ir_done],
+            run_approvals={ir_done["id"]: bridge_approval},
+            run_id_offset=100, run_created_at="2026-12-26T17:19:00Z",
+        )
+        self.assertEqual((full_meta["ci_run_full_ci"], full_meta["integ_run_full_ci"]), ("true", "true"))
+        for heavy_job in ("product_fast_checks", "product_api_unit", "voice-audio-d1"):
+            self.assertTrue(contract.enabled(contract.job_block(contract.CI, heavy_job), 4, {
+                "github.event_name": "pull_request", "github.base_ref": "dev",
+                "github.event.pull_request.draft": False,
+                "needs.scope.outputs.product": "true",
+                "needs.scope.outputs.voice_audio_api_db": "true",
+                "needs.scope.outputs.run_full_ci": full_meta["ci_run_full_ci"],
+            }), heavy_job)
+        self.assertEqual(
+            {c["name"] for c in full_obs["statusCheckRollup"]},
+            {"Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"},
+        )
+
+        # New-bus single-ready approval (review) still authorizes immediately, and SHA2 invalidates bridge approval.
+        _, _, new_bus_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 21, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual((new_bus_meta["ci_run_full_ci"], new_bus_meta["integ_run_full_ci"]), ("true", "true"))
+        _, _, sha2_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[], comments=[], workflow_runs=[ir_done],
+            run_approvals={ir_done["id"]: bridge_approval},
+            run_id_offset=200, run_created_at="2026-12-26T17:20:00Z",
+        )
+        self.assertEqual((sha2_meta["ci_run_full_ci"], sha2_meta["integ_run_full_ci"]), ("false", "false"))
+
+    def test_transition_bridge_transient_failure_recovers_and_persistent_failure_fails_loud(self) -> None:
+        old = self._load_installed_release_github_bus("old_release_github_bus_bridge_retry")
+        if old is None:
+            return
+        contract = self._workflow_contract()
+        bridge_block = contract.job_block(contract.INTEG, "approval-bridge")
+        bridge_step = contract.step_block(bridge_block, "Return ready dev PR to draft after transition bridge approval")
+        bridge_run_lines = bridge_step.split("        run: |\n", 1)[1].splitlines()
+        bridge_script = "\n".join(line[10:] for line in bridge_run_lines if not line or line.startswith("          "))
+        bridge_approval = [{
+            "state": "approved", "user": {"login": "ajoe734"},
+            "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+        }]
+
+        def run_bridge(mode: str, run_id: int, *, view_sha: str | None = None, view_seq: list[str] | None = None) -> tuple[subprocess.CompletedProcess[str], str]:
+            with tempfile.TemporaryDirectory(prefix="bridge-f2-") as tmp:
+                tp = Path(tmp)
+                log_path = tp / "gh.log"
+                (tp / "approvals.json").write_text(json.dumps([bridge_approval]), encoding="utf-8")
+                views = view_seq if view_seq is not None else [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{view_sha or self.SHA1}"}}'
+                ]
+                for i, v in enumerate(views):
+                    (tp / f"view_{i}.json").write_text(v, encoding="utf-8")
+                gh_bin = tp / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then\n"
+                    f"  n=$(cat {tp}/app.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/app.n\n"
+                    f"  if [ \"{mode}\" = \"approvals_503_always\" ] || ([ \"{mode}\" = \"approvals_503_once\" ] && [ \"$n\" -eq 0 ]); then\n"
+                    f"    echo 'HTTP 503' >&2; exit 1\n"
+                    f"  fi\n"
+                    f"  if [ \"{mode}\" = \"no_rules\" ]; then echo '[[]]'; exit 0; fi\n"
+                    f"  cat {tp}/approvals.json; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  n=$(cat {tp}/view.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/view.n\n"
+                    f"  f=\"{tp}/view_${{n}}.json\"\n"
+                    f"  if [ ! -f \"$f\" ]; then f=\"{tp}/view_$(( {len(views)} - 1 )).json\"; fi\n"
+                    f"  cat \"$f\"; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  n=$(cat {tp}/gql.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/gql.n\n"
+                    f"  if [ \"{mode}\" = \"graphql_fail_always\" ] || ([ \"{mode}\" = \"graphql_fail_once\" ] && [ \"$n\" -eq 0 ]); then\n"
+                    f"    echo 'HTTP 503' >&2; exit 1\n"
+                    f"  fi\n"
+                    f"  printf '{{\"data\":{{\"convertPullRequestToDraft\":{{\"pullRequest\":{{\"isDraft\":true}}}}}}}}'; exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                proc = subprocess.run(
+                    ["bash", "-e", "-c", bridge_script], capture_output=True, text=True,
+                    env={
+                        **os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GH_TOKEN": "stub",
+                        "PR_NUMBER": str(self.PR), "PR_NODE_ID": "PR_node_7001",
+                        "EXPECTED_HEAD_SHA": self.SHA1, "REPO": self.REPO, "RUN_ID": str(run_id),
+                    },
+                )
+                return proc, (log_path.read_text(encoding="utf-8") if log_path.exists() else "")
+
+        # Transient single failure on approvals read or graphql draft conversion recovers -> full CI once.
+        for mode in ("approvals_503_once", "graphql_fail_once"):
+            with self.subTest(mode=mode):
+                self._reset_harness()
+                h = self.harness
+                old_state = old.default_bus_state()
+                draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+                h.queue_view(self.PR, copy.deepcopy(draft_obs))
+                h.queue_actions_runs(self.SHA1, {"workflow_runs": copy.deepcopy(draft_runs)})
+                with mock.patch.object(old, "run_gh_process", side_effect=h._gh_process):
+                    old.sync_outbound(h.config, old_state, {"tasks": [self._task(status="review")]}, {}, self.REPO)
+                self.assertEqual(len(h.ready_calls), 1)
+                o, r, m = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False,
+                    reviews=[], comments=[], include_waiting_bridge=True,
+                )
+                self.assertEqual((m["ci_run_full_ci"], m["integ_run_full_ci"]), ("false", "false"))
+                ir = r[1]
+                proc, calls = run_bridge(mode, ir["id"])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("bridge_state=approved", proc.stdout)
+                self.assertIn("convertPullRequestToDraft", calls)
+                ir_done = copy.deepcopy(ir)
+                ir_done["status"] = "completed"
+                ir_done["conclusion"] = "success"
+                ir_done["updated_at"] = "2026-12-26T17:18:00Z"
+                h.queue_view(self.PR, {**copy.deepcopy(o), "isDraft": True})
+                h.queue_actions_runs(self.SHA1, {"workflow_runs": [r[0], ir_done]})
+                with mock.patch.object(old, "run_gh_process", side_effect=h._gh_process):
+                    old.sync_outbound(
+                        h.config, old_state,
+                        {"tasks": [self._task(status="integrating", reviewed_sha=self.SHA1)]}, {}, self.REPO,
+                    )
+                self.assertEqual(len(h.ready_calls), 2)
+                full_obs, _, full_meta = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False,
+                    reviews=[], comments=[], workflow_runs=[ir_done],
+                    run_approvals={ir_done["id"]: bridge_approval},
+                    run_id_offset=100, run_created_at="2026-12-26T17:19:00Z",
+                )
+                self.assertEqual((full_meta["ci_run_full_ci"], full_meta["integ_run_full_ci"]), ("true", "true"))
+                self.assertEqual(
+                    {c["name"] for c in full_obs["statusCheckRollup"]},
+                    {"Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"},
+                )
+
+        # Persistent failure fails loudly (exit 1, ::error::), never silent unapproved/success.
+        for mode in ("approvals_503_always", "graphql_fail_always"):
+            with self.subTest(mode=mode):
+                proc, calls = run_bridge(mode, 9302)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stderr)
+                self.assertNotIn("bridge_state=unapproved", proc.stdout)
+                if mode == "approvals_503_always":
+                    self.assertNotIn("convertPullRequestToDraft", calls)
+
+        # Controls: no rules -> no flapping; head advanced (initially or mid-retry) -> never touches SHA2.
+        with self.subTest(control="no_rules_no_flapping"):
+            self._reset_harness()
+            h = self.harness
+            old_state = old.default_bus_state()
+            obs_cur, runs_cur = self._draft_fast_ci(self.SHA1, is_draft=True)
+            is_draft = True
+            for i in range(3):
+                h.queue_view(self.PR, {**copy.deepcopy(obs_cur), "isDraft": is_draft})
+                h.queue_actions_runs(self.SHA1, {"workflow_runs": copy.deepcopy(runs_cur)})
+                with mock.patch.object(old, "run_gh_process", side_effect=h._gh_process):
+                    old.sync_outbound(
+                        h.config, old_state,
+                        {"tasks": [self._task(status="integrating", reviewed_sha=self.SHA1)]}, {}, self.REPO,
+                    )
+                is_draft = False
+                if i == 0:
+                    proc, calls = run_bridge("no_rules", 9302)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("bridge_state=unapproved", proc.stdout)
+                    self.assertNotIn("convertPullRequestToDraft", calls)
+            self.assertEqual(len(h.ready_calls), 1)
+
+        with self.subTest(control="head_moved_initially"):
+            proc, calls = run_bridge("ok", 9302, view_sha=self.SHA2)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("convertPullRequestToDraft", calls)
+
+        with self.subTest(control="head_moved_mid_retry"):
+            proc, calls = run_bridge("graphql_fail_once", 9302, view_seq=[
+                f'{{"state":"OPEN","isDraft":false,"headRefOid":"{self.SHA1}"}}',
+                f'{{"state":"OPEN","isDraft":false,"headRefOid":"{self.SHA2}"}}',
+            ])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(calls.count("convertPullRequestToDraft"), 1, calls)

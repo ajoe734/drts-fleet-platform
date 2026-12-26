@@ -92,6 +92,9 @@ def run_workflow_gate(
     comments: list[dict[str, object]] | None = None,
     workflow_runs: list[dict[str, object]] | None = None,
     run_approvals: dict[int, list[dict[str, object]]] | None = None,
+    run_jobs: dict[int, list[dict[str, object]]] | None = None,
+    run_id: int | None = None,
+    run_created_at: str | None = None,
     github_sha: str | None = None,
     expected_sha: str = "",
     input_ref: str = "dev",
@@ -102,22 +105,79 @@ def run_workflow_gate(
     """Execute the real `ci.yml` or `ci-integ.yml` `id: gate` script with bash -e."""
     if workflow == "ci.yml":
         script = extract_gate_script(CI, "scope")
+        wf_path = ".github/workflows/ci.yml"
     elif workflow == "ci-integ.yml":
         script = extract_gate_script(INTEG, "candidate")
+        wf_path = ".github/workflows/ci-integ.yml"
     else:
         raise ValueError(f"Unknown workflow: {workflow}")
+    runs_list = list(workflow_runs or [])
+    if run_id is not None:
+        effective_run_id = run_id
+    else:
+        in_progress_same_wf = [
+            int(r["id"]) for r in runs_list
+            if isinstance(r, dict)
+            and isinstance(r.get("id"), int)
+            and not isinstance(r.get("id"), bool)
+            and r.get("path") == wf_path
+            and str(r.get("status") or "").lower() != "completed"
+        ]
+        if in_progress_same_wf:
+            effective_run_id = max(in_progress_same_wf)
+        else:
+            all_ids = [
+                int(r["id"]) for r in runs_list
+                if isinstance(r, dict) and isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool)
+            ]
+            effective_run_id = max(all_ids, default=9000) + 100
+    if run_created_at is not None:
+        effective_created_at = run_created_at
+    else:
+        timestamps = [
+            str(r[k]) for r in runs_list
+            if isinstance(r, dict)
+            for k in ("created_at", "updated_at")
+            if isinstance(r.get(k), str) and r.get(k)
+        ]
+        if timestamps:
+            from datetime import datetime, timedelta
+            parsed = []
+            for ts in timestamps:
+                norm = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+                try:
+                    dt = datetime.fromisoformat(norm)
+                except ValueError:
+                    continue
+                if dt.tzinfo is not None:
+                    parsed.append(dt)
+            if parsed:
+                effective_created_at = (max(parsed) + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+            else:
+                effective_created_at = "2026-12-26T17:19:00Z"
+        else:
+            effective_created_at = "2026-12-26T17:19:00Z"
     with tempfile.TemporaryDirectory(prefix="workflow-gate-") as tmp:
         output_path = Path(tmp) / "github-output"
         reviews_path = Path(tmp) / "reviews.json"
         comments_path = Path(tmp) / "comments.json"
         runs_path = Path(tmp) / "runs.json"
+        current_run_path = Path(tmp) / "current_run.json"
         approvals_dir = Path(tmp) / "approvals"
+        jobs_dir = Path(tmp) / "jobs"
         approvals_dir.mkdir()
+        jobs_dir.mkdir()
         reviews_path.write_text(json.dumps([reviews or []]), encoding="utf-8")
         comments_path.write_text(json.dumps([comments or []]), encoding="utf-8")
-        runs_path.write_text(json.dumps([{"workflow_runs": workflow_runs or []}]), encoding="utf-8")
+        runs_path.write_text(json.dumps([{"workflow_runs": runs_list}]), encoding="utf-8")
+        current_run_path.write_text(
+            json.dumps({"id": effective_run_id, "created_at": effective_created_at, "path": wf_path}),
+            encoding="utf-8",
+        )
         for rid, items in (run_approvals or {}).items():
             (approvals_dir / f"{rid}.json").write_text(json.dumps([items]), encoding="utf-8")
+        for rid, items in (run_jobs or {}).items():
+            (jobs_dir / f"{rid}.json").write_text(json.dumps([{"jobs": items}]), encoding="utf-8")
         gh_bin = Path(tmp) / "gh"
         if gh_fail:
             gh_script = "#!/usr/bin/env bash\necho 'gh error' >&2\nexit 1\n"
@@ -137,6 +197,11 @@ def run_workflow_gate(
                 "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/approvals.*#\\1#')\n"
                 f"      if [ -f {approvals_dir}/$rid.json ]; then cat {approvals_dir}/$rid.json; else echo '[[]]'; fi\n"
                 "      ;;\n"
+                "    */actions/runs/*/jobs*)\n"
+                "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                f"      if [ -f {jobs_dir}/$rid.json ]; then cat {jobs_dir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi\n"
+                "      ;;\n"
+                f"    */actions/runs/[0-9]*) cat {current_run_path} ;;\n"
                 "    *) echo '[]' ;;\n"
                 "  esac\n"
                 "  exit 0\n"
@@ -157,6 +222,7 @@ def run_workflow_gate(
             "PR_HEAD_SHA": head_sha,
             "PR_HEAD_REPO": head_repo,
             "REPO": repo,
+            "RUN_ID": str(effective_run_id),
             "GITHUB_SHA": github_sha if github_sha is not None else head_sha,
             "EXPECTED_SHA": expected_sha,
             "INPUT_REF": input_ref,
@@ -481,11 +547,23 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             "id": 12, "author_association": "NONE",
             "body": f"<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->",
         }]
-        def make_integ_run(rid: int = 8101, *, pr: int = 4799, sha: str = sha1, path: str = ".github/workflows/ci-integ.yml", name: str = "CI (integration trunk)") -> dict[str, object]:
+        def make_integ_run(
+            rid: int = 8101,
+            *,
+            pr: int = 4799,
+            sha: str = sha1,
+            path: str = ".github/workflows/ci-integ.yml",
+            name: str = "CI (integration trunk)",
+            status: str = "completed",
+            conclusion: str | None = "success",
+            created_at: str | None = "2026-12-26T17:15:00Z",
+            updated_at: str | None = "2026-12-26T17:18:00Z",
+        ) -> dict[str, object]:
             return {
                 "id": rid, "name": name, "path": path, "event": "pull_request",
                 "head_sha": sha, "pull_requests": [{"number": pr}],
-                "status": "waiting", "conclusion": None,
+                "status": status, "conclusion": conclusion,
+                "created_at": created_at, "updated_at": updated_at,
             }
 
         def make_approval(*, state: str = "approved", env_name: str = "ui-e2e-after-approval", login: str = "ajoe734") -> dict[str, object]:
@@ -494,33 +572,56 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 "environments": [{"name": env_name}],
             }
 
+        scope_block = job_block(CI, "scope")
+        self.assertLess(
+            scope_block.index("      - id: gate\n"),
+            scope_block.index("      - uses: actions/checkout@v4"),
+            "ci.yml scope must evaluate id: gate before checkout and unit tests",
+        )
+
+        cancelled_bridge_jobs = {
+            8101: [{
+                "name": "Await local approval (transition bridge)",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-26T17:16:00Z",
+            }],
+        }
         cases = (
-            ("no_approval", sha1, "org/repo", [], [], None, None, False, None, 0, "false", "false"),
-            ("approved_same_sha", sha1, "org/repo", approved_sha1, [], None, None, False, None, 0, "true", "true"),
-            ("approved_sha1_head_sha2_race", sha2, "org/repo", approved_sha1, [], None, None, False, None, 0, "false", "false"),
-            ("changes_requested_supersedes", sha1, "org/repo", approved_then_changes, [], None, None, False, None, 0, "false", "false"),
-            ("untrusted_review", sha1, "org/repo", untrusted_review, [], None, None, False, None, 0, "false", "false"),
-            ("trusted_attest_same_sha", sha1, "org/repo", [], trusted_attest_sha1, None, None, False, None, 0, "true", "true"),
-            ("attest_sha1_head_sha2_race", sha2, "org/repo", [], trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
-            ("attest_revoked", sha1, "org/repo", [], revoked_attest_sha1, None, None, False, None, 0, "false", "false"),
-            ("attest_fork_rejected", sha1, "fork/repo", [], trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
-            ("attest_untrusted_author", sha1, "org/repo", [], untrusted_attest_sha1, None, None, False, None, 0, "false", "false"),
-            ("attest_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, trusted_attest_sha1, None, None, False, None, 0, "false", "false"),
-            ("bridge_approved_same_sha", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "true", "true"),
-            ("bridge_wrong_pr", sha1, "org/repo", [], [], [make_integ_run(pr=9999)], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_sha1_head_sha2_race", sha2, "org/repo", [], [], [make_integ_run(sha=sha1)], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_wrong_workflow", sha1, "org/repo", [], [], [make_integ_run(path=".github/workflows/other.yml", name="Other")], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_wrong_environment", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(env_name="other-env")]}, False, None, 0, "false", "false"),
-            ("bridge_rejected", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(state="rejected")]}, False, None, 0, "false", "false"),
-            ("bridge_fork_rejected", sha1, "fork/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, [], [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_blocked_by_revoked_attest", sha1, "org/repo", [], revoked_attest_sha1, [make_integ_run()], {8101: [make_approval()]}, False, None, 0, "false", "false"),
-            ("bridge_empty_approvals_unapproved", sha1, "org/repo", [], [], [make_integ_run()], {8101: []}, False, None, 0, "false", "false"),
-            ("gh_api_failure_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, True, None, 1, None, None),
-            ("malformed_json_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, False, "{not-json", 1, None, None),
+            ("no_approval", sha1, "org/repo", [], [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("approved_same_sha", sha1, "org/repo", approved_sha1, [], None, None, None, None, None, False, None, 0, "true", "true"),
+            ("approved_sha1_head_sha2_race", sha2, "org/repo", approved_sha1, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("changes_requested_supersedes", sha1, "org/repo", approved_then_changes, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("untrusted_review", sha1, "org/repo", untrusted_review, [], None, None, None, None, None, False, None, 0, "false", "false"),
+            ("trusted_attest_same_sha", sha1, "org/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "true", "true"),
+            ("attest_sha1_head_sha2_race", sha2, "org/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_revoked", sha1, "org/repo", [], revoked_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_fork_rejected", sha1, "fork/repo", [], trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_untrusted_author", sha1, "org/repo", [], untrusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("attest_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, trusted_attest_sha1, None, None, None, None, None, False, None, 0, "false", "false"),
+            ("bridge_approved_same_sha", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_still_waiting", sha1, "org/repo", [], [], [make_integ_run(status="waiting", conclusion=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_still_in_progress", sha1, "org/repo", [], [], [make_integ_run(status="in_progress", conclusion=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_failed", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="failure")], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_same_ready_newer_or_equal_id", sha1, "org/repo", [], [], [make_integ_run(rid=9500)], {9500: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_same_ready_completed_after_current_created", sha1, "org/repo", [], [], [make_integ_run(rid=9300, updated_at="2026-12-26T17:18:00Z")], {9300: [make_approval()]}, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("bridge_cancelled_after_bridge_started_before_current", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, cancelled_bridge_jobs, 9301, "2026-12-26T17:19:00Z", False, None, 0, "true", "true"),
+            ("bridge_cancelled_without_bridge_job_start", sha1, "org/repo", [], [], [make_integ_run(status="completed", conclusion="cancelled")], {8101: [make_approval()]}, {8101: []}, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_missing_timestamps", sha1, "org/repo", [], [], [make_integ_run(updated_at=None)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_pr", sha1, "org/repo", [], [], [make_integ_run(pr=9999)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_sha1_head_sha2_race", sha2, "org/repo", [], [], [make_integ_run(sha=sha1)], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_workflow", sha1, "org/repo", [], [], [make_integ_run(path=".github/workflows/other.yml", name="Other")], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_wrong_environment", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(env_name="other-env")]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_rejected", sha1, "org/repo", [], [], [make_integ_run()], {8101: [make_approval(state="rejected")]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_fork_rejected", sha1, "fork/repo", [], [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_blocked_by_revoked_attest", sha1, "org/repo", [], revoked_attest_sha1, [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("bridge_empty_approvals_unapproved", sha1, "org/repo", [], [], [make_integ_run()], {8101: []}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("gh_api_failure_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, True, None, 1, None, None),
+            ("malformed_json_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, False, "{not-json", 1, None, None),
         )
         for workflow in ("ci.yml", "ci-integ.yml"):
-            for label, head_sha, head_repo, reviews, comments, wf_runs, approvals, gh_fail, raw, expect_rc, exp_full, exp_auth in cases:
+            for label, head_sha, head_repo, reviews, comments, wf_runs, approvals, r_jobs, r_id, r_created, gh_fail, raw, expect_rc, exp_full, exp_auth in cases:
                 with self.subTest(workflow=workflow, case=label):
                     out = run_workflow_gate(
                         workflow,
@@ -536,6 +637,9 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                         comments=comments,
                         workflow_runs=wf_runs,
                         run_approvals=approvals,
+                        run_jobs=r_jobs,
+                        run_id=r_id,
+                        run_created_at=r_created,
                         gh_fail=gh_fail,
                         gh_raw_output=raw,
                         expect_rc=expect_rc,
@@ -1046,6 +1150,176 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertIn(expect_msg, result.stdout)
                 calls = log_path.read_text(encoding="utf-8")
                 self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+                if label == "bridge_unapproved":
+                    self.assertEqual(calls.count("/approvals"), 1, calls)
+
+        # Retry, verification, and fail-loud behavior for approval-bridge transient/persistent failures.
+        recovery_cases = (
+            # (label, approvals_mode, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_gql_calls)
+            (
+                "approvals_503_once_then_approved",
+                "fail_once",
+                [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}'],
+                [('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}')],
+                0, "bridge_state=approved", "", 1,
+            ),
+            (
+                "approvals_503_persistent_fails_loud",
+                "fail_always",
+                [f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}'],
+                [('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}')],
+                1, "", "::error::", 0,
+            ),
+            (
+                "graphql_fail_once_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('1', 'HTTP 503'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_is_draft_false_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_errors_then_succeeds",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"errors":[{"message":"transient"}]}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}'),
+                ],
+                0, "Converted ready dev PR #4799 back to draft", "", 2,
+            ),
+            (
+                "graphql_fail_then_server_already_draft",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":true,"headRefOid":"{head_sha}"}}',
+                ],
+                [('1', 'timeout')],
+                0, "verified on retry attempt 2", "", 1,
+            ),
+            (
+                "graphql_fail_then_head_moved",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}',
+                ],
+                [('1', 'timeout')],
+                0, "Skipping draft conversion retry", "", 1,
+            ),
+            (
+                "graphql_fail_persistent_fails_loud",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [('1', 'HTTP 503'), ('1', 'HTTP 503'), ('1', 'HTTP 503')],
+                1, "", "::error::Failed to convert approved ready dev PR #4799", 3,
+            ),
+            (
+                "graphql_is_draft_false_persistent_fails_loud",
+                "ok",
+                [
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                    f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}',
+                ],
+                [
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                    ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}'),
+                ],
+                1, "", "did not confirm isDraft=true", 3,
+            ),
+        )
+        for label, app_mode, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_gql_calls in recovery_cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="bridge-retry-") as tmp:
+                tmp_path = Path(tmp)
+                log_path = tmp_path / "gh.log"
+                app_count_path = tmp_path / "app.count"
+                view_count_path = tmp_path / "view.count"
+                gql_count_path = tmp_path / "gql.count"
+                (tmp_path / "approvals.json").write_text(approved_json, encoding="utf-8")
+                for i, payload in enumerate(view_seq):
+                    (tmp_path / f"view_{i}.json").write_text(payload, encoding="utf-8")
+                for i, (rc, payload) in enumerate(gql_seq):
+                    (tmp_path / f"gql_{i}.rc").write_text(rc, encoding="utf-8")
+                    (tmp_path / f"gql_{i}.out").write_text(payload, encoding="utf-8")
+                gh_bin = tmp_path / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */approvals ]]; then\n"
+                    f"  n=$(cat {app_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {app_count_path}\n"
+                    f"  if [ \"{app_mode}\" = \"fail_always\" ] || ([ \"{app_mode}\" = \"fail_once\" ] && [ \"$n\" -eq 0 ]); then\n"
+                    f"    echo 'HTTP 503' >&2; exit 1\n"
+                    f"  fi\n"
+                    f"  cat {tmp_path}/approvals.json; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  n=$(cat {view_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {view_count_path}\n"
+                    f"  f=\"{tmp_path}/view_${{n}}.json\"\n"
+                    f"  if [ ! -f \"$f\" ]; then f=\"{tmp_path}/view_$(( {len(view_seq)} - 1 )).json\"; fi\n"
+                    f"  cat \"$f\"; exit 0\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  n=$(cat {gql_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {gql_count_path}\n"
+                    f"  rc=$(cat \"{tmp_path}/gql_${{n}}.rc\")\n"
+                    f"  if [ \"$rc\" != \"0\" ]; then cat \"{tmp_path}/gql_${{n}}.out\" >&2; exit \"$rc\"; fi\n"
+                    f"  cat \"{tmp_path}/gql_${{n}}.out\"; exit 0\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                    "RUN_ID": "8101",
+                }
+                result = subprocess.run(["bash", "-e", "-c", bridge_script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
+                if expect_out:
+                    self.assertIn(expect_out, result.stdout)
+                if expect_err:
+                    self.assertIn(expect_err, result.stderr)
+                    self.assertNotIn("bridge_state=unapproved", result.stdout)
+                calls = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+                self.assertEqual(calls.count("convertPullRequestToDraft"), expect_gql_calls, calls)
 
 
 class ParallelImageBuildTests(unittest.TestCase):
