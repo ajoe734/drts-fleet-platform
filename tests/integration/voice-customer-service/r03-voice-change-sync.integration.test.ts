@@ -7,7 +7,8 @@
  *     exists. The commit repeats the check.
  *   - A confirmed change writes the order, its active assignment and its
  *     driver task together, or none of them.
- *   - Phone reservations carry the 30-minute change and cancel deadlines.
+ *   - Phone reservations carry no change or cancel deadline, so the caller can
+ *     cancel shortly before pickup until the driver departs.
  *
  * The database uses the official migrations. External boundaries are the ones
  * listed in r03-voice-scheduled-hold.integration.test.ts: supply lookup,
@@ -76,8 +77,8 @@ const scheduledAt = (pickupAt: string): Timing => ({
   pickup_at: pickupAt,
   time_zone: "Asia/Taipei",
 });
-const cutoff = (pickupAt: string) =>
-  new Date(Date.parse(pickupAt) - 30 * MINUTE).toISOString();
+/** Whether a phone order closes before pickup is an open operating decision. */
+const NO_DEADLINES = { modifiableUntil: null, cancelableUntil: null };
 
 describe.skipIf(!connectionString)(
   "VOICE-CHANGE-SYNC-AND-EARLY-TIME-CHECK-20261225: phone booking time changes on PostgreSQL",
@@ -443,6 +444,19 @@ describe.skipIf(!connectionString)(
       return { session, orderId, ...(await assignTaxi(orderId)) };
     }
 
+    type DispatchedTrip = Awaited<ReturnType<typeof dispatchedReservation>>;
+
+    async function acceptTask(trip: DispatchedTrip) {
+      const service = await makeDispatchInstance(trip.orderId);
+      try {
+        await service.acceptDriverTask(trip.taskId, {
+          acceptedAt: new Date().toISOString(),
+        });
+      } finally {
+        await service.onModuleDestroy();
+      }
+    }
+
     const prepareChange = (
       session: SeededSession,
       orderId: string,
@@ -702,8 +716,7 @@ describe.skipIf(!connectionString)(
         );
         expect(order).toMatchObject({
           status: "assigned",
-          modifiableUntil: cutoff(pickupAt),
-          cancelableUntil: cutoff(pickupAt),
+          ...NO_DEADLINES,
         });
       }
       // Nothing but the booking conditions moved on the offer.
@@ -836,7 +849,7 @@ describe.skipIf(!connectionString)(
       expect(await expectSynced(orderId, assignmentId, pickupAt)).toMatchObject(
         {
           status: "assigned",
-          cancelableUntil: cutoff(pickupAt),
+          ...NO_DEADLINES,
         },
       );
     });
@@ -868,14 +881,7 @@ describe.skipIf(!connectionString)(
         (await changeTime(trip.session, trip.orderId, scheduledAt(first)))
           .outcome,
       ).toBe("ok");
-      const accepting = await makeDispatchInstance(trip.orderId);
-      try {
-        await accepting.acceptDriverTask(trip.taskId, {
-          acceptedAt: new Date().toISOString(),
-        });
-      } finally {
-        await accepting.onModuleDestroy();
-      }
+      await acceptTask(trip);
       expect(
         await expectSynced(trip.orderId, trip.assignmentId, first),
       ).toMatchObject({ status: "driver_accepted" });
@@ -973,76 +979,45 @@ describe.skipIf(!connectionString)(
       expect(await readAll(trip.orderId, trip.assignmentId)).toEqual(before);
     });
 
-    it("writes 30-minute deadlines for reservations only, and keeps them on other edits", async () => {
-      const session = await h.seedSession();
-      const orderId = await createOrder(session, { mode: "on_demand" });
-      const none = { modifiableUntil: null, cancelableUntil: null };
-      expect(await readOrder(orderId)).toMatchObject(none);
+    it.each<[string, (pickupAt: string) => Promise<DispatchedTrip>]>([
+      ["booked", async () => dispatchedReservation(10 * MINUTE)],
+      [
+        "moved there and accepted by the driver",
+        async (pickupAt) => {
+          const trip = await dispatchedReservation();
+          const changed = await changeTime(
+            trip.session,
+            trip.orderId,
+            scheduledAt(pickupAt),
+          );
+          expect(changed.outcome, changed.error_message).toBe("ok");
+          await acceptTask(trip);
+          return trip;
+        },
+      ],
+    ])(
+      "cancels by voice ten minutes before pickup: %s",
+      async (_label, makeTrip) => {
+        const trip = await makeTrip(pickupIn(10 * MINUTE));
+        const order = await readOrder(trip.orderId);
+        expect(order).toMatchObject(NO_DEADLINES);
+        const minutesLeft =
+          (Date.parse(order.reservationWindowStart!) - Date.now()) / MINUTE;
+        expect(minutesLeft).toBeGreaterThan(5);
+        expect(minutesLeft).toBeLessThanOrEqual(10);
 
-      const pickupAt = pickupIn(3 * HOUR);
-      expect(
-        (await changeTime(session, orderId, scheduledAt(pickupAt))).outcome,
-      ).toBe("ok");
-      const deadlines = {
-        modifiableUntil: cutoff(pickupAt),
-        cancelableUntil: cutoff(pickupAt),
-      };
-      expect(await readOrder(orderId)).toMatchObject(deadlines);
-
-      const note = await prepareChange(session, orderId, {
-        passenger_instructions: "請在東門等",
-      });
-      expect(note.outcome, note.error_message).toBe("ok");
-      expect(
-        (await confirmProposal(session, requiredRef(note.data.proposal_ref)))
-          .confirmed.outcome,
-      ).toBe("ok");
-      expect(await readOrder(orderId)).toMatchObject({
-        notes: "請在東門等",
-        ...deadlines,
-      });
-
-      expect(
-        (await changeTime(session, orderId, { mode: "on_demand" })).outcome,
-      ).toBe("ok");
-      expect(await readOrder(orderId)).toMatchObject(none);
-
-      const created = await createOrder(
-        await h.seedSession(),
-        scheduledAt(pickupAt),
-      );
-      expect(await readOrder(created)).toMatchObject(deadlines);
-    });
-
-    it("cancels before the deadline and asks for an agent after it", async () => {
-      const early = await dispatchedReservation();
-      const cancelled = await cancelByVoice(early.session, early.orderId);
-      expect(cancelled.outcome, cancelled.error_message).toBe("ok");
-      expect((await readOrder(early.orderId)).status).toBe("cancelled");
-
-      // The deadline passes between the preview and the caller's answer.
-      vi.useFakeTimers({ toFake: ["Date"] });
-      const late = await dispatchedReservation(31 * MINUTE);
-      const preview = await call(late.session, {
-        name: "prepare_booking_cancellation",
-        args: { booking_ref: late.orderId },
-      });
-      expect(preview.outcome, preview.error_message).toBe("ok");
-      vi.setSystemTime(Date.now() + MINUTE + 10_000);
-      const before = await readAll(late.orderId, late.assignmentId);
-      const { confirmed } = await confirmProposal(
-        late.session,
-        requiredRef(preview.data.proposal_ref),
-      );
-      expect(confirmed.outcome).toBe("rejected");
-      expect(confirmed.error_message).toContain("須由客服協調");
-      const refused = await call(late.session, {
-        name: "prepare_booking_cancellation",
-        args: { booking_ref: late.orderId },
-      });
-      expect(refused.outcome).toBe("rejected");
-      expect(refused.error_message).toContain("須由客服協調");
-      expect(await readAll(late.orderId, late.assignmentId)).toEqual(before);
-    });
+        const cancelled = await cancelByVoice(trip.session, trip.orderId);
+        expect(cancelled.outcome, cancelled.error_message).toBe("ok");
+        expect(await readOrder(trip.orderId)).toMatchObject({
+          status: "cancelled",
+          reservationHoldStatus: "released",
+        });
+        expect(await readDispatch(trip.assignmentId)).toMatchObject({
+          assignment: { status: "cancelled" },
+          task: { status: "cancelled" },
+          reservations: bothReservations("released"),
+        });
+      },
+    );
   },
 );

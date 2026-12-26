@@ -1,29 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  resolveTaxiReservationDeadlines,
-  TAXI_RESERVATION_CUTOFF_MINUTES,
-} from "../../../apps/api/src/modules/owned-mobility/voice-order-preparation";
 import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.repository";
-
-describe("taxi reservation deadlines", () => {
-  it("closes changes and cancellation 30 minutes before pickup", () => {
-    expect(TAXI_RESERVATION_CUTOFF_MINUTES).toBe(30);
-    expect(
-      resolveTaxiReservationDeadlines("2026-12-27T09:30:00+08:00"),
-    ).toEqual({
-      modifiableUntil: "2026-12-27T01:00:00.000Z",
-      cancelableUntil: "2026-12-27T01:00:00.000Z",
-    });
-  });
-
-  it("has no deadline without a scheduled pickup time", () => {
-    for (const value of [null, undefined, "", "not a time"])
-      expect(resolveTaxiReservationDeadlines(value)).toEqual({
-        modifiableUntil: null,
-        cancelableUntil: null,
-      });
-  });
-});
 
 describe("updateActiveDispatchBooking", () => {
   const link = { assignmentId: "a-1", taskId: "t-1", orderId: "o-1" };

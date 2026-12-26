@@ -79,7 +79,6 @@ import {
 } from "../geo/voice-location.service";
 import {
   newVoiceOrderDefaults,
-  resolveTaxiReservationDeadlines,
   resolveVoiceReservationHold,
 } from "../owned-mobility/voice-order-preparation";
 import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
@@ -6555,7 +6554,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
         ...newVoiceOrderDefaults(),
         ...reservationHold,
-        ...resolveTaxiReservationDeadlines(reservationWindowStart),
         ...confirmationMetadata,
         orderId,
         orderNo: `VOICE-${orderId}`,
@@ -7102,11 +7100,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
               reservationWindowStart: nextReservationWindowStart,
               reservationWindowEnd: nextReservationWindowEnd,
               ...reservationHold,
-              // An edit that leaves the time alone keeps the deadlines the
-              // order already has; other products set theirs differently.
-              ...(changedTimingInput
-                ? resolveTaxiReservationDeadlines(nextReservationWindowStart)
-                : {}),
               ...(typeof changes.passenger_instructions === "string"
                 ? { notes: changes.passenger_instructions }
                 : {}),

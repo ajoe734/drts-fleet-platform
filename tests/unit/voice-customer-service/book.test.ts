@@ -872,10 +872,9 @@ describe("VCS-BOOK-001: VoiceDomainToolPorts create_booking confirms through the
     }
 
     const immediate = await bookOneLeg("exec-create-1", { mode: "on_demand" });
-    const pickupMs = Date.now() + 3_600_000;
     const scheduled = await bookOneLeg("exec-create-2", {
       mode: "scheduled",
-      pickup_at: new Date(pickupMs).toISOString(),
+      pickup_at: new Date(Date.now() + 3_600_000).toISOString(),
       time_zone: "Asia/Taipei",
     });
 
@@ -892,11 +891,6 @@ describe("VCS-BOOK-001: VoiceDomainToolPorts create_booking confirms through the
     expect(immediateOrder.serviceBucket).toBe("standard_taxi");
     expect(scheduledOrder.dispatchSemantics).toBe("reservation");
     expect(scheduledOrder.timingMode).toBe("scheduled");
-    expect(immediateOrder.modifiableUntil).toBeNull();
-    expect(immediateOrder.cancelableUntil).toBeNull();
-    const deadline = new Date(pickupMs - 30 * 60_000).toISOString();
-    expect(scheduledOrder.modifiableUntil).toBe(deadline);
-    expect(scheduledOrder.cancelableUntil).toBe(deadline);
   });
 
   it("treats a retried confirm (after a timeout / VOICE_ORDER_DUPLICATE_LINK) as idempotent instead of creating a second order", async () => {
