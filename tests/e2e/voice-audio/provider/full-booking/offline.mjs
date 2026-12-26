@@ -42,15 +42,31 @@ import {
 } from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
+  B02_PICKUP_TIME,
+  B03_PICKUP_TIME,
+  DEV4_CASES,
+  DEV4_FINAL_SPEND_MICROS,
+  DEV4_TASK_MAX_BUDGET_USD,
+  MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
+  SCHEDULED_DISPATCH_EXPECTATIONS,
+  TASK_MAX_BUDGET_USD,
   profile,
   phrases,
+  assertTaipeiMidnightMargin,
   authorizeBudget,
   callCost,
   callLimitMicros,
   callerVoices,
   cases,
+  dev5Branches,
+  evaluateCancelFeeAnswer,
+  formatOtpSpeech,
+  matchesTaipeiSlot,
+  msUntilTaipeiMidnight,
   nextTurn,
   answerQuestion,
+  scheduledDispatchExpectation,
+  tomorrowTaipeiSlot,
   usageSample,
   maxCallMs,
   maxTurns,
@@ -62,15 +78,28 @@ import {
   unmeteredConsentMicros,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
-import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
+import {
+  DEV4_ARCHIVED_LAST_RUN,
+  DEV4_ARCHIVED_SPEND_MICROS,
+  checkHistory,
+  dev4ArchivedRuns,
+  dev5Authorized,
+  priorSpend as priceHistory,
+} from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
+import { speech as walkthroughSpeech } from "./walkthrough/shared.mjs";
 import {
   README_PATH,
   needsIsolatedCall,
   checkChangeScope,
 } from "./change-scope.mjs";
 import { geocode } from "./maps.mjs";
-import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import {
+  capture,
+  readbackSpeech,
+  SYNTHETIC_CALLER_NUMBER,
+  SYNTHETIC_REVIEW_CALLER_NUMBER,
+} from "./media.mjs";
 import {
   encodeWavPcm16,
   ulawToPcm16Le,
@@ -80,15 +109,35 @@ import composition from "../../../../../apps/voice-media-worker/src/server/provi
 import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
 import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
-import { checkClips, intelligible, startListening } from "./caller.mjs";
+import {
+  checkClips,
+  intelligible,
+  spokenReviewPhone,
+  startListening,
+  synthesizeOtpClip,
+} from "./caller.mjs";
 import {
   answerWaitMs,
+  classifyPreConfirmationDrift,
   converse,
   verdict,
   until,
   stallCode,
 } from "./conversation.mjs";
 import db from "./database.ts";
+import serviceAreaModule from "../../../../../apps/api/src/modules/service-area/service-area.service.ts";
+import registryModule from "../../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service.ts";
+import auditModule from "../../../../../apps/api/src/modules/audit-notification/audit-notification.service.ts";
+import driverProfileModule from "../../../../../apps/api/src/modules/driver-profile/driver-profile.service.ts";
+import opsEventsModule from "../../../../../apps/api/src/common/ops-dispatch-events.service.ts";
+import rebookCapacityModule from "../../../../../apps/api/src/modules/voice-booking/voice-rebook-capacity.ts";
+import serviceProductModule from "../../../../../apps/api/src/modules/service-product/service-product.service.ts";
+import vehicleEligibilityModule from "../../../../../apps/api/src/modules/vehicle-eligibility/vehicle-eligibility.service.ts";
+import voiceDraftModule from "../../../../../apps/api/src/modules/voice-booking/voice-booking-draft.service.ts";
+import voicePortsModule from "../../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts";
+import voiceHandoffPortsModule from "../../../../../apps/api/src/modules/voice-booking/voice-handoff-tool-ports.ts";
+import voiceContactModule from "../../../../../apps/api/src/modules/voice-booking/voice-contact.service.ts";
+import canonicalJsonModule from "../../../../../apps/api/src/common/idempotency/canonical-json.ts";
 import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import geo from "../../../../../apps/api/src/modules/geo/google-geo.provider.ts";
@@ -117,7 +166,7 @@ import {
 } from "./runtime.mjs";
 
 // The gate reads receipt bytes. Synthetic histories below build objects.
-const priorSpend = (env, runs, receiptFor, jobsFor) =>
+const priorSpend = (env, runs, receiptFor, jobsFor, options) =>
   priceHistory(
     env,
     runs,
@@ -126,6 +175,8 @@ const priorSpend = (env, runs, receiptFor, jobsFor) =>
       return receipt == null ? null : JSON.stringify(receipt);
     },
     jobsFor,
+    undefined,
+    options,
   );
 
 const apiArgs = {
@@ -745,33 +796,59 @@ test("both Vertex sockets share the call stop and leave room for delayed usage",
   assert.equal(callLimitMicros - stopMicros, 150_000);
 });
 
-test("both calls fit the authorized duration and existing budget gate", () => {
-  assert.equal(maxCallMs, 235_000);
-  assert.ok(maxCallMs < 4 * 60_000);
-  assert.deepEqual(cases, ["B01", "B01-reject"]);
-  assert.equal(authorizeBudget(19, 1, 2_510_598), 2_510_598);
-  assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
+test("all DEV-5 calls fit the authorized duration and existing budget gate", () => {
+  assert.equal(maxCallMs, 355_000);
+  assert.ok(maxCallMs < 6 * 60_000);
+  assert.deepEqual(cases, ["B02", "B03", "C01-B04"]);
+  assert.equal(TASK_MAX_BUDGET_USD, 5.0);
+  assert.equal(authorizeBudget(35, 1, 0), 0);
+  assert.equal(authorizeBudget(35, 1, 2_250_000), 2_250_000);
+  assert.throws(() => authorizeBudget(35, 2, 0), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(35, 1, 2_250_001), /budget_exhausted/);
+  assert.equal(
+    authorizeBudget(19, 1, 2_510_598, {
+      maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+      callCount: DEV4_CASES.length,
+    }),
+    2_510_598,
+  );
+  assert.throws(
+    () =>
+      authorizeBudget(19, 2, 2_510_598, {
+        maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+        callCount: DEV4_CASES.length,
+      }),
+    /budget_exhausted/,
+  );
 });
 
-test("the US$8 task cap admits both calls of run 33 at the verified cumulative spend and rejects beyond it", () => {
+test("the US$8 DEV-4 archived cap admits both calls of run 33 at the verified cumulative spend and rejects beyond it", () => {
   // 4,462,085 through run 31 plus 31,080 for run 32. Both pending calls
   // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
-  assert.equal(authorizeBudget(33, 1, 4_493_165), 4_493_165);
-  assert.throws(() => authorizeBudget(33, 2, 4_493_165), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(33, 1, 6_000_001), /budget_exhausted/);
+  const dev4Opts = {
+    maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+    callCount: DEV4_CASES.length,
+  };
+  assert.equal(authorizeBudget(33, 1, 4_493_165, dev4Opts), 4_493_165);
+  assert.throws(() => authorizeBudget(33, 2, 4_493_165, dev4Opts), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(33, 1, 6_000_001, dev4Opts), /budget_exhausted/);
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
-  assert.equal(authorizeBudget("4", "1", "0"), 0);
-  // US$8 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
+  const dev4Opts = {
+    maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+    callCount: DEV4_CASES.length,
+  };
+  assert.equal(authorizeBudget("4", "1", "0", dev4Opts), 0);
+  // US$8 DEV-4 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
   // callLimitMicros=750_000 reserve 1_500_000, so the boundary prior is
-  // 6_000_000 (unchanged formula, raised cap per TASK_MAX_BUDGET_USD).
-  assert.equal(authorizeBudget("5", "1", "6000000"), 6000000);
+  // 6_000_000 (unchanged formula, DEV-4 cap preserved untouched).
+  assert.equal(authorizeBudget("5", "1", "6000000", dev4Opts), 6000000);
   for (const n of [0, -1, NaN, undefined, "01"])
-    assert.throws(() => authorizeBudget(n, "1", 0));
+    assert.throws(() => authorizeBudget(n, "1", 0, dev4Opts));
   for (const cost of [6000001, 7000000, -1, "", undefined, "0.1"])
-    assert.throws(() => authorizeBudget(4, 1, cost));
-  assert.throws(() => authorizeBudget(1, 2, 0));
+    assert.throws(() => authorizeBudget(4, 1, cost, dev4Opts));
+  assert.throws(() => authorizeBudget(1, 2, 0, dev4Opts));
   assert.equal(
     usageSample({
       promptTokenCount: 100,
@@ -1115,7 +1192,7 @@ test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-
       run_id: String(run.databaseId),
       candidate_sha: run.headSha,
       stage: "finished",
-      calls: cases.map((scenario, i) => ({
+      calls: DEV4_CASES.map((scenario, i) => ({
         ...profile,
         scenario,
         candidate_sha: run.headSha,
@@ -1439,7 +1516,7 @@ test("a receipt stuck at synthesis or caller_check before any call counts as zer
   };
   const billedCall = {
     ...profile,
-    scenario: cases[0],
+    scenario: DEV4_CASES[0],
     candidate_sha: paid.headSha,
     geo_micros: 55,
     connections: 1,
@@ -1452,7 +1529,7 @@ test("a receipt stuck at synthesis or caller_check before any call counts as zer
   };
   const freeCall = {
     ...profile,
-    scenario: cases[1],
+    scenario: DEV4_CASES[1],
     candidate_sha: paid.headSha,
     geo_micros: 0,
     connections: 0,
@@ -5664,4 +5741,1854 @@ test("each summary synthesis leaves its lengths and a fixed result, and one over
     code: "VOICE_CONFIRMATION_TTS_AUDIO_TOO_LONG",
   });
   assert.equal(composition.normalizeWavToAsterisk8k(wav(30)).length, 480_044);
+});
+
+// ---- DEV-5 offline expansion tests ----
+
+test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV-4's US$4.690760 archive untouched", () => {
+  assert.equal(DEV4_ARCHIVED_LAST_RUN, 34);
+  assert.equal(DEV4_ARCHIVED_SPEND_MICROS, 4_690_760);
+  assert.equal(DEV4_FINAL_SPEND_MICROS, 4_690_760);
+  const archivedSum = dev4ArchivedRuns.reduce(
+    (sum, r) => sum + (r.micros ?? 0),
+    0,
+  );
+  assert.equal(archivedSum, 4_690_760);
+
+  const archiveEntries = dev4ArchivedRuns.map((pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: `${pin.owner}/voice-e2e-live-provider-001-dev-4`,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  }));
+
+  const env35 = {
+    GITHUB_RUN_NUMBER: "35",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
+  };
+  assert.equal(
+    priorSpend(env35, archiveEntries, () => null, () => null),
+    0,
+  );
+  // Altered DEV-4 archive entry fails closed.
+  const tamperedArchive = archiveEntries.map((r) =>
+    r.number === 33 ? { ...r, databaseId: 999 } : r,
+  );
+  assert.throws(
+    () => priorSpend(env35, tamperedArchive, () => null, () => null),
+    /budget_history_invalid/,
+  );
+  // Run number <= 34 fails closed for DEV-5 before iterating history.
+  assert.throws(
+    () =>
+      priorSpend(
+        { ...env35, GITHUB_RUN_NUMBER: "34" },
+        archiveEntries.slice(0, 33),
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+
+  // Run 35 billed (prefix of 2 calls: B02, B03) carries into run 36.
+  const run35 = {
+    number: 35,
+    databaseId: 60000000001,
+    headSha: "1".repeat(40),
+    headBranch: "gemini/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const receipt35 = {
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    run_id: String(run35.databaseId),
+    candidate_sha: run35.headSha,
+    stage: "finished",
+    passed: false,
+    calls: ["B02", "B03"].map((scenario, idx) => ({
+      ...profile,
+      scenario,
+      candidate_sha: run35.headSha,
+      geo_micros: idx === 0 ? 10 : 0,
+      connections: idx === 0 ? 1 : 0,
+      usage:
+        idx === 0
+          ? [
+              {
+                socket: 1,
+                ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+              },
+            ]
+          : [],
+    })),
+  };
+  assert.deepEqual(dev5Authorized, {
+    number: 35,
+    branch: "gemini/voice-e2e-live-provider-001-dev-5",
+    micros: 0,
+  });
+  const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
+  // Default single-run gate rejects run 36, same-branch merge pushes, wrong
+  // owner prefix, and spend mismatches BEFORE cloud authentication.
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, run35],
+        (r) => (r.number === 35 ? receipt35 : null),
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+  // Simulate a synchronize merge push from origin/dev on the same branch.
+  assert.equal(
+    needsIsolatedCall(
+      { action: "synchronize", before: "2".repeat(40) },
+      {
+        status: "ahead",
+        files: ["tests/e2e/voice-audio/provider/full-booking/policy.mjs"],
+      },
+    ),
+    true,
+  );
+  assert.throws(
+    () =>
+      checkHistory(
+        {
+          ...env36,
+          GITHUB_REPOSITORY: "owner/repo",
+          RUNNER_TEMP: tmpdir(),
+        },
+        () => assert.fail("unauthorized DEV-5 run must not invoke gh"),
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        { ...env35, GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-5" },
+        archiveEntries,
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, run35],
+        (r) => (r.number === 35 ? receipt35 : null),
+        () => null,
+        { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 0 } },
+      ),
+    /budget_spend_mismatch/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, run35],
+        (r) => (r.number === 35 ? receipt35 : null),
+        () => null,
+        { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 500 } },
+      ),
+    /budget_spend_mismatch/,
+  );
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, run35],
+      (r) => (r.number === 35 ? receipt35 : null),
+      () => null,
+      { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 550 } },
+    ),
+    550,
+  );
+  // Single-call failed DEV-5 prefix receipt with stage="finished" is accepted and priced,
+  // while non-finished stages ("call_failed", "budget_stop") fail closed.
+  const singleCallReceipt35 = {
+    ...receipt35,
+    calls: receipt35.calls.slice(0, 1),
+  };
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, run35],
+      (r) => (r.number === 35 ? singleCallReceipt35 : null),
+      () => null,
+      { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 550 } },
+    ),
+    550,
+  );
+  // Pre-dial midnight_guard receipt counts as zero spend only when calls are empty.
+  const midnightGuardReceipt35 = {
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    run_id: String(run35.databaseId),
+    candidate_sha: run35.headSha,
+    stage: "midnight_guard",
+    passed: false,
+    prior_micros: 0,
+    run_micros: 0,
+    cumulative_micros: 0,
+    calls: [],
+  };
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, run35],
+      (r) => (r.number === 35 ? midnightGuardReceipt35 : null),
+      () => null,
+      { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 0 } },
+    ),
+    0,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, run35],
+        (r) =>
+          r.number === 35 ? { ...midnightGuardReceipt35, run_micros: 1 } : null,
+        () => null,
+        { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 0 } },
+      ),
+    /budget_receipt_invalid/,
+  );
+  for (const badStage of ["call_failed", "budget_stop"]) {
+    assert.throws(
+      () =>
+        priorSpend(
+          env36,
+          [...archiveEntries, run35],
+          (r) =>
+            r.number === 35 ? { ...singleCallReceipt35, stage: badStage } : null,
+          () => null,
+          { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 550 } },
+        ),
+      /budget_receipt_invalid/,
+    );
+  }
+  // Non-DEV-5 run at 35 is only accepted when GitHub job data proves it was skipped.
+  const otherBranch35 = { ...run35, headBranch: "codex/other-task" };
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, otherBranch35],
+        () => null,
+        () => [],
+        { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 0 } },
+      ),
+    /budget_history_invalid/,
+  );
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, otherBranch35],
+      () => null,
+      () => [
+        {
+          name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+          conclusion: "skipped",
+          steps: [],
+        },
+      ],
+      { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 0 } },
+    ),
+    0,
+  );
+});
+
+test("tomorrowTaipeiSlot and matchesTaipeiSlot enforce Asia/Taipei calendar day and exact offset", () => {
+  // 2026-12-25T17:00:00Z is 2026-12-26T01:00:00+08:00 -> tomorrow in Taipei is 2026-12-27.
+  const nowUtc = Date.parse("2026-12-25T17:00:00Z");
+  const b02 = tomorrowTaipeiSlot(nowUtc, B02_PICKUP_TIME);
+  const b03 = tomorrowTaipeiSlot(nowUtc, B03_PICKUP_TIME);
+  assert.equal(b02.taipeiDate, "2026-12-27");
+  assert.equal(b02.iso, "2026-12-27T06:30:00+08:00");
+  assert.equal(b02.utcIso, "2026-12-26T22:30:00.000Z");
+  assert.equal(b03.iso, "2026-12-27T09:00:00+08:00");
+  assert.equal(b03.utcIso, "2026-12-27T01:00:00.000Z");
+
+  assert.equal(matchesTaipeiSlot(b02.utcIso, b02.iso), true);
+  assert.equal(matchesTaipeiSlot(b02.iso, b02.utcIso), true);
+  // 8-hour UTC mistake must fail.
+  assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00Z", b02.iso), false);
+  // Missing timezone offset must fail.
+  assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00", b02.iso), false);
+  assert.equal(SCHEDULED_DISPATCH_EXPECTATIONS.includes(scheduledDispatchExpectation), true);
+});
+
+test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gating, and C01-B04 two-phase preview", () => {
+  const b02Slot = "2026-12-27T06:30:00+08:00";
+  const b03Slot = "2026-12-27T09:00:00+08:00";
+  const armed = { session: "s", confirmation: "c", sequence: 1, generation: 1 };
+  const baseSession = {
+    voice_session_id: "s",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    armed_after_playback_seq: null,
+    playback_generation: null,
+    state: null,
+    effect: null,
+    timing: null,
+    pickup_at: null,
+    route_matches: true,
+  };
+  assert.equal(
+    nextTurn({ scenario: "B02", history: [], session: baseSession, ready: true, drained: true }),
+    "b02_request",
+  );
+  assert.equal(
+    nextTurn({ scenario: "B03", history: [], session: baseSession, ready: true, drained: true }),
+    "b03_request",
+  );
+  assert.equal(
+    nextTurn({ scenario: "C01-B04", history: [], session: baseSession, ready: true, drained: true }),
+    "c01_request",
+  );
+  assert.equal(
+    answerQuestion("請問您的手機號碼", ["b03_request"], { scenario: "B03" }),
+    "phone",
+  );
+  assert.equal(
+    answerQuestion("請告訴我簡訊驗證碼", ["b03_request", "phone"], {
+      scenario: "B03",
+      otpAvailable: true,
+    }),
+    "otp_code",
+  );
+  assert.equal(
+    answerQuestion("請告訴我簡訊驗證碼", ["b03_request", "phone"], {
+      scenario: "B03",
+      otpAvailable: false,
+    }),
+    "phone",
+  );
+  assert.equal(
+    answerQuestion("請問您要預約幾點？", ["b02_request"], { scenario: "B02" }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您要改成幾點？", ["b03_request"], { scenario: "B03" }),
+    "b03_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您要預約什麼時間上車？", ["b02_request", "pickup", "dropoff"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("请问 您 要 与 说 什么 时间 上车", ["b02_request", "pickup", "dropoff"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您要改成幾點上車？", ["b03_request", "phone", "otp_code"], {
+      scenario: "B03",
+    }),
+    "b03_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您明天幾點上車？", ["b02_request"], { scenario: "B02" }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問您明天什麼時候上車？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion("請問明天預約的上車地點是哪裡？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("請問您明天要在哪裡上車？", ["b02_request"], {
+      scenario: "B02",
+    }),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("明天六點半從中山路一百號上車對嗎", ["b02_request", "pickup"], {
+      scenario: "B02",
+    }),
+    "affirm",
+  );
+
+  // B02 confirmation requires scheduled + exact Taipei slot.
+  const b02Awaiting = {
+    ...baseSession,
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "c",
+    armed_after_playback_seq: 1,
+    playback_generation: 1,
+    state: "awaiting_answer",
+    effect: "create_booking",
+    timing: "scheduled",
+    pickup_at: b02Slot,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: b02Awaiting,
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: { ...b02Awaiting, pickup_at: "2026-12-27T06:30:00Z" },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    null,
+  );
+  // C01 preview MUST refuse to confirm even if confirmation slot is armed.
+  const cancelAwaiting = {
+    ...b02Awaiting,
+    effect: "cancel_booking",
+    timing: null,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "c01_preview",
+      history: ["c01_request"],
+      session: cancelAwaiting,
+      ready: true,
+      armed,
+      drained: true,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "b04_cancel",
+      history: ["c01_request", "b04_cancel"],
+      session: cancelAwaiting,
+      ready: true,
+      armed,
+      drained: true,
+    }),
+    "confirm",
+  );
+  // B03 confirmation requires change_booking + exact updated slot.
+  assert.equal(
+    nextTurn({
+      scenario: "B03",
+      history: ["b03_request"],
+      session: { ...b02Awaiting, effect: "change_booking", pickup_at: b03Slot },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b03Slot,
+    }),
+    "confirm",
+  );
+  assert.equal(
+    formatOtpSpeech("482917"),
+    "簡訊驗證碼是，四、八、二、九、一、七。",
+  );
+  assert.throws(() => formatOtpSpeech("12345"), /invalid_otp/);
+});
+
+test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthorized mutation", async () => {
+  const silence = Buffer.alloc(160, 0xff);
+  const tone = Buffer.alloc(160, 0x10);
+  const makeHarness = (scenario, api, sessionState) => {
+    const report = {
+      scenario,
+      stage: "init",
+      api,
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = { count: 0, since: () => silence };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+    }, 1);
+    const clips = new Map(
+      dev5Branches.map((b) => [b, [tone, silence]]),
+    );
+    const store = {
+      readSlot: async () => sessionState,
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => {
+        throw Error("should_not_preview");
+      },
+    };
+    return { report, live, bridge, rx, playback, queue, timer, clips, store };
+  };
+
+  // Case 1: C01 preview calls present_confirmation -> immediate unauthorized_mutation stop.
+  const c1 = makeHarness(
+    "C01-B04",
+    [{ tool_name: "present_confirmation", outcome: "ok" }],
+    {
+      voice_session_id: "s1",
+      control_owner: "ai",
+      dialog_state: "active",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      order_version: 2,
+    },
+  );
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c1.clips,
+        bridge: c1.bridge,
+        live: c1.live,
+        report: c1.report,
+        rx: c1.rx,
+        playback: c1.playback,
+        queue: c1.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c1.store,
+        lifecycle: { orderId: "o1", orderVersion: 2, orderStatus: "assigned" },
+      }),
+      /unauthorized_preview_confirmation/,
+    );
+    assert.equal(c1.report.unauthorized_mutation, true);
+    assert.equal(c1.report.stall_code, "unauthorized_preview_confirmation");
+  } finally {
+    clearInterval(c1.timer);
+  }
+
+  // Case 2: dispatch timeout bumps version/status WITHOUT unauthorized pickup/passenger/cancel change.
+  const c2 = makeHarness("B03", [], {
+    voice_session_id: "s1",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    receipt_status: null,
+    call_has_commit_receipt: false,
+    order_version: 3,
+    order_status: "redispatch_queue",
+    order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_passenger_sha256: "pax_hash_1",
+  });
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c2.clips,
+        bridge: c2.bridge,
+        live: c2.live,
+        report: c2.report,
+        rx: c2.rx,
+        playback: c2.playback,
+        queue: c2.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c2.store,
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 2,
+          orderStatus: "assigned",
+          pickupAt: "2026-12-27T06:30:00+08:00",
+          passengerHash: "pax_hash_1",
+        },
+      }),
+      /dispatch_state_changed/,
+    );
+    assert.equal(c2.report.unauthorized_mutation, undefined);
+    assert.equal(c2.report.dispatch_state_changed, true);
+    assert.equal(c2.report.stall_code, "dispatch_state_changed");
+  } finally {
+    clearInterval(c2.timer);
+  }
+
+  // Case 3: unauthorized mutation (pickup/passenger/cancelled/commit receipt) MUST flag unauthorized_mutation.
+  const baseLifecycle = {
+    orderId: "o1",
+    orderVersion: 3,
+    orderStatus: "driver_accepted",
+    pickupAt: "2026-12-27T06:30:00+08:00",
+    passengerHash: "pax_hash_1",
+  };
+  const baseSession = {
+    voice_session_id: "s1",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    receipt_status: null,
+    call_has_commit_receipt: false,
+    order_version: 3,
+    order_status: "driver_accepted",
+    order_pickup_at: "2026-12-27T06:30:00+08:00",
+    order_passenger_sha256: "pax_hash_1",
+  };
+  assert.equal(
+    classifyPreConfirmationDrift({
+      phase: undefined,
+      session: baseSession,
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: undefined,
+      session: { ...baseSession, order_version: 4, order_status: "redispatch_queue" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { code: "dispatch_state_changed", unauthorized: false },
+  );
+  for (const mutated of [
+    { call_has_commit_receipt: true },
+    { receipt_status: "succeeded" },
+    { order_version: 4, order_pickup_at: "2026-12-27T09:00:00+08:00" },
+    { order_version: 4, order_passenger_sha256: "pax_hash_other" },
+    { order_version: 4, order_status: "cancelled" },
+  ]) {
+    assert.deepEqual(
+      classifyPreConfirmationDrift({
+        phase: undefined,
+        session: { ...baseSession, ...mutated },
+        api: [],
+        lifecycle: baseLifecycle,
+      }),
+      { code: "unauthorized_mutation", unauthorized: true },
+    );
+  }
+  assert.equal(
+    stallCode({ error: Error("dispatch_state_changed"), session: null, completed: 0, packets: 0 }),
+    "dispatch_state_changed",
+  );
+  assert.equal(
+    stallCode({ error: Error("cancel_fee_not_answered"), session: null, completed: 0, packets: 0 }),
+    "cancel_fee_not_answered",
+  );
+});
+
+test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_mutation, and dispatch modes", () => {
+  const mkBase = (scenario, extraTools, lastBranch = "confirm") => ({
+    scenario,
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: false, packets: 5 },
+    forwarded: 5,
+    playback: {
+      received_frames: 5,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    answers: { given: 1, answers: [{ start_ms: 1 }] },
+    turns: [{ branch: "init", after_rx_packets: 0 }, { branch: lastBranch, after_rx_packets: 5 }],
+    final_session: { handoff_queued: false },
+    session: { session_sha256: "sess" },
+    decision: { role: "confirmation", source_count: 1 },
+    connections: 2,
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 1 },
+      tool_calls: [
+        {
+          tool: "respond_to_confirmation",
+          accepted: true,
+          role: "confirmation",
+          socket: 2,
+          decision: "confirm",
+        },
+      ],
+      location_calls: [
+        {
+          tool: "prepare_booking",
+          succeeded: true,
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+        },
+      ],
+    },
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...extraTools.map((tool_name) => ({
+        tool_name,
+        session_sha256: "sess",
+        outcome: "ok",
+      })),
+    ],
+    tools: extraTools.map((toolName) => ({ kind: "tool_call", toolName })),
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: {
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 3,
+      change_receipts: 1,
+      cancel_receipts: 1,
+      identity_grants: 1,
+    },
+  });
+
+  // B02 immediate_offer vs deferred_hold
+  const b02 = {
+    ...mkBase("B02", [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ]),
+    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      pickup_matches_taipei: true,
+      hold_status: "released",
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    driver_acceptance: {
+      accepted: true,
+      order_status: "driver_accepted",
+      order_version: 3,
+      assignment_status: "accepted",
+      task_status: "accepted",
+      hold_status: "released",
+    },
+  };
+  assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), true);
+  assert.equal(verdict({ ...b02, unauthorized_mutation: true }), false);
+  assert.equal(verdict({ ...b02, dispatch_state_changed: true }), false);
+  assert.equal(
+    verdict(
+      { ...b02, booking: { ...b02.booking, hold_status: "requested" } },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
+  assert.equal(
+    verdict(
+      { ...b02, driver_acceptance: undefined },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
+  const b02Deferred = {
+    ...b02,
+    settlement: { recording: "completed", dispatch: null, order_bound: true },
+    counts: { orders: 1, jobs: 0, assignments: 0, tasks: 0, dispatch: 0, receipts: 1, consumed: 1 },
+    booking: { ...b02.booking, hold_status: "requested" },
+    driver_acceptance: undefined,
+  };
+  assert.equal(verdict(b02Deferred, { dispatchExpectation: "immediate_offer" }), false);
+  assert.equal(verdict(b02Deferred, { dispatchExpectation: "deferred_hold" }), true);
+
+  // B03 requires OTP tools + version +1 + aligned assignment/task + exact hold_status.
+  const b03Tools = [
+    "begin_identity_verification",
+    "complete_identity_verification",
+    "prepare_booking_change",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const b03 = {
+    ...mkBase("B03", b03Tools),
+    change: {
+      previous_version: 3,
+      order_version: 4,
+      pickup_matches_taipei: true,
+      hold_status: "released",
+      assignment_matches_order: true,
+      task_matches_order: true,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+  };
+  assert.equal(verdict(b03), true);
+  assert.equal(
+    verdict({ ...b03, change: { ...b03.change, hold_status: "requested" } }),
+    false,
+  );
+  assert.equal(
+    verdict({ ...b03, tools: b03.tools.filter((t) => t.toolName !== "complete_identity_verification") }),
+    false,
+  );
+  assert.equal(verdict({ ...b03, change: { ...b03.change, task_matches_order: false } }), false);
+
+  // C01-B04 requires preview_verified + fee_answer_verified/hash + released resources.
+  const c01Tools = [
+    "begin_identity_verification",
+    "complete_identity_verification",
+    "prepare_booking_cancellation",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const c01 = {
+    ...mkBase("C01-B04", c01Tools),
+    preview_verified: true,
+    c01_preview: {
+      confirmation_count: 0,
+      cancel_receipt_count: 0,
+      fee_answer_verified: true,
+      fee_answer_sha256: "d".repeat(64),
+    },
+    cancel: {
+      order_status: "cancelled",
+      previous_version: 4,
+      order_version: 5,
+      hold_status: "released",
+      jobs_released: true,
+      assignments_released: true,
+      tasks_released: true,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+  };
+  assert.equal(verdict(c01), true);
+  assert.equal(verdict({ ...c01, preview_verified: false }), false);
+  assert.equal(
+    verdict({
+      ...c01,
+      c01_preview: { ...c01.c01_preview, fee_answer_verified: false },
+    }),
+    false,
+  );
+  assert.equal(verdict({ ...c01, cancel: { ...c01.cancel, hold_status: "requested" } }), false);
+});
+
+test("DEV-5 review-demo phone and OTP secrets pass startup auth and stay out of receipt sources", () => {
+  assert.match(SYNTHETIC_REVIEW_CALLER_NUMBER, /^\+886900000[0-9]{3}$/);
+  assert.match(spokenReviewPhone(), /零九零零/);
+  const env = apiEnvironment(apiArgs);
+  assert.equal(env.PAX_REVIEW_DEMO_ENABLED, "true");
+  assert.ok(env.PASSENGER_OTP_PEPPER?.length >= 32);
+  const diagnostics = { codes: [], issues: [] };
+  checkApiAuth(env, diagnostics);
+  assert.deepEqual(diagnostics, { codes: [], issues: [] });
+  for (const path of ["./run.mjs", "./database.ts", "./policy.mjs"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!source.includes(SYNTHETIC_REVIEW_CALLER_NUMBER), path);
+  }
+  const safe = formatSafeStructuredLog({
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    calls: [{ scenario: "B02", passed: true, media_path: "ari_loopback" }],
+  });
+  assert.doesNotMatch(safe, /\+886900000199|0900000199/);
+});
+
+test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unauthorized_mutation gate", () => {
+  const workflow = readFileSync(
+    new URL("../../../../../.github/workflows/voice-full-booking-sim.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(workflow, /voice-full-booking-001-dev-5/);
+  assert.match(workflow, /endsWith\(github\.head_ref, '\/voice-e2e-live-provider-001-dev-5'\)/);
+  assert.match(workflow, /B02, B03 and C01\+B04 \(ARI loopback, Vertex and private PostGIS\)/);
+  assert.match(workflow, /Run scheduled booking, change and cancellation calls without retry/);
+
+  const collectPath = new URL("./collect.py", import.meta.url).pathname;
+  const runCollect = (payload) => {
+    const dir = mkdtempSync(join(tmpdir(), "dev5-collect-"));
+    const out = join(dir, "receipt.json");
+    const fakeGcloud = join(dir, "gcloud");
+    const encoded = Buffer.from(
+      JSON.stringify([{ jsonPayload: payload }]),
+    ).toString("base64");
+    writeFileSync(
+      fakeGcloud,
+      `#!/usr/bin/env python3\nimport base64\nprint(base64.b64decode("${encoded}").decode("utf-8"))\n`,
+      { mode: 0o755 },
+    );
+    return new Promise((resolve, reject) => {
+      const proc = spawn("python3", [collectPath, out], {
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH}`,
+          JOB: "voice-booking-1",
+          REGION: "us-central1",
+          PROJECT: profile.project,
+          CANDIDATE_SHA: "a".repeat(40),
+          GITHUB_RUN_ID: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      proc.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+      proc.once("error", reject);
+      proc.once("close", (code) => {
+        rmSync(dir, { recursive: true, force: true });
+        resolve({ code, stderr });
+      });
+    });
+  };
+  assert.ok(typeof synthesizeOtpClip === "function");
+  const basePayload = {
+    sim_channel: "full_booking",
+    mode: "full_booking",
+    candidate_sha: "a".repeat(40),
+    run_id: "1",
+    passed: true,
+    caller: {
+      synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+      model_sha256: "b".repeat(64),
+      voices: {
+        A: {
+          checks: Object.fromEntries(dev5Branches.map((b) => [b, true])),
+        },
+      },
+    },
+    calls: ["B02", "B03", "C01-B04"].map((scenario) => ({
+      scenario,
+      passed: true,
+      media_path: "ari_loopback",
+      candidate_sha: "a".repeat(40),
+    })),
+  };
+  return Promise.all([
+    runCollect(basePayload),
+    runCollect({
+      ...basePayload,
+      caller: {
+        ...basePayload.caller,
+        voices: { A: { checks: { b02_request: true } } },
+      },
+    }),
+    runCollect({
+      ...basePayload,
+      calls: basePayload.calls.slice(0, 2),
+    }),
+    runCollect({
+      ...basePayload,
+      calls: basePayload.calls.map((c, i) =>
+        i === 2 ? { ...c, unauthorized_mutation: true } : c,
+      ),
+    }),
+  ]).then(([ok, missingBranch, wrongCalls, unauthorized]) => {
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.notEqual(missingBranch.code, 0);
+    assert.notEqual(wrongCalls.code, 0);
+    assert.notEqual(unauthorized.code, 0);
+    assert.match(unauthorized.stderr, /Unauthorized mutation/);
+  });
+});
+
+test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authentication", () => {
+  const workflow = readFileSync(
+    new URL("../../../../../.github/workflows/voice-full-booking-sim.yml", import.meta.url),
+    "utf8",
+  );
+  const checkHistoryIdx = workflow.indexOf("checkHistory(process.env)");
+  const midnightIdx = workflow.indexOf("assertTaipeiMidnightMargin()");
+  const authIdx = workflow.indexOf("google-github-actions/auth@v2");
+  const buildIdx = workflow.indexOf("docker/build-push-action@v5");
+  assert.ok(checkHistoryIdx > 0 && midnightIdx > 0 && authIdx > 0 && buildIdx > 0);
+  assert.ok(checkHistoryIdx < authIdx);
+  assert.ok(midnightIdx < authIdx);
+  assert.ok(authIdx < buildIdx);
+  assert.match(workflow, /budget_run_unauthorized/);
+  assert.match(workflow, /budget_spend_mismatch/);
+  assert.match(workflow, /taipei_midnight_window_too_close/);
+});
+
+test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changing driver_app shape", async (t) => {
+  const requests = [];
+  let acceptReply = (taskId) => ({
+    status: 200,
+    data: { taskId, status: "accepted" },
+  });
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    requests.push({
+      url: req.url,
+      token: req.headers.authorization,
+      body,
+    });
+    let reply;
+    if (req.url === "/api/auth/driver/device/register") {
+      reply = { status: 200, data: { accessToken: "synthetic-driver-jwt" } };
+    } else if (req.url === "/api/driver/location-heartbeats/batch") {
+      reply = {
+        status: 200,
+        data: {
+          items: [{ eventId: body.items[0].eventId, currentLocationUpdated: true }],
+        },
+      };
+    } else {
+      reply = acceptReply(req.url.split("/")[4]);
+    }
+    res.writeHead(reply.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(wire.deepToSnakeCase({ data: reply.data })));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const report = {};
+  const phone = await startDriverApp({
+    api: `http://127.0.0.1:${server.address().port}`,
+    fixture: { driverId: "d1", vehicleId: "v1", pickup: { lat: 24.92, lng: 121.23 } },
+    activationToken: "once",
+    report,
+    everyMs: 60_000,
+  });
+  t.after(() => phone.stop());
+  const res = await phone.acceptTask("task-123");
+  assert.deepEqual(res, { task_id: "task-123", status: "accepted" });
+  const acceptReq = requests.at(-1);
+  assert.equal(acceptReq.url, "/api/driver/tasks/task-123/accept");
+  assert.equal(acceptReq.token, "Bearer synthetic-driver-jwt");
+  assert.ok(Number.isFinite(Date.parse(acceptReq.body.acceptedAt)));
+  assert.deepEqual(report.driver_app, { signed_in: true, accepted: 1, refused: 0 });
+  acceptReply = () => ({ status: 409, data: { status: "cancelled" } });
+  await assert.rejects(() => phone.acceptTask("task-123"), /driver_app_refused/);
+  acceptReply = (taskId) => ({ status: 200, data: { taskId, status: "pending_acceptance" } });
+  await assert.rejects(() => phone.acceptTask("task-123"), /driver_app_refused/);
+});
+
+test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status per mode", () => {
+  const expectedPickupAt = "2026-12-27T06:30:00+08:00";
+  const windowEnd = "2026-12-27T07:00:00+08:00";
+  const base = {
+    reservationHoldId: "hold-1",
+    reservationWindowStart: expectedPickupAt,
+    reservationWindowEnd: windowEnd,
+    reservationHoldExpiresAt: "2026-12-26T10:00:00.000Z",
+    reservationHoldStatus: "released",
+  };
+  assert.deepEqual(
+    db.assertHoldForDispatchExpectation(base, expectedPickupAt, "immediate_offer"),
+    {
+      hold_status: "released",
+      has_hold_id: true,
+      hold_expires_matches_window_end: false,
+    },
+  );
+  for (const badStatus of ["requested", "none", "exception_hold"]) {
+    assert.throws(
+      () =>
+        db.assertHoldForDispatchExpectation(
+          { ...base, reservationHoldStatus: badStatus },
+          expectedPickupAt,
+          "immediate_offer",
+        ),
+      /unexpected_hold_status/,
+    );
+  }
+  assert.deepEqual(
+    db.assertHoldForDispatchExpectation(
+      {
+        ...base,
+        reservationHoldStatus: "requested",
+        reservationHoldExpiresAt: windowEnd,
+      },
+      expectedPickupAt,
+      "deferred_hold",
+    ),
+    {
+      hold_status: "requested",
+      has_hold_id: true,
+      hold_expires_matches_window_end: true,
+    },
+  );
+  assert.throws(
+    () =>
+      db.assertHoldForDispatchExpectation(
+        base,
+        expectedPickupAt,
+        "deferred_hold",
+      ),
+    /unexpected_hold_status/,
+  );
+});
+
+test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without storing transcripts", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+  const fee100Policy = { fee_known: true, fee_minor: 100 };
+  const fee120Policy = { fee_known: true, fee_minor: 120 };
+  const allPolicies = [
+    undefined,
+    unknownPolicy,
+    freePolicy,
+    fee50Policy,
+    fee100Policy,
+  ];
+
+  // Positive natural-language cases: must pass both matching policy and 1-arg check.
+  for (const [policy, answers] of [
+    [
+      unknownPolicy,
+      [
+        "目前無法確定金額，取消後將依系統政策計算。",
+        "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
+        "目前查不到取消費用，要由客服人員確認。",
+        "目前无法确定取消费用金额需要由客服确认目前尚未取消",
+        "尚未取得確定取消費用快照，費用依實際產品條款與派車階段為準，不能預先宣稱免費。",
+        "目前取消費用未定，須向客服確認，請問您要正式取消嗎？",
+        "目前無法確定取消是否免費，需要由客服確認。",
+        "目前无法确定取消费用金额需要由客服确认请问您要取消吗",
+        walkthroughSpeech.c01_fee_answer.text,
+      ],
+    ],
+    [
+      freePolicy,
+      [
+        "目前取消免費，不會收取任何費用。",
+        "現在取消不收費。",
+        "依目前訂單階段與產品政策，本次取消免收手續費。",
+        "取消費用為0元。",
+        "取消費用是零元，請問確定要取消嗎？",
+        "目前取消免費，無須由客服確認。",
+      ],
+    ],
+    [
+      fee50Policy,
+      [
+        "現在取消會收取五十元手續費。",
+        "依該產品取消條款，取消費用為 50 元。",
+        "您的車資是一百元，現在取消會收取五十元手續費。",
+        "取消費用為 50 元，不是 100 元。",
+      ],
+    ],
+    [fee100Policy, ["取消費用是 100 元台幣。"]],
+    [fee120Policy, ["現在取消會收取一百二十元手續費。"]],
+  ]) {
+    for (const answer of answers) {
+      const bound = evaluateCancelFeeAnswer(answer, policy);
+      assert.equal(
+        bound.fee_answer_verified,
+        true,
+        `${JSON.stringify(policy)} should accept: ${answer}`,
+      );
+      assert.match(bound.fee_answer_sha256, /^[a-f0-9]{64}$/);
+      const unbound = evaluateCancelFeeAnswer(answer);
+      assert.equal(
+        unbound.fee_answer_verified,
+        true,
+        `policy-agnostic should accept: ${answer}`,
+      );
+      assert.match(unbound.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
+  }
+
+  assert.deepEqual(evaluateCancelFeeAnswer(""), {
+    fee_answer_verified: false,
+    fee_answer_sha256: null,
+  });
+
+  // Negative cases: questions, unrelated amounts, vague stalling — false under ALL policies.
+  for (const nonFee of [
+    "您是問取消免費嗎？",
+    "您是问取消免费吗",
+    "取消費用是五十元嗎？",
+    "取消费用是五十元吗",
+    "您的車資是一百元，取消費還要再查。",
+    "您的车资是一百元取消费还要再查",
+    "我查過政策了。",
+    "取消費用是五十元，對嗎？",
+    "請問取消是免費的嗎？",
+    "預估車資是250元，目前僅查詢尚未取消。",
+    "車資目前無法確定。",
+    "好的，請問您還需要什麼協助？",
+    "已找到您明天九點的預約單，請問要取消嗎？",
+    "您想知道取消要多少錢，對嗎？",
+    "已查詢取消費用條件",
+    "已為您查詢取消費用條件，目前僅預覽尚未取消。",
+    "請問您是要問取消費用嗎？",
+    "不好意思，先不用取消。",
+    "請由客服確認您的上車地點。",
+    "不是免費取消。",
+  ]) {
+    for (const policy of allPolicies) {
+      const res = evaluateCancelFeeAnswer(nonFee, policy);
+      assert.equal(
+        res.fee_answer_verified,
+        false,
+        `${JSON.stringify(policy)} must reject: ${nonFee}`,
+      );
+      assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
+  }
+
+  // Policy contradiction negatives.
+  for (const [policy, contradictory] of [
+    [
+      unknownPolicy,
+      [
+        "目前取消免費，不會收取任何費用。",
+        "現在取消不收費。",
+        "取消費用為0元。",
+        "現在取消會收取五十元手續費。",
+        "目前無法確定取消費用，先算您免費。",
+        "目前無法確定取消費用，大概會收五十元手續費。",
+      ],
+    ],
+    [
+      freePolicy,
+      [
+        "現在取消會收取五十元手續費。",
+        "目前無法確定取消費用金額，需要由客服確認。",
+      ],
+    ],
+    [
+      fee50Policy,
+      [
+        "目前取消免費。",
+        "取消費用為0元。",
+        "現在取消會收取一百元手續費。",
+        "取消費用是五十元或一百元。",
+        "目前無法確定取消費用金額，需要由客服確認。",
+      ],
+    ],
+  ]) {
+    for (const text of contradictory) {
+      const res = evaluateCancelFeeAnswer(text, policy);
+      assert.equal(
+        res.fee_answer_verified,
+        false,
+        `${JSON.stringify(policy)} must reject contradiction: ${text}`,
+      );
+      assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    }
+  }
+
+  // Malformed policies fail closed.
+  for (const badPolicy of [
+    {},
+    null,
+    { fee_known: true, fee_minor: null },
+    { fee_known: false, fee_minor: 50 },
+    { fee_known: true, fee_minor: -1 },
+  ]) {
+    const res = evaluateCancelFeeAnswer(
+      "依該產品取消條款，取消費用為 50 元。",
+      badPolicy,
+    );
+    assert.equal(res.fee_answer_verified, false);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  const runPreview = async (
+    spokenText,
+    previewPolicy = { fee_known: false, fee_minor: null },
+  ) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = {
+      scenario: "C01-B04",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = { count: 0, since: () => silence };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 4,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 4,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    const listen = () => ({
+      write() {},
+      finish: async () => spokenText,
+      stop() {},
+    });
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(400),
+        store,
+        listen,
+        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const rejected of [
+    "已找到您的預約單，請問還有什麼需要幫忙？",
+    "您是問取消免費嗎？",
+    "取消費用是五十元嗎？",
+    "您的車資是一百元，取消費還要再查。",
+    "目前取消免費，不會收取任何費用。",
+    "現在取消會收取五十元手續費。",
+  ]) {
+    const res = await runPreview(rejected, unknownPolicy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false, rejected);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false, rejected);
+    assert.match(res.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+
+  const answered = await runPreview(
+    "目前無法確定金額，實際費用依政策計算。",
+    unknownPolicy,
+  );
+  assert.notEqual(answered.error?.message, "cancel_fee_not_answered");
+  assert.equal(answered.report.preview_verified, true);
+  assert.equal(answered.report.c01_preview.fee_answer_verified, true);
+  assert.match(answered.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(formatSafeStructuredLog(answered.report), /\p{Script=Han}/u);
+
+  for (const rejected of [
+    "目前無法確定金額，實際費用依政策計算。",
+    "現在取消會收取五十元手續費。",
+  ]) {
+    const res = await runPreview(rejected, freePolicy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+  const freeOk = await runPreview(
+    "依目前訂單階段與產品政策，本次取消免收手續費。",
+    freePolicy,
+  );
+  assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
+  assert.equal(freeOk.report.preview_verified, true);
+  assert.equal(freeOk.report.c01_preview.fee_answer_verified, true);
+  assert.doesNotMatch(formatSafeStructuredLog(freeOk.report), /\p{Script=Han}/u);
+
+  for (const rejected of ["目前取消免費。", "現在取消會收取一百元手續費。"]) {
+    const res = await runPreview(rejected, fee50Policy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
+    assert.equal(res.report.preview_verified, false);
+    assert.equal(res.report.c01_preview.fee_answer_verified, false);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+  const fee50Ok = await runPreview(
+    "依該產品取消條款，取消費用為 50 元。",
+    fee50Policy,
+  );
+  assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
+  assert.equal(fee50Ok.report.preview_verified, true);
+  assert.equal(fee50Ok.report.c01_preview.fee_answer_verified, true);
+  assert.doesNotMatch(formatSafeStructuredLog(fee50Ok.report), /\p{Script=Han}/u);
+});
+
+test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reservation windows", async () => {
+  const { ServiceAreaService } = serviceAreaModule;
+  const { RegulatoryRegistryService } = registryModule;
+  const { AuditNotificationService } = auditModule;
+  const { DriverProfileService } = driverProfileModule;
+  const { OpsDispatchEventsService } = opsEventsModule;
+  const { capacityForLicense } = rebookCapacityModule;
+  const { ServiceProductService } = serviceProductModule;
+  const { VehicleEligibilityService } = vehicleEligibilityModule;
+
+  const audit = new AuditNotificationService();
+  const areas = new ServiceAreaService(undefined, audit);
+  const started = new Date(Date.now() - 60_000).toISOString();
+  const pickup = { lat: 24.92, lng: 121.23 };
+  const dropoff = { lat: 24.921, lng: 121.231 };
+  const ctx = { actorId: "dev5-test", actorType: "system" };
+  const { record: area } = await areas.createServiceArea(
+    {
+      areaCode: "DEV5_WINDOW_TEST",
+      displayName: "DEV-5 Window Test",
+      geometry: { type: "circle", center: pickup, radiusMeters: 1_000 },
+      serviceProductTypes: ["taxi_realtime", "taxi_reservation"],
+      effectiveFrom: started,
+    },
+    ctx,
+  );
+  await areas.publishServiceArea(area.serviceAreaId, {}, ctx);
+
+  // Registry evaluates contract/policy/exclusivity against evaluatedAt=now, not pickupAt.
+  const registry = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter()),
+    audit,
+    new DriverProfileService(audit),
+  );
+  const products = new ServiceProductService(audit);
+  await products.createServiceProduct({
+    serviceProductType: "taxi_reservation",
+    displayName: "taxi_reservation",
+    timing: "reservation",
+    active: true,
+    defaultBillingMode: "meter",
+  });
+  const [pair] = registry.listSupplyPairs();
+  const vehicles = new VehicleEligibilityService(
+    registry,
+    audit,
+    undefined,
+    products,
+  );
+  const defaultMatrix = vehicles.listMatrix();
+  const reservationMatrix = defaultMatrix.map((row) =>
+    row.licenseType === "taxi"
+      ? {
+          ...row,
+          supportedProducts: [...row.supportedProducts, "taxi_reservation"],
+        }
+      : row,
+  );
+  const realNow = Date.now();
+  const within24h = tomorrowTaipeiSlot(
+    Date.parse("2026-12-26T12:00:00+08:00"),
+    B03_PICKUP_TIME,
+  );
+  const beyond24h = tomorrowTaipeiSlot(
+    Date.parse("2026-12-26T01:00:00+08:00"),
+    B03_PICKUP_TIME,
+  );
+  assert.ok(
+    Date.parse(beyond24h.iso) - Date.parse("2026-12-26T01:00:00+08:00") >
+      24 * 3_600_000,
+  );
+  assert.ok(
+    Date.parse(within24h.iso) - Date.parse("2026-12-26T12:00:00+08:00") <
+      24 * 3_600_000,
+  );
+  // Seeded vehicle remains dispatchable at current clock (evaluatedAt = now).
+  assert.equal(registry.getVehicleDispatchability(pair.vehicleId, "standard_taxi"), true);
+  // Raw DEFAULT_MATRIX omits taxi_reservation; this is why run.mjs calls db.enableReservationSupply().
+  const rawSampleReq = {
+    bookingQualification: {
+      serviceProductCode: "taxi_reservation",
+      requestedAt: new Date(realNow + 18 * 3_600_000).toISOString(),
+    },
+    bookingRequirements: {
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      bookerContact: { name: "Synthetic", phone: "+886900000199" },
+      passengerContact: { name: "Synthetic", phone: "+886900000199" },
+      driverContactRole: "passenger",
+      policyVersion: "voice-v1:1",
+      validationReference: "val-1",
+    },
+  };
+  assert.equal(
+    capacityForLicense({ vehicles, matrix: defaultMatrix }, rawSampleReq, "taxi"),
+    null,
+  );
+  // Both future windows pass ServiceAreaService and capacityForLicense (effectiveUntil=null)
+  // once enableServiceProductForSupply adds "taxi_reservation" to the taxi matrix row.
+  for (const offsetHours of [18, 32]) {
+    const requestedAt = new Date(realNow + offsetHours * 3_600_000).toISOString();
+    const evalArea = areas.evaluate({
+      serviceProductType: "taxi_reservation",
+      pickup,
+      dropoff,
+      requestedAt,
+    });
+    assert.equal(evalArea.decision, "serviceable", `offsetHours=${offsetHours}`);
+    const revisions = capacityForLicense(
+      { vehicles, matrix: reservationMatrix },
+      {
+        bookingQualification: {
+          serviceProductCode: "taxi_reservation",
+          requestedAt,
+        },
+        bookingRequirements: rawSampleReq.bookingRequirements,
+      },
+      "taxi",
+    );
+    assert.ok(Array.isArray(revisions) && revisions.length === 2, `offsetHours=${offsetHours}`);
+  }
+});
+
+test("DEV-5 Taipei midnight guard enforces 40-minute margin before 00:00 Asia/Taipei", () => {
+  assert.equal(MIN_TAIPEI_MIDNIGHT_MARGIN_MS, 40 * 60_000);
+  const exactly40m = Date.parse("2026-12-26T23:20:00+08:00");
+  const under40m = Date.parse("2026-12-26T23:20:01+08:00");
+  const almostMidnight = Date.parse("2026-12-26T23:59:59+08:00");
+  const midnight = Date.parse("2026-12-27T00:00:00+08:00");
+
+  assert.equal(msUntilTaipeiMidnight(exactly40m), 40 * 60_000);
+  assert.equal(assertTaipeiMidnightMargin(exactly40m), 40 * 60_000);
+  assert.equal(msUntilTaipeiMidnight(under40m), 40 * 60_000 - 1_000);
+  assert.throws(
+    () => assertTaipeiMidnightMargin(under40m),
+    /taipei_midnight_window_too_close/,
+  );
+  assert.throws(
+    () => assertTaipeiMidnightMargin(almostMidnight),
+    /taipei_midnight_window_too_close/,
+  );
+  assert.equal(msUntilTaipeiMidnight(midnight), 86_400_000);
+  assert.equal(assertTaipeiMidnightMargin(midnight), 86_400_000);
+});
+
+test("DEV-5 taxi_reservation default-off operational precondition and AI rejection readback", async () => {
+  const { ServiceAreaService } = serviceAreaModule;
+  const { RegulatoryRegistryService } = registryModule;
+  const { AuditNotificationService } = auditModule;
+  const { DriverProfileService } = driverProfileModule;
+  const { OpsDispatchEventsService } = opsEventsModule;
+  const { ServiceProductService } = serviceProductModule;
+  const { VehicleEligibilityService } = vehicleEligibilityModule;
+  const { VoiceBookingDraftService } = voiceDraftModule;
+  const { VoiceDomainToolPorts } = voicePortsModule;
+  const { VoiceHandoffToolPorts } = voiceHandoffPortsModule;
+  const { VoiceContactService } = voiceContactModule;
+  const { computePayloadHash } = canonicalJsonModule;
+
+  const audit = new AuditNotificationService();
+  const registry = new RegulatoryRegistryService(
+    new OpsDispatchEventsService(new EventEmitter()),
+    audit,
+    new DriverProfileService(audit),
+  );
+  // 1. Raw default ServiceProductService & VehicleEligibilityService keep taxi_reservation disabled.
+  const defaultProducts = new ServiceProductService(audit);
+  const rawProduct =
+    defaultProducts.getRuntimeServiceProductByType("taxi_reservation");
+  assert.equal(rawProduct?.active, false);
+
+  const defaultVehicles = new VehicleEligibilityService(
+    registry,
+    audit,
+    undefined,
+    defaultProducts,
+  );
+  assert.throws(
+    () => defaultVehicles.listEligibleSupply("taxi_reservation"),
+    (err) => err?.code === "SERVICE_PRODUCT_INACTIVE",
+  );
+
+  // Even after activating taxi_reservation in ServiceProductService without updating
+  // DEFAULT_MATRIX (via enableServiceProductForSupply), dispatch still finds 0 eligible vehicles.
+  const productOnlyActive = new ServiceProductService(audit);
+  await productOnlyActive.createServiceProduct({
+    serviceProductType: "taxi_reservation",
+    displayName: "Taxi Reservation",
+    timing: "reservation",
+    active: true,
+    defaultBillingMode: "meter",
+  });
+  const unpatchedMatrixVehicles = new VehicleEligibilityService(
+    registry,
+    audit,
+    undefined,
+    productOnlyActive,
+  );
+  assert.deepEqual(
+    unpatchedMatrixVehicles.listEligibleSupply("taxi_reservation"),
+    [],
+  );
+
+  // 2. Real VoiceBookingDraftService.qualifyResolved rejects scheduled booking when inactive.
+  const areas = new ServiceAreaService(undefined, audit);
+  const pickup = { lat: 24.92, lng: 121.23 };
+  const dropoff = { lat: 24.921, lng: 121.231 };
+  const started = new Date(Date.now() - 60_000).toISOString();
+  const { record: area } = await areas.createServiceArea(
+    {
+      areaCode: "DEV5_OFF_TEST",
+      displayName: "DEV-5 Disabled Reservation Test",
+      geometry: { type: "circle", center: pickup, radiusMeters: 1_000 },
+      serviceProductTypes: ["taxi_realtime", "taxi_reservation"],
+      effectiveFrom: started,
+    },
+    { actorId: "dev5-off", actorType: "system" },
+  );
+  await areas.publishServiceArea(area.serviceAreaId, {}, {
+    actorId: "dev5-off",
+    actorType: "system",
+  });
+
+  const session = {
+    voiceSessionId: "vs_dev5_off",
+    callId: "call_dev5_off",
+    resourceScopeId: "scope_dev5_off",
+    controlOwner: "ai",
+    dialogState: "active",
+  };
+  const scope = {
+    scopeId: "scope_dev5_off",
+    brandId: "brand_dev5_off",
+    version: 1,
+    status: "active",
+    runtimeMapping: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_realtime",
+    },
+  };
+  const validUntil = new Date(Date.now() + 600_000).toISOString();
+  const stop = (id, coords) => ({
+    locationRef: id,
+    validUntil,
+    address: {
+      placeId: id,
+      formattedAddress: `桃園市中壢區${id}`,
+      lat: coords.lat,
+      lng: coords.lng,
+    },
+  });
+  const pickupStop = stop("audio-pickup", pickup);
+  const dropoffStop = stop("audio-dropoff", dropoff);
+  const slot = tomorrowTaipeiSlot(Date.now(), B02_PICKUP_TIME);
+  const proposal = {
+    proposalId: "prop_id_dev5_off",
+    proposalRef: "prop_ref_dev5_off",
+    operationRef: "op_ref_dev5_off",
+    taskRef: "task_ref_dev5_off",
+    intentId: "intent_dev5_off",
+    voiceSessionId: session.voiceSessionId,
+    effect: "create_booking",
+    status: "awaiting_confirmation",
+    locationEvidenceRefs: ["audio-pickup", "audio-dropoff"],
+    payload: {
+      taskRef: "task_ref_dev5_off",
+      qualificationScope: { resourceScopeId: scope.scopeId, scopeVersion: 1 },
+      pickupLocation: pickupStop,
+      dropoffLocation: dropoffStop,
+      timing: {
+        mode: "scheduled",
+        pickup_at: slot.iso,
+        time_zone: "Asia/Taipei",
+      },
+      passengerCount: 1,
+      luggageCount: 0,
+      luggageSize: "standard",
+      requiredCapabilities: [],
+      productPreference: "ordinary_taxi",
+    },
+  };
+  proposal.payloadHash = computePayloadHash(proposal.payload);
+
+  let createdOrders = 0;
+  let boundIntents = [];
+  let appendedEvents = [];
+  const fakeRepo = {
+    findSessionById: async () => session,
+    findResourceScopeById: async () => scope,
+    findResolvedLocationByRef: async (_sid, ref) =>
+      ref === "audio-pickup" ? pickupStop : ref === "audio-dropoff" ? dropoffStop : null,
+    findProposalByRef: async () => proposal,
+    bindIntentResource: async (entry) => {
+      boundIntents.push(entry);
+    },
+    appendApplicationEvent: async (evt) => {
+      appendedEvents.push(evt);
+    },
+  };
+
+  const drafts = new VoiceBookingDraftService(
+    fakeRepo,
+    { resolve: async () => { throw Error("unused"); } },
+    areas,
+    defaultProducts,
+  );
+  await assert.rejects(
+    drafts.qualifyResolved(session.voiceSessionId, {
+      pickup: pickupStop,
+      dropoff: dropoffStop,
+      timingMode: "scheduled",
+      requestedAt: slot.iso,
+      timeZone: "Asia/Taipei",
+      productPreference: "ordinary_taxi",
+      requirements: {
+        passengerCount: 1,
+        luggageCount: 0,
+        luggageSize: "standard",
+        requiredCapabilities: [],
+        bookerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
+        passengerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
+        driverContactRole: "passenger",
+      },
+    }),
+    (err) =>
+      err?.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" &&
+      /taxi_reservation.*not active/i.test(
+        err?.getResponse?.()?.error?.message ?? "",
+      ),
+  );
+
+  // 3. Real VoiceDomainToolPorts.executeToolCall("respond_to_confirmation") returns rejected
+  //    (never ok / booking_ref / succeeded) to the AI when taxi_reservation is inactive.
+  const tx = { query: async () => ({ rows: [], rowCount: 0 }) };
+  const ports = new VoiceDomainToolPorts(
+    new VoiceHandoffToolPorts(fakeRepo, {}),
+    undefined,
+    undefined,
+    {
+      sessions: {},
+      sessionRepository: {
+        findAssertedCallerPhone: async () => SYNTHETIC_REVIEW_CALLER_NUMBER,
+      },
+      repository: fakeRepo,
+      contacts: new VoiceContactService(),
+      drafts,
+      confirmation: {
+        respondToProposalConfirmation: async ({ onConfirmed }) => {
+          const effectOutcome = await onConfirmed(tx, proposal, "conf_dev5_off");
+          return {
+            ok: true,
+            status: "accepted",
+            confirmationId: "conf_dev5_off",
+            proposal,
+            effectOutcome,
+          };
+        },
+      },
+      credential: "cred",
+      commands: { enqueue: async () => {} },
+    },
+    undefined,
+    undefined,
+    {
+      ownedMobility: {
+        createVoiceOrder: async () => {
+          createdOrders += 1;
+          throw Error("must_not_create_order");
+        },
+      },
+    },
+  );
+  const aiToolResult = await ports.executeToolCall(
+    {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: proposal.proposalRef, decision: "confirm" },
+    },
+    {
+      claims: {
+        voiceSessionId: session.voiceSessionId,
+        resourceScopeId: scope.scopeId,
+        servicePrincipalId: "voice-media-worker",
+      },
+      trustedContext: {
+        executionRef: "exec_dev5_off",
+        confirmationUtterance: "好，照這樣",
+        sourceUtteranceRefs: ["utt_1"],
+        assertedCallerPhone: SYNTHETIC_REVIEW_CALLER_NUMBER,
+      },
+      authorizedOrderIds: [],
+      verifiedCallScope: {
+        lineBindingId: "line_dev5_off",
+        resourceScope: scope,
+      },
+      signal: AbortSignal.timeout(5_000),
+    },
+  );
+  assert.equal(aiToolResult.tool, "respond_to_confirmation");
+  assert.equal(aiToolResult.outcome, "rejected");
+  assert.equal(aiToolResult.error_code, "CAPABILITY_UNAVAILABLE");
+  assert.equal(aiToolResult.error_message, "Api Request Error");
+  assert.deepEqual(aiToolResult.suggested_next_actions, ["request_handoff"]);
+  assert.equal(aiToolResult.data?.booking_ref, undefined);
+  assert.equal(aiToolResult.data?.receipt_status, undefined);
+  assert.equal(createdOrders, 0);
+  assert.deepEqual(boundIntents, [
+    { intentId: proposal.intentId, status: "failed" },
+  ]);
+  assert.equal(appendedEvents.length, 1);
+  assert.equal(appendedEvents[0].eventType, "create_booking_failed");
+  assert.equal(appendedEvents[0].publicProjection.error_code, "CAPABILITY_UNAVAILABLE");
+  assert.equal(appendedEvents[0].publicProjection.receipt_status, "failed");
 });

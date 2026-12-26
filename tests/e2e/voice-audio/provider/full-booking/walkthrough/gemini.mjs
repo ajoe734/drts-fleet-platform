@@ -2,10 +2,18 @@
 // hears the caller with the same offline recognizer as the harness, so what
 // it does depends on the audio that really arrived. It never sees which
 // scenario is running. It says nothing about how the real model behaves.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { pcm16LeToUlaw } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { startListening } from "../caller.mjs";
+import {
+  B02_PICKUP_TIME,
+  B03_PICKUP_TIME,
+  tomorrowTaipeiSlot,
+} from "../policy.mjs";
 import { eventsFile, receiptFile, speech, speechFolder } from "./shared.mjs";
 
 const RATE = 16_000;
@@ -23,21 +31,57 @@ const note = (entry) =>
 // Hears the caller while the audio arrives, as the provider does.
 class Ear {
   ms = 0;
+  pcmChunks = [];
+  pcmBytes = 0;
   constructor(signal) {
     this.recognizer = startListening(signal);
   }
   // The Worker doubles the caller's 8 kHz. Every second sample is original.
   write(pcm) {
     this.ms += pcm.length / 32;
+    if (this.pcmBytes < 1_000_000) {
+      this.pcmChunks.push(Buffer.from(pcm));
+      this.pcmBytes += pcm.length;
+    }
     const samples = Buffer.alloc(pcm.length >> 1);
     for (let at = 0; at < samples.length; at += 2)
       pcm.copy(samples, at, at * 2 + 2, at * 2 + 4);
     this.recognizer.write(pcm16LeToUlaw(samples));
   }
+  pcm() {
+    return Buffer.concat(this.pcmChunks);
+  }
   async text() {
     const text = await this.recognizer.finish().catch(() => "");
     return text.replace(/\s+/gu, "");
   }
+}
+
+function createSenseListener(signal) {
+  const child = spawn(
+    "/opt/asr/bin/python",
+    [fileURLToPath(new URL("./sense-listen.py", import.meta.url))],
+    { stdio: ["pipe", "pipe", "ignore"], signal },
+  );
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  const lines = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  return {
+    async ask(request) {
+      const late = setTimeout(() => child.kill("SIGKILL"), 30_000);
+      try {
+        child.stdin.write(JSON.stringify(request) + "\n");
+        const { value, done } = await lines.next();
+        if (done) throw Error("sense_closed");
+        return JSON.parse(value);
+      } finally {
+        clearTimeout(late);
+      }
+    },
+    stop: () => child.kill("SIGKILL"),
+  };
 }
 
 const loud = (frame) => {
@@ -156,9 +200,28 @@ class Dialogue {
     this.silence = 0;
     this.speaking = false;
     this.stops = { pickup: {}, dropoff: {} };
+    this.intent = null;
+    this.timingHeard = false;
+    this.phone = null;
+    this.otpHeard = null;
+    this.challengeRef = null;
+    this.verified = false;
+    this.bookingRef = null;
+    this.previewAnswered = false;
+    this.explicitCancel = false;
+    this.sense = null;
   }
   stop() {
     clearTimeout(this.playing);
+    this.sense?.stop();
+    this.sense = null;
+  }
+  async senseHear(pcm) {
+    if (!pcm?.length) return "";
+    this.sense ??= createSenseListener(this.socket.closed.signal);
+    return await this.sense
+      .ask({ pcm: pcm.toString("base64") })
+      .catch(() => "");
   }
   receive({ realtimeInput: input, toolResponse, clientContent }) {
     if (input?.audio) this.hear(Buffer.from(input.audio.data, "base64"));
@@ -215,27 +278,130 @@ class Dialogue {
   listen() {
     return new Ear(this.socket.closed.signal);
   }
+  parseDigits(text) {
+    const map = {
+      零: "0", 〇: "0", 0: "0",
+      一: "1", 壹: "1", 幺: "1", 1: "1",
+      二: "2", 兩: "2", 两: "2", 2: "2",
+      三: "3", 3: "3",
+      四: "4", 4: "4",
+      五: "5", 5: "5",
+      六: "6", 6: "6",
+      七: "7", 7: "7",
+      八: "8", 8: "8",
+      九: "9", 9: "9",
+    };
+    return [...text].map((ch) => map[ch] ?? "").join("");
+  }
   async understand(ear) {
     const text = await ear.text();
     note({ heard: text });
     // The answer to the summary belongs to its own connection.
     if (this.presented) return;
+    if (!this.intent) {
+      if (/先.*[問问]|多少[錢钱]|費用|费用|先不/.test(text)) this.intent = "cancel";
+      else if (/改|換|换/.test(text)) this.intent = "change";
+      else if (/[預预][約约]|明天.*(六[點点]半|6[點点]半|6:30)/.test(text))
+        this.intent = "scheduled";
+      else this.intent = "on_demand";
+    }
     if (/中山路/.test(text)) this.stops.pickup.heard = true;
     if (/中央路/.test(text)) this.stops.dropoff.heard = true;
+    if (/六[點点]半|6[點点]半|6:30|九[點点]|9[點点]|9:00/.test(text))
+      this.timingHeard = true;
+    if (this.intent === "cancel" && this.previewAnswered && /正式取消|取消/.test(text))
+      this.explicitCancel = true;
+    let digitText = text;
+    if ((this.intent === "change" || this.intent === "cancel") && !this.verified) {
+      const senseText = await this.senseHear(ear.pcm());
+      if (senseText) digitText = senseText;
+    }
+    const digits = this.parseDigits(digitText);
+    if (!this.phone && /09\d{8}/.test(digits))
+      this.phone = `+886${/0(9\d{8})/.exec(digits)[1]}`;
+    if (this.challengeRef && !this.verified && /\d{6}/.test(digits))
+      this.otpHeard = digits.slice(-6);
     this.proceed();
   }
   proceed() {
+    if (this.intent === "change" || this.intent === "cancel") {
+      if (!this.verified) {
+        if (!this.phone) return this.say("phone");
+        if (!this.challengeRef)
+          return this.socket.call("begin_identity_verification", {
+            purpose: "booking_access",
+            method: "sms_otp",
+            target: { kind: "claimed_contact", phone: this.phone },
+          });
+        if (!this.otpHeard) return this.say("otp_code");
+        return this.socket.call("complete_identity_verification", {
+          challenge_ref: this.challengeRef,
+          code: this.otpHeard,
+        });
+      }
+      if (!this.bookingRef) return this.socket.call("list_bookings", {});
+      if (this.intent === "change") {
+        if (!this.timingHeard) return this.say("b03_timing");
+        if (!this.proposal) {
+          const slot = tomorrowTaipeiSlot(Date.now(), B03_PICKUP_TIME);
+          return this.socket.call("prepare_booking_change", {
+            booking_ref: this.bookingRef,
+            changes: {
+              timing: {
+                mode: "scheduled",
+                pickup_at: slot.iso,
+                time_zone: "Asia/Taipei",
+              },
+            },
+          });
+        }
+        this.presented = true;
+        return this.socket.call("present_confirmation", {
+          proposal_ref: this.proposal,
+        });
+      }
+      if (!this.proposal)
+        return this.socket.call("prepare_booking_cancellation", {
+          booking_ref: this.bookingRef,
+          reason: "passenger_requested",
+        });
+      if (!this.previewAnswered) {
+        this.previewAnswered = true;
+        return this.say("c01_fee_answer");
+      }
+      if (!this.explicitCancel) return;
+      this.presented = true;
+      return this.socket.call("present_confirmation", {
+        proposal_ref: this.proposal,
+      });
+    }
     for (const [field, stop] of Object.entries(this.stops)) {
       if (!stop.heard) return this.say(field);
       if (!stop.ref) return this.search(field);
     }
-    if (!this.proposal)
+    if (this.intent === "scheduled" && !this.timingHeard)
+      return this.say("b02_timing");
+    if (!this.proposal) {
+      if (this.intent === "scheduled") {
+        const slot = tomorrowTaipeiSlot(Date.now(), B02_PICKUP_TIME);
+        return this.socket.call("prepare_booking", {
+          pickup_location_ref: this.stops.pickup.ref,
+          dropoff_location_ref: this.stops.dropoff.ref,
+          timing: {
+            mode: "scheduled",
+            pickup_at: slot.iso,
+            time_zone: "Asia/Taipei",
+          },
+          passenger_count: 1,
+        });
+      }
       return this.socket.call("prepare_booking", {
         pickup_location_ref: this.stops.pickup.ref,
         dropoff_location_ref: this.stops.dropoff.ref,
         timing: { mode: "on_demand" },
         passenger_count: 1,
       });
+    }
     this.presented = true;
     this.socket.call("present_confirmation", { proposal_ref: this.proposal });
   }
@@ -264,7 +430,21 @@ class Dialogue {
         });
       else return;
       this.proceed();
-    } else if (name === "prepare_booking" && outcome === "ok") {
+    } else if (name === "begin_identity_verification" && outcome === "ok") {
+      this.challengeRef = data.challenge_ref;
+      this.proceed();
+    } else if (name === "complete_identity_verification" && outcome === "ok") {
+      this.verified = true;
+      this.proceed();
+    } else if (name === "list_bookings" && outcome === "ok") {
+      this.bookingRef = data.bookings?.[0]?.booking_ref ?? null;
+      this.proceed();
+    } else if (
+      (name === "prepare_booking" ||
+        name === "prepare_booking_change" ||
+        name === "prepare_booking_cancellation") &&
+      outcome === "ok"
+    ) {
       this.proposal = data.proposal_ref;
       this.proceed();
     }
@@ -274,9 +454,27 @@ class Dialogue {
     note({ prompt: code });
     if (code === "CONFIRMATION_RESULT") {
       const result = JSON.parse(text.slice(text.indexOf("{")));
-      note({ settled: result.outcome, status: result.data?.decision_status });
+      note({
+        settled: result.outcome,
+        status: result.data?.decision_status,
+        error_code: result.error_code ?? null,
+        error_message:
+          typeof result.error_message === "string"
+            ? result.error_message.slice(0, 300)
+            : null,
+        data_keys: result.data ? Object.keys(result.data) : [],
+        reason: result.data?.reason ?? null,
+      });
       this.say(
-        /reject/.test(result.data?.decision_status) ? "declined" : "booked",
+        result.outcome !== "ok" || result.error_code
+          ? "unavailable"
+          : /reject/.test(result.data?.decision_status)
+            ? "declined"
+            : this.intent === "change"
+              ? "changed"
+              : this.intent === "cancel"
+                ? "cancelled"
+                : "booked",
       );
     } else if (code === "CONFIRMATION_ANSWER_DISCARDED") this.say("again");
     else if (this.presented) this.say("waiting");

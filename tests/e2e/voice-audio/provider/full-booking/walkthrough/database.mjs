@@ -13,9 +13,9 @@ const keep = (run, name) =>
     `--file=${bookingFolder}/${name}.dump`,
     run.connectionString,
   ]);
-export async function offered(run, ...rest) {
+const captureRefusal = (fn) => async (run, ...rest) => {
   try {
-    return await real.offered(run, ...rest);
+    return await fn(run, ...rest);
   } catch (error) {
     writeFileSync(
       `${bookingFolder}/refused.json`,
@@ -24,12 +24,24 @@ export async function offered(run, ...rest) {
     keep(run, "refused");
     throw error;
   }
-}
-// The harness counts the effects of a call at its start and at its very end.
-const calls = [];
+};
+export const offered = captureRefusal(real.offered);
+export const readScheduledBooking = captureRefusal(real.readScheduledBooking);
+export const readChangedBooking = captureRefusal(real.readChangedBooking);
+export const readCancelledBooking = captureRefusal(real.readCancelledBooking);
+// The harness checks effects once at B02 start (line 731, before any order
+// exists) and once at the end of every call (line 977). B03 and C01-B04 share
+// the same `run` and skip the initial check, so dump every call after the first
+// sighting of a `run`.
+const seenRuns = new Set();
+let dumpIndex = 0;
 export async function effects(run) {
   const counts = await real.effects(run);
-  if (calls.includes(run)) keep(run, `call-${calls.length}`);
-  else calls.push(run);
+  if (seenRuns.has(run)) {
+    dumpIndex += 1;
+    keep(run, `call-${dumpIndex}`);
+  } else {
+    seenRuns.add(run);
+  }
   return counts;
 }

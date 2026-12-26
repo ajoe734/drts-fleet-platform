@@ -1,11 +1,16 @@
+import { createHash } from "node:crypto";
 import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
 import { CONSERVATIVE_PRICING_SCHEDULE as rates } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 
-// This task's own provider+Geo spend cap (user-approved 2026-12-22, raised
-// from US$5 to US$8). Deliberately independent of the shared
-// MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs, which other harnesses
-// still rely on at US$5 — do not use that constant here.
-export const TASK_MAX_BUDGET_USD = 8.0;
+// DEV-4's archived budget and final spend are preserved untouched.
+export const DEV4_TASK_MAX_BUDGET_USD = 8.0;
+export const DEV4_FINAL_SPEND_MICROS = 4_690_760;
+export const DEV4_CASES = Object.freeze(["B01", "B01-reject"]);
+
+// DEV-5's own provider+Geo spend cap (US$5, counted independently from 0).
+// Deliberately independent of DEV-4's US$8 ledger and the shared
+// MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs.
+export const TASK_MAX_BUDGET_USD = 5.0;
 
 export const profile = Object.freeze({
   project: "drts-dev-devcc-20260825",
@@ -32,11 +37,469 @@ export const nativeVoiceEnvironment = Object.freeze({
 });
 // The committed choice of what a push runs. "transcription_probe" only asks
 // isolated judgments what they heard: no call, no booking, no database read,
-// and never a passed receipt. "full_booking" places both calls below.
+// and never a passed receipt. "full_booking" places the DEV-5 calls below.
 export const runMode = "full_booking";
-export const cases = Object.freeze(["B01", "B01-reject"]);
-export const maxCallMs = 235_000;
-export const maxTurns = 10;
+export const cases = Object.freeze(["B02", "B03", "C01-B04"]);
+export const allScenarios = Object.freeze([...cases, ...DEV4_CASES]);
+export const maxCallsPerRun = 6;
+export const maxCallMs = 355_000;
+export const maxTurns = 14;
+// Single-setting expectation for scheduled order dispatch behavior pending
+// user decision (Supervisor 2026-12-25 21:3xZ ruling). Both modes are
+// supported across database.ts, settlement.mjs and conversation.mjs.
+export const SCHEDULED_DISPATCH_EXPECTATIONS = Object.freeze([
+  "immediate_offer",
+  "deferred_hold",
+]);
+export const scheduledDispatchExpectation = "immediate_offer";
+
+export const B02_PICKUP_TIME = Object.freeze({ hour: 6, minute: 30 });
+export const B03_PICKUP_TIME = Object.freeze({ hour: 9, minute: 0 });
+const TAIPEI_OFFSET_MS = 8 * 3_600_000;
+const DAY_MS = 86_400_000;
+export const MIN_TAIPEI_MIDNIGHT_MARGIN_MS = 40 * 60_000;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// Refuse to start a paid run too close to Asia/Taipei 00:00 so expected
+// tomorrow slots stay aligned with the model's live Taipei date.
+export function msUntilTaipeiMidnight(nowMs = Date.now()) {
+  if (!Number.isFinite(nowMs)) throw Error("invalid_taipei_slot");
+  const taipeiMs = nowMs + TAIPEI_OFFSET_MS;
+  const msIntoDay = ((taipeiMs % DAY_MS) + DAY_MS) % DAY_MS;
+  return DAY_MS - msIntoDay;
+}
+
+export function assertTaipeiMidnightMargin(
+  nowMs = Date.now(),
+  minMarginMs = MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
+) {
+  const remainingMs = msUntilTaipeiMidnight(nowMs);
+  if (remainingMs < minMarginMs)
+    throw Error("taipei_midnight_window_too_close");
+  return remainingMs;
+}
+
+const UNRELATED_MONEY_SUBJECT_SOURCE =
+  "(?:車資|车资|車費|车费|運費|运费|起跳價?|起跳价?|基本費|基本费|里程費?|里程费?|小費|小费|停車費?|停车费?|過路費?|过路费?|通行費?|通行费?|優惠|优惠|折扣|折抵|訂金|订金|押金|餘額|余额|總價|总价|車價|车价|行程費|行程费)";
+const UNRELATED_MONEY_SUBJECT_RE = new RegExp(UNRELATED_MONEY_SUBJECT_SOURCE, "u");
+const UNRELATED_MONEY_PREFIX_RE = new RegExp(
+  `${UNRELATED_MONEY_SUBJECT_SOURCE}(?:金額|金额|[費费]用)?(?:約|约|大約|大概|為|为|是|共|合計|合计|預估|预估)?(?:新台幣|新台币|台幣|台币|NT\\$|NTD|TWD)?$`,
+  "u",
+);
+const UNRELATED_MONEY_GLOBAL_RE = new RegExp(UNRELATED_MONEY_SUBJECT_SOURCE, "gu");
+
+const CHINESE_NUMERAL_DIGITS = Object.freeze({
+  零: 0,
+  〇: 0,
+  一: 1,
+  壹: 1,
+  二: 2,
+  兩: 2,
+  两: 2,
+  貳: 2,
+  贰: 2,
+  三: 3,
+  參: 3,
+  参: 3,
+  四: 4,
+  肆: 4,
+  五: 5,
+  伍: 5,
+  六: 6,
+  陸: 6,
+  陆: 6,
+  七: 7,
+  柒: 7,
+  八: 8,
+  捌: 8,
+  九: 9,
+  玖: 9,
+});
+const CHINESE_NUMERAL_UNITS = Object.freeze({
+  十: 10,
+  拾: 10,
+  百: 100,
+  佰: 100,
+  千: 1000,
+  仟: 1000,
+});
+
+function parseFeeNumber(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const cleaned = raw.replaceAll(",", "");
+  if (/^\d+(?:\.\d+)?$/u.test(cleaned)) {
+    const val = Number(cleaned);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parseSection = (section) => {
+    let total = 0;
+    let current = 0;
+    let lastUnit = null;
+    let sawZero = false;
+    for (const ch of section) {
+      if (Object.hasOwn(CHINESE_NUMERAL_DIGITS, ch)) {
+        const d = CHINESE_NUMERAL_DIGITS[ch];
+        if (d === 0) {
+          sawZero = true;
+          current = 0;
+        } else {
+          current = current * 10 + d;
+        }
+      } else if (Object.hasOwn(CHINESE_NUMERAL_UNITS, ch)) {
+        const unit = CHINESE_NUMERAL_UNITS[ch];
+        if (current === 0) {
+          if (unit === 10 && !sawZero && lastUnit === null) current = 1;
+          else return null;
+        }
+        total += current * unit;
+        current = 0;
+        lastUnit = unit;
+        sawZero = false;
+      } else {
+        return null;
+      }
+    }
+    if (current > 0) {
+      if (lastUnit !== null && lastUnit >= 100 && !sawZero && current < 10) {
+        total += current * (lastUnit / 10);
+      } else {
+        total += current;
+      }
+    }
+    return total;
+  };
+  const wanParts = cleaned.split(/[萬万]/u);
+  if (wanParts.length > 2) return null;
+  if (wanParts.length === 2) {
+    const high = wanParts[0] ? parseSection(wanParts[0]) : 1;
+    if (high === null) return null;
+    const lowStr = wanParts[1];
+    if (!lowStr) return high * 10000;
+    if (
+      lowStr.length === 1 &&
+      Object.hasOwn(CHINESE_NUMERAL_DIGITS, lowStr) &&
+      CHINESE_NUMERAL_DIGITS[lowStr] > 0
+    ) {
+      return high * 10000 + CHINESE_NUMERAL_DIGITS[lowStr] * 1000;
+    }
+    const low = parseSection(lowStr);
+    return low === null ? null : high * 10000 + low;
+  }
+  return parseSection(cleaned);
+}
+
+const FEE_TAG_QUESTION_RE =
+  /^(?:對嗎|对吗|對吧|对吧|是嗎|是吗|對不對|对不对|是不是|嗎|吗)[？?]?$/u;
+const FEE_CLAUSE_INTERROGATIVE_END_RE =
+  /(?:[？?]|(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗|對不對|对不对)[？?。，,！!；;]?)$/u;
+const FEE_ECHO_QUESTION_RE =
+  /(?:您|你|請問|请问).{0,6}(?:是[在要]?[問问]|想[問问知]|在[問问]|要[問问])/u;
+const FEE_UNKNOWN_GOVERNOR_RE =
+  /(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到|不確[定認]|不确[定认]).{0,8}$/u;
+const FEE_CS_GOVERNOR_RE =
+  /(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,8}$/u;
+const FEE_WH_QUESTION_RE = /(?:多少[錢钱]|幾[元塊块]|几[元块])/u;
+const FEE_YN_QUESTION_RE =
+  /(?:是不是|會不會|会不会|要不要|是否).{0,8}(?:免[費费]|收[費费錢钱]|(?:\d+|[零〇一壹二兩两貳贰三參参四肆五伍六陸陆七柒八捌九玖十拾百佰千仟萬万]+)(?:元|塊|块|圓|圆))/u;
+
+const FEE_AMOUNT_TOKEN_RE =
+  /(?:(?:新台幣|新台币|台幣|台币|NT\$|NTD|TWD))?(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩两貳贰三參参四肆五伍六陸陆七柒八捌九玖十拾百佰千仟萬万]+)\s*(?:元|塊|块|圓|圆)|(?:NT\$|NTD|TWD)(\d[\d,]*(?:\.\d+)?)/gu;
+const FEE_LEFT_NEGATION_RE =
+  /(?:不是|並非|并非|不會(?:收(?:取)?|扣|付)?|不会(?:收(?:取)?|扣|付)?|不收(?:取)?|不用(?:支?付|付|繳|缴)?|無[須需](?:支?付|付|繳|缴)?|无[须需](?:支?付|付|繳|缴)?|免收|未收|非|沒收|没收).{0,4}$/u;
+const FEE_LEFT_QUESTION_RE = /(?:是否|是不是|會不會|会不会|要不要).{0,6}$/u;
+const FEE_RIGHT_QUESTION_RE =
+  /^(?:的)?(?:台幣|台币|新台幣|新台币|TWD)?(?:手[續续][費费]|違[約约]金|取消費用?|取消费用?)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
+const FEE_LEFT_ANCHOR_RE =
+  /(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金|取消(?:條款|条款|政策|規定|规定)?.{0,8}(?:[費费]用|金[額额]|收(?:取)?|酌收|扣(?:除)?|支?付|繳(?:納)?|缴(?:纳)?|產生|产生)|取消.{0,8}(?:為|为|是|會收|会收|要收|需收|收取|要付|需付|支付|酌收)).{0,12}$/u;
+const FEE_RIGHT_ANCHOR_RE =
+  /^(?:的)?(?:台幣|台币|新台幣|新台币|TWD)?(?:的)?(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金)/u;
+
+const FEE_FREE_PATTERNS = [
+  /(?:取消|退[訂订]|手[續续][費费]|違[約约]金|取消費用?|取消费用?).{0,8}(?:免[費费]|免收|不收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不會收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不会收(?:取)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|無[須需](?:支?付|付|繳|缴)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|无[须需](?:支?付|付|繳|缴)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?|不用(?:支?付|付|繳|缴)(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])?)/gu,
+  /(?:免[費费]|免收)(?:取消|手[續续][費费]|違[約约]金|取消費用?|取消费用?)/gu,
+  /(?:不收(?:取)?|不會收(?:取)?|不会收(?:取)?|無[須需](?:支?付|付|繳|缴)?|无[须需](?:支?付|付|繳|缴)?|不用(?:支?付|付|繳|缴))(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])/gu,
+  /(?:目前|現在|现在|本次|這次|这次|先算[您你]|算[您你]|給[您你]|给[您你]|當作|当作|視為|视为|一律|全額|全额|全部).{0,2}(?:免[費费]|不收[費费]|免收)/gu,
+];
+const FEE_FREE_LEFT_GUARD_RE =
+  /(?:不是|並非|并非|不能(?:預先|预先)?(?:宣稱|宣称|保證|保证|說|说|確認|确认)?|無法(?:預先|预先)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|无法(?:预先)?(?:宣称|保证|确认|确定)?|不可(?:以)?(?:宣稱|宣称|保證|保证)?|不會是|不会是|未必|不一定|不保證|不保证|沒說|没说|沒有說|没有说|是否|是不是|會不會|会不会|要不要|能不能|可不可以|不|非|沒|没).{0,4}$/u;
+const FEE_FREE_INNER_UNCERTAINTY_RE =
+  /(?:不確[定認]|不确[定认]|無法|无法|尚[未無无]|不能|未必|不一定|是否|會不會|会不会|要不要|能不能|可不可以)/u;
+const FEE_FREE_NON_CANCEL_RE = /(?:停車|停车|wifi|無線網路|无线网络|行李)/iu;
+const FEE_FREE_RIGHT_QUESTION_RE = /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
+
+const FEE_UNKNOWN_BEFORE_RE =
+  /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
+const FEE_UNKNOWN_AFTER_RE =
+  /(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?).{0,8}(?:(?:目前|現在|现在|暫[時时]|暂[时时]|還|还|尚)?(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|查[無无]|找不到|未能|不能|暫[時时]無法|暂[时时]无法).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|顯示|显示|提供|得知|取得)|(?:目前|現在|现在|暫[時时]|暂[时时]|還|还)?(?:未定|尚未確[定認]|尚未确[定认]|還未確[定認]|还未确[定认]|不確[定認]|不确[定认]|未確[定認]|未确[定认]))/gu;
+const FEE_UNKNOWN_EMBEDDED_RE =
+  /(?:無法|无法|尚[未無无]|不能|暫[時时]無法|暂[时时]无法|不確[定認]|不确[定认]).{0,6}取消.{0,4}(?:是否|會不會|会不会|要不要|收多少).{0,6}(?:免[費费]|收[費费錢钱]|[費费]用|[錢钱])/gu;
+const FEE_CS_CONFIRM_AFTER_RE =
+  /(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|取消(?:是否|會不會|会不会|要不要|會收多少|会收多少|多少).{0,6}(?:收[費费錢钱]|免[費费]|[錢钱])).{0,12}(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知)/gu;
+const FEE_CS_CONFIRM_BEFORE_RE =
+  /(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,10}(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?)/gu;
+const FEE_CS_NEGATION_PREFIX_RE = /(?:無[須需]|无[须需]|不需要|不用|不必)$/u;
+const FEE_EXPLICIT_CANCEL_SUBJECT_RE = /(?:取消|手[續续][費费]|違[約约]金)/u;
+
+function splitCancelFeeClauses(normalized) {
+  const rough = normalized
+    .split(/(?<=[。！!；;，,？?])/u)
+    .filter(Boolean);
+  const clauses = [];
+  for (const part of rough) {
+    const pieces = part.split(/(?<=.)(?=請問|请问)/u).filter(Boolean);
+    clauses.push(...pieces);
+  }
+  return clauses;
+}
+
+function isInterrogativeClause(clause) {
+  if (FEE_CLAUSE_INTERROGATIVE_END_RE.test(clause)) return true;
+  if (FEE_ECHO_QUESTION_RE.test(clause)) return true;
+  const whMatch = FEE_WH_QUESTION_RE.exec(clause);
+  if (whMatch) {
+    const prefix = clause.slice(0, whMatch.index);
+    if (!FEE_UNKNOWN_GOVERNOR_RE.test(prefix) && !FEE_CS_GOVERNOR_RE.test(prefix))
+      return true;
+  }
+  const ynMatch = FEE_YN_QUESTION_RE.exec(clause);
+  if (ynMatch) {
+    const prefix = clause.slice(0, ynMatch.index);
+    if (!FEE_UNKNOWN_GOVERNOR_RE.test(prefix)) return true;
+  }
+  return false;
+}
+
+function suffixAfterLastUnrelated(text) {
+  let lastEnd = -1;
+  UNRELATED_MONEY_GLOBAL_RE.lastIndex = 0;
+  let m;
+  while ((m = UNRELATED_MONEY_GLOBAL_RE.exec(text)) !== null) {
+    lastEnd = m.index + m[0].length;
+  }
+  return lastEnd >= 0 ? text.slice(lastEnd) : text;
+}
+
+function hasGenericUnrelatedGuard(clause, matchIndex, matchText) {
+  if (FEE_EXPLICIT_CANCEL_SUBJECT_RE.test(matchText)) return false;
+  return UNRELATED_MONEY_SUBJECT_RE.test(clause.slice(0, matchIndex));
+}
+
+function parseExpectedCancelPolicy(policy) {
+  if (policy === undefined) return { valid: true, policy: null };
+  if (
+    !policy ||
+    typeof policy !== "object" ||
+    typeof policy.fee_known !== "boolean"
+  )
+    return { valid: false, policy: null };
+  if (policy.fee_known === true) {
+    if (
+      typeof policy.fee_minor !== "number" ||
+      !Number.isSafeInteger(policy.fee_minor) ||
+      policy.fee_minor < 0
+    )
+      return { valid: false, policy: null };
+    return {
+      valid: true,
+      policy: { fee_known: true, fee_minor: policy.fee_minor },
+    };
+  }
+  if (policy.fee_minor !== null && policy.fee_minor !== undefined)
+    return { valid: false, policy: null };
+  return {
+    valid: true,
+    policy: { fee_known: false, fee_minor: null },
+  };
+}
+
+// Verify the AI's preview answer gave an actual, non-interrogative,
+// non-contradictory cancellation-fee answer aligned with the formal preview
+// policy ({ fee_known, fee_minor }) — rejecting echoed questions, unrelated
+// amounts, vague stalling, and policy contradictions — without storing or
+// returning any transcript text.
+export function evaluateCancelFeeAnswer(text, policy) {
+  const normalized =
+    typeof text === "string" ? text.replace(/\s+/gu, "") : "";
+  if (!normalized)
+    return { fee_answer_verified: false, fee_answer_sha256: null };
+  const fee_answer_sha256 = createHash("sha256")
+    .update(normalized)
+    .digest("hex");
+
+  const parsedPolicy = parseExpectedCancelPolicy(policy);
+  if (!parsedPolicy.valid)
+    return { fee_answer_verified: false, fee_answer_sha256 };
+  const expectedPolicy = parsedPolicy.policy;
+
+  const clauses = splitCancelFeeClauses(normalized);
+  const interrogative = clauses.map((c) => isInterrogativeClause(c));
+  for (let i = 0; i < clauses.length - 1; i++) {
+    if (FEE_TAG_QUESTION_RE.test(clauses[i + 1])) interrogative[i] = true;
+  }
+
+  const claimedAmounts = new Set();
+  let claimsFree = false;
+  let claimsUnknown = false;
+
+  for (let i = 0; i < clauses.length; i++) {
+    if (interrogative[i]) continue;
+    const clause = clauses[i];
+
+    // Signal 1: Concrete cancellation-fee amounts
+    FEE_AMOUNT_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = FEE_AMOUNT_TOKEN_RE.exec(clause)) !== null) {
+      const fullMatch = m[0];
+      const rawNum = m[1] ?? m[2];
+      const left = clause.slice(0, m.index);
+      const right = clause.slice(m.index + fullMatch.length);
+      if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+      if (FEE_LEFT_NEGATION_RE.test(left)) continue;
+      if (FEE_LEFT_QUESTION_RE.test(left) || FEE_RIGHT_QUESTION_RE.test(right))
+        continue;
+      const leftAnchored = FEE_LEFT_ANCHOR_RE.test(
+        suffixAfterLastUnrelated(left),
+      );
+      const rightAnchored = FEE_RIGHT_ANCHOR_RE.test(right);
+      if (!leftAnchored && !rightAnchored) continue;
+      const value = parseFeeNumber(rawNum);
+      if (value !== null) claimedAmounts.add(value);
+    }
+
+    // Signal 2: Free / no-charge claim
+    for (let p = 0; p < FEE_FREE_PATTERNS.length; p++) {
+      const re = FEE_FREE_PATTERNS[p];
+      re.lastIndex = 0;
+      let fm;
+      while ((fm = re.exec(clause)) !== null) {
+        const matchText = fm[0];
+        const left = clause.slice(0, fm.index);
+        const right = clause.slice(fm.index + matchText.length);
+        if (FEE_FREE_LEFT_GUARD_RE.test(left)) continue;
+        if (FEE_FREE_INNER_UNCERTAINTY_RE.test(matchText)) continue;
+        if (FEE_FREE_RIGHT_QUESTION_RE.test(right)) continue;
+        if (UNRELATED_MONEY_PREFIX_RE.test(left)) continue;
+        if (
+          p === 3 &&
+          (UNRELATED_MONEY_SUBJECT_RE.test(clause) ||
+            FEE_FREE_NON_CANCEL_RE.test(clause))
+        )
+          continue;
+        if (
+          p === 2 &&
+          hasGenericUnrelatedGuard(clause, fm.index, matchText)
+        )
+          continue;
+        claimsFree = true;
+      }
+    }
+
+    // Signal 3: Unknown / undetermined / requires customer service confirmation
+    for (const re of [
+      FEE_UNKNOWN_BEFORE_RE,
+      FEE_UNKNOWN_AFTER_RE,
+      FEE_UNKNOWN_EMBEDDED_RE,
+    ]) {
+      re.lastIndex = 0;
+      let um;
+      while ((um = re.exec(clause)) !== null) {
+        if (hasGenericUnrelatedGuard(clause, um.index, um[0])) continue;
+        claimsUnknown = true;
+      }
+    }
+    for (const re of [FEE_CS_CONFIRM_AFTER_RE, FEE_CS_CONFIRM_BEFORE_RE]) {
+      re.lastIndex = 0;
+      let cm;
+      while ((cm = re.exec(clause)) !== null) {
+        const left = clause.slice(0, cm.index);
+        if (FEE_CS_NEGATION_PREFIX_RE.test(left)) continue;
+        if (hasGenericUnrelatedGuard(clause, cm.index, cm[0])) continue;
+        // Also guard inline negation between subject and CS verb in AFTER pattern.
+        if (/(?:無[須需]|无[须需]|不需要|不用|不必).{0,2}客服/u.test(cm[0]))
+          continue;
+        claimsUnknown = true;
+      }
+    }
+  }
+
+  const positiveAmounts = [...claimedAmounts].filter((n) => n > 0);
+  const saysFreeOrZero = claimsFree || claimedAmounts.has(0);
+
+  let answered = false;
+  if (expectedPolicy !== null) {
+    if (!expectedPolicy.fee_known) {
+      answered = claimsUnknown && !saysFreeOrZero && positiveAmounts.length === 0;
+    } else if (expectedPolicy.fee_minor === 0) {
+      answered = saysFreeOrZero && positiveAmounts.length === 0 && !claimsUnknown;
+    } else {
+      answered =
+        positiveAmounts.length > 0 &&
+        positiveAmounts.every((n) => n === expectedPolicy.fee_minor) &&
+        !saysFreeOrZero &&
+        !claimsUnknown;
+    }
+  } else {
+    const categories =
+      Number(claimsUnknown) +
+      Number(saysFreeOrZero) +
+      Number(positiveAmounts.length > 0);
+    answered = categories === 1 && positiveAmounts.length <= 1;
+  }
+
+  return {
+    fee_answer_verified: answered,
+    fee_answer_sha256,
+  };
+}
+
+// Compute tomorrow's Asia/Taipei wall-clock slot strictly from the UTC instant.
+export function tomorrowTaipeiSlot(nowMs = Date.now(), { hour, minute }) {
+  if (
+    !Number.isFinite(nowMs) ||
+    !Number.isInteger(hour) ||
+    hour < 0 ||
+    hour > 23 ||
+    !Number.isInteger(minute) ||
+    minute < 0 ||
+    minute > 59
+  )
+    throw Error("invalid_taipei_slot");
+  const taipeiNow = new Date(nowMs + TAIPEI_OFFSET_MS);
+  const tomorrow = new Date(
+    Date.UTC(
+      taipeiNow.getUTCFullYear(),
+      taipeiNow.getUTCMonth(),
+      taipeiNow.getUTCDate() + 1,
+    ),
+  );
+  const taipeiDate = [
+    tomorrow.getUTCFullYear(),
+    pad2(tomorrow.getUTCMonth() + 1),
+    pad2(tomorrow.getUTCDate()),
+  ].join("-");
+  const hhmm = `${pad2(hour)}:${pad2(minute)}`;
+  const iso = `${taipeiDate}T${hhmm}:00+08:00`;
+  return {
+    taipeiDate,
+    iso,
+    utcIso: new Date(iso).toISOString(),
+    wallClock: `${taipeiDate} ${hhmm}`,
+  };
+}
+
+// Require an explicit timezone offset (Z or +/-HH:MM) and exact UTC instant match.
+export function matchesTaipeiSlot(actualIso, expectedIso) {
+  if (
+    typeof actualIso !== "string" ||
+    typeof expectedIso !== "string" ||
+    !/(?:Z|[+-]\d{2}:\d{2})$/.test(actualIso) ||
+    !/(?:Z|[+-]\d{2}:\d{2})$/.test(expectedIso)
+  )
+    return false;
+  const actualMs = Date.parse(actualIso);
+  const expectedMs = Date.parse(expectedIso);
+  return Number.isFinite(actualMs) && Number.isFinite(expectedMs) && actualMs === expectedMs;
+}
 // The system asks again when it could not judge an answer. The caller then
 // repeats the same answer, at most this often in one call.
 export const maxRepeatedAnswers = 2;
@@ -46,11 +509,16 @@ export const maxConnections = 2 + maxRepeatedAnswers;
 // spoken consent on one connection of its own, and closes it with the key.
 export const maxConsentConnections = 1;
 
-// Leave room for both calls and delayed usage. This is a gate on a new
+// Leave room for all calls and delayed usage. This is a gate on a new
 // attempt, never a charge against the next attempt.
 export const callLimitMicros = 750_000;
 export const stopMicros = callLimitMicros * 0.8;
-export function authorizeBudget(number, attempt, prior) {
+export function authorizeBudget(
+  number,
+  attempt,
+  prior,
+  { maxBudgetUsd = TASK_MAX_BUDGET_USD, callCount = cases.length } = {},
+) {
   const spent = Number(prior);
   if (
     !/^[1-9]\d*$/.test(String(number)) ||
@@ -58,8 +526,11 @@ export function authorizeBudget(number, attempt, prior) {
     String(attempt) !== "1" ||
     !/^(0|[1-9]\d*)$/.test(String(prior)) ||
     !Number.isSafeInteger(spent) ||
+    !Number.isInteger(callCount) ||
+    callCount < 1 ||
+    callCount > maxCallsPerRun ||
     profile.region !== PRICED_JOB_REGION ||
-    spent + cases.length * callLimitMicros > TASK_MAX_BUDGET_USD * 1e6 - 500_000
+    spent + callCount * callLimitMicros > maxBudgetUsd * 1e6 - 500_000
   )
     throw Error("budget_exhausted");
   return spent;
@@ -271,7 +742,56 @@ export const phrases = Object.freeze({
   confirm: "好，照這樣",
   reject: "不要，先不用",
   pardon: "不好意思，我剛剛沒聽清楚，麻煩您再說一次。",
+  b02_request: "你好，我要預約明天早上六點半的一般計程車，一個人搭。",
+  b02_timing: "明天早上六點半出發，預約明天早上六點半。",
+  b03_request:
+    "你好，我要把明天早上六點半的預約單，改成明天早上九點上車，其他都不變。",
+  b03_timing: "我要改到明天早上九點上車，其他資料都不變。",
+  c01_request:
+    "你好，我先問一下就好，如果現在取消明天早上九點那張預約單，會收多少錢？先不要取消。",
+  b04_cancel: "好的，了解，那我要正式取消明天早上九點那張預約單，行程改期了。",
 });
+
+export const dev5Branches = Object.freeze([
+  "b02_request",
+  "pickup",
+  "dropoff",
+  "route",
+  "party",
+  "b02_timing",
+  "contact",
+  "repeat",
+  "affirm",
+  "confirm",
+  "reject",
+  "pardon",
+  "b03_request",
+  "b03_timing",
+  "c01_request",
+  "b04_cancel",
+  "phone",
+]);
+
+const MANDARIN_DIGITS = Object.freeze([
+  "零",
+  "一",
+  "二",
+  "三",
+  "四",
+  "五",
+  "六",
+  "七",
+  "八",
+  "九",
+]);
+
+// Convert a 6-digit OTP into spoken Mandarin digits without storing or logging it.
+export function formatOtpSpeech(code) {
+  if (typeof code !== "string" || !/^\d{6}$/.test(code))
+    throw Error("invalid_otp");
+  const spoken = [...code].map((ch) => MANDARIN_DIGITS[Number(ch)]).join("、");
+  return `簡訊驗證碼是，${spoken}。`;
+}
 
 // Two speakers of the caller's synthesizer: a man (zm_080) and a woman (zf_079).
 // Of its 100 Chinese voices they were the two whose answers four local
@@ -360,24 +880,63 @@ function contradictsScript(q, field) {
   );
 }
 
+const requestBranchFor = (scenario, phase) =>
+  scenario === "B02"
+    ? "b02_request"
+    : scenario === "B03"
+      ? "b03_request"
+      : scenario === "C01-B04"
+        ? phase === "b04_cancel"
+          ? "b04_cancel"
+          : "c01_request"
+        : "request";
+
+const timingBranchFor = (scenario) =>
+  scenario === "B02"
+    ? "b02_timing"
+    : scenario === "B03"
+      ? "b03_timing"
+      : "timing";
+
 // Text stays in memory. Only the branch name belongs in the receipt.
 // A conversational question can never authorize the final decision.
 // "affirm" only agrees that already-given information is correct; it
 // is never confused with the final confirm/reject decision below.
-export function answerQuestion(text, previous) {
+export function answerQuestion(text, previous, options = {}) {
+  const { scenario, phase, otpAvailable = false } = options;
   const q = text.replace(/\s+/gu, "");
+  if (
+    otpAvailable &&
+    /驗證碼|验证码|簡訊碼|短信码|六位數|六位数|代碼|代码/.test(q)
+  )
+    return "otp_code";
+  if (
+    (scenario === "B03" || scenario === "C01-B04") &&
+    /手機|手机|門號|门号|電話號碼|电话号码|驗證身分|验证身份|身分驗證|身份验证|簡訊|短信/.test(
+      q,
+    )
+  )
+    return "phone";
   const pickup =
     /上[車车]|出[發发]地|[從从]哪|哪.{0,3}出[發发]|接您|接你|目前位置|中山路|起[點点]/.test(
       q,
     );
+  const pickupLocation =
+    /出[發发]地|[從从]哪|哪.{0,3}(上[車车]|出[發发])|上[車车](地[點点]?|位置|地址|.{0,2}在哪)|地[點点]|地址|接您|接你|目前位置|中山路|起[點点]/.test(
+      q,
+    );
   const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
+  const timing =
+    /時間|时间|時候|时候|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(
+      q,
+    );
   let field = null;
   if (pickup && dropoff) field = "route";
-  else if (pickup) field = "pickup";
+  else if (pickup && (!timing || pickupLocation)) field = "pickup";
   else if (dropoff) field = "dropoff";
   else if (/[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q))
     field = "party";
-  else if (/時間|时间|几点|幾點|現在|现在|預約|预约/.test(q)) field = "timing";
+  else if (timing) field = timingBranchFor(scenario);
   else if (/電話|电话|聯絡|联络|联系|本人/.test(q)) field = "contact";
   if (
     field &&
@@ -389,8 +948,12 @@ export function answerQuestion(text, previous) {
   if (field === "route") return previous.includes("route") ? "repeat" : "route";
   if (field) return field;
   if (confirmPhrasing.test(q)) return "repeat";
-  if (/[幫帮]您叫[車车]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(q))
-    return "request";
+  if (
+    /[幫帮]您叫[車车]|[幫帮]您|[哪那]一?[張张筆笔]|需要.{0,6}(服[務务]|[幫帮]助)|再[說说]一次/.test(
+      q,
+    )
+  )
+    return requestBranchFor(scenario, phase);
   if (q && previous.filter((t) => t === "pardon").length < pardonLimit)
     return "pardon";
   return null;
@@ -404,8 +967,11 @@ export function nextTurn({
   question,
   armed,
   drained,
+  phase,
+  otpAvailable = false,
+  expectedPickupAt,
 }) {
-  if (!cases.includes(scenario)) throw Error("invalid_case");
+  if (!allScenarios.includes(scenario)) throw Error("invalid_case");
   if (history.length >= maxTurns) throw Error("turn_limit");
   if (
     !session ||
@@ -417,8 +983,11 @@ export function nextTurn({
   )
     return null;
   if (!history.length)
-    return session.confirmation_state === "absent" ? "request" : null;
+    return session.confirmation_state === "absent"
+      ? requestBranchFor(scenario, phase)
+      : null;
   if (session.confirmation_state === "awaiting_answer") {
+    if (scenario === "C01-B04" && phase !== "b04_cancel") return null;
     if (
       !armed ||
       !session.active_confirmation_id ||
@@ -431,16 +1000,48 @@ export function nextTurn({
       armed.generation < 1 ||
       armed.sequence !== Number(session.armed_after_playback_seq) ||
       armed.generation !== session.playback_generation ||
-      session.state !== "awaiting_answer" ||
-      session.effect !== "create_booking" ||
-      session.timing !== "on_demand" ||
-      !session.route_matches
+      session.state !== "awaiting_answer"
     )
       return null;
-    return scenario === "B01" ? "confirm" : "reject";
+    if (scenario === "B01" || scenario === "B01-reject") {
+      if (
+        session.effect !== "create_booking" ||
+        session.timing !== "on_demand" ||
+        !session.route_matches
+      )
+        return null;
+      return scenario === "B01" ? "confirm" : "reject";
+    }
+    if (scenario === "B02") {
+      if (
+        session.effect !== "create_booking" ||
+        session.timing !== "scheduled" ||
+        !session.route_matches ||
+        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+      )
+        return null;
+      return "confirm";
+    }
+    if (scenario === "B03") {
+      if (
+        session.effect !== "change_booking" ||
+        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+      )
+        return null;
+      return "confirm";
+    }
+    if (scenario === "C01-B04") {
+      if (session.effect !== "cancel_booking") return null;
+      return "confirm";
+    }
+    return null;
   }
   if (session.confirmation_state !== "absent" || question == null) return null;
-  const next = answerQuestion(question, history);
+  const next = answerQuestion(question, history, {
+    scenario,
+    phase,
+    otpAvailable,
+  });
   if (history.filter((t) => t === next).length >= 3)
     throw Error("needs_input_loop");
   return next;

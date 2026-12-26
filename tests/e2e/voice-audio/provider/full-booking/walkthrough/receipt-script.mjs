@@ -1,7 +1,7 @@
 // Turns the receipt of a paid run into the script of its model: the same order
 // of events, the same tool choices and the same intervals. A receipt never
 // holds what was said, so the script only knows what each question led to.
-import { cases } from "../policy.mjs";
+import { DEV4_CASES, cases } from "../policy.mjs";
 
 // What the provider heard is recorded as a number of characters only. These
 // are the ways a text of that length can differ from the caller's own words.
@@ -149,7 +149,8 @@ export function scriptFrom(call) {
 }
 
 export const scriptsFrom = (receipt) => {
-  if (receipt.calls.map(({ scenario }) => scenario).join() !== cases.join())
+  const order = receipt.calls.map(({ scenario }) => scenario).join();
+  if (order !== cases.join() && order !== DEV4_CASES.join())
     throw Error("receipt_incomplete");
   return receipt.calls.map(scriptFrom);
 };

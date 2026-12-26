@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { once } from "node:events";
@@ -15,7 +15,13 @@ import contracts from "../../../../../packages/contracts/src/voice-agent-tools.t
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
-import { profile, maxCallMs, nativeVoiceEnvironment } from "./policy.mjs";
+import {
+  matchesTaipeiSlot,
+  maxCallMs,
+  nativeVoiceEnvironment,
+  profile,
+  scheduledDispatchExpectation,
+} from "./policy.mjs";
 import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
 import {
@@ -26,7 +32,12 @@ import {
 import db from "./database.ts";
 import { answerFor, converse, until, verdict } from "./conversation.mjs";
 import { startDriverApp } from "./driver-app.mjs";
-import { dial, readbackSpeech } from "./media.mjs";
+import {
+  dial,
+  readbackSpeech,
+  SYNTHETIC_CALLER_NUMBER,
+  SYNTHETIC_REVIEW_CALLER_NUMBER,
+} from "./media.mjs";
 import { startObjectStore } from "./object-store.mjs";
 import { startRecorder } from "./recorder.mjs";
 import { consentToRecording, settle } from "./settlement.mjs";
@@ -75,6 +86,8 @@ export function apiEnvironment({
     DRTS_INTERNAL_KEY: secret(),
     PASSENGER_SUBJECT_PEPPER: secret(),
     PASSENGER_RIDE_TOKEN_PEPPER: secret(),
+    PASSENGER_OTP_PEPPER: secret(),
+    PAX_REVIEW_DEMO_ENABLED: "true",
     VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: run.runId,
     VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
     VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
@@ -656,7 +669,16 @@ export async function exercise({
   notice,
   report,
   principal,
+  lifecycle = null,
+  synthesizeOtp = null,
 }) {
+  const isDev5 =
+    report.scenario === "B02" ||
+    report.scenario === "B03" ||
+    report.scenario === "C01-B04";
+  const reviewTargetHash = createHash("sha256")
+    .update(SYNTHETIC_REVIEW_CALLER_NUMBER)
+    .digest("hex");
   const abort = new AbortController();
   const { signal } = abort;
   const config = {
@@ -674,6 +696,8 @@ export async function exercise({
   const mediaKey = randomUUID();
   let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock, phone;
   let completed = false;
+  let lifecycleDelta = null;
+  let activeLifecycle = lifecycle;
   try {
     report.stage = "api_boot";
     const apiEnv = apiEnvironment({
@@ -695,10 +719,51 @@ export async function exercise({
     apiChild.on("message", (message) => {
       if (message?.handoff_failure)
         report.diagnostics.handoff_failure ??= message.handoff_failure;
+      if (
+        message?.otp_inbox?.target_sha256 === reviewTargetHash &&
+        typeof message.otp_inbox.code === "string" &&
+        /^\d{6}$/.test(message.otp_inbox.code)
+      ) {
+        live.otpCode = message.otp_inbox.code;
+        if (synthesizeOtp) void synthesizeOtp(live.otpCode).catch(() => {});
+      }
     });
     await healthy(api + "/api/health", signal, report.candidate_sha);
-    if (Object.values(await effects(run)).some((n) => n !== 0))
+    if (!lifecycle?.orderId && Object.values(await effects(run)).some((n) => n !== 0))
       throw Error("dirty_fixture");
+    if (isDev5 && lifecycle?.orderId) {
+      report.stage = "baseline_readback";
+      const baseline = await db.readOrderBaseline(run, lifecycle.orderId);
+      const unauthorizedBaselineDrift =
+        baseline.orderStatus === "cancelled" ||
+        (lifecycle.pickupAt &&
+          (!baseline.pickupAt ||
+            !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
+        (lifecycle.passengerHash &&
+          baseline.passengerHash !== lifecycle.passengerHash);
+      if (unauthorizedBaselineDrift) {
+        report.unauthorized_mutation = true;
+        report.stall_code = "unauthorized_mutation";
+        throw Error("unauthorized_mutation");
+      }
+      if (
+        (lifecycle.orderVersion != null &&
+          baseline.orderVersion !== lifecycle.orderVersion) ||
+        (lifecycle.orderStatus != null &&
+          baseline.orderStatus !== lifecycle.orderStatus)
+      ) {
+        report.dispatch_state_changed = true;
+        report.stall_code = "dispatch_state_changed";
+        throw Error("dispatch_state_changed");
+      }
+      activeLifecycle = {
+        ...lifecycle,
+        orderVersion: baseline.orderVersion,
+        orderStatus: baseline.orderStatus,
+        pickupAt: baseline.pickupAt,
+        passengerHash: baseline.passengerHash,
+      };
+    }
     report.stage = "driver_app";
     phone = await startDriverApp({
       api,
@@ -795,6 +860,9 @@ export async function exercise({
         onClipSent,
         onReturned: recorder.sent,
         now,
+        fromUser: isDev5
+          ? SYNTHETIC_REVIEW_CALLER_NUMBER
+          : SYNTHETIC_CALLER_NUMBER,
         dialogue: async ({ rx, queue, playback }) => {
           await consentToRecording({
             rx,
@@ -816,6 +884,8 @@ export async function exercise({
             playback,
             queue,
             signal,
+            lifecycle: activeLifecycle,
+            synthesizeOtp,
           });
         },
       });
@@ -825,7 +895,7 @@ export async function exercise({
       // The limit is for the call. Its recording has a bounded wait of its own.
       clearTimeout(clock);
     }
-    await settle({
+    lifecycleDelta = await settle({
       run,
       fixture,
       live,
@@ -836,8 +906,48 @@ export async function exercise({
       answer: Buffer.concat(clips.get(answerFor(report.scenario))),
       signal,
       store: db,
+      lifecycle: activeLifecycle,
     });
+    if (
+      report.scenario === "B02" &&
+      scheduledDispatchExpectation === "immediate_offer"
+    ) {
+      report.stage = "driver_acceptance";
+      if (!lifecycleDelta?.taskId) throw Error("missing_driver_task");
+      await phone.acceptTask(lifecycleDelta.taskId);
+      const acceptedBaseline = await until(
+        AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        async () => {
+          const snap = await db.readOrderBaseline(run, lifecycleDelta.orderId);
+          return snap.orderStatus === "driver_accepted" ? snap : null;
+        },
+      );
+      if (
+        acceptedBaseline.orderStatus !== "driver_accepted" ||
+        acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
+        acceptedBaseline.activeAssignmentStatus !== "accepted" ||
+        acceptedBaseline.activeTaskStatus !== "accepted" ||
+        acceptedBaseline.holdStatus !== "released"
+      )
+        throw Error("driver_acceptance_mismatch");
+      report.driver_acceptance = {
+        accepted: true,
+        order_status: acceptedBaseline.orderStatus,
+        order_version: acceptedBaseline.orderVersion,
+        assignment_status: acceptedBaseline.activeAssignmentStatus,
+        task_status: acceptedBaseline.activeTaskStatus,
+        hold_status: acceptedBaseline.holdStatus,
+      };
+      lifecycleDelta = {
+        ...lifecycleDelta,
+        orderVersion: acceptedBaseline.orderVersion,
+        orderStatus: acceptedBaseline.orderStatus,
+        pickupAt: acceptedBaseline.pickupAt,
+        passengerHash: acceptedBaseline.passengerHash,
+      };
+    }
   } finally {
+    delete live.otpCode;
     try {
       await collectReadback(media, report.diagnostics);
       await closeChild(media);
@@ -875,4 +985,7 @@ export async function exercise({
   if (!completed || !report.api_sha_match || !verdict(report))
     throw Error("verdict");
   report.stage = "cleanup";
+  return lifecycleDelta
+    ? { ...(activeLifecycle ?? {}), ...lifecycleDelta }
+    : activeLifecycle;
 }

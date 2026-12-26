@@ -4,12 +4,20 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
+  DEV4_CASES,
+  DEV4_FINAL_SPEND_MICROS,
+  DEV4_TASK_MAX_BUDGET_USD,
   authorizeBudget,
   callCost,
   cases,
   probeCost,
   profile,
 } from "./policy.mjs";
+
+const DEV4_BRANCH_SUFFIX = "voice-e2e-live-provider-001-dev-4";
+const DEV5_BRANCH_SUFFIX = "voice-e2e-live-provider-001-dev-5";
+export const DEV4_ARCHIVED_LAST_RUN = 34;
+export const DEV4_ARCHIVED_SPEND_MICROS = DEV4_FINAL_SPEND_MICROS;
 
 // The initial Bookworm repair followed a build failure before job creation.
 // Every subsequent run must have a verifiable receipt, including failed calls,
@@ -19,9 +27,18 @@ const buildFailure = {
   sha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
 };
 
-const JOB_NAME = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
 const CREATE_STEP_NAME = "Create a private one-task job from the image digest";
-const EXECUTE_STEP_NAME = "Run both calls without retry";
+const JOB_SPECS = Object.freeze([
+  {
+    name: "B01 and refusal (ARI loopback, Vertex and private PostGIS)",
+    executeStep: "Run both calls without retry",
+  },
+  {
+    name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+    executeStep:
+      "Run scheduled booking, change and cancellation calls without retry",
+  },
+]);
 
 // A run without a receipt artifact is zero-cost only when GitHub's own job
 // data proves the job never reached job creation/execution: the whole job
@@ -31,18 +48,22 @@ const EXECUTE_STEP_NAME = "Run both calls without retry";
 // conclusion on either step stays fail closed.
 function hasNoSpendEvidence(jobs) {
   if (!Array.isArray(jobs)) return false;
-  const job = jobs.find((j) => j?.name === JOB_NAME);
-  if (!job) return false;
-  if (job.conclusion === "skipped") return true;
-  const steps = Array.isArray(job.steps) ? job.steps : [];
-  const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
-  const execute = steps.find((s) => s?.name === EXECUTE_STEP_NAME);
-  return (
-    !!create &&
-    !!execute &&
-    create.conclusion === "skipped" &&
-    execute.conclusion === "skipped"
-  );
+  for (const spec of JOB_SPECS) {
+    const job = jobs.find((j) => j?.name === spec.name);
+    if (!job) continue;
+    if (job.conclusion === "skipped") return true;
+    const steps = Array.isArray(job.steps) ? job.steps : [];
+    const create = steps.find((s) => s?.name === CREATE_STEP_NAME);
+    const execute = steps.find((s) => s?.name === spec.executeStep);
+    if (
+      !!create &&
+      !!execute &&
+      create.conclusion === "skipped" &&
+      execute.conclusion === "skipped"
+    )
+      return true;
+  }
+  return false;
 }
 
 // Artifacts expire after seven days, so the billed history can no longer be
@@ -55,6 +76,13 @@ const authorized = Object.freeze({
   number: 33,
   branch: "claude2/voice-e2e-live-provider-001-dev-4",
   micros: 4_493_165,
+});
+// DEV-5 authorizes exactly one run number, full branch name and prior spend
+// before cloud authentication. Any merge push or subsequent run stops here.
+export const dev5Authorized = Object.freeze({
+  number: 35,
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  micros: 0,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -331,6 +359,29 @@ const pinnedRuns = Object.freeze([
   },
 ]);
 
+// Complete archived DEV-4 history (runs 1-34, final cumulative spend
+// US$4.690760). DEV-5 verifies these entries stay unchanged and starts its
+// own independent US$5 ledger from 0 at run 35.
+export const dev4ArchivedRuns = Object.freeze([
+  ...pinnedRuns,
+  {
+    number: 33,
+    id: 51738461453,
+    sha: "4000daf4e8f929e4c5f8d60692b33dc19a3eaed5",
+    owner: "claude2",
+    conclusion: "success",
+    micros: 197_595,
+  },
+  {
+    number: 34,
+    id: 51744565970,
+    sha: "b56eada438f2089a8507bb089889bd1737cc41a2",
+    owner: "claude2",
+    conclusion: "success",
+    micros: 0,
+  },
+]);
+
 function savedReceipt(run) {
   try {
     return gunzipSync(
@@ -354,7 +405,7 @@ function priceCall(call, run, scenario) {
 }
 
 // A transcription probe places no call. Its cost is that of its judgments.
-function receiptCost(receipt, run) {
+function receiptCost(receipt, run, expectedCases = DEV4_CASES) {
   if (receipt.mode === "transcription_probe") {
     if (receipt.calls.length !== 0 || receipt.passed !== false)
       throw Error("budget_receipt_invalid");
@@ -365,7 +416,7 @@ function receiptCost(receipt, run) {
   if (receipt.probe !== undefined) throw Error("budget_receipt_invalid");
   let cost = 0;
   for (const [i, call] of receipt.calls.entries())
-    cost += priceCall(call, run, cases[i]);
+    cost += priceCall(call, run, expectedCases[i]);
   return cost;
 }
 
@@ -396,7 +447,7 @@ function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
   // The bytes are the original. Recompute the cost anyway, and require each
   // receipt that carries totals to continue from the runs before it.
   const receipt = JSON.parse(bytes);
-  const cost = receiptCost(receipt, run);
+  const cost = receiptCost(receipt, run, DEV4_CASES);
   if (
     receipt.run_id !== String(run.databaseId) ||
     receipt.candidate_sha !== run.headSha ||
@@ -409,6 +460,74 @@ function pinnedCost(run, spent, { receiptFor, savedFor, jobsFor }) {
   return cost;
 }
 
+function assertMatchesDev4Archive(run) {
+  const pin = dev4ArchivedRuns[run.number - 1];
+  if (
+    run.number !== pin?.number ||
+    run.databaseId !== pin.id ||
+    run.headSha !== pin.sha ||
+    run.headBranch !== `${pin.owner}/${DEV4_BRANCH_SUFFIX}` ||
+    run.conclusion !== pin.conclusion
+  )
+    throw Error("budget_history_invalid");
+}
+
+function validateDynamicReceipt(
+  run,
+  spent,
+  receiptFor,
+  jobsFor,
+  expectedCases,
+  { allowPrefix = false } = {},
+) {
+  const bytes = receiptFor(run);
+  if (bytes == null) {
+    if (!hasNoSpendEvidence(jobsFor(run)))
+      throw Error("budget_receipt_invalid");
+    return 0;
+  }
+  const receipt = JSON.parse(bytes);
+  if (
+    receipt.sim_channel !== "full_booking" ||
+    receipt.run_id !== String(run.databaseId) ||
+    receipt.candidate_sha !== run.headSha
+  )
+    throw Error("budget_receipt_invalid");
+  // run.mjs only creates a call once corpus() (stage "synthesis", with the
+  // caller's own "caller_check" sub-stage) finishes without throwing. A
+  // receipt stuck at either stage, with no calls yet and the budget gate's
+  // own prior/cumulative figures unchanged, proves gcloud never dialed —
+  // the same zero-cost guarantee hasNoSpendEvidence gives a missing
+  // receipt, so this stays the only pre-dial shortcut; every other stage
+  // (including "calls" and "budget_stop") still requires a full receipt.
+  if (
+    receipt.stage === "midnight_guard" ||
+    receipt.stage === "synthesis" ||
+    receipt.stage === "caller_check"
+  ) {
+    if (
+      !Array.isArray(receipt.calls) ||
+      receipt.calls.length !== 0 ||
+      receipt.run_micros !== 0 ||
+      receipt.prior_micros !== receipt.cumulative_micros ||
+      receipt.prior_micros !== spent
+    )
+      throw Error("budget_receipt_invalid");
+    return 0;
+  }
+  if (!Array.isArray(receipt.calls)) throw Error("budget_receipt_invalid");
+  if (receipt.mode !== "transcription_probe") {
+    const validLength = allowPrefix
+      ? receipt.calls.length >= 1 && receipt.calls.length <= expectedCases.length
+      : receipt.calls.length === expectedCases.length;
+    if (receipt.stage !== "finished" || !validLength)
+      throw Error("budget_receipt_invalid");
+  }
+  if (receipt.calls.some((call) => call.budget_stop))
+    throw Error("budget_call_invalid");
+  return receiptCost(receipt, run, expectedCases);
+}
+
 // receiptFor returns the exact bytes of a live receipt, or null when GitHub
 // no longer has one. It throws when it cannot tell.
 export function priorSpend(
@@ -417,6 +536,7 @@ export function priorSpend(
   receiptFor,
   jobsFor,
   savedFor = savedReceipt,
+  { dev5Auth = dev5Authorized } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -427,11 +547,62 @@ export function priorSpend(
     String(env.GITHUB_HEAD_REF),
   );
   if (!headRef) throw Error("budget_history_invalid");
-  const branchPattern = new RegExp(`^[a-z0-9]+/${headRef[2]}$`);
+  const suffix = headRef[2];
+  const isDev4 = suffix === DEV4_BRANCH_SUFFIX;
+  const isDev5 = suffix === DEV5_BRANCH_SUFFIX;
+  const branchPattern = new RegExp(`^[a-z0-9]+/${suffix}$`);
+
+  if (isDev5) {
+    if (
+      !Number.isSafeInteger(number) ||
+      number <= DEV4_ARCHIVED_LAST_RUN ||
+      !dev5Auth ||
+      !Number.isSafeInteger(dev5Auth.number) ||
+      dev5Auth.number <= DEV4_ARCHIVED_LAST_RUN ||
+      !Number.isSafeInteger(dev5Auth.micros) ||
+      dev5Auth.micros < 0 ||
+      number !== dev5Auth.number ||
+      env.GITHUB_HEAD_REF !== dev5Auth.branch
+    )
+      throw Error("budget_run_unauthorized");
+    const history = runs
+      .filter((r) => r.number < number)
+      .sort((a, b) => a.number - b.number);
+    if (history.length !== number - 1) throw Error("budget_history_missing");
+    // DEV-5's own ledger starts from 0 after DEV-4's archived run 34.
+    let spent = 0;
+    for (const [index, run] of history.entries()) {
+      if (
+        run.number !== index + 1 ||
+        run.attempt !== 1 ||
+        run.status !== "completed" ||
+        run.event !== "pull_request" ||
+        !Number.isSafeInteger(run.databaseId) ||
+        !/^[a-f0-9]{40}$/.test(run.headSha)
+      )
+        throw Error("budget_history_invalid");
+      if (run.number <= DEV4_ARCHIVED_LAST_RUN) {
+        assertMatchesDev4Archive(run);
+        continue;
+      }
+      if (!branchPattern.test(run.headBranch)) {
+        if (!hasNoSpendEvidence(jobsFor(run)))
+          throw Error("budget_history_invalid");
+        continue;
+      }
+      spent += validateDynamicReceipt(run, spent, receiptFor, jobsFor, cases, {
+        allowPrefix: true,
+      });
+    }
+    if (spent !== dev5Auth.micros) throw Error("budget_spend_mismatch");
+    return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
+  }
+
   const history = runs
     .filter((r) => r.number < number)
     .sort((a, b) => a.number - b.number);
   if (history.length !== number - 1) throw Error("budget_history_missing");
+
   const authorizedRun =
     number === authorized.number && env.GITHUB_HEAD_REF === authorized.branch;
   let spent = 0;
@@ -470,14 +641,11 @@ export function priorSpend(
       receipt.candidate_sha !== run.headSha
     )
       throw Error("budget_receipt_invalid");
-    // run.mjs only creates a call once corpus() (stage "synthesis", with the
-    // caller's own "caller_check" sub-stage) finishes without throwing. A
-    // receipt stuck at either stage, with no calls yet and the budget gate's
-    // own prior/cumulative figures unchanged, proves gcloud never dialed —
-    // the same zero-cost guarantee hasNoSpendEvidence gives a missing
-    // receipt, so this stays the only pre-dial shortcut; every other stage
-    // (including "calls" and "budget_stop") still requires a full receipt.
-    if (receipt.stage === "synthesis" || receipt.stage === "caller_check") {
+    if (
+    receipt.stage === "midnight_guard" ||
+    receipt.stage === "synthesis" ||
+    receipt.stage === "caller_check"
+  ) {
       if (
         !Array.isArray(receipt.calls) ||
         receipt.calls.length !== 0 ||
@@ -488,19 +656,33 @@ export function priorSpend(
         throw Error("budget_receipt_invalid");
       continue;
     }
+    const expectedCases =
+      isDev4 ||
+      receipt.calls?.[0]?.scenario === DEV4_CASES[0]
+        ? DEV4_CASES
+        : cases;
     if (
       !Array.isArray(receipt.calls) ||
       (receipt.mode !== "transcription_probe" &&
-        (receipt.stage !== "finished" || receipt.calls.length !== cases.length))
+        (receipt.stage !== "finished" ||
+          receipt.calls.length !== expectedCases.length))
     )
       throw Error("budget_receipt_invalid");
     if (receipt.calls.some((call) => call.budget_stop))
       throw Error("budget_call_invalid");
-    spent += receiptCost(receipt, run);
+    spent += receiptCost(receipt, run, expectedCases);
   }
   if (authorizedRun && spent !== authorized.micros)
     throw Error("budget_history_invalid");
-  return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
+  const budgetOptions = isDev4
+    ? { maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD, callCount: DEV4_CASES.length }
+    : { maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD, callCount: DEV4_CASES.length };
+  return authorizeBudget(
+    env.GITHUB_RUN_NUMBER,
+    env.GITHUB_RUN_ATTEMPT,
+    spent,
+    budgetOptions,
+  );
 }
 
 const runGh = (...args) =>
@@ -526,6 +708,13 @@ function attempt(read) {
 // Run only on the hosted runner, before cloud auth. Never echo artifact data
 // or gh output to the public log. Download by exact run ID and head SHA.
 export function checkHistory(env, gh = runGh) {
+  const headRef = String(env.GITHUB_HEAD_REF ?? "");
+  if (
+    headRef.endsWith(`/${DEV5_BRANCH_SUFFIX}`) &&
+    (Number(env.GITHUB_RUN_NUMBER) !== dev5Authorized.number ||
+      headRef !== dev5Authorized.branch)
+  )
+    throw Error("budget_run_unauthorized");
   const actions = `repos/${env.GITHUB_REPOSITORY}/actions/runs`;
   const runs = attempt(() =>
     JSON.parse(

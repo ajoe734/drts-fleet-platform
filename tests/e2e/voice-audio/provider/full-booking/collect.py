@@ -37,15 +37,20 @@ if report.get("mode") != "full_booking":
     sys.exit("Diagnostic transcription probe only, not an acceptance result. See sanitized receipt.")
 caller = report.get("caller", {})
 checks = caller.get("voices", {}).get("A", {}).get("checks", {})
-branches = {"request", "pickup", "dropoff", "route", "party", "timing",
-            "contact", "repeat", "affirm", "confirm", "reject", "pardon"}
+branches = {
+    "b02_request", "pickup", "dropoff", "route", "party", "b02_timing",
+    "contact", "repeat", "affirm", "confirm", "reject", "pardon",
+    "b03_request", "b03_timing", "c01_request", "b04_cancel", "phone",
+}
 if (caller.get("synthesizer") != "sherpa-onnx-kokoro-multi-lang-v1_1"
         or not re.fullmatch(r"[a-f0-9]{64}", caller.get("model_sha256", ""))
         or set(checks) != branches or not all(value is True for value in checks.values())):
     sys.exit("Caller verification failed. See sanitized receipt.")
 calls = report.get("calls", [])
+if any(c.get("unauthorized_mutation") is True for c in calls):
+    sys.exit("Unauthorized mutation detected. See sanitized receipt.")
 if (report.get("passed") is not True
-        or [c.get("scenario") for c in calls] != ["B01", "B01-reject"]
+        or [c.get("scenario") for c in calls] != ["B02", "B03", "C01-B04"]
         or any(c.get("passed") is not True or c.get("media_path") != "ari_loopback"
                or c.get("candidate_sha") != env["CANDIDATE_SHA"] for c in calls)):
-    sys.exit("Booking or refusal verification failed. See sanitized receipt.")
+    sys.exit("Scheduled booking, change or cancellation verification failed. See sanitized receipt.")

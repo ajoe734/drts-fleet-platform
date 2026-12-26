@@ -3,21 +3,28 @@ import { writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "../../api-db/postgres-run.ts";
 import fixtures from "../../api-db/run-fixture.ts";
 import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
+  B02_PICKUP_TIME,
+  B03_PICKUP_TIME,
+  assertTaipeiMidnightMargin,
   authorizeBudget,
   callCost,
   cases,
-  phrases,
+  dev5Branches,
   probeCost,
   probeSpeech,
   profile,
   runMode,
+  scheduledDispatchExpectation,
   stopMicros,
+  tomorrowTaipeiSlot,
 } from "./policy.mjs";
-import { corpus } from "./caller.mjs";
+import { corpus, createOtpSynthesizer } from "./caller.mjs";
+import db from "./database.ts";
 import { exercise } from "./runtime.mjs";
 import { renderReadback, writeNotice } from "./media.mjs";
 import { noticeDigit } from "./settlement.mjs";
@@ -60,83 +67,114 @@ async function main() {
   );
   summary.run_micros = 0;
   summary.cumulative_micros = summary.prior_micros;
+  const nowMs = Date.now();
+  if (runMode === "full_booking") {
+    summary.stage = "midnight_guard";
+    assertTaipeiMidnightMargin(nowMs);
+  }
   summary.stage = "synthesis";
   if (runMode === "transcription_probe") return probe();
   if (runMode !== "full_booking") throw Error();
-  const speech = await clearSpeech({ A: Object.keys(phrases) });
+  const speech = await clearSpeech({ A: [...dev5Branches] });
   const clips = new Map(
     [...speech.clips.A].map(([branch, { frames }]) => [branch, frames]),
   );
   const notice = await writeNotice(noticeFolder);
+  const otpSpeaker = createOtpSynthesizer();
+  const rawInterCallDelayMs = Number(env.WALKTHROUGH_INTER_CALL_DELAY_MS ?? 0);
+  const interCallDelayMs =
+    Number.isSafeInteger(rawInterCallDelayMs) &&
+    rawInterCallDelayMs > 0 &&
+    rawInterCallDelayMs <= 120_000
+      ? rawInterCallDelayMs
+      : 0;
+  let lifecycle = {
+    b02PickupAt: tomorrowTaipeiSlot(nowMs, B02_PICKUP_TIME).iso,
+    b03PickupAt: tomorrowTaipeiSlot(nowMs, B03_PICKUP_TIME).iso,
+  };
+  summary.dispatch_expectation = scheduledDispatchExpectation;
   summary.stage = "calls";
-  for (const scenario of cases) {
-    const report = {
-      ...profile,
-      scenario,
-      call_id: randomUUID() + "@127.0.0.1",
-      candidate_sha: summary.candidate_sha,
-      synthetic: true,
-      geo: "isolated_geocoding_fixture",
-      geo_micros: 0,
-      cost_micros: null,
-      stage: "migration",
-      passed: false,
-      api: [],
-      tools: [],
-      connections: 0,
-      usage: [],
-      turns: [],
-      diagnostics: { codes: [], issues: [] },
-      failures: [],
-      session: null,
-    };
-    summary.calls.push(report);
-    try {
-      await postgres.withVoiceAudioDatabase(env, async (run) => {
-        report.schema = run.schema;
-        report.stage = "seed";
-        // The line records its calls: this notice, then the caller's key.
-        const fixture = await fixtures.seedVoiceAudioRun(run, {
-          consentEvidenceRef: "synthetic-recording-consent",
-          disclosureTextVersion: "synthetic-1",
-          noticeAudio: {
-            sha256: notice.sha256,
-            format: "ulaw",
-            expectedDigit: noticeDigit,
-          },
-        });
-        await exercise({
-          run,
-          fixture,
-          clips,
-          notice,
-          report,
-          principal: env.RUNTIME_SA,
-        });
+  try {
+    await postgres.withVoiceAudioDatabase(env, async (run) => {
+      // The line records its calls: this notice, then the caller's key.
+      const fixture = await fixtures.seedVoiceAudioRun(run, {
+        consentEvidenceRef: "synthetic-recording-consent",
+        disclosureTextVersion: "synthetic-1",
+        noticeAudio: {
+          sha256: notice.sha256,
+          format: "ulaw",
+          expectedDigit: noticeDigit,
+        },
       });
-      report.stage = "verified";
-      report.passed = true;
-    } catch {
-      // Never serialize an exception, child output or request data.
-      report.passed = false;
-    }
-    try {
-      Object.assign(report, callCost(report));
-      summary.run_micros += report.cost_micros;
-      summary.cumulative_micros += report.cost_micros;
-    } catch {
-      summary.run_micros = summary.cumulative_micros = null;
-      report.budget_stop = true;
-    }
-    if (report.budget_stop || report.cost_micros >= stopMicros) {
-      report.passed = false;
-      summary.stage = "budget_stop";
-      return;
-    }
+      await db.enableReservationSupply(run, fixture);
+      for (const scenario of cases) {
+        const report = {
+          ...profile,
+          scenario,
+          call_id: randomUUID() + "@127.0.0.1",
+          candidate_sha: summary.candidate_sha,
+          synthetic: true,
+          geo: "isolated_geocoding_fixture",
+          geo_micros: 0,
+          cost_micros: null,
+          stage: "migration",
+          passed: false,
+          api: [],
+          tools: [],
+          connections: 0,
+          usage: [],
+          turns: [],
+          diagnostics: { codes: [], issues: [] },
+          failures: [],
+          session: null,
+          schema: run.schema,
+        };
+        summary.calls.push(report);
+        try {
+          report.stage = "seed";
+          if (scenario === "B03") otpSpeaker.warm();
+          lifecycle = await exercise({
+            run,
+            fixture,
+            clips,
+            notice,
+            report,
+            principal: env.RUNTIME_SA,
+            lifecycle,
+            synthesizeOtp: (code) => otpSpeaker.synthesize(code),
+          });
+          report.stage = "verified";
+          report.passed = true;
+        } catch {
+          // Never serialize an exception, child output or request data.
+          report.passed = false;
+        }
+        try {
+          Object.assign(report, callCost(report));
+          summary.run_micros += report.cost_micros;
+          summary.cumulative_micros += report.cost_micros;
+        } catch {
+          summary.run_micros = summary.cumulative_micros = null;
+          report.budget_stop = true;
+        }
+        if (report.budget_stop || report.cost_micros >= stopMicros) {
+          report.passed = false;
+          summary.stage = "budget_stop";
+          return;
+        }
+        if (!report.passed) break;
+        if (scenario === "B02" && interCallDelayMs > 0) {
+          summary.inter_call_delay_ms = interCallDelayMs;
+          await sleep(interCallDelayMs);
+        }
+      }
+    });
+  } finally {
+    otpSpeaker.close();
   }
   summary.passed =
     summary.calls.length === cases.length &&
-    summary.calls.every((call) => call.passed);
+    summary.calls.every((call) => call.passed && call.unauthorized_mutation !== true);
   summary.stage = "finished";
 }
 // Everything the caller will say, checked as the worker will hear and send it.

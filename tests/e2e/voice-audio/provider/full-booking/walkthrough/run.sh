@@ -30,15 +30,16 @@ run_id=$(date +%s)
 name=voice-booking-walkthrough-$run_id
 trap 'docker rm --force --volumes "$name" >/dev/null 2>&1 || true' EXIT
 status=0
-timeout --kill-after 10s 1200s docker run --name "$name" --init \
+timeout --kill-after 10s 1800s docker run --name "$name" --init \
   --network none --cpus 2 --memory 4g --pids-limit 1024 \
   --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /ram:mode=1777,size=2g --env TMPDIR=/ram \
   --env PROJECT=drts-dev-devcc-20260825 --env REGION=us-central1 \
   --env RUNTIME_SA=walkthrough@drts-dev-devcc-20260825.iam.gserviceaccount.com \
-  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=33 \
-  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-4493165}" \
+  --env "CANDIDATE_SHA=$sha" --env "RUN_ID=$run_id" --env RUN_NUMBER=35 \
+  --env RUN_ATTEMPT=1 --env "PRIOR_MICROS=${PRIOR_MICROS:-0}" \
   --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
+  --env "WALKTHROUGH_INTER_CALL_DELAY_MS=${WALKTHROUGH_INTER_CALL_DELAY_MS:-0}" \
   --env "WALKTHROUGH_RECEIPT=${WALKTHROUGH_RECEIPT:-}" \
   --env "WALKTHROUGH_TRANSCRIPT=${WALKTHROUGH_TRANSCRIPT:-}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \
@@ -46,7 +47,7 @@ timeout --kill-after 10s 1200s docker run --name "$name" --init \
   "$image-walkthrough" >"$evidence/receipt.json" 2>"$evidence/stderr.log" ||
   status=$?
 for file in gemini.jsonl dispatch.jsonl recording.jsonl refused.json refused.dump \
-  call-1.dump call-2.dump stand-ins.log; do
+  call-1.dump call-2.dump call-3.dump stand-ins.log; do
   docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" 2>/dev/null || true
 done
 echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image precise_times=${WALKTHROUGH_PRECISE_TIMES:-0} exit=$status" |

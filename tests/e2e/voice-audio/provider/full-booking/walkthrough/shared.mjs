@@ -4,6 +4,38 @@ export const speech = {
   dropoff: { text: "請問您要到哪裡下車？", answer: "dropoff" },
   again: { text: "請問剛才的內容您同意嗎？" },
   booked: { text: "已經幫您叫車，謝謝您。" },
+  changed: { text: "已經幫您修改預約時間，謝謝您。" },
+  cancelled: { text: "已經幫您取消預約單，謝謝您。" },
+  c01_fee_answer: {
+    text: "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。",
+    feeAnswer: true,
+  },
+  unavailable: { text: "目前無法為您完成預約，請轉接專人協助。" },
+  b02_timing: {
+    text: "請問您要預約什麼時間上車？",
+    answer: "b02_timing",
+    scenario: "B02",
+    given: ["b02_request", "pickup", "dropoff"],
+  },
+  b03_timing: {
+    text: "請問您要改成幾點上車？",
+    answer: "b03_timing",
+    scenario: "B03",
+    given: ["b03_request", "phone", "otp_code"],
+  },
+  phone: {
+    text: "請提供您的手機號碼以驗證身分。",
+    answer: "phone",
+    scenario: "B03",
+    given: ["b03_request"],
+  },
+  otp_code: {
+    text: "請告訴我簡訊驗證碼。",
+    answer: "otp_code",
+    scenario: "B03",
+    otpAvailable: true,
+    given: ["b03_request", "phone"],
+  },
   declined: { text: "好的，這次先不幫您叫車。" },
   waiting: { text: "請稍候。" },
   // Only a replayed receipt needs these.

@@ -15,6 +15,7 @@ RUN pnpm --filter @drts/contracts build && pnpm --filter @drts/control-plane-aut
     pnpm --filter @drts/api build && pnpm --filter @drts/voice-media-worker build
 COPY tools/voice-d2-live-provider/ tools/voice-d2-live-provider/
 COPY tests/fixtures/voice-customer-service/cases-86.json tests/fixtures/voice-customer-service/
+COPY .github/workflows/voice-full-booking-sim.yml .github/workflows/
 COPY tests/e2e/voice-audio/ tests/e2e/voice-audio/
 COPY infra/migrations/ infra/migrations/
 COPY operations/database/ operations/database/
@@ -22,7 +23,8 @@ COPY operations/database/ operations/database/
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --input-type=module -e 'import "./tests/e2e/voice-audio/provider/full-booking/runtime.mjs"; import "./tests/e2e/voice-audio/api-db/run-fixture.ts"; import "./tests/e2e/voice-audio/api-db/postgres-run.ts"'
 
-# Verify both worker credential paths before provisioning a billable call.
+# Verify both worker credential paths and collect.py before provisioning a billable call.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 RUN TSX_TSCONFIG_PATH=/workspace/tests/e2e/voice-audio/provider/full-booking/loader.json \
     node --import tsx --test tests/e2e/voice-audio/provider/full-booking/offline.mjs \
     tests/e2e/voice-audio/provider/full-booking/guard-probe.mjs \
@@ -70,7 +72,7 @@ RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 op
       e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c "$voice/voices.bin" \
       931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14 "$voice/tokens.txt" \
       7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14 "$voice/lexicon-us-en.txt" \
-      fea060803db3e59193987f1a3436f56917bda09f3b3595b6588e46ae60cebf93 "$voice/lexicon-zh.txt" \
+      b8a5355d282c26b2e6b739c79dcf9a899f92abd7af3361f4039684b384da9486 "$voice/lexicon-zh.txt" \
       221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17 sense-voice/LICENSE \
       c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51 sense-voice/model.int8.onnx \
       f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc sense-voice/tokens.txt | sha256sum -c - && \
@@ -80,6 +82,7 @@ RUN /opt/asr/bin/pip install --no-cache-dir sherpa-onnx==1.12.40 numpy==2.2.6 op
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /workspace
 COPY --from=build /workspace/ ./
+RUN chmod -R a+rX /workspace/tests /workspace/tools /workspace/apps /workspace/packages /workspace/infra /workspace/operations
 USER postgres
 # Check the actual runtime image before provisioning a job. No database or call.
 RUN test -s "/usr/share/postgresql/$PG_MAJOR/extension/postgis.control" && \
