@@ -132,6 +132,7 @@ async function main() {
         summary.calls.push(report);
         try {
           report.stage = "seed";
+          if (scenario === "B03") otpSpeaker.warm();
           lifecycle = await exercise({
             run,
             fixture,

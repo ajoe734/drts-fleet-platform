@@ -302,13 +302,25 @@ export async function synthesizeOtpClip(code, { say, hear }) {
 export function createOtpSynthesizer(python = interpreter) {
   let caller;
   let clarity;
+  const cache = new Map();
+  const warm = () => {
+    caller ??= callerProcess(python);
+    clarity ??= lineProcess(python, "clarity.py");
+  };
   return {
+    warm,
     async synthesize(code) {
-      caller ??= callerProcess(python);
-      clarity ??= lineProcess(python, "clarity.py");
-      return synthesizeOtpClip(code, { say: caller.ask, hear: clarity.ask });
+      if (cache.has(code)) return cache.get(code);
+      warm();
+      const frames = await synthesizeOtpClip(code, {
+        say: caller.ask,
+        hear: clarity.ask,
+      });
+      cache.set(code, frames);
+      return frames;
     },
     close() {
+      cache.clear();
       caller?.stop();
       clarity?.stop();
       caller = undefined;
