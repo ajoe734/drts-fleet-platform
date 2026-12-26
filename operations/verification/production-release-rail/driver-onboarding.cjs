@@ -9,10 +9,8 @@
 const DRIVER_ONBOARDING_SECRETS = Object.freeze({
   DRIVER_ONBOARDING_CODE_PEPPER: "driver-onboarding-code-pepper",
   DRIVER_ONBOARDING_DELIVERY_KEY: "driver-onboarding-delivery-key",
-  TWILIO_ACCOUNT_SID: "twilio-account-sid",
-  TWILIO_API_KEY_SID: "twilio-api-key-sid",
-  TWILIO_API_KEY_SECRET: "twilio-api-key-secret",
-  TWILIO_FROM_NUMBER: "twilio-from-number",
+  MITAKE_USERNAME: "mitake-username",
+  MITAKE_PASSWORD: "mitake-password",
 });
 // `P` is the release tier's variable prefix (PROD or STAGING).
 function driverOnboardingEnabled(vars, reject, P = "PROD") {
@@ -73,13 +71,8 @@ function validateDriverOnboardingRuntime(env, checks, reject) {
   } catch {
     reject("driver onboarding Remote SMTP transport");
   }
-  // Match createDriverOnboardingTransport: driver SMS does not consume the
-  // passenger OTP pepper. This calls the actual Twilio adapter's config path.
-  if (
-    checks.smsAvailability({ ...env, PASSENGER_OTP_PEPPER: undefined }) !==
-    "available"
-  )
-    reject("driver onboarding Twilio SMS transport");
+  if (checks.driverOnboardingSms(env).availability() !== "available")
+    reject("driver onboarding Mitake SMS transport");
 }
 module.exports = {
   DRIVER_ONBOARDING_SECRETS,

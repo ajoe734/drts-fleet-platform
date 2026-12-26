@@ -4,10 +4,9 @@ import {
 } from "../notification-delivery/notification-delivery.types";
 import { createMailTransportFromEnv } from "../notification-delivery/smtp-mail.transport";
 import {
-  createSmsPortFromEnv,
-  type MitakeSmsAdapter,
-  type TwilioSmsAdapter,
-} from "../passenger-app/otp/sms.port";
+  MitakeSmsAdapter,
+  mitakeSmsConfigFromEnv,
+} from "../passenger-app/otp/mitake-sms.adapter";
 import { isSyntheticReviewMobile } from "../passenger-app/review-demo/review-demo.config";
 import type { DriverOnboardingChannel } from "./driver-onboarding-outbox.repository";
 
@@ -74,10 +73,7 @@ function acknowledgementUnknown(): SendOutcome {
 export class PlatformDriverOnboardingTransport implements DriverOnboardingTransport {
   constructor(
     private readonly mail: MailTransport | null,
-    private readonly sms: Pick<
-      TwilioSmsAdapter | MitakeSmsAdapter,
-      "sendDriverOnboarding"
-    >,
+    private readonly sms: Pick<MitakeSmsAdapter, "sendDriverOnboarding">,
     private readonly fromEmail: string,
     private readonly skipSyntheticSms = false,
   ) {}
@@ -201,6 +197,14 @@ export class PlatformDriverOnboardingTransport implements DriverOnboardingTransp
   }
 }
 
+export function createDriverOnboardingSms(
+  env: NodeJS.ProcessEnv,
+): MitakeSmsAdapter {
+  return new MitakeSmsAdapter(
+    mitakeSmsConfigFromEnv({ ...env, PASSENGER_OTP_PEPPER: undefined }),
+  );
+}
+
 export function createDriverOnboardingTransport(
   env: NodeJS.ProcessEnv,
 ): DriverOnboardingTransport {
@@ -208,7 +212,7 @@ export function createDriverOnboardingTransport(
     env.DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED === "true"
       ? createMailTransportFromEnv(env)
       : null,
-    createSmsPortFromEnv({ ...env, PASSENGER_OTP_PEPPER: undefined }),
+    createDriverOnboardingSms(env),
     env.REMOTE_SMTP_FROM_EMAIL?.trim() ||
       env.NOTIFICATION_FROM_EMAIL?.trim() ||
       DEFAULT_FROM,
