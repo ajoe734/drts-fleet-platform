@@ -74,14 +74,18 @@ function socket(url) {
 
 /**
  * @param seat "answers", "no_answer" or "silent": what the seat does once the
- * PBX dials it. "rings" leaves that to the seat, for up to `ringMs`.
+ * PBX dials it. "rings" leaves that to the seat, for as long as `ringMs` says,
+ * which has one entry for each time that the PBX calls it.
  * @param relay "after_media_connect" (Asterisk's order) or "never".
  */
 function createPbx({
   seat = "answers",
   relay = "after_media_connect",
-  ringMs = 1500,
+  ringMs = [],
 } = {}) {
+  // The whole call has this one clock. A time of another clock is a millisecond
+  // off after rounding, and the judge compares what came first.
+  const clock = createRunClock();
   const timeline = [];
   const requests = []; // { by, method, path }
   const byes = []; // [from, to, when], as the SIP legs would show them
@@ -114,20 +118,25 @@ function createPbx({
   function ring(agent) {
     const leg = {
       id: agent.id,
-      invitedAtMs: Date.now(),
-      rangAtMs: Date.now(),
+      invitedAtMs: clock.now(),
+      rangAtMs: clock.now(),
       answeredAtMs: null,
       endedAtMs: null,
       ended: null,
     };
     legs.push(leg);
-    leg.timer = setTimeout(() => endLeg(agent, "cancelled", 19), ringMs);
+    leg.timer = setTimeout(
+      () => endLeg(agent, "cancelled", 19),
+      ringMs[legs.length - 1],
+    );
     api.seatDialed(() => {
       if (leg.ended || leg.answeredAtMs) return false;
       clearTimeout(leg.timer);
-      leg.answeredAtMs = Date.now();
+      leg.answeredAtMs = clock.now();
       agent.state = "Up";
-      setImmediate(() =>
+      // Before any timer that is due as well, like the Worker's next look at the
+      // call: the seat has picked up first, however late this process is.
+      queueMicrotask(() =>
         event({ type: "ChannelStateChange", channel: { ...agent } }),
       );
       return true;
@@ -137,7 +146,7 @@ function createPbx({
     const leg = legs.find(({ id }) => id === agent.id);
     if (!leg || leg.ended) return;
     clearTimeout(leg.timer);
-    Object.assign(leg, { ended, endedAtMs: Date.now() });
+    Object.assign(leg, { ended, endedAtMs: clock.now() });
     channels.delete(agent.id);
     api.seatEnded?.();
     // Whoever ended it, the Worker reads the first of these.
@@ -165,7 +174,7 @@ function createPbx({
             const leg = legs.find((each) => each.id === id);
             if (leg && leg.answeredAtMs === null) endLeg(channel, "cancelled");
             else {
-              byes.push(["pbx", "seat", Date.now()]);
+              byes.push(["pbx", "seat", clock.now()]);
               if (leg) endLeg(channel, "pbx_bye");
               else api.seatEnded?.();
             }
@@ -330,6 +339,7 @@ function createPbx({
   }
 
   return {
+    clock,
     seatMode: seat,
     onSeatDialed(listener) {
       api.seatDialed = listener;
@@ -368,7 +378,7 @@ function createPbx({
       const [agent] = [...channels.values()].filter(({ name }) =>
         name.startsWith("PJSIP/seat"),
       );
-      byes.push(["seat", "pbx", Date.now()]);
+      byes.push(["seat", "pbx", clock.now()]);
       channels.delete(agent.id);
       for (const type of ["StasisEnd", "ChannelDestroyed"])
         event({ type, channel: agent, cause: 16 });
@@ -387,7 +397,7 @@ function createPbx({
       event({ type: "StasisStart", channel: carrier, args: ["caller"] }),
     callerHangsUp() {
       callerGone = true;
-      byes.push(["caller", "pbx", Date.now()]);
+      byes.push(["caller", "pbx", clock.now()]);
       event({ type: "StasisEnd", channel: carrier });
     },
     ofKind: (kind) => sockets.filter(({ url }) => url.includes(kind)),
@@ -464,7 +474,7 @@ async function run({
   directory,
   observedRingMs,
 } = {}) {
-  const clock = createRunClock();
+  const { clock } = pbx;
   let seat;
   const edges = {
     fetch: pbx.http("worker"),
@@ -483,8 +493,12 @@ async function run({
     },
   };
   const script = formalHandoff(edges, { first, path });
-  // A real seat rings for 20 s. The stand-in PBX is not that patient.
-  if (observedRingMs) script.handoff.ringTimeoutMs = observedRingMs;
+  // A real seat rings for 20 s. The stand-in PBX is not that patient. The
+  // observer reads its limit when the Worker reserves the next call of the seat.
+  if (observedRingMs)
+    Object.defineProperty(script.handoff, "ringTimeoutMs", {
+      get: () => observedRingMs[pbx.legs.length],
+    });
   const controller = new AbortController();
   const ua = { hangups: 0, dialed: Promise.withResolvers() };
   const line = createCallSource({
@@ -994,24 +1008,27 @@ function letThemTalk(t, run1, directory, { deaf, echo, paced } = {}) {
       stretch.frames.push(pcm);
     }
     if (!stretch) return;
+    stretch.quietTicks = 0;
+    if (paced) return;
     clearTimeout(stretch.timer);
-    stretch.timer = setTimeout(
-      () => {
-        const audio = keep(`heard-${stretch.id}.wav`, stretch.frames);
-        const ended = { type: "speech_ended", id: stretch.id, audio };
-        stretch = undefined;
-        deliver({ ...ended, atMs: clock.now() });
-      },
-      paced ? 200 : 30,
-    );
+    stretch.timer = setTimeout(endStretch, 30);
+  }
+  function endStretch() {
+    const audio = keep(`heard-${stretch.id}.wav`, stretch.frames);
+    const ended = { type: "speech_ended", id: stretch.id, audio };
+    stretch = undefined;
+    deliver({ ...ended, atMs: clock.now() });
   }
   const waiting = { seat: [], caller: [] };
   if (paced) {
+    // A stretch is over after 200 ms of quiet. They are counted in packets: when
+    // this process stops for a while, nothing is played and no quiet goes by.
     const timer = setInterval(() => {
       for (const party of ["seat", "caller"]) {
         const frame = waiting[party].shift();
         if (frame) hears(party, frame);
       }
+      if (stretch && ++stretch.quietTicks > 10) endStretch();
     }, 20);
     t.after(() => clearInterval(timer));
     pbx.onFlushed((party) => (waiting[party].length = 0));
@@ -1062,7 +1079,7 @@ function letThemTalk(t, run1, directory, { deaf, echo, paced } = {}) {
 async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
   const directory = privateDirectory(t);
   const run1 = await run({ first });
-  const { pbx, clock, script, line } = run1;
+  const { pbx, script, line } = run1;
   await waitFor(
     () => line.recording().some(({ type }) => type === "handoff_media_ack"),
     "handoff_media_ack",
@@ -1070,7 +1087,6 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
   const { caller, rtp } = letThemTalk(t, run1, directory, { deaf, echo });
 
   const result = await run1.finish(caller, clip);
-  const epoch = Date.now() - clock.now();
   const report = reportCall({
     first,
     seat: result.seat,
@@ -1079,8 +1095,8 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
     hashId,
     clip,
     rtp,
-    byes: pbx.byes.map(([from, to, at]) => {
-      return { atMs: at - epoch, from, to, answered: true };
+    byes: pbx.byes.map(([from, to, atMs]) => {
+      return { atMs, from, to, answered: true };
     }),
     remaining: { channels: pbx.channels.size, bridges: pbx.bridges.size },
   });
@@ -1348,13 +1364,24 @@ const effectsOf = (caseId) =>
   cases.find(({ case_id }) => case_id === caseId).expected_effects;
 
 /**
- * One formal call on a failing path, judged the way isolated-call.mjs does.
- *
- * @param ringMs How long the PBX lets the seat ring. The Worker's own limit is
- * 20 s, and only the withdrawn call has that patience here.
+ * How long the PBX lets the seat ring, for each call of it. The Worker's own
+ * limit is 20 s. It is short only where nobody picks up and the test waits for
+ * the end of it. A seat that is picked up has to get its media ACK within the
+ * same limit, and judging another call can stop this process for a second. So
+ * the limit of such a seat is far away.
  */
-async function failingCall(t, path, { ringMs = 2500, leaves, watch } = {}) {
+const RING_MS = {
+  no_answer: [2500],
+  second_attempt: [2500, 10_000],
+  relay_lost: [10_000],
+  withdrawn: [60_000],
+  withdrawn_answered: [10_000],
+};
+
+/** One formal call on a failing path, judged the way isolated-call.mjs does. */
+async function failingCall(t, path, { leaves, watch } = {}) {
   const directory = privateDirectory(t);
+  const ringMs = RING_MS[path];
   const pbx = createPbx({ seat: "rings", ringMs });
   watch?.(pbx);
   const run1 = await run({
@@ -1364,21 +1391,19 @@ async function failingCall(t, path, { ringMs = 2500, leaves, watch } = {}) {
     observedRingMs: path.startsWith("withdrawn") ? undefined : ringMs,
     pbx,
   });
-  const { clock, script, line } = run1;
+  const { script, line } = run1;
   const { caller, rtp } = letThemTalk(t, run1, directory, { paced: true });
   const result = await run1.finish(caller, clip, leaves);
-  const epoch = Date.now() - clock.now();
-  const at = (epochMs) => (epochMs === null ? null : epochMs - epoch);
   const wire = {
     rtp,
-    byes: pbx.byes.map(([from, to, when]) => {
-      return { atMs: at(when), from, to, answered: true };
+    byes: pbx.byes.map(([from, to, atMs]) => {
+      return { atMs, from, to, answered: true };
     }),
     legs: pbx.legs.map((leg) => ({
-      invitedAtMs: at(leg.invitedAtMs),
-      rangAtMs: at(leg.rangAtMs),
-      answeredAtMs: at(leg.answeredAtMs),
-      endedAtMs: at(leg.endedAtMs),
+      invitedAtMs: leg.invitedAtMs,
+      rangAtMs: leg.rangAtMs,
+      answeredAtMs: leg.answeredAtMs,
+      endedAtMs: leg.endedAtMs,
       ended: leg.ended,
     })),
     remaining: { channels: pbx.channels.size, bridges: pbx.bridges.size },
@@ -1531,7 +1556,7 @@ describe(
     });
 
     test("withdrawn while it rings: the seat stops long before the ring time is over", async (t) => {
-      const run1 = await failingCall(t, "withdrawn", { ringMs: 60_000 });
+      const run1 = await failingCall(t, "withdrawn");
       const { report, conduct } = run1;
       assert.deepEqual(report.reasons, []);
       assert.equal(run1.execution.reason, "handoff_withdrawn");
@@ -1554,9 +1579,7 @@ describe(
     });
 
     test("withdrawn and then picked up: the takeover is refused and nobody is heard", async (t) => {
-      const run1 = await failingCall(t, "withdrawn_answered", {
-        ringMs: 10_000,
-      });
+      const run1 = await failingCall(t, "withdrawn_answered");
       const { report } = run1;
       assert.deepEqual(report.reasons, []);
       assert.equal(run1.execution.reason, "handoff_withdrawn");
@@ -1603,7 +1626,6 @@ describe("a Worker that fails in the wrong way is found", () => {
       };
     });
     const run1 = await failingCall(t, "withdrawn_answered", {
-      ringMs: 10_000,
       leaves: 1,
       watch: (pbx) => (made = pbx),
     });
