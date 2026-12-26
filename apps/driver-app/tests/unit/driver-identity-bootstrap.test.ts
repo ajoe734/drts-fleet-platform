@@ -1,5 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("@/lib/api-client", () => ({
+  registerProtectedCacheClearHandler: () => () => {},
+}));
+vi.mock("@/lib/driver-location-heartbeat", () => ({
+  getActiveDriverHeartbeatWorkState: () => null,
+  getActiveDriverHeartbeatTaskId: () => null,
+  getTrackedOrPendingDriverHeartbeatTaskId: () => null,
+  getDriverHeartbeatMutationEpoch: () => 0,
+  stopDriverLocationHeartbeat: vi.fn(async () => undefined),
+  syncDriverOnlineAvailableHeartbeat: vi.fn(async () => ({
+    status: "active" as const,
+    message: null,
+    latestUpdate: null,
+  })),
+  syncDriverLocationHeartbeat: vi.fn(async () => ({
+    status: "active" as const,
+    message: null,
+    latestUpdate: null,
+  })),
+}));
+
 import { syncDriverIdentityBootstrap } from "../../lib/driver-identity-bootstrap";
 
 function createRouter() {
@@ -312,5 +333,362 @@ it("restores the cold session before reading and forwarding the active vehicle",
     driverId: "driver-context",
     vehicleId: "restored-context-vehicle",
     status: "on_trip",
+  });
+});
+
+describe("syncDriverIdentityBootstrap shift availability tracking", () => {
+  it("syncs online_available tracking when there is no active task but a shift is active", async () => {
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const syncOnlineAvailableHeartbeat = vi.fn().mockResolvedValue({
+      status: "active" as const,
+      message: null,
+      latestUpdate: null,
+    });
+    const stopHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const listDriverShifts = vi
+      .fn()
+      .mockResolvedValue([{ status: "completed" }, { status: "active" }]);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts,
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(listDriverShifts).toHaveBeenCalledTimes(1);
+    expect(syncOnlineAvailableHeartbeat).toHaveBeenCalledTimes(1);
+    expect(stopHeartbeat).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).not.toHaveBeenCalledWith(null);
+  });
+
+  it("stops heartbeat when there is no active task and no active shift", async () => {
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const syncOnlineAvailableHeartbeat = vi.fn();
+    const stopHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: async () => [{ status: "completed" }],
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(stopHeartbeat).toHaveBeenCalledTimes(1);
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("warns and preserves tracking state when listDriverShifts fails while provisioned", async () => {
+    const lookupError = new Error("shift API timeout");
+    const onWarning = vi.fn();
+    const syncOnlineAvailableHeartbeat = vi.fn();
+    const stopHeartbeat = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn();
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts: async () => {
+        throw lookupError;
+      },
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      onWarning,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(onWarning).toHaveBeenCalledWith(lookupError);
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+    expect(stopHeartbeat).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("stops tracking and routes to onboarding if listDriverShifts fails and clears provisioning", async () => {
+    let provisioned = true;
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const resetDriverAppToOnboarding = vi.fn();
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => "session revoked",
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks: async () => [],
+      listDriverShifts: async () => {
+        provisioned = false;
+        throw new Error("401 unauthorized");
+      },
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("routed");
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
+    expect(resetDriverAppToOnboarding).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not query shifts when an active task owns tracking", async () => {
+    const listDriverShifts = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [
+        { taskId: "task-99", driverId: "driver-1", status: "on_trip" },
+      ],
+      listDriverShifts,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(listDriverShifts).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
+      taskId: "task-99",
+      driverId: "driver-1",
+      vehicleId: null,
+      status: "on_trip",
+    });
+  });
+
+  it("F2a: does not apply available tracking when a task starts while listDriverShifts is pending", async () => {
+    let mutationEpoch = 1;
+    let activeWorkState: "available" | "assigned" | null = "available";
+    let activeTaskId: string | null = null;
+    let markShiftsStarted!: () => void;
+    const shiftsStarted = new Promise<void>((resolve) => {
+      markShiftsStarted = resolve;
+    });
+    let resolveShifts!: (value: Array<{ status: string }>) => void;
+    const listDriverShifts = vi.fn(() => {
+      markShiftsStarted();
+      return new Promise<Array<{ status: string }>>((resolve) => {
+        resolveShifts = resolve;
+      });
+    });
+    const syncOnlineAvailableHeartbeat = vi.fn();
+    const stopHeartbeat = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const run = syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [],
+      listDriverShifts,
+      availabilityTrackingDeps: {
+        getMutationEpoch: () => mutationEpoch,
+        getActiveWorkState: () => activeWorkState,
+        getActiveTaskId: () => activeTaskId,
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    await shiftsStarted;
+
+    mutationEpoch += 1;
+    activeWorkState = "assigned";
+    activeTaskId = "task-new-1";
+    resolveShifts([{ status: "active" }]);
+
+    const result = await run;
+    expect(result).toBe("synced");
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+    expect(stopHeartbeat).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).not.toHaveBeenCalled();
+  });
+
+  it("F3b: stops heartbeat and routes to onboarding when provisioning clears while listDriverShifts is pending", async () => {
+    let provisioned = true;
+    let markShiftsStarted!: () => void;
+    const shiftsStarted = new Promise<void>((resolve) => {
+      markShiftsStarted = resolve;
+    });
+    let resolveShifts!: (value: Array<{ status: string }>) => void;
+    const listDriverShifts = vi.fn(() => {
+      markShiftsStarted();
+      return new Promise<Array<{ status: string }>>((resolve) => {
+        resolveShifts = resolve;
+      });
+    });
+    const syncOnlineAvailableHeartbeat = vi.fn();
+    const stopHeartbeat = vi.fn();
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+    const resetDriverAppToOnboarding = vi.fn();
+
+    const run = syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => provisioned,
+      listDriverTasks: async () => [],
+      listDriverShifts,
+      availabilityTrackingDeps: {
+        syncOnlineAvailableHeartbeat,
+        stopHeartbeat,
+      },
+      resetDriverAppToOnboarding,
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    await shiftsStarted;
+
+    provisioned = false;
+    resolveShifts([{ status: "active" }]);
+
+    const result = await run;
+    expect(result).toBe("routed");
+    expect(syncOnlineAvailableHeartbeat).not.toHaveBeenCalled();
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
+    expect(resetDriverAppToOnboarding).toHaveBeenCalledTimes(1);
+  });
+
+  it("H1: keeps currently tracked active task regardless of list order and passes it to evaluateTrackingRecovery", async () => {
+    for (const newerFirst of [true, false]) {
+      const t1 = {
+        taskId: "T1",
+        driverId: "driver-1",
+        vehicleId: "veh-1",
+        status: "on_trip",
+      };
+      const t2 = {
+        taskId: "T2",
+        driverId: "driver-1",
+        vehicleId: "veh-1",
+        status: "accepted",
+      };
+      const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+      const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+      const result = await syncDriverIdentityBootstrap({
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => (newerFirst ? [t2, t1] : [t1, t2]),
+        availabilityTrackingDeps: {
+          getActiveWorkState: () => "on_trip",
+          getActiveTaskId: () => "T1",
+        },
+        evaluateTrackingRecovery,
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat,
+      });
+
+      expect(result).toBe("synced");
+      expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+        activeAssignment: { taskId: "T1", driverId: "driver-1" },
+      });
+      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+    }
+  });
+
+  it("H1: prefers getTrackedOrPendingTaskId over committed getActiveTaskId", async () => {
+    const t1 = {
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const t2 = {
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    };
+    const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [t2, t1],
+      availabilityTrackingDeps: {
+        getActiveWorkState: () => "assigned",
+        getActiveTaskId: () => "T2",
+        getTrackedOrPendingTaskId: () => "T1",
+      },
+      evaluateTrackingRecovery,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+      activeAssignment: { taskId: "T1", driverId: "driver-1" },
+    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+  });
+
+  it("H1: falls back to first active task when previously tracked task is no longer active", async () => {
+    const t1Ended = {
+      taskId: "T1",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "completed",
+    };
+    const t2 = {
+      taskId: "T2",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "accepted",
+    };
+    const evaluateTrackingRecovery = vi.fn().mockResolvedValue(null);
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    const result = await syncDriverIdentityBootstrap({
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [t2, t1Ended],
+      availabilityTrackingDeps: {
+        getActiveWorkState: () => "on_trip",
+        getActiveTaskId: () => "T1",
+      },
+      evaluateTrackingRecovery,
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(result).toBe("synced");
+    expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
+      activeAssignment: { taskId: "T2", driverId: "driver-1" },
+    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2);
   });
 });
