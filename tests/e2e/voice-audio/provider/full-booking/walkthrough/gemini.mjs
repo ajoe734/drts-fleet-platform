@@ -2,8 +2,11 @@
 // hears the caller with the same offline recognizer as the harness, so what
 // it does depends on the audio that really arrived. It never sees which
 // scenario is running. It says nothing about how the real model behaves.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { pcm16LeToUlaw } from "../../../sip-to-llm-sim/audio-synth.mjs";
 import { startListening } from "../caller.mjs";
 import {
@@ -28,21 +31,57 @@ const note = (entry) =>
 // Hears the caller while the audio arrives, as the provider does.
 class Ear {
   ms = 0;
+  pcmChunks = [];
+  pcmBytes = 0;
   constructor(signal) {
     this.recognizer = startListening(signal);
   }
   // The Worker doubles the caller's 8 kHz. Every second sample is original.
   write(pcm) {
     this.ms += pcm.length / 32;
+    if (this.pcmBytes < 1_000_000) {
+      this.pcmChunks.push(Buffer.from(pcm));
+      this.pcmBytes += pcm.length;
+    }
     const samples = Buffer.alloc(pcm.length >> 1);
     for (let at = 0; at < samples.length; at += 2)
       pcm.copy(samples, at, at * 2 + 2, at * 2 + 4);
     this.recognizer.write(pcm16LeToUlaw(samples));
   }
+  pcm() {
+    return Buffer.concat(this.pcmChunks);
+  }
   async text() {
     const text = await this.recognizer.finish().catch(() => "");
     return text.replace(/\s+/gu, "");
   }
+}
+
+function createSenseListener(signal) {
+  const child = spawn(
+    "/opt/asr/bin/python",
+    [fileURLToPath(new URL("./sense-listen.py", import.meta.url))],
+    { stdio: ["pipe", "pipe", "ignore"], signal },
+  );
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  const lines = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  return {
+    async ask(request) {
+      const late = setTimeout(() => child.kill("SIGKILL"), 30_000);
+      try {
+        child.stdin.write(JSON.stringify(request) + "\n");
+        const { value, done } = await lines.next();
+        if (done) throw Error("sense_closed");
+        return JSON.parse(value);
+      } finally {
+        clearTimeout(late);
+      }
+    },
+    stop: () => child.kill("SIGKILL"),
+  };
 }
 
 const loud = (frame) => {
@@ -170,9 +209,19 @@ class Dialogue {
     this.bookingRef = null;
     this.previewAnswered = false;
     this.explicitCancel = false;
+    this.sense = null;
   }
   stop() {
     clearTimeout(this.playing);
+    this.sense?.stop();
+    this.sense = null;
+  }
+  async senseHear(pcm) {
+    if (!pcm?.length) return "";
+    this.sense ??= createSenseListener(this.socket.closed.signal);
+    return await this.sense
+      .ask({ pcm: pcm.toString("base64") })
+      .catch(() => "");
   }
   receive({ realtimeInput: input, toolResponse, clientContent }) {
     if (input?.audio) this.hear(Buffer.from(input.audio.data, "base64"));
@@ -232,7 +281,7 @@ class Dialogue {
   parseDigits(text) {
     const map = {
       零: "0", 〇: "0", 0: "0",
-      一: "1", 壹: "1", 1: "1",
+      一: "1", 壹: "1", 幺: "1", 1: "1",
       二: "2", 兩: "2", 两: "2", 2: "2",
       三: "3", 3: "3",
       四: "4", 4: "4",
@@ -262,7 +311,12 @@ class Dialogue {
       this.timingHeard = true;
     if (this.intent === "cancel" && this.previewAnswered && /正式取消|取消/.test(text))
       this.explicitCancel = true;
-    const digits = this.parseDigits(text);
+    let digitText = text;
+    if ((this.intent === "change" || this.intent === "cancel") && !this.verified) {
+      const senseText = await this.senseHear(ear.pcm());
+      if (senseText) digitText = senseText;
+    }
+    const digits = this.parseDigits(digitText);
     if (!this.phone && /09\d{8}/.test(digits))
       this.phone = `+886${/0(9\d{8})/.exec(digits)[1]}`;
     if (this.challengeRef && !this.verified && /\d{6}/.test(digits))
