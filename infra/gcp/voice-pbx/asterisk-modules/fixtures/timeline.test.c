@@ -77,5 +77,38 @@ int main(void)
 	drts_capture_note_departure(&t,false);
 	drts_capture_note_departure(&t,true);
 	assert(t.invalid && !drts_capture_terminal_cutoff(&t, 320, &event, &cutoff));
-	puts("passed carrier-before-peer departure, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
+
+	/* Closing window synchronization: earlier in-flight window stays accepted and
+	 * earlier failures/gaps remain fatal, while windows >= closing_sample are ignored
+	 * on gap and forbidden on accept. */
+	next = slot(480);
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &gap); /* next=480, closing=640 */
+	assert(t.closing && t.closing_sample == 640 && !t.carrier_departed && !t.invalid);
+	drts_capture_note_gap(&t, &gap); /* Empty mixer tick at closing_sample ignored. */
+	assert(!t.invalid);
+	assert(drts_capture_accept_window(&t, &next, 1, 160)); /* In-flight window 480 < 640 accepted. */
+	assert(!drts_capture_accept_window(&t, &gap, 2, 320) && t.invalid); /* >= closing_sample forbidden. */
+
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &gap);
+	drts_capture_note_gap(&t, &next); /* Failure for in-flight window 480 < 640 stays fatal. */
+	assert(t.invalid);
+
+	t = two_slots();
+	drts_capture_note_closing(&t, false, &next); /* Peer cannot close capture. */
+	assert(t.invalid);
+
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &first); /* Closing < next_sample (480) is invalid. */
+	assert(t.invalid);
+
+	event = (struct timeval){ .tv_sec=1700000001, .tv_usec=25000 };
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &next);
+	assert(!drts_capture_terminal_cutoff(&t, 320, &event, &cutoff)); /* Needs carrier_departed. */
+	drts_capture_note_departure(&t, true);
+	assert(drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff == 320);
+
+	puts("passed carrier-before-peer departure, closing-window sync, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
 }

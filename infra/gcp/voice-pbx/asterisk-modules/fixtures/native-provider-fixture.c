@@ -1,4 +1,3 @@
-
 #define _GNU_SOURCE 1
 #include <assert.h>
 #include <fcntl.h>
@@ -12,11 +11,15 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "asterisk/drts_carrier_write.h"
 #include "paired-capture-timeline.h"
 #include "sha256.h"
 
 #define AST_MAX_UNIQUEID 152
 #define AST_BRIDGE_FLAG_DRTS_PAIRED 2048
+#define AST_FRFLAG_DRTS_PAIRED (1 << 3)
+#define AST_FRAME_VOICE 2
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define AST_OPTIONAL_API_NAME(x) x
 #define CMP_MATCH 1
 #define CMP_STOP 2
@@ -49,7 +52,9 @@ static int fixture_queue_lock(pthread_mutex_t *lock) {
 #define ast_mutex_destroy pthread_mutex_destroy
 #define ast_copy_string(d,s,n) snprintf(d,n,"%s",s)
 #define ast_test_flag(object,flag) ((object)->flags&(flag))
+#define ast_clear_flag(object,flag) ((void)(object),(void)(flag))
 #define AST_LIST_TRAVERSE(head,leg,entry) for(leg=(head)->first; leg; leg=leg->next)
+#define AST_LIST_NEXT(item,field) ((item)->frame_list_next)
 #define ast_bridge_lock(b) pthread_mutex_lock(&(b)->lock)
 #define ast_bridge_unlock(b) pthread_mutex_unlock(&(b)->lock)
 
@@ -61,6 +66,23 @@ struct ast_bridge_channel {struct ast_channel *chan; struct ast_bridge_channel *
 struct ast_bridge {const char *uniqueid; unsigned num_channels;
     struct {unsigned flags;} feature_flags; struct {const char *name;} *technology;
     struct {struct ast_bridge_channel *first;} channels; pthread_mutex_t lock;};
+struct ast_frame {
+    int frametype;
+    int datalen;
+    int samples;
+    int mallocd;
+    struct { unsigned flags; } flags_obj;
+    struct { void *ptr; } data;
+    struct ast_frame *frame_list_next;
+};
+struct drts_paired_voice_frame {
+    int16_t outbound[DRTS_PAIRED_WINDOW_SAMPLES];
+    int16_t inbound[DRTS_PAIRED_WINDOW_SAMPLES];
+    struct drts_paired_clock_window window;
+    char bridge_id[AST_MAX_UNIQUEID];
+    char carrier_id[AST_MAX_UNIQUEID];
+    char peer_id[AST_MAX_UNIQUEID];
+};
 enum {
     AST_SOFTHANGUP_DEV = 1 << 0, AST_SOFTHANGUP_ASYNCGOTO = 1 << 1,
     AST_SOFTHANGUP_SHUTDOWN = 1 << 2, AST_SOFTHANGUP_TIMEOUT = 1 << 3,
@@ -80,6 +102,8 @@ static int drts_take_paired_recording_grant(struct ast_channel *c,const char *id
     c->grant=NULL;
     return 0;
 }
+
+#include "native-terminal-helpers.inc"
 
 struct drts_capture;
 struct ao2_container {struct drts_capture *entry;};
@@ -123,7 +147,64 @@ static int ast_pthread_create_detached_background(pthread_t *out,const pthread_a
     writer=*out;
     return result;
 }
+
+static _Thread_local struct drts_carrier_write *drts_carrier_write_probe;
+static void (*on_swap_restore)(void);
+struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write) {
+    struct drts_carrier_write *previous = drts_carrier_write_probe;
+    drts_carrier_write_probe = write;
+    if (!write && on_swap_restore) {
+        void (*fn)(void) = on_swap_restore;
+        on_swap_restore = NULL;
+        fn();
+    }
+    return previous;
+}
+struct drts_carrier_write *ast_drts_carrier_write_current(void) {
+    return drts_carrier_write_probe;
+}
+
+enum mock_write_behavior {
+    MOCK_WRITE_OK = 0,
+    MOCK_WRITE_TECH_FAIL_ADDS_DEV = 1,
+    MOCK_WRITE_OBS0_OK = 2,
+    MOCK_WRITE_UNMATCHED = 3,
+};
+static enum mock_write_behavior mock_write_mode = MOCK_WRITE_OK;
+static uint16_t mock_write_seq;
+static uint32_t mock_write_ts;
+
+/* Faithful model of upstream Asterisk 22.12.0 main/channel.c:5236 & 5541-5543. */
+static int ast_write_stream(struct ast_channel *chan, int stream_num, struct ast_frame *fr) {
+    (void)stream_num;
+    (void)fr;
+    if (chan->hangup_flags != 0) {
+        struct drts_carrier_write *paired_write = drts_carrier_write_probe;
+        if (paired_write && !strcmp(paired_write->carrier_id, ast_channel_uniqueid(chan))) {
+            paired_write->skipped_before_write = 1;
+            paired_write->skipped_hangup_flags = chan->hangup_flags;
+        }
+        return -1;
+    }
+    if (mock_write_mode == MOCK_WRITE_TECH_FAIL_ADDS_DEV) {
+        chan->hangup_flags |= AST_SOFTHANGUP_DEV;
+        return -1;
+    }
+    if (mock_write_mode == MOCK_WRITE_OBS0_OK) {
+        return 0;
+    }
+    if (drts_carrier_write_probe) {
+        drts_carrier_write_probe->observations = 1;
+        drts_carrier_write_probe->matched = (mock_write_mode != MOCK_WRITE_UNMATCHED);
+        drts_carrier_write_probe->sequence = mock_write_seq;
+        drts_carrier_write_probe->timestamp = mock_write_ts;
+    }
+    return 0;
+}
+
 #include "native-provider-body.inc"
+#include "native-bridge-write-body.inc"
+#include "native-softmix-unpaired-body.inc"
 
 static void *ao2_find(struct ao2_container *value,const void *arg,int flags){
     return ao2_callback(value,flags,capture_bridge_cmp,(void *)arg);
@@ -134,6 +215,24 @@ static struct drts_paired_clock_window window(unsigned index) {
         .utc_start={1700000000+(960000+20000*index)/1000000,(960000+20000*index)%1000000},
         .expirations=1,
     };
+}
+static void fill_voice_frame(struct drts_paired_voice_frame *payload, struct ast_frame *fr,
+    const struct ast_bridge *bridge, const struct ast_channel *chan, const struct ast_channel *peer,
+    unsigned slot) {
+    memset(payload, 0, sizeof(*payload));
+    payload->window = window(slot);
+    for (unsigned i = 0; i < DRTS_PAIRED_WINDOW_SAMPLES; i++) {
+        payload->inbound[i] = (int16_t)(1000 * slot + i);
+        payload->outbound[i] = (int16_t)-(1000 * slot + i);
+    }
+    snprintf(payload->bridge_id, sizeof(payload->bridge_id), "%s", bridge->uniqueid);
+    snprintf(payload->carrier_id, sizeof(payload->carrier_id), "%s", chan->id);
+    snprintf(payload->peer_id, sizeof(payload->peer_id), "%s", peer->id);
+    memset(fr, 0, sizeof(*fr));
+    fr->frametype = AST_FRAME_VOICE;
+    fr->datalen = (int)sizeof(*payload);
+    fr->samples = DRTS_PAIRED_WINDOW_SAMPLES;
+    fr->data.ptr = payload;
 }
 static void wait_for_committed(struct ast_channel *chan,char *out,size_t len,unsigned samples) {
     char needle[60];
@@ -160,6 +259,17 @@ static void *send_contended_slot(void *arg) {
         slot->window, slot->inbound, slot->outbound, 42, 320);
     return NULL;
 }
+
+static struct ast_bridge *g_preempt_bridge;
+static struct ast_bridge_channel *g_preempt_peer_bc;
+static struct ast_channel *g_preempt_carrier;
+static struct drts_paired_clock_window g_preempt_w4;
+static void preempt_softmix_carrier_missing(void) {
+    struct ast_bridge_channel *contributors[2] = { g_preempt_peer_bc, NULL };
+    g_preempt_carrier->hangup_flags = AST_SOFTHANGUP_DEV;
+    softmix_handle_unpaired_window(g_preempt_bridge, 1, contributors, 1, &g_preempt_w4);
+}
+
 int main(int argc,char **argv){
     assert(argc==3);
     const char *id="00000000-0000-0000-0000-000000000001";
@@ -176,6 +286,16 @@ int main(int argc,char **argv){
     struct ast_channel chan={"pbx.1700000000.1",&bridge,{"PJSIP"},NULL,0}, peer={"exact-peer",&bridge,{"WebSocket"},NULL,0};
     struct ast_bridge_channel outside={&peer,NULL,0}, inside={&chan,&outside,0};
     bridge.channels.first=&inside;
+
+    if (!strcmp(mode,"revoked-grant")) {
+        /* Valid grant was issued and then revoked (cleared) before arming. */
+        chan.grant=id;
+        chan.grant=NULL;
+        assert(recording_write(&chan,NULL,NULL,id)==-1);
+        assert(!registry.entry);
+        return 0;
+    }
+
     assert(recording_write(&chan,NULL,NULL,id)==-1);
     chan.grant=id;
     peer.tech.type="PJSIP";
@@ -183,9 +303,9 @@ int main(int argc,char **argv){
     peer.tech.type="WebSocket";
     assert(!recording_write(&chan,NULL,NULL,id) && !chan.grant);
     assert(!recording_write(&chan,NULL,NULL,id)); /* Idempotent same exact capture. */
-    assert(!ast_drts_paired_recording_is_armed("wrong-bridge",chan.id,peer.id));
-    assert(!ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,"wrong-peer"));
-    assert(ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,peer.id));
+    assert(!ast_drts_paired_recording_is_armed("wrong-bridge",chan.id,peer.id,NULL));
+    assert(!ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,"wrong-peer",NULL));
+    assert(ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,peer.id,NULL));
     char live[1024], path[PATH_MAX];
     int16_t in[160],out[160];
     bool zero_mode = !strcmp(mode, "hangup-zero-samples");
@@ -223,11 +343,9 @@ int main(int argc,char **argv){
         }
     }
     if (!strcmp(mode,"third-leg")) {
-        // The softmix patch reports a missing pair once the bridge has
-        // three channels, rather than submitting a third leg as evidence.
         bridge.num_channels = 3;
         struct drts_paired_clock_window lost = window(3);
-        ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&lost,NULL,NULL,0,0);
+        softmix_handle_unpaired_window(&bridge, 0, NULL, 0, &lost);
     }
     if (!strcmp(mode,"gap-mid-call")) {
         struct drts_paired_clock_window skipped = window(4);
@@ -243,10 +361,15 @@ int main(int argc,char **argv){
     }
     if (!strcmp(mode,"wrong-leg-slot")) {
         struct drts_paired_clock_window nextw = window(3);
-        /* Wrong peer on the same bridge must be ignored (and if carrier later leaves after gap it fails). */
         ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,"other-peer",&nextw,in,out,43,480);
         ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&nextw,NULL,NULL,0,0);
     }
+
+    struct drts_paired_voice_frame payload;
+    struct ast_frame fr;
+    struct drts_paired_clock_window w3 = window(3), w4 = window(4);
+    fill_voice_frame(&payload, &fr, &bridge, &chan, &peer, 3);
+
     /* Sample end for slots 1..2 (first_utc=1700000000.980000 + 320 samples / 8 = 40 ms) is 1700000001.020000. */
     struct timeval ended={1700000001,25000};
     if (!strcmp(mode,"end-at-sample-end")) ended=(struct timeval){1700000001,20000};
@@ -257,51 +380,161 @@ int main(int argc,char **argv){
     if (!strcmp(mode,"end-plus-20ms")) ended=(struct timeval){1700000001,40000};
     if (!strcmp(mode,"end-before-1us")) ended=(struct timeval){1700000001,19999};
     if (!strcmp(mode,"end-before-1ms")) ended=(struct timeval){1700000001,19000};
+
     chan.hangup_flags = AST_SOFTHANGUP_DEV;
     if (!strcmp(mode,"later-stasis")) chan.hangup_flags = 0;
     if (!strcmp(mode,"async-goto")) chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
     if (!strcmp(mode,"timeout")) chan.hangup_flags = AST_SOFTHANGUP_TIMEOUT;
-    if (!strcmp(mode,"live-write-fail")) {
+
+    if (!strcmp(mode,"write-fail-adds-dev") || !strcmp(mode,"live-write-fail")) {
+        /* Finding 1: flags=0 entering ast_write_stream; tech_write=-1 adds DEV. */
         chan.hangup_flags = 0;
-        struct drts_paired_clock_window w3 = window(3);
-        if (!terminal_hangup(&chan)) {
-            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
-        }
-        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        mock_write_mode = MOCK_WRITE_TECH_FAIL_ADDS_DEV;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(chan.hangup_flags == AST_SOFTHANGUP_DEV);
+        assert(!atomic_load(&allocated->departed));
+        assert(atomic_load(&allocated->failed));
     }
     if (!strcmp(mode,"async-goto-write-fail")) {
         chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
-        struct drts_paired_clock_window w3 = window(3);
-        if (!terminal_hangup(&chan)) {
-            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
-        }
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
         chan.hangup_flags = AST_SOFTHANGUP_DEV;
     }
     if (!strcmp(mode,"timeout-write-fail")) {
         chan.hangup_flags = AST_SOFTHANGUP_TIMEOUT;
-        struct drts_paired_clock_window w3 = window(3);
-        if (!terminal_hangup(&chan)) {
-            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
-        }
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+    }
+    if (!strcmp(mode,"write-fail-obs0")) {
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OBS0_OK;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+    }
+    if (!strcmp(mode,"write-fail-unmatched")) {
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_UNMATCHED;
+        mock_write_seq = 43;
+        mock_write_ts = 480;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
         chan.hangup_flags = AST_SOFTHANGUP_DEV;
     }
     if (!strcmp(mode,"hangup-write-fail-dev") || !strcmp(mode,"hangup-write-fail-explicit")) {
+        /* Genuine BYE/DELETE: terminal hangup flag ALREADY set before ast_write_stream. */
         chan.hangup_flags = !strcmp(mode,"hangup-write-fail-explicit")
             ? AST_SOFTHANGUP_EXPLICIT : AST_SOFTHANGUP_DEV;
-        struct drts_paired_clock_window w3 = window(3);
-        /* Match bridge_channel_write_paired_voice: result < 0, observations == 0, terminal hangup -> leg_departed. */
-        if (terminal_hangup(&chan)) {
-            ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
-        } else {
-            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
-        }
-        /* Subsequent empty softmix tick before softmix_bridge_leave must be ignored. */
-        ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&w3,NULL,NULL,0,0);
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(!atomic_load(&allocated->departed));
+        assert(!atomic_load(&allocated->failed));
+        /* Subsequent empty softmix tick at w3/w4 before softmix_bridge_leave must be ignored. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w3);
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w4);
+        /* Re-arming a closing capture must fail. */
+        assert(recording_write(&chan, NULL, NULL, id) == -1);
+        /* A later window >= closing_sample must not be accepted as armed. */
+        assert(!ast_drts_paired_recording_is_armed(bridge.uniqueid, chan.id, peer.id, &w3));
     }
+    if (!strcmp(mode,"softmix-close-before-tail-written")) {
+        /* Finding 2 ordering A: W3 succeeds, W4 softmix missing-carrier runs between swap(prev) and written_slot. */
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OK;
+        mock_write_seq = 43;
+        mock_write_ts = 480;
+        g_preempt_bridge = &bridge;
+        g_preempt_peer_bc = &outside;
+        g_preempt_carrier = &chan;
+        g_preempt_w4 = w4;
+        on_swap_restore = preempt_softmix_carrier_missing;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(!atomic_load(&allocated->departed));
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-close-after-tail-written")) {
+        /* Finding 2 ordering B: W3 finishes written_slot, then W4 softmix missing-carrier runs. */
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OK;
+        mock_write_seq = 43;
+        mock_write_ts = 480;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w4);
+        assert(!atomic_load(&allocated->departed));
+        assert(!atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-close-before-tail-write-fail")) {
+        /* Real write failure on W3 must NOT be masked by W4 softmix closing preempt. */
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_TECH_FAIL_ADDS_DEV;
+        g_preempt_bridge = &bridge;
+        g_preempt_peer_bc = &outside;
+        g_preempt_carrier = &chan;
+        g_preempt_w4 = w4;
+        on_swap_restore = preempt_softmix_carrier_missing;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-close-before-tail-obs0")) {
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OBS0_OK;
+        g_preempt_bridge = &bridge;
+        g_preempt_peer_bc = &outside;
+        g_preempt_carrier = &chan;
+        g_preempt_w4 = w4;
+        on_swap_restore = preempt_softmix_carrier_missing;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-close-before-tail-seq-jump")) {
+        chan.hangup_flags = 0;
+        mock_write_mode = MOCK_WRITE_OK;
+        mock_write_seq = 99;
+        mock_write_ts = 480;
+        g_preempt_bridge = &bridge;
+        g_preempt_peer_bc = &outside;
+        g_preempt_carrier = &chan;
+        g_preempt_w4 = w4;
+        on_swap_restore = preempt_softmix_carrier_missing;
+        bridge_channel_write_paired_voice(&chan, 0, &fr);
+        assert(atomic_load(&allocated->failed));
+        ended = (struct timeval){1700000001, 65000};
+    }
+    if (!strcmp(mode,"softmix-peer-missing-with-carrier-dev")) {
+        /* Carrier contributed to W3, peer did not, yet carrier has DEV: must NOT close/mask gap. */
+        struct ast_bridge_channel *contributors[2] = { &inside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w3);
+        assert(atomic_load(&allocated->failed));
+    }
+    if (!strcmp(mode,"softmix-both-hangup")) {
+        /* Both legs missing with terminal hangup: peer invalidates capture. */
+        peer.hangup_flags = AST_SOFTHANGUP_DEV;
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, NULL, 0, &w3);
+        assert(atomic_load(&allocated->failed));
+    }
+    if (!strcmp(mode,"softmix-close-no-depart")) {
+        /* closing_window alone without real leg_departed must NOT satisfy StasisEnd. */
+        struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &w3);
+        assert(!atomic_load(&allocated->departed));
+    }
+
     if (!strcmp(mode,"peer-first")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&peer);
-    if (strcmp(mode,"early-stasis")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
+    if (strcmp(mode,"early-stasis") && strcmp(mode,"softmix-close-no-depart")) {
+        ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
+    }
     if (!strcmp(mode,"write-after-depart")) {
-        struct drts_paired_clock_window w3 = window(3);
         ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,in,out,43,480);
         ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&w3,NULL,NULL,0,0);
     }
@@ -316,7 +549,9 @@ int main(int argc,char **argv){
         !strcmp(mode,"end-plus-1ms") || !strcmp(mode,"end-plus-5ms") ||
         !strcmp(mode,"end-plus-10ms") || !strcmp(mode,"end-plus-19ms") ||
         !strcmp(mode,"end-plus-20ms") || !strcmp(mode,"hangup-write-fail-dev") ||
-        !strcmp(mode,"hangup-write-fail-explicit") || !strcmp(mode,"write-after-depart");
+        !strcmp(mode,"hangup-write-fail-explicit") || !strcmp(mode,"write-after-depart") ||
+        !strcmp(mode,"softmix-close-before-tail-written") ||
+        !strcmp(mode,"softmix-close-after-tail-written");
     assert(allocated->published==expect_publish);
     capture_destroy(allocated);
     free(allocated);

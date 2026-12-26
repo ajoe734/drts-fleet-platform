@@ -15,9 +15,11 @@ struct drts_capture_timeline {
 	uint64_t first_sample;
 	uint64_t next_sample;
 	uint64_t skipped_through_sample;
+	uint64_t closing_sample;
 	uint32_t last_rtp_timestamp;
 	uint16_t last_rtp_sequence;
 	bool started;
+	bool closing;
 	bool carrier_departed;
 	bool invalid;
 };
@@ -58,6 +60,7 @@ static inline bool drts_capture_accept_window(struct drts_capture_timeline *time
 		return false;
 	}
 	if (!drts_capture_window_valid(window) || window->first_sample < timeline->skipped_through_sample ||
+		(timeline->closing && window->first_sample >= timeline->closing_sample) ||
 		(timeline->started &&
 			(window->first_sample != timeline->next_sample ||
 			window->utc_epoch.tv_sec != timeline->epoch.tv_sec ||
@@ -90,6 +93,10 @@ static inline void drts_capture_note_gap(struct drts_capture_timeline *timeline,
 	if (timeline->carrier_departed || timeline->invalid) {
 		return;
 	}
+	if (timeline->closing && drts_capture_window_valid(window) &&
+		window->first_sample >= timeline->closing_sample) {
+		return;
+	}
 	if (timeline->started || !drts_capture_window_valid(window)) {
 		timeline->invalid = true;
 		return;
@@ -97,6 +104,30 @@ static inline void drts_capture_note_gap(struct drts_capture_timeline *timeline,
 	const uint64_t missed_through = window->first_sample + DRTS_PAIRED_WINDOW_SAMPLES;
 	if (missed_through > timeline->skipped_through_sample) {
 		timeline->skipped_through_sample = missed_through;
+	}
+}
+
+/* Record that the carrier entered terminal hangup at or before `window`.
+ * Earlier in-flight windows (first_sample < closing_sample) are still judged
+ * on their real write outcome so neither a proven tail window is dropped nor
+ * a real write failure/gap is masked by an earlier softmix tick. */
+static inline void drts_capture_note_closing(struct drts_capture_timeline *timeline,
+	bool is_carrier, const struct drts_paired_clock_window *window)
+{
+	if (timeline->carrier_departed || timeline->invalid) {
+		return;
+	}
+	if (!is_carrier || !drts_capture_window_valid(window)) {
+		timeline->invalid = true;
+		return;
+	}
+	if (timeline->started && window->first_sample < timeline->next_sample) {
+		timeline->invalid = true;
+		return;
+	}
+	if (!timeline->closing || window->first_sample < timeline->closing_sample) {
+		timeline->closing = true;
+		timeline->closing_sample = window->first_sample;
 	}
 }
 
