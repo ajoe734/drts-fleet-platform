@@ -3222,13 +3222,17 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
 
   // The API reports the answer before it has a connection to its database. Then
   // nobody waits for these, and nothing but what they did shows that they are
-  // not the answer.
+  // not the answer. The first two change the proposal and the session as if the
+  // confirmation's old mark, 3, were theirs.
   const lockCall = ["lockSession", "lockProposal"];
   const change = ["writeProposal", "writeSession", "writeIntent"];
   for (const [does, statements] of [
-    ["locks the table of confirmations", ["lockTables", ...change]],
+    ["locks the table of confirmations", ["share", "lockTables", ...change]],
     ["confirms nothing", ["confirmNothing", ...change]],
-    ["changes the confirmation as well", ["writeConfirmation", ...change]],
+    [
+      "changes the confirmation as well",
+      ["share", "writeConfirmation", ...change],
+    ],
   ]) {
     onProduct(
       `a transaction that ${does} is not failed while the answer has no connection yet`,
@@ -3274,7 +3278,13 @@ describe("with the product", { concurrency: 4, timeout: 600_000 }, () => {
     [
       "changes the two rows without confirming",
       () => [],
-      (sql) => [sql.writeProposal, sql.writeSession, sql.lockIntent],
+      (sql) => [
+        sql.share,
+        sql.share,
+        sql.writeProposal,
+        sql.writeSession,
+        sql.lockIntent,
+      ],
     ],
     ["does all that a refusal does", () => [], likeARefusal],
     [
