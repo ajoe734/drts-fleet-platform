@@ -22124,4 +22124,168 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       );
     });
   });
+
+  describe("EF. EVIDENCE-SCAN-HASH-PHONE-FALSE-POSITIVE-20261225 — Mobile-number rule on valid hash fields", () => {
+    // Synthetic values only. Each digest carries a phone-shaped digit run between hex letters.
+    const SYNTHETIC_MOBILE = "0912345678";
+    const MOBILE_RUN_SHA12 = `a${SYNTHETIC_MOBILE}b`;
+    const LANDLINE_RUN_SHA12 = "a0223456789b";
+    const MOBILE_RUN_SHA256 = `${MOBILE_RUN_SHA12}${"c".repeat(52)}`;
+    const MOBILE_RUN_COMMIT_SHA = `${MOBILE_RUN_SHA12}${"c".repeat(28)}`;
+
+    const kindsOf = (payload: unknown): string[] =>
+      scanDeidentifiedPayloadForLeaks(payload).map((f) => f.kind);
+
+    const validHashFields: Array<[string, Record<string, unknown>]> = [
+      ["*_sha12", { providerCaptureRef_sha12: MOBILE_RUN_SHA12 }],
+      ["*_sha256 list", { receipt_sha256: [MOBILE_RUN_SHA256] }],
+      ["bare *_sha256", { receipt_sha256: MOBILE_RUN_SHA256 }],
+      ["prefixed *_sha256", { receipt_sha256: `sha256:${MOBILE_RUN_SHA256}` }],
+      [
+        "referenceTokenHash",
+        { referenceTokenHash: `sha256:${MOBILE_RUN_SHA256}` },
+      ],
+      ["candidateSha", { candidateSha: MOBILE_RUN_COMMIT_SHA }],
+      [
+        "*_sha12 with a landline run",
+        { providerCaptureRef_sha12: LANDLINE_RUN_SHA12 },
+      ],
+    ];
+
+    it.each(validHashFields)(
+      "accepts a valid hash in a direct or nested field: %s",
+      (_label, fields) => {
+        expect(scanDeidentifiedPayloadForLeaks(fields)).toEqual([]);
+        expect(
+          scanDeidentifiedPayloadForLeaks({ steps: [{ outcome: fields }] }),
+        ).toEqual([]);
+      },
+    );
+
+    it.each(validHashFields)(
+      "does not report a valid hash inside serialized content as a nested leak: %s",
+      (_label, fields) => {
+        // The outer text is still scanned as plain text, so the phone-shaped run stays
+        // reported there. Only the finding from the parsed hash field goes away.
+        expect(kindsOf({ note: JSON.stringify(fields) })).toEqual([
+          "raw_pii_identifier",
+        ]);
+        expect(
+          kindsOf({ note: JSON.stringify({ steps: [{ outcome: fields }] }) }),
+        ).toEqual(["raw_pii_identifier"]);
+      },
+    );
+
+    const blockedFields: Array<[string, Record<string, unknown>, string[]]> = [
+      ["mobile in an ordinary field", { note: SYNTHETIC_MOBILE }, []],
+      ["dashed mobile in an ordinary field", { note: "0912-345-678" }, []],
+      [
+        "hash-shaped value in an ordinary field",
+        { note: MOBILE_RUN_SHA12 },
+        [],
+      ],
+      ["bare mobile under *_sha256", { receipt_sha256: SYNTHETIC_MOBILE }, []],
+      [
+        "12 hex characters under *_sha256",
+        { receipt_sha256: MOBILE_RUN_SHA12 },
+        [],
+      ],
+      [
+        "12 hex characters under candidateSha",
+        { candidateSha: MOBILE_RUN_SHA12 },
+        [],
+      ],
+      [
+        "unprefixed digest under referenceTokenHash",
+        { referenceTokenHash: MOBILE_RUN_SHA256 },
+        [],
+      ],
+      ...[
+        SYNTHETIC_MOBILE,
+        "0912-345-678",
+        `a${SYNTHETIC_MOBILE}`,
+        `${MOBILE_RUN_SHA12}c`,
+        MOBILE_RUN_SHA12.toUpperCase(),
+        `g${SYNTHETIC_MOBILE}b`,
+        ` ${MOBILE_RUN_SHA12}`,
+      ].map((value): [string, Record<string, unknown>, string[]] => [
+        `non-digest value under *_sha12 (${JSON.stringify(value)})`,
+        { providerCaptureRef_sha12: value },
+        ["invalid_digest12_field"],
+      ]),
+      [
+        "non-digest item in a *_sha12 list",
+        { bindCardId_sha12: [MOBILE_RUN_SHA12, SYNTHETIC_MOBILE] },
+        // A list is never a valid *_sha12 value, so the list and the bad item are both
+        // reported. The valid first item adds no phone finding.
+        ["invalid_digest12_field", "invalid_digest12_field"],
+      ],
+    ];
+
+    it.each(blockedFields)(
+      "still rejects %s",
+      (_label, fields, formatKinds) => {
+        const expectedDirect = [...formatKinds, "raw_pii_identifier"];
+        expect(kindsOf(fields)).toEqual(expectedDirect);
+        expect(kindsOf({ steps: [{ outcome: fields }] })).toEqual(
+          expectedDirect,
+        );
+
+        // forbidden_secret_field comes from the parsed field, raw_pii_identifier from the outer text.
+        for (const content of [fields, { steps: [{ outcome: fields }] }]) {
+          const findings = scanDeidentifiedPayloadForLeaks({
+            note: JSON.stringify(content),
+          });
+          expect(findings.map((f) => f.kind)).toEqual([
+            "forbidden_secret_field",
+            "raw_pii_identifier",
+          ]);
+          expect(JSON.stringify(findings)).not.toContain(SYNTHETIC_MOBILE);
+        }
+      },
+    );
+
+    it("still rejects a phone-shaped run in a field name and a real leak next to a valid hash", () => {
+      expect(kindsOf({ [MOBILE_RUN_SHA12]: true })).toEqual([
+        "raw_pii_identifier",
+      ]);
+      const mixed = {
+        providerCaptureRef_sha12: MOBILE_RUN_SHA12,
+        note: SYNTHETIC_MOBILE,
+      };
+      expect(kindsOf(mixed)).toEqual(["raw_pii_identifier"]);
+      expect(kindsOf({ note: JSON.stringify(mixed) })).toEqual([
+        "forbidden_secret_field",
+        "raw_pii_identifier",
+      ]);
+    });
+
+    it("applies the same decision to the full evidence report", () => {
+      const evaluateWith = (environment: Record<string, unknown>) => {
+        const bundle = buildSyntheticBundle();
+        bundle.scenarios[0]!.environment = environment;
+        return evaluateSrLiveFinanceEvidence(bundle, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        });
+      };
+
+      const accepted = evaluateWith({ phone_sha12: MOBILE_RUN_SHA12 });
+      expect(accepted.rejectionCodes).not.toContain(
+        "deidentification_leak_detected",
+      );
+      expect(accepted.offlineCorrelationPassed).toBe(true);
+
+      for (const environment of [
+        { note: SYNTHETIC_MOBILE },
+        { phone_sha12: SYNTHETIC_MOBILE },
+      ]) {
+        const rejected = evaluateWith(environment);
+        expect(rejected.rejectionCodes).toContain(
+          "deidentification_leak_detected",
+        );
+        expect(rejected.offlineCorrelationPassed).toBe(false);
+        expect(JSON.stringify(rejected)).not.toContain(SYNTHETIC_MOBILE);
+      }
+    });
+  });
 });

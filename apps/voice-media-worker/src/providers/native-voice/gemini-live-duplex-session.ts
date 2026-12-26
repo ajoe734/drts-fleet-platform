@@ -1,13 +1,16 @@
 import {
   buildProviderToolCatalog,
   parseVoiceProviderToolCall,
-  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
   type VoiceVerificationMethod,
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
+import {
+  buildMainDialogueSystemInstructions,
+  type VoiceClock,
+} from "./current-time-context";
 import type {
   NativeAudioDuplexSession,
   NativeConfirmationInput,
@@ -67,6 +70,10 @@ export interface GeminiLiveSessionOptions {
    * unchanged. Never applied to an isolated confirmation-only setup,
    * which already filters to `respond_to_confirmation` alone. */
   availableVerificationMethods?: readonly VoiceVerificationMethod[];
+  /** Optional clock invoked on each main-dialogue setup/reconnect to inject
+   * current `Asia/Taipei` time context. Never used for isolated confirmation
+   * setups. Defaults to `() => new Date()`. */
+  now?: VoiceClock;
 }
 
 /**
@@ -607,7 +614,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                 {
                   text:
                     this.isolatedInstructions ??
-                    VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+                    buildMainDialogueSystemInstructions(this.options.now),
                 },
               ],
             },

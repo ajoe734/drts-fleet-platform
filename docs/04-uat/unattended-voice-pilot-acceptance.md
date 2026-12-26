@@ -15,7 +15,7 @@
 - Gate Script: `operations/verification/check-unattended-voice-pilot.mjs`
 - Behavioral Tests: `tests/unit/unattended-voice-pilot/`
 - Read Dependencies: `operations/verification/check-unattended-voice-coverage.py`, `operations/verification/unattended-voice-eval.mjs`, `docs/04-uat/unattended-voice-acceptance-manifest.json`, `docs/04-uat/unattended-voice-live-telephony-evidence.md`, `docs/04-uat/unattended-voice-external-readiness.md`
-- Last Update: `2026-12-25` (`UV-EXEC-029-DEV-2`, see §8)
+- Last Update: `2026-12-26` (`UV-EXEC-029-DEV-3`, see §9)
 
 ---
 
@@ -118,6 +118,8 @@ Operations submits one JSON file (default path docs/04-uat/unattended-voice-pilo
 }
 ```
 
+Every date field above must be an ISO-8601 date that exists on the calendar, for example `2026-02-28`, `2026-02-28T12:00:00Z` or `2026-02-28T20:00:00+08:00`. A nonexistent day such as `2026-02-30` is rejected with the same failure code as a missing date; it is never moved to the next month. Other notations (`2026/02/28`, `Feb 28 2026`, `2026-2-28`) are rejected too. Give times with `Z` or an offset: two notations of the same instant get the same age, order and future checks.
+
 Known language enum (matches `operations/verification/unattended-voice-eval.mjs`): `zh-TW`, `nan-TW`, `hak-TW`, `en-mixed`.
 
 `ac_id` values that must be covered are exactly the manifest's non-`pending` ACs — as of this writing: `UV-AC-015`, `UV-AC-016`, `UV-AC-017`, `UV-AC-018`, `UV-AC-028`, `UV-AC-031`, `UV-AC-032`, `UV-AC-033`, `UV-AC-034`, `UV-AC-038`, `UV-AC-039`, `UV-AC-044`. This set is read from the manifest at run time, not hardcoded, so it stays correct as ACs move between categories.
@@ -169,6 +171,7 @@ Exit code is `0` only when every `required_acceptance` key is `true` and there a
 - **Stale evidence**: `submitted_at` older than `--max-age-hours`.
 - Fail-closed behavior when the evidence file is missing entirely.
 - **Single-field counterexamples through both entry points** (`runPilotAcceptanceGate` and the command line). Each case starts from a passing bundle, changes one field, and asserts the exact failure codes and the exact `required_acceptance` keys that turn `false`: malformed per-language counts, enabled languages without calls, a missing or inconsistent cohort window, unsigned routes, future or late approvals, duplicate AC evidence, malformed manifests, and invalid age limits.
+- **Calendar dates**: nonexistent days, month ends, leap days, offsets that cross midnight, and the exact age and future boundaries for both drills; and one nonexistent day in every date field through both entry points.
 - The pending ACs are listed in the report and in the terminal output of a passing run.
 
 Run with:
@@ -321,3 +324,32 @@ This producer only makes `UV-EXEC-029` _checkable_. It does not and cannot estab
 - **告警**：急停拒接會增加 `drts_voice_provider_overflow_total`，5 分鐘內 3 通就會觸發 `VoiceProviderCapacityExceeded`。手冊第 5 節已改為先查是否有急停開啟。
 - **語言範圍**：本卡沒有新增語言層級的急停，現況與替代做法寫在手冊第 1 節。
 - **第二步的回覆**：文字已含原單取消、已登記後續追蹤與轉真人或回撥。結構化的兩筆操作結果要用 `get_operation_status` 查，因為 `voice-domain-tool-ports.ts` 不在本卡範圍。
+
+## 9. `UV-EXEC-029-DEV-3` 日期檢查修正紀錄
+
+本節記錄獨立開發卡 `UV-EXEC-029-DEV-3`。原卡是 `UV-EXEC-029`，原卡的交付與外部驗收不變。本次只用合成資料，沒有啟動服務，**不能登錄為實際演練**，也不代表任何一項外部驗收已通過。
+
+- 基準版本：`2b2be54cec81599278d786dccad15236f6c75c42`。開工時唯一改到本卡檔案的開放 PR 是 #4673，它只改本文件，內容已由 #4677 合併。
+- 缺陷：`isParsableDate` 只看 `Date.parse` 有沒有結果。`Date.parse` 會把 `2026-02-30` 自動進位成 3 月 2 日，所以不存在的日期也能通過時效檢查。
+- 修正：只改 `isParsableDate`。先確認格式是 ISO-8601，再確認寫下的那一天存在，最後仍由 `Date.parse` 換算實際時間。日期的讀法只有這一套，失敗代碼沿用原有的。
+- 證據目錄：主目錄 `.local/uv-exec-029-dev-3/`。環境是本 VM，Node `v22.23.2`。
+
+| 驗收項目                 | 基準版本                                                                                                       | 修正後                                                                                                                                | 證據                                                                                  |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 保留誤放行的失敗測試     | `now` 為 `2026-03-03T00:00:00Z`、時效 720 小時，兩種演練的 02-29 與 02-30 都通過；新測試 55 案失敗、138 案通過 | 02-29 與 02-30 回 `STAFFING_CALLBACK_DRILL_DATE_MISSING_OR_INVALID`、`KILL_SWITCH_ROLLBACK_DRILL_DATE_MISSING_OR_INVALID`；02-28 通過 | `before-2b2be54ce.txt`、`red-tests-on-2b2be54ce.txt`、`after.txt`；重跑用 `repro.mjs` |
+| 所有日期欄位都經同一檢查 | 送件、統計起訖、授權、簽核與兩種演練的日期都可放行不存在的曆日                                                 | 7 個欄位都拒絕，並沿用各自原有的失敗代碼                                                                                              | 測試 `nonexistent days through the gate and the command line`                         |
+| 閏日、時區與同一瞬間     | 合法日期判讀正確                                                                                               | 不變。8 個年份逐日比對 12 種寫法：35,076 筆存在的日期判決與基準相同，9,276 筆不存在的全部拒絕                                         | `differential.txt`                                                                    |
+| 未來與過期邊界           | 判斷正確                                                                                                       | 不變。剛好 720 小時與剛好現在都通過，各差 1 毫秒就拒絕                                                                                | 測試 `gives every form of one instant the same verdict`                               |
+| 正式命令列               | 含不存在日期的證據以代碼 `0` 結束                                                                              | 以代碼 `1` 結束；合法樣本仍以 `0` 結束                                                                                                | 同上兩組測試，使用臨時目錄的合成證據                                                  |
+| 回歸                     | 不適用                                                                                                         | 193 案通過、0 失敗、0 略過；在 UTC、台北與洛杉磯時區各跑一次，結果相同                                                                | `green-tests-*.txt`                                                                   |
+
+另用 9 項變異確認測試有效，每項都至少有 2 案失敗（`mutants.txt`）。
+
+所有呼叫端都已核對：檢查器內直接呼叫 `Date.parse` 或 `hoursSince` 的地方，都先通過 `isParsableDate`，所以不需另外修改。
+
+維持原樣、留給後續決定的事項：
+
+1. **只寫到年或月的日期**（`2026`、`2026-02`）仍會通過，並當成該期間的第一天。這是合法的 ISO-8601，也沒有不存在的曆日，但看不出實際是哪一天。
+2. **沒有時區的時間**（`2026-02-28T12:00:00`）仍以執行檢查的電腦所在時區解讀，不同電腦的時效判決可能不同。因此 §3 要求寫明 `Z` 或時區偏移。
+
+接回：合併後把完整 merge SHA 與測試結果回報 `UV-EXEC-029`。正式演練、授權、簽核、部署與真實來電統計等營運驗收義務全部保留在原卡。
