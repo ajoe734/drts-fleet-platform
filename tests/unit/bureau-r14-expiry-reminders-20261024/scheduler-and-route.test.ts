@@ -138,11 +138,14 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const kid = `r14-scheduler-key-${++keyCounter}`;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({ keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }] }),
-          { status: 200 },
-        ),
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              keys: [{ kty: jwk.kty, kid, n: jwk.n, e: jwk.e }],
+            }),
+            { status: 200 },
+          ),
       ),
     );
     const now = Math.floor(Date.now() / 1000);
@@ -294,30 +297,24 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     const controller = new RegulatoryExpiryScheduledController(service);
 
     await expect(
-      controller.run(
-        {},
-        {
-          actorId: "ops-user-1",
-          actorType: "ops_user",
-          realm: "ops",
-          scopes: ["regulatory:write"],
-        } as never,
-      ),
+      controller.run({}, {
+        actorId: "ops-user-1",
+        actorType: "ops_user",
+        realm: "ops",
+        scopes: ["regulatory:write"],
+      } as never),
     ).rejects.toMatchObject({
       status: 403,
       code: "AUTHZ_SCOPE_DENIED",
     });
 
     await expect(
-      controller.run(
-        {},
-        {
-          actorId: "dev-scheduler",
-          actorType: "system",
-          realm: "system",
-          scopes: ["notification-delivery:drain"],
-        } as never,
-      ),
+      controller.run({}, {
+        actorId: "dev-scheduler",
+        actorType: "system",
+        realm: "system",
+        scopes: ["notification-delivery:drain"],
+      } as never),
     ).rejects.toMatchObject({
       status: 403,
       code: "AUTHZ_SCOPE_DENIED",
@@ -360,9 +357,7 @@ describe("BUREAU-R14: Scheduled Reconciliation Route & Provisioning Scripts", ()
     expect(updated.ok).toBe(true);
     expect(
       updated.calls.some((c) =>
-        c.includes(
-          "scheduler jobs update http drts-dev-regulatory-expiry-run",
-        ),
+        c.includes("scheduler jobs update http drts-dev-regulatory-expiry-run"),
       ),
     ).toBe(true);
   });

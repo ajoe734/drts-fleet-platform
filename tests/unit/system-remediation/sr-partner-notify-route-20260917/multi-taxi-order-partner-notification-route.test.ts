@@ -95,7 +95,12 @@ function createHarness(options?: {
       if (options?.entry === null) {
         throw new Error("not found");
       }
-      return options?.entry ?? { tenantId: "tenant-route-001", partnerId: "partner-route-001" };
+      return (
+        options?.entry ?? {
+          tenantId: "tenant-route-001",
+          partnerId: "partner-route-001",
+        }
+      );
     }),
   };
 
@@ -110,7 +115,13 @@ function createHarness(options?: {
     partnerUserIdentityLinkRepository as never,
     tenantPartnerService as never,
   );
-  return { service, ownedMobilityService, repository, partnerUserIdentityLinkRepository, tenantPartnerService };
+  return {
+    service,
+    ownedMobilityService,
+    repository,
+    partnerUserIdentityLinkRepository,
+    tenantPartnerService,
+  };
 }
 
 async function activate(service: MultiTaxiService) {
@@ -128,21 +139,27 @@ async function activate(service: MultiTaxiService) {
 
 describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-20260917 §4)", () => {
   it("writes a route from the authenticated identity + existing identity link when a partner handoff created the ride", async () => {
-    const { service, repository, partnerUserIdentityLinkRepository, tenantPartnerService } =
-      createHarness();
+    const {
+      service,
+      repository,
+      partnerUserIdentityLinkRepository,
+      tenantPartnerService,
+    } = createHarness();
     await activate(service);
 
     await service.createRide(RIDE_COMMAND, PARTNER_IDENTITY);
 
-    expect(partnerUserIdentityLinkRepository.findByDrtsPassengerId).toHaveBeenCalledWith(
+    expect(
+      partnerUserIdentityLinkRepository.findByDrtsPassengerId,
+    ).toHaveBeenCalledWith(ENTRY_SLUG, DRTS_PASSENGER_ID);
+    expect(tenantPartnerService.getPartnerEntry).toHaveBeenCalledWith(
       ENTRY_SLUG,
-      DRTS_PASSENGER_ID,
     );
-    expect(tenantPartnerService.getPartnerEntry).toHaveBeenCalledWith(ENTRY_SLUG);
-    expect(repository.writeOrderPartnerNotificationRoute).toHaveBeenCalledTimes(1);
-    const route = repository.writeOrderPartnerNotificationRoute.mock.calls[0]?.[0] as
-      | { passengerSubjectRef?: unknown }
-      | undefined;
+    expect(repository.writeOrderPartnerNotificationRoute).toHaveBeenCalledTimes(
+      1,
+    );
+    const route = repository.writeOrderPartnerNotificationRoute.mock
+      .calls[0]?.[0] as { passengerSubjectRef?: unknown } | undefined;
     expect(route).toMatchObject({
       orderId: ORDER.orderId,
       tenantId: "tenant-route-001",
@@ -163,7 +180,9 @@ describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-2026091
 
     await service.createRide(RIDE_COMMAND, null);
 
-    expect(repository.writeOrderPartnerNotificationRoute).not.toHaveBeenCalled();
+    expect(
+      repository.writeOrderPartnerNotificationRoute,
+    ).not.toHaveBeenCalled();
   });
 
   it("does not write a route for a call-center booking (identity is always null there)", async () => {
@@ -175,7 +194,9 @@ describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-2026091
       callId: "call-1",
     } as never);
 
-    expect(repository.writeOrderPartnerNotificationRoute).not.toHaveBeenCalled();
+    expect(
+      repository.writeOrderPartnerNotificationRoute,
+    ).not.toHaveBeenCalled();
   });
 
   it("does not write a route when the identity link is revoked", async () => {
@@ -192,7 +213,9 @@ describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-2026091
 
     await service.createRide(RIDE_COMMAND, PARTNER_IDENTITY);
 
-    expect(repository.writeOrderPartnerNotificationRoute).not.toHaveBeenCalled();
+    expect(
+      repository.writeOrderPartnerNotificationRoute,
+    ).not.toHaveBeenCalled();
   });
 
   it("does not write a route when no identity link can be resolved (never guesses a recipient)", async () => {
@@ -201,7 +224,9 @@ describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-2026091
 
     await service.createRide(RIDE_COMMAND, PARTNER_IDENTITY);
 
-    expect(repository.writeOrderPartnerNotificationRoute).not.toHaveBeenCalled();
+    expect(
+      repository.writeOrderPartnerNotificationRoute,
+    ).not.toHaveBeenCalled();
   });
 
   it("does not write a route (and does not fail ride creation) when the entry cannot be resolved", async () => {
@@ -211,7 +236,9 @@ describe("MultiTaxiService order-route creation (SR-PARTNER-NOTIFY-ROUTE-2026091
     const result = await service.createRide(RIDE_COMMAND, PARTNER_IDENTITY);
 
     expect(result.ride.orderId).toBe(ORDER.orderId);
-    expect(repository.writeOrderPartnerNotificationRoute).not.toHaveBeenCalled();
+    expect(
+      repository.writeOrderPartnerNotificationRoute,
+    ).not.toHaveBeenCalled();
   });
 
   it("ride creation still succeeds even if route persistence rejects", async () => {
