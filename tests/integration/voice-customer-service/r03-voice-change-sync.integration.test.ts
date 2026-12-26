@@ -797,6 +797,48 @@ describe.skipIf(!connectionString)(
         ),
       ).rejects.toMatchObject({ code: "DISPATCH_ASSIGNMENT_CHANGED" });
       expect(await readDispatch(trip.assignmentId)).toEqual(closed);
+
+      // One closed row of the pair is enough to refuse both writes.
+      const active = await readDispatch(current.assignmentId);
+      for (const table of [
+        "phase1_dispatch_assignments",
+        "phase1_driver_tasks",
+      ])
+        await expect(
+          h.ordersRepo.withTransaction(async (tx) => {
+            await tx.query(
+              `UPDATE ops.${table} SET status = 'cancelled'
+               WHERE assignment_id = $1`,
+              [current.assignmentId],
+            );
+            await h.ordersRepo.updateActiveDispatchBooking(
+              tx,
+              { ...current, orderId: trip.orderId },
+              order,
+            );
+          }),
+          table,
+        ).rejects.toMatchObject({ code: "DISPATCH_ASSIGNMENT_CHANGED" });
+      expect(await readDispatch(current.assignmentId)).toEqual(active);
+    });
+
+    it("moves a dispatched immediate trip to a reservation on all three records", async () => {
+      const session = await h.seedSession();
+      await bindCallRecording(session);
+      const orderId = await createOrder(session, { mode: "on_demand" });
+      const { assignmentId } = await assignTaxi(orderId);
+      expect((await readDispatch(assignmentId)).task.record).toMatchObject({
+        serviceProductCode: "taxi_realtime",
+      });
+      const pickupAt = pickupIn(3 * HOUR);
+      const changed = await changeTime(session, orderId, scheduledAt(pickupAt));
+      expect(changed.outcome, changed.error_message).toBe("ok");
+      expect(await expectSynced(orderId, assignmentId, pickupAt)).toMatchObject(
+        {
+          status: "assigned",
+          cancelableUntil: cutoff(pickupAt),
+        },
+      );
     });
 
     it("releases the offer and both resources when cancelled after a change", async () => {
