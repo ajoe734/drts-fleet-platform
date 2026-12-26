@@ -5,9 +5,14 @@
 // native-readonly.test.mjs starts the real main(). Sockets stay on loopback.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mock, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { AriLoopbackProtocolCore } from "../../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
@@ -267,7 +272,10 @@ for (const [name, run] of [
     assert.equal(stage.log.at(-1), "start");
     const { request } = stage;
     assert.deepEqual(request.nodeArgs, ["--import", NATIVE_OBSERVER_URL]);
-    assert.match(request.entry, /\/apps\/voice-media-worker\/dist\/server\.js$/u);
+    assert.match(
+      request.entry,
+      /\/apps\/voice-media-worker\/dist\/server\.js$/u,
+    );
     // Every checked setting arrives unchanged.
     for (const [key, value] of Object.entries(ENV[run.approvedScope.provider]))
       assert.equal(request.env[key], value);
@@ -289,6 +297,19 @@ for (const [name, run] of [
     assert.equal(await listens(port), false);
   });
 }
+
+test("a container finds the observer at a path of its own", async () => {
+  const observerUrl = "file:///native-readonly.mjs?observe-worker";
+  const exec_argv = ["--import", observerUrl];
+  const stage = setUp({
+    worker: { worker: { ...production, exec_argv } },
+    options: { observerUrl },
+  });
+  const built = stage.build();
+  const resource = await built.acquireResource(stage.ctx);
+  assert.deepEqual(stage.request.nodeArgs, exec_argv);
+  await built.releaseResource(resource, {});
+});
 
 const withoutReceipt = (name) => {
   const run = approved();
@@ -503,7 +524,10 @@ const refusedEnvironments = {
       },
     },
   ],
-  "a host that is no Cloud Run": ["unsupported_platform", { region: undefined }],
+  "a host that is no Cloud Run": [
+    "unsupported_platform",
+    { region: undefined },
+  ],
   "another Cloud Run region": [
     "unsupported_platform",
     { region: "europe-west1" },
@@ -600,4 +624,31 @@ test("the harness still refuses every live run and calls no native factory", asy
   assert.equal(result.livePasses, 0);
   assert.deepEqual(calls, []);
   assert.deepEqual(stage.log, []);
+
+  // The command itself, with the approved scope and nothing replaced.
+  const directory = mkdtempSync(join(tmpdir(), "voice-native-stage-"));
+  try {
+    const file = (name, value) => {
+      const path = join(directory, name);
+      writeFileSync(path, JSON.stringify(value));
+      return path;
+    };
+    const command = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../run.mjs", import.meta.url)),
+        ...["--candidate", candidateSha, "--profile", LIVE],
+        ...["--control", file("control.json", { candidateSha, profile: LIVE })],
+        ...["--scope", file("scope.json", approvedScope)],
+      ],
+      { encoding: "utf8", timeout: 30_000, env: {} },
+    );
+    const report = JSON.parse(command.stdout);
+    assert.equal(command.status, 2);
+    assert.equal(report.firstFailure.reason, "live_not_authorized");
+    assert.equal(report.livePasses, 0);
+    assert.deepEqual(report.stages, []);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
 });

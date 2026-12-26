@@ -350,8 +350,7 @@ export function judgeConnection(observation, approved, buildInstructions) {
       else need(session[name] === value, `${name}_mismatch`);
     }
     if (session.model === undefined) complete = false;
-    else
-      need(rules.model(session.model) === approved.model, "model_mismatch");
+    else need(rules.model(session.model) === approved.model, "model_mismatch");
     if (session.instructions_sha256 !== undefined)
       need(
         isMainDialogue(
@@ -369,10 +368,7 @@ export function judgeConnection(observation, approved, buildInstructions) {
   need(loaded.length > 0, "session_not_acknowledged");
   // OpenAI allows one response to replace what the session has loaded.
   for (const request of of(events, "response_create")) {
-    need(
-      ["auto", "unset"].includes(request.tool_choice),
-      "forced_tool_choice",
-    );
+    need(["auto", "unset"].includes(request.tool_choice), "forced_tool_choice");
     need(
       request.instructions_sha256 === undefined ||
         isMainDialogue(
@@ -507,7 +503,14 @@ const AUDIBLE_RMS = 400 / 32_768;
  * Both directions of the finished call. `call` comes from readCall() and
  * `tracks` from readCapture(), both on the same packet capture.
  */
-export function judgeMedia({ call, tracks, callId, askedByMs, answeredFromMs, rms }) {
+export function judgeMedia({
+  call,
+  tracks,
+  callId,
+  askedByMs,
+  answeredFromMs,
+  rms,
+}) {
   need(call.callId === callId && tracks.callId === callId, "foreign_sip_call");
   need(tracks.hangupCause === 16, "abnormal_hangup");
   need(call.afterBye === 0, "rtp_after_hangup");
@@ -587,7 +590,10 @@ async function loadParts() {
       import("../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs"),
     ]);
   const { VOICE_AGENT_TOOL_REGISTRY } = createRequire(
-    new URL("../../../../apps/voice-media-worker/package.json", import.meta.url),
+    new URL(
+      "../../../../apps/voice-media-worker/package.json",
+      import.meta.url,
+    ),
   )("@drts/contracts");
   return {
     ...driver,
@@ -626,10 +632,9 @@ function startCapture(system, pcap) {
     if (!child.pid) return;
     capture.stopping = true;
     if (!ended()) {
+      const exit = once(child, "exit", { signal: AbortSignal.timeout(5500) });
       child.kill("SIGTERM");
-      await once(child, "exit", { signal: AbortSignal.timeout(5500) }).catch(
-        () => child.kill("SIGKILL"),
-      );
+      await exit.catch(() => child.kill("SIGKILL"));
     }
     need(!capture.failed && child.exitCode === 0, "capture_failed");
   };
@@ -762,7 +767,8 @@ export async function openNativeReadonlyCall({
     const { session, audio } = await wait(
       () => {
         const { sessions } = observed();
-        if (sessions.length === 0 || heard("answered").length === 0) return null;
+        if (sessions.length === 0 || heard("answered").length === 0)
+          return null;
         // A session that is acknowledged for something else fails at once.
         const { session } = judgeConnection(observed(), approvedScope, build);
         const audio = parts.packetProfile(
