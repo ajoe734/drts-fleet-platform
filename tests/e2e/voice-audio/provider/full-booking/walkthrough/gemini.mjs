@@ -454,7 +454,17 @@ class Dialogue {
     note({ prompt: code });
     if (code === "CONFIRMATION_RESULT") {
       const result = JSON.parse(text.slice(text.indexOf("{")));
-      note({ settled: result.outcome, status: result.data?.decision_status });
+      note({
+        settled: result.outcome,
+        status: result.data?.decision_status,
+        error_code: result.error_code ?? null,
+        error_message:
+          typeof result.error_message === "string"
+            ? result.error_message.slice(0, 300)
+            : null,
+        data_keys: result.data ? Object.keys(result.data) : [],
+        reason: result.data?.reason ?? null,
+      });
       this.say(
         result.outcome !== "ok" || result.error_code
           ? "unavailable"
