@@ -46,6 +46,7 @@ from typing import Any, Callable, Iterable
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.task_records import _task_is_open
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
+from control_plane.infra.docker_build_cache import docker_build_cache_settings
 from control_plane.infra.docker_volumes import docker_volume_settings
 
 RUN_DIR_PREFIX = "orch-"
@@ -116,6 +117,7 @@ def scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
         extra_list = []
     settings["exclude"] = [*DEFAULT_EXCLUDE, *extra_list]
     settings["docker_volumes"] = docker_volume_settings(settings.get("docker_volumes"))
+    settings["docker_build_cache"] = docker_build_cache_settings(settings.get("docker_build_cache"))
     return settings
 
 
@@ -195,7 +197,12 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
     report = json.loads(path.read_text(encoding="utf-8"))
     record["last_report"] = report
     volumes = report.get("docker_volumes") or {}
-    if report.get("removed") or report.get("errors") or volumes.get("removed") or volumes.get("errors"):
+    build_cache = report.get("docker_build_cache") or {}
+    if (
+        report.get("removed") or report.get("errors")
+        or volumes.get("removed") or volumes.get("errors")
+        or build_cache.get("bytes") or build_cache.get("errors")
+    ):
         message = (
             f"Reclaimed {report.get('removed')} leftover scratch entr(ies), "
             f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
@@ -205,6 +212,8 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                 f"; {volumes.get('removed')} unnamed Docker volume(s), "
                 f"{int(volumes.get('bytes') or 0) / (1024 ** 3):.1f} GB"
             )
+        if build_cache:
+            message += f"; Docker build cache, {int(build_cache.get('bytes') or 0) / (1024 ** 3):.1f} GB"
         write_activity_log(
             config,
             {
@@ -217,6 +226,7 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                 "errors": report.get("errors"),
                 "truncated": report.get("truncated"),
                 "docker_volumes": report.get("docker_volumes"),
+                "docker_build_cache": report.get("docker_build_cache"),
             },
         )
     return True

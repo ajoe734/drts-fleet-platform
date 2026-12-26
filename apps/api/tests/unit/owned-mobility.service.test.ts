@@ -384,7 +384,7 @@ function createMultiTaxiFareProducerService(
     },
     driverRegistrationCredential: {
       driverId: "drv-demo-001",
-      effectiveUntil: "2027-01-01",
+      effectiveUntil: "2036-12-31",
       status: "verified_active",
       maskedDisplay: "RE***01",
       version: 3,
@@ -428,7 +428,7 @@ function createFareProducerOrder(
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: options.activeFareVersionId ?? "fare-2026-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     },
@@ -4085,7 +4085,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
         serviceAreaCodes: ["TPE"],
         activeFareVersionId: "fare-001",
         effectiveFrom: "2026-01-01T00:00:00.000Z",
-        effectiveUntil: "2027-01-01T00:00:00.000Z",
+        effectiveUntil: "2036-12-31T23:59:59.000Z",
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
       };
@@ -5910,7 +5910,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -5976,7 +5976,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6039,7 +6039,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6093,7 +6093,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6137,7 +6137,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6274,7 +6274,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       },
       driverRegistrationCredential: {
         driverId: "drv-demo-001",
-        effectiveUntil: "2027-01-01",
+        effectiveUntil: "2036-12-31",
         status: "verified_active",
         maskedDisplay: "RE***01",
         version: 3,
@@ -6289,7 +6289,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6351,7 +6351,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "fare-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
@@ -6595,7 +6595,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
           now: "2026-04-29T12:00:00.000Z",
           credential: {
             driverId: "drv-demo-001",
-            effectiveUntil: "2027-01-01",
+            effectiveUntil: "2036-12-31",
             status,
             maskedDisplay: "RE***01",
             version: 3,
@@ -6620,7 +6620,7 @@ describe("OwnedMobilityService queue and reservation orchestration", () => {
       const credentialByDriver: Record<string, Record<string, unknown>> = {
         "drv-demo-001": {
           driverId: "drv-demo-001",
-          effectiveUntil: "2027-01-01",
+          effectiveUntil: "2036-12-31",
           status: "verified_active",
           maskedDisplay: "RE***01",
           version: 3,
@@ -7429,7 +7429,7 @@ describe("P5-RATE-001: Fleet D assignment authority acceptance", () => {
   };
   const ACTIVE_CREDENTIAL = {
     driverId: "drv-demo-001",
-    effectiveUntil: "2027-01-01",
+    effectiveUntil: "2036-12-31",
     status: "verified_active",
     maskedDisplay: "RE***01",
     version: 3,
