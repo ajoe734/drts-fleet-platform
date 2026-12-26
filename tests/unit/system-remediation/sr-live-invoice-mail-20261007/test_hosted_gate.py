@@ -1,11 +1,14 @@
 """The gate must fail for every single wrong, missing or contradictory fact."""
 import copy
 import importlib.util
+import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +27,8 @@ def load(name):
 
 gate = load('gate-evidence')
 metadata = load('provider-metadata')
-SHA, OTHER_SHA = 'a' * 40, 'b' * 40
+# The candidate, the commit it left dev at, and the one the workflow file came from.
+SHA, OTHER_SHA, DISPATCH_SHA = 'a' * 40, 'b' * 40, 'c' * 40
 TENANT, ADMIN = '10000000-0000-0000-0000-000000000201', '10000000-0000-0000-0000-000000000901'
 SECOND, OTHER_ACTOR = 'tenant-sr-live-doc-second-tenant', '20000000-0000-0000-0000-000000000901'
 INVOICE = 'invoice-30000000-0000-0000-0000-000000000001'
@@ -54,8 +58,8 @@ PRIMARY_CHECKS = ('candidate', 'same_run', 'bootstrap_completed', 'browser_run_c
 
 def environment():
     return {**dict.fromkeys(OUTCOMES, 'success'), 'CANDIDATE_SHA': SHA, 'WORKFLOW_SHA': SHA, 'BASE_SHA': OTHER_SHA,
-            'GITHUB_RUN_ID': 'run-1', 'DRTS_LIVE_MAIL_TEST_TENANT_ID': TENANT, 'DRTS_LIVE_MAIL_TENANT_ACTOR_ID': ADMIN,
-            'DEV_TENANT_CONSOLE_ORIGIN': PORTAL}
+            'DISPATCH_WORKFLOW_SHA': DISPATCH_SHA, 'GITHUB_RUN_ID': 'run-1', 'DRTS_LIVE_MAIL_TEST_TENANT_ID': TENANT,
+            'DRTS_LIVE_MAIL_TENANT_ACTOR_ID': ADMIN, 'DEV_TENANT_CONSOLE_ORIGIN': PORTAL}
 
 
 def download_proof():
@@ -187,6 +191,20 @@ def locate(root, path):
     return root, last
 
 
+def recorded(node, *kinds, path=''):
+    """Every value of these exact types, with the path that locate() takes."""
+    if type(node) in kinds:
+        yield path, node
+    elif isinstance(node, dict):
+        for name, item in node.items():
+            yield from recorded(item, *kinds, path=f'{path}.{name}'.strip('.'))
+    elif isinstance(node, list):
+        for item in (item for item in node if isinstance(item, dict)):
+            name = next((item[key] for key in ('scenario', 'path', 'exportKey', 'key') if key in item), None)
+            if name:
+                yield from recorded(item, *kinds, path=f'{path}.{name}')
+
+
 DROP = object()
 
 
@@ -208,6 +226,8 @@ OWN = (SECOND_INVOICE, SECOND_OLDER)
 CALLS, STORED = 'mail.httpCalls.', 'mail.durableDeliveries.'
 SEEN = 'cross.httpCalls.'
 ISSUED = 'bootstrap.issued_sessions.'
+PROOF = [('status', 302), ('downloadedBytes', 0), ('matched', False), ('browserObserved', False),
+         ('candidateSha', OTHER_SHA)]
 # check -> facts that must each fail it on their own
 WRONG = {
     'candidate': [
@@ -252,7 +272,10 @@ WRONG = {
         ('mail.billingProfile.overrides', ['non_allowlisted'])],
     'refused_sends': [
         (CALLS + 'wrong_tenant.status', 201), (CALLS + 'read_only.status', 404), (CALLS + 'wrong_invoice.status', 201),
-        (CALLS + 'wrong_invoice.path', MAIL_PATH), (CALLS + 'read_only.path', f'/api/tenant/invoices/{OLDER}/mail')],
+        (CALLS + 'wrong_invoice.path', MAIL_PATH), (CALLS + 'read_only.path', f'/api/tenant/invoices/{OLDER}/mail'),
+        *((CALLS + 'wrong_invoice.path', value) for value in (None, '', DROP, '/api/tenant/invoices', '/mail')),
+        # Refused, and yet a mail was accepted.
+        *((CALLS + name + '.delivery_id', UNRELATED) for name in ('wrong_tenant', 'wrong_invoice', 'read_only'))],
     'non_allowlisted_send': [
         (CALLS + 'non_allowlisted.status', 500), (CALLS + 'non_allowlisted.delivery_id', ''),
         (STORED + 'non_allowlisted.deliveryId', UNRELATED), (STORED + 'non_allowlisted.deliveryId', DROP),
@@ -266,30 +289,37 @@ WRONG = {
           for field, value in (('status', 200), ('delivery_id', UNRELATED), ('delivery_id', None))),
         *((STORED + name + '.' + field, value) for name in ('first_send', 'intentional_resend') for field, value in (
             ('deliveryId', UNRELATED), ('idempotencyKey', ''), ('status', 'queued'), ('attemptOutcome', 'failed'),
-            ('errorCode', 'SMTP_TIMEOUT'), ('acceptedAt', None), ('attemptsCount', 0), ('attemptsCount', True))),
+            ('errorCode', 'SMTP_TIMEOUT'), ('errorCode', DROP), ('attemptsCount', 0), ('idempotencyKey', True),
+            ('idempotencyKey', DROP), *(('acceptedAt', value) for value in (
+                None, DROP, '', True, 1, 'yes', '2026-10-07', '2026-02-30T19:01:00Z')))),
         (STORED + 'intentional_resend.idempotencyKey', 'key-1')],
     'idempotent_retry': [
         (CALLS + 'idempotent_retry.status', 200), (CALLS + 'idempotent_retry.delivery_id', AGAIN),
         (CALLS + 'idempotent_retry.path', f'/api/tenant/invoices/{OLDER}/mail'),
         (STORED + 'idempotent_retry.deliveryId', AGAIN), (STORED + 'idempotent_retry.idempotencyKey', 'key-2'),
-        (STORED + 'idempotent_retry.afterRetryAttemptsCount', 2), (STORED + 'idempotent_retry.initialAttemptsCount', 0)],
+        (STORED + 'idempotent_retry.afterRetryAttemptsCount', 2), (STORED + 'idempotent_retry.initialAttemptsCount', 0),
+        (STORED + 'idempotent_retry.initialAttemptsCount', 2),
+        # The last readback of the same delivery shows one more attempt.
+        (STORED + 'first_send.attemptsCount', 2)],
     'durable_history': [
         (CALLS + 'durable_get.status', 500), (CALLS + 'durable_get.path', f'/api/tenant/invoices/{OLDER}/mail'),
-        ('mail.durableHistoryCount', 2), ('mail.durableHistoryCount', None)],
+        ('mail.durableHistoryCount', 2), ('mail.durableHistoryCount', None), ('mail.durableHistoryCount', 3.5),
+        ('mail.durableDeliveries', None)],
     'mailbox': [(f'mail.{name}.{field}', value) for name in ('mailboxEvidence', 'resendMailboxEvidence')
                 for field, value in (('matched_content', 'true'), ('candidate_sha', OTHER_SHA),
                                      ('delivery_id', UNRELATED), ('rfc_message_id', 'unrelated'),
                                      ('body_sha256', 'not-a-hash'), ('body_sha256', None))],
     'primary_download': [
         ('mail.downloadProof', 'no-download'), ('mail.downloadProof', None), (CALLS + 'artifactUrl.status', 302),
-        (CALLS + 'bad_sig_api.status', 200)],
+        (CALLS + 'bad_sig_api.status', 200),
+        *(('mail.downloadProof.' + field, value) for field, value in PROOF)],
     'read_only_portal': [
         (CALLS + 'read_only_portal.' + field, value) for field, value in (
             ('status', 403), ('send_disabled', False), ('selected_identity', OLDER), ('selected_identity', ''),
             ('mutation_count', 1), ('mutation_count', None), ('mutation_count', False), ('foreign_download_count', 1),
             ('foreign_download_count', False),
             ('download_ids', [INVOICE, UNRELATED]), ('download_ids', []), ('tenant_invoice_ids', [INVOICE]),
-            ('download_proof', DROP))],
+            ('download_proof', DROP), *(('download_proof.' + field, value) for field, value in PROOF))],
     'cross_tenant_run_completed': [
         ('cross.status', 'failed'), ('cross.exitCode', 1), ('cross.exitCode', False), ('cross.errors', ['failed']),
         ('cross.errors', DROP), ('cross.candidateSha', OTHER_SHA), ('cross.runId', 'run-0'), ('cross.runId', DROP)],
@@ -335,11 +365,12 @@ WRONG = {
         *(('closing.' + field, value) for field, value in (
             ('schema', 'other'), ('command', 'run'), ('evidenceClass', 'offline_test'), ('expectedSha', OTHER_SHA),
             ('outcome', 'failed'), ('failure', {'step': 'cleanup', 'code': 'cleanup_not_confirmed'}),
-            ('tenantCode', 'other'), ('tenantId', None)))],
+            ('tenantCode', 'other'), ('tenantId', None), ('commandExitCode', 0), ('commandExitCode', DROP)))],
     'restored': [
         ('teardown.success', False), ('teardown.failures', [{'step': 'x', 'code': 'y'}]),
         ('teardown.billing_profile.status', 'failed'), ('teardown.billing_profile.status', 'not_changed'),
         ('teardown.billing_profile.storedBefore', True), ('teardown.billing_profile.storedBefore', DROP),
+        ('mail.billingProfile.stored_before', True), ('mail.billingProfile.stored_before', 0),
         ('teardown.approve_account.status', 'not_changed'), ('teardown.approve_account.role', 'tenant_viewer'),
         ('teardown.approve_account.activeSessions', 1), ('teardown.approve_account.activeSessions', None),
         ('teardown.approve_account.activeSessions', False)],
@@ -357,7 +388,8 @@ WRONG_WHEN_EMPTY = [
         ('page_states', []), ('page_states', None), ('page_states', [None, None]), ('page_states', ['invoice'] * 2),
         ('page_states', ['tenant_invoice_no_data']), ('page_states', ['tenant_invoice_no_data', None]),
         ('page_states', ['tenant_invoice_filtered_empty'] * 2), ('mutation_count', 1), ('mutation_count', None),
-        ('foreign_download_count', 1), ('download_ids', [INVOICE]), ('tenant_invoice_ids', [INVOICE]),
+        ('foreign_download_count', 1), ('download_ids', [INVOICE]), ('download_ids', ''), ('download_ids', {}),
+        ('tenant_invoice_ids', [INVOICE]),
         ('tenant_invoice_ids', None))]
 
 
@@ -386,16 +418,131 @@ class HostedGateTest(unittest.TestCase):
         self.assertEqual(sorted(names), sorted(WRONG))
         self.assertEqual(judge(dict.fromkeys(FILES, {}))['failed_checks'], names)
 
+    def test_every_recorded_value_has_to_be_of_its_own_type(self):
+        """1 == True == 1.0 in Python, so each field gets each look-alike."""
+        covering = {}
+        for check, listed in WRONG.items():
+            for path, _ in listed:
+                covering.setdefault(path, set()).add(check)
+        # Fields in which a larger number is just as good.
+        larger = {'mail.durableHistoryCount', STORED + 'intentional_resend.attemptsCount',
+                  'mail.downloadProof.downloadedBytes', CALLS + 'read_only_portal.download_proof.downloadedBytes'}
+        seen = dict.fromkeys((int, bool, str), 0)
+        for path, value in recorded(documents(*OWN), int, bool, str):
+            if type(value) is int:
+                wrong = [True, False, float(value), value + 0.5, str(value), [value], -1, -value or -2, float('nan')]
+                self.assertEqual(judge(changed(path, value + 1, documents(*OWN)))['status'],
+                                 'passed' if path in larger else 'failed', path)
+            elif type(value) is bool:
+                wrong = [not value, int(value), float(value), str(value).lower(), [value]]
+            elif value == SHA:
+                wrong = [OTHER_SHA, SHA.upper(), SHA[:12], '', [SHA]]
+            else:
+                continue
+            seen[type(value)] += 1
+            for other in (None, DROP, *wrong):
+                with self.subTest(path=path, value='(removed)' if other is DROP else other):
+                    result = judge(changed(path, other, documents(*OWN)))
+                    self.assertEqual(result['status'], 'failed')
+                    # Every number, flag and version needs a case in WRONG.
+                    self.assertTrue(covering[path] & set(result['failed_checks']))
+        # The walk above found the numbers, flags and versions it is about.
+        self.assertGreaterEqual((seen[int], seen[bool], seen[str]), (30, 18, 14))
+
+    def test_the_checkout_has_to_be_the_candidate(self):
+        for value in (DROP, '', OTHER_SHA, DISPATCH_SHA, SHA.upper(), SHA[:12], f'{SHA}\n'):
+            env = {**environment(), 'WORKFLOW_SHA': value}
+            if value is DROP:
+                del env['WORKFLOW_SHA']
+            with self.subTest(checkout=env.get('WORKFLOW_SHA')):
+                self.assertEqual(judge(documents(), env)['failed_checks'], ['candidate'])
+                result, status = self.run_main(documents(), env)
+                self.assertEqual((result.returncode, status['failed_checks']), (1, ['candidate']))
+        # Checkout and candidate agree with each other, but not with the evidence.
+        moved = {**environment(), 'CANDIDATE_SHA': OTHER_SHA, 'WORKFLOW_SHA': OTHER_SHA}
+        self.assertIn('candidate', judge(documents(), moved)['failed_checks'])
+
+    def test_workflow_source_and_base_are_recorded_and_not_compared(self):
+        for dispatch, base in itertools.product((SHA, OTHER_SHA, DISPATCH_SHA), repeat=2):
+            with self.subTest(dispatch=dispatch, base=base):
+                result = judge(documents(), {**environment(), 'DISPATCH_WORKFLOW_SHA': dispatch, 'BASE_SHA': base})
+                self.assertEqual([result[name] for name in ('status', 'candidate_sha', 'checkout_sha', 'workflow_sha',
+                                                            'base_sha')], ['passed', SHA, SHA, dispatch, base])
+
+    def test_the_workflow_step_binds_the_checkout_that_the_gate_expects(self):
+        workflow = (REPO / '.github/workflows/live-invoice-mail-acceptance.yml').read_text()
+        script = re.search(r'- name: Bind checkout and base SHAs\n        run: \|\n((?: {10}.*\n)+)', workflow)[1]
+        self.assertIn('DISPATCH_WORKFLOW_SHA: ${{ github.workflow_sha }}\n', workflow)
+        with tempfile.TemporaryDirectory() as folder:
+            base_env = {'PATH': os.environ['PATH'], 'HOME': folder, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+            def git(*args):
+                return subprocess.run(['git', '-c', 'user.name=unit', '-c', 'user.email=unit@drts-unit.com', *args],
+                                      cwd=folder, env=base_env, text=True, capture_output=True,
+                                      check=True).stdout.strip()
+
+            git('init', '-q')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base = git('rev-parse', 'HEAD')
+            git('update-ref', 'refs/remotes/origin/dev', base)
+            git('commit', '-q', '--allow-empty', '-m', 'candidate')
+            head = git('rev-parse', 'HEAD')
+
+            def bound(candidate):
+                written = Path(folder) / 'github-env'
+                written.write_text('')
+                result = subprocess.run(['bash', '-e', '-c', textwrap.dedent(script)], cwd=folder, capture_output=True,
+                                        env={**base_env, 'CANDIDATE_SHA': candidate, 'GITHUB_ENV': str(written)})
+                env = {**environment(), 'CANDIDATE_SHA': candidate}
+                del env['WORKFLOW_SHA'], env['BASE_SHA']
+                env.update(line.split('=', 1) for line in written.read_text().splitlines())
+                evidence = json.loads(json.dumps(documents()).replace(SHA, candidate))
+                return result.returncode, judge(evidence, env)
+
+            code, result = bound(head)
+            self.assertEqual((code, result['failed_checks'], result['checkout_sha'], result['base_sha'],
+                              result['workflow_sha']), (0, [], head, base, DISPATCH_SHA))
+            # Another commit is checked out: the step stops, and so does the gate.
+            code, result = bound(base)
+            self.assertNotEqual(code, 0)
+            self.assertEqual((result['failed_checks'], result['checkout_sha']), (['candidate'], None))
+
+    def test_one_delivery_keeps_one_number_of_attempts(self):
+        fields = [STORED + name for name in ('idempotent_retry.initialAttemptsCount',
+                                             'idempotent_retry.afterRetryAttemptsCount', 'first_send.attemptsCount')]
+        for counts in itertools.product((1, 2), repeat=3):
+            # The intentional resend is a delivery of its own, with its own number.
+            for resend in (1, 2, 3):
+                with self.subTest(counts=counts, resend=resend):
+                    evidence = changed(STORED + 'intentional_resend.attemptsCount', resend)
+                    for path, count in zip(fields, counts):
+                        evidence = changed(path, count, evidence)
+                    self.assertEqual(judge(evidence)['failed_checks'],
+                                     [] if len(set(counts)) == 1 else ['idempotent_retry'])
+
+    def test_earlier_deliveries_are_fine_but_every_one_is_counted(self):
+        for count in (3, 4, 20):
+            self.assertEqual(judge(changed('mail.durableHistoryCount', count))['status'], 'passed')
+        for count, failed in ((3, ['durable_history']), (4, []), (20, [])):
+            with self.subTest(count=count):
+                evidence = changed('mail.durableHistoryCount', count)
+                evidence['mail']['durableDeliveries'].append(accepted('earlier_run', UNRELATED, 'key-0'))
+                self.assertEqual(judge(evidence)['failed_checks'], failed)
+
     def test_a_repeated_entry_cannot_hide_a_bad_one(self):
-        for file, name in (*(('mail', name) for name in ('normal_send', 'read_only', 'read_only_portal', 'bad_sig_api')),
-                           *(('cross', name) for name in ('cross_tenant_session', 'cross_tenant_invoice_list',
-                                                          'wrong_tenant_portal'))):
-            with self.subTest(name=name):
+        for file, name in (('mail', 'httpCalls'), ('mail', 'durableDeliveries'), ('cross', 'httpCalls')):
+            for index, original in enumerate(documents()[file][name]):
+                for again in ({}, {'status': 500}, {'attemptsCount': 2}):
+                    with self.subTest(name=name, entry=original.get('scenario') or original['path'], again=again):
+                        evidence = documents()
+                        evidence[file][name].insert(index, {**original, **again})
+                        self.assertEqual(judge(evidence)['status'], 'failed')
+        # Nor may a delivery of this run be described again under another name.
+        for original in documents()['mail']['durableDeliveries']:
+            with self.subTest(renamed=original['scenario']):
                 evidence = documents()
-                calls = evidence[file]['httpCalls']
-                original = next(call for call in calls if name in (call['path'], call.get('scenario')))
-                calls.append({**original, 'status': 500})
-                self.assertEqual(judge(evidence)['status'], 'failed')
+                evidence['mail']['durableDeliveries'].append({**original, 'scenario': 'earlier_run'})
+                self.assertEqual(judge(evidence)['failed_checks'], ['durable_history'])
 
     def test_identifiers_follow_the_run_not_the_configuration_or_one_file(self):
         """Every file rewritten to another invoice still has to match the rest."""
@@ -571,7 +718,8 @@ class HostedGateTest(unittest.TestCase):
         for place in places:
             self.assertEqual(judge(with_proof(place, genuine['proof']))['status'], 'passed')
 
-        dates = ('2026-02-30T19:00:00.000Z', '2026-10-07', '2026-W41-3', '2026-10-07T19:00:00', 'invalid', '', None)
+        dates = ('2026-02-30T19:00:00.000Z', '2026-10-07T19:00:00Z', '2026-10-07', '2026-W41-3', '2026-10-07T19:00:00',
+                 'invalid', '', None)
         negatives = [*({'signed_at': value} for value in dates), *({'expires_at': value} for value in dates),
                      *({name: value} for name in ('sig', 'key_id') for value in ('   ', '', None)),
                      *({'sig_v': value} for value in ('not_int', '', None)),
@@ -593,7 +741,7 @@ class HostedGateTest(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertFalse(gate.is_valid_download_query(query, HASH))
 
-    def run_main(self, evidence):
+    def run_main(self, evidence, env=None):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder) / '.artifacts/live-invoice-mail-acceptance'
             for name, value in evidence.items():
@@ -604,7 +752,7 @@ class HostedGateTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(value if isinstance(value, str) else json.dumps(value))
             result = subprocess.run([sys.executable, str(ROOT / 'gate-evidence.py')], cwd=folder, text=True,
-                                    capture_output=True, env={'PATH': os.environ['PATH'], **environment()})
+                                    capture_output=True, env={'PATH': os.environ['PATH'], **(env or environment())})
             return result, json.loads((directory / 'run-status.json').read_text())
 
     def test_command_reads_every_file_and_writes_the_verdict(self):
