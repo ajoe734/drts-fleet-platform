@@ -209,6 +209,12 @@ jobs:
                   raise ValueError("invalid PR metadata")
               pr_number = int(pr_raw)
               current_run_id = int(run_id_raw)
+              current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
+              current_created_at = parse_iso_utc(
+                  current_run.get("created_at") if isinstance(current_run, dict) else None
+              )
+              if current_created_at is None:
+                  raise ValueError("missing current run created_at")
               reviews = fetch_list(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100")
               decisive = [
                   r for r in reviews
@@ -220,17 +226,26 @@ jobs:
               ]
               decisive.sort(key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)))
               latest = {}
+              latest_before_run = {}
               for r in decisive:
-                  latest[r["user"]["login"].strip().lower()] = r
+                  login = r["user"]["login"].strip().lower()
+                  latest[login] = r
+                  submitted_at = parse_iso_utc(r.get("submitted_at"))
+                  if submitted_at is not None and submitted_at <= current_created_at:
+                      latest_before_run[login] = r
               has_changes_requested = any(
                   r.get("state") == "CHANGES_REQUESTED" and r.get("commit_id") == head_sha
                   for r in latest.values()
               )
               review_approved = (not has_changes_requested) and any(
-                  r.get("state") == "APPROVED" and r.get("commit_id") == head_sha
-                  for r in latest.values()
+                  r.get("state") == "APPROVED"
+                  and r.get("commit_id") == head_sha
+                  and (latest.get(login) or {}).get("state") == "APPROVED"
+                  and (latest.get(login) or {}).get("commit_id") == head_sha
+                  for login, r in latest_before_run.items()
               )
               last_directive = None
+              last_directive_before_run = None
               if bool(head_repo) and head_repo == repo:
                   comments = fetch_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
                   trusted_comments = [
@@ -242,11 +257,29 @@ jobs:
                       body = c.get("body")
                       if not isinstance(body, str):
                           continue
+                      created_at = parse_iso_utc(c.get("created_at"))
+                      raw_updated = c.get("updated_at")
+                      updated_at = parse_iso_utc(raw_updated) if raw_updated is not None else None
+                      if raw_updated is not None and updated_at is None:
+                          effective_at = None
+                      elif created_at is None:
+                          effective_at = None
+                      elif updated_at is not None and updated_at > created_at:
+                          effective_at = updated_at
+                      else:
+                          effective_at = created_at
                       for match in MARKER_RE.finditer(body):
                           kind, marker_pr, marker_sha = match.group(1), int(match.group(2)), match.group(3)
                           if marker_pr == pr_number:
-                              last_directive = (kind, marker_pr, marker_sha)
-              attestation_approved = (not has_changes_requested) and last_directive == ("approval", pr_number, head_sha)
+                              directive = (kind, marker_pr, marker_sha)
+                              last_directive = directive
+                              if effective_at is not None and effective_at <= current_created_at:
+                                  last_directive_before_run = directive
+              attestation_approved = (
+                  (not has_changes_requested)
+                  and last_directive_before_run == ("approval", pr_number, head_sha)
+                  and last_directive == ("approval", pr_number, head_sha)
+              )
               bridge_approved = False
               if (
                   (not review_approved)
@@ -259,17 +292,6 @@ jobs:
                   runs = fetch_workflow_runs(
                       f"repos/{repo}/actions/runs?head_sha={head_sha}&event=pull_request&per_page=100"
                   )
-                  current_run = next(
-                      (r for r in runs if isinstance(r, dict) and r.get("id") == current_run_id),
-                      None,
-                  )
-                  if current_run is None:
-                      current_run = fetch_object(f"repos/{repo}/actions/runs/{current_run_id}")
-                  current_created_at = parse_iso_utc(
-                      current_run.get("created_at") if isinstance(current_run, dict) else None
-                  )
-                  if current_created_at is None:
-                      raise ValueError("missing current run created_at")
                   matching_runs = []
                   for r in runs:
                       if not isinstance(r, dict):

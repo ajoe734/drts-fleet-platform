@@ -461,7 +461,7 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         head_sha = "a" * 40
         approved_review = [{
             "id": 1, "state": "APPROVED", "commit_id": head_sha,
-            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T18:00:00Z",
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
             "user": {"login": "Codex"},
         }]
         matrix = (
@@ -523,29 +523,29 @@ class StaticCheckOwnershipTests(unittest.TestCase):
         sha2 = "b" * 40
         approved_sha1 = [{
             "id": 1, "state": "APPROVED", "commit_id": sha1,
-            "author_association": "OWNER", "submitted_at": "2026-12-26T18:00:00Z",
+            "author_association": "OWNER", "submitted_at": "2026-12-26T17:14:00Z",
             "user": {"login": "ajoe734"},
         }]
         approved_then_changes = approved_sha1 + [{
             "id": 2, "state": "CHANGES_REQUESTED", "commit_id": sha1,
-            "author_association": "OWNER", "submitted_at": "2026-12-26T18:05:00Z",
+            "author_association": "OWNER", "submitted_at": "2026-12-26T17:15:00Z",
             "user": {"login": "ajoe734"},
         }]
         untrusted_review = [{
             "id": 3, "state": "APPROVED", "commit_id": sha1,
-            "author_association": "CONTRIBUTOR", "submitted_at": "2026-12-26T18:00:00Z",
+            "author_association": "CONTRIBUTOR", "submitted_at": "2026-12-26T17:14:00Z",
             "user": {"login": "outsider"},
         }]
         trusted_attest_sha1 = [{
-            "id": 10, "author_association": "OWNER",
+            "id": 10, "author_association": "OWNER", "created_at": "2026-12-26T17:14:00Z",
             "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->\nApproved.",
         }]
         revoked_attest_sha1 = trusted_attest_sha1 + [{
-            "id": 11, "author_association": "OWNER",
+            "id": 11, "author_association": "OWNER", "created_at": "2026-12-26T17:15:00Z",
             "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-revoked pr=4799 sha={sha1} -->\nRevoked.",
         }]
         untrusted_attest_sha1 = [{
-            "id": 12, "author_association": "NONE",
+            "id": 12, "author_association": "NONE", "created_at": "2026-12-26T17:14:00Z",
             "body": f"<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->",
         }]
         def make_integ_run(
@@ -579,6 +579,54 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             scope_block.index("      - uses: actions/checkout@v4"),
             "ci.yml scope must evaluate id: gate before checkout and unit tests",
         )
+        ci_gate_py = re.search(r"python3 - <<'PY'\n(.*?)\nPY", extract_gate_script(CI, "scope"), re.DOTALL)
+        integ_gate_py = re.search(r"python3 - <<'PY'\n(.*?)\nPY", extract_gate_script(INTEG, "candidate"), re.DOTALL)
+        self.assertIsNotNone(ci_gate_py)
+        self.assertIsNotNone(integ_gate_py)
+        self.assertEqual(ci_gate_py.group(1), integ_gate_py.group(1), "ci.yml and ci-integ.yml gate Python must match byte-for-byte")
+
+        review_late_after_run = [{
+            "id": 21, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:16:00Z",
+            "user": {"login": "Codex"},
+        }]
+        review_missing_ts = [{
+            "id": 22, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "COLLABORATOR", "submitted_at": None,
+            "user": {"login": "Codex"},
+        }]
+        review_before_and_reapproved_after = approved_sha1 + [{
+            "id": 23, "state": "APPROVED", "commit_id": sha1,
+            "author_association": "OWNER", "submitted_at": "2026-12-26T17:16:00Z",
+            "user": {"login": "ajoe734"},
+        }]
+        review_before_then_changes_after = approved_sha1 + [{
+            "id": 24, "state": "CHANGES_REQUESTED", "commit_id": sha1,
+            "author_association": "OWNER", "submitted_at": "2026-12-26T17:16:00Z",
+            "user": {"login": "ajoe734"},
+        }]
+        review_before_then_dismissed_after = approved_sha1 + [{
+            "id": 25, "state": "DISMISSED", "commit_id": sha1,
+            "author_association": "OWNER", "submitted_at": "2026-12-26T17:16:00Z",
+            "user": {"login": "ajoe734"},
+        }]
+        attest_late_after_run = [{
+            "id": 31, "author_association": "OWNER", "created_at": "2026-12-26T17:16:00Z",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->\nApproved.",
+        }]
+        attest_edited_after_run = [{
+            "id": 32, "author_association": "OWNER",
+            "created_at": "2026-12-26T17:10:00Z", "updated_at": "2026-12-26T17:16:00Z",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->\nApproved.",
+        }]
+        attest_missing_ts = [{
+            "id": 33, "author_association": "OWNER",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-approval pr=4799 sha={sha1} -->\nApproved.",
+        }]
+        attest_before_then_revoked_after = trusted_attest_sha1 + [{
+            "id": 34, "author_association": "OWNER", "created_at": "2026-12-26T17:16:00Z",
+            "body": f"<!-- pantheon-bus -->\n<!-- pantheon-full-ci-revoked pr=4799 sha={sha1} -->\nRevoked.",
+        }]
 
         cancelled_bridge_jobs = {
             8101: [{
@@ -626,6 +674,15 @@ class StaticCheckOwnershipTests(unittest.TestCase):
             ("bridge_blocked_by_changes_req", sha1, "org/repo", approved_then_changes, [], [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
             ("bridge_blocked_by_revoked_attest", sha1, "org/repo", [], revoked_attest_sha1, [make_integ_run()], {8101: [make_approval()]}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
             ("bridge_empty_approvals_unapproved", sha1, "org/repo", [], [], [make_integ_run()], {8101: []}, None, 9301, "2026-12-26T17:19:00Z", False, None, 0, "false", "false"),
+            ("review_submitted_after_current_run_rejected", sha1, "org/repo", review_late_after_run, [], None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("review_missing_submitted_at_rejected", sha1, "org/repo", review_missing_ts, [], None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("review_approved_before_and_reapproved_after_still_approved", sha1, "org/repo", review_before_and_reapproved_after, [], None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "true", "true"),
+            ("review_approved_before_then_changes_requested_after_rejected", sha1, "org/repo", review_before_then_changes_after, [], None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("review_approved_before_then_dismissed_after_rejected", sha1, "org/repo", review_before_then_dismissed_after, [], None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("attest_created_after_current_run_rejected", sha1, "org/repo", [], attest_late_after_run, None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("attest_edited_after_current_run_rejected", sha1, "org/repo", [], attest_edited_after_run, None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("attest_missing_created_at_rejected", sha1, "org/repo", [], attest_missing_ts, None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
+            ("attest_created_before_then_revoked_after_rejected", sha1, "org/repo", [], attest_before_then_revoked_after, None, None, None, 9301, "2026-12-26T17:15:00Z", False, None, 0, "false", "false"),
             ("gh_api_failure_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, True, None, 1, None, None),
             ("malformed_json_fails_gate_explicitly", sha1, "org/repo", [], [], None, None, None, None, None, False, "{not-json", 1, None, None),
         )
@@ -1111,6 +1168,88 @@ class StaticCheckOwnershipTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 calls = log_path.read_text(encoding="utf-8")
                 self.assertEqual("convertPullRequestToDraft" in calls, expect_mutation, calls)
+
+        # Retry, pre-retry PR/head/draft verification, and fail-loud behavior
+        # for convert-unapproved-pr-to-draft across synchronize/opened/reopened.
+        ready_view = f'{{"state":"OPEN","isDraft":false,"headRefOid":"{head_sha}"}}'
+        draft_view = f'{{"state":"OPEN","isDraft":true,"headRefOid":"{head_sha}"}}'
+        moved_view = f'{{"state":"OPEN","isDraft":false,"headRefOid":"{moved_sha}"}}'
+        closed_view = f'{{"state":"CLOSED","isDraft":false,"headRefOid":"{head_sha}"}}'
+        ok_gql = ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":true}}}}')
+        err_503 = ('1', 'HTTP 503')
+        err_gql = ('0', '{"errors":[{"message":"transient"}]}')
+        false_gql = ('0', '{"data":{"convertPullRequestToDraft":{"pullRequest":{"isDraft":false}}}}')
+
+        unapproved_retry_cases = (
+            # (label, event_action, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_view_calls, expect_gql_calls)
+            ("pr_view_503_once_then_succeeds", "synchronize", [('1', 'HTTP 503'), ('0', ready_view)], [ok_gql], 0, "Converted ready dev PR #4799 back to draft", "", 2, 1),
+            ("pr_view_503_persistent_fails_loud", "synchronize", [('1', 'HTTP 503')] * 3, [ok_gql], 1, "", "::error::", 3, 0),
+            ("graphql_503_once_then_succeeds", "synchronize", [('0', ready_view)] * 2, [err_503, ok_gql], 0, "Converted ready dev PR #4799 back to draft", "", 2, 2),
+            ("graphql_is_draft_false_then_succeeds", "opened", [('0', ready_view)] * 2, [false_gql, ok_gql], 0, "Converted ready dev PR #4799 back to draft", "", 2, 2),
+            ("graphql_errors_then_succeeds", "reopened", [('0', ready_view)] * 2, [err_gql, ok_gql], 0, "Converted ready dev PR #4799 back to draft", "", 2, 2),
+            ("graphql_fail_then_server_already_draft", "synchronize", [('0', ready_view), ('0', draft_view)], [err_503], 0, "verified on retry attempt 2", "", 2, 1),
+            ("graphql_fail_then_head_moved", "synchronize", [('0', ready_view), ('0', moved_view)], [err_503], 0, "Skipping draft conversion retry", "", 2, 1),
+            ("graphql_fail_then_pr_closed", "reopened", [('0', ready_view), ('0', closed_view)], [err_503], 0, "Skipping draft conversion retry", "", 2, 1),
+            ("graphql_503_persistent_fails_loud", "synchronize", [('0', ready_view)] * 4, [err_503] * 3, 1, "", "::error::Failed to convert unapproved ready dev PR #4799", 4, 3),
+            ("graphql_persistent_errors_fails_loud", "opened", [('0', ready_view)] * 4, [err_gql] * 3, 1, "", "returned GraphQL errors", 4, 3),
+            ("graphql_persistent_fail_then_final_check_draft", "synchronize", [('0', ready_view)] * 3 + [('0', draft_view)], [err_503] * 3, 0, "verified after final check", "", 4, 3),
+            ("graphql_persistent_fail_then_final_check_head_moved", "reopened", [('0', ready_view)] * 3 + [('0', moved_view)], [err_503] * 3, 0, "Skipping draft conversion after head move or close", "", 4, 3),
+        )
+        for label, ev_action, view_seq, gql_seq, expect_rc, expect_out, expect_err, expect_view_calls, expect_gql_calls in unapproved_retry_cases:
+            with self.subTest(unapproved_retry=label), tempfile.TemporaryDirectory(prefix="sync-undo-retry-") as tmp:
+                tmp_path = Path(tmp)
+                log_path = tmp_path / "gh.log"
+                view_count_path = tmp_path / "view.count"
+                gql_count_path = tmp_path / "gql.count"
+                for i, (rc, payload) in enumerate(view_seq):
+                    (tmp_path / f"view_{i}.rc").write_text(rc, encoding="utf-8")
+                    (tmp_path / f"view_{i}.out").write_text(payload, encoding="utf-8")
+                for i, (rc, payload) in enumerate(gql_seq):
+                    (tmp_path / f"gql_{i}.rc").write_text(rc, encoding="utf-8")
+                    (tmp_path / f"gql_{i}.out").write_text(payload, encoding="utf-8")
+                gh_bin = tmp_path / "gh"
+                gh_bin.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"echo \"$*\" >> {log_path}\n"
+                    f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n"
+                    f"  n=$(cat {view_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {view_count_path}\n"
+                    f"  rc=$(cat {tmp_path}/view_${{n}}.rc 2>/dev/null || cat {tmp_path}/view_{len(view_seq)-1}.rc)\n"
+                    f"  out=$(cat {tmp_path}/view_${{n}}.out 2>/dev/null || cat {tmp_path}/view_{len(view_seq)-1}.out)\n"
+                    f"  if [ \"$rc\" -eq 0 ]; then printf '%s' \"$out\"; else printf '%s\\n' \"$out\" >&2; fi\n"
+                    f"  exit \"$rc\"\n"
+                    f"fi\n"
+                    f"if [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n"
+                    f"  n=$(cat {gql_count_path} 2>/dev/null || echo 0)\n"
+                    f"  echo $((n + 1)) > {gql_count_path}\n"
+                    f"  rc=$(cat {tmp_path}/gql_${{n}}.rc 2>/dev/null || cat {tmp_path}/gql_{len(gql_seq)-1}.rc)\n"
+                    f"  out=$(cat {tmp_path}/gql_${{n}}.out 2>/dev/null || cat {tmp_path}/gql_{len(gql_seq)-1}.out)\n"
+                    f"  if [ \"$rc\" -eq 0 ]; then printf '%s' \"$out\"; else printf '%s\\n' \"$out\" >&2; fi\n"
+                    f"  exit \"$rc\"\n"
+                    f"fi\n"
+                    f"exit 9\n",
+                    encoding="utf-8",
+                )
+                gh_bin.chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "EVENT_ACTION": ev_action,
+                    "PR_NUMBER": "4799",
+                    "PR_NODE_ID": "PR_node_4799",
+                    "EXPECTED_HEAD_SHA": head_sha,
+                    "REPO": "org/repo",
+                }
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, expect_rc, result.stdout + result.stderr)
+                if expect_out:
+                    self.assertIn(expect_out, result.stdout)
+                if expect_err:
+                    self.assertIn(expect_err, result.stderr)
+                calls = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+                self.assertEqual(calls.count("pr view"), expect_view_calls, calls)
+                self.assertEqual(calls.count("api graphql"), expect_gql_calls, calls)
 
         # approval-bridge transition job handles ready_for_review cleanly without
         # blocking `ci-integ (draft checkpoint)` or gating `ui-*-e2e` jobs.
