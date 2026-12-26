@@ -556,8 +556,8 @@ the driver must keep their own controlled diagnostics.
 
 ### The three isolated stages in `run.mjs` (`VOICE-E2E-COMPOSE-001-DEV-27`)
 
-The base is `origin/dev` at `3c9a9e3d033eb07ccee2235d88e13af03a924a7a`, which includes
-`044691b2ac696d9bc50fdc77393bfa23f8e49520`. `VOICE-E2E-COMPOSE-001` keeps its own
+The base is `origin/dev` at `b35553d7c3a25a7daeb182ba42526f5060e1334e`, which includes
+`044691b2ac696d9bc50fdc77393bfa23f8e49520` and `2b2be54cec81599278d786dccad15236f6c75c42`. `VOICE-E2E-COMPOSE-001` keeps its own
 delivery and external acceptance. This card changed neither it nor its candidate.
 
 | Same valid request   | Exit | `firstFailure`                         |
