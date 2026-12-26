@@ -69,11 +69,15 @@ const ALLOWED_OPERATION_STATUSES = new Set([
 ]);
 // Where a tool's answer says which state the operation it names is in. A tool
 // that is not listed has no such field, whatever its answer contains.
+// present_confirmation has one only when it refuses: a rebooking proposal that
+// expired or was declined is closed with a "rejected" receipt, and the answer
+// says so (apps/api voice-rebook-confirmation.ts, unsubmittedReplacement).
 const OPERATION_STATUS_FIELDS = new Map([
   ["get_operation_status", "status"],
   ["respond_to_confirmation", "receipt_status"],
+  ["present_confirmation", "receipt_status"],
 ]);
-// A rebooking is two operations, and those two tools' answers also state the
+// A rebooking is two operations, and those tools' answers also state the
 // one they are not about: the replacement with its receipt's state, and the
 // original booking as cancelled only once the cancellation has succeeded
 // (apps/api voice-rebook-followup.ts).

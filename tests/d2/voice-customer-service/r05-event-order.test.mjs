@@ -458,7 +458,6 @@ test("the API observer reads an operation's state only from a tool that reports 
     "get_booking",
     "get_customer_case",
     "get_handoff_status",
-    "present_confirmation",
     "prepare_booking",
     "request_handoff",
     "a_tool_nobody_listed",
@@ -471,6 +470,7 @@ test("the API observer reads an operation's state only from a tool that reports 
   for (const [toolName, own, other] of [
     ["get_operation_status", "status", "receipt_status"],
     ["respond_to_confirmation", "receipt_status", "status"],
+    ["present_confirmation", "receipt_status", "status"],
   ]) {
     for (const state of [
       "accepted",
@@ -566,7 +566,11 @@ test("the API observer reads what an answer states of a rebooking's other operat
     { operation_ref_sha256: operation, operation_status: "failed" },
     { operation_ref_sha256: cancellation, operation_status: "succeeded" },
   ];
-  for (const toolName of ["get_operation_status", "respond_to_confirmation"]) {
+  for (const toolName of [
+    "get_operation_status",
+    "respond_to_confirmation",
+    "present_confirmation",
+  ]) {
     const observed = observeAnswer(toolName, {}, pair);
     assert.deepEqual(observed.related_operations, related, toolName);
     assert.equal(observed.operation_ref_sha256, cancellation);
@@ -690,6 +694,35 @@ async function runThroughBridge(play) {
     // The caller, or the model, confirms once more.
     rejectedConfirmation: confirmation("rejected", "IDENTITY_REQUIRED"),
     replayedConfirmation: confirmation("ok"),
+    // The model asks for the read-back again after the proposal expired, or
+    // after a "no" that was stored but whose COMMIT reply was lost. apps/api
+    // answers both with the receipt it closed the replacement with.
+    rejectedReadback: () =>
+      answer(
+        "present_confirmation",
+        { proposal_ref: "proposal" },
+        "rejected",
+        {
+          operation_ref: "operation",
+          cancellation_operation_ref: "cancel-operation",
+          original_booking_ref: "original",
+          original_status: "cancelled",
+          submitted: false,
+          effect: "create_booking",
+          receipt_status: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+        },
+        { errorCode: "PROPOSAL_EXPIRED" },
+      ),
+    // A read-back that does start names no operation.
+    startedReadback: () =>
+      answer("present_confirmation", { proposal_ref: "proposal" }, "ok", {
+        confirmation_id: "confirmation",
+        readback_playback_id: "playback",
+        proposal_ref: "proposal",
+        proposal_version: 1,
+        effect: "create_booking",
+      }),
     cancellationStatus: (replacementStatus) =>
       answer(
         "get_operation_status",
@@ -813,6 +846,16 @@ test("the bridge's own events pass for a late final receipt of the pending opera
       on.cancellationStatus("failed"),
       on.status("failed"),
     ],
+    // A read-back that closes the replacement after the fence is late as well,
+    // and one that only starts before it states no result.
+    (on) => [
+      on.pending(),
+      on.startedReadback(),
+      on.interrupt(),
+      on.flush(),
+      on.rejectedReadback(),
+      on.status("rejected"),
+    ],
   ]) {
     assert.deepEqual(await runThroughBridge(play), {
       status: "pass",
@@ -882,6 +925,28 @@ test("the bridge's own events fail for a receipt that is early, open or not the 
         on.status("failed"),
       ],
       [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "stated by a repeated read-back before the interruption",
+      (on) => [
+        on.pending(),
+        on.rejectedReadback(),
+        on.interrupt(),
+        on.flush(),
+        on.status("rejected"),
+      ],
+      [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "stated by a repeated read-back before the fence",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.rejectedReadback(),
+        on.flush(),
+        on.status("rejected"),
+      ],
+      [LINKS[0], LINKS[1], LINKS[3], LINKS[2]],
     ],
     [
       "stated by the cancellation's answer before the interruption",
