@@ -420,15 +420,15 @@ supplies no ARI responses.
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `api_db`   | The candidate's API image. The database is one of [`postgres-run.ts`](../api-db/postgres-run.ts), migrated and seeded for this run | `/api/health` answers                                                                    | `SIGTERM`, after 10 s removal. The API must exit with 0 or 143. Then `DROP DATABASE` |
 | `asterisk` | The 45-module package, unpacked for this run from bytes that `verify_pbx.py` has checked                                           | The checks of [`asterisk-driver.mjs`](../asterisk/asterisk-driver.mjs), by `docker exec` | `SIGTERM`, after 5 s removal. Then its directory is deleted                          |
-| `worker`   | The candidate's Worker image with the deterministic transport                                                                                  | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
+| `worker`   | The candidate's Worker image with the deterministic transport                                                                      | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
 
 The last stage starts the selected PJSUA2 caller with its synthetic WAV.
 Session setup and PCMU packets are needed to read the last seven pins. Until
 the comparison finishes the peer buffers input and cannot request a tool.
 A mismatch, cancellation or deadline disposes the dialog, capture, peer and
 issuer before the Worker, PBX and database. A normal diagnostic requires a
-captured answer, two-way RTP, reply heard by the caller, a handoff tied to
-the same Stasis channel, and a closed session with no booking effects.
+captured answer, two-way RTP, reply heard by the caller, a successful knowledge query,
+a DB session tied to the same Stasis channel and zero booking effects after hangup.
 Private logs hold the synthetic PCAP and WAV tracks. Keep them off GitHub.
 
 A container counts as ended only when Docker no longer lists it. If its client ends
@@ -445,7 +445,7 @@ in `VOICE_COMPOSE_LOGS`. The harness has two more reports that leave this open:
 refused for its readback. Codes such as `cancel_timeout` and `cleanup_unconfirmed` say
 that a stage's own limit was too short. The container was removed after it.
 
-Containers run without capabilities, with a read-only root and as the calling user.
+The three product containers run without capabilities, with a read-only root and as the calling user.
 Secrets are made for each run and go into a container's environment by name, so no
 command line holds one. Output goes to private files in the log directory.
 
@@ -515,6 +515,59 @@ can pass. Do not run the mock bridge as the PBX or issue booking commands from
 the diagnostic. The original `VOICE-E2E-COMPOSE-001` retains the live run and
 hosted receipts. The protected controller calls `run.mjs --d2-preflight` only.
 
+#### DEV-29 integration and remaining observations
+
+The base was `6eae77dbf30dc80c0603e4749bed21f33a2cb91e`. A valid request
+then stopped at `missing_stage` for the provider. The four factories and
+`driveCall` now share a single run handle. The isolated profile exercises step 1. For steps 2 and 3 the driver uses the existing
+[scenario caller](../scenario/ua-caller.mjs), [FAULT scripted peer](../faults/isolated/provider-peer.mjs),
+[synthetic geocoder](../faults/isolated/api-preload.mjs), API observer and the run’s DB using
+[`bookingReadback`](./drive-call.mjs) and the
+[C04 store](../provider/full-booking/database.ts). Missing playback and
+missing receipts block those steps. Unexpected effects fail the run.
+Steps 4–10 still need the live cases and receipts selected by the smoke plan.
+The separate RTP controls can diagnose barge-in and loss independently.
+
+The booking checks in [drive-call.test.mjs](./drive-call.test.mjs) supply
+synthetic boundary rows. In the isolated run the caller plays the original
+VA-B01 request and answer from the validated corpus. The peer recognizes
+the clips by their audio and drives the native tool loop. Its audible
+readback marker proves playout timing only. It cannot prove spoken semantics.
+The API still verifies the Google identity and serves the actual tool results.
+
+- Deliver paired native tool events from this call. On the authoritative
+  playback completion and before playing the answer, call `beforeAnswer`
+  with the Stasis channel and armed confirmation. This reads the actual
+  proposal, playback generation and input epoch before any decision.
+- Bind the subsequent caller frames and the API's accepted decision to
+  that playback. Supply the decision, principal, source utterance and
+  recorder closure to `booking`. A refusal must leave all seven counts
+  at zero. `dispatch` rereads the same confirmation, order, recording,
+  dispatch job, assignment and driver task using `offered`.
+- The isolated B01 diagnostic stops at pending dispatch. `booking.json`
+  records the original session and receipt evidence. It cannot grant a
+  live pass. The fixture has no consent policy for the staged SIP endpoint.
+  Do not issue dispatch directly or substitute a recording from a different call.
+  `apps/api/src/modules/voice-booking/voice-command-runner.service.ts` gates
+  the offer on recording compliance.
+- The FAULT peer can identify only confirmation or an unclear answer. The
+  frozen corpus contains no VA-B01 refusal clip. A rejection test must
+  observe an actual refusal. The offline negative controls use boundary
+  rows and cannot prove a caller refused in a SIP conversation.
+
+**Worker scope for review.** No production changes are included. The
+following paths are relative to `apps/voice-media-worker/src/`.
+
+| Source                                                                                                                                      | Required observation and test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `providers/native-voice/native-provider-observation.ts` and `hosted-native-websocket.ts`                                                    | Bind a sanitized, acknowledged session snapshot to the connection that produced each tool pair. Currently the projection exposes connection, response and tool events. Test reconnect, missing acknowledgement, subscriber isolation and redaction in `tests/unit/voice-d2-provider-disconnect/disconnect-control.test.ts`.                                                                                                                                                                                                             |
+| `providers/native-voice/openai-realtime-duplex-session.ts`, `gemini-live-duplex-session.ts` and `dialogue/dialogue-provider-composition.ts` | At the actual session update or setup acknowledgment bind the model, endpoint, protocol, baseline instruction and loaded tool digests. Use trusted infrastructure evidence for OpenAI region if unavailable on the wire. Gemini's endpoint can be checked by C04's `observeVertex`. Test mismatched sessions, endpoint versions, clock rollover and changed tool parameters in `tests/unit/voice-agent-tool-schema-parity-20261215/providers.test.ts` and `tests/unit/voice-llm-redesign-20261207/dual-native-provider-wiring.test.ts`. |
+| `server.ts`, `server/pbx-booking-readback.ts` and `server/pbx-booking-readback-evidence.ts`                                                 | Bind playback completion, invalidation, the caller input epoch and session to the real PBX leg. Test interrupted, expired and duplicated completion, a different leg, refusal and early creation in `tests/unit/voice-confirmation-model-misbehaviour-20261222/confirmation-model-misbehaviour.test.ts` and this directory's entry point integration tests.                                                                                                                                                                             |
+
+The hosted check stays marked `COMPOSE` until the execution command and
+these observations are available. No hosted access, budget or customer
+data is required for the isolated check.
+
 ### Time limits
 
 | Limit               |             ms | Basis                                                                                                                                                                                                                                                                  |
@@ -522,7 +575,7 @@ hosted receipts. The protected controller calls `run.mjs --d2-preflight` only.
 | `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy                                                                          |
 | `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                                                                                                  |
 | `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                                                                                                    |
-| `provider` stage    |         15,000 | Session establishment and readback                                                                                                                                                                                                                                                               |
+| `provider` stage    |         15,000 | Session establishment and readback                                                                                                                                                                                                                                     |
 | `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                                                                                                    |
 | `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                                                                                              |
 | `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two                                                                      |
