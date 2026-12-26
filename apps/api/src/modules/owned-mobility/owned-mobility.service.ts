@@ -10484,13 +10484,6 @@ export class OwnedMobilityService
           "function" && typeof repository.updateOrderWithCas === "function";
       const committed = await repository.withTransaction(async (tx) => {
         if (useBundleCas) {
-          const missingTask = () =>
-            new ApiRequestError(
-              HttpStatus.NOT_FOUND,
-              "DRIVER_TASK_NOT_FOUND",
-              `Driver task ${taskId} was not found.`,
-              { taskId },
-            );
           let bundle: DriverTaskCompletionBundleRecord | null;
           try {
             bundle = await repository.loadDriverTaskCompletionBundleForUpdate(
@@ -10499,21 +10492,29 @@ export class OwnedMobilityService
             );
           } catch (error) {
             if (
-              error instanceof ApiRequestError &&
-              error.code === "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED" &&
-              !(await repository.lockDriverTaskForUpdate(tx, taskId))
+              !(error instanceof ApiRequestError) ||
+              error.code !== "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED"
             ) {
-              throw missingTask();
+              throw error;
             }
-            throw error;
+            bundle = null;
           }
-          if (
-            !bundle &&
-            !(await repository.lockDriverTaskForUpdate(tx, taskId))
-          ) {
-            throw missingTask();
+          let lockedAssignment = bundle?.assignment;
+          if (!bundle) {
+            const current = await repository.lockDispatchAssignmentForUpdate(
+              tx,
+              assignment.assignmentId,
+            );
+            if (current?.status === "assigned") {
+              throw new ApiRequestError(
+                HttpStatus.CONFLICT,
+                "ASSIGNMENT_TASK_RECONCILIATION_REQUIRED",
+                "Active assignment task requires reconciliation.",
+                { taskId },
+              );
+            }
+            lockedAssignment = current ?? undefined;
           }
-          const lockedAssignment = bundle?.assignment;
           if (
             !bundle ||
             !lockedAssignment ||
