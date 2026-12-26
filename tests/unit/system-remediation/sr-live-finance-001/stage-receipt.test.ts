@@ -1501,26 +1501,6 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     duplicate_callback: [LIFECYCLE],
   };
   /**
-   * The evaluator's bundle holds one refund record, but one run refunds three
-   * orders. The success refund takes that place, so the evaluator rejects the
-   * other two refunded ledgers. Empty this list once `evidence.ts` can match a
-   * refund per order; the receipts themselves need no change.
-   */
-  const SINGLE_REFUND_RECORD: Partial<Record<Name, string[]>> = {
-    timeout: [
-      "ledger_status_mismatch",
-      "pax_source_step_mismatch",
-      "timeout_readback_capture_contract_violation",
-      "refunded_ledger_missing_refund_receipt",
-    ],
-    duplicate_callback: [
-      "ledger_status_mismatch",
-      "pax_source_step_mismatch",
-      "duplicate_callback_contract_violation",
-      "refunded_ledger_missing_refund_receipt",
-    ],
-  };
-  /**
    * Stage run 51726694004 historically recorded `5100088` ("The BindCard does
    * not exist.") as `card_declined`. The historical receipt stays unmodified;
    * the fixed evaluator now rejects it as `pax_source_call_mismatch` so it
@@ -1535,10 +1515,7 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
   });
   /** The evaluator's verdict on an unchanged receipt of the run. */
   const judged = (name: Name) => {
-    const rejections = [
-      ...(SINGLE_REFUND_RECORD[name] ?? []),
-      ...(HISTORICAL_MISCLASSIFICATION[name] ?? []),
-    ];
+    const rejections = [...(HISTORICAL_MISCLASSIFICATION[name] ?? [])];
     return {
       status: rejections.length > 0 ? "rejected" : "correlated_offline",
       codes: [...rejections, ...REMAINING[name]],
@@ -1974,7 +1951,6 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
       [
         ...new Set([
           "missing_sandbox_authorization",
-          ...Object.values(SINGLE_REFUND_RECORD).flat(),
           ...Object.values(HISTORICAL_MISCLASSIFICATION).flat(),
         ]),
       ].sort(),
@@ -2008,34 +1984,141 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
     );
   });
 
-  it("is rejected for a refunded order only by the single refund record", () => {
+  function threeRefunds() {
     const receipts = readSet(recordedRun);
     const { bundle } = convertStageReceipts(
       Object.values(receipts),
       CANDIDATE_SHA,
     );
-    const rejectedWith = (refundRecord: unknown) => {
-      const { scenarioResults } = evaluateSrLiveFinanceEvidence(
-        { ...bundle, refundRecord } as SrLiveFinanceEvidenceBundle,
+    expect(bundle.refundRecord).toBeNull();
+    expect(bundle.refundRecords).toHaveLength(3);
+    const records = [...bundle.refundRecords!];
+    const forOrder = (name: Name) =>
+      records.find((r) => r.orderId === receipts[name].productOrder.orderId)!;
+    const judge = (overrides: Partial<SrLiveFinanceEvidenceBundle> = {}) =>
+      evaluateSrLiveFinanceEvidence(
+        { ...bundle, ...overrides },
         { expectedCandidateSha: CANDIDATE_SHA },
       );
-      return NAMES.filter((name) => !scenarioResults[name].valid);
-    };
-    expect(bundle.refundRecord?.orderId).toBe(
-      receipts.success.productOrder.orderId,
+    return { records, forOrder, judge };
+  }
+
+  it("pairs all three refunds with their own orders, independent of input order", () => {
+    const { records, judge } = threeRefunds();
+    const result = judge({ refundRecords: [...records].reverse() });
+    for (const name of ["success", "timeout", "duplicate_callback"] as const) {
+      expect(result.scenarioResults[name].rejectionCodes).toEqual([]);
+    }
+    expect(result.refundClassification.category).toBe(
+      "stage_refund_receipt_recorded",
     );
-    const refunded = ["success", "timeout", "duplicate_callback"] as const;
-    for (const name of refunded) {
-      const { productOrder, refund, candidateSha } = receipts[name];
-      const ownRefund = {
-        candidateSha,
-        orderId: productOrder.orderId,
-        paymentId: productOrder.paymentId,
-        classification: refund.classification,
-        ...stepOutcome(receipts[name], "09_refund_attempt"),
-      };
-      expect(rejectedWith(ownRefund).sort()).toEqual(
-        [...refunded.filter((other) => other !== name), "declined"].sort(),
+    expect(result.liveAcceptancePassed).toBe(false);
+  });
+
+  it("rejects only the order with missing refund proof and still checks the singular format", () => {
+    const { records, forOrder, judge } = threeRefunds();
+    const noTimeout = judge({
+      refundRecords: records.filter((r) => r !== forOrder("timeout")),
+    });
+    expect(noTimeout.scenarioResults.timeout.rejectionCodes).toContain(
+      "refunded_ledger_missing_refund_receipt",
+    );
+    expect(noTimeout.scenarioResults.success.rejectionCodes).toEqual([]);
+    expect(noTimeout.scenarioResults.duplicate_callback.rejectionCodes).toEqual(
+      [],
+    );
+    for (const name of ["success", "timeout", "duplicate_callback"] as const) {
+      const single = judge({
+        refundRecords: undefined,
+        refundRecord: forOrder(name),
+      });
+      expect(
+        NAMES.filter((k) => !single.scenarioResults[k].valid).sort(),
+      ).toEqual(NAMES.filter((k) => k !== name).sort());
+    }
+  });
+
+  it("refuses ambiguous, synthetic, cross-version and duplicate refund bundles", () => {
+    const { records, forOrder, judge } = threeRefunds();
+    const timeout = forOrder("timeout");
+    const other = forOrder("success");
+    const changed = (delta: Partial<typeof timeout>) =>
+      records.map((r) => (r === timeout ? { ...r, ...delta } : r));
+    for (const overrides of [
+      { refundRecord: other },
+      { refundRecords: [...records, timeout] },
+      { refundRecords: changed({ orderId: other.orderId }) },
+      {
+        refundRecords: changed({
+          orderId: "11111111-1111-4111-8111-111111111111",
+        }),
+      },
+      { refundRecords: changed({ paymentId: other.paymentId }) },
+      { refundRecords: changed({ candidateSha: OTHER_SHA }) },
+      {
+        refundRecords: changed({
+          providerRefundRef_sha12: other.providerRefundRef_sha12,
+        }),
+      },
+      {
+        refundRecords: changed({
+          refundIdempotencyKey: other.refundIdempotencyKey,
+        }),
+      },
+    ]) {
+      const report = judge(overrides);
+      expect(report.refundClassification.category).toBe(
+        "rejected_invalid_refund_receipt",
+      );
+      expect(report.refundClassification.rejectionCodes.length).toBeGreaterThan(
+        0,
+      );
+    }
+    expect(
+      judge({ refundRecords: changed({ isSynthetic: true }) }).rejectionCodes,
+    ).toContain("synthetic_data_cannot_satisfy_live_acceptance");
+  });
+
+  it("keeps a missing timeout refund field on that scenario only", () => {
+    const result = loadEdited("timeout", (r) => {
+      delete stepOutcome(r, "09_refund_attempt").refundReplayHttpStatus;
+    });
+    expect(result.gates.payment_recovery_reconciliation.codes).toContain(
+      setGap("timeout", "refundRecord.refundReplayHttpStatus"),
+    );
+    expect(result.items.scenarios.success.codes).not.toContain(
+      "refunded_ledger_missing_refund_receipt",
+    );
+    expectNothingAccepted(result);
+  });
+
+  it.each(["1", "85.5", "85元", "", 0])(
+    "rejects a timeout readback amount of %j",
+    (value) => {
+      const r = loadEdited("timeout", (r) => {
+        r.calls[1].fields.tradeAmt = value;
+      });
+      expect(r.items.scenarios.timeout.codes).toContain(
+        "ledger_amount_mismatch",
+      );
+    },
+  );
+  it("does not accept a timeout confirmed without a primary amount or inconsistent amounts", () => {
+    for (const changes of [
+      { tradeAmt: null, totalAmount: null },
+      { amount: "1" },
+      { totalAmount: "1" },
+      {
+        tradeAmt: "85",
+        totalAmount: null,
+        responseAmountFieldNames: "CardInfo.Amount",
+      },
+    ]) {
+      const r = loadEdited("timeout", (r) =>
+        Object.assign(r.calls[1].fields, changes),
+      );
+      expect(r.items.scenarios.timeout.codes).toContain(
+        "ledger_amount_mismatch",
       );
     }
   });
@@ -2048,9 +2131,9 @@ describe("SR-LIVE-FINANCE-001-DEV-5 Stage receipt set: one run judged together",
         other === name ? judged(name) : missing(other),
       );
     }
-    // Only the success receipt provides the separate refund record.
+    // All charged scenarios carry independent refund proof.
     expect(result.items.refund).toBe(
-      name === "success" ? "stage_refund_receipt_recorded" : "not_recorded",
+      name === "declined" ? "not_recorded" : "stage_refund_receipt_recorded",
     );
     expectNothingAccepted(result);
   });

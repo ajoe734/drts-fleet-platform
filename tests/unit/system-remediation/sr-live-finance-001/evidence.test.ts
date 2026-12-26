@@ -1072,6 +1072,84 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       expect(spoofedDemoAdapter.canSatisfyLiveGate).toBe(false);
     });
 
+    it("recognizes the actual recapture policy denial without treating it as a retry", async () => {
+      const { repository, claimSpy, completeSpy } =
+        buildPaymentRepositoryDouble("retry_capture");
+      const port = new PassengerCoreManualPaymentRecoveryPort(
+        {} as PaymentChargeService,
+      );
+      const service = new BillingSettlementService(
+        new AuditNotificationService(),
+        repository,
+        undefined,
+        port,
+      );
+      const idempotencyKey = `idem-retry-${PRIMARY_ORDER_ID}`;
+      const error = await service
+        .executeMultiTaxiPaymentRecovery(
+          PRIMARY_ORDER_ID,
+          "retry_capture",
+          undefined,
+          PLATFORM_IDENTITY,
+          { idempotencyKey },
+        )
+        .then(
+          () => null,
+          (e: ApiRequestError) => e,
+        );
+      expect(error).toMatchObject({
+        status: 409,
+        response: { error: { code: "payment_recapture_policy_not_approved" } },
+      });
+      expect(claimSpy).not.toHaveBeenCalled();
+      expect(completeSpy).not.toHaveBeenCalled();
+      const rejection: PaymentRecoveryEvidence = {
+        candidateSha: CURRENT_CANDIDATE_SHA,
+        orderId: PRIMARY_ORDER_ID,
+        paymentId: PRIMARY_PAYMENT_ID,
+        action: "retry_capture",
+        idempotencyKey,
+        providerAdapterName: port.constructor.name,
+        pspContractProvisioned: true,
+        httpStatus: 409,
+        resultStatus: "rejected",
+        errorCode: port.policyHoldReasonCode("retry_capture"),
+        resultingLedgerStatus: "failed",
+        providerCaptureRef_sha12: null,
+        idempotentReplayVerified: false,
+      };
+      const judge = (patch: Partial<PaymentRecoveryEvidence>) =>
+        classifyPaymentRecoveryEvidence(
+          { ...rejection, ...patch },
+          CURRENT_CANDIDATE_SHA,
+          PRIMARY_ORDER_ID,
+          PRIMARY_PAYMENT_ID,
+          { priorPaymentStatus: "failed" },
+        );
+      expect(judge({})).toEqual({
+        category: "retry_capture_policy_hold",
+        canSatisfyLiveRetryCapture: false,
+        rejectionCodes: [],
+        missingEvidence: ["payment_recapture_policy_not_approved"],
+      });
+      const invalid: Partial<PaymentRecoveryEvidence>[] = [
+        { httpStatus: 201 },
+        { resultStatus: "completed" },
+        { action: "begin_manual_recovery" },
+        { providerAdapterName: "UnavailablePaymentRecoveryPort" },
+        { pspContractProvisioned: false },
+        { resultingLedgerStatus: "captured" },
+        { providerCaptureRef_sha12: syntheticDigest12("unexpected-capture") },
+        { candidateSha: "b".repeat(40) },
+        { paymentId: TIMEOUT_PAYMENT_ID },
+      ];
+      for (const patch of invalid) {
+        const classified = judge(patch);
+        expect(classified.canSatisfyLiveRetryCapture).toBe(false);
+        expect(classified.rejectionCodes.length).toBeGreaterThan(0);
+      }
+    });
+
     it("distinguishes unprovisioned retry_capture denial and internal manual recovery from external PSP retry_capture", async () => {
       const audit = new AuditNotificationService();
       const { repository: retryRepo } =
@@ -5246,6 +5324,7 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
           fields: {
             merchantTradeNo_sha12: t.paymentOutcome.merchantTradeNo_sha12,
             tradeNo_sha12: t.paymentOutcome.tradeNo_sha12,
+            totalAmount: "85",
             tradeStatus: "1",
           },
           error: null,
@@ -5256,6 +5335,16 @@ describe("SR-LIVE-FINANCE-001-DEV — Offline Financial Sandbox Evidence Regress
       });
       expect(timeoutValidReport.offlineCorrelationPassed).toBe(true);
       expect(timeoutValidReport.liveAcceptancePassed).toBe(false);
+      const withoutReadbackAmount = structuredClone(timeoutValid);
+      const rawCalls = withoutReadbackAmount.scenarios[2]!.calls as Array<{
+        fields: Record<string, unknown>;
+      }>;
+      delete rawCalls[1]!.fields.totalAmount;
+      expect(
+        evaluateSrLiveFinanceEvidence(withoutReadbackAmount, {
+          expectedCandidateSha: CURRENT_CANDIDATE_SHA,
+        }).rejectionCodes,
+      ).toContain("ledger_amount_mismatch");
 
       const timeoutProdHost = structuredClone(timeoutValid);
       (timeoutProdHost.scenarios[2]!.calls![1] as { host: string }).host =
