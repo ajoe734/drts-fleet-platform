@@ -69,7 +69,7 @@ describe("regulatory registry service", () => {
       contractType: "service_fleet_contract",
       serviceScope: "standard_taxi",
       startAt: "2026-05-01T00:00:00Z",
-      endAt: "2026-12-31T23:59:59Z",
+      endAt: "2036-12-31T23:59:59Z",
     });
     const activatedContract = await regulatoryRegistryService.activateContract(
       contract.contractId,
@@ -84,14 +84,14 @@ describe("regulatory registry service", () => {
       insurerName: "Demo Insurance",
       coverageAmount: 5000000,
       startAt: "2026-05-01T00:00:00Z",
-      endAt: "2026-12-31T23:59:59Z",
+      endAt: "2036-12-31T23:59:59Z",
     });
 
     await regulatoryRegistryService.submitExclusivityReview("veh-demo-001", {
       declarationFileId: "file-exclusivity-001",
       exclusiveProviderName: "Acme Dispatch",
       effectiveStart: "2026-05-01T00:00:00Z",
-      effectiveEnd: "2026-12-31T23:59:59Z",
+      effectiveEnd: "2036-12-31T23:59:59Z",
     });
     expect(
       regulatoryRegistryService.getVehicleDispatchability(
@@ -214,7 +214,7 @@ describe("regulatory registry service", () => {
             operatingAreaId: "taichung-port",
             serviceScope: "standard_taxi",
             startAt: "2026-01-01T00:00:00Z",
-            endAt: "2026-12-31T23:59:59Z",
+            endAt: "2036-12-31T23:59:59Z",
             status: "active",
             approvedBy: "platform-admin-001",
             approvedAt: "2026-01-01T00:00:00Z",
@@ -231,7 +231,7 @@ describe("regulatory registry service", () => {
             insurerName: "Persisted Insurance",
             coverageAmount: 2500000,
             startAt: "2026-01-01T00:00:00Z",
-            endAt: "2026-12-31T23:59:59Z",
+            endAt: "2036-12-31T23:59:59Z",
             status: "active",
             createdAt: "2026-01-01T00:00:00Z",
             updatedAt: "2026-01-01T00:00:00Z",
@@ -248,7 +248,7 @@ describe("regulatory registry service", () => {
             exclusiveOperatorId: "partner-persisted-001",
             exclusiveProviderName: "Persisted Dispatch",
             effectiveStart: "2026-01-01T00:00:00Z",
-            effectiveEnd: "2026-12-31T23:59:59Z",
+            effectiveEnd: "2036-12-31T23:59:59Z",
             terminationReason: null,
             updatedAt: "2026-01-01T00:00:00Z",
           },
