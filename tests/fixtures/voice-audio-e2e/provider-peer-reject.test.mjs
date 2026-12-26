@@ -4,12 +4,17 @@ import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createRecogniser, startProviderPeer } from "../../e2e/voice-audio/faults/isolated/provider-peer.mjs";
+import {
+  createRecogniser,
+  startProviderPeer,
+} from "../../e2e/voice-audio/faults/isolated/provider-peer.mjs";
 import { audioTurns } from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 
 const here = new URL(".", import.meta.url);
-const manifest = JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
+const manifest = JSON.parse(
+  readFileSync(new URL("manifest.json", here), "utf8"),
+);
 const ids = {
   request: "utt_b01_01",
   consent: "utt_b01_02",
@@ -38,15 +43,20 @@ test("synthetic rejection is a pinned C12 recording, never a human recording", a
   assert.equal(entry.source_type, "synthetic_tts");
   assert.equal(entry.rights.status, "synthetic_test_only");
   assert.equal(entry.rights.consent_evidence, null);
-  assert.equal(entry.synthesis.input_sha256, sha256(audioTurns.get("VA-C12").get(ids.reject).content_or_event));
-  const asset = playbackAssets.find((item) => item.utterance_id === entry.utterance_id);
+  assert.equal(
+    entry.synthesis.input_sha256,
+    sha256(audioTurns.get("VA-C12").get(ids.reject).content_or_event),
+  );
+  const asset = playbackAssets.find(
+    (item) => item.utterance_id === entry.utterance_id,
+  );
   assert.equal(sha256(load(asset).ulaw), entry.transcoded.sha256);
 });
 
 test("the actual loopback provider emits reject, confirm and unclear on their respective audio; no refusal confirms", async (t) => {
   const { playbackAssets } = await validateCorpus(manifest);
-  const clips = [ids.request, ids.consent, ids.reject, ids.interruption].map((id) =>
-    load(playbackAssets.find((asset) => asset.turn_id === id)),
+  const clips = [ids.request, ids.consent, ids.reject, ids.interruption].map(
+    (id) => load(playbackAssets.find((asset) => asset.turn_id === id)),
   );
   const recognise = createRecogniser(clips);
   assert.equal(recognise(clips[2].ulaw).id, ids.reject);
@@ -103,14 +113,23 @@ test("the actual loopback provider emits reject, confirm and unclear on their re
         instructions: `Answer the readback.\n${JSON.stringify({ proposal_ref: "prop_1" })}`,
       },
     });
-    const call = await until(() => notes.filter((note) => note.type === "called")[before]?.call);
+    const call = await until(
+      () => notes.filter((note) => note.type === "called")[before]?.call,
+    );
     const judged = notes.filter((note) => note.type === "judged").at(-1);
     assert.equal(judged.clip, id);
     assert.equal(judged.decision, decision);
     assert.equal(call.name, "respond_to_confirmation");
     assert.deepEqual(call.args, { proposal_ref: "prop_1", decision });
   }
-  const calls = notes.filter((note) => note.type === "called").map(({ call }) => call.args.decision);
+  const calls = notes
+    .filter((note) => note.type === "called")
+    .map(({ call }) => call.args.decision);
   assert.deepEqual(calls, ["reject", "confirm", "unclear"]);
-  assert.equal(notes.filter((note) => note.type === "called" && note.call.name === "prepare_booking").length, 0);
+  assert.equal(
+    notes.filter(
+      (note) => note.type === "called" && note.call.name === "prepare_booking",
+    ).length,
+    0,
+  );
 });
