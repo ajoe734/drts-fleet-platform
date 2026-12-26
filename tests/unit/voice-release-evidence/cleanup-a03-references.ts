@@ -1,0 +1,448 @@
+import ts from "typescript";
+import {
+  analyzeFactoryCallers,
+  isTestPath,
+} from "../voice-r03-tool-factory-cleanup-20261211/factory-callers";
+import { controller, manifestFile, parseSource } from "./cleanup-a03-inventory";
+
+const compose = "tests/unit/voice-customer-service/compose.test.ts";
+const redesign =
+  "tests/unit/voice-llm-redesign-20261207/voice-llm-redesign.test.ts";
+const factories =
+  "tests/unit/voice-r03-tool-factory-cleanup-20261211/factory-callers";
+const sourceFile = /\.[cm]?[jt]sx?$/i;
+const actions = [
+  "owner/verify",
+  "dial-origin",
+  "completion-prepare",
+  "completion",
+  "dial-failure",
+  "drop",
+  "drop-receipt",
+  "callback-offer",
+  "callback-consent",
+  "takeover",
+  "media-ack",
+];
+const prefix = "sessions/:sessionId/handoffs/:handoffId/pbx-";
+
+// Superset of compose.test.ts, VOICE-LLM-09 and the §3 flag search.
+// Include relative/barrel imports and symbols even without a class declaration.
+const patterns = {
+  engine:
+    /voice[_.-]?engine(?:[_.-]?(?:v[12]|legacy|version|fallback|enabled))?|legacy[_.-]?voice[_.-]|intent[_.-]?routing[_.-]?enabled|classifier[_.-]?fallback/i,
+  classifier:
+    /intent[-_]?rout(?:ing|er)|passenger[-_]?input[-_]?rout(?:e|ing)|routePassengerInput|capability-registry|VoiceCapabilityRegistry|RoutedIntentResult|DEFAULT_PHASE1_CAPABILITY_CONFIG|POLICY_UNAVAILABLE_PROMPT|OFF_TOPIC_REDIRECT_PROMPT|passenger(?:Handoff|PolicyLookup|BoundStatus)|classifyIntent|parseBookingIntent|intent[-_]?classifier/i,
+  policy:
+    /voice-operation-policy|VoiceOperationPolicyService|mockActiveOrders|VoiceOperationCapability|VoiceCapabilityStatus|CapabilityRegistryConfig|DEFAULT_CAPABILITY_REGISTRY_CONFIG|OrderQueryPolicy(?:Request|Result)|MinimalDisclosedOrderInfo|ActiveOrderCheck(?:Request|Result)|MultiVehiclePolicy(?:Request|Result)|CancelEligibility(?:Request|Result)|ExecuteCancelCommand|CancelExecutionResult/i,
+  catalog: /DRTS_REALTIME_TOOLS|VOICE_TOOL_CATALOG/i,
+  language:
+    /VoiceLanguageRouter?|LanguageSelectionSource|LanguageSwitchResult/i,
+  handoff: /VoiceHandoffOnlyToolPorts/i,
+  route: /(?:\\?\/(?:\(\?:)?|["'`])handoffs\b/i,
+};
+
+type Location = { file: string; line: number; column: number };
+type Reference = Location & { rule: string; kind: string };
+const pbx =
+  /^\/(?::handoffId|\{handoffId\}|\$\{(?:encodeURIComponent\()?(?:reservation\.)?handoffId\)?\})\/pbx-[\w-]+(?:\/verify)?(?=["'`?#\s]|$)/i;
+
+function tokenAt(source: ts.SourceFile, offset: number) {
+  let node: ts.Node = source;
+  while (!ts.isToken(node)) {
+    const child: ts.Node | undefined = node
+      .getChildren(source)
+      .find((c) => c.pos <= offset && offset < c.end);
+    if (!child || ts.isJSDoc(child)) break;
+    node = child;
+  }
+  return node;
+}
+
+// These are roles of individual literals. An executable statement next to
+// one, including a new import in the very same test, is still a finding.
+function guardLiteral(file: string, node: ts.Node) {
+  if (!ts.isStringLiteralLike(node) && !ts.isRegularExpressionLiteral(node))
+    return false;
+  const parent = node.parent;
+  if (
+    file === "tests/unit/voice-release-evidence/cleanup-a03.test.ts" &&
+    ts.isPropertyAssignment(parent) &&
+    parent.initializer === node &&
+    ts.isObjectLiteralExpression(parent.parent)
+  ) {
+    const declaration = parent.parent.parent;
+    return (
+      ts.isVariableDeclaration(declaration) &&
+      declaration.name.getText() === "examples"
+    );
+  }
+  if (file === compose || file === redesign) {
+    if (
+      ts.isCallExpression(parent) &&
+      parent.expression.getText() === "path.join"
+    ) {
+      const assertion = ts.findAncestor(parent, ts.isExpressionStatement);
+      return /^expect\(existsSync\(path\.join\((?:REPO_ROOT|WORKTREE_ROOT),["'][^"']+["'],?\),?\),?\)\.toBe\(false\);?$/.test(
+        assertion?.getText().replace(/\s/g, "") ?? "",
+      );
+    }
+    if (
+      file === redesign &&
+      ts.isPropertyAssignment(parent) &&
+      ["label", "regex"].includes(parent.name.getText()) &&
+      ts.isObjectLiteralExpression(parent.parent) &&
+      ts.isArrayLiteralExpression(parent.parent.parent)
+    ) {
+      const declaration = parent.parent.parent.parent;
+      return (
+        ts.isVariableDeclaration(declaration) &&
+        declaration.name.getText() === "forbiddenPatterns"
+      );
+    }
+  }
+  if (
+    ts.isCallExpression(parent) &&
+    parent.arguments[0] === node &&
+    (file === compose ||
+      file === "tests/unit/uv-exec-020.test.ts" ||
+      file ===
+        "tests/unit/audit-voice-application-wiring-20261003/trusted-turn-composition.test.ts")
+  )
+    return (
+      /^(it|describe)$/.test(parent.expression.getText()) &&
+      /does not reintroduce|replacing deleted|sends no /.test(node.text)
+    );
+  if (file === "tests/unit/voice-customer-service/auth.test.ts")
+    return (
+      ts.isVariableDeclaration(parent) &&
+      parent.name.getText() === "legacyChallengeRef" &&
+      node.text === "chal_legacy_voice_otp"
+    );
+  if (file === "tools/voice-d2-live-provider/static-inspector.mjs")
+    return (
+      ts.isRegularExpressionLiteral(node) &&
+      ts.isArrayLiteralExpression(parent) &&
+      ts.isVariableDeclaration(parent.parent) &&
+      parent.parent.name.getText() === "legacyRouterPatterns"
+    );
+  if (file === factories + ".ts")
+    return (
+      ts.isCallExpression(parent) && parent.expression.getText() === "targets"
+    );
+  if (file === factories + ".test.ts")
+    return (
+      (ts.isVariableDeclaration(parent) &&
+        ["name", "module"].includes(parent.name.getText())) ||
+      (ts.isCallExpression(parent) &&
+        parent.expression.getText() ===
+          "expect(report.missingDefinitions).toContain")
+    );
+  return false;
+}
+
+function routeKind(
+  file: string,
+  node: ts.Node | undefined,
+  line: string,
+  after: string,
+) {
+  if (pbx.test(after)) return "pbx_child";
+  if (
+    file === "apps/api/src/common/auth/auth.policy.ts" &&
+    node &&
+    ts.isCallExpression(node.parent) &&
+    node.parent.expression.getText().endsWith(".replace") &&
+    (node.getText() === '"sessions/:sessionId/handoffs/:handoffId"' ||
+      node.getText() === String.raw`/^sessions\/:sessionId\/handoffs\/[^/]+/`)
+  )
+    return "id_normalization";
+  if (node && isTestPath(file)) {
+    if (
+      /^\/(?:h|handoff-1|handoff-protected)\/pbx-/.test(after) ||
+      /^\/(?:\$\{(?:first\.handoffRef|id)\}|h-1)\/\$\{(?:action|operation)\}/.test(
+        after,
+      )
+    )
+      return "pbx_test";
+    if (
+      node.getText() === '"handoffs"' &&
+      /seg\[2\] !== "handoffs" \|\| seg\[3\] !== handoffId|resource === "handoffs"|an endpoint that runs no tool/.test(
+        line,
+      )
+    )
+      return "test_resource";
+    if (
+      file ===
+        "tests/e2e/voice-audio/sip-to-llm-sim/voice-api-sim-gateway.mjs" &&
+      node.getText() === String.raw`/(\/handoffs\/)[^/]+/`
+    )
+      return "id_normalization";
+  }
+  if (
+    node &&
+    (node.getText() === '"/api/callcenter/handoffs"' ||
+      (file === "apps/api/src/modules/callcenter/callcenter.controller.ts" &&
+        node.parent.getText() === 'Get("handoffs")'))
+  )
+    return "callcenter_queue";
+  return undefined;
+}
+
+function classify(
+  file: string,
+  source: ts.SourceFile | undefined,
+  rule: string,
+  offset: number,
+  line: string,
+  after: string,
+) {
+  const node = source && tokenAt(source, offset);
+  if (node) {
+    // Trivia preceding a real token (including EOF), never // inside a URL.
+    if (offset < node.getStart(source)) return "comment";
+    if (guardLiteral(file, node)) return "regression_guard";
+    if (
+      file === "tests/unit/voice-release-evidence/cleanup-a03-references.ts"
+    ) {
+      const parent = node.parent;
+      if (
+        ts.isRegularExpressionLiteral(node) &&
+        ((ts.isPropertyAssignment(parent) &&
+          parent.parent.parent.getText().startsWith("patterns = ")) ||
+          (ts.isPropertyAccessExpression(parent) &&
+            parent.name.text === "test"))
+      )
+        return "scan_pattern";
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isTaggedTemplateExpression(parent)
+      ) {
+        const comparison = ts.isTaggedTemplateExpression(parent)
+          ? parent.parent
+          : parent;
+        if (
+          (ts.isBinaryExpression(comparison) &&
+            comparison.operatorToken.kind ===
+              ts.SyntaxKind.EqualsEqualsEqualsToken) ||
+          (ts.isVariableDeclaration(parent) &&
+            parent.name.getText() === "prefix")
+        )
+          return "scan_pattern";
+      }
+    }
+  } else {
+    if (
+      rule === "route" &&
+      file.startsWith("tools/development-orchestrator/") &&
+      /["']handoffs["']/.test(line) &&
+      !/sessions|\/handoffs/.test(line)
+    )
+      return "task_metadata";
+    if (/\.mdx?$/i.test(file)) {
+      if (
+        /(?:export\s+|curl\b|fetch\(|require\(|\bimport\s*[\w{*'"]|@Post\(|(?:voice_engine_v[12]|legacy_voice_\w+|classifier_fallback|intent_routing_enabled)\s*=)/i.test(
+          line,
+        ) &&
+        !/歷史|移除|已刪除|retired|historical|grep|禁止/.test(line)
+      )
+        return "document_dependency";
+      if (
+        /歷史|移除|已刪除|retired|historical|grep|禁止|舊/.test(line) ||
+        /-20\d{6}(?:-r\d+)?\.md$/i.test(file)
+      )
+        return "historical_document";
+      return "document_reference";
+    }
+    if (
+      /^\s*#/.test(line) &&
+      /(?:\.ya?ml|\.sh|\.py|\.toml|\.env[^/]*)$/i.test(file)
+    )
+      return "comment";
+    if (
+      (file === manifestFile ||
+        /^tools\/task-dispatch\/manifests\/(?:unattended-voice-booking-20260906|voice-native-sip-gcp-20261130)\.json$/.test(
+          file,
+        )) &&
+      /"apps\/|盤點|intent-routing\/reply-guard|voice-(?:refund|callback|booking)-/.test(
+        line,
+      )
+    )
+      return "task_metadata";
+    if (
+      /^docs\/.*(?:continuation-20261216|verification-20261220)\.json$/.test(
+        file,
+      ) &&
+      rule === "factory"
+    )
+      return "document_reference";
+    if (
+      file ===
+        "tests/fixtures/voice-customer-service/component-fixture-slices.json" &&
+      line.trim() ===
+        '"artifact_output_root": "apps/voice-media-worker/src/dialogue/intent-routing/",'
+    )
+      return "task_metadata";
+    if (
+      [
+        "tests/fixtures/voice-customer-service/cases-86.json",
+        "tests/integration/voice-customer-service/w7-journey-geo/case-index.json",
+      ].includes(file) &&
+      rule === "policy" &&
+      /不使用 mockActiveOrders|禁止以記憶體 mockActiveOrders/.test(line)
+    )
+      return "regression_guard";
+  }
+  if (rule === "route") {
+    const kind = routeKind(file, node, line, after.replaceAll("\\/", "/"));
+    if (kind) return kind;
+  }
+  if (isTestPath(file)) return "test_dependency";
+  if (node) return "source_dependency";
+  return "config_or_script";
+}
+
+const unresolvedKinds = new Set([
+  "test_dependency",
+  "source_dependency",
+  "config_or_script",
+  "retired_path",
+  "document_dependency",
+  "factory_definition",
+  "factory_caller",
+]);
+
+function registrations(source: ts.SourceFile) {
+  const registered: { action: string; line: number }[] = [];
+  for (const statement of source.statements) {
+    if (
+      !ts.isClassDeclaration(statement) ||
+      statement.name?.text !== "VoiceBookingController" ||
+      !ts
+        .getDecorators(statement)
+        ?.some(
+          (d) => d.expression.getText() === 'Controller("callcenter/voice")',
+        )
+    )
+      continue;
+    for (const member of statement.members) {
+      if (!ts.isMethodDeclaration(member) || !member.body) continue;
+      for (const decorator of ts.getDecorators(member) ?? []) {
+        const call = decorator.expression;
+        if (!ts.isCallExpression(call) || call.expression.getText() !== "Post")
+          continue;
+        const arg = call.arguments[0];
+        if (!arg || !ts.isStringLiteralLike(arg)) continue;
+        const action = actions.find((name) => arg.text === prefix + name);
+        if (action)
+          registered.push({
+            action,
+            line: source.getLineAndCharacterOfPosition(arg.getStart()).line + 1,
+          });
+      }
+    }
+  }
+  return registered;
+}
+
+export function auditReferences(files: ReadonlyMap<string, string>) {
+  const references: Reference[] = [];
+  const issues: string[] = [];
+  const sources = new Map([...files].filter(([file]) => sourceFile.test(file)));
+  const tsconfig = JSON.parse(files.get("tsconfig.json") ?? "{}");
+  const retired = analyzeFactoryCallers(
+    sources,
+    undefined,
+    tsconfig.compilerOptions?.paths,
+  ).filter((row) => row.name !== "createVoiceStatePersistencePort");
+  const names = new Set<string>();
+  for (const row of retired) {
+    names.add(row.name);
+    if (
+      row.definitionFile.endsWith("-tools.ts") ||
+      row.definitionFile.endsWith("identity-tool-ports.ts")
+    )
+      names.add(row.definitionFile.split("/").at(-1)!.slice(0, -3));
+    if (row.definitionLine !== null)
+      references.push({
+        file: row.definitionFile,
+        line: row.definitionLine,
+        column: 1,
+        rule: "factory",
+        kind: "factory_definition",
+      });
+    for (const site of [
+      ...row.formalCallSites,
+      ...row.formalIndirectReferences,
+      ...row.testCallSites,
+      ...row.testIndirectReferences,
+    ])
+      references.push({
+        ...site,
+        column: 1,
+        rule: "factory",
+        kind: "factory_caller",
+      });
+  }
+  const rules = Object.entries({
+    ...patterns,
+    factory: new RegExp([...names].join("|"), "i"),
+  });
+  const all = new RegExp(
+    rules.map(([, pattern]) => pattern.source).join("|"),
+    "ig",
+  );
+  const pbxRegistrations = registrations(
+    parseSource(controller, files.get(controller) ?? ""),
+  );
+  for (const action of actions)
+    if (pbxRegistrations.filter((r) => r.action === action).length !== 1)
+      issues.push("pbx_registration:" + action);
+  for (const [file, text] of files) {
+    const pathRule = rules.find(
+      ([rule, pattern]) => rule !== "route" && pattern.test(file),
+    );
+    if (pathRule)
+      references.push({
+        file,
+        line: 0,
+        column: 0,
+        kind: "retired_path",
+        rule: pathRule[0],
+      });
+    let source: ts.SourceFile | undefined;
+    let line = 1;
+    let start = 0;
+    for (const match of text.matchAll(all)) {
+      const offset = match.index!;
+      const rule = rules.find(([, pattern]) => pattern.test(match[0]))![0];
+
+      if (sourceFile.test(file)) source ??= parseSource(file, text);
+      while (true) {
+        const newline = text.indexOf("\n", start);
+        if (newline < 0 || newline >= offset) break;
+        start = newline + 1;
+        line++;
+      }
+      const end = text.indexOf("\n", offset);
+      const current = text.slice(start, end < 0 ? undefined : end);
+      const kind = classify(
+        file,
+        source,
+        rule,
+        offset,
+        current,
+        text.slice(offset + match[0].length, offset + match[0].length + 180),
+      );
+      references.push({ file, line, column: offset - start + 1, rule, kind });
+    }
+  }
+  const unresolved = references.filter((r) => unresolvedKinds.has(r.kind));
+  return {
+    references,
+    unresolved,
+    issues,
+    pbxRegistrations,
+    retiredFactories: retired.length,
+  };
+}

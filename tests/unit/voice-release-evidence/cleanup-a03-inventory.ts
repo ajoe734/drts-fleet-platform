@@ -216,18 +216,16 @@ export function auditInventory(files: ReadonlyMap<string, string>) {
       return {
         id,
         classification,
-        disposition: classification
-          .split(/[＋／]/)
-          .map(
-            (code) =>
-              ({
-                A: "reuse",
-                B: "refactor",
-                C: "replace",
-                D: "remove",
-                E: "requires_evidence",
-              })[code],
-          ),
+        disposition: classification.split(/[＋／]/).map(
+          (code) =>
+            ({
+              A: "reuse",
+              B: "refactor",
+              C: "replace",
+              D: "remove",
+              E: "requires_evidence",
+            })[code],
+        ),
         inventoryLine: original?.line ?? null,
         dispositionLine: disposition?.line ?? null,
         manifestRef: refs.has(id),
