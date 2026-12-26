@@ -1,9 +1,12 @@
 """Be the isolated agent seat that the PBX calls, with the selected PJSUA2 UA.
 
-It rings when it is called. The line "answer" on stdin picks up, "play HZ MS" says a tone, and
-"hangup" or the end of stdin hangs up. With a directory it keeps all that it heard, from the
-start of its audio to the end of the call, as seat-heard.wav. Observations leave as JSON lines on
-stdout with CLOCK_MONOTONIC microseconds. It is a test endpoint, never a person.
+It rings when it is called. The line "answer" on stdin picks up, "answer HZ MS" also says a tone
+at once, "play HZ MS" says one later, and "hangup" or the end of stdin hangs up. After one call
+has ended the PBX can call it again. It has one line only: a second call at the same time gets a
+486. With a directory it keeps all that it heard, from the start of its audio to the end of the
+call, as seat-heard.wav, or as seat-heard-2.wav for its second call. Observations leave as JSON
+lines on stdout with CLOCK_MONOTONIC microseconds and the number of the call. It is a test
+endpoint, never a person.
 """
 
 import json
@@ -85,24 +88,26 @@ def run(output, directory):
         while not reports.empty():
             print(json.dumps(reports.get()), file=output, flush=True)
 
-    def keep(port):
+    def keep(port, number):
         pcm = b"".join(list(port.heard))
-        path = directory / "seat-heard.wav"
+        path = directory / ("seat-heard.wav" if number == 1 else f"seat-heard-{number}.wav")
         write_wav(path, pcm)
         report(
-            "recorded", started_us=port.started_us, path=str(path),
+            "recorded", call=number, started_us=port.started_us, path=str(path),
             sha256=sha256(path.read_bytes()), duration_ms=len(pcm) // 16,
         )
 
     class Seat(pj.Account):
         call = None
+        calls = 0
 
         def onIncomingCall(self, incoming):
+            self.calls += 1
             self.call = Call(self, incoming.callId)
             ringing = pj.CallOpParam()
             ringing.statusCode = pj.PJSIP_SC_RINGING
             self.call.answer(ringing)
-            report("ringing")
+            report("ringing", call=self.calls)
 
     commands = queue.SimpleQueue()
 
@@ -113,6 +118,7 @@ def run(output, directory):
 
     endpoint = pj.Endpoint()
     seat = call = port = media = None
+    ports = []  # The media clock can still use a port, so each one lives until the end.
     try:
         endpoint.libCreate()
         if endpoint.libVersion().full != UA_VERSION:
@@ -141,6 +147,9 @@ def run(output, directory):
         config.sipConfig.transportId = transport_id
         config.regConfig.registerOnAdd = False
         config.mediaConfig.transportConfig.port = RTP_PORT
+        # Without a range PJSUA takes the next port for a second call, and the capture
+        # would not tell that this is the seat.
+        config.mediaConfig.transportConfig.portRange = 1
         config.mediaConfig.transportConfig.boundAddress = HOST
         config.mediaConfig.transportConfig.publicAddress = HOST
         config.mediaConfig.srtpUse = pj.PJMEDIA_SRTP_DISABLED
@@ -148,37 +157,45 @@ def run(output, directory):
         seat.create(config)
         threading.Thread(target=read_commands, daemon=True).start()
         report("listening")
-        answered = ended = False
+        answered = False
+        greeting = []  # What to say as soon as there is audio.
         while True:
             endpoint.libHandleEvents(10)
             call = seat.call
             if call and call.answered and not answered:
                 answered = True
-                report("answered")
+                report("answered", call=seat.calls)
             if directory and call and call.audio_ready and not port and not call.ended:
                 port = SeatPort(report)
+                ports.append(port)
+                port.tones.extend(greeting)
                 media = call.getAudioMedia(-1)
                 port.startTransmit(media)
                 media.startTransmit(port)
             if port and port.invalid_frame:
                 raise ValueError("unexpected PCM callback frame size")
-            if call and call.ended and not ended:
-                ended = True
+            if call and call.ended:
                 if port:
-                    keep(port)
-                report("ended", status=call.status)
+                    keep(port, seat.calls)
+                report("ended", call=seat.calls, status=call.status)
+                # The next call gets the same id. A Call object that is let go later would end it.
+                answered = False
+                media = port = call = seat.call = None
             flush()
             if commands.empty():
                 continue
             command, *values = commands.get().split()
+            values = tuple(int(value) for value in values)
             if command == "close":
                 break
             if command == "answer":
-                picked_up = pj.CallOpParam()
-                picked_up.statusCode = pj.PJSIP_SC_OK
-                call.answer(picked_up)
+                if call:  # Otherwise it has just stopped ringing.
+                    greeting = [values] if values else []
+                    picked_up = pj.CallOpParam()
+                    picked_up.statusCode = pj.PJSIP_SC_OK
+                    call.answer(picked_up)
             elif command == "play" and port:
-                port.tones.append(tuple(int(value) for value in values))
+                port.tones.append(values)
             elif command == "hangup" and call and call.isActive():
                 hang_up(endpoint, call)
             else:
@@ -193,6 +210,7 @@ def run(output, directory):
                 wait(endpoint, lambda: call.ended, "cleanup", 2)
         finally:
             media = port = call = None
+            ports.clear()
             if seat is not None:
                 seat.call = None
                 seat.shutdown()

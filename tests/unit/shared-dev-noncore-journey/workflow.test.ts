@@ -273,17 +273,31 @@ describe("harness source", () => {
     },
   );
 
-  it.each(harness)("%s never changes a product or an area", (_name, source) => {
-    // Both routes may be named once, as the plain read in requirePrerequisites.
-    for (const route of source.matchAll(
-      /["'`][^"'`]*(service-products|service-area\/[a-z-]+)[^"'`]*["'`]/g,
-    ))
-      expect([
-        '"/api/admin/service-products"',
-        '"/api/service-area/definitions"',
-        '"/api/service-area/evaluate"',
-      ]).toContain(route[0]);
-    expect(source).not.toMatch(/\/activate\b|\/publish\b/);
+  it("changes shared settings only through the four known routes", () => {
+    const routes = harness.flatMap(([name, source]) =>
+      [
+        ...source.matchAll(
+          /["'`][^"'`\s]*(?:service-products|service-area\/)[^"'`\s]*["'`]/g,
+        ),
+      ].map(([route]) => `${name} ${route.slice(1, -1)}`),
+    );
+    // Every other mention goes through these three names.
+    expect(routes.sort()).toEqual([
+      "supply.ts /api/admin/service-products",
+      "supply.ts /api/service-area/admin/service-areas",
+      "supply.ts /api/service-area/definitions",
+      "supply.ts /api/service-area/evaluate",
+    ]);
+    const using = (pattern: RegExp) =>
+      harness.flatMap(([name, source]) =>
+        [...source.matchAll(pattern)].map(([found]) => `${name} ${found}`),
+      );
+    // Added by the journey, taken back only by cleanup.
+    expect(using(/\/(?:publish|retire)`/g).sort()).toEqual([
+      "cleanup.ts /retire`",
+      "supply.ts /publish`",
+    ]);
+    expect(using(/stop-polic|runtime-polic/g)).toEqual([]);
   });
 });
 

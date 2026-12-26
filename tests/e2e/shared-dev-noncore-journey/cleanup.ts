@@ -1,5 +1,5 @@
 /**
- * Private ledger and cleanup of what one run created.
+ * Private ledger and cleanup of what one run created or set.
  *
  * The browser step only writes the ledger. Cleanup is a separate always-run
  * workflow step, so a failed, timed-out or killed browser step is cleaned by
@@ -15,10 +15,16 @@ import {
   safeStop,
   SecretGuard,
   type CleanupReceipt,
+  type SettingReceipt,
 } from "./evidence";
 import {
+  AREA_ADMIN,
+  AREA_DEFINITIONS,
+  holds,
+  holdsArea,
   openSession,
   PartnerReader,
+  SERVICE_PRODUCTS,
   SharedDevClient,
   type Data,
   type SessionRole,
@@ -26,7 +32,7 @@ import {
 
 /** Holds live credentials. Mode 0600, outside the artifact directory. */
 export type Ledger = {
-  schema: "shared-dev-noncore-ledger/1";
+  schema: "shared-dev-noncore-ledger/2";
   runId: string;
   tenantId: string;
   sessions: { role: SessionRole; token: string; sessionId: string | null }[];
@@ -46,10 +52,22 @@ export type Ledger = {
     refreshToken: string | null;
   }[];
   orders: { orderId: string; bookingId: string; entrySlug: string }[];
+  /** Shared settings this run added, each written down before its request. */
+  products: {
+    serviceProductType: string;
+    /** null until the API has named a new record. */
+    serviceProductId: string | null;
+    /** The whole record as it was; null when none was saved. */
+    before: Data | null;
+    change: Data;
+    /** Read back after the change; null when the run stopped before that. */
+    after: Data | null;
+  }[];
+  areas: { serviceAreaId: string | null; planned: Data }[];
 };
 
 export const emptyLedger = (runId: string, tenantId: string): Ledger => ({
-  schema: "shared-dev-noncore-ledger/1",
+  schema: "shared-dev-noncore-ledger/2",
   runId,
   tenantId,
   sessions: [],
@@ -57,6 +75,8 @@ export const emptyLedger = (runId: string, tenantId: string): Ledger => ({
   drivers: [],
   devices: [],
   orders: [],
+  products: [],
+  areas: [],
 });
 
 export class LedgerStore {
@@ -84,7 +104,7 @@ export class LedgerStore {
       return null; // The run stopped before it created anything.
     }
     const state = JSON.parse(content) as Ledger;
-    demand(state.schema === "shared-dev-noncore-ledger/1", "LEDGER_UNREADABLE");
+    demand(state.schema === "shared-dev-noncore-ledger/2", "LEDGER_UNREADABLE");
     return new LedgerStore(state, path);
   }
 }
@@ -92,6 +112,34 @@ export class LedgerStore {
 type StepResult = "done" | "already_done" | "absent";
 const TERMINAL = new Set(["completed", "cancelled"]);
 const encode = encodeURIComponent;
+
+/** What the ledger says; the cleanup steps fill in what they read back. */
+const settingReceipts = ({ products, areas }: Ledger) => ({
+  products: products.map(
+    (own): SettingReceipt => ({
+      kind: "service_product",
+      ref: own.serviceProductType,
+      action: own.before ? "enabled" : "created",
+      before: own.before,
+      during: own.after ?? own.change,
+      readback: null,
+      restored: false,
+      remains: null,
+    }),
+  ),
+  areas: areas.map(
+    ({ planned }): SettingReceipt => ({
+      kind: "service_area",
+      ref: planned.areaCode,
+      action: "created",
+      before: null,
+      during: planned,
+      readback: null,
+      restored: false,
+      remains: null,
+    }),
+  ),
+});
 
 /**
  * Every step runs even when an earlier one failed. A step that fails, or that
@@ -136,11 +184,13 @@ export async function runCleanup(
       }
     }
   };
+  const settings = settingReceipts(state);
   const result = (): CleanupReceipt => ({
     result: steps.some((step) => ["failed", "not_run"].includes(step.result))
       ? "incomplete"
       : "clean",
     steps,
+    settings: [...settings.products, ...settings.areas],
   });
   const nothing =
     state.sessions.length + state.entries.length + state.drivers.length === 0;
@@ -343,6 +393,93 @@ export async function runCleanup(
     });
   }
 
+  // Shared settings after all access is closed. Each is read first, and one
+  // that somebody else has changed since is theirs: it stays, and this fails.
+  for (const [index, own] of state.areas.entries()) {
+    const receipt = settings.areas[index]!;
+    await attempt("area-retired", receipt.ref, async () => {
+      const find = async () => {
+        const areas: Data[] = (await read("admin", AREA_DEFINITIONS))
+          .serviceAreas;
+        const found = areas.find((item) =>
+          own.serviceAreaId
+            ? item.serviceAreaId === own.serviceAreaId
+            : item.areaCode === own.planned.areaCode,
+        );
+        receipt.readback = found ?? null;
+        return found;
+      };
+      const before = await find();
+      if (!before) {
+        demand(!own.serviceAreaId, "CLEANUP_AREA_NOT_FOUND");
+        receipt.restored = true; // The creation never arrived.
+        return "absent";
+      }
+      const retired = before.status === "retired";
+      if (!retired) {
+        demand(
+          holdsArea(before, own.planned),
+          "CLEANUP_AREA_CHANGED_BY_OTHERS",
+        );
+        await post(
+          "admin",
+          `${AREA_ADMIN}/${encode(before.serviceAreaId)}/retire`,
+          { reason: "SIM shared dev acceptance complete" },
+        );
+        demand(
+          (await find())?.status === "retired",
+          "CLEANUP_AREA_STILL_ACTIVE",
+        );
+      }
+      receipt.restored = true;
+      receipt.remains = "API 不能刪除區域；紀錄已收回並留下";
+      return retired ? "already_done" : "done";
+    });
+  }
+  for (const [index, own] of state.products.entries()) {
+    const receipt = settings.products[index]!;
+    await attempt("product-restored", receipt.ref, async () => {
+      const find = async () => {
+        const products: Data[] = (await read("admin", SERVICE_PRODUCTS)).items;
+        const found = products.find(
+          (item) => item.serviceProductType === own.serviceProductType,
+        );
+        receipt.readback = found ?? null;
+        return found;
+      };
+      const before = await find();
+      if (!before) {
+        demand(!own.serviceProductId, "CLEANUP_PRODUCT_NOT_FOUND");
+        receipt.restored = true; // The creation never arrived.
+        return "absent";
+      }
+      const during = own.after ?? { ...own.before, ...own.change };
+      const original = own.before
+        ? { active: own.before.active, timing: own.before.timing }
+        : { active: false };
+      const restored = { ...during, ...original };
+      const already = holds(before, restored);
+      if (!already) {
+        demand(
+          holds(before, during) &&
+            (!own.after || before.updatedAt === own.after.updatedAt),
+          "CLEANUP_PRODUCT_CHANGED_BY_OTHERS",
+        );
+        await client.call(
+          "api",
+          `${SERVICE_PRODUCTS}/${encode(before.serviceProductId)}`,
+          { method: "PUT", bearer: bearer("admin"), body: original },
+        );
+        const after = await find();
+        demand(after && holds(after, restored), "CLEANUP_PRODUCT_NOT_RESTORED");
+      }
+      receipt.restored = true;
+      if (!own.before)
+        receipt.remains = "執行前沒有紀錄；API 不能刪除，紀錄已停用並留下";
+      return already ? "already_done" : "done";
+    });
+  }
+
   // Admin last: the steps above need it.
   for (const role of ["tenant", "ops", "admin"] as const)
     for (const own of state.sessions.filter((item) => item.role === role))
@@ -394,7 +531,7 @@ async function main() {
   demand(path, "ENVIRONMENT_MISSING", { missing: ["NONCORE_LEDGER_PATH"] });
   const guard = new SecretGuard();
   const ledger = await LedgerStore.load(path);
-  let receipt: CleanupReceipt = { result: "clean", steps: [] };
+  let receipt: CleanupReceipt = { result: "clean", steps: [], settings: [] };
   if (ledger) {
     registerLedgerSecrets(guard, ledger.state);
     try {
@@ -404,9 +541,11 @@ async function main() {
       );
     } catch (error) {
       const stop = error instanceof JourneyStop ? error.code : "UNEXPECTED";
+      const { products, areas } = settingReceipts(ledger.state);
       receipt = {
         result: "incomplete",
         steps: [{ step: "cleanup", ref: "run", result: "failed", code: stop }],
+        settings: [...products, ...areas],
       };
     }
   }

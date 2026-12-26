@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
+from control_plane.infra.docker_volumes import docker_volume_settings, sweep_docker_volumes  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     ARCHIVE_DIR_NAME,
     Sweep,
@@ -52,6 +53,7 @@ def main() -> int:
     lock = None
     log_writer: SweepLogWriter | None = None
     sweep: Sweep | None = None
+    volumes: dict | None = None
     try:
         if args.report_dir:
             args.report_dir.mkdir(parents=True, exist_ok=True)
@@ -69,18 +71,28 @@ def main() -> int:
             # An unreadable state would hide which runs are alive, so it is fatal.
             state_text = args.state_file.read_text(encoding="utf-8")
             _open, rest_of_board = split_board(args.status_file.read_text(encoding="utf-8"))
+
+            def open_cards() -> str:
+                # Read again during the sweep: cards change while it runs.
+                return split_board(args.status_file.read_text(encoding="utf-8"))[0]
+
             sweep = Sweep(
                 args.settings,
                 repo_root=args.repo_root,
                 state=json.loads(state_text),
                 documents=(state_text, rest_of_board),
-                # Read again during the sweep: cards change while it runs.
-                open_cards=lambda: split_board(args.status_file.read_text(encoding="utf-8"))[0],
+                open_cards=open_cards,
                 apply=args.apply,
                 on_entry=log_writer.write if log_writer is not None else None,
                 archive_root=args.report_dir / ARCHIVE_DIR_NAME if args.report_dir else None,
             )
-            report = sweep.run()
+            volumes = sweep_docker_volumes(
+                docker_volume_settings(args.settings.get("docker_volumes")),
+                open_cards=open_cards,
+                apply=args.apply,
+                on_entry=log_writer.write if log_writer is not None else lambda entry: print(json.dumps(entry)),
+            )
+            report = {**sweep.run(), "docker_volumes": volumes}
         except Exception as exc:
             errors = [*(sweep.errors[:9] if sweep is not None else []), f"{type(exc).__name__}: {exc}"[:240]]
             report = {
@@ -93,6 +105,7 @@ def main() -> int:
                 "truncated": sweep.truncated if sweep is not None else False,
                 "error_count": (len(sweep.errors) if sweep is not None else 0) + 1,
                 "errors": errors,
+                "docker_volumes": volumes,
             }
             if args.report_dir:
                 if log_writer is not None:

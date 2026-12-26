@@ -15,36 +15,36 @@ import {
   onboardAndApproveFleetSupply,
 } from "./renewal-workflow.test";
 
-// Recorded from the approval path before the rule moved to the contracts
-// package. These are today's results, not a statement of what they should be.
+// The category each code is approved into when it is the only one chosen.
 const APPROVED_BUCKET: Record<string, Phase1ServiceBucket> = {
   // Formal codes (SERVICE_PRODUCT_TYPES)
   taxi_realtime: "standard_taxi",
   taxi_reservation: "standard_taxi",
   enterprise_dispatch: "business_dispatch",
   credit_card_airport_transfer: "business_dispatch",
-  insurance_replacement_vehicle: "standard_taxi",
-  travel_agency_transfer: "standard_taxi",
+  insurance_replacement_vehicle: "business_dispatch",
+  travel_agency_transfer: "business_dispatch",
   third_party_forwarded_order: "standard_taxi",
   // Codes offered by the fleet portal
   business_dispatch: "business_dispatch",
   airport_transfer: "business_dispatch",
-  insurance_replacement: "standard_taxi",
-  travel_partner: "standard_taxi",
+  insurance_replacement: "business_dispatch",
+  travel_partner: "business_dispatch",
   // Short codes in existing review seeds
   realtime: "standard_taxi",
   business: "business_dispatch",
   airport: "business_dispatch",
   standard_taxi: "standard_taxi",
 };
-const CODE_SETS: Array<[codes: string[], bucket: Phase1ServiceBucket]> = [
+const BOTH: Phase1ServiceBucket[] = ["standard_taxi", "business_dispatch"];
+const CODE_SETS: Array<[codes: string[], buckets: Phase1ServiceBucket[]]> = [
   ...Object.entries(APPROVED_BUCKET).map(
-    ([code, bucket]): [string[], Phase1ServiceBucket] => [[code], bucket],
+    ([code, bucket]): [string[], Phase1ServiceBucket[]] => [[code], [bucket]],
   ),
-  [["taxi_realtime", "enterprise_dispatch"], "business_dispatch"],
-  [["enterprise_dispatch", "taxi_realtime"], "business_dispatch"],
-  [["taxi_realtime", "taxi_reservation"], "standard_taxi"],
-  [["PREMIUM_TAXI"], "business_dispatch"],
+  [["taxi_realtime", "enterprise_dispatch"], BOTH],
+  [["enterprise_dispatch", "taxi_realtime"], BOTH],
+  [["taxi_realtime", "taxi_reservation"], ["standard_taxi"]],
+  [["PREMIUM_TAXI"], ["business_dispatch"]],
 ];
 
 type Context = ReturnType<typeof createRenewalTestContext>;
@@ -142,16 +142,16 @@ describe("service category rule", () => {
     );
   });
 
-  it.each(CODE_SETS)("maps %j to %s", (codes, bucket) => {
-    expect(mapServiceProductCodesToBuckets(codes)).toEqual([bucket]);
-    expect(PHASE1_SERVICE_BUCKETS).toContain(bucket);
+  it.each(CODE_SETS)("maps %j to %j", (codes, buckets) => {
+    expect(mapServiceProductCodesToBuckets(codes)).toEqual(buckets);
+    expect(PHASE1_SERVICE_BUCKETS).toEqual(expect.arrayContaining(buckets));
   });
 
   it("maps an empty list to the standard category", () => {
     expect(mapServiceProductCodesToBuckets([])).toEqual(["standard_taxi"]);
   });
 
-  it("writes the same categories on approval as before, for every code", async () => {
+  it("writes the mapped categories to every official record on approval, for every code", async () => {
     const written: unknown[] = [];
     for (const [codes] of CODE_SETS) {
       const ctx = createRenewalTestContext();
@@ -231,17 +231,19 @@ describe("service category rule", () => {
           .find((row) => row.contractId === vehicle.canonicalContractId)!
           .serviceScope,
         driverOf(ctx, seeded).supportedServiceBuckets,
+        vehicleOf(ctx, seeded).supportedServiceBuckets,
         renewedContract.serviceScope,
       ]);
     }
     expect(written).toEqual(
-      CODE_SETS.map(([codes, bucket]) => [
+      CODE_SETS.map(([codes, buckets]) => [
         codes,
-        [bucket],
-        [bucket],
-        bucket,
-        [bucket],
-        bucket,
+        buckets,
+        buckets,
+        buckets.join(","),
+        buckets,
+        buckets,
+        buckets.join(","),
       ]),
     );
   }, 60_000);

@@ -203,9 +203,25 @@ export type RuntimeSnapshot = Partial<
   >
 >;
 
+/** One shared setting this run added, and what cleanup read back of it. */
+export type SettingReceipt = {
+  kind: "service_product" | "service_area";
+  ref: string;
+  action: "created" | "enabled";
+  before: Record<string, unknown> | null;
+  during: Record<string, unknown>;
+  /** Last value cleanup read; null when there was none or no answer. */
+  readback: Record<string, unknown> | null;
+  restored: boolean;
+  /** What stays behind although it is restored. */
+  remains: string | null;
+};
+
 export type CleanupReceipt = {
   result: "clean" | "incomplete";
   steps: { step: string; ref: string; result: string; code?: string }[];
+  /** Empty when shared dev already had every setting. */
+  settings: SettingReceipt[];
 };
 
 export type VerdictInput = {
@@ -388,6 +404,8 @@ export function evaluate(input: VerdictInput): {
     )
   )
     reasons.push("CLEANUP_INCOMPLETE");
+  for (const { ref, restored } of input.cleanup?.settings ?? [])
+    if (!restored) reasons.push(`SETTING_NOT_RESTORED:${ref}`);
   for (const file of input.leaks)
     reasons.push(`ARTIFACT_CONTAINS_SECRET:${file}`);
   return { result: reasons.length ? "failed" : "passed", reasons };
@@ -395,6 +413,7 @@ export function evaluate(input: VerdictInput): {
 
 export const SIMULATED = [
   "外部地理資料：Travel 的地址來自頁面內建的模擬資料；機場地址來自部署當時的地圖服務，不代表實地到達",
+  "cleanup.settings 所列的服務區域是本次建立的 SIM 示範邊界，不代表真實營運範圍",
   "司機定位為程式送出的模擬座標，不是實體 GPS；里程由模擬座標計算",
   "司機證照與車輛文件為 SIM 標示的合成檔案，不是真實營運資格",
   "銀行卡權益、旅行社名單、團務計畫與導遊聯絡資料為 SIM 標示的合成資料",
@@ -428,7 +447,7 @@ export const UNVERIFIED = [
   {
     code: "PRODUCT_AND_AREA_GOVERNANCE",
     detail:
-      "隔離版會啟用服務產品並發布機場服務區域。本工具只使用既有設定，未執行這兩項操作",
+      "隔離版每次都啟用服務產品、發布機場服務區域，並到資料庫核對。本工具只補共享環境缺少的設定，且只用 API 讀回；未列在 cleanup.settings 的設定是沿用既有值，本次未驗其啟用或發布",
   },
   {
     code: "TENANT_LOGIN_SCREEN",
