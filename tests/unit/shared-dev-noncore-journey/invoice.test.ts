@@ -24,6 +24,10 @@ import { BillingSettlementService } from "../../../apps/api/src/modules/billing-
 import { generateInvoiceFromBilling } from "../../../apps/tenant-console-web/app/billing/actions";
 import { createTenantBearerClient } from "../../../packages/api-client/src/index";
 import {
+  createTurns,
+  expectEachTripBilledOnce,
+} from "../../e2e/pax-review-normal-partner-journey";
+import {
   REQUIRED_CASES,
   type CaseId,
 } from "../../e2e/shared-dev-noncore-journey/evidence";
@@ -711,6 +715,85 @@ describe.each([
           });
         expect(noticeCount()).toBe(1);
       },
+    );
+  });
+});
+
+// The six-vehicle tour of ui-shared-order-e2e: five trips finish together and
+// share one invoice, the held-back sixth is billed afterwards.
+describe("the hosted tour's own invoice check", () => {
+  const fare = (amountMinor: number) => ({ currency: "NTD", amountMinor });
+  const trips = [1, 2, 3, 4, 5, 6].map((n) => ({
+    invoiceId: n === 6 ? "invoice-last" : "invoice-shared",
+    orderId: `order-${n}`,
+    line: { amount: fare(100_000 + n) },
+  }));
+  const line = ({ orderId, line: own }: (typeof trips)[number]) => ({
+    orderId,
+    ...own,
+  });
+  const shared = {
+    invoiceId: "invoice-shared",
+    lines: trips.slice(0, 5).map(line),
+  };
+  const last = { invoiceId: "invoice-last", lines: [line(trips[5]!)] };
+
+  it("accepts six trips that are each on their own invoice once", () => {
+    expect(() => expectEachTripBilledOnce([shared, last], trips)).not.toThrow();
+  });
+
+  it.each([
+    ["a trip on a second invoice", [shared, last, { ...last, invoiceId: "x" }]],
+    [
+      "a trip twice on one invoice",
+      [{ ...shared, lines: [...shared.lines, shared.lines[0]!] }, last],
+    ],
+    [
+      "a trip on no invoice",
+      [{ ...shared, lines: shared.lines.slice(1) }, last],
+    ],
+    ["a missing invoice", [shared]],
+    [
+      "a trip on another trip's invoice",
+      [
+        { ...shared, lines: shared.lines.slice(1) },
+        { ...last, lines: [...last.lines, shared.lines[0]!] },
+      ],
+    ],
+    [
+      "a wrong fare",
+      [shared, { ...last, lines: [{ ...last.lines[0]!, amount: fare(1) }] }],
+    ],
+  ])("refuses %s", (_name, invoices) => {
+    expect(() => expectEachTripBilledOnce(invoices, trips)).toThrow();
+  });
+
+  it("lets one vehicle at a time ask for the shared invoice, also after a failure", async () => {
+    const inTurn = createTurns();
+    const seen: string[] = [];
+    const ask = (name: string, fails = false) =>
+      inTurn(async () => {
+        seen.push(`${name} starts`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        seen.push(`${name} ends`);
+        if (fails) throw new Error(name);
+        return name;
+      });
+    const outcomes = await Promise.allSettled([
+      ask("one"),
+      ask("two", true),
+      ask("three"),
+    ]);
+    expect(outcomes.map(({ status }) => status)).toEqual([
+      "fulfilled",
+      "rejected",
+      "fulfilled",
+    ]);
+    expect(seen).toEqual(
+      ["one", "two", "three"].flatMap((name) => [
+        `${name} starts`,
+        `${name} ends`,
+      ]),
     );
   });
 });
