@@ -321,13 +321,13 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
 export function registerAssignedRebookTests(
   createOriginalTaxi: (h: Journey) => Promise<OriginalTaxi>,
 ) {
-  const target = w7PostgresTarget();
+  const postgresTarget = w7PostgresTarget();
   for (const scenario of [
     "immediate-success",
     "receipt-rollback",
     "capacity-lost",
   ] as const) {
-    it.skipIf(!target)(
+    it.skipIf(!postgresTarget)(
       "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / " +
         scenario,
       async ({ task }) => {
@@ -350,7 +350,7 @@ export function registerAssignedRebookTests(
           // Pull requests run on GitHub's merge checkout. Retain the PR
           // candidate separately from the commit actually tested.
           let head: string | undefined;
-          if (target?.source === "github-actions") {
+          if (postgresTarget?.source === "github-actions") {
             const event = JSON.parse(
               readFileSync(ref(process.env.GITHUB_EVENT_PATH), "utf8"),
             );
@@ -369,9 +369,9 @@ export function registerAssignedRebookTests(
                 database,
                 candidate_version: {
                   pullRequestHead: head ?? null,
-                  ...w7Version(target),
+                  ...w7Version(postgresTarget),
                   runAttempt:
-                    target?.source === "github-actions"
+                    postgresTarget?.source === "github-actions"
                       ? process.env.GITHUB_RUN_ATTEMPT
                       : null,
                 },

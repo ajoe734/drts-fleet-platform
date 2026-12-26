@@ -151,9 +151,9 @@ async function createOriginalTaxi(h: Journey) {
   };
 }
 
-const target = w7PostgresTarget();
+const postgresTarget = w7PostgresTarget();
 
-it.skipIf(!target)(
+it.skipIf(!postgresTarget)(
   "VA-B11: failed six-person wheelchair accessible_van preflight blocks cancellation and preserves the original taxi",
   async ({ task, onTestFinished }) => {
     const h = createJourneyHarness();
@@ -247,7 +247,7 @@ it.skipIf(!target)(
           {
             taskId: "VOICE-W7-REBOOK-PG-20261212-DEV-11",
             test: task.name,
-            ...w7Version(target),
+            ...w7Version(postgresTarget),
             database,
             keys,
             created,

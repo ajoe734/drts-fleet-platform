@@ -69,7 +69,6 @@ import {
   LINE_OIDC_ENDPOINTS,
 } from "../../../apps/api/src/modules/auth/oidc-id-token-verifier";
 import { FACEBOOK_GRAPH_ORIGIN } from "../../../apps/api/src/modules/passenger-app/oauth/facebook-oauth";
-
 import { w7PostgresTarget } from "../../integration/voice-customer-service/w7-local-postgres";
 
 type ViLike = (typeof import("vitest"))["vi"];
@@ -500,7 +499,7 @@ export class PaymentPostgresHarness {
       ["operations/database/db-apply.sh"],
       {
         env: { ...process.env, DATABASE_URL: this.url(this.template) },
-        timeout: 180000,
+        timeout: this.w7Target?.source === "local-postgres" ? 360_000 : 180_000,
         maxBuffer: 16 * 1024 * 1024,
       },
     );
