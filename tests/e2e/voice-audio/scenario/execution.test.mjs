@@ -561,8 +561,8 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       String(result.commands.length),
     ]);
   }
-  assert.equal(blocked, 43);
-  assert.equal(missing, 71);
+  assert.equal(blocked, 42);
+  assert.equal(missing, 70);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),
