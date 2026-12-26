@@ -45,6 +45,7 @@ import type {
   CrossAppResourceLink,
   DispatchTraceLogRecord,
   EmptyReason,
+  IdentityContext,
   OpenCallSessionCommand,
   OwnedOrderRecord,
   RefreshTier,
@@ -695,6 +696,26 @@ function isUncertainOpenSessionOutcomeError(error: unknown): boolean {
   return statusCode === 408 || statusCode >= 500;
 }
 
+type AuthSessionSnapshot = {
+  active?: boolean;
+  identity?: Pick<IdentityContext, "realm" | "scopes"> | null;
+};
+
+function canOpenCallSessionWithIdentity(
+  session: AuthSessionSnapshot | null | undefined,
+): boolean {
+  if (session?.active !== true || !session.identity) {
+    return false;
+  }
+  const { realm, scopes } = session.identity;
+  const realmAllowed = realm === "ops" || realm === "system";
+  return (
+    realmAllowed &&
+    Array.isArray(scopes) &&
+    scopes.includes("callcenter:write")
+  );
+}
+
 function classifyEmptyReason(
   errorMessage: string | null,
   filtered: boolean,
@@ -1154,11 +1175,14 @@ export default function CallcenterPage() {
 
   const [sessions, setSessions] = useState<RuntimeSessionRecord[]>([]);
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
-  const [sessionPermissionDenied, setSessionPermissionDenied] =
+  const [sessionReadPermissionDenied, setSessionReadPermissionDenied] =
     useState(false);
+  const [sessionWritePermissionDenied, setSessionWritePermissionDenied] =
+    useState(false);
+  const sessionWritePermissionDeniedRef = useRef(false);
   const [unverifiedOpenAgents, setUnverifiedOpenAgents] = useState<
-    Record<string, number>
-  >({});
+    ReadonlyMap<string, number>
+  >(() => new Map());
   const openIntakeInFlightRef = useRef(false);
   const [callbacks, setCallbacks] = useState<RuntimeCallbackRecord[]>([]);
   const [selectedCallId, setSelectedCallId] = useState<string | null>(null);
@@ -1188,12 +1212,16 @@ export default function CallcenterPage() {
   );
   const isMountedRef = useRef(true);
   const sessionsRequestSeqRef = useRef(0);
-  const sessionsAppliedSeqRef = useRef(0);
+  const sessionsStateAppliedSeqRef = useRef(0);
+  const sessionsHealthAppliedSeqRef = useRef(0);
   const latestNonSilentSessionsSeqRef = useRef(0);
+  const writePermissionSeqRef = useRef(0);
+  const writePermissionAppliedSeqRef = useRef(0);
   const callbacksRequestSeqRef = useRef(0);
   const callbacksAppliedSeqRef = useRef(0);
   const metricsRequestSeqRef = useRef(0);
   const metricsAppliedSeqRef = useRef(0);
+  const actionErrorSessionsSeqRef = useRef(0);
   const actionErrorCallbacksSeqRef = useRef(0);
   const serverCohortRef = useRef<UiCohortMetricsView | null>(null);
   const usageRecordsRef = useRef<UiCostLedgerItem[]>([]);
@@ -1473,7 +1501,7 @@ export default function CallcenterPage() {
     deferredQuery.length > 0 &&
     filteredSessions.length === 0 &&
     filteredCallbackQueue.length === 0;
-  const emptyReason = sessionPermissionDenied
+  const emptyReason = sessionReadPermissionDenied
     ? "permission_denied"
     : classifyEmptyReason(
         error,
@@ -1482,14 +1510,15 @@ export default function CallcenterPage() {
         callbacks.length,
       );
   const effectiveEmptyReason =
-    sessionPermissionDenied || sessionEmptyReason === "permission_denied"
+    sessionReadPermissionDenied || sessionEmptyReason === "permission_denied"
       ? "permission_denied"
       : emptyReason === "no_data"
         ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
         : emptyReason;
   const emptyCopy = getEmptyStateCopy(t, effectiveEmptyReason);
   const openSessionPermissionDenied =
-    sessionPermissionDenied ||
+    sessionReadPermissionDenied ||
+    sessionWritePermissionDenied ||
     sessionEmptyReason === "permission_denied" ||
     (sessionEmptyNextAction?.action === "open_call_session" &&
       !sessionEmptyNextAction.enabled);
@@ -1507,8 +1536,7 @@ export default function CallcenterPage() {
         session.agentId?.trim() === intakeAgentId,
     );
   const isIntakeAgentOpenOutcomeUnverified =
-    intakeAgentId.length > 0 &&
-    unverifiedOpenAgents[intakeAgentId] !== undefined;
+    intakeAgentId.length > 0 && unverifiedOpenAgents.has(intakeAgentId);
   const workspaceAction = buildWorkspaceAction(
     hasActiveSessionForIntakeAgent,
     openSessionPermissionDenied
@@ -1846,79 +1874,95 @@ export default function CallcenterPage() {
         CallcenterListEnvelope<RuntimeSessionRecord>
       >("/api/callcenter/sessions");
 
-      if (
-        !isMountedRef.current ||
-        sessionsSeq <= sessionsAppliedSeqRef.current
-      ) {
+      if (!isMountedRef.current) {
         return false;
       }
 
-      sessionsAppliedSeqRef.current = sessionsSeq;
-      const nextSessions = nextSessionsEnvelope.items ?? [];
-      setSessions(nextSessions);
-      setSessionsLoaded(true);
-      setSessionPermissionDenied(false);
-      setUnverifiedOpenAgents((current) => {
-        let changed = false;
-        const next: Record<string, number> = {};
-        for (const [agentId, requiredSeq] of Object.entries(current)) {
-          if (requiredSeq > sessionsSeq) {
-            next[agentId] = requiredSeq;
-          } else {
-            changed = true;
+      const applyState = sessionsSeq > sessionsStateAppliedSeqRef.current;
+      const applyHealth = sessionsSeq > sessionsHealthAppliedSeqRef.current;
+      if (!applyState && !applyHealth) {
+        return false;
+      }
+
+      if (applyState) {
+        sessionsStateAppliedSeqRef.current = sessionsSeq;
+        const nextSessions = nextSessionsEnvelope.items ?? [];
+        setSessions(nextSessions);
+        setSessionsLoaded(true);
+        setSessionReadPermissionDenied(false);
+        setUnverifiedOpenAgents((current) => {
+          let changed = false;
+          const next = new Map<string, number>();
+          for (const [agentId, requiredSeq] of current.entries()) {
+            if (requiredSeq > sessionsSeq) {
+              next.set(agentId, requiredSeq);
+            } else {
+              changed = true;
+            }
           }
-        }
-        return changed ? next : current;
-      });
-      setSessionRefresh(
-        nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
-      );
-      setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
-      setSessionEmptyNextAction(
-        nextSessionsEnvelope.emptyState?.nextAction ?? null,
-      );
+          return changed ? next : current;
+        });
+        setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
+        setSessionEmptyNextAction(
+          nextSessionsEnvelope.emptyState?.nextAction ?? null,
+        );
 
-      const sorted = [...nextSessions].sort(compareCallSessionPriority);
-      setSelectedCallId(
-        (currentSelectedCallId) =>
-          sorted.find((session) => session.callId === preferredCallId)
-            ?.callId ??
-          sorted.find((session) => session.callId === currentSelectedCallId)
-            ?.callId ??
-          sorted.find((session) => session.status === "active")?.callId ??
-          sorted[0]?.callId ??
-          null,
-      );
+        const sorted = [...nextSessions].sort(compareCallSessionPriority);
+        setSelectedCallId(
+          (currentSelectedCallId) =>
+            sorted.find((session) => session.callId === preferredCallId)
+              ?.callId ??
+            sorted.find((session) => session.callId === currentSelectedCallId)
+              ?.callId ??
+            sorted.find((session) => session.status === "active")?.callId ??
+            sorted[0]?.callId ??
+            null,
+        );
+        setLastRefreshAt(new Date().toISOString());
+      }
 
-      latestSessionsOutcomeRef.current = {
-        errorMessage: null,
-        health: nextSessionsEnvelope.health,
-      };
-      syncLoadHealthAndError(true);
-      setLastRefreshAt(new Date().toISOString());
+      if (applyHealth) {
+        sessionsHealthAppliedSeqRef.current = sessionsSeq;
+        setSessionRefresh(
+          nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
+        );
+        latestSessionsOutcomeRef.current = {
+          errorMessage: null,
+          health: nextSessionsEnvelope.health,
+        };
+        syncLoadHealthAndError(sessionsSeq > actionErrorSessionsSeqRef.current);
+      }
 
       if (sessionsSeq >= latestNonSilentSessionsSeqRef.current) {
         setLoading(false);
       }
-      return true;
+      return applyState;
     } catch (sessionsError) {
-      if (
-        !isMountedRef.current ||
-        sessionsSeq <= sessionsAppliedSeqRef.current
-      ) {
+      if (!isMountedRef.current) {
         return false;
       }
 
-      sessionsAppliedSeqRef.current = sessionsSeq;
-      if (isPermissionDeniedApiError(sessionsError)) {
-        setSessionPermissionDenied(true);
+      const isPermissionDenied = isPermissionDeniedApiError(sessionsError);
+      const applyDeniedState =
+        isPermissionDenied && sessionsSeq > sessionsStateAppliedSeqRef.current;
+      const applyHealth = sessionsSeq > sessionsHealthAppliedSeqRef.current;
+      if (!applyDeniedState && !applyHealth) {
+        return false;
       }
-      setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
 
-      latestSessionsOutcomeRef.current = {
-        errorMessage: resolveErrorMessage(sessionsError),
-      };
-      syncLoadHealthAndError(true);
+      if (applyDeniedState) {
+        sessionsStateAppliedSeqRef.current = sessionsSeq;
+        setSessionReadPermissionDenied(true);
+      }
+
+      if (applyHealth) {
+        sessionsHealthAppliedSeqRef.current = sessionsSeq;
+        setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
+        latestSessionsOutcomeRef.current = {
+          errorMessage: resolveErrorMessage(sessionsError),
+        };
+        syncLoadHealthAndError(true);
+      }
 
       if (sessionsSeq >= latestNonSilentSessionsSeqRef.current) {
         setLoading(false);
@@ -2039,12 +2083,54 @@ export default function CallcenterPage() {
     }
   }
 
+  async function refreshWritePermission(): Promise<boolean> {
+    const checkSeq = ++writePermissionSeqRef.current;
+
+    try {
+      const authSession =
+        await getOpsClient().get<AuthSessionSnapshot>("/api/auth/session");
+
+      if (
+        !isMountedRef.current ||
+        checkSeq <= writePermissionAppliedSeqRef.current
+      ) {
+        return false;
+      }
+
+      writePermissionAppliedSeqRef.current = checkSeq;
+      if (canOpenCallSessionWithIdentity(authSession)) {
+        sessionWritePermissionDeniedRef.current = false;
+        setSessionWritePermissionDenied(false);
+        return true;
+      }
+
+      sessionWritePermissionDeniedRef.current = true;
+      setSessionWritePermissionDenied(true);
+      return false;
+    } catch (authError) {
+      if (
+        isMountedRef.current &&
+        isPermissionDeniedApiError(authError) &&
+        checkSeq > writePermissionAppliedSeqRef.current
+      ) {
+        writePermissionAppliedSeqRef.current = checkSeq;
+        sessionWritePermissionDeniedRef.current = true;
+        setSessionWritePermissionDenied(true);
+      }
+      return false;
+    }
+  }
+
   async function loadData(preferredCallId?: string, silent = false) {
-    await Promise.allSettled([
+    const tasks: Array<Promise<unknown>> = [
       refreshSessions(preferredCallId, silent),
       refreshCallbacks(),
       refreshMetrics(),
-    ]);
+    ];
+    if (sessionWritePermissionDeniedRef.current) {
+      tasks.push(refreshWritePermission());
+    }
+    await Promise.allSettled(tasks);
   }
 
   async function runGuardedAction(
@@ -2066,6 +2152,7 @@ export default function CallcenterPage() {
     try {
       await action(guard.reason);
     } catch (nextError) {
+      actionErrorSessionsSeqRef.current = sessionsRequestSeqRef.current;
       actionErrorCallbacksSeqRef.current = callbacksRequestSeqRef.current;
       setError(resolveErrorMessage(nextError));
     } finally {
@@ -2617,8 +2704,13 @@ export default function CallcenterPage() {
                         ...created,
                         agentId: created.agentId?.trim() || submittedAgentId,
                       };
-                      sessionsAppliedSeqRef.current =
-                        ++sessionsRequestSeqRef.current;
+                      const postSeq = ++sessionsRequestSeqRef.current;
+                      sessionsStateAppliedSeqRef.current = postSeq;
+                      sessionsHealthAppliedSeqRef.current = postSeq;
+                      writePermissionAppliedSeqRef.current =
+                        ++writePermissionSeqRef.current;
+                      sessionWritePermissionDeniedRef.current = false;
+                      setSessionWritePermissionDenied(false);
                       setSessions((current) => [
                         confirmedSession,
                         ...current.filter(
@@ -2628,11 +2720,11 @@ export default function CallcenterPage() {
                       ]);
                       setSessionsLoaded(true);
                       setUnverifiedOpenAgents((current) => {
-                        if (current[submittedAgentId] === undefined) {
+                        if (!current.has(submittedAgentId)) {
                           return current;
                         }
-                        const next = { ...current };
-                        delete next[submittedAgentId];
+                        const next = new Map(current);
+                        next.delete(submittedAgentId);
                         return next;
                       });
                       setShowIntake(false);
@@ -2646,23 +2738,29 @@ export default function CallcenterPage() {
                       });
                       void refreshCallbacks();
                       void refreshMetrics();
-                      await refreshSessions(confirmedSession.callId);
+                      void refreshSessions(confirmedSession.callId, true);
                     } catch (openError) {
                       if (isPermissionDeniedApiError(openError)) {
-                        setSessionPermissionDenied(true);
+                        writePermissionAppliedSeqRef.current =
+                          ++writePermissionSeqRef.current;
+                        sessionWritePermissionDeniedRef.current = true;
+                        setSessionWritePermissionDenied(true);
                       } else if (isUncertainOpenSessionOutcomeError(openError)) {
-                        sessionsAppliedSeqRef.current =
-                          ++sessionsRequestSeqRef.current;
-                        const verifyAfterSeq =
-                          sessionsRequestSeqRef.current + 1;
-                        setUnverifiedOpenAgents((current) => ({
-                          ...current,
-                          [submittedAgentId]: Math.max(
-                            current[submittedAgentId] ?? 0,
-                            verifyAfterSeq,
-                          ),
-                        }));
-                        await refreshSessions(undefined, true);
+                        const uncertainSeq = ++sessionsRequestSeqRef.current;
+                        sessionsStateAppliedSeqRef.current = uncertainSeq;
+                        const verifyAfterSeq = uncertainSeq + 1;
+                        setUnverifiedOpenAgents((current) => {
+                          const next = new Map(current);
+                          next.set(
+                            submittedAgentId,
+                            Math.max(
+                              current.get(submittedAgentId) ?? 0,
+                              verifyAfterSeq,
+                            ),
+                          );
+                          return next;
+                        });
+                        void refreshSessions(undefined, true);
                       }
                       throw openError;
                     }
