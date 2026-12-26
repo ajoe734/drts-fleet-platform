@@ -41,13 +41,26 @@ def compile_fixture(name, filename, extra=()):
 
 provider = compile_fixture("provider", "native-provider-fixture.c", [modules / "sha256.c"])
 normal = None
-for mode in ("normal", "contention", "peer-first", "early-stasis", "third-leg",
-             "later-stasis", "async-goto", "timeout", "continued-stasis", "late-real-hangup"):
+PUBLISH_MODES = (
+    "normal", "contention", "late-real-hangup",
+    "end-at-sample-end", "end-plus-1ms", "end-plus-5ms",
+    "end-plus-10ms", "end-plus-19ms", "end-plus-20ms",
+    "hangup-write-fail-dev", "hangup-write-fail-explicit",
+    "write-after-depart",
+)
+REJECT_MODES = (
+    "peer-first", "early-stasis", "third-leg",
+    "later-stasis", "async-goto", "timeout", "continued-stasis",
+    "end-before-1us", "end-before-1ms", "hangup-zero-samples",
+    "live-write-fail", "async-goto-write-fail", "timeout-write-fail",
+    "wrong-leg-slot", "gap-mid-call", "seq-jump", "ts-jump",
+)
+for mode in (*PUBLISH_MODES, *REJECT_MODES):
     destination = output / mode
     destination.mkdir()  # fresh output only; never reuse published PCM
     run([provider, destination, mode])
     final = destination / "00000000-0000-0000-0000-000000000001-final.raw"
-    if mode in ("normal", "contention", "late-real-hangup"):
+    if mode in PUBLISH_MODES:
         cursor = json.loads(final.read_bytes())
         pcm = (destination / "00000000-0000-0000-0000-000000000001.raw").read_bytes()
         expected = b"".join(struct.pack("<hh", 1000 * slot + i, -(1000 * slot + i))

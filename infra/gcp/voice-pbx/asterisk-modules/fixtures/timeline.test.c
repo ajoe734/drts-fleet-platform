@@ -36,8 +36,21 @@ int main(void)
 	assert(!drts_capture_accept_window(&t, &next, 1,160));
 	assert(!drts_capture_terminal_cutoff(&t, 160, &event, &cutoff)); /* Incomplete spool. */
 	assert(drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff==320);
-	event.tv_usec=19999;
-	assert(!drts_capture_terminal_cutoff(&t, 320, &event, &cutoff)); /* Proof extends beyond end. */
+	/* Actual sample end for first_utc=1700000000.980000 + 320 samples (40 ms) is 1700000001.020000. */
+	const long ok_usec[] = { 20000, 20001, 21000, 25000, 30000, 39000, 40000 };
+	for (unsigned i = 0; i < sizeof(ok_usec) / sizeof(ok_usec[0]); ++i) {
+		event.tv_sec = 1700000001;
+		event.tv_usec = ok_usec[i];
+		cutoff = 0;
+		assert(drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff == 320);
+	}
+	const long bad_usec[] = { 19999, 19000, 0 };
+	for (unsigned i = 0; i < sizeof(bad_usec) / sizeof(bad_usec[0]); ++i) {
+		event.tv_sec = 1700000001;
+		event.tv_usec = bad_usec[i];
+		assert(!drts_capture_terminal_cutoff(&t, 320, &event, &cutoff)); /* Proof extends beyond end. */
+	}
+	assert(!drts_capture_terminal_cutoff(&t, 0, &event, &cutoff)); /* Zero committed samples. */
 
 	t = (struct drts_capture_timeline) {0};
 	drts_capture_note_gap(&t, &early);

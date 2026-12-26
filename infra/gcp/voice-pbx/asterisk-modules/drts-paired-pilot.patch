@@ -13,11 +13,10 @@
   * \retval NULL if no samples are present
   */
 -static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples)
--{
++static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples, int *samples_read)
+ {
 -	if ((ast_slinfactory_available(&sc->factory) >= num_samples) &&
 -		ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples)) {
-+static int16_t *softmix_process_read_audio(struct softmix_channel *sc, unsigned int num_samples, int *samples_read)
-+{
 +	*samples_read = 0;
 +	if (ast_slinfactory_available(&sc->factory) >= num_samples) {
 +		*samples_read = ast_slinfactory_read(&sc->factory, sc->our_buf, num_samples);
@@ -156,11 +155,19 @@
  #ifdef BINAURAL_RENDERING
  				add_binaural_mixing(bridge, softmix_data, softmix_samples, &mixing_array, sc,
  						ast_channel_name(bridge_channel->chan));
-@@ -1889,9 +1967,14 @@
+@@ -1889,9 +1967,22 @@
  		binaural_mixing(bridge, softmix_data, &mixing_array, bin_buf, ann_buf);
  #endif
  
 +		if (paired_window_ready && paired_contributor_count != ARRAY_LEN(paired_contributors)) {
++			if (paired_two_party_window) {
++				struct ast_bridge_channel *paired_leg;
++				AST_LIST_TRAVERSE(&bridge->channels, paired_leg, entry) {
++					if (ast_drts_paired_terminal_hangup(paired_leg->chan)) {
++						ast_drts_paired_recording_leg_departed(bridge->uniqueid, paired_leg->chan);
++					}
++				}
++			}
 +			ast_drts_paired_recording_written_slot(bridge->uniqueid, NULL, NULL, &paired_window, NULL, NULL, 0, 0);
 +		}
 +
@@ -171,7 +178,7 @@
  
  			if (!sc || bridge_channel->suspended) {
  				/* This channel failed to join successfully or is suspended. */
-@@ -1920,10 +2003,19 @@
+@@ -1920,10 +2011,19 @@
  					ast_channel_rawwriteformat(bridge_channel->chan), sc,
  					softmix_data->default_sample_size);
  
@@ -192,7 +199,7 @@
  
  			if (remb_update) {
  				remb_send_report(bridge_channel, softmix_data, sc);
-@@ -1947,20 +2039,36 @@
+@@ -1947,20 +2047,36 @@
  		/* cleanup any translation frame data from the previous mixing iteration. */
  		softmix_translate_helper_cleanup(&trans_helper);
  		/* Wait for the timing source to tell us to wake up and get things done */
@@ -232,7 +239,7 @@
  			update_all_rates = 1; /* if the interval changes, the rates must be adjusted as well just to be notified new interval.*/
  		}
  	}
-@@ -1968,6 +2076,7 @@
+@@ -1968,6 +2084,7 @@
  	res = 0;
  
  softmix_cleanup:
@@ -280,7 +287,7 @@
 +#endif
 --- /dev/null
 +++ b/include/asterisk/drts_paired_clock.h
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,165 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_CLOCK_H
 +#define _ASTERISK_DRTS_PAIRED_CLOCK_H
 +
@@ -314,20 +321,23 @@
 +	uint64_t expirations;
 +};
 +
-+/* Anchor the epoch to the precise absolute deadline armed on the kernel
-+ * timer. A wakeup delayed by the mixer does not move that deadline. */
++/* Anchor utc_epoch to the start of window 0; the kernel timer fires at the
++ * end of each 20 ms window (utc_epoch + (sample_window + 1) * 20 ms), so
++ * every completed window's end is already in the past when delivered. */
 +static inline int drts_paired_clock_open(struct drts_paired_clock *clock)
 +{
 +#if defined(HAVE_TIMERFD) && defined(TFD_TIMER_CANCEL_ON_SET)
 +	const long period_ns = DRTS_PAIRED_INTERVAL_MS * 1000000L;
 +	struct itimerspec timer_spec = { 0 };
-+	struct timespec next;
++	struct timespec epoch, next;
 +	int fd;
 +
-+	if (clock_gettime(CLOCK_REALTIME, &next)) {
++	if (clock_gettime(CLOCK_REALTIME, &epoch)) {
 +		return -1;
 +	}
-+	next.tv_nsec = (next.tv_nsec / period_ns + 1) * period_ns;
++	epoch.tv_nsec = (epoch.tv_nsec / period_ns) * period_ns;
++	next = epoch;
++	next.tv_nsec += period_ns;
 +	if (next.tv_nsec == 1000000000L) {
 +		next.tv_sec++;
 +		next.tv_nsec = 0;
@@ -348,7 +358,7 @@
 +
 +	*clock = (struct drts_paired_clock) {
 +		.fd = fd,
-+		.utc_epoch = { .tv_sec = next.tv_sec, .tv_usec = next.tv_nsec / 1000 },
++		.utc_epoch = { .tv_sec = epoch.tv_sec, .tv_usec = epoch.tv_nsec / 1000 },
 +	};
 +	return 0;
 +#else
@@ -445,7 +455,7 @@
 +#endif
 --- /dev/null
 +++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,107 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
 +#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
@@ -535,6 +545,23 @@
 +}
 +#endif
 +
++/* Asterisk also leaves a bridge or Stasis on live app/dialplan moves.
++ * ASYNCGOTO, an unbridge, or TIMEOUT alone do not terminate the channel. */
++static inline int ast_drts_paired_terminal_hangup(struct ast_channel *channel)
++{
++	const int required = AST_SOFTHANGUP_DEV | AST_SOFTHANGUP_EXPLICIT |
++		AST_SOFTHANGUP_SHUTDOWN | AST_SOFTHANGUP_APPUNLOAD | AST_SOFTHANGUP_HANGUP_EXEC;
++	int flags;
++
++	if (!channel) {
++		return 0;
++	}
++	ast_channel_lock(channel);
++	flags = ast_channel_softhangup_internal_flag(channel);
++	ast_channel_unlock(channel);
++	return (flags & required) != 0;
++}
++
 +#endif
 --- a/include/asterisk/frame.h
 +++ b/include/asterisk/frame.h
@@ -558,7 +585,7 @@
  
  #include <signal.h>
  
-@@ -2363,6 +2365,57 @@
+@@ -2363,6 +2365,61 @@
  	}
  }
  
@@ -604,6 +631,10 @@
 +	previous = ast_drts_carrier_write_swap(&proof);
 +	result = ast_write_stream(channel, stream_num, &voice);
 +	ast_drts_carrier_write_swap(previous);
++	if (result < 0 && proof.observations == 0 && ast_drts_paired_terminal_hangup(channel)) {
++		ast_drts_paired_recording_leg_departed(payload->bridge_id, channel);
++		return;
++	}
 +	if (result < 0 || proof.observations != 1 || !proof.matched) {
 +		ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
 +			&payload->window, NULL, NULL, 0, 0);
@@ -616,7 +647,7 @@
  /*!
   * \internal
   * \brief Handle bridge channel write frame to channel.
-@@ -2467,7 +2520,11 @@
+@@ -2467,7 +2524,11 @@
  
  		/* Write the frame to the channel. */
  		bridge_channel->activity = BRIDGE_CHANNEL_THREAD_SIMPLE;
@@ -641,12 +672,10 @@
  #include "asterisk/max_forwards.h"
  #include "asterisk/stream.h"
  #include "asterisk/message.h"
-@@ -5165,6 +5168,50 @@
- int ast_write(struct ast_channel *chan, struct ast_frame *fr)
- {
+@@ -5167,6 +5170,50 @@
  	return ast_write_stream(chan, -1, fr);
-+}
-+
+ }
+ 
 +static __thread struct drts_carrier_write *drts_carrier_write_probe;
 +
 +struct drts_carrier_write *ast_drts_carrier_write_swap(struct drts_carrier_write *write)
@@ -689,9 +718,11 @@
 +	}
 +
 +	return 1;
- }
- 
++}
++
  int ast_write_stream(struct ast_channel *chan, int stream_num, struct ast_frame *fr)
+ {
+ 	struct ast_stream *stream = NULL, *default_stream = NULL;
 --- a/res/res_rtp_asterisk.c
 +++ b/res/res_rtp_asterisk.c
 @@ -35,6 +35,7 @@

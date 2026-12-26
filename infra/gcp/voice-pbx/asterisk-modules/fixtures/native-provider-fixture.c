@@ -188,35 +188,38 @@ int main(int argc,char **argv){
     assert(ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,peer.id));
     char live[1024], path[PATH_MAX];
     int16_t in[160],out[160];
-    for (unsigned slot=1;slot<=2;slot++){
-        struct drts_paired_clock_window w=window(slot);
-        for (unsigned i=0;i<160;i++){
-            in[i]=1000*slot+i;
-            out[i]=-in[i];
-        }
+    bool zero_mode = !strcmp(mode, "hangup-zero-samples");
+    if (!zero_mode) {
+        for (unsigned slot=1;slot<=2;slot++){
+            struct drts_paired_clock_window w=window(slot);
+            for (unsigned i=0;i<160;i++){
+                in[i]=1000*slot+i;
+                out[i]=-in[i];
+            }
 
-        if (slot == 2 && !strcmp(mode, "contention")) {
-            struct next_slot next = { .lock = &allocated->slot_lock,
-                .bridge = bridge.uniqueid, .carrier = chan.id, .peer = peer.id,
-                .window = &w, .inbound = in, .outbound = out };
-            pthread_t producer;
-            assert(!pthread_barrier_init(&next.attempted, NULL, 2));
-            assert(!pthread_mutex_lock(next.lock));
-            assert(!allocated->pending && !atomic_load(&allocated->failed));
-            assert(!pthread_create(&producer, NULL, send_contended_slot, &next));
-            pthread_barrier_wait(&next.attempted);
-            assert(!pthread_mutex_unlock(next.lock));
-            assert(!pthread_join(producer, NULL));
-            assert(!pthread_barrier_destroy(&next.attempted));
-            assert(!atomic_load(&allocated->failed));
-        } else {
-            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w,in,out,40+slot,160*slot);
-        }
-        wait_for_committed(&chan,live,sizeof(live),160*slot);
-        if (slot==1){
-            snprintf(path,sizeof(path),"%s/live.json",argv[1]);
-            FILE *f=fopen(path,"wx");
-            assert(f && fputs(live,f)!=EOF && !fclose(f));
+            if (slot == 2 && !strcmp(mode, "contention")) {
+                struct next_slot next = { .lock = &allocated->slot_lock,
+                    .bridge = bridge.uniqueid, .carrier = chan.id, .peer = peer.id,
+                    .window = &w, .inbound = in, .outbound = out };
+                pthread_t producer;
+                assert(!pthread_barrier_init(&next.attempted, NULL, 2));
+                assert(!pthread_mutex_lock(next.lock));
+                assert(!allocated->pending && !atomic_load(&allocated->failed));
+                assert(!pthread_create(&producer, NULL, send_contended_slot, &next));
+                pthread_barrier_wait(&next.attempted);
+                assert(!pthread_mutex_unlock(next.lock));
+                assert(!pthread_join(producer, NULL));
+                assert(!pthread_barrier_destroy(&next.attempted));
+                assert(!atomic_load(&allocated->failed));
+            } else {
+                ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w,in,out,40+slot,160*slot);
+            }
+            wait_for_committed(&chan,live,sizeof(live),160*slot);
+            if (slot==1){
+                snprintf(path,sizeof(path),"%s/live.json",argv[1]);
+                FILE *f=fopen(path,"wx");
+                assert(f && fputs(live,f)!=EOF && !fclose(f));
+            }
         }
     }
     if (!strcmp(mode,"third-leg")) {
@@ -226,20 +229,95 @@ int main(int argc,char **argv){
         struct drts_paired_clock_window lost = window(3);
         ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&lost,NULL,NULL,0,0);
     }
+    if (!strcmp(mode,"gap-mid-call")) {
+        struct drts_paired_clock_window skipped = window(4);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&skipped,in,out,43,640);
+    }
+    if (!strcmp(mode,"seq-jump")) {
+        struct drts_paired_clock_window nextw = window(3);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&nextw,in,out,99,480);
+    }
+    if (!strcmp(mode,"ts-jump")) {
+        struct drts_paired_clock_window nextw = window(3);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&nextw,in,out,43,999);
+    }
+    if (!strcmp(mode,"wrong-leg-slot")) {
+        struct drts_paired_clock_window nextw = window(3);
+        /* Wrong peer on the same bridge must be ignored (and if carrier later leaves after gap it fails). */
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,"other-peer",&nextw,in,out,43,480);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&nextw,NULL,NULL,0,0);
+    }
+    /* Sample end for slots 1..2 (first_utc=1700000000.980000 + 320 samples / 8 = 40 ms) is 1700000001.020000. */
     struct timeval ended={1700000001,25000};
+    if (!strcmp(mode,"end-at-sample-end")) ended=(struct timeval){1700000001,20000};
+    if (!strcmp(mode,"end-plus-1ms")) ended=(struct timeval){1700000001,21000};
+    if (!strcmp(mode,"end-plus-5ms")) ended=(struct timeval){1700000001,25000};
+    if (!strcmp(mode,"end-plus-10ms")) ended=(struct timeval){1700000001,30000};
+    if (!strcmp(mode,"end-plus-19ms")) ended=(struct timeval){1700000001,39000};
+    if (!strcmp(mode,"end-plus-20ms")) ended=(struct timeval){1700000001,40000};
+    if (!strcmp(mode,"end-before-1us")) ended=(struct timeval){1700000001,19999};
+    if (!strcmp(mode,"end-before-1ms")) ended=(struct timeval){1700000001,19000};
     chan.hangup_flags = AST_SOFTHANGUP_DEV;
     if (!strcmp(mode,"later-stasis")) chan.hangup_flags = 0;
     if (!strcmp(mode,"async-goto")) chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
     if (!strcmp(mode,"timeout")) chan.hangup_flags = AST_SOFTHANGUP_TIMEOUT;
+    if (!strcmp(mode,"live-write-fail")) {
+        chan.hangup_flags = 0;
+        struct drts_paired_clock_window w3 = window(3);
+        if (!terminal_hangup(&chan)) {
+            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
+        }
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+    }
+    if (!strcmp(mode,"async-goto-write-fail")) {
+        chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
+        struct drts_paired_clock_window w3 = window(3);
+        if (!terminal_hangup(&chan)) {
+            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
+        }
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+    }
+    if (!strcmp(mode,"timeout-write-fail")) {
+        chan.hangup_flags = AST_SOFTHANGUP_TIMEOUT;
+        struct drts_paired_clock_window w3 = window(3);
+        if (!terminal_hangup(&chan)) {
+            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
+        }
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+    }
+    if (!strcmp(mode,"hangup-write-fail-dev") || !strcmp(mode,"hangup-write-fail-explicit")) {
+        chan.hangup_flags = !strcmp(mode,"hangup-write-fail-explicit")
+            ? AST_SOFTHANGUP_EXPLICIT : AST_SOFTHANGUP_DEV;
+        struct drts_paired_clock_window w3 = window(3);
+        /* Match bridge_channel_write_paired_voice: result < 0, observations == 0, terminal hangup -> leg_departed. */
+        if (terminal_hangup(&chan)) {
+            ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
+        } else {
+            ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,NULL,NULL,0,0);
+        }
+        /* Subsequent empty softmix tick before softmix_bridge_leave must be ignored. */
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&w3,NULL,NULL,0,0);
+    }
     if (!strcmp(mode,"peer-first")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&peer);
     if (strcmp(mode,"early-stasis")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
+    if (!strcmp(mode,"write-after-depart")) {
+        struct drts_paired_clock_window w3 = window(3);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,chan.id,peer.id,&w3,in,out,43,480);
+        ast_drts_paired_recording_written_slot(bridge.uniqueid,NULL,NULL,&w3,NULL,NULL,0,0);
+    }
     if (!strcmp(mode,"continued-stasis")) chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
     if (!strcmp(mode,"later-stasis")) chan.hangup_flags = AST_SOFTHANGUP_DEV;
     if (!strcmp(mode,"later-stasis") || !strcmp(mode,"late-real-hangup")) ended.tv_sec += 10;
     ast_drts_paired_recording_stasis_end(&chan,&ended);
     assert(!pthread_join(writer,NULL));
     assert(!registry.entry);
-    assert(allocated->published==(!strcmp(mode,"normal") || !strcmp(mode,"late-real-hangup") || !strcmp(mode,"contention")));
+    bool expect_publish = !strcmp(mode,"normal") || !strcmp(mode,"late-real-hangup") ||
+        !strcmp(mode,"contention") || !strcmp(mode,"end-at-sample-end") ||
+        !strcmp(mode,"end-plus-1ms") || !strcmp(mode,"end-plus-5ms") ||
+        !strcmp(mode,"end-plus-10ms") || !strcmp(mode,"end-plus-19ms") ||
+        !strcmp(mode,"end-plus-20ms") || !strcmp(mode,"hangup-write-fail-dev") ||
+        !strcmp(mode,"hangup-write-fail-explicit") || !strcmp(mode,"write-after-depart");
+    assert(allocated->published==expect_publish);
     capture_destroy(allocated);
     free(allocated);
 }
