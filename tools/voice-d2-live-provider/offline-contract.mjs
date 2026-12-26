@@ -146,13 +146,14 @@ const BINDING_FIELDS_BY_EVENT_TYPE = new Map([
 ]);
 const HEX_DIGEST_RE = /^[a-f0-9]{64}$/;
 
-// voiceOperationReceiptViewSchema.state (packages/contracts). Its other values
-// (accepted, pending, unknown) say the operation has no final result yet.
-const TERMINAL_OPERATION_STATUSES = new Set([
-  "succeeded",
-  "rejected",
-  "failed",
+// voiceOperationReceiptViewSchema.state (packages/contracts), split by whether
+// the operation still has a result to come.
+export const OPEN_OPERATION_STATUSES = new Set([
+  "accepted",
+  "pending",
+  "unknown",
 ]);
+const FINAL_OPERATION_STATUSES = new Set(["succeeded", "rejected", "failed"]);
 
 function isToolAnswer(observation) {
   return (
@@ -162,26 +163,37 @@ function isToolAnswer(observation) {
   );
 }
 
-/** The only answer in which apps/api leaves a confirmed operation open. */
-export function isPendingOperationAnswer(observation) {
+/**
+ * Whether an answer states that this operation has its final result. Only the
+ * operation's own state says so, never the answer's outcome: apps/api reports a
+ * failed operation in "ok", "rejected" and "pending" answers alike, and reports
+ * an open one as "ok" too. The answer may be about the other operation of the
+ * same rebooking.
+ */
+export function statesFinalResult(observation, operationRefSha256) {
   return (
     isToolAnswer(observation) &&
-    observation.tool_name === "respond_to_confirmation" &&
-    observation.outcome === "pending"
+    HEX_DIGEST_RE.test(operationRefSha256) &&
+    [observation, ...(observation.related_operations ?? [])].some(
+      (stated) =>
+        stated.operation_ref_sha256 === operationRefSha256 &&
+        FINAL_OPERATION_STATUSES.has(stated.operation_status),
+    )
   );
 }
 
 /**
- * get_operation_status answers outcome "ok" with the operation's reference
- * whatever state it is in, so only the state itself makes a receipt final.
+ * The answer that leaves a confirmed operation open. Outcome "pending" is not
+ * enough: when the confirmation was stored but its COMMIT reply was lost,
+ * apps/api answers "pending" together with the state of the stored receipt,
+ * which can already be final (voice-domain-tool-ports.ts, uncertainFailure).
  */
-export function isTerminalReceiptAnswer(observation) {
+export function isPendingOperationAnswer(observation) {
   return (
     isToolAnswer(observation) &&
-    observation.outcome === "ok" &&
-    !observation.error_code &&
-    observation.has_receipt === true &&
-    TERMINAL_OPERATION_STATUSES.has(observation.operation_status)
+    observation.tool_name === "respond_to_confirmation" &&
+    observation.outcome === "pending" &&
+    !statesFinalResult(observation, observation.operation_ref_sha256)
   );
 }
 

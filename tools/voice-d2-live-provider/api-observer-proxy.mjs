@@ -73,6 +73,17 @@ const OPERATION_STATUS_FIELDS = new Map([
   ["get_operation_status", "status"],
   ["respond_to_confirmation", "receipt_status"],
 ]);
+// A rebooking is two operations, and those two tools' answers also state the
+// one they are not about: the replacement with its receipt's state, and the
+// original booking as cancelled only once the cancellation has succeeded
+// (apps/api voice-rebook-followup.ts).
+const RELATED_OPERATION_STATUS = new Map([
+  ["replacement_operation_ref", (data) => data.replacement_status],
+  [
+    "cancellation_operation_ref",
+    (data) => (data.original_status === "cancelled" ? "succeeded" : undefined),
+  ],
+]);
 
 /**
  * State of the operation a tool answer names; undefined unless the tool has a
@@ -94,6 +105,18 @@ function readOperationStatus(reqMeta, data, answeredOperationHash) {
   }
   const status = data[field];
   return ALLOWED_OPERATION_STATUSES.has(status) ? status : undefined;
+}
+
+/** The states an answer gives of the operations it names by their own field. */
+function readRelatedOperations(reqMeta, data) {
+  if (!OPERATION_STATUS_FIELDS.has(reqMeta.tool_name)) return [];
+  return [...RELATED_OPERATION_STATUS].flatMap(([refField, readStatus]) => {
+    const operationHash = hashIfNonEmpty(data[refField]);
+    const status = readStatus(data);
+    return operationHash && ALLOWED_OPERATION_STATUSES.has(status)
+      ? [{ operation_ref_sha256: operationHash, operation_status: status }]
+      : [];
+  });
 }
 
 function hashIfNonEmpty(value) {
@@ -338,6 +361,7 @@ export function projectToolExecutionObservation({
   let responseOperationRefHash;
   let decisionStatus;
   let operationStatus;
+  let relatedOperations = [];
   try {
     const resJson = JSON.parse(responseBodyText);
     const payload =
@@ -393,6 +417,7 @@ export function projectToolExecutionObservation({
         nestedData,
         responseOperationRefHash,
       );
+      relatedOperations = readRelatedOperations(reqMeta, nestedData);
     }
     const receiptId =
       payload?.receipt?.receiptId ??
@@ -447,6 +472,9 @@ export function projectToolExecutionObservation({
       : {}),
     ...(decisionStatus ? { decision_status: decisionStatus } : {}),
     ...(operationStatus ? { operation_status: operationStatus } : {}),
+    ...(relatedOperations.length > 0
+      ? { related_operations: relatedOperations }
+      : {}),
     ...(operation ? { operation } : {}),
     status_code: statusCode,
     elapsed_ms: Math.max(0, Math.round(elapsedMs)),

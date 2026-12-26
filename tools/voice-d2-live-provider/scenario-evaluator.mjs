@@ -3,8 +3,9 @@ import { PREPARED_CASE_IDS } from "./prepared-case-requirements.mjs";
 import { evaluatePreparedCase } from "./prepared-case-caller.mjs";
 import {
   D2_CASE_IDS,
+  OPEN_OPERATION_STATUSES,
   isPendingOperationAnswer,
-  isTerminalReceiptAnswer,
+  statesFinalResult,
 } from "./offline-contract.mjs";
 import { MEDIA_ATTACH_STAGES } from "./live-observation-bridge.mjs";
 import { isSafeErrorCode } from "./api-observer-proxy.mjs";
@@ -1768,7 +1769,7 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
   const answers = apiObservations.filter(
     (obs) => obs.case_id === caseId && obs.kind === "tool_execution",
   );
-  // One provider call has one answer. The event must repeat that answer's ids.
+  // One provider call has one answer, given in the session the event names.
   const answerBehind = (event) => {
     const answer = only(
       answers.filter(
@@ -1777,10 +1778,7 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
           obs.call_id_sha256 === event?.correlation_sha256,
       ),
     );
-    return sameDigest(event, answer, "session_sha256") &&
-      sameDigest(event, answer, "operation_ref_sha256")
-      ? answer
-      : undefined;
+    return sameDigest(event, answer, "session_sha256") ? answer : undefined;
   };
 
   const accepted = theOnlyEvent("operation_accepted");
@@ -1789,7 +1787,10 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
   const terminal = theOnlyEvent("terminal_receipt_observed");
 
   const pendingAnswer = answerBehind(accepted);
-  const acceptedOk = isPendingOperationAnswer(pendingAnswer);
+  const acceptedOk =
+    isPendingOperationAnswer(pendingAnswer) &&
+    OPEN_OPERATION_STATUSES.has(pendingAnswer.operation_status) &&
+    sameDigest(accepted, pendingAnswer, "operation_ref_sha256");
 
   // The interrupted leg is one this case opened before the operation.
   const interruptedOk =
@@ -1809,20 +1810,20 @@ function evaluateLateTerminalReceipt(caseId, caseEvents, apiObservations) {
     sameDigest(fenced, interrupted, "session_sha256") &&
     sameDigest(fenced, interrupted, "correlation_sha256");
 
-  // A receipt that was already there before is not late, and reading it again
-  // afterwards does not make it late.
+  // A result that any earlier answer already stated is not late, and reading
+  // it again afterwards does not make it late.
   const terminalAnswer = answerBehind(terminal);
-  const firstReceipt = answers.find(
+  const firstFinalAnswer = answers.find(
     (obs) =>
-      isTerminalReceiptAnswer(obs) &&
       sameDigest(obs, accepted, "session_sha256") &&
-      sameDigest(obs, accepted, "operation_ref_sha256"),
+      statesFinalResult(obs, accepted.operation_ref_sha256),
   );
   const terminalOk =
     fencedOk &&
     follows(terminal, fenced) &&
-    terminalAnswer !== undefined &&
-    terminalAnswer === firstReceipt &&
+    sameDigest(terminal, accepted, "operation_ref_sha256") &&
+    terminalAnswer?.has_receipt === true &&
+    terminalAnswer === firstFinalAnswer &&
     answers.indexOf(terminalAnswer) > answers.indexOf(pendingAnswer);
 
   const missing = [

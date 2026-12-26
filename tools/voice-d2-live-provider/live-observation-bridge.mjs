@@ -1,6 +1,6 @@
 import {
   isPendingOperationAnswer,
-  isTerminalReceiptAnswer,
+  statesFinalResult,
   validateEvidenceEvent,
 } from "./offline-contract.mjs";
 import { hashOpaqueId } from "./budget-and-privacy.mjs";
@@ -263,9 +263,10 @@ function isConfirmedCommit(obs, preparedOperations) {
  * - For VA-R05, records each of `operation_accepted`, `caller_interrupted`,
  *   `output_fenced` (real `FLUSH_MEDIA`) and `terminal_receipt_observed` once,
  *   when it happens and with the ids it really carried. The receipt is the
- *   first final one of the accepted operation, even when it is too early to
- *   count: scenario-evaluator.mjs judges the order, and skipping an early
- *   receipt here would let a later repeat of it pass as the late one.
+ *   first answer that states the accepted operation's final result, whatever
+ *   that answer's outcome and even when it is too early to count:
+ *   scenario-evaluator.mjs judges the order, and skipping an early one here
+ *   would let a later repeat of it pass as the late one.
  */
 export function createLiveObservationBridge({
   startedAtMs = Date.now(),
@@ -342,7 +343,7 @@ export function createLiveObservationBridge({
     };
   }
 
-  function recordOperationEvent(eventType, obs) {
+  function recordOperationEvent(eventType, obs, operationRefHash) {
     recordEvent({
       case_id: obs.case_id,
       event_type: eventType,
@@ -352,8 +353,8 @@ export function createLiveObservationBridge({
       ...(isHexDigest(obs.session_sha256)
         ? { session_sha256: obs.session_sha256 }
         : {}),
-      ...(isHexDigest(obs.operation_ref_sha256)
-        ? { operation_ref_sha256: obs.operation_ref_sha256 }
+      ...(isHexDigest(operationRefHash)
+        ? { operation_ref_sha256: operationRefHash }
         : {}),
     });
   }
@@ -712,18 +713,24 @@ export function createLiveObservationBridge({
             if (!accepted) {
               if (isPendingOperationAnswer(taggedObs)) {
                 state.acceptedOperation = taggedObs;
-                recordOperationEvent("operation_accepted", taggedObs);
+                recordOperationEvent(
+                  "operation_accepted",
+                  taggedObs,
+                  taggedObs.operation_ref_sha256,
+                );
               }
             } else if (
               !state.terminalReceiptEmitted &&
-              isTerminalReceiptAnswer(taggedObs) &&
               isHexDigest(taggedObs.session_sha256) &&
-              isHexDigest(taggedObs.operation_ref_sha256) &&
               taggedObs.session_sha256 === accepted.session_sha256 &&
-              taggedObs.operation_ref_sha256 === accepted.operation_ref_sha256
+              statesFinalResult(taggedObs, accepted.operation_ref_sha256)
             ) {
               state.terminalReceiptEmitted = true;
-              recordOperationEvent("terminal_receipt_observed", taggedObs);
+              recordOperationEvent(
+                "terminal_receipt_observed",
+                taggedObs,
+                accepted.operation_ref_sha256,
+              );
             }
           }
         }

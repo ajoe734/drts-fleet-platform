@@ -12,7 +12,10 @@ import {
 } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { createLiveObservationBridge } from "../../../tools/voice-d2-live-provider/live-observation-bridge.mjs";
-import { validateEvidenceEvent } from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
+import {
+  statesFinalResult,
+  validateEvidenceEvent,
+} from "../../../tools/voice-d2-live-provider/offline-contract.mjs";
 import { evaluateAllCases } from "../../../tools/voice-d2-live-provider/scenario-evaluator.mjs";
 
 const CASE_ID = "VA-R05";
@@ -162,6 +165,20 @@ test("one bound chain in order passes, also within a single millisecond", () => 
     const result = verdictOf((run) => (run.api[1].operation_status = state));
     assert.equal(result.status, "pass", state);
   }
+  // The operation's state makes the receipt final, whatever else is answered.
+  const refused = verdictOf((run) =>
+    Object.assign(run.api[1], {
+      tool_name: "respond_to_confirmation",
+      outcome: "rejected",
+      error_code: "IDENTITY_REQUIRED",
+      operation_status: "failed",
+    }),
+  );
+  assert.equal(refused.status, "pass");
+  for (const state of ["accepted", "pending", "unknown"]) {
+    const result = verdictOf((run) => (run.api[0].operation_status = state));
+    assert.equal(result.status, "pass", `left open as ${state}`);
+  }
 });
 
 test("every other order of the four events fails, also within a single millisecond", () => {
@@ -230,13 +247,27 @@ const BROKEN_CHAINS = {
   "a receipt event relabelled from another session's answer": (run) =>
     (run.api[1].session_sha256 = otherSession),
 
+  "a pending event relabelled from another operation's answer": (run) =>
+    (run.api[0].operation_ref_sha256 = otherOperation),
+  "a pending event relabelled from another session's answer": (run) =>
+    (run.api[0].session_sha256 = otherSession),
+
   "a pending event with no API answer": (run) => run.api.shift(),
   "a receipt event with no API answer": (run) => run.api.pop(),
   "an API answer of another case": (run) => (run.api[0].case_id = "VA-R06"),
   "a first answer that was never pending": (run) => (run.api[0].outcome = "ok"),
   "a pending answer the API refused": (run) => (run.api[0].status_code = 503),
+  "a receipt answer the API refused": (run) => (run.api[1].status_code = 503),
   "a pending answer from another tool": (run) =>
     (run.api[0].tool_name = "prepare_booking"),
+  "a pending answer that does not say the operation is open": (run) =>
+    delete run.api[0].operation_status,
+  "a pending answer that also states the final result by another field": (
+    run,
+  ) =>
+    (run.api[0].related_operations = [
+      { operation_ref_sha256: operation, operation_status: "failed" },
+    ]),
   "an operation that is still unknown": (run) =>
     (run.api[1].operation_status = "unknown"),
   "an operation that is still pending": (run) =>
@@ -251,6 +282,8 @@ const BROKEN_CHAINS = {
       ...run.api[1],
       call_id_sha256: hashOpaqueId("earlier-status-call"),
     }),
+  "a final answer that has no receipt": (run) =>
+    (run.api[1].has_receipt = false),
   "a receipt answered before the operation was pending": (run) =>
     run.api.reverse(),
   "the receipt's call answered twice": (run) => run.api.push({ ...run.api[1] }),
@@ -269,6 +302,40 @@ const BROKEN_CHAINS = {
     }
   },
 };
+for (const state of ["succeeded", "rejected", "failed"]) {
+  BROKEN_CHAINS[`a pending answer whose operation has already ${state}`] = (
+    run,
+  ) => (run.api[0].operation_status = state);
+  // An answer before the late receipt that already states the same result.
+  for (const [name, earlier] of Object.entries({
+    "a rejected confirmation": {
+      outcome: "rejected",
+      error_code: "IDENTITY_REQUIRED",
+      operation_status: state,
+    },
+    "a second pending answer": {
+      outcome: "pending",
+      error_code: "OPERATION_PENDING",
+      operation_status: state,
+    },
+    "an answer about the cancellation": {
+      tool_name: "get_operation_status",
+      operation_ref_sha256: otherOperation,
+      operation_status: "succeeded",
+      related_operations: [
+        { operation_ref_sha256: operation, operation_status: state },
+      ],
+    },
+  })) {
+    BROKEN_CHAINS[`the result ${state} already stated by ${name}`] = (run) =>
+      run.api.splice(1, 0, {
+        ...run.api[1],
+        tool_name: "respond_to_confirmation",
+        call_id_sha256: hashOpaqueId("earlier-call"),
+        ...earlier,
+      });
+  }
+}
 for (const type of LINKS) {
   BROKEN_CHAINS[`${type} replayed`] = (run) =>
     run.events.push({ ...eventOf(run, type), elapsed_ms: 900 });
@@ -298,6 +365,12 @@ test("an operation bound by nothing at all fails although both sides agree", () 
     }
   });
   assert.equal(result.status, "fail");
+
+  // The same rule in the bridge: no operation named, no result stated.
+  const [, answer] = chain().api;
+  assert.equal(statesFinalResult(answer, operation), true);
+  delete answer.operation_ref_sha256;
+  assert.equal(statesFinalResult(answer, undefined), false);
 });
 
 test("a missing link fails, and without a pending operation the case has not run", () => {
@@ -479,6 +552,55 @@ test("the API observer never files another operation's state under the one asked
   assert.equal("operation_status" in unnamed, false);
 });
 
+test("the API observer reads what an answer states of a rebooking's other operation", () => {
+  const cancellation = hashOpaqueId("cancel-operation");
+  const pair = {
+    operation_ref: "cancel-operation",
+    status: "succeeded",
+    original_status: "cancelled",
+    cancellation_operation_ref: "cancel-operation",
+    replacement_operation_ref: "operation",
+    replacement_status: "failed",
+  };
+  const related = [
+    { operation_ref_sha256: operation, operation_status: "failed" },
+    { operation_ref_sha256: cancellation, operation_status: "succeeded" },
+  ];
+  for (const toolName of ["get_operation_status", "respond_to_confirmation"]) {
+    const observed = observeAnswer(toolName, {}, pair);
+    assert.deepEqual(observed.related_operations, related, toolName);
+    assert.equal(observed.operation_ref_sha256, cancellation);
+  }
+  for (const toolName of ["get_booking", "a_tool_nobody_listed"]) {
+    const observed = observeAnswer(toolName, {}, pair);
+    assert.equal("related_operations" in observed, false, toolName);
+  }
+
+  // A state that is not one, and an operation that is not named, are left out.
+  const privateText = "0912345678 台北市信義區";
+  for (const change of [
+    {
+      replacement_status: "awaiting_separate_confirmation",
+      original_status: "active",
+    },
+    { replacement_status: privateText, original_status: privateText },
+    { replacement_status: ["failed"], original_status: undefined },
+    { replacement_operation_ref: "", cancellation_operation_ref: 7 },
+  ]) {
+    const observed = observeAnswer(
+      "get_operation_status",
+      {},
+      { ...pair, ...change },
+    );
+    assert.equal(
+      "related_operations" in observed,
+      false,
+      JSON.stringify(change),
+    );
+    assert.equal(JSON.stringify(observed).includes(privateText), false);
+  }
+});
+
 /**
  * The run as production makes it: every API call goes through the API observer
  * proxy's own request handler into the bridge, call events through the bridge's
@@ -517,10 +639,13 @@ async function runThroughBridge(play) {
       statusCode = 201,
       candidateSha = CANDIDATE_SHA,
       callId = `call-${++calls}`,
+      errorCode,
     } = {},
   ) => {
     upstream = {
-      body: { data: { tool: toolName, outcome, data } },
+      body: {
+        data: { tool: toolName, outcome, data, error_code: errorCode },
+      },
       statusCode,
       candidateSha,
     };
@@ -538,14 +663,55 @@ async function runThroughBridge(play) {
     session_id: "session",
   });
   bridge.onMediaConnected({ caseId: CASE_ID, connectionId: "connection" });
+  // What apps/api adds to every answer about either operation of a rebooking.
+  const pair = (replacementStatus) => ({
+    original_status: "cancelled",
+    cancellation_operation_ref: "cancel-operation",
+    replacement_operation_ref: "operation",
+    replacement_status: replacementStatus,
+  });
+  const confirmation = (outcome, errorCode) => (receiptStatus, options) =>
+    answer(
+      "respond_to_confirmation",
+      { proposal_ref: "proposal", decision: "confirm" },
+      outcome,
+      {
+        operation_ref: "operation",
+        ...pair(receiptStatus),
+        receipt_status: receiptStatus,
+      },
+      { errorCode, ...options },
+    );
   const steps = {
-    pending: (upstreamOptions) =>
+    pending: (options) =>
+      confirmation("pending", "OPERATION_PENDING")("unknown", options),
+    // The confirmation was stored, but the API never got its COMMIT reply.
+    pendingWithStoredResult: confirmation("pending", "OPERATION_PENDING"),
+    // The caller, or the model, confirms once more.
+    rejectedConfirmation: confirmation("rejected", "IDENTITY_REQUIRED"),
+    replayedConfirmation: confirmation("ok"),
+    cancellationStatus: (replacementStatus) =>
+      answer(
+        "get_operation_status",
+        { operation_ref: "cancel-operation" },
+        "ok",
+        {
+          ...pair(replacementStatus),
+          operation_ref: "cancel-operation",
+          status: "succeeded",
+        },
+      ),
+    pendingCancellation: () =>
       answer(
         "respond_to_confirmation",
-        { proposal_ref: "proposal", decision: "confirm" },
+        { proposal_ref: "cancel-proposal", decision: "confirm" },
         "pending",
-        { operation_ref: "operation", receipt_status: "unknown" },
-        upstreamOptions,
+        {
+          operation_ref: "cancel-operation",
+          replacement_operation_ref: "operation",
+          receipt_status: "unknown",
+        },
+        { errorCode: "OPERATION_PENDING" },
       ),
     interrupt: (connectionId = "connection") =>
       bridge.onCallerBargeInSent({ caseId: CASE_ID, connectionId }),
@@ -556,29 +722,33 @@ async function runThroughBridge(play) {
       }),
     status: (
       status,
-      { ref = "operation", answeredRef = ref, ...upstreamOptions } = {},
+      {
+        ref = "operation",
+        answeredRef = ref,
+        replacementStatus,
+        ...upstreamOptions
+      } = {},
     ) =>
       answer(
         "get_operation_status",
         { operation_ref: ref },
         "ok",
-        { operation_ref: answeredRef, status, resource_ref: null },
+        {
+          ...(replacementStatus ? pair(replacementStatus) : {}),
+          operation_ref: answeredRef,
+          status,
+          resource_ref: null,
+        },
         upstreamOptions,
       ),
     otherTool: () =>
       answer("get_booking", { operation_ref: "operation" }, "ok", {
         operation_ref: "operation",
+        ...pair("succeeded"),
         status: "succeeded",
         receipt_status: "succeeded",
         undefined: "succeeded",
       }),
-    replayedConfirmation: (receipt_status) =>
-      answer(
-        "respond_to_confirmation",
-        { proposal_ref: "proposal", decision: "confirm" },
-        "ok",
-        { operation_ref: "operation", receipt_status, idempotent_replay: true },
-      ),
   };
   // `play` lists the steps; each one runs only after the one before it.
   const on = Object.fromEntries(
@@ -626,11 +796,43 @@ test("the bridge's own events pass for a late final receipt of the pending opera
       on.flush(),
       on.replayedConfirmation("succeeded"),
     ],
+    // The late result may come first in a refused confirmation, or in the
+    // answer about the cancellation, which the API asks to look up as well.
+    (on) => [
+      on.pending(),
+      on.interrupt(),
+      on.flush(),
+      on.rejectedConfirmation("failed"),
+      on.status("failed"),
+    ],
+    (on) => [
+      on.pending(),
+      on.cancellationStatus("unknown"),
+      on.interrupt(),
+      on.flush(),
+      on.cancellationStatus("failed"),
+      on.status("failed"),
+    ],
   ]) {
     assert.deepEqual(await runThroughBridge(play), {
       status: "pass",
       links: LINKS,
     });
+  }
+});
+
+test("a pending answer that already carries the final result is no pending operation", async () => {
+  for (const state of ["failed", "rejected", "succeeded"]) {
+    assert.deepEqual(
+      await runThroughBridge((on) => [
+        on.pendingWithStoredResult(state),
+        on.interrupt(),
+        on.flush(),
+        on.status(state),
+      ]),
+      { status: "not_run", links: [LINKS[1], LINKS[2]] },
+      state,
+    );
   }
 });
 
@@ -645,6 +847,61 @@ test("the bridge's own events fail for a receipt that is early, open or not the 
         on.interrupt(),
         on.flush(),
         on.status("succeeded"),
+      ],
+      [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "stated by a second confirmation before the interruption",
+      (on) => [
+        on.pending(),
+        on.rejectedConfirmation("failed"),
+        on.interrupt(),
+        on.flush(),
+        on.status("failed"),
+      ],
+      [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "stated by a second confirmation before the fence",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.rejectedConfirmation("failed"),
+        on.flush(),
+        on.status("failed"),
+      ],
+      [LINKS[0], LINKS[1], LINKS[3], LINKS[2]],
+    ],
+    [
+      "stated by a second pending answer before the interruption",
+      (on) => [
+        on.pending(),
+        on.pendingWithStoredResult("failed"),
+        on.interrupt(),
+        on.flush(),
+        on.status("failed"),
+      ],
+      [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "stated by the cancellation's answer before the interruption",
+      (on) => [
+        on.pending(),
+        on.cancellationStatus("failed"),
+        on.interrupt(),
+        on.flush(),
+        on.status("failed"),
+      ],
+      [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
+    ],
+    [
+      "a cancellation's, stated by the replacement's answer before the interruption",
+      (on) => [
+        on.pendingCancellation(),
+        on.status("drafting", { replacementStatus: "unknown" }),
+        on.interrupt(),
+        on.flush(),
+        on.cancellationStatus("unknown"),
       ],
       [LINKS[0], LINKS[3], LINKS[1], LINKS[2]],
     ],
