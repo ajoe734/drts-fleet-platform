@@ -125,6 +125,18 @@ static inline void drts_capture_note_gap(struct drts_capture_timeline *timeline,
 	}
 }
 
+/* A paired carrier window whose queueing or RTP write failed invalidates the
+ * capture even before the first window is committed, unlike a leading empty
+ * softmix tick. Once the carrier has actually left the bridge, trailing
+ * notifications are outside this capture. */
+static inline void drts_capture_note_write_failure(struct drts_capture_timeline *timeline)
+{
+	if (timeline->carrier_departed || timeline->invalid) {
+		return;
+	}
+	timeline->invalid = true;
+}
+
 /* Record that the carrier entered terminal hangup at or before `window`.
  * Earlier in-flight windows (first_sample < closing_sample) are still judged
  * on their real write outcome so neither a proven tail window is dropped nor

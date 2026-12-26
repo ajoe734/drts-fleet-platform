@@ -169,6 +169,8 @@ enum mock_write_behavior {
     MOCK_WRITE_TECH_FAIL_ADDS_DEV = 1,
     MOCK_WRITE_OBS0_OK = 2,
     MOCK_WRITE_UNMATCHED = 3,
+    MOCK_WRITE_SENDTO_FAIL = 4,
+    MOCK_WRITE_SEND_FAIL_AND_OBS1 = 5,
 };
 static enum mock_write_behavior mock_write_mode = MOCK_WRITE_OK;
 static uint16_t mock_write_seq;
@@ -191,6 +193,22 @@ static int ast_write_stream(struct ast_channel *chan, int stream_num, struct ast
         return -1;
     }
     if (mock_write_mode == MOCK_WRITE_OBS0_OK) {
+        return 0;
+    }
+    if (mock_write_mode == MOCK_WRITE_SENDTO_FAIL) {
+        if (drts_carrier_write_probe) {
+            drts_carrier_write_probe->failed_writes = 1;
+        }
+        return 0;
+    }
+    if (mock_write_mode == MOCK_WRITE_SEND_FAIL_AND_OBS1) {
+        if (drts_carrier_write_probe) {
+            drts_carrier_write_probe->failed_writes = 1;
+            drts_carrier_write_probe->observations = 1;
+            drts_carrier_write_probe->matched = 0;
+            drts_carrier_write_probe->sequence = mock_write_seq;
+            drts_carrier_write_probe->timestamp = mock_write_ts;
+        }
         return 0;
     }
     if (drts_carrier_write_probe) {
@@ -308,7 +326,18 @@ int main(int argc,char **argv){
     assert(ast_drts_paired_recording_is_armed(bridge.uniqueid,chan.id,peer.id,NULL));
     char live[1024], path[PATH_MAX];
     int16_t in[160],out[160];
-    bool zero_mode = !strcmp(mode, "hangup-zero-samples");
+    bool first_window_mode =
+        !strcmp(mode, "first-window-obs0-then-ok") ||
+        !strcmp(mode, "first-window-sendto-fail-then-ok") ||
+        !strcmp(mode, "first-window-unmatched-then-ok") ||
+        !strcmp(mode, "first-window-partial-send-fail-then-ok") ||
+        !strcmp(mode, "first-window-tech-fail-adds-dev") ||
+        !strcmp(mode, "first-window-async-goto-then-ok") ||
+        !strcmp(mode, "mid-window-obs0-then-ok") ||
+        !strcmp(mode, "mid-window-unmatched-then-ok") ||
+        !strcmp(mode, "three-windows-ok") ||
+        !strcmp(mode, "leading-unpaired-then-two-ok");
+    bool zero_mode = !strcmp(mode, "hangup-zero-samples") || first_window_mode;
     if (!zero_mode) {
         for (unsigned slot=1;slot<=2;slot++){
             struct drts_paired_clock_window w=window(slot);
@@ -633,6 +662,68 @@ int main(int argc,char **argv){
         ended = (struct timeval){1700000001, 65000};
     }
 
+    if (first_window_mode) {
+        struct drts_paired_voice_frame wf;
+        struct ast_frame wfr;
+        struct drts_paired_clock_window w4_skip = window(4);
+        for (unsigned slot = 1; slot <= 3; slot++) {
+            fill_voice_frame(&wf, &wfr, &bridge, &chan, &peer, slot);
+            chan.hangup_flags = 0;
+            mock_write_mode = MOCK_WRITE_OK;
+            mock_write_seq = (uint16_t)(40 + slot);
+            mock_write_ts = 160 * slot;
+            if (slot == 1 && !strcmp(mode, "leading-unpaired-then-two-ok")) {
+                struct ast_bridge_channel *contributors[2] = { &outside, NULL };
+                softmix_handle_unpaired_window(&bridge, 1, contributors, 1, &wf.window);
+                assert(!atomic_load(&allocated->failed));
+                continue;
+            }
+            if (slot == 1 && !strcmp(mode, "first-window-obs0-then-ok")) {
+                mock_write_mode = MOCK_WRITE_OBS0_OK;
+            } else if (slot == 1 && !strcmp(mode, "first-window-sendto-fail-then-ok")) {
+                mock_write_mode = MOCK_WRITE_SENDTO_FAIL;
+            } else if (slot == 1 && !strcmp(mode, "first-window-unmatched-then-ok")) {
+                mock_write_mode = MOCK_WRITE_UNMATCHED;
+            } else if (slot == 1 && !strcmp(mode, "first-window-partial-send-fail-then-ok")) {
+                mock_write_mode = MOCK_WRITE_SEND_FAIL_AND_OBS1;
+            } else if (slot == 1 && !strcmp(mode, "first-window-tech-fail-adds-dev")) {
+                mock_write_mode = MOCK_WRITE_TECH_FAIL_ADDS_DEV;
+            } else if (slot == 1 && !strcmp(mode, "first-window-async-goto-then-ok")) {
+                chan.hangup_flags = AST_SOFTHANGUP_ASYNCGOTO;
+            } else if (slot == 2 && !strcmp(mode, "mid-window-obs0-then-ok")) {
+                mock_write_mode = MOCK_WRITE_OBS0_OK;
+            } else if (slot == 2 && !strcmp(mode, "mid-window-unmatched-then-ok")) {
+                mock_write_mode = MOCK_WRITE_UNMATCHED;
+            }
+            bridge_channel_write_paired_voice(&chan, 0, &wfr);
+            if (slot == 1 && !strcmp(mode, "first-window-tech-fail-adds-dev")) {
+                assert(chan.hangup_flags == AST_SOFTHANGUP_DEV);
+                assert(!atomic_load(&allocated->departed));
+                assert(atomic_load(&allocated->failed));
+                break;
+            }
+            if (slot == 1 && (!strcmp(mode, "first-window-obs0-then-ok") ||
+                    !strcmp(mode, "first-window-sendto-fail-then-ok") ||
+                    !strcmp(mode, "first-window-unmatched-then-ok") ||
+                    !strcmp(mode, "first-window-partial-send-fail-then-ok") ||
+                    !strcmp(mode, "first-window-async-goto-then-ok"))) {
+                assert(atomic_load(&allocated->failed));
+            }
+            if (slot == 2 && (!strcmp(mode, "mid-window-obs0-then-ok") ||
+                    !strcmp(mode, "mid-window-unmatched-then-ok"))) {
+                assert(atomic_load(&allocated->failed));
+            }
+        }
+        chan.hangup_flags = AST_SOFTHANGUP_DEV;
+        if (!strcmp(mode, "three-windows-ok") || !strcmp(mode, "leading-unpaired-then-two-ok")) {
+            fill_voice_frame(&wf, &wfr, &bridge, &chan, &peer, 4);
+            wf.window = w4_skip;
+            bridge_channel_write_paired_voice(&chan, 0, &wfr);
+            assert(!atomic_load(&allocated->failed));
+        }
+        ended = (struct timeval){1700000001, 65000};
+    }
+
     if (!strcmp(mode,"peer-first")) ast_drts_paired_recording_leg_departed(bridge.uniqueid,&peer);
     if (strcmp(mode,"early-stasis") && strcmp(mode,"softmix-close-no-depart")) {
         ast_drts_paired_recording_leg_departed(bridge.uniqueid,&chan);
@@ -657,7 +748,9 @@ int main(int argc,char **argv){
         !strcmp(mode,"softmix-close-after-tail-written") ||
         !strcmp(mode,"softmix-close-then-inflight-skip") ||
         !strcmp(mode,"two-leg-control-after-write-skip") ||
-        !strcmp(mode,"post-close-missed-window");
+        !strcmp(mode,"post-close-missed-window") ||
+        !strcmp(mode,"three-windows-ok") ||
+        !strcmp(mode,"leading-unpaired-then-two-ok");
     assert(allocated->published==expect_publish);
     capture_destroy(allocated);
     free(allocated);

@@ -160,8 +160,14 @@ void AST_OPTIONAL_API_NAME(ast_drts_paired_recording_written_slot)(
 	/* The writer releases this lock before taking spool_lock or doing file I/O. */
 	ast_mutex_lock(&capture->slot_lock);
 	if (!atomic_load(&capture->failed) && !capture->timeline.carrier_departed && !capture->ending) {
-		if (!inbound || !outbound || !carrier_id) {
-			drts_capture_note_gap(&capture->timeline, window);
+		if (!inbound || !outbound) {
+			if (carrier_id) {
+				drts_capture_note_write_failure(&capture->timeline);
+			} else {
+				drts_capture_note_gap(&capture->timeline, window);
+			}
+		} else if (!carrier_id) {
+			drts_capture_note_gap(&capture->timeline, NULL);
 		} else if (capture->pending == SLOT_QUEUE_LEN) {
 			capture->timeline.invalid = true;
 		} else if (drts_capture_accept_window(&capture->timeline, window, sequence, timestamp)) {

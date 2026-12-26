@@ -327,7 +327,7 @@
  /*! \brief Flags used for per bridge channel features */
 --- /dev/null
 +++ b/include/asterisk/drts_carrier_write.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,27 @@
 +#ifndef _ASTERISK_DRTS_CARRIER_WRITE_H
 +#define _ASTERISK_DRTS_CARRIER_WRITE_H
 +
@@ -342,6 +342,7 @@
 +	const char *carrier_id;
 +	const int16_t *expected_outbound;
 +	unsigned int observations;
++	unsigned int failed_writes;
 +	uint32_t timestamp;
 +	uint16_t sequence;
 +	int matched;
@@ -524,7 +525,7 @@
 +#endif
 --- /dev/null
 +++ b/include/asterisk/drts_paired_recording.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,132 @@
 +#ifndef _ASTERISK_DRTS_PAIRED_RECORDING_H
 +#define _ASTERISK_DRTS_PAIRED_RECORDING_H
 +
@@ -566,10 +567,10 @@
 +
 +/* PCM is paired only after its exact G.711 carrier datagram was accepted.
 + * Runs inline on the carrier thread, so consumers must copy without
-+ * blocking. Null audio marks an incomplete pair; a null window marks loss
-+ * of the clock or a bridge-scope violation (e.g. third leg) that invalidates
-+ * before real departure even while closing is active. Gap notices may also be
-+ * issued by the mixer. */
++ * blocking. Null audio with null channel_id marks an unpaired softmix tick
++ * (or a fatal clock/bridge-scope error when window is null). Null audio with
++ * a matching carrier channel_id marks a paired queueing or RTP write failure
++ * that invalidates the capture even before the first window is committed. */
 +AST_OPTIONAL_API(void, ast_drts_paired_recording_written_slot,
 +	(const char *bridge_id, const char *channel_id, const char *peer_id,
 +		const struct drts_paired_clock_window *window, const int16_t *inbound,
@@ -745,12 +746,12 @@
 +	previous = ast_drts_carrier_write_swap(&proof);
 +	result = ast_write_stream(channel, stream_num, &voice);
 +	ast_drts_carrier_write_swap(previous);
-+	if (result < 0 && proof.observations == 0 && proof.skipped_before_write &&
++	if (result < 0 && proof.observations == 0 && !proof.failed_writes && proof.skipped_before_write &&
 +		ast_drts_paired_terminal_hangup_flags(proof.skipped_hangup_flags)) {
 +		ast_drts_paired_recording_closing_window(payload->bridge_id, channel, &payload->window);
 +		return;
 +	}
-+	if (result < 0 || proof.observations != 1 || !proof.matched) {
++	if (result < 0 || proof.observations != 1 || proof.failed_writes || !proof.matched) {
 +		ast_drts_paired_recording_written_slot(payload->bridge_id, payload->carrier_id, payload->peer_id,
 +			&payload->window, NULL, NULL, 0, 0);
 +		return;
@@ -869,7 +870,7 @@
  
  		/* If the abs-send-time extension has been negotiated determine how much space we need */
  		abs_send_time_id = ast_rtp_instance_extmap_get_id(instance, AST_RTP_EXTENSION_ABS_SEND_TIME);
-@@ -5463,7 +5466,25 @@
+@@ -5463,7 +5466,33 @@
  			}
  		}
  
@@ -882,15 +883,23 @@
 +			paired_matches = ast_drts_carrier_write_matches(paired_write, frame);
 +		}
  		res = rtp_sendto(instance, (void *)rtpheader, packet_len, 0, &remote_address, &ice);
-+		if (paired_write && !ice && res >= packet_len) {
-+			/* UDP accepted the carrier datagram. Short, deferred and failed writes
-+			 * do not advance the witness for a pilot sample window. */
-+			if (paired_write->observations < 2) {
-+				paired_write->observations++;
++		if (paired_write) {
++			if (!ice && res >= packet_len) {
++				/* UDP accepted the carrier datagram. Short, deferred and failed writes
++				 * do not advance the witness for a pilot sample window. */
++				if (paired_write->observations < 2) {
++					paired_write->observations++;
++				}
++				paired_write->matched = paired_write->observations == 1 &&
++					!paired_write->failed_writes && paired_matches;
++				paired_write->sequence = seqno;
++				paired_write->timestamp = rtp->lastts;
++			} else {
++				if (paired_write->failed_writes < 2) {
++					paired_write->failed_writes++;
++				}
++				paired_write->matched = 0;
 +			}
-+			paired_write->matched = paired_write->observations == 1 && paired_matches;
-+			paired_write->sequence = seqno;
-+			paired_write->timestamp = rtp->lastts;
 +		}
  		if (res < 0) {
  			if (!ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT) || (ast_rtp_instance_get_prop(instance, AST_RTP_PROPERTY_NAT) && (ast_test_flag(rtp, FLAG_NAT_ACTIVE) == FLAG_NAT_ACTIVE))) {

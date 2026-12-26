@@ -206,5 +206,33 @@ int main(void)
 	drts_capture_note_gap(&t, NULL); /* After carrier_departed, ignored. */
 	assert(!t.invalid);
 
+	/* Round-4 checks: paired write failure invalidates even before start, after a
+	 * leading empty softmix tick, mid-call, and while closing; ignored after departure. */
+	t = (struct drts_capture_timeline) {0};
+	drts_capture_note_write_failure(&t);
+	assert(t.invalid && !drts_capture_accept_window(&t, &first, 9, 9000));
+
+	t = (struct drts_capture_timeline) {0};
+	drts_capture_note_gap(&t, &early);
+	assert(!t.invalid && t.skipped_through_sample == 160);
+	drts_capture_note_write_failure(&t);
+	assert(t.invalid && !drts_capture_accept_window(&t, &first, 9, 9000));
+
+	t = two_slots();
+	drts_capture_note_write_failure(&t);
+	assert(t.invalid && !drts_capture_accept_window(&t, &next, 1, 160));
+
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &next);
+	drts_capture_note_write_failure(&t);
+	assert(t.invalid && !drts_capture_terminal_cutoff(&t, 320, &event, &cutoff));
+
+	event = (struct timeval){ .tv_sec=1700000001, .tv_usec=25000 };
+	t = two_slots();
+	drts_capture_note_closing(&t, true, &next);
+	drts_capture_note_departure(&t, true);
+	drts_capture_note_write_failure(&t); /* After carrier_departed, ignored. */
+	assert(!t.invalid && drts_capture_terminal_cutoff(&t, 320, &event, &cutoff) && cutoff == 320);
+
 	puts("passed carrier-before-peer departure, closing-window sync, missed-window and scope-error rejection, exact PCM cutoff, clock/RTP wrap and continuity, late trailing events, incomplete and invalid terminal rejection");
 }
