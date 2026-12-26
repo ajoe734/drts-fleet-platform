@@ -1,6 +1,7 @@
 """Execute real runner against fake external CLIs. No live service is started."""
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -883,6 +884,102 @@ class RestoreDrillTest(unittest.TestCase):
         self.output.unlink()
         with self.assertRaises(OSError):
             live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+
+    def passing_receipts(self):
+        """Real generator and sweep output (offline CLIs) that the validator accepts."""
+        self.output = self.root / "restore.json"
+        drill.write(self.root / "readiness.json", {"candidate_sha": self.env["CANDIDATE_SHA"],
+                    "service_account": provision.SA, "checked_at": drill.iso(drill.utcnow()),
+                    "audit_sha256": "a" * 64})
+        restore = self.execute(success=True)
+        sweep.sweep(self.target, self.output, self.root / "sweep.json")
+        self.assert_validates()
+        return restore, json.loads((self.root / "sweep.json").read_text())
+
+    def assert_validates(self):
+        self.assertEqual(live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1"),
+                         {"restore_readback": "passed", "capacity": "not_evaluated", "scheduled_restart": "not_evaluated"})
+
+    def assert_refused(self, code):
+        with self.assertRaisesRegex(drill.DrillError, f"^{code}$"):
+            live_evidence.validate(self.root, self.env["CANDIDATE_SHA"], "123", "1")
+
+    def test_live_artifact_validator_rejects_query_longer_than_runnable_to_readable_window(self):
+        restore, _ = self.passing_receipts()
+        # One generated receipt; only the query duration changes (window is 0.05s).
+        window = restore["rto_readable_seconds"] - restore["rto_runnable_seconds"]
+        self.assertAlmostEqual(window, 0.05)
+        for query, accepted in ((0.01, True), (0.06, False), (90, False)):
+            with self.subTest(query=query):
+                drill.write(self.output, dict(restore, readback_query_seconds=query))
+                if accepted:
+                    self.assert_validates()
+                else:
+                    self.assert_refused("readback_query_exceeds_window")
+                cli = subprocess.run([sys.executable, str(INFRA / "validate_live_evidence.py"), "--folder", str(self.root),
+                                      "--candidate", self.env["CANDIDATE_SHA"], "--run-id", "123", "--attempt", "1"],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(cli.returncode, 0 if accepted else 1)
+                self.assertEqual("'restore_readback': 'passed'" in cli.stdout, accepted)
+                self.assertEqual("no live acceptance" in cli.stderr, not accepted)
+
+        def timings(runnable, readable, query):
+            drill.write(self.output, dict(restore, rto_runnable_seconds=runnable, rto_readable_seconds=readable,
+                                          readback_query_seconds=query))
+
+        # 600 and 690 are exact, so the edge is exact too: equal and up to two
+        # ulps of 690 pass, the next representable value does not.
+        limit = 90 + 2 * math.ulp(690.0)
+        for query, accepted in ((0.2, True), (90, True), (90.0, True), (limit, True),
+                                (math.nextafter(limit, math.inf), False), (90.000001, False), (3599.0, False)):
+            with self.subTest(runnable=600, readable=690, query=query):
+                timings(600.0, 690.0, query)
+                self.assert_validates() if accepted else self.assert_refused("readback_query_exceeds_window")
+        with self.subTest("no time between runnable and readable"):
+            timings(600.0, 600.0, 0.01)
+            self.assert_refused("readback_query_exceeds_window")
+
+        # A query filling the whole window is legal. These clock readings round so
+        # that it lands just above the recorded difference; it must still pass.
+        for started, runnable_at, readable_at in ((11.094878838, 1628.835159565, 1701.940991684),
+                                                  (20.347089902, 121.212405222, 121.748416011),
+                                                  (516.656940252, 1813.342686856, 1826.40831013)):
+            with self.subTest(started=started):
+                runnable, readable, query = runnable_at - started, readable_at - started, readable_at - runnable_at
+                self.assertGreater(query, readable - runnable)
+                timings(runnable, readable, query)
+                self.assert_validates()
+                timings(runnable, readable, query + 1e-9)
+                self.assert_refused("readback_query_exceeds_window")
+
+    def test_live_artifact_validator_keeps_timing_cleanup_and_audit_refusals(self):
+        restore, receipt = self.passing_receipts()
+        for key in ("rto_runnable_seconds", "rto_readable_seconds", "readback_query_seconds"):
+            for value in (math.nan, math.inf, -math.inf, 0, -0.01, 3600, True, "0.01", None):
+                with self.subTest(key=key, value=value):
+                    drill.write(self.output, dict(restore, **{key: value}))
+                    self.assert_refused("timing_missing")
+            with self.subTest(key=key, value="absent"):
+                drill.write(self.output, {k: v for k, v in restore.items() if k != key})
+                self.assert_refused("timing_missing")
+        for change, code in (({"rto_runnable_seconds": 0.07}, "rto_order_invalid"),
+                             ({"status": "failed"}, "restore_or_cleanup_failed"),
+                             ({"cleanup": {"status": "unconfirmed"}}, "restore_or_cleanup_failed"),
+                             ({"cleanup": dict(restore["cleanup"], confirmed_at="2020-01-01T00:00:00Z")}, "cleanup_order_invalid"),
+                             ({"clone_operation_id": None}, "clone_operation_missing")):
+            with self.subTest(restore=change):
+                drill.write(self.output, dict(restore, **change))
+                self.assert_refused(code)
+        drill.write(self.output, restore)
+        for change, code in (({"status": "sweep_failed"}, "sweep_failed"),
+                             ({"remaining_drill_instances": [self.target]}, "sweep_failed"),
+                             ({"unexpected_destinations": ["other"]}, "sweep_failed"),
+                             ({"create_audit_records": []}, "clone_audit_missing")):
+            with self.subTest(sweep=change):
+                drill.write(self.root / "sweep.json", dict(receipt, **change))
+                self.assert_refused(code)
+        drill.write(self.root / "sweep.json", receipt)
+        self.assert_validates()
 
 
 class SchedulerRestartAssessmentTest(unittest.TestCase):
