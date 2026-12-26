@@ -1,6 +1,7 @@
 "use client";
 
-import { usePassengerMessages } from "../../lib/i18n";
+import { usePassengerLocale } from "../../lib/i18n";
+import { trialT as zhTW, enUS } from "./translations";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -58,7 +59,8 @@ async function trialAccountCanBook() {
  * opens booking. Every step uses the ordinary passenger APIs.
  */
 export function TrialEntry() {
-  const { trial: trialT } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+  const trialT = locale === "en-US" ? enUS : zhTW;
 
   const router = useRouter();
   const review = useReviewDemo();
@@ -75,7 +77,12 @@ export function TrialEntry() {
 
   const phone = useRef("");
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => {
+    return () => {
+      active.current?.abort();
+      active.current = null;
+    };
+  }, []);
 
   const start = async () => {
     if (busy.current) return;
@@ -128,7 +135,7 @@ export function TrialEntry() {
       await verifyTrialContact(phone.current, controller.signal);
       controller.signal.throwIfAborted();
     } catch {
-      setError(trialT.verificationFailed);
+      if (active.current !== controller) return;
       setStep("retry");
       busy.current = false;
       return;
@@ -189,6 +196,7 @@ export function TrialEntry() {
         ))}
       </ol>
       {error && <AuthAlert>{error}</AuthAlert>}
+      {step === "retry" && <AuthAlert>{trialT.verificationFailed}</AuthAlert>}
       {unavailable && <AuthAlert kind="warn">{trialT.failed}</AuthAlert>}
       {step === "signing" || step === "verifying" || step === "binding" ? (
         <div role="status" style={{ color: P5.mut, textAlign: "center" }}>

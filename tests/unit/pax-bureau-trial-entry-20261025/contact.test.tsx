@@ -213,6 +213,43 @@ describe("public trial contact phone", () => {
     expect(state.push).not.toHaveBeenCalled();
   });
 
+  it("does not resend if the contact becomes verified while waiting", async () => {
+    const { account, contact, verify } = fixture();
+    contact.mockImplementationOnce(limited);
+    await start();
+    account.contactPhone = account.verifiedPhone;
+    account.contactPhoneVerified = true;
+    await advance(60_000);
+    expect(contact).toHaveBeenCalledTimes(1);
+    expect(verify).not.toHaveBeenCalled();
+    expect(state.push).toHaveBeenCalledExactlyOnceWith("/");
+  });
+
+  it("requires a matching account readback even after a successful OTP", async () => {
+    const { account, verify } = fixture();
+    account.contactPhoneVerified = true;
+    account.contactPhone = "+886900000100";
+    verify.mockReturnValueOnce({ result: "verified_contact_phone" });
+    await start();
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(state.getMethods).not.toHaveBeenCalled();
+    expect(state.push).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "重試" })).toBeTruthy();
+  });
+
+  it("does not automatically retry an unavailable SMS service", async () => {
+    const { contact, verify } = fixture();
+    contact.mockImplementationOnce(() => Response.json({}, { status: 503 }));
+    await start(true);
+    await advance(90_000);
+    expect(screen.getByText(/couldn’t verify your test phone/)).toBeTruthy();
+    expect(contact).toHaveBeenCalledTimes(1);
+    expect(verify).not.toHaveBeenCalled();
+    expect(state.getMethods).not.toHaveBeenCalled();
+    await click("Try again");
+    expect(state.push).toHaveBeenCalledExactlyOnceWith("/");
+  });
+
   it("cancels pending retries on unmount", async () => {
     const { contact } = fixture();
     contact.mockImplementation(limited);

@@ -61,6 +61,23 @@ test("public self-serve passenger trial books a ride, follows the test driver an
   page,
 }, info) => {
   test.setTimeout(9 * 60_000);
+  let cardBindings = 0;
+  let bookings = 0;
+  const contactStatuses: number[] = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST") return;
+    const path = new URL(request.url()).pathname;
+    if (path === api + "/payment-methods") cardBindings++;
+    if (path === api + "/rides") bookings++;
+  });
+  page.on("response", (response) => {
+    if (
+      new URL(response.url()).pathname === api + "/review-demo/otp" &&
+      response.request().method() === "POST" &&
+      response.request().postDataJSON()?.purpose === "verify_contact_phone"
+    )
+      contactStatuses.push(response.status());
+  });
   const feeNotice = page.getByRole("button", {
     name: "我已閱讀並同意",
     exact: true,
@@ -242,11 +259,16 @@ test("public self-serve passenger trial books a ride, follows the test driver an
     expect(bytes?.includes(Buffer.from(`drts:tripId="${trip.taskId}"`))).toBe(
       true,
     );
+    expect(cardBindings).toBeLessThanOrEqual(1);
+    expect(bookings).toBe(1);
     await info.attach("public-trial-journey", {
       contentType: "application/json",
       body: JSON.stringify({
         environment: sharedDev ? "shared-dev" : "isolated-hosted",
         entry: "/trial",
+        contactStatuses,
+        cardBindings,
+        bookings,
         orderId,
         tripId: trip.taskId,
         certificateId: metadata.certificateId,
