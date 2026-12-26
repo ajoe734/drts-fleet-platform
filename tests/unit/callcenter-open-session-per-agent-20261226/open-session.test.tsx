@@ -35,7 +35,11 @@ type MutationRecord = {
 
 type MountOptions = {
   sessions?: ExtendedCallSessionRecord[];
-  sessionsResponse?: () => Response;
+  sessionsResponse?: (
+    sessions: ExtendedCallSessionRecord[],
+  ) => Response | Promise<Response>;
+  callbacksResponse?: () => Response | Promise<Response>;
+  waitForInitialLoad?: boolean;
 };
 
 const makeSession = (
@@ -99,11 +103,14 @@ async function mount(options: MountOptions = {}) {
       }
       if (path === "/api/callcenter/sessions") {
         if (options.sessionsResponse) {
-          return options.sessionsResponse();
+          return await options.sessionsResponse(sessions);
         }
         return Response.json({ data: { items: sessions } });
       }
       if (path === "/api/callcenter/callbacks") {
+        if (options.callbacksResponse) {
+          return await options.callbacksResponse();
+        }
         return Response.json({ data: { items: [] } });
       }
       return Response.json(
@@ -134,7 +141,11 @@ async function mount(options: MountOptions = {}) {
     resolve("apps/ops-console-web/app/callcenter/page.tsx"),
   );
   render(<Page />);
-  if (initialSessions.length > 0 && !options.sessionsResponse) {
+  if (
+    options.waitForInitialLoad !== false &&
+    initialSessions.length > 0 &&
+    !options.sessionsResponse
+  ) {
     // Wait until the existing call is visible so "not blocked" is meaningful.
     await screen.findAllByText(initialSessions[0]!.callId, { exact: false });
   }
@@ -386,4 +397,419 @@ describe("one active call work session per agent", () => {
     },
     15000,
   );
+
+  it("retains a confirmed created session across readback 503, allows another agent, and unblocks after closed readback recovery", async () => {
+    let failSessionsRead = false;
+    const { opened, mutations, sessions } = await mount({
+      sessions: [
+        makeSession({
+          callId: "CALL-20260410-000001",
+          agentId: "agent-colleague",
+        }),
+      ],
+      sessionsResponse: (currentSessions) => {
+        if (failSessionsRead) {
+          return Response.json(
+            {
+              error: {
+                code: "SIM_SESSIONS_UNAVAILABLE",
+                message: "Sessions readback unavailable",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+    });
+    await screen.findAllByText("CALL-20260410-000001", { exact: false });
+
+    const first = await fillAgent(`  ${ME}  `, openButton());
+    expect(first.submit).toHaveProperty("disabled", false);
+    failSessionsRead = true;
+    fireEvent.submit(first.form);
+
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({
+      agentId: ME,
+      callerPhone: "0900001783",
+    });
+    await screen.findByText("Sessions readback unavailable", { exact: false });
+
+    const retry = await openIntakeFrom(openButton());
+    fireEvent.change(retry.phone, { target: { value: "0900009999" } });
+    fireEvent.change(retry.agent, { target: { value: `  ${ME}  ` } });
+    expect(retry.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+    fireEvent.submit(retry.form);
+    await Promise.resolve();
+    expect(opened).toHaveLength(1);
+    expect(mutations).toHaveLength(1);
+
+    fireEvent.change(retry.agent, { target: { value: "agent-other" } });
+    expect(screen.getByText(copy("callcenter.intake.ready"))).toBeTruthy();
+    expect(retry.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(retry.form);
+
+    await waitFor(() => expect(opened).toHaveLength(2));
+    expect(opened[1]).toMatchObject({
+      agentId: "agent-other",
+      callerPhone: "0900009999",
+    });
+
+    const createdForMe = sessions.find((session) => session.agentId === ME);
+    expect(createdForMe).toBeTruthy();
+    createdForMe!.status = "closed";
+    createdForMe!.endedAt = new Date().toISOString();
+    failSessionsRead = false;
+
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Sessions readback unavailable", { exact: false }),
+      ).toBeNull(),
+    );
+
+    const recovered = await fillAgent(ME, openButton());
+    expect(recovered.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(recovered.form);
+
+    await waitFor(() => expect(opened).toHaveLength(3));
+    expect(opened[2]).toMatchObject({
+      agentId: ME,
+      callerPhone: "0900001783",
+    });
+  }, 15000);
+
+  it("keeps duplicate protection when GET callbacks fails with 503 after GET sessions succeeds", async () => {
+    let failCallbacks = true;
+    const existing = makeSession({
+      callId: "CALL-20260410-000001",
+      agentId: ME,
+    });
+    const { opened, mutations, sessions } = await mount({
+      sessions: [existing],
+      callbacksResponse: () => {
+        if (failCallbacks) {
+          return Response.json(
+            {
+              error: {
+                code: "CALLBACKS_UNAVAILABLE",
+                message: "Callbacks temporarily unavailable",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return Response.json({ data: { items: [] } });
+      },
+    });
+    await screen.findAllByText("CALL-20260410-000001", { exact: false });
+    await screen.findByText("Callbacks temporarily unavailable", {
+      exact: false,
+    });
+
+    const duplicate = await fillAgent(ME, openButton());
+    expect(duplicate.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+    fireEvent.submit(duplicate.form);
+    await Promise.resolve();
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    fireEvent.change(duplicate.agent, { target: { value: "agent-other" } });
+    expect(screen.getByText(copy("callcenter.intake.ready"))).toBeTruthy();
+    expect(duplicate.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(duplicate.form);
+
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({
+      agentId: "agent-other",
+      callerPhone: "0900001783",
+    });
+    expect(sessions[0]).toMatchObject({
+      callId: "CALL-20260410-000001",
+      agentId: ME,
+      status: "active",
+    });
+
+    failCallbacks = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Callbacks temporarily unavailable", {
+          exact: false,
+        }),
+      ).toBeNull(),
+    );
+
+    const recheck = await fillAgent(ME, openButton());
+    expect(recheck.submit).toHaveProperty("disabled", true);
+    expect(
+      screen.getByText(copy("callcenter.intake.blockedByActiveSession")),
+    ).toBeTruthy();
+  }, 15000);
+
+  it("disables open-session entry while initial GET sessions is pending and enforces duplicate check after resolve", async () => {
+    let resolveInitialSessions!: (response: Response) => void;
+    let firstSessionsRequest = true;
+    const existing = makeSession({
+      callId: "CALL-20260410-000001",
+      agentId: ME,
+    });
+    const { opened, mutations, sessions } = await mount({
+      sessions: [existing],
+      waitForInitialLoad: false,
+      sessionsResponse: (currentSessions) => {
+        if (firstSessionsRequest) {
+          firstSessionsRequest = false;
+          return new Promise<Response>((resolveResponse) => {
+            resolveInitialSessions = resolveResponse;
+          });
+        }
+        return Response.json({ data: { items: currentSessions } });
+      },
+    });
+
+    await screen.findByText(copy("callcenter.loadingWorkspace.title"));
+    expect(openButton()).toHaveProperty("disabled", true);
+    fireEvent.click(openButton());
+    expect(
+      screen.queryByRole("button", {
+        name: new RegExp(copy("callcenter.form.openSession")),
+      }),
+    ).toBeNull();
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    resolveInitialSessions(Response.json({ data: { items: sessions } }));
+    await screen.findAllByText("CALL-20260410-000001", { exact: false });
+    await waitFor(() => expect(openButton()).toHaveProperty("disabled", false));
+
+    const duplicate = await fillAgent(ME, openButton());
+    expect(duplicate.submit).toHaveProperty("disabled", true);
+    fireEvent.submit(duplicate.form);
+    await Promise.resolve();
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    fireEvent.change(duplicate.agent, { target: { value: "agent-other" } });
+    expect(duplicate.submit).toHaveProperty("disabled", false);
+    fireEvent.submit(duplicate.form);
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({
+      agentId: "agent-other",
+      callerPhone: "0900001783",
+    });
+  }, 15000);
+
+  it("keeps both open-session entry points disabled when initial GET sessions fails with 503 and re-enables after recovery", async () => {
+    let failSessions = true;
+    const { opened, mutations } = await mount({
+      sessionsResponse: () => {
+        if (failSessions) {
+          return Response.json(
+            {
+              error: {
+                code: "INITIAL_SESSIONS_503",
+                message: "Initial sessions unavailable",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return Response.json({ data: { items: [] } });
+      },
+    });
+
+    await screen.findAllByText(copy("callcenter.emptyState.fetchFailed.title"));
+    const blockedButtons = openButtons();
+    expect(blockedButtons).toHaveLength(2);
+    expect(blockedButtons[0]).toHaveProperty("disabled", true);
+    expect(blockedButtons[1]).toHaveProperty("disabled", true);
+    fireEvent.click(blockedButtons[0]!);
+    fireEvent.click(blockedButtons[1]!);
+    expect(
+      screen.queryByRole("button", {
+        name: new RegExp(copy("callcenter.form.openSession")),
+      }),
+    ).toBeNull();
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    failSessions = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+    const enabledButtons = openButtons();
+    expect(enabledButtons).toHaveLength(2);
+    expect(enabledButtons[0]).toHaveProperty("disabled", false);
+    expect(enabledButtons[1]).toHaveProperty("disabled", false);
+
+    const { submit, form } = await fillAgent(ME, enabledButtons[0]!);
+    expect(submit).toHaveProperty("disabled", false);
+    fireEvent.submit(form);
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({
+      agentId: ME,
+      callerPhone: "0900001783",
+    });
+  }, 15000);
+
+  it.each([
+    [
+      "403 AUTH_SCOPE_DENIED",
+      "AUTH_SCOPE_DENIED",
+      "Bootstrap identity is missing one or more required scopes.",
+    ],
+    [
+      "403 AUTH_REALM_DENIED",
+      "AUTH_REALM_DENIED",
+      "Bootstrap identity realm is not allowed for this route.",
+    ],
+  ])(
+    "protects both entries across %s and search input, then recovers when access returns",
+    async (_label, code, message) => {
+      let denied = true;
+      const { opened, mutations } = await mount({
+        sessionsResponse: () => {
+          if (denied) {
+            return Response.json({ error: { code, message } }, { status: 403 });
+          }
+          return Response.json({ data: { items: [] } });
+        },
+      });
+
+      await screen.findAllByText(
+        copy("callcenter.emptyState.permissionDenied.title"),
+      );
+      const deniedButtons = openButtons();
+      expect(deniedButtons).toHaveLength(2);
+      expect(deniedButtons[0]).toHaveProperty("disabled", true);
+      expect(deniedButtons[1]).toHaveProperty("disabled", true);
+      fireEvent.click(deniedButtons[0]!);
+      fireEvent.click(deniedButtons[1]!);
+      expect(
+        screen.queryByRole("button", {
+          name: new RegExp(copy("callcenter.form.openSession")),
+        }),
+      ).toBeNull();
+      expect(opened).toHaveLength(0);
+      expect(mutations).toHaveLength(0);
+
+      const search = screen.getByPlaceholderText(copy("callcenter.search"));
+      fireEvent.change(search, { target: { value: "unmatched-search-term" } });
+      const buttonsDuringSearch = openButtons();
+      expect(buttonsDuringSearch).toHaveLength(2);
+      expect(buttonsDuringSearch[0]).toHaveProperty("disabled", true);
+      expect(buttonsDuringSearch[1]).toHaveProperty("disabled", true);
+      fireEvent.click(buttonsDuringSearch[0]!);
+      fireEvent.click(buttonsDuringSearch[1]!);
+      expect(
+        screen.queryByRole("button", {
+          name: new RegExp(copy("callcenter.form.openSession")),
+        }),
+      ).toBeNull();
+      expect(opened).toHaveLength(0);
+      expect(mutations).toHaveLength(0);
+
+      denied = false;
+      fireEvent.click(
+        screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+      );
+      fireEvent.change(search, { target: { value: "" } });
+      await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+
+      const recoveredButtons = openButtons();
+      expect(recoveredButtons).toHaveLength(2);
+      expect(recoveredButtons[0]).toHaveProperty("disabled", false);
+      expect(recoveredButtons[1]).toHaveProperty("disabled", false);
+
+      const { submit, form } = await fillAgent(ME, recoveredButtons[0]!);
+      expect(submit).toHaveProperty("disabled", false);
+      fireEvent.submit(form);
+      await waitFor(() => expect(opened).toHaveLength(1));
+      expect(opened[0]).toMatchObject({
+        agentId: ME,
+        callerPhone: "0900001783",
+      });
+    },
+    15000,
+  );
+
+  it("keeps both entries disabled on permission_denied emptyState without nextAction even with unmatched search, then recovers", async () => {
+    let denied = true;
+    const { opened, mutations } = await mount({
+      sessionsResponse: () => {
+        if (denied) {
+          return Response.json({
+            data: {
+              items: [],
+              emptyState: {
+                reason: "permission_denied",
+                messageCode: "callcenter.permission_denied",
+              },
+            },
+          });
+        }
+        return Response.json({ data: { items: [] } });
+      },
+    });
+
+    await screen.findAllByText(
+      copy("callcenter.emptyState.permissionDenied.title"),
+    );
+    const deniedButtons = openButtons();
+    expect(deniedButtons).toHaveLength(2);
+    expect(deniedButtons[0]).toHaveProperty("disabled", true);
+    expect(deniedButtons[1]).toHaveProperty("disabled", true);
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    const search = screen.getByPlaceholderText(copy("callcenter.search"));
+    fireEvent.change(search, { target: { value: "no-matching-session" } });
+    const buttonsDuringSearch = openButtons();
+    expect(buttonsDuringSearch).toHaveLength(2);
+    expect(buttonsDuringSearch[0]).toHaveProperty("disabled", true);
+    expect(buttonsDuringSearch[1]).toHaveProperty("disabled", true);
+    fireEvent.click(buttonsDuringSearch[0]!);
+    fireEvent.click(buttonsDuringSearch[1]!);
+    expect(
+      screen.queryByRole("button", {
+        name: new RegExp(copy("callcenter.form.openSession")),
+      }),
+    ).toBeNull();
+    expect(opened).toHaveLength(0);
+    expect(mutations).toHaveLength(0);
+
+    denied = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: copy("callcenter.refreshNow") }),
+    );
+    fireEvent.change(search, { target: { value: "" } });
+    await screen.findAllByText(copy("callcenter.emptyState.noData.title"));
+
+    const recoveredButtons = openButtons();
+    expect(recoveredButtons).toHaveLength(2);
+    expect(recoveredButtons[0]).toHaveProperty("disabled", false);
+    expect(recoveredButtons[1]).toHaveProperty("disabled", false);
+
+    const { submit, form } = await fillAgent(ME, recoveredButtons[0]!);
+    expect(submit).toHaveProperty("disabled", false);
+    fireEvent.submit(form);
+    await waitFor(() => expect(opened).toHaveLength(1));
+    expect(opened[0]).toMatchObject({
+      agentId: ME,
+      callerPhone: "0900001783",
+    });
+  }, 15000);
 });

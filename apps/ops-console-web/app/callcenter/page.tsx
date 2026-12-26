@@ -60,7 +60,7 @@ import {
   COMPLAINT_CATEGORIES,
   compareCallbackDeadlines,
 } from "@drts/contracts";
-import { createIdempotencyKey } from "@drts/api-client";
+import { ApiClientError, createIdempotencyKey } from "@drts/api-client";
 import { getOpsClient } from "@/lib/api-client";
 import { voiceCallbackCopy } from "./voice-callbacks/translations";
 import { useTranslation } from "@/lib/i18n";
@@ -667,6 +667,22 @@ function compareCallSessionPriority(
   return new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime();
 }
 
+function isPermissionDeniedApiError(error: unknown): boolean {
+  if (error instanceof ApiClientError) {
+    return error.statusCode === 401 || error.statusCode === 403;
+  }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "statusCode" in error &&
+    typeof (error as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    const statusCode = (error as { statusCode: number }).statusCode;
+    return statusCode === 401 || statusCode === 403;
+  }
+  return false;
+}
+
 function classifyEmptyReason(
   errorMessage: string | null,
   filtered: boolean,
@@ -1125,6 +1141,10 @@ export default function CallcenterPage() {
     error instanceof Error ? error.message : t("common.unknown");
 
   const [sessions, setSessions] = useState<RuntimeSessionRecord[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [sessionPermissionDenied, setSessionPermissionDenied] =
+    useState(false);
+  const openIntakeInFlightRef = useRef(false);
   const [callbacks, setCallbacks] = useState<RuntimeCallbackRecord[]>([]);
   const [selectedCallId, setSelectedCallId] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<OwnedOrderRecord | null>(
@@ -1414,21 +1434,29 @@ export default function CallcenterPage() {
     deferredQuery.length > 0 &&
     filteredSessions.length === 0 &&
     filteredCallbackQueue.length === 0;
-  const emptyReason = classifyEmptyReason(
-    error,
-    hasFilteredEmpty,
-    sessions.length,
-    callbacks.length,
-  );
+  const emptyReason = sessionPermissionDenied
+    ? "permission_denied"
+    : classifyEmptyReason(
+        error,
+        hasFilteredEmpty,
+        sessions.length,
+        callbacks.length,
+      );
   const effectiveEmptyReason =
-    emptyReason === "no_data"
-      ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
-      : emptyReason;
+    sessionPermissionDenied || sessionEmptyReason === "permission_denied"
+      ? "permission_denied"
+      : emptyReason === "no_data"
+        ? (sessionEmptyReason ?? callbackEmptyReason ?? emptyReason)
+        : emptyReason;
   const emptyCopy = getEmptyStateCopy(t, effectiveEmptyReason);
   const openSessionPermissionDenied =
-    effectiveEmptyReason === "permission_denied" ||
+    sessionPermissionDenied ||
+    sessionEmptyReason === "permission_denied" ||
     (sessionEmptyNextAction?.action === "open_call_session" &&
       !sessionEmptyNextAction.enabled);
+  const openSessionSessionsUnavailable = !sessionsLoaded;
+  const openSessionEntryDisabled =
+    openSessionPermissionDenied || openSessionSessionsUnavailable;
   // One active session per agent: a colleague's, an unassigned or an AI call
   // must not stop this agent from answering.
   const intakeAgentId = intakeForm.agentId?.trim() ?? "";
@@ -1444,7 +1472,9 @@ export default function CallcenterPage() {
     openSessionPermissionDenied
       ? (sessionEmptyNextAction?.disabledReasonCode ??
           "compliance_scope_required")
-      : undefined,
+      : openSessionSessionsUnavailable
+        ? "sessions_unavailable"
+        : undefined,
   );
   const activeRefresh =
     queueView === "callback" ? callbackRefresh : sessionRefresh;
@@ -1651,6 +1681,12 @@ export default function CallcenterPage() {
   ]);
 
   useEffect(() => {
+    if (openSessionEntryDisabled && showIntake) {
+      setShowIntake(false);
+    }
+  }, [openSessionEntryDisabled, showIntake]);
+
+  useEffect(() => {
     void loadData();
   }, [currentLocale]);
 
@@ -1731,8 +1767,8 @@ export default function CallcenterPage() {
 
     try {
       const client = getOpsClient();
-      const [nextSessionsEnvelope, nextCallbacksEnvelope, metricsResult] =
-        await Promise.all([
+      const [sessionsOutcome, callbacksOutcome, metricsOutcome] =
+        await Promise.allSettled([
           client.get<CallcenterListEnvelope<RuntimeSessionRecord>>(
             "/api/callcenter/sessions",
           ),
@@ -1753,61 +1789,101 @@ export default function CallcenterPage() {
         return;
       }
 
-      const nextSessions = nextSessionsEnvelope.items ?? [];
-      const nextCallbacks = nextCallbacksEnvelope.items ?? [];
-      const nextHealth = appendVoiceMetricsHealthDegradation(
-        nextSessionsEnvelope.health ??
-          nextCallbacksEnvelope.health ??
-          buildFallbackHealth(null),
-        metricsResult,
-      );
+      if (sessionsOutcome.status === "fulfilled") {
+        const nextSessionsEnvelope = sessionsOutcome.value;
+        const nextSessions = nextSessionsEnvelope.items ?? [];
+        setSessions(nextSessions);
+        setSessionsLoaded(true);
+        setSessionPermissionDenied(false);
+        setSessionRefresh(
+          nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
+        );
+        setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
+        setSessionEmptyNextAction(
+          nextSessionsEnvelope.emptyState?.nextAction ?? null,
+        );
 
-      setServerCohort(metricsResult.serverCohort);
-      setUsageRecords(metricsResult.usageRecords);
-      setCohortStatus(metricsResult.cohortStatus);
-      setUsageStatus(metricsResult.usageStatus);
-      setCohortErrorMessage(metricsResult.cohortErrorMessage);
-      setUsageErrorMessage(metricsResult.usageErrorMessage);
-
-      setSessions(nextSessions);
-      setCallbacks(nextCallbacks);
-      setSessionRefresh(
-        nextSessionsEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
-      );
-      setCallbackRefresh(
-        nextCallbacksEnvelope.refresh ?? buildFallbackRefreshMetadata("fresh"),
-      );
-      setSessionEmptyReason(nextSessionsEnvelope.emptyState?.reason ?? null);
-      setCallbackEmptyReason(nextCallbacksEnvelope.emptyState?.reason ?? null);
-      setSessionEmptyNextAction(
-        nextSessionsEnvelope.emptyState?.nextAction ?? null,
-      );
-      setCallbackEmptyNextAction(
-        nextCallbacksEnvelope.emptyState?.nextAction ?? null,
-      );
-      setHealth(nextHealth);
-      setLastRefreshAt(new Date().toISOString());
-      setError(null);
-
-      const sorted = [...nextSessions].sort(compareCallSessionPriority);
-      const fallbackSelection =
-        sorted.find((session) => session.callId === preferredCallId)?.callId ??
-        sorted.find((session) => session.callId === selectedCallId)?.callId ??
-        sorted.find((session) => session.status === "active")?.callId ??
-        sorted[0]?.callId ??
-        null;
-      setSelectedCallId(fallbackSelection);
-    } catch (nextError) {
-      if (requestSeq !== loadRequestSeqRef.current) {
-        return;
+        const sorted = [...nextSessions].sort(compareCallSessionPriority);
+        const fallbackSelection =
+          sorted.find((session) => session.callId === preferredCallId)
+            ?.callId ??
+          sorted.find((session) => session.callId === selectedCallId)?.callId ??
+          sorted.find((session) => session.status === "active")?.callId ??
+          sorted[0]?.callId ??
+          null;
+        setSelectedCallId(fallbackSelection);
+      } else {
+        if (isPermissionDeniedApiError(sessionsOutcome.reason)) {
+          setSessionPermissionDenied(true);
+        }
+        setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
       }
-      const message = resolveErrorMessage(nextError);
-      setError(message);
-      setSessionRefresh(buildFallbackRefreshMetadata("degraded"));
-      setCallbackRefresh(buildFallbackRefreshMetadata("degraded"));
-      setHealth(buildFallbackHealth(message));
-      setCohortStatus(serverCohort ? "stale" : "unavailable");
-      setUsageStatus(usageRecords.length > 0 ? "stale" : "unavailable");
+
+      if (callbacksOutcome.status === "fulfilled") {
+        const nextCallbacksEnvelope = callbacksOutcome.value;
+        setCallbacks(nextCallbacksEnvelope.items ?? []);
+        setCallbackRefresh(
+          nextCallbacksEnvelope.refresh ??
+            buildFallbackRefreshMetadata("fresh"),
+        );
+        setCallbackEmptyReason(
+          nextCallbacksEnvelope.emptyState?.reason ?? null,
+        );
+        setCallbackEmptyNextAction(
+          nextCallbacksEnvelope.emptyState?.nextAction ?? null,
+        );
+      } else {
+        setCallbackRefresh(buildFallbackRefreshMetadata("degraded"));
+      }
+
+      if (metricsOutcome.status === "fulfilled") {
+        const metricsResult = metricsOutcome.value;
+        setServerCohort(metricsResult.serverCohort);
+        setUsageRecords(metricsResult.usageRecords);
+        setCohortStatus(metricsResult.cohortStatus);
+        setUsageStatus(metricsResult.usageStatus);
+        setCohortErrorMessage(metricsResult.cohortErrorMessage);
+        setUsageErrorMessage(metricsResult.usageErrorMessage);
+      } else {
+        setCohortStatus(serverCohort ? "stale" : "unavailable");
+        setUsageStatus(usageRecords.length > 0 ? "stale" : "unavailable");
+      }
+
+      const sessionErrorMessage =
+        sessionsOutcome.status === "rejected"
+          ? resolveErrorMessage(sessionsOutcome.reason)
+          : null;
+      const callbackErrorMessage =
+        callbacksOutcome.status === "rejected"
+          ? resolveErrorMessage(callbacksOutcome.reason)
+          : null;
+      const combinedErrorMessage = sessionErrorMessage ?? callbackErrorMessage;
+      setError(combinedErrorMessage);
+
+      const baseHealth = combinedErrorMessage
+        ? buildFallbackHealth(combinedErrorMessage)
+        : (sessionsOutcome.status === "fulfilled"
+            ? sessionsOutcome.value.health
+            : undefined) ??
+          (callbacksOutcome.status === "fulfilled"
+            ? callbacksOutcome.value.health
+            : undefined) ??
+          buildFallbackHealth(null);
+      const nextHealth =
+        metricsOutcome.status === "fulfilled"
+          ? appendVoiceMetricsHealthDegradation(
+              baseHealth,
+              metricsOutcome.value,
+            )
+          : baseHealth;
+      setHealth(nextHealth);
+
+      if (
+        sessionsOutcome.status === "fulfilled" ||
+        callbacksOutcome.status === "fulfilled"
+      ) {
+        setLastRefreshAt(new Date().toISOString());
+      }
     } finally {
       if (requestSeq === loadRequestSeqRef.current && !silent) {
         setLoading(false);
@@ -2099,8 +2175,13 @@ export default function CallcenterPage() {
           </Link>,
           <CanvasBtn
             key="open-session"
-            onClick={() => setShowIntake((current) => !current)}
-            disabled={openSessionPermissionDenied}
+            onClick={() => {
+              if (openSessionEntryDisabled) {
+                return;
+              }
+              setShowIntake((current) => !current);
+            }}
+            disabled={openSessionEntryDisabled}
             variant="primary"
           >
             {showIntake
@@ -2355,9 +2436,14 @@ export default function CallcenterPage() {
               style={intakeGridStyle}
               onSubmit={(event) => {
                 event.preventDefault();
-                if (!intakeAgentId) {
+                if (
+                  !intakeAgentId ||
+                  !workspaceAction.enabled ||
+                  openIntakeInFlightRef.current
+                ) {
                   return;
                 }
+                openIntakeInFlightRef.current = true;
                 void runGuardedAction(
                   "open-intake",
                   workspaceAction,
@@ -2366,18 +2452,31 @@ export default function CallcenterPage() {
                       ...intakeForm,
                       agentId: intakeAgentId,
                     });
+                    const confirmedSession: RuntimeSessionRecord = {
+                      ...created,
+                      agentId: created.agentId?.trim() || intakeAgentId,
+                    };
+                    setSessions((current) => [
+                      confirmedSession,
+                      ...current.filter(
+                        (session) => session.callId !== confirmedSession.callId,
+                      ),
+                    ]);
+                    setSessionsLoaded(true);
                     setShowIntake(false);
                     setIntakeForm(INITIAL_INTAKE_FORM);
-                    setSelectedCallId(created.callId);
+                    setSelectedCallId(confirmedSession.callId);
                     setOutcomeNotice({
                       tone: "success",
                       message: t("callcenter.notice.sessionOpened", {
-                        callId: created.callId,
+                        callId: confirmedSession.callId,
                       }),
                     });
-                    await loadData(created.callId);
+                    await loadData(confirmedSession.callId);
                   },
-                );
+                ).finally(() => {
+                  openIntakeInFlightRef.current = false;
+                });
               }}
             >
               <CanvasField
@@ -2470,7 +2569,11 @@ export default function CallcenterPage() {
               <div style={{ display: "flex", alignItems: "end" }}>
                 <ActionButton
                   theme={theme}
-                  disabled={!workspaceAction.enabled || !intakeAgentId}
+                  disabled={
+                    !workspaceAction.enabled ||
+                    !intakeAgentId ||
+                    busyKey === "open-intake"
+                  }
                   helper={getActionHelper(t, workspaceAction)}
                   busy={busyKey === "open-intake"}
                   label={
@@ -3036,8 +3139,13 @@ export default function CallcenterPage() {
                       <CanvasBtn
                         theme={theme}
                         variant="primary"
-                        disabled={openSessionPermissionDenied}
-                        onClick={() => setShowIntake(true)}
+                        disabled={openSessionEntryDisabled}
+                        onClick={() => {
+                          if (openSessionEntryDisabled) {
+                            return;
+                          }
+                          setShowIntake(true);
+                        }}
                       >
                         {getActionLabel(t, "open_call_session")}
                       </CanvasBtn>
