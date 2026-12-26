@@ -1837,8 +1837,10 @@ describe("run-emulator.sh", () => {
     expect(calls).toEqual([]);
   });
 
+  // The passenger script may ask which zygote64 init started, by its parent.
   const reaching = (address: string) => `
     case "$*" in
+      *PPid:*) echo 1301 ;;
       *"ping -c 1 -w 1 ${REFUSED_HOSTS[1]} "*) echo "PING x (${address}) 56(84) bytes of data." ;;
       *ping*) echo "PING x (10.0.2.2) 56(84) bytes of data." ;;
     esac`;
